@@ -5,7 +5,7 @@
 ## 系统要求
 
 - Linux（内置 Smithay Wayland 合成器，无需外部 X11/Wayland）
-- Rust 1.75+ 工具链
+- 从源码编译需要 Rust、Node.js 和 npm。发布构建使用 Rust 1.88 和 Node.js 20。
 - GStreamer 1.0+
 - PulseAudio 或 PipeWire（音频捕获）
 - 硬件编码器驱动（可选）
@@ -141,25 +141,16 @@ sudo pacman -S --needed \
 
 ## Smithay 依赖
 
-iVnc 依赖本地 smithay 仓库（需放在项目同级目录）：
-
-```bash
-git clone https://github.com/Smithay/smithay.git ../smithay
-cd ../smithay && git checkout 3d3f9e359352d95cffd1e53287d57df427fcbd34
-```
+Cargo 按 `Cargo.toml` 中指定的版本获取 Smithay 和 str0m。
 
 ## 编译
 
+只检出 iVnc 时，可以构建 Web 客户端，再用 Cargo 构建服务并嵌入 Miao 发布版。[源码构建步骤](../README.md#从源码构建)
+
+如果同时检出了配套 Miao 源码，也可以在 iVnc 仓库根目录运行构建脚本，由它编译前端、Miao 和 iVnc。
+
 ```bash
-cd /path/to/iVnc
-
-# 使用 build.sh（推荐）
-bash build.sh --release
-
-# 或先构建配套 Miao，再直接使用 cargo
-bash scripts/build-miao.sh --release
-export IVNC_MIAO_BIN="$PWD/target/release/miao-rust"
-cargo build --release
+bash build.sh --release --features tls
 ```
 
 ### 带硬件加速

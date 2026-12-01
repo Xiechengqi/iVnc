@@ -1,0 +1,87 @@
+# iVnc
+
+[简体中文](README.md) · **English**
+
+iVnc lets you use graphical apps on a Linux server from a browser on your computer, tablet, or phone. Its Rust server uses Smithay to create a headless Wayland desktop. WebRTC carries video and audio to the browser and sends your input back to the apps. Open a single Chrome window or keep several apps in view on one page.
+
+<!-- ![An iVnc desktop in a browser with running apps in the bottom toolbar](docs/screenshots/desktop.png) -->
+
+## Run with Docker
+
+The official image targets x86-64 Linux (`linux/amd64`). It is based on Ubuntu 24.04 and includes Google Chrome, GStreamer, and PulseAudio.
+
+Create `ivnc.toml` in an empty directory. Enter your login password between the empty quotes and change the username if you like.
+
+```toml
+[http]
+basic_auth_user = "ivnc"
+basic_auth_password = ""
+```
+
+Start the container from that directory. The `ivnc-data` volume holds app settings and Chrome profiles. The `miao-data` volume holds data for the Miao proxy.
+
+```bash
+chmod 600 ivnc.toml
+docker run -d --name ivnc \
+  -p 8008:8008 \
+  --mount "type=bind,source=$PWD/ivnc.toml,target=/etc/ivnc.toml,readonly" \
+  -v ivnc-data:/root/.ivnc \
+  -v miao-data:/root/.miao \
+  ghcr.io/xiechengqi/ivnc:latest
+```
+
+1. Open `http://<server-ip>:8008/` in your browser and sign in with the credentials you just set. [Authentication and sessions](docs/AUTHENTICATION.md)
+2. Click the toolbar gear, open **Settings → Apps**, and click **Start** next to **Chrome**. You can also open the app’s log here.
+3. Click the **Chrome** tab in the bottom toolbar to browse. Once you have several apps open, drag their tabs left or right to reorder them.
+
+<!-- ![The Apps page in Settings with the start and log controls for Chrome](docs/screenshots/apps.png) -->
+
+## Watch several apps at once
+
+To keep two chat accounts in view, for example, open **Settings → Apps → Add App**, choose **Desktop App → Chrome**, and give the second instance a name. Save and start it. Each instance has its own profile, so you can sign in to different accounts, install separate extensions, and set a proxy for each one. [Chrome app settings](docs/CHROME_APPS.md) · [Selective data cleanup](docs/CLEAR_DATA.md)
+
+Click the four-square icon in the bottom toolbar, select **2–4 running apps**, and choose **Open group**. Each tile shows a live, muted preview. Click a tile to interact with that app, then click the four-square icon to return to the group. On narrow screens, the first app gets the larger preview and the others appear as live thumbnails. [Multi-app view and toolbar](docs/TOOLBAR.md#多应用视图)
+
+<!-- ![Four live app previews displayed together in one browser page](docs/screenshots/multi-app-view.png) -->
+
+## Everyday tasks
+
+| Task | How it works |
+| --- | --- |
+| Run an Electron app | Add a desktop app and enter its executable name or path. iVnc adds the Wayland launch flags for Electron apps it recognizes. The app must support native Wayland. [Electron support](docs/ELECTRON.md) |
+| Open an app from another server | Enable remote access for the app on its source iVnc instance. Use the connection URL and app password to add it to your instance, then start the connection to open it from the same toolbar. [Remote apps](docs/REMOTE_APPS.md) |
+| Fit different screens | **Fit window** preserves the aspect ratio. **Fill window** stretches the picture to the available space. Each browser sets its own display mode. [Display sizing](docs/DISPLAY_ADAPTATION.md) |
+| Use your local input method | On a computer, enable the IME control to type Chinese with your local input method. On a phone or tablet, tap the toolbar’s keyboard button to bring up the on-screen keyboard. [Chinese input](docs/IME_INPUT.md) · [Mobile input](docs/MOBILE_INPUT.md) |
+| Copy text or images | Copy and paste text between your device and the app. A trusted HTTPS connection lets you copy images directly when the browser grants permission. Over LAN HTTP, use the browser’s **Copy image** action on the preview. [Clipboard](docs/CLIPBOARD.md) |
+| Upload a file | Use the toolbar’s upload button to send a local file to the active app. In an individual app view, files arrive in the app’s `Downloads` directory. [App file transfers](docs/REMOTE_APPS.md#多个连接) |
+| Open a shell | **Terminal** in the toolbar opens a shell in the environment running iVnc. Move, resize, or pin the window and select text to copy it. [Web terminal](docs/TERMINAL.md) |
+
+## Deployment and development
+
+Most of the linked guides are in Chinese.
+
+- The web UI, WebSocket signaling, and WebRTC media (ICE-TCP) share **port 8008/TCP**. Port forwarding must pass raw TCP traffic to iVnc. Append `--tls` after the image name to enable HTTPS. [Deployment](docs/DEPLOYMENT.md) · [Certificates](docs/REMOTE_APPS.md#部署与证书)
+- **Miao’s global and per-process proxy modes** also need `--device /dev/net/tun` and `--cap-add NET_ADMIN`. The repository’s Docker launcher supplies both. [Docker launcher](docker-run.sh) · [Miao configuration](docs/MIAO.md)
+
+### Run the Linux binary
+
+Download `ivnc-linux-amd64` from Releases and install the runtime libraries and desktop apps on the host. Put the binary alongside the `ivnc.toml` you created above, then start it. [Releases](https://github.com/Xiechengqi/iVnc/releases/latest) · [Linux dependencies](docs/DEPLOYMENT.md#依赖安装)
+
+```bash
+chmod +x ivnc-linux-amd64
+./ivnc-linux-amd64 -c ./ivnc.toml
+```
+
+App data lives in the service user’s `$HOME/.ivnc` by default. Set `IVNC_HOME` to use a different directory. The repository includes a systemd unit for running iVnc as a regular user. [Non-root deployment](docs/NONROOT.md)
+
+### Build from source
+
+Release builds use Rust 1.88 and Node.js 20. Install the Linux build dependencies, then run these commands from the repository root. Cargo embeds the built web client and the paired Miao binary in `target/release/ivnc`. It downloads Miao by default or accepts a local binary via `IVNC_MIAO_BIN`. [Build dependencies](docs/DEPLOYMENT.md#编译依赖) · [Building with Miao](docs/MIAO.md)
+
+```bash
+npm --prefix web/ivnc ci
+npm --prefix web/ivnc run build
+cargo build --locked --release --features tls --bin ivnc
+```
+
+GStreamer encodes video with H.264 by default and also supports VP8, VP9, and AV1. Available encoders and hardware acceleration depend on the host’s plugins and drivers. str0m handles WebRTC transport. The service exposes a health check at `/health` and Prometheus metrics at `/metrics`. [Example configuration](config.example.toml) · [Architecture](docs/DESIGN.md) · [Protocol and API](docs/PROTOCOL.md) · [Local testing](docs/CI.md)
