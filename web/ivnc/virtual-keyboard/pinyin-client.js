@@ -36,14 +36,29 @@ export function createPinyinClient({ wasmDir = '/rime' } = {}) {
         return instance;
     }
 
-    function rpc(type, data = {}) {
+    function rpc(type, data = {}, timeoutMs = 0) {
         const id = ++nextId;
         return new Promise((resolve, reject) => {
-            pending.set(id, { resolve, reject });
+            let timer = null;
+            const complete = (callback, value) => {
+                if (timer) clearTimeout(timer);
+                pending.delete(id);
+                callback(value);
+            };
+            pending.set(id, {
+                resolve: value => complete(resolve, value),
+                reject: error => complete(reject, error),
+            });
+            if (timeoutMs) {
+                timer = setTimeout(() => {
+                    pending.get(id)?.reject(new Error('pinyin worker initialization timed out'));
+                }, timeoutMs);
+            }
             try { worker.postMessage({ id, type, ...data }); }
-            catch (error) { pending.delete(id); reject(error); }
+            catch (error) { pending.get(id)?.reject(error); }
         });
     }
+
 
     async function initialize() {
         if (terminalFailure) throw terminalFailure;
@@ -52,7 +67,7 @@ export function createPinyinClient({ wasmDir = '/rime' } = {}) {
             if (!workerDisabled) {
                 try {
                     if (!worker) worker = createWorker();
-                    await rpc('init', { wasmDir });
+                    await rpc('init', { wasmDir }, 12000);
                     return 'worker';
                 } catch (error) {
                     cleanupWorker(error);

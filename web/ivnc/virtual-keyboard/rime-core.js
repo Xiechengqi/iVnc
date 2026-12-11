@@ -5,7 +5,12 @@ const SOURCE_FILES = [
     'symbols.yaml',
     'essay.txt',
 ];
-const DICT_VERSION = 'ivnc-rime-luna-2.2.1';
+const PRECOMPILED_FILES = [
+    'default.yaml',
+    'luna_pinyin.schema.yaml',
+    'luna_pinyin.table.bin',
+    'luna_pinyin.prism.bin',
+];
 
 export async function createRimeRuntime({ wasmDir = '/rime' } = {}) {
     let module_ = null;
@@ -20,24 +25,10 @@ export async function createRimeRuntime({ wasmDir = '/rime' } = {}) {
         return run;
     }
 
-    function syncfs(populate) {
-        return new Promise((resolve, reject) => {
-            module_.FS.syncfs(populate, err => err ? reject(err) : resolve());
-        });
-    }
-
     async function fetchBuffer(url) {
         const response = await fetch(url, { credentials: 'same-origin' });
         if (!response.ok) throw new Error(`RIME data ${response.status}`);
         return new Uint8Array(await response.arrayBuffer());
-    }
-
-    function readVersion() {
-        try { return new TextDecoder().decode(module_.FS.readFile('/rime/build/.version')).trim(); } catch (_) { return null; }
-    }
-
-    function writeVersion(version) {
-        module_.FS.writeFile('/rime/build/.version', new TextEncoder().encode(version));
     }
 
     async function initialize() {
@@ -49,13 +40,16 @@ export async function createRimeRuntime({ wasmDir = '/rime' } = {}) {
         for (const dir of ['/rime', '/rime/build', '/rime_user']) {
             try { module_.FS.mkdir(dir); } catch (_) {}
         }
-        let persistent = false;
+        let precompiled = false;
         try {
-            module_.FS.mount(module_.FS.filesystems.IDBFS, {}, '/rime/build');
-            await syncfs(true);
-            persistent = true;
+            const buffers = {};
+            await Promise.all(PRECOMPILED_FILES.map(async file => {
+                buffers[file] = await fetchBuffer(`${base}/precompiled/${file}`);
+            }));
+            for (const [file, data] of Object.entries(buffers)) module_.FS.writeFile(`/rime/build/${file}`, data);
+            precompiled = true;
         } catch (_) {}
-        if (readVersion() !== DICT_VERSION) {
+        if (!precompiled) {
             const buffers = {};
             await Promise.all(SOURCE_FILES.map(async file => {
                 buffers[file] = await fetchBuffer(`${base}/source/${file}`);
@@ -66,8 +60,6 @@ export async function createRimeRuntime({ wasmDir = '/rime' } = {}) {
         }
         const initialized = module_.ccall('rime_wasm_init', 'number', [], []);
         if (initialized !== 0) throw new Error(`rime init failed: ${initialized}`);
-        writeVersion(DICT_VERSION);
-        if (persistent) await syncfs(false);
         loaded = true;
     }
 

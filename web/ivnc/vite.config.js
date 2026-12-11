@@ -22,9 +22,12 @@ function rimeAssets() {
       if (!pathname.startsWith('/rime/')) return null;
       const relative = pathname.slice('/rime/'.length);
       const localCore = relative === 'rime-core.js' ? path.join(root, 'virtual-keyboard/rime-core.js') : null;
-      const file = localCore || path.normalize(path.join(data, relative));
+      const precompiledRoot = path.join(root, 'virtual-keyboard/rime-precompiled');
+      const localPrecompiled = relative.startsWith('precompiled/') ? path.normalize(path.join(precompiledRoot, relative.slice('precompiled/'.length))) : null;
+      const file = localCore || localPrecompiled || path.normalize(path.join(data, relative));
       if (!localCore) {
-        const contained = !path.relative(data, file).startsWith('..') && !path.isAbsolute(path.relative(data, file));
+        const base = localPrecompiled ? precompiledRoot : data;
+        const contained = !path.relative(base, file).startsWith('..') && !path.isAbsolute(path.relative(base, file));
         if (!contained) return null;
       }
       if (!existsSync(file) || !statSync(file).isFile()) return null;
@@ -46,6 +49,7 @@ function rimeAssets() {
     closeBundle() {
       cpSync(data, path.join(root, 'dist/rime'), { recursive: true });
       copyFileSync(path.join(root, 'virtual-keyboard/rime-core.js'), path.join(root, 'dist/rime/rime-core.js'));
+      cpSync(path.join(root, 'virtual-keyboard/rime-precompiled'), path.join(root, 'dist/rime/precompiled'), { recursive: true });
     },
   };
 }

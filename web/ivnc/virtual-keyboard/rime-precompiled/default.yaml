@@ -1,0 +1,5 @@
+config_version: 0.16.wasm
+menu:
+  page_size: 10
+schema_list:
+  - schema: luna_pinyin

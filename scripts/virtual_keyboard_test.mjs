@@ -28,15 +28,18 @@ window.fixture={input,messages,layoutEvents,pinEvents,viewport,keyboard,visual,p
 
 async function start(t) {
     const work=mkdtempSync(path.join(tmpdir(),'ivnc-vkbd-'));
+    const rimeRequests=[];
     const server=await createServer({configFile:false,root,cacheDir:path.join(work,'vite'),logLevel:'error',optimizeDeps:{noDiscovery:true,include:[]},server:{host:'127.0.0.1',port:0,hmr:false},plugins:[{name:'virtual-keyboard-fixture',configureServer(s){s.middlewares.use((req,res,next)=>{if(req.url.startsWith('/favicon.ico')){res.statusCode=204;return res.end()}
         if(req.url.startsWith('/rime/')){
-            const name=decodeURIComponent(new URL(req.url,'http://x').pathname).slice(6);const file=name==='rime-core.js'?path.join(root,'virtual-keyboard/rime-core.js'):path.normalize(path.join(rimeData,name));
-            if(name!=='rime-core.js'&&path.relative(rimeData,file).startsWith('..')||!existsSync(file)||!statSync(file).isFile()){res.statusCode=404;return res.end()}
+            rimeRequests.push(req.url);
+            const name=decodeURIComponent(new URL(req.url,'http://x').pathname).slice(6);const precompiled=path.join(root,'virtual-keyboard/rime-precompiled');const file=name==='rime-core.js'?path.join(root,'virtual-keyboard/rime-core.js'):name.startsWith('precompiled/')?path.normalize(path.join(precompiled,name.slice(12))):path.normalize(path.join(rimeData,name));
+            const base=name.startsWith('precompiled/')?precompiled:rimeData;
+            if(name!=='rime-core.js'&&path.relative(base,file).startsWith('..')||!existsSync(file)||!statSync(file).isFile()){res.statusCode=404;return res.end()}
             res.setHeader('Content-Type',file.endsWith('.wasm')?'application/wasm':file.endsWith('.js')?'text/javascript':file.endsWith('.yaml')?'text/yaml':'text/plain');return createReadStream(file).pipe(res);
         }
         if(!req.url.startsWith('/__vkbd'))return next();res.setHeader('Content-Type','text/html; charset=utf-8');res.end(fixture)})}}]});
     await server.listen();
-    return {server,work,url:`http://127.0.0.1:${server.httpServer.address().port}/__vkbd`};
+    return {server,work,rimeRequests,url:`http://127.0.0.1:${server.httpServer.address().port}/__vkbd`};
 }
 async function openPage(browser,url,disableWorker=false) {
     const context=await browser.newContext({...engines.devices['iPhone 13'],viewport:{width:844,height:390},reducedMotion:'reduce'});
@@ -51,7 +54,7 @@ const press=(page,text)=>page.evaluate(text=>fixture.press(text),text);
 const keyMessages=page=>page.evaluate(()=>fixture.messages.filter(m=>/^(t,|kd,|ku,)/.test(m)));
 
 await test('application virtual keyboard',async t=>{
-    const {server,work,url}=await start(t);
+    const {server,work,rimeRequests,url}=await start(t);
     try{
         for(const name of (process.env.BROWSERS||'webkit').split(','))await t.test(name,async t=>{
             const browser=await engines[name].launch({headless:true,...(name==='chromium'&&process.env.CHROME_BIN?{executablePath:process.env.CHROME_BIN}:{})});
@@ -118,6 +121,8 @@ await test('application virtual keyboard',async t=>{
                         assert.equal(status,'','pinyin status: '+status+' error:'+await page.evaluate(()=>fixture.keyboard.engineError()));
                         const candidates=await page.evaluate(()=>[...document.querySelectorAll('.ivnc-vkbd-candidate')].map(b=>b.textContent));
                         assert(candidates.some(x=>x.includes('你')),'candidates should include 你/你好: '+candidates.join(','));
+                        assert(rimeRequests.some(x=>x.includes('/rime/precompiled/luna_pinyin.table.bin')),'precompiled dictionary should be used: '+rimeRequests.join(','));
+                        assert(!rimeRequests.some(x=>x.includes('/rime/source/')),'device-side source compilation should not be needed: '+rimeRequests.join(','));
                         await page.evaluate(()=>document.querySelector('.ivnc-vkbd-candidate').dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,cancelable:true,pointerType:'touch'})));
                         await page.waitForTimeout(100);
                         const committed=(await keyMessages(page)).filter(m=>m.startsWith('t,'));

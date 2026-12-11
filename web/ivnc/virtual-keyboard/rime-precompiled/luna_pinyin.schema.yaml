@@ -1,0 +1,39 @@
+engine:
+  processors:
+    - speller
+  segmentors:
+    - abc_segmentor
+  translators:
+    - script_translator
+menu:
+  page_size: 10
+schema:
+  author:
+    - "佛振 <chen.sst@gmail.com>"
+  description: |
+    基于 Rime 预设拼音输入方案的简化字版本。
+
+  name: "明月拼音"
+  schema_id: luna_pinyin
+  version: 0.15.wasm
+speller:
+  algebra:
+    - "erase/^xx$/"
+    - "abbrev/^([a-z]).+$/$1/"
+    - "abbrev/^([zcs]h).+$/$1/"
+    - "derive/^([nl])ve$/$1ue/correction"
+    - "derive/^([jqxy])u/$1v/correction"
+    - "derive/un$/uen/correction"
+    - "derive/ui$/uei/correction"
+    - "derive/iu$/iou/correction"
+    - "derive/([aeiou])ng$/$1gn/correction"
+    - "derive/([dtngkhrzcs])o(u|ng)$/$1o/correction"
+    - "derive/ong$/on/correction"
+    - "derive/ao$/oa/correction"
+    - "derive/([iu])a(o|ng?)$/a$1$2/correction"
+  alphabet: zyxwvutsrqponmlkjihgfedcba
+  delimiter: " '"
+translator:
+  dictionary: luna_pinyin
+  preedit_format:
+    - "xform/([nljqxy])v/$1ü/"
