@@ -1,38 +1,42 @@
 export function createPinyinClient({ wasmDir = '/rime' } = {}) {
     let worker = null;
     let nextId = 0;
-    let failed = null;
+    let terminalFailure = null;
+    let workerDisabled = false;
+    let initPromise = null;
+    let mainEngine = null;
     const pending = new Map();
 
-    function ensure() {
-        if (failed) return Promise.reject(failed);
-        if (!worker) {
-            try {
-                worker = new Worker(new URL('./pinyin-worker.js', import.meta.url), { type: 'module' });
-                worker.onmessage = event => {
-                    const { id, type, result, error } = event.data || {};
-                    const item = pending.get(id);
-                    if (!item) return;
-                    pending.delete(id);
-                    if (type === 'error') item.reject(new Error(error || 'pinyin engine error'));
-                    else item.resolve(result);
-                };
-                worker.onerror = event => {
-                    const error = new Error(event.message || 'pinyin worker failed');
-                    failed = error;
-                    for (const item of pending.values()) item.reject(error);
-                    pending.clear();
-                };
-            } catch (error) {
-                failed = error;
-                return Promise.reject(error);
-            }
-        }
-        return call('init', { wasmDir });
+    function rejectPending(error) {
+        for (const item of pending.values()) item.reject(error);
+        pending.clear();
     }
 
-    function call(type, data = {}) {
-        if (failed) return Promise.reject(failed);
+    function cleanupWorker(error = null) {
+        if (error) rejectPending(error);
+        worker?.terminate();
+        worker = null;
+    }
+
+    function createWorker() {
+        const instance = new Worker(new URL('./pinyin-worker.js', import.meta.url));
+        instance.onmessage = event => {
+            const { id, type, result, error } = event.data || {};
+            const item = pending.get(id);
+            if (!item) return;
+            pending.delete(id);
+            if (type === 'error') item.reject(new Error(error || 'pinyin engine error'));
+            else item.resolve(result);
+        };
+        instance.onerror = event => {
+            workerDisabled = true;
+            initPromise = null;
+            cleanupWorker(new Error(event.message || 'pinyin worker failed'));
+        };
+        return instance;
+    }
+
+    function rpc(type, data = {}) {
         const id = ++nextId;
         return new Promise((resolve, reject) => {
             pending.set(id, { resolve, reject });
@@ -41,20 +45,64 @@ export function createPinyinClient({ wasmDir = '/rime' } = {}) {
         });
     }
 
+    async function initialize() {
+        if (terminalFailure) throw terminalFailure;
+        if (initPromise) return initPromise;
+        initPromise = (async () => {
+            if (!workerDisabled) {
+                try {
+                    if (!worker) worker = createWorker();
+                    await rpc('init', { wasmDir });
+                    return 'worker';
+                } catch (error) {
+                    cleanupWorker(error);
+                    workerDisabled = true;
+                    console.warn('[ivnc] pinyin worker unavailable; using main-thread fallback:', error?.message || error);
+                }
+            }
+            try {
+                if (!mainEngine) {
+                    const module = await import(/* @vite-ignore */ `${wasmDir.replace(/\/$/, '')}/rime-core.js`);
+                    mainEngine = await module.createRimeRuntime({ wasmDir });
+                }
+                return 'main';
+            } catch (error) {
+                terminalFailure = error;
+                throw error;
+            }
+        })();
+        try { return await initPromise; }
+        catch (error) {
+            if (!workerDisabled || terminalFailure) initPromise = null;
+            throw error;
+        }
+    }
+
+    function invoke(type, data, mainCall) {
+        return initialize().then(backend => {
+            if (backend === 'main') return mainCall(mainEngine);
+            return rpc(type, data);
+        });
+    }
+
     return {
-        ready: () => ensure(),
-        input(text) { return ensure().then(() => call('input', { text })); },
-        syncInput(text) { return ensure().then(() => call('syncInput', { text })); },
-        pick(index) { return ensure().then(() => call('pick', { index })); },
-        all() { return ensure().then(() => call('all')); },
-        clear() { return worker && !failed ? call('clear') : Promise.resolve(); },
-        destroy() {
-            const current = worker;
-            worker = null;
-            for (const item of pending.values()) item.reject(new Error('pinyin worker destroyed'));
-            pending.clear();
-            current?.terminate();
+        ready: () => initialize(),
+        input(text) { return invoke('input', { text }, engine => engine.processFull(text)); },
+        syncInput(text) { return invoke('syncInput', { text }, engine => engine.syncInput(text)); },
+        pick(index) { return invoke('pick', { index }, engine => engine.pick(index)); },
+        all() { return invoke('all', {}, engine => engine.allCandidates()); },
+        clear() {
+            if (!worker && !mainEngine && !initPromise) return Promise.resolve();
+            return invoke('clear', {}, engine => engine.clearInput()).catch(() => {});
         },
-        status() { return failed ? 'error' : worker ? 'created' : 'idle'; },
+        destroy() {
+            cleanupWorker(new Error('pinyin worker destroyed'));
+            mainEngine?.destroy?.().catch(() => {});
+            mainEngine = null;
+            workerDisabled = false;
+            terminalFailure = null;
+            initPromise = null;
+        },
+        status() { return terminalFailure ? 'error' : worker || mainEngine ? 'created' : 'idle'; },
     };
 }

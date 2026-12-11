@@ -1205,6 +1205,24 @@ export class Input {
             },
         });
         this._imeTextarea = this.textInput.element;
+        let doubleTapDown = null, doubleTapUp = null;
+        this.element.addEventListener('pointerdown', event => {
+            if (event.pointerType !== 'touch' || !event.isPrimary) return;
+            doubleTapDown = { x: event.clientX, y: event.clientY, time: performance.now() };
+        }, true);
+        this.element.addEventListener('pointercancel', () => { doubleTapDown = null; doubleTapUp = null; }, true);
+        this.element.addEventListener('pointerup', event => {
+            if (event.pointerType !== 'touch' || !event.isPrimary || !doubleTapDown) return;
+            const now = performance.now();
+            const downDistance = Math.hypot(event.clientX - doubleTapDown.x, event.clientY - doubleTapDown.y);
+            if (now - doubleTapDown.time > 430 || downDistance > 28) { doubleTapUp = null; return; }
+            const previous = doubleTapUp;
+            doubleTapUp = { x: event.clientX, y: event.clientY, time: now };
+            if (!previous || now - previous.time > 380) return;
+            if (Math.hypot(event.clientX - previous.x, event.clientY - previous.y) > 44) return;
+            doubleTapUp = null;
+            this.onscreendoubletap?.();
+        }, true);
         this.textCommits = new TextCommitter({
             send: message => this.send(message),
             sendControl: message => this.sendControl ? this.sendControl(message) : this.send(message),

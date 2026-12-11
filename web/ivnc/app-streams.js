@@ -33,7 +33,7 @@ const closeView = (url) => fetch(`${url}close`, { method: 'POST', keepalive: tru
 const fromConsole = (source) => Array.from(document.querySelectorAll('iframe.web-console-frame'))
 	.some((frame) => frame.contentWindow === source);
 
-export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady = () => {}, displayMode = () => 'fit', imeMode = () => null, onImePreference = () => {}, onImeError = () => {}, onTextInputState = () => {} }) {
+export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady = () => {}, displayMode = () => 'fit', imeMode = () => null, onImePreference = () => {}, onImeError = () => {}, onTextInputState = () => {}, onScreenDoubleTap = () => {} }) {
 	const streams = new Map();
 	let order = [];
 	let activeId = null;
@@ -537,6 +537,9 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
                 break;
             case 'ivnc-text-input-state':
                 if (message.view === s.url && s.id === activeId) onTextInputState(message.state, s);
+                break;
+            case 'ivnc-screen-doubletap':
+                if (message.view === s.url && s.id === activeId) onScreenDoubleTap();
                 break;
 			case 'ivnc-edge-hover':
 				if (s.id === activeId) onEdgeHover();

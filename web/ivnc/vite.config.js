@@ -21,9 +21,13 @@ function rimeAssets() {
       const pathname = decodeURIComponent(new URL(url, 'http://ivnc.local').pathname);
       if (!pathname.startsWith('/rime/')) return null;
       const relative = pathname.slice('/rime/'.length);
-      const file = path.normalize(path.join(data, relative));
-      const contained = !path.relative(data, file).startsWith('..') && !path.isAbsolute(path.relative(data, file));
-      if (!contained || !existsSync(file) || !statSync(file).isFile()) return null;
+      const localCore = relative === 'rime-core.js' ? path.join(root, 'virtual-keyboard/rime-core.js') : null;
+      const file = localCore || path.normalize(path.join(data, relative));
+      if (!localCore) {
+        const contained = !path.relative(data, file).startsWith('..') && !path.isAbsolute(path.relative(data, file));
+        if (!contained) return null;
+      }
+      if (!existsSync(file) || !statSync(file).isFile()) return null;
       return file;
     } catch (_) { return null; }
   };
@@ -41,6 +45,7 @@ function rimeAssets() {
     },
     closeBundle() {
       cpSync(data, path.join(root, 'dist/rime'), { recursive: true });
+      copyFileSync(path.join(root, 'virtual-keyboard/rime-core.js'), path.join(root, 'dist/rime/rime-core.js'));
     },
   };
 }
