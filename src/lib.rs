@@ -20,6 +20,7 @@ pub mod runtime_settings;
 pub mod shell_profile;
 pub mod terminal;
 pub mod transport;
+pub mod uplink;
 pub mod web;
 pub mod webrtc;
 

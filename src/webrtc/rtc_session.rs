@@ -59,6 +59,8 @@ pub struct RtcSession {
     video_clock: VideoRtpClock,
     /// RTP sequence counter for audio
     audio_seq: u64,
+    /// Client microphone/camera uplink state (lazy pipelines, uplink payload types)
+    uplink: crate::uplink::UplinkSession,
 }
 
 impl RtcSession {
@@ -82,6 +84,14 @@ impl RtcSession {
             VideoCodec::VP9 => builder = builder.enable_vp9(true),
             VideoCodec::AV1 => builder = builder.enable_av1(true),
         }
+        // Client microphone/camera uplink: browsers send camera video as VP8
+        // (RFC 7742 mandates it everywhere) even when the downstream screen
+        // codec is H.264. Its presence in the answer does not change what the
+        // server sends downstream; negotiated_payload still picks the
+        // configured screen codec for writing.
+        if video_codec != VideoCodec::VP8 {
+            builder = builder.enable_vp8(true);
+        }
         let rtc = builder.build(now);
 
         Self {
@@ -100,6 +110,7 @@ impl RtcSession {
             video_seq: 0,
             video_clock: VideoRtpClock::default(),
             audio_seq: 0,
+            uplink: crate::uplink::UplinkSession::new(),
         }
     }
 
@@ -361,6 +372,44 @@ mod video_tests {
     }
 
     #[test]
+    fn uplink_sendonly_media_is_answered_receive_only() {
+        // A browser offering camera/microphone uplink transceivers in addition
+        // to the downstream screen lines: the answer must keep the downstream
+        // lines send-only and accept the uplink lines as receive-only.
+        // Distinct payload types, mirroring a real browser offer: duplicate
+        // PTs across codecs are invalid SDP and only an artifact of str0m's
+        // shared defaults.
+        let mut builder = Rtc::builder().clear_codecs().enable_opus(true).enable_vp8(true);
+        builder
+            .codec_config()
+            .add_h264(120.into(), Some(121.into()), true, 0x42e01f);
+        let mut rtc = builder.build(Instant::now());
+        let mut changes = rtc.sdp_api();
+        changes.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+        changes.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
+        changes.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
+        changes.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
+        let (offer, _) = changes.apply().unwrap();
+        let sdp = offer.to_sdp_string();
+
+        let mut session = RtcSession::new("uplink-test".into(), VideoCodec::H264, &sdp);
+        session
+            .add_local_tcp_candidate("127.0.0.1:9999".parse().unwrap())
+            .unwrap();
+        let answer = session.accept_offer(&sdp).unwrap();
+
+        // Four media sections survive negotiation, none rejected.
+        assert_eq!(answer.matches("m=video 9 ").count(), 2, "{answer}");
+        assert_eq!(answer.matches("m=audio 9 ").count(), 2, "{answer}");
+        // Two sections each direction; the server never receives on the
+        // downstream lines and never sends on the uplink lines.
+        assert_eq!(answer.matches("a=sendonly").count(), 2, "{answer}");
+        assert_eq!(answer.matches("a=recvonly").count(), 2, "{answer}");
+        // The uplink video section carries VP8, the browser's camera codec.
+        assert!(answer.contains("VP8/90000"), "{answer}");
+    }
+
+    #[test]
     fn incompatible_profile_packetization_and_codec_are_explicit_errors() {
         for (profile, mode, codec) in [
             (0x64001f, true, VideoCodec::H264),
@@ -496,6 +545,8 @@ pub async fn drive_session(
     // Keepalive settings
     let mut ping_interval = tokio::time::interval(Duration::from_secs(15));
     let pong_timeout = Duration::from_secs(45);
+    let mut uplink_reap = tokio::time::interval(Duration::from_millis(1000));
+    uplink_reap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     // Initial timeout — will be set by drain_outputs
     let mut next_timeout;
@@ -669,6 +720,10 @@ pub async fn drive_session(
                 }
             }
 
+            _ = uplink_reap.tick() => {
+                session.uplink.reap_idle();
+            }
+
             // Keepalive ping
             _ = ping_interval.tick() => {
                 if session.connected {
@@ -796,24 +851,56 @@ fn handle_event(session: &mut RtcSession, event: Event, ctx: &EventContext) {
             info!("Session {} WebRTC connected", session.id);
         }
 
-        Event::MediaAdded(media) => match media.kind {
-            MediaKind::Video => {
-                session.video_mid = Some(media.mid);
-                session.video_pt =
-                    negotiated_payload(&session.rtc, media.mid, rtc_codec(session.video_codec));
-                info!(
-                    "Session {} video PT: {:?} ({:?}), receive level {:?}",
-                    session.id, session.video_pt, session.video_codec, session.h264_level
-                );
-                info!("Session {} video mid: {:?}", session.id, media.mid);
+        Event::MediaAdded(media) => {
+            // Directions are from the server's perspective: media the server
+            // receives is the client microphone/camera uplink, everything else
+            // is the downstream screen/application audio the server sends.
+            if media.direction.is_receiving() {
+                match media.kind {
+                    MediaKind::Video => {
+                        let vp8 = negotiated_payload(&session.rtc, media.mid, str0m::format::Codec::Vp8);
+                        let h264 = negotiated_payload(&session.rtc, media.mid, str0m::format::Codec::H264);
+                        session
+                            .uplink
+                            .set_video_pts(vp8.map(|p| *p), h264.map(|p| *p));
+                        info!(
+                            "Session {} camera uplink mid: {:?} (vp8 pt {:?}, h264 pt {:?})",
+                            session.id, media.mid, vp8, h264
+                        );
+                    }
+                    MediaKind::Audio => {
+                        if let Some(pt) =
+                            negotiated_payload(&session.rtc, media.mid, str0m::format::Codec::Opus)
+                        {
+                            session.uplink.set_opus_pt(*pt);
+                            info!(
+                                "Session {} microphone uplink mid: {:?} (opus pt {:?})",
+                                session.id, media.mid, pt
+                            );
+                        }
+                    }
+                }
+                return;
             }
-            MediaKind::Audio => {
-                session.audio_mid = Some(media.mid);
-                session.audio_pt =
-                    negotiated_payload(&session.rtc, media.mid, str0m::format::Codec::Opus);
-                info!("Session {} audio mid: {:?}", session.id, media.mid);
+            match media.kind {
+                MediaKind::Video => {
+                    session.video_mid = Some(media.mid);
+                    session.video_pt =
+                        negotiated_payload(&session.rtc, media.mid, rtc_codec(session.video_codec));
+                    info!(
+                        "Session {} video PT: {:?} ({:?}), receive level {:?}",
+                        session.id, session.video_pt, session.video_codec, session.h264_level
+                    );
+                    info!("Session {} video mid: {:?}", session.id, media.mid);
+                }
+                MediaKind::Audio => {
+                    session.audio_mid = Some(media.mid);
+                    session.audio_pt =
+                        negotiated_payload(&session.rtc, media.mid, str0m::format::Codec::Opus);
+                    info!("Session {} audio mid: {:?}", session.id, media.mid);
+                }
             }
-        },
+        }
 
         Event::IceConnectionStateChange(state) => {
             info!("Session {} ICE state: {:?}", session.id, state);
@@ -855,6 +942,15 @@ fn handle_event(session: &mut RtcSession, event: Event, ctx: &EventContext) {
 
         Event::KeyframeRequest(_) => {
             ctx.shared_state.request_keyframe();
+        }
+
+        Event::RtpPacket(packet) => {
+            // Incoming media only exists on uplink m-lines: the browser never
+            // sends on the downstream screen/audio lines, so matching by
+            // payload type against the negotiated uplink codecs is unambiguous.
+            if session.uplink.active() {
+                session.uplink.handle_rtp(&packet);
+            }
         }
 
         _ => {

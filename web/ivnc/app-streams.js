@@ -33,7 +33,7 @@ const closeView = (url) => fetch(`${url}close`, { method: 'POST', keepalive: tru
 const fromConsole = (source) => Array.from(document.querySelectorAll('iframe.web-console-frame'))
 	.some((frame) => frame.contentWindow === source);
 
-export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady = () => {}, displayMode = () => 'fit', imeMode = () => null, onImePreference = () => {}, onImeError = () => {}, onTextInputState = () => {}, onScreenDoubleTap = () => {} }) {
+export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady = () => {}, displayMode = () => 'fit', imeMode = () => null, onImePreference = () => {}, onImeError = () => {}, onTextInputState = () => {}, onScreenDoubleTap = () => {}, onCaptureState = () => {} }) {
 	const streams = new Map();
 	const activeStorageKey = `ivnc.app-stream.active.v1:${location.pathname}`;
 	let order = [];
@@ -156,7 +156,7 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 				// src is set before insertion so no about:blank load is observed.
 				s.frame = document.createElement('iframe');
 				s.frame.title = s.app.name;
-				s.frame.allow = 'autoplay; clipboard-read; clipboard-write; fullscreen';
+				s.frame.allow = 'autoplay; clipboard-read; clipboard-write; fullscreen; microphone; camera';
 				const frame = s.frame;
 				frame.inert = s.id !== activeId;
 				frame.tabIndex = s.id === activeId ? 0 : -1;
@@ -568,6 +568,11 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
             case 'ivnc-screen-doubletap':
                 if (message.view === s.url && s.id === activeId) onScreenDoubleTap();
                 break;
+            case 'ivnc-media-capture-state':
+                if (message.view === s.url && s.id === activeId
+                    && (message.kind === 'audio' || message.kind === 'video')
+                    && typeof message.state === 'string') onCaptureState(message.kind, message.state);
+                break;
 			case 'ivnc-edge-hover':
 				if (s.id === activeId) onEdgeHover();
 				break;
@@ -647,6 +652,22 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 			if (!s) return false;
 			post(s, { type: 'ivnc-upload', files });
 			return true;
+		},
+		// Browser microphone/camera capture follows the active stream: only the
+		// active view is asked to capture, every other view releases its devices.
+		setCaptureWanted(wanted) {
+			if (disposed) return;
+			for (const s of streams.values()) {
+				const capturing = s.id === activeId && !previews.length && s.state !== 'ended';
+				const next = { audio: capturing && !!wanted.audio, video: capturing && !!wanted.video };
+				// Same-origin call preserves the toolbar tap's user activation on iOS.
+				let called = false;
+				try {
+					const capture = s.frame?.contentWindow?.__ivncMediaCapture;
+					if (capture) { capture.setWanted(next); called = true; }
+				} catch (_) {}
+				if (!called) post(s, { type: 'ivnc-media-capture', ...next });
+			}
 		},
 	};
 }

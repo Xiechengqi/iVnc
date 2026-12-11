@@ -14,7 +14,7 @@ iVnc 是一个用 Rust 编写的高性能 Web 桌面流媒体服务。它内置 
 | **高性能** | GStreamer 硬件加速编码 + str0m Sans-I/O WebRTC，低延迟传输 |
 | **同端口复用** | HTTP、WebSocket 信令、ICE-TCP 共享同一端口，简化部署 |
 | **低资源占用** | mimalloc 分配器，按需渲染，无变化时不编码 |
-| **完整桌面体验** | 键盘/鼠标/剪贴板/文件传输/音频/任务栏 |
+| **完整桌面体验** | 键盘/鼠标/剪贴板/文件传输/音频/麦克风/摄像头/任务栏 |
 
 ### 1.3 技术栈
 
@@ -131,6 +131,35 @@ Browser (RTCDataChannel)
 │ Wayland     │ pointer.motion / keyboard.input / etc.
 │ Clients     │
 └─────────────┘
+
+
+媒体上行流 (浏览器麦克风/摄像头 → 远程应用):
+══════════════════════════════════════════
+
+Browser getUserMedia → sendonly transceiver (replaceTrack 免重协商)
+      │
+      ▼ SRTP（复用下行同一 ICE-TCP 连接）
+┌─────────────┐
+│ RtcSession  │ str0m rtp_mode Event::RtpPacket（负载 + 解析头部）
+│ Drive Loop  │ MediaAdded.direction 区分上行/下行 m-line
+└──────┬──────┘
+       │
+       ▼ 按 MID + payload type 分发
+┌─────────────┐
+│ UplinkSession│ rtp.rs 重组完整 RTP 包 → appsrc push
+│ (uplink/)   │ leaky queue 解耦，2.5s 空闲自动拆除管线
+└──────┬──────┘
+       │
+       ▼ GStreamer depay/decode
+  音频: rtpopusdepay → opusdec → pulsesink device=ivnc_mic
+  视频: rtpvp8depay → vp8dec → videorate → v4l2sink /dev/videoN
+       │
+       ▼
+  远程应用枚举到普通麦克风/摄像头设备
+
+采集路由在客户端完成：仅活跃应用 iframe 被指令采集，切换即转移，
+断开或关闭即释放。远程应用 gateway 的 SRTP 透传天然覆盖上行方向。
+部署要求与隐私模型见 [媒体上行](MEDIA_UPLINK.md)。
 
 
 剪贴板流 (浏览器 → 远程应用):
@@ -273,6 +302,12 @@ iVnc/
 │   ├── audio/                 # 音频模块
 │   │   ├── mod.rs             # AudioConfig、run_audio_capture
 │   │   └── runtime.rs         # PulseAudio 捕获 + Opus 编码
+│   │
+│   ├── uplink/                # 客户端媒体上行（麦克风/摄像头）
+│   │   ├── mod.rs             # UplinkSession：MID/PT 分发、管线生命周期、空闲回收
+│   │   ├── pipeline.rs        # appsrc → depay → decode → pulsesink/v4l2sink
+│   │   ├── rtp.rs             # RTP 头部重组（str0m 负载 → 完整 RTP 包）
+│   │   └── devices.rs         # ivnc_mic 虚拟声卡、v4l2loopback 设备发现/加载
 │   │
 │   ├── input.rs               # InputEvent 枚举、InputEventData 结构
 │   ├── clipboard.rs           # ClipboardReceiver（DataChannel 剪贴板处理）

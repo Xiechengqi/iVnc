@@ -575,7 +575,11 @@ fn start_private_audio(runtime_dir: &Path) -> Result<(), String> {
     // Explicit modules avoid discovering or connecting to any host sound service.
     let config = runtime_dir.join("pulse.pa");
     let socket = runtime_dir.join("pulse.sock");
-    fs::write(&config, format!("load-module module-native-protocol-unix socket={} auth-anonymous=1\nload-module module-null-sink sink_name=app rate=48000 channels=2\nset-default-sink app\nset-default-source app.monitor\n", socket.display())).map_err(|e|e.to_string())?;
+    // `app` captures application output for streaming; its monitor must stay
+    // the capture source. `ivnc_mic` is the virtual microphone: browser uplink
+    // audio is played into it and applications record its monitor, so it is
+    // the default source apps open when they ask for a microphone.
+    fs::write(&config, format!("load-module module-native-protocol-unix socket={} auth-anonymous=1\nload-module module-null-sink sink_name=app rate=48000 channels=2\nload-module module-null-sink sink_name=ivnc_mic rate=48000 channels=2 sink_properties=device.description=iVnc_Microphone\nset-default-sink app\nset-default-source ivnc_mic.monitor\n", socket.display())).map_err(|e|e.to_string())?;
     let mut pulse = Command::new("pulseaudio")
         .args([
             "--daemonize=no",

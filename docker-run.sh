@@ -38,10 +38,19 @@ fi
 
 mkdir -p "${ROOT_DIR}/ivnc-data" "${ROOT_DIR}/miao-data"
 
+# Camera uplink needs a v4l2loopback device on the host. It is optional: hosts
+# without the module simply run without camera injection.
+CAMERA_DEVICE="${IVNC_CAMERA_DEVICE:-/dev/video10}"
+CAMERA_ARGS=()
+if [[ -c "${CAMERA_DEVICE}" ]]; then
+    CAMERA_ARGS+=(--device "${CAMERA_DEVICE}")
+fi
+
 exec docker run -itd \
     -p "${PORT}:8008" \
     --cap-add NET_ADMIN \
     --device /dev/net/tun \
+    "${CAMERA_ARGS[@]}" \
     -v /etc/hosts:/etc/hosts:ro \
     -v "${ROOT_DIR}/ivnc-data:/root/.ivnc" \
     -v "${ROOT_DIR}/miao-data:/root/.miao" \

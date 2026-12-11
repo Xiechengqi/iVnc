@@ -10,9 +10,28 @@
 - PulseAudio 或 PipeWire（音频捕获）
 - 硬件编码器驱动（可选）
 
-桌面应用是 Wayland 客户端，并在独立运行环境中运行，其私有音频使用
-`pulseaudio pulseaudio-utils`，不需要额外的内核功能或权限。完整边界与用法见
-[远程桌面应用](REMOTE_APPS.md)。
+桌面应用是 Wayland 客户端，并在独立运行环境中运行，其音频使用
+`pulseaudio pulseaudio-utils`。麦克风上行不需要额外的内核功能：每个应用
+的私有 PulseAudio 预建 `ivnc_mic` 虚拟声卡，浏览器采集的音频解码后写入其中。
+**摄像头**上行依赖 v4l2loopback 内核模块：
+
+```bash
+sudo modprobe v4l2loopback video_nr=10 card_label="iVnc Camera" exclusive_caps=1
+```
+
+设备存在时服务端自动使用（也可用 `IVNC_CAMERA_DEVICE=/dev/videoN` 显式指定）；
+不存在且有权限时自动尝试加载；加载失败仅摄像头注入停用，其余功能不受影响。
+Docker 部署需要在宿主机加载模块并传入 `--device /dev/video10`。开启 Secure Boot
+的主机需要为模块签名；发行版包名通常是 `v4l2loopback-dkms`，内核升级后由 DKMS
+自动重建。完整链路与浏览器要求见 [媒体上行](MEDIA_UPLINK.md)。
+
+## 浏览器设备权限
+
+浏览器仅在安全上下文（HTTPS 或 localhost）中提供 `navigator.mediaDevices`。
+通过局域网 HTTP IP 访问时，麦克风和摄像头按钮会提示设备不可用；这不是服务端
+故障，生产部署应使用 HTTPS。首次开启采集时浏览器请求权限，拒绝后服务端不会
+收到任何媒体。嵌入其他页面时，上层页面的 `Permissions-Policy` 需要包含
+`microphone` 和 `camera`；iVnc 自带的应用 iframe 已声明这两项。
 
 ## 浏览器剪贴板
 
@@ -82,6 +101,19 @@ sudo apt-get install -y pipewire pipewire-pulse pipewire-media-session
 # 或 PulseAudio
 sudo apt-get install -y pulseaudio
 ```
+
+#### 摄像头上行（可选）
+
+摄像头注入依赖 v4l2loopback 内核模块。不安装时其余功能不受影响，仅摄像头停用。
+
+```bash
+sudo apt-get install -y v4l2loopback-dkms v4l2loopback-utils
+sudo modprobe v4l2loopback video_nr=10 card_label="iVnc Camera" exclusive_caps=1
+```
+
+`video_nr=10` 固定设备号便于容器透传与 `IVNC_CAMERA_DEVICE` 引用；`exclusive_caps=1`
+让应用只看到采集端。开启 Secure Boot 的主机需要为模块签名，内核升级后由 DKMS
+自动重建。麦克风上行无额外依赖，已包含在上面的 PulseAudio 与 GStreamer 包中。
 
 #### Miao VPS 部署
 

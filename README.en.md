@@ -54,6 +54,7 @@ Click the four-square icon in the bottom toolbar, select **2–4 running apps**,
 | Use your local input method | On a computer, enable the IME control to type Chinese with your local input method. On a phone or tablet, tap the toolbar’s keyboard button to bring up the on-screen keyboard. [Chinese input](docs/IME_INPUT.md) · [Mobile input](docs/MOBILE_INPUT.md) |
 | Copy text or images | Copy and paste text between your device and the app. A trusted HTTPS connection lets you copy images directly when the browser grants permission. Over LAN HTTP, use the browser’s **Copy image** action on the preview. [Clipboard](docs/CLIPBOARD.md) |
 | Upload a file | Use the toolbar’s upload button to send a local file to the active app. In an individual app view, files arrive in the app’s `Downloads` directory. [App file transfers](docs/REMOTE_APPS.md#多个连接) |
+| Use your microphone and camera | Click the toolbar’s microphone or camera button to pass your local device into the active app — voice and video calls work directly. Capture follows only the active app, and clicking again releases the device immediately. [Media uplink](docs/MEDIA_UPLINK.md) |
 | Open a shell | **Terminal** in the toolbar opens a shell in the environment running iVnc. Move, resize, or pin the window and select text to copy it. [Web terminal](docs/TERMINAL.md) |
 
 ## Deployment and development
@@ -62,10 +63,31 @@ Most of the linked guides are in Chinese.
 
 - The web UI, WebSocket signaling, and WebRTC media (ICE-TCP) share **port 8008/TCP**. Port forwarding must pass raw TCP traffic to iVnc. Append `--tls` after the image name to enable HTTPS. [Deployment](docs/DEPLOYMENT.md) · [Certificates](docs/REMOTE_APPS.md#部署与证书)
 - **Miao’s global and per-process proxy modes** also need `--device /dev/net/tun` and `--cap-add NET_ADMIN`. The repository’s Docker launcher supplies both. [Docker launcher](docker-run.sh) · [Miao configuration](docs/MIAO.md)
+- The **camera** relies on the host’s v4l2loopback kernel module (`modprobe v4l2loopback video_nr=10 card_label="iVnc Camera" exclusive_caps=1`) and the container needs `--device /dev/video10`. Without it everything else still works; only camera injection stays disabled. The microphone needs nothing extra. Browsers only grant device access over HTTPS or localhost. [Media uplink](docs/MEDIA_UPLINK.md)
 
 ### Run the Linux binary
 
-Download `ivnc-linux-amd64` from Releases and install the runtime libraries and desktop apps on the host. Put the binary alongside the `ivnc.toml` you created above, then start it. [Releases](https://github.com/Xiechengqi/iVnc/releases/latest) · [Linux dependencies](docs/DEPLOYMENT.md#依赖安装)
+Download `ivnc-linux-amd64` from Releases and install the runtime libraries and desktop apps on the host. On Ubuntu/Debian the runtime dependencies are:
+
+```bash
+sudo apt-get install -y \
+    openssh-client \
+    libgstreamer1.0-0 libgstreamer-plugins-base1.0-0 \
+    libpixman-1-0 libxkbcommon0 \
+    gstreamer1.0-tools gstreamer1.0-plugins-base \
+    gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
+    gstreamer1.0-plugins-ugly gstreamer1.0-x \
+    libpulse0 libopus0 pulseaudio pulseaudio-utils
+```
+
+The `plugins-good/base` packages cover both microphone (Opus) and camera (VP8) uplink decoding; `plugins-bad` adds the camera’s H.264 fallback decoder. The microphone needs nothing else. The **camera** additionally relies on the v4l2loopback kernel module to create the virtual device:
+
+```bash
+sudo apt-get install -y v4l2loopback-dkms v4l2loopback-utils
+sudo modprobe v4l2loopback video_nr=10 card_label="iVnc Camera" exclusive_caps=1
+```
+
+Without the module everything else still works; only camera injection stays disabled. Put the binary alongside the `ivnc.toml` you created above, then start it. [Releases](https://github.com/Xiechengqi/iVnc/releases/latest) · [Linux dependencies](docs/DEPLOYMENT.md#依赖安装) · [Media uplink](docs/MEDIA_UPLINK.md)
 
 ```bash
 chmod +x ivnc-linux-amd64

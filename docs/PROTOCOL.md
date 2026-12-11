@@ -35,16 +35,24 @@ Client                                          Server
    │                                               │
    │◀══════════ Video RTP (H.264/VP8) ═════════════│
    │◀══════════ Audio RTP (Opus) ══════════════════│
+   │═══════════ Mic RTP (Opus, 可选) ══════════════▶│
+   │═══════════ Camera RTP (VP8, 可选) ════════════▶│
    │◄─────────► DataChannel (SCTP/DTLS) ──────────►│
    │                                               │
 ```
 
 1. 客户端通过 WebSocket 连接到 `/webrtc` 信令端点
-2. 客户端发送 SDP Offer（包含 ICE-TCP candidate）
-3. 服务端返回 SDP Answer（包含 ICE-lite TCP passive candidate）
+2. 客户端发送 SDP Offer（包含 ICE-TCP candidate）。除下行的 recvonly 视频/音频
+   外，offer 还包含 sendonly 的麦克风与摄像头媒体段；初始不附带实际轨道，
+   用户开启采集后经 `replaceTrack` 免重协商开始发送
+3. 服务端返回 SDP Answer（包含 ICE-lite TCP passive candidate）：下行段为
+   sendonly，上行段为 recvonly
 4. 浏览器通过同端口建立 ICE-TCP 连接
 5. DTLS/SRTP 握手完成后，开始接收视频和音频 RTP 流
 6. DataChannel 打开后，用于双向输入事件和控制消息
+7. 上行音频（Opus）解码后写入虚拟声卡 `ivnc_mic`，上行视频（VP8/H.264）
+   解码后写入 v4l2loopback 摄像头；停止发送约 2.5 秒后管线自动释放。
+   采集路由与隐私模型见 [媒体上行](MEDIA_UPLINK.md)
 
 视频格式只从本次 SDP 实际接受的 media payload 中选择，不能使用全局 codec 能力列表猜测 PT。H.264 要求 Constrained Baseline、packetization-mode=1，输出为 8-bit 4:2:0；实际尺寸、帧率和码率不得超过接收 level。公共流按当前接收者共同能力适配，不兼容的 offer 返回 `SESSION_ERROR`（详情包含 `IVNC_VIDEO_UNSUPPORTED`）。前端将连接建立和首帧播放分开报告，详细行为见 [视频兼容与 Review](SAFARI_VIDEO_REVIEW.md)。
 

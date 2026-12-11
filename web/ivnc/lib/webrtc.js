@@ -1104,6 +1104,23 @@ export class WebRTCDemo {
 	// [END playStream]
 
 	/**
+	 * Attach or detach a microphone/camera MediaStreamTrack on the uplink
+	 * transceiver. `track` may be null to stop sending; no renegotiation is
+	 * needed either way. Resolves true when the track is in place.
+	 */
+	async setUplinkTrack(kind, track) {
+		const transceiver = kind === 'audio' ? this._uplinkAudioTransceiver : this._uplinkVideoTransceiver;
+		if (!transceiver || this._destroyed || !this.peerConnection) return false;
+		try {
+			await transceiver.sender.replaceTrack(track || null);
+			return true;
+		} catch (error) {
+			console.warn('uplink replaceTrack failed', error);
+			return false;
+		}
+	}
+
+	/**
 	 * Initiate connection to signaling server.
 	 */
 	connect() {
@@ -1125,6 +1142,21 @@ export class WebRTCDemo {
 		// Server is send-only for media; browser is receive-only.
 		this.peerConnection.addTransceiver('video', { direction: 'recvonly' });
 		this.peerConnection.addTransceiver('audio', { direction: 'recvonly' });
+
+		// Microphone/camera uplink. The senders stay empty until the user
+		// enables capture, so offering them costs nothing; replaceTrack later
+		// starts/stops media without renegotiation. VP8 is preferred for the
+		// camera because every WebRTC browser encodes it (RFC 7742) and the
+		// server decodes it without patent-licensed components.
+		this._uplinkAudioTransceiver = this.peerConnection.addTransceiver('audio', { direction: 'sendonly' });
+		this._uplinkVideoTransceiver = this.peerConnection.addTransceiver('video', { direction: 'sendonly' });
+		try {
+			const capabilities = RTCRtpSender.getCapabilities?.('video');
+			const vp8 = (capabilities?.codecs || []).filter(codec => codec.mimeType.toLowerCase() === 'video/vp8');
+			if (vp8.length) this._uplinkVideoTransceiver.setCodecPreferences(vp8);
+		} catch (error) {
+			console.debug('uplink codec preferences unsupported', error);
+		}
 
 		// Create the data channel from the browser side so it appears in the offer.
 		// The server will accept it via str0m's ChannelOpen event.

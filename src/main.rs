@@ -21,6 +21,7 @@ mod runtime_settings;
 mod shell_profile;
 mod terminal;
 mod transport;
+mod uplink;
 mod web;
 mod webrtc;
 

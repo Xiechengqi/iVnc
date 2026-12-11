@@ -46,6 +46,7 @@ import { checkAuthentication } from "./auth-client.js";
 import { createFloatingWindow } from "./floating-window.js";
 import { installOverlayGuard, minimizeOtherOverlays, createConsoleShield, releaseOverlayInput } from "./overlay-manager.js";
 import { computeOverlaySizes, computeTerminalOverlaySize } from "./overlay-layout.js";
+import { createMediaCapture, mediaCaptureAvailable } from "./media-capture.js";
 
 const MAIN_I18N = {
 	zh: {
@@ -68,6 +69,14 @@ const MAIN_I18N = {
 		imeOff: '关闭中文输入 (Ctrl+Shift+Space)',
 		keyboardShow: '显示键盘',
 		keyboardHide: '收起键盘',
+		micOn: '关闭麦克风',
+		micOff: '开启麦克风（传入远程应用）',
+		micDenied: '麦克风权限被拒绝',
+		micUnavailable: '麦克风不可用（需要 HTTPS 或设备支持）',
+		cameraOn: '关闭摄像头',
+		cameraOff: '开启摄像头（传入远程应用）',
+		cameraDenied: '摄像头权限被拒绝',
+		cameraUnavailable: '摄像头不可用（需要 HTTPS 或设备支持）',
 		uploadFile: '上传文件到桌面',
 		proxyTooltip: '代理',
 		terminalTooltip: '终端',
@@ -148,6 +157,14 @@ const MAIN_I18N = {
 		imeOff: 'Disable Chinese IME (Ctrl+Shift+Space)',
 		keyboardShow: 'Show keyboard',
 		keyboardHide: 'Hide keyboard',
+		micOn: 'Mute microphone',
+		micOff: 'Share microphone with remote apps',
+		micDenied: 'Microphone permission denied',
+		micUnavailable: 'Microphone unavailable (HTTPS or device support required)',
+		cameraOn: 'Turn camera off',
+		cameraOff: 'Share camera with remote apps',
+		cameraDenied: 'Camera permission denied',
+		cameraUnavailable: 'Camera unavailable (HTTPS or device support required)',
 		uploadFile: 'Upload file to desktop',
 		proxyTooltip: 'Proxy',
 		terminalTooltip: 'Terminal',
@@ -758,6 +775,9 @@ function InitUI() {
 	.web-terminal-pin[aria-pressed="true"]:hover,
 	.web-terminal-pin[aria-pressed="true"]:focus-visible { color: #c4deff; background: #355d8e; }
 	.web-terminal-pin[aria-pressed="true"]:active { color: #c4deff; background: #244268; }
+	#mic-toggle[aria-pressed="true"], #camera-toggle[aria-pressed="true"] { color: #ffd0d0; background: #5e2020; }
+	#mic-toggle[aria-pressed="true"]:hover, #camera-toggle[aria-pressed="true"]:hover { background: #702828; }
+	#mic-toggle.capture-error, #camera-toggle.capture-error { color: #ffb347; }
 	@media (prefers-reduced-motion: reduce) {
 		.web-terminal-pin, .web-terminal-pin > svg { transition: none; }
 	}
@@ -2022,6 +2042,10 @@ export default function webrtc() {
 	var videoElement = null;
 	var audioElement = null;
 	let appStreams = null;
+	let mediaCapture = null;
+	const captureWanted = { audio: false, video: false };
+	const captureReported = { audio: 'off', video: 'off' };
+	let syncCaptureButtons = () => {};
 	let toolbarController = null;
 	let gestureController = null;
 	let cleanupGestureEvents = () => {};
@@ -3623,6 +3647,79 @@ export default function webrtc() {
 			});
 			toolbarController.addTool(uploadBtn, true);
 
+			// Browser microphone/camera capture routed into remote applications.
+			// Capture follows the active target: the active application stream
+			// when one is active, the desktop session itself otherwise.
+			function captureTargetIsApp() {
+				return !!appStreams?.activeId() && !appStreams?.isPreviewing();
+			}
+			function routeMediaCapture() {
+				if (window.__IVNC_EMBED__) return;
+				const none = { audio: false, video: false };
+				const toApp = captureTargetIsApp();
+				appStreams?.setCaptureWanted(toApp ? captureWanted : none);
+				mediaCapture?.setWanted(toApp ? none : { audio: captureWanted.audio, video: captureWanted.video });
+			}
+			const prewarmed = { audio: false, video: false };
+			async function prewarmPermission(kind) {
+				if (prewarmed[kind] || !mediaCaptureAvailable()) return;
+				prewarmed[kind] = true;
+				try {
+					// Inside the toolbar click's user activation this is what
+					// shows the permission prompt in the top-level document.
+					// Once granted for the origin, embedded same-origin views
+					// capture without prompting or needing their own gesture.
+					const stream = await navigator.mediaDevices.getUserMedia(kind === 'audio' ? { audio: true } : { video: true });
+					for (const track of stream.getTracks()) track.stop();
+				} catch (_) { /* Undecided/denied: the capture target reports its own state. */ }
+			}
+			async function toggleCapture(kind) {
+				captureWanted[kind] = !captureWanted[kind];
+				if (captureWanted[kind]) await prewarmPermission(kind);
+				routeMediaCapture();
+				syncCaptureButtons();
+			}
+
+			if (!window.__IVNC_EMBED__) {
+				const micSvg = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>`;
+				const cameraSvg = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M23 7l-7 5 7 5V7z"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>`;
+				const micBtn = document.createElement('button');
+				micBtn.type = 'button';
+				micBtn.id = 'mic-toggle';
+				micBtn.className = 'taskbar-pin';
+				micBtn.innerHTML = micSvg;
+				const camBtn = document.createElement('button');
+				camBtn.type = 'button';
+				camBtn.id = 'camera-toggle';
+				camBtn.className = 'taskbar-pin';
+				camBtn.innerHTML = cameraSvg;
+				syncCaptureButtons = () => {
+					for (const [kind, btn, keys] of [
+						['audio', micBtn, { on: 'micOn', off: 'micOff', denied: 'micDenied', unavailable: 'micUnavailable' }],
+						['video', camBtn, { on: 'cameraOn', off: 'cameraOff', denied: 'cameraDenied', unavailable: 'cameraUnavailable' }],
+					]) {
+						const state = captureReported[kind];
+						const wanted = captureWanted[kind];
+						const failed = state === 'denied' || state === 'unavailable' || state === 'error';
+						const active = wanted && !failed && state === 'on';
+						btn.classList.toggle('active', active);
+						btn.classList.toggle('capture-error', wanted && failed);
+						btn.setAttribute('aria-pressed', String(wanted));
+						const key = state === 'denied' ? keys.denied : (state === 'unavailable' ? keys.unavailable : (wanted ? keys.on : keys.off));
+						setLiveTitle(btn, key);
+						btn.setAttribute('aria-label', btn.title);
+					}
+				};
+				micBtn.addEventListener('click', (e) => { e.stopPropagation(); toggleCapture('audio'); });
+				camBtn.addEventListener('click', (e) => { e.stopPropagation(); toggleCapture('video'); });
+				if (!mediaCaptureAvailable()) {
+					captureReported.audio = captureReported.video = 'unavailable';
+				}
+				syncCaptureButtons();
+				toolbarController.addTool(micBtn, true);
+				toolbarController.addTool(camBtn, true);
+			}
+
 			if (!window.__IVNC_APP_VIEW__ && toolbarFeatureEnabled('proxy')) {
 				const proxySvg = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a7.8 7.8 0 0 0 0-6"/><path d="M4.6 9a7.8 7.8 0 0 0 0 6"/><path d="M16.2 4.9a12 12 0 0 1 0 14.2"/><path d="M7.8 19.1a12 12 0 0 1 0-14.2"/></svg>`;
 				const proxyBtn = document.createElement('div');
@@ -3736,6 +3833,7 @@ export default function webrtc() {
                     onImeError: reportTextInputError,
                     onTextInputState: () => { virtualKeyboard?.refreshContext(); syncVirtualKeyboardCaret(); },
                     onScreenDoubleTap: () => { if (touchUsesVirtualKeyboard() && !virtualKeyboard?.isOpen()) ensureVirtualKeyboard()?.open(); },
+					onCaptureState: (kind, state) => { captureReported[kind] = state; syncCaptureButtons(); },
 					onFrameReady: doc => doc?.documentElement?.classList.toggle('ivnc-gesture-navigation', !!gestureController?.enabled()),
 					onChange: () => {
 						const currentVirtualTarget = appStreams?.activeInput?.() || input;
@@ -3758,6 +3856,7 @@ export default function webrtc() {
 							clipboardController?.cancel();
 							sendClientActivity('view-switch');
 						}
+						routeMediaCapture();
 					},
 					// Pointer over a stream iframe never reaches this document.
 					onEdgeHover: () => {
@@ -3828,11 +3927,24 @@ export default function webrtc() {
 				webrtc.setAudioMuted(true);
 			}
             window.__ivncWebRTC = webrtc;
+
+			// Browser microphone/camera uplink. Every client document owns one
+			// controller; the parent toolbar decides which document may capture.
+			mediaCapture = createMediaCapture({
+				getWebRTC: () => webrtc,
+				onState: (kind, state) => {
+					captureReported[kind] = state;
+					postToParent({ type: 'ivnc-media-capture-state', kind, state });
+					syncCaptureButtons();
+				},
+			});
+			window.__ivncMediaCapture = mediaCapture;
             window.addEventListener('ivnc-overlay-interaction', () => { if (!virtualKeyboard?.pinned?.()) virtualKeyboard?.close('overlay'); });
             document.addEventListener('visibilitychange', () => { if (document.hidden && !virtualKeyboard?.pinned?.()) virtualKeyboard?.close('hidden'); });
             window.addEventListener('ivnc-auth-ended', () => {
                 virtualKeyboardSettingsBridge = null;
                 virtualKeyboard?.destroy(); virtualKeyboard = null;
+                mediaCapture?.destroy(); mediaCapture = null;
                 clipboardController?.cancel();
                 gestureController?.reset();
                 input?.setViewActive(false);
@@ -3887,6 +3999,8 @@ export default function webrtc() {
                         && message.view === window.location.pathname) {
                         setImePreference(message.enabled);
                         input?.restoreImeFocus();
+					} else if (message.type === 'ivnc-media-capture') {
+						mediaCapture?.setWanted({ audio: !!message.audio, video: !!message.video });
 					}
 				});
 				// Messages the parent sent on iframe load may predate the listener above.
@@ -4017,6 +4131,7 @@ export default function webrtc() {
 			webrtc.ondatachannelopen = () => {
 				lastSentResolution = null;
 				console.log("Data channel opened");
+				mediaCapture?.reattach();
 				// Bind input handlers.
 				input.attach();
 				clipboardController?.connected();

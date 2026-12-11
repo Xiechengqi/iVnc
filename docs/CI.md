@@ -34,6 +34,8 @@ npm --prefix web/ivnc run test:clear-data
 npm --prefix web/ivnc run test:proxy-url
 node --test scripts/video_playback_test.mjs scripts/viewport_test.mjs scripts/clipboard_test.mjs
 node scripts/gesture_navigation_smoke.mjs
+# 麦克风/摄像头上行端到端（需要 v4l2loopback 设备与 google-chrome；Chromium 虚拟设备自动授权）
+IVNC_BIN=target/debug/ivnc node scripts/media_uplink_smoke.mjs
 npm --prefix web/ivnc run build
 # 本地构建后：带控制终端的真实 Chrome、后台服务、独立会话回归
 python3 scripts/app_session_smoke.py

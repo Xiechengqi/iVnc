@@ -94,6 +94,7 @@ RUN set -eu; \
     gstreamer1.0-tools \
     gstreamer1.0-plugins-base \
     gstreamer1.0-plugins-good \
+    gstreamer1.0-plugins-bad \
     gstreamer1.0-plugins-ugly \
     gstreamer1.0-x \
     && curl -fL https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb -o /tmp/google-chrome-stable_current_amd64.deb \
@@ -108,6 +109,15 @@ RUN set -eu; \
     && agent-browser --version \
     && gst-inspect-1.0 x264enc >/dev/null \
     && gst-inspect-1.0 rtph264pay >/dev/null \
+    && gst-inspect-1.0 opusdec >/dev/null \
+    && gst-inspect-1.0 rtpopusdepay >/dev/null \
+    && gst-inspect-1.0 vp8dec >/dev/null \
+    && gst-inspect-1.0 rtpvp8depay >/dev/null \
+    && gst-inspect-1.0 v4l2sink >/dev/null \
+    && gst-inspect-1.0 pulsesink >/dev/null \
+    && gst-inspect-1.0 videorate >/dev/null \
+    && gst-inspect-1.0 h264parse >/dev/null \
+    && gst-inspect-1.0 openh264dec >/dev/null \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /build/target/release/ivnc /usr/local/bin/ivnc
