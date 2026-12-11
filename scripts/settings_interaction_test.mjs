@@ -198,6 +198,32 @@ const cases = [
             assert.equal(await frame.locator('#access-rules').evaluate(el=>document.documentElement.scrollWidth>innerWidth),false);
         }
     }],
+    ['virtual keyboard advanced controls exchange live settings with the parent', async ({ page, frame }) => {
+        await page.route('**/api/settings/access', route => route.fulfill({status:503,json:{error:'network'}}));
+        await frame.locator('#nav-advanced').click();
+        await frame.locator('#vkbd-system:disabled').waitFor();
+        await page.evaluate(()=>{
+            fixture.vkbdMessages=[];
+            window.addEventListener('message',event=>{
+                if(event.data?.type==='ivnc-vkbd-setting') fixture.vkbdMessages.push({key:event.data.key,value:event.data.value});
+            });
+        });
+        await page.evaluate(()=>document.querySelector('#settings-frame').contentWindow.postMessage({type:'ivnc-vkbd-settings',mode:'ivnc',size:'compact',opacity:30},location.origin));
+        await frame.locator('#vkbd-system:enabled').waitFor();
+        assert.equal(await frame.locator('#vkbd-system').isChecked(),false);
+        assert.equal(await frame.locator('#vkbd-opacity').inputValue(),'30');
+        assert.equal(await frame.locator('#vkbd-opacity-value').textContent(),'30%');
+        await frame.locator('#vkbd-standard').click();
+        await frame.locator('#vkbd-system').check();
+        await frame.locator('#vkbd-opacity').evaluate(el=>{el.value='55';el.dispatchEvent(new Event('input',{bubbles:true}))});
+        await page.waitForFunction(()=>fixture.vkbdMessages.length===3);
+        assert.deepEqual(await page.evaluate(()=>fixture.vkbdMessages),[
+            {key:'size',value:'standard'},
+            {key:'mode',value:'system'},
+            {key:'opacity',value:55},
+        ]);
+        assert.equal(await frame.locator('#vkbd-standard').getAttribute('aria-pressed'),'true');
+    }],
     ['scroll speed is immediate, local and independent of failed IP settings', async ({ page, frame, calls }) => {
         await page.route('**/api/settings/access', route => route.fulfill({status:503,json:{error:'network'}}));
         await frame.locator('#nav-advanced').click();

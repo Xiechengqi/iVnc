@@ -1993,6 +1993,7 @@ export default function webrtc() {
 	let cleanupGestureEvents = () => {};
 	let viewportController = null;
 	let virtualKeyboard = null;
+	let virtualKeyboardSettingsBridge = null;
 	let lastVirtualTargetInput = null;
 	let taskbarVisibility = null;
 	let cleanupTaskbarEvents = () => {};
@@ -2548,10 +2549,14 @@ export default function webrtc() {
         displayModeButton.setAttribute('aria-pressed', String(displayMode === 'fill'));
     }
 
+    function isConsoleFrameSource(event) {
+        return [...document.querySelectorAll('iframe.web-console-frame')].some(frame => frame.contentWindow === event.source);
+    }
+
     function isDisplayModeSource(event) {
         if (window.__IVNC_EMBED__) return event.source === window.parent;
         if (event.source === window || (window.parent !== window && event.source === window.parent)) return true;
-        return [...document.querySelectorAll('iframe.web-console-frame')].some(frame => frame.contentWindow === event.source);
+        return isConsoleFrameSource(event);
     }
 
     function reportViewport() {
@@ -2576,6 +2581,7 @@ export default function webrtc() {
 		if (!message) return;
 		if (['setDisplayMode', 'setScaleLocally', 'resetResolutionToWindow', 'setManualResolution'].includes(message.type)
             && !isDisplayModeSource(event)) return;
+        if (['ivnc-vkbd-settings-request', 'ivnc-vkbd-setting'].includes(message.type) && !isConsoleFrameSource(event)) return;
 		switch(message.type) {
             case "showVirtualKeyboard":
                 // Compatibility only: the visible toolbar calls synchronously.
@@ -2583,6 +2589,12 @@ export default function webrtc() {
                 if (navigator.userActivation?.isActive) {
                     if (!appStreams?.toggleIme(true)) input?.toggleImeMode(true);
                 }
+                break;
+            case "ivnc-vkbd-settings-request":
+                virtualKeyboardSettingsBridge?.send(event.source);
+                break;
+            case "ivnc-vkbd-setting":
+                virtualKeyboardSettingsBridge?.apply(message.key, message.value);
                 break;
             case "setDisplayMode":
                 setDisplayMode(message.value);
@@ -3419,7 +3431,6 @@ export default function webrtc() {
                     initialSize: getStringParam('vkbd_size', 'compact'),
                     initialLayout: (() => { try { return JSON.parse(getStringParam('vkbd_layout', 'null')); } catch (_) { return null; } })(),
                     initialPinned: getBoolParam('vkbd_pinned', false),
-                    onOpacityChange: value => setIntParam('vkbd_opacity', Math.round(value * 100)),
                     onSizeChange: value => setStringParam('vkbd_size', value),
                     onLayoutChange: value => setStringParam('vkbd_layout', value ? JSON.stringify(value) : null),
                     onPinnedChange: value => setBoolParam('vkbd_pinned', value),
@@ -3433,20 +3444,55 @@ export default function webrtc() {
                         syncVirtualKeyboardCaret();
                         syncImeButton();
                     },
-                    onSystemKeyboardRequest: () => {
-                        setMobileKeyboardMode('system', true);
-                        virtualKeyboard?.close('system');
-                        if (!appStreams?.toggleIme(true)) input?.toggleImeMode(true);
-                        syncImeButton();
-                    },
                 });
                 if (virtualKeyboard.pinned() && touchUsesVirtualKeyboard()) requestAnimationFrame(() => virtualKeyboard?.open());
                 return virtualKeyboard;
             }
+            function virtualKeyboardSettingsSnapshot() {
+                return {
+                    type: 'ivnc-vkbd-settings',
+                    mode: mobileKeyboardMode,
+                    opacity: Math.max(10, Math.min(100, getIntParam('vkbd_opacity', 30))),
+                    size: virtualKeyboard?.size?.() || (getStringParam('vkbd_size', 'compact') === 'standard' ? 'standard' : 'compact'),
+                };
+            }
+            function sendVirtualKeyboardSettings(target) {
+                if (!target?.postMessage) return;
+                target.postMessage(virtualKeyboardSettingsSnapshot(), window.location.origin);
+            }
+            function broadcastVirtualKeyboardSettings() {
+                for (const frame of document.querySelectorAll('iframe.web-console-frame')) {
+                    try { sendVirtualKeyboardSettings(frame.contentWindow); } catch (_) {}
+                }
+            }
+            function applyVirtualKeyboardSetting(key, value) {
+                if (key === 'mode' && ['system', 'ivnc'].includes(value)) {
+                    setMobileKeyboardMode(value, true);
+                    if (value === 'system') {
+                        virtualKeyboard?.close('mode');
+                    } else {
+                        if (!appStreams?.toggleIme(false)) input?.toggleImeMode(false);
+                        if (virtualKeyboard?.pinned?.() || getBoolParam('vkbd_pinned', false)) ensureVirtualKeyboard()?.open();
+                    }
+                } else if (key === 'opacity') {
+                    const percent = Math.max(10, Math.min(100, Math.round(Number(value) || 30)));
+                    setIntParam('vkbd_opacity', percent);
+                    virtualKeyboard?.setSurfaceOpacity(percent / 100);
+                } else if (key === 'size' && ['compact', 'standard'].includes(value)) {
+                    setStringParam('vkbd_size', value);
+                    virtualKeyboard?.setSize(value);
+                } else return;
+                broadcastVirtualKeyboardSettings();
+                syncImeButton();
+            }
+            virtualKeyboardSettingsBridge = { send: sendVirtualKeyboardSettings, apply: applyVirtualKeyboardSetting };
             function setMobileKeyboardMode(mode, persist = false) {
                 if (!['system', 'ivnc'].includes(mode)) return;
                 mobileKeyboardMode = mode;
-                if (persist) setStringParam('mobile_keyboard_mode', mode);
+                if (persist) {
+                    setStringParam('mobile_keyboard_mode', mode);
+                    broadcastVirtualKeyboardSettings();
+                }
                 if (!touchUsesVirtualKeyboard()) viewportController?.virtualOverlay(null);
                 syncImeButton();
             }
@@ -3751,6 +3797,7 @@ export default function webrtc() {
             window.addEventListener('ivnc-overlay-interaction', () => { if (!virtualKeyboard?.pinned?.()) virtualKeyboard?.close('overlay'); });
             document.addEventListener('visibilitychange', () => { if (document.hidden && !virtualKeyboard?.pinned?.()) virtualKeyboard?.close('hidden'); });
             window.addEventListener('ivnc-auth-ended', () => {
+                virtualKeyboardSettingsBridge = null;
                 virtualKeyboard?.destroy(); virtualKeyboard = null;
                 clipboardController?.cancel();
                 gestureController?.reset();

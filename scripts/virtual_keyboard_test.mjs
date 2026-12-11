@@ -68,11 +68,13 @@ await test('application virtual keyboard',async t=>{
                         assert.equal(after.open,true);assert.equal(after.textarea,false);assert.notEqual(after.active,'TEXTAREA');assert.notEqual(after.active,'INPUT');
                         assert.equal(await page.evaluate(()=>fixture.keyboard.element.style.getPropertyValue('--ivnc-vkbd-surface-alpha')),'0.30');
                         assert.deepEqual(after.video,before.video);assert.deepEqual(after.app,before.app);
-                        const slider=page.locator('.ivnc-vkbd-opacity'),initialValue=await slider.inputValue(),box=await slider.boundingBox();
-                        await page.mouse.move(box.x+box.width*.2,box.y+box.height/2);
-                        await page.mouse.down();await page.mouse.move(box.x+box.width*.9,box.y+box.height/2,{steps:4});await page.mouse.up();
-                        assert.notEqual(await slider.inputValue(),initialValue,'opacity slider should respond to pointer dragging');
-                        assert.equal(await page.evaluate(()=>getComputedStyle(document.querySelector('.ivnc-vkbd-opacity')).touchAction),'none');
+                        assert.equal(await page.locator('.ivnc-vkbd-opacity').count(),0,'opacity belongs in settings, not the keyboard top row');
+                        assert.equal(await page.locator('.ivnc-vkbd-tool.system').count(),0,'system keyboard switch belongs in settings');
+                        assert.equal(await page.locator('.ivnc-vkbd-tool.size').count(),0,'size toggle belongs in settings');
+                        const controls=await page.evaluate(()=>[...document.querySelectorAll('.ivnc-vkbd-top > *')].map(el=>el.className));
+                        assert.deepEqual(controls.slice(0,2),['ivnc-vkbd-tool drag','ivnc-vkbd-tool pin']);
+                        assert(controls.at(-2).includes('collapse')&&controls.at(-1).includes('close'),JSON.stringify(controls));
+                        assert.equal(await page.locator('.ivnc-vkbd-tool.close').textContent(),'x');
                         await page.evaluate(()=>fixture.keyboard.setSurfaceOpacity(.55));
                         const alphas=await page.evaluate(()=>({surface:fixture.keyboard.element.style.getPropertyValue('--ivnc-vkbd-surface-alpha'),key:fixture.keyboard.element.style.getPropertyValue('--ivnc-vkbd-key-alpha'),video:fixture.rect('#stream')}));
                         assert.equal(alphas.surface,'0.55');assert.equal(alphas.key,'0.67');assert.deepEqual(alphas.video,before.video);
@@ -121,6 +123,13 @@ await test('application virtual keyboard',async t=>{
                         assert.equal(status,'','pinyin status: '+status+' error:'+await page.evaluate(()=>fixture.keyboard.engineError()));
                         const candidates=await page.evaluate(()=>[...document.querySelectorAll('.ivnc-vkbd-candidate')].map(b=>b.textContent));
                         assert(candidates.some(x=>x.includes('你')),'candidates should include 你/你好: '+candidates.join(','));
+                        const candidateLayout=await page.evaluate(()=>{
+                            const rows=document.querySelector('.ivnc-vkbd-rows').getBoundingClientRect(),bar=document.querySelector('.ivnc-vkbd-inputbar').getBoundingClientRect(),first=document.querySelector('.ivnc-vkbd-candidate').getBoundingClientRect();
+                            return {rowsBottom:rows.bottom,barTop:bar.top,firstTop:first.top,barDisplay:getComputedStyle(document.querySelector('.ivnc-vkbd-inputbar')).display};
+                        });
+                        assert.equal(candidateLayout.barDisplay,'flex');
+                        assert(candidateLayout.barTop>=candidateLayout.rowsBottom-1,JSON.stringify(candidateLayout));
+                        assert(Math.abs(candidateLayout.firstTop-candidateLayout.barTop)<8,JSON.stringify(candidateLayout));
                         assert(rimeRequests.some(x=>x.includes('/rime/precompiled/luna_pinyin.table.bin')),'precompiled dictionary should be used: '+rimeRequests.join(','));
                         assert(!rimeRequests.some(x=>x.includes('/rime/source/')),'device-side source compilation should not be needed: '+rimeRequests.join(','));
                         await page.evaluate(()=>document.querySelector('.ivnc-vkbd-candidate').dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,cancelable:true,pointerType:'touch'})));
@@ -128,6 +137,34 @@ await test('application virtual keyboard',async t=>{
                         const committed=(await keyMessages(page)).filter(m=>m.startsWith('t,'));
                         assert.equal(committed.length,1);
                         assert(committed[0].length>2);
+                        assert.deepEqual(errors,[]);
+                    }finally{await context.close();}
+                });
+                await t.test('candidates automatically wrap downward in the separate bottom row',async()=>{
+                    const {context,page,errors}=await openPage(browser,url);
+                    try{
+                        await page.evaluate(()=>fixture.keyboard.open());
+                        await press(page,'a');
+                        await page.waitForFunction(()=>document.querySelector('.ivnc-vkbd-candidate'),null,{timeout:20000});
+                        await page.evaluate(()=>{fixture.keyboard.element.style.width='320px'});
+                        await page.waitForFunction(()=>new Set([...document.querySelectorAll('.ivnc-vkbd-candidate')].map(el=>Math.round(el.getBoundingClientRect().top))).size>1,null,{timeout:10000});
+                        const metrics=await page.evaluate(()=>{
+                            const panel=fixture.keyboard.element.getBoundingClientRect(),bar=document.querySelector('.ivnc-vkbd-inputbar').getBoundingClientRect(),buttons=[...document.querySelectorAll('.ivnc-vkbd-candidate')].map(el=>el.getBoundingClientRect());
+                            return {count:buttons.length,tops:new Set(buttons.map(r=>Math.round(r.top))).size,panelBottom:panel.bottom,viewport:innerHeight,barBottom:bar.bottom,wrap:getComputedStyle(document.querySelector('.ivnc-vkbd-candidates')).flexWrap};
+                        });
+                        assert(metrics.count>3,JSON.stringify(metrics));
+                        assert.equal(metrics.wrap,'wrap');
+                        assert(metrics.tops>1,JSON.stringify(metrics));
+                        assert(metrics.panelBottom<=metrics.viewport+1,JSON.stringify(metrics));
+                        assert(metrics.barBottom<=metrics.viewport+1,JSON.stringify(metrics));
+                        const last=await page.evaluate(()=>{
+                            const buttons=[...document.querySelectorAll('.ivnc-vkbd-candidate')],button=buttons.at(-1);
+                            const text=button.textContent.replace(/^\d+\./,'');
+                            button.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,cancelable:true,pointerType:'touch'}));
+                            return text;
+                        });
+                        await page.waitForTimeout(100);
+                        assert.equal((await keyMessages(page)).at(-1),'t,'+last,'selecting a wrapped lower-row candidate should commit that exact candidate');
                         assert.deepEqual(errors,[]);
                     }finally{await context.close();}
                 });
@@ -175,6 +212,19 @@ await test('application virtual keyboard',async t=>{
                         assert(Math.abs(moved.rect.x-(before.x+42))<3,JSON.stringify({before,moved}));
                         assert(moved.rect.y<before.y,JSON.stringify({before,moved}));
                         assert(moved.rect.bottom<=390.5,JSON.stringify({before,moved}));
+                        await page.evaluate(()=>document.querySelector('.ivnc-vkbd-tool.collapse').dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,cancelable:true,pointerType:'touch'})));
+                        assert.equal(await page.evaluate(()=>fixture.keyboard.collapsed()),true);
+                        assert.equal(await page.evaluate(()=>fixture.keyboard.pinned()),true,'collapsing should pin the keyboard');
+                        assert.equal(await page.evaluate(()=>fixture.pinEvents.at(-1)),true);
+                        assert.equal(await page.locator('.ivnc-vkbd-rows').isHidden(),true);
+                        assert.equal(await page.locator('.ivnc-vkbd-resize').isHidden(),true);
+                        assert.equal(await page.locator('.ivnc-vkbd-tool.collapse').textContent(),'⌃');
+                        await page.evaluate(()=>fixture.keyboard.open());
+                        assert.equal(await page.evaluate(()=>fixture.keyboard.collapsed()),false,'programmatic open should expand a collapsed keyboard');
+                        assert.equal(await page.locator('.ivnc-vkbd-rows').isVisible(),true);
+                        await page.evaluate(()=>document.querySelector('.ivnc-vkbd-tool.pin').dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,cancelable:true,pointerType:'touch'})));
+                        assert.equal(await page.evaluate(()=>fixture.keyboard.pinned()),false);
+                        assert.equal(await page.evaluate(()=>fixture.pinEvents.at(-1)),false);
                         await page.evaluate(()=>document.querySelector('.ivnc-vkbd-tool.pin').dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,cancelable:true,pointerType:'touch'})));
                         assert.equal(await page.evaluate(()=>fixture.keyboard.pinned()),true);
                         assert.equal(await page.evaluate(()=>fixture.pinEvents.at(-1)),true);

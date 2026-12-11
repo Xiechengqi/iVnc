@@ -26,3 +26,11 @@
 .scroll-footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; color: #636e72; font-size: 13px; }
 #scroll-reset, #access-add-current { min-height: 44px; padding: 8px 14px; border: 1px solid #cbd5df; border-radius: 6px; background: #fff; color: #253244; font: inherit; cursor: pointer; }
 #scroll-reset:hover:enabled, #access-add-current:hover:enabled { background: #f1f5f9; }
+
+.vkbd-setting { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 44px; font-size: 14px; }
+.vkbd-segmented { display: flex; gap: 6px; }
+.vkbd-segmented button { min-height: 40px; padding: 7px 14px; border: 1px solid #cbd5df; border-radius: 6px; background: #fff; color: #253244; font: inherit; cursor: pointer; }
+.vkbd-segmented button.active { border-color: #0984e3; background: #0984e3; color: #fff; }
+.vkbd-opacity-row input { flex: 1; min-width: 120px; min-height: 44px; margin: 0; accent-color: #0984e3; cursor: pointer; }
+.vkbd-opacity-row output { min-width: 3.2em; text-align: right; font-variant-numeric: tabular-nums; color: #253244; }
+@media (max-width: 520px) { .vkbd-setting { align-items: flex-start; flex-direction: column; gap: 8px; } .vkbd-opacity-row input { width: 100%; } }

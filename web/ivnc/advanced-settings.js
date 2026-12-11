@@ -6,6 +6,10 @@ import styles from './advanced-settings.css?inline';
 const STRINGS = {
     zh: {
         advanced: '高级', general: '常规', title: 'IP 白名单免密登录',
+        vkbdTitle: '虚拟键盘', vkbdHint: '配置移动端内置键盘。改动立即应用，并保存在当前浏览器。',
+        vkbdSystem: '使用系统键盘', vkbdModeHint: '关闭后使用 iVnc 内置键盘。',
+        vkbdSize: '键盘尺寸', vkbdCompact: '紧凑', vkbdStandard: '标准', vkbdOpacity: '键盘透明度',
+        vkbdUnavailable: '请从远程桌面页面打开设置后配置虚拟键盘。',
         scrollTitle: '滚动速度', scrollHint: '调整鼠标滚轮和双指滚动的速度。仅对当前浏览器生效，立即应用。',
         scrollReset: '恢复默认', scrollValue: '{value} 倍',
         enabled: '启用 IP 白名单免密登录', rules: 'IP 白名单',
@@ -29,6 +33,10 @@ const STRINGS = {
     },
     en: {
         advanced: 'Advanced', general: 'General', title: 'Passwordless sign-in by IP',
+        vkbdTitle: 'Virtual keyboard', vkbdHint: 'Configure the mobile application keyboard. Changes apply immediately and are saved in this browser.',
+        vkbdSystem: 'Use the system keyboard', vkbdModeHint: 'Turn off to use the iVnc keyboard.',
+        vkbdSize: 'Keyboard size', vkbdCompact: 'Compact', vkbdStandard: 'Standard', vkbdOpacity: 'Keyboard opacity',
+        vkbdUnavailable: 'Open Settings from the remote desktop page to configure the virtual keyboard.',
         scrollTitle: 'Scroll speed', scrollHint: 'Adjust mouse wheel and two-finger scrolling. Applies immediately to this browser only.',
         scrollReset: 'Restore default', scrollValue: '{value} times',
         enabled: 'Enable passwordless sign-in by IP', rules: 'IP allowlist',
@@ -61,7 +69,16 @@ export function createAdvancedSettings(element) {
         document.head.appendChild(style);
     }
     element.classList.add('access-settings');
-    element.innerHTML = `<section class="access-card scroll-card allow-native-input" aria-labelledby="scroll-title">
+    element.innerHTML = `<section class="access-card vkbd-card allow-native-input" aria-labelledby="vkbd-title">
+        <h2 id="vkbd-title"></h2>
+        <p id="vkbd-hint" class="access-hint"></p>
+        <label class="access-toggle"><input id="vkbd-system" type="checkbox"><span id="vkbd-system-label"></span></label>
+        <p id="vkbd-mode-hint" class="access-hint"></p>
+        <div class="vkbd-setting"><span id="vkbd-size-label"></span><div class="vkbd-segmented" role="group" aria-labelledby="vkbd-size-label"><button id="vkbd-compact" type="button"></button><button id="vkbd-standard" type="button"></button></div></div>
+        <div class="vkbd-setting vkbd-opacity-row"><label id="vkbd-opacity-label" for="vkbd-opacity"></label><input id="vkbd-opacity" type="range" min="10" max="100" step="1"><output id="vkbd-opacity-value" for="vkbd-opacity"></output></div>
+        <p id="vkbd-message" class="access-hint" role="status" aria-live="polite"></p>
+    </section>
+    <section class="access-card scroll-card allow-native-input" aria-labelledby="scroll-title">
         <h2 id="scroll-title"></h2>
         <p id="scroll-hint" class="access-hint"></p>
         <div class="scroll-control"><input id="scroll-speed" type="range" min="${MIN_SCROLL_SPEED}" max="${MAX_SCROLL_SPEED}" step="0.25" aria-labelledby="scroll-title" aria-describedby="scroll-hint"><output id="scroll-value" for="scroll-speed"></output></div>
@@ -84,12 +101,36 @@ export function createAdvancedSettings(element) {
     const save = find('access-save'), message = find('access-message');
     const addCurrent = find('access-add-current');
     const scrollSpeed = find('scroll-speed'), scrollReset = find('scroll-reset');
+    const vkbdSystem = find('vkbd-system'), vkbdCompact = find('vkbd-compact'), vkbdStandard = find('vkbd-standard');
+    const vkbdOpacity = find('vkbd-opacity'), vkbdOpacityValue = find('vkbd-opacity-value');
+    let vkbdState = null, vkbdWaiting = true;
     let snapshot = null, dirty = false, saving = false, loading = false, status = '', line = null, request = null;
     let adding = false;
     let authMethod = null;
     const events = new AbortController();
 
+    function renderVirtualKeyboard() {
+        for (const [id, key] of [
+            ['vkbd-title','vkbdTitle'], ['vkbd-hint','vkbdHint'], ['vkbd-system-label','vkbdSystem'],
+            ['vkbd-mode-hint','vkbdModeHint'], ['vkbd-size-label','vkbdSize'], ['vkbd-opacity-label','vkbdOpacity'],
+        ]) find(id).textContent = advancedText(key);
+        vkbdCompact.textContent = advancedText('vkbdCompact');
+        vkbdStandard.textContent = advancedText('vkbdStandard');
+        const connected = !!vkbdState;
+        for (const control of [vkbdSystem, vkbdCompact, vkbdStandard, vkbdOpacity]) control.disabled = !connected;
+        find('vkbd-message').textContent = connected ? '' : vkbdWaiting ? advancedText('loading') : advancedText('vkbdUnavailable');
+        if (!connected) return;
+        vkbdSystem.checked = vkbdState.mode === 'system';
+        vkbdCompact.classList.toggle('active', vkbdState.size !== 'standard');
+        vkbdStandard.classList.toggle('active', vkbdState.size === 'standard');
+        vkbdCompact.setAttribute('aria-pressed', String(vkbdState.size !== 'standard'));
+        vkbdStandard.setAttribute('aria-pressed', String(vkbdState.size === 'standard'));
+        const opacity = Math.max(10, Math.min(100, Math.round(Number(vkbdState.opacity) || 30)));
+        vkbdOpacity.value = String(opacity);
+        vkbdOpacityValue.value = `${opacity}%`;
+    }
     function render() {
+        renderVirtualKeyboard();
         const speed = getScrollSpeed(), value = speed.toFixed(2).replace(/0$/, '');
         find('scroll-title').textContent = advancedText('scrollTitle');
         find('scroll-hint').textContent = advancedText('scrollHint');
@@ -210,6 +251,34 @@ export function createAdvancedSettings(element) {
         }
         finally { saving = false; render(); }
     }, { signal: events.signal });
+    function requestVirtualKeyboardSettings() {
+        if (window.parent !== window) window.parent.postMessage({ type: 'ivnc-vkbd-settings-request' }, window.location.origin);
+    }
+    function sendVirtualKeyboardSetting(key, value) {
+        if (!vkbdState) return;
+        vkbdState = { ...vkbdState, [key]: value };
+        renderVirtualKeyboard();
+        window.parent.postMessage({ type: 'ivnc-vkbd-setting', key, value }, window.location.origin);
+    }
+    window.addEventListener('message', event => {
+        if (event.origin !== window.location.origin || event.source !== window.parent) return;
+        const message = event.data || {};
+        if (message.type !== 'ivnc-vkbd-settings') return;
+        vkbdState = {
+            mode: message.mode === 'system' ? 'system' : 'ivnc',
+            size: message.size === 'standard' ? 'standard' : 'compact',
+            opacity: Math.max(10, Math.min(100, Math.round(Number(message.opacity) || 30))),
+        };
+        vkbdWaiting = false;
+        renderVirtualKeyboard();
+    }, { signal: events.signal });
+    window.addEventListener('ivnc-console-show', requestVirtualKeyboardSettings, { signal: events.signal });
+    vkbdSystem.addEventListener('change', () => sendVirtualKeyboardSetting('mode', vkbdSystem.checked ? 'system' : 'ivnc'), { signal: events.signal });
+    vkbdCompact.addEventListener('click', () => sendVirtualKeyboardSetting('size', 'compact'), { signal: events.signal });
+    vkbdStandard.addEventListener('click', () => sendVirtualKeyboardSetting('size', 'standard'), { signal: events.signal });
+    vkbdOpacity.addEventListener('input', () => sendVirtualKeyboardSetting('opacity', Math.max(10, Math.min(100, Math.round(Number(vkbdOpacity.value) || 30)))), { signal: events.signal });
+    setTimeout(() => { if (!vkbdState) { vkbdWaiting = false; renderVirtualKeyboard(); } }, 900);
+    requestVirtualKeyboardSettings();
     const untranslate = onLangChange(render);
     const unauth = onAuthChange(state => { authMethod = state.method; render(); });
     window.addEventListener('pagehide', event => {
