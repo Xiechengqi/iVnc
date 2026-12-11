@@ -35,6 +35,7 @@ const fromConsole = (source) => Array.from(document.querySelectorAll('iframe.web
 
 export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady = () => {}, displayMode = () => 'fit', imeMode = () => null, onImePreference = () => {}, onImeError = () => {}, onTextInputState = () => {}, onScreenDoubleTap = () => {} }) {
 	const streams = new Map();
+	const activeStorageKey = `ivnc.app-stream.active.v1:${location.pathname}`;
 	let order = [];
 	let activeId = null;
 	let previews = [];
@@ -42,7 +43,12 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 	let virtualKeyboardActive = false;
 	const placeholders = new Map();
 	let pendingSelect = null;
+	let restoreSelect = null;
 	let disposed = false;
+	try {
+		const stored = JSON.parse(sessionStorage.getItem(activeStorageKey));
+		if (stored && typeof stored.id === 'string') restoreSelect = { id: stored.id, until: Date.now() + STARTED_SELECT_MS };
+	} catch (_) {}
 
 	const layer = document.createElement('div');
 	layer.className = 'app-streams';
@@ -50,6 +56,7 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 	const multiApp = createMultiAppView({
 		layer,
 		onShow(members) {
+			restoreSelect = null;
 			if (!previews.length) beforePreview = activeId;
 			activeId = null;
 			pendingSelect = null;
@@ -373,8 +380,16 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 		onChange();
 	}
 
-	function activate(id, keepPending = false) {
+	function persistActive(id) {
+		try {
+			if (id) sessionStorage.setItem(activeStorageKey, JSON.stringify({ id }));
+			else sessionStorage.removeItem(activeStorageKey);
+		} catch (_) {}
+	}
+
+	function activate(id, keepPending = false, restoring = false) {
 		if (disposed) return;
+		if (!restoring) restoreSelect = null;
 		if (!keepPending && pendingSelect?.id !== id) pendingSelect = null;
 		const next = (id && streams.get(id)) || null;
 		if (!next && !activeId && !previews.length) return;
@@ -394,7 +409,18 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 			post(next, { type: 'ivnc-unmute' });
 			focusFrame(next);
 		} else leaveFrameFocus();
+		persistActive(activeId);
 		refresh();
+	}
+
+	function restoreActive() {
+		const intent = restoreSelect;
+		if (!intent) return;
+		if (Date.now() > intent.until) { restoreSelect = null; return; }
+		const s = streams.get(intent.id);
+		if (!s || !ready(s)) return;
+		restoreSelect = null;
+		activate(intent.id, true, true);
 	}
 
 	function selectPending() {
@@ -460,6 +486,7 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 			if (!order.includes(s.id)) remove(s);
 		}
 		selectPending();
+		restoreActive();
 		updatePresentation();
 		refreshCatalog();
 	}

@@ -677,6 +677,31 @@ const cases = [
         assert(await row(page).evaluate(n => n.classList.contains('focused')));
         assert(await page.evaluate(() => sharedFrame.isConnected && remoteFrame.isConnected));
     }],
+    ['a selected stream is restored after refresh until the user chooses the desktop', async page => {
+        const key = 'ivnc.app-stream.active.v1:/__toolbar-test';
+        await click(page, 'shared');
+        await page.waitForFunction(() => fixture.streams.activeId() === 'shared'
+            && document.querySelector('.app-stream.active iframe')?.contentDocument?.documentElement?.dataset.active === 'true');
+        assert.equal(await page.evaluate(key => sessionStorage.getItem(key), key), '{"id":"shared"}');
+        await page.reload();
+        await page.waitForFunction(() => !!window.fixture);
+        await page.waitForFunction(() => fixture.streams.activeId() === 'shared'
+            && document.querySelector('.app-stream.active iframe')?.contentDocument?.documentElement?.dataset.active === 'true');
+        assert.equal(await page.evaluate(() => document.querySelector('.app-stream.active iframe')?.title), '共享应用');
+        await click(page);
+        await page.waitForFunction(() => fixture.streams.activeId() === null);
+        assert.equal(await page.evaluate(key => sessionStorage.getItem(key), key), null);
+        await page.reload();
+        await page.waitForFunction(() => !!window.fixture);
+        await page.waitForTimeout(150);
+        assert.equal(await page.evaluate(() => fixture.streams.activeId()), null);
+        assert.equal(await page.locator('.app-stream.active').count(), 0);
+        await page.evaluate(key => sessionStorage.setItem(key, '{"id":"missing"}'), key);
+        await page.reload();
+        await page.waitForFunction(() => !!window.fixture);
+        await page.waitForTimeout(150);
+        assert.equal(await page.evaluate(() => fixture.streams.activeId()), null);
+    }],
     ['a non-sortable press released inside an iframe cannot hold the toolbar', async page => {
         await click(page,'shared');
         await page.waitForFunction(() => document.querySelector('.app-stream.active iframe')?.contentDocument?.documentElement?.dataset.active === 'true');
