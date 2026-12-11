@@ -45,6 +45,7 @@ import { createToolbarVisibility } from "./toolbar-visibility.js";
 import { checkAuthentication } from "./auth-client.js";
 import { createFloatingWindow } from "./floating-window.js";
 import { installOverlayGuard, minimizeOtherOverlays, createConsoleShield, releaseOverlayInput } from "./overlay-manager.js";
+import { computeOverlaySizes, computeTerminalOverlaySize } from "./overlay-layout.js";
 
 const MAIN_I18N = {
 	zh: {
@@ -658,8 +659,8 @@ function InitUI() {
 	}
 	.web-terminal-modal {
 		position: fixed;
-		left: 50%;
-		top: 50%;
+		left: var(--ivnc-overlay-center-left, 50%);
+		top: var(--ivnc-overlay-center-top, 50%);
 		width: var(--ivnc-terminal-width, min(920px, calc(100vw - 48px)));
 		height: var(--ivnc-terminal-height, min(560px, calc(100vh - 96px)));
 		min-width: 320px;
@@ -802,10 +803,11 @@ function InitUI() {
 		text-overflow: ellipsis;
 	}
 	.web-console-modal {
+		box-sizing: border-box;
 		width: var(--ivnc-console-width, min(1080px, calc(100vw - 48px)));
 		height: var(--ivnc-console-height, min(720px, calc(100vh - 96px)));
-		min-width: 360px;
-		min-height: 300px;
+		min-width: 0;
+		min-height: 0;
 		background: #101214;
 		border-color: transparent;
 	}
@@ -817,9 +819,8 @@ function InitUI() {
 		box-sizing: border-box;
 		min-width: 0;
 		min-height: 0;
-		width: min(var(--ivnc-console-width, 1080px), calc(100vw - 16px));
+		width: min(var(--ivnc-console-width, 1080px), calc(var(--ivnc-settings-visible-width, 100vw) - 16px));
 		height: min(var(--ivnc-console-height, 720px), calc(var(--ivnc-settings-visible-height, 100dvh) - 16px));
-		top: calc(var(--ivnc-settings-visible-top, 0px) + var(--ivnc-settings-visible-height, 100dvh) / 2);
 	}
 	.web-console-frame {
 		width: 100%;
@@ -969,12 +970,33 @@ function clampNumber(value, min, max) {
 	return Math.max(min, Math.min(max, value));
 }
 
-function updateSettingsViewport() {
+function usesCoarseOverlayPointer() {
+	return !!navigator.maxTouchPoints || window.matchMedia?.('(pointer: coarse)')?.matches === true;
+}
+
+function getOverlayViewportMetrics() {
 	const visual = window.visualViewport;
-	if (visual && Math.abs(visual.scale - 1) >= .01) return;
+	if (visual && Math.abs(visual.scale - 1) >= .01) return null;
+	return {
+		width: visual?.width ?? window.innerWidth,
+		height: visual?.height ?? window.innerHeight,
+		left: visual?.offsetLeft ?? 0,
+		top: visual?.offsetTop ?? 0,
+		coarse: usesCoarseOverlayPointer(),
+	};
+}
+
+function updateSettingsViewport(providedMetrics) {
+	const metrics = providedMetrics && Number.isFinite(providedMetrics.width) ? providedMetrics : getOverlayViewportMetrics();
+	if (!metrics) return null;
 	const style = document.documentElement.style;
-	style.setProperty('--ivnc-settings-visible-height', `${visual?.height ?? window.innerHeight}px`);
-	style.setProperty('--ivnc-settings-visible-top', `${visual?.offsetTop ?? 0}px`);
+	style.setProperty('--ivnc-settings-visible-width', `${metrics.width}px`);
+	style.setProperty('--ivnc-settings-visible-height', `${metrics.height}px`);
+	style.setProperty('--ivnc-settings-visible-top', `${metrics.top}px`);
+	style.setProperty('--ivnc-settings-visible-left', `${metrics.left}px`);
+	style.setProperty('--ivnc-overlay-center-left', `${metrics.left + metrics.width / 2}px`);
+	style.setProperty('--ivnc-overlay-center-top', `${metrics.top + metrics.height / 2}px`);
+	return metrics;
 }
 
 let overlayLayoutKey = '';
@@ -982,23 +1004,26 @@ function updateOverlayModalScale() {
 	// Browser controls use CSS pixels, independently of the remote video. CSS
 	// transforms also break xterm's cell-based pointer/selection coordinates.
 	const scale = 1;
-	const horizontalMargin = 48 * scale;
-	const verticalMargin = 96 * scale;
-	const terminalWidth = Math.min(920, Math.max(320, (window.innerWidth - horizontalMargin) / scale));
-	const terminalHeight = Math.min(560, Math.max(240, (window.innerHeight - verticalMargin) / scale));
-	const consoleWidth = Math.min(1080, Math.max(360, (window.innerWidth - horizontalMargin) / scale));
-	const consoleHeight = Math.min(720, Math.max(300, (window.innerHeight - verticalMargin) / scale));
+	const metrics = getOverlayViewportMetrics();
+	if (!metrics) return;
+	const sizes = computeOverlaySizes(metrics);
+	const terminalWidth = sizes.terminal.width / scale;
+	const terminalHeight = sizes.terminal.height / scale;
+	const consoleWidth = sizes.console.width / scale;
+	const consoleHeight = sizes.console.height / scale;
 	const rootStyle = document.documentElement.style;
-	updateSettingsViewport();
+	updateSettingsViewport(metrics);
 	rootStyle.setProperty('--ivnc-modal-scale', scale.toFixed(3));
 	rootStyle.setProperty('--ivnc-terminal-width', `${terminalWidth.toFixed(1)}px`);
 	rootStyle.setProperty('--ivnc-terminal-height', `${terminalHeight.toFixed(1)}px`);
 	rootStyle.setProperty('--ivnc-console-width', `${consoleWidth.toFixed(1)}px`);
 	rootStyle.setProperty('--ivnc-console-height', `${consoleHeight.toFixed(1)}px`);
+	document.documentElement.dataset.ivncOverlayAdaptive = String(sizes.console.adaptive || sizes.terminal.adaptive);
 	// Caret and scroll notifications can remeasure the same work area during a
 	// captured terminal drag. Only an actual geometry change ends that gesture.
 	const area = document.querySelector('.video-container')?.getBoundingClientRect();
-	const layoutKey = [window.innerWidth, window.innerHeight, scale,
+	const round = value => Math.round((value ?? 0) * 100) / 100;
+	const layoutKey = [round(metrics.width), round(metrics.height), round(metrics.left), round(metrics.top), metrics.coarse, scale,
 		area?.left, area?.top, area?.right, area?.bottom].join(':');
 	if (layoutKey !== overlayLayoutKey) {
 		overlayLayoutKey = layoutKey;
@@ -1202,9 +1227,18 @@ function createWebTerminalController() {
 			getScale: () => Number(getComputedStyle(document.documentElement).getPropertyValue('--ivnc-modal-scale')) || 1,
 			getBounds: () => {
 				const area = document.querySelector('.video-container')?.getBoundingClientRect();
-				return { left: Math.max(0, area?.left || 0) + 8, top: Math.max(0, area?.top || 0) + 8,
-					right: Math.min(innerWidth, area?.right || innerWidth) - 8, bottom: Math.min(innerHeight, area?.bottom || innerHeight) - 8 };
+				const metrics = getOverlayViewportMetrics() || { left: 0, top: 0, width: innerWidth, height: innerHeight };
+				const visibleRight = metrics.left + metrics.width, visibleBottom = metrics.top + metrics.height;
+				const left = Math.max(0, area?.left || 0, metrics.left) + 8;
+				const top = Math.max(0, area?.top || 0, metrics.top) + 8;
+				const right = Math.min(visibleRight, area?.right || visibleRight) - 8;
+				const bottom = Math.min(visibleBottom, area?.bottom || visibleBottom) - 8;
+				return { left, top, right: Math.max(left + 1, right), bottom: Math.max(top + 1, bottom) };
 			},
+			getDefaultSize: ({ width, height }) => computeTerminalOverlaySize({
+				width, height, coarse: usesCoarseOverlayPointer(),
+				referenceWidth: getOverlayViewportMetrics()?.width ?? innerWidth,
+			}),
 			getLimits: () => {
 				const screen = modal.querySelector('.xterm-screen');
 				const cellWidth = screen?.clientWidth / terminal.cols || 8;

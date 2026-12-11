@@ -113,12 +113,30 @@ async function assertBounds() {
     const dimensions=await evaluate(`window.__terminalSent.filter(m=>m.type==='resize').at(-1)`);
     assert(dimensions.cols>=20&&dimensions.cols<=400&&dimensions.rows>=5&&dimensions.rows<=160);
 }
+function expectedTerminalDefault(area, referenceWidth, coarse, scale) {
+    const availableWidth=Math.max(1,area.width-16),availableHeight=Math.max(1,area.height-16);
+    const adaptive=coarse||referenceWidth<1024;
+    if(!adaptive)return {width:Math.min(920*scale,availableWidth),height:Math.min(560*scale,availableHeight)};
+    const landscape=availableWidth>availableHeight;
+    const widthRatio=referenceWidth<700?(landscape?.86:.90):(landscape?.78:.82);
+    const heightRatio=landscape?.66:.58;
+    const dimension=(viewport,ratio,minimum,maximum)=>{
+        const high=Math.min(maximum,viewport),low=Math.min(minimum,viewport);
+        return Math.round(Math.max(low,Math.min(high,viewport*ratio)));
+    };
+    return {
+        width:Math.min(dimension(availableWidth,widthRatio,320,920)*scale,availableWidth),
+        height:Math.min(dimension(availableHeight,heightRatio,240,560)*scale,availableHeight),
+    };
+}
 async function assertDefaultGeometry() {
     await assertBounds();
     const r=await terminalRect(),area=await evaluate(rectCode(`document.querySelector('.video-container')`));
     const scale=await evaluate(`Number(getComputedStyle(document.documentElement).getPropertyValue('--ivnc-modal-scale'))`);
-    assert(Math.abs(r.width-Math.min(920*scale,area.width-16))<1,JSON.stringify({r,area,scale}));
-    assert(Math.abs(r.height-Math.min(560*scale,area.height-16))<1,JSON.stringify({r,area,scale}));
+    const viewport=await evaluate(`({width:innerWidth,coarse:!!navigator.maxTouchPoints||matchMedia('(pointer: coarse)').matches})`);
+    const expected=expectedTerminalDefault(area,viewport.width,viewport.coarse,scale);
+    assert(Math.abs(r.width-expected.width)<1,JSON.stringify({r,area,scale,viewport,expected}));
+    assert(Math.abs(r.height-expected.height)<1,JSON.stringify({r,area,scale,viewport,expected}));
     assert(Math.abs(r.left+r.width/2-(area.left+area.right)/2)<1);
     assert(Math.abs(r.top+r.height/2-(area.top+area.bottom)/2)<1);
 }
@@ -373,7 +391,7 @@ try {
     assert(await evaluate(`[...document.querySelectorAll('.xterm-rows>div')].some(n=>n.textContent.trim()==='RESTORE_ALIVE')`));
     assert(await evaluate(`document.activeElement===document.querySelector('.xterm-helper-textarea')`));
     const stateKey=await evaluate(`'ivnc.terminal.window.v1:'+location.pathname`);
-    const defaultPinned={width:920,height:560,x:.5,y:.5,pinned:true};
+    const defaultPinned={width:920,height:560,x:.5,y:.5,pinned:true,customSize:false,customPosition:false};
     assert.deepEqual(await evaluate(`JSON.parse(sessionStorage.getItem(${JSON.stringify(stateKey)}))`),defaultPinned);
     assert.equal(await evaluate(`document.querySelector('[data-terminal-background]').dataset.terminalBackground`),'opaque');
     await delay(150);const resetResizes=await evaluate(`__terminalSent.filter(m=>m.type==='resize').length`);
@@ -414,6 +432,11 @@ try {
         await call('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:dpr,mobile:false});await delay(250);await assertBounds();
         await click('#web-terminal-restore');await assertDefaultGeometry();
     }
+    await call('Emulation.setDeviceMetricsOverride',{width:1180,height:820,deviceScaleFactor:2,mobile:false});await delay(150);
+    await evaluate(`Object.defineProperty(navigator,'maxTouchPoints',{configurable:true,value:5});window.dispatchEvent(new Event('resize'))`);
+    await delay(200);await assertBounds();await click('#web-terminal-restore');await assertDefaultGeometry();
+    assert((await terminalRect()).width<920,'touch tablet should use a proportional default instead of the desktop width');
+    await evaluate(`Object.defineProperty(navigator,'maxTouchPoints',{configurable:true,value:0})`);
     await drag('.resize-ne',3500,-1600);await assertBounds();
     assert((await evaluate(`__terminalSent.filter(m=>m.type==='resize').at(-1)`)).cols<=400);
     await call('Emulation.setDeviceMetricsOverride',{width:1280,height:800,deviceScaleFactor:1,mobile:false});await delay(200);

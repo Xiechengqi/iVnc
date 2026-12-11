@@ -31,6 +31,7 @@ window.__IVNC_APP_VIEW__=location.pathname.startsWith('/app-view/');window.__IVN
 window.__ivncViewActive=!window.__IVNC_EMBED__;
 const visual=Object.assign(new EventTarget(),{width:innerWidth,height:innerHeight,offsetTop:0,offsetLeft:0,scale:1});Object.defineProperty(window,'visualViewport',{configurable:true,value:visual});
 ${slice('const urlForKey =', 'function formatNetworkMetric(')}
+let virtualKeyboardSettingsBridge=null;
 let input=null,appStreams=null,displayMode='fit',displayModeButton=null,scaleLocal=true,viewportController=null;
 const messages=[],errors=[],postToParent=message=>{if(window.__IVNC_EMBED__)parent.postMessage({...message,view:location.pathname},location.origin)};
 const setLiveTitle=(node,key)=>{node.title=key};
@@ -189,14 +190,15 @@ const cases = [
 await test('desktop IME preferences, caret and toolbar',async t=>{
     const work=mkdtempSync(path.join(tmpdir(),'ivnc-ime-input-'));
     const server=await createServer({configFile:false,root,cacheDir:path.join(work,'vite'),logLevel:'error',optimizeDeps:{noDiscovery:true,include:[]},server:{host:'127.0.0.1',port:0,hmr:false},plugins:[{name:'ime-input-fixture',configureServer(s){s.middlewares.use((req,res,next)=>{
+        if(req.url.startsWith('/favicon.ico')){res.statusCode=204;return res.end()}
         const mint=req.url.match(/^\/api\/apps\/([^/]+)\/view$/);if(mint){res.setHeader('Content-Type','application/json');return res.end(JSON.stringify({url:'/app-view/'+mint[1]+'/'}))}
         if(!req.url.startsWith('/__ime')&&!req.url.startsWith('/app-view/'))return next();res.setHeader('Content-Type','text/html; charset=utf-8');res.end(fixture);
     })}}]});
     try{await server.listen();const url='http://127.0.0.1:'+server.httpServer.address().port+'/__ime';
         for(const name of (process.env.BROWSERS||'chromium,webkit').split(','))await t.test(name,async t=>{
             const browser=await engines[name].launch({headless:true,...(name==='chromium'&&process.env.CHROME_BIN?{executablePath:process.env.CHROME_BIN}:{})});
-            try{for(const[title,run]of cases)await t.test(title,async()=>{const context=await browser.newContext({viewport:{width:960,height:720},deviceScaleFactor:2}),page=await context.newPage(),errors=[];page.on('pageerror',e=>errors.push(e.message));
-                try{await page.goto(url);await page.waitForFunction(()=>!!window.fixture);await run(page);assert.deepEqual(errors,[])}finally{await context.close()}
+            try{for(const[title,run]of cases)await t.test(title,async()=>{const context=await browser.newContext({viewport:{width:960,height:720},deviceScaleFactor:2}),page=await context.newPage(),errors=[];page.on('pageerror',e=>errors.push(e.message));page.on('console',e=>{if(e.type()==='error')errors.push('console:'+e.text())});
+                try{await page.goto(url);await page.waitForFunction(()=>!!window.fixture);await run(page);assert.deepEqual(errors,[])}catch(error){if(errors.length)console.error('browser-errors',errors);throw error}finally{await context.close()}
             })}finally{await browser.close()}
         });
     }finally{await server.close();rmSync(work,{recursive:true,force:true})}

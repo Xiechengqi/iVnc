@@ -20,12 +20,15 @@ const fixture = `<!doctype html><meta name="viewport" content="width=device-widt
 <script type="module">
 import {t,onLangChange} from '/lib/i18n.js?v=1';
 import {installOverlayGuard,minimizeOtherOverlays,createConsoleShield,releaseOverlayInput} from '/overlay-manager.js';
+import {computeOverlaySizes} from '/overlay-layout.js';
 ${slice('const MAIN_I18N =', 'function InitUI()')}
 ${slice('function getBasePath()', 'function createWebTerminalController()')}
 ${slice('function createConsoleModalController(', 'function createProxyModalController()')}
+${slice('function createProxyModalController()', 'export default function webrtc()')}
+const proxyController=createProxyModalController();
 const controller=createConsoleModalController(new URLSearchParams(location.search).get('console')!=='0');
 if (!new URLSearchParams(location.search).has('cold')) controller.show();
-window.fixture={controller,clicks:0};
+window.fixture={controller,proxyController,clicks:0};
 document.getElementById('underlay').onclick=()=>fixture.clicks++;
 </script>`;
 const wait = (frame, fn) => frame.waitForFunction(fn);
@@ -37,6 +40,41 @@ const locked = frame => wait(frame, () => window.__ivncConsoleDialogState.locked
 const unlocked = frame => wait(frame, () => !window.__ivncConsoleDialogState.locked);
 
 const cases = [
+    ['settings and proxy windows use proportional mobile geometry without changing desktop caps', async ({ page, url }) => {
+        await page.goto(url+'?cold=1');
+        await page.waitForFunction(()=>!!window.fixture);
+        const waitSize=async(selector,width,height)=>{
+            try{
+                await page.waitForFunction(([selector,width,height])=>{
+                    const node=document.querySelector(selector);
+                    if(!node||node.classList.contains('minimized'))return false;
+                    const rect=node.getBoundingClientRect();
+                    return Math.abs(rect.width-width)<1&&Math.abs(rect.height-height)<1&&rect.left>=0&&rect.top>=0&&rect.right<=innerWidth+1&&rect.bottom<=innerHeight+1;
+                },[selector,width,height]);
+            }catch(error){
+                const actual=await page.evaluate(selector=>{
+                    const node=document.querySelector(selector);
+                    if(!node)return null;
+                    const rect=node.getBoundingClientRect();
+                    return {width:rect.width,height:rect.height,left:rect.left,top:rect.top,right:rect.right,bottom:rect.bottom,classes:node.className,display:getComputedStyle(node).display,vars:[...document.documentElement.style].filter(name=>name.includes('console')||name.includes('overlay-center')).map(name=>[name,document.documentElement.style.getPropertyValue(name)])};
+                },selector);
+                throw new Error(`${error.message} actual: ${JSON.stringify(actual)}`);
+            }
+        };
+        await page.evaluate(()=>fixture.controller.show());
+        await waitSize('.web-settings-modal',1080,704);
+        await page.setViewportSize({width:375,height:800});
+        await waitSize('.web-settings-modal',353,592);
+        await page.setViewportSize({width:1180,height:820});
+        await page.evaluate(()=>{
+            Object.defineProperty(navigator,'maxTouchPoints',{configurable:true,value:5});
+            window.dispatchEvent(new Event('resize'));
+        });
+        await waitSize('.web-settings-modal',991,640);
+        await page.evaluate(()=>fixture.proxyController.show());
+        await waitSize('.web-console-modal:not(.web-settings-modal)',991,640);
+        assert.equal(await page.evaluate(()=>document.documentElement.dataset.ivncOverlayAdaptive),'true');
+    }],
     ['toolbar actions show only the latest requested dialog from a cold iframe', async ({ page, url, calls }) => {
         await page.goto(url+'?cold=1'); await page.waitForFunction(()=>!!window.fixture);
         const previous = calls.length;
@@ -576,7 +614,7 @@ const cases = [
         await page.evaluate(()=>{
             fixture.originalViewport=window.visualViewport;fixture.layoutEvents=0;
             window.addEventListener('ivnc-overlay-layout',()=>fixture.layoutEvents++);
-            const visual=Object.assign(new EventTarget(),{height:360,offsetTop:10,scale:1});
+            const visual=Object.assign(new EventTarget(),{width:375,height:360,offsetLeft:0,offsetTop:10,scale:1});
             Object.defineProperty(window,'visualViewport',{configurable:true,value:visual});fixture.originalViewport.dispatchEvent(new Event('resize'));
         });
         const bounds=await page.locator('.web-settings-modal').boundingBox();
@@ -584,9 +622,17 @@ const cases = [
         await frame.locator('#pwd-ok').scrollIntoViewIfNeeded();
         const button=await frame.locator('#pwd-ok').boundingBox();
         assert(button.y>=10 && button.y+button.height<=370,JSON.stringify(button));
+        assert.equal(await page.evaluate(()=>fixture.layoutEvents),1,'visible resize should update overlay geometry when no terminal drag is active');
         await page.evaluate(()=>{Object.assign(visualViewport,{height:150,offsetTop:30,scale:2});fixture.originalViewport.dispatchEvent(new Event('scroll'))});
         assert.deepEqual(await page.locator('.web-settings-modal').boundingBox(),bounds);
-        assert.equal(await page.evaluate(()=>fixture.layoutEvents),0,'keyboard layout must not cancel terminal dragging');
+        assert.equal(await page.evaluate(()=>fixture.layoutEvents),1,'pinch zoom must not recalculate overlay geometry');
+        await page.evaluate(()=>{
+            const terminal=document.createElement('div');terminal.className='web-terminal-modal web-terminal-floating window-interacting';document.body.appendChild(terminal);
+            Object.assign(visualViewport,{height:320,offsetTop:10,scale:1});fixture.originalViewport.dispatchEvent(new Event('resize'));
+        });
+        assert.equal(await page.evaluate(()=>fixture.layoutEvents),1,'keyboard layout must not cancel terminal dragging');
+        await page.evaluate(()=>{document.querySelector('.window-interacting').remove();window.dispatchEvent(new Event('ivnc-floating-window-gesture-end'))});
+        assert.equal(await page.evaluate(()=>fixture.layoutEvents),2,'deferred keyboard layout applies after terminal dragging ends');
     }],
     ['disabled authentication hides account actions while preserving service controls', async ({ page, url, state }) => {
         state.enabled=false; await page.goto(url+'?console=0');
@@ -619,9 +665,9 @@ await test('settings actions',async t=>{
     const work=mkdtempSync(path.join(tmpdir(),'ivnc-settings-test-'));
     const server=await createServer({configFile:false,root,cacheDir:path.join(work,'vite'),logLevel:'error',optimizeDeps:{noDiscovery:true,include:[]},server:{host:'127.0.0.1',port:0,hmr:false},plugins:[{name:'settings-fixture',configureServer(s){s.middlewares.use((req,res,next)=>{
         const url=req.url.split('?')[0];
-        if(url==='/__settings'||url==='/console'||url==='/auth/login') {
+        if(url==='/__settings'||url==='/console'||url==='/auth/login'||url==='/proxy/') {
             res.setHeader('Content-Type','text/html; charset=utf-8');
-            return res.end(url==='/__settings'?fixture:url==='/console'?readFileSync(path.join(root,'console.html'),'utf8'):'<p>Sign in</p>');
+            return res.end(url==='/__settings'?fixture:url==='/console'?readFileSync(path.join(root,'console.html'),'utf8'):url==='/proxy/'?'<p>Proxy fixture</p>':'<p>Sign in</p>');
         }
         next();
     })}}]});

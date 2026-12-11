@@ -18,10 +18,24 @@ export function installOverlayGuard(updateLayout, updateSettingsViewport = () =>
     if (window.__ivncOverlayModalInputGuardInstalled) return;
     window.__ivncOverlayModalInputGuardInstalled = true;
     window.addEventListener('resize', updateLayout);
-    // Visual viewport events can arrive during a terminal drag. Updating only
-    // settings avoids dispatching a global layout event that ends that drag.
-    window.visualViewport?.addEventListener('resize', updateSettingsViewport);
+    let visualLayoutPending = false;
+    const terminalGestureActive = () => !!document.querySelector('.web-terminal-floating.window-interacting');
+    const applyVisualLayout = () => {
+        updateSettingsViewport();
+        if (terminalGestureActive()) { visualLayoutPending = true; return; }
+        visualLayoutPending = false;
+        updateLayout();
+    };
+    // Visual viewport events can arrive during a terminal drag. Defer only the
+    // global layout pass so the captured gesture is not cancelled mid-drag.
+    window.visualViewport?.addEventListener('resize', applyVisualLayout);
     window.visualViewport?.addEventListener('scroll', updateSettingsViewport);
+    window.addEventListener('ivnc-floating-window-gesture-end', () => {
+        if (!visualLayoutPending) return;
+        visualLayoutPending = false;
+        updateSettingsViewport();
+        updateLayout();
+    });
     const sync = source => controllers().forEach(controller => controller.syncChild?.(source));
     window.__ivncSyncConsoleDialogs = sync;
     window.addEventListener('message', event => {

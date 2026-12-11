@@ -26,6 +26,7 @@ npm --prefix web/ivnc run test:viewport
 npm --prefix web/ivnc run test:mobile-input
 npm --prefix web/ivnc run test:ime
 npm --prefix web/ivnc run test:settings
+npm --prefix web/ivnc run test:overlay-layout
 npm --prefix web/ivnc run test:scroll
 npm --prefix web/ivnc run test:app-sharing
 npm --prefix web/ivnc run test:chrome-preset

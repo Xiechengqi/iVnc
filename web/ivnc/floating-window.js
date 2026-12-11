@@ -2,18 +2,48 @@ const clamp = (value, low, high) => Math.max(low, Math.min(high, value));
 
 // Geometry uses viewport CSS coordinates for position and unscaled dimensions
 // for size. Browser DPR is already accounted for by clientX/clientY.
-export function createFloatingWindow({ modal, getScale, getBounds, getLimits, onResize, onInteraction }) {
+export function createFloatingWindow({ modal, getScale, getBounds, getLimits, getDefaultSize, onResize, onInteraction }) {
     const key = `ivnc.terminal.window.v1:${location.pathname}`;
-    const defaults = { width: 920, height: 560, x: .5, y: .5, pinned: false };
-    let state = { ...defaults }, gesture = null, frame = 0, rendered = null;
+    let state = null, gesture = null, frame = 0, rendered = null;
     const events = new AbortController();
     const listen = (target, type, handler, options = {}) => target.addEventListener(type, handler, { ...options, signal: events.signal });
+    function defaultSize() {
+        const fallback = { width: 920, height: 560 };
+        if (!getDefaultSize) return fallback;
+        const scale = getScale(), bounds = getBounds();
+        const size = getDefaultSize({
+            width: Math.max(1, bounds.right - bounds.left),
+            height: Math.max(1, bounds.bottom - bounds.top),
+            scale,
+        }) || {};
+        return {
+            width: Number.isFinite(size.width) && size.width > 0 ? size.width : fallback.width,
+            height: Number.isFinite(size.height) && size.height > 0 ? size.height : fallback.height,
+        };
+    }
+    function defaultGeometry() {
+        const size = defaultSize();
+        return { width: size.width, height: size.height, x: .5, y: .5, pinned: false, customSize: false, customPosition: false };
+    }
+    state = defaultGeometry();
     try {
         const stored = JSON.parse(sessionStorage.getItem(key));
         if (stored && ['width', 'height', 'x', 'y'].every(name => Number.isFinite(stored[name]))
             && stored.width >= 100 && stored.width <= 10000 && stored.height >= 80 && stored.height <= 10000
             && stored.x >= 0 && stored.x <= 1 && stored.y >= 0 && stored.y <= 1 && typeof stored.pinned === 'boolean') {
-            state = { width: stored.width, height: stored.height, x: stored.x, y: stored.y, pinned: stored.pinned };
+            const legacyDefaultSize = stored.width === 920 && stored.height === 560;
+            const customSize = typeof stored.customSize === 'boolean' ? stored.customSize : !legacyDefaultSize;
+            const customPosition = typeof stored.customPosition === 'boolean' ? stored.customPosition : stored.x !== .5 || stored.y !== .5;
+            const size = defaultSize();
+            state = {
+                width: customSize ? stored.width : size.width,
+                height: customSize ? stored.height : size.height,
+                x: customPosition ? stored.x : .5,
+                y: customPosition ? stored.y : .5,
+                pinned: stored.pinned,
+                customSize,
+                customPosition,
+            };
         }
     } catch (_) {}
     modal.dataset.terminalPinned = String(state.pinned);
@@ -57,11 +87,13 @@ export function createFloatingWindow({ modal, getScale, getBounds, getLimits, on
     function finish(rollback = false) {
         if (!stopGesture(rollback)) return;
         paint(); save(); onResize();
+        window.dispatchEvent(new Event('ivnc-floating-window-gesture-end'));
     }
     function resetGeometry() {
         stopGesture();
         if (frame) cancelAnimationFrame(frame);
-        state = { ...state, width: defaults.width, height: defaults.height, x: defaults.x, y: defaults.y };
+        const size = defaultSize();
+        state = { ...state, width: size.width, height: size.height, x: .5, y: .5, customSize: false, customPosition: false };
         paint(); save(); onResize();
     }
     listen(modal, 'pointerdown', event => {
@@ -83,8 +115,9 @@ export function createFloatingWindow({ modal, getScale, getBounds, getLimits, on
         const dx = event.clientX - gesture.x, dy = event.clientY - gesture.y;
         const start = gesture.rect, edge = gesture.edge;
         let { left, top, width, height } = start;
-        if (!edge) { left += dx; top += dy; }
+        if (!edge) { left += dx; top += dy; state.customPosition = true; }
         else {
+            state.customSize = true;
             if (edge.includes('e')) width = clamp(start.width + dx, minWidth, Math.min(maxWidth, bounds.right - left));
             if (edge.includes('w')) {
                 width = clamp(start.width - dx, minWidth, Math.min(maxWidth, left + start.width - bounds.left));
@@ -112,7 +145,15 @@ export function createFloatingWindow({ modal, getScale, getBounds, getLimits, on
     }, { capture: true });
     listen(window, 'blur', () => finish());
     listen(document, 'visibilitychange', () => { if (document.hidden) finish(); });
-    listen(window, 'ivnc-overlay-layout', () => { if (gesture) finish(); layout(); });
+    listen(window, 'ivnc-overlay-layout', () => {
+        if (gesture) finish();
+        if (!state.customSize) {
+            const size = defaultSize();
+            state.width = size.width;
+            state.height = size.height;
+        }
+        layout();
+    });
     paint();
     return {
         layout: () => { if (frame) cancelAnimationFrame(frame); paint(); },
