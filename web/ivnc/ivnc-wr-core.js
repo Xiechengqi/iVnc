@@ -40,6 +40,7 @@ import { createGestureNavigation } from "./gesture-navigation.mjs";
 import { createClipboard, writeLocalClipboardText } from "./clipboard.js";
 import { createClipboardUI } from "./clipboard-ui.js";
 import { createViewport, normalizeDisplayMode } from "./viewport.js";
+import { createVirtualKeyboard } from "./virtual-keyboard/virtual-keyboard.js";
 import { createToolbarVisibility } from "./toolbar-visibility.js";
 import { checkAuthentication } from "./auth-client.js";
 import { createFloatingWindow } from "./floating-window.js";
@@ -1991,6 +1992,8 @@ export default function webrtc() {
 	let gestureController = null;
 	let cleanupGestureEvents = () => {};
 	let viewportController = null;
+	let virtualKeyboard = null;
+	let lastVirtualTargetInput = null;
 	let taskbarVisibility = null;
 	let cleanupTaskbarEvents = () => {};
 	let displayMode = 'fit', displayModeButton = null;
@@ -3397,6 +3400,57 @@ export default function webrtc() {
             toolbarController.addTool(displayModeButton, true);
 
 
+            let mobileKeyboardMode = getStringParam('mobile_keyboard_mode', 'ivnc');
+            if (!['system', 'ivnc'].includes(mobileKeyboardMode)) mobileKeyboardMode = 'ivnc';
+            const touchUsesVirtualKeyboard = () => usesTouchKeyboard() && !window.__IVNC_EMBED__ && mobileKeyboardMode === 'ivnc';
+            const touchCaretActive = () => usesTouchKeyboard() && (!!input?.textInput.focused() || !!input?.virtualKeyboardActive?.());
+            const activeVirtualTarget = () => appStreams?.activeInput?.() || input;
+            function syncVirtualKeyboardCaret() {
+                const targetInput = touchUsesVirtualKeyboard() ? activeVirtualTarget() : input;
+                const active = usesTouchKeyboard() && (!!targetInput?.textInput.focused() || !!targetInput?.virtualKeyboardActive?.());
+                viewportController?.caret(targetInput?.textInput.remote?.cursor, targetInput?.displayState?.desktop, active);
+            }
+            function ensureVirtualKeyboard() {
+                if (!usesTouchKeyboard() || window.__IVNC_EMBED__) return null;
+                if (virtualKeyboard) return virtualKeyboard;
+                virtualKeyboard = createVirtualKeyboard({
+                    getTarget: activeVirtualTarget,
+                    surfaceOpacity: Math.max(45, Math.min(100, getIntParam('vkbd_opacity', 78))) / 100,
+                    initialSize: getStringParam('vkbd_size', 'compact'),
+                    onOpacityChange: value => setIntParam('vkbd_opacity', Math.round(value * 100)),
+                    onSizeChange: value => setStringParam('vkbd_size', value),
+                    onGeometryChange: element => {
+                        if (virtualKeyboard?.isOpen()) viewportController?.virtualOverlay(element);
+                    },
+                    onVisibilityChange: active => {
+                        input?.setVirtualKeyboardActive(active);
+                        appStreams?.setVirtualKeyboardActive(active);
+                        viewportController?.virtualOverlay(active ? virtualKeyboard.element : null);
+                        syncVirtualKeyboardCaret();
+                        syncImeButton();
+                    },
+                    onSystemKeyboardRequest: () => {
+                        setMobileKeyboardMode('system', true);
+                        virtualKeyboard?.close('system');
+                        if (!appStreams?.toggleIme(true)) input?.toggleImeMode(true);
+                        syncImeButton();
+                    },
+                });
+                return virtualKeyboard;
+            }
+            function setMobileKeyboardMode(mode, persist = false) {
+                if (!['system', 'ivnc'].includes(mode)) return;
+                mobileKeyboardMode = mode;
+                if (persist) setStringParam('mobile_keyboard_mode', mode);
+                if (!touchUsesVirtualKeyboard()) viewportController?.virtualOverlay(null);
+                syncImeButton();
+            }
+            function toggleTouchKeyboard(desired) {
+                if (touchUsesVirtualKeyboard()) return ensureVirtualKeyboard()?.toggle(desired);
+                if (appStreams?.toggleIme(desired)) return appStreams.imeState() ?? true;
+                return input?.toggleImeMode(desired);
+            }
+
 			// IME toggle button
 			let imeModeActive = !usesTouchKeyboard() && !window.__IVNC_EMBED__ && getBoolParam('ime_mode', false);
 			const imeSvg = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><text x="12" y="16" text-anchor="middle" font-size="11" fill="currentColor" stroke="none" font-weight="bold">中</text></svg>`;
@@ -3408,7 +3462,7 @@ export default function webrtc() {
 			setLiveTitle(imeBtn, usesTouchKeyboard() ? 'keyboardShow' : (imeModeActive ? 'imeOff' : 'imeOn'));
             const syncImeButton = () => {
                 imeBtn.disabled = !!appStreams?.isPreviewing();
-                const active = usesTouchKeyboard() ? (appStreams?.imeState() ?? !!input?.textInput.focused()) : imeModeActive;
+                const active = usesTouchKeyboard() ? (touchUsesVirtualKeyboard() ? !!virtualKeyboard?.isOpen() : (appStreams?.imeState() ?? !!input?.textInput.focused())) : imeModeActive;
                 imeBtn.classList.toggle('active', active);
                 setLiveTitle(imeBtn, usesTouchKeyboard() ? (active ? 'keyboardHide' : 'keyboardShow') : (active ? 'imeOff' : 'imeOn'));
                 imeBtn.setAttribute('aria-label', imeBtn.title);
@@ -3428,19 +3482,33 @@ export default function webrtc() {
             };
             // Remember intent before native button focus blurs the editor.
             // Cancelling pointerdown suppresses Safari's subsequent touch click.
-            let keyboardWasActive;
+            let keyboardWasActive, keyboardModeTimer = 0, keyboardModeToggled = false;
+            const clearKeyboardModeTimer = () => { clearTimeout(keyboardModeTimer); keyboardModeTimer = 0; };
             imeBtn.addEventListener('pointerdown', () => {
-                keyboardWasActive = usesTouchKeyboard() ? (appStreams?.imeState() ?? !!input?.textInput.focused()) : imeModeActive;
+                keyboardModeToggled = false;
+                keyboardWasActive = usesTouchKeyboard() ? (touchUsesVirtualKeyboard() ? !!virtualKeyboard?.isOpen() : (appStreams?.imeState() ?? !!input?.textInput.focused())) : imeModeActive;
+                if (!usesTouchKeyboard()) return;
+                clearKeyboardModeTimer();
+                keyboardModeTimer = setTimeout(() => {
+                    keyboardModeToggled = true;
+                    if (touchUsesVirtualKeyboard()) virtualKeyboard?.close('mode');
+                    else if (!appStreams?.toggleIme(false)) input?.toggleImeMode(false);
+                    setMobileKeyboardMode(touchUsesVirtualKeyboard() ? 'system' : 'ivnc', true);
+                    toggleTouchKeyboard(true);
+                }, 650);
             });
-            imeBtn.addEventListener('pointercancel', () => { keyboardWasActive = undefined; });
+            imeBtn.addEventListener('pointerup', clearKeyboardModeTimer);
+            imeBtn.addEventListener('pointerleave', clearKeyboardModeTimer);
+            imeBtn.addEventListener('contextmenu', event => event.preventDefault());
+            imeBtn.addEventListener('pointercancel', () => { clearKeyboardModeTimer(); keyboardWasActive = undefined; });
             imeBtn.addEventListener('keydown', () => { keyboardWasActive = undefined; });
             imeBtn.addEventListener('click', e => {
                 e.stopPropagation();
+                if (keyboardModeToggled) { keyboardModeToggled = false; keyboardWasActive = undefined; return; }
                 const desired = keyboardWasActive === undefined ? undefined : !keyboardWasActive;
                 keyboardWasActive = undefined;
                 if (!usesTouchKeyboard()) { setImePreference(desired ?? !imeModeActive, true, true); return; }
-                if (appStreams?.toggleIme(desired)) return;
-                input?.toggleImeMode(desired);
+                toggleTouchKeyboard(desired);
                 syncImeButton();
             });
             syncImeButton();
@@ -3580,8 +3648,14 @@ export default function webrtc() {
                     imeMode: () => usesTouchKeyboard() ? null : imeModeActive,
                     onImePreference: enabled => setImePreference(enabled, true),
                     onImeError: reportTextInputError,
+                    onTextInputState: () => { virtualKeyboard?.refreshContext(); syncVirtualKeyboardCaret(); },
 					onFrameReady: doc => doc?.documentElement?.classList.toggle('ivnc-gesture-navigation', !!gestureController?.enabled()),
 					onChange: () => {
+						const currentVirtualTarget = appStreams?.activeInput?.() || input;
+						if (currentVirtualTarget !== lastVirtualTargetInput) {
+							lastVirtualTargetInput = currentVirtualTarget;
+							virtualKeyboard?.cancelComposition();
+						}
 						renderTaskbar();
 						syncImeButton();
 						const previewing = !!appStreams?.isPreviewing();
@@ -3667,7 +3741,10 @@ export default function webrtc() {
 				webrtc.setAudioMuted(true);
 			}
             window.__ivncWebRTC = webrtc;
+            window.addEventListener('ivnc-overlay-interaction', () => virtualKeyboard?.close('overlay'));
+            document.addEventListener('visibilitychange', () => { if (document.hidden) virtualKeyboard?.close('hidden'); });
             window.addEventListener('ivnc-auth-ended', () => {
+                virtualKeyboard?.destroy(); virtualKeyboard = null;
                 clipboardController?.cancel();
                 gestureController?.reset();
                 input?.setViewActive(false);
@@ -3715,6 +3792,9 @@ export default function webrtc() {
 						webrtc.unmuteAudio();
 					} else if (message.type === 'ivnc-upload' && Array.isArray(message.files)) {
 						if (open && !embeddedPreview) uploadFiles(message.files);
+					} else if (message.type === 'ivnc-virtual-keyboard-state' && typeof message.active === 'boolean') {
+                        input?.setVirtualKeyboardActive(message.active);
+                        viewportController?.caret(input?.textInput.remote?.cursor, input?.displayState?.desktop, touchCaretActive());
 					} else if (message.type === 'ivnc-ime-mode' && typeof message.enabled === 'boolean'
                         && message.view === window.location.pathname) {
                         setImePreference(message.enabled);
@@ -3741,6 +3821,8 @@ export default function webrtc() {
                 else reportTextInputError(reason);
             };
             if (!usesTouchKeyboard()) input.setImeMode(imeModeActive, false);
+            if (usesTouchKeyboard() && !window.__IVNC_EMBED__) ensureVirtualKeyboard();
+            lastVirtualTargetInput = activeVirtualTarget();
 			input.setViewActive(window.__ivncViewActive !== false && !appStreams?.coversDesktop());
 			input.gestureNavigation = () => {
 				if (!window.__IVNC_EMBED__) return gestureController;
@@ -3901,7 +3983,8 @@ export default function webrtc() {
 
             input.onimetoggle = active => {
                 syncImeButton();
-                viewportController?.caret(input.textInput.remote?.cursor, input.displayState?.desktop, usesTouchKeyboard() && active);
+                if (touchUsesVirtualKeyboard()) syncVirtualKeyboardCaret();
+                else viewportController?.caret(input.textInput.remote?.cursor, input.displayState?.desktop, touchCaretActive());
                 postToParent({ type: 'ivnc-ime-state', active });
             };
 
@@ -3996,7 +4079,10 @@ export default function webrtc() {
 
             webrtc.ontextinputstate = state => {
                 input?.setTextInputState(state);
-                viewportController?.caret(state?.cursor, input?.displayState?.desktop, usesTouchKeyboard() && !!input?.textInput.focused());
+                if (touchUsesVirtualKeyboard()) syncVirtualKeyboardCaret();
+                else viewportController?.caret(state?.cursor, input?.displayState?.desktop, touchCaretActive());
+                if (window.__IVNC_EMBED__) postToParent({ type: 'ivnc-text-input-state', state });
+                else virtualKeyboard?.refreshContext();
             };
             webrtc.ontextinputresult = data => input?.textInputResult(data);
             webrtc.oninputcapabilities = data => input?.setInputCapabilities(data);

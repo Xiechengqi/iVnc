@@ -1,9 +1,49 @@
 import { defineConfig } from 'vite';
-import { copyFileSync, cpSync } from 'node:fs';
+import { copyFileSync, cpSync, createReadStream, existsSync, statSync } from 'node:fs';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import envCompatible from 'vite-plugin-env-compatible';
 import { ViteMinifyPlugin } from 'vite-plugin-minify';
 import ViteRestart from 'vite-plugin-restart'
+
+
+function rimeAssets() {
+  const root = fileURLToPath(new URL('.', import.meta.url));
+  const data = path.join(root, 'node_modules/@zh-keyboard/pinyin/data');
+  const types = new Map([
+    ['.js', 'text/javascript; charset=utf-8'],
+    ['.wasm', 'application/wasm'],
+    ['.yaml', 'text/yaml; charset=utf-8'],
+    ['.txt', 'text/plain; charset=utf-8'],
+  ]);
+  const safeFile = (url) => {
+    try {
+      const pathname = decodeURIComponent(new URL(url, 'http://ivnc.local').pathname);
+      if (!pathname.startsWith('/rime/')) return null;
+      const relative = pathname.slice('/rime/'.length);
+      const file = path.normalize(path.join(data, relative));
+      const contained = !path.relative(data, file).startsWith('..') && !path.isAbsolute(path.relative(data, file));
+      if (!contained || !existsSync(file) || !statSync(file).isFile()) return null;
+      return file;
+    } catch (_) { return null; }
+  };
+  return {
+    name: 'ivnc-rime-assets',
+    configureServer(server) {
+      server.middlewares.use((req, res, next) => {
+        if (!req.url?.startsWith('/rime/')) return next();
+        const file = safeFile(req.url);
+        if (!file) { res.statusCode = 404; return res.end('Not found'); }
+        res.setHeader('Content-Type', types.get(path.extname(file)) || 'application/octet-stream');
+        res.setHeader('Cache-Control', 'public, max-age=3600');
+        createReadStream(file).pipe(res);
+      });
+    },
+    closeBundle() {
+      cpSync(data, path.join(root, 'dist/rime'), { recursive: true });
+    },
+  };
+}
 
 export default defineConfig({
   base: '',
@@ -12,6 +52,7 @@ export default defineConfig({
     allowedHosts: true,
   },
   plugins: [
+    rimeAssets(),
     { name: 'ivnc-public-shell', closeBundle() {
       const root = fileURLToPath(new URL('.', import.meta.url));
       copyFileSync(root + 'sw.js', root + 'dist/sw.js');

@@ -1189,6 +1189,7 @@ export class Input {
         this.isComposing = false;
         this.compositionString = "";
         this._imeModeActive = false;
+        this._virtualKeyboardActive = false;
         this._viewActive = window.__ivncViewActive !== false;
         this.textInput = new TextInput({
             canInput: () => this.inputAttached && this._viewActive && !document.hidden && document.hasFocus()
@@ -1306,6 +1307,40 @@ export class Input {
 
     setTextInputState(state) { this.textInput.remoteState(state); }
     textInputResult(data) { this.textCommits.result(data); }
+
+    virtualKeyboardActive() { return this._virtualKeyboardActive; }
+    setVirtualKeyboardActive(active) {
+        active = !!active;
+        if (this._virtualKeyboardActive === active) return;
+        this._virtualKeyboardActive = active;
+        if (!active) this.resetKeyboard();
+        this.onvirtualkeyboardstate?.(active);
+    }
+    virtualInputContext() {
+        return {
+            active: this._viewActive && !document.hidden,
+            attached: this.inputAttached,
+            remote: this.textInput.remote,
+            focus: this.textInput.remote?.focus || null,
+            purpose: this.textInput.remote?.purpose || 0,
+            enabled: this.textInput.remote?.enabled !== false,
+        };
+    }
+    virtualCommitText(text) {
+        if (!this._viewActive || !this.inputAttached || typeof text !== 'string' || !text) return false;
+        this._sendCommittedText(text);
+        return true;
+    }
+    virtualKeyEvent(keysym, code, down) {
+        if (!this._viewActive || !this.inputAttached || !Number.isFinite(keysym)) return false;
+        this._sendKeyEvent(keysym, `Virtual${code || keysym}`, !!down);
+        return true;
+    }
+    virtualKeyPress(keysym, code) {
+        if (!this.virtualKeyEvent(keysym, code, true)) return false;
+        this.virtualKeyEvent(keysym, code, false);
+        return true;
+    }
 
     _sendCommittedText(text) {
         // Legacy editors that do not enable text-input-v3 can still receive
@@ -2713,6 +2748,7 @@ export class Input {
 
     _localChrome(target) {
         return this._targetHasClass(target, 'taskbar')
+            || this._targetHasClass(target, 'ivnc-virtual-keyboard')
             || this._targetHasClass(target, 'toolbar-assist')
             || this._targetHasClass(target, 'toolbar-more-menu');
     }

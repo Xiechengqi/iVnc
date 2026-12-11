@@ -8,7 +8,7 @@ export function normalizeDisplayMode(value) {
 export function createViewport({ root, container, video, overlay, toolbar, isPinned, isToolbarReserved = isPinned, embedded, onChange }) {
     let disposed = false, frame = 0, mode = 'fit', previousSize = '', pixelRatioQuery;
     let occlusion = { top: 0, inset: 0, left: 0, right: 0 };
-    let caretRect = null, caretDesktop = null, caretActive = false, appliedShift = 0;
+    let caretRect = null, caretDesktop = null, caretActive = false, appliedShift = 0, virtualOverlayElement = null;
     const set = (element, property, value) => {
         if (element.style[property] !== value) element.style[property] = value;
     };
@@ -51,6 +51,19 @@ export function createViewport({ root, container, video, overlay, toolbar, isPin
         const reserved = reservesToolbar ? Math.min(height, toolbar.getBoundingClientRect().height) : 0;
         root.style.setProperty('--ivnc-toolbar-height', `${reserved}px`);
         const width = container.clientWidth, areaHeight = container.clientHeight;
+        let virtualInset = 0;
+        if (virtualOverlayElement?.isConnected && !virtualOverlayElement.hidden) {
+            const keybox = virtualOverlayElement.getBoundingClientRect();
+            const box = video.getBoundingClientRect();
+            const areaBox = container.getBoundingClientRect();
+            const baseVideoTop = box.top + appliedShift, baseVideoBottom = box.bottom + appliedShift;
+            const overlap = Math.max(0, Math.min(baseVideoBottom, keybox.bottom) - Math.max(baseVideoTop, keybox.top));
+            if (overlap > 0) {
+                const relativeTop = keybox.top - (areaBox.top + appliedShift);
+                virtualInset = Math.max(0, Math.min(areaHeight, areaHeight - relativeTop));
+            }
+        }
+        const effectiveInset = Math.max(inset, virtualInset);
         let left = 0, videoTop = 0, videoWidth = width, videoHeight = areaHeight;
         const frameWidth = video.videoWidth || Math.max(1, width), frameHeight = video.videoHeight || Math.max(1, areaHeight);
         const scale = Math.min(width / frameWidth, areaHeight / frameHeight);
@@ -60,7 +73,7 @@ export function createViewport({ root, container, video, overlay, toolbar, isPin
             left = (width - videoWidth) / 2; videoTop = (areaHeight - videoHeight) / 2;
         }
         const presentedHeight = mode === 'fill' ? areaHeight : videoHeight;
-        const shift = caretShift(videoTop, presentedHeight, areaHeight, inset, reserved);
+        const shift = caretShift(videoTop, presentedHeight, areaHeight, effectiveInset, reserved);
         if (shift !== appliedShift) {
             set(container, 'transition', window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'none' : 'transform .18s ease');
             appliedShift = shift;
@@ -124,6 +137,10 @@ export function createViewport({ root, container, video, overlay, toolbar, isPin
             caretRect = Array.isArray(rect) && rect.length >= 4 ? rect : null;
             caretDesktop = desktop?.width > 0 && desktop?.height > 0 ? desktop : null;
             caretActive = !!active;
+            schedule();
+        },
+        virtualOverlay(element = null) {
+            virtualOverlayElement = element?.isConnected ? element : null;
             schedule();
         },
         mode(value) {

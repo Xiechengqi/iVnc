@@ -33,12 +33,13 @@ const closeView = (url) => fetch(`${url}close`, { method: 'POST', keepalive: tru
 const fromConsole = (source) => Array.from(document.querySelectorAll('iframe.web-console-frame'))
 	.some((frame) => frame.contentWindow === source);
 
-export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady = () => {}, displayMode = () => 'fit', imeMode = () => null, onImePreference = () => {}, onImeError = () => {} }) {
+export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady = () => {}, displayMode = () => 'fit', imeMode = () => null, onImePreference = () => {}, onImeError = () => {}, onTextInputState = () => {} }) {
 	const streams = new Map();
 	let order = [];
 	let activeId = null;
 	let previews = [];
 	let beforePreview = null;
+	let virtualKeyboardActive = false;
 	const placeholders = new Map();
 	let pendingSelect = null;
 	let disposed = false;
@@ -192,6 +193,7 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 	function sync(s) {
 		syncPresentation(s, true);
 		sendImeMode(s);
+		post(s, { type: 'ivnc-virtual-keyboard-state', active: virtualKeyboardActive });
 		// unlocked: the user has activated this tab, so audio may play.
 		if (s.unlocked) post(s, { type: 'ivnc-unmute' });
 		if (s.id === activeId && s.state !== 'ended') focusFrame(s);
@@ -533,6 +535,9 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
             case 'ivnc-ime-error':
                 if (message.view === s.url && s.id === activeId && typeof message.reason === 'string') onImeError(message.reason);
                 break;
+            case 'ivnc-text-input-state':
+                if (message.view === s.url && s.id === activeId) onTextInputState(message.state, s);
+                break;
 			case 'ivnc-edge-hover':
 				if (s.id === activeId) onEdgeHover();
 				break;
@@ -584,6 +589,13 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 		isPreviewing: () => previews.length > 0,
 		isActiveFrame: (frame) => !!activeId && streams.get(activeId)?.frame?.contentWindow === frame,
 		frames: () => Array.from(streams.values()).map(s => s.frame).filter(Boolean),
+		activeInput() {
+			try { return active()?.frame?.contentWindow?.__ivncInput || null; } catch (_) { return null; }
+		},
+		setVirtualKeyboardActive(active) {
+			virtualKeyboardActive = !!active;
+			for (const s of streams.values()) post(s, { type: 'ivnc-virtual-keyboard-state', active: virtualKeyboardActive });
+		},
 		// null when the main desktop has the keyboard.
 		imeState: () => active()?.ime ?? null,
 		toggleIme(desired) {
