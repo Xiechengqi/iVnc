@@ -136,29 +136,29 @@ Browser (RTCDataChannel)
 媒体上行流 (浏览器麦克风/摄像头 → 远程应用):
 ══════════════════════════════════════════
 
-Browser getUserMedia → sendonly transceiver (replaceTrack 免重协商)
+顶层 getUserMedia → 来源授权 → sendonly transceiver (replaceTrack)
       │
       ▼ SRTP（复用下行同一 ICE-TCP 连接）
 ┌─────────────┐
 │ RtcSession  │ str0m rtp_mode Event::RtpPacket（负载 + 解析头部）
-│ Drive Loop  │ MediaAdded.direction 区分上行/下行 m-line
+│ Drive Loop  │ 按 SDP 方向、MID 和本段 PT 区分收发
 └──────┬──────┘
        │
        ▼ 按 MID + payload type 分发
 ┌─────────────┐
-│ UplinkSession│ rtp.rs 重组完整 RTP 包 → appsrc push
-│ (uplink/)   │ leaky queue 解耦，2.5s 空闲自动拆除管线
+│ UplinkSession│ 来源授权与互斥 → 有界入队 → 独立解码线程
+│ (uplink/)   │ 写入确认和释放应答，断开或超时回收
 └──────┬──────┘
        │
        ▼ GStreamer depay/decode
-  音频: rtpopusdepay → opusdec → pulsesink device=ivnc_mic
-  视频: rtpvp8depay → vp8dec → videorate → v4l2sink /dev/videoN
+  音频  rtpjitterbuffer → rtpopusdepay → opusdec → ivnc_mic → ivnc_input
+  视频  VP8/H.264 解码 → 缩放与固定帧率 → v4l2sink /dev/videoN
        │
        ▼
   远程应用枚举到普通麦克风/摄像头设备
 
-采集路由在客户端完成：仅活跃应用 iframe 被指令采集，切换即转移，
-断开或关闭即释放。远程应用 gateway 的 SRTP 透传天然覆盖上行方向。
+顶层页面持有采集轨道，嵌入视图提供发送器。合看、撤权和跨远程目标时停止。
+来源网关根据已认证会话标记远程请求，终止 WebRTC 的进程执行接收策略。
 部署要求与隐私模型见 [媒体上行](MEDIA_UPLINK.md)。
 
 
@@ -304,10 +304,11 @@ iVnc/
 │   │   └── runtime.rs         # PulseAudio 捕获 + Opus 编码
 │   │
 │   ├── uplink/                # 客户端媒体上行（麦克风/摄像头）
-│   │   ├── mod.rs             # UplinkSession：MID/PT 分发、管线生命周期、空闲回收
+│   │   ├── mod.rs             # 会话授权、MID/PT 分发、写入仲裁
+│   │   ├── ingest.rs          # 有界队列、独立线程、退避与回收
 │   │   ├── pipeline.rs        # appsrc → depay → decode → pulsesink/v4l2sink
 │   │   ├── rtp.rs             # RTP 头部重组（str0m 负载 → 完整 RTP 包）
-│   │   └── devices.rs         # ivnc_mic 虚拟声卡、v4l2loopback 设备发现/加载
+│   │   └── devices.rs         # 虚拟输入、摄像头节点验证、分配与挂载隔离
 │   │
 │   ├── input.rs               # InputEvent 枚举、InputEventData 结构
 │   ├── clipboard.rs           # ClipboardReceiver（DataChannel 剪贴板处理）

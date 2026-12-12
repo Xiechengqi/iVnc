@@ -25,7 +25,7 @@
  *   limitations under the License.
  */
 
-import { WebRTCDemo } from "./lib/webrtc.js?v=27";
+import { WebRTCDemo } from "./lib/webrtc.js?v=28";
 import { WebRTCDemoSignaling } from "./lib/signaling.js?v=1";
 import { stringToBase64 } from "./lib/util.js?v=1";
 import { Input } from "./lib/input2.js?v=23";
@@ -69,14 +69,19 @@ const MAIN_I18N = {
 		imeOff: '关闭中文输入 (Ctrl+Shift+Space)',
 		keyboardShow: '显示键盘',
 		keyboardHide: '收起键盘',
+		captureDesktop: '主桌面', captureApp: '当前应用', captureNone: '请选择单个接收目标',
+		captureStop: '停止共享', captureMic: '麦克风', captureVideo: '摄像头', captureRemote: '远程应用',
+		captureFollow: '手动切换本机视图时共享会跟随', captureContext: '需要 HTTPS 或 localhost 和浏览器设备支持',
+		captureReason: state => ({
+			starting: '正在申请权限', switching: '正在切换', sending: '等待设备写入', on: '已写入', stopping: '正在释放',
+			busy: '设备正被其他连接使用', device: '找不到可用设备', ended: '设备已断开', unavailable: '此连接不支持上行',
+			timeout: '设备响应超时', connection: '连接已断开', sender: '发送失败', denied: '权限被拒绝',
+			policy: '来源已禁用', plugin: '缺少解码组件', decode: '解码失败', write: '设备写入失败',
+		})[state] || '共享失败，请重试',
 		micOn: '关闭麦克风',
-		micOff: '开启麦克风（传入远程应用）',
-		micDenied: '麦克风权限被拒绝',
-		micUnavailable: '麦克风不可用（需要 HTTPS 或设备支持）',
+		micOff: '开启麦克风',
 		cameraOn: '关闭摄像头',
-		cameraOff: '开启摄像头（传入远程应用）',
-		cameraDenied: '摄像头权限被拒绝',
-		cameraUnavailable: '摄像头不可用（需要 HTTPS 或设备支持）',
+		cameraOff: '开启摄像头',
 		uploadFile: '上传文件到桌面',
 		proxyTooltip: '代理',
 		terminalTooltip: '终端',
@@ -157,14 +162,19 @@ const MAIN_I18N = {
 		imeOff: 'Disable Chinese IME (Ctrl+Shift+Space)',
 		keyboardShow: 'Show keyboard',
 		keyboardHide: 'Hide keyboard',
+		captureDesktop: 'Desktop', captureApp: 'Current application', captureNone: 'Select one receiver',
+		captureStop: 'Stop sharing', captureMic: 'Microphone', captureVideo: 'Camera', captureRemote: 'Remote app',
+		captureFollow: 'Sharing follows manual switches between local views', captureContext: 'Requires browser device support and HTTPS or localhost',
+		captureReason: state => ({
+			starting: 'Requesting permission', switching: 'Switching', sending: 'Waiting for device', on: 'Writing to device', stopping: 'Releasing',
+			busy: 'Device in use by another connection', device: 'No device available', ended: 'Device disconnected', unavailable: 'Input unavailable for this connection',
+			timeout: 'Device timed out', connection: 'Disconnected', sender: 'Sender failed', denied: 'Permission denied',
+			policy: 'Disabled at source', plugin: 'Missing decoder', decode: 'Decode failed', write: 'Device write failed',
+		})[state] || 'Sharing failed, try again',
 		micOn: 'Mute microphone',
-		micOff: 'Share microphone with remote apps',
-		micDenied: 'Microphone permission denied',
-		micUnavailable: 'Microphone unavailable (HTTPS or device support required)',
+		micOff: 'Share microphone',
 		cameraOn: 'Turn camera off',
-		cameraOff: 'Share camera with remote apps',
-		cameraDenied: 'Camera permission denied',
-		cameraUnavailable: 'Camera unavailable (HTTPS or device support required)',
+		cameraOff: 'Share camera',
 		uploadFile: 'Upload file to desktop',
 		proxyTooltip: 'Proxy',
 		terminalTooltip: 'Terminal',
@@ -775,6 +785,11 @@ function InitUI() {
 	.web-terminal-pin[aria-pressed="true"]:hover,
 	.web-terminal-pin[aria-pressed="true"]:focus-visible { color: #c4deff; background: #355d8e; }
 	.web-terminal-pin[aria-pressed="true"]:active { color: #c4deff; background: #244268; }
+	#capture-notice { position: fixed; z-index: 10005; top: max(8px, env(safe-area-inset-top)); left: 50%; transform: translateX(-50%);
+		max-width: 92vw; width: max-content; padding: 6px 8px 6px 12px; color: #fff; background: #522024; border: 1px solid #bd636a;
+		border-radius: 10px; font: 13px/1.5 system-ui,sans-serif; box-shadow: 0 2px 12px #0004; overflow-wrap: anywhere; }
+	#capture-notice button { margin-left: 10px; border: 0; border-radius: 6px; padding: 5px 9px; color: #42171b; background: white; cursor: pointer; }
+	#mic-toggle:disabled, #camera-toggle:disabled { opacity: .45; cursor: default; }
 	#mic-toggle[aria-pressed="true"], #camera-toggle[aria-pressed="true"] { color: #ffd0d0; background: #5e2020; }
 	#mic-toggle[aria-pressed="true"]:hover, #camera-toggle[aria-pressed="true"]:hover { background: #702828; }
 	#mic-toggle.capture-error, #camera-toggle.capture-error { color: #ffb347; }
@@ -2043,8 +2058,7 @@ export default function webrtc() {
 	var audioElement = null;
 	let appStreams = null;
 	let mediaCapture = null;
-	const captureWanted = { audio: false, video: false };
-	const captureReported = { audio: 'off', video: 'off' };
+	let cleanupCapture = () => {};
 	let syncCaptureButtons = () => {};
 	let toolbarController = null;
 	let gestureController = null;
@@ -3647,37 +3661,21 @@ export default function webrtc() {
 			});
 			toolbarController.addTool(uploadBtn, true);
 
-			// Browser microphone/camera capture routed into remote applications.
-			// Capture follows the active target: the active application stream
-			// when one is active, the desktop session itself otherwise.
-			function captureTargetIsApp() {
-				return !!appStreams?.activeId() && !appStreams?.isPreviewing();
+			function captureTarget() {
+				if (document.hidden || window.__IVNC_EMBED__) return null;
+				if (appStreams?.coversDesktop()) return appStreams.captureTarget();
+				return { key: window, name: window.__IVNC_UPLINK__?.application || tt(window.__IVNC_APP_VIEW__ ? 'captureApp' : 'captureDesktop'),
+					remote: !!window.__IVNC_UPLINK__?.remote,
+					transport: webrtc?._send_channel?.readyState === 'open' ? webrtc.uplink : null };
 			}
-			function routeMediaCapture() {
-				if (window.__IVNC_EMBED__) return;
-				const none = { audio: false, video: false };
-				const toApp = captureTargetIsApp();
-				appStreams?.setCaptureWanted(toApp ? captureWanted : none);
-				mediaCapture?.setWanted(toApp ? none : { audio: captureWanted.audio, video: captureWanted.video });
-			}
-			const prewarmed = { audio: false, video: false };
-			async function prewarmPermission(kind) {
-				if (prewarmed[kind] || !mediaCaptureAvailable()) return;
-				prewarmed[kind] = true;
-				try {
-					// Inside the toolbar click's user activation this is what
-					// shows the permission prompt in the top-level document.
-					// Once granted for the origin, embedded same-origin views
-					// capture without prompting or needing their own gesture.
-					const stream = await navigator.mediaDevices.getUserMedia(kind === 'audio' ? { audio: true } : { video: true });
-					for (const track of stream.getTracks()) track.stop();
-				} catch (_) { /* Undecided/denied: the capture target reports its own state. */ }
-			}
-			async function toggleCapture(kind) {
-				captureWanted[kind] = !captureWanted[kind];
-				if (captureWanted[kind]) await prewarmPermission(kind);
-				routeMediaCapture();
+			function routeMediaCapture(explicit = false) {
+				if (!mediaCapture) return;
+				mediaCapture.route(captureTarget(), explicit);
 				syncCaptureButtons();
+			}
+			function toggleCapture(kind) {
+				routeMediaCapture();
+				mediaCapture?.toggle(kind);
 			}
 
 			if (!window.__IVNC_EMBED__) {
@@ -3693,28 +3691,64 @@ export default function webrtc() {
 				camBtn.id = 'camera-toggle';
 				camBtn.className = 'taskbar-pin';
 				camBtn.innerHTML = cameraSvg;
+				// Always reachable when the taskbar auto-hides or moves to overflow.
+				const notice = document.createElement('div');
+				notice.id = 'capture-notice';
+				notice.hidden = true;
+				const label = document.createElement('span');
+				label.setAttribute('role', 'status');
+				const stop = document.createElement('button');
+				stop.type = 'button';
+				stop.onclick = () => mediaCapture?.stopAll();
+				notice.append(label, stop);
+				document.body.append(notice);
 				syncCaptureButtons = () => {
-					for (const [kind, btn, keys] of [
-						['audio', micBtn, { on: 'micOn', off: 'micOff', denied: 'micDenied', unavailable: 'micUnavailable' }],
-						['video', camBtn, { on: 'cameraOn', off: 'cameraOff', denied: 'cameraDenied', unavailable: 'cameraUnavailable' }],
+					const target = captureTarget();
+					const name = target ? (target.remote ? tt('captureRemote') + ' · ' : '') + target.name : tt('captureNone');
+					const messages = [];
+					for (const [kind, btn, prefix, key] of [
+						['audio', micBtn, 'mic', 'captureMic'], ['video', camBtn, 'camera', 'captureVideo'],
 					]) {
-						const state = captureReported[kind];
-						const wanted = captureWanted[kind];
-						const failed = state === 'denied' || state === 'unavailable' || state === 'error';
-						const active = wanted && !failed && state === 'on';
-						btn.classList.toggle('active', active);
-						btn.classList.toggle('capture-error', wanted && failed);
-						btn.setAttribute('aria-pressed', String(wanted));
-						const key = state === 'denied' ? keys.denied : (state === 'unavailable' ? keys.unavailable : (wanted ? keys.on : keys.off));
-						setLiveTitle(btn, key);
+						const state = mediaCapture?.state(kind) || 'off';
+						const active = mediaCapture?.active(kind);
+						const allowed = mediaCaptureAvailable() && target?.transport?.available(kind);
+						const failed = !active && state !== 'off' && state !== 'stopping';
+						btn.disabled = !active && !allowed;
+						btn.classList.toggle('active', state === 'on');
+						btn.classList.toggle('capture-error', failed);
+						btn.setAttribute('aria-pressed', String(state === 'on'));
+						btn.dataset.state = state;
+						const action = tt(prefix + (active ? 'On' : 'Off'));
+						const reason = !allowed && !active ? target?.transport?.reason(kind) || 'unavailable' : state;
+						const detail = !mediaCaptureAvailable() ? tt('captureContext')
+							: reason !== 'off' ? tt('captureReason', reason) : '';
+						const follows = allowed && !target.remote && !window.__IVNC_APP_VIEW__;
+						btn.title = [action, name, detail, follows ? tt('captureFollow') : ''].filter(Boolean).join(' · ');
 						btn.setAttribute('aria-label', btn.title);
+						if (active || failed) messages.push(tt(key) + ' ' + tt('captureReason', state));
 					}
+					notice.hidden = messages.length === 0;
+					label.textContent = [name, ...messages].join(' · ');
+					stop.textContent = tt('captureStop');
+					if (!mediaCapture?.active('audio') && !mediaCapture?.active('video')) stop.textContent = '×';
 				};
 				micBtn.addEventListener('click', (e) => { e.stopPropagation(); toggleCapture('audio'); });
 				camBtn.addEventListener('click', (e) => { e.stopPropagation(); toggleCapture('video'); });
-				if (!mediaCaptureAvailable()) {
-					captureReported.audio = captureReported.video = 'unavailable';
-				}
+				mediaCapture = createMediaCapture({ onState: syncCaptureButtons });
+				window.__ivncMediaCapture = mediaCapture;
+				const hide = () => mediaCapture?.stopAll();
+				const translate = onLangChange(syncCaptureButtons);
+				document.addEventListener('visibilitychange', routeVisibility);
+				function routeVisibility() { routeMediaCapture(); }
+				window.addEventListener('pagehide', hide);
+				cleanupCapture = () => {
+					translate();
+					document.removeEventListener('visibilitychange', routeVisibility);
+					window.removeEventListener('pagehide', hide);
+					mediaCapture?.destroy();
+					mediaCapture = window.__ivncMediaCapture = null;
+					notice.remove();
+				};
 				syncCaptureButtons();
 				toolbarController.addTool(micBtn, true);
 				toolbarController.addTool(camBtn, true);
@@ -3833,7 +3867,7 @@ export default function webrtc() {
                     onImeError: reportTextInputError,
                     onTextInputState: () => { virtualKeyboard?.refreshContext(); syncVirtualKeyboardCaret(); },
                     onScreenDoubleTap: () => { if (touchUsesVirtualKeyboard() && !virtualKeyboard?.isOpen()) ensureVirtualKeyboard()?.open(); },
-					onCaptureState: (kind, state) => { captureReported[kind] = state; syncCaptureButtons(); },
+					onCaptureTarget: routeMediaCapture,
 					onFrameReady: doc => doc?.documentElement?.classList.toggle('ivnc-gesture-navigation', !!gestureController?.enabled()),
 					onChange: () => {
 						const currentVirtualTarget = appStreams?.activeInput?.() || input;
@@ -3928,23 +3962,12 @@ export default function webrtc() {
 			}
             window.__ivncWebRTC = webrtc;
 
-			// Browser microphone/camera uplink. Every client document owns one
-			// controller; the parent toolbar decides which document may capture.
-			mediaCapture = createMediaCapture({
-				getWebRTC: () => webrtc,
-				onState: (kind, state) => {
-					captureReported[kind] = state;
-					postToParent({ type: 'ivnc-media-capture-state', kind, state });
-					syncCaptureButtons();
-				},
-			});
-			window.__ivncMediaCapture = mediaCapture;
             window.addEventListener('ivnc-overlay-interaction', () => { if (!virtualKeyboard?.pinned?.()) virtualKeyboard?.close('overlay'); });
             document.addEventListener('visibilitychange', () => { if (document.hidden && !virtualKeyboard?.pinned?.()) virtualKeyboard?.close('hidden'); });
             window.addEventListener('ivnc-auth-ended', () => {
                 virtualKeyboardSettingsBridge = null;
                 virtualKeyboard?.destroy(); virtualKeyboard = null;
-                mediaCapture?.destroy(); mediaCapture = null;
+                cleanupCapture();
                 clipboardController?.cancel();
                 gestureController?.reset();
                 input?.setViewActive(false);
@@ -3999,8 +4022,7 @@ export default function webrtc() {
                         && message.view === window.location.pathname) {
                         setImePreference(message.enabled);
                         input?.restoreImeFocus();
-					} else if (message.type === 'ivnc-media-capture') {
-						mediaCapture?.setWanted({ audio: !!message.audio, video: !!message.video });
+
 					}
 				});
 				// Messages the parent sent on iframe load may predate the listener above.
@@ -4045,11 +4067,13 @@ export default function webrtc() {
 			signaling.onerror = (message) => {
 				logEntries.push(applyTimestamp("[signaling] [ERROR] " + message))
 				console.log("[signaling ERROR] " + message);
+				if (message.startsWith('SESSION_ERROR: SDP error:') && webrtc.retryDownlink()) return;
 				if (message.includes('IVNC_VIDEO_UNSUPPORTED')) webrtc.playback.fail('unsupported', message);
 				else if (message.includes('SESSION_ERROR')) webrtc.playback.fail('connection-error', message);
 			};
 
 			signaling.ondisconnect = (reconnect) => {
+				if (!reconnect || window.__IVNC_APP_VIEW__) webrtc.uplink?.close();
 				postToParent(reconnect
 					? { type: 'ivnc-view-state', state: 'connecting' }
 					: { type: 'ivnc-view-state', state: 'ended', reason: window.__ivncViewEnded || 'closed' });
@@ -4128,10 +4152,14 @@ export default function webrtc() {
 				updateStatusDisplay();
 			};
 
+			webrtc.onuplinkchange = () => {
+				routeMediaCapture();
+				postToParent({ type: 'ivnc-view-ready' });
+			};
 			webrtc.ondatachannelopen = () => {
 				lastSentResolution = null;
 				console.log("Data channel opened");
-				mediaCapture?.reattach();
+				routeMediaCapture();
 				// Bind input handlers.
 				input.attach();
 				clipboardController?.connected();
@@ -4169,6 +4197,8 @@ export default function webrtc() {
 			}
 
 			webrtc.ondatachannelclose = () => {
+				routeMediaCapture();
+				postToParent({ type: 'ivnc-view-ready' });
 				gestureController?.reset();
 				toolbarController?.resetNavigation();
 				lastSentResolution = null;
@@ -4318,6 +4348,7 @@ export default function webrtc() {
 			webrtc.connect();
 		},
 		cleanup() {
+			cleanupCapture();
 			stopPlaybackLanguageUpdates();
 			stopDisplayModeLanguageUpdates();
 			webrtc?.destroy();

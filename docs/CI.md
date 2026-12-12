@@ -32,10 +32,16 @@ npm --prefix web/ivnc run test:app-sharing
 npm --prefix web/ivnc run test:chrome-preset
 npm --prefix web/ivnc run test:clear-data
 npm --prefix web/ivnc run test:proxy-url
-node --test scripts/video_playback_test.mjs scripts/viewport_test.mjs scripts/clipboard_test.mjs
+node --test scripts/media_capture_test.mjs scripts/video_playback_test.mjs scripts/viewport_test.mjs scripts/clipboard_test.mjs
 node scripts/gesture_navigation_smoke.mjs
 # 麦克风/摄像头上行端到端（需要 v4l2loopback 设备与 google-chrome；Chromium 虚拟设备自动授权）
 IVNC_BIN=target/debug/ivnc node scripts/media_uplink_smoke.mjs
+# 真实工作进程读取 440 Hz 和动态画面，测试隔离、占用、切换、远程撤权
+# 需要单个空闲且命名为 iVnc Camera 的 loopback、私有挂载命名空间、PulseAudio 和 Chrome
+IVNC_BIN=target/debug/ivnc node scripts/media_worker_smoke.mjs
+UPLINK_H264=1 IVNC_BIN=target/debug/ivnc node scripts/media_worker_smoke.mjs
+# 可选的双路持续采样，同时检查输入响应和工作进程资源
+UPLINK_SOAK_SECONDS=120 IVNC_BIN=target/debug/ivnc node scripts/media_worker_smoke.mjs
 npm --prefix web/ivnc run build
 # 本地构建后：带控制终端的真实 Chrome、后台服务、独立会话回归
 python3 scripts/app_session_smoke.py

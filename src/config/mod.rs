@@ -65,6 +65,10 @@ pub struct Config {
     #[serde(default)]
     pub audio: AudioConfig,
 
+    /// Browser media input, independent from desktop audio output.
+    #[serde(default)]
+    pub uplink: UplinkConfig,
+
     /// Logging configuration
     #[serde(default)]
     pub logging: LoggingConfig,
@@ -84,6 +88,36 @@ pub struct Config {
     /// Loading of $HOME/.profile and $HOME/.bashrc for apps and the terminal
     #[serde(default)]
     pub shell_profile: ShellProfileConfig,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CameraMode {
+    Off,
+    Isolated,
+    TrustedShared,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UplinkConfig {
+    pub enabled: bool,
+    pub microphone: bool,
+    pub camera: CameraMode,
+    pub camera_devices: Vec<String>,
+    pub allow_remote: bool,
+}
+
+impl Default for UplinkConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            microphone: true,
+            camera: CameraMode::Isolated,
+            camera_devices: Vec::new(),
+            allow_remote: true,
+        }
+    }
 }
 
 /// Source the user's shell profile files before managed commands. Both flags

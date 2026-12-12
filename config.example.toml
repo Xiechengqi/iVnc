@@ -73,6 +73,17 @@ channels = 2
 # Audio bitrate (bits per second)
 bitrate = 128000
 
+# Browser microphone and camera input, independent of [audio] playback.
+[uplink]
+enabled = true
+microphone = true
+allow_remote = true
+# isolated reserves one node per application and needs private mount namespaces.
+# trusted_shared allows other applications to read the same camera. off disables it.
+camera = "isolated"
+# Empty selects only v4l2loopback devices named "iVnc Camera".
+camera_devices = []
+
 [logging]
 # Log level: "trace", "debug", "info", "warn", "error"
 level = "info"

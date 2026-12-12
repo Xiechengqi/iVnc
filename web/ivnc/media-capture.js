@@ -1,148 +1,142 @@
-/*
- * Client microphone/camera capture for media uplink.
- *
- * One controller exists per client document (the desktop page and every
- * embedded application view). The parent toolbar decides which document may
- * capture; this module owns getUserMedia, attaches tracks to the WebRTC
- * uplink transceivers, releases devices promptly when capture stops, and
- * reports state changes so the toolbar can render honest indicators.
- *
- * States: 'off' | 'starting' | 'on' | 'denied' | 'error' | 'unavailable'
- */
-
-const CAMERA_CONSTRAINTS = {
-	width: { ideal: 640 },
-	height: { ideal: 480 },
-	frameRate: { ideal: 30, max: 30 },
-};
-
-const MIC_CONSTRAINTS = {
-	echoCancellation: true,
-	noiseSuppression: true,
-	autoGainControl: true,
+// The top-level page owns all device tracks, including tracks attached to
+// senders in same-origin application frames. Nothing is persisted.
+const KINDS = ['audio', 'video'];
+const constraints = {
+	audio: { audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } },
+	video: { video: { width: { ideal: 640, max: 1920 }, height: { ideal: 480, max: 1080 }, frameRate: { ideal: 30, max: 30 } } },
 };
 
 export function mediaCaptureAvailable() {
-	return typeof navigator !== 'undefined'
-		&& !!navigator.mediaDevices
-		&& typeof navigator.mediaDevices.getUserMedia === 'function';
+	return typeof globalThis.navigator?.mediaDevices?.getUserMedia === 'function';
 }
 
-export function createMediaCapture({ getWebRTC, onState = () => {} }) {
+function discard(stream) {
+	for (const track of stream?.getTracks() || []) {
+		track.onended = null;
+		track.enabled = false;
+		track.stop();
+	}
+}
+
+// Frame destruction can discard the iframe's timers and outstanding promises.
+// Bound the wait in the top document as well. A missing release never permits
+// automatic forwarding to the next target.
+function released(promise) {
+	if (!promise) return Promise.resolve(true);
+	let timer;
+	return Promise.race([
+		promise.catch(() => false),
+		new Promise(resolve => { timer = setTimeout(() => resolve(false), 5000); }),
+	]).finally(() => clearTimeout(timer));
+}
+
+export function createMediaCapture({ onState = () => {}, acquire = options => navigator.mediaDevices.getUserMedia(options) } = {}) {
+	let target = null, destroyed = false;
+	const active = {};
 	const state = { audio: 'off', video: 'off' };
-	const wanted = { audio: false, video: false };
-	const streams = { audio: null, video: null };
-	// Serialize transitions: a stop must never race ahead of a pending start.
-	const queues = { audio: Promise.resolve(), video: Promise.resolve() };
-	let destroyed = false;
+	const releasing = {};
+	const report = (kind, value) => {
+		state[kind] = value;
+		onState(kind, value);
+	};
 
-	function report(kind) {
-		onState(kind, state[kind]);
-	}
-
-	function setState(kind, next) {
-		if (state[kind] === next) return;
-		state[kind] = next;
-		report(kind);
-	}
-
-	function stopStream(kind) {
-		const stream = streams[kind];
-		streams[kind] = null;
-		if (stream) for (const track of stream.getTracks()) {
-			track.onended = null;
-			try { track.stop(); } catch (_) {}
-		}
-	}
-
-	async function detach(kind) {
-		const webrtc = getWebRTC();
-		if (webrtc) await webrtc.setUplinkTrack(kind, null);
-	}
-
-	function attachTrack(kind, stream) {
-		const webrtc = getWebRTC();
-		if (!webrtc) return false;
-		const track = kind === 'audio' ? stream.getAudioTracks()[0] : stream.getVideoTracks()[0];
-		if (!track) return false;
-		track.onended = () => {
-			// The device was unplugged or another tab claimed it (Safari).
-			if (streams[kind] === stream) {
-				streams[kind] = null;
-				setState(kind, 'off');
-			}
-		};
-		// replaceTrack is async but never rejects for a valid local track.
-		webrtc.setUplinkTrack(kind, track);
-		return true;
-	}
-
-	async function start(kind) {
-		if (!mediaCaptureAvailable()) {
-			setState(kind, 'unavailable');
+	function stop(kind, reason = 'off') {
+		const op = active[kind];
+		delete active[kind];
+		if (!op) {
+			if (state[kind] !== 'stopping') report(kind, reason);
 			return;
 		}
-		setState(kind, 'starting');
-		let stream;
+		clearTimeout(op.timer);
+		discard(op.stream);
+		const done = op.request ? released(op.request.stop()) : op.wait;
+		releasing[kind] = done;
+		report(kind, reason === 'off' && done ? 'stopping' : reason);
+		done?.then(ok => {
+			if (releasing[kind] !== done) return;
+			delete releasing[kind];
+			if (!active[kind] && state[kind] === 'stopping') report(kind, ok || !target?.transport || target.transport.closed ? 'off' : 'timeout');
+		});
+	}
+
+	function attach(kind, op) {
+		if (active[kind] !== op || !op.track || op.wait || op.request || !target?.transport) return;
+		clearTimeout(op.timer);
+		const transport = target.transport;
+		if (!transport.available(kind) || op.track.readyState !== 'live') return stop(kind, 'unavailable');
+		report(kind, 'sending');
+		op.track.enabled = true;
 		try {
-			stream = await navigator.mediaDevices.getUserMedia(
-				kind === 'audio' ? { audio: MIC_CONSTRAINTS } : { video: CAMERA_CONSTRAINTS });
-		} catch (error) {
-			if (destroyed || !wanted[kind]) { setState(kind, 'off'); return; }
-			const denied = error && (error.name === 'NotAllowedError' || error.name === 'SecurityError');
-			setState(kind, denied ? 'denied' : 'error');
-			return;
-		}
-		if (destroyed || !wanted[kind]) {
-			for (const track of stream.getTracks()) track.stop();
-			setState(kind, 'off');
-			return;
-		}
-		streams[kind] = stream;
-		if (!attachTrack(kind, stream)) {
-			stopStream(kind);
-			setState(kind, 'error');
-			return;
-		}
-		setState(kind, 'on');
+			op.request = transport.request(kind, op.track, value => {
+				if (active[kind] !== op) return;
+				if (value === 'on' || value === 'sending') report(kind, value);
+				else stop(kind, value);
+			});
+		} catch (_) { stop(kind, 'connection'); }
 	}
 
-	async function stop(kind) {
-		await detach(kind);
-		stopStream(kind);
-		setState(kind, 'off');
+	function begin(kind, stream = null, wait = releasing[kind]) {
+		const op = { wait, stream };
+		active[kind] = op;
+		report(kind, stream ? 'switching' : 'starting');
+		if (wait) wait.then(ok => {
+			if (active[kind] !== op) return;
+			op.wait = null;
+			if (!ok) return stop(kind, 'timeout');
+			attach(kind, op);
+		});
+		const received = result => {
+			if (active[kind] !== op || destroyed) return discard(result);
+			op.stream = result;
+			op.track = result.getTracks().find(track => track.kind === kind);
+			if (!op.track || op.track.readyState !== 'live') return stop(kind, 'device');
+			op.track.onended = () => { if (active[kind] === op) stop(kind, 'ended'); };
+			op.timer = setTimeout(() => { if (active[kind] === op) stop(kind, 'timeout'); }, 12000);
+			attach(kind, op);
+		};
+		if (stream) return received(stream);
+		// Invoke getUserMedia directly in the click gesture. A later click
+		// invalidates this operation even if the permission dialog stays open.
+		try {
+			acquire(constraints[kind]).then(received).catch(error => {
+				if (active[kind] !== op) return;
+				stop(kind, ['NotAllowedError', 'SecurityError'].includes(error?.name) ? 'denied' : 'device');
+			});
+		} catch (_) { stop(kind, 'unavailable'); }
 	}
 
-	function enqueue(kind, task) {
-		queues[kind] = queues[kind].catch(() => {}).then(task);
-		return queues[kind];
+	function route(next, explicit = false) {
+		if (destroyed) return;
+		const old = target;
+		target = next;
+		const same = old && next && old.key === next.key && old.remote === next.remote
+			&& (!old.view || old.view === next.view);
+		if (same && old.transport === next.transport) return;
+		for (const kind of KINDS) {
+			const op = active[kind];
+			if (same && !old.transport && op?.stream && !op.request) {
+				attach(kind, op);
+			} else if (explicit && old && next && !old.remote && !next.remote && op?.track && state[kind] === 'on') {
+				op.track.enabled = false;
+				delete active[kind];
+				begin(kind, op.stream, released(op.request.stop()));
+			} else stop(kind);
+		}
 	}
+
+	function stopAll() { for (const kind of KINDS) stop(kind); }
 
 	return {
-		// Desired capture state as decided by the parent toolbar. Both flags
-		// are applied independently; when false the device is fully released.
-		setWanted(next) {
-			for (const kind of ['audio', 'video']) {
-				if (typeof next[kind] !== 'boolean' || next[kind] === wanted[kind]) continue;
-				wanted[kind] = next[kind];
-				enqueue(kind, () => (wanted[kind] ? start(kind) : stop(kind)));
-			}
+		route,
+		toggle(kind) {
+			if (destroyed || !KINDS.includes(kind)) return;
+			if (active[kind]) return stop(kind);
+			if (!target?.transport?.available(kind)) return report(kind, 'unavailable');
+			begin(kind);
 		},
-		// Re-attach live tracks after the WebRTC connection was replaced.
-		reattach() {
-			for (const kind of ['audio', 'video']) {
-				if (streams[kind] && wanted[kind]) attachTrack(kind, streams[kind]);
-			}
-		},
-		state(kind) {
-			return state[kind];
-		},
-		destroy() {
-			destroyed = true;
-			for (const kind of ['audio', 'video']) {
-				wanted[kind] = false;
-				enqueue(kind, () => stop(kind));
-			}
-		},
+		state: kind => state[kind],
+		active: kind => !!active[kind],
+		stopAll,
+		destroy() { destroyed = true; target = null; stopAll(); },
 	};
 }

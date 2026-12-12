@@ -13,7 +13,7 @@ function inputFor({ rect, width, height, fit = 'fill', dpr = 1 }) {
     vm.createContext(ctx); vm.runInContext(source + '\nglobalThis.InputClass = Input;', ctx);
     const sent = [];
     const input = Object.assign(Object.create(ctx.InputClass.prototype), {
-        element, useCssScaling: false, buttonMask: 0, _updateCursorPosition() {}, send: message => sent.push(message),
+        element, _viewActive: true, useCssScaling: false, buttonMask: 0, _updateCursorPosition() {}, send: message => sent.push(message),
     });
     return { input, sent, element, video };
 }

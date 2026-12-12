@@ -12,16 +12,15 @@
 
 桌面应用是 Wayland 客户端，并在独立运行环境中运行，其音频使用
 `pulseaudio pulseaudio-utils`。麦克风上行不需要额外的内核功能：每个应用
-的私有 PulseAudio 预建 `ivnc_mic` 虚拟声卡，浏览器采集的音频解码后写入其中。
+的私有 PulseAudio 预建 `ivnc_mic` 虚拟声卡和普通输入 `ivnc_input`。上行使用 GStreamer 1.18+ 和 coreutils 的 `timeout`，可独立于下行启用。
 **摄像头**上行依赖 v4l2loopback 内核模块：
 
 ```bash
 sudo modprobe v4l2loopback video_nr=10 card_label="iVnc Camera" exclusive_caps=1
 ```
 
-设备存在时服务端自动使用（也可用 `IVNC_CAMERA_DEVICE=/dev/videoN` 显式指定）；
-不存在且有权限时自动尝试加载；加载失败仅摄像头注入停用，其余功能不受影响。
-Docker 部署需要在宿主机加载模块并传入 `--device /dev/video10`。开启 Secure Boot
+仅自动发现标签为 `iVnc Camera` 的虚拟节点。可在启动前指定 `IVNC_CAMERA_DEVICE=/dev/video10` 或逗号分隔的 `IVNC_CAMERA_DEVICES`。服务端不加载内核模块。默认 `[uplink].camera="isolated"` 需要私有挂载命名空间，每个运行中的应用预留一个节点，主桌面停用摄像头。Docker 需要显式设备映射及隔离权限，默认容器通常不具备挂载权限。`docker-run.sh` 同步传递设备选择，不会自动提升权限。只有信任所有设备读取者时才可在配置文件中选 `trusted_shared`。
+开启 Secure Boot
 的主机需要为模块签名；发行版包名通常是 `v4l2loopback-dkms`，内核升级后由 DKMS
 自动重建。完整链路与浏览器要求见 [媒体上行](MEDIA_UPLINK.md)。
 
@@ -31,7 +30,7 @@ Docker 部署需要在宿主机加载模块并传入 `--device /dev/video10`。�
 通过局域网 HTTP IP 访问时，麦克风和摄像头按钮会提示设备不可用；这不是服务端
 故障，生产部署应使用 HTTPS。首次开启采集时浏览器请求权限，拒绝后服务端不会
 收到任何媒体。嵌入其他页面时，上层页面的 `Permissions-Policy` 需要包含
-`microphone` 和 `camera`；iVnc 自带的应用 iframe 已声明这两项。
+`microphone` 和 `camera`。iVnc 内部由顶层页面申请权限，应用 iframe 禁用本地采集。
 
 ## 浏览器剪贴板
 
@@ -94,12 +93,11 @@ sudo apt-get install -y \
 
 #### 音频支持
 
-```bash
-# PipeWire（推荐）
-sudo apt-get install -y pipewire pipewire-pulse pipewire-media-session
+以下命令适合新建的 PulseAudio 环境。主桌面使用 PipeWire-Pulse 时可保留现有服务。独立应用会另起私有 PulseAudio 进程，若发行版将两者标为冲突，请在独立运行环境中安装所需组件。
 
-# 或 PulseAudio
-sudo apt-get install -y pulseaudio
+```bash
+# 独立应用需要 pulseaudio 可执行文件，设备管理使用 pactl 和 timeout
+sudo apt-get install -y pulseaudio pulseaudio-utils coreutils
 ```
 
 #### 摄像头上行（可选）
@@ -111,9 +109,9 @@ sudo apt-get install -y v4l2loopback-dkms v4l2loopback-utils
 sudo modprobe v4l2loopback video_nr=10 card_label="iVnc Camera" exclusive_caps=1
 ```
 
-`video_nr=10` 固定设备号便于容器透传与 `IVNC_CAMERA_DEVICE` 引用；`exclusive_caps=1`
-让应用只看到采集端。开启 Secure Boot 的主机需要为模块签名，内核升级后由 DKMS
-自动重建。麦克风上行无额外依赖，已包含在上面的 PulseAudio 与 GStreamer 包中。
+`video_nr=10` 固定设备号便于容器透传与 `IVNC_CAMERA_DEVICE` 引用。`exclusive_caps=1`
+让应用在写入开始后枚举到采集端。开启 Secure Boot 的主机需要为模块签名，内核升级后由 DKMS
+自动重建。
 
 #### Miao VPS 部署
 

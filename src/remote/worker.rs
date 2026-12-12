@@ -1,7 +1,7 @@
 //! One compositor per shared desktop application. The application keeps the
-//! host's filesystem, network and environment, exactly like an application of
-//! the main desktop; only its display and audio session are private, so that
-//! the application can be viewed on its own.
+//! shared host filesystem and network, a private display and audio session,
+//! and at most one visible camera from an isolated pool. This is not a
+//! security boundary between mutually untrusted processes of the same UID.
 use super::store::{private_write, truncate};
 use crate::{
     apps::app::{AppType, ManagedApp},
@@ -291,7 +291,7 @@ pub async fn supervise(path: &Path) -> Result<(), String> {
     // The manager may run spawns on any thread, so lifetime is tied to the parent
     // process here rather than through a thread-bound parent-death signal.
     let parent = unsafe { libc::getppid() };
-    let launch = read_launch(path)?;
+    let mut launch = read_launch(path)?;
     // Handled from here on, so that the supervisor outlives its own process group.
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|e| e.to_string())?;
@@ -318,6 +318,8 @@ pub async fn supervise(path: &Path) -> Result<(), String> {
     // Unix socket paths are limited to 108 bytes, so the display and audio
     // sockets live in a short private directory.
     let runtime_dir = PathBuf::from(format!("/tmp/ivnc-{}", &launch.generation[..16]));
+    // Keep the reservation until the application and all descendants exit.
+    let _camera = crate::uplink::devices::reserve(&mut launch.config.uplink);
     let started = tokio::select! {
         started = start_runtime(launch, &runtime_dir) => Ok(started),
         _ = term.recv() => Err(Stop::Signalled),
@@ -523,7 +525,7 @@ impl Runtime {
 
 /// Runs before any threads exist.
 pub fn prepare(path: &Path) -> Result<Config, String> {
-    let launch: Launch = serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
+    let mut launch: Launch = serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
     if let Some(fd) = path
         .file_name()
@@ -546,8 +548,16 @@ pub fn prepare(path: &Path) -> Result<Config, String> {
     fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o700))
         .map_err(|e| e.to_string())?;
     fs::create_dir_all(&launch.config.input.upload_dir).map_err(|e| e.to_string())?;
-    if launch.config.audio.enabled {
-        start_private_audio(Path::new(&runtime_dir))?;
+    crate::uplink::devices::uncover(&mut launch.config.uplink);
+    let microphone = launch.config.uplink.enabled && launch.config.uplink.microphone;
+    if launch.config.audio.enabled || microphone {
+        if let Err(error) = start_private_audio(Path::new(&runtime_dir), microphone) {
+            if launch.config.audio.enabled {
+                return Err(error);
+            }
+            eprintln!("Microphone unavailable, private audio failed");
+            launch.config.uplink.microphone = false;
+        }
     }
     let config = launch.config.clone();
     WORKER
@@ -571,15 +581,30 @@ fn wait_for(path: &Path, child: &mut std::process::Child, what: &str) -> Result<
     Err(format!("{what} did not become ready"))
 }
 
-fn start_private_audio(runtime_dir: &Path) -> Result<(), String> {
+fn start_private_audio(runtime_dir: &Path, microphone: bool) -> Result<(), String> {
     // Explicit modules avoid discovering or connecting to any host sound service.
     let config = runtime_dir.join("pulse.pa");
     let socket = runtime_dir.join("pulse.sock");
-    // `app` captures application output for streaming; its monitor must stay
-    // the capture source. `ivnc_mic` is the virtual microphone: browser uplink
-    // audio is played into it and applications record its monitor, so it is
-    // the default source apps open when they ask for a microphone.
-    fs::write(&config, format!("load-module module-native-protocol-unix socket={} auth-anonymous=1\nload-module module-null-sink sink_name=app rate=48000 channels=2\nload-module module-null-sink sink_name=ivnc_mic rate=48000 channels=2 sink_properties=device.description=iVnc_Microphone\nset-default-sink app\nset-default-source ivnc_mic.monitor\n", socket.display())).map_err(|e|e.to_string())?;
+    // Never fall back to the host server, even on startup failure.
+    std::env::set_var("PULSE_SERVER", format!("unix:{}", socket.display()));
+    let modules = if microphone {
+        ".nofail\n\
+         load-module module-null-sink sink_name=ivnc_mic rate=48000 channels=2 sink_properties=device.description=iVnc_Microphone\n\
+         load-module module-remap-source master=ivnc_mic.monitor source_name=ivnc_input source_properties=device.description=iVnc_Microphone\n\
+         set-default-source ivnc_input\n.fail\n"
+    } else {
+        ""
+    };
+    fs::write(
+        &config,
+        format!(
+            "load-module module-null-sink sink_name=app rate=48000 channels=2\n\
+         {modules}set-default-sink app\n\
+         load-module module-native-protocol-unix socket={} auth-anonymous=1\n",
+            socket.display()
+        ),
+    )
+    .map_err(|e| e.to_string())?;
     let mut pulse = Command::new("pulseaudio")
         .args([
             "--daemonize=no",
@@ -595,7 +620,7 @@ fn start_private_audio(runtime_dir: &Path) -> Result<(), String> {
         .spawn()
         .map_err(|e| format!("Private application audio requires PulseAudio: {e}"))?;
     wait_for(&socket, &mut pulse, "Private application audio")?;
-    std::env::set_var("PULSE_SERVER", format!("unix:{}", socket.display()));
+    // Only the worker capture thread receives this override.
     std::env::set_var("PULSE_SOURCE", "app.monitor");
     Ok(())
 }

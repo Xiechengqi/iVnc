@@ -3,7 +3,7 @@
 // Build web/ivnc and ivnc first. IVNC_BIN=target/debug/ivnc node scripts/media_uplink_smoke.mjs
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, openSync, closeSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, openSync, closeSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import net from 'node:net';
@@ -26,14 +26,13 @@ const pulseSock = path.join(pulseDir, 'pulse.sock');
 writeFileSync(path.join(pulseDir, 'pulse.pa'),
     `load-module module-native-protocol-unix socket=${pulseSock} auth-anonymous=1\n` +
     'load-module module-null-sink sink_name=app rate=48000 channels=2\n' +
-    'load-module module-null-sink sink_name=ivnc_mic rate=48000 channels=2\n' +
-    'set-default-sink app\nset-default-source ivnc_mic.monitor\n');
+    'set-default-sink app\nset-default-source app.monitor\n');
 const env = { ...process.env, IVNC_HOME: path.join(work, 'ivnc'), XDG_CONFIG_HOME: path.join(work, 'config'),
     XDG_CACHE_HOME: path.join(work, 'cache'), XDG_DATA_HOME: path.join(work, 'data'), XDG_RUNTIME_DIR: path.join(work, 'run'),
     HOME: work, PULSE_SERVER: `unix:${pulseSock}` };
 for (const name of ['IVNC_HOME','XDG_CONFIG_HOME','XDG_CACHE_HOME','XDG_DATA_HOME','XDG_RUNTIME_DIR']) mkdirSync(env[name], {mode:0o700});
 const config = path.join(work, 'ivnc.toml');
-writeFileSync(config, `[audio]\nenabled = false\nsample_rate = 48000\nchannels = 2\nbitrate = 128000\n`);
+writeFileSync(config, `[http]\nhost="127.0.0.1"\n[uplink]\ncamera="trusted_shared"\n[audio]\nenabled = false\nsample_rate = 48000\nchannels = 2\nbitrate = 128000\n`);
 const children = [], pending = new Map();
 let socket, seq = 0, passed = 0;
 const pass = name => { passed++; console.log(`PASS ${name}`); };
@@ -58,6 +57,7 @@ async function evaluate(expression) {
     const r = await call('Runtime.evaluate', {expression,awaitPromise:true,returnByValue:true,userGesture:true});
     if (r.exceptionDetails) throw Error(JSON.stringify(r.exceptionDetails)); return r.result.value;
 }
+const pulse = (...args) => execFileSync('pactl', args, { env, encoding: 'utf8', timeout: 3000 }).trim();
 const serverLog = () => readFileSync(path.join(work, 'server.log'), 'utf8');
 
 function readVideoFrame(device, bytes = 200000) {
@@ -131,7 +131,8 @@ async function main() {
     await waitFor('mic capture on', () => evaluate(`window.__ivncMediaCapture.state('audio')==='on'`), 10000);
     pass('microphone capture starts in the browser');
     await waitFor('mic pipeline', () => serverLog().includes('uplink microphone pipeline started'), 10000);
-    pass('server microphone decode pipeline starts');
+    assert.equal(pulse('get-default-source'), 'ivnc_input');
+    pass('desktop creates a regular microphone and sets the default when only monitors exist');
 
     // Camera: same flow into the v4l2loopback device.
     await evaluate(`document.querySelector('#camera-toggle').click()`);
@@ -159,8 +160,90 @@ async function main() {
     await waitFor('capture off', () => evaluate(`window.__ivncMediaCapture.state('audio')==='off'&&window.__ivncMediaCapture.state('video')==='off'`), 10000);
     pass('capture toggles off and releases devices');
 
+    assert.equal(pulse('get-default-source'), 'app.monitor');
+    assert(!pulse('list','short','sources').includes('ivnc_input'));
+    assert(!pulse('list','short','sinks').includes('ivnc_mic'));
+    pass('desktop restores the previous default and unloads only owned modules');
+
+    const lingering = await evaluate(`(async () => {
+        const media = navigator.mediaDevices;
+        const acquire = media.getUserMedia.bind(media);
+        const tracks = [], pending = [];
+        const click = () => document.querySelector('#mic-toggle').click();
+        try {
+            media.getUserMedia = options => {
+                const request = acquire(options).then(async stream => {
+                    tracks.push(...stream.getTracks());
+                    await new Promise(resolve => setTimeout(resolve, 30));
+                    return stream;
+                });
+                pending.push(request);
+                return request;
+            };
+            for (let i = 0; i < 100; i++) {
+                click(); click();
+                if (i % 10 === 9) await Promise.all(pending);
+            }
+            await Promise.all(pending);
+            return { total: tracks.length, live: tracks.filter(t => t.readyState === 'live').length,
+                attached: window.__ivncWebRTC.peerConnection.getSenders().filter(s => s.track).length };
+        } finally { media.getUserMedia = acquire; }
+    })()`);
+    assert.deepEqual(lingering, { total: 100, live: 0, attached: 0 });
+    pass('100 delayed browser captures leave no live tracks or attached senders');
+
+    const real = pulse('load-module', 'module-remap-source', 'master=app.monitor', 'source_name=existing_input');
+    pulse('set-default-source', 'existing_input');
+    await evaluate("document.querySelector('#mic-toggle').click()");
+    await waitFor('reopened microphone', () => evaluate("window.__ivncMediaCapture.state('audio')==='on'"));
+    assert.equal(pulse('get-default-source'), 'existing_input');
+    await evaluate("document.querySelector('#mic-toggle').click()");
+    await waitFor('released microphone', () => evaluate("window.__ivncMediaCapture.state('audio')==='off'"));
+    assert.equal(pulse('get-default-source'), 'existing_input');
+    pulse('unload-module', real);
+    pass('a preexisting input remains the default during and after capture');
+
+    const toggleMic = () => evaluate("document.querySelector('#mic-toggle').click()");
+    const micState = state => waitFor('mic ' + state, () =>
+        evaluate(`window.__ivncMediaCapture.state('audio')==='${state}'`), 10000);
+    const unrelated = pulse('load-module', 'module-remap-source', 'master=app.monitor', 'source_name=ivnc_input');
+    await toggleMic();
+    await micState('device');
+    assert(pulse('list', 'short', 'sources').includes('ivnc_input'));
+    assert(!pulse('list', 'short', 'sinks').includes('ivnc_mic'));
+    pulse('unload-module', unrelated);
+    pass('a conflicting input name fails closed without removing the existing input');
+
+    await toggleMic();
+    await micState('on');
+    await delay(700);
+    const sinkIndex = pulse('list', 'short', 'sinks').split('\n').map(s => s.split('\t')).find(s => s[1] === 'ivnc_mic')[0];
+    const stream = pulse('list', 'short', 'sink-inputs').split('\n').map(s => s.split('\t')).find(s => s[1] === sinkIndex);
+    assert(stream);
+    pulse('move-sink-input', stream[0], 'app');
+    await micState('device');
+    assert.equal(pulse('list', 'short', 'sink-inputs'), '');
+    await toggleMic();
+    await micState('on');
+    await toggleMic();
+    await micState('off');
+    pass('unexpected PulseAudio rerouting stops capture and allows a fresh request');
     console.log(`OK ${passed} checks passed`);
 }
 
-main().catch(error => { console.error(error); process.exitCode = 1; })
-    .finally(() => { for (const child of children) child.kill('SIGKILL'); process.exit(process.exitCode ?? 0); });
+try {
+    await main();
+} catch (error) {
+    console.error('Media uplink logs', work, error);
+    process.exitCode = 1;
+} finally {
+    socket?.close();
+    for (const child of children.reverse()) {
+        if (child.exitCode !== null || child.signalCode !== null) continue;
+        const exited = new Promise(resolve => child.once('exit', resolve));
+        child.kill();
+        await Promise.race([exited, delay(3000, undefined, { ref: false })]);
+        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    }
+    if (!process.exitCode && process.env.KEEP_TMP !== '1') rmSync(work, { recursive: true, force: true });
+}

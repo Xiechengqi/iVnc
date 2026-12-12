@@ -38,12 +38,27 @@ fi
 
 mkdir -p "${ROOT_DIR}/ivnc-data" "${ROOT_DIR}/miao-data"
 
-# Camera uplink needs a v4l2loopback device on the host. It is optional: hosts
-# without the module simply run without camera injection.
-CAMERA_DEVICE="${IVNC_CAMERA_DEVICE:-/dev/video10}"
+# Map virtual nodes only. Do not grant SYS_ADMIN automatically.
 CAMERA_ARGS=()
-if [[ -c "${CAMERA_DEVICE}" ]]; then
-    CAMERA_ARGS+=(--device "${CAMERA_DEVICE}")
+devices=()
+if [[ -v IVNC_CAMERA_DEVICES || -v IVNC_CAMERA_DEVICE ]]; then
+    IFS=, read -ra devices <<< "${IVNC_CAMERA_DEVICES-${IVNC_CAMERA_DEVICE-}}"
+else
+    for label in /sys/devices/virtual/video4linux/video*/name; do
+        [[ -r "$label" && $(<"$label") == "iVnc Camera" ]] || continue
+        node="${label%/name}"
+        devices+=("/dev/${node##*/}")
+    done
+fi
+for device in "${devices[@]}"; do
+    if [[ "$device" =~ ^/dev/video[0-9]+$ && -c "$device" && ! -L "$device" && -e "/sys/devices/virtual/video4linux/${device##*/}/dev" ]]; then
+        CAMERA_ARGS+=(--device "$device")
+    else
+        echo "Skipping unavailable or non-virtual camera node" >&2
+    fi
+done
+if (( ${#devices[@]} )) || [[ -v IVNC_CAMERA_DEVICES || -v IVNC_CAMERA_DEVICE ]]; then
+    CAMERA_ARGS+=(-e "IVNC_CAMERA_DEVICES=$(IFS=,; echo "${devices[*]}")")
 fi
 
 exec docker run -itd \

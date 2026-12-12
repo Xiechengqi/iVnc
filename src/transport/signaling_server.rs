@@ -52,6 +52,7 @@ pub async fn handle_signaling_connection(
     session_manager: Arc<SessionManager>,
     client_host: Option<String>,
     auth: crate::web::auth::AuthContext,
+    remote: bool,
 ) {
     info!(
         "New signaling WebSocket connection established (host: {:?})",
@@ -117,6 +118,7 @@ pub async fn handle_signaling_connection(
                         &tx,
                         wire_format,
                         client_host.as_deref(),
+                        remote,
                         &auth,
                     )
                     .await
@@ -136,6 +138,7 @@ pub async fn handle_signaling_connection(
                             &tx,
                             wire_format,
                             client_host.as_deref(),
+                            remote,
                             &auth,
                         )
                         .await
@@ -206,6 +209,7 @@ async fn handle_signaling_message(
     tx: &mpsc::Sender<String>,
     wire_format: WireFormat,
     client_host: Option<&str>,
+    remote: bool,
     auth: &crate::web::auth::AuthContext,
 ) -> Option<String> {
     match message {
@@ -219,7 +223,7 @@ async fn handle_signaling_message(
             }
             // Create session and accept offer in one step
             match session_manager
-                .create_session_with_offer(&sdp, client_host, auth.clone())
+                .create_session_with_offer(&sdp, client_host, auth.clone(), remote)
                 .await
             {
                 Ok((sid, answer_sdp)) => {

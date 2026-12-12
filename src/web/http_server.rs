@@ -213,7 +213,12 @@ pub async fn run_http_server_with_webrtc(
             async move {
                 ws.on_upgrade(move |socket| async move {
                     crate::transport::handle_signaling_connection(
-                        socket, state, manager, host_str, auth,
+                        socket,
+                        state,
+                        manager,
+                        host_str,
+                        auth,
+                        remote_view(&headers),
                     )
                     .await;
                 })
@@ -788,11 +793,36 @@ async fn ui_config_handler(State(state): State<Arc<SharedState>>) -> String {
     state.ui_config_json()
 }
 
+// The authenticated gateway builds worker requests from scratch. A client
+// cannot override the source instance's remote classification.
+fn remote_view(headers: &axum::http::HeaderMap) -> bool {
+    crate::remote::worker::is_worker() && headers.get("x-ivnc-remote").is_some_and(|v| v == "1")
+}
+
 /// WebSocket configuration handler
-async fn ws_config_handler(State(state): State<Arc<SharedState>>) -> Response {
+async fn ws_config_handler(
+    State(state): State<Arc<SharedState>>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    let policy = state.config.uplink.clone();
+    let remote = remote_view(&headers);
+    // Capability probes may spawn pactl. Keep a burst of requests from
+    // exhausting blocking threads or holding up ordinary playback.
+    static PROBES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let uplink = if let Ok(permit) = PROBES.try_acquire() {
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            crate::uplink::capabilities(&policy, remote)
+        })
+        .await
+        .unwrap_or_default()
+    } else {
+        serde_json::Value::Null
+    };
     let payload = json!({
         "ws_port": state.config.http.port,
-        "tcp_only": state.config.webrtc.tcp_only
+        "tcp_only": state.config.webrtc.tcp_only,
+        "uplink": uplink
     });
     Response::builder()
         .status(StatusCode::OK)

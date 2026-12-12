@@ -36,23 +36,27 @@ Client                                          Server
    │◀══════════ Video RTP (H.264/VP8) ═════════════│
    │◀══════════ Audio RTP (Opus) ══════════════════│
    │═══════════ Mic RTP (Opus, 可选) ══════════════▶│
-   │═══════════ Camera RTP (VP8, 可选) ════════════▶│
+   │═══════════ Camera RTP (VP8/H.264) ════════════▶│
    │◄─────────► DataChannel (SCTP/DTLS) ──────────►│
    │                                               │
 ```
 
-1. 客户端通过 WebSocket 连接到 `/webrtc` 信令端点
-2. 客户端发送 SDP Offer（包含 ICE-TCP candidate）。除下行的 recvonly 视频/音频
-   外，offer 还包含 sendonly 的麦克风与摄像头媒体段；初始不附带实际轨道，
-   用户开启采集后经 `replaceTrack` 免重协商开始发送
-3. 服务端返回 SDP Answer（包含 ICE-lite TCP passive candidate）：下行段为
-   sendonly，上行段为 recvonly
-4. 浏览器通过同端口建立 ICE-TCP 连接
-5. DTLS/SRTP 握手完成后，开始接收视频和音频 RTP 流
-6. DataChannel 打开后，用于双向输入事件和控制消息
-7. 上行音频（Opus）解码后写入虚拟声卡 `ivnc_mic`，上行视频（VP8/H.264）
-   解码后写入 v4l2loopback 摄像头；停止发送约 2.5 秒后管线自动释放。
-   采集路由与隐私模型见 [媒体上行](MEDIA_UPLINK.md)
+1. 通过当前视图的 `ws-config` 获取可选的 `uplink` 对象。只有 `v=1` 才启用协商。对象中的 `audio` 和 `video` 各含 `codecs` 数组和 `reason`，并提供 `remote`、`camera` 模式和可选的 `application` 显示名。
+2. 浏览器通过 WebSocket 信令发送 SDP offer。保留两段 recvonly 下行，按双方能力交集分别增加无轨道的 sendonly 麦克风、摄像头。缺少能力或版本未知时只保留下行。可选协商失败时最多重试一次纯下行。屏幕格式不兼容时保留显式错误。
+3. 服务端返回包含 ICE-lite TCP passive candidate 的 SDP answer。按每段的 MID、方向和已接受 PT 独立确定收发能力。浏览器在同端口完成 ICE-TCP、DTLS/SRTP 和有序 input DataChannel 握手。
+4. 开启采集时通过当前连接的 input 通道请求目标设备。网关只转发媒体，由来源端验证策略、授予独占写权限并单播响应。麦克风与摄像头独立仲裁。
+
+上行请求使用 `uplink,` 后接 JSON。每个连接内同类通道的 start 使用严格递增的正整数 id，stop 沿用相应 id。新的连接重新申请，不得跨连接复用授权。
+
+```text
+uplink,{"v":1,"kind":"audio","id":1,"action":"start"}
+{"type":"uplink","data":{"v":1,"kind":"audio","id":1,"state":"granted","reason":""}}
+{"type":"uplink","data":{"v":1,"kind":"audio","id":1,"state":"live","reason":""}}
+uplink,{"v":1,"kind":"audio","id":1,"action":"stop"}
+{"type":"uplink","data":{"v":1,"kind":"audio","id":1,"state":"released","reason":""}}
+```
+
+`kind` 可为 `audio` 或 `video`。收到 `granted` 后浏览器才调用 `replaceTrack`，服务端按接收流的 MID 和 PT 匹配 RTP。首个缓冲写入后返回 `live`。临时故障返回 `retrying`，最多自动重建两次。`error` 为终态，`reason` 可为 `policy`、`busy`、`stale`、`codec`、`device`、`plugin`、`decode`、`write` 或 `timeout` 等。停止后封锁入队，释放完设备再回复。连接结束、撤权、控制通道关闭会取消授权。授权后约 8 秒未建立管线、运行中约 4 秒无包或 5 秒无写入也会回收。详见[媒体上行](MEDIA_UPLINK.md)。
 
 视频格式只从本次 SDP 实际接受的 media payload 中选择，不能使用全局 codec 能力列表猜测 PT。H.264 要求 Constrained Baseline、packetization-mode=1，输出为 8-bit 4:2:0；实际尺寸、帧率和码率不得超过接收 level。公共流按当前接收者共同能力适配，不兼容的 offer 返回 `SESSION_ERROR`（详情包含 `IVNC_VIDEO_UNSUPPORTED`）。前端将连接建立和首帧播放分开报告，详细行为见 [视频兼容与 Review](SAFARI_VIDEO_REVIEW.md)。
 

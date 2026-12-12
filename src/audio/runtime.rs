@@ -194,7 +194,10 @@ fn detect_pulse_monitor_source() -> Option<String> {
             .trim()
             .to_string();
         // PipeWire-Pulse may return "@DEFAULT_SINK@" literally — treat as empty
-        if !default_sink.is_empty() && !default_sink.starts_with('@') {
+        if !default_sink.is_empty()
+            && !default_sink.starts_with('@')
+            && default_sink != crate::uplink::devices::MIC_SINK
+        {
             let monitor = format!("{}.monitor", default_sink);
             log::info!(
                 "Auto-detected audio monitor source: {} (from default sink: {})",
@@ -217,7 +220,7 @@ fn detect_pulse_monitor_source() -> Option<String> {
     let stdout = String::from_utf8_lossy(&src_output.stdout);
     for line in stdout.lines() {
         let fields: Vec<&str> = line.split('\t').collect();
-        if fields.len() >= 2 && fields[1].ends_with(".monitor") {
+        if fields.len() >= 2 && fields[1].ends_with(".monitor") && fields[1] != "ivnc_mic.monitor" {
             log::info!("Auto-detected audio monitor source: {}", fields[1]);
             return Some(fields[1].to_string());
         }
@@ -263,13 +266,18 @@ pub fn run_audio_capture(
         let source = std::env::var("PULSE_SOURCE")
             .ok()
             .or_else(|| detect_pulse_monitor_source());
-        let source_ref = source.as_deref();
+        // An unspecified source follows the default recording device.
+        // Never send a physical or injected microphone back as playback.
+        let Some(source_ref) = source.as_deref() else {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            continue;
+        };
 
         let simple = match Simple::new(
             None,
             "ivnc",
             Direction::Record,
-            source_ref,
+            Some(source_ref),
             "capture",
             &spec,
             None,

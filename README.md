@@ -54,14 +54,14 @@ docker run -d --name ivnc \
 | 使用本机输入法 | 在电脑上开启“中文输入”即可用本机输入法打字。在手机和平板上，点工具栏的键盘按钮唤起系统键盘。[中文输入](docs/IME_INPUT.md) · [移动输入](docs/MOBILE_INPUT.md) |
 | 复制文字或图片 | 文本可在本机与应用之间复制粘贴。通过浏览器信任的 HTTPS 访问时，授权后可把图片直接复制到本机。通过局域网 HTTP 访问时，可在预览上使用浏览器的“复制图片”。[剪贴板](docs/CLIPBOARD.md) |
 | 上传文件 | 用工具栏的上传按钮将本机文件发送给当前应用。在独立应用视图中，上传的文件保存在该应用用户目录下的 `Downloads` 中。[应用文件传输](docs/REMOTE_APPS.md#多个连接) |
-| 使用本机麦克风和摄像头 | 点工具栏的麦克风或摄像头按钮即可把本机设备传给当前应用，视频通话、语音输入直接可用。采集只跟随当前活跃应用，再次点击立即释放设备。[媒体上行](docs/MEDIA_UPLINK.md) |
+| 使用本机麦克风和摄像头 | 点击工具栏按钮独立授权，顶部显示接收者和设备写入状态。手动切换本机应用时可跟随。合看、跨远程目标、撤权和隐藏页面时停止。[媒体上行](docs/MEDIA_UPLINK.md) |
 | 打开 Shell | 工具栏的“终端”连接到 iVnc 运行环境中的 Shell。窗口可以移动、缩放或置顶，选中文本即可触发复制。[Web 终端](docs/TERMINAL.md) |
 
 ## 部署与开发
 
 - 网页、WebSocket 信令和 WebRTC 媒体（ICE-TCP）共用 **8008/TCP**。设置端口转发时，原始 TCP 流量也要能到达 iVnc。在镜像名后加 `--tls` 可启用 HTTPS。[端口与部署](docs/DEPLOYMENT.md) · [证书配置](docs/REMOTE_APPS.md#部署与证书)
 - 使用 **Miao 全局或进程代理**时，容器还需要 `--device /dev/net/tun` 和 `--cap-add NET_ADMIN`。仓库里的 Docker 启动脚本已包含这两项。[启动脚本](docker-run.sh) · [Miao 配置](docs/MIAO.md)
-- **摄像头**依赖宿主机的 v4l2loopback 内核模块（`modprobe v4l2loopback video_nr=10 card_label="iVnc Camera" exclusive_caps=1`），容器需要 `--device /dev/video10`；没有该设备时其余功能不受影响，仅摄像头注入停用。麦克风无额外依赖。浏览器侧要求 HTTPS 或 localhost 访问才能授权设备。[媒体上行](docs/MEDIA_UPLINK.md)
+- **摄像头**需要预先配置 v4l2loopback 和容器设备映射。默认隔离模式按运行中的应用独占节点，主桌面或缺少私有挂载权限时停用。仅可信环境可显式选用共享读取模式。麦克风使用普通输入 `ivnc_input`，可在关闭下行音频时使用。浏览器需要 HTTPS 或 localhost。[媒体上行](docs/MEDIA_UPLINK.md)
 
 ### 直接运行 Linux 二进制
 

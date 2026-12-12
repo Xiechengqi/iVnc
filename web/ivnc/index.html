@@ -41,6 +41,7 @@
           .then((resp) => resp.ok ? resp.json() : null)
       ])
         .then(([wsConfig, uiConfig]) => {
+          window.__IVNC_UPLINK__ = wsConfig?.uplink?.v === 1 ? wsConfig.uplink : null;
           if (wsConfig && wsConfig.ws_port) {
             window.__IVNC_WS_PORT__ = String(wsConfig.ws_port);
             console.log('iVnc WS port set from ws-config', window.__IVNC_WS_PORT__);
@@ -58,7 +59,7 @@
         .finally(() => {
           const script = document.createElement('script');
           script.type = 'module';
-          script.src = 'ivnc-core.js?v=61';
+          script.src = 'ivnc-core.js?v=62';
           document.head.appendChild(script);
         });
     })();

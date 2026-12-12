@@ -407,12 +407,15 @@ impl VideoPipeline {
                 let _ = encoder.set_property("bitrate", bitrate_kbps);
                 debug!("Updated encoder bitrate to {} kbps", bitrate_kbps);
             } else if encoder.has_property("target-bitrate", None) {
-                // vp8enc/vp9enc use bps
-                let _ = encoder.set_property("target-bitrate", bitrate_kbps * 1000);
-                debug!(
-                    "Updated encoder target-bitrate to {} bps",
-                    bitrate_kbps * 1000
-                );
+                // vp8enc/vp9enc expect signed bps, av1enc expects unsigned kbps.
+                if encoder.has_property("target-bitrate", Some(i32::static_type())) {
+                    encoder.set_property(
+                        "target-bitrate",
+                        bitrate_kbps.saturating_mul(1000).min(i32::MAX as u32) as i32,
+                    );
+                } else if encoder.has_property("target-bitrate", Some(u32::static_type())) {
+                    encoder.set_property("target-bitrate", bitrate_kbps);
+                }
             }
         }
     }

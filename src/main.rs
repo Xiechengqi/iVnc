@@ -210,7 +210,6 @@ fn main() {
             std::process::exit(1)
         })
     });
-    check_runtime_deps();
     let log_level = if args.verbose { "debug" } else { "info" };
     env_logger::Builder::new()
         .parse_filters(&format!(
@@ -236,7 +235,9 @@ fn main() {
 
     if worker_config.is_none() {
         apply_cli_overrides(&mut config, &args);
+        uplink::devices::configure(&mut config.uplink);
     }
+    check_runtime_deps();
     shell_profile::configure(&config);
 
     if let Err(e) = config.validate() {
@@ -486,7 +487,10 @@ fn run(
 
     // Ensure PulseAudio is running (needed for audio capture)
     #[cfg(feature = "pulseaudio")]
-    if config.audio.enabled && !remote::worker::is_worker() {
+    if config.audio.enabled
+        && !remote::worker::is_worker()
+        && std::env::var_os("PULSE_SERVER").is_none()
+    {
         ensure_pulseaudio();
     }
 
@@ -977,6 +981,7 @@ fn run(
 
     info!("Shutting down...");
     running.store(false, Ordering::SeqCst);
+    uplink::shutdown();
     shared_state.proxy_panel.begin_shutdown();
     if let Some(apps_state) = shared_state.apps_state().cloned() {
         if let Err(err) = tokio_rt.block_on(apps_state.shutdown_running_apps_with_state()) {

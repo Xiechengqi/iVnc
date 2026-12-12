@@ -182,14 +182,12 @@ pub fn constrained_baseline(profile: u32) -> bool {
 pub fn offered_h264_level(sdp: &str) -> Option<u8> {
     let section = sdp.split("m=").skip(1).find(|section| {
         let mut fields = section.lines().next().unwrap_or("").split_whitespace();
-        fields.next() == Some("video") && fields.next() != Some("0")
+        fields.next() == Some("video")
+            && fields.next() != Some("0")
+            && !section
+                .lines()
+                .any(|line| matches!(line.trim(), "a=inactive" | "a=sendonly"))
     })?;
-    if section
-        .lines()
-        .any(|line| matches!(line.trim(), "a=inactive" | "a=sendonly"))
-    {
-        return None;
-    }
     let pts: Vec<&str> = section.lines().next()?.split_whitespace().skip(3).collect();
     section
         .lines()

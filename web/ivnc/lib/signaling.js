@@ -244,7 +244,7 @@ export class WebRTCDemoSignaling {
      * @param {Event} event The event: https://developer.mozilla.org/en-US/docs/Web/API/MessageEvent
      */
     _onServerMessage(event) {
-        this._setDebug("server message: " + event.data);
+        this._setDebug("received signaling message");
 
         if (event.data === "HELLO") {
             this._setStatus("Registered with server.");
@@ -429,7 +429,7 @@ export class WebRTCDemoSignaling {
      * @param {RTCSessionDescription} sdp
      */
     sendSDP(sdp) {
-        this._setDebug("sending local sdp: " + JSON.stringify(sdp));
+        this._setDebug("sending local SDP");
         this._ws_conn.send(JSON.stringify({ 'sdp': sdp }));
     }
 }

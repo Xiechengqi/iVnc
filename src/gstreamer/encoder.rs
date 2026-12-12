@@ -297,7 +297,10 @@ impl EncoderSelection {
             "vp8enc" => {
                 gst::ElementFactory::make("vp8enc")
                     .name("encoder")
-                    .property("target-bitrate", bitrate_kbps * 1000)
+                    .property(
+                        "target-bitrate",
+                        bitrate_kbps.saturating_mul(1000).min(i32::MAX as u32) as i32,
+                    )
                     .property("keyframe-max-dist", keyframe_interval as i32)
                     .property("deadline", 1i64) // Realtime
                     .property("cpu-used", 8i32) // Faster encoding
@@ -306,9 +309,15 @@ impl EncoderSelection {
             }
 
             // VP9 software
+            // A static desktop may submit only one frame. libvpx's default
+            // 25-frame lookahead would withhold the first keyframe.
             "vp9enc" => gst::ElementFactory::make("vp9enc")
+                .property("lag-in-frames", 0i32)
                 .name("encoder")
-                .property("target-bitrate", bitrate_kbps * 1000)
+                .property(
+                    "target-bitrate",
+                    bitrate_kbps.saturating_mul(1000).min(i32::MAX as u32) as i32,
+                )
                 .property("keyframe-max-dist", keyframe_interval as i32)
                 .property("deadline", 1i64)
                 .property("cpu-used", 8i32)

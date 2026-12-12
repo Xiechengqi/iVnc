@@ -1198,10 +1198,12 @@ async fn fetch_data(
 fn local_data(
     endpoint: &worker::Endpoint,
     path: &str,
+    remote: bool,
 ) -> impl Future<Output = Result<reqwest::Response, String>> {
     let request = http_client().map(|client| {
         client
             .get(format!("http://127.0.0.1:{}/{path}", endpoint.port))
+            .header("x-ivnc-remote", if remote { "1" } else { "0" })
             .basic_auth("worker", Some(&endpoint.password))
     });
     async move { request?.send().await.map_err(|e| e.to_string()) }
@@ -1221,7 +1223,7 @@ async fn view_data(
             authorization: None,
         };
         return match &v.target {
-            Source::Local(endpoint) => fetch_data(guard, local_data(endpoint, &path)).await,
+            Source::Local(endpoint) => fetch_data(guard, local_data(endpoint, &path, false)).await,
             Source::Remote(epoch, target) => {
                 let url = remote_url(target, &format!("data/{path}"));
                 let request = async {
@@ -1293,7 +1295,7 @@ async fn remote_data(
             owned: true,
             authorization: Some((g.apps.remote.clone(), id, bearer(&headers).to_owned())),
         },
-        local_data(&endpoint, &path),
+        local_data(&endpoint, &path, true),
     )
     .await
 }
@@ -1525,6 +1527,11 @@ async fn bridge_inner(
         }
     };
     let mut request = url.into_client_request().map_err(|e| e.to_string())?;
+    if matches!(source, Source::Local(_)) && lease.remote {
+        request
+            .headers_mut()
+            .insert("x-ivnc-remote", header::HeaderValue::from_static("1"));
+    }
     request.headers_mut().insert(
         header::AUTHORIZATION,
         auth.parse().map_err(|_| "Invalid upstream credentials")?,
@@ -1858,10 +1865,9 @@ mod tests {
             owned: true,
             authorization: None,
         };
-        let request =
-            tokio::spawn(
-                async move { fetch_data(guard, local_data(&endpoint, "ui-config")).await },
-            );
+        let request = tokio::spawn(async move {
+            fetch_data(guard, local_data(&endpoint, "ui-config", false)).await
+        });
         let (mut upstream, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
             .await
             .unwrap()
@@ -1914,7 +1920,7 @@ mod tests {
             generation: "one".into(),
             supervisor: std::process::id(),
         };
-        let response = fetch_data(guard, local_data(&endpoint, "ui-config")).await;
+        let response = fetch_data(guard, local_data(&endpoint, "ui-config", false)).await;
         assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
         assert!(!lease.active());
     }

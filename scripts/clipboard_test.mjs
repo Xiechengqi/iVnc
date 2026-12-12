@@ -252,6 +252,8 @@ test('moving focus to a local editor cancels the pending remote paste', async ()
 });
 
 test('reconnect clears clipboard chunks and ignores callbacks from old channels and peers', () => {
+    const uplinkSource = readFileSync(new URL('../web/ivnc/lib/uplink.js', import.meta.url), 'utf8')
+        .replace(/^export /gm, '');
     const rtcSource = readFileSync(new URL('../web/ivnc/lib/webrtc.js', import.meta.url), 'utf8')
         .replace(/^import .*;\s*$/gm, '').replace('export class WebRTCDemo', 'class WebRTCDemo');
     class Peer {
@@ -263,7 +265,9 @@ test('reconnect clears clipboard chunks and ignores callbacks from old channels 
     const ctx = { RTCPeerConnection: Peer, setTimeout, clearTimeout,
         createVideoPlayback: () => ({reset() {}, connection() {}}),
         base64ToString: text => Buffer.from(text, 'base64').toString() };
-    vm.createContext(ctx); vm.runInContext(rtcSource + '\nglobalThis.RtcClass = WebRTCDemo;', ctx);
+    vm.createContext(ctx);
+    vm.runInContext(uplinkSource, ctx);
+    vm.runInContext(rtcSource + '\nglobalThis.RtcClass = WebRTCDemo;', ctx);
     const rtc = new ctx.RtcClass({ connect() {} }, {}, 1);
     let opens = 0, closes = 0;
     const errors = [], messages = [], contents = [], states = [];

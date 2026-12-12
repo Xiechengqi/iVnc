@@ -115,6 +115,7 @@ impl SessionManager {
         offer_sdp: &str,
         client_host: Option<&str>,
         auth: crate::web::auth::AuthContext,
+        remote: bool,
     ) -> Result<(String, String), WebRTCError> {
         let session_id = uuid::Uuid::new_v4().to_string();
 
@@ -134,19 +135,15 @@ impl SessionManager {
             session_id, candidate_addr, client_host
         );
 
-        // Accept the SDP offer and generate answer
-        info!(
-            "Session {} SDP offer ({} bytes): {:?}",
-            session_id,
-            offer_sdp.len(),
-            &offer_sdp[..offer_sdp.len().min(200)]
-        );
+        session
+            .uplink
+            .configure(self.shared_state.config.uplink.clone(), remote);
         let answer_sdp = session.accept_offer(offer_sdp)?;
         info!(
-            "Session {} SDP answer generated ({} bytes):\n{}",
+            "Session {} negotiated SDP ({} offer bytes, {} answer bytes)",
             session_id,
-            answer_sdp.len(),
-            answer_sdp
+            offer_sdp.len(),
+            answer_sdp.len()
         );
 
         // Check capacity and insert under a single write lock to avoid TOCTOU race

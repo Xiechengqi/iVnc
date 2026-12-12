@@ -33,7 +33,7 @@ const closeView = (url) => fetch(`${url}close`, { method: 'POST', keepalive: tru
 const fromConsole = (source) => Array.from(document.querySelectorAll('iframe.web-console-frame'))
 	.some((frame) => frame.contentWindow === source);
 
-export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady = () => {}, displayMode = () => 'fit', imeMode = () => null, onImePreference = () => {}, onImeError = () => {}, onTextInputState = () => {}, onScreenDoubleTap = () => {}, onCaptureState = () => {} }) {
+export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady = () => {}, displayMode = () => 'fit', imeMode = () => null, onImePreference = () => {}, onImeError = () => {}, onTextInputState = () => {}, onScreenDoubleTap = () => {}, onCaptureTarget = () => {} }) {
 	const streams = new Map();
 	const activeStorageKey = `ivnc.app-stream.active.v1:${location.pathname}`;
 	let order = [];
@@ -156,7 +156,7 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 				// src is set before insertion so no about:blank load is observed.
 				s.frame = document.createElement('iframe');
 				s.frame.title = s.app.name;
-				s.frame.allow = 'autoplay; clipboard-read; clipboard-write; fullscreen; microphone; camera';
+				s.frame.allow = "autoplay; clipboard-read; clipboard-write; fullscreen; microphone 'none'; camera 'none'";
 				const frame = s.frame;
 				frame.inert = s.id !== activeId;
 				frame.tabIndex = s.id === activeId ? 0 : -1;
@@ -298,7 +298,7 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 		release(s);
 		streams.delete(s.id);
 		s.wrap.remove();
-		if (activeId === s.id) activate(null, true);
+		if (activeId === s.id) activate(null, { keepPending: true });
 	}
 
 	function describe(s) {
@@ -387,7 +387,7 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 		} catch (_) {}
 	}
 
-	function activate(id, keepPending = false, restoring = false) {
+	function activate(id, { keepPending = false, restoring = false, explicit = false } = {}) {
 		if (disposed) return;
 		if (!restoring) restoreSelect = null;
 		if (!keepPending && pendingSelect?.id !== id) pendingSelect = null;
@@ -396,6 +396,7 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 		previews = [];
 		activeId = next ? next.id : null;
 		if (next) next.unlocked = true;
+		onCaptureTarget(explicit);
 		updatePresentation();
 		if (next) {
 			sendDisplayMode(next);
@@ -420,7 +421,7 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 		const s = streams.get(intent.id);
 		if (!s || !ready(s)) return;
 		restoreSelect = null;
-		activate(intent.id, true, true);
+		activate(intent.id, { keepPending: true, restoring: true });
 	}
 
 	function selectPending() {
@@ -430,14 +431,14 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 		const s = streams.get(intent.id);
 		if (!s) return;
 		if (intent.phase !== 'reconnecting' || s.state === 'connected') pendingSelect = null;
-		if (s.id !== activeId) activate(s.id, true);
+		if (s.id !== activeId) activate(s.id, { keepPending: true });
 	}
 
 	function beginRestart(s) {
 		const previousUrl = s.url;
 		// Keep the user's selection across the empty taskbar snapshot between stop and start.
 		const intent = activeId === s.id ? { id: s.id, phase: 'restarting' } : null;
-		if (intent) pendingSelect = intent;
+		if (intent) { pendingSelect = intent; onCaptureTarget(false); }
 		return restarted => {
 			if (disposed) return;
 			if (intent && pendingSelect === intent) {
@@ -489,6 +490,7 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 		restoreActive();
 		updatePresentation();
 		refreshCatalog();
+		onCaptureTarget(false);
 	}
 
 	function refreshCatalog() {
@@ -509,7 +511,7 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 				running: s.app.status === 'running' || s.app.status === 'starting' || s.app.status === 'connected' || s.app.status === 'connecting',
 				statusText: text,
 				available: ready(s) && !s.withdrawn,
-				active: s.id === activeId, activate: () => activate(s.id),
+				active: s.id === activeId, activate: () => activate(s.id, { explicit: true }),
 				beginRestart: () => beginRestart(s),
 			};
 		});
@@ -531,6 +533,7 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 		switch (message.type) {
 			case 'ivnc-view-ready':
 				sync(s);
+				if (s.id === activeId) onCaptureTarget(false);
 				break;
 			case 'ivnc-view-state':
 				if (s.state === 'ended') break;
@@ -567,11 +570,6 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
                 break;
             case 'ivnc-screen-doubletap':
                 if (message.view === s.url && s.id === activeId) onScreenDoubleTap();
-                break;
-            case 'ivnc-media-capture-state':
-                if (message.view === s.url && s.id === activeId
-                    && (message.kind === 'audio' || message.kind === 'video')
-                    && typeof message.state === 'string') onCaptureState(message.kind, message.state);
                 break;
 			case 'ivnc-edge-hover':
 				if (s.id === activeId) onEdgeHover();
@@ -611,7 +609,7 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 		multiAppButton: multiApp.button,
 		update,
 		tabs,
-		activate,
+		activate: id => activate(id, { explicit: true }),
 		layout,
 		syncDisplayMode() {
 			if (!disposed) for (const s of streams.values()) sendDisplayMode(s);
@@ -653,21 +651,17 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 			post(s, { type: 'ivnc-upload', files });
 			return true;
 		},
-		// Browser microphone/camera capture follows the active stream: only the
-		// active view is asked to capture, every other view releases its devices.
-		setCaptureWanted(wanted) {
-			if (disposed) return;
-			for (const s of streams.values()) {
-				const capturing = s.id === activeId && !previews.length && s.state !== 'ended';
-				const next = { audio: capturing && !!wanted.audio, video: capturing && !!wanted.video };
-				// Same-origin call preserves the toolbar tap's user activation on iOS.
-				let called = false;
-				try {
-					const capture = s.frame?.contentWindow?.__ivncMediaCapture;
-					if (capture) { capture.setWanted(next); called = true; }
-				} catch (_) {}
-				if (!called) post(s, { type: 'ivnc-media-capture', ...next });
-			}
+		captureTarget() {
+			const s = active();
+			if (!s || disposed || previews.length || s.withdrawn || !ready(s)
+				|| s.state === 'ended' || pendingSelect?.phase === 'restarting') return null;
+			let rtc;
+			try {
+				const view = s.frame?.contentWindow;
+				if (view && view.location.pathname === s.url) rtc = view.__ivncWebRTC;
+			} catch (_) { return null; }
+			return { key: s, name: s.app.name, remote: s.app.kind === 'remote', view: s.url,
+				transport: rtc?._send_channel?.readyState === 'open' ? rtc.uplink : null };
 		},
 	};
 }

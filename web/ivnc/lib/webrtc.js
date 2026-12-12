@@ -26,6 +26,7 @@
 
 import { Input } from "./input2.js?v=20";
 import { base64ToString, Queue } from "./util.js?v=1";
+import { addUplink, createUplink } from "./uplink.js";
 import { prepareVideoOffer } from "../video-capabilities.mjs";
 import { createVideoPlayback } from "../video-playback.mjs";
 /**
@@ -340,7 +341,7 @@ export class WebRTCDemo {
 				this.signaling.sendSDP(peer.localDescription);
 			})
 			.catch((e) => {
-				if (peer !== this.peerConnection) return;
+				if (peer !== this.peerConnection || this.retryDownlink()) return;
 				this.playback.fail('connection-error', e.message);
 				this._setError("Error creating SDP offer: " + e.message);
 			});
@@ -361,24 +362,24 @@ export class WebRTCDemo {
 			// is behind a TCP tunnel/proxy and advertises its internal IP.
 			var rewrittenSdp = this._rewriteCandidateHost(sdp.sdp);
 			var answer = new RTCSessionDescription({ type: "answer", sdp: rewrittenSdp });
-			console.log("Received SDP answer from server (candidates rewritten)", answer);
+
 			peer.setRemoteDescription(answer)
 				.then(() => {
 					this._setDebug("Remote SDP answer set successfully");
 				})
 				.catch((e) => {
-					if (peer !== this.peerConnection) return;
+					if (peer !== this.peerConnection || this.retryDownlink()) return;
 					this.playback.fail('connection-error', e.message);
 					this._setError("Error setting remote SDP answer: " + e.message);
 				});
 		} else if (sdp.type === "offer") {
 			// Legacy fallback: server-initiated offer
-			console.log("Received remote SDP offer (legacy)", sdp);
+
 			this.peerConnection.setRemoteDescription(sdp).then(() => {
 				this._setDebug("received SDP offer, creating answer");
 				this.peerConnection.createAnswer()
 				.then((local_sdp) => {
-					console.log("Created local SDP", local_sdp);
+
 					this.peerConnection.setLocalDescription(local_sdp).then(() => {
 						this._setDebug("Sending SDP answer");
 						this.signaling.sendSDP(this.peerConnection.localDescription);
@@ -489,8 +490,9 @@ export class WebRTCDemo {
 
 		this._send_channel.onopen = fireOpen;
 		this._send_channel.onclose = () => {
-			if (this._send_channel === channel && this.ondatachannelclose !== null)
-				this.ondatachannelclose();
+			if (this._send_channel !== channel) return;
+			this.uplink?.close();
+			this.ondatachannelclose?.();
 		};
 		this._send_channel.onerror = () => {
 			if (this._send_channel !== channel) return;
@@ -546,7 +548,9 @@ export class WebRTCDemo {
 			}
 		}
 
-		if (msg.type === 'clipboard_caps' || msg.type === 'paste_ack' || msg.type === 'clipboard_status') {
+		if (msg.type === 'uplink') {
+			this.uplink?.message(msg.data);
+		} else if (msg.type === 'clipboard_caps' || msg.type === 'paste_ack' || msg.type === 'clipboard_status') {
 			this.onclipboardmessage?.(msg.type, msg.data);
 		} else if (msg.type === 'pipeline') {
 			this._setStatus(msg.data.status);
@@ -1109,15 +1113,24 @@ export class WebRTCDemo {
 	 * needed either way. Resolves true when the track is in place.
 	 */
 	async setUplinkTrack(kind, track) {
-		const transceiver = kind === 'audio' ? this._uplinkAudioTransceiver : this._uplinkVideoTransceiver;
+		const transceiver = this._uplinkSenders?.[kind];
+		if (track && !this.uplink?.available(kind)) return false;
 		if (!transceiver || this._destroyed || !this.peerConnection) return false;
 		try {
 			await transceiver.sender.replaceTrack(track || null);
-			return true;
+			return transceiver === this._uplinkSenders?.[kind] && transceiver.sender.track === track;
 		} catch (error) {
 			console.warn('uplink replaceTrack failed', error);
 			return false;
 		}
+	}
+
+	retryDownlink() {
+		if (this._destroyed || this._downlinkOnly || !Object.keys(this._uplinkSenders || {}).length
+			|| this.peerConnection?.remoteDescription) return false;
+		this._downlinkOnly = true;
+		this.reset();
+		return true;
 	}
 
 	/**
@@ -1143,19 +1156,16 @@ export class WebRTCDemo {
 		this.peerConnection.addTransceiver('video', { direction: 'recvonly' });
 		this.peerConnection.addTransceiver('audio', { direction: 'recvonly' });
 
-		// Microphone/camera uplink. The senders stay empty until the user
-		// enables capture, so offering them costs nothing; replaceTrack later
-		// starts/stops media without renegotiation. VP8 is preferred for the
-		// camera because every WebRTC browser encodes it (RFC 7742) and the
-		// server decodes it without patent-licensed components.
-		this._uplinkAudioTransceiver = this.peerConnection.addTransceiver('audio', { direction: 'sendonly' });
-		this._uplinkVideoTransceiver = this.peerConnection.addTransceiver('video', { direction: 'sendonly' });
-		try {
-			const capabilities = RTCRtpSender.getCapabilities?.('video');
-			const vp8 = (capabilities?.codecs || []).filter(codec => codec.mimeType.toLowerCase() === 'video/vp8');
-			if (vp8.length) this._uplinkVideoTransceiver.setCodecPreferences(vp8);
-		} catch (error) {
-			console.debug('uplink codec preferences unsupported', error);
+		// Unknown/older sources get exactly the original two media sections.
+		this._uplinkSenders = {};
+		if (!this._downlinkOnly && globalThis.__IVNC_UPLINK__?.v === 1) {
+			try {
+				this._uplinkSenders = addUplink(this.peerConnection, globalThis.__IVNC_UPLINK__);
+			} catch (_) {
+				this.peerConnection.close();
+				this._downlinkOnly = true;
+				return this.connect();
+			}
 		}
 
 		// Create the data channel from the browser side so it appears in the offer.
@@ -1163,6 +1173,7 @@ export class WebRTCDemo {
 		this._send_channel = this.peerConnection.createDataChannel("input", { ordered: true });
 		this._send_channel.onmessage = this._onPeerDataChannelMessage.bind(this);
 		const channel = this._send_channel;
+		this.uplink = createUplink(this, channel, this._uplinkSenders);
 		let openFired = false;
 		const fireOpen = () => {
 			if (this._send_channel === channel && !openFired && this.ondatachannelopen !== null) {
@@ -1172,8 +1183,9 @@ export class WebRTCDemo {
 		};
 		this._send_channel.onopen = fireOpen;
 		this._send_channel.onclose = () => {
-			if (this._send_channel === channel && this.ondatachannelclose !== null)
-				this.ondatachannelclose();
+			if (this._send_channel !== channel) return;
+			this.uplink?.close();
+			this.ondatachannelclose?.();
 		};
 		this._send_channel.onerror = () => {
 			if (this._send_channel !== channel) return;
@@ -1188,6 +1200,11 @@ export class WebRTCDemo {
 		const peer = this.peerConnection;
 		this.peerConnection.onconnectionstatechange = () => {
 			if (this.peerConnection !== peer) return;
+			if (['disconnected', 'failed', 'closed'].includes(peer.connectionState)) this.uplink?.close();
+			if (peer.connectionState === 'connected' && this.uplink?.closed && channel.readyState === 'open') {
+				this.uplink = createUplink(this, channel, this._uplinkSenders);
+				this.onuplinkchange?.();
+			}
 			this.playback.connection(peer.connectionState);
 			// Local event handling.
 			this._handleConnectionStateChange(this.peerConnection.connectionState);
@@ -1209,6 +1226,7 @@ export class WebRTCDemo {
 	reset() {
 		if (this._destroyed) return;
 		clearTimeout(this._reconnectTimer);
+		this.uplink?.close();
 		this.playback.reset();
 		// Clear cursor cache.
 		this.cursor_cache = new Map();
@@ -1238,6 +1256,7 @@ export class WebRTCDemo {
 	destroy() {
 		this._destroyed = true;
 		clearTimeout(this._reconnectTimer);
+		this.uplink?.close();
 		this.playback.destroy();
 		const peer = this.peerConnection;
 		const channel = this._send_channel, auxiliary = this._aux_channel;

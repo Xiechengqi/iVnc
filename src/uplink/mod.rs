@@ -1,180 +1,331 @@
-//! Client media uplink: browser microphone/camera injection.
-//!
-//! The browser adds sendonly transceivers to every WebRTC session. When the
-//! user enables capture, RTP media flows to whichever worker terminates the
-//! session. This module decodes it and injects it into that worker's virtual
-//! devices: Opus → PulseAudio `ivnc_mic` source, video → v4l2loopback camera.
-//!
-//! Everything is lazy and best-effort: packets only arrive while the user
-//! actively captures, and missing host support (no loopback device, no
-//! PulseAudio) degrades to dropped packets instead of session errors.
+//! Per-connection grants and bounded handoff from str0m to the device threads.
+//! An input channel belongs to exactly one authenticated connection. The
+//! connection itself is the generation boundary for monotonically increasing ids.
 
 pub mod devices;
-pub mod pipeline;
+mod ingest;
+mod pipeline;
 pub mod rtp;
 
-use log::{info, warn};
-use pipeline::{GstIngest, UplinkCodec};
-use std::time::Instant;
+use crate::config::{CameraMode, UplinkConfig};
+use pipeline::UplinkCodec;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use str0m::media::Mid;
 use str0m::rtp::RtpPacket;
+use tokio::sync::mpsc;
 
-/// Capture stop means the browser simply stops sending. Pipelines idle longer
-/// than this are torn down so the camera device does not hold a frozen frame
-/// and other sessions can write.
-const IDLE_TEARDOWN: std::time::Duration = std::time::Duration::from_millis(2500);
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Kind {
+    Audio,
+    Video,
+}
 
-/// Per-session uplink dispatcher. Payload types are learned from the uplink
-/// m-lines at negotiation; pipelines are created on the first packet.
+impl Kind {
+    fn allowed(self, policy: &UplinkConfig, remote: bool) -> Result<(), &'static str> {
+        if !policy.enabled || (remote && !policy.allow_remote) {
+            return Err("policy");
+        }
+        match self {
+            Self::Audio if !policy.microphone => Err("policy"),
+            Self::Video if policy.camera == CameraMode::Off => Err("policy"),
+            Self::Video if devices::camera_paths(policy).is_empty() => Err("device"),
+            _ => Ok(()),
+        }
+    }
+}
+
+pub fn capabilities(policy: &UplinkConfig, remote: bool) -> serde_json::Value {
+    let channel = |kind: Kind, codecs: &[UplinkCodec]| {
+        let mut reason = kind.allowed(policy, remote).err();
+        let mut supported = Vec::new();
+        if reason.is_none() {
+            supported.extend(
+                codecs
+                    .iter()
+                    .filter(|c| c.available())
+                    .map(|c| c.encoding_name()),
+            );
+            if supported.is_empty() {
+                reason = Some("plugin");
+            } else if kind == Kind::Audio && !devices::microphone_ready() {
+                reason = Some("device");
+                supported.clear();
+            }
+        }
+        json!({"codecs":supported, "reason":reason})
+    };
+    json!({
+        "v":1, "remote": remote, "camera":policy.camera,
+        "application":crate::remote::worker::launch().map(|w| &w.app.name),
+        "audio":channel(Kind::Audio, &[UplinkCodec::Opus]),
+        "video":channel(Kind::Video, &[UplinkCodec::Vp8, UplinkCodec::H264])
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Action {
+    Start,
+    Stop,
+}
+
+#[derive(Deserialize)]
+struct Request {
+    v: u8,
+    kind: Kind,
+    id: u64,
+    action: Action,
+}
+
+#[derive(Clone)]
+struct Reply {
+    tx: mpsc::Sender<String>,
+    kind: Kind,
+    id: u64,
+}
+
+impl Reply {
+    fn message(&self, state: &str, reason: &str) -> String {
+        json!({"type":"uplink", "data":{
+            "v":1, "kind":self.kind, "id":self.id, "state":state, "reason":reason
+        }})
+        .to_string()
+    }
+    fn send(&self, state: &str, reason: &str) -> bool {
+        self.tx.try_send(self.message(state, reason)).is_ok()
+    }
+}
+
+// One writer per kind per application process. The guard moves to the decode
+// thread and cannot be reacquired until both pipeline and device are gone.
+static AUDIO: AtomicBool = AtomicBool::new(false);
+static VIDEO: AtomicBool = AtomicBool::new(false);
+static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+/// Let device guards restore desktop defaults before the process exits.
+pub fn shutdown() {
+    SHUTDOWN.store(true, Ordering::Release);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while AUDIO.load(Ordering::Acquire) || VIDEO.load(Ordering::Acquire) {
+        if Instant::now() >= deadline {
+            log::warn!("Timed out releasing uplink devices");
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+struct Owner(&'static AtomicBool);
+impl Owner {
+    fn take(kind: Kind) -> Option<Self> {
+        if SHUTDOWN.load(Ordering::Acquire) {
+            return None;
+        }
+        let flag = match kind {
+            Kind::Audio => &AUDIO,
+            Kind::Video => &VIDEO,
+        };
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self(flag))
+    }
+}
+impl Drop for Owner {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+#[derive(Default)]
+struct Slot {
+    mid: Option<Mid>,
+    codecs: Vec<(u8, UplinkCodec)>,
+    last_id: u64,
+    active_id: u64,
+    active: Option<ingest::Handle>,
+    last_pli: Option<Instant>,
+}
+
+impl Slot {
+    fn start(
+        &mut self,
+        reply: Reply,
+        policy: &UplinkConfig,
+        remote: bool,
+    ) -> Result<(), &'static str> {
+        if reply.id <= self.last_id {
+            return Err("stale");
+        }
+        self.last_id = reply.id;
+        if self.active.as_ref().is_some_and(|h| !h.finished()) {
+            return Err("busy");
+        }
+        reply.kind.allowed(policy, remote)?;
+        if self.mid.is_none() || self.codecs.is_empty() {
+            return Err("codec");
+        }
+        let owner = Owner::take(reply.kind).ok_or("busy")?;
+        self.last_pli = None;
+        self.active_id = reply.id;
+        self.active = Some(ingest::spawn(reply, policy.clone(), owner)?);
+        Ok(())
+    }
+
+    fn stop(&mut self, reply: &Reply) {
+        if reply.id == self.active_id {
+            if let Some(handle) = &self.active {
+                handle.cancel();
+                if !handle.finished() {
+                    return;
+                }
+            }
+        }
+        // Idempotent stop after a denied or already completed request.
+        reply.send("released", "");
+    }
+
+    fn packet(&mut self, packet: RtpPacket) -> bool {
+        let Some(handle) = self.active.as_mut() else {
+            return false;
+        };
+        let Some((_, codec)) = self
+            .codecs
+            .iter()
+            .find(|(pt, _)| *pt == *packet.header.payload_type)
+        else {
+            return false;
+        };
+        if handle.offer(packet, *codec)
+            && self
+                .last_pli
+                .is_none_or(|at| at.elapsed() >= Duration::from_millis(350))
+        {
+            self.last_pli = Some(Instant::now());
+            return true;
+        }
+        false
+    }
+}
+
+#[derive(Default)]
 pub struct UplinkSession {
-    opus_pt: Option<u8>,
-    vp8_pt: Option<u8>,
-    h264_pt: Option<u8>,
-    audio: Option<GstIngest>,
-    video: Option<GstIngest>,
-    audio_failed: bool,
-    video_failed: bool,
-    audio_touched: Instant,
-    video_touched: Instant,
+    config: Option<UplinkConfig>,
+    remote: bool,
+    audio: Slot,
+    video: Slot,
 }
 
 impl UplinkSession {
-    pub fn new() -> Self {
-        Self {
-            opus_pt: None,
-            vp8_pt: None,
-            h264_pt: None,
-            audio: None,
-            video: None,
-            audio_failed: false,
-            video_failed: false,
-            audio_touched: Instant::now(),
-            video_touched: Instant::now(),
+    pub fn configure(&mut self, config: UplinkConfig, remote: bool) {
+        self.cancel();
+        self.config = Some(config);
+        self.remote = remote;
+    }
+
+    pub fn set_audio(&mut self, mid: Mid, pt: u8) {
+        self.audio.mid = Some(mid);
+        self.audio.codecs = vec![(pt, UplinkCodec::Opus)];
+    }
+
+    pub fn set_video(&mut self, mid: Mid, vp8: Option<u8>, h264: Option<u8>) {
+        self.video.mid = Some(mid);
+        self.video.codecs = vp8
+            .map(|p| (p, UplinkCodec::Vp8))
+            .into_iter()
+            .chain(h264.map(|p| (p, UplinkCodec::H264)))
+            .collect();
+    }
+
+    pub fn control(&mut self, text: &str, tx: &mpsc::Sender<String>) {
+        if text.len() > 256 {
+            return;
         }
-    }
-
-    /// Drop pipelines that stopped receiving media. Called periodically from
-    /// the session drive loop; cheap when nothing is active.
-    pub fn reap_idle(&mut self) {
-        if self.audio.is_some() && self.audio_touched.elapsed() > IDLE_TEARDOWN {
-            info!("uplink microphone idle; pipeline released");
-            self.audio = None;
+        let Ok(req) = serde_json::from_str::<Request>(text) else {
+            return;
+        };
+        if req.v != 1 || req.id == 0 {
+            return;
         }
-        if self.video.is_some() && self.video_touched.elapsed() > IDLE_TEARDOWN {
-            info!("uplink camera idle; pipeline released");
-            self.video = None;
-        }
-    }
-
-    pub fn set_opus_pt(&mut self, pt: u8) {
-        self.opus_pt = Some(pt);
-    }
-
-    pub fn set_video_pts(&mut self, vp8: Option<u8>, h264: Option<u8>) {
-        self.vp8_pt = vp8;
-        self.h264_pt = h264;
-    }
-
-    /// Whether any uplink codec was negotiated. Sessions with browsers that
-    /// never offer uplink media skip all handling.
-    pub fn active(&self) -> bool {
-        self.opus_pt.is_some() || self.vp8_pt.is_some() || self.h264_pt.is_some()
-    }
-
-    fn audio_pipeline(&mut self) -> Option<&mut GstIngest> {
-        if self.audio.is_none() && !self.audio_failed {
-            let pt = self.opus_pt?;
-            if !devices::ensure_mic_sink() {
-                self.audio_failed = true;
-                return None;
-            }
-            match GstIngest::audio(pt) {
-                Ok(ingest) => {
-                    info!("uplink microphone pipeline started (pt {})", pt);
-                    self.audio = Some(ingest);
-                }
-                Err(e) => {
-                    warn!("uplink microphone pipeline unavailable: {}", e);
-                    self.audio_failed = true;
-                    return None;
+        let reply = Reply {
+            tx: tx.clone(),
+            kind: req.kind,
+            id: req.id,
+        };
+        let slot = match req.kind {
+            Kind::Audio => &mut self.audio,
+            Kind::Video => &mut self.video,
+        };
+        match req.action {
+            Action::Start => {
+                let result = self
+                    .config
+                    .as_ref()
+                    .ok_or("policy")
+                    .and_then(|policy| slot.start(reply.clone(), policy, self.remote));
+                if let Err(reason) = result {
+                    log::debug!("uplink {:?} denied ({reason})", req.kind);
+                    reply.send("error", reason);
                 }
             }
+            Action::Stop => slot.stop(&reply),
         }
-        self.audio.as_mut()
     }
 
-    fn video_pipeline(&mut self, codec: UplinkCodec, pt: u8) -> Option<&mut GstIngest> {
-        if self.video.is_none() && !self.video_failed {
-            let device = match devices::camera_device() {
-                Some(device) => device,
-                None => {
-                    self.video_failed = true;
-                    return None;
-                }
-            };
-            match GstIngest::video(pt, codec, &device) {
-                Ok(ingest) => {
-                    info!(
-                        "uplink camera pipeline started ({:?} pt {} → {})",
-                        codec, pt, device
-                    );
-                    self.video = Some(ingest);
-                }
-                Err(e) => {
-                    warn!("uplink camera pipeline unavailable: {}", e);
-                    self.video_failed = true;
-                    return None;
-                }
-            }
-        }
-        self.video.as_mut()
+    pub fn cancel(&mut self) {
+        self.audio.active = None;
+        self.video.active = None;
     }
 
-    /// Dispatch one incoming RTP packet from str0m (rtp_mode `Event::RtpPacket`).
-    pub fn handle_rtp(&mut self, packet: &RtpPacket) {
-        let pt: u8 = *packet.header.payload_type;
-        let seq = packet.header.sequence_number;
-        // RtpHeader timestamps are the raw 32-bit values in rtp_mode.
-        let timestamp = packet.header.timestamp;
-        let ssrc: u32 = *packet.header.ssrc;
-        let marker = packet.header.marker;
-        let payload = packet.payload.as_slice();
-
-        if Some(pt) == self.opus_pt {
-            self.audio_touched = Instant::now();
-            let dead = match self.audio_pipeline() {
-                Some(pipe) => !pipe.push(pt, seq, timestamp, ssrc, marker, payload),
-                None => self.audio_failed,
-            };
-            if dead {
-                self.audio = None;
-                self.audio_failed = true;
-            }
-        } else if Some(pt) == self.vp8_pt {
-            self.video_touched = Instant::now();
-            let dead = match self.video_pipeline(UplinkCodec::Vp8, pt) {
-                Some(pipe) => !pipe.push(pt, seq, timestamp, ssrc, marker, payload),
-                None => self.video_failed,
-            };
-            if dead {
-                self.video = None;
-                self.video_failed = true;
-            }
-        } else if Some(pt) == self.h264_pt {
-            self.video_touched = Instant::now();
-            let dead = match self.video_pipeline(UplinkCodec::H264, pt) {
-                Some(pipe) => !pipe.push(pt, seq, timestamp, ssrc, marker, payload),
-                None => self.video_failed,
-            };
-            if dead {
-                self.video = None;
-                self.video_failed = true;
-            }
+    /// True requests a rate-limited PLI on this exact receive stream.
+    pub fn handle_rtp(&mut self, mid: Mid, packet: RtpPacket) -> bool {
+        if self.audio.mid == Some(mid) {
+            self.audio.packet(packet);
+        } else if self.video.mid == Some(mid) {
+            return self.video.packet(packet);
         }
+        false
     }
 }
 
-impl Default for UplinkSession {
-    fn default() -> Self {
-        Self::new()
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writers_are_exclusive_per_kind_and_recover() {
+        let owner = Owner::take(Kind::Audio).unwrap();
+        assert!(Owner::take(Kind::Audio).is_none());
+        assert!(Owner::take(Kind::Video).is_some());
+        drop(owner);
+        assert!(Owner::take(Kind::Audio).is_some());
+    }
+
+    #[test]
+    fn policy_and_negotiation_are_checked_before_accepting_media() {
+        let mut session = UplinkSession::default();
+        let policy = UplinkConfig {
+            allow_remote: false,
+            ..Default::default()
+        };
+        assert_eq!(capabilities(&policy, true)["audio"]["reason"], "policy");
+        let (tx, mut rx) = mpsc::channel(4);
+        session.configure(policy.clone(), true);
+        let start = |id| json!({"v":1,"action":"start","kind":"audio","id":id}).to_string();
+        let reason = |msg: String| {
+            serde_json::from_str::<serde_json::Value>(&msg).unwrap()["data"]["reason"].clone()
+        };
+        session.control(&start(1), &tx);
+        assert_eq!(reason(rx.try_recv().unwrap()), "policy");
+        session.configure(policy, false);
+        session.control(&start(1), &tx);
+        assert_eq!(reason(rx.try_recv().unwrap()), "stale");
+        session.control(&start(2), &tx);
+        assert_eq!(reason(rx.try_recv().unwrap()), "codec");
+        session.control("{}", &tx);
+        assert!(rx.try_recv().is_err());
     }
 }

@@ -18,6 +18,7 @@ fn reserved_env(key: &str) -> bool {
     SESSION_ENV.contains(&key)
         || crate::paths::APP_ENV_REMOVE.contains(&key)
         || matches!(key, "HOME" | "DISPLAY" | "WAYLAND_SOCKET" | "LD_PRELOAD")
+        || key.starts_with("PULSE_")
         || key.starts_with("DBUS_")
 }
 
