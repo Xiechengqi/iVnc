@@ -78,7 +78,8 @@ bitrate = 128000
 enabled = true
 microphone = true
 allow_remote = true
-# isolated reserves one node per application and needs private mount namespaces.
+# isolated requires private mount namespaces. Apps claim a node on demand.
+# A stopped camera stays reserved until the app closes its last reader.
 # trusted_shared allows other applications to read the same camera. off disables it.
 camera = "isolated"
 # Empty selects only v4l2loopback devices named "iVnc Camera".

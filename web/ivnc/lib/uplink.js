@@ -104,7 +104,13 @@ export function createUplink(rtc, channel, senders) {
 	return {
 		available, request,
 		get closed() { return closed; },
-		reason: kind => globalThis.__IVNC_UPLINK__?.[kind]?.reason,
+		reason(kind) {
+			const config = globalThis.__IVNC_UPLINK__;
+			const reason = config?.[kind]?.reason;
+			if (kind !== 'video' || reason !== 'device') return reason;
+			return config.camera === 'isolated' && config.application == null
+				? 'cameraDesktop' : 'cameraSource';
+		},
 		message(data) { if (data?.v === 1) requests.get(data.id)?.message(data); },
 		close() {
 			closed = true;

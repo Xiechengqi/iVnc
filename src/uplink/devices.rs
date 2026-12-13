@@ -2,11 +2,13 @@
 //! select an unrelated camera in response to browser traffic.
 
 use crate::config::{CameraMode, UplinkConfig};
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::fs::{self, File, OpenOptions};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::process::Command;
+use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock};
+use std::time::Duration;
 
 pub const MIC_SINK: &str = "ivnc_mic";
 pub const MIC_SOURCE: &str = "ivnc_input";
@@ -213,8 +215,28 @@ fn private_mounts() -> bool {
     }
 }
 
+// Only a self-restart should leave the manager's masked namespace. A fresh
+// manager must discover real loopbacks, not the old /dev/null overlays.
+static ORIGINAL_MOUNTS: OnceLock<File> = OnceLock::new();
+
+pub fn prepare_self_restart(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    if let Some(namespace) = ORIGINAL_MOUNTS.get() {
+        let fd = namespace.as_raw_fd();
+        // The descriptor is pinned for the process lifetime and CLOEXEC.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::setns(fd, libc::CLONE_NEWNS) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+}
+
 /// The manager, desktop helpers and *all* supervisors inherit the masked
-/// namespace. A worker can uncover just its reserved device in a private copy.
+/// namespace. Each worker may expose a leased device in a private copy.
 pub fn configure(config: &mut UplinkConfig) {
     if !config.enabled || config.camera == CameraMode::Off {
         config.camera_devices.clear();
@@ -247,61 +269,266 @@ pub fn configure(config: &mut UplinkConfig) {
         .camera_devices
         .retain(|p| seen.insert(p.clone()) && loopback(p, false));
     if !config.camera_devices.is_empty() && config.camera == CameraMode::Isolated {
-        if !private_mounts()
-            || !config.camera_devices.iter().all(|p| {
-                let path = CString::new(p.as_str()).unwrap();
-                unsafe {
-                    libc::mount(
-                        c"/dev/null".as_ptr(),
-                        path.as_ptr(),
-                        std::ptr::null(),
-                        libc::MS_BIND,
-                        std::ptr::null(),
-                    ) == 0
-                }
-            })
-        {
+        let Some(namespace) = File::open("/proc/self/ns/mnt")
+            .ok()
+            .filter(|_| private_mounts())
+        else {
             log::warn!("Camera isolation unavailable, disabling camera injection");
+            config.camera_devices.clear();
+            return;
+        };
+        let _ = ORIGINAL_MOUNTS.set(namespace);
+        if !config.camera_devices.iter().all(|p| {
+            let path = CString::new(p.as_str()).unwrap();
+            bind(c"/dev/null", &path)
+        }) {
+            log::warn!("Cannot mask camera pool, disabling camera injection");
             config.camera_devices.clear();
         }
     }
 }
 
-/// Coordinate supervisors and trusted desktop writers across processes without
-/// keeping a video fd open (which interferes with exclusive_caps).
-fn lock(path: &str) -> Option<File> {
-    let guard = File::open(format!("/sys/class/video4linux/{}/dev", node(path)?)).ok()?;
-    (unsafe { libc::flock(guard.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0).then_some(guard)
+/// The sysfs device attribute is shared by the supervisor and worker. Opening
+/// it doesn't hold the video device open, even with exclusive_caps enabled.
+fn lock_path(path: &str) -> Option<String> {
+    Some(format!("/sys/class/video4linux/{}/dev", node(path)?))
 }
 
-pub fn reserve(config: &mut UplinkConfig) -> Option<File> {
-    if config.camera != CameraMode::Isolated {
-        return None;
-    }
-    let reserved = config
-        .camera_devices
-        .drain(..)
-        .find_map(|p| lock(&p).map(|guard| (p, guard)));
-    let (device, guard) = reserved?;
-    config.camera_devices.push(device);
-    Some(guard)
+fn try_lock(file: &File) -> bool {
+    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
 }
 
-pub fn uncover(config: &mut UplinkConfig) {
-    if config.camera != CameraMode::Isolated {
-        return;
+pub fn supervise_cameras(config: &mut UplinkConfig) -> Vec<File> {
+    let mut files = Vec::new();
+    if config.camera == CameraMode::Isolated {
+        config.camera_devices.retain(|p| {
+            if let Some(file) = lock_path(p).and_then(|path| File::open(path).ok()) {
+                files.push(file);
+                true
+            } else {
+                false
+            }
+        });
     }
-    config.camera_devices.retain(|p| {
-        let Ok(path) = CString::new(p.as_str()) else {
+    files
+}
+
+fn bind(source: &CStr, target: &CStr) -> bool {
+    unsafe {
+        libc::mount(
+            source.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            libc::MS_BIND,
+            std::ptr::null(),
+        ) == 0
+    }
+}
+
+fn unmount(path: &CStr) -> std::io::Result<()> {
+    // Never use MNT_DETACH for a lease: it would let old readers keep
+    // receiving frames after the device was assigned to another application.
+    if unsafe { libc::umount2(path.as_ptr(), libc::UMOUNT_NOFOLLOW) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+struct Node {
+    path: CString,
+    // O_PATH pins the original inode behind the mask, without opening the
+    // driver or keeping a reference to any later per-capture bind mount.
+    source: File,
+    lock: File,
+}
+
+impl Node {
+    fn expose(&self) -> bool {
+        // Hot removal can recycle a video number. The supervisor's lock
+        // must still identify this generation of the sysfs node.
+        if !same_lock(self.path.to_str().unwrap(), self.lock.as_raw_fd()) {
             return false;
+        }
+        let source = CString::new(format!("/proc/self/fd/{}", self.source.as_raw_fd())).unwrap();
+        bind(&source, &self.path)
+    }
+
+    fn unlock(&self) {
+        // The supervisor also holds this description, so close alone would
+        // keep the lock until application exit.
+        if unsafe { libc::flock(self.lock.as_raw_fd(), libc::LOCK_UN) } != 0 {
+            log::error!("Cannot unlock camera, retaining reservation until exit");
+        }
+    }
+}
+
+#[derive(Default)]
+struct Pool {
+    nodes: Vec<Node>,
+    mounted: Option<usize>,
+    writing: bool,
+    polling: bool,
+}
+
+static CAMERAS: LazyLock<Mutex<Pool>> = LazyLock::new(Mutex::default);
+
+fn cameras() -> MutexGuard<'static, Pool> {
+    CAMERAS.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+fn same_lock(path: &str, fd: RawFd) -> bool {
+    lock_path(path)
+        .and_then(|p| fs::metadata(p).ok())
+        .is_some_and(|expected| {
+            fs::metadata(format!("/proc/self/fd/{fd}"))
+                .is_ok_and(|got| got.dev() == expected.dev() && got.ino() == expected.ino())
+        })
+}
+
+/// Before spawning application processes, put each worker in a private
+/// namespace with the same masks as the manager. Never inherit lock or
+/// device descriptors into an application.
+pub fn prepare_cameras(config: &mut UplinkConfig, fds: Vec<RawFd>) -> Result<(), String> {
+    if config.camera != CameraMode::Isolated || config.camera_devices.is_empty() {
+        return Ok(());
+    }
+    if config.camera_devices.len() != fds.len() {
+        return Err("Invalid camera descriptor count".into());
+    }
+    let mut locks = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (path, fd) in config.camera_devices.iter().zip(fds) {
+        // The one-shot supervisor pipe carries one owned, distinct fd per
+        // eligible path. Validate the inherited descriptions before adoption.
+        if fd <= 2
+            || !seen.insert(fd)
+            || unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0
+        {
+            return Err("Invalid camera lock descriptor".into());
+        }
+        locks.push(same_lock(path, fd).then(|| unsafe { File::from_raw_fd(fd) }));
+    }
+    if !private_mounts() {
+        log::warn!("Camera isolation unavailable in application worker");
+        config.camera_devices.clear();
+        return Ok(());
+    }
+    let mut pool = cameras();
+    let paths = std::mem::take(&mut config.camera_devices);
+    for (path, lock) in paths.into_iter().zip(locks) {
+        let Some(lock) = lock else { continue };
+        let target = CString::new(path.as_str()).unwrap();
+        if unmount(&target).is_err() {
+            continue;
+        }
+        let source = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+            .open(&path);
+        if !bind(c"/dev/null", &target) {
+            // No unmasked application may outlive a failure to reinstate
+            // the manager's mask. This runs before launching any children.
+            return Err("Cannot restore isolated camera mask".into());
+        }
+        if let Ok(source) = source {
+            pool.nodes.push(Node {
+                path: target,
+                source,
+                lock,
+            });
+            config.camera_devices.push(path);
+        }
+    }
+    Ok(())
+}
+
+impl Pool {
+    fn acquire(&mut self) -> Result<String, &'static str> {
+        if self.writing {
+            return Err("busy");
+        }
+        // A previous reader may still be holding the black frame. Only this
+        // same application may resume its device until that reader goes away.
+        if let Some(index) = self.mounted {
+            return self.start(index);
+        }
+        let mut reason = "device";
+        for index in 0..self.nodes.len() {
+            let node = &self.nodes[index];
+            if !try_lock(&node.lock) {
+                reason = "busy";
+                continue;
+            }
+            if !node.expose() {
+                node.unlock();
+                continue;
+            }
+            self.mounted = Some(index);
+            if let Ok(path) = self.start(index) {
+                return Ok(path);
+            }
+            self.release();
+            if self.mounted.is_some() {
+                return Err("busy");
+            }
+        }
+        Err(reason)
+    }
+
+    fn start(&mut self, index: usize) -> Result<String, &'static str> {
+        let node = &self.nodes[index];
+        let path = node.path.to_str().unwrap();
+        if !same_lock(path, node.lock.as_raw_fd()) || !loopback(path, true) {
+            return Err("device");
+        }
+        self.writing = true;
+        Ok(path.to_owned())
+    }
+
+    fn hide(&mut self) -> bool {
+        let Some(index) = self.mounted else {
+            return true;
         };
-        node(p).is_some()
-            && private_mounts()
-            && unsafe { libc::umount2(path.as_ptr(), libc::MNT_DETACH) == 0 }
-            // Check output availability on each request, so a temporarily
-            // occupied device can recover during the worker's lifetime.
-            && loopback(p, false)
-    });
+        let node = &self.nodes[index];
+        match unmount(&node.path) {
+            Ok(()) => {
+                self.mounted = None;
+                node.unlock();
+                true
+            }
+            Err(error) if error.raw_os_error() == Some(libc::EBUSY) => false,
+            Err(error) => {
+                // Retain the lock on any unexpected namespace failure.
+                log::warn!("Cannot hide isolated camera, retaining reservation: {error}");
+                true
+            }
+        }
+    }
+
+    fn release(&mut self) {
+        self.writing = false;
+        if self.hide() || self.polling {
+            return;
+        }
+        log::info!("Camera reader still attached, holding node until close");
+        // At most one waiter per worker. Stop acknowledgement never depends
+        // on an application closing its own getUserMedia stream.
+        self.polling = std::thread::Builder::new()
+            .name("camera-release".into())
+            .spawn(|| loop {
+                std::thread::sleep(Duration::from_millis(250));
+                let mut pool = cameras();
+                if pool.writing || pool.hide() {
+                    pool.polling = false;
+                    break;
+                }
+            })
+            .is_ok();
+        if !self.polling {
+            log::warn!("Cannot monitor camera reader, retaining reservation until next use");
+        }
+    }
 }
 
 pub fn camera_paths(config: &UplinkConfig) -> &[String] {
@@ -312,32 +539,52 @@ pub fn camera_paths(config: &UplinkConfig) -> &[String] {
     }
 }
 
+enum Lease {
+    Isolated,
+    Shared { _guard: File },
+}
+
 pub struct Camera {
     pub path: String,
-    _guard: Option<File>,
+    lease: Lease,
 }
 
 impl Camera {
     pub fn open(config: &UplinkConfig) -> Result<Self, &'static str> {
+        let paths = camera_paths(config);
+        if paths.is_empty() {
+            return Err("device");
+        }
+        if config.camera == CameraMode::Isolated {
+            return cameras().acquire().map(|path| Camera {
+                path,
+                lease: Lease::Isolated,
+            });
+        }
         let mut reason = "device";
-        for p in camera_paths(config) {
-            let guard = if config.camera == CameraMode::TrustedShared {
-                let Some(guard) = lock(p) else {
+        for p in paths {
+            if let Some(guard) = lock_path(p).and_then(|path| File::open(path).ok()) {
+                if !try_lock(&guard) {
                     reason = "busy";
                     continue;
-                };
-                Some(guard)
-            } else {
-                None
-            };
-            if loopback(p, true) {
-                return Ok(Camera {
-                    path: p.clone(),
-                    _guard: guard,
-                });
+                }
+                if loopback(p, true) {
+                    return Ok(Camera {
+                        path: p.clone(),
+                        lease: Lease::Shared { _guard: guard },
+                    });
+                }
             }
         }
         Err(reason)
+    }
+}
+
+impl Drop for Camera {
+    fn drop(&mut self) {
+        if matches!(self.lease, Lease::Isolated) {
+            cameras().release();
+        }
     }
 }
 

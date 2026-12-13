@@ -1,7 +1,7 @@
 // Local production UI → WebRTC → private PulseAudio and an isolated loopback.
 // Only the viewer uses fake devices. Readers select the fixture devices by name.
 import assert from 'node:assert/strict';
-import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { execFileSync, spawn } from 'node:child_process';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -120,16 +120,38 @@ async function state(page, audio, video) {
         throw Error('expected ' + [audio, video] + ', got ' + current);
     }, 16000);
 }
-// Optional endurance run against the same worker, devices and input path.
-async function soak(page, front, manager, id, seconds) {
-    if (!seconds) return;
+function workerProcess(manager, id) {
     const endpoint = path.join(manager.env.IVNC_HOME, 'runtimes', id, 'endpoint.json');
     const supervisor = JSON.parse(readFileSync(endpoint)).supervisor;
     const tasks = '/proc/' + supervisor + '/task';
     const worker = readdirSync(tasks).flatMap(t => readFileSync(path.join(tasks, t, 'children'), 'utf8').split(' '))
         .find(pid => pid && readFileSync('/proc/' + pid + '/cmdline', 'utf8').split('\0').includes('--app-worker'));
     assert(worker, 'missing worker PID');
-    const proc = '/proc/' + worker;
+    return '/proc/' + worker;
+}
+
+function visibleNodes(proc, devices) {
+    const mask = statSync('/dev/null').rdev;
+    return devices.filter(device => {
+        const actual = statSync(proc + '/root' + device).rdev;
+        if (actual === mask) return false;
+        assert.equal(actual, statSync(device).rdev, 'unexpected device exposed in worker');
+        return true;
+    });
+}
+
+async function closeReader(app) {
+    await app.evaluate(() => {
+        for (const track of window.camera.srcObject.getTracks()) track.stop();
+        window.camera.srcObject = null;
+        window.camera.remove();
+        delete window.camera;
+    });
+}
+
+// Optional endurance run against the same worker, devices and input path.
+async function soak(page, front, proc, seconds) {
+    if (!seconds) return;
     const report = () => {
         const status = readFileSync(proc + '/status', 'utf8');
         return { rssKiB: Number(status.match(/VmRSS:\s+(\d+)/)[1]), threads: Number(status.match(/Threads:\s+(\d+)/)[1]),
@@ -177,11 +199,19 @@ async function viewer(server, rejectFirstAnswer = false) {
 
 try {
     await startFixture();
+    const configured = process.env.IVNC_CAMERA_DEVICES || process.env.IVNC_CAMERA_DEVICE || '/dev/video10';
+    const devices = [...new Set(configured.split(',').map(path => path.trim()).filter(Boolean))];
+    assert(devices.length, 'specify at least one test camera');
+    const single = devices.length === 1;
+    process.env.IVNC_CAMERA_DEVICES = devices.join(',');
     const A = await manager('A'), B = await manager('B', undefined, { audio: true, uplink: 'allow_remote=false\ncamera="off"' });
     const first = await desktop(A.base, 0, { media: true, sharing: true });
     const second = await desktop(A.base, 1, { media: true });
     const third = await desktop(B.base, 2, { media: true, sharing: true });
     const env = serverEnv(A, first);
+    const frontProc = workerProcess(A, first), backProc = workerProcess(A, second);
+    const masked = () => !visibleNodes(frontProc, devices).length && !visibleNodes(backProc, devices).length;
+    assert(masked(), 'idle applications must not have a camera');
     assert.equal(execFileSync('pactl', ['get-default-source'], { env, encoding: 'utf8' }).trim(), 'ivnc_input');
     const [front, back, playback] = await Promise.all([0, 1, 2].map(application));
     for (const app of [front, back, playback]) assert(await readDevice(app, 'audio'));
@@ -190,6 +220,17 @@ try {
     ], env: { ...A.env, DBUS_SESSION_BUS_ADDRESS: process.env.DBUS_SESSION_BUS_ADDRESS } });
     const page = await viewer(A);
     assert(await page.locator('#camera-toggle').isDisabled(), 'desktop must not see isolated pool');
+    assert.match(await page.locator('#camera-toggle').getAttribute('title'), /隔离模式|isolated camera/);
+    await activate(page, second);
+    assert(await page.locator('#camera-toggle').isEnabled(), 'the last app launched can request the first node');
+    await toggle(page, 'video');
+    await state(page, 'off', 'on');
+    assert.deepEqual(visibleNodes(backProc, devices), [devices[0]]);
+    assert.deepEqual(visibleNodes(frontProc, devices), []);
+    await toggle(page, 'video');
+    await state(page, 'off', 'off');
+    await wait('an unused node is returned after stop', masked);
+    console.log('PASS last app launched can take and release the first camera on demand');
     await activate(page, first);
     assert(await page.locator('#camera-toggle').isEnabled(), 'need a free iVnc Camera node and private mount namespaces');
     await toggle(page, 'audio');
@@ -208,30 +249,56 @@ try {
     assert(input.tone >= 15 && input.distinct >= 4, JSON.stringify(input));
     assert.equal(background.signal, 0);
     console.log('PASS target Chrome sees 440 Hz and moving frames, playback and background are silent, camera isolated');
-    await soak(page, front, A, first, Number(process.env.UPLINK_SOAK_SECONDS));
+    await soak(page, front, frontProc, Number(process.env.UPLINK_SOAK_SECONDS));
     const other = await viewer(A);
     await activate(other, first);
     await toggle(other, 'audio');
-    await state(other, 'busy');
+    await toggle(other, 'video');
+    await state(other, 'busy', 'busy');
     await state(page, 'on', 'on');
-    await other.close();
     console.log('PASS concurrent writer rejected without disturbing either active channel');
 
+    await activate(other, second);
+    await toggle(other, 'video');
+    await state(other, 'off', single ? 'busy' : 'on');
+    await state(page, 'on', 'on');
+    assert.deepEqual(visibleNodes(frontProc, devices), [devices[0]]);
+    assert.deepEqual(visibleNodes(backProc, devices), single ? [] : [devices[1]]);
+    assert((await sample(front)).distinct >= 4, 'first reader must keep receiving frames');
+    await other.close();
+    await wait('second viewer releases on disconnect', () => !visibleNodes(backProc, devices).length);
+    console.log('PASS concurrent applications use distinct cameras or report busy when the pool is full');
+
     await activate(page, second);
-    await state(page, 'on');
+    await state(page, 'on', single ? 'busy' : 'on');
+    assert.deepEqual(visibleNodes(frontProc, devices), [devices[0]]);
+    assert.deepEqual(visibleNodes(backProc, devices), single ? [] : [devices[1]]);
     await delay(600);
     const [stopped, moved] = await Promise.all([sample(front), sample(back)]);
     assert.equal(stopped.signal, 0);
     assert(stopped.brightness < 5000 && stopped.distinct === 1, JSON.stringify(stopped));
     assert(moved.tone >= 15, JSON.stringify(moved));
+    await closeReader(front);
+    await wait('held camera released after last reader closed', () => !visibleNodes(frontProc, devices).length);
+    if (single) {
+        await toggle(page, 'video');
+        await state(page, 'on', 'on');
+        assert.deepEqual(visibleNodes(backProc, devices), [devices[0]]);
+    }
+    assert(await readDevice(back, 'video'));
+    assert((await sample(back)).distinct >= 4, 'second reader gets fresh frames');
+    await closeReader(back);
+    await delay(500);
+    console.log('PASS old reader retains only black, another app can acquire safely without restarting');
     await activate(page, first);
-    await state(page, 'on');
+    await state(page, 'on', 'on');
     await page.locator('.toolbar-multi-app').click();
     const dialog = page.locator('.multi-app-dialog');
     await dialog.locator('select').nth(0).selectOption(first);
     await dialog.locator('select').nth(1).selectOption(second);
     await dialog.locator('button[type=submit]').click();
     await state(page, 'off', 'off');
+    await wait('preview releases both camera nodes', masked);
     assert(await page.evaluate(() => [window, ...Array.from(document.querySelectorAll('.app-stream iframe'), f => f.contentWindow)]
         .every(w => !w.__ivncWebRTC?.peerConnection?.getSenders().some(s => s.track))));
     console.log('PASS explicit A → B → A, a held reader sees black and silence, preview stops all senders');
@@ -251,6 +318,7 @@ try {
     await state(bPage, 'on', 'on');
     await api(A.base, '/api/apps/' + first + '/sharing', 'PUT', { enabled: false });
     await state(bPage, 'off', 'off');
+    await wait('revocation releases the camera', masked);
     assert.equal(await bPage.locator('#mic-toggle').getAttribute('aria-pressed'), 'false');
     console.log('PASS playback enabled and disabled, remote target requires a new click, revocation clears both channels');
 

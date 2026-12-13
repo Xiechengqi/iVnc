@@ -44,7 +44,7 @@ Client                                          Server
 1. 通过当前视图的 `ws-config` 获取可选的 `uplink` 对象。只有 `v=1` 才启用协商。对象中的 `audio` 和 `video` 各含 `codecs` 数组和 `reason`，并提供 `remote`、`camera` 模式和可选的 `application` 显示名。
 2. 浏览器通过 WebSocket 信令发送 SDP offer。保留两段 recvonly 下行，按双方能力交集分别增加无轨道的 sendonly 麦克风、摄像头。缺少能力或版本未知时只保留下行。可选协商失败时最多重试一次纯下行。屏幕格式不兼容时保留显式错误。
 3. 服务端返回包含 ICE-lite TCP passive candidate 的 SDP answer。按每段的 MID、方向和已接受 PT 独立确定收发能力。浏览器在同端口完成 ICE-TCP、DTLS/SRTP 和有序 input DataChannel 握手。
-4. 开启采集时通过当前连接的 input 通道请求目标设备。网关只转发媒体，由来源端验证策略、授予独占写权限并单播响应。麦克风与摄像头独立仲裁。
+4. 开启采集时通过当前连接的 input 通道请求目标设备。网关只转发媒体，由来源端验证策略、授予独占写权限并单播响应。麦克风与摄像头独立仲裁。隔离模式下，`ws-config` 中的视频能力表示可协商的格式，节点在处理 `start` 时才分配。池中节点均被占用时返回 `busy`，释放后可用新 id 重试。
 
 上行请求使用 `uplink,` 后接 JSON。每个连接内同类通道的 start 使用严格递增的正整数 id，stop 沿用相应 id。新的连接重新申请，不得跨连接复用授权。
 

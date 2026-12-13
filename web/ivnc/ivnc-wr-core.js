@@ -71,8 +71,12 @@ const MAIN_I18N = {
 		keyboardHide: '收起键盘',
 		captureDesktop: '主桌面', captureApp: '当前应用', captureNone: '请选择单个接收目标',
 		captureStop: '停止共享', captureMic: '麦克风', captureVideo: '摄像头', captureRemote: '远程应用',
-		captureFollow: '手动切换本机视图时共享会跟随', captureContext: '需要 HTTPS 或 localhost 和浏览器设备支持',
+		captureFollow: '手动切换本机视图时共享会跟随',
+		captureContext: '请通过受信任的 HTTPS 或 localhost 打开页面',
+		captureBrowser: '当前浏览器未提供设备采集接口',
 		captureReason: state => ({
+			cameraDesktop: '隔离模式下请先选择一个独立应用',
+			cameraSource: '来源端没有可用的虚拟摄像头，请检查 v4l2loopback 和挂载权限',
 			starting: '正在申请权限', switching: '正在切换', sending: '等待设备写入', on: '已写入', stopping: '正在释放',
 			busy: '设备正被其他连接使用', device: '找不到可用设备', ended: '设备已断开', unavailable: '此连接不支持上行',
 			timeout: '设备响应超时', connection: '连接已断开', sender: '发送失败', denied: '权限被拒绝',
@@ -164,8 +168,12 @@ const MAIN_I18N = {
 		keyboardHide: 'Hide keyboard',
 		captureDesktop: 'Desktop', captureApp: 'Current application', captureNone: 'Select one receiver',
 		captureStop: 'Stop sharing', captureMic: 'Microphone', captureVideo: 'Camera', captureRemote: 'Remote app',
-		captureFollow: 'Sharing follows manual switches between local views', captureContext: 'Requires browser device support and HTTPS or localhost',
+		captureFollow: 'Sharing follows manual switches between local views',
+		captureContext: 'Open this page over trusted HTTPS or localhost',
+		captureBrowser: 'Device capture is unavailable in this browser',
 		captureReason: state => ({
+			cameraDesktop: 'Select an application to use the isolated camera',
+			cameraSource: 'No virtual camera at the source. Check v4l2loopback and mount permissions.',
 			starting: 'Requesting permission', switching: 'Switching', sending: 'Waiting for device', on: 'Writing to device', stopping: 'Releasing',
 			busy: 'Device in use by another connection', device: 'No device available', ended: 'Device disconnected', unavailable: 'Input unavailable for this connection',
 			timeout: 'Device timed out', connection: 'Disconnected', sender: 'Sender failed', denied: 'Permission denied',
@@ -3720,7 +3728,7 @@ export default function webrtc() {
 						btn.dataset.state = state;
 						const action = tt(prefix + (active ? 'On' : 'Off'));
 						const reason = !allowed && !active ? target?.transport?.reason(kind) || 'unavailable' : state;
-						const detail = !mediaCaptureAvailable() ? tt('captureContext')
+						const detail = !mediaCaptureAvailable() ? tt(window.isSecureContext === false ? 'captureContext' : 'captureBrowser')
 							: reason !== 'off' ? tt('captureReason', reason) : '';
 						const follows = allowed && !target.remote && !window.__IVNC_APP_VIEW__;
 						btn.title = [action, name, detail, follows ? tt('captureFollow') : ''].filter(Boolean).join(' · ');

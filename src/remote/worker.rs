@@ -318,10 +318,12 @@ pub async fn supervise(path: &Path) -> Result<(), String> {
     // Unix socket paths are limited to 108 bytes, so the display and audio
     // sockets live in a short private directory.
     let runtime_dir = PathBuf::from(format!("/tmp/ivnc-{}", &launch.generation[..16]));
-    // Keep the reservation until the application and all descendants exit.
-    let _camera = crate::uplink::devices::reserve(&mut launch.config.uplink);
+    // Pin the open file descriptions, without reserving any device yet.
+    // If the worker dies while a reader is attached, the supervisor keeps
+    // its flock until the application and its descendants have exited.
+    let camera_files = crate::uplink::devices::supervise_cameras(&mut launch.config.uplink);
     let started = tokio::select! {
-        started = start_runtime(launch, &runtime_dir) => Ok(started),
+        started = start_runtime(launch, &runtime_dir, &camera_files) => Ok(started),
         _ = term.recv() => Err(Stop::Signalled),
         _ = parent_exited(parent) => Err(Stop::Ended(Ok(()))),
     };
@@ -398,7 +400,11 @@ struct Runtime {
     child: tokio::process::Child,
 }
 
-async fn start_runtime(mut launch: Launch, runtime_dir: &Path) -> Result<Runtime, String> {
+async fn start_runtime(
+    mut launch: Launch,
+    runtime_dir: &Path,
+    cameras: &[fs::File],
+) -> Result<Runtime, String> {
     let _ = fs::remove_file(launch.root.join("endpoint.json"));
     // Creating it fails if anything else claimed the name first.
     fs::DirBuilder::new()
@@ -421,15 +427,15 @@ async fn start_runtime(mut launch: Launch, runtime_dir: &Path) -> Result<Runtime
             crate::paths::app_dir(&launch.app.id).join("worker-state"),
         )
         .current_dir(crate::paths::app_home(&launch.app.id));
-    inherit_fds(
-        &mut worker,
-        vec![launch_read.as_raw_fd(), ready_write.as_raw_fd()],
-    );
+    let camera_fds: Vec<_> = cameras.iter().map(AsRawFd::as_raw_fd).collect();
+    let mut inherited = vec![launch_read.as_raw_fd(), ready_write.as_raw_fd()];
+    inherited.extend_from_slice(&camera_fds);
+    inherit_fds(&mut worker, inherited);
     let mut child = worker
         .spawn()
         .map_err(|e| format!("Cannot start application worker: {e}"))?;
     drop((launch_read, ready_write));
-    let description = serde_json::to_vec(&launch).map_err(|e| e.to_string())?;
+    let description = serde_json::to_vec(&(&launch, camera_fds)).map_err(|e| e.to_string())?;
     std::thread::spawn(move || {
         let _ = fs::File::from(launch_write).write_all(&description);
     });
@@ -525,8 +531,9 @@ impl Runtime {
 
 /// Runs before any threads exist.
 pub fn prepare(path: &Path) -> Result<Config, String> {
-    let mut launch: Launch = serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
+    let (mut launch, camera_fds): (Launch, Vec<RawFd>) =
+        serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
     if let Some(fd) = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -548,7 +555,7 @@ pub fn prepare(path: &Path) -> Result<Config, String> {
     fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o700))
         .map_err(|e| e.to_string())?;
     fs::create_dir_all(&launch.config.input.upload_dir).map_err(|e| e.to_string())?;
-    crate::uplink::devices::uncover(&mut launch.config.uplink);
+    crate::uplink::devices::prepare_cameras(&mut launch.config.uplink, camera_fds)?;
     let microphone = launch.config.uplink.enabled && launch.config.uplink.microphone;
     if launch.config.audio.enabled || microphone {
         if let Err(error) = start_private_audio(Path::new(&runtime_dir), microphone) {

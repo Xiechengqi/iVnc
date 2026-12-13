@@ -61,7 +61,7 @@ docker run -d --name ivnc \
 
 - 网页、WebSocket 信令和 WebRTC 媒体（ICE-TCP）共用 **8008/TCP**。设置端口转发时，原始 TCP 流量也要能到达 iVnc。在镜像名后加 `--tls` 可启用 HTTPS。[端口与部署](docs/DEPLOYMENT.md) · [证书配置](docs/REMOTE_APPS.md#部署与证书)
 - 使用 **Miao 全局或进程代理**时，容器还需要 `--device /dev/net/tun` 和 `--cap-add NET_ADMIN`。仓库里的 Docker 启动脚本已包含这两项。[启动脚本](docker-run.sh) · [Miao 配置](docs/MIAO.md)
-- **摄像头**需要预先配置 v4l2loopback 和容器设备映射。默认隔离模式按运行中的应用独占节点，主桌面或缺少私有挂载权限时停用。仅可信环境可显式选用共享读取模式。麦克风使用普通输入 `ivnc_input`，可在关闭下行音频时使用。浏览器需要 HTTPS 或 localhost。[媒体上行](docs/MEDIA_UPLINK.md)
+- **摄像头**需要预先配置 v4l2loopback，容器还需映射设备。默认隔离模式下，独立应用开启共享时才独占节点，停止且应用关闭读取后归还。主桌面或缺少私有挂载权限时停用摄像头。仅可信环境可显式选用共享读取模式。麦克风使用普通输入 `ivnc_input`，可在关闭下行音频时使用。浏览器需要受信任的 HTTPS 或 localhost。[媒体上行](docs/MEDIA_UPLINK.md)
 
 ### 直接运行 Linux 二进制
 

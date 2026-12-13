@@ -49,6 +49,20 @@ test('missing, unknown and partial capabilities do not add unsupported m-lines',
     delete globalThis.RTCRtpTransceiver;
 });
 
+test('camera diagnostics distinguish isolated desktop, missing worker devices and source policy', () => {
+    const { transport } = target('desktop');
+    const config = { camera: 'isolated', application: null, video: { reason: 'device' }, audio: { reason: 'device' } };
+    globalThis.__IVNC_UPLINK__ = config;
+    try {
+        assert.equal(transport.reason('video'), 'cameraDesktop');
+        assert.equal(transport.reason('audio'), 'device');
+        config.application = 'Hermes';
+        assert.equal(transport.reason('video'), 'cameraSource');
+        config.video.reason = 'policy';
+        assert.equal(transport.reason('video'), 'policy');
+    } finally { delete globalThis.__IVNC_UPLINK__; }
+});
+
 test('100 quick open/close cycles retire every delayed track, including after destroy', async () => {
     const pending = [], tracks = [], a = target('a');
     const capture = createMediaCapture({ acquire: () => new Promise(resolve => pending.push(resolve)) });

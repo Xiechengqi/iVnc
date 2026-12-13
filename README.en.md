@@ -63,7 +63,7 @@ Most of the linked guides are in Chinese.
 
 - The web UI, WebSocket signaling, and WebRTC media (ICE-TCP) share **port 8008/TCP**. Port forwarding must pass raw TCP traffic to iVnc. Append `--tls` after the image name to enable HTTPS. [Deployment](docs/DEPLOYMENT.md) · [Certificates](docs/REMOTE_APPS.md#部署与证书)
 - **Miao’s global and per-process proxy modes** also need `--device /dev/net/tun` and `--cap-add NET_ADMIN`. The repository’s Docker launcher supplies both. [Docker launcher](docker-run.sh) · [Miao configuration](docs/MIAO.md)
-- The **camera** requires a preconfigured v4l2loopback device and container device mapping. The default isolated mode reserves a node per running app and disables camera input on the desktop or without private mount permissions. Enable `trusted_shared` only if all readers are trusted. Microphone input uses `ivnc_input` independently of audio playback. Browsers require HTTPS or localhost. [Media uplink](docs/MEDIA_UPLINK.md)
+- The **camera** requires a preconfigured v4l2loopback device and device mapping in containers. In the default isolated mode, an app reserves a node when sharing starts and releases it after sharing stops and its last reader closes. Camera input is disabled on the desktop or without private mount permissions. Enable `trusted_shared` only if all readers are trusted. Microphone input uses `ivnc_input` independently of audio playback. Browsers require trusted HTTPS or localhost. [Media uplink](docs/MEDIA_UPLINK.md)
 
 ### Run the Linux binary
 

@@ -2362,6 +2362,7 @@ fn schedule_self_restart() -> Result<(), String> {
     let binary = current_install_path()?;
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let mut command = std::process::Command::new("sh");
+    crate::uplink::devices::prepare_self_restart(&mut command);
     command
         .arg("-c")
         .arg("parent=$1; shift; i=0; while kill -0 \"$parent\" 2>/dev/null && [ \"$i\" -lt 30 ]; do sleep 1; i=$((i + 1)); done; exec \"$0\" \"$@\"")

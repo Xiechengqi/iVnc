@@ -19,16 +19,30 @@
 sudo modprobe v4l2loopback video_nr=10 card_label="iVnc Camera" exclusive_caps=1
 ```
 
-仅自动发现标签为 `iVnc Camera` 的虚拟节点。可在启动前指定 `IVNC_CAMERA_DEVICE=/dev/video10` 或逗号分隔的 `IVNC_CAMERA_DEVICES`。服务端不加载内核模块。默认 `[uplink].camera="isolated"` 需要私有挂载命名空间，每个运行中的应用预留一个节点，主桌面停用摄像头。Docker 需要显式设备映射及隔离权限，默认容器通常不具备挂载权限。`docker-run.sh` 同步传递设备选择，不会自动提升权限。只有信任所有设备读取者时才可在配置文件中选 `trusted_shared`。
-开启 Secure Boot
-的主机需要为模块签名；发行版包名通常是 `v4l2loopback-dkms`，内核升级后由 DKMS
-自动重建。完整链路与浏览器要求见 [媒体上行](MEDIA_UPLINK.md)。
+仅自动发现标签为 `iVnc Camera` 的虚拟节点。可在启动前指定 `IVNC_CAMERA_DEVICE=/dev/video10` 或逗号分隔的 `IVNC_CAMERA_DEVICES`。服务端不加载内核模块。增减节点或更改映射后需重启来源端 iVnc。
+
+默认 `[uplink].camera="isolated"` 需要私有挂载命名空间，主桌面停用摄像头。独立应用在开启共享时申请一个节点。停止后仍有应用读取时保留该节点，最后一个读取者关闭后自动归还。按同时写入和仍在读取的应用数规划节点数量。Docker 需要显式设备映射及隔离权限，默认容器通常不具备挂载权限。`docker-run.sh` 同步传递设备选择，不会自动提升权限。只有信任所有设备读取者时才可在配置文件中选 `trusted_shared`。
+
+在使用 systemd 的主机上，如需开机创建两个节点，先确认编号空闲且没有冲突的模块配置，再分别写入以下两份文件。模块已加载时，修改参数会在下次加载时生效。请勿卸载仍有应用使用的驱动。
+
+```conf
+# /etc/modprobe.d/ivnc-camera.conf
+options v4l2loopback devices=2 video_nr=10,11 card_label="iVnc Camera,iVnc Camera" exclusive_caps=1,1
+
+# /etc/modules-load.d/ivnc-camera.conf
+v4l2loopback
+```
+
+开启 Secure Boot 的主机需要使用受信任的签名模块。部分发行版随内核提供驱动，也可安装
+`v4l2loopback-dkms`，由 DKMS 在内核升级后自动重建。完整链路与浏览器要求见 [媒体上行](MEDIA_UPLINK.md)。
 
 ## 浏览器设备权限
 
 浏览器仅在安全上下文（HTTPS 或 localhost）中提供 `navigator.mediaDevices`。
-通过局域网 HTTP IP 访问时，麦克风和摄像头按钮会提示设备不可用；这不是服务端
-故障，生产部署应使用 HTTPS。首次开启采集时浏览器请求权限，拒绝后服务端不会
+局域网 HTTP 地址会使两个按钮均不可用。用内网 IP 访问 HTTPS 时，服务证书的 SAN
+须包含该 IP，访问设备须信任签发者。`IVNC_TLS_NAMES` 只在首次自动生成证书时
+追加 DNS 名或 IP。已有证书需显式更换。iVnc 会在新 TLS 握手时定期检查文件变化，自动加载匹配的证书和私钥。
+首次开启采集时浏览器请求权限，拒绝后服务端不会
 收到任何媒体。嵌入其他页面时，上层页面的 `Permissions-Policy` 需要包含
 `microphone` 和 `camera`。iVnc 内部由顶层页面申请权限，应用 iframe 禁用本地采集。
 
