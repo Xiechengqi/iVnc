@@ -238,7 +238,6 @@ export function createHoverPreview({ host, sourceFor, onActivate, blocked = () =
         },
         hide,
         place,
-        isOpen: () => !!target,
         isShowing: key => target?.key === key,
         // Entries are rebuilt on every taskbar update.
         sync(isEligible) {

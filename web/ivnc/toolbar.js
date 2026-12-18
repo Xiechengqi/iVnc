@@ -1167,7 +1167,7 @@ export function createToolbar({ element, canReorder = false, canRename = false, 
             paint();
             hoverPreview?.sync(previewable);
         },
-        interacting: () => !!editor || !!appMenu || !!press || !!drag?.started || !!assistDrag?.moved || !menu.hidden || !info.hidden || !!hoverPreview?.isOpen(),
+        interacting: () => !!editor || !!appMenu || !!press || !!drag?.started || !!assistDrag?.moved || !menu.hidden || !info.hidden,
         holdingNotice: () => noticeHoldsToolbar,
         destroy() {
             destroyed = true;
