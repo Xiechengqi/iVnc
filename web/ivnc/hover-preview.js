@@ -243,6 +243,8 @@ export function createHoverPreview({ host, sourceFor, onActivate, blocked = () =
         sync(isEligible) {
             if (!target) return;
             if (!target.node.isConnected || !target.node._entry || target.node._entry.key !== target.key || !isEligible(target.node._entry)) hide();
+            // A status card may become a live view once its app connects.
+            else if (!target.source.interval) show(target.node);
             else { describe(target.node._entry); place(); }
         },
         destroy() {
