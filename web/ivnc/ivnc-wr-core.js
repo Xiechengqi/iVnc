@@ -3866,7 +3866,8 @@ export default function webrtc() {
 					atBottomEdge = edge;
 				} else if (e.clientY >= window.innerHeight - 6) {
 					showTaskbar();
-				} else if (e.clientY < window.innerHeight - taskbar.getBoundingClientRect().height - 6) {
+				} else if (e.clientY < window.innerHeight - taskbar.getBoundingClientRect().height - 6 && !taskbar.contains(e.target)) {
+					// The hover preview extends above the toolbar's own height.
 					hideTaskbar();
 				}
 			};
