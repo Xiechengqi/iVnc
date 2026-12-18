@@ -4,6 +4,7 @@ import toolbarStyles from './toolbar.css?inline';
 import { appText, getLang, onLangChange, remoteStateText, serverErrorText } from './lib/i18n.js?v=1';
 import { createOrderNotifications } from './app-order.js';
 import { releaseOverlayInput } from './overlay-manager.js';
+import { createHoverPreview } from './hover-preview.js';
 
 const STRINGS = {
     zh: { apps: '应用', previous: '向左滚动应用', next: '向右滚动应用', more: '更多工具',
@@ -28,7 +29,7 @@ const STRINGS = {
         stopped: 'Application stopped', restarted: 'Application restarted', actionFailed: 'Action failed: ', manageUnavailable: 'Could not open the application dialog. Please try again.' }
 };
 
-export function createToolbar({ element, canReorder = false, canRename = false, activateWindow, onInteraction = () => {}, onAppAction = null }) {
+export function createToolbar({ element, canReorder = false, canRename = false, activateWindow, onInteraction = () => {}, onAppAction = null, previewSource = null }) {
     // The desktop entry is loaded as a module at runtime by index.html; Vite
     // cannot attach its extracted styles to that dynamically created script.
     if (!document.getElementById('ivnc-toolbar-styles')) {
@@ -567,7 +568,7 @@ export function createToolbar({ element, canReorder = false, canRename = false, 
             if (dragged) firstDragged = false;
             const sortable = canReorder && confirmed.ordered_ids.includes(entry.appId);
             node.classList.toggle('sortable', sortable && !saving);
-            node.title = sortable ? `${entry.title}\n${tr('move')}` : entry.title;
+            node.title = hoverPreview?.isShowing(entry.key) ? '' : tabTitle(entry);
             node.setAttribute('aria-label', entry.title);
             node.setAttribute('aria-pressed', String(!!entry.active));
             const shortcuts = ['Enter', 'Space'];
@@ -826,6 +827,30 @@ export function createToolbar({ element, canReorder = false, canRename = false, 
         viewport.scrollLeft += speed;
         if (viewport.scrollLeft !== before) previewAt(drag.x);
         frame = requestAnimationFrame(autoScroll);
+    }
+
+    // Hover previews: mouse only. Inactive tabs show a live view after a delay.
+    const tabTitle = entry => canReorder && confirmed.ordered_ids.includes(entry.appId) ? `${entry.title}\n${tr('move')}` : entry.title;
+    const previewable = entry => !!entry && !entry.active && !!previewSource;
+    const hoverPreview = previewSource ? createHoverPreview({
+        host: element,
+        sourceFor: entry => previewable(entry) ? previewSource(entry) : null,
+        onActivate: node => { if (!press && !drag) activateNode(node); },
+        blocked: () => !!editor || !!appMenu || !!press || !!drag || !menu.hidden || !info.hidden || assistActive(),
+        titleFor: tabTitle,
+    }) : null;
+    if (hoverPreview) {
+        listen(list, 'pointerover', event => {
+            if (event.pointerType !== 'mouse') return;
+            const node = event.target.closest('.taskbar-item');
+            if (node?._entry) hoverPreview.hover(node, previewable(node._entry));
+        });
+        listen(list, 'pointerout', event => {
+            if (event.pointerType !== 'mouse' || !event.target.closest('.taskbar-item')) return;
+            const next = event.relatedTarget?.closest?.('.taskbar-item');
+            if (!next || !list.contains(next)) hoverPreview.leave();
+        });
+        listen(viewport, 'scroll', () => hoverPreview.hide(), { passive: true });
     }
 
     listen(document, 'pointerdown', (event) => {
@@ -1121,7 +1146,7 @@ export function createToolbar({ element, canReorder = false, canRename = false, 
                 canRename: w.can_rename === true,
                 canManage: !!w.managed_app_id && w.can_rename === true,
                 kind: 'desktop', running: true,
-                windowTitle: w.title || '', windowClass: w.app_id,
+                windowTitle: w.title || '', windowClass: w.app_id, windowKey: w.window_key || null,
                 label: w.title || w.display_name || w.app_id || `Window ${w.id}`,
                 title: `${w.title || w.display_name || w.app_id || ''} (${w.app_id || ''})`,
                 active: w.focused && !streamActive,
@@ -1140,13 +1165,15 @@ export function createToolbar({ element, canReorder = false, canRename = false, 
             if (press && !entries.some(e => e.key === press.key && e.appId === press.appId)) press.cancelled = true;
             if (drag && (drag.revision !== confirmed.order_revision || drag.ids.length !== visibleIdsFromConfirmed().length || !drag.ids.every(id => entries.some(e => e.appId === id)))) cancelDrag();
             paint();
+            hoverPreview?.sync(previewable);
         },
-        interacting: () => !!editor || !!appMenu || !!press || !!drag?.started || !!assistDrag?.moved || !menu.hidden || !info.hidden,
+        interacting: () => !!editor || !!appMenu || !!press || !!drag?.started || !!assistDrag?.moved || !menu.hidden || !info.hidden || !!hoverPreview?.isOpen(),
         holdingNotice: () => noticeHoldsToolbar,
         destroy() {
             destroyed = true;
             clearTimeout(navigationTimer);
             cancelAnimationFrame(resizeFrame);
+            hoverPreview?.destroy();
             closeEditor(); closeAppMenu(); cancelInteraction(); requests.forEach(controller => controller.abort()); events.abort(); resize.disconnect();
             appMenuShield.remove();
             clearTimeout(noticeTimer); untranslate(); notifications.destroy();

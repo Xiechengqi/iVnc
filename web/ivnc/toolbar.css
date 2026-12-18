@@ -310,3 +310,67 @@
     .ivnc-toolbar .ipv4-display { display: none !important; }
     .ivnc-toolbar .taskbar-item { min-width: 96px; max-width: 160px; padding: 0 6px; }
 }
+.ivnc-toolbar .toolbar-hover-preview {
+    position: absolute;
+    bottom: 40px;
+    z-index: 2;
+    box-sizing: border-box;
+    width: 292px;
+    padding: 6px;
+    border: 1px solid #536273;
+    border-radius: 8px;
+    background: #1b232d;
+    box-shadow: 0 6px 22px #000a;
+    color: #e6edf5;
+    font: 12px/1.4 system-ui, sans-serif;
+    cursor: pointer;
+    animation: toolbar-hover-preview-in .12s ease-out;
+}
+.ivnc-toolbar .toolbar-hover-preview-title {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    padding: 0 2px 5px;
+}
+.ivnc-toolbar .toolbar-hover-preview-label {
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+}
+.ivnc-toolbar .toolbar-hover-preview-body {
+    position: relative;
+    overflow: hidden;
+    border-radius: 4px;
+    background: #0b0f14;
+}
+.ivnc-toolbar .toolbar-hover-preview-body canvas { display: block; width: 100%; height: 100%; }
+.ivnc-toolbar .toolbar-hover-preview-body.empty canvas { visibility: hidden; }
+.ivnc-toolbar .toolbar-hover-preview-status {
+    position: absolute;
+    left: 6px;
+    bottom: 6px;
+    max-width: calc(100% - 12px);
+    padding: 2px 6px;
+    border-radius: 3px;
+    background: #000b;
+    color: #dbe4ee;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+}
+.ivnc-toolbar .toolbar-hover-preview-body.empty .toolbar-hover-preview-status {
+    inset: 0;
+    max-width: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: none;
+    white-space: normal;
+    text-align: center;
+}
+@keyframes toolbar-hover-preview-in { from { opacity: 0; transform: translateY(4px); } }
+@media (prefers-reduced-motion: reduce) {
+    .ivnc-toolbar .toolbar-hover-preview { animation: none; }
+}

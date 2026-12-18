@@ -95,6 +95,8 @@ pub struct Compositor {
     pub window_registry: Vec<WlSurface>,
     /// Stable for the lifetime of a toplevel, including taskbar reordering.
     pub window_keys: HashMap<ObjectId, uuid::Uuid>,
+    /// Bumped on each commit in a toplevel's surface tree; previews skip unchanged windows.
+    pub window_content_seq: HashMap<ObjectId, u64>,
 
     /// Surface protocol IDs that were identified as dialogs at creation time
     pub dialog_surfaces: HashSet<ObjectId>,
@@ -184,6 +186,7 @@ impl Compositor {
             focused_surface_id: None,
             window_registry: Vec::new(),
             window_keys: HashMap::new(),
+            window_content_seq: HashMap::new(),
             dialog_surfaces: HashSet::new(),
             kbd_focus_needs_reenter: true,
         }

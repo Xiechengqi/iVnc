@@ -177,6 +177,9 @@ pub struct SharedState {
     /// Current compositor/encoder render state.
     render_state: Arc<AtomicU64>,
 
+    /// Toolbar hover thumbnails waiting for the compositor loop.
+    pub window_previews: Arc<super::window_preview::WindowPreviewQueue>,
+
     /// UI configuration
     pub ui_config: Arc<UiConfig>,
 
@@ -273,6 +276,7 @@ impl SharedState {
             force_keyframe: Arc::new(AtomicBool::new(false)),
             stats: Arc::new(Mutex::new(RuntimeStats::default())),
             render_state: Arc::new(AtomicU64::new(RenderState::Active as u64)),
+            window_previews: Arc::default(),
             start_time: std::time::Instant::now(),
             webrtc_session_count: Arc::new(AtomicU64::new(0)),
             datachannel_open_count: Arc::new(AtomicU64::new(0)),

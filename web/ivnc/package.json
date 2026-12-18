@@ -11,6 +11,7 @@
     "build": "vite build",
     "preview": "vite preview",
     "test:toolbar": "node ../../scripts/toolbar_interaction_test.mjs",
+    "test:hover-preview": "node ../../scripts/toolbar_hover_preview_test.mjs",
     "test:settings": "node ../../scripts/settings_interaction_test.mjs",
     "test:scroll": "node --test ../../scripts/scroll_input_test.mjs ../../scripts/scroll_interaction_test.mjs",
     "test:app-sharing": "node ../../scripts/app_sharing_interaction_test.mjs",

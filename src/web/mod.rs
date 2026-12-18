@@ -13,3 +13,4 @@ mod github_update;
 pub mod http_server;
 mod proxy_cookies;
 pub use http_server::run_http_server_with_webrtc;
+pub mod window_preview;

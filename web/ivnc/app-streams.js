@@ -96,7 +96,9 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 	const canPreview = s => s.app.kind === 'shared' || s.app.preview_supported === true;
 	const slot = id => previews.findIndex(member => member.id === id);
 	const inPreview = s => slot(s.id) >= 0 && canPreview(s);
-	const wantsView = s => s.unlocked || (inPreview(s) && !document.hidden);
+	// A toolbar hover preview: visible and muted, never interactive.
+	const peeking = s => s.peeking > 0 && (s.unlocked || canPreview(s));
+	const wantsView = s => s.unlocked || ((inPreview(s) || peeking(s)) && !document.hidden);
 
 	function tile(parent) {
 		const wrap = document.createElement('div');
@@ -121,7 +123,7 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 		// state: null (never opened) | 'connecting' | 'connected' | 'ended'
 		// error: the server's answer when a view could not be opened.
 		return { id: app.id, app, ...parts, frame: null, url: null, state: null, error: null, withdrawn: false,
-			request: null, timer: null, releaseTimer: null, delay: 0, unlocked: false, ime: false };
+			request: null, timer: null, releaseTimer: null, delay: 0, unlocked: false, ime: false, peeking: 0 };
 	}
 
 	// Mints a view token for this page and (re)loads the iframe with it.
@@ -215,7 +217,7 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 			// Input attaches only after the DataChannel is ready. Playback may
 			// still be waiting for a frame or a manual play gesture.
 			active: single && s.state !== 'ended',
-			visible: single || (preview && ready(s) && !document.hidden && !s.withdrawn),
+			visible: single || ((preview || peeking(s)) && ready(s) && !document.hidden && !s.withdrawn),
 			preview: !s.unlocked || preview,
 			muted: previews.length > 0,
 		};
@@ -318,6 +320,7 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 			const fallback = index >= 0 && !canPreview(s);
 			const normal = s.id === activeId;
 			s.wrap.classList.toggle('active', normal);
+			s.wrap.classList.toggle('peek', !normal && index < 0 && peeking(s));
 			paintTile(s, index, s.app.name, ready(s) && !s.withdrawn);
 			if (s.frame) s.frame.hidden = fallback || (!normal && index >= 0 && (!ready(s) || s.withdrawn));
 			s.status.textContent = fallback && ready(s) ? multiAppText('unsupported') : describe(s).text;
@@ -363,7 +366,7 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 			if (wantsView(s)) {
 				clearTimeout(s.releaseTimer);
 				s.releaseTimer = null;
-				if (inPreview(s) && ready(s) && !document.hidden && !s.withdrawn && !s.timer
+				if ((inPreview(s) || peeking(s)) && ready(s) && !document.hidden && !s.withdrawn && !s.timer
 					&& (s.state === null || s.state === 'ended')) open(s);
 			} else if (!s.releaseTimer && (s.url || s.request)) {
 				s.releaseTimer = setTimeout(() => {
@@ -618,6 +621,32 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
             if (!disposed) for (const s of streams.values()) sendImeMode(s, focus);
         },
 		activeId: () => activeId,
+		// Keeps a muted, non-interactive view playing for a toolbar hover
+		// preview. Unsupported single-view sources are never opened.
+		peek(id) {
+			const s = streams.get(id);
+			if (disposed || !s || !ready(s) || s.withdrawn || !(s.unlocked || canPreview(s))) return null;
+			s.peeking++;
+			updatePresentation(); paint();
+			let released = false;
+			const current = () => !disposed && streams.get(id) === s;
+			return {
+				video() {
+					try {
+						if (!current() || !s.frame || s.frame.contentWindow?.location.pathname !== s.url) return null;
+						const video = s.frame.contentDocument?.getElementById('stream');
+						return video && video.readyState >= 2 && video.videoWidth > 0 ? video : null;
+					} catch (_) { return null; }
+				},
+				status: () => current() ? describe(s).text : null,
+				release() {
+					if (released) return;
+					released = true;
+					s.peeking = Math.max(0, s.peeking - 1);
+					if (current()) { updatePresentation(); paint(); }
+				},
+			};
+		},
 		coversDesktop: () => !!activeId || previews.length > 0,
 		isPreviewing: () => previews.length > 0,
 		isActiveFrame: (frame) => !!activeId && streams.get(activeId)?.frame?.contentWindow === frame,

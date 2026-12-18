@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Toolbar hover previews: hovering an inactive application tab with a mouse shows a small live view ([docs/TOOLBAR.md](docs/TOOLBAR.md#悬停预览))
+  - Desktop windows, including covered and minimized ones, use `GET /api/windows/{window_key}/preview` (single-window off-screen render, ~5 fps JPEG, 204 when unchanged)
+  - Shared apps and remote apps with `preview_supported` reuse or open a muted, read-only view; other remote apps show a status card
+  - Settings → Advanced → Toolbar switch, on by default
 - Bidirectional clipboard sync between browser and remote Wayland applications
   - Browser → remote: `set_data_device_selection()` with 500ms echo suppression
   - Remote → browser: deferred `request_data_device_client_selection()` with non-blocking pipe read

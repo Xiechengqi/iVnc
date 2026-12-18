@@ -153,6 +153,7 @@ pub async fn run_http_server_with_webrtc(
         .route("/metrics", get(metrics_handler))
         .route("/clients", get(clients_handler))
         .route("/api/render-status", get(render_status_handler))
+        .route("/api/windows/{key}/preview", get(window_preview_handler))
         .route("/ui-config", get(ui_config_handler))
         .route("/ws-config", get(ws_config_handler))
         .route("/api/change-password", post(change_password_handler))
@@ -699,6 +700,92 @@ ivnc_proto_connections_total{{protocol="unknown"}} {}
         stats.proto_tls,
         stats.proto_unknown
     )
+}
+
+#[derive(Deserialize)]
+struct WindowPreviewQuery {
+    w: Option<u32>,
+    h: Option<u32>,
+    since: Option<u64>,
+}
+
+async fn window_preview_handler(
+    State(state): State<Arc<SharedState>>,
+    Path(key): Path<String>,
+    Query(query): Query<WindowPreviewQuery>,
+) -> Response {
+    use crate::web::window_preview::{
+        bounds, encode_jpeg, WindowPreviewReply, WindowPreviewRequest,
+    };
+    let no_store = |status: StatusCode| {
+        Response::builder()
+            .status(status)
+            .header(header::CACHE_CONTROL, "no-store")
+    };
+    let Ok(key) = uuid::Uuid::parse_str(&key) else {
+        return no_store(StatusCode::BAD_REQUEST)
+            .body(Body::empty())
+            .unwrap();
+    };
+    let (width, height) = bounds(query.w, query.h);
+    let (reply, receiver) = tokio::sync::oneshot::channel();
+    let request = WindowPreviewRequest {
+        key,
+        width,
+        height,
+        since: query.since,
+        reply,
+    };
+    if state.window_previews.push(request).is_err() {
+        return no_store(StatusCode::SERVICE_UNAVAILABLE)
+            .header(header::RETRY_AFTER, "1")
+            .body(Body::empty())
+            .unwrap();
+    }
+    let reply = match tokio::time::timeout(Duration::from_secs(3), receiver).await {
+        Ok(Ok(reply)) => reply,
+        _ => {
+            return no_store(StatusCode::SERVICE_UNAVAILABLE)
+                .body(Body::empty())
+                .unwrap()
+        }
+    };
+    let tagged = |builder: axum::http::response::Builder, seq: u64, minimized: bool| {
+        builder
+            .header("X-Ivnc-Preview-Seq", seq.to_string())
+            .header("X-Ivnc-Window-Minimized", if minimized { "1" } else { "0" })
+    };
+    match reply {
+        WindowPreviewReply::Frame {
+            width,
+            height,
+            pixels,
+            seq,
+            minimized,
+        } => match tokio::task::spawn_blocking(move || encode_jpeg(width, height, &pixels)).await {
+            Ok(Ok(jpeg)) => tagged(no_store(StatusCode::OK), seq, minimized)
+                .header(header::CONTENT_TYPE, "image/jpeg")
+                .body(Body::from(jpeg))
+                .unwrap(),
+            _ => no_store(StatusCode::INTERNAL_SERVER_ERROR)
+                .body(Body::empty())
+                .unwrap(),
+        },
+        WindowPreviewReply::Unchanged { seq, minimized } => {
+            tagged(no_store(StatusCode::NO_CONTENT), seq, minimized)
+                .body(Body::empty())
+                .unwrap()
+        }
+        WindowPreviewReply::NotFound => {
+            no_store(StatusCode::NOT_FOUND).body(Body::empty()).unwrap()
+        }
+        WindowPreviewReply::Superseded => {
+            no_store(StatusCode::CONFLICT).body(Body::empty()).unwrap()
+        }
+        WindowPreviewReply::Failed => no_store(StatusCode::SERVICE_UNAVAILABLE)
+            .body(Body::empty())
+            .unwrap(),
+    }
 }
 
 async fn render_status_handler(
@@ -2479,6 +2566,100 @@ mod tests {
         ))
     }
 
+    async fn window_preview(
+        state: &std::sync::Arc<SharedState>,
+        key: &str,
+        since: Option<u64>,
+    ) -> axum::response::Response {
+        super::window_preview_handler(
+            State(std::sync::Arc::clone(state)),
+            axum::extract::Path(key.to_string()),
+            axum::extract::Query(super::WindowPreviewQuery {
+                w: Some(10_000),
+                h: None,
+                since,
+            }),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn window_preview_maps_compositor_replies_to_uncached_responses() {
+        use crate::web::window_preview::{WindowPreviewReply, MAX_HEIGHT, MAX_WIDTH};
+        let state = shutdown_test_state();
+        let key = "00000000-0000-4000-8000-000000000001";
+        let response = window_preview(&state, "not-a-key", None).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(state.window_previews.take().is_none());
+
+        let loop_state = std::sync::Arc::clone(&state);
+        let compositor = tokio::spawn(async move {
+            for _ in 0..3 {
+                let request = loop {
+                    if let Some(request) = loop_state.window_previews.take() {
+                        break request;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                };
+                assert_eq!((request.width, request.height), (MAX_WIDTH, MAX_HEIGHT));
+                let reply = match request.since {
+                    Some(seq) => WindowPreviewReply::Unchanged {
+                        seq,
+                        minimized: true,
+                    },
+                    None if request.key.to_string().ends_with("01") => WindowPreviewReply::Frame {
+                        width: 2,
+                        height: 1,
+                        pixels: vec![0, 0, 255, 0, 0, 255, 0, 0],
+                        seq: 4,
+                        minimized: false,
+                    },
+                    None => WindowPreviewReply::NotFound,
+                };
+                request.reply.send(reply).ok().unwrap();
+            }
+        });
+        let frame = window_preview(&state, key, None).await;
+        assert_eq!(frame.status(), StatusCode::OK);
+        let headers = frame.headers();
+        assert_eq!(headers["content-type"], "image/jpeg");
+        assert_eq!(headers["cache-control"], "no-store");
+        assert_eq!(headers["x-ivnc-preview-seq"], "4");
+        assert_eq!(headers["x-ivnc-window-minimized"], "0");
+        let body = super::to_bytes(frame.into_body(), 1 << 20).await.unwrap();
+        assert_eq!(&body[..2], &[0xff, 0xd8]);
+
+        let unchanged = window_preview(&state, key, Some(4)).await;
+        assert_eq!(unchanged.status(), StatusCode::NO_CONTENT);
+        assert_eq!(unchanged.headers()["x-ivnc-window-minimized"], "1");
+        assert_eq!(unchanged.headers()["cache-control"], "no-store");
+
+        let missing = window_preview(&state, "00000000-0000-4000-8000-000000000002", None).await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        compositor.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn window_preview_rejects_requests_when_the_queue_is_full() {
+        let state = shutdown_test_state();
+        let mut waiting = Vec::new();
+        for n in 1..=4u128 {
+            let (reply, receiver) = tokio::sync::oneshot::channel();
+            let request = crate::web::window_preview::WindowPreviewRequest {
+                key: uuid::Uuid::from_u128(n),
+                width: 64,
+                height: 64,
+                since: None,
+                reply,
+            };
+            assert!(state.window_previews.push(request).is_ok());
+            waiting.push(receiver);
+        }
+        let response = window_preview(&state, "00000000-0000-4000-8000-000000000009", None).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()["retry-after"], "1");
+    }
+
     #[tokio::test]
     async fn shutdown_rejects_an_uninitialized_main_loop() {
         let response = shutdown_handler(State(shutdown_test_state())).await;
@@ -2631,6 +2812,7 @@ mod tests {
             "/api/upgrade/ws",
             "/api/settings/access",
             "/api/settings/access/current-ip",
+            "/api/windows/00000000-0000-4000-8000-000000000001/preview",
             "/terminal/ws",
         ] {
             assert!(!worker_path_allowed(path), "{path}");

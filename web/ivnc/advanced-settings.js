@@ -1,6 +1,7 @@
 import { getLang, onLangChange } from './lib/i18n.js?v=1';
 import { onAuthChange, checkAuthentication } from './auth-client.js';
 import { getScrollSpeed, setScrollSpeed, onScrollSpeedChange, DEFAULT_SCROLL_SPEED, MIN_SCROLL_SPEED, MAX_SCROLL_SPEED } from './scroll-preference.mjs';
+import { getHoverPreview, setHoverPreview, onHoverPreviewChange } from './hover-preview-preference.mjs';
 import styles from './advanced-settings.css?inline';
 
 const STRINGS = {
@@ -12,6 +13,8 @@ const STRINGS = {
         vkbdUnavailable: '请从远程桌面页面打开设置后配置虚拟键盘。',
         scrollTitle: '滚动速度', scrollHint: '调整鼠标滚轮和双指滚动的速度。仅对当前浏览器生效，立即应用。',
         scrollReset: '恢复默认', scrollValue: '{value} 倍',
+        hoverPreviewTitle: '工具栏', hoverPreviewLabel: '悬停应用标签时显示实时预览',
+        hoverPreviewHint: '鼠标停在底部工具栏的应用标签上时，弹出该应用的实时小窗口。仅对当前浏览器生效，立即应用。',
         enabled: '启用 IP 白名单免密登录', rules: 'IP 白名单',
         hint: '每行填写一个访问者 IP 或 CIDR 网段。命中后免密登录，名单外仍使用用户名和密码。',
         placeholder: '192.168.1.20\n192.168.1.0/24\n2001:db8::/64',
@@ -39,6 +42,8 @@ const STRINGS = {
         vkbdUnavailable: 'Open Settings from the remote desktop page to configure the virtual keyboard.',
         scrollTitle: 'Scroll speed', scrollHint: 'Adjust mouse wheel and two-finger scrolling. Applies immediately to this browser only.',
         scrollReset: 'Restore default', scrollValue: '{value} times',
+        hoverPreviewTitle: 'Toolbar', hoverPreviewLabel: 'Show live previews when hovering application tabs',
+        hoverPreviewHint: 'Hovering an application tab in the bottom toolbar shows a small live view of it. Applies immediately to this browser only.',
         enabled: 'Enable passwordless sign-in by IP', rules: 'IP allowlist',
         hint: 'Enter one client IP or CIDR network per line. Matching clients sign in automatically; other clients use a username and password.',
         placeholder: '192.168.1.20\n192.168.1.0/24\n2001:db8::/64',
@@ -84,6 +89,11 @@ export function createAdvancedSettings(element) {
         <div class="scroll-control"><input id="scroll-speed" type="range" min="${MIN_SCROLL_SPEED}" max="${MAX_SCROLL_SPEED}" step="0.25" aria-labelledby="scroll-title" aria-describedby="scroll-hint"><output id="scroll-value" for="scroll-speed"></output></div>
         <div class="scroll-footer"><span>${MIN_SCROLL_SPEED}× — ${MAX_SCROLL_SPEED.toFixed(1)}×</span><button id="scroll-reset" type="button"></button></div>
     </section>
+    <section class="access-card hover-preview-card allow-native-input" aria-labelledby="hover-preview-title">
+        <h2 id="hover-preview-title"></h2>
+        <label class="access-toggle"><input id="hover-preview-enabled" type="checkbox" aria-describedby="hover-preview-hint"><span id="hover-preview-label"></span></label>
+        <p id="hover-preview-hint" class="access-hint"></p>
+    </section>
     <form class="access-card access-ip-form allow-native-input">
         <h2 id="access-title"></h2>
         <label class="access-toggle"><input id="access-enabled" type="checkbox"><span id="access-enabled-label"></span></label>
@@ -101,6 +111,7 @@ export function createAdvancedSettings(element) {
     const save = find('access-save'), message = find('access-message');
     const addCurrent = find('access-add-current');
     const scrollSpeed = find('scroll-speed'), scrollReset = find('scroll-reset');
+    const hoverPreview = find('hover-preview-enabled');
     const vkbdSystem = find('vkbd-system'), vkbdCompact = find('vkbd-compact'), vkbdStandard = find('vkbd-standard');
     const vkbdOpacity = find('vkbd-opacity'), vkbdOpacityValue = find('vkbd-opacity-value');
     let vkbdState = null, vkbdWaiting = true;
@@ -139,6 +150,9 @@ export function createAdvancedSettings(element) {
         find('scroll-value').value = value + '×';
         scrollReset.textContent = advancedText('scrollReset');
         scrollReset.disabled = speed === DEFAULT_SCROLL_SPEED;
+        for (const [id, key] of [['hover-preview-title','hoverPreviewTitle'], ['hover-preview-label','hoverPreviewLabel'], ['hover-preview-hint','hoverPreviewHint']])
+            find(id).textContent = advancedText(key);
+        hoverPreview.checked = getHoverPreview();
         for (const [id, key] of [
             ['access-title','title'], ['access-enabled-label','enabled'], ['access-hint','hint'],
             ['access-rules-label','rules'], ['access-client-label','client'],
@@ -174,6 +188,8 @@ export function createAdvancedSettings(element) {
     scrollSpeed.addEventListener('input', () => setScrollSpeed(Number(scrollSpeed.value)), { signal: events.signal });
     scrollReset.addEventListener('click', () => setScrollSpeed(DEFAULT_SCROLL_SPEED), { signal: events.signal });
     const unscroll = onScrollSpeedChange(render);
+    hoverPreview.addEventListener('change', () => setHoverPreview(hoverPreview.checked), { signal: events.signal });
+    const unhover = onHoverPreviewChange(render);
 
     async function fetchSettings(method, body) {
         request?.abort();
@@ -283,7 +299,7 @@ export function createAdvancedSettings(element) {
     const unauth = onAuthChange(state => { authMethod = state.method; render(); });
     window.addEventListener('pagehide', event => {
         if (event.persisted) return;
-        request?.abort(); events.abort(); untranslate(); unauth(); unscroll();
+        request?.abort(); events.abort(); untranslate(); unauth(); unscroll(); unhover();
     });
     render();
     return { load };

@@ -22,6 +22,7 @@ GitHub 的工作流禁用立即阻止后续触发；仓库定义的删除在提�
 npm --prefix web/ivnc ci
 npm --prefix web/ivnc exec -- playwright install chromium webkit
 npm --prefix web/ivnc run test:toolbar
+npm --prefix web/ivnc run test:hover-preview
 npm --prefix web/ivnc run test:viewport
 npm --prefix web/ivnc run test:mobile-input
 npm --prefix web/ivnc run test:ime

@@ -299,6 +299,7 @@ impl XdgShellHandler for Compositor {
         self.normal_geometry.remove(&id);
         self.window_registry.retain(|wl| wl.id() != id);
         self.window_keys.remove(&id);
+        self.window_content_seq.remove(&id);
         let focused = self.seat.get_keyboard().and_then(|kb| kb.current_focus());
         if focused.as_ref() == Some(surface.wl_surface()) {
             let next = self.space.elements().rev().find_map(|w| {

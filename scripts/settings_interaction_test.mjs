@@ -285,6 +285,26 @@ const cases = [
         await frame.locator('#scroll-reset').click();
         assert.equal(await frame.locator('#scroll-speed').inputValue(), '1');
     }],
+    ['toolbar hover preview switch is on by default, local and immediate', async ({ page, frame, calls }) => {
+        await page.route('**/api/settings/access', route => route.fulfill({status:503,json:{error:'network'}}));
+        await frame.locator('#nav-advanced').click();
+        const toggle = frame.locator('#hover-preview-enabled');
+        assert.equal(await toggle.isChecked(), true);
+        assert.equal(await frame.evaluate(() => localStorage.getItem('ivnc.toolbar-hover-preview.v1')), null);
+        await toggle.uncheck();
+        assert.equal(await frame.evaluate(() => localStorage.getItem('ivnc.toolbar-hover-preview.v1')), 'false');
+        assert(await frame.locator('#access-save').isDisabled());
+        assert(!calls.some(c => c.url==='/api/settings/access' && c.method==='PUT'));
+        await page.reload();
+        frame=page.frameLocator('#settings-frame');
+        await frame.locator('#nav-advanced').click();
+        assert.equal(await frame.locator('#hover-preview-enabled').isChecked(), false);
+        await frame.locator('#lang-toggle').click();
+        assert.equal(await frame.locator('#hover-preview-title').textContent(), 'Toolbar');
+        assert.match(await frame.locator('#hover-preview-label').textContent(), /live preview/i);
+        await frame.locator('#hover-preview-enabled').check();
+        assert.equal(await page.evaluate(() => localStorage.getItem('ivnc.toolbar-hover-preview.v1')), 'true');
+    }],
     ['scroll speed synchronizes across settings tabs without overwriting an IP draft', async ({ page, frame, context, url }) => {
         await page.route('**/api/settings/access', route => route.fulfill({json:{enabled:false,ip_allowlist:[],authentication_enabled:true}}));
         await frame.locator('#nav-advanced').click(); await frame.locator('#access-rules:enabled').waitFor();

@@ -8,12 +8,14 @@ use pixman::Image;
 use smithay::{
     backend::allocator::Fourcc as DrmFourcc,
     backend::renderer::{
-        damage::OutputDamageTracker, element::surface::WaylandSurfaceRenderElement,
-        pixman::PixmanRenderer, Bind, ExportMem, Offscreen,
+        damage::OutputDamageTracker,
+        element::{surface::WaylandSurfaceRenderElement, AsRenderElements},
+        pixman::PixmanRenderer,
+        Bind, ExportMem, Offscreen,
     },
-    desktop::space::render_output,
+    desktop::{space::render_output, Window},
     output::{Mode, Output, PhysicalProperties, Subpixel},
-    utils::{Rectangle, Size},
+    utils::{Physical, Point, Rectangle, Scale, Size, Transform},
 };
 
 /// Headless backend that renders to an in-memory Pixman buffer
@@ -98,6 +100,64 @@ impl HeadlessBackend {
                 |_, _| Some(self.output.clone()),
             );
         }
+    }
+
+    /// Lets one window, possibly minimized or covered, submit its next frame.
+    pub fn send_window_frame(&self, window: &Window, state: &super::Compositor) {
+        window.send_frame(&self.output, state.start_time.elapsed(), None, |_, _| {
+            Some(self.output.clone())
+        });
+    }
+
+    /// Renders a single window, scaled to fit the bounds, into new XRGB pixels.
+    pub fn render_window(
+        &mut self,
+        window: &Window,
+        max_w: u32,
+        max_h: u32,
+    ) -> Option<(u32, u32, Vec<u8>)> {
+        let geometry = window.geometry();
+        let (width, height, scale) =
+            crate::web::window_preview::fit(geometry.size.w, geometry.size.h, max_w, max_h)?;
+        let size: Size<i32, Physical> = (width as i32, height as i32).into();
+        let scale = Scale::from(scale);
+        let offset = geometry.loc.to_f64().to_physical(scale);
+        let location: Point<i32, Physical> =
+            Point::<f64, Physical>::from((-offset.x, -offset.y)).to_i32_round();
+        let elements: Vec<WaylandSurfaceRenderElement<PixmanRenderer>> =
+            window.render_elements(&mut self.renderer, location, scale, 1.0);
+        let mut buffer: Image<'static, 'static> = self
+            .renderer
+            .create_buffer(
+                DrmFourcc::Xrgb8888,
+                Size::from((width as i32, height as i32)),
+            )
+            .map_err(|e| warn!("Failed to create preview buffer: {:?}", e))
+            .ok()?;
+        let mut framebuffer = self
+            .renderer
+            .bind(&mut buffer)
+            .map_err(|e| warn!("Failed to bind preview buffer: {:?}", e))
+            .ok()?;
+        let mut tracker = OutputDamageTracker::new(size, scale, Transform::Normal);
+        if let Err(e) = tracker.render_output(
+            &mut self.renderer,
+            &mut framebuffer,
+            0,
+            &elements,
+            [0.1, 0.1, 0.1, 1.0],
+        ) {
+            warn!("Window preview render failed: {:?}", e);
+            return None;
+        }
+        let region = Rectangle::new((0, 0).into(), Size::from((width as i32, height as i32)));
+        let mapping = self
+            .renderer
+            .copy_framebuffer(&framebuffer, region, DrmFourcc::Xrgb8888)
+            .map_err(|e| warn!("Failed to copy preview buffer: {:?}", e))
+            .ok()?;
+        let pixels = self.renderer.map_texture(&mapping).ok()?.to_vec();
+        (pixels.len() == (width * height * 4) as usize).then_some((width, height, pixels))
     }
 
     /// Render the compositor space and return raw pixel data.

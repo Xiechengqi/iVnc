@@ -36,6 +36,7 @@ import terminalStyles from "@xterm/xterm/css/xterm.css?inline";
 import { t, onLangChange, getLang } from "./lib/i18n.js?v=1";
 import { createAppStreams } from "./app-streams.js";
 import { createToolbar } from "./toolbar.js";
+import { windowPreviewSource, streamPreviewSource, staticPreviewSource } from "./hover-preview.js";
 import { createGestureNavigation } from "./gesture-navigation.mjs";
 import { createClipboard, writeLocalClipboardText } from "./clipboard.js";
 import { createClipboardUI } from "./clipboard-ui.js";
@@ -675,6 +676,13 @@ function InitUI() {
 	.app-stream.active {
 		visibility: visible;
 		pointer-events: auto;
+	}
+	/* Hover previews read the frame's video. WebKit pauses fully transparent
+	   or hidden media, so keep the layer rendered but imperceptible. */
+	.app-stream.peek {
+		visibility: visible;
+		opacity: 0.01;
+		pointer-events: none;
 	}
 	.app-stream iframe {
 		width: 100%;
@@ -3435,6 +3443,12 @@ export default function webrtc() {
 				},
 				onAppAction: consoleController.openAppAction,
 				onInteraction: (active) => active ? showTaskbar() : hideTaskbar(),
+				// Window keys and app views belong to the console's desktop only.
+				previewSource: window.__IVNC_APP_VIEW__ || window.__IVNC_EMBED__ ? null : (entry) => {
+					if (entry.kind === 'desktop') return entry.windowKey ? windowPreviewSource(entry.windowKey) : null;
+					const handle = appStreams?.peek(entry.appId);
+					return handle ? streamPreviewSource(handle) : staticPreviewSource(entry.available === false ? entry.statusText : null);
+				},
 			});
 			// Pin button (first element in taskbar)
 			let taskbarPinned = getBoolParam('taskbar_pinned', true);

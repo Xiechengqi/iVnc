@@ -43,6 +43,7 @@ impl CompositorHandler for Compositor {
             }
             if let Some(window) = self.window_for_surface(&root) {
                 window.on_commit();
+                *self.window_content_seq.entry(root.id()).or_default() += 1;
             }
         };
 

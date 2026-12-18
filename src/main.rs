@@ -864,6 +864,8 @@ fn run(
             shared_state.set_render_state(render_state);
         }
 
+        serve_window_previews(&shared_state, &mut comp, &mut backend);
+
         if render_state == RenderState::Active {
             let frame_duration =
                 Duration::from_micros(1_000_000 / u64::from(pipeline.config().framerate.max(1)));
@@ -1621,6 +1623,52 @@ fn apply_runtime_settings(
     let new_ki = rs.keyframe_interval();
     if new_ki != pipeline.config().keyframe_interval {
         pipeline.set_keyframe_interval(new_ki);
+    }
+}
+
+/// Answers toolbar hover thumbnails without waking the desktop encoder.
+fn serve_window_previews(
+    shared_state: &web::SharedState,
+    comp: &mut Compositor,
+    backend: &mut HeadlessBackend,
+) {
+    use web::window_preview::WindowPreviewReply;
+    while let Some(request) = shared_state.window_previews.take() {
+        let surface = comp
+            .window_registry
+            .iter()
+            .find(|surface| comp.window_keys.get(&surface.id()) == Some(&request.key))
+            .cloned();
+        let Some((surface, window)) =
+            surface.and_then(|s| comp.window_for_surface(&s).map(|w| (s, w)))
+        else {
+            let _ = request.reply.send(WindowPreviewReply::NotFound);
+            continue;
+        };
+        let minimized = comp.minimized_windows.contains_key(&surface.id());
+        let seq = comp
+            .window_content_seq
+            .get(&surface.id())
+            .copied()
+            .unwrap_or_default();
+        // Covered and minimized windows get no regular frame callbacks.
+        backend.send_window_frame(&window, comp);
+        comp.display_handle.flush_clients().ok();
+        let reply = if request.since == Some(seq) {
+            WindowPreviewReply::Unchanged { seq, minimized }
+        } else {
+            match backend.render_window(&window, request.width, request.height) {
+                Some((width, height, pixels)) => WindowPreviewReply::Frame {
+                    width,
+                    height,
+                    pixels,
+                    seq,
+                    minimized,
+                },
+                None => WindowPreviewReply::Failed,
+            }
+        };
+        let _ = request.reply.send(reply);
     }
 }
 
