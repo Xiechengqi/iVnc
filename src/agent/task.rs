@@ -607,6 +607,7 @@ struct CommandSignature {
 
 const NO_COMMAND_NOTICE: &str = "Your reply contained no command, so nothing happened and the user did not see it. To give the user an answer, write done \"answer\"; otherwise write a command.";
 const BACK_AND_FORTH_NOTICE: &str = "You are alternating between the same two actions. Earlier pictures are gone: if this picture shows a value the task needs, write it down with note now, before you leave.";
+const SWITCHING_NOTICE: &str = "You switched again without doing anything else. If this picture shows a value the task needs, write it down with note in this reply, before any switch.";
 /// Replies in a row without a command before the task pauses.
 const NO_COMMAND_LIMIT: usize = 3;
 /// Rounds in a row that may alternate before the task pauses.
@@ -2493,7 +2494,12 @@ impl TaskMachine {
                 "Previous pictures belonged to another application."
             };
             self.target = replacement.target;
-            self.target_notice = Some(format!("Now operating {}. {reminder}", self.target.label()));
+            let mut notice = format!("Now operating {}. {reminder}", self.target.label());
+            if self.switches > 1 {
+                notice.push(' ');
+                notice.push_str(SWITCHING_NOTICE);
+            }
+            self.target_notice = Some(notice);
             self.window_deadline = replacement.wait_for_window.then_some(now + WINDOW_TIMEOUT);
             self.missing = false;
             self.detail = None;
@@ -4277,6 +4283,7 @@ mod tests {
                 assert_eq!(h.machine.state, TaskState::Running);
                 let text = request_text(&h.start_round(turn + 1, 1));
                 assert!(!text.contains(BACK_AND_FORTH_NOTICE));
+                assert_eq!(text.contains(SWITCHING_NOTICE), turn >= 14, "{turn}");
             }
         }
         assert_eq!(h.machine.reason, Some(PauseReason::Stuck));
