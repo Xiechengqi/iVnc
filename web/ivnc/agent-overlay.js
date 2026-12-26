@@ -1,6 +1,7 @@
 // DOM cursor of AI operation. It is deliberately not part of the video or the
 // input surface: remote screenshots, hit testing and cursor styles stay unchanged.
 import { normalizedPicturePoint, pictureGeometry } from './lib/picture-geometry.js';
+import { createMarkControl, createMarkLayer } from './agent-marks.js';
 
 const HIDE_AFTER_MS = 3000;
 const CURSOR_CSS = `
@@ -63,7 +64,7 @@ const CURSOR_CSS = `
 }
 `;
 
-export function createAgentCursorOverlay({ video, inputElement, container, displayState = () => null, hideAfter = HIDE_AFTER_MS } = {}) {
+export function createAgentCursorOverlay({ video, inputElement, container, displayState = () => null, hideAfter = HIDE_AFTER_MS, onDismiss = () => {} } = {}) {
     const doc = video?.ownerDocument || inputElement?.ownerDocument || container?.ownerDocument || document;
     const win = doc.defaultView || window;
     if (!doc.getElementById('ivnc-agent-cursor-styles')) {
@@ -88,6 +89,7 @@ export function createAgentCursorOverlay({ video, inputElement, container, displ
     let point = null;
     let hideTimer = null;
     let disposed = false;
+    let markLayer = null;
 
     function conceal() {
         point = null;
@@ -98,8 +100,10 @@ export function createAgentCursorOverlay({ video, inputElement, container, displ
     }
 
     function position() {
-        if (!point || disposed) return;
+        if ((!point && !markLayer) || disposed) return;
         const geometry = pictureGeometry(video, inputElement, displayState());
+        markLayer?.layout(geometry);
+        if (!point) return;
         const client = normalizedPicturePoint(geometry, point.x, point.y);
         if (!client) {
             root.hidden = true;
@@ -128,6 +132,7 @@ export function createAgentCursorOverlay({ video, inputElement, container, displ
 
     const reposition = () => position();
     win.addEventListener('resize', reposition);
+    host.addEventListener('transitionend', reposition);
     video?.addEventListener('resize', reposition);
     const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(reposition);
     if (video) observer?.observe(video);
@@ -135,13 +140,30 @@ export function createAgentCursorOverlay({ video, inputElement, container, displ
 
     return {
         cursor,
+        marks(list) {
+            if (disposed) return;
+            if (!list.length) {
+                markLayer?.destroy();
+                markLayer = null;
+                return;
+            }
+            markLayer ||= createMarkLayer(host, inputElement, onDismiss);
+            markLayer.update(list);
+            position();
+        },
+        input(message) {
+            // IME commits and virtual keys need not fire a keydown.
+            if (markLayer && /^(kd|t|ti),/.test(message)) markLayer.dismiss();
+        },
         hide: conceal,
         layout: position,
         destroy() {
             if (disposed) return;
             disposed = true;
             conceal();
+            markLayer?.destroy();
             win.removeEventListener('resize', reposition);
+            host.removeEventListener('transitionend', reposition);
             video?.removeEventListener('resize', reposition);
             observer?.disconnect();
             root.remove();
@@ -154,6 +176,7 @@ const targetKey = target => target?.desktop === true ? 'desktop' : typeof target
 export function createAgentCursorControl({ client, overlay, streams = () => null } = {}) {
     let cursorTarget = null;
     const streamApi = () => typeof streams === 'function' ? streams() : streams;
+    const marks = createMarkControl({ client, overlay, streams: streamApi });
     const hideTarget = target => {
         if (!target) return true;
         if (target.desktop === true) {
@@ -165,6 +188,7 @@ export function createAgentCursorControl({ client, overlay, streams = () => null
     };
 
     const offMessage = client.onMessage(message => {
+        marks.update(message);
         if (message.type !== 'cursor') return;
         const target = message.target;
         // Cursor events can precede the rate-limited task view for a switch.
@@ -188,10 +212,15 @@ export function createAgentCursorControl({ client, overlay, streams = () => null
     const offState = client.onState(reconcile);
 
     return {
-        sync: reconcile,
+        sync() {
+            reconcile();
+            marks.sync();
+        },
+        dismissMarks: marks.dismiss,
         destroy() {
             offMessage();
             offState();
+            marks.destroy();
             hideTarget(cursorTarget);
             cursorTarget = null;
         },

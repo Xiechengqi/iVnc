@@ -220,6 +220,12 @@ fn operator_instructions(
          wait MS (example: wait 1000; ends early when the screen changes)\n\
          look (example: look) ends the batch and inspects a fresh picture\n\
          {app_commands}zoom X1 Y1 X2 Y2 (example: zoom 100 100 500 400) attaches a detailed view next round; coordinates still refer to the full picture\n\
+         draw circle X Y R \"label\" (R in X units)\n\
+         draw box X1 Y1 X2 Y2 \"label\"\n\
+         draw arrow X1 Y1 X2 Y2 \"label\" (points at X2 Y2)\n\
+         draw text X Y \"text\"\n\
+         draw clear\n\
+         Labels are optional. Only the user sees marks. They are absent from the picture. If asked to show or explain, mark the places without operating the application, use wait between steps, then finish with done explaining in words. Otherwise do not draw.\n\
          note \"fact\" (example: note \"order total is 12\") is remembered for the whole task\n\
          ask \"question\" (example: ask \"What is the verification code?\")\n\
          done \"summary or answer\" (example: done \"The form was submitted\"; only after you finished every step yourself and a picture has shown the result; the only way to answer the user)\n\
@@ -486,7 +492,17 @@ mod tests {
             .contains("the only way to answer the user"));
         assert!(request.instructions.contains("Do not repeat an action"));
         assert!(!request.instructions.contains("apps"));
-        assert!(!request.instructions.contains("draw"));
+        for line in [
+            "draw circle X Y R",
+            "draw box X1 Y1 X2 Y2",
+            "draw arrow X1 Y1 X2 Y2",
+            "draw text X Y",
+            "draw clear",
+            "absent from the picture",
+            "Otherwise do not draw",
+        ] {
+            assert!(request.instructions.contains(line));
+        }
         assert!(request.instructions.len() < 3100);
         let enabled = TaskContext::new(CoordinateSpace::Normalized, 6, Some("be careful"), true);
         assert_eq!(

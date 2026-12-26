@@ -31,6 +31,7 @@ const STRINGS = {
         act_acquire: '正在取得控制权', act_fetch: '正在读取画面', act_model: '正在等待模型', act_wait: '正在等待', act_settle: '正在等待画面稳定',
         act_switch: name => `正在切换到 ${name}`, act_start: name => `正在启动 ${name}`, act_apps: () => '正在查看应用列表',
         cmd_switch: name => `切换到 ${name}`, cmd_start: name => `启动 ${name}`, cmd_apps: '查看应用列表',
+        cmd_draw: label => `标注：${label}`, draw_circle: '圆圈', draw_box: '方框', draw_arrow: '箭头', draw_clear: '清除标注',
         cmd_click: label => label ? `点击 ${label}` : '点击', cmd_move: label => label ? `移动光标到 ${label}` : '移动光标',
         cmd_drag: label => label ? `拖动 ${label}` : '拖动', cmd_scroll: label => label ? `滚动 ${label}` : '滚动',
         cmd_type: '输入文字', cmd_key: '按键', cmd_wait: '等待', cmd_look: '查看画面', cmd_zoom: '放大查看', cmd_note: '记录',
@@ -67,6 +68,7 @@ const STRINGS = {
         act_acquire: 'Taking control', act_fetch: 'Reading the screen', act_model: 'Waiting for the model', act_wait: 'Waiting', act_settle: 'Waiting for the screen to settle',
         act_switch: name => `Switching to ${name}`, act_start: name => `Starting ${name}`, act_apps: () => 'Viewing the application list',
         cmd_switch: name => `Switch to ${name}`, cmd_start: name => `Start ${name}`, cmd_apps: 'View the application list',
+        cmd_draw: label => `Mark: ${label}`, draw_circle: 'Circle', draw_box: 'Box', draw_arrow: 'Arrow', draw_clear: 'Clear marks',
         cmd_click: label => label ? `Click ${label}` : 'Click', cmd_move: label => label ? `Move to ${label}` : 'Move pointer',
         cmd_drag: label => label ? `Drag ${label}` : 'Drag', cmd_scroll: label => label ? `Scroll ${label}` : 'Scroll',
         cmd_type: 'Type text', cmd_key: 'Press keys', cmd_wait: 'Wait', cmd_look: 'Look at the screen', cmd_zoom: 'Zoom in', cmd_note: 'Note',
@@ -102,6 +104,7 @@ function commandText(kind, text) {
     const label = quotedLabel(text);
     const key = `cmd_${name}`;
     const value = STRINGS[getLang()][key];
+    if (name === 'draw') return value(label || tr(`draw_${text.split(/\s+/)[1]}`) || text);
     if (typeof value === 'function') return value(label);
     if (value) {
         if (name === 'type') {

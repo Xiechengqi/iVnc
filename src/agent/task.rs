@@ -1,5 +1,5 @@
 use super::{
-    command::{to_agent_action, Command, CoordinateSpace, Line, LineParser},
+    command::{to_agent_action, Command, CoordinateSpace, Drawing, Line, LineParser, Shape},
     context::{History, InvalidLine as ContextInvalidLine, RoundRecord, RoundResult, TaskContext},
     engine::{EngineError, EngineErrorKind, EngineEvent, TurnTiming, Usage},
     port::AgentPortEvent,
@@ -253,6 +253,13 @@ pub enum CursorKind {
     Click,
 }
 
+#[derive(Clone, Debug)]
+pub struct Annotation {
+    pub task_id: u64,
+    pub target: Target,
+    pub drawing: Drawing,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum AcquireInput {
     Acquired { lease: u64 },
@@ -362,6 +369,7 @@ pub enum Effect {
     },
     Save(Box<TaskRecord>),
     PublishView(TaskView),
+    Annotate(Annotation),
     PublishCursor {
         x: f64,
         y: f64,
@@ -475,6 +483,7 @@ struct QueuedInput {
 #[derive(Clone, Debug)]
 enum QueuedItem {
     Input(QueuedInput),
+    Draw(QueuedInput),
     App(QueuedInput),
     Wait {
         sequence: u64,
@@ -608,6 +617,8 @@ struct CommandSignature {
 const NO_COMMAND_NOTICE: &str = "Your reply contained no command, so nothing happened and the user did not see it. To give the user an answer, write done \"answer\"; otherwise write a command.";
 const BACK_AND_FORTH_NOTICE: &str = "You are alternating between the same two actions. Earlier pictures are gone: if this picture shows a value the task needs, write it down with note now, before you leave.";
 const SWITCHING_NOTICE: &str = "You switched again without doing anything else. If this picture shows a value the task needs, write it down with note in this reply, before any switch.";
+const DRAWING_NOTICE: &str =
+    "You keep drawing. Only the user sees the marks. Finish with done and explain in words.";
 /// Replies in a row without a command before the task pauses.
 const NO_COMMAND_LIMIT: usize = 3;
 /// Rounds in a row that may alternate before the task pauses.
@@ -644,6 +655,8 @@ pub struct TaskMachine {
     missing: bool,
     window_deadline: Option<Instant>,
     switches: usize,
+    draw_rounds: usize,
+    has_marks: bool,
     settings: TaskSettings,
     context: TaskContext,
     state: TaskState,
@@ -726,6 +739,8 @@ impl TaskMachine {
             missing: false,
             window_deadline: None,
             switches: 0,
+            draw_rounds: 0,
+            has_marks: false,
             settings,
             context,
             state: TaskState::Running,
@@ -1069,6 +1084,7 @@ impl TaskMachine {
         }
         self.save = true;
         self.switches = 0;
+        self.draw_rounds = 0;
         if self.state == TaskState::Paused {
             self.context.add_user_text(&text);
             self.touch();
@@ -1162,6 +1178,7 @@ impl TaskMachine {
         }
         self.run_epoch += 1;
         self.switches = 0;
+        self.draw_rounds = 0;
         self.missing = false;
         self.state = TaskState::Running;
         self.reason = None;
@@ -1901,6 +1918,9 @@ impl TaskMachine {
         if !matches!(line, Command::Switch { .. } | Command::Start { .. }) {
             self.switches = 0;
         }
+        if !matches!(line, Command::Draw(_)) {
+            self.draw_rounds = 0;
+        }
         round.valid_commands += 1;
         if self.timing.first_command_complete.is_none() {
             self.timing.first_command_complete = Some(now);
@@ -1913,6 +1933,10 @@ impl TaskMachine {
                 round.assistant_lines.push(Command::Note { text }.source());
             }
             Command::Wait { ms } => round.items.push_back(QueuedItem::Wait { sequence, ms }),
+            Command::Draw(_) => round.items.push_back(QueuedItem::Draw(QueuedInput {
+                sequence,
+                command: line,
+            })),
             Command::Look => {
                 round.text_done = true;
                 round.items.push_back(QueuedItem::Look);
@@ -2376,6 +2400,7 @@ impl TaskMachine {
             QueuedItem::Input(input) => {
                 self.start_input(input.sequence, input.command, now, effects)
             }
+            QueuedItem::Draw(input) => self.draw(input, now, effects),
             QueuedItem::App(input) => {
                 let Some(round) = self.round.as_mut() else {
                     return;
@@ -2488,6 +2513,7 @@ impl TaskMachine {
         self.timing.first_command_result.get_or_insert(now);
         let switched = replacement.is_some();
         if let Some(replacement) = replacement {
+            self.clear_marks(effects);
             self.close_interrupted_round(now, effects);
             self.release_lease(effects);
             effects.push(Effect::ReplacePort {
@@ -2535,6 +2561,62 @@ impl TaskMachine {
             let seed = self.fresh_seed(Vec::new());
             self.begin_seed(seed, now, effects);
         }
+    }
+
+    fn annotate(&mut self, drawing: Drawing, effects: &mut Vec<Effect>) {
+        self.has_marks = drawing.shape != Shape::Clear;
+        effects.push(Effect::Annotate(Annotation {
+            task_id: self.id,
+            target: self.target.clone(),
+            drawing,
+        }));
+    }
+
+    fn clear_marks(&mut self, effects: &mut Vec<Effect>) {
+        if self.has_marks {
+            self.annotate(Drawing::clear(), effects);
+        }
+    }
+
+    fn draw(&mut self, input: QueuedInput, now: Instant, effects: &mut Vec<Effect>) {
+        let Some(round) = self.round.as_mut() else {
+            return;
+        };
+        let (Some(picture), Command::Draw(drawing)) = (&round.picture, &input.command) else {
+            return;
+        };
+        round.assistant_lines.push(input.command.source());
+        let size = (picture.image_width, picture.image_height);
+        // All coordinates in a reply refer to the picture before its first input.
+        let changed = round.input_started > 0 && self.latest_frame != picture.frame;
+        let outcome = match drawing.normalized(self.settings.coordinate_space, size) {
+            Ok(mark) if changed && mark.shape != Shape::Clear => CommandOutcome::Skipped,
+            Ok(mark) => {
+                self.annotate(mark, effects);
+                CommandOutcome::Ok
+            }
+            Err(reason) => {
+                round.batch_notice = Some(rejection_sentence(&reason));
+                end_batch(
+                    round,
+                    now,
+                    effects,
+                    "The command was rejected; later commands in the batch were skipped.",
+                );
+                CommandOutcome::Rejected(reason)
+            }
+        };
+        if let Some(round) = self.round.as_mut() {
+            round.records.push(CommandRecord {
+                sequence: input.sequence,
+                command: input.command.clone(),
+                outcome: outcome.clone(),
+                started_at: now,
+                result_at: now,
+            });
+        }
+        self.timing.first_command_result.get_or_insert(now);
+        self.note_command_step(&input.command, &outcome, now, effects);
     }
 
     fn start_input(
@@ -2593,6 +2675,7 @@ impl TaskMachine {
         } else {
             None
         };
+        self.clear_marks(effects);
         if let Some((x, y, kind)) = self.cursor_for_command(&command) {
             effects.push(Effect::PublishCursor { x, y, kind });
         }
@@ -2749,7 +2832,10 @@ impl TaskMachine {
             && !round.records.iter().any(|record| {
                 matches!(
                     record.command,
-                    Command::Apps | Command::Switch { .. } | Command::Start { .. }
+                    Command::Apps
+                        | Command::Switch { .. }
+                        | Command::Start { .. }
+                        | Command::Draw(_)
                 ) && record.outcome != CommandOutcome::Skipped
             })
         {
@@ -2757,6 +2843,31 @@ impl TaskMachine {
             if self.state != TaskState::Running {
                 return;
             }
+        }
+
+        if valid_commands > 0
+            && round
+                .records
+                .iter()
+                .filter(|r| matches!(r.command, Command::Draw(_)))
+                .count()
+                == valid_commands
+        {
+            self.draw_rounds += 1;
+            if self.draw_rounds >= BACK_AND_FORTH_LIMIT {
+                self.pause(
+                    PauseReason::Stuck,
+                    "kept drawing without doing anything else".into(),
+                    now,
+                    effects,
+                );
+                return;
+            }
+            if self.draw_rounds > 1 {
+                notices.push(DRAWING_NOTICE.into());
+            }
+        } else {
+            self.draw_rounds = 0;
         }
 
         let (stuck, repetition_notice) = self.update_repetition(&round);
@@ -3152,6 +3263,16 @@ impl TaskMachine {
                         label: None,
                     });
                 }
+                if let Some(record) = round
+                    .records
+                    .last()
+                    .filter(|r| matches!(r.command, Command::Draw(_)))
+                {
+                    return Some(ActivityView {
+                        kind: ActivityKind::Command,
+                        label: Some(record.command.describe()),
+                    });
+                }
                 Some(ActivityView {
                     kind: ActivityKind::Model,
                     label: None,
@@ -3303,6 +3424,7 @@ fn command_kind(command: &Command) -> &'static str {
         Command::Switch { .. } => "switch",
         Command::Start { .. } => "start",
         Command::Zoom { .. } => "zoom",
+        Command::Draw(_) => "draw",
         Command::Note { .. } => "note",
         Command::Ask { .. } => "ask",
         Command::Done { .. } => "done",
@@ -3312,7 +3434,7 @@ fn command_kind(command: &Command) -> &'static str {
 fn skip_queued(round: &mut Round, now: Instant) {
     let items: Vec<_> = round.items.drain(..).collect();
     for item in items {
-        if let QueuedItem::Input(input) | QueuedItem::App(input) = item {
+        if let QueuedItem::Input(input) | QueuedItem::App(input) | QueuedItem::Draw(input) = item {
             round.records.push(CommandRecord {
                 sequence: input.sequence,
                 command: input.command,
@@ -3914,6 +4036,119 @@ mod tests {
                 _ => None,
             })
             .expect("missing model turn")
+    }
+
+    #[test]
+    fn draw_waits_for_input_and_skips_changed_pictures_and_abandoned_batches() {
+        for change in [None, Some(0.01), Some(0.6)] {
+            let mut h = Harness::new(TaskSettings::default());
+            h.start_task();
+            let effects = h.text(1, "click 50 50\ndraw arrow 1 2 3 4\n");
+            assert_eq!(act_commands(&effects), [1]);
+            assert!(!effects.iter().any(|e| matches!(e, Effect::Annotate(_))));
+            h.text_done(1, false);
+            let effects = h.result(1, ActionResult::Ok);
+            assert!(!effects.iter().any(|e| matches!(e, Effect::Annotate(_))));
+            if let Some(share) = change {
+                let effects = h.change(2, h.now, true, share);
+                assert!(!effects.iter().any(|e| matches!(e, Effect::Annotate(_))));
+            }
+            let effects = h.tick(120);
+            assert_eq!(
+                effects.iter().any(|e| matches!(e, Effect::Annotate(_))),
+                change.is_none()
+            );
+            h.tick(480);
+            let text = request_text(&h.start_round(2, 2));
+            let result = if change.is_none() { "ok" } else { "skipped" };
+            assert!(
+                text.contains(&format!("draw arrow 1 2 3 4 -> {result}")),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn drawing_clears_before_input_and_before_leaving_its_target() {
+        let mut h = Harness::apps();
+        h.machine.settings.mode = TaskMode::Careful;
+        h.start_task();
+        let effects = h.text(1, "draw circle 100 100 20\ndraw text 20 30 abc\nkey a\n");
+        assert!(matches!(&effects[..], [
+            Effect::Annotate(_), Effect::Annotate(_),
+            Effect::Annotate(clear), Effect::Act { command: 1, .. }, ..
+        ] if clear.drawing == Drawing::clear()));
+        h.result(1, ActionResult::Ok);
+        h.tick(120);
+        h.text(1, "draw text 50 60 label\nswitch Editor\n");
+        let effects = h.input(connected(1, "Editor", false));
+        assert!(effects.iter().any(|e| matches!(e, Effect::Annotate(clear)
+            if clear.drawing == Drawing::clear() && clear.target == target("Mail"))));
+        assert_eq!(h.machine.target, target("Editor"));
+    }
+
+    #[test]
+    fn draw_rejection_ends_the_batch_and_reports_the_coordinate() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        let effects = h.text(1, "draw box 100 200 400 1200\nkey a\n");
+        assert!(!effects
+            .iter()
+            .any(|e| matches!(e, Effect::Act { .. } | Effect::Annotate(_))));
+        assert_eq!(h.machine.steps[0].kind, "draw");
+        assert!(matches!(h.machine.steps[0].result, StepResult::Rejected(_)));
+        let text = request_text(&h.start_round(2, 1));
+        assert!(text.contains("rejected: y coordinate 1200 is outside the valid range"));
+        assert!(text.contains("key a -> skipped"));
+    }
+
+    #[test]
+    fn draw_neither_uses_the_input_port_nor_overrides_takeover() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        h.change(2, h.now, false, 0.01);
+        let effects = h.text(1, "draw text 20 30 next\nwait 500\ndraw clear\n");
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::Annotate(_), Effect::PublishView(_)]
+        ));
+        assert_eq!(h.machine.lease, Some(LEASE));
+        assert_eq!(h.machine.next_command, 1);
+        h.input(Input::Port(AgentPortEvent::Preempted {
+            lease: LEASE,
+            command: None,
+            escape: false,
+        }));
+        assert!(!h.tick(500).iter().any(|e| matches!(e, Effect::Annotate(_))));
+        assert!(h.text(1, "draw text 1 2 late\n").is_empty());
+        assert_eq!(h.machine.reason, Some(PauseReason::Takeover));
+    }
+
+    #[test]
+    fn drawing_alone_counts_steps_without_settling_warns_then_pauses() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        for turn in 1..=10 {
+            if turn == 2 {
+                h.text(turn, "note a fact\n");
+            }
+            h.text(turn, "draw text 10 10 here\ndraw clear\n");
+            let effects = h.text_done(turn, false);
+            assert_eq!(h.machine.steps.len(), 2 * turn as usize);
+            assert!(h
+                .machine
+                .steps
+                .iter()
+                .all(|step| step.kind == "draw" && step.result == StepResult::Ok));
+            if turn < 10 {
+                assert!(effects.iter().any(|e| matches!(e, Effect::Fetch { .. })));
+                let text = request_text(&h.start_round(turn + 1, 1));
+                assert!(text.contains("draw text 10 10 \"here\" -> ok"));
+                assert_eq!(text.contains(DRAWING_NOTICE), turn >= 4);
+                assert!(!text.contains(NO_COMMAND_NOTICE));
+            }
+        }
+        assert_eq!(h.machine.reason, Some(PauseReason::Stuck));
     }
 
     #[test]

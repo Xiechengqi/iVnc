@@ -4,8 +4,8 @@ use super::{
     service::{Targets, TaskConnect},
     store::AgentStore,
     task::{
-        AcquireInput, CursorKind, Effect, FetchSuccess, Input, Target, TaskMachine, TaskSettings,
-        TaskState, TaskView,
+        AcquireInput, Annotation, CursorKind, Effect, FetchSuccess, Input, Target, TaskMachine,
+        TaskSettings, TaskState, TaskView,
     },
 };
 use crate::compositor::{agent_seat::AgentAction, observer::NormalizedRect};
@@ -224,7 +224,7 @@ pub(super) fn spawn_task(
 ) -> TaskHandle {
     let initial_apps = targets.initial_apps(&target);
     let machine = TaskMachine::for_target(id, settings, target, initial_apps, 0);
-    spawn_machine(machine, Input::Start { text }, engine, targets, None)
+    spawn_machine(machine, Input::Start { text }, engine, targets, None, None)
 }
 
 pub(super) fn spawn_machine(
@@ -233,6 +233,7 @@ pub(super) fn spawn_machine(
     engine: Engine,
     targets: Targets,
     store: Option<Arc<AgentStore>>,
+    annotations: Option<broadcast::Sender<Annotation>>,
 ) -> TaskHandle {
     let started_at = now();
     let initial = machine.handle(input, started_at);
@@ -248,6 +249,7 @@ pub(super) fn spawn_machine(
         targets,
         view_tx,
         cursor.clone(),
+        annotations,
         finished_tx,
         control_tx.clone(),
         control_rx,
@@ -273,6 +275,7 @@ struct Runner {
     pending_acquire: Option<u64>,
     view_tx: watch::Sender<TaskView>,
     cursor_tx: broadcast::Sender<CursorUpdate>,
+    annotations: Option<broadcast::Sender<Annotation>>,
     finished_tx: watch::Sender<bool>,
     _control_tx: mpsc::UnboundedSender<Control>,
     control_rx: mpsc::UnboundedReceiver<Control>,
@@ -303,6 +306,7 @@ impl Runner {
         targets: Targets,
         view_tx: watch::Sender<TaskView>,
         cursor_tx: broadcast::Sender<CursorUpdate>,
+        annotations: Option<broadcast::Sender<Annotation>>,
         finished_tx: watch::Sender<bool>,
         _control_tx: mpsc::UnboundedSender<Control>,
         control_rx: mpsc::UnboundedReceiver<Control>,
@@ -320,6 +324,7 @@ impl Runner {
             pending_acquire: None,
             view_tx,
             cursor_tx,
+            annotations,
             finished_tx,
             _control_tx: _control_tx,
             control_rx,
@@ -871,6 +876,11 @@ impl Runner {
                     }
                 }
                 Effect::PublishView(view) => self.publish_view(view),
+                Effect::Annotate(mark) => {
+                    if let Some(annotations) = &self.annotations {
+                        let _ = annotations.send(mark);
+                    }
+                }
                 Effect::PublishCursor { x, y, kind } => self.publish_cursor(x, y, kind),
             }
         }

@@ -33,11 +33,12 @@ const closeView = (url) => fetch(`${url}close`, { method: 'POST', keepalive: tru
 const fromConsole = (source) => Array.from(document.querySelectorAll('iframe.web-console-frame'))
 	.some((frame) => frame.contentWindow === source);
 
-export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady = () => {}, displayMode = () => 'fit', imeMode = () => null, onImePreference = () => {}, onImeError = () => {}, onTextInputState = () => {}, onScreenDoubleTap = () => {}, onCaptureTarget = () => {} }) {
+export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady = () => {}, displayMode = () => 'fit', imeMode = () => null, onImePreference = () => {}, onImeError = () => {}, onTextInputState = () => {}, onScreenDoubleTap = () => {}, onCaptureTarget = () => {}, onAgentDismiss = () => {} }) {
 	const streams = new Map();
 	const activeStorageKey = `ivnc.app-stream.active.v1:${location.pathname}`;
 	let order = [];
 	let activeId = null;
+	let annotations = null;
 	let previews = [];
 	let beforePreview = null;
 	let virtualKeyboardActive = false;
@@ -86,6 +87,9 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 		layer.style.width = `${host.width}px`;
 		layer.style.height = `${host.height}px`;
 		layer.classList.toggle('preview-narrow', host.width < 700);
+		// A keyboard shift can move a frame without firing resize inside it.
+		const marked = annotations && streams.get(annotations.id);
+		if (marked?.frame) sendMarks(marked, annotations.marks);
 	}
 	window.addEventListener('resize', layout);
 	const resizeObserver = new ResizeObserver(layout);
@@ -232,6 +236,7 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 		} catch (_) {}
 		sendDisplayMode(s);
 		post(s, state);
+		if (annotations?.id === s.id) sendMarks(s, annotations.marks);
 	}
 
     function focusFrame(s, following = false) {
@@ -553,6 +558,9 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 				sync(s);
 				if (s.id === activeId) onCaptureTarget(false);
 				break;
+			case 'ivnc-agent-dismiss':
+				if (message.view === s.url && Number.isSafeInteger(message.through)) onAgentDismiss(s.id, message.through);
+				break;
 			case 'ivnc-view-state':
 				if (s.state === 'ended') break;
 				s.playback = message.playback || null;
@@ -612,12 +620,25 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 	};
 	window.addEventListener('pageshow', resumePage);
 
+	function agentVisible(s) {
+		return !s.frame.hidden && (s.id === activeId || (inPreview(s) && ready(s) && !document.hidden && !s.withdrawn));
+	}
+
+	function sendMarks(s, marks) {
+		const visible = agentVisible(s) ? marks.filter(mark => mark.expires > Date.now()) : [];
+		post(s, { type: 'ivnc-agent-marks', marks: visible });
+	}
+
+	function agentMarks(id, marks) {
+		annotations = marks.length ? { id, marks } : null;
+		const s = streams.get(id);
+		if (s?.frame) sendMarks(s, marks);
+	}
+
 	function agentCursor(id, message) {
 		const s = streams.get(id);
 		if (!s?.frame) return null;
-		const single = s.id === activeId;
-		const visible = single || (inPreview(s) && ready(s) && !document.hidden && !s.withdrawn);
-		if (!message.hidden && (!visible || s.frame.hidden)) return false;
+		if (!message.hidden && !agentVisible(s)) return false;
 		post(s, { type: 'ivnc-agent-cursor', ...message });
 		return true;
 	}
@@ -655,6 +676,7 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 			if (s && ready(s) && s.state !== 'ended' && !s.withdrawn) focusFrame(s);
 		},
 		agentCursor,
+		agentMarks,
 		// Keeps a muted, non-interactive view playing for a toolbar hover
 		// preview. Unsupported single-view sources are never opened.
 		peek(id) {

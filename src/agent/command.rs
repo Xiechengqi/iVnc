@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 const MAX_LINE_BYTES: usize = 16 * 1024;
 const INVALID_LINE_CHARS: usize = 200;
 const LABEL_CHARS: usize = 120;
+const DRAW_LABEL_CHARS: usize = 80;
 const NORMALIZED_RANGE: f64 = 1000.0;
 
 const SHIFT_L: u32 = 0xffe1;
@@ -69,6 +70,7 @@ pub enum Command {
         x2: f64,
         y2: f64,
     },
+    Draw(Drawing),
     Note {
         text: String,
     },
@@ -87,6 +89,7 @@ impl Command {
             | Self::Move { label, .. }
             | Self::Drag { label, .. }
             | Self::Scroll { label, .. } => label.as_deref(),
+            Self::Draw(drawing) => drawing.label.as_deref(),
             _ => None,
         }
     }
@@ -167,7 +170,7 @@ impl Command {
             Self::Key { keysyms } => format!("key {}", describe_keysyms(keysyms)),
             Self::Wait { ms } => format!("wait {ms}"),
             Self::Look => "look".into(),
-            Self::Apps | Self::Switch { .. } | Self::Start { .. } => self.source(),
+            Self::Apps | Self::Switch { .. } | Self::Start { .. } | Self::Draw(_) => self.source(),
             Self::Zoom { x1, y1, x2, y2 } => format!(
                 "zoom {} {} {} {}",
                 number_text(*x1),
@@ -264,6 +267,16 @@ impl Command {
             Self::Apps => "apps".into(),
             Self::Switch { name } => format!("switch \"{}\"", escape_quoted(name)),
             Self::Start { name } => format!("start \"{}\"", escape_quoted(name)),
+            Self::Draw(drawing) => {
+                let shape = match drawing.shape {
+                    Shape::Circle { x, y, r } => format!("circle {x} {y} {r}"),
+                    Shape::Box { x1, y1, x2, y2 } => format!("box {x1} {y1} {x2} {y2}"),
+                    Shape::Arrow { x1, y1, x2, y2 } => format!("arrow {x1} {y1} {x2} {y2}"),
+                    Shape::Text { x, y } => format!("text {x} {y}"),
+                    Shape::Clear => "clear".into(),
+                };
+                with_source_label(format!("draw {shape}"), &drawing.label)
+            }
             Self::Zoom { x1, y1, x2, y2 } => format!(
                 "zoom {} {} {} {}",
                 number_text(*x1),
@@ -387,6 +400,90 @@ pub enum CoordinateSpace {
     ImagePixels,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Drawing {
+    #[serde(flatten)]
+    pub shape: Shape,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Shape {
+    Circle { x: f64, y: f64, r: f64 },
+    Box { x1: f64, y1: f64, x2: f64, y2: f64 },
+    Arrow { x1: f64, y1: f64, x2: f64, y2: f64 },
+    Text { x: f64, y: f64 },
+    Clear,
+}
+
+impl Drawing {
+    pub fn clear() -> Self {
+        Self {
+            shape: Shape::Clear,
+            label: None,
+        }
+    }
+
+    pub fn normalized(
+        &self,
+        space: CoordinateSpace,
+        image_size: (u32, u32),
+    ) -> Result<Self, String> {
+        let (width, height) = coordinate_ranges(space, image_size)?;
+        let x = |v| normalized_coordinate(v, width, "x");
+        let y = |v| normalized_coordinate(v, height, "y");
+        let shape = match self.shape {
+            Shape::Circle { x: cx, y: cy, r } => Shape::Circle {
+                x: x(cx)?,
+                y: y(cy)?,
+                r: x(r)?,
+            },
+            Shape::Box { x1, y1, x2, y2 } | Shape::Arrow { x1, y1, x2, y2 } => {
+                let (x1, y1, x2, y2) = (x(x1)?, y(y1)?, x(x2)?, y(y2)?);
+                if matches!(self.shape, Shape::Box { .. }) {
+                    Shape::Box {
+                        x1: x1.min(x2),
+                        y1: y1.min(y2),
+                        x2: x1.max(x2),
+                        y2: y1.max(y2),
+                    }
+                } else {
+                    Shape::Arrow { x1, y1, x2, y2 }
+                }
+            }
+            Shape::Text { x: tx, y: ty } => Shape::Text {
+                x: x(tx)?,
+                y: y(ty)?,
+            },
+            Shape::Clear => Shape::Clear,
+        };
+        // The click tolerance can clamp two different points to the same edge.
+        shape.check_size()?;
+        Ok(Self {
+            shape,
+            label: self.label.clone(),
+        })
+    }
+}
+
+impl Shape {
+    fn check_size(self) -> Result<(), String> {
+        let empty = match self {
+            Self::Circle { r, .. } => r == 0.0,
+            Self::Box { x1, y1, x2, y2 } => x1 == x2 || y1 == y2,
+            Self::Arrow { x1, y1, x2, y2 } => x1 == x2 && y1 == y2,
+            _ => false,
+        };
+        if empty {
+            Err("invalid coordinates".into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct LineParser {
     line: String,
@@ -486,6 +583,7 @@ fn parse_command(line: &str) -> Result<Command, String> {
             }
         }
         "zoom" => parse_zoom(scanner),
+        "draw" => parse_draw(scanner),
         "note" => parse_text_command(scanner, false).and_then(|text| {
             text.ok_or_else(|| "empty text".to_string())
                 .map(|text| Command::Note { text })
@@ -528,6 +626,7 @@ fn known_command(name: &str) -> bool {
             | "switch"
             | "start"
             | "zoom"
+            | "draw"
             | "note"
             | "ask"
             | "done"
@@ -817,6 +916,48 @@ fn parse_wait(mut scanner: Scanner<'_>) -> Result<Command, String> {
     Ok(Command::Wait { ms })
 }
 
+fn parse_draw(mut scanner: Scanner<'_>) -> Result<Command, String> {
+    let kind = scanner
+        .token()
+        .ok_or("unknown command")?
+        .to_ascii_lowercase();
+    let point = |scanner: &mut Scanner<'_>| parse_point(scanner).map_err(|_| "invalid coordinates");
+    let shape = match kind.as_str() {
+        "circle" => {
+            let (x, y) = point(&mut scanner)?;
+            let r = scanner
+                .token()
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|r| r.is_finite() && *r > 0.0)
+                .ok_or("invalid coordinates")?;
+            Shape::Circle { x, y, r }
+        }
+        "box" | "arrow" => {
+            let (x1, y1) = point(&mut scanner)?;
+            let (x2, y2) = point(&mut scanner)?;
+            if kind == "box" {
+                Shape::Box { x1, y1, x2, y2 }
+            } else {
+                Shape::Arrow { x1, y1, x2, y2 }
+            }
+        }
+        "text" => {
+            let (x, y) = point(&mut scanner)?;
+            Shape::Text { x, y }
+        }
+        "clear" if scanner.rest().trim().is_empty() => return Ok(Command::Draw(Drawing::clear())),
+        "clear" => return Err("unexpected trailing text".into()),
+        _ => return Err("unknown command".into()),
+    };
+    shape.check_size()?;
+    let label =
+        parse_label(scanner.rest(), true)?.map(|label| first_chars(&label, DRAW_LABEL_CHARS));
+    if matches!(shape, Shape::Text { .. }) && label.as_ref().is_none_or(|s| s.trim().is_empty()) {
+        return Err("empty text".into());
+    }
+    Ok(Command::Draw(Drawing { shape, label }))
+}
+
 fn parse_zoom(mut scanner: Scanner<'_>) -> Result<Command, String> {
     let (x1, y1) = parse_point(&mut scanner).map_err(|_| "invalid coordinates".to_string())?;
     if !scanner.skip_ws() {
@@ -1056,7 +1197,15 @@ pub fn point_to_desktop(
     if desktop_size.0 == 0 || desktop_size.1 == 0 {
         return Err("desktop size is zero".into());
     }
-    let (x_range, y_range) = match space {
+    let (x_range, y_range) = coordinate_ranges(space, image_size)?;
+    Ok((
+        (normalized_coordinate(x, x_range, "x")? * (desktop_size.0 - 1) as f64).round() as u32,
+        (normalized_coordinate(y, y_range, "y")? * (desktop_size.1 - 1) as f64).round() as u32,
+    ))
+}
+
+fn coordinate_ranges(space: CoordinateSpace, image_size: (u32, u32)) -> Result<(f64, f64), String> {
+    Ok(match space {
         CoordinateSpace::Normalized => (NORMALIZED_RANGE, NORMALIZED_RANGE),
         CoordinateSpace::ImagePixels => {
             if image_size.0 == 0 || image_size.1 == 0 {
@@ -1064,26 +1213,16 @@ pub fn point_to_desktop(
             }
             (image_size.0 as f64, image_size.1 as f64)
         }
-    };
-    Ok((
-        coordinate_to_desktop(x, x_range, desktop_size.0, "x")?,
-        coordinate_to_desktop(y, y_range, desktop_size.1, "y")?,
-    ))
+    })
 }
 
-fn coordinate_to_desktop(
-    value: f64,
-    range: f64,
-    desktop_extent: u32,
-    axis: &str,
-) -> Result<u32, String> {
+fn normalized_coordinate(value: f64, range: f64, axis: &str) -> Result<f64, String> {
     if !value.is_finite() || value < 0.0 || value > range * 1.01 {
         return Err(format!(
             "{axis} coordinate {value} is outside the valid range 0 to {range}"
         ));
     }
-    let value = value.min(range);
-    Ok((value / range * (desktop_extent - 1) as f64).round() as u32)
+    Ok(value.min(range) / range)
 }
 
 pub fn to_agent_action(
@@ -1152,6 +1291,7 @@ pub fn to_agent_action(
         | Command::Switch { .. }
         | Command::Start { .. }
         | Command::Zoom { .. }
+        | Command::Draw(_)
         | Command::Note { .. }
         | Command::Ask { .. }
         | Command::Done { .. } => return Ok(None),
@@ -1406,6 +1546,102 @@ mod tests {
                 x2: 8.0,
                 y2: 9.0,
             }
+        );
+    }
+
+    #[test]
+    fn draw_uses_click_coordinates_and_keeps_arrow_direction() {
+        let normalize = |line, space| {
+            let Command::Draw(drawing) = command(line) else {
+                panic!()
+            };
+            drawing.normalized(space, (800, 400))
+        };
+        let grid = CoordinateSpace::Normalized;
+        let pixels = CoordinateSpace::ImagePixels;
+        assert_eq!(
+            normalize("- DRAW Circle (250, 750) 100 \"next\"", grid).unwrap(),
+            normalize("draw circle 200 300 80 next", pixels).unwrap()
+        );
+        assert_eq!(
+            normalize("draw box 808,400 (80, 100)", pixels)
+                .unwrap()
+                .shape,
+            Shape::Box {
+                x1: 0.1,
+                y1: 0.25,
+                x2: 1.0,
+                y2: 1.0
+            }
+        );
+        assert_eq!(
+            normalize("draw arrow 900 450 100 450", grid).unwrap().shape,
+            Shape::Arrow {
+                x1: 0.9,
+                y1: 0.45,
+                x2: 0.1,
+                y2: 0.45
+            }
+        );
+        assert_eq!(
+            normalize("draw text 12 405 abc", pixels).unwrap_err(),
+            "y coordinate 405 is outside the valid range 0 to 400"
+        );
+        assert_eq!(
+            normalize("draw arrow 1011 0 1 2", grid).unwrap_err(),
+            "x coordinate 1011 is outside the valid range 0 to 1000"
+        );
+        assert!(normalize("draw box 1000 0 1010 1", grid).is_err());
+        for shape in ["circle 5 6 1", "box 3 4 6 7", "arrow 5 6 7 8", "text 1 2"] {
+            let text = format!("draw {shape} \"{}\\nX\"", "界".repeat(79));
+            let parsed = command(&text);
+            assert_eq!(
+                parsed.label(),
+                Some(format!("{} ", "界".repeat(79)).as_str())
+            );
+            assert_eq!(command(&parsed.source()), parsed);
+            assert_eq!(
+                to_agent_action(&parsed, grid, (800, 400), (1600, 800)).unwrap(),
+                None
+            );
+        }
+        assert_eq!(command("draw clear"), Command::Draw(Drawing::clear()));
+    }
+
+    #[test]
+    fn draw_rejects_empty_shapes_and_malformed_arguments() {
+        for line in [
+            "draw circle 1 2 0",
+            "draw circle 1 2 -1",
+            "draw circle 1 2 NaN",
+            "draw box 0 10 1 10",
+            "draw box 2 3 2 4",
+            "draw arrow 1 2 1 2",
+            "draw arrow 1 2 3",
+            "draw text -1 0 foo",
+        ] {
+            assert_eq!(
+                parse_command(line).unwrap_err(),
+                "invalid coordinates",
+                "{line}"
+            );
+        }
+        assert_eq!(parse_command("draw text 1 2").unwrap_err(), "empty text");
+        assert_eq!(
+            parse_command("draw text 1 2 \"\"").unwrap_err(),
+            "empty text"
+        );
+        assert_eq!(
+            parse_command("draw text 1 2 \"abc").unwrap_err(),
+            "missing closing quote"
+        );
+        assert_eq!(
+            parse_command("draw clear now").unwrap_err(),
+            "unexpected trailing text"
+        );
+        assert_eq!(
+            parse_command("draw line 1 2").unwrap_err(),
+            "unknown command"
         );
     }
 

@@ -3,7 +3,10 @@ use super::{
     port::{AgentError, AgentEvents, AgentPort},
     run::{spawn_machine, CursorUpdate, TaskHandle},
     store::AgentStore,
-    task::{Input, Retarget, Target, TaskMachine, TaskRecord, TaskSettings, TaskState, TaskView},
+    task::{
+        Annotation, Input, Retarget, Target, TaskMachine, TaskRecord, TaskSettings, TaskState,
+        TaskView,
+    },
 };
 use crate::apps::{
     api::AppsState,
@@ -31,6 +34,7 @@ use std::{
 use tokio::sync::{broadcast, mpsc, watch};
 
 const CURSOR_EVENTS: usize = 64;
+const ANNOTATION_EVENTS: usize = 64;
 
 pub type ConnectFuture =
     Pin<Box<dyn Future<Output = Result<(AgentPort, AgentEvents), AgentError>> + Send>>;
@@ -276,6 +280,7 @@ type Published = Option<(TaskView, Value)>;
 struct ServiceEvents {
     views: watch::Receiver<Published>,
     cursors: broadcast::Receiver<CursorNotice>,
+    annotations: broadcast::Receiver<Annotation>,
     configured: watch::Receiver<bool>,
 }
 
@@ -320,6 +325,7 @@ struct ServiceInner {
     state: Mutex<ServiceState>,
     views: watch::Sender<Published>,
     cursors: broadcast::Sender<CursorNotice>,
+    annotations: broadcast::Sender<Annotation>,
     configured: watch::Sender<bool>,
 }
 
@@ -382,6 +388,7 @@ impl AgentService {
                 }),
                 views: watch::channel(None).0,
                 cursors: broadcast::channel(CURSOR_EVENTS).0,
+                annotations: broadcast::channel(ANNOTATION_EVENTS).0,
                 configured: watch::channel(configured).0,
             }),
         }
@@ -391,6 +398,7 @@ impl AgentService {
         ServiceEvents {
             views: self.inner.views.subscribe(),
             cursors: self.inner.cursors.subscribe(),
+            annotations: self.inner.annotations.subscribe(),
             configured: self.inner.configured.subscribe(),
         }
     }
@@ -483,6 +491,7 @@ impl AgentService {
             engine,
             self.inner.targets.clone(),
             Some(Arc::clone(&self.inner.store)),
+            Some(self.inner.annotations.clone()),
         ));
         handle.presence(state.connections > 0);
         let view = handle.view.borrow().clone();
@@ -936,6 +945,15 @@ async fn write_browser(
             changed = events.views.changed() => {
                 changed.map_err(|_| ())?;
                 view_dirty = true;
+            }
+            annotation = events.annotations.recv() => {
+                if let Ok(mark) = annotation {
+                    let mut message = serde_json::json!(mark.drawing);
+                    message["type"] = "annotate".into();
+                    message["task_id"] = mark.task_id.into();
+                    message["target"] = mark.target.json();
+                    send_json(&mut sink, message).await?;
+                }
             }
             cursor = events.cursors.recv() => {
                 if let Ok(cursor) = cursor {
@@ -1835,6 +1853,94 @@ mod tests {
         })
         .await;
         assert!(service.snapshot().task.is_none());
+        server.abort();
+        model.abort();
+    }
+
+    #[tokio::test]
+    async fn annotations_survive_cursor_bursts_and_are_not_replayed() {
+        let (base, _requests, server) = mock_server(|_, _| {
+            vec![chat_response(
+                "draw circle 250 500 100 \"next\"\ndone \"here\"\n",
+                1,
+                1,
+            )]
+        })
+        .await;
+        let factory = Arc::new(PortFactory::new(ScriptControls::default()));
+        let service =
+            service_with_connector(configured_store(&base), None, factory_connector(&factory));
+        let _connection = service.attach();
+        let mut events = service.events();
+        let task = service
+            .start("show me".into(), &json!({"desktop":true}))
+            .unwrap();
+        wait_task(&service, |view| view.state == TaskState::Done).await;
+        for _ in 0..CURSOR_EVENTS * 3 {
+            service
+                .inner
+                .cursors
+                .send(CursorNotice {
+                    target: json!({"desktop":true}),
+                    x: 0.0,
+                    y: 0.0,
+                    kind: crate::agent::task::CursorKind::Moving,
+                })
+                .unwrap();
+        }
+        assert!(matches!(
+            events.cursors.try_recv(),
+            Err(broadcast::error::TryRecvError::Lagged(_))
+        ));
+        let mark = events.annotations.try_recv().unwrap();
+        assert_eq!(mark.task_id, task.id);
+        assert_eq!(mark.target, Target::Desktop);
+        assert_eq!(
+            json!(mark.drawing),
+            json!({"kind":"circle","x":0.25,"y":0.5,"r":0.1,"label":"next"})
+        );
+        assert!(matches!(
+            service.events().annotations.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn websocket_sends_targeted_marks_and_clear() {
+        use crate::agent::command::{Drawing, Shape};
+        let (state, service, _factory, model) = browser_fixture(true).await;
+        let (url, server) = listen(browser_router(state)).await;
+        let mut socket = connect_browser(&url).await;
+        client_json(&mut socket).await;
+        let mut mark = Annotation {
+            task_id: 42,
+            target: Target::App {
+                id: "mail".into(),
+                name: "Mail".into(),
+            },
+            drawing: Drawing {
+                shape: Shape::Text { x: 0.25, y: 0.75 },
+                label: Some("<b>read</b>".into()),
+            },
+        };
+        service.inner.annotations.send(mark.clone()).unwrap();
+        mark.drawing = Drawing::clear();
+        service.inner.annotations.send(mark).unwrap();
+        let target = json!({"app":"mail","name":"Mail"});
+        assert_eq!(
+            client_json(&mut socket).await,
+            json!({
+                "type":"annotate","task_id":42,"target":target,
+                "kind":"text","x":0.25,"y":0.75,"label":"<b>read</b>"
+            })
+        );
+        assert_eq!(
+            client_json(&mut socket).await,
+            json!({
+                "type":"annotate","task_id":42,"target":target,"kind":"clear"
+            })
+        );
         server.abort();
         model.abort();
     }

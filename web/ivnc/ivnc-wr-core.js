@@ -3448,17 +3448,22 @@ export default function webrtc() {
 			noWindowOverlay.innerHTML = `<div class="no-window-content"><h2>${tt('waitingAppTitle')}</h2><p>${tt('noAppRunning')}</p></div>`;
 			if (!window.__IVNC_EMBED__) videoContainer.appendChild(noWindowOverlay);
 
-			// Created by the first cursor: most views never show one.
+			// Most views never show a cursor or marks.
 			agentCursorOverlay?.destroy();
 			agentCursorOverlay = null;
-			showAgentCursor = update => {
-				agentCursorOverlay ||= createAgentCursorOverlay({
-					video: videoElement,
-					inputElement: overlayInput,
-					container: videoContainer,
-					displayState: () => input?.displayState,
-				});
-				agentCursorOverlay.cursor(update);
+			const agentOverlay = () => agentCursorOverlay ||= createAgentCursorOverlay({
+				video: videoElement,
+				inputElement: overlayInput,
+				container: videoContainer,
+				displayState: () => input?.displayState,
+				onDismiss: through => {
+					if (window.__IVNC_EMBED__) postToParent({ type: 'ivnc-agent-dismiss', through });
+					else agentCursorControl?.dismissMarks(undefined, through);
+				},
+			});
+			showAgentCursor = update => agentOverlay().cursor(update);
+			const showAgentMarks = marks => {
+				if (Array.isArray(marks) && (marks.length || agentCursorOverlay)) agentOverlay().marks(marks);
 			};
 
 			// Taskbar: trigger zone + bar
@@ -3518,7 +3523,7 @@ export default function webrtc() {
 				agentCursorControl?.destroy();
 				agentCursorControl = createAgentCursorControl({
 					client: agentClient,
-					overlay: { cursor: update => showAgentCursor(update), hide: () => agentCursorOverlay?.hide() },
+					overlay: { cursor: update => showAgentCursor(update), hide: () => agentCursorOverlay?.hide(), marks: showAgentMarks },
 					streams: () => appStreams,
 				});
 				agentPanel = createAgentPanel({
@@ -3976,6 +3981,7 @@ export default function webrtc() {
 			if (!window.__IVNC_APP_VIEW__) {
 				appStreams = createAppStreams({
 					viewport: videoContainer,
+					onAgentDismiss: (id, through) => agentCursorControl?.dismissMarks(id, through),
                     displayMode: () => displayMode,
                     imeMode: () => usesTouchKeyboard() ? null : imeModeActive,
                     onImePreference: enabled => setImePreference(enabled, true),
@@ -4146,6 +4152,8 @@ export default function webrtc() {
 					} else if (message.type === 'ivnc-agent-cursor') {
 						if (message.hidden) agentCursorOverlay?.hide();
 						else showAgentCursor(message);
+					} else if (message.type === 'ivnc-agent-marks' && message.view === window.location.pathname) {
+						showAgentMarks(message.marks);
 					}
 				});
 				// Messages the parent sent on iframe load may predate the listener above.
@@ -4153,6 +4161,7 @@ export default function webrtc() {
 			}
 			const send = (data, isCurrent = null) => {
 				if (embeddedPreview) return false;
+				agentCursorOverlay?.input(data);
 				if (clipboardController) return clipboardController.sendInput(data, isCurrent);
 				if (isCurrent && !isCurrent()) return false;
 				return webrtc.sendDataChannelMessage(data);

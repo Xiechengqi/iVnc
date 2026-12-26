@@ -34,7 +34,8 @@ let streams,input;
 function render(){toolbar.update(data,streams.tabs(),streams.coversDesktop());panel?.refreshTarget()}
 streams=createAppStreams({viewport:document.querySelector('#desktop'),onChange:()=>{
  input?.setViewActive(!streams.coversDesktop());render();window.fixtureCursorControl?.sync();
-},onCaptureTarget:explicit=>capture.push(explicit),imeMode:()=>false,onEdgeHover:()=>{}});
+},onCaptureTarget:explicit=>capture.push(explicit),imeMode:()=>false,onEdgeHover:()=>{},
+ onAgentDismiss:(id,through)=>window.fixtureCursorControl?.dismissMarks(id,through)});
 toolbar.addAppControl(streams.multiAppButton);
 const apps=[{id:'shared',name:'共享应用',kind:'shared',status:'running'},{id:'remote',name:'远程应用',kind:'remote',status:'connected'}];
 function addApp(id){
@@ -54,7 +55,7 @@ function currentTarget(){
  return{key:'desktop',name:win.managed_app_name,target:{desktop:true}};
 }
 const desktop=document.querySelector('#desktop'),video=document.querySelector('#stream'),overlayInput=document.querySelector('#overlayInput');
-Object.defineProperties(video,{videoWidth:{get:()=>1600},videoHeight:{get:()=>900}});
+Object.defineProperties(video,{videoWidth:{get:()=>1600,configurable:true},videoHeight:{get:()=>900,configurable:true}});
 function layoutVideo(mode='fit',shift=0){
  const width=desktop.clientWidth,height=desktop.clientHeight;
  let left=0,top=0,boxWidth=width,boxHeight=height;
@@ -82,9 +83,10 @@ const panel=createAgentPanel({host:document.querySelector('#taskbar'),client,get
 toolbar.addTool(panel.button);
 streams.update(apps);
 render();
-input=new Input(overlayInput,message=>{remote.push(message);return true});input.attach();
+input=new Input(overlayInput,message=>{window.fixtureCursorOverlay?.input(message);remote.push(message);return true});input.attach();
 input.setDisplayState({protocol:1,revision:1,desktop:{width:1920,height:1080},encoded:{width:1600,height:900}});
-const cursorOverlay=createAgentCursorOverlay({video,inputElement:overlayInput,container:desktop,displayState:()=>input.displayState,hideAfter:260});
+const cursorOverlay=createAgentCursorOverlay({video,inputElement:overlayInput,container:desktop,displayState:()=>input.displayState,hideAfter:260,
+ onDismiss:through=>cursorControl.dismissMarks(undefined,through)});
 window.fixtureCursorOverlay=cursorOverlay;
 const cursorControl=createAgentCursorControl({client,overlay:cursorOverlay,streams:()=>streams});
 window.fixtureCursorControl=cursorControl;
@@ -106,7 +108,7 @@ window.keys=parent.frameKeys||(parent.frameKeys=[]);addEventListener('keydown',e
 addEventListener('keyup',e=>keys.push('up:'+e.key),true);
 const video=document.querySelector('#stream'),overlayInput=document.querySelector('#overlayInput');
 window.__ivncViewActive=false;
-const input=window.__ivncInput=new Input(overlayInput,message=>{parent.fixture.frameRemote.push(message);return true});
+const input=window.__ivncInput=new Input(overlayInput,message=>{window.fixtureEmbedded?.cursor.input(message);parent.fixture.frameRemote.push(message);return true});
 input.attach();
 Object.defineProperties(video,{videoWidth:{get:()=>1600},videoHeight:{get:()=>900}});
 let cursorMessages=0;
@@ -124,7 +126,8 @@ function layoutVideo(mode='fit',shift=0){
  cursor?.layout();
  return {left,top,width:boxWidth,height:boxHeight};
 }
-const cursor=createAgentCursorOverlay({video,inputElement:overlayInput,container:document.querySelector('#view')});
+const cursor=createAgentCursorOverlay({video,inputElement:overlayInput,container:document.querySelector('#view'),
+ onDismiss:through=>parent.postMessage({type:'ivnc-agent-dismiss',through,view:location.pathname},location.origin)});
 layoutVideo();
 const cursorState=()=>{
  const element=document.querySelector('.agent-cursor');
@@ -139,7 +142,8 @@ addEventListener('message',event=>{
  if(message.type==='ivnc-agent-cursor'){
   if(!message.hidden)cursorMessages++;
   if(message.hidden)cursor.hide();else cursor.cursor(message);
- }else if(message.type==='setDisplayMode')layoutVideo(message.value);
+ }else if(message.type==='ivnc-agent-marks'&&message.view===location.pathname)cursor.marks(message.marks);
+ else if(message.type==='setDisplayMode')layoutVideo(message.value);
  else if(message.type==='ivnc-view-active')input.setViewActive(message.active);
  else if(message.type==='ivnc-ime-mode'){input.setImeMode(message.enabled,false);input.restoreImeFocus()}
 });
@@ -221,7 +225,330 @@ async function checkPanelKeys(page,app){
  }
  assert.deepEqual(messages.map(m=>m.type),['start']);
 }
+const desktopTarget={desktop:true};
+const shapes=[
+ {kind:'circle',x:.2,y:.3,r:.06,label:'Circle'},
+ {kind:'box',x1:.63,y1:.22,x2:.8,y2:.41,label:'Box'},
+ {kind:'arrow',x1:.31,y1:.8,x2:.18,y2:.61,label:'Arrow'},
+ {kind:'text',x:.7,y:.76,label:'<img src=x onerror=alert(1)>'},
+];
+function mark(shape,target=desktopTarget,task_id='task-1'){
+ push({type:'annotate',target,task_id,...shape});
+}
+async function checkMarks(view){
+ await view.locator('.agent-marks g').nth(3).waitFor({state:'attached'});
+ const actual=await view.evaluate(()=>{
+  const stream=document.querySelector('#stream'),r=stream.getBoundingClientRect();
+  const fit=stream.style.objectFit==='contain',s=Math.min(r.width/stream.videoWidth,r.height/stream.videoHeight);
+  const w=fit?s*stream.videoWidth:r.width,h=fit?s*stream.videoHeight:r.height;
+  const root=document.querySelector('.agent-marks');
+  const node=kind=>root.querySelector('g[data-kind="'+kind+'"] > :last-child');
+  const arrow=node('arrow'),circle=node('circle'),box=node('box'),text=node('text');
+  const point=(el,x,y)=>{
+   const p=new DOMPoint(x,y).matrixTransform(el.getScreenCTM());
+   return [p.x-r.left-(r.width-w)/2,p.y-r.top-(r.height-h)/2];
+  };
+  const xy=arrow.getAttribute('d').split(' ').slice(1,6).map(Number);
+  const center=el=>point(el,el.cx.baseVal.value,el.cy.baseVal.value);
+  const rect=box.getBoundingClientRect();
+  return {w,h,circle:[...center(circle),circle.getBoundingClientRect().width/2,circle.getBoundingClientRect().height/2],
+   box:[...point(box,box.x.baseVal.value,box.y.baseVal.value),rect.width,rect.height],
+   arrow:[...point(arrow,xy[0],xy[1]),...point(arrow,xy[3],xy[4])],text:center(text),
+   label:root.querySelector('.agent-mark-label:last-child').textContent,
+   hidden:root.inert&&root.getAttribute('aria-hidden')==='true'&&!root.querySelector('img,[tabindex]'),
+   sizes:[getComputedStyle(arrow).strokeWidth,getComputedStyle(root.querySelector('.agent-mark-label')).fontSize]};
+ });
+ const {w,h}=actual;
+ assert(w>0&&h>0);
+ const expected={circle:[.2*w,.3*h,.06*w,.06*w],box:[.63*w,.22*h,.17*w,.19*h],
+  arrow:[.31*w,.8*h,.18*w,.61*h],text:[.7*w,.76*h]};
+ for(const [kind,values] of Object.entries(expected)){
+  values.forEach((value,i)=>assert(Math.abs(actual[kind][i]-value)<2,kind+' '+i+' '+JSON.stringify(actual)));
+ }
+ assert.equal(actual.label,shapes[3].label);
+ assert.equal(actual.hidden,true);
+ assert.deepEqual(actual.sizes,['3px','14px']);
+}
+async function checkLabels(page){
+ const {area,labels,points}=await page.evaluate(()=>{
+  const root=document.querySelector('.agent-marks');
+  const rect=node=>{
+   const r=node.getBoundingClientRect();
+   return [r.left,r.top,r.right,r.bottom];
+  };
+  const [x,y,x2,y2]=rect(root);
+  return {area:[Math.max(0,x),Math.max(0,y),Math.min(innerWidth,x2),Math.min(innerHeight,y2)],
+   labels:[...root.querySelectorAll('.agent-mark-label')].map(rect),
+   points:[...root.querySelectorAll('g > :last-child')].map(rect)};
+ });
+ const overlap=([l,t,r,b],[x,y,x2,y2])=>l<x2&&r>x&&t<y2&&b>y;
+ assert.equal(labels.length,4);
+ for(const [i,rect] of labels.entries()){
+  const [l,t,r,b]=rect;
+  assert(l>=area[0]&&r<=area[2]&&t>=area[1]&&b<=area[3],JSON.stringify({area,rect}));
+  assert(r-l<=241&&b>t&&r>l);
+  assert(!overlap(rect,points[i]),JSON.stringify({rect,point:points[i]}));
+  assert(!labels.slice(i+1).some(other=>overlap(rect,other)),JSON.stringify(labels));
+ }
+}
 const cases=[
+['draw uses picture coordinates through display changes, letterboxing, resolution and keyboard shifts',async page=>{
+ await moveTask(page,null,1);
+ for(const shape of shapes)mark(shape);
+ await checkMarks(page);
+ await page.evaluate(async()=>{
+  const {createViewport}=await import('/viewport.js');
+  fixture.viewport=createViewport({root:document.body,container:document.querySelector('#desktop'),
+   video:document.querySelector('#stream'),overlay:document.querySelector('#overlayInput'),toolbar:document.querySelector('#taskbar'),
+   isPinned:()=>false,onChange:()=>fixture.cursorOverlay.layout()});
+ });
+ for(const mode of ['fit','fill','native']){
+  await page.evaluate(mode=>fixture.viewport.mode(mode),mode);
+  await checkMarks(page);
+ }
+ await page.setViewportSize({width:900,height:720});
+ await page.evaluate(()=>fixture.viewport.layout());
+ await checkMarks(page);
+ await page.evaluate(()=>{
+  fixture.viewport.destroy();
+  fixture.layoutVideo('fill',90);
+  const video=document.querySelector('#stream');
+  video.style.transform='none';
+  video.style.objectFit='contain';
+  video.dispatchEvent(new Event('resize'));
+ });
+ await checkMarks(page);
+ await page.evaluate(()=>{
+  const video=document.querySelector('#stream');
+  Object.defineProperties(video,{videoWidth:{value:720},videoHeight:{value:1280}});
+  video.dispatchEvent(new Event('resize'));
+ });
+ await checkMarks(page);
+ await checkLabels(page);
+}],
+['draw reaches a late application frame, multi-app view and only its own input',async page=>{
+ const target={app:'shared'};
+ await moveTask(page,'shared',1);
+ for(const shape of shapes)mark(shape,target);
+ await delivered(page,2);
+ assert.equal(await page.locator('.agent-marks').count(),0);
+ await page.mouse.click(400,300);
+ await page.evaluate(()=>fixture.streams.activate('shared'));
+ await activeFrame(page,'shared');
+ const frame=page.frame({url:/\/app-view\/shared\//});
+ await checkMarks(frame);
+ await frame.evaluate(()=>fixtureEmbedded.layoutVideo('fill',-90));
+ await checkMarks(frame);
+ await page.evaluate(()=>{fixture.addApp('editor');fixture.streams.multiAppButton.click()});
+ await page.locator('.multi-app-row select').first().selectOption('shared');
+ await page.locator('.multi-app-row select').last().selectOption('editor');
+ await page.locator('.multi-app-actions .primary').click();
+ await page.waitForFunction(()=>document.querySelectorAll('.app-stream.preview iframe').length===2);
+ await frame.evaluate(()=>fixtureEmbedded.layoutVideo('fit'));
+ await checkMarks(frame);
+ assert.equal(await page.frameLocator('.app-stream.preview[data-slot="1"] iframe').locator('.agent-marks').count(),0);
+ mark({kind:'clear'},target);
+ await frame.locator('.agent-marks').waitFor({state:'detached'});
+ for(const shape of shapes)mark(shape,target);
+ await checkMarks(frame);
+ await page.evaluate(()=>fixture.streams.activate('shared'));
+ await activeFrame(page,'shared');
+ await frame.locator('#overlayInput').click();
+ await frame.locator('.agent-marks g').first().waitFor({state:'detached'});
+ await page.waitForFunction(()=>fixture.frameRemote.some(m=>/^m,\d+,\d+,1,0$/.test(m)));
+ await page.evaluate(()=>{fixture.streams.activate(null);fixture.streams.activate('shared')});
+ await activeFrame(page,'shared');
+ await frame.locator('.agent-marks').waitFor({state:'detached'});
+}],
+['draw labels avoid all four edges at phone width and respect reduced motion',async page=>{
+ await page.setViewportSize({width:390,height:844});
+ await page.emulateMedia({reducedMotion:'reduce'});
+ await page.evaluate(()=>fixture.layoutVideo('fit'));
+ await moveTask(page,null,1);
+ for(const [x,y] of [[0,0],[1,0],[1,1],[0,1]])mark({kind:'text',x,y,label:'Edge '+x+' / '+y});
+ await page.locator('.agent-mark-label').nth(3).waitFor();
+ await checkLabels(page);
+ assert.equal(await page.locator('.agent-marks g').first().evaluate(el=>getComputedStyle(el).animationName),'none');
+ mark({kind:'clear'});
+ mark({kind:'text',x:.5,y:.5,label:'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.repeat(3)});
+ await page.locator('.agent-mark-label',{hasText:'ABC'}).waitFor();
+ const label=await page.locator('.agent-mark-label').boundingBox();
+ assert(label.width<=241&&label.height>50);
+}],
+['draw expires each mark, extends only live marks once and keeps time in hidden tabs',async page=>{
+ await moveTask(page,null,1);
+ await page.clock.install({time:new Date('2026-01-01T00:00:00Z')});
+ await page.clock.pauseAt(new Date('2026-01-01T00:01:00Z'));
+ const labels=page.locator('.agent-mark-label');
+ const flush=async()=>{
+  await page.evaluate(()=>{
+   fixture.received=new Promise(resolve=>{
+    const off=fixture.client.onMessage(m=>{if(m.type==='config'){off();resolve()}});
+   });
+  });
+  push({type:'config',configured:true});
+  await page.evaluate(()=>fixture.received);
+ };
+ const state=async over=>{
+  push({type:'task',task:task(over),target:desktopTarget});
+  await flush();
+ };
+ mark(shapes[0]);await flush();
+ await page.clock.fastForward(2000);
+ mark(shapes[1]);await flush();
+ await page.clock.fastForward(5999);
+ assert.equal(await labels.count(),2);
+ await page.clock.fastForward(1);
+ assert.deepEqual(await labels.allTextContents(),['Box']);
+ await state({state:'done'});
+ await page.clock.fastForward(10000);
+ await state({state:'done',revision:2});
+ await page.clock.fastForward(19999);
+ assert.deepEqual(await labels.allTextContents(),['Box']);
+ await page.clock.fastForward(1);
+ assert.equal(await labels.count(),0);
+ await state({id:2});
+ mark(shapes[0],desktopTarget,2);await flush();
+ await page.clock.fastForward(7600);
+ await state({id:2,state:'paused',reason:'question',question:'Next?'});
+ await page.clock.fastForward(29999);
+ assert.equal(await labels.count(),1);
+ await page.clock.fastForward(1);
+ assert.equal(await labels.count(),0);
+ await state({id:3});
+ mark(shapes[0],{app:'shared'},3);await flush();
+ await page.clock.fastForward(8000);
+ await page.clock.resume();
+ await page.evaluate(()=>fixture.streams.activate('shared'));
+ await activeFrame(page,'shared');
+ const frame=page.frame({url:/\/app-view\/shared\//});
+ mark(shapes[2],{app:'shared'},3);
+ await frame.locator('.agent-mark-label').first().waitFor();
+ assert.deepEqual(await frame.locator('.agent-mark-label').allTextContents(),['Arrow']);
+}],
+['draw keeps the newest twelve, clears on task changes and handles early marks',async page=>{
+ await moveTask(page,null,1);
+ const labels=page.locator('.agent-mark-label');
+ for(let i=0;i<14;i++)mark({...shapes[0],label:'item '+i});
+ await labels.filter({hasText:'item 13'}).waitFor();
+ assert.equal(await labels.count(),12);
+ assert.equal(await labels.first().textContent(),'item 2');
+ mark({kind:'clear'});
+ await labels.first().waitFor({state:'detached'});
+ let revision=2;
+ for(const over of [{state:'paused',reason:'user'},{state:'paused',reason:'takeover'},{state:'stopped'},{id:'next'}]){
+  await moveTask(page,null,revision++);
+  mark(shapes[0]);
+  await labels.waitFor();
+  await moveTask(page,null,revision++,over);
+  assert.equal(await labels.count(),0);
+ }
+ mark(shapes[2],desktopTarget,55);
+ await moveTask(page,null,revision++,{id:55});
+ assert.deepEqual(await labels.allTextContents(),['Arrow']);
+ push({type:'task',task:null,target:null});
+ await labels.waitFor({state:'detached'});
+}],
+['draw lets pointer buttons, wheel, keys and text input through, and ignores motion and the panel',async page=>{
+ await moveTask(page,null,1);
+ const label=page.locator('.agent-mark-label');
+ const show=async()=>{
+  mark(shapes[1]);
+  await label.waitFor();
+  const {x,y,width,height}=await label.boundingBox();
+  const point={x:x+width/2,y:y+height/2};
+  assert.equal(await page.evaluate(({x,y})=>document.elementFromPoint(x,y).id,point),'overlayInput');
+  await page.mouse.move(point.x,point.y);
+  assert.equal(await label.count(),1);
+ };
+ await show();
+ await page.mouse.down();
+ await label.waitFor({state:'detached'});
+ await page.mouse.up();
+ assert(await page.evaluate(()=>fixture.remote.some(m=>/^i,\d+,m,\d+,\d+,1,0$/.test(m))));
+ await show();
+ await page.mouse.wheel(0,120);
+ await label.waitFor({state:'detached'});
+ await page.waitForFunction(()=>fixture.remote.some(m=>/^i,\d+,w2?,/.test(m)));
+ await show();
+ await page.keyboard.press('x');
+ await label.waitFor({state:'detached'});
+ assert(await page.evaluate(()=>fixture.remote.includes('kd,120')));
+ await show();
+ await page.evaluate(()=>fixture.input.virtualCommitText('输入'));
+ await label.waitFor({state:'detached'});
+ assert(await page.evaluate(()=>fixture.remote.includes('t,输入')));
+ await show();
+ await page.locator('.agent-capsule-main').click();
+ await page.locator('.agent-input').pressSequentially('hello');
+ assert.equal(await label.count(),1);
+}],
+['draw activity and steps are localized and keep HTML as text',async page=>{
+ const text='draw text 200 300 "<b>密码</b>"';
+ await moveTask(page,null,1,{activity:{kind:'command',label:text},steps:[
+  {number:1,kind:'draw',text,result:'ok'},
+  {number:2,kind:'draw',text:'draw arrow 10 20 30 40',result:'ok'},
+  {number:3,kind:'draw',text:'draw clear',result:'ok'},
+ ]});
+ await assertText(page,'.agent-capsule-activity','标注：<b>密码</b>');
+ await page.locator('.agent-capsule-main').click();
+ await assertText(page,'.agent-step-text','标注：<b>密码</b>');
+ await assertText(page,'.agent-step-text','标注：箭头');
+ await page.evaluate(()=>fixture.setLang('en'));
+ await assertText(page,'.agent-capsule-activity','Mark: <b>密码</b>');
+ await assertText(page,'.agent-step-text','Mark: Clear marks');
+ assert.equal(await page.locator('.agent-step-text b,.agent-capsule-activity b').count(),0);
+}],
+['draw remains legible over light and dark settings pages at desktop and phone widths',async page=>{
+ await page.evaluate(()=>{
+  fixture.setLang('en');
+  const screen=document.createElement('div');
+  screen.id='account';
+  screen.innerHTML=`<header><strong>Workspace</strong><b>JD</b></header>
+   <main><h1>Account settings</h1><nav>Profile <strong>Security</strong> Notifications</nav>
+   <section><div><span>Change</span><strong>Password</strong><p>Last updated on May 16</p></div>
+   <div><span>Set up</span><strong>Two-step verification</strong><p>Add a second sign-in method</p></div>
+   <div><span>View all</span><strong>Active sessions</strong><p>2 devices signed in</p></div></section></main>`;
+  document.querySelector('#desktop').prepend(screen);
+ });
+ await page.addStyleTag({content:`
+  #account{--card:white;--line:#d7dee6;--muted:#657085;position:absolute;inset:0;background:#f5f7fa;color:#1b2839;font:16px system-ui}
+  #account.dark{--card:#1f2937;--line:#3b4959;--muted:#afb9ca;background:#111923;color:#f3f6fa}
+  #account header{display:flex;align-items:center;justify-content:space-between;background:var(--card);padding:16px 6%;border-bottom:1px solid var(--line)}
+  #account b{border-radius:50%;background:#c2efe4;color:#1c6054;font:600 14px/36px system-ui;width:36px;text-align:center}
+  #account main{width:min(780px,91%);margin:50px auto}#account h1{font-size:26px}#account nav{display:flex;gap:24px;color:var(--muted);font-size:14px}
+  #account nav strong{color:#14967f;border-bottom:2px solid;padding-bottom:10px}#account section{margin-top:58px;background:var(--card);border:1px solid var(--line);border-radius:14px}
+  #account section div{padding:32px 5%;min-height:54px}#account section div+div{border-top:1px solid var(--line)}
+  #account span{float:right;border:1px solid var(--line);border-radius:8px;font-weight:600;padding:9px 14px;font-size:14px}
+  #account p{color:var(--muted);margin:7px 0 0;font-size:14px}
+  @media(max-width:540px){#account section{font-size:14px}#account p{font-size:12px}#account span{font-size:13px;padding:8px 11px}}
+ `});
+ await moveTask(page,null,1,{activity:{kind:'command',label:'draw text 500 820 "Check your devices"'}});
+ for(const [width,height] of [[1280,800],[390,844]]){
+  await page.setViewportSize({width,height});
+  const positions=await page.evaluate(()=>{
+   const {width:w,height:h}=fixture.layoutVideo('fill');
+   const rect=selector=>document.querySelector('#account '+selector).getBoundingClientRect();
+   const avatar=rect('b'),tab=rect('nav strong'),change=rect('span'),devices=rect('div:last-child p');
+   return [
+    {kind:'circle',x:(avatar.left+18)/w,y:(avatar.top+18)/h,r:25/w,label:'Your profile'},
+    {kind:'box',x1:(tab.left-7)/w,x2:(tab.right+7)/w,y1:(tab.top-5)/h,y2:(tab.bottom+5)/h,label:'Security tab'},
+    {kind:'arrow',x1:(change.left-50)/w,y1:(change.bottom+32)/h,x2:(change.left-6)/w,y2:(change.top+20)/h,label:'Change password'},
+    {kind:'text',x:(devices.left+82)/w,y:(devices.bottom+14)/h,label:'Check your devices'},
+   ];
+  });
+  for(const shape of positions)mark(shape);
+  await page.locator('.agent-mark-label').nth(3).waitFor();
+  await page.evaluate(()=>Promise.all(document.querySelector('.agent-marks').getAnimations({subtree:true}).map(a=>a.finished)));
+  await checkLabels(page);
+  for(const theme of ['light','dark']){
+   await page.evaluate(theme=>document.querySelector('#account').className=theme,theme);
+   await shot(page,'draw-'+theme+'-'+width);
+  }
+  mark({kind:'clear'});
+  await page.locator('.agent-marks').waitFor({state:'detached'});
+ }
+}],
 ['history lists ended tasks, shows shared details, restores scroll and keeps Escape local',async page=>{
  api.tasks=[task(),...historyRows()];
  const unsafe=api.tasks[8];
