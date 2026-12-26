@@ -181,6 +181,14 @@ pub async fn run_http_server_with_webrtc(
             post(crate::agent::api::test_post).layer(DefaultBodyLimit::max(32768)),
         )
         .route("/api/agent/ws", get(crate::agent::service::ws_handler))
+        .route(
+            "/api/agent/tasks",
+            get(crate::agent::api::tasks).delete(crate::agent::api::tasks),
+        )
+        .route(
+            "/api/agent/tasks/{id}",
+            get(crate::agent::api::tasks).delete(crate::agent::api::tasks),
+        )
         .route("/internal/agent", get(crate::agent::worker::handler));
 
     app = app
@@ -2827,6 +2835,9 @@ mod tests {
             "/api/console/clipboard-policy/",
             "/api/console/settings",
             "/api/apps",
+            "/api/agent/ws",
+            "/api/agent/tasks",
+            "/api/agent/tasks/42",
             "/api/shutdown",
             "/api/restart",
             "/api/upgrade/ws",
@@ -2886,6 +2897,8 @@ mod tests {
             "/api/capabilities-extra",
             "/api/agent",
             "/api/agent/ws",
+            "/api/agent/tasks",
+            "/api/agent/tasks/42",
             "/api/shutdown",
             "/terminal/ws",
         ] {
@@ -2895,7 +2908,13 @@ mod tests {
 
     #[test]
     fn agent_state_changes_use_the_same_origin_boundary_as_app_routes() {
-        for path in ["/api/agent", "/api/agent/config", "/api/agent/test"] {
+        for path in [
+            "/api/agent",
+            "/api/agent/config",
+            "/api/agent/test",
+            "/api/agent/tasks",
+            "/api/agent/tasks/42",
+        ] {
             assert!(state_change_needs_same_origin(path), "{path}");
         }
         for path in ["/api/agentx", "/api/agent-extra/config", "/ui-config"] {

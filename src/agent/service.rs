@@ -1,9 +1,9 @@
 use super::{
     engine::Engine,
     port::{AgentError, AgentEvents, AgentPort},
-    run::{spawn_task, CursorUpdate, TaskHandle},
+    run::{spawn_machine, CursorUpdate, TaskHandle},
     store::AgentStore,
-    task::{Retarget, Target, TaskState, TaskView},
+    task::{Input, Retarget, Target, TaskMachine, TaskRecord, TaskSettings, TaskState, TaskView},
 };
 use crate::apps::{
     api::AppsState,
@@ -26,6 +26,7 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{Arc, Mutex, Weak},
+    time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{broadcast, mpsc, watch};
 
@@ -44,7 +45,7 @@ impl Target {
         }
     }
 
-    fn json(&self) -> Value {
+    pub(super) fn json(&self) -> Value {
         match self {
             Self::Desktop => serde_json::json!({"desktop": true}),
             Self::App { id, name } => serde_json::json!({"app": id, "name": name}),
@@ -97,6 +98,13 @@ pub(super) struct Targets {
 }
 
 impl Targets {
+    pub(super) fn initial_apps(&self, target: &Target) -> Option<String> {
+        self.apps.as_ref().map(|_| {
+            self.list(target)
+                .unwrap_or_else(|error| format!("Cannot list applications: {error}"))
+        })
+    }
+
     pub fn list(&self, current: &Target) -> Result<String, String> {
         let apps = self
             .apps
@@ -273,15 +281,32 @@ struct ServiceSnapshot {
     target: Option<Value>,
 }
 
-struct TaskEntry {
-    id: u64,
-    handle: Arc<TaskHandle>,
+enum TaskEntry {
+    Live(Arc<TaskHandle>),
+    Restored(Box<TaskRecord>),
+}
+
+impl TaskEntry {
+    fn read<T>(&self, f: impl FnOnce(&TaskView) -> T) -> T {
+        match self {
+            Self::Live(handle) => f(&handle.view.borrow()),
+            Self::Restored(record) => f(&record.view),
+        }
+    }
+
+    fn id(&self) -> u64 {
+        self.read(|view| view.id)
+    }
+
+    fn ended(&self) -> bool {
+        self.read(|view| matches!(view.state, TaskState::Done | TaskState::Stopped))
+    }
 }
 
 #[derive(Default)]
 struct ServiceState {
     connections: usize,
-    next_task: u64,
+    starting: bool,
     task: Option<TaskEntry>,
 }
 
@@ -292,6 +317,21 @@ struct ServiceInner {
     views: watch::Sender<Published>,
     cursors: broadcast::Sender<CursorNotice>,
     configured: watch::Sender<bool>,
+}
+
+impl Drop for ServiceInner {
+    fn drop(&mut self) {
+        if let Some(TaskEntry::Live(handle)) = &self.state.get_mut().unwrap().task {
+            handle.shutdown();
+        }
+    }
+}
+
+fn timestamp() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
 }
 
 #[derive(Clone)]
@@ -321,12 +361,19 @@ impl AgentService {
         let configured = store
             .settings()
             .is_ok_and(|stored| stored.settings.configured());
+        let task = match store.recover(timestamp()) {
+            Ok(record) => record.map(TaskEntry::Restored),
+            Err(_) => {
+                log::warn!("Cannot read unfinished agent tasks");
+                None
+            }
+        };
         Self {
             inner: Arc::new(ServiceInner {
                 store,
                 targets: Targets { apps, connector },
                 state: Mutex::new(ServiceState {
-                    next_task: 1,
+                    task,
                     ..ServiceState::default()
                 }),
                 views: watch::channel(None).0,
@@ -350,10 +397,7 @@ impl AgentService {
         let (task, target) = state
             .task
             .as_ref()
-            .map(|entry| {
-                let view = entry.handle.view.borrow();
-                (Some(view.clone()), Some(view.target.json()))
-            })
+            .map(|entry| entry.read(|view| (Some(view.clone()), Some(view.target.json()))))
             .unwrap_or((None, None));
         ServiceSnapshot {
             configured,
@@ -374,30 +418,11 @@ impl AgentService {
         self.inner.state.lock().unwrap().connections
     }
 
-    pub fn settings_changed(&self) {
-        match self.inner.store.settings() {
-            Ok(settings) => {
-                self.inner
-                    .configured
-                    .send_replace(settings.settings.configured());
-            }
-            Err(error) => log::warn!("Cannot read agent settings after saving them: {error}"),
-        }
+    pub fn settings_changed(&self, configured: bool) {
+        self.inner.configured.send_replace(configured);
     }
 
-    pub fn start(&self, text: String, target: &Value) -> Result<TaskView, ApiError> {
-        let mut state = self.inner.state.lock().unwrap();
-        if state
-            .task
-            .as_ref()
-            .is_some_and(|entry| !ended(&entry.handle))
-        {
-            return Err(ApiError::new(
-                "task_running",
-                "Another agent task is already running",
-            ));
-        }
-        let target = self.validate_target(target)?;
+    fn model(&self) -> Result<(TaskSettings, Engine), ApiError> {
         let stored = self.inner.store.settings().map_err(ApiError::from)?;
         if !stored.settings.configured() {
             return Err(ApiError::new(
@@ -413,65 +438,178 @@ impl AgentService {
             )
             .param("detail", error.message)
         })?;
-        state.next_task += 1;
-        let id = state.next_task - 1;
-        let handle = Arc::new(spawn_task(
-            id,
-            text,
-            task_settings,
+        Ok((task_settings, engine))
+    }
+
+    pub fn start(&self, text: String, target: &Value) -> Result<TaskView, ApiError> {
+        {
+            let mut state = self.inner.state.lock().unwrap();
+            if state.starting || state.task.as_ref().is_some_and(|entry| !entry.ended()) {
+                return Err(ApiError::new(
+                    "task_running",
+                    "Another agent task is already running",
+                ));
+            }
+            state.starting = true;
+        }
+        let prepared = (|| -> Result<_, ApiError> {
+            let target = self.validate_target(target)?;
+            let (settings, engine) = self.model()?;
+            let apps = self.inner.targets.initial_apps(&target);
+            let id = self.inner.store.reserve_task()?;
+            let machine = TaskMachine::for_target(id, settings, target, apps, timestamp());
+            Ok((machine, engine))
+        })();
+        let mut state = self.inner.state.lock().unwrap();
+        state.starting = false;
+        let (machine, engine) = prepared?;
+        Ok(self.launch(&mut state, machine, Input::Start { text }, engine))
+    }
+
+    fn launch(
+        &self,
+        state: &mut ServiceState,
+        machine: TaskMachine,
+        input: Input,
+        engine: Engine,
+    ) -> TaskView {
+        let handle = Arc::new(spawn_machine(
+            machine,
+            input,
             engine,
-            target,
             self.inner.targets.clone(),
+            Some(Arc::clone(&self.inner.store)),
         ));
         handle.presence(state.connections > 0);
         let view = handle.view.borrow().clone();
-        state.task = Some(TaskEntry {
-            id,
-            handle: Arc::clone(&handle),
-        });
-        drop(state);
-        spawn_forwarder(Arc::downgrade(&self.inner), id, handle);
-        Ok(view)
+        state.task = Some(TaskEntry::Live(Arc::clone(&handle)));
+        spawn_forwarder(Arc::downgrade(&self.inner), view.id, handle);
+        view
     }
 
     pub fn say(&self, text: String) -> Result<(), ApiError> {
-        self.live_task()?.say(text);
-        Ok(())
+        self.continue_task(Some(text))
     }
 
     pub fn pause(&self) -> Result<(), ApiError> {
-        self.live_task()?.pause();
+        if let TaskEntry::Live(handle) = self.inner.state.lock().unwrap().live_task()? {
+            handle.pause();
+        }
         Ok(())
     }
 
     pub fn resume(&self) -> Result<(), ApiError> {
-        self.live_task()?.resume();
+        self.continue_task(None)
+    }
+
+    fn continue_task(&self, text: Option<String>) -> Result<(), ApiError> {
+        let (id, target) = {
+            let state = self.inner.state.lock().unwrap();
+            match state.live_task()? {
+                TaskEntry::Live(handle) => {
+                    match text {
+                        Some(text) => handle.say(text),
+                        None => handle.resume(),
+                    }
+                    return Ok(());
+                }
+                TaskEntry::Restored(record) => (record.view.id, record.view.target.clone()),
+            }
+        };
+        let (settings, engine) = self.model()?;
+        let apps = self.inner.targets.initial_apps(&target);
+        let mut state = self.inner.state.lock().unwrap();
+        // A stop or another browser's resume may have won while reading settings.
+        let entry = state.live_task()?;
+        if entry.id() != id {
+            return Err(task_ended());
+        }
+        match entry {
+            TaskEntry::Live(handle) => {
+                if let Some(text) = text {
+                    handle.say(text);
+                }
+            }
+            TaskEntry::Restored(record) => {
+                let machine = TaskMachine::restore(
+                    *record.clone(),
+                    settings,
+                    apps,
+                    tokio::time::Instant::now().into_std(),
+                    timestamp(),
+                )
+                .ok_or_else(task_ended)?;
+                let input = text.map_or(Input::Resume, |text| Input::Say { text });
+                self.launch(&mut state, machine, input, engine);
+            }
+        }
         Ok(())
     }
 
     pub fn stop(&self) -> Result<(), ApiError> {
-        self.task()?.stop();
+        let mut state = self.inner.state.lock().unwrap();
+        match state.task.as_mut().ok_or_else(no_task)? {
+            TaskEntry::Live(handle) => handle.stop(),
+            TaskEntry::Restored(record) if record.view.ended_at.is_none() => {
+                record.stop(timestamp());
+                self.inner.store.enqueue(record.clone());
+                self.inner
+                    .views
+                    .send_replace(Some((record.view.clone(), record.view.target.json())));
+            }
+            TaskEntry::Restored(_) => {}
+        }
         Ok(())
     }
 
-    fn task(&self) -> Result<Arc<TaskHandle>, ApiError> {
-        self.inner
-            .state
-            .lock()
-            .unwrap()
+    pub(super) fn history(&self, id: Option<u64>) -> Result<Vec<TaskView>, ApiError> {
+        let current = self
+            .snapshot()
             .task
-            .as_ref()
-            .map(|entry| Arc::clone(&entry.handle))
-            .ok_or_else(|| ApiError::new("no_task", "No agent task exists"))
+            .filter(|view| id.is_none_or(|id| id == view.id));
+        if id.is_some() && current.is_some() {
+            return Ok(current.into_iter().collect());
+        }
+        let mut views: Vec<_> = self
+            .inner
+            .store
+            .tasks(true, id)?
+            .into_iter()
+            .map(|record| record.view)
+            .filter(|view| current.as_ref().is_none_or(|current| current.id != view.id))
+            .collect();
+        if let Some(view) = current {
+            let index = views.partition_point(|other| other.id > view.id);
+            views.insert(index, view);
+        }
+        Ok(views)
     }
 
-    /// A finished task would silently ignore what it is told.
-    fn live_task(&self) -> Result<Arc<TaskHandle>, ApiError> {
-        let task = self.task()?;
-        if ended(&task) {
-            return Err(ApiError::new("task_ended", "The agent task has ended"));
+    pub(super) fn delete_tasks(&self, id: Option<u64>) -> Result<bool, ApiError> {
+        if let Some(id) = id {
+            let state = self.inner.state.lock().unwrap();
+            if state
+                .task
+                .as_ref()
+                .is_some_and(|entry| entry.id() == id && !entry.ended())
+            {
+                return Err(ApiError::new(
+                    "task_running",
+                    "The agent task has not ended",
+                ));
+            }
         }
-        Ok(task)
+        let deleted = self.inner.store.delete_tasks(id)?;
+        let mut state = self.inner.state.lock().unwrap();
+        if state
+            .task
+            .as_ref()
+            .is_some_and(|entry| deleted.contains(&entry.id()))
+        {
+            state.task = None;
+            self.inner.views.send_replace(None);
+        }
+        Ok(id.is_none() || !deleted.is_empty())
     }
 
     fn validate_target(&self, value: &Value) -> Result<Target, ApiError> {
@@ -552,11 +690,22 @@ fn eligible(app: &ManagedApp, worker: Option<bool>) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn ended(handle: &TaskHandle) -> bool {
-    matches!(
-        handle.view.borrow().state,
-        TaskState::Done | TaskState::Stopped
-    )
+impl ServiceState {
+    fn live_task(&self) -> Result<&TaskEntry, ApiError> {
+        let entry = self.task.as_ref().ok_or_else(no_task)?;
+        if entry.ended() {
+            return Err(task_ended());
+        }
+        Ok(entry)
+    }
+}
+
+fn no_task() -> ApiError {
+    ApiError::new("no_task", "No agent task exists")
+}
+
+fn task_ended() -> ApiError {
+    ApiError::new("task_ended", "The agent task has ended")
 }
 
 fn target_invalid() -> ApiError {
@@ -630,7 +779,7 @@ fn spawn_forwarder(inner: Weak<ServiceInner>, id: u64, handle: Arc<TaskHandle>) 
 /// meanwhile, so that a late view cannot cover the newer task.
 fn with_task(inner: &ServiceInner, id: u64, publish: impl FnOnce()) {
     let state = inner.state.lock().unwrap();
-    if state.task.as_ref().is_some_and(|entry| entry.id == id) {
+    if state.task.as_ref().is_some_and(|entry| entry.id() == id) {
         publish();
     }
 }
@@ -663,8 +812,8 @@ fn change_presence(inner: &ServiceInner, connected: bool) {
     };
     let present = state.connections > 0;
     // Told under the lock: a quick reload must not arrive as "back, gone".
-    if let Some(entry) = state.task.as_ref().filter(|_| present != before) {
-        entry.handle.presence(present);
+    if let Some(TaskEntry::Live(handle)) = state.task.as_ref().filter(|_| present != before) {
+        handle.presence(present);
     }
 }
 
@@ -699,11 +848,12 @@ pub async fn ws_handler(
     if !crate::remote::gateway::same_origin(&headers) {
         return (StatusCode::FORBIDDEN, "Invalid request origin").into_response();
     }
-    let service = match state.agent_service() {
-        Ok(service) => service,
-        Err(error) => {
+    let service = match tokio::task::spawn_blocking(move || state.agent_service()).await {
+        Ok(Ok(service)) => service,
+        Ok(Err(error)) => {
             return (StatusCode::INTERNAL_SERVER_ERROR, error).into_response();
         }
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
     ws.max_message_size(WS_MESSAGE_LIMIT)
         .max_frame_size(WS_MESSAGE_LIMIT)
@@ -735,10 +885,13 @@ async fn read_browser(
     while let Ok(Some(Ok(message))) = tokio::time::timeout(SILENCE_TIMEOUT, stream.next()).await {
         match message {
             Message::Text(text) => {
-                if replies
-                    .try_send(handle_client_text(service, &text))
-                    .is_err()
-                {
+                let service = service.clone();
+                let Ok(reply) =
+                    tokio::task::spawn_blocking(move || handle_client_text(&service, &text)).await
+                else {
+                    return;
+                };
+                if replies.try_send(reply).is_err() {
                     return;
                 }
             }
@@ -801,10 +954,9 @@ async fn write_browser(
             _ = view_interval.tick(), if view_dirty => {
                 view_dirty = false;
                 let published = events.views.borrow_and_update().clone();
-                if let Some((view, target)) = published {
-                    let message = serde_json::json!({"type":"task","task":view,"target":target});
-                    send_json(&mut sink, message).await?;
-                }
+                let (view, target) = published.unzip();
+                let message = serde_json::json!({"type":"task","task":view,"target":target});
+                send_json(&mut sink, message).await?;
             }
             _ = ping_interval.tick() => {
                 sink.send(Message::Ping(Vec::new().into())).await.map_err(|_| ())?;
@@ -881,6 +1033,7 @@ mod tests {
             ScriptControls,
         },
         super::store::parse_patch,
+        super::task::PauseReason,
         *,
     };
     use serde_json::json;
@@ -926,6 +1079,179 @@ mod tests {
             }
         })
         .await
+    }
+
+    #[tokio::test]
+    async fn restart_waits_for_resume_and_uses_the_saved_target_history_and_current_model() {
+        let (base, mut requests, server) = mock_server(|_, index| {
+            let reply = match index {
+                1 => "note \"order 37\"\nswitch Editor\n",
+                2 => "move 100 200\n",
+                _ => "done \"filed\"\n",
+            };
+            vec![chat_response(reply, 4, 2)]
+        })
+        .await;
+        let store = configured_store(&base);
+        let apps = FakeApps::new();
+        apps.add("edit", "Editor", AppStatus::Running);
+        let first = Arc::new(PortFactory::new(ScriptControls::default()));
+        let service =
+            service_with_connector(store.clone(), Some(apps.clone()), factory_connector(&first));
+        let _connection = service.attach();
+        let start = service
+            .start("file an order".into(), &json!({"desktop":true}))
+            .unwrap();
+        first.wait_connects(2).await;
+        first.script(1).wait_actions(1).await;
+        for _ in 0..2 {
+            soon(requests.recv()).await.unwrap();
+        }
+        wait_task(&service, |view| view.usage.input.is_some()).await;
+        drop(service);
+
+        let factory = Arc::new(PortFactory::new(ScriptControls::default()));
+        let service =
+            service_with_connector(store.clone(), Some(apps), factory_connector(&factory));
+        let _connection = service.attach();
+        let paused = service.snapshot().task.unwrap();
+        assert_eq!(paused.id, start.id);
+        assert_eq!(paused.started_at, start.started_at);
+        assert_eq!(paused.state, TaskState::Paused);
+        assert_eq!(paused.reason, Some(PauseReason::Restarted));
+        assert_eq!(paused.target.json(), json!({"app":"edit","name":"Editor"}));
+        assert_eq!(paused.steps.len(), 1);
+        assert!(paused.summary.as_ref().unwrap().contains("Editor"));
+        assert!(paused.usage.input.is_some());
+        assert_eq!(
+            service
+                .start("again".into(), &json!({"desktop":true}))
+                .unwrap_err()
+                .code,
+            "task_running"
+        );
+        assert_eq!(factory.connect_count(), 0);
+        assert!(requests.try_recv().is_err());
+
+        store
+            .save(&parse_patch(&json!({"model":"","instructions":"new instructions"})).unwrap())
+            .unwrap();
+        assert_eq!(service.resume().unwrap_err().code, "agent_not_configured");
+        assert_eq!(
+            service.say("ignored".into()).unwrap_err().code,
+            "agent_not_configured"
+        );
+        assert_eq!(service.snapshot().task.unwrap(), paused);
+        store
+            .save(&parse_patch(&json!({"model":"new-model"})).unwrap())
+            .unwrap();
+        service.resume().unwrap();
+        let request = soon(requests.recv()).await.unwrap().json();
+        assert_eq!(request["model"], "new-model");
+        let text = request.to_string();
+        for expected in [
+            "new instructions",
+            "file an order",
+            "Remembered notes",
+            "order 37",
+            "switch",
+            "Editor",
+            "person may have changed",
+            "iVnc was restarted",
+            "applications may have been closed",
+            "image_url",
+        ] {
+            assert!(text.contains(expected), "{expected}");
+        }
+        assert!(!text.contains("ignored"));
+        let done = wait_task(&service, |view| {
+            view.state == TaskState::Done && view.usage.input > paused.usage.input
+        })
+        .await;
+        assert_eq!(done.summary.as_deref(), Some("filed"));
+        assert_eq!(store.tasks(true, None).unwrap()[0].view.usage, done.usage);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn answer_after_restart_preserves_the_question_and_handles_a_closed_app() {
+        let (base, mut requests, server) = mock_server(|_, index| {
+            vec![chat_response(
+                if index == 1 {
+                    "ask \"Which file?\"\n"
+                } else {
+                    "ask \"Start it?\"\n"
+                },
+                1,
+                1,
+            )]
+        })
+        .await;
+        let store = configured_store(&base);
+        let apps = FakeApps::new();
+        apps.add("mail", "Mail", AppStatus::Running);
+        let factory = Arc::new(PortFactory::new(ScriptControls::default()));
+        let service = service_with_connector(
+            store.clone(),
+            Some(apps.clone()),
+            factory_connector(&factory),
+        );
+        let _connection = service.attach();
+        service
+            .start("open".into(), &json!({"app":"mail"}))
+            .unwrap();
+        soon(requests.recv()).await.unwrap();
+        wait_task(&service, |view| {
+            view.reason == Some(PauseReason::Question) && view.usage.input.is_some()
+        })
+        .await;
+        drop(service);
+        apps.set("mail", AppStatus::Stopped, None);
+        let service = service_with_connector(store, Some(apps), factory_connector(&factory));
+        let _connection = service.attach();
+        let view = service.snapshot().task.unwrap();
+        assert_eq!(view.reason, Some(PauseReason::Restarted));
+        assert_eq!(view.question.as_deref(), Some("Which file?"));
+        service.say("the invoice".into()).unwrap();
+        let text = soon(requests.recv()).await.unwrap().json().to_string();
+        for expected in [
+            "Which file?",
+            "the invoice",
+            "iVnc was restarted",
+            "Mail",
+            "is not running",
+        ] {
+            assert!(text.contains(expected), "{expected}");
+        }
+        assert!(!text.contains("image_url"));
+        assert_eq!(factory.connect_count(), 1);
+        service.stop().unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn restored_stop_needs_no_model_and_late_saves_cannot_undo_delete() {
+        let store = configured_store("http://localhost");
+        let service = service_with_connector(store.clone(), None, unused_connector());
+        let view = service
+            .start("work".into(), &json!({"desktop":true}))
+            .unwrap();
+        drop(service);
+        store
+            .save(&parse_patch(&json!({"model":""})).unwrap())
+            .unwrap();
+        let service = service_with_connector(store.clone(), None, unused_connector());
+        service.stop().unwrap();
+        let mut ended = service.history(Some(view.id)).unwrap().pop().unwrap();
+        assert_eq!(ended.state, TaskState::Stopped);
+        let mut record = store.tasks(true, Some(view.id)).unwrap().pop().unwrap();
+        assert!(service.delete_tasks(Some(view.id)).unwrap());
+        ended.usage.input = Some(17);
+        record.view = ended;
+        store.enqueue(Box::new(record));
+        assert!(service.history(None).unwrap().is_empty());
+        assert!(service.snapshot().task.is_none());
+        assert!(store.recover(timestamp()).unwrap().is_none());
     }
 
     #[tokio::test]
@@ -1154,7 +1480,7 @@ mod tests {
         assert_eq!(soon(events.cursors.recv()).await.unwrap().target, mail);
         assert_eq!(soon(events.cursors.recv()).await.unwrap().target, editor);
         service.stop().unwrap();
-        soon(service.task().unwrap().wait()).await;
+        wait_task(&service, |view| view.state == TaskState::Stopped).await;
         server.abort();
     }
 
@@ -1281,8 +1607,12 @@ mod tests {
     }
 
     fn browser_router(state: Arc<crate::web::shared::SharedState>) -> axum::Router {
+        use crate::agent::api::tasks;
+        use axum::routing::get;
         axum::Router::new()
-            .route("/api/agent/ws", axum::routing::get(ws_handler))
+            .route("/api/agent/ws", get(ws_handler))
+            .route("/api/agent/tasks", get(tasks).delete(tasks))
+            .route("/api/agent/tasks/{id}", get(tasks).delete(tasks))
             .layer(axum::middleware::from_fn_with_state(
                 Arc::clone(&state),
                 crate::web::auth::middleware,
@@ -1367,6 +1697,121 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn task_routes_match_the_socket_and_deletion_clears_the_displayed_task() {
+        let (state, service, factory, model) = browser_fixture(true).await;
+        let (url, server) = listen(browser_router(state)).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let tasks = url
+            .replace("ws://", "http://")
+            .replace("/agent/ws", "/agent/tasks");
+        let _connection = service.attach();
+        let target = json!({"desktop":true});
+        let first = service.start("first".into(), &target).unwrap();
+        factory.wait_connects(1).await;
+        let port = factory.script(0);
+        port.wait_actions(1).await;
+        port.result(1, crate::compositor::agent_seat::ActionResult::Ok);
+        wait_task(&service, |v| !v.steps.is_empty() && v.usage.input.is_some()).await;
+        service.pause().unwrap();
+        wait_task(&service, |v| v.state == TaskState::Paused).await;
+        let mut socket = connect_browser(&url).await;
+        let snapshot = client_json(&mut socket).await;
+        let item = format!("{tasks}/{}", first.id);
+        let detail: Value = client
+            .get(&item)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(detail["target"], snapshot["target"]);
+        assert_eq!(detail["step_count"], 1);
+        for field in [
+            "id",
+            "request",
+            "state",
+            "reason",
+            "detail",
+            "question",
+            "summary",
+            "steps",
+            "usage",
+            "elapsed_running",
+            "started_at",
+            "ended_at",
+        ] {
+            assert_eq!(detail.get(field).unwrap(), &snapshot["task"][field]);
+        }
+        assert_eq!(
+            client.delete(&item).send().await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        service.stop().unwrap();
+        wait_task(&service, |v| v.state == TaskState::Stopped).await;
+        let second = service.start("second".into(), &target).unwrap();
+        let list: Value = client
+            .get(&tasks)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let rows = list["tasks"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["id"], second.id);
+        assert_eq!(rows[1]["id"], first.id);
+        assert_eq!(rows[1]["step_count"], 1);
+        assert!(rows[1]["ended_at"].is_number());
+        assert!(rows.iter().all(|row| row.get("steps").is_none()));
+        for path in [&tasks, &item] {
+            let response = client
+                .delete(path)
+                .header("origin", "http://other.example")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
+        assert!(client
+            .delete(&tasks)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success());
+        assert_eq!(service.snapshot().task.unwrap().id, second.id);
+        let missing = client.get(&item).send().await.unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            missing.json::<Value>().await.unwrap()["code"],
+            "task_not_found"
+        );
+        service.stop().unwrap();
+        wait_task(&service, |v| v.state == TaskState::Stopped).await;
+        let response = client
+            .delete(format!("{tasks}/{}", second.id))
+            .send()
+            .await
+            .unwrap();
+        assert!(response.status().is_success());
+        soon(async {
+            loop {
+                let message = raw_client_json(&mut socket).await;
+                if message["type"] == "task" && message["task"].is_null() {
+                    assert!(message["target"].is_null());
+                    return;
+                }
+            }
+        })
+        .await;
+        assert!(service.snapshot().task.is_none());
+        server.abort();
+        model.abort();
+    }
+
+    #[tokio::test]
     async fn websocket_snapshot_replies_tasks_config_and_two_connection_presence() {
         let (state, service, _factory, model_server) = browser_fixture(true).await;
         let (url, server) = listen(browser_router(state.clone())).await;
@@ -1398,19 +1843,26 @@ mod tests {
             json!({"type":"start","id":7,"text":"move the pointer","target":{"desktop":true}}),
         )
         .await;
-        let reply = wait_client_message(&mut first, "reply").await;
-        assert_eq!(reply["id"], 7);
-        assert_eq!(reply["ok"], true);
         send_client_json(
             &mut first,
             json!({"type":"start","id":8,"text":"again","target":{"desktop":true}}),
         )
         .await;
-        let reply = wait_client_message(&mut first, "reply").await;
-        assert_eq!(reply["id"], 8);
-        assert_eq!(reply["code"], "task_running");
-
-        let task = wait_client_message(&mut first, "task").await;
+        // The task view may arrive before, between or after the replies.
+        let (mut task, mut replies) = (None, Vec::new());
+        while task.is_none() || replies.len() < 2 {
+            let message = client_json(&mut first).await;
+            match message["type"].as_str() {
+                Some("task") => task = Some(message),
+                Some("reply") => replies.push(message),
+                _ => {}
+            }
+        }
+        assert_eq!(replies[0]["id"], 7);
+        assert_eq!(replies[0]["ok"], true);
+        assert_eq!(replies[1]["id"], 8);
+        assert_eq!(replies[1]["code"], "task_running");
+        let task = task.unwrap();
         assert_eq!(task["task"]["state"], "running");
         assert_eq!(task["task"]["request"], "move the pointer");
         assert_eq!(task["target"], json!({"desktop":true}));
@@ -1498,6 +1950,20 @@ mod tests {
         let (state, _service, _factory, model_server) = browser_fixture(false).await;
         let (url, server) = listen(browser_router(state)).await;
         assert_eq!(handshake_status(&url, None).await, StatusCode::NOT_FOUND);
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let tasks = url
+            .replace("ws://", "http://")
+            .replace("/agent/ws", "/agent/tasks");
+        for path in [&tasks, &format!("{tasks}/1")] {
+            assert_eq!(
+                client.get(path).send().await.unwrap().status(),
+                StatusCode::NOT_FOUND
+            );
+            assert_eq!(
+                client.delete(path).send().await.unwrap().status(),
+                StatusCode::NOT_FOUND
+            );
+        }
         server.abort();
         model_server.abort();
     }

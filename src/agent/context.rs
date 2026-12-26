@@ -3,6 +3,7 @@ use super::{
     engine::{Message, Part, Role, TurnRequest},
 };
 use crate::compositor::observer::{NormalizedRect, Picture, TextFocus};
+use serde::{Deserialize, Serialize};
 use std::{sync::Arc, time::Duration};
 
 const ASSISTANT_LIMIT: usize = 4 * 1024;
@@ -13,26 +14,26 @@ const APP_COMMANDS: &str = "apps lists local apps and ends the batch\n\
     switch \"name or id\" changes apps and ends the batch\n\
     start \"name or id\" launches or switches to an app and ends the batch\n";
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InvalidLine {
     pub line: String,
     pub reason: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoundResult {
     pub command: String,
     pub outcome: String,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoundRecord {
     pub assistant_text: String,
     pub results: Vec<RoundResult>,
     pub invalid: Vec<InvalidLine>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Entry {
     UserText(String),
     Round(RoundRecord),
@@ -47,10 +48,21 @@ pub struct RoundPrompt<'a> {
     pub effort: Option<String>,
 }
 
-pub struct TaskContext {
-    instructions: String,
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(super) struct History {
     entries: Vec<Entry>,
     notes: Vec<String>,
+}
+
+impl History {
+    pub(super) fn add_user_text(&mut self, text: &str) {
+        self.entries.push(Entry::UserText(text.to_string()));
+    }
+}
+
+pub struct TaskContext {
+    instructions: String,
+    pub(super) history: History,
 }
 
 impl TaskContext {
@@ -62,28 +74,27 @@ impl TaskContext {
     ) -> Self {
         Self {
             instructions: operator_instructions(space, command_limit, custom_instructions, apps),
-            entries: Vec::new(),
-            notes: Vec::new(),
+            history: History::default(),
         }
     }
 
     pub fn add_user_text(&mut self, text: &str) {
-        self.entries.push(Entry::UserText(text.to_string()));
+        self.history.add_user_text(text);
     }
 
     pub fn add_note(&mut self, text: &str) {
-        self.notes.push(text.to_string());
+        self.history.notes.push(text.to_string());
     }
 
     pub fn push_round(&mut self, mut round: RoundRecord) {
         round.assistant_text = cap_bytes(&round.assistant_text, ASSISTANT_LIMIT);
-        self.entries.push(Entry::Round(round));
+        self.history.entries.push(Entry::Round(round));
     }
 
     pub fn build_request(&self, prompt: RoundPrompt<'_>) -> TurnRequest {
         let mut messages = Vec::new();
-        let round_positions: Vec<usize> = self
-            .entries
+        let entries = &self.history.entries;
+        let round_positions: Vec<usize> = entries
             .iter()
             .enumerate()
             .filter_map(|(index, entry)| matches!(entry, Entry::Round(_)).then_some(index))
@@ -97,7 +108,7 @@ impl TaskContext {
         for chunk in folded_positions.chunks(RECENT_ROUNDS) {
             let mut lines = Vec::new();
             for position in chunk {
-                if let Entry::Round(round) = &self.entries[*position] {
+                if let Entry::Round(round) = &entries[*position] {
                     lines.extend(round.results.iter().map(|result| {
                         if result.outcome == "ok" {
                             result.command.clone()
@@ -113,7 +124,7 @@ impl TaskContext {
             folded_blocks.push((chunk[0], lines));
         }
 
-        for (index, entry) in self.entries.iter().enumerate() {
+        for (index, entry) in entries.iter().enumerate() {
             match entry {
                 Entry::UserText(text) => messages.push(Message {
                     role: Role::User,
@@ -223,10 +234,11 @@ fn operator_instructions(
 
 fn round_prompt_text(context: &TaskContext, prompt: &RoundPrompt<'_>) -> String {
     let mut sections = Vec::new();
-    if !context.notes.is_empty() {
+    if !context.history.notes.is_empty() {
         sections.push(format!(
             "Remembered notes:\n{}",
             context
+                .history
                 .notes
                 .iter()
                 .map(|note| format!("- {note}"))

@@ -2104,6 +2104,9 @@ mod tests {
         assert!(!data_path("api/console/display"));
         assert!(!data_path("api/console/clipboard-policy"));
         assert!(!data_path("internal/agent"));
+        assert!(!data_path("api/agent/ws"));
+        assert!(!data_path("api/agent/tasks"));
+        assert!(!data_path("api/agent/tasks/42"));
         assert!(!data_path("internal/worker"));
     }
 

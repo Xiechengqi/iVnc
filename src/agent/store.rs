@@ -1,21 +1,23 @@
 use super::{
     command::CoordinateSpace,
     engine::{ApiKind, EngineConfig},
-    task::{TaskMode, TaskSettings},
+    task::{Target, TaskMode, TaskRecord, TaskSettings},
 };
 use crate::apps::error::ApiError;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
+    collections::{HashMap, HashSet},
     fs,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::Path,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
 const KEY_AAD: &str = "agent.settings.key";
+const TASK_VERSION: u8 = 1;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -135,6 +137,8 @@ impl std::fmt::Debug for SettingsPatch {
 pub struct AgentStore {
     db: Mutex<Connection>,
     secrets: crate::secrets::SecretBox,
+    pending: Mutex<HashMap<u64, Box<TaskRecord>>>,
+    warned: Mutex<HashSet<u64>>,
 }
 
 impl AgentStore {
@@ -165,7 +169,13 @@ impl AgentStore {
                id INTEGER PRIMARY KEY CHECK(id=1),
                data TEXT NOT NULL,
                key BLOB
-             );",
+             );
+             CREATE TABLE IF NOT EXISTS tasks (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               ended INTEGER NOT NULL DEFAULT 0,
+               data BLOB
+             );
+             DELETE FROM tasks WHERE data IS NULL;",
         )
         .map_err(|e| e.to_string())?;
         let data = serde_json::to_string(&AgentSettings::default()).map_err(|e| e.to_string())?;
@@ -177,6 +187,8 @@ impl AgentStore {
         Ok(Self {
             db: Mutex::new(db),
             secrets,
+            pending: Mutex::default(),
+            warned: Mutex::default(),
         })
     }
 
@@ -235,6 +247,139 @@ impl AgentStore {
         let stored = merge_patch(current, patch)?;
         self.write_settings(&db, &stored).map_err(ApiError::from)?;
         Ok(stored)
+    }
+
+    pub(super) fn reserve_task(&self) -> Result<u64, String> {
+        let db = self.db.lock().unwrap();
+        db.query_row("INSERT INTO tasks DEFAULT VALUES RETURNING id", [], |row| {
+            row.get(0)
+        })
+        .map_err(|_| "Cannot allocate agent task id".into())
+    }
+
+    pub(super) fn enqueue(self: &Arc<Self>, record: Box<TaskRecord>) {
+        let mut pending = self.pending.lock().unwrap();
+        let idle = pending.is_empty();
+        pending.insert(record.view.id, record);
+        if idle {
+            let store = Arc::clone(self);
+            tokio::task::spawn_blocking(move || {
+                store.flush(&mut store.db.lock().unwrap());
+            });
+        }
+    }
+
+    // Take the batch only after locking the connection. A later batch or a
+    // history read can then never overtake a write already in progress.
+    fn flush(&self, db: &mut Connection) {
+        let pending = std::mem::take(&mut *self.pending.lock().unwrap());
+        for record in pending.into_values() {
+            self.save_task(db, &record);
+        }
+    }
+
+    fn save_task(&self, db: &mut Connection, record: &TaskRecord) {
+        let id = record.view.id;
+        if self.write_task(db, record).is_err() && self.warned.lock().unwrap().insert(id) {
+            log::warn!("Cannot save agent task {id}");
+        }
+    }
+
+    fn write_task(&self, db: &mut Connection, record: &TaskRecord) -> Result<(), ()> {
+        let id = record.view.id;
+        let ended = record.view.ended_at.is_some();
+        // The WebSocket sends the target alongside the view.
+        let data =
+            serde_json::to_vec(&(TASK_VERSION, &record.view.target, record)).map_err(|_| ())?;
+        let sealed = self
+            .secrets
+            .seal(format!("agent.task.{id}").as_bytes(), &data)
+            .map_err(|_| ())?;
+        let tx = db.transaction().map_err(|_| ())?;
+        // Never insert here. Usage may arrive after deletion or pruning.
+        tx.execute(
+            "UPDATE tasks SET ended=?2,data=?3 WHERE id=?1 AND ended<=?2",
+            params![id, ended, sealed],
+        )
+        .map_err(|_| ())?;
+        if ended {
+            tx.execute(
+                "DELETE FROM tasks WHERE id IN (
+                   SELECT id FROM tasks WHERE ended=1 ORDER BY id DESC LIMIT -1 OFFSET 50
+                 )",
+                [],
+            )
+            .map_err(|_| ())?;
+        }
+        tx.commit().map_err(|_| ())
+    }
+
+    fn decode_task(&self, id: u64, ended: bool, data: &[u8]) -> Option<TaskRecord> {
+        let json = self
+            .secrets
+            .unseal(format!("agent.task.{id}").as_bytes(), data)?;
+        let (version, target, mut record): (u8, Target, TaskRecord) =
+            serde_json::from_str(&json).ok()?;
+        if version != TASK_VERSION || !record.valid(id, ended) {
+            return None;
+        }
+        record.view.target = target;
+        Some(record)
+    }
+
+    pub(super) fn tasks(&self, ended: bool, id: Option<u64>) -> Result<Vec<TaskRecord>, String> {
+        let mut db = self.db.lock().unwrap();
+        self.flush(&mut db);
+        let mut query = db
+            .prepare(
+                "SELECT id,data FROM tasks WHERE ended=?1 AND (?2 IS NULL OR id=?2)
+             AND data IS NOT NULL ORDER BY id DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut rows = query.query(params![ended, id]).map_err(|e| e.to_string())?;
+        let mut records = Vec::new();
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            let id = row.get(0).map_err(|e| e.to_string())?;
+            let data = row.get::<_, Vec<u8>>(1);
+            match data
+                .ok()
+                .and_then(|data| self.decode_task(id, ended, &data))
+            {
+                Some(record) => records.push(record),
+                None if self.warned.lock().unwrap().insert(id) => {
+                    log::warn!("Skipping unreadable agent task {id}");
+                }
+                None => {}
+            }
+        }
+        Ok(records)
+    }
+
+    pub(super) fn recover(&self, timestamp: u64) -> Result<Option<Box<TaskRecord>>, String> {
+        let mut records = self.tasks(false, None)?.into_iter();
+        let Some(mut current) = records.next() else {
+            return Ok(None);
+        };
+        let mut db = self.db.lock().unwrap();
+        current.restart();
+        self.save_task(&mut db, &current);
+        for mut record in records {
+            record.stop(timestamp);
+            self.save_task(&mut db, &record);
+        }
+        Ok(Some(Box::new(current)))
+    }
+
+    pub(super) fn delete_tasks(&self, id: Option<u64>) -> Result<Vec<u64>, String> {
+        let mut db = self.db.lock().unwrap();
+        self.flush(&mut db);
+        let mut stmt = db
+            .prepare("DELETE FROM tasks WHERE ended=1 AND (?1 IS NULL OR id=?1) RETURNING id")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([id], |row| row.get(0))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
     }
 }
 
@@ -467,7 +612,13 @@ fn origin(value: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::{
+        engine::{EngineEvent, TurnTiming},
+        run::tests::picture,
+        task::{AcquireInput, Effect, FetchSuccess, Input, PauseReason, TaskMachine, TaskState},
+    };
     use serde_json::json;
+    use std::time::Instant;
 
     fn tempdir() -> std::path::PathBuf {
         let path = std::env::temp_dir().join(format!("ivnc-agent-store-{}", uuid::Uuid::new_v4()));
@@ -478,6 +629,215 @@ mod tests {
     fn save(store: &AgentStore, body: Value) -> Result<StoredSettings, ApiError> {
         let patch = parse_patch(&body).unwrap();
         store.save(&patch)
+    }
+
+    fn task(store: &AgentStore, now: Instant) -> TaskMachine {
+        let id = store.reserve_task().unwrap();
+        let mut task = TaskMachine::for_target(
+            id,
+            TaskSettings::default(),
+            Target::App {
+                id: "mail".into(),
+                name: "Private inbox".into(),
+            },
+            None,
+            1000,
+        );
+        task.handle(
+            Input::Start {
+                text: "confidential request".into(),
+            },
+            now,
+        );
+        task
+    }
+
+    fn record(task: &mut TaskMachine, input: Input, now: Instant) -> Box<TaskRecord> {
+        task.handle(input, now)
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::Save(record) => Some(record),
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    fn write(store: &AgentStore, input: Input) -> Box<TaskRecord> {
+        let now = Instant::now();
+        let record = record(&mut task(store, now), input, now);
+        store
+            .write_task(&mut store.db.lock().unwrap(), &record)
+            .unwrap();
+        record
+    }
+
+    #[test]
+    fn task_text_and_target_are_sealed_and_only_unfinished_tasks_keep_context() {
+        let root = tempdir();
+        let store = AgentStore::open_at(&root).unwrap();
+        let now = Instant::now();
+        let mut task = task(&store, now);
+        task.handle(
+            Input::Acquire {
+                epoch: 1,
+                result: AcquireInput::Acquired { lease: 1 },
+            },
+            now,
+        );
+        task.handle(
+            Input::Fetch {
+                epoch: 1,
+                round: 1,
+                result: Ok(FetchSuccess {
+                    picture: picture(1),
+                    zoom: None,
+                }),
+            },
+            now,
+        );
+        task.handle(
+            Input::Engine {
+                epoch: 1,
+                turn: 1,
+                timing: TurnTiming::default(),
+                event: EngineEvent::Text("type \"private password\"\n".into()),
+            },
+            now,
+        );
+        let paused = record(&mut task, Input::Pause, now + Duration::from_millis(125));
+        store
+            .write_task(&mut store.db.lock().unwrap(), &paused)
+            .unwrap();
+        drop(store);
+        let raw = fs::read(root.join("agent.db")).unwrap();
+        assert!(!raw.windows(16).any(|w| w == b"private password"));
+        let store = AgentStore::open_at(&root).unwrap();
+        let mut read = store.tasks(false, None).unwrap().pop().unwrap();
+        assert_eq!(read.view, paused.view);
+        let text = serde_json::to_string(&read).unwrap();
+        assert!(text.contains("private password"));
+        assert!(!text.contains("jpeg"));
+        read.stop(1234);
+        read.view.summary = Some("private summary".into());
+        store
+            .write_task(&mut store.db.lock().unwrap(), &read)
+            .unwrap();
+        let ended = store
+            .tasks(true, Some(read.view.id))
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(ended.view, read.view);
+        assert!(!serde_json::to_string(&ended)
+            .unwrap()
+            .contains("private password"));
+        drop(store);
+        let data = fs::read(root.join("agent.db")).unwrap();
+        for text in [
+            "confidential request",
+            "private password",
+            "Private inbox",
+            "private summary",
+        ] {
+            assert!(!data.windows(text.len()).any(|w| w == text.as_bytes()));
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pruning_and_deletion_keep_unfinished_tasks_and_never_reuse_ids() {
+        let store = AgentStore::in_memory();
+        let paused = write(&store, Input::Pause);
+        for _ in 0..52 {
+            write(&store, Input::Stop);
+        }
+        let ended = store.tasks(true, None).unwrap();
+        assert_eq!(ended.len(), 50);
+        assert_eq!(ended[0].view.id, 53);
+        assert_eq!(ended[49].view.id, 4);
+        assert_eq!(store.delete_tasks(None).unwrap().len(), 50);
+        assert_eq!(store.tasks(false, None).unwrap()[0].view.id, paused.view.id);
+        assert!(store.reserve_task().unwrap() > 53);
+    }
+
+    #[tokio::test]
+    async fn save_failures_are_reported_once_and_do_not_prevent_the_last_write() {
+        let store = Arc::new(AgentStore::in_memory());
+        let now = Instant::now();
+        let mut task = task(&store, now);
+        store
+            .db
+            .lock()
+            .unwrap()
+            .execute_batch("PRAGMA query_only=ON")
+            .unwrap();
+        for input in [Input::Pause, Input::Resume] {
+            store.enqueue(record(&mut task, input, now));
+            assert!(store.tasks(false, None).unwrap().is_empty());
+        }
+        assert_eq!(*store.warned.lock().unwrap(), HashSet::from([1]));
+        {
+            let db = store.db.lock().unwrap();
+            db.execute_batch("PRAGMA query_only=OFF").unwrap();
+            store.enqueue(record(&mut task, Input::Pause, now));
+            store.enqueue(record(&mut task, Input::Stop, now));
+        }
+        let tasks = store.tasks(true, None).unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].view.state, TaskState::Stopped);
+    }
+
+    #[test]
+    fn recovery_skips_corrupt_swapped_and_unknown_versions_and_stops_older_tasks() {
+        let store = AgentStore::in_memory();
+        for _ in 0..5 {
+            write(&store, Input::Pause);
+        }
+        let record = store.tasks(false, Some(5)).unwrap().pop().unwrap();
+        let data = serde_json::to_vec(&(2, &record.view.target, &record)).unwrap();
+        let future = store.secrets.seal(b"agent.task.5", &data).unwrap();
+        {
+            let db = store.db.lock().unwrap();
+            db.execute("UPDATE tasks SET data=? WHERE id=5", [future])
+                .unwrap();
+            db.execute(
+                "UPDATE tasks SET data=(SELECT data FROM tasks WHERE id=1) WHERE id=4",
+                [],
+            )
+            .unwrap();
+            db.execute("UPDATE tasks SET data=x'0102' WHERE id=3", [])
+                .unwrap();
+        }
+        let current = store.recover(2000).unwrap().unwrap();
+        assert_eq!(current.view.id, 2);
+        assert_eq!(current.view.reason, Some(PauseReason::Restarted));
+        assert_eq!(store.tasks(false, None).unwrap().len(), 1);
+        let stopped = store.tasks(true, None).unwrap();
+        assert_eq!(stopped.len(), 1);
+        assert_eq!(stopped[0].view.id, 1);
+        assert_eq!(stopped[0].view.state, TaskState::Stopped);
+    }
+
+    #[test]
+    fn adding_tasks_preserves_an_existing_settings_database() {
+        let root = tempdir();
+        let db = Connection::open(root.join("agent.db")).unwrap();
+        db.execute_batch(
+            r#"CREATE TABLE settings(id INTEGER PRIMARY KEY, data TEXT NOT NULL, key BLOB);
+            INSERT INTO settings VALUES(1,'{"model":"previous"}',NULL);"#,
+        )
+        .unwrap();
+        drop(db);
+        let store = AgentStore::open_at(&root).unwrap();
+        assert_eq!(store.settings().unwrap().settings.model, "previous");
+        write(&store, Input::Pause);
+        drop(store);
+        fs::remove_file(root.join("agent.key")).unwrap();
+        let store = AgentStore::open_at(&root).unwrap();
+        assert!(store.recover(2000).unwrap().is_none());
+        write(&store, Input::Stop);
+        assert_eq!(store.tasks(true, None).unwrap().len(), 1);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

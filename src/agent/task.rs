@@ -1,6 +1,6 @@
 use super::{
     command::{to_agent_action, Command, CoordinateSpace, Line, LineParser},
-    context::{InvalidLine as ContextInvalidLine, RoundRecord, RoundResult, TaskContext},
+    context::{History, InvalidLine as ContextInvalidLine, RoundRecord, RoundResult, TaskContext},
     engine::{EngineError, EngineErrorKind, EngineEvent, TurnTiming, Usage},
     port::AgentPortEvent,
 };
@@ -30,6 +30,7 @@ const CHANGE_RESTART_QUIET: Duration = Duration::from_millis(80);
 const CHANGE_RESTART_MAX: Duration = Duration::from_millis(600);
 const USAGE_DRAIN: Duration = Duration::from_secs(5);
 const VIEW_STEPS: usize = 200;
+const RESTART_NOTICE: &str = "iVnc was restarted, so applications may have been closed.";
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -50,6 +51,7 @@ pub enum PauseReason {
     Limit,
     Stuck,
     Error,
+    Restarted,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -146,7 +148,7 @@ pub struct RoundTimingView {
     pub next_change: Option<f64>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Target {
     #[default]
     Desktop,
@@ -172,7 +174,75 @@ pub struct TaskView {
     pub steps: Vec<StepView>,
     pub usage: Usage,
     pub elapsed_running: f64,
+    pub started_at: u64,
+    pub ended_at: Option<u64>,
     pub last_round: RoundTimingView,
+}
+
+impl TaskView {
+    pub(super) fn step_count(&self) -> u64 {
+        self.steps.last().map_or(0, |step| step.number)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TaskRecord {
+    pub(super) view: TaskView,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    continuation: Option<Continuation>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Continuation {
+    history: History,
+    next_round: u64,
+    next_turn: u64,
+    next_command: u64,
+    steps_in_quota: usize,
+    limit_running: Duration,
+    no_valid_rounds: usize,
+    repetition: Repetition,
+    done_check_used: bool,
+}
+
+impl TaskRecord {
+    pub(super) fn valid(&self, id: u64, ended: bool) -> bool {
+        self.view.id == id
+            && terminal(self.view.state) == ended
+            && self.view.ended_at.is_some() == ended
+            && self.continuation.is_none() == ended
+            && Duration::try_from_secs_f64(self.view.elapsed_running).is_ok()
+    }
+
+    pub(super) fn restart(&mut self) {
+        let view = &mut self.view;
+        if view.reason == Some(PauseReason::Limit) {
+            if let Some(saved) = &mut self.continuation {
+                saved.steps_in_quota = 0;
+                saved.limit_running = Duration::ZERO;
+            }
+        }
+        view.revision += 1;
+        view.state = TaskState::Paused;
+        view.reason = Some(PauseReason::Restarted);
+        view.detail = None;
+        view.activity = None;
+        if view.summary.is_none() {
+            let action = view.steps.iter().rev().find(|step| step.kind != "round");
+            view.summary = Some(action.map_or(&view.request, |step| &step.text).clone());
+        }
+    }
+
+    pub(super) fn stop(&mut self, timestamp: u64) {
+        self.continuation = None;
+        self.view.revision += 1;
+        self.view.state = TaskState::Stopped;
+        self.view.reason = None;
+        self.view.detail = None;
+        self.view.activity = None;
+        self.view.question = None;
+        self.view.ended_at = Some(timestamp);
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -289,6 +359,7 @@ pub enum Effect {
         focus: Option<uuid::Uuid>,
         action: AgentAction,
     },
+    Save(Box<TaskRecord>),
     PublishView(TaskView),
     PublishCursor {
         x: f64,
@@ -524,9 +595,9 @@ struct TimingInstants {
     next_change: Option<Instant>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct CommandSignature {
-    kind: &'static str,
+    kind: String,
     points: Vec<(i64, i64)>,
     text: Option<String>,
     keys: Option<Vec<u32>>,
@@ -540,7 +611,7 @@ const NO_COMMAND_LIMIT: usize = 3;
 /// Rounds in a row that may alternate before the task pauses.
 const BACK_AND_FORTH_LIMIT: usize = 8;
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Repetition {
     signature: Option<CommandSignature>,
     count: usize,
@@ -595,6 +666,8 @@ pub struct TaskMachine {
     step_views_total: u64,
     steps_in_quota: usize,
     started_at: Option<Instant>,
+    started_at_ms: u64,
+    ended_at_ms: Option<u64>,
     running_since: Option<Instant>,
     running_total: Duration,
     limit_running_total: Duration,
@@ -615,11 +688,12 @@ pub struct TaskMachine {
     last_timing: TimingInstants,
     revision: u64,
     dirty: bool,
+    save: bool,
 }
 
 impl TaskMachine {
     pub fn new(id: u64, settings: TaskSettings) -> Self {
-        Self::for_target(id, settings, Target::Desktop, None)
+        Self::for_target(id, settings, Target::Desktop, None, 0)
     }
 
     pub(super) fn for_target(
@@ -627,6 +701,7 @@ impl TaskMachine {
         settings: TaskSettings,
         target: Target,
         initial_apps: Option<String>,
+        started_at_ms: u64,
     ) -> Self {
         let context = TaskContext::new(
             settings.coordinate_space,
@@ -672,6 +747,8 @@ impl TaskMachine {
             step_views_total: 0,
             steps_in_quota: 0,
             started_at: None,
+            started_at_ms,
+            ended_at_ms: None,
             running_since: None,
             running_total: Duration::ZERO,
             limit_running_total: Duration::ZERO,
@@ -692,18 +769,103 @@ impl TaskMachine {
             last_timing: TimingInstants::default(),
             revision: 0,
             dirty: false,
+            save: false,
+        }
+    }
+
+    pub(super) fn restore(
+        record: TaskRecord,
+        settings: TaskSettings,
+        initial_apps: Option<String>,
+        now: Instant,
+        timestamp: u64,
+    ) -> Option<Self> {
+        let saved = record.continuation?;
+        let view = record.view;
+        let mut task = Self::for_target(
+            view.id,
+            settings,
+            view.target.clone(),
+            initial_apps,
+            view.started_at,
+        );
+        task.started = true;
+        task.started_at = Some(
+            now.checked_sub(Duration::from_millis(
+                timestamp.saturating_sub(view.started_at),
+            ))
+            .unwrap_or(now),
+        );
+        task.running_total = Duration::try_from_secs_f64(view.elapsed_running).ok()?;
+        task.state = view.state;
+        task.reason = view.reason;
+        task.revision = view.revision;
+        task.step_views_total = view.step_count();
+        task.request_text = view.request;
+        task.question = view.question;
+        task.summary = view.summary;
+        task.steps = view.steps;
+        task.usage = view.usage;
+        task.context.history = saved.history;
+        task.next_round = saved.next_round;
+        task.next_turn = saved.next_turn;
+        task.next_command = saved.next_command;
+        task.steps_in_quota = saved.steps_in_quota;
+        task.limit_running_total = saved.limit_running;
+        task.no_valid_rounds = saved.no_valid_rounds;
+        task.repetition = saved.repetition;
+        task.done_check_used = saved.done_check_used;
+        Some(task)
+    }
+
+    fn record(&self, now: Instant) -> TaskRecord {
+        let continuation = (!terminal(self.state)).then(|| {
+            let mut history = self.context.history.clone();
+            // A correction may still be waiting for the active command's result.
+            if let Some(round) = &self.round {
+                for text in &round.say_texts {
+                    history.add_user_text(text);
+                }
+            }
+            Continuation {
+                history,
+                next_round: self.next_round,
+                next_turn: self.next_turn,
+                next_command: self.next_command,
+                steps_in_quota: self.steps_in_quota,
+                limit_running: self.limit_running_elapsed(now),
+                no_valid_rounds: self.no_valid_rounds,
+                repetition: self.repetition.clone(),
+                done_check_used: self.done_check_used,
+            }
+        });
+        TaskRecord {
+            view: self.view(now),
+            continuation,
         }
     }
 
     pub fn handle(&mut self, input: Input, now: Instant) -> Vec<Effect> {
         let mut effects = Vec::new();
+        let previous = (self.state, self.reason);
         self.handle_input(input, now, &mut effects);
         self.service(now, &mut effects);
         if self.dirty {
-            self.dirty = false;
             self.revision += 1;
-            let view = self.view(now);
-            effects.push(Effect::PublishView(view));
+        }
+        if self.state != previous.0 && terminal(self.state) {
+            let elapsed = self.started_at.map_or(0, |start| {
+                now.saturating_duration_since(start).as_millis() as u64
+            });
+            self.ended_at_ms = Some(self.started_at_ms.saturating_add(elapsed));
+        }
+        if self.save || (self.state, self.reason) != previous {
+            self.save = false;
+            effects.push(Effect::Save(Box::new(self.record(now))));
+        }
+        if self.dirty {
+            self.dirty = false;
+            effects.push(Effect::PublishView(self.view(now)));
         }
         effects
     }
@@ -790,6 +952,8 @@ impl TaskMachine {
             steps: self.steps.clone(),
             usage: self.usage.clone(),
             elapsed_running: self.running_elapsed(now).as_secs_f64(),
+            started_at: self.started_at_ms,
+            ended_at: self.ended_at_ms,
             last_round: self.timing_view(),
         }
     }
@@ -802,6 +966,7 @@ impl TaskMachine {
         } = &input
         {
             if self.drain_usage(turn, usage) {
+                self.save = true;
                 self.touch();
                 return;
             }
@@ -879,6 +1044,7 @@ impl TaskMachine {
             return;
         }
         self.started = true;
+        self.save = true;
         self.request_text = text.clone();
         self.context.add_user_text(&text);
         self.started_at = Some(now);
@@ -892,6 +1058,7 @@ impl TaskMachine {
         if !self.started {
             return;
         }
+        self.save = true;
         self.switches = 0;
         if self.state == TaskState::Paused {
             self.context.add_user_text(&text);
@@ -980,6 +1147,10 @@ impl TaskMachine {
             self.steps_in_quota = 0;
             self.limit_running_total = Duration::ZERO;
         }
+        let restarted = self.reason == Some(PauseReason::Restarted);
+        if restarted {
+            self.summary = None;
+        }
         self.run_epoch += 1;
         self.switches = 0;
         self.missing = false;
@@ -989,10 +1160,14 @@ impl TaskMachine {
         self.question = None;
         self.running_since = Some(now);
         self.touch();
-        let seed = self.fresh_seed(vec![
+        let mut notices = vec![
             "The person may have changed the screen while the task was paused; use this new picture."
                 .into(),
-        ]);
+        ];
+        if restarted {
+            notices.push(RESTART_NOTICE.into());
+        }
+        let seed = self.fresh_seed(notices);
         self.begin_seed(seed, now, effects);
     }
 
@@ -1191,7 +1366,10 @@ impl TaskMachine {
                 if let Some(mut preflight) = self.preflight.take() {
                     self.missing = true;
                     self.detail = Some(error);
-                    preflight.seed.notices.clear();
+                    preflight
+                        .seed
+                        .notices
+                        .retain(|notice| notice == RESTART_NOTICE);
                     self.start_round(preflight.seed, None, now, effects);
                 }
             }
@@ -2642,6 +2820,7 @@ impl TaskMachine {
     }
 
     fn push_round_context(&mut self, round: &Round) {
+        self.save = true;
         if round.assistant_lines.is_empty() && round.records.is_empty() && round.invalid.is_empty()
         {
             return;
@@ -3254,14 +3433,14 @@ impl CommandSignature {
         };
         match command {
             Command::Click { x, y, .. } | Command::Move { x, y, .. } => Self {
-                kind: command_kind(command),
+                kind: command_kind(command).into(),
                 points: vec![point(*x, *y)],
                 text: None,
                 keys: None,
                 scroll: None,
             },
             Command::Drag { x1, y1, x2, y2, .. } => Self {
-                kind: "drag",
+                kind: "drag".into(),
                 points: vec![point(*x1, *y1), point(*x2, *y2)],
                 text: None,
                 keys: None,
@@ -3274,28 +3453,28 @@ impl CommandSignature {
                 screens,
                 ..
             } => Self {
-                kind: "scroll",
+                kind: "scroll".into(),
                 points: vec![point(*x, *y)],
                 text: None,
                 keys: None,
                 scroll: Some((format!("{direction:?}"), (*screens * 1000.0).round() as i64)),
             },
             Command::Type { text } => Self {
-                kind: "type",
+                kind: "type".into(),
                 points: Vec::new(),
                 text: Some(text.clone()),
                 keys: None,
                 scroll: None,
             },
             Command::Key { keysyms } => Self {
-                kind: "key",
+                kind: "key".into(),
                 points: Vec::new(),
                 text: None,
                 keys: Some(keysyms.clone()),
                 scroll: None,
             },
             _ => Self {
-                kind: command_kind(command),
+                kind: command_kind(command).into(),
                 points: Vec::new(),
                 text: None,
                 keys: None,
@@ -3362,6 +3541,7 @@ mod tests {
                     TaskSettings::default(),
                     target("Mail"),
                     Some("Local apps (* current)\n* \"Mail\" running\n- \"Editor\" stopped".into()),
+                    0,
                 ),
                 now: Instant::now(),
             }
@@ -3539,6 +3719,121 @@ mod tests {
         })
     }
 
+    fn saved(effects: &[Effect]) -> Option<&TaskRecord> {
+        effects.iter().find_map(|effect| match effect {
+            Effect::Save(record) => Some(record.as_ref()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn saves_text_state_rounds_and_late_usage_but_not_cursor_or_timing() {
+        let mut h = Harness::new(TaskSettings::default());
+        let start = h.input(Input::Start { text: "go".into() });
+        assert_eq!(saved(&start).unwrap().view, *view(&start).unwrap());
+        let first = h.start_round(1, 1);
+        assert!(saved(&first).is_none());
+        let preview = h.text(1, "click 100 200 ");
+        assert!(preview
+            .iter()
+            .any(|e| matches!(e, Effect::PublishCursor { .. })));
+        assert!(saved(&preview).is_none());
+        h.text(1, "\"button\"\n");
+        h.text_done(1, false);
+        h.result(1, ActionResult::Ok);
+        let timing = h.change(2, h.now, false, 0.1);
+        assert!(view(&timing).unwrap().last_round.next_change.is_some());
+        assert!(saved(&timing).is_none());
+        let round = h.tick(80);
+        assert_eq!(saved(&round).unwrap().view.step_count(), 1);
+        h.start_round(2, 2);
+        h.text(2, "key a\n");
+        let correction = h.input(Input::Say {
+            text: "corrected".into(),
+        });
+        let record = saved(&correction).unwrap();
+        assert!(serde_json::to_string(record).unwrap().contains("corrected"));
+        let pause = h.input(Input::Pause);
+        assert_eq!(saved(&pause).unwrap().view.state, TaskState::Paused);
+        assert!(saved(&h.input(Input::Pause)).is_none());
+        let resume = h.input(Input::Resume);
+        assert_eq!(saved(&resume).unwrap().view.state, TaskState::Running);
+        h.start_round(3, 3);
+        let done = h.text(3, "done \"finished\"\n");
+        let ended = saved(&done).unwrap();
+        assert!(ended.continuation.is_none());
+        assert_eq!(ended.view.ended_at, Some(80));
+        h.tick(100);
+        let late = h.ended(3, 12, 4);
+        let last = saved(&late).unwrap();
+        assert_eq!(last.view.usage.input, Some(12));
+        assert_eq!(last.view.ended_at, ended.view.ended_at);
+        assert!(last.continuation.is_none());
+    }
+
+    #[test]
+    fn running_and_all_pauses_restore_idle_with_progress_and_remaining_quota() {
+        for reason in [
+            None,
+            Some(PauseReason::Takeover),
+            Some(PauseReason::User),
+            Some(PauseReason::Disconnected),
+            Some(PauseReason::Question),
+            Some(PauseReason::Limit),
+            Some(PauseReason::Stuck),
+            Some(PauseReason::Error),
+            Some(PauseReason::Restarted),
+        ] {
+            let mut h = Harness::apps();
+            h.start_task();
+            h.tick(500);
+            h.text(1, "look\n");
+            h.ended(1, 10, 3);
+            if let Some(reason) = reason {
+                h.machine
+                    .pause(reason, "continue?".into(), h.now, &mut Vec::new());
+            }
+            let mut record = h.machine.record(h.now);
+            record.restart();
+            h.now += Duration::from_secs(100);
+            h.machine = TaskMachine::restore(
+                record,
+                TaskSettings {
+                    step_limit: 2,
+                    ..TaskSettings::default()
+                },
+                Some("Mail running".into()),
+                h.now,
+                100500,
+            )
+            .unwrap();
+            assert!(h.machine.next_deadline().is_none());
+            assert!(h.tick(100).is_empty());
+            let paused = h.machine.view(h.now);
+            assert_eq!(paused.state, TaskState::Paused);
+            assert_eq!(paused.reason, Some(PauseReason::Restarted));
+            assert_eq!(paused.target, target("Mail"));
+            assert_eq!(
+                paused.question.is_some(),
+                reason == Some(PauseReason::Question)
+            );
+            assert_eq!(paused.usage.input, Some(10));
+            assert_eq!(paused.elapsed_running, 0.5);
+            assert_eq!(paused.steps.len(), 1);
+            let resume = h.input(Input::Resume);
+            assert!(matches!(resume[0], Effect::Acquire { .. }));
+            let request = h.start_round(3, 9);
+            assert!(request_text(&request).contains(RESTART_NOTICE));
+            h.text(2, "look\n");
+            assert_eq!(h.machine.steps[1].number, 2);
+            assert_eq!(h.machine.steps[1].time_offset, 100.6);
+            assert_eq!(
+                h.machine.state == TaskState::Running,
+                reason == Some(PauseReason::Limit)
+            );
+        }
+    }
+
     fn target(name: &str) -> Target {
         Target::App {
             id: name.to_lowercase(),
@@ -3627,12 +3922,14 @@ mod tests {
         assert_eq!(h.machine.lease, Some(LEASE));
         assert!(h.text(2, "click 2 3 ").is_empty());
         let effects = h.input(connected(epoch, "Editor", false));
+        assert_eq!(saved(&effects).unwrap().view.target, target("Editor"));
         assert!(matches!(
             &effects[..],
             [
                 Effect::Release { lease: LEASE },
                 Effect::ReplacePort { .. },
                 Effect::Acquire { .. },
+                Effect::Save(_),
                 Effect::PublishView(_)
             ]
         ));
@@ -3706,7 +4003,11 @@ mod tests {
             };
             assert!(matches!(
                 &effects[..],
-                [Effect::Fetch { .. }, Effect::PublishView(_)]
+                [
+                    Effect::Fetch { .. },
+                    Effect::Save(_),
+                    Effect::PublishView(_)
+                ]
             ));
             assert!(h.input(connected(epoch, "Editor", false)).is_empty());
             assert_eq!(h.machine.target, target("Mail"));
@@ -3879,6 +4180,7 @@ mod tests {
             [
                 Effect::ReplacePort { .. },
                 Effect::Acquire { .. },
+                Effect::Save(_),
                 Effect::PublishView(_)
             ]
         ));

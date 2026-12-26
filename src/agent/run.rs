@@ -2,9 +2,10 @@ use super::{
     engine::{Engine, EngineError, EngineErrorKind, EngineEvent},
     port::{AcquireOutcome, AgentError, AgentEvents, AgentPort, AgentPortEvent},
     service::{Targets, TaskConnect},
+    store::AgentStore,
     task::{
-        AcquireInput, CursorKind, Effect, FetchSuccess, Input, PauseReason, Target, TaskMachine,
-        TaskSettings, TaskState, TaskView,
+        AcquireInput, CursorKind, Effect, FetchSuccess, Input, Target, TaskMachine, TaskSettings,
+        TaskState, TaskView,
     },
 };
 use crate::compositor::{agent_seat::AgentAction, observer::NormalizedRect};
@@ -56,6 +57,10 @@ impl TaskHandle {
         let _ = self.control.send(Control::Stop);
     }
 
+    pub(super) fn shutdown(&self) {
+        let _ = self.control.send(Control::Shutdown);
+    }
+
     pub fn presence(&self, present: bool) {
         let _ = self.control.send(Control::Presence(present));
     }
@@ -93,6 +98,7 @@ enum Control {
     Pause,
     Resume,
     Stop,
+    Shutdown,
     Presence(bool),
 }
 
@@ -216,29 +222,27 @@ pub(super) fn spawn_task(
     target: Target,
     targets: Targets,
 ) -> TaskHandle {
-    let initial_apps = targets.apps.as_ref().map(|_| {
-        targets
-            .list(&target)
-            .unwrap_or_else(|error| format!("Cannot list applications: {error}"))
-    });
-    let mut machine = TaskMachine::for_target(id, settings, target, initial_apps);
+    let initial_apps = targets.initial_apps(&target);
+    let machine = TaskMachine::for_target(id, settings, target, initial_apps, 0);
+    spawn_machine(machine, Input::Start { text }, engine, targets, None)
+}
+
+pub(super) fn spawn_machine(
+    mut machine: TaskMachine,
+    input: Input,
+    engine: Engine,
+    targets: Targets,
+    store: Option<Arc<AgentStore>>,
+) -> TaskHandle {
     let started_at = now();
-    let initial = machine.handle(Input::Start { text }, started_at);
-    let initial_view = initial
-        .iter()
-        .rev()
-        .find_map(|effect| match effect {
-            Effect::PublishView(view) => Some(view.clone()),
-            _ => None,
-        })
-        .unwrap_or_else(|| machine.view(started_at));
+    let initial = machine.handle(input, started_at);
+    let initial_view = machine.view(started_at);
     let (view_tx, view) = watch::channel(initial_view);
     let (cursor, _) = broadcast::channel(CURSOR_CAPACITY);
     let (finished_tx, finished) = watch::channel(false);
     let (control_tx, control_rx) = mpsc::unbounded_channel();
-    log::info!("agent task {id} started");
-    let runner = Runner::new(
-        id,
+    let mut runner = Runner::new(
+        store,
         machine,
         engine,
         targets,
@@ -247,9 +251,9 @@ pub(super) fn spawn_task(
         finished_tx,
         control_tx.clone(),
         control_rx,
-        started_at,
     );
-    let join = tokio::spawn(runner.run(initial));
+    runner.execute_effects(initial);
+    let join = tokio::spawn(runner.run());
     TaskHandle {
         control: control_tx,
         view,
@@ -260,7 +264,7 @@ pub(super) fn spawn_task(
 }
 
 struct Runner {
-    id: u64,
+    store: Option<Arc<AgentStore>>,
     machine: TaskMachine,
     engine: Engine,
     targets: Targets,
@@ -288,16 +292,12 @@ struct Runner {
     next_operation: u64,
     terminal: bool,
     cleanup_started: bool,
-    last_state: Option<(TaskState, Option<PauseReason>)>,
     last_cursor: Option<(f64, f64)>,
-    last_view: Option<TaskView>,
-    rounds: u64,
-    started_at: Instant,
 }
 
 impl Runner {
     fn new(
-        id: u64,
+        store: Option<Arc<AgentStore>>,
         machine: TaskMachine,
         engine: Engine,
         targets: Targets,
@@ -306,13 +306,12 @@ impl Runner {
         finished_tx: watch::Sender<bool>,
         _control_tx: mpsc::UnboundedSender<Control>,
         control_rx: mpsc::UnboundedReceiver<Control>,
-        started_at: Instant,
     ) -> Self {
         let (port_tx, port_rx) = mpsc::unbounded_channel();
         let (op_tx, op_rx) = mpsc::unbounded_channel();
         let (engine_tx, engine_rx) = mpsc::unbounded_channel();
         Self {
-            id,
+            store,
             machine,
             engine,
             targets,
@@ -340,11 +339,7 @@ impl Runner {
             next_operation: 1,
             terminal: false,
             cleanup_started: false,
-            last_state: None,
             last_cursor: None,
-            last_view: None,
-            rounds: 0,
-            started_at,
         }
     }
 }
@@ -409,8 +404,7 @@ fn combine_pictures(
 }
 
 impl Runner {
-    async fn run(mut self, initial: Vec<Effect>) {
-        self.execute_effects(initial);
+    async fn run(mut self) {
         loop {
             if self.finish_if_ready() {
                 break;
@@ -451,7 +445,7 @@ impl Runner {
                 }
             }
         }
-        self.finish();
+        let _ = self.finished_tx.send(true);
     }
 
     fn handle_control(&mut self, control: Control) {
@@ -460,6 +454,13 @@ impl Runner {
             Control::Pause => Input::Pause,
             Control::Resume => Input::Resume,
             Control::Stop => Input::Stop,
+            Control::Shutdown => {
+                // Release the lease without turning a restart into a user stop.
+                if !self.terminal {
+                    self.store = None;
+                }
+                Input::Stop
+            }
             Control::Presence(present) => Input::Presence(present),
         };
         self.handle_machine_input(input);
@@ -745,7 +746,6 @@ impl Runner {
     }
 
     fn start_turn(&mut self, epoch: u64, turn_number: u64, request: super::engine::TurnRequest) {
-        self.rounds += 1;
         let mut turn = self.engine.start(request);
         let tx = self.engine_tx.clone();
         let task = tokio::spawn(async move {
@@ -865,6 +865,11 @@ impl Runner {
                     focus,
                     action,
                 } => self.act(epoch, turn, command, frame, focus, action),
+                Effect::Save(record) => {
+                    if let Some(store) = &self.store {
+                        store.enqueue(record);
+                    }
+                }
                 Effect::PublishView(view) => self.publish_view(view),
                 Effect::PublishCursor { x, y, kind } => self.publish_cursor(x, y, kind),
             }
@@ -1035,24 +1040,10 @@ impl Runner {
         if view.state != TaskState::Running || view.activity.is_none() {
             self.pending_acquire = None;
         }
-        let state = (view.state, view.reason);
-        if self.last_state != Some(state) {
-            match (view.state, view.reason) {
-                (TaskState::Paused, Some(reason)) => {
-                    log::info!("agent task {} paused: {reason:?}", self.id)
-                }
-                (TaskState::Done, _) => log::info!("agent task {} done", self.id),
-                (TaskState::Stopped, _) => log::info!("agent task {} stopped", self.id),
-                (TaskState::Running, _) => log::info!("agent task {} running", self.id),
-                (TaskState::Paused, None) => log::info!("agent task {} paused", self.id),
-            }
-            self.last_state = Some(state);
-        }
         if matches!(view.state, TaskState::Done | TaskState::Stopped) {
             self.terminal = true;
             self.begin_cleanup();
         }
-        self.last_view = Some(view.clone());
         let _ = self.view_tx.send(view);
     }
 
@@ -1126,23 +1117,6 @@ impl Runner {
         }
         true
     }
-
-    fn finish(self) {
-        let usage = self.last_view.as_ref().map(|view| view.usage.clone());
-        let (input, cached, output) = usage.map_or((None, None, None), |usage| {
-            (usage.input, usage.cached_input, usage.output)
-        });
-        log::info!(
-            "agent task {} ended: rounds={} input_tokens={:?} cached_input_tokens={:?} output_tokens={:?} duration={:.3}s",
-            self.id,
-            self.rounds,
-            input,
-            cached,
-            output,
-            self.started_at.elapsed().as_secs_f64()
-        );
-        let _ = self.finished_tx.send(true);
-    }
 }
 
 #[cfg(test)]
@@ -1150,6 +1124,7 @@ pub(crate) mod tests {
     use super::{
         super::engine::{ApiKind, EngineConfig, EngineTimeouts},
         super::port::{AgentLease, EventHub, TestPortBackend},
+        super::task::PauseReason,
         *,
     };
     use crate::apps::{
@@ -1538,6 +1513,10 @@ pub(crate) mod tests {
         pub(crate) fn script(&self, index: usize) -> Arc<ScriptedPort> {
             Arc::clone(&self.scripts.lock().unwrap()[index])
         }
+
+        pub(crate) fn connect_count(&self) -> usize {
+            self.scripts.lock().unwrap().len()
+        }
     }
 
     pub(crate) fn factory_connector(
@@ -1576,7 +1555,7 @@ pub(crate) mod tests {
             .expect("timed out waiting for runner test condition")
     }
 
-    fn picture(frame: u64) -> Picture {
+    pub(crate) fn picture(frame: u64) -> Picture {
         Picture {
             jpeg: Arc::from(&[1, 2, 3][..]),
             frame,

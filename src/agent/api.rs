@@ -1,25 +1,108 @@
-use super::store::{parse_patch, AgentStore};
+use super::{store::parse_patch, task::TaskView};
 use crate::{apps::error::ApiError, web::shared::SharedState};
 use axum::{
     body::{Body, Bytes},
-    extract::State,
-    http::{header, StatusCode},
+    extract::{Path, State},
+    http::{header, HeaderMap, Method, StatusCode},
     response::{IntoResponse, Response},
 };
 use serde_json::Value;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
-pub async fn config_get(State(state): State<Arc<SharedState>>) -> Response {
-    let Some(store) = enabled_store(&state) else {
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, ApiError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|_| ApiError::from("Agent storage unavailable"))?
+}
+
+fn task_json(view: TaskView, detail: bool) -> Value {
+    let mut value = serde_json::json!({
+        "id": view.id,
+        "state": view.state,
+        "reason": view.reason,
+        "detail": view.detail,
+        "question": view.question,
+        "request": view.request,
+        "summary": view.summary,
+        "target": view.target.json(),
+        "started_at": view.started_at,
+        "ended_at": view.ended_at,
+        "step_count": view.step_count(),
+        "usage": view.usage,
+        "elapsed_running": view.elapsed_running,
+    });
+    if detail {
+        value["steps"] = serde_json::json!(view.steps);
+    }
+    value
+}
+
+pub async fn tasks(
+    State(state): State<Arc<SharedState>>,
+    path: Option<Path<String>>,
+    method: Method,
+    headers: HeaderMap,
+) -> Response {
+    if !state.config.agent.enabled || crate::remote::worker::is_worker() {
         return not_found();
-    };
-    match store {
-        Ok(store) => match store.settings() {
-            Ok(settings) => json_response(StatusCode::OK, settings.response_json()),
-            Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, ApiError::from(error)),
-        },
-        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, ApiError::from(error)),
+    }
+    if method == Method::DELETE && !crate::remote::gateway::same_origin(&headers) {
+        return (StatusCode::FORBIDDEN, "Invalid request origin").into_response();
+    }
+    let result = blocking(move || {
+        let unknown = || ApiError::new("task_not_found", "Unknown agent task");
+        let id = path
+            .map(|Path(id)| {
+                id.parse::<u64>()
+                    .ok()
+                    .filter(|id| *id <= i64::MAX as u64)
+                    .ok_or_else(unknown)
+            })
+            .transpose()?;
+        let service = state.agent_service()?;
+        if method == Method::DELETE {
+            if !service.delete_tasks(id)? {
+                return Err(unknown());
+            }
+            return Ok(serde_json::json!({"ok":true}));
+        }
+        let mut tasks = service.history(id)?;
+        if id.is_some() {
+            return tasks
+                .pop()
+                .map(|view| task_json(view, true))
+                .ok_or_else(unknown);
+        }
+        let tasks: Vec<_> = tasks
+            .into_iter()
+            .map(|view| task_json(view, false))
+            .collect();
+        Ok(serde_json::json!({"tasks":tasks}))
+    })
+    .await;
+    match result {
+        Ok(body) => json_response(StatusCode::OK, body),
+        Err(error) => {
+            let status = match error.code {
+                "task_not_found" => StatusCode::NOT_FOUND,
+                "task_running" => StatusCode::CONFLICT,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            error_response(status, error)
+        }
+    }
+}
+
+pub async fn config_get(State(state): State<Arc<SharedState>>) -> Response {
+    if !state.config.agent.enabled {
+        return not_found();
+    }
+    match blocking(move || Ok(state.agent_store()?.settings()?)).await {
+        Ok(settings) => json_response(StatusCode::OK, settings.response_json()),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error),
     }
 }
 
@@ -27,26 +110,23 @@ pub async fn config_put(
     State(state): State<Arc<SharedState>>,
     axum::Json(body): axum::Json<Value>,
 ) -> Response {
-    let Some(store) = enabled_store(&state) else {
+    if !state.config.agent.enabled {
         return not_found();
-    };
+    }
     let patch = match parse_patch(&body) {
         Ok(patch) => patch,
         Err(error) => return error_response(StatusCode::BAD_REQUEST, error),
     };
-    let store = match store {
-        Ok(store) => store,
-        Err(error) => {
-            return error_response(StatusCode::INTERNAL_SERVER_ERROR, ApiError::from(error));
+    let result = blocking(move || {
+        let settings = state.agent_store()?.save(&patch)?;
+        if let Ok(service) = state.agent_service() {
+            service.settings_changed(settings.settings.configured());
         }
-    };
-    match store.save(&patch) {
-        Ok(settings) => {
-            if let Ok(service) = state.agent_service() {
-                service.settings_changed();
-            }
-            json_response(StatusCode::OK, settings.response_json())
-        }
+        Ok(settings)
+    })
+    .await;
+    match result {
+        Ok(settings) => json_response(StatusCode::OK, settings.response_json()),
         Err(error) => {
             let status = if error.code == "key_required" || error.code.starts_with("agent_") {
                 StatusCode::BAD_REQUEST
@@ -59,9 +139,9 @@ pub async fn config_put(
 }
 
 pub async fn test_post(State(state): State<Arc<SharedState>>, body: Bytes) -> Response {
-    let Some(store) = enabled_store(&state) else {
+    if !state.config.agent.enabled {
         return not_found();
-    };
+    }
     let body = if body.is_empty() {
         Value::Object(serde_json::Map::new())
     } else {
@@ -79,13 +159,8 @@ pub async fn test_post(State(state): State<Arc<SharedState>>, body: Bytes) -> Re
         Ok(patch) => patch,
         Err(error) => return error_response(StatusCode::BAD_REQUEST, error),
     };
-    let store = match store {
-        Ok(store) => store,
-        Err(error) => {
-            return error_response(StatusCode::INTERNAL_SERVER_ERROR, ApiError::from(error));
-        }
-    };
-    let stored = match store.merged(&patch) {
+    let shared = Arc::clone(&state);
+    let stored = match blocking(move || shared.agent_store()?.merged(&patch)).await {
         Ok(stored) => stored,
         Err(error) => {
             let status = if error.code == "key_required" || error.code.starts_with("agent_") {
@@ -138,13 +213,6 @@ impl Drop for TestBodyGuard {
     fn drop(&mut self) {
         self.task.abort();
     }
-}
-
-fn enabled_store(state: &SharedState) -> Option<Result<Arc<AgentStore>, String>> {
-    if !state.config.agent.enabled {
-        return None;
-    }
-    Some(state.agent_store())
 }
 
 fn json_response(status: StatusCode, body: Value) -> Response {
