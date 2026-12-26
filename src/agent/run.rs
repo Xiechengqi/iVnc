@@ -1568,6 +1568,7 @@ pub(crate) mod tests {
                 focused_window_key: Some(uuid::Uuid::from_u128(10)),
                 window_count: 1,
                 text_focus: TextFocus::Text,
+                blank: false,
             },
         }
     }

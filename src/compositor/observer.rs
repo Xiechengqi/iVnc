@@ -78,6 +78,9 @@ pub struct SceneState {
     pub focused_window_key: Option<uuid::Uuid>,
     pub window_count: usize,
     pub text_focus: TextFocus,
+    /// The whole picture has one colour, as before an application first draws.
+    #[serde(default)]
+    pub blank: bool,
 }
 
 #[derive(Clone, Copy, Debug, Hash, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -131,6 +134,18 @@ struct Grid {
     width: u32,
     height: u32,
     cells: Vec<f32>,
+}
+
+impl Grid {
+    fn uniform(&self) -> bool {
+        let (low, high) = self
+            .cells
+            .iter()
+            .fold((f32::MAX, f32::MIN), |(low, high), cell| {
+                (low.min(*cell), high.max(*cell))
+            });
+        high - low < 1.0
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -828,7 +843,7 @@ impl Observer {
             pixels,
             width,
             height,
-            scene,
+            mut scene,
             at,
         } = input;
         let pixels = Arc::new(pixels);
@@ -856,6 +871,7 @@ impl Observer {
                 detector.last_change_share,
             )
         };
+        scene.blank = analysis.grid.uniform();
         let grid = Arc::new(analysis.grid);
         let snapshot = FrameSnapshot {
             frame: analysis.frame,
@@ -1000,6 +1016,7 @@ impl super::Compositor {
             focused_window_key,
             window_count,
             text_focus: self.text_input.focus_state(),
+            blank: false,
         }
     }
 }
@@ -1637,6 +1654,7 @@ mod tests {
             focused_window_key: Some(key),
             window_count: windows,
             text_focus: focus,
+            blank: false,
         };
         let width = 960usize;
         let height = 600usize;
@@ -1649,6 +1667,7 @@ mod tests {
             Instant::now(),
         );
         observer.wait_processed(1);
+        assert!(receiver.borrow().scene.blank);
 
         let mut changed = base;
         fill_rect(&mut changed, width, 100, 100, 10, 10, WHITE);

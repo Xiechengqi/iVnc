@@ -19,6 +19,7 @@ const ACQUIRE_RETRY: Duration = Duration::from_millis(100);
 const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 const APP_TIMEOUT: Duration = Duration::from_secs(100);
 const WINDOW_TIMEOUT: Duration = Duration::from_secs(15);
+const FIRST_DRAWING_TIMEOUT: Duration = Duration::from_secs(5);
 const PRESENCE_GRACE: Duration = Duration::from_secs(10);
 const WATCH_AFTER_INPUT: Duration = Duration::from_millis(120);
 const LARGE_CHANGE_SHARE: f32 = 0.3;
@@ -680,6 +681,7 @@ pub struct TaskMachine {
     latest_frame: u64,
     latest_focus: Option<uuid::Uuid>,
     latest_windows: usize,
+    latest_blank: bool,
     latest_changed_since_fetch: Option<NormalizedRect>,
     last_change_at: Option<Instant>,
     last_non_small_change_at: Option<Instant>,
@@ -761,6 +763,7 @@ impl TaskMachine {
             latest_frame: 0,
             latest_focus: None,
             latest_windows: 0,
+            latest_blank: false,
             latest_changed_since_fetch: None,
             last_change_at: None,
             last_non_small_change_at: None,
@@ -1421,8 +1424,9 @@ impl TaskMachine {
             self.latest_frame = success.picture.frame;
             self.latest_focus = success.picture.scene.focused_window_key;
             self.latest_windows = success.picture.scene.window_count;
+            self.latest_blank = success.picture.scene.blank;
         }
-        if success.picture.scene.window_count == 0
+        if (success.picture.scene.window_count == 0 || success.picture.scene.blank)
             && self.window_deadline.is_some_and(|deadline| now < deadline)
         {
             preflight.stage = PreflightStage::WindowWait;
@@ -1999,6 +2003,7 @@ impl TaskMachine {
         self.latest_frame = update.frame;
         self.latest_focus = update.scene.focused_window_key;
         self.latest_windows = update.scene.window_count;
+        self.latest_blank = update.scene.blank;
         self.latest_changed_since_fetch = update.changed_since_fetch;
 
         let mut new_change = None;
@@ -2148,7 +2153,12 @@ impl TaskMachine {
             return;
         };
         if preflight.stage == PreflightStage::WindowWait {
-            if self.latest_windows > 0
+            if self.latest_windows > 0 && self.latest_blank {
+                // An application may stay empty on purpose.
+                let limit = now + FIRST_DRAWING_TIMEOUT;
+                self.window_deadline = self.window_deadline.map(|deadline| deadline.min(limit));
+            }
+            if (self.latest_windows > 0 && !self.latest_blank)
                 || self.window_deadline.is_none_or(|deadline| now >= deadline)
             {
                 preflight.stage = PreflightStage::Fetch;
@@ -2492,6 +2502,7 @@ impl TaskMachine {
             self.latest_frame = 0;
             self.latest_focus = None;
             self.latest_windows = 0;
+            self.latest_blank = false;
             self.latest_changed_since_fetch = None;
             self.last_change_at = None;
             self.last_non_small_change_at = None;
@@ -3531,6 +3542,7 @@ mod tests {
             focused_window_key: Some(uuid::Uuid::from_u128(10)),
             window_count: 1,
             text_focus: TextFocus::None,
+            blank: false,
         }
     }
 
@@ -4154,6 +4166,53 @@ mod tests {
             );
             h.text(2, "done\n");
             assert_eq!(h.machine.state, TaskState::Done);
+        }
+    }
+
+    #[test]
+    fn start_waits_for_the_first_drawing_but_not_for_an_app_that_stays_empty() {
+        for draws in [true, false] {
+            let mut h = Harness::apps();
+            h.start_task();
+            h.text(1, "start Editor\n");
+            h.ended(1, 5, 1);
+            let epoch = h.machine.run_epoch;
+            h.input(connected(epoch, "Editor", true));
+            let epoch = h.machine.run_epoch;
+            h.input(Input::Acquire {
+                epoch,
+                result: AcquireInput::Acquired { lease: LEASE },
+            });
+            let mut undrawn = picture(1);
+            undrawn.scene.blank = true;
+            let fetch = Input::Fetch {
+                epoch,
+                round: 2,
+                result: Ok(FetchSuccess {
+                    picture: undrawn,
+                    zoom: None,
+                }),
+            };
+            assert!(!has_start_turn(&h.input(fetch.clone()), 2));
+            h.tick(1_000);
+            let mut still_blank = scene();
+            still_blank.blank = true;
+            assert!(!h
+                .change_with_scene(2, h.now, 1.0, still_blank)
+                .iter()
+                .any(|effect| matches!(effect, Effect::Fetch { .. })));
+            if draws {
+                let effects = h.change(3, h.now, false, 1.0);
+                assert!(matches!(effects[0], Effect::Fetch { round: 2, .. }));
+                assert!(has_start_turn(&h.start_round(2, 3), 2));
+            } else {
+                assert!(h.tick(3_999).is_empty());
+                let effects = h.tick(1);
+                assert!(matches!(effects[0], Effect::Fetch { round: 2, .. }));
+                let effects = h.input(fetch);
+                assert!(has_start_turn(&effects, 2));
+                assert!(!request_text(&effects).contains("has not opened a window"));
+            }
         }
     }
 

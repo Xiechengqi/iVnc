@@ -393,6 +393,7 @@ mod tests {
                 focused_window_key: None,
                 window_count: 2,
                 text_focus: TextFocus::Text,
+                blank: false,
             },
         }
     }

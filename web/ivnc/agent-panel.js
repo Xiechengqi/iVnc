@@ -50,7 +50,7 @@ const STRINGS = {
         pause: 'Pause', resume: 'Resume', stop: 'Stop', view: 'View', desktop: 'Desktop',
         operate: name => `Operate: ${name}`, addInstruction: 'Add instructions:', answer: 'Answer:',
         inputPlaceholder: 'Describe what AI should do…', sayPlaceholder: 'Add instructions or a correction…', answerPlaceholder: 'Enter an answer; sending continues the task…',
-        connecting: 'Connection lost; reconnecting…', connected: 'Connected', stepCount: n => `${n} steps`, stepsTitle: 'Steps',
+        connecting: 'Connection lost; reconnecting…', connected: 'Connected', stepCount: n => `${n} ${n === 1 ? 'step' : 'steps'}`, stepsTitle: 'Steps',
         tokens: (input, cached, output) => `Tokens: input ${input} · cached ${cached} · output ${output}`,
         timingTitle: 'Last round timing', noSteps: 'No completed steps yet.', requestTitle: 'Original instruction',
         taskRunning: 'Task is running', taskPaused: 'Task paused', taskDone: 'Task done', taskStopped: 'Task stopped',
