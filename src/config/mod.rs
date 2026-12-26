@@ -81,6 +81,10 @@ pub struct Config {
     #[serde(default)]
     pub terminal: TerminalConfig,
 
+    /// AI operation configuration
+    #[serde(default)]
+    pub agent: AgentConfig,
+
     /// Browser toolbar and local management feature gates
     #[serde(default)]
     pub ui_features: UiFeaturesConfig,
@@ -452,6 +456,21 @@ impl Default for TerminalConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentConfig {
+    /// Enable browser-controlled AI operation and its management API.
+    #[serde(default = "default_agent_enabled")]
+    pub enabled: bool,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_agent_enabled(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UiFeaturesConfig {
     /// Show and allow the browser terminal.
     #[serde(default = "default_ui_feature_enabled")]
@@ -657,6 +676,9 @@ port = 9000
         assert_eq!(cfg.server.pidfile, crate::paths::default_pidfile());
         assert!(cfg.terminal.enabled);
         assert_eq!(cfg.terminal.shell, "/bin/bash");
+        assert!(cfg.agent.enabled);
+        let cfg: Config = toml::from_str("[agent]\nenabled = false").unwrap();
+        assert!(!cfg.agent.enabled);
     }
 
     #[test]
@@ -682,6 +704,7 @@ port = 9000
         assert_eq!(cfg.display.height, 1080);
         assert_eq!(cfg.display.refresh_rate, 60);
         assert_eq!(cfg.http.host, "0.0.0.0");
+        assert!(cfg.agent.enabled);
     }
 
     #[test]
@@ -813,6 +836,10 @@ fn default_terminal_term() -> String {
 }
 
 fn default_ui_feature_enabled() -> bool {
+    true
+}
+
+fn default_agent_enabled() -> bool {
     true
 }
 

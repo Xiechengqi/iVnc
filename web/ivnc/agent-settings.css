@@ -1,0 +1,28 @@
+.agent-settings { font-size: 14px; }
+.agent-settings-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; min-height: 44px; }
+.agent-settings-row > label { flex: 0 1 200px; }
+.agent-settings-row > input, .agent-settings-row > select, .agent-settings-key { flex: 1 1 280px; min-width: 0; }
+.agent-settings-key { display: flex; gap: 8px; }
+.agent-settings-key input { flex: 1; min-width: 0; }
+.access-card :is(.agent-settings-row input, .agent-settings-row select) { min-height: 44px; padding: 8px 12px; border: 1px solid #cbd5df; border-radius: 6px; background: #fff; color: #253244; font: inherit; }
+.access-card .agent-settings-instructions { min-height: 88px; font: inherit; }
+.agent-settings-more > summary { min-height: 44px; line-height: 44px; color: #075fa8; cursor: pointer; }
+.agent-settings-more > * + * { margin-top: 14px; }
+.agent-settings-more > label { display: block; }
+@media (max-width: 760px) { .agent-settings-row > label { flex-basis: 100%; } }
+.access-card .agent-settings-warning { color: #9a5b00; font-size: 13px; }
+.agent-settings-buttons { display: flex; flex-wrap: wrap; gap: 8px; }
+.agent-settings button { min-height: 44px; padding: 8px 16px; border: 1px solid #cbd5df; border-radius: 6px; background: #fff; color: #253244; font: inherit; cursor: pointer; }
+.agent-settings button:hover:enabled { background: #f1f5f9; }
+.agent-settings .agent-settings-save { border-color: #0984e3; background: #0984e3; color: #fff; }
+.agent-settings .agent-settings-save:hover:enabled { background: #0872c3; }
+#agent-settings-message { min-height: 20px; color: #636e72; font-size: 13px; overflow-wrap: anywhere; }
+#agent-settings-message.error { color: #b52b2b; }
+#agent-settings-message.success { color: #087f5b; }
+.agent-settings-test { display: flex; flex-direction: column; gap: 10px; padding-top: 14px; border-top: 1px solid #dfe6e9; font-size: 13px; }
+.agent-settings-test ol { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 8px; }
+.agent-settings-test li { display: flex; gap: 8px; overflow-wrap: anywhere; }
+.agent-settings-test li > span:last-child { min-width: 0; }
+.agent-settings-mark { flex: 0 0 1.2em; text-align: center; font-weight: 700; color: #b52b2b; }
+.agent-settings-mark.ok { color: #087f5b; }
+.agent-settings-mark.warning { color: #9a5b00; }

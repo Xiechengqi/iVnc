@@ -103,6 +103,10 @@ cwd = "/root"
 # TERM value passed to the shell
 term = "xterm-256color"
 
+[agent]
+# Enable browser-controlled AI operation
+enabled = true
+
 # ============================================================================
 # WebRTC Configuration (str0m Sans-I/O)
 # ============================================================================

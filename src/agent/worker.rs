@@ -1003,6 +1003,7 @@ fn handle_server_text(inner: &Arc<ClientInner>, text: &str) -> Result<(), String
             scene,
             last_change_age_ms,
             last_change_small,
+            last_change_share,
             changed_since_fetch,
         } => {
             let now = std::time::Instant::now();
@@ -1018,6 +1019,7 @@ fn handle_server_text(inner: &Arc<ClientInner>, text: &str) -> Result<(), String
                     scene,
                     last_change_at,
                     last_change_small,
+                    last_change_share,
                     changed_since_fetch,
                 },
             ));
@@ -1493,7 +1495,7 @@ mod tests {
         }
 
         async fn connect(&self) -> (WorkerPort, AgentEvents) {
-            connect_inner(self.endpoint(), None, Duration::from_millis(200))
+            connect_inner(self.endpoint(), None, Duration::from_secs(5))
                 .await
                 .unwrap()
         }

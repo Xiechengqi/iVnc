@@ -55,6 +55,7 @@ Click the four-square icon in the bottom toolbar, select **2–4 running apps**,
 | Copy text or images | Copy and paste text between your device and the app. A trusted HTTPS connection lets you copy images directly when the browser grants permission. Over LAN HTTP, use the browser’s **Copy image** action on the preview. [Clipboard](docs/CLIPBOARD.md) |
 | Upload a file | Use the toolbar’s upload button to send a local file to the active app. In an individual app view, files arrive in the app’s `Downloads` directory. [App file transfers](docs/REMOTE_APPS.md#多个连接) |
 | Use your microphone and camera | Enable each device separately. A persistent indicator shows the receiver and offers a stop button. Capture can follow explicit local app switches. Preview, remote target changes, hidden pages and revocation stop sharing. [Media uplink](docs/MEDIA_UPLINK.md) |
+| Let a model operate an app | Enter an endpoint for a model that can read pictures in **Settings → AI operation**, click the AI button in the toolbar and describe the task. The model works from the live picture of the current app. Click or press a key to take over. [AI operation](docs/AI_OPERATION.md) |
 | Open a shell | **Terminal** in the toolbar opens a shell in the environment running iVnc. Move, resize, or pin the window and select text to copy it. [Web terminal](docs/TERMINAL.md) |
 
 ## Deployment and development

@@ -66,6 +66,8 @@ pub(crate) enum ServerMessage {
         scene: SceneState,
         last_change_age_ms: Option<u64>,
         last_change_small: bool,
+        #[serde(default)]
+        last_change_share: f32,
         changed_since_fetch: Option<NormalizedRect>,
     },
     Preempted {
@@ -96,6 +98,7 @@ impl ServerMessage {
                 .last_change_at
                 .map(|at| at.elapsed().as_millis().min(u64::MAX as u128) as u64),
             last_change_small: update.last_change_small,
+            last_change_share: update.last_change_share,
             changed_since_fetch: update.changed_since_fetch,
         }
     }
@@ -152,4 +155,30 @@ pub(crate) fn decode_picture(bytes: &[u8]) -> Result<(PictureHeader, Arc<[u8]>),
 
 pub(crate) fn text<T: Serialize>(message: &T) -> Result<String, String> {
     serde_json::to_string(message).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compositor::observer::ObserverUpdate;
+
+    #[test]
+    fn changed_message_carries_share_and_defaults_for_older_peers() {
+        let update = ObserverUpdate {
+            last_change_share: 0.25,
+            ..ObserverUpdate::default()
+        };
+        let text = text(&ServerMessage::changed(&update)).unwrap();
+        assert!(text.contains("\"last_change_share\":0.25"));
+
+        let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        value.as_object_mut().unwrap().remove("last_change_share");
+        let message: ServerMessage = serde_json::from_value(value).unwrap();
+        match message {
+            ServerMessage::Changed {
+                last_change_share, ..
+            } => assert_eq!(last_change_share, 0.0),
+            _ => panic!("wrong message"),
+        }
+    }
 }

@@ -238,7 +238,7 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
         if (document.hidden || !document.hasFocus() || multiApp.isEditing() || document.querySelector('.toolbar-app-menu:not([hidden])')
             || document.documentElement.hasAttribute('data-ivnc-modal-blocked')) return;
         const target = document.activeElement;
-        if (target?.closest?.('.web-terminal-modal, .clipboard-assist, .pwd-overlay, .update-overlay, .toolbar-rename')) return;
+        if (target?.closest?.('.web-terminal-modal, .clipboard-assist, .pwd-overlay, .update-overlay, .toolbar-rename, .agent-panel')) return;
         s.frame?.contentWindow?.focus();
     }
 
@@ -594,6 +594,16 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 	};
 	window.addEventListener('pageshow', resumePage);
 
+	function agentCursor(id, message) {
+		const s = streams.get(id);
+		if (!s?.frame) return null;
+		const single = s.id === activeId;
+		const visible = single || (inPreview(s) && ready(s) && !document.hidden && !s.withdrawn);
+		if (!visible || s.frame.hidden) return false;
+		post(s, { type: 'ivnc-agent-cursor', ...message });
+		return true;
+	}
+
 	const active = () => (activeId && streams.get(activeId)) || null;
 	return {
 		destroy() {
@@ -621,6 +631,11 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
             if (!disposed) for (const s of streams.values()) sendImeMode(s, focus);
         },
 		activeId: () => activeId,
+		focusActive() {
+			const s = active();
+			if (s && ready(s) && s.state !== 'ended' && !s.withdrawn) focusFrame(s);
+		},
+		agentCursor,
 		// Keeps a muted, non-interactive view playing for a toolbar hover
 		// preview. Unsupported single-view sources are never opened.
 		peek(id) {

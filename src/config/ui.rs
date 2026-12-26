@@ -58,6 +58,7 @@ pub struct UiFeatures {
     pub terminal: bool,
     pub proxy: bool,
     pub console: bool,
+    pub agent: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -145,6 +146,7 @@ impl UiConfig {
                 terminal: config.terminal.enabled && config.ui_features.terminal_enabled,
                 proxy: config.ui_features.proxy_enabled,
                 console: config.ui_features.console_enabled,
+                agent: config.agent.enabled,
             },
         }
     }
@@ -323,4 +325,17 @@ fn parse_range_u32(raw: &str) -> Option<(u32, u32, bool)> {
 
     let value = raw.trim().parse::<u32>().ok()?;
     Some((value, value, false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_feature_flag_follows_the_agent_config() {
+        let mut config = Config::default();
+        assert!(UiConfig::from_env(&config).features.agent);
+        config.agent.enabled = false;
+        assert!(!UiConfig::from_env(&config).features.agent);
+    }
 }

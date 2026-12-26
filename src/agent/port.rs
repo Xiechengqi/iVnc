@@ -46,6 +46,33 @@ impl fmt::Display for AgentError {
 
 impl std::error::Error for AgentError {}
 
+#[cfg(test)]
+pub trait TestPortBackend: Send + Sync + 'static {
+    fn acquire<'a>(
+        &'a self,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<AcquireOutcome, AgentError>> + Send + 'a>,
+    >;
+    fn renew<'a>(
+        &'a self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), AgentError>> + Send + 'a>>;
+    fn release<'a>(
+        &'a self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), AgentError>> + Send + 'a>>;
+    fn act<'a>(
+        &'a self,
+        command: u64,
+        frame: u64,
+        focus: Option<uuid::Uuid>,
+        action: AgentAction,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), AgentError>> + Send + 'a>>;
+    fn fetch<'a>(
+        &'a self,
+        max_side: u32,
+        region: Option<NormalizedRect>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Picture, AgentError>> + Send + 'a>>;
+}
+
 pub enum AcquireOutcome {
     Acquired(AgentLease),
     Busy,
@@ -230,6 +257,8 @@ impl Drop for AgentLease {
 }
 
 pub enum AgentPort {
+    #[cfg(test)]
+    Test(Arc<dyn TestPortBackend>),
     Local(crate::agent::local::LocalPort),
     Worker(crate::agent::worker::WorkerPort),
 }
@@ -252,6 +281,8 @@ impl AgentPort {
 
     pub async fn acquire(&self) -> Result<AcquireOutcome, AgentError> {
         match self {
+            #[cfg(test)]
+            Self::Test(port) => port.acquire().await,
             Self::Local(port) => port.acquire().await,
             Self::Worker(port) => port.acquire().await,
         }
@@ -259,6 +290,8 @@ impl AgentPort {
 
     pub async fn renew(&self) -> Result<(), AgentError> {
         match self {
+            #[cfg(test)]
+            Self::Test(port) => port.renew().await,
             Self::Local(port) => port.renew().await,
             Self::Worker(port) => port.renew().await,
         }
@@ -266,6 +299,8 @@ impl AgentPort {
 
     pub async fn release(&self) -> Result<(), AgentError> {
         match self {
+            #[cfg(test)]
+            Self::Test(port) => port.release().await,
             Self::Local(port) => port.release().await,
             Self::Worker(port) => port.release().await,
         }
@@ -279,6 +314,8 @@ impl AgentPort {
         action: AgentAction,
     ) -> Result<(), AgentError> {
         match self {
+            #[cfg(test)]
+            Self::Test(port) => port.act(command, frame, focus, action).await,
             Self::Local(port) => port.act(command, frame, focus, action).await,
             Self::Worker(port) => port.act(command, frame, focus, action).await,
         }
@@ -290,6 +327,8 @@ impl AgentPort {
         region: Option<NormalizedRect>,
     ) -> Result<Picture, AgentError> {
         match self {
+            #[cfg(test)]
+            Self::Test(port) => port.fetch(max_side, region).await,
             Self::Local(port) => port.fetch(max_side, region).await,
             Self::Worker(port) => port.fetch(max_side, region).await,
         }
@@ -370,6 +409,7 @@ mod tests {
             scene: SceneState::default(),
             last_change_at: Some(Instant::now()),
             last_change_small: false,
+            last_change_share: 0.5,
             changed_since_fetch: None,
         };
         hub.emit(AgentPortEvent::Changed(update(1)));

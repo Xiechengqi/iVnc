@@ -165,6 +165,7 @@ pub fn command(app: &ManagedApp) -> Result<Command, crate::apps::error::ApiError
     config.input.enable_commands = false;
     config.input.upload_dir = home.join("Downloads").to_string_lossy().into();
     config.terminal.enabled = false;
+    config.agent.enabled = false;
     config.ui_features.terminal_enabled = false;
     config.ui_features.console_enabled = false;
     config.ui_features.proxy_enabled = false;

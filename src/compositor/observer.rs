@@ -102,10 +102,11 @@ pub struct ObserverUpdate {
     pub scene: SceneState,
     pub last_change_at: Option<Instant>,
     pub last_change_small: bool,
+    pub last_change_share: f32,
     pub changed_since_fetch: Option<NormalizedRect>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Picture {
     pub jpeg: Arc<[u8]>,
     pub frame: u64,
@@ -208,6 +209,7 @@ struct ChangeDetector {
     noise: Vec<NoiseState>,
     last_change_at: Option<Instant>,
     last_change_small: bool,
+    last_change_share: f32,
 }
 
 impl ChangeDetector {
@@ -221,6 +223,7 @@ impl ChangeDetector {
             noise: vec![NoiseState::default(); GRID_CELLS],
             last_change_at: None,
             last_change_small: false,
+            last_change_share: 0.0,
         }
     }
 
@@ -270,9 +273,11 @@ impl ChangeDetector {
             changed_cells = GRID_CELLS;
             self.last_change_at = Some(at);
             self.last_change_small = false;
+            self.last_change_share = 1.0;
         } else if changed_cells > 0 {
             self.last_change_at = Some(at);
             self.last_change_small = changed_cells <= 2;
+            self.last_change_share = changed_cells as f32 / GRID_CELLS as f32;
         }
 
         if new_frame {
@@ -838,10 +843,18 @@ impl Observer {
         if reference.is_none() {
             *self.reference_grid.lock().unwrap() = Some(analysis.grid.clone());
         }
-        let (last_change_at, last_change_small) = if analysis.changed_cells > 0 {
-            (Some(at), analysis.changed_cells <= 2)
+        let (last_change_at, last_change_small, last_change_share) = if analysis.changed_cells > 0 {
+            (
+                Some(at),
+                analysis.changed_cells <= 2,
+                analysis.changed_cells as f32 / GRID_CELLS as f32,
+            )
         } else {
-            (detector.last_change_at, detector.last_change_small)
+            (
+                detector.last_change_at,
+                detector.last_change_small,
+                detector.last_change_share,
+            )
         };
         let grid = Arc::new(analysis.grid);
         let snapshot = FrameSnapshot {
@@ -859,6 +872,7 @@ impl Observer {
             scene: snapshot.scene.clone(),
             last_change_at,
             last_change_small,
+            last_change_share,
             changed_since_fetch: analysis.changed_since_fetch,
         };
         let old = self.latest.write().unwrap().replace(snapshot);
@@ -1700,5 +1714,29 @@ mod tests {
         assert!(restarted_frame > first_frame);
         drop(guard);
         observer.wait_worker_stopped();
+    }
+
+    #[test]
+    fn change_share_is_full_for_full_changes_and_cell_based_otherwise() {
+        let width = 960;
+        let height = 600;
+        let base = solid_frame(width, height, BLACK);
+        let mut detector = ChangeDetector::new(1);
+        let t0 = Instant::now();
+        analyze(&mut detector, &base, width, height, t0, None);
+        assert_eq!(detector.last_change_share, 1.0);
+
+        let mut one_cell = base.clone();
+        fill_rect(&mut one_cell, width, 0, 0, 10, 10, WHITE);
+        let analysis = analyze(
+            &mut detector,
+            &one_cell,
+            width,
+            height,
+            t0 + Duration::from_millis(20),
+            None,
+        );
+        assert_eq!(analysis.changed_cells, 1);
+        assert_eq!(detector.last_change_share, 1.0 / GRID_CELLS as f32);
     }
 }

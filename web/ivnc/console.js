@@ -6,6 +6,7 @@ import { enhanceSelect } from './select-control.js';
 import { createChromePreset } from './chrome-preset.js';
 import { createSettingsActions } from './settings-actions.js';
 import { createAdvancedSettings } from './advanced-settings.js';
+import { createAgentSettings } from './agent-settings.js';
 
 const API = '/api/apps';
 let launchContext = null, launchInfo = null;
@@ -21,6 +22,7 @@ let modalSaved = false;    // the open dialog has saved at least once
 const dialogs = createConsoleDialogs();
 createSettingsActions(document.getElementById('settings-actions'), dialogs);
 const advancedSettings = createAdvancedSettings(document.getElementById('advanced-settings'));
+const agentSettings = createAgentSettings(document.getElementById('agent-settings'));
 const pendingAppWrites = new Map();
 let appDialog = null, appTypeControl = null, launchModeControl = null, sandboxControl = null;
 let lastDataHash = '';
@@ -56,6 +58,8 @@ const I18N = {
         navOverview: 'Overview',
         navApps: 'Apps',
         navSettings: 'Connection',
+        navAgent: 'AI operation',
+        sectionAgentDesc: 'Let a model operate an application by looking at its picture.',
         navAdvanced: 'Advanced',
         sectionAdvancedDesc: 'Manage passwordless sign-in by client IP.',
         sectionOverviewDesc: 'Current iVnc status and quick checks.',
@@ -294,6 +298,8 @@ const I18N = {
         navOverview: '概览',
         navApps: '应用',
         navSettings: '连接质量',
+        navAgent: 'AI 操作',
+        sectionAgentDesc: '让模型看着画面操作应用。',
         navAdvanced: '高级',
         sectionAdvancedDesc: '按客户端来源 IP 配置免密登录。',
         sectionOverviewDesc: '当前 iVnc 运行状态和快捷入口。',
@@ -591,6 +597,7 @@ function applyTranslations() {
     setText('nav-overview', 'navOverview');
     setText('nav-apps', 'navApps');
     setText('nav-settings', 'navSettings');
+    setText('nav-agent', 'navAgent');
     setText('nav-advanced', 'navAdvanced');
     setText('overview-meta-auto', 'metaAutoRefresh');
 
@@ -781,12 +788,14 @@ function updateSectionHeader() {
         overview: 'navOverview',
         apps: 'navApps',
         settings: 'navSettings',
+        agent: 'navAgent',
         advanced: 'navAdvanced'
     };
     const descMap = {
         overview: 'sectionOverviewDesc',
         apps: 'sectionAppsDesc',
         settings: 'sectionSettingsDesc',
+        agent: 'sectionAgentDesc',
         advanced: 'sectionAdvancedDesc'
     };
     setTextById('section-title', t(titleMap[activeSection]));
@@ -795,6 +804,7 @@ function updateSectionHeader() {
 
 function switchSection(section) {
     if (section !== 'settings') clearTimeout(displayPollTimer);
+    if (section !== 'agent') agentSettings.leave();
     activeSection = section;
     document.body.dataset.section = section;
     document.querySelectorAll('.nav-item').forEach(btn => {
@@ -814,6 +824,7 @@ async function loadSection(section = activeSection) {
     if (section === 'overview') await loadOverview();
     if (section === 'apps') await load();
     if (section === 'settings') await loadSettings();
+    if (section === 'agent') await agentSettings.load();
     if (section === 'advanced') await advancedSettings.load();
 }
 
@@ -2461,6 +2472,9 @@ document.addEventListener('DOMContentLoaded', () => {
         console.error('[console] applyTranslations failed:', e);
     }
     window.__ivncOpenToolbarAppAction = openToolbarAppAction;
+    window.__ivncOpenSettingsSection = switchSection;
+    // The tab exists only while AI operation is enabled on the server.
+    agentSettings.load().then(available => { document.getElementById('nav-agent').hidden = !available; });
     window.addEventListener('ivnc-console-show', () => loadSection());
     loadSection();
     setInterval(() => {

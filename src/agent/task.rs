@@ -1,0 +1,4394 @@
+use super::{
+    command::{to_agent_action, Command, CoordinateSpace, Line, LineParser},
+    context::{InvalidLine as ContextInvalidLine, RoundRecord, RoundResult, TaskContext},
+    engine::{EngineError, EngineErrorKind, EngineEvent, TurnTiming, Usage},
+    port::AgentPortEvent,
+};
+use crate::compositor::{
+    agent_seat::{ActionResult, AgentAction, LeaseEndReason},
+    observer::{NormalizedRect, Picture},
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
+
+// Until the lease is held, a person's Escape still goes to the application.
+const ACQUIRE_RETRY: Duration = Duration::from_millis(100);
+const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
+const PRESENCE_GRACE: Duration = Duration::from_secs(10);
+const WATCH_AFTER_INPUT: Duration = Duration::from_millis(120);
+const LARGE_CHANGE_SHARE: f32 = 0.3;
+const SETTLE_QUIET: Duration = Duration::from_millis(80);
+const SETTLE_NO_CHANGE: Duration = Duration::from_millis(400);
+const SETTLE_MAX: Duration = Duration::from_millis(600);
+const STALE_SETTLE_MAX: Duration = Duration::from_millis(300);
+const CHANGE_RESTART_QUIET: Duration = Duration::from_millis(80);
+const CHANGE_RESTART_MAX: Duration = Duration::from_millis(600);
+const USAGE_DRAIN: Duration = Duration::from_secs(5);
+const VIEW_STEPS: usize = 200;
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskState {
+    Running,
+    Paused,
+    Done,
+    Stopped,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PauseReason {
+    Takeover,
+    User,
+    Disconnected,
+    Question,
+    Limit,
+    Stuck,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskMode {
+    Careful,
+    Balanced,
+    Fast,
+}
+
+impl TaskMode {
+    pub fn command_limit(self) -> usize {
+        match self {
+            Self::Careful => 1,
+            Self::Balanced => 6,
+            Self::Fast => 12,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct TaskSettings {
+    pub max_side: u32,
+    pub coordinate_space: CoordinateSpace,
+    pub mode: TaskMode,
+    pub custom_instructions: Option<String>,
+    pub effort: Option<String>,
+    pub step_limit: usize,
+    pub running_limit: Duration,
+}
+
+impl Default for TaskSettings {
+    fn default() -> Self {
+        Self {
+            max_side: 1280,
+            coordinate_space: CoordinateSpace::Normalized,
+            mode: TaskMode::Balanced,
+            custom_instructions: None,
+            effort: None,
+            step_limit: 100,
+            running_limit: Duration::from_secs(30 * 60),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityKind {
+    Acquire,
+    Fetch,
+    Model,
+    Command,
+    Wait,
+    Settle,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ActivityView {
+    pub kind: ActivityKind,
+    pub label: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StepResult {
+    Ok,
+    Rejected(String),
+    Stale,
+    Preempted { partial: bool },
+    Unknown,
+    Skipped,
+    Interrupted,
+    Completed,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct StepView {
+    pub number: u64,
+    pub kind: String,
+    pub text: String,
+    pub result: StepResult,
+    pub time_offset: f64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct RoundTimingView {
+    pub picture_ready: Option<f64>,
+    pub request_sent: Option<f64>,
+    pub response_headers: Option<f64>,
+    pub first_text: Option<f64>,
+    pub first_command_complete: Option<f64>,
+    pub first_command_result: Option<f64>,
+    pub next_change: Option<f64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct TaskView {
+    pub id: u64,
+    pub revision: u64,
+    pub state: TaskState,
+    pub reason: Option<PauseReason>,
+    pub detail: Option<String>,
+    pub request: String,
+    pub question: Option<String>,
+    pub summary: Option<String>,
+    pub activity: Option<ActivityView>,
+    pub steps: Vec<StepView>,
+    pub usage: Usage,
+    pub elapsed_running: f64,
+    pub last_round: RoundTimingView,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CursorKind {
+    Moving,
+    Click,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AcquireInput {
+    Acquired { lease: u64 },
+    Busy,
+    Failed(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct FetchSuccess {
+    pub picture: Picture,
+    pub zoom: Option<Picture>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Input {
+    Start {
+        text: String,
+    },
+    Say {
+        text: String,
+    },
+    Pause,
+    Resume,
+    Stop,
+    Presence(bool),
+    Port(AgentPortEvent),
+    Acquire {
+        epoch: u64,
+        result: AcquireInput,
+    },
+    Fetch {
+        epoch: u64,
+        round: u64,
+        result: Result<FetchSuccess, String>,
+    },
+    ActSend {
+        epoch: u64,
+        turn: u64,
+        command: u64,
+        result: Result<(), String>,
+    },
+    Engine {
+        epoch: u64,
+        turn: u64,
+        event: EngineEvent,
+        timing: TurnTiming,
+    },
+    Tick,
+}
+
+#[derive(Clone, Debug)]
+pub enum Effect {
+    Acquire {
+        epoch: u64,
+    },
+    Release {
+        lease: u64,
+    },
+    Fetch {
+        epoch: u64,
+        round: u64,
+        max_side: u32,
+        zoom: Option<NormalizedRect>,
+    },
+    StartTurn {
+        epoch: u64,
+        turn: u64,
+        request: super::engine::TurnRequest,
+    },
+    CancelTurn {
+        epoch: u64,
+        turn: u64,
+    },
+    Act {
+        epoch: u64,
+        turn: u64,
+        command: u64,
+        frame: u64,
+        focus: Option<uuid::Uuid>,
+        action: AgentAction,
+    },
+    PublishView(TaskView),
+    PublishCursor {
+        x: f64,
+        y: f64,
+        kind: CursorKind,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct RoundSeed {
+    logical: u64,
+    notices: Vec<String>,
+    zoom: Option<NormalizedRect>,
+    change_restart_used: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreflightStage {
+    Acquire,
+    AcquireWait,
+    Fetch,
+}
+
+#[derive(Clone, Debug)]
+struct Preflight {
+    seed: RoundSeed,
+    stage: PreflightStage,
+    acquire_started: Instant,
+    next_acquire: Instant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Idle,
+    Preflight,
+    Round,
+    Settling,
+    ChangeSettling,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CommandOutcome {
+    Ok,
+    Rejected(String),
+    Stale,
+    Preempted { partial: bool },
+    Unknown,
+    Skipped,
+    Interrupted,
+}
+
+impl CommandOutcome {
+    fn from_action(result: &ActionResult) -> Self {
+        match result {
+            ActionResult::Ok => Self::Ok,
+            ActionResult::Rejected(reason) => Self::Rejected(reason.clone()),
+            ActionResult::Stale => Self::Stale,
+            ActionResult::Preempted { partial } => Self::Preempted { partial: *partial },
+            ActionResult::Unknown => Self::Unknown,
+        }
+    }
+
+    fn text(&self) -> String {
+        match self {
+            Self::Ok => "ok".into(),
+            Self::Rejected(reason) => format!("rejected: {reason}"),
+            Self::Stale => "stale".into(),
+            Self::Preempted { partial } => {
+                if *partial {
+                    "preempted after partial input".into()
+                } else {
+                    "preempted".into()
+                }
+            }
+            Self::Unknown => "unknown".into(),
+            Self::Skipped => "skipped".into(),
+            Self::Interrupted => "interrupted".into(),
+        }
+    }
+
+    fn step_result(&self) -> StepResult {
+        match self {
+            Self::Ok => StepResult::Ok,
+            Self::Rejected(reason) => StepResult::Rejected(reason.clone()),
+            Self::Stale => StepResult::Stale,
+            Self::Preempted { partial } => StepResult::Preempted { partial: *partial },
+            Self::Unknown => StepResult::Unknown,
+            Self::Skipped => StepResult::Skipped,
+            Self::Interrupted => StepResult::Interrupted,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CommandRecord {
+    sequence: u64,
+    command: Command,
+    outcome: CommandOutcome,
+    started_at: Instant,
+    result_at: Instant,
+}
+
+#[derive(Clone, Debug)]
+struct QueuedInput {
+    sequence: u64,
+    command: Command,
+}
+
+#[derive(Clone, Debug)]
+enum QueuedItem {
+    Input(QueuedInput),
+    Wait {
+        sequence: u64,
+        ms: u64,
+    },
+    Look,
+    Zoom {
+        rect: NormalizedRect,
+        source: String,
+    },
+    Ask {
+        text: String,
+    },
+    Done {
+        text: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct ActiveCommand {
+    sequence: u64,
+    id: u64,
+    command: Command,
+    started_at: Instant,
+    baseline_focus: Option<uuid::Uuid>,
+    baseline_windows: usize,
+    focus_changed: bool,
+    windows_changed: bool,
+    largest_share: f32,
+}
+
+#[derive(Clone, Debug)]
+struct WatchState {
+    until: Instant,
+    baseline_focus: Option<uuid::Uuid>,
+    baseline_windows: usize,
+    focus_changed: bool,
+    windows_changed: bool,
+    largest_share: f32,
+}
+
+impl WatchState {
+    fn triggered(&self) -> bool {
+        self.focus_changed || self.windows_changed || self.largest_share >= LARGE_CHANGE_SHARE
+    }
+}
+
+#[derive(Clone, Debug)]
+struct WaitState {
+    sequence: u64,
+    ms: u64,
+    began: Instant,
+    deadline: Instant,
+    saw_non_small: bool,
+    last_change: Option<Instant>,
+}
+
+struct Round {
+    seed: RoundSeed,
+    logical: u64,
+    turn: u64,
+    epoch: u64,
+    picture: Picture,
+    parser: LineParser,
+    quiet_at_picture: bool,
+    change_restart_used: bool,
+    text_started: bool,
+    text_done: bool,
+    turn_cancelled: bool,
+    engine_terminal: bool,
+    engine_failure: Option<EngineError>,
+    assistant_lines: Vec<String>,
+    invalid: Vec<ContextInvalidLine>,
+    valid_commands: usize,
+    input_lines_seen: usize,
+    input_started: usize,
+    items: VecDeque<QueuedItem>,
+    records: Vec<CommandRecord>,
+    active: Option<ActiveCommand>,
+    watch: Option<WatchState>,
+    wait: Option<WaitState>,
+    ignore_rest: bool,
+    batch_notice: Option<String>,
+    zoom_next: Option<NormalizedRect>,
+    done_check_pending: bool,
+    say_pending: bool,
+    say_texts: Vec<String>,
+    next_sequence: u64,
+    largest_share_since_picture: f32,
+}
+
+impl Round {
+    fn text_over(&self) -> bool {
+        self.text_done || self.turn_cancelled || self.engine_terminal
+    }
+
+    fn input_records(&self) -> impl Iterator<Item = &CommandRecord> {
+        self.records
+            .iter()
+            .filter(|record| input_command(&record.command))
+    }
+
+    fn attempted_input(&self) -> usize {
+        self.input_records()
+            .filter(|record| !matches!(record.outcome, CommandOutcome::Skipped))
+            .count()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct TimingInstants {
+    picture_ready: Option<Instant>,
+    request_sent: Option<Instant>,
+    response_headers: Option<Instant>,
+    first_text: Option<Instant>,
+    first_command_complete: Option<Instant>,
+    first_command_result: Option<Instant>,
+    next_change: Option<Instant>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct CommandSignature {
+    kind: &'static str,
+    points: Vec<(i64, i64)>,
+    text: Option<String>,
+    keys: Option<Vec<u32>>,
+    scroll: Option<(String, i64)>,
+}
+
+#[derive(Default)]
+struct Repetition {
+    signature: Option<CommandSignature>,
+    count: usize,
+    warned: bool,
+}
+
+struct UsageDrain {
+    epoch: u64,
+    turn: u64,
+    since: Instant,
+}
+
+pub struct TaskMachine {
+    id: u64,
+    settings: TaskSettings,
+    context: TaskContext,
+    state: TaskState,
+    reason: Option<PauseReason>,
+    detail: Option<String>,
+    question: Option<String>,
+    summary: Option<String>,
+    request_text: String,
+    started: bool,
+    run_epoch: u64,
+    phase: Phase,
+    preflight: Option<Preflight>,
+    round: Option<Round>,
+    settle_since: Option<Instant>,
+    change_seed: Option<RoundSeed>,
+    pending_seed: Option<RoundSeed>,
+    lease: Option<u64>,
+    released_leases: Vec<u64>,
+    presence: bool,
+    absent_since: Option<Instant>,
+    next_round: u64,
+    next_turn: u64,
+    next_command: u64,
+    usage: Usage,
+    usage_drains: Vec<UsageDrain>,
+    steps: Vec<StepView>,
+    step_views_total: u64,
+    steps_in_quota: usize,
+    started_at: Option<Instant>,
+    running_since: Option<Instant>,
+    running_total: Duration,
+    limit_running_total: Duration,
+    no_valid_rounds: usize,
+    repetition: Repetition,
+    effort_override: Option<String>,
+    engine_failures: usize,
+    lease_losses: usize,
+    done_check_used: bool,
+    latest_frame: u64,
+    latest_focus: Option<uuid::Uuid>,
+    latest_windows: usize,
+    latest_changed_since_fetch: Option<NormalizedRect>,
+    last_change_at: Option<Instant>,
+    last_non_small_change_at: Option<Instant>,
+    last_change_share: f32,
+    timing: TimingInstants,
+    last_timing: TimingInstants,
+    revision: u64,
+    dirty: bool,
+}
+
+impl TaskMachine {
+    pub fn new(id: u64, settings: TaskSettings) -> Self {
+        let context = TaskContext::new(
+            settings.coordinate_space,
+            settings.mode.command_limit(),
+            settings.custom_instructions.as_deref(),
+        );
+        Self {
+            id,
+            settings,
+            context,
+            state: TaskState::Running,
+            reason: None,
+            detail: None,
+            question: None,
+            summary: None,
+            request_text: String::new(),
+            started: false,
+            run_epoch: 1,
+            phase: Phase::Idle,
+            preflight: None,
+            round: None,
+            settle_since: None,
+            change_seed: None,
+            pending_seed: None,
+            lease: None,
+            released_leases: Vec::new(),
+            presence: true,
+            absent_since: None,
+            next_round: 1,
+            next_turn: 1,
+            next_command: 1,
+            usage: Usage::default(),
+            usage_drains: Vec::new(),
+            steps: Vec::new(),
+            step_views_total: 0,
+            steps_in_quota: 0,
+            started_at: None,
+            running_since: None,
+            running_total: Duration::ZERO,
+            limit_running_total: Duration::ZERO,
+            no_valid_rounds: 0,
+            repetition: Repetition::default(),
+            effort_override: None,
+            engine_failures: 0,
+            lease_losses: 0,
+            done_check_used: false,
+            latest_frame: 0,
+            latest_focus: None,
+            latest_windows: 0,
+            latest_changed_since_fetch: None,
+            last_change_at: None,
+            last_non_small_change_at: None,
+            last_change_share: 0.0,
+            timing: TimingInstants::default(),
+            last_timing: TimingInstants::default(),
+            revision: 0,
+            dirty: false,
+        }
+    }
+
+    pub fn handle(&mut self, input: Input, now: Instant) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        self.handle_input(input, now, &mut effects);
+        self.service(now, &mut effects);
+        if self.dirty {
+            self.dirty = false;
+            self.revision += 1;
+            let view = self.view(now);
+            effects.push(Effect::PublishView(view));
+        }
+        effects
+    }
+
+    pub fn next_deadline(&self) -> Option<Instant> {
+        if !self.started || terminal(self.state) {
+            return self
+                .usage_drains
+                .iter()
+                .map(|drain| drain.since + USAGE_DRAIN)
+                .min();
+        }
+        let mut deadlines = Vec::new();
+        if self.phase == Phase::Preflight {
+            if let Some(preflight) = &self.preflight {
+                if preflight.stage == PreflightStage::AcquireWait {
+                    deadlines.push(preflight.next_acquire);
+                }
+            }
+        }
+        if let Some(absent) = self.absent_since {
+            deadlines.push(absent + PRESENCE_GRACE);
+        }
+        if let Some(round) = &self.round {
+            if let Some(watch) = &round.watch {
+                deadlines.push(watch.until);
+            }
+            if let Some(wait) = &round.wait {
+                deadlines.push(wait.deadline);
+                if wait.saw_non_small {
+                    if let Some(last) = wait.last_change {
+                        deadlines.push(last + SETTLE_QUIET);
+                    }
+                }
+            }
+        }
+        if self.phase == Phase::Settling {
+            if let Some(since) = self.settle_since {
+                deadlines.push(self.settle_deadline(since));
+            }
+        }
+        if self.phase == Phase::ChangeSettling {
+            if let Some(seed_since) = self.change_seed_since() {
+                let quiet_start = self
+                    .last_change_at
+                    .filter(|last| *last >= seed_since)
+                    .unwrap_or(seed_since);
+                deadlines.push(
+                    (quiet_start + CHANGE_RESTART_QUIET).min(seed_since + CHANGE_RESTART_MAX),
+                );
+            }
+        }
+        deadlines.extend(
+            self.usage_drains
+                .iter()
+                .map(|drain| drain.since + USAGE_DRAIN),
+        );
+        if self.state == TaskState::Running {
+            if let Some(deadline) = self.running_limit_deadline() {
+                deadlines.push(deadline);
+            }
+        }
+        deadlines.into_iter().min()
+    }
+
+    pub fn view(&self, now: Instant) -> TaskView {
+        TaskView {
+            id: self.id,
+            revision: self.revision,
+            state: self.state,
+            reason: self.reason,
+            detail: self.detail.clone(),
+            request: self.request_text.clone(),
+            question: self.question.clone(),
+            summary: self.summary.clone(),
+            activity: self.activity(),
+            steps: self.steps.clone(),
+            usage: self.usage.clone(),
+            elapsed_running: self.running_elapsed(now).as_secs_f64(),
+            last_round: self.timing_view(),
+        }
+    }
+
+    fn handle_input(&mut self, input: Input, now: Instant, effects: &mut Vec<Effect>) {
+        if let Input::Engine {
+            turn,
+            event: EngineEvent::Ended { usage },
+            ..
+        } = &input
+        {
+            if self.drain_usage(turn, usage) {
+                self.touch();
+                return;
+            }
+        }
+        if let Input::Engine {
+            turn,
+            event: EngineEvent::Failed(_),
+            ..
+        } = &input
+        {
+            if self.finish_usage_drain(turn) {
+                self.touch();
+                return;
+            }
+        }
+        if terminal(self.state) {
+            self.release_orphaned_acquire(&input, effects);
+            return;
+        }
+        match input {
+            Input::Start { text } => self.start(text, now, effects),
+            Input::Say { text } => self.say(text, now, effects),
+            Input::Pause => {
+                if self.started && self.state == TaskState::Running {
+                    self.pause(PauseReason::User, "paused by the user".into(), now, effects);
+                }
+            }
+            Input::Resume => self.resume(now, effects),
+            Input::Stop => self.stop(now, effects),
+            Input::Presence(present) => self.presence(present, now, effects),
+            Input::Port(event) => self.port_event(event, now, effects),
+            Input::Acquire { epoch, result } => self.acquire_result(epoch, result, now, effects),
+            Input::Fetch {
+                epoch,
+                round,
+                result,
+            } => self.fetch_result(epoch, round, result, now, effects),
+            Input::ActSend {
+                epoch,
+                turn,
+                command,
+                result,
+            } => self.act_send_result(epoch, turn, command, result, now, effects),
+            Input::Engine {
+                epoch,
+                turn,
+                event,
+                timing,
+            } => self.engine_event(epoch, turn, event, timing, now, effects),
+            Input::Tick => {}
+        }
+    }
+
+    fn start(&mut self, text: String, now: Instant, effects: &mut Vec<Effect>) {
+        if self.started {
+            return;
+        }
+        self.started = true;
+        self.request_text = text.clone();
+        self.context.add_user_text(&text);
+        self.started_at = Some(now);
+        self.running_since = Some(now);
+        self.touch();
+        let seed = self.fresh_seed(Vec::new());
+        self.begin_seed(seed, now, effects);
+    }
+
+    fn say(&mut self, text: String, now: Instant, effects: &mut Vec<Effect>) {
+        if !self.started {
+            return;
+        }
+        if self.state == TaskState::Paused {
+            self.context.add_user_text(&text);
+            self.touch();
+            self.resume(now, effects);
+            return;
+        }
+        if self.state != TaskState::Running {
+            return;
+        }
+        match self.phase {
+            Phase::Round => {
+                let should_restart = {
+                    let Some(round) = self.round.as_mut() else {
+                        return;
+                    };
+                    round.say_pending = true;
+                    round.say_texts.push(text.clone());
+                    round.ignore_rest = true;
+                    skip_queued(round, now);
+                    cancel_turn_effect(round, effects);
+                    round.active.is_none()
+                };
+                if should_restart {
+                    self.close_interrupted_round(now, effects);
+                    let seed = self.fresh_seed(Vec::new());
+                    self.begin_seed(seed, now, effects);
+                }
+            }
+            Phase::Settling => {
+                if let Some(round) = self.round.as_mut() {
+                    round.say_texts.push(text.clone());
+                } else {
+                    self.context.add_user_text(&text);
+                }
+                self.close_interrupted_round(now, effects);
+                let seed = self.fresh_seed(Vec::new());
+                self.begin_seed(seed, now, effects);
+            }
+            Phase::Preflight | Phase::ChangeSettling => {
+                // The picture has not been submitted yet; the same acquire,
+                // fetch, or change restart can serve the correction because it
+                // is taken afterwards.
+                self.context.add_user_text(&text);
+                self.touch();
+            }
+            Phase::Idle => {
+                self.context.add_user_text(&text);
+                self.touch();
+                let seed = self.fresh_seed(Vec::new());
+                self.begin_seed(seed, now, effects);
+            }
+        }
+    }
+
+    fn pause(
+        &mut self,
+        reason: PauseReason,
+        detail: String,
+        now: Instant,
+        effects: &mut Vec<Effect>,
+    ) {
+        if terminal(self.state) || self.state == TaskState::Paused {
+            return;
+        }
+        self.cancel_current_turn(effects);
+        self.abandon_work(now, effects);
+        self.release_lease(effects);
+        self.run_epoch += 1;
+        self.state = TaskState::Paused;
+        self.reason = Some(reason);
+        self.detail = Some(detail.clone());
+        if reason == PauseReason::Question {
+            self.question = Some(detail);
+        }
+        self.stop_running_clock(now);
+        self.phase = Phase::Idle;
+        self.touch();
+    }
+
+    fn resume(&mut self, now: Instant, effects: &mut Vec<Effect>) {
+        if self.state != TaskState::Paused {
+            return;
+        }
+        if self.reason == Some(PauseReason::Limit) {
+            self.steps_in_quota = 0;
+            self.limit_running_total = Duration::ZERO;
+        }
+        self.run_epoch += 1;
+        self.state = TaskState::Running;
+        self.reason = None;
+        self.detail = None;
+        self.question = None;
+        self.running_since = Some(now);
+        self.touch();
+        let seed = self.fresh_seed(vec![
+            "The person may have changed the screen while the task was paused; use this new picture."
+                .into(),
+        ]);
+        self.begin_seed(seed, now, effects);
+    }
+
+    fn stop(&mut self, now: Instant, effects: &mut Vec<Effect>) {
+        if terminal(self.state) {
+            return;
+        }
+        self.cancel_current_turn(effects);
+        self.abandon_work(now, effects);
+        self.release_lease(effects);
+        self.run_epoch += 1;
+        self.state = TaskState::Stopped;
+        self.reason = None;
+        self.detail = None;
+        self.question = None;
+        self.stop_running_clock(now);
+        self.phase = Phase::Idle;
+        self.touch();
+    }
+
+    fn finish_done(&mut self, summary: Option<String>, now: Instant, effects: &mut Vec<Effect>) {
+        self.abandon_work(now, effects);
+        self.release_lease(effects);
+        self.state = TaskState::Done;
+        self.summary = Some(summary.unwrap_or_else(|| "Task completed".into()));
+        self.reason = None;
+        self.detail = None;
+        self.question = None;
+        self.stop_running_clock(now);
+        self.phase = Phase::Idle;
+        self.touch();
+    }
+
+    fn presence(&mut self, present: bool, now: Instant, effects: &mut Vec<Effect>) {
+        if !self.started || self.presence == present {
+            return;
+        }
+        self.presence = present;
+        if present {
+            self.absent_since = None;
+            if self.phase == Phase::Idle {
+                if let Some(seed) = self.pending_seed.take() {
+                    self.begin_seed(seed, now, effects);
+                }
+            }
+        } else {
+            self.absent_since = Some(now);
+            if self.phase == Phase::Preflight {
+                if let Some(preflight) = self.preflight.take() {
+                    self.pending_seed = Some(preflight.seed);
+                }
+                self.phase = Phase::Idle;
+            } else if self.phase == Phase::ChangeSettling {
+                if let Some(seed) = self.change_seed.take() {
+                    self.pending_seed = Some(seed);
+                }
+                self.phase = Phase::Idle;
+            }
+        }
+        self.touch();
+    }
+
+    fn fresh_seed(&mut self, notices: Vec<String>) -> RoundSeed {
+        let logical = self.next_round;
+        self.next_round += 1;
+        RoundSeed {
+            logical,
+            notices,
+            zoom: None,
+            change_restart_used: false,
+        }
+    }
+
+    fn continued_seed(
+        &mut self,
+        round: &Round,
+        extra_notices: Vec<String>,
+        same_logical_round: bool,
+    ) -> RoundSeed {
+        let logical = if same_logical_round {
+            round.logical
+        } else {
+            let logical = self.next_round;
+            self.next_round += 1;
+            logical
+        };
+        let mut notices = round.seed.notices.clone();
+        notices.extend(extra_notices);
+        RoundSeed {
+            logical,
+            notices,
+            zoom: round.zoom_next.or(round.seed.zoom),
+            change_restart_used: round.change_restart_used,
+        }
+    }
+
+    fn begin_seed(&mut self, seed: RoundSeed, now: Instant, effects: &mut Vec<Effect>) {
+        if self.state != TaskState::Running {
+            return;
+        }
+        if !self.presence {
+            self.pending_seed = Some(seed);
+            return;
+        }
+        let stage = if self.lease.is_some() {
+            PreflightStage::Fetch
+        } else {
+            effects.push(Effect::Acquire {
+                epoch: self.run_epoch,
+            });
+            PreflightStage::Acquire
+        };
+        self.preflight = Some(Preflight {
+            seed,
+            stage,
+            acquire_started: now,
+            next_acquire: now,
+        });
+        self.phase = Phase::Preflight;
+        if self
+            .preflight
+            .as_ref()
+            .is_some_and(|preflight| preflight.stage == PreflightStage::Fetch)
+        {
+            self.emit_fetch(effects);
+        }
+        self.touch();
+    }
+
+    fn emit_fetch(&mut self, effects: &mut Vec<Effect>) {
+        let Some(preflight) = &self.preflight else {
+            return;
+        };
+        effects.push(Effect::Fetch {
+            epoch: self.run_epoch,
+            round: preflight.seed.logical,
+            max_side: self.settings.max_side,
+            zoom: preflight.seed.zoom,
+        });
+    }
+
+    fn acquire_result(
+        &mut self,
+        epoch: u64,
+        result: AcquireInput,
+        now: Instant,
+        effects: &mut Vec<Effect>,
+    ) {
+        if epoch != self.run_epoch
+            || self.phase != Phase::Preflight
+            || self
+                .preflight
+                .as_ref()
+                .is_none_or(|preflight| preflight.stage == PreflightStage::Fetch)
+        {
+            if let AcquireInput::Acquired { lease } = result {
+                effects.push(Effect::Release { lease });
+            }
+            return;
+        }
+        match result {
+            AcquireInput::Acquired { lease } => {
+                self.lease = Some(lease);
+                if let Some(preflight) = self.preflight.as_mut() {
+                    preflight.stage = PreflightStage::Fetch;
+                }
+                self.emit_fetch(effects);
+                self.touch();
+            }
+            AcquireInput::Busy => {
+                let Some(preflight) = self.preflight.as_mut() else {
+                    return;
+                };
+                if now.saturating_duration_since(preflight.acquire_started) >= ACQUIRE_TIMEOUT {
+                    self.pause(
+                        PauseReason::Error,
+                        "the desktop input stayed busy for 5 seconds".into(),
+                        now,
+                        effects,
+                    );
+                } else {
+                    preflight.stage = PreflightStage::AcquireWait;
+                    preflight.next_acquire = now + ACQUIRE_RETRY;
+                }
+            }
+            AcquireInput::Failed(error) => {
+                self.pause(PauseReason::Error, error, now, effects);
+            }
+        }
+    }
+
+    fn release_orphaned_acquire(&mut self, input: &Input, effects: &mut Vec<Effect>) {
+        if let Input::Acquire {
+            result: AcquireInput::Acquired { lease },
+            ..
+        } = input
+        {
+            effects.push(Effect::Release { lease: *lease });
+        }
+    }
+
+    fn fetch_result(
+        &mut self,
+        epoch: u64,
+        round_id: u64,
+        result: Result<FetchSuccess, String>,
+        now: Instant,
+        effects: &mut Vec<Effect>,
+    ) {
+        let valid = epoch == self.run_epoch
+            && self.phase == Phase::Preflight
+            && self
+                .preflight
+                .as_ref()
+                .is_some_and(|preflight| preflight.seed.logical == round_id);
+        if !valid {
+            return;
+        }
+        let Some(preflight) = self.preflight.take() else {
+            return;
+        };
+        self.phase = Phase::Idle;
+        let success = match result {
+            Ok(success) => success,
+            Err(error) => {
+                self.pause(PauseReason::Error, error, now, effects);
+                return;
+            }
+        };
+        if !self.presence {
+            self.pending_seed = Some(preflight.seed);
+            return;
+        }
+        if self.latest_frame < success.picture.frame {
+            self.latest_frame = success.picture.frame;
+            self.latest_focus = success.picture.scene.focused_window_key;
+            self.latest_windows = success.picture.scene.window_count;
+        }
+        let turn = self.next_turn;
+        self.next_turn += 1;
+        let quiet_at_picture = self
+            .last_change_at
+            .is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_millis(300));
+        self.timing = TimingInstants {
+            picture_ready: Some(now),
+            ..TimingInstants::default()
+        };
+        let prompt = super::context::RoundPrompt {
+            picture: &success.picture,
+            zoom: success.zoom.as_ref(),
+            elapsed: self.running_elapsed(now),
+            changed_since_fetch: self.latest_changed_since_fetch,
+            notices: &preflight.seed.notices,
+            effort: self.effort_override.clone(),
+        };
+        let request = self.context.build_request(prompt);
+        self.latest_changed_since_fetch = None;
+        effects.push(Effect::StartTurn {
+            epoch: self.run_epoch,
+            turn,
+            request,
+        });
+        self.round = Some(Round {
+            seed: preflight.seed.clone(),
+            logical: round_id,
+            turn,
+            epoch: self.run_epoch,
+            picture: success.picture,
+            parser: LineParser::default(),
+            quiet_at_picture,
+            change_restart_used: preflight.seed.change_restart_used,
+            text_started: false,
+            text_done: false,
+            turn_cancelled: false,
+            engine_terminal: false,
+            engine_failure: None,
+            assistant_lines: Vec::new(),
+            invalid: Vec::new(),
+            valid_commands: 0,
+            input_lines_seen: 0,
+            input_started: 0,
+            items: VecDeque::new(),
+            records: Vec::new(),
+            active: None,
+            watch: None,
+            wait: None,
+            ignore_rest: false,
+            batch_notice: None,
+            zoom_next: None,
+            done_check_pending: false,
+            say_pending: false,
+            say_texts: Vec::new(),
+            next_sequence: 1,
+            largest_share_since_picture: 0.0,
+        });
+        self.phase = Phase::Round;
+        self.touch();
+    }
+
+    fn port_event(&mut self, event: AgentPortEvent, now: Instant, effects: &mut Vec<Effect>) {
+        match event {
+            AgentPortEvent::Changed(update) => self.changed(update, now, effects),
+            AgentPortEvent::Result { command, result } => {
+                self.action_result(command, result, now, effects)
+            }
+            AgentPortEvent::Preempted { lease, .. } => {
+                if self.lease == Some(lease) {
+                    self.pause(
+                        PauseReason::Takeover,
+                        "the person took control".into(),
+                        now,
+                        effects,
+                    );
+                }
+            }
+            AgentPortEvent::StopRequested => self.stop(now, effects),
+            AgentPortEvent::LeaseEnded { lease, reason } => {
+                self.lease_ended(lease, reason, now, effects)
+            }
+            AgentPortEvent::Cursor { .. } => {}
+            AgentPortEvent::Closed => {
+                if self.state == TaskState::Running {
+                    self.pause(
+                        PauseReason::Error,
+                        "the application was closed".into(),
+                        now,
+                        effects,
+                    );
+                }
+            }
+        }
+    }
+
+    fn lease_ended(
+        &mut self,
+        lease: u64,
+        reason: LeaseEndReason,
+        now: Instant,
+        effects: &mut Vec<Effect>,
+    ) {
+        if self.released_leases.contains(&lease) {
+            return;
+        }
+        if self.lease != Some(lease) {
+            return;
+        }
+        self.lease = None;
+        match reason {
+            LeaseEndReason::Closed => self.pause(
+                PauseReason::Error,
+                "the application was closed".into(),
+                now,
+                effects,
+            ),
+            // Nobody here asked for this release, so it is a loss like the others.
+            LeaseEndReason::Released | LeaseEndReason::Expired | LeaseEndReason::Resized => {
+                if self.state != TaskState::Running {
+                    return;
+                }
+                self.lease_losses += 1;
+                self.cancel_current_turn(effects);
+                self.abandon_work(now, effects);
+                if self.lease_losses >= 3 {
+                    self.pause(
+                        PauseReason::Error,
+                        "the input lease ended repeatedly".into(),
+                        now,
+                        effects,
+                    );
+                    return;
+                }
+                let detail = match reason {
+                    LeaseEndReason::Resized => {
+                        "The desktop size changed; continuing with a new picture."
+                    }
+                    _ => "The input lease ended; continuing with a new picture.",
+                };
+                let seed = self.fresh_seed(vec![detail.into()]);
+                self.begin_seed(seed, now, effects);
+            }
+        }
+    }
+
+    fn release_lease(&mut self, effects: &mut Vec<Effect>) {
+        if let Some(lease) = self.lease.take() {
+            self.released_leases.push(lease);
+            if self.released_leases.len() > 8 {
+                self.released_leases.remove(0);
+            }
+            effects.push(Effect::Release { lease });
+        }
+    }
+
+    fn act_send_result(
+        &mut self,
+        epoch: u64,
+        turn: u64,
+        command: u64,
+        result: Result<(), String>,
+        now: Instant,
+        effects: &mut Vec<Effect>,
+    ) {
+        if result.is_ok() || epoch != self.run_epoch {
+            return;
+        }
+        let matches = self
+            .round
+            .as_ref()
+            .is_some_and(|round| round.turn == turn && round.epoch == epoch);
+        if matches {
+            self.action_result(command, ActionResult::Unknown, now, effects);
+        }
+    }
+
+    fn action_result(
+        &mut self,
+        command_id: u64,
+        result: ActionResult,
+        now: Instant,
+        effects: &mut Vec<Effect>,
+    ) {
+        if self.phase != Phase::Round {
+            return;
+        }
+        let Some(active) = ({
+            let round = self.round.as_mut();
+            match round {
+                Some(round)
+                    if round
+                        .active
+                        .as_ref()
+                        .is_some_and(|active| active.id == command_id) =>
+                {
+                    round.active.take()
+                }
+                _ => None,
+            }
+        }) else {
+            return;
+        };
+        let outcome = CommandOutcome::from_action(&result);
+        let command = active.command.clone();
+        let sequence = active.sequence;
+        let needs_watch = matches!(
+            command,
+            Command::Click { .. } | Command::Drag { .. } | Command::Key { .. }
+        ) && outcome == CommandOutcome::Ok;
+        let mut post: Option<(PauseReason, String)> = None;
+        if let Some(round) = self.round.as_mut() {
+            round.records.push(CommandRecord {
+                sequence,
+                command: command.clone(),
+                outcome: outcome.clone(),
+                started_at: active.started_at,
+                result_at: now,
+            });
+            if self.timing.first_command_result.is_none() {
+                self.timing.first_command_result = Some(now);
+            }
+            match &outcome {
+                CommandOutcome::Ok => {
+                    if needs_watch {
+                        let watch = WatchState {
+                            until: now + WATCH_AFTER_INPUT,
+                            baseline_focus: active.baseline_focus,
+                            baseline_windows: active.baseline_windows,
+                            focus_changed: active.focus_changed,
+                            windows_changed: active.windows_changed,
+                            largest_share: active.largest_share,
+                        };
+                        if watch.triggered() {
+                            end_batch(round, now,
+                                effects,
+                                "The screen changed significantly; later commands in the batch were skipped.",
+                            );
+                        } else {
+                            round.watch = Some(watch);
+                        }
+                    }
+                }
+                CommandOutcome::Rejected(reason) => {
+                    round.batch_notice = Some(rejection_sentence(reason));
+                    end_batch(
+                        round,
+                        now,
+                        effects,
+                        "The command was rejected; later commands in the batch were skipped.",
+                    );
+                }
+                CommandOutcome::Stale => {
+                    round.batch_notice = Some(
+                        "The target changed before the command ran; use the new picture.".into(),
+                    );
+                    end_batch(
+                        round,
+                        now,
+                        effects,
+                        "The command was stale; later commands in the batch were skipped.",
+                    );
+                }
+                CommandOutcome::Unknown => {
+                    post = Some((
+                        PauseReason::Error,
+                        "the command result is unknown; it was not repeated".into(),
+                    ));
+                }
+                CommandOutcome::Preempted { .. } => {
+                    post = Some((PauseReason::Takeover, "the person took control".into()));
+                }
+                CommandOutcome::Skipped | CommandOutcome::Interrupted => {}
+            }
+        }
+        self.note_command_step(&command, &outcome, now, effects);
+        if let Some((reason, detail)) = post {
+            if self.state == TaskState::Running {
+                self.pause(reason, detail, now, effects);
+            }
+        }
+    }
+
+    fn engine_event(
+        &mut self,
+        epoch: u64,
+        turn: u64,
+        event: EngineEvent,
+        timing: TurnTiming,
+        now: Instant,
+        effects: &mut Vec<Effect>,
+    ) {
+        let valid = self.phase == Phase::Round
+            && self
+                .round
+                .as_ref()
+                .is_some_and(|round| round.epoch == epoch && round.turn == turn);
+        if !valid {
+            return;
+        }
+        if self
+            .round
+            .as_ref()
+            .is_some_and(|round| round.engine_terminal)
+        {
+            return;
+        }
+        if round_is_cancelled(self.round.as_ref())
+            && !matches!(
+                event,
+                EngineEvent::TextDone { .. } | EngineEvent::Ended { .. } | EngineEvent::Failed(_)
+            )
+        {
+            return;
+        }
+        if timing.request_sent.is_some() && self.timing.request_sent.is_none() {
+            self.timing.request_sent = timing.request_sent;
+        }
+        if timing.response_headers.is_some() && self.timing.response_headers.is_none() {
+            self.timing.response_headers = timing.response_headers;
+        }
+        if timing.first_text.is_some() && self.timing.first_text.is_none() {
+            self.timing.first_text = timing.first_text;
+        }
+
+        match event {
+            EngineEvent::Retrying { .. } => {}
+            EngineEvent::Text(text) => {
+                if self.timing.first_text.is_none() && text.chars().any(|c| !c.is_whitespace()) {
+                    self.timing.first_text = Some(now);
+                }
+                let Some(mut round) = self.round.take() else {
+                    return;
+                };
+                if text.chars().any(|c| !c.is_whitespace()) {
+                    round.text_started = true;
+                }
+                let lines = round.parser.push(&text);
+                for line in lines {
+                    self.process_model_line(&mut round, line, now, effects);
+                }
+                let preview_idle = round.active.is_none() && round.items.is_empty();
+                if preview_idle {
+                    if let Some((x, y)) = round
+                        .parser
+                        .preview()
+                        .and_then(|point| self.normalized_point(point, &round.picture))
+                    {
+                        effects.push(Effect::PublishCursor {
+                            x,
+                            y,
+                            kind: CursorKind::Moving,
+                        });
+                    }
+                }
+                self.round = Some(round);
+            }
+            EngineEvent::TextDone { truncated } => {
+                let Some(mut round) = self.round.take() else {
+                    return;
+                };
+                if !round.turn_cancelled {
+                    if let Some(line) = round.parser.finish(truncated) {
+                        self.process_model_line(&mut round, line, now, effects);
+                    }
+                }
+                // Only the terminal event distinguishes a length limit from a failed stream.
+                round.text_done = !truncated || round.valid_commands > 0;
+                self.round = Some(round);
+            }
+            EngineEvent::Ended { usage } => {
+                if let Some(round) = self.round.as_mut() {
+                    round.engine_terminal = true;
+                }
+                add_usage(&mut self.usage, &usage);
+                self.touch();
+            }
+            EngineEvent::Failed(error) => {
+                let Some(round) = self.round.as_mut() else {
+                    return;
+                };
+                round.engine_terminal = true;
+                if !round.text_done {
+                    round.engine_failure = Some(error);
+                }
+            }
+        }
+    }
+
+    fn process_model_line(
+        &mut self,
+        round: &mut Round,
+        line: Line,
+        now: Instant,
+        effects: &mut Vec<Effect>,
+    ) {
+        if round.ignore_rest {
+            return;
+        }
+        let line = match line {
+            Line::Invalid { line, reason } => {
+                round.invalid.push(ContextInvalidLine { line, reason });
+                return;
+            }
+            Line::Command(command) => command,
+        };
+        round.valid_commands += 1;
+        if self.timing.first_command_complete.is_none() {
+            self.timing.first_command_complete = Some(now);
+        }
+        let sequence = round.next_sequence;
+        round.next_sequence += 1;
+        match line {
+            Command::Note { text } => {
+                self.context.add_note(&text);
+                round.assistant_lines.push(Command::Note { text }.source());
+            }
+            Command::Wait { ms } => round.items.push_back(QueuedItem::Wait { sequence, ms }),
+            Command::Look => {
+                round.text_done = true;
+                round.items.push_back(QueuedItem::Look);
+                round.ignore_rest = true;
+            }
+            Command::Zoom { x1, y1, x2, y2 } => {
+                match zoom_rect(
+                    (x1, y1, x2, y2),
+                    self.settings.coordinate_space,
+                    &round.picture,
+                ) {
+                    Ok(rect) => {
+                        round.text_done = true;
+                        round.items.push_back(QueuedItem::Zoom {
+                            rect,
+                            source: Command::Zoom { x1, y1, x2, y2 }.source(),
+                        });
+                        round.ignore_rest = true;
+                    }
+                    Err(reason) => round.invalid.push(ContextInvalidLine {
+                        line: Command::Zoom { x1, y1, x2, y2 }.source(),
+                        reason,
+                    }),
+                }
+            }
+            Command::Ask { text } => {
+                round.text_done = true;
+                round.items.push_back(QueuedItem::Ask { text });
+                round.ignore_rest = true;
+            }
+            Command::Done { text } => {
+                round.text_done = true;
+                round.items.push_back(QueuedItem::Done { text });
+                round.ignore_rest = true;
+            }
+            command if input_command(&command) => {
+                round.input_lines_seen += 1;
+                if round.input_lines_seen > self.settings.mode.command_limit() {
+                    round.records.push(CommandRecord {
+                        sequence,
+                        command,
+                        outcome: CommandOutcome::Skipped,
+                        started_at: now,
+                        result_at: now,
+                    });
+                    round.batch_notice = Some(format!(
+                        "The batch reached the {} command limit; continue from the new picture.",
+                        self.settings.mode.command_limit()
+                    ));
+                    round.ignore_rest = true;
+                    cancel_turn_effect(round, effects);
+                } else {
+                    round
+                        .items
+                        .push_back(QueuedItem::Input(QueuedInput { sequence, command }));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn drain_usage(&mut self, turn: &u64, usage: &Usage) -> bool {
+        let Some(index) = self
+            .usage_drains
+            .iter()
+            .position(|drain| drain.turn == *turn)
+        else {
+            return false;
+        };
+        self.usage_drains.remove(index);
+        add_usage(&mut self.usage, usage);
+        true
+    }
+
+    fn finish_usage_drain(&mut self, turn: &u64) -> bool {
+        let before = self.usage_drains.len();
+        self.usage_drains.retain(|drain| drain.turn != *turn);
+        before != self.usage_drains.len()
+    }
+
+    fn changed(
+        &mut self,
+        update: crate::compositor::observer::ObserverUpdate,
+        now: Instant,
+        effects: &mut Vec<Effect>,
+    ) {
+        self.latest_frame = update.frame;
+        self.latest_focus = update.scene.focused_window_key;
+        self.latest_windows = update.scene.window_count;
+        self.latest_changed_since_fetch = update.changed_since_fetch;
+
+        let mut new_change = None;
+        if let Some(at) = update.last_change_at {
+            let is_new = self.last_change_at.is_none_or(|last| at > last);
+            if is_new {
+                self.last_change_at = Some(at);
+                self.last_change_share = update.last_change_share;
+                if !update.last_change_small {
+                    self.last_non_small_change_at = Some(at);
+                }
+                new_change = Some((at, update.last_change_small, update.last_change_share));
+            }
+        }
+
+        if let Some(round) = self.round.as_mut() {
+            if let Some(active) = round.active.as_mut() {
+                if update.scene.focused_window_key != active.baseline_focus {
+                    active.focus_changed = true;
+                }
+                if update.scene.window_count != active.baseline_windows {
+                    active.windows_changed = true;
+                }
+                if let Some((at, _, share)) = new_change {
+                    if at >= active.started_at {
+                        active.largest_share = active.largest_share.max(share);
+                    }
+                }
+            }
+            if let Some(watch) = round.watch.as_mut() {
+                if update.scene.focused_window_key != watch.baseline_focus {
+                    watch.focus_changed = true;
+                }
+                if update.scene.window_count != watch.baseline_windows {
+                    watch.windows_changed = true;
+                }
+                if let Some((_, _, share)) = new_change {
+                    watch.largest_share = watch.largest_share.max(share);
+                }
+            }
+            if let Some(wait) = round.wait.as_mut() {
+                if let Some((at, small, _)) = new_change {
+                    if at >= wait.began {
+                        wait.last_change = Some(at);
+                        if !small {
+                            wait.saw_non_small = true;
+                        }
+                    }
+                }
+            }
+            if let Some((at, _, share)) = new_change {
+                if update.frame > round.picture.frame {
+                    round.largest_share_since_picture =
+                        round.largest_share_since_picture.max(share);
+                }
+                if self.timing.next_change.is_none()
+                    && self
+                        .timing
+                        .first_command_result
+                        .is_some_and(|result| at >= result)
+                {
+                    self.timing.next_change = Some(at);
+                    self.touch();
+                }
+            }
+        }
+
+        if let Some(watch_triggered) = self
+            .round
+            .as_ref()
+            .and_then(|round| round.watch.as_ref())
+            .map(|watch| watch.triggered())
+        {
+            if watch_triggered {
+                if let Some(round) = self.round.as_mut() {
+                    round.watch = None;
+                    end_batch(round, now,
+                        effects,
+                        "The screen changed significantly; later commands in the batch were skipped.",
+                    );
+                }
+            }
+        }
+
+        let restart = self.round.as_ref().is_some_and(|round| {
+            self.phase == Phase::Round
+                && !round.text_started
+                && round.quiet_at_picture
+                && !round.change_restart_used
+                && round.largest_share_since_picture >= LARGE_CHANGE_SHARE
+        });
+        if restart {
+            self.cancel_current_turn(effects);
+            if let Some(mut round) = self.round.take() {
+                round.change_restart_used = true;
+                let mut seed = self.continued_seed(&round, Vec::new(), true);
+                seed.change_restart_used = true;
+                self.round = None;
+                self.change_seed = Some(seed);
+                self.settle_since = Some(now);
+                self.phase = Phase::ChangeSettling;
+            }
+        }
+    }
+
+    fn service(&mut self, now: Instant, effects: &mut Vec<Effect>) {
+        self.expire_usage_drains(now, effects);
+        if self.state == TaskState::Running {
+            self.service_presence(now, effects);
+        }
+        if self.state != TaskState::Running {
+            return;
+        }
+        self.service_acquire(now, effects);
+        self.service_round(now, effects);
+        if self.state != TaskState::Running {
+            return;
+        }
+        self.service_settling(now, effects);
+        self.service_change_settling(now, effects);
+        self.check_time_limit(now, effects);
+    }
+
+    fn service_presence(&mut self, now: Instant, effects: &mut Vec<Effect>) {
+        if self
+            .absent_since
+            .is_some_and(|since| now.saturating_duration_since(since) >= PRESENCE_GRACE)
+        {
+            self.pause(
+                PauseReason::Disconnected,
+                "everyone disconnected for more than 10 seconds".into(),
+                now,
+                effects,
+            );
+        }
+    }
+
+    fn service_acquire(&mut self, now: Instant, effects: &mut Vec<Effect>) {
+        if self.phase != Phase::Preflight {
+            return;
+        }
+        let Some(preflight) = self.preflight.as_mut() else {
+            return;
+        };
+        if preflight.stage != PreflightStage::AcquireWait {
+            return;
+        }
+        if now.saturating_duration_since(preflight.acquire_started) >= ACQUIRE_TIMEOUT {
+            self.pause(
+                PauseReason::Error,
+                "the desktop input stayed busy for 5 seconds".into(),
+                now,
+                effects,
+            );
+            return;
+        }
+        if now >= preflight.next_acquire {
+            preflight.stage = PreflightStage::Acquire;
+            preflight.next_acquire = now;
+            effects.push(Effect::Acquire {
+                epoch: self.run_epoch,
+            });
+        }
+    }
+
+    fn service_round(&mut self, now: Instant, effects: &mut Vec<Effect>) {
+        if self.phase != Phase::Round {
+            return;
+        }
+        loop {
+            if self.phase != Phase::Round || self.state != TaskState::Running {
+                return;
+            }
+            let mut progressed = false;
+
+            let wait_finished = self
+                .round
+                .as_ref()
+                .and_then(|round| round.wait.as_ref())
+                .is_some_and(|wait| {
+                    now >= wait.deadline
+                        || (wait.saw_non_small
+                            && wait.last_change.is_some_and(|last| {
+                                now.saturating_duration_since(last) >= SETTLE_QUIET
+                            }))
+                });
+            if wait_finished {
+                if let Some(round) = self.round.as_mut() {
+                    if let Some(wait) = round.wait.take() {
+                        round.records.push(CommandRecord {
+                            sequence: wait.sequence,
+                            command: Command::Wait { ms: wait.ms },
+                            outcome: CommandOutcome::Ok,
+                            started_at: wait.began,
+                            result_at: now,
+                        });
+                    }
+                }
+                progressed = true;
+            }
+
+            let watch_state = self
+                .round
+                .as_ref()
+                .and_then(|round| round.watch.as_ref())
+                .map(|watch| (watch.triggered(), now >= watch.until));
+            if let Some((triggered, expired)) = watch_state {
+                if triggered || expired {
+                    if let Some(round) = self.round.as_mut() {
+                        round.watch = None;
+                        if triggered {
+                            end_batch(round, now,
+                                effects,
+                                "The screen changed significantly; later commands in the batch were skipped.",
+                            );
+                        }
+                    }
+                    progressed = true;
+                }
+            }
+
+            if self.phase != Phase::Round {
+                continue;
+            }
+            let can_start = self.round.as_ref().is_some_and(|round| {
+                round.active.is_none() && round.watch.is_none() && round.wait.is_none()
+            });
+            if can_start {
+                let item = self
+                    .round
+                    .as_mut()
+                    .and_then(|round| round.items.pop_front());
+                if let Some(item) = item {
+                    self.start_queued_item(item, now, effects);
+                    progressed = true;
+                }
+            }
+
+            if self.phase != Phase::Round {
+                continue;
+            }
+            let ready = self.round.as_ref().is_some_and(|round| {
+                round.text_over()
+                    && round.active.is_none()
+                    && round.wait.is_none()
+                    && round.items.is_empty()
+            });
+            if ready {
+                let watch_only_blocks = self.round.as_ref().is_some_and(|round| {
+                    round.watch.is_some() && round.items.is_empty() && round.text_over()
+                });
+                if watch_only_blocks {
+                    if let Some(round) = self.round.as_mut() {
+                        round.watch = None;
+                    }
+                }
+                if self
+                    .round
+                    .as_ref()
+                    .is_some_and(|round| round.watch.is_none())
+                {
+                    self.close_round_ready(now, effects);
+                    progressed = true;
+                }
+            }
+
+            if !progressed {
+                return;
+            }
+        }
+    }
+
+    fn service_settling(&mut self, now: Instant, effects: &mut Vec<Effect>) {
+        if self.phase != Phase::Settling {
+            return;
+        }
+        let Some(since) = self.settle_since else {
+            return;
+        };
+        let Some((effect_start, short)) = self.round.as_ref().map(|round| {
+            let effect_start = round
+                .input_records()
+                .filter(|record| !matches!(record.outcome, CommandOutcome::Skipped))
+                .map(|record| record.started_at)
+                .max()
+                .unwrap_or(since);
+            let short = round.input_records().any(|record| {
+                matches!(
+                    record.outcome,
+                    CommandOutcome::Stale | CommandOutcome::Rejected(_)
+                )
+            });
+            (effect_start, short)
+        }) else {
+            return;
+        };
+        if let Some(completion) = settle_finished(
+            since,
+            effect_start,
+            short,
+            self.last_change_at,
+            self.last_non_small_change_at,
+            now,
+        ) {
+            self.complete_round(completion, now, effects);
+        }
+    }
+
+    fn service_change_settling(&mut self, now: Instant, effects: &mut Vec<Effect>) {
+        if self.phase != Phase::ChangeSettling {
+            return;
+        }
+        let Some(since) = self.settle_since else {
+            return;
+        };
+        let quiet_start = self
+            .last_change_at
+            .filter(|last| *last >= since)
+            .unwrap_or(since);
+        if now.saturating_duration_since(quiet_start) >= CHANGE_RESTART_QUIET
+            || now.saturating_duration_since(since) >= CHANGE_RESTART_MAX
+        {
+            if let Some(seed) = self.change_seed.take() {
+                self.settle_since = None;
+                self.phase = Phase::Idle;
+                self.begin_seed(seed, now, effects);
+            }
+        }
+    }
+
+    fn start_queued_item(&mut self, item: QueuedItem, now: Instant, effects: &mut Vec<Effect>) {
+        match item {
+            QueuedItem::Input(input) => {
+                self.start_input(input.sequence, input.command, now, effects)
+            }
+            QueuedItem::Wait { sequence, ms } => {
+                if let Some(round) = self.round.as_mut() {
+                    round.assistant_lines.push(Command::Wait { ms }.source());
+                    round.wait = Some(WaitState {
+                        sequence,
+                        ms,
+                        began: now,
+                        deadline: now + Duration::from_millis(ms),
+                        saw_non_small: false,
+                        last_change: None,
+                    });
+                }
+            }
+            QueuedItem::Look => {
+                if let Some(round) = self.round.as_mut() {
+                    round.assistant_lines.push(Command::Look.source());
+                }
+            }
+            QueuedItem::Zoom { rect, source } => {
+                if let Some(round) = self.round.as_mut() {
+                    round.zoom_next = Some(rect);
+                    round.assistant_lines.push(source);
+                }
+            }
+            QueuedItem::Ask { text } => {
+                if let Some(round) = self.round.as_mut() {
+                    round
+                        .assistant_lines
+                        .push(Command::Ask { text: text.clone() }.source());
+                }
+                self.pause(PauseReason::Question, text, now, effects);
+            }
+            QueuedItem::Done { text } => {
+                let accept = self
+                    .round
+                    .as_ref()
+                    .is_some_and(|round| round.input_started == 0 || self.done_check_used);
+                if let Some(round) = self.round.as_mut() {
+                    round
+                        .assistant_lines
+                        .push(Command::Done { text: text.clone() }.source());
+                    if !accept {
+                        round.done_check_pending = true;
+                    }
+                }
+                if accept {
+                    self.finish_done(text, now, effects);
+                } else {
+                    self.done_check_used = true;
+                }
+            }
+        }
+    }
+
+    fn start_input(
+        &mut self,
+        sequence: u64,
+        command: Command,
+        now: Instant,
+        effects: &mut Vec<Effect>,
+    ) {
+        let Some((picture_size, desktop_size, picture_frame, picture_focus)) =
+            self.round.as_ref().map(|round| {
+                (
+                    (round.picture.image_width, round.picture.image_height),
+                    (round.picture.width, round.picture.height),
+                    round.picture.frame,
+                    round.picture.scene.focused_window_key,
+                )
+            })
+        else {
+            return;
+        };
+        let action = match to_agent_action(
+            &command,
+            self.settings.coordinate_space,
+            picture_size,
+            desktop_size,
+        ) {
+            Ok(Some(action)) => action,
+            Ok(None) => return,
+            Err(reason) => {
+                if let Some(round) = self.round.as_mut() {
+                    round.assistant_lines.push(command.source());
+                    round.records.push(CommandRecord {
+                        sequence,
+                        command: command.clone(),
+                        outcome: CommandOutcome::Rejected(reason.clone()),
+                        started_at: now,
+                        result_at: now,
+                    });
+                    round.batch_notice = Some(rejection_sentence(&reason));
+                    end_batch(round, now,
+                        effects,
+                        "The command was outside the picture or invalid; later commands were skipped.",
+                    );
+                }
+                return;
+            }
+        };
+        let id = self.next_command;
+        self.next_command += 1;
+        let focus = if matches!(command, Command::Type { .. } | Command::Key { .. }) {
+            picture_focus
+        } else {
+            None
+        };
+        if let Some((x, y, kind)) = self.cursor_for_command(&command) {
+            effects.push(Effect::PublishCursor { x, y, kind });
+        }
+        if let Some(round) = self.round.as_mut() {
+            round.input_started += 1;
+            round.assistant_lines.push(command.source());
+            round.active = Some(ActiveCommand {
+                sequence,
+                id,
+                command,
+                started_at: now,
+                baseline_focus: self.latest_focus,
+                baseline_windows: self.latest_windows,
+                focus_changed: false,
+                windows_changed: false,
+                largest_share: 0.0,
+            });
+        }
+        effects.push(Effect::Act {
+            epoch: self.run_epoch,
+            turn: self.round.as_ref().map(|round| round.turn).unwrap_or(0),
+            command: id,
+            frame: picture_frame,
+            focus,
+            action,
+        });
+    }
+
+    fn cursor_for_command(&self, command: &Command) -> Option<(f64, f64, CursorKind)> {
+        let picture = self.round.as_ref().map(|round| &round.picture)?;
+        let (point, kind) = match command {
+            Command::Click { x, y, .. } => ((*x, *y), CursorKind::Click),
+            Command::Move { x, y, .. } | Command::Scroll { x, y, .. } => {
+                ((*x, *y), CursorKind::Moving)
+            }
+            Command::Drag { x1, y1, .. } => ((*x1, *y1), CursorKind::Click),
+            _ => return None,
+        };
+        let (x, y) = self.normalized_point(point, picture)?;
+        Some((x, y, kind))
+    }
+
+    fn normalized_point(&self, point: (f64, f64), picture: &Picture) -> Option<(f64, f64)> {
+        let (x_range, y_range) = match self.settings.coordinate_space {
+            CoordinateSpace::Normalized => (1000.0, 1000.0),
+            CoordinateSpace::ImagePixels => {
+                (picture.image_width as f64, picture.image_height as f64)
+            }
+        };
+        if x_range <= 0.0 || y_range <= 0.0 {
+            return None;
+        }
+        Some((
+            (point.0 / x_range).clamp(0.0, 1.0),
+            (point.1 / y_range).clamp(0.0, 1.0),
+        ))
+    }
+
+    fn close_round_ready(&mut self, now: Instant, effects: &mut Vec<Effect>) {
+        let say_pending = self.round.as_ref().is_some_and(|round| round.say_pending);
+        if say_pending {
+            self.close_interrupted_round(now, effects);
+            let seed = self.fresh_seed(Vec::new());
+            self.begin_seed(seed, now, effects);
+            return;
+        }
+        let last_input_result = self.round.as_ref().and_then(|round| {
+            round
+                .input_records()
+                .filter(|record| !matches!(record.outcome, CommandOutcome::Skipped))
+                .map(|record| record.result_at)
+                .max()
+        });
+        if let Some(since) = last_input_result {
+            self.settle_since = Some(since);
+            self.phase = Phase::Settling;
+            self.touch();
+        } else {
+            self.complete_round(SettleCompletion::Effective, now, effects);
+        }
+    }
+
+    fn close_interrupted_round(&mut self, now: Instant, effects: &mut Vec<Effect>) {
+        if let Some(mut round) = self.round.take() {
+            resolve_unfinished(&mut round, now);
+            self.retire_turn(&round, now, effects);
+            self.push_round_context(&round);
+            for text in &round.say_texts {
+                self.context.add_user_text(text);
+            }
+            self.last_timing = self.timing;
+        }
+        self.round = None;
+        self.settle_since = None;
+        self.phase = Phase::Idle;
+        self.touch();
+    }
+
+    fn abandon_work(&mut self, now: Instant, effects: &mut Vec<Effect>) {
+        self.preflight = None;
+        self.change_seed = None;
+        self.pending_seed = None;
+        if self.round.is_some() {
+            self.close_interrupted_round(now, effects);
+        }
+        self.phase = Phase::Idle;
+    }
+
+    fn complete_round(
+        &mut self,
+        completion: SettleCompletion,
+        now: Instant,
+        effects: &mut Vec<Effect>,
+    ) {
+        let Some(mut round) = self.round.take() else {
+            return;
+        };
+        self.settle_since = None;
+        self.phase = Phase::Idle;
+        resolve_unfinished(&mut round, now);
+        round.records.sort_by_key(|record| record.sequence);
+        self.retire_turn(&round, now, effects);
+        let attempted_input = round.attempted_input();
+        let valid_commands = round.valid_commands;
+        let engine_failure = round.engine_failure.clone();
+        let mut notices = Vec::new();
+        if let Some(notice) = round.batch_notice.clone() {
+            notices.push(notice);
+        }
+        match completion {
+            SettleCompletion::SmallOnly => {
+                notices.push("Only a very small change was visible after the last command.".into())
+            }
+            SettleCompletion::NoChange => {
+                notices.push("No change was visible after the last command.".into())
+            }
+            SettleCompletion::Effective | SettleCompletion::Short => {}
+        }
+        self.push_round_context(&round);
+        for text in &round.say_texts {
+            self.context.add_user_text(text);
+        }
+        self.last_timing = self.timing;
+        self.lease_losses = 0;
+
+        if attempted_input == 0 {
+            self.note_round_step(now, effects);
+            if self.state != TaskState::Running {
+                return;
+            }
+        }
+
+        let (stuck, repetition_notice) = self.update_repetition(&round);
+        if let Some(notice) = repetition_notice {
+            notices.push(notice);
+        }
+        if stuck {
+            self.pause(
+                PauseReason::Stuck,
+                "the same action had no visible effect five times".into(),
+                now,
+                effects,
+            );
+            return;
+        }
+
+        if engine_failure.is_none() {
+            if valid_commands == 0 {
+                self.no_valid_rounds += 1;
+                if self.no_valid_rounds >= 2 {
+                    self.pause(
+                        PauseReason::Stuck,
+                        "two replies in a row had no valid command".into(),
+                        now,
+                        effects,
+                    );
+                    return;
+                }
+            } else {
+                self.no_valid_rounds = 0;
+            }
+        }
+
+        if let Some(error) = engine_failure {
+            if attempted_input > 0 {
+                let seed = self.continued_seed(&round, notices, false);
+                self.begin_seed(seed, now, effects);
+                return;
+            }
+            let retryable = matches!(
+                error.kind,
+                EngineErrorKind::Interrupted | EngineErrorKind::Protocol | EngineErrorKind::Timeout
+            );
+            if !retryable {
+                self.pause(PauseReason::Error, error.message, now, effects);
+                return;
+            }
+            self.engine_failures += 1;
+            if self.engine_failures >= 2 {
+                self.pause(PauseReason::Error, error.message, now, effects);
+                return;
+            }
+            let seed = self.continued_seed(&round, notices, false);
+            self.begin_seed(seed, now, effects);
+            return;
+        }
+        self.engine_failures = 0;
+
+        if round.done_check_pending {
+            notices.push(
+                "Check the result in this new picture. If the task is complete, reply with done; otherwise continue."
+                    .into(),
+            );
+        }
+        let mut seed = self.fresh_seed(notices);
+        seed.zoom = round.zoom_next;
+        self.begin_seed(seed, now, effects);
+    }
+
+    fn push_round_context(&mut self, round: &Round) {
+        if round.assistant_lines.is_empty() && round.records.is_empty() && round.invalid.is_empty()
+        {
+            return;
+        }
+        self.context.push_round(RoundRecord {
+            assistant_text: round.assistant_lines.join("\n"),
+            results: round
+                .records
+                .iter()
+                .map(|record| RoundResult {
+                    command: record.command.describe(),
+                    outcome: record.outcome.text(),
+                })
+                .collect(),
+            invalid: round.invalid.clone(),
+        });
+    }
+
+    fn note_command_step(
+        &mut self,
+        command: &Command,
+        outcome: &CommandOutcome,
+        now: Instant,
+        effects: &mut Vec<Effect>,
+    ) {
+        self.step_views_total += 1;
+        self.steps_in_quota += 1;
+        self.steps.push(StepView {
+            number: self.step_views_total,
+            kind: command_kind(command).into(),
+            text: command.describe(),
+            result: outcome.step_result(),
+            time_offset: self.task_offset(now),
+        });
+        if self.steps.len() > VIEW_STEPS {
+            let extra = self.steps.len() - VIEW_STEPS;
+            self.steps.drain(..extra);
+        }
+        self.touch();
+        if self.steps_in_quota >= self.settings.step_limit {
+            self.pause(
+                PauseReason::Limit,
+                "the step limit was reached".into(),
+                now,
+                effects,
+            );
+        }
+    }
+
+    fn note_round_step(&mut self, now: Instant, effects: &mut Vec<Effect>) {
+        self.step_views_total += 1;
+        self.steps_in_quota += 1;
+        self.steps.push(StepView {
+            number: self.step_views_total,
+            kind: "round".into(),
+            text: "round without an input command".into(),
+            result: StepResult::Completed,
+            time_offset: self.task_offset(now),
+        });
+        if self.steps.len() > VIEW_STEPS {
+            let extra = self.steps.len() - VIEW_STEPS;
+            self.steps.drain(..extra);
+        }
+        self.touch();
+        if self.steps_in_quota >= self.settings.step_limit {
+            self.pause(
+                PauseReason::Limit,
+                "the step limit was reached".into(),
+                now,
+                effects,
+            );
+        }
+    }
+
+    fn update_repetition(&mut self, round: &Round) -> (bool, Option<String>) {
+        let mut notice = None;
+        for record in round.input_records() {
+            if record.outcome != CommandOutcome::Ok {
+                continue;
+            }
+            let changed = if matches!(record.command, Command::Type { .. } | Command::Key { .. }) {
+                self.last_change_at
+            } else {
+                self.last_non_small_change_at
+            }
+            .is_some_and(|at| at >= record.started_at);
+            if changed {
+                self.repetition.signature = None;
+                self.repetition.count = 0;
+                self.repetition.warned = false;
+                continue;
+            }
+            let signature = CommandSignature::new(
+                &record.command,
+                self.settings.coordinate_space,
+                &round.picture,
+            );
+            let same = self
+                .repetition
+                .signature
+                .as_ref()
+                .is_some_and(|previous| previous.matches(&signature));
+            if same {
+                self.repetition.count += 1;
+            } else {
+                self.repetition.signature = Some(signature);
+                self.repetition.count = 1;
+                self.repetition.warned = false;
+            }
+            if self.repetition.count == 3 && !self.repetition.warned {
+                self.repetition.warned = true;
+                self.raise_effort();
+                notice = Some(
+                    "The same action had no visible effect three times; try a different approach."
+                        .into(),
+                );
+            }
+        }
+        (self.repetition.count >= 5, notice)
+    }
+
+    fn raise_effort(&mut self) {
+        if self.settings.mode != TaskMode::Balanced {
+            return;
+        }
+        let current = self
+            .effort_override
+            .clone()
+            .or_else(|| self.settings.effort.clone());
+        let Some(current) = current else {
+            return;
+        };
+        let next = match current.as_str() {
+            "none" => Some("low"),
+            "low" => Some("medium"),
+            "medium" => Some("high"),
+            _ => None,
+        };
+        if let Some(next) = next {
+            self.effort_override = Some(next.into());
+        }
+    }
+
+    fn check_time_limit(&mut self, now: Instant, effects: &mut Vec<Effect>) {
+        if self.state == TaskState::Running
+            && self.limit_running_elapsed(now) >= self.settings.running_limit
+        {
+            self.pause(
+                PauseReason::Limit,
+                "the running time limit was reached".into(),
+                now,
+                effects,
+            );
+        }
+    }
+
+    fn running_elapsed(&self, now: Instant) -> Duration {
+        self.running_total
+            + self
+                .running_since
+                .map(|since| now.saturating_duration_since(since))
+                .unwrap_or(Duration::ZERO)
+    }
+
+    fn limit_running_elapsed(&self, now: Instant) -> Duration {
+        self.limit_running_total
+            + self
+                .running_since
+                .map(|since| now.saturating_duration_since(since))
+                .unwrap_or(Duration::ZERO)
+    }
+
+    fn stop_running_clock(&mut self, now: Instant) {
+        if let Some(since) = self.running_since.take() {
+            let elapsed = now.saturating_duration_since(since);
+            self.running_total += elapsed;
+            self.limit_running_total += elapsed;
+        }
+    }
+
+    fn running_limit_deadline(&self) -> Option<Instant> {
+        let since = self.running_since?;
+        let remaining = self
+            .settings
+            .running_limit
+            .checked_sub(self.limit_running_total)
+            .unwrap_or(Duration::ZERO);
+        since.checked_add(remaining)
+    }
+
+    fn task_offset(&self, now: Instant) -> f64 {
+        self.started_at
+            .map(|started| now.saturating_duration_since(started).as_secs_f64())
+            .unwrap_or(0.0)
+    }
+
+    fn touch(&mut self) {
+        self.dirty = true;
+    }
+
+    fn activity(&self) -> Option<ActivityView> {
+        if self.state != TaskState::Running {
+            return None;
+        }
+        match self.phase {
+            Phase::Preflight => {
+                let kind = if self
+                    .preflight
+                    .as_ref()
+                    .is_some_and(|preflight| preflight.stage == PreflightStage::Fetch)
+                {
+                    ActivityKind::Fetch
+                } else {
+                    ActivityKind::Acquire
+                };
+                Some(ActivityView { kind, label: None })
+            }
+            Phase::Round => {
+                let round = self.round.as_ref()?;
+                if let Some(active) = round.active.as_ref() {
+                    return Some(ActivityView {
+                        kind: ActivityKind::Command,
+                        label: Some(active.command.describe()),
+                    });
+                }
+                if round.wait.is_some() {
+                    return Some(ActivityView {
+                        kind: ActivityKind::Wait,
+                        label: None,
+                    });
+                }
+                Some(ActivityView {
+                    kind: ActivityKind::Model,
+                    label: None,
+                })
+            }
+            Phase::Settling | Phase::ChangeSettling => Some(ActivityView {
+                kind: ActivityKind::Settle,
+                label: None,
+            }),
+            Phase::Idle => None,
+        }
+    }
+
+    fn timing_view(&self) -> RoundTimingView {
+        let timing = if matches!(self.phase, Phase::Round | Phase::Settling) {
+            self.timing
+        } else {
+            self.last_timing
+        };
+        let offset = |instant: Option<Instant>| instant.map(|at| self.task_offset(at));
+        RoundTimingView {
+            picture_ready: offset(timing.picture_ready),
+            request_sent: offset(timing.request_sent),
+            response_headers: offset(timing.response_headers),
+            first_text: offset(timing.first_text),
+            first_command_complete: offset(timing.first_command_complete),
+            first_command_result: offset(timing.first_command_result),
+            next_change: offset(timing.next_change),
+        }
+    }
+
+    fn retire_turn(&mut self, round: &Round, now: Instant, effects: &mut Vec<Effect>) {
+        if round.engine_terminal {
+            return;
+        }
+        if round.text_done {
+            self.usage_drains.push(UsageDrain {
+                epoch: round.epoch,
+                turn: round.turn,
+                since: now,
+            });
+        } else if !round.turn_cancelled {
+            effects.push(Effect::CancelTurn {
+                epoch: round.epoch,
+                turn: round.turn,
+            });
+        }
+    }
+
+    fn cancel_current_turn(&mut self, effects: &mut Vec<Effect>) {
+        if let Some(round) = self.round.as_mut() {
+            cancel_turn_effect(round, effects);
+        }
+    }
+
+    fn expire_usage_drains(&mut self, now: Instant, effects: &mut Vec<Effect>) {
+        let mut index = 0;
+        while index < self.usage_drains.len() {
+            if now.saturating_duration_since(self.usage_drains[index].since) >= USAGE_DRAIN {
+                let drain = self.usage_drains.remove(index);
+                effects.push(Effect::CancelTurn {
+                    epoch: drain.epoch,
+                    turn: drain.turn,
+                });
+            } else {
+                index += 1;
+            }
+        }
+    }
+
+    fn change_seed_since(&self) -> Option<Instant> {
+        (self.phase == Phase::ChangeSettling)
+            .then_some(self.settle_since)
+            .flatten()
+    }
+
+    fn settle_deadline(&self, since: Instant) -> Instant {
+        let (effect_start, short) = self.round.as_ref().map_or((since, false), |round| {
+            let effect_start = round
+                .input_records()
+                .filter(|record| !matches!(record.outcome, CommandOutcome::Skipped))
+                .map(|record| record.started_at)
+                .max()
+                .unwrap_or(since);
+            let short = round.input_records().any(|record| {
+                matches!(
+                    record.outcome,
+                    CommandOutcome::Stale | CommandOutcome::Rejected(_)
+                )
+            });
+            (effect_start, short)
+        });
+        let last_any = self.last_change_at.filter(|last| *last >= since);
+        let quiet_start = last_any.unwrap_or(since);
+        if short {
+            return (quiet_start + SETTLE_QUIET).min(since + STALE_SETTLE_MAX);
+        }
+        let non_small_effect = self
+            .last_non_small_change_at
+            .is_some_and(|last| last >= effect_start);
+        let quiet_deadline = if non_small_effect {
+            quiet_start + SETTLE_QUIET
+        } else {
+            quiet_start + SETTLE_NO_CHANGE
+        };
+        quiet_deadline.min(since + SETTLE_MAX)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettleCompletion {
+    Effective,
+    SmallOnly,
+    NoChange,
+    Short,
+}
+
+fn round_is_cancelled(round: Option<&Round>) -> bool {
+    round.is_some_and(|round| round.turn_cancelled)
+}
+
+fn terminal(state: TaskState) -> bool {
+    matches!(state, TaskState::Done | TaskState::Stopped)
+}
+
+fn input_command(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Click { .. }
+            | Command::Move { .. }
+            | Command::Drag { .. }
+            | Command::Scroll { .. }
+            | Command::Type { .. }
+            | Command::Key { .. }
+    )
+}
+
+fn command_kind(command: &Command) -> &'static str {
+    match command {
+        Command::Click { .. } => "click",
+        Command::Move { .. } => "move",
+        Command::Drag { .. } => "drag",
+        Command::Scroll { .. } => "scroll",
+        Command::Type { .. } => "type",
+        Command::Key { .. } => "key",
+        Command::Wait { .. } => "wait",
+        Command::Look => "look",
+        Command::Zoom { .. } => "zoom",
+        Command::Note { .. } => "note",
+        Command::Ask { .. } => "ask",
+        Command::Done { .. } => "done",
+    }
+}
+
+fn skip_queued(round: &mut Round, now: Instant) {
+    let items: Vec<_> = round.items.drain(..).collect();
+    for item in items {
+        if let QueuedItem::Input(input) = item {
+            round.records.push(CommandRecord {
+                sequence: input.sequence,
+                command: input.command,
+                outcome: CommandOutcome::Skipped,
+                started_at: now,
+                result_at: now,
+            });
+        }
+    }
+}
+
+fn resolve_unfinished(round: &mut Round, now: Instant) {
+    if let Some(active) = round.active.take() {
+        round.records.push(CommandRecord {
+            sequence: active.sequence,
+            command: active.command,
+            outcome: CommandOutcome::Interrupted,
+            started_at: active.started_at,
+            result_at: now,
+        });
+    }
+    skip_queued(round, now);
+    round.records.sort_by_key(|record| record.sequence);
+}
+
+fn cancel_turn_effect(round: &mut Round, effects: &mut Vec<Effect>) {
+    if round.turn_cancelled || round.text_done || round.engine_terminal {
+        return;
+    }
+    round.turn_cancelled = true;
+    effects.push(Effect::CancelTurn {
+        epoch: round.epoch,
+        turn: round.turn,
+    });
+}
+
+fn end_batch(round: &mut Round, now: Instant, effects: &mut Vec<Effect>, notice: &str) {
+    round.ignore_rest = true;
+    skip_queued(round, now);
+    if round.batch_notice.is_none() {
+        round.batch_notice = Some(notice.into());
+    }
+    cancel_turn_effect(round, effects);
+}
+
+fn rejection_sentence(reason: &str) -> String {
+    if reason.contains("outside the valid range") {
+        return format!(
+            "The command was not executed: {reason}. Use coordinates inside the picture range."
+        );
+    }
+    match reason {
+        "focus_changed" => {
+            "The command was not executed because the focused window changed.".into()
+        }
+        "no_focus" => "The command was not executed because no window had text focus.".into(),
+        "invalid_coordinates" => {
+            "The command was not executed because its coordinates are outside the desktop.".into()
+        }
+        "unknown_keysym" => "The command was not executed because it names an unknown key.".into(),
+        other => format!("The command was not executed: {other}."),
+    }
+}
+
+fn add_usage(total: &mut Usage, usage: &Usage) {
+    if let Some(input) = usage.input {
+        *total.input.get_or_insert(0) += input;
+    }
+    if let Some(cached) = usage.cached_input {
+        *total.cached_input.get_or_insert(0) += cached;
+    }
+    if let Some(output) = usage.output {
+        *total.output.get_or_insert(0) += output;
+    }
+}
+
+fn zoom_rect(
+    rect: (f64, f64, f64, f64),
+    space: CoordinateSpace,
+    picture: &Picture,
+) -> Result<NormalizedRect, String> {
+    let convert = |x: f64, y: f64| -> Result<(u16, u16), String> {
+        let (x_range, y_range) = match space {
+            CoordinateSpace::Normalized => (1000.0, 1000.0),
+            CoordinateSpace::ImagePixels => {
+                if picture.image_width == 0 || picture.image_height == 0 {
+                    return Err("image size is zero".into());
+                }
+                (picture.image_width as f64, picture.image_height as f64)
+            }
+        };
+        if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 {
+            return Err("zoom coordinates are outside the valid range".into());
+        }
+        if x > x_range * 1.01 || y > y_range * 1.01 {
+            return Err(format!(
+                "zoom coordinates are outside the valid range 0 to {x_range} by 0 to {y_range}"
+            ));
+        }
+        Ok((
+            (x.min(x_range) / x_range * 1000.0).round() as u16,
+            (y.min(y_range) / y_range * 1000.0).round() as u16,
+        ))
+    };
+    let (x1, y1) = convert(rect.0, rect.1)?;
+    let (x2, y2) = convert(rect.2, rect.3)?;
+    if x1 >= x2 || y1 >= y2 {
+        return Err("zoom area is empty".into());
+    }
+    Ok(NormalizedRect { x1, y1, x2, y2 })
+}
+
+fn settle_finished(
+    since: Instant,
+    effect_start: Instant,
+    short: bool,
+    last_change: Option<Instant>,
+    last_non_small: Option<Instant>,
+    now: Instant,
+) -> Option<SettleCompletion> {
+    let last_any = last_change.filter(|last| *last >= since);
+    let quiet_start = last_any.unwrap_or(since);
+    let quiet = now.saturating_duration_since(quiet_start);
+    let elapsed = now.saturating_duration_since(since);
+    if short {
+        return (quiet >= SETTLE_QUIET || elapsed >= STALE_SETTLE_MAX)
+            .then_some(SettleCompletion::Short);
+    }
+    let effect_non_small = last_non_small.is_some_and(|last| last >= effect_start);
+    let effect_any = last_change.is_some_and(|last| last >= effect_start);
+    if effect_non_small && quiet >= SETTLE_QUIET {
+        return Some(SettleCompletion::Effective);
+    }
+    let effect = || {
+        if effect_non_small {
+            SettleCompletion::Effective
+        } else if effect_any {
+            SettleCompletion::SmallOnly
+        } else {
+            SettleCompletion::NoChange
+        }
+    };
+    if quiet >= SETTLE_NO_CHANGE {
+        return Some(effect());
+    }
+    (elapsed >= SETTLE_MAX).then(effect)
+}
+
+impl CommandSignature {
+    fn new(command: &Command, space: CoordinateSpace, picture: &Picture) -> Self {
+        let point = |x: f64, y: f64| {
+            let (x_range, y_range) = match space {
+                CoordinateSpace::Normalized => (1000.0, 1000.0),
+                CoordinateSpace::ImagePixels => {
+                    (picture.image_width as f64, picture.image_height as f64)
+                }
+            };
+            (
+                if x_range > 0.0 {
+                    (x / x_range * 1000.0).round() as i64
+                } else {
+                    0
+                },
+                if y_range > 0.0 {
+                    (y / y_range * 1000.0).round() as i64
+                } else {
+                    0
+                },
+            )
+        };
+        match command {
+            Command::Click { x, y, .. } | Command::Move { x, y, .. } => Self {
+                kind: command_kind(command),
+                points: vec![point(*x, *y)],
+                text: None,
+                keys: None,
+                scroll: None,
+            },
+            Command::Drag { x1, y1, x2, y2, .. } => Self {
+                kind: "drag",
+                points: vec![point(*x1, *y1), point(*x2, *y2)],
+                text: None,
+                keys: None,
+                scroll: None,
+            },
+            Command::Scroll {
+                x,
+                y,
+                direction,
+                screens,
+                ..
+            } => Self {
+                kind: "scroll",
+                points: vec![point(*x, *y)],
+                text: None,
+                keys: None,
+                scroll: Some((format!("{direction:?}"), (*screens * 1000.0).round() as i64)),
+            },
+            Command::Type { text } => Self {
+                kind: "type",
+                points: Vec::new(),
+                text: Some(text.clone()),
+                keys: None,
+                scroll: None,
+            },
+            Command::Key { keysyms } => Self {
+                kind: "key",
+                points: Vec::new(),
+                text: None,
+                keys: Some(keysyms.clone()),
+                scroll: None,
+            },
+            _ => Self {
+                kind: command_kind(command),
+                points: Vec::new(),
+                text: None,
+                keys: None,
+                scroll: None,
+            },
+        }
+    }
+
+    fn matches(&self, other: &Self) -> bool {
+        if self.kind != other.kind
+            || self.text != other.text
+            || self.keys != other.keys
+            || self.scroll != other.scroll
+            || self.points.len() != other.points.len()
+        {
+            return false;
+        }
+        self.points
+            .iter()
+            .zip(&other.points)
+            .all(|((ax, ay), (bx, by))| (ax - bx).abs() <= 10 && (ay - by).abs() <= 10)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compositor::observer::{ObserverUpdate, SceneState, TextFocus};
+    use std::sync::Arc;
+
+    const LEASE: u64 = 77;
+
+    fn picture(frame: u64) -> Picture {
+        Picture {
+            jpeg: Arc::from(&[1, 2, 3][..]),
+            frame,
+            width: 1000,
+            height: 1000,
+            image_width: 1000,
+            image_height: 1000,
+            scene: scene(),
+        }
+    }
+
+    fn scene() -> SceneState {
+        SceneState {
+            focused_window_title: Some("Window".into()),
+            focused_window_key: Some(uuid::Uuid::from_u128(10)),
+            window_count: 1,
+            text_focus: TextFocus::None,
+        }
+    }
+
+    struct Harness {
+        machine: TaskMachine,
+        now: Instant,
+    }
+
+    impl Harness {
+        fn new(settings: TaskSettings) -> Self {
+            Self {
+                machine: TaskMachine::new(1, settings),
+                now: Instant::now(),
+            }
+        }
+
+        fn input(&mut self, input: Input) -> Vec<Effect> {
+            self.machine.handle(input, self.now)
+        }
+
+        fn tick(&mut self, ms: u64) -> Vec<Effect> {
+            self.now += Duration::from_millis(ms);
+            self.input(Input::Tick)
+        }
+
+        fn start_task(&mut self) -> Vec<Effect> {
+            let effects = self.input(Input::Start {
+                text: "fill the form".into(),
+            });
+            assert!(effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Acquire { epoch: 1 })));
+            let effects = self.input(Input::Acquire {
+                epoch: 1,
+                result: AcquireInput::Acquired { lease: LEASE },
+            });
+            assert!(effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Fetch { round: 1, .. })));
+            self.input(Input::Fetch {
+                epoch: 1,
+                round: 1,
+                result: Ok(FetchSuccess {
+                    picture: picture(1),
+                    zoom: None,
+                }),
+            })
+        }
+
+        fn start_round(&mut self, round: u64, frame: u64) -> Vec<Effect> {
+            if self.machine.phase == Phase::Preflight
+                && self.machine.lease.is_none()
+                && self.machine.preflight.as_ref().is_some_and(|preflight| {
+                    matches!(
+                        preflight.stage,
+                        PreflightStage::Acquire | PreflightStage::AcquireWait
+                    )
+                })
+            {
+                let epoch = self.machine.run_epoch;
+                self.input(Input::Acquire {
+                    epoch,
+                    result: AcquireInput::Acquired { lease: LEASE },
+                });
+            }
+            let epoch = self.machine.run_epoch;
+            self.input(Input::Fetch {
+                epoch,
+                round,
+                result: Ok(FetchSuccess {
+                    picture: picture(frame),
+                    zoom: None,
+                }),
+            })
+        }
+
+        fn text(&mut self, turn: u64, text: &str) -> Vec<Effect> {
+            self.input(Input::Engine {
+                epoch: self.machine.run_epoch,
+                turn,
+                event: EngineEvent::Text(text.into()),
+                timing: TurnTiming::default(),
+            })
+        }
+
+        fn text_done(&mut self, turn: u64, truncated: bool) -> Vec<Effect> {
+            self.input(Input::Engine {
+                epoch: self.machine.run_epoch,
+                turn,
+                event: EngineEvent::TextDone { truncated },
+                timing: TurnTiming::default(),
+            })
+        }
+
+        fn ended(&mut self, turn: u64, input: u64, output: u64) -> Vec<Effect> {
+            self.input(Input::Engine {
+                epoch: self.machine.run_epoch,
+                turn,
+                event: EngineEvent::Ended {
+                    usage: Usage {
+                        input: Some(input),
+                        cached_input: None,
+                        output: Some(output),
+                    },
+                },
+                timing: TurnTiming::default(),
+            })
+        }
+
+        fn result(&mut self, command: u64, result: ActionResult) -> Vec<Effect> {
+            self.input(Input::Port(AgentPortEvent::Result { command, result }))
+        }
+
+        fn change(
+            &mut self,
+            frame: u64,
+            change_at: Instant,
+            small: bool,
+            share: f32,
+        ) -> Vec<Effect> {
+            self.input(Input::Port(AgentPortEvent::Changed(ObserverUpdate {
+                frame,
+                width: 1000,
+                height: 1000,
+                scene: scene(),
+                last_change_at: Some(change_at),
+                last_change_small: small,
+                last_change_share: share,
+                changed_since_fetch: None,
+            })))
+        }
+
+        fn change_with_scene(
+            &mut self,
+            frame: u64,
+            change_at: Instant,
+            share: f32,
+            scene: SceneState,
+        ) -> Vec<Effect> {
+            self.input(Input::Port(AgentPortEvent::Changed(ObserverUpdate {
+                frame,
+                width: 1000,
+                height: 1000,
+                scene,
+                last_change_at: Some(change_at),
+                last_change_small: false,
+                last_change_share: share,
+                changed_since_fetch: None,
+            })))
+        }
+    }
+
+    fn act_commands(effects: &[Effect]) -> Vec<u64> {
+        effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::Act { command, .. } => Some(*command),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn has_cancel(effects: &[Effect], turn: u64) -> bool {
+        effects.iter().any(|effect| {
+            matches!(effect, Effect::CancelTurn { turn: cancelled, .. } if *cancelled == turn)
+        })
+    }
+
+    fn has_start_turn(effects: &[Effect], turn: u64) -> bool {
+        effects.iter().any(
+            |effect| matches!(effect, Effect::StartTurn { turn: started, .. } if *started == turn),
+        )
+    }
+
+    fn view(effects: &[Effect]) -> Option<&TaskView> {
+        effects.iter().find_map(|effect| match effect {
+            Effect::PublishView(view) => Some(view),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn click_then_type_waits_and_uses_current_window_focus() {
+        let mut h = Harness::new(TaskSettings::default());
+        let effects = h.start_task();
+        assert!(has_start_turn(&effects, 1));
+
+        let effects = h.text(1, "click 100 100 \"field\"\ntype \"hello\"\n");
+        assert_eq!(act_commands(&effects), vec![1]);
+        h.text_done(1, false);
+        let effects = h.result(1, ActionResult::Ok);
+        assert!(act_commands(&effects).is_empty());
+
+        let change_at = h.now;
+        h.change(2, change_at, false, 0.1);
+        let effects = h.tick(120);
+        let act: Vec<_> = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::Act {
+                    command,
+                    focus,
+                    action: AgentAction::Type { .. },
+                    ..
+                } => Some((*command, *focus)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(act, vec![(2, Some(uuid::Uuid::from_u128(10)))]);
+
+        h.result(2, ActionResult::Ok);
+        let effects = h.tick(399);
+        assert!(!effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Fetch { .. })));
+        let effects = h.tick(1);
+        assert!(effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Fetch { round: 2, .. })));
+    }
+
+    #[test]
+    fn truncated_reply_does_not_execute_incomplete_last_line() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        let effects = h.text(1, "click 100 100 \"field\"");
+        assert!(act_commands(&effects).is_empty());
+        let effects = h.text_done(1, true);
+        assert!(act_commands(&effects).is_empty());
+        assert!(!effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Fetch { .. })));
+        let effects = h.ended(1, 10, 2);
+        assert!(act_commands(&effects).is_empty());
+        assert_eq!(h.machine.usage.output, Some(2));
+        assert!(effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Fetch { round: 2, .. })));
+        h.start_round(2, 2);
+        h.text_done(2, true);
+        assert_eq!(h.machine.state, TaskState::Running);
+        h.ended(2, 10, 2);
+        assert_eq!(h.machine.reason, Some(PauseReason::Stuck));
+    }
+
+    #[test]
+    fn truncated_reply_with_a_command_continues_before_usage_arrives() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        h.text(1, "note \"remember\"\nclick 100");
+        let effects = h.text_done(1, true);
+        assert!(effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Fetch { round: 2, .. })));
+    }
+
+    #[test]
+    fn pause_while_waiting_for_the_end_of_a_truncated_reply_cancels_the_turn() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        h.text_done(1, true);
+        let effects = h.input(Input::Pause);
+        assert!(has_cancel(&effects, 1));
+        assert!(effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Release { lease: LEASE })));
+        let effects = h.ended(1, 10, 2);
+        assert!(!effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Fetch { .. })));
+        assert_eq!(h.machine.state, TaskState::Paused);
+        assert_eq!(h.machine.reason, Some(PauseReason::User));
+    }
+
+    #[test]
+    fn stale_result_restarts_after_short_settle() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        h.text(1, "click 100 100 \"button\"\n");
+        h.text_done(1, false);
+        let effects = h.result(1, ActionResult::Stale);
+        assert!(!has_cancel(&effects, 1));
+        let effects = h.tick(79);
+        assert!(!effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Fetch { .. })));
+        let effects = h.tick(1);
+        assert!(effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Fetch { round: 2, .. })));
+    }
+
+    #[test]
+    fn unknown_result_pauses_error_and_is_not_repeated() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        h.text(1, "click 100 100 \"button\"\n");
+        h.text_done(1, false);
+        let effects = h.result(1, ActionResult::Unknown);
+        let view = view(&effects).expect("view");
+        assert_eq!(view.state, TaskState::Paused);
+        assert_eq!(view.reason, Some(PauseReason::Error));
+        assert!(!effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Act { .. })));
+        assert!(!effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Fetch { .. })));
+    }
+
+    #[test]
+    fn idle_machine_produces_no_requests_or_deadlines() {
+        let mut h = Harness::new(TaskSettings::default());
+        assert_eq!(h.machine.next_deadline(), None);
+        assert!(h.tick(1000).is_empty());
+    }
+    #[test]
+    fn dialog_after_click_drops_rest_of_batch() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        h.text(1, "click 100 100 \"open\"\ntype \"secret\"\n");
+        h.text_done(1, false);
+        h.result(1, ActionResult::Ok);
+        let mut dialog = scene();
+        dialog.window_count = 2;
+        let at = h.now;
+        let effects = h.change_with_scene(2, at, 0.05, dialog);
+        assert!(!has_cancel(&effects, 1));
+        let round = h.machine.round.as_ref().expect("settling round");
+        assert!(round.records.iter().any(|record| {
+            matches!(record.command, Command::Type { .. })
+                && record.outcome == CommandOutcome::Skipped
+        }));
+        let effects = h.tick(80);
+        assert!(act_commands(&effects).is_empty());
+        assert!(effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Fetch { round: 2, .. })));
+    }
+
+    #[test]
+    fn takeover_while_model_writes_pauses_and_cancels_turn() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        let effects = h.input(Input::Port(AgentPortEvent::Preempted {
+            lease: LEASE,
+            command: None,
+            escape: false,
+        }));
+        assert!(has_cancel(&effects, 1));
+        assert!(effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Release { lease: LEASE })));
+        let view = view(&effects).expect("view");
+        assert_eq!(view.state, TaskState::Paused);
+        assert_eq!(view.reason, Some(PauseReason::Takeover));
+    }
+
+    #[test]
+    fn takeover_while_action_runs_pauses_and_late_result_is_dropped() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        h.text(1, "click 100 100 \"button\"\n");
+        let effects = h.input(Input::Port(AgentPortEvent::Preempted {
+            lease: LEASE,
+            command: Some(1),
+            escape: false,
+        }));
+        assert_eq!(
+            view(&effects).expect("view").reason,
+            Some(PauseReason::Takeover)
+        );
+        let effects = h.result(1, ActionResult::Ok);
+        assert!(effects.is_empty());
+    }
+
+    #[test]
+    fn resume_after_takeover_acquires_and_uses_a_new_picture() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        h.input(Input::Port(AgentPortEvent::Preempted {
+            lease: LEASE,
+            command: None,
+            escape: false,
+        }));
+        let effects = h.input(Input::Resume);
+        assert!(effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Acquire { epoch: 3 })));
+        let effects = h.input(Input::Acquire {
+            epoch: 3,
+            result: AcquireInput::Acquired { lease: LEASE + 1 },
+        });
+        assert!(effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Fetch { round: 2, .. })));
+        let effects = h.input(Input::Fetch {
+            epoch: 3,
+            round: 2,
+            result: Ok(FetchSuccess {
+                picture: picture(2),
+                zoom: None,
+            }),
+        });
+        assert!(has_start_turn(&effects, 2));
+        let request = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::StartTurn { request, .. } => Some(request),
+                _ => None,
+            })
+            .expect("request");
+        let text = request
+            .messages
+            .iter()
+            .flat_map(|message| message.parts.iter())
+            .find_map(|part| match part {
+                super::super::engine::Part::Text(text) if text.contains("may have changed") => {
+                    Some(text)
+                }
+                _ => None,
+            });
+        assert!(text.is_some());
+    }
+
+    #[test]
+    fn say_during_action_cancels_waits_for_result_and_restarts() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        h.text(1, "click 100 100 \"field\"\ntype \"old\"\n");
+        let effects = h.input(Input::Say {
+            text: "use the other form".into(),
+        });
+        assert!(has_cancel(&effects, 1));
+        assert!(!effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Fetch { .. })));
+        let effects = h.result(1, ActionResult::Ok);
+        assert!(effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Fetch { round: 2, .. })));
+        assert!(effects
+            .iter()
+            .all(|effect| !matches!(effect, Effect::Act { command: 2, .. })));
+    }
+
+    #[test]
+    fn usage_of_cancelled_turn_still_counts() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        h.text(1, "click 100 100 \"field\"\n");
+        h.text_done(1, false);
+        h.input(Input::Say {
+            text: "correction".into(),
+        });
+        let effects = h.ended(1, 10, 2);
+        let view = view(&effects).expect("usage view");
+        assert_eq!(view.usage.input, Some(10));
+        assert_eq!(view.usage.output, Some(2));
+    }
+
+    #[test]
+    fn large_change_before_text_restarts_only_once_per_round() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        let at = h.now;
+        let effects = h.change(2, at, false, 0.4);
+        assert!(has_cancel(&effects, 1));
+        let effects = h.tick(80);
+        assert!(effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Fetch { round: 1, .. })));
+        let effects = h.input(Input::Fetch {
+            epoch: 1,
+            round: 1,
+            result: Ok(FetchSuccess {
+                picture: picture(2),
+                zoom: None,
+            }),
+        });
+        assert!(has_start_turn(&effects, 2));
+        h.now += Duration::from_millis(20);
+        let at = h.now;
+        let effects = h.change(3, at, false, 0.8);
+        assert!(!has_cancel(&effects, 2));
+        let effects = h.text(2, "click 100 100 \"still there\"\n");
+        assert_eq!(act_commands(&effects), vec![1]);
+    }
+    #[test]
+    fn done_after_unseen_input_is_checked_once_then_accepted() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        h.text(1, "click 100 100 \"submit\"\ndone \"submitted\"\n");
+        h.text_done(1, false);
+        h.result(1, ActionResult::Ok);
+        h.tick(120);
+        assert_eq!(h.machine.state, TaskState::Running);
+        let effects = h.tick(280);
+        assert!(effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Fetch { round: 2, .. })));
+
+        let effects = h.start_round(2, 2);
+        assert!(has_start_turn(&effects, 2));
+        let effects = h.text(2, "done \"submitted\"\n");
+        let view = view(&effects).expect("done view");
+        assert_eq!(view.state, TaskState::Done);
+        assert_eq!(view.summary.as_deref(), Some("submitted"));
+        assert!(effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Release { lease: LEASE })));
+    }
+
+    #[test]
+    fn two_replies_without_valid_command_pause_stuck_after_feedback() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        h.text(1, "bogus command\n");
+        let effects = h.text_done(1, false);
+        assert!(effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Fetch { round: 2, .. })));
+        let effects = h.start_round(2, 2);
+        let request = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::StartTurn { request, .. } => Some(request),
+                _ => None,
+            })
+            .expect("request");
+        let text = request
+            .messages
+            .iter()
+            .flat_map(|message| message.parts.iter())
+            .filter_map(|part| match part {
+                super::super::engine::Part::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("bogus command"));
+        assert!(text.contains("unknown command"));
+
+        h.text(2, "still bogus\n");
+        h.text_done(2, false);
+        assert_eq!(h.machine.state, TaskState::Paused);
+        assert_eq!(h.machine.reason, Some(PauseReason::Stuck));
+    }
+
+    fn click_cycle(h: &mut Harness, round: u64, turn: u64, command: u64, frame: u64) {
+        if round > 1 {
+            h.start_round(round, frame);
+        }
+        h.text(turn, "click 100 100 \"same\"\n");
+        h.text_done(turn, false);
+        h.result(command, ActionResult::Ok);
+        h.tick(400);
+    }
+
+    #[test]
+    fn repeated_ineffective_action_warns_raises_effort_then_pauses() {
+        let settings = TaskSettings {
+            effort: Some("low".into()),
+            ..TaskSettings::default()
+        };
+        let mut h = Harness::new(settings);
+        h.start_task();
+        click_cycle(&mut h, 1, 1, 1, 1);
+        click_cycle(&mut h, 2, 2, 2, 2);
+        click_cycle(&mut h, 3, 3, 3, 3);
+        assert_eq!(h.machine.effort_override.as_deref(), Some("medium"));
+
+        let effects = h.start_round(4, 4);
+        let effort = effects.iter().find_map(|effect| match effect {
+            Effect::StartTurn { request, .. } => request.effort.as_deref(),
+            _ => None,
+        });
+        assert_eq!(effort, Some("medium"));
+        h.text(4, "click 100 100 \"same\"\n");
+        h.text_done(4, false);
+        h.result(4, ActionResult::Ok);
+        h.tick(400);
+        click_cycle(&mut h, 5, 5, 5, 5);
+        assert_eq!(h.machine.state, TaskState::Paused);
+        assert_eq!(h.machine.reason, Some(PauseReason::Stuck));
+    }
+
+    #[test]
+    fn step_limit_pauses_and_resume_grants_new_quota() {
+        let settings = TaskSettings {
+            step_limit: 1,
+            ..TaskSettings::default()
+        };
+        let mut h = Harness::new(settings);
+        h.start_task();
+        h.text(1, "click 100 100 \"button\"\n");
+        h.text_done(1, false);
+        h.result(1, ActionResult::Ok);
+        assert_eq!(h.machine.state, TaskState::Paused);
+        assert_eq!(h.machine.reason, Some(PauseReason::Limit));
+        h.input(Input::Resume);
+        assert_eq!(h.machine.steps_in_quota, 0);
+        assert_eq!(h.machine.state, TaskState::Running);
+    }
+
+    #[test]
+    fn running_time_limit_pauses_while_running() {
+        let settings = TaskSettings {
+            running_limit: Duration::from_millis(500),
+            ..TaskSettings::default()
+        };
+        let mut h = Harness::new(settings);
+        h.start_task();
+        h.tick(499);
+        assert_eq!(h.machine.state, TaskState::Running);
+        h.tick(1);
+        assert_eq!(h.machine.state, TaskState::Paused);
+        assert_eq!(h.machine.reason, Some(PauseReason::Limit));
+    }
+
+    #[test]
+    fn presence_return_within_grace_continues_without_pause() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        h.input(Input::Presence(false));
+        h.tick(9999);
+        assert_eq!(h.machine.state, TaskState::Running);
+        h.input(Input::Presence(true));
+        h.tick(10000);
+        assert_eq!(h.machine.state, TaskState::Running);
+    }
+
+    #[test]
+    fn absence_over_grace_pauses_disconnected() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        h.input(Input::Presence(false));
+        h.tick(10000);
+        assert_eq!(h.machine.state, TaskState::Paused);
+        assert_eq!(h.machine.reason, Some(PauseReason::Disconnected));
+    }
+
+    #[test]
+    fn no_new_turn_starts_while_everyone_is_absent() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        h.input(Input::Presence(false));
+        h.text(1, "look\n");
+        let effects = h.text_done(1, false);
+        assert!(!effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Fetch { .. })));
+        let effects = h.input(Input::Presence(true));
+        assert!(effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Fetch { round: 2, .. })));
+    }
+    #[test]
+    fn truncated_stream_failure_before_a_command_retries_once_then_reports_the_error() {
+        for (text, kind, message) in [
+            ("", EngineErrorKind::Timeout, "response stream idle timeout"),
+            (
+                "click 100",
+                EngineErrorKind::Interrupted,
+                "response stream ended early",
+            ),
+        ] {
+            let mut h = Harness::new(TaskSettings::default());
+            h.start_task();
+            for turn in 1..=2 {
+                if !text.is_empty() {
+                    h.text(turn, text);
+                }
+                let effects = h.text_done(turn, true);
+                assert!(!effects
+                    .iter()
+                    .any(|effect| matches!(effect, Effect::Fetch { .. } | Effect::Act { .. })));
+                assert_eq!(h.machine.state, TaskState::Running);
+                let effects = h.input(Input::Engine {
+                    epoch: 1,
+                    turn,
+                    event: EngineEvent::Failed(EngineError {
+                        kind,
+                        message: message.into(),
+                        status: None,
+                    }),
+                    timing: TurnTiming::default(),
+                });
+                if turn == 1 {
+                    assert!(effects
+                        .iter()
+                        .any(|effect| matches!(effect, Effect::Fetch { round: 2, .. })));
+                    h.start_round(2, 2);
+                }
+            }
+            assert_eq!(h.machine.state, TaskState::Paused);
+            assert_eq!(h.machine.reason, Some(PauseReason::Error));
+            assert_eq!(h.machine.detail.as_deref(), Some(message));
+        }
+    }
+
+    #[test]
+    fn retryable_engine_failure_retries_once_then_pauses() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        let error = EngineError {
+            kind: EngineErrorKind::Interrupted,
+            message: "stream interrupted".into(),
+            status: None,
+        };
+        let effects = h.input(Input::Engine {
+            epoch: 1,
+            turn: 1,
+            event: EngineEvent::Failed(error.clone()),
+            timing: TurnTiming::default(),
+        });
+        assert!(effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Fetch { round: 2, .. })));
+        h.start_round(2, 2);
+        h.input(Input::Engine {
+            epoch: 1,
+            turn: 2,
+            event: EngineEvent::Failed(error),
+            timing: TurnTiming::default(),
+        });
+        assert_eq!(h.machine.state, TaskState::Paused);
+        assert_eq!(h.machine.reason, Some(PauseReason::Error));
+    }
+
+    #[test]
+    fn engine_failure_after_input_continues_with_new_picture() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        h.text(1, "click 100 100 \"button\"\n");
+        h.input(Input::Engine {
+            epoch: 1,
+            turn: 1,
+            event: EngineEvent::Failed(EngineError {
+                kind: EngineErrorKind::Timeout,
+                message: "timeout".into(),
+                status: None,
+            }),
+            timing: TurnTiming::default(),
+        });
+        h.result(1, ActionResult::Ok);
+        let effects = h.tick(400);
+        assert!(effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Fetch { round: 2, .. })));
+        assert_eq!(h.machine.state, TaskState::Running);
+    }
+
+    #[test]
+    fn non_retryable_engine_failure_pauses_with_message() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        h.input(Input::Engine {
+            epoch: 1,
+            turn: 1,
+            event: EngineEvent::Failed(EngineError {
+                kind: EngineErrorKind::Auth,
+                message: "bad key".into(),
+                status: Some(401),
+            }),
+            timing: TurnTiming::default(),
+        });
+        assert_eq!(h.machine.state, TaskState::Paused);
+        assert_eq!(h.machine.detail.as_deref(), Some("bad key"));
+    }
+
+    #[test]
+    fn repeated_lease_loss_recovers_twice_then_pauses() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        for index in 0..3u64 {
+            let lease = LEASE + index;
+            h.input(Input::Port(AgentPortEvent::LeaseEnded {
+                lease,
+                reason: LeaseEndReason::Expired,
+            }));
+            if index == 2 {
+                break;
+            }
+            let epoch = h.machine.run_epoch;
+            h.input(Input::Acquire {
+                epoch,
+                result: AcquireInput::Acquired { lease: lease + 1 },
+            });
+            h.input(Input::Fetch {
+                epoch,
+                round: index + 2,
+                result: Ok(FetchSuccess {
+                    picture: picture(index + 2),
+                    zoom: None,
+                }),
+            });
+        }
+        assert_eq!(h.machine.state, TaskState::Paused);
+        assert_eq!(h.machine.reason, Some(PauseReason::Error));
+    }
+
+    #[test]
+    fn closed_lease_and_stop_request_have_terminal_effects() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        h.input(Input::Port(AgentPortEvent::LeaseEnded {
+            lease: LEASE,
+            reason: LeaseEndReason::Closed,
+        }));
+        assert_eq!(h.machine.reason, Some(PauseReason::Error));
+        assert_eq!(
+            h.machine.detail.as_deref(),
+            Some("the application was closed")
+        );
+
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        h.input(Input::Port(AgentPortEvent::StopRequested));
+        assert_eq!(h.machine.state, TaskState::Stopped);
+    }
+
+    #[test]
+    fn busy_acquire_is_retried_soon_and_fails_after_5s() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.input(Input::Start {
+            text: "task".into(),
+        });
+        h.input(Input::Acquire {
+            epoch: 1,
+            result: AcquireInput::Busy,
+        });
+        let effects = h.tick(99);
+        assert!(!effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Acquire { .. })));
+        let effects = h.tick(1);
+        assert!(effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Acquire { epoch: 1 })));
+        h.input(Input::Acquire {
+            epoch: 1,
+            result: AcquireInput::Busy,
+        });
+        h.tick(4900);
+        assert_eq!(h.machine.state, TaskState::Paused);
+        assert_eq!(h.machine.reason, Some(PauseReason::Error));
+    }
+
+    #[test]
+    fn old_picture_engine_text_and_result_after_resume_are_dropped() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        h.text(1, "click 100 100 \"button\"\n");
+        h.input(Input::Pause);
+        h.input(Input::Resume);
+        h.input(Input::Acquire {
+            epoch: 3,
+            result: AcquireInput::Acquired { lease: LEASE + 1 },
+        });
+        h.input(Input::Fetch {
+            epoch: 3,
+            round: 2,
+            result: Ok(FetchSuccess {
+                picture: picture(2),
+                zoom: None,
+            }),
+        });
+        let effects = h.input(Input::Fetch {
+            epoch: 1,
+            round: 1,
+            result: Ok(FetchSuccess {
+                picture: picture(1),
+                zoom: None,
+            }),
+        });
+        assert!(effects.is_empty());
+        let effects = h.input(Input::Engine {
+            epoch: 1,
+            turn: 1,
+            event: EngineEvent::Text("click 200 200 \"old\"\n".into()),
+            timing: TurnTiming::default(),
+        });
+        assert!(effects.is_empty());
+        let effects = h.result(1, ActionResult::Ok);
+        assert!(effects.is_empty());
+        assert_eq!(h.machine.phase, Phase::Round);
+    }
+    #[test]
+    fn look_ignores_following_lines_in_same_reply() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        let effects = h.text(1, "look\nclick 100 100 \"ignored\"\n");
+        assert!(act_commands(&effects).is_empty());
+        assert!(effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Fetch { round: 2, .. })));
+        let effects = h.text_done(1, false);
+        assert!(act_commands(&effects).is_empty());
+    }
+
+    #[test]
+    fn zoom_is_attached_to_next_round() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        let effects = h.text(1, "zoom 100 100 200 200\n");
+        let zoom = effects.iter().find_map(|effect| match effect {
+            Effect::Fetch { zoom, .. } => *zoom,
+            _ => None,
+        });
+        assert_eq!(
+            zoom,
+            Some(NormalizedRect {
+                x1: 100,
+                y1: 100,
+                x2: 200,
+                y2: 200,
+            })
+        );
+        let mut detail = picture(1);
+        detail.jpeg = Arc::from(&[9, 9][..]);
+        let effects = h.input(Input::Fetch {
+            epoch: 1,
+            round: 2,
+            result: Ok(FetchSuccess {
+                picture: picture(2),
+                zoom: Some(detail),
+            }),
+        });
+        let request = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::StartTurn { request, .. } => Some(request),
+                _ => None,
+            })
+            .expect("request");
+        let jpegs = request
+            .messages
+            .iter()
+            .flat_map(|message| message.parts.iter())
+            .filter(|part| matches!(part, super::super::engine::Part::Jpeg(_)))
+            .count();
+        assert_eq!(jpegs, 2);
+    }
+
+    #[test]
+    fn wait_ends_after_non_small_change_and_quiet() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        h.text(1, "wait 5000\n");
+        h.text_done(1, false);
+        h.tick(20);
+        let at = h.now;
+        h.change(2, at, false, 0.1);
+        let effects = h.tick(79);
+        assert!(!effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Fetch { .. })));
+        let effects = h.tick(1);
+        assert!(effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Fetch { round: 2, .. })));
+    }
+
+    #[test]
+    fn careful_mode_allows_first_command_and_skips_the_rest() {
+        let settings = TaskSettings {
+            mode: TaskMode::Careful,
+            ..TaskSettings::default()
+        };
+        let mut h = Harness::new(settings);
+        h.start_task();
+        let effects = h.text(1, "click 100 100 \"one\"\ntype \"two\"\n");
+        assert_eq!(act_commands(&effects), vec![1]);
+        assert!(has_cancel(&effects, 1));
+        h.text_done(1, false);
+        h.result(1, ActionResult::Ok);
+        let effects = h.tick(400);
+        assert!(effects
+            .iter()
+            .all(|effect| !matches!(effect, Effect::Act { command: 2, .. })));
+    }
+
+    #[test]
+    fn out_of_range_coordinates_are_rejected_without_an_act() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        let effects = h.text(1, "click 2000 100 \"outside\"\n");
+        assert!(act_commands(&effects).is_empty());
+        assert!(has_cancel(&effects, 1));
+        h.text_done(1, false);
+        let effects = h.tick(80);
+        assert!(effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Fetch { round: 2, .. })));
+        let effects = h.start_round(2, 2);
+        assert!(!request_text(&effects).contains("No change was visible after the last command."));
+    }
+
+    #[test]
+    fn noisy_or_absent_changes_do_not_reset_no_change_settling() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        h.text(1, "click 100 100 \"button\"\n");
+        h.text_done(1, false);
+        h.result(1, ActionResult::Ok);
+        h.input(Input::Port(AgentPortEvent::Changed(ObserverUpdate {
+            frame: 2,
+            width: 1000,
+            height: 1000,
+            scene: scene(),
+            last_change_at: None,
+            last_change_small: false,
+            last_change_share: 0.0,
+            changed_since_fetch: None,
+        })));
+        h.tick(200);
+        h.input(Input::Port(AgentPortEvent::Changed(ObserverUpdate {
+            frame: 3,
+            width: 1000,
+            height: 1000,
+            scene: scene(),
+            last_change_at: None,
+            last_change_small: false,
+            last_change_share: 0.0,
+            changed_since_fetch: None,
+        })));
+        let effects = h.tick(200);
+        assert!(effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Fetch { round: 2, .. })));
+    }
+
+    #[test]
+    fn non_small_change_ends_settle_after_80ms_quiet() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        h.text(1, "click 100 100 \"button\"\n");
+        h.text_done(1, false);
+        h.result(1, ActionResult::Ok);
+        h.tick(100);
+        let at = h.now;
+        h.change(2, at, false, 0.1);
+        let effects = h.tick(80);
+        assert!(effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Fetch { round: 2, .. })));
+    }
+
+    fn request_text(effects: &[Effect]) -> String {
+        let Some(request) = effects.iter().find_map(|effect| match effect {
+            Effect::StartTurn { request, .. } => Some(request),
+            _ => None,
+        }) else {
+            return String::new();
+        };
+        request
+            .messages
+            .iter()
+            .flat_map(|message| message.parts.iter())
+            .filter_map(|part| match part {
+                super::super::engine::Part::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn type_history_uses_source_not_the_safe_view_description() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        h.text(1, "type \"secret\"\n");
+        h.text_done(1, false);
+        h.result(1, ActionResult::Ok);
+        h.tick(400);
+        let effects = h.start_round(2, 2);
+        let text = request_text(&effects);
+        assert!(text.contains("type \"secret\""));
+    }
+
+    #[test]
+    fn small_changes_during_type_count_as_effects_for_repetition() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        for round in 1..=5u64 {
+            if round > 1 {
+                h.start_round(round, round);
+            }
+            h.text(round, "type \"x\"\n");
+            h.text_done(round, false);
+            let at = h.now;
+            h.change(100 + round, at, true, 0.001);
+            h.result(round, ActionResult::Ok);
+            h.tick(400);
+        }
+        assert_eq!(h.machine.state, TaskState::Running);
+    }
+
+    #[test]
+    fn only_small_change_settles_at_400ms_with_a_distinct_notice() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        h.text(1, "click 100 100 \"button\"\n");
+        h.text_done(1, false);
+        let at = h.now;
+        h.change(2, at, true, 0.001);
+        h.result(1, ActionResult::Ok);
+        assert!(!h
+            .tick(80)
+            .iter()
+            .any(|effect| matches!(effect, Effect::Fetch { .. })));
+        let effects = h.tick(320);
+        assert!(effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Fetch { round: 2, .. })));
+        let effects = h.start_round(2, 2);
+        assert!(request_text(&effects)
+            .contains("Only a very small change was visible after the last command."));
+    }
+
+    #[test]
+    fn type_uses_picture_focus_even_after_focus_noise() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        let mut other = scene();
+        other.focused_window_key = Some(uuid::Uuid::from_u128(99));
+        h.input(Input::Port(AgentPortEvent::Changed(ObserverUpdate {
+            frame: 2,
+            width: 1000,
+            height: 1000,
+            scene: other,
+            last_change_at: None,
+            last_change_small: false,
+            last_change_share: 0.0,
+            changed_since_fetch: None,
+        })));
+        let effects = h.text(1, "type \"hello\"\n");
+        let focus = effects.iter().find_map(|effect| match effect {
+            Effect::Act { focus, .. } => *focus,
+            _ => None,
+        });
+        assert_eq!(focus, Some(uuid::Uuid::from_u128(10)));
+    }
+
+    #[test]
+    fn done_drains_usage_without_cancelling_and_expired_drains_cancel() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        let effects = h.text(1, "done \"finished\"\n");
+        assert!(!has_cancel(&effects, 1));
+        h.ended(1, 7, 3);
+        assert_eq!(h.machine.usage.input, Some(7));
+        assert!(!has_cancel(&h.tick(5000), 1));
+
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        h.text(1, "done \"finished\"\n");
+        let effects = h.tick(5000);
+        assert!(has_cancel(&effects, 1));
+    }
+
+    #[test]
+    fn big_change_restart_preserves_the_requested_zoom_seed() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        let effects = h.text(1, "zoom 100 100 200 200\n");
+        assert!(effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Fetch { zoom: Some(_), .. })));
+        h.input(Input::Fetch {
+            epoch: 1,
+            round: 2,
+            result: Ok(FetchSuccess {
+                picture: picture(2),
+                zoom: None,
+            }),
+        });
+        let at = h.now;
+        h.change(3, at, false, 0.4);
+        let effects = h.tick(80);
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Fetch {
+                round: 2,
+                zoom: Some(_),
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn say_during_change_settling_does_not_replace_the_restart() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        let at = h.now;
+        h.change(2, at + Duration::from_millis(1), false, 0.4);
+        assert_eq!(h.machine.phase, Phase::ChangeSettling);
+        let effects = h.input(Input::Say {
+            text: "correction".into(),
+        });
+        assert!(effects
+            .iter()
+            .all(|effect| !matches!(effect, Effect::Fetch { .. } | Effect::Acquire { .. })));
+        assert_eq!(h.machine.phase, Phase::ChangeSettling);
+    }
+
+    #[test]
+    fn say_text_is_written_after_the_round_it_interrupted() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        h.text(1, "click 100 100 \"button\"\n");
+        h.input(Input::Say {
+            text: "correction".into(),
+        });
+        h.result(1, ActionResult::Ok);
+        let effects = h.start_round(2, 2);
+        let Some(request) = effects.iter().find_map(|effect| match effect {
+            Effect::StartTurn { request, .. } => Some(request),
+            _ => None,
+        }) else {
+            panic!("request")
+        };
+        let position = |needle: &str| {
+            request.messages.iter().position(|message| {
+            message.parts.iter().any(|part| matches!(part, super::super::engine::Part::Text(text) if text.contains(needle)))
+        }).expect(needle)
+        };
+        assert!(position("Results:") < position("correction"));
+    }
+
+    #[test]
+    fn big_change_requires_a_frame_newer_than_the_picture() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        let at = h.now;
+        h.change(1, at, false, 0.4);
+        assert_eq!(h.machine.phase, Phase::Round);
+        h.change(2, at + Duration::from_millis(1), false, 0.4);
+        assert_eq!(h.machine.phase, Phase::ChangeSettling);
+    }
+
+    #[test]
+    fn changed_since_fetch_is_forgotten_after_a_request_uses_it() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.input(Input::Start {
+            text: "task".into(),
+        });
+        h.input(Input::Acquire {
+            epoch: 1,
+            result: AcquireInput::Acquired { lease: LEASE },
+        });
+        h.input(Input::Port(AgentPortEvent::Changed(ObserverUpdate {
+            frame: 1,
+            width: 1000,
+            height: 1000,
+            scene: scene(),
+            last_change_at: None,
+            last_change_small: false,
+            last_change_share: 0.0,
+            changed_since_fetch: Some(NormalizedRect {
+                x1: 0,
+                y1: 0,
+                x2: 100,
+                y2: 100,
+            }),
+        })));
+        h.input(Input::Fetch {
+            epoch: 1,
+            round: 1,
+            result: Ok(FetchSuccess {
+                picture: picture(1),
+                zoom: None,
+            }),
+        });
+        assert_eq!(h.machine.latest_changed_since_fetch, None);
+    }
+
+    #[test]
+    fn an_unrequested_release_acquires_a_new_lease() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        let effects = h.input(Input::Port(AgentPortEvent::LeaseEnded {
+            lease: LEASE,
+            reason: LeaseEndReason::Released,
+        }));
+        assert!(has_cancel(&effects, 1));
+        assert!(effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Acquire { .. })));
+    }
+
+    #[test]
+    fn an_invalid_zoom_does_not_end_the_reply() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        let effects = h.text(1, "zoom 100 100 5000 400\nclick 100 100 \"field\"\n");
+        assert_eq!(act_commands(&effects), [1]);
+        let effects = h.input(Input::Pause);
+        assert!(has_cancel(&effects, 1));
+    }
+
+    #[test]
+    fn endless_repainting_is_not_reported_as_a_small_change() {
+        let since = Instant::now();
+        let last = Some(since + Duration::from_millis(590));
+        assert!(matches!(
+            settle_finished(since, since, false, last, last, since + SETTLE_MAX),
+            Some(SettleCompletion::Effective)
+        ));
+    }
+
+    #[test]
+    fn non_retryable_failure_after_input_still_starts_a_new_round() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        h.text(1, "click 100 100 \"button\"\n");
+        h.input(Input::Engine {
+            epoch: 1,
+            turn: 1,
+            event: EngineEvent::Failed(EngineError {
+                kind: EngineErrorKind::Auth,
+                message: "bad key".into(),
+                status: Some(401),
+            }),
+            timing: TurnTiming::default(),
+        });
+        h.result(1, ActionResult::Ok);
+        let effects = h.tick(400);
+        assert!(effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Fetch { round: 2, .. })));
+        assert_eq!(h.machine.state, TaskState::Running);
+    }
+
+    #[test]
+    fn invalid_lines_after_look_are_ignored() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        h.text(1, "look\nthis is invalid\n");
+        let effects = h.start_round(2, 2);
+        assert!(!request_text(&effects).contains("this is invalid"));
+    }
+
+    #[test]
+    fn preview_cursor_stops_once_a_command_is_active() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        let effects = h.text(1, "click 100 100 ");
+        assert!(effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::PublishCursor { .. })));
+        let effects = h.text(1, "\nclick 200 200");
+        assert!(effects.iter().all(|effect| !matches!(
+            effect,
+            Effect::PublishCursor {
+                kind: CursorKind::Moving,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn a_reply_with_only_a_note_continues_the_task() {
+        let mut h = Harness::new(TaskSettings {
+            step_limit: 2,
+            ..TaskSettings::default()
+        });
+        h.start_task();
+        h.text(1, "note \"remember\"\n");
+        h.text_done(1, false);
+        let effects = h.start_round(2, 1);
+        assert!(has_start_turn(&effects, 2));
+        assert!(request_text(&effects).contains("remember"));
+        // The step limit ends a model that only ever takes notes.
+        h.text(2, "note \"again\"\n");
+        h.text_done(2, false);
+        assert_eq!(h.machine.reason, Some(PauseReason::Limit));
+    }
+
+    #[test]
+    fn request_timing_comes_from_the_engine_not_the_fetch() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        assert_eq!(h.machine.timing.request_sent, None);
+        let sent = h.now;
+        h.input(Input::Engine {
+            epoch: 1,
+            turn: 1,
+            event: EngineEvent::Text("look\n".into()),
+            timing: TurnTiming {
+                request_sent: Some(sent),
+                ..TurnTiming::default()
+            },
+        });
+        assert_eq!(h.machine.timing.request_sent, Some(sent));
+    }
+
+    #[test]
+    fn setting_enums_use_snake_case_serde() {
+        assert_eq!(
+            serde_json::to_string(&TaskMode::Balanced).unwrap(),
+            "\"balanced\""
+        );
+        assert_eq!(
+            serde_json::to_string(&CoordinateSpace::ImagePixels).unwrap(),
+            "\"image_pixels\""
+        );
+    }
+
+    #[test]
+    fn textdone_after_cancellation_still_allows_usage_to_drain() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        h.text(1, "click 100 100 \"field\"\n");
+        h.input(Input::Say {
+            text: "correction".into(),
+        });
+        h.text_done(1, false);
+        h.result(1, ActionResult::Ok);
+        let effects = h.ended(1, 11, 2);
+        let view = view(&effects).expect("usage view");
+        assert_eq!(view.usage.input, Some(11));
+    }
+
+    #[test]
+    fn engine_failure_retry_preserves_the_notices_of_the_interrupted_round() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        h.text(1, "click 2000 100 \"outside\"\n");
+        h.text_done(1, false);
+        h.tick(80);
+        h.start_round(2, 2);
+        let effects = h.input(Input::Engine {
+            epoch: 1,
+            turn: 2,
+            event: EngineEvent::Failed(EngineError {
+                kind: EngineErrorKind::Interrupted,
+                message: "stream ended".into(),
+                status: None,
+            }),
+            timing: TurnTiming::default(),
+        });
+        assert!(effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Fetch { round: 3, .. })));
+        let effects = h.start_round(3, 3);
+        assert!(request_text(&effects).contains("outside the valid range"));
+    }
+}

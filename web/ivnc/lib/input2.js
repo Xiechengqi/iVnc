@@ -27,6 +27,7 @@ import { getScrollSpeed, onScrollSpeedChange } from '../scroll-preference.mjs';
 import { pasteShortcut } from '../clipboard.js';
 import { TextInput, usesTouchKeyboard } from './text-input.js';
 import { TextCommitter } from './text-commit.js';
+import { pictureGeometry } from './picture-geometry.js';
 
 /**
  * Class used by frontend to whitelist elements for input
@@ -2689,31 +2690,7 @@ export class Input {
     }
 
     _windowMath() {
-        const videoEle = document.getElementById("stream");
-        const elementRect = (videoEle || this.element).getBoundingClientRect();
-        const windowW = elementRect.width; const windowH = elementRect.height;
-        if (windowW <= 0 || windowH <= 0) { this.m = null; return; }
-
-        // Decode dimensions describe the image; negotiated desktop dimensions
-        // describe input coordinates (legacy servers use decoded pixels).
-        const frameW = (videoEle && videoEle.videoWidth > 0) ? videoEle.videoWidth : 0;
-        const frameH = (videoEle && videoEle.videoHeight > 0) ? videoEle.videoHeight : 0;
-        if (frameW <= 0 || frameH <= 0) { this.m = null; return; }
-
-        // Manual fitting and resize transitions can have letterboxing. Use the
-        // rendered frame's box for both mouse and touch, without applying DPR twice.
-        const scale = Math.min(windowW / frameW, windowH / frameH);
-        const contain = videoEle?.style.objectFit === 'contain';
-        const contentW = contain ? frameW * scale : windowW;
-        const contentH = contain ? frameH * scale : windowH;
-        const desktopW = this.displayState?.desktop.width || frameW, desktopH = this.displayState?.desktop.height || frameH;
-        const mouseMultiX = desktopW / contentW;
-        const mouseMultiY = desktopH / contentH;
-        this.m = {
-            mouseMultiX, mouseMultiY, mouseOffsetX: (windowW - contentW) / 2, mouseOffsetY: (windowH - contentH) / 2,
-            elementClientX: elementRect.left, elementClientY: elementRect.top,
-            frameW: desktopW, frameH: desktopH, contentW, contentH,
-        };
+        this.m = pictureGeometry(document.getElementById("stream"), this.element, this.displayState);
     }
 
     _clientToServerX(clientX) {

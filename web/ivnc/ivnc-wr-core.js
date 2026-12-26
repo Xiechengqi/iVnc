@@ -48,6 +48,9 @@ import { createFloatingWindow } from "./floating-window.js";
 import { installOverlayGuard, minimizeOtherOverlays, createConsoleShield, releaseOverlayInput } from "./overlay-manager.js";
 import { computeOverlaySizes, computeTerminalOverlaySize } from "./overlay-layout.js";
 import { createMediaCapture, mediaCaptureAvailable } from "./media-capture.js";
+import { createAgentClient } from "./agent-client.js";
+import { createAgentPanel } from "./agent-panel.js";
+import { createAgentCursorControl, createAgentCursorOverlay } from "./agent-overlay.js";
 
 const MAIN_I18N = {
 	zh: {
@@ -1655,6 +1658,7 @@ function createConsoleModalController(consoleEnabled) {
 	let controller = null;
 	let childBridge = null;
 	let pendingAction = null;
+	let pendingSection = null;
 	let actionOpener = null;
 	let frameLoadFailed = false;
 	const frameUrl = `${getBasePath()}${consoleEnabled ? 'console' : 'settings.html'}`;
@@ -1726,7 +1730,7 @@ function createConsoleModalController(consoleEnabled) {
 	function minimize() {
 		if (!modal) return;
 		if (childBridge?.childState()?.locked) { childBridge.childState().focus(); return; }
-		pendingAction = null;
+		pendingAction = pendingSection = null;
 		modal.classList.add('minimized');
 		if (modal.classList.contains('app-dialog-only')) {
 			modal.classList.remove('app-dialog-only');
@@ -1735,6 +1739,7 @@ function createConsoleModalController(consoleEnabled) {
 			if (actionOpener?.isConnected) actionOpener.focus({ preventScroll: true });
 			actionOpener = null;
 		}
+		frame.contentDocument?.defaultView?.dispatchEvent(new Event('ivnc-console-hide'));
 		childBridge?.syncChild();
 		consoleBtn?.classList.remove('active');
 	}
@@ -1752,7 +1757,7 @@ function createConsoleModalController(consoleEnabled) {
 	function destroy() {
 		if (destroyed) return;
 		destroyed = true;
-		pendingAction = actionOpener = null;
+		pendingAction = pendingSection = actionOpener = null;
 		frame?.removeEventListener('load', onFrameLoad);
 		childBridge?.destroy();
 		unregisterOverlayController(controller);
@@ -1784,7 +1789,22 @@ function createConsoleModalController(consoleEnabled) {
 		deliverAppAction();
 	}
 
+	function openSection(section) {
+		show();
+		pendingSection = isOpen() ? section : null;
+		deliverSection();
+	}
+
+	function deliverSection() {
+		const open = frame?.contentDocument?.defaultView?.__ivncOpenSettingsSection;
+		if (!pendingSection || !open) return;
+		const section = pendingSection;
+		pendingSection = null;
+		open(section);
+	}
+
 	function onFrameLoad() {
+		deliverSection();
 		frameLoadFailed = consoleEnabled && !frame.contentDocument?.defaultView?.__ivncOpenToolbarAppAction;
 		if (frameLoadFailed && pendingAction) {
 			const { onUnavailable } = pendingAction;
@@ -1815,7 +1835,7 @@ function createConsoleModalController(consoleEnabled) {
 		} else childBridge.syncChild(source);
 	}
 
-	controller = registerOverlayController({ setButton, toggle, show, minimize, destroy, isOpen, contains, openAppAction,
+	controller = registerOverlayController({ setButton, toggle, show, minimize, destroy, isOpen, contains, openAppAction, openSection,
 		childState: () => childBridge?.childState(), syncChild });
 	return controller;
 }
@@ -2077,6 +2097,10 @@ export default function webrtc() {
 	let cleanupCapture = () => {};
 	let syncCaptureButtons = () => {};
 	let toolbarController = null;
+	let agentPanel = null;
+	let agentCursorOverlay = null;
+	let showAgentCursor = () => {};
+	let agentCursorControl = null;
 	let gestureController = null;
 	let cleanupGestureEvents = () => {};
 	let viewportController = null;
@@ -3424,6 +3448,19 @@ export default function webrtc() {
 			noWindowOverlay.innerHTML = `<div class="no-window-content"><h2>${tt('waitingAppTitle')}</h2><p>${tt('noAppRunning')}</p></div>`;
 			if (!window.__IVNC_EMBED__) videoContainer.appendChild(noWindowOverlay);
 
+			// Created by the first cursor: most views never show one.
+			agentCursorOverlay?.destroy();
+			agentCursorOverlay = null;
+			showAgentCursor = update => {
+				agentCursorOverlay ||= createAgentCursorOverlay({
+					video: videoElement,
+					inputElement: overlayInput,
+					container: videoContainer,
+					displayState: () => input?.displayState,
+				});
+				agentCursorOverlay.cursor(update);
+			};
+
 			// Taskbar: trigger zone + bar
 			const taskbarTrigger = document.createElement('div');
 			taskbarTrigger.className = 'taskbar-trigger';
@@ -3450,11 +3487,65 @@ export default function webrtc() {
 					return handle ? streamPreviewSource(handle) : staticPreviewSource(entry.available === false ? entry.statusText : null);
 				},
 			});
+
+			function focusDesktopInput() {
+				if (window.__ivncViewActive !== false && !appStreams?.coversDesktop() && document.hasFocus()) {
+					(!usesTouchKeyboard() && input?._imeModeActive ? input._imeTextarea : overlayInput)?.focus({ preventScroll: true });
+				}
+			}
+
+			function currentAgentTarget() {
+				if (!appStreams) return { reason: 'target_none' };
+				const activeId = appStreams.activeId();
+				if (activeId) {
+					const tab = appStreams.tabs().find(item => item.appId === activeId);
+					if (!tab) return { reason: 'target_unknown' };
+					if (tab.kind === 'remote') return { key: `app:${activeId}`, name: tab.appName || tab.label, reason: 'target_remote' };
+					if (!tab.running || tab.available === false) return { key: `app:${activeId}`, name: tab.appName || tab.label, reason: 'target_not_running' };
+					return { key: `app:${activeId}`, name: tab.appName || tab.label, target: { app: activeId } };
+				}
+				if (appStreams.isPreviewing()) return { reason: 'target_choose' };
+				const windows = lastTaskbarData.windows || [];
+				if (!windows.length) return { reason: 'target_none' };
+				const focused = windows.find(item => item.focused) || windows[0];
+				const name = focused.managed_app_name || focused.title || focused.display_name || focused.app_id || tt('captureDesktop');
+				return { key: 'desktop', name, target: { desktop: true } };
+			}
+
+			if (!window.__IVNC_APP_VIEW__ && !window.__IVNC_EMBED__ && toolbarFeatures.agent === true) {
+				agentPanel?.destroy();
+				const agentClient = createAgentClient();
+				agentCursorControl?.destroy();
+				agentCursorControl = createAgentCursorControl({
+					client: agentClient,
+					overlay: { cursor: update => showAgentCursor(update), hide: () => agentCursorOverlay?.hide() },
+					streams: () => appStreams,
+				});
+				agentPanel = createAgentPanel({
+					host: taskbar,
+					client: agentClient,
+					getTarget: currentAgentTarget,
+					focusApplication: () => {
+						if (appStreams?.activeId()) appStreams.focusActive();
+						else if (lastTaskbarData.windows?.length) focusDesktopInput();
+					},
+					activateTarget: target => {
+						if (!appStreams || !target) return;
+						appStreams.activate(target.app || null, { explicit: true });
+					},
+					openSettings: () => consoleController.openSection('agent'),
+					onInteraction: active => {
+						if (active) taskbarVisibility?.show();
+						else if (!taskbar.matches(':hover')) taskbarVisibility?.hide();
+					},
+				});
+				toolbarController.addTool(agentPanel.button);
+			}
 			// Pin button (first element in taskbar)
 			let taskbarPinned = getBoolParam('taskbar_pinned', true);
 			taskbarVisibility?.destroy();
 			taskbarVisibility = createToolbarVisibility({ element: taskbar, pinned: taskbarPinned,
-				interacting: () => toolbarController?.interacting() || toolbarController?.holdingNotice(), onChange: () => viewportController?.layout() });
+				interacting: () => toolbarController?.interacting() || toolbarController?.holdingNotice() || !!agentPanel?.interacting(), onChange: () => viewportController?.layout() });
 			// SVG icons for pin states
 			// Unpinned: tilted pin (📌 style)
 			const pinSvgUnpinned = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><g transform="rotate(-45 12 12)"><path d="M12 17v5"/><path d="M9 11V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v7"/><path d="M5 15h14"/><path d="M9 11l-2 4h10l-2-4"/></g></svg>`;
@@ -3893,6 +3984,7 @@ export default function webrtc() {
 					onCaptureTarget: routeMediaCapture,
 					onFrameReady: doc => doc?.documentElement?.classList.toggle('ivnc-gesture-navigation', !!gestureController?.enabled()),
 					onChange: () => {
+						agentCursorControl?.sync();
 						const currentVirtualTarget = appStreams?.activeInput?.() || input;
 						if (currentVirtualTarget !== lastVirtualTargetInput) {
 							lastVirtualTargetInput = currentVirtualTarget;
@@ -3934,6 +4026,7 @@ export default function webrtc() {
 				onChange: ({ changed }) => {
 					input?.resize();
 					appStreams?.layout();
+					agentCursorOverlay?.layout();
 					updateVideoImageRendering();
 					updateOverlayModalScale();
 					if (changed) resizeStart();
@@ -3994,6 +4087,9 @@ export default function webrtc() {
                 clipboardController?.cancel();
                 gestureController?.reset();
                 input?.setViewActive(false);
+				agentCursorControl?.destroy(); agentCursorControl = null;
+				agentCursorOverlay?.destroy(); agentCursorOverlay = null;
+				agentPanel?.destroy(); agentPanel = null;
 				appStreams?.destroy(); appStreams = null;
                 webrtc?.destroy();
             }, { once: true });
@@ -4046,6 +4142,9 @@ export default function webrtc() {
                         setImePreference(message.enabled);
                         input?.restoreImeFocus();
 
+					} else if (message.type === 'ivnc-agent-cursor') {
+						if (message.hidden) agentCursorOverlay?.hide();
+						else showAgentCursor(message);
 					}
 				});
 				// Messages the parent sent on iframe load may predate the listener above.
@@ -4273,11 +4372,7 @@ export default function webrtc() {
 			clipboardUI?.destroy();
 			clipboardUI = createClipboardUI({
 				getController: () => clipboardController,
-				restoreFocus: () => {
-					if (window.__ivncViewActive !== false && !appStreams?.coversDesktop() && document.hasFocus()) {
-						(!usesTouchKeyboard() && input?._imeModeActive ? input._imeTextarea : overlayInput)?.focus({ preventScroll: true });
-					}
-				},
+				restoreFocus: focusDesktopInput,
 			});
 			clipboardController = createClipboard({
 				webrtc, overlay: overlayInput, imeTarget: () => input?._imeTextarea,
@@ -4309,6 +4404,7 @@ export default function webrtc() {
 				if (!toolbarController) return;
 				const streams = appStreams ? appStreams.tabs() : [];
 				toolbarController.update(lastTaskbarData, streams, !!appStreams?.coversDesktop());
+				agentPanel?.refreshTarget();
 				if (!(lastTaskbarData.windows || []).length && !streams.length && !appStreams?.isPreviewing()) {
 					taskbarVisibility.hide({ immediate: true });
 				} else if (reveal && !taskbarPinned) {
@@ -4384,6 +4480,8 @@ export default function webrtc() {
 			window.__ivncClipboard = null;
 			clipboardNotice?.remove(); clipboardNotice = null;
 			clearTimeout(clipboardNoticeTimer);
+			agentCursorControl?.destroy(); agentCursorControl = null;
+			agentCursorOverlay?.destroy(); agentCursorOverlay = null;
 			input?.destroy();
 			window.__ivncInput = null;
 			// reset the data

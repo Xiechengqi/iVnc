@@ -24,7 +24,8 @@
     "test:chrome-preset": "node --test ../../scripts/chrome_preset_interaction_test.mjs",
     "test:virtual-keyboard": "node ../../scripts/virtual_keyboard_test.mjs",
     "test:overlay-layout": "node ../../scripts/overlay_layout_test.mjs",
-    "generate:rime-precompiled": "node ../../scripts/generate_rime_precompiled.mjs"
+    "generate:rime-precompiled": "node ../../scripts/generate_rime_precompiled.mjs",
+    "test:agent": "node ../../scripts/agent_ui_test.mjs"
   },
   "author": "Selkies",
   "license": "GPL-3",

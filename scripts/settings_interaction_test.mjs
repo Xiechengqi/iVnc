@@ -107,6 +107,27 @@ const cases = [
         await page.evaluate(()=>fixture.controller.show());
         await frame.locator('#section-advanced.active').waitFor();
     }],
+    ['the AI button opens its settings from a cold or another page and stops the test when put away', async ({page, url}) => {
+        const config = {api:'chat',base_url:'',model:'',proxy:'',effort:'',coordinates:'normalized',max_side:1280,mode:'balanced',instructions:'',max_steps:100,max_minutes:30,key_set:false,configured:false};
+        await page.route('**/api/agent/config', route => route.fulfill({json:config}));
+        await page.goto(url + '?cold=1');
+        await page.waitForFunction(() => !!window.fixture);
+        await page.evaluate(() => fixture.controller.openSection('agent'));
+        const frame = page.frameLocator('#settings-frame');
+        await frame.locator('#section-agent.active #agent-model:enabled').waitFor();
+        assert(await frame.locator('#nav-agent').isVisible());
+        await page.evaluate(() => { document.querySelector('#settings-frame').contentWindow.addEventListener('ivnc-console-hide', () => { fixture.putAway = true; }); });
+        await page.locator('#web-console-minimize').click();
+        assert(await page.evaluate(() => fixture.putAway));
+        await page.evaluate(() => fixture.controller.show());
+        await frame.locator('#nav-overview').click();
+        await page.evaluate(() => fixture.controller.openSection('agent'));
+        await frame.locator('#section-agent.active').waitFor();
+        await page.route('**/api/agent/config', route => route.fulfill({status:404,body:'Not found'}));
+        await page.goto(url);
+        await frame.locator('#settings-password').waitFor();
+        assert(await frame.locator('#nav-agent').isHidden());
+    }],
     ['a failed dialog load releases the opener and retries on the next click', async ({page, url}) => {
         await page.goto(url + '?cold=1');
         await page.waitForFunction(() => !!window.fixture);
@@ -145,7 +166,7 @@ const cases = [
         assert((await frame.locator('#access-rules').inputValue()).endsWith('\n192.0.2.8'));
     }],
     ['desktop header keeps navigation and exposes all actions without requests', async ({ page, frame, calls }) => {
-        assert.equal(await frame.locator('.nav-item').count(), 4);
+        assert.equal(await frame.locator('.nav-item').count(), 5);
         assert(await frame.locator('#settings-password').isVisible());
         assert(await frame.locator('#settings-update').isVisible());
         assert(await frame.locator('#settings-shutdown').isVisible());

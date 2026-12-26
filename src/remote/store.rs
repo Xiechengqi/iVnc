@@ -1,12 +1,11 @@
 use crate::apps::error::ApiError;
 use argon2::{password_hash::SaltString, Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
-use chacha20poly1305::{aead::Aead, ChaCha20Poly1305, KeyInit, Nonce};
-use rand_core::{OsRng, RngCore};
+use rand_core::OsRng;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::time::{Duration, Instant};
 use std::{fs, os::unix::fs::OpenOptionsExt, path::Path, sync::Mutex};
 
@@ -49,7 +48,7 @@ struct Session {
 
 pub struct RemoteStore {
     db: Mutex<Connection>,
-    cipher: ChaCha20Poly1305,
+    secrets: crate::secrets::SecretBox,
     /// Session tokens by digest. They are kept in memory only, so a restart of
     /// this instance makes connected instances authenticate again.
     sessions: Mutex<HashMap<String, Session>>,
@@ -62,28 +61,7 @@ impl RemoteStore {
         let root = crate::paths::ivnc_home();
         fs::create_dir_all(&root).map_err(|e| e.to_string())?;
         let key_path = root.join("remote.key");
-        let mut key = [0u8; 32];
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&key_path)
-        {
-            Ok(mut file) => {
-                OsRng.fill_bytes(&mut key);
-                if let Err(e) = file.write_all(&key).and_then(|_| file.sync_all()) {
-                    // Never leave a short key behind; it would fail every later start.
-                    let _ = fs::remove_file(&key_path);
-                    return Err(e.to_string());
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                fs::File::open(&key_path)
-                    .and_then(|mut f| f.read_exact(&mut key))
-                    .map_err(|e| format!("Cannot read {}: {e}", key_path.display()))?;
-            }
-            Err(e) => return Err(e.to_string()),
-        }
+        let secrets = crate::secrets::SecretBox::open_key_file(&key_path)?;
         let path = root.join("remote.db");
         fs::OpenOptions::new()
             .write(true)
@@ -92,18 +70,13 @@ impl RemoteStore {
             .mode(0o600)
             .open(&path)
             .map_err(|e| e.to_string())?;
-        fs::set_permissions(
-            &key_path,
-            std::os::unix::fs::PermissionsExt::from_mode(0o600),
-        )
-        .map_err(|e| e.to_string())?;
         fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
             .map_err(|e| e.to_string())?;
         // Earlier versions kept an access log here.
         for log in ["remote-audit.log", "remote-audit.log.1"] {
             let _ = fs::remove_file(root.join(log));
         }
-        Self::open(Connection::open(path).map_err(|e| e.to_string())?, &key)
+        Self::open(Connection::open(path).map_err(|e| e.to_string())?, secrets)
     }
 
     #[cfg(test)]
@@ -111,7 +84,10 @@ impl RemoteStore {
         Self::open(Connection::open_in_memory().unwrap(), &[7; 32]).unwrap()
     }
 
-    fn open(mut db: Connection, key: &[u8; 32]) -> Result<Self, String> {
+    fn open(
+        mut db: Connection,
+        secrets: impl Into<crate::secrets::SecretBox>,
+    ) -> Result<Self, String> {
         db.busy_timeout(std::time::Duration::from_secs(5))
             .map_err(|e| e.to_string())?;
         // policies.desktop held runtime settings of earlier versions. It is kept,
@@ -132,7 +108,7 @@ impl RemoteStore {
             .map_err(|e| e.to_string())?;
         Ok(Self {
             db: Mutex::new(db),
-            cipher: ChaCha20Poly1305::new(key.into()),
+            secrets: secrets.into(),
             sessions: Mutex::new(HashMap::new()),
             changes: tokio::sync::watch::channel(0).0,
             node_id,
@@ -151,35 +127,13 @@ impl RemoteStore {
 
     /// Encrypts a secret; `aad` binds it to the row it belongs to.
     fn seal(&self, aad: &[u8], secret: &[u8]) -> Result<Vec<u8>, String> {
-        let mut nonce = [0u8; 12];
-        OsRng.fill_bytes(&mut nonce);
-        let encrypted = self
-            .cipher
-            .encrypt(
-                &Nonce::from(nonce),
-                chacha20poly1305::aead::Payload { msg: secret, aad },
-            )
-            .map_err(|_| "Cannot protect remote secret")?;
-        let mut sealed = nonce.to_vec();
-        sealed.extend(encrypted);
-        Ok(sealed)
+        self.secrets
+            .seal(aad, secret)
+            .map_err(|_| "Cannot protect remote secret".to_string())
     }
 
     fn unseal(&self, aad: &[u8], sealed: &[u8]) -> Option<String> {
-        if sealed.len() < 28 {
-            return None;
-        }
-        let plain = self
-            .cipher
-            .decrypt(
-                &Nonce::from(<[u8; 12]>::try_from(&sealed[..12]).unwrap()),
-                chacha20poly1305::aead::Payload {
-                    msg: &sealed[12..],
-                    aad,
-                },
-            )
-            .ok()?;
-        String::from_utf8(plain).ok()
+        self.secrets.unseal(aad, sealed)
     }
 
     pub fn policy(&self, app: &str) -> Result<Policy, String> {
@@ -768,6 +722,54 @@ mod tests {
             .execute("UPDATE targets SET app='other'", [])
             .unwrap();
         assert!(s.target("other").unwrap().password.is_empty());
+    }
+
+    #[test]
+    fn databases_and_key_files_written_by_earlier_versions_still_open() {
+        use chacha20poly1305::{aead::Aead, ChaCha20Poly1305, KeyInit, Nonce};
+        let root =
+            std::env::temp_dir().join(format!("ivnc-remote-compat-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let key: [u8; 32] = [
+            0, 1, 2, 3, 16, 17, 18, 19, 32, 33, 34, 35, 48, 49, 50, 51, 64, 65, 66, 67, 80, 81, 82,
+            83, 96, 97, 98, 99, 112, 113, 114, 115,
+        ];
+        fs::write(root.join("remote.key"), key).unwrap();
+        let nonce = [3u8; 12];
+        let cipher_key: &chacha20poly1305::Key = (&key).into();
+        let cipher = ChaCha20Poly1305::new(cipher_key);
+        let encrypted = cipher
+            .encrypt(
+                &Nonce::from(nonce),
+                chacha20poly1305::aead::Payload {
+                    msg: b"password-one",
+                    aad: target_aad("mapping").as_bytes(),
+                },
+            )
+            .unwrap();
+        let mut sealed = nonce.to_vec();
+        sealed.extend(encrypted);
+        let db_path = root.join("remote.db");
+        {
+            let db = Connection::open(&db_path).unwrap();
+            db.execute_batch(
+                "CREATE TABLE identity (id INTEGER PRIMARY KEY CHECK(id=1), node TEXT NOT NULL);
+                 CREATE TABLE policies (app TEXT PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 0, password TEXT, revision INTEGER NOT NULL DEFAULT 0, desktop TEXT NOT NULL DEFAULT '{}', password_secret BLOB);
+                 CREATE TABLE targets (app TEXT PRIMARY KEY, metadata TEXT NOT NULL, secret BLOB NOT NULL);
+                 PRAGMA user_version=1;",
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO targets VALUES('mapping','{\"base_url\":\"https://b.example\",\"app_id\":\"one\",\"node_id\":\"node\",\"name\":\"App\"}',?1)",
+                [sealed],
+            )
+            .unwrap();
+        }
+        let secrets = crate::secrets::SecretBox::open_key_file(&root.join("remote.key")).unwrap();
+        let store = RemoteStore::open(Connection::open(&db_path).unwrap(), secrets).unwrap();
+        assert_eq!(store.target("mapping").unwrap().password, "password-one");
+        drop(store);
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

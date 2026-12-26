@@ -172,6 +172,15 @@ pub async fn run_http_server_with_webrtc(
         .route("/proxy/{*path}", any(proxy_panel_handler))
         .route("/proxy-ws/{*path}", get(proxy_panel_ws_handler))
         .route("/terminal/ws", get(terminal_ws_handler))
+        .route(
+            "/api/agent/config",
+            get(crate::agent::api::config_get).put(crate::agent::api::config_put),
+        )
+        .route(
+            "/api/agent/test",
+            post(crate::agent::api::test_post).layer(DefaultBodyLimit::max(32768)),
+        )
+        .route("/api/agent/ws", get(crate::agent::service::ws_handler))
         .route("/internal/agent", get(crate::agent::worker::handler));
 
     app = app
@@ -494,14 +503,20 @@ fn worker_path_allowed(path: &str) -> bool {
     )
 }
 
+fn state_change_needs_same_origin(path: &str) -> bool {
+    path.starts_with("/api/apps")
+        || path.starts_with("/api/remote/")
+        || path.starts_with("/app-view/")
+        || path == "/api/agent"
+        || path.starts_with("/api/agent/")
+}
+
 async fn worker_boundary(req: Request<Body>, next: middleware::Next) -> Response {
     let path = req.uri().path();
     if crate::remote::worker::is_worker() && !worker_path_allowed(path) {
         return (StatusCode::NOT_FOUND, "Not found").into_response();
     }
-    if (path.starts_with("/api/apps")
-        || path.starts_with("/api/remote/")
-        || path.starts_with("/app-view/"))
+    if state_change_needs_same_origin(path)
         && req.method() != Method::GET
         && !crate::remote::gateway::same_origin(req.headers())
     {
@@ -852,6 +867,8 @@ fn is_console_management_path(path: &str) -> bool {
         || path.starts_with("/api/remote/")
         || path == "/api/capabilities"
         || path.starts_with("/api/capabilities/")
+        || path == "/api/agent/config"
+        || path == "/api/agent/test"
 }
 
 fn host_header_is_loopback(host: &str) -> bool {
@@ -2552,7 +2569,8 @@ fn current_process_in_systemd_service(service_name: &str) -> bool {
 mod tests {
     use super::{
         host_header_is_loopback, is_console_management_path, shutdown_handler,
-        upgrade_download_log, worker_path_allowed, DownloadEvent, SharedState, State, StatusCode,
+        state_change_needs_same_origin, upgrade_download_log, worker_path_allowed, DownloadEvent,
+        SharedState, State, StatusCode,
     };
 
     fn shutdown_test_state() -> std::sync::Arc<SharedState> {
@@ -2850,6 +2868,8 @@ mod tests {
             "/api/apps/chrome/name",
             "/api/capabilities",
             "/api/capabilities/providers",
+            "/api/agent/config",
+            "/api/agent/test",
         ] {
             assert!(is_console_management_path(path), "{path}");
         }
@@ -2864,10 +2884,22 @@ mod tests {
             "/api/console",
             "/api/apps-status",
             "/api/capabilities-extra",
+            "/api/agent",
+            "/api/agent/ws",
             "/api/shutdown",
             "/terminal/ws",
         ] {
             assert!(!is_console_management_path(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn agent_state_changes_use_the_same_origin_boundary_as_app_routes() {
+        for path in ["/api/agent", "/api/agent/config", "/api/agent/test"] {
+            assert!(state_change_needs_same_origin(path), "{path}");
+        }
+        for path in ["/api/agentx", "/api/agent-extra/config", "/ui-config"] {
+            assert!(!state_change_needs_same_origin(path), "{path}");
         }
     }
 

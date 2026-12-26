@@ -660,7 +660,7 @@ fn tls_client() -> Result<(Arc<rustls::ClientConfig>, reqwest::Client), String> 
     *cache = Some((version, config.clone(), client.clone()));
     Ok((config, client))
 }
-fn tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
+pub(crate) fn tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
     tls_client().map(|(config, _)| config)
 }
 pub fn http_client() -> Result<reqwest::Client, ApiError> {

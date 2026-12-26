@@ -661,11 +661,11 @@ impl AgentSeat {
                     let mut steps = VecDeque::new();
                     let mut at = now;
                     for (keysym, shift) in keys {
-                        at += TYPE_STEP_INTERVAL;
                         steps.push_back(TimedStep {
                             at,
                             step: Step::TypeChar { keysym, shift },
                         });
+                        at += TYPE_STEP_INTERVAL;
                     }
                     if let Some(action) = self.current_action_mut() {
                         action.steps = steps;
@@ -673,7 +673,7 @@ impl AgentSeat {
                 } else {
                     if let Some(action) = self.current_action_mut() {
                         action.steps.push_front(TimedStep {
-                            at: now + STEP_GAP,
+                            at: now,
                             step: Step::StartPaste { text },
                         });
                     }
@@ -992,7 +992,7 @@ impl RunningAction {
                 push_step(
                     &mut steps,
                     &mut at,
-                    STEP_GAP,
+                    Duration::ZERO,
                     Step::Motion {
                         x: x as f64,
                         y: y as f64,
@@ -1002,7 +1002,7 @@ impl RunningAction {
                     push_step(
                         &mut steps,
                         &mut at,
-                        KEY_GAP,
+                        Duration::ZERO,
                         Step::Key {
                             keysym,
                             pressed: true,
@@ -1013,7 +1013,7 @@ impl RunningAction {
                     push_step(
                         &mut steps,
                         &mut at,
-                        KEY_GAP,
+                        if click == 0 { Duration::ZERO } else { KEY_GAP },
                         Step::Button {
                             button,
                             pressed: true,
@@ -1059,7 +1059,7 @@ impl RunningAction {
                 push_step(
                     &mut steps,
                     &mut at,
-                    STEP_GAP,
+                    Duration::ZERO,
                     Step::Motion {
                         x: from.0 as f64,
                         y: from.1 as f64,
@@ -1132,11 +1132,11 @@ impl RunningAction {
                     at,
                     step: Step::CheckFocus,
                 });
-                for &keysym in &keysyms {
+                for (index, &keysym) in keysyms.iter().enumerate() {
                     push_step(
                         &mut steps,
                         &mut at,
-                        KEY_GAP,
+                        if index == 0 { Duration::ZERO } else { KEY_GAP },
                         Step::Key {
                             keysym,
                             pressed: true,
@@ -1167,7 +1167,12 @@ impl RunningAction {
                     at,
                     step: Step::CheckFocus,
                 });
-                push_step(&mut steps, &mut at, KEY_GAP, Step::BeginType { text });
+                push_step(
+                    &mut steps,
+                    &mut at,
+                    Duration::ZERO,
+                    Step::BeginType { text },
+                );
             }
         }
         Ok(Self {
@@ -1487,16 +1492,17 @@ mod tests {
     }
 
     fn planned_step_count(action: &AgentAction) -> usize {
+        if let AgentAction::Type { text } = action {
+            return text.chars().count();
+        }
         let start = Instant::now();
-        let planned = RunningAction::new(0, None, action.clone(), 0, (800, 600), start)
+        RunningAction::new(0, None, action.clone(), 0, (800, 600), start)
             .unwrap()
             .steps
-            .len();
-        if let AgentAction::Type { text } = action {
-            planned + text.chars().count()
-        } else {
-            planned
-        }
+            .into_iter()
+            .map(|step| step.at)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
     }
 
     #[test]
@@ -1513,8 +1519,8 @@ mod tests {
             },
         );
         h.seat.service(&mut h.fake, t0);
+        assert_eq!(h.fake.records, vec![Rec::Render, Rec::Motion(10.0, 10.0)]);
         h.seat.service(&mut h.fake, t0 + Duration::from_millis(4));
-        h.seat.service(&mut h.fake, t0 + Duration::from_millis(8));
         assert!(h.fake.records.contains(&Rec::Button(0, true)));
 
         let decision = h.takeover(mouse_button(), t0 + Duration::from_millis(9));
@@ -1571,12 +1577,10 @@ mod tests {
         let lease = h.acquire(t0);
         h.act(lease, 2, AgentAction::Type { text: "ab".into() });
         h.seat.service(&mut h.fake, t0);
-        h.seat.service(&mut h.fake, t0 + Duration::from_millis(2));
-        h.seat.service(&mut h.fake, t0 + Duration::from_millis(14));
         assert!(h.fake.records.contains(&Rec::Key(0x61, true)));
         assert!(!h.fake.records.contains(&Rec::Key(0x62, true)));
 
-        h.takeover(keyboard(0x61, true), t0 + Duration::from_millis(15));
+        h.takeover(keyboard(0x61, true), t0 + Duration::from_millis(1));
         h.seat.service(&mut h.fake, t0 + Duration::from_millis(100));
         assert!(!h.fake.records.contains(&Rec::Key(0x62, true)));
         assert!(matches!(
@@ -2100,8 +2104,7 @@ mod tests {
             },
         );
         h.seat.service(&mut h.fake, t0);
-        h.seat.service(&mut h.fake, t0 + Duration::from_millis(2));
-        assert!(h.fake.records.contains(&Rec::Key(0xffe3, true)));
+        assert_eq!(h.fake.records, vec![Rec::Key(0xffe3, true)]);
         h.seat.human_keys.insert(38, 0x61);
         assert!(h.seat.agent_holds_key(37));
         assert!(!h.seat.agent_holds_key(38));
@@ -2174,7 +2177,6 @@ mod tests {
             },
         );
         h.seat.service(&mut h.fake, t0);
-        h.seat.service(&mut h.fake, t0 + Duration::from_millis(2));
         assert_eq!(h.fake.records, vec![Rec::Commit(5)]);
         assert!(matches!(
             h.events.try_recv().unwrap(),
@@ -2213,8 +2215,10 @@ mod tests {
             },
         );
         h.seat.service(&mut h.fake, t0);
-        h.seat.service(&mut h.fake, t0 + Duration::from_millis(4));
-        assert_eq!(h.fake.records, vec![Rec::Render, Rec::Motion(5.0, 5.0)]);
+        assert_eq!(
+            h.fake.records,
+            vec![Rec::Render, Rec::Motion(5.0, 5.0), Rec::Button(0, true)]
+        );
         let passing = InputEventData {
             event_type: InputEvent::MouseMove,
             mouse_x: 300,
@@ -2276,9 +2280,7 @@ mod tests {
         let t0 = h.base;
         let lease = h.acquire(t0);
         h.act(lease, 51, AgentAction::Type { text: "ab".into() });
-        for ms in [0, 2, 14] {
-            h.seat.service(&mut h.fake, t0 + Duration::from_millis(ms));
-        }
+        h.seat.service(&mut h.fake, t0);
         assert!(h.fake.records.contains(&Rec::Key(0x61, true)));
         h.fake.focus = Some(uuid::Uuid::new_v4());
         h.seat.service(&mut h.fake, t0 + Duration::from_millis(100));

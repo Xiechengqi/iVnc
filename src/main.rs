@@ -19,6 +19,7 @@ mod paths;
 mod proxy_panel;
 mod remote;
 mod runtime_settings;
+mod secrets;
 mod shell_profile;
 mod terminal;
 mod transport;
@@ -53,6 +54,9 @@ use webrtc::SessionManager;
 
 const VIEWER_QUIET_IDLE_AFTER: Duration = Duration::from_secs(30);
 const OBSERVER_FRAME_INTERVAL: Duration = Duration::from_millis(33);
+/// A client that starts painting again may commit an empty buffer first.
+const OBSERVER_FIRST_FRAME_DELAY: Duration = Duration::from_millis(100);
+const OBSERVER_FIRST_FRAME_TIMEOUT: Duration = Duration::from_millis(150);
 /// Observing without viewers has no frame sleep to pace the loop.
 const OBSERVER_DISPATCH_TIMEOUT: Duration = Duration::from_millis(5);
 
@@ -568,6 +572,7 @@ fn run(
     let mut last_visual_activity_at = Instant::now();
     let mut video_update_retry_at = Instant::now();
     let mut observer_was_active = false;
+    let mut observer_wait = None;
     let mut last_observer_frame = Instant::now() - OBSERVER_FRAME_INTERVAL;
     let agent_rx = shared_state
         .take_agent_receiver()
@@ -581,11 +586,20 @@ fn run(
 
     while running.load(Ordering::Relaxed) {
         let observer_active = shared_state.observer.is_active();
+        let dispatch_state = desired_render_state(&shared_state, last_visual_activity_at);
         if observer_active && !observer_was_active {
-            comp.needs_redraw = true;
+            if dispatch_state == RenderState::Active {
+                comp.needs_redraw = true;
+            } else {
+                // Idle clients may still be waiting for permission to paint.
+                backend.send_frame_callbacks(&comp);
+                comp.display_handle.flush_clients().ok();
+                observer_wait = Some((Instant::now(), comp.window_content_seq.clone()));
+            }
+        } else if !observer_active {
+            observer_wait = None;
         }
         observer_was_active = observer_active;
-        let dispatch_state = desired_render_state(&shared_state, last_visual_activity_at);
         let dispatch_timeout = if dispatch_state == RenderState::Active {
             Duration::from_millis(1)
         } else if observer_active {
@@ -915,7 +929,15 @@ fn run(
 
         serve_window_previews(&shared_state, &mut comp, &mut backend);
 
+        let first_frame = observer_wait.as_ref().map(|(since, previous)| {
+            let committed = comp
+                .window_content_seq
+                .iter()
+                .any(|(id, seq)| previous.get(id) != Some(seq));
+            (since.elapsed(), committed)
+        });
         if render_state == RenderState::Active {
+            observer_wait = None;
             let frame_duration =
                 Duration::from_micros(1_000_000 / u64::from(pipeline.config().framerate.max(1)));
             // Send frame callbacks BEFORE sleep so clients have the full
@@ -974,10 +996,15 @@ fn run(
                     }
                 }
             }
-        } else if observer_active && last_observer_frame.elapsed() >= OBSERVER_FRAME_INTERVAL {
+        } else if observer_active && observer_frame_due(last_observer_frame.elapsed(), first_frame)
+        {
+            observer_wait = None;
             // Refresh once a second as with viewers, so a still desktop also
             // reaches an observer that just restarted, with its current focus.
-            if comp.needs_redraw || last_render.elapsed() >= Duration::from_secs(1) {
+            if first_frame.is_some()
+                || comp.needs_redraw
+                || last_render.elapsed() >= Duration::from_secs(1)
+            {
                 comp.needs_redraw = false;
                 match backend.render_frame(&mut comp) {
                     Some(pixels) => {
@@ -1896,6 +1923,43 @@ fn serve_window_previews(
         };
         let _ = request.reply.send(reply);
     }
+}
+
+fn observer_frame_due(since_last: Duration, first_frame: Option<(Duration, bool)>) -> bool {
+    match first_frame {
+        Some((waiting, committed)) => {
+            waiting
+                >= if committed {
+                    OBSERVER_FIRST_FRAME_DELAY
+                } else {
+                    OBSERVER_FIRST_FRAME_TIMEOUT
+                }
+        }
+        None => since_last >= OBSERVER_FRAME_INTERVAL,
+    }
+}
+
+#[test]
+fn first_idle_observer_frame_waits_for_a_commit_or_timeout() {
+    let overdue = Duration::from_secs(1);
+    assert!(!observer_frame_due(
+        overdue,
+        Some((Duration::from_millis(149), false))
+    ));
+    assert!(!observer_frame_due(
+        overdue,
+        Some((Duration::from_millis(99), true))
+    ));
+    assert!(observer_frame_due(
+        Duration::ZERO,
+        Some((Duration::from_millis(100), true))
+    ));
+    assert!(observer_frame_due(
+        overdue,
+        Some((Duration::from_millis(150), false))
+    ));
+    assert!(!observer_frame_due(Duration::ZERO, None));
+    assert!(observer_frame_due(OBSERVER_FRAME_INTERVAL, None));
 }
 
 fn desired_render_state(

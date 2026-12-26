@@ -1,0 +1,483 @@
+use super::store::{parse_patch, AgentStore};
+use crate::{apps::error::ApiError, web::shared::SharedState};
+use axum::{
+    body::{Body, Bytes},
+    extract::State,
+    http::{header, StatusCode},
+    response::{IntoResponse, Response},
+};
+use serde_json::Value;
+use std::sync::Arc;
+use tokio::sync::mpsc;
+
+pub async fn config_get(State(state): State<Arc<SharedState>>) -> Response {
+    let Some(store) = enabled_store(&state) else {
+        return not_found();
+    };
+    match store {
+        Ok(store) => match store.settings() {
+            Ok(settings) => json_response(StatusCode::OK, settings.response_json()),
+            Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, ApiError::from(error)),
+        },
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, ApiError::from(error)),
+    }
+}
+
+pub async fn config_put(
+    State(state): State<Arc<SharedState>>,
+    axum::Json(body): axum::Json<Value>,
+) -> Response {
+    let Some(store) = enabled_store(&state) else {
+        return not_found();
+    };
+    let patch = match parse_patch(&body) {
+        Ok(patch) => patch,
+        Err(error) => return error_response(StatusCode::BAD_REQUEST, error),
+    };
+    let store = match store {
+        Ok(store) => store,
+        Err(error) => {
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, ApiError::from(error));
+        }
+    };
+    match store.save(&patch) {
+        Ok(settings) => {
+            if let Ok(service) = state.agent_service() {
+                service.settings_changed();
+            }
+            json_response(StatusCode::OK, settings.response_json())
+        }
+        Err(error) => {
+            let status = if error.code == "key_required" || error.code.starts_with("agent_") {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            error_response(status, error)
+        }
+    }
+}
+
+pub async fn test_post(State(state): State<Arc<SharedState>>, body: Bytes) -> Response {
+    let Some(store) = enabled_store(&state) else {
+        return not_found();
+    };
+    let body = if body.is_empty() {
+        Value::Object(serde_json::Map::new())
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(body) => body,
+            Err(_) => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    ApiError::new("agent_config_invalid", "agent test settings must be JSON"),
+                );
+            }
+        }
+    };
+    let patch = match parse_patch(&body) {
+        Ok(patch) => patch,
+        Err(error) => return error_response(StatusCode::BAD_REQUEST, error),
+    };
+    let store = match store {
+        Ok(store) => store,
+        Err(error) => {
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, ApiError::from(error));
+        }
+    };
+    let stored = match store.merged(&patch) {
+        Ok(stored) => stored,
+        Err(error) => {
+            let status = if error.code == "key_required" || error.code.starts_with("agent_") {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            return error_response(status, error);
+        }
+    };
+    let Some(permit) = state.try_acquire_agent_test() else {
+        return error_response(
+            StatusCode::CONFLICT,
+            ApiError::new("test_running", "model test is already running"),
+        );
+    };
+    let (events, receiver) = mpsc::unbounded_channel();
+    let task = tokio::spawn(async move {
+        crate::agent::probe::run_test(stored, move |value| {
+            let mut line = value.to_string().into_bytes();
+            line.push(b'\n');
+            let _ = events.send(Bytes::from(line));
+        })
+        .await;
+    });
+    let guard = TestBodyGuard {
+        task,
+        _permit: permit,
+    };
+    let stream = futures::stream::unfold((receiver, guard), |(mut receiver, guard)| async move {
+        receiver
+            .recv()
+            .await
+            .map(|bytes| (Ok::<Bytes, std::io::Error>(bytes), (receiver, guard)))
+    });
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/x-ndjson")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+struct TestBodyGuard {
+    task: tokio::task::JoinHandle<()>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl Drop for TestBodyGuard {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn enabled_store(state: &SharedState) -> Option<Result<Arc<AgentStore>, String>> {
+    if !state.config.agent.enabled {
+        return None;
+    }
+    Some(state.agent_store())
+}
+
+fn json_response(status: StatusCode, body: Value) -> Response {
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+fn error_response(status: StatusCode, error: ApiError) -> Response {
+    json_response(status, error.body())
+}
+
+fn not_found() -> Response {
+    (StatusCode::NOT_FOUND, "Not found").into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+    use std::time::Duration;
+
+    fn test_state(enabled: bool) -> Arc<SharedState> {
+        let mut config = crate::config::Config::default();
+        config.agent.enabled = enabled;
+        let (input_tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let state = Arc::new(SharedState::new(
+            config.clone(),
+            crate::config::ui::UiConfig::from_env(&config),
+            input_tx,
+            Arc::new(crate::runtime_settings::RuntimeSettings::new(&config)),
+            None,
+            Some(false),
+        ));
+        state.set_agent_store(Arc::new(crate::agent::store::AgentStore::in_memory()));
+        state
+    }
+
+    async fn body_json(response: Response) -> Value {
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn config_round_trip_never_returns_the_key() {
+        let state = test_state(true);
+        let response = config_get(State(Arc::clone(&state))).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        assert_eq!(body["configured"], false);
+        assert_eq!(body["key_set"], false);
+        assert!(body.get("key").is_none());
+
+        let response = config_put(
+            State(Arc::clone(&state)),
+            axum::Json(json!({
+                "api":"responses",
+                "base_url":"https://models.example/v1",
+                "key":"secret-key",
+                "model":"vision-model",
+                "effort":"low",
+                "coordinates":"image_pixels",
+                "max_side":1024,
+                "mode":"careful",
+                "instructions":"Check before deleting",
+                "max_steps":50,
+                "max_minutes":10
+            })),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        assert_eq!(body["configured"], true);
+        assert_eq!(body["key_set"], true);
+        assert_eq!(body["api"], "responses");
+        assert_eq!(body["model"], "vision-model");
+        assert_eq!(body["coordinates"], "image_pixels");
+        assert!(!body.to_string().contains("secret-key"));
+
+        let response = config_put(
+            State(Arc::clone(&state)),
+            axum::Json(json!({"model":"other-model"})),
+        )
+        .await;
+        assert_eq!(body_json(response).await["key_set"], true);
+        let response = config_get(State(Arc::clone(&state))).await;
+        let body = body_json(response).await;
+        assert_eq!(body["model"], "other-model");
+        assert_eq!(body["key_set"], true);
+        assert!(!body.to_string().contains("secret-key"));
+
+        let response = config_put(State(state), axum::Json(json!({"key":""}))).await;
+        assert_eq!(body_json(response).await["key_set"], false);
+    }
+
+    #[tokio::test]
+    async fn config_validation_errors_use_api_error_shape_and_name_the_field() {
+        let state = test_state(true);
+        let response = config_put(
+            State(Arc::clone(&state)),
+            axum::Json(json!({"max_side":100})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = body_json(response).await;
+        assert_eq!(body["code"], "agent_max_side_invalid");
+        assert_eq!(body["params"]["field"], "max_side");
+        assert!(body["error"].as_str().unwrap().contains("max_side"));
+
+        let response = config_put(
+            State(state),
+            axum::Json(json!({"proxy":"http://user:pass@proxy.example"})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = body_json(response).await;
+        assert_eq!(body["code"], "agent_proxy_invalid");
+        assert!(body["error"].as_str().unwrap().contains("proxy"));
+    }
+
+    #[tokio::test]
+    async fn key_required_is_a_bad_request_with_the_stable_code() {
+        let state = test_state(true);
+        config_put(
+            State(Arc::clone(&state)),
+            axum::Json(json!({"base_url":"http://models.example:8080/v1","key":"secret-key"})),
+        )
+        .await;
+        let response = config_put(
+            State(state),
+            axum::Json(json!({"base_url":"https://models.example:8080/v1"})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = body_json(response).await;
+        assert_eq!(body["code"], "key_required");
+        assert_eq!(body["params"]["field"], "key");
+    }
+
+    #[tokio::test]
+    async fn disabled_feature_answers_not_found_without_using_the_store() {
+        let state = test_state(false);
+        let response = config_get(State(Arc::clone(&state))).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let response = config_put(State(state), axum::Json(json!({"model":"vision"}))).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    async fn body_bytes(response: Response) -> Bytes {
+        axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap()
+    }
+
+    fn ndjson(bytes: &[u8]) -> Vec<Value> {
+        String::from_utf8(bytes.to_vec())
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_validation_and_key_required_do_not_start_a_test_or_save() {
+        let state = test_state(true);
+        config_put(
+            State(Arc::clone(&state)),
+            axum::Json(json!({"base_url":"http://models.example:8080/v1","key":"secret-key"})),
+        )
+        .await;
+        let response = test_post(
+            State(Arc::clone(&state)),
+            Bytes::from(json!({"base_url":"https://models.example:8080/v1"}).to_string()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(body_json(response).await["code"], "key_required");
+
+        let response = test_post(
+            State(Arc::clone(&state)),
+            Bytes::from(json!({"max_side":100}).to_string()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(body_json(response).await["code"], "agent_max_side_invalid");
+
+        let response = test_post(State(Arc::clone(&state)), Bytes::from("not json")).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(body_json(response).await["code"], "agent_config_invalid");
+
+        let stored = state.agent_store().unwrap().settings().unwrap();
+        assert_eq!(stored.settings.base_url, "http://models.example:8080/v1");
+        assert!(stored.settings.max_side != 100);
+    }
+
+    #[tokio::test]
+    async fn test_reply_is_newline_delimited_json_even_when_unconfigured() {
+        let state = test_state(true);
+        let response = test_post(State(Arc::clone(&state)), Bytes::new()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "application/x-ndjson"
+        );
+        let lines = ndjson(&body_bytes(response).await);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["step"], "connect");
+        assert_eq!(lines[0]["ok"], false);
+        assert_eq!(lines[0]["detail"]["kind"], "config");
+        assert_eq!(lines[1]["step"], "end");
+        assert!(lines[1]["suggested"].is_object());
+    }
+
+    struct HeldModel {
+        base_url: String,
+        requested: Arc<tokio::sync::Notify>,
+        disconnected: Arc<tokio::sync::Notify>,
+        bodies: Arc<std::sync::Mutex<Vec<Value>>>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    async fn read_held_request(stream: &mut tokio::net::TcpStream) -> Option<Vec<u8>> {
+        use tokio::io::AsyncReadExt;
+        let mut bytes = Vec::new();
+        let mut scratch = [0u8; 4096];
+        let header_end = loop {
+            if let Some(position) = bytes
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")
+                .map(|position| position + 4)
+            {
+                break position;
+            }
+            let read = stream.read(&mut scratch).await.ok()?;
+            if read == 0 {
+                return None;
+            }
+            bytes.extend_from_slice(&scratch[..read]);
+        };
+        let head = std::str::from_utf8(&bytes[..header_end]).ok()?.to_string();
+        let length = head
+            .split("\r\n")
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, value)| value.trim().parse::<usize>().ok())?;
+        while bytes.len() < header_end + length {
+            let read = stream.read(&mut scratch).await.ok()?;
+            if read == 0 {
+                return None;
+            }
+            bytes.extend_from_slice(&scratch[..read]);
+        }
+        Some(bytes[header_end..header_end + length].to_vec())
+    }
+
+    async fn held_model() -> HeldModel {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requested = Arc::new(tokio::sync::Notify::new());
+        let disconnected = Arc::new(tokio::sync::Notify::new());
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let server = tokio::spawn({
+            let requested = Arc::clone(&requested);
+            let disconnected = Arc::clone(&disconnected);
+            let bodies = Arc::clone(&bodies);
+            async move {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let Some(body) = read_held_request(&mut stream).await else {
+                        return;
+                    };
+                    if let Ok(body) = serde_json::from_slice::<Value>(&body) {
+                        bodies.lock().unwrap().push(body);
+                    }
+                    requested.notify_one();
+                    let mut byte = [0u8; 1];
+                    let _ = stream.read(&mut byte).await;
+                    disconnected.notify_one();
+                });
+            }
+        });
+        HeldModel {
+            base_url: format!("http://127.0.0.1:{port}"),
+            requested,
+            disconnected,
+            bodies,
+            server,
+        }
+    }
+
+    #[tokio::test]
+    async fn second_test_conflicts_and_dropping_the_body_cancels_the_model_request() {
+        let model = held_model().await;
+        let state = test_state(true);
+        let patch = json!({
+            "base_url": model.base_url,
+            "model": "patch-model",
+            "key": "unsaved-key"
+        });
+        let response = test_post(State(Arc::clone(&state)), Bytes::from(patch.to_string())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        tokio::time::timeout(Duration::from_secs(1), model.requested.notified())
+            .await
+            .unwrap();
+        assert_eq!(model.bodies.lock().unwrap()[0]["model"], "patch-model");
+
+        let conflict = test_post(State(Arc::clone(&state)), Bytes::new()).await;
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
+        assert_eq!(body_json(conflict).await["code"], "test_running");
+
+        drop(response.into_body());
+        tokio::time::timeout(Duration::from_secs(1), model.disconnected.notified())
+            .await
+            .unwrap();
+        model.server.abort();
+        let stored = state.agent_store().unwrap().settings().unwrap();
+        assert_eq!(stored.settings.base_url, "");
+        assert_eq!(stored.key, None);
+    }
+
+    #[tokio::test]
+    async fn disabled_feature_also_hides_the_test_route() {
+        let state = test_state(false);
+        let response = test_post(State(state), Bytes::new()).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+}

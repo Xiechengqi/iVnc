@@ -18,7 +18,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
-use tokio::sync::RwLock;
+use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore};
 
 /// Connection information for a WebRTC session
 #[derive(Debug)]
@@ -239,6 +239,15 @@ pub struct SharedState {
     /// built later in startup than SharedState).
     apps_state: std::sync::OnceLock<Arc<crate::apps::api::AppsState>>,
 
+    /// Agent settings storage, opened only when the enabled feature is first used.
+    agent_store: Arc<Mutex<Option<Arc<crate::agent::store::AgentStore>>>>,
+
+    /// One agent task service in the manager process, opened lazily with its store.
+    agent_service: Arc<Mutex<Option<Arc<crate::agent::service::AgentService>>>>,
+
+    /// One model test at a time for this instance.
+    agent_test_permits: Arc<Semaphore>,
+
     /// Main loop shutdown flag, attached after the compositor loop creates it.
     shutdown_flag: std::sync::OnceLock<Arc<AtomicBool>>,
 }
@@ -308,6 +317,9 @@ impl SharedState {
             ipv4_address: Arc::new(RwLock::new(String::new())),
             proxy_panel,
             apps_state: std::sync::OnceLock::new(),
+            agent_store: Arc::new(Mutex::new(None)),
+            agent_service: Arc::new(Mutex::new(None)),
+            agent_test_permits: Arc::new(Semaphore::new(1)),
             shutdown_flag: std::sync::OnceLock::new(),
         }
     }
@@ -352,6 +364,54 @@ impl SharedState {
     /// The apps manager, if it has been attached.
     pub fn apps_state(&self) -> Option<&Arc<crate::apps::api::AppsState>> {
         self.apps_state.get()
+    }
+
+    pub fn agent_store(&self) -> Result<Arc<crate::agent::store::AgentStore>, String> {
+        if !self.config.agent.enabled || crate::remote::worker::is_worker() {
+            return Err("agent is disabled".to_string());
+        }
+        let mut current = self.agent_store.lock().unwrap();
+        if let Some(store) = current.as_ref() {
+            return Ok(Arc::clone(store));
+        }
+        let store = Arc::new(crate::agent::store::AgentStore::open()?);
+        *current = Some(Arc::clone(&store));
+        Ok(store)
+    }
+
+    pub fn try_acquire_agent_test(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.agent_test_permits)
+            .try_acquire_owned()
+            .ok()
+    }
+
+    pub fn agent_service(&self) -> Result<Arc<crate::agent::service::AgentService>, String> {
+        if !self.config.agent.enabled || crate::remote::worker::is_worker() {
+            return Err("agent is disabled".to_string());
+        }
+        let mut current = self.agent_service.lock().unwrap();
+        if let Some(service) = current.as_ref() {
+            return Ok(Arc::clone(service));
+        }
+        let store = self.agent_store()?;
+        let service = Arc::new(crate::agent::service::AgentService::new(
+            store,
+            self.apps_state().cloned(),
+            self.agent_sender.clone(),
+            Arc::clone(&self.observer),
+        ));
+        *current = Some(Arc::clone(&service));
+        Ok(service)
+    }
+
+    #[cfg(test)]
+    pub fn set_agent_store(&self, store: Arc<crate::agent::store::AgentStore>) {
+        *self.agent_store.lock().unwrap() = Some(store);
+    }
+
+    #[cfg(test)]
+    pub fn set_agent_service(&self, service: Arc<crate::agent::service::AgentService>) {
+        *self.agent_service.lock().unwrap() = Some(service);
     }
 
     pub fn set_shutdown_flag(&self, running: Arc<AtomicBool>) {
