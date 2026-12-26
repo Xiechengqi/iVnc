@@ -487,11 +487,22 @@ struct CommandSignature {
     scroll: Option<(String, i64)>,
 }
 
+const NO_COMMAND_NOTICE: &str = "Your reply contained no command, so nothing happened and the user did not see it. To give the user an answer, write done \"answer\"; otherwise write a command.";
+const BACK_AND_FORTH_NOTICE: &str = "You are alternating between the same two actions. Earlier pictures are gone: if this picture shows a value the task needs, write it down with note now, before you leave.";
+/// Replies in a row without a command before the task pauses.
+const NO_COMMAND_LIMIT: usize = 3;
+/// Rounds in a row that may alternate before the task pauses.
+const BACK_AND_FORTH_LIMIT: usize = 8;
+
 #[derive(Default)]
 struct Repetition {
     signature: Option<CommandSignature>,
     count: usize,
     warned: bool,
+    /// The newest input commands, oldest first, to notice an A, B, A, B pattern.
+    recent: Vec<CommandSignature>,
+    /// Rounds in a row that continued such a pattern.
+    alternating: usize,
 }
 
 struct UsageDrain {
@@ -1412,12 +1423,15 @@ impl TaskMachine {
         now: Instant,
         effects: &mut Vec<Effect>,
     ) {
-        let valid = self.phase == Phase::Round
-            && self
-                .round
-                .as_ref()
-                .is_some_and(|round| round.epoch == epoch && round.turn == turn);
-        if !valid {
+        let current = self
+            .round
+            .as_ref()
+            .is_some_and(|round| round.epoch == epoch && round.turn == turn);
+        // The reply may end while the round already waits for the picture to
+        // settle. Its commands are complete by then, only the usage counts.
+        let settled_end =
+            self.phase == Phase::Settling && matches!(event, EngineEvent::Ended { .. });
+        if !current || (self.phase != Phase::Round && !settled_end) {
             return;
         }
         if self
@@ -2225,6 +2239,10 @@ impl TaskMachine {
         if let Some(notice) = repetition_notice {
             notices.push(notice);
         }
+        if self.going_back_and_forth(&round) {
+            // Remind in every round: the value is only on one of the two pages.
+            notices.push(BACK_AND_FORTH_NOTICE.into());
+        }
         if stuck {
             self.pause(
                 PauseReason::Stuck,
@@ -2235,13 +2253,30 @@ impl TaskMachine {
             return;
         }
 
+        if self.repetition.alternating >= BACK_AND_FORTH_LIMIT {
+            self.repetition.recent.clear();
+            self.repetition.alternating = 0;
+            self.pause(
+                PauseReason::Stuck,
+                "went back and forth between the same two actions".into(),
+                now,
+                effects,
+            );
+            return;
+        }
+
         if engine_failure.is_none() {
             if valid_commands == 0 {
                 self.no_valid_rounds += 1;
-                if self.no_valid_rounds >= 2 {
+                notices.push(NO_COMMAND_NOTICE.into());
+                if self.no_valid_rounds == 1 {
+                    // Small models sometimes return nothing at the lowest effort.
+                    self.raise_effort();
+                }
+                if self.no_valid_rounds >= NO_COMMAND_LIMIT {
                     self.pause(
                         PauseReason::Stuck,
-                        "two replies in a row had no valid command".into(),
+                        "three replies in a row had no valid command".into(),
                         now,
                         effects,
                     );
@@ -2408,6 +2443,40 @@ impl TaskMachine {
             }
         }
         (self.repetition.count >= 5, notice)
+    }
+
+    /// Alternating between two actions that both work is not a repetition, but
+    /// usually means the model forgot what an earlier picture showed.
+    fn going_back_and_forth(&mut self, round: &Round) -> bool {
+        let before = self.repetition.recent.len();
+        for record in round.input_records() {
+            if record.outcome != CommandOutcome::Ok {
+                continue;
+            }
+            self.repetition.recent.push(CommandSignature::new(
+                &record.command,
+                self.settings.coordinate_space,
+                &round.picture,
+            ));
+        }
+        let recent = &mut self.repetition.recent;
+        if recent.len() == before {
+            return false;
+        }
+        if recent.len() > 4 {
+            recent.drain(..recent.len() - 4);
+        }
+        let found = matches!(recent.as_slice(), [a, b, c, d]
+            if a.matches(c) && b.matches(d) && !a.matches(b));
+        if found {
+            self.repetition.alternating += 1;
+            if self.repetition.alternating == 1 {
+                self.raise_effort();
+            }
+        } else {
+            self.repetition.alternating = 0;
+        }
+        found
     }
 
     fn raise_effort(&mut self) {
@@ -3184,6 +3253,10 @@ mod tests {
         h.text_done(2, true);
         assert_eq!(h.machine.state, TaskState::Running);
         h.ended(2, 10, 2);
+        assert_eq!(h.machine.state, TaskState::Running);
+        h.start_round(3, 3);
+        h.text_done(3, true);
+        h.ended(3, 10, 2);
         assert_eq!(h.machine.reason, Some(PauseReason::Stuck));
     }
 
@@ -3456,8 +3529,12 @@ mod tests {
     }
 
     #[test]
-    fn two_replies_without_valid_command_pause_stuck_after_feedback() {
-        let mut h = Harness::new(TaskSettings::default());
+    fn three_replies_without_valid_command_pause_stuck_after_feedback() {
+        let settings = TaskSettings {
+            effort: Some("low".into()),
+            ..TaskSettings::default()
+        };
+        let mut h = Harness::new(settings);
         h.start_task();
         h.text(1, "bogus command\n");
         let effects = h.text_done(1, false);
@@ -3485,8 +3562,14 @@ mod tests {
         assert!(text.contains("bogus command"));
         assert!(text.contains("unknown command"));
 
+        assert_eq!(request.effort.as_deref(), Some("medium"));
+
         h.text(2, "still bogus\n");
         h.text_done(2, false);
+        assert_eq!(h.machine.state, TaskState::Running);
+        h.start_round(3, 3);
+        h.text_done(3, false);
+        assert_eq!(h.machine.effort_override.as_deref(), Some("medium"));
         assert_eq!(h.machine.state, TaskState::Paused);
         assert_eq!(h.machine.reason, Some(PauseReason::Stuck));
     }
@@ -3527,6 +3610,85 @@ mod tests {
         click_cycle(&mut h, 5, 5, 5, 5);
         assert_eq!(h.machine.state, TaskState::Paused);
         assert_eq!(h.machine.reason, Some(PauseReason::Stuck));
+    }
+
+    #[test]
+    fn a_reply_ending_while_the_picture_settles_counts_its_usage_once() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        h.text(1, "click 100 100 \"tab\"\nlook\n");
+        h.text_done(1, false);
+        h.result(1, ActionResult::Ok);
+        h.tick(120);
+        assert_eq!(h.machine.phase, Phase::Settling);
+        h.ended(1, 1559, 12);
+        h.ended(1, 1559, 12);
+        assert_eq!(h.machine.usage.input, Some(1559));
+        h.tick(400);
+        assert!(h.machine.usage_drains.is_empty());
+        h.start_round(2, 2);
+        assert_eq!(h.machine.phase, Phase::Round);
+        assert_eq!(h.machine.usage.input, Some(1559));
+    }
+
+    #[test]
+    fn a_plain_text_answer_is_told_to_use_done() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        h.text(1, "PN-402, Kite, 4\n");
+        h.text_done(1, false);
+        assert!(request_text(&h.start_round(2, 2)).contains(NO_COMMAND_NOTICE));
+        h.text(2, "done \"PN-402, Kite, 4\"\n");
+        h.text_done(2, false);
+        assert_eq!(h.machine.state, TaskState::Done);
+    }
+
+    #[test]
+    fn alternating_between_two_actions_reminds_every_round_then_pauses() {
+        let settings = TaskSettings {
+            effort: Some("low".into()),
+            ..TaskSettings::default()
+        };
+        let mut h = Harness::new(settings);
+        h.start_task();
+        for turn in 1..=11u64 {
+            if turn > 1 {
+                let text = request_text(&h.start_round(turn, turn));
+                assert_eq!(text.contains(BACK_AND_FORTH_NOTICE), turn >= 5, "{turn}");
+            }
+            assert_eq!(h.machine.state, TaskState::Running, "{turn}");
+            alternate(&mut h, turn, turn);
+        }
+        assert_eq!(h.machine.effort_override.as_deref(), Some("medium"));
+        assert_eq!(h.machine.state, TaskState::Paused);
+        assert_eq!(h.machine.reason, Some(PauseReason::Stuck));
+    }
+
+    #[test]
+    fn another_action_ends_the_back_and_forth_reminder() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        for turn in 1..=4u64 {
+            if turn > 1 {
+                h.start_round(turn, turn);
+            }
+            alternate(&mut h, turn, turn);
+        }
+        assert!(request_text(&h.start_round(5, 5)).contains(BACK_AND_FORTH_NOTICE));
+        h.text(5, "click 300 700 \"other\"\n");
+        h.text_done(5, false);
+        h.result(5, ActionResult::Ok);
+        h.tick(400);
+        assert!(!request_text(&h.start_round(6, 6)).contains(BACK_AND_FORTH_NOTICE));
+    }
+
+    fn alternate(h: &mut Harness, turn: u64, command: u64) {
+        let x = if turn % 2 == 1 { 100 } else { 500 };
+        h.text(turn, &format!("click {x} 100 \"tab\"\n"));
+        h.text_done(turn, false);
+        h.change(100 + turn, h.now, false, 0.1);
+        h.result(command, ActionResult::Ok);
+        h.tick(400);
     }
 
     #[test]

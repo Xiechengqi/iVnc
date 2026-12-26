@@ -80,6 +80,11 @@ struct Probe<E> {
     emit: E,
 }
 
+struct NumberRead {
+    correct: bool,
+    detail: Value,
+}
+
 impl<E: FnMut(Value)> Probe<E> {
     async fn run(&mut self) {
         if !self.connect().await {
@@ -215,47 +220,43 @@ impl<E: FnMut(Value)> Probe<E> {
     }
 
     async fn vision(&mut self) -> bool {
-        let number = 1000 + self.rng.below(9000);
-        let jpeg = match number_image(number) {
-            Ok(jpeg) => jpeg,
-            Err(error) => {
-                self.emit(step_error("vision", &error, None));
-                return false;
+        // A model that can see may still misread a digit, so a wrong answer
+        // gets a second picture with another number.
+        let mut detail = Value::Null;
+        for _ in 0..2 {
+            match self.read_number().await {
+                Ok(read) => {
+                    detail = read.detail;
+                    if read.correct {
+                        self.emit(json!({"step": "vision", "ok": true, "detail": detail}));
+                        return true;
+                    }
+                }
+                Err(error) => {
+                    self.emit(step_error("vision", &error, None));
+                    return false;
+                }
             }
-        };
+        }
+        self.emit(json!({"step": "vision", "ok": false, "detail": detail}));
+        false
+    }
+
+    async fn read_number(&mut self) -> Result<NumberRead, EngineError> {
+        let number = 1000 + self.rng.below(9000);
         let request = picture_request(
             "You are checking image input. Answer only the requested fact.",
             "Look at the picture and reply only with the four-digit number shown in it.",
-            jpeg,
+            number_image(number)?,
             self.request_effort(),
         );
-        match self.collect(request).await {
-            Ok(collected) => {
-                let digits = number.to_string();
-                if collected.text.contains(&digits) {
-                    self.emit(json!({
-                        "step": "vision",
-                        "ok": true,
-                        "detail": {"expected": number}
-                    }));
-                    true
-                } else {
-                    self.emit(json!({
-                        "step": "vision",
-                        "ok": false,
-                        "detail": {
-                            "expected": number,
-                            "reply": short_text(&collected.text),
-                        }
-                    }));
-                    false
-                }
-            }
-            Err(error) => {
-                self.emit(step_error("vision", &error, None));
-                false
-            }
+        let collected = self.collect(request).await?;
+        let correct = collected.text.contains(&number.to_string());
+        let mut detail = json!({"expected": number});
+        if !correct {
+            detail["reply"] = short_text(&collected.text).into();
         }
+        Ok(NumberRead { correct, detail })
     }
 
     async fn coordinates_step(&mut self) {
@@ -1524,7 +1525,29 @@ mod tests {
         server.abort();
         assert_eq!(step_names(&events), ["connect", "effort", "vision", "end"]);
         assert_eq!(events[2]["ok"], false);
-        assert_eq!(request_count(&mut requests), 3);
+        assert_eq!(events[2]["detail"]["reply"], "0000\n");
+        assert_eq!(request_count(&mut requests), 4);
+    }
+
+    #[tokio::test]
+    async fn a_misread_number_gets_a_second_picture() {
+        let seed = 17;
+        let mut rng = ProbeRng::seeded(seed);
+        let first = 1000 + rng.below(9000);
+        let expected = Expected {
+            number: 1000 + rng.below(9000),
+            squares: coordinate_positions(&mut rng),
+        };
+        assert_ne!(first, expected.number);
+        // The scripted model already answers the second number to the first picture.
+        let (base, _requests, server) =
+            mock_server(move |request| scripted_response(&request, Behavior::Good, expected)).await;
+        let events = run_probe(base, "", seed).await;
+        server.abort();
+        assert_eq!(events[2]["step"], "vision");
+        assert_eq!(events[2]["ok"], true);
+        assert_eq!(events[2]["detail"]["expected"], expected.number);
+        assert_eq!(events[3]["ok"], true, "{}", events[3]);
     }
 
     #[tokio::test]
