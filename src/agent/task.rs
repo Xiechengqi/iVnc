@@ -1431,7 +1431,12 @@ impl TaskMachine {
             self.touch();
             return;
         }
-        self.window_deadline = None;
+        if self.window_deadline.take().is_some() && success.picture.scene.window_count == 0 {
+            preflight
+                .seed
+                .notices
+                .push("The application is running but has not opened a window yet.".into());
+        }
         self.start_round(preflight.seed, Some(success), now, effects);
     }
 
@@ -1830,6 +1835,7 @@ impl TaskMachine {
                     round.engine_terminal = true;
                 }
                 add_usage(&mut self.usage, &usage);
+                self.save = true;
                 self.touch();
             }
             EngineEvent::Failed(error) => {
@@ -3748,6 +3754,8 @@ mod tests {
         assert_eq!(saved(&round).unwrap().view.step_count(), 1);
         h.start_round(2, 2);
         h.text(2, "key a\n");
+        let usage = h.ended(2, 10, 2);
+        assert_eq!(saved(&usage).unwrap().view.usage.input, Some(10));
         let correction = h.input(Input::Say {
             text: "corrected".into(),
         });
@@ -3766,7 +3774,7 @@ mod tests {
         h.tick(100);
         let late = h.ended(3, 12, 4);
         let last = saved(&late).unwrap();
-        assert_eq!(last.view.usage.input, Some(12));
+        assert_eq!(last.view.usage.input, Some(22));
         assert_eq!(last.view.ended_at, ended.view.ended_at);
         assert!(last.continuation.is_none());
     }
@@ -4140,6 +4148,10 @@ mod tests {
             } else {
                 "windows=0"
             }));
+            assert_eq!(
+                request_text(&effects).contains("has not opened a window"),
+                !window_appears
+            );
             h.text(2, "done\n");
             assert_eq!(h.machine.state, TaskState::Done);
         }

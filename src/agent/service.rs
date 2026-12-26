@@ -217,34 +217,38 @@ impl Targets {
         if !launching && connected && matches!(current, Target::App { id, .. } if id == &app.id) {
             return Ok(None);
         }
-        if matches!(status, AppStatus::Stopped | AppStatus::Crashed) {
-            // The launch, including failure cleanup, outlives the requesting task.
-            tokio::spawn(Arc::clone(apps).start(app.id.clone()))
-                .await
-                .map_err(|error| error.to_string())??;
-        }
         let target = Target::App {
             id: app.id.clone(),
             name: app.name,
         };
         let connect = (self.connector)(&target);
+        let mut started = false;
         loop {
             match apps.runtime(&app.id) {
+                // A killed application looks alive until its supervisor has cleaned up.
+                (AppStatus::Stopped | AppStatus::Crashed, _) if start && !started => {
+                    started = true;
+                    // The launch, including failure cleanup, outlives the requesting task.
+                    tokio::spawn(Arc::clone(apps).start(app.id.clone()))
+                        .await
+                        .map_err(|error| error.to_string())??;
+                    continue;
+                }
                 (AppStatus::Running, Some(true)) => match connect().await {
                     Ok((port, events)) => {
                         return Ok(Some((
                             Retarget {
                                 target,
-                                wait_for_window: launching,
+                                wait_for_window: launching || started,
                             },
                             port,
                             events,
                         )))
                     }
-                    Err(error) if !launching => return Err(error.to_string()),
+                    Err(error) if !launching && !started => return Err(error.to_string()),
                     Err(_) => {}
                 },
-                (AppStatus::Starting, _) if launching => {}
+                (AppStatus::Starting, _) if launching || started => {}
                 (_, Some(false)) => return Err("Application belongs to the shared desktop".into()),
                 _ => {
                     return Err(
@@ -1534,6 +1538,30 @@ mod tests {
         let view = wait_task(&service, |view| view.state == TaskState::Done).await;
         assert_eq!(view.detail, None);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn start_launches_an_app_that_was_still_dying_when_asked() {
+        let apps = FakeApps::new();
+        apps.add("mail", "Mail", AppStatus::Starting);
+        let factory = Arc::new(PortFactory::new(ScriptControls::default()));
+        let service = service_with_connector(
+            Arc::new(AgentStore::in_memory()),
+            Some(apps.clone()),
+            factory_connector(&factory),
+        );
+        let targets = service.inner.targets.clone();
+        let retarget = tokio::spawn(async move {
+            targets
+                .retarget(&Target::Desktop, true, "Mail", true)
+                .await
+                .map(|result| result.unwrap().0)
+        });
+        tokio::task::yield_now().await;
+        apps.set("mail", AppStatus::Crashed, None);
+        soon(apps.starting.notified()).await;
+        apps.ready.notify_one();
+        assert!(soon(retarget).await.unwrap().unwrap().wait_for_window);
     }
 
     #[tokio::test]
