@@ -56,6 +56,13 @@ pub enum Command {
         ms: u64,
     },
     Look,
+    Apps,
+    Switch {
+        name: String,
+    },
+    Start {
+        name: String,
+    },
     Zoom {
         x1: f64,
         y1: f64,
@@ -160,6 +167,7 @@ impl Command {
             Self::Key { keysyms } => format!("key {}", describe_keysyms(keysyms)),
             Self::Wait { ms } => format!("wait {ms}"),
             Self::Look => "look".into(),
+            Self::Apps | Self::Switch { .. } | Self::Start { .. } => self.source(),
             Self::Zoom { x1, y1, x2, y2 } => format!(
                 "zoom {} {} {} {}",
                 number_text(*x1),
@@ -253,6 +261,9 @@ impl Command {
             Self::Key { keysyms } => format!("key {}", describe_keysyms(keysyms)),
             Self::Wait { ms } => format!("wait {ms}"),
             Self::Look => "look".into(),
+            Self::Apps => "apps".into(),
+            Self::Switch { name } => format!("switch \"{}\"", escape_quoted(name)),
+            Self::Start { name } => format!("start \"{}\"", escape_quoted(name)),
             Self::Zoom { x1, y1, x2, y2 } => format!(
                 "zoom {} {} {} {}",
                 number_text(*x1),
@@ -462,7 +473,18 @@ fn parse_command(line: &str) -> Result<Command, String> {
         "key" => parse_key(scanner),
         "wait" => parse_wait(scanner),
         "look" if scanner.rest().trim().is_empty() => Ok(Command::Look),
-        "look" => Err("unexpected trailing text".into()),
+        "apps" if scanner.rest().trim().is_empty() => Ok(Command::Apps),
+        "look" | "apps" => Err("unexpected trailing text".into()),
+        "switch" | "start" => {
+            let app = parse_text_command(scanner, false)?
+                .filter(|text| !text.trim().is_empty())
+                .ok_or("missing application name")?;
+            if name.eq_ignore_ascii_case("switch") {
+                Ok(Command::Switch { name: app })
+            } else {
+                Ok(Command::Start { name: app })
+            }
+        }
         "zoom" => parse_zoom(scanner),
         "note" => parse_text_command(scanner, false).and_then(|text| {
             text.ok_or_else(|| "empty text".to_string())
@@ -502,6 +524,9 @@ fn known_command(name: &str) -> bool {
             | "key"
             | "wait"
             | "look"
+            | "apps"
+            | "switch"
+            | "start"
             | "zoom"
             | "note"
             | "ask"
@@ -1123,6 +1148,9 @@ pub fn to_agent_action(
         Command::Type { text } => AgentAction::Type { text: text.clone() },
         Command::Wait { .. }
         | Command::Look
+        | Command::Apps
+        | Command::Switch { .. }
+        | Command::Start { .. }
         | Command::Zoom { .. }
         | Command::Note { .. }
         | Command::Ask { .. }
@@ -1628,6 +1656,11 @@ mod tests {
             "wait 1 extra",
             "zoom 1 1 1 2",
             "look extra",
+            "apps extra",
+            "switch",
+            "switch \"\"",
+            "start \"App\" --option",
+            "start \"  \"",
         ] {
             let mut parser = LineParser::default();
             let lines = parser.push(&format!("{line}\n"));
@@ -1659,12 +1692,15 @@ mod tests {
             "key ctrl+l\n",
             "wait 250\n",
             "look\n",
+            "apps\n",
+            "switch Mail Client\n",
+            "start \"Editor \\\"A\\\"\"\n",
             "zoom 10.5 20 300 400\n",
             "note \"remember \\\"this\\\"\"\n",
             "ask \"what now?\"\n",
             "done \"finished\\nwell\"\n",
         ));
-        assert_eq!(cases.len(), 12);
+        assert_eq!(cases.len(), 15);
         for parsed in cases {
             assert_eq!(command(&parsed.source()), parsed, "{}", parsed.source());
         }

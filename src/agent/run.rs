@@ -1,8 +1,9 @@
 use super::{
     engine::{Engine, EngineError, EngineErrorKind, EngineEvent},
     port::{AcquireOutcome, AgentError, AgentEvents, AgentPort, AgentPortEvent},
+    service::{Targets, TaskConnect},
     task::{
-        AcquireInput, CursorKind, Effect, FetchSuccess, Input, PauseReason, TaskMachine,
+        AcquireInput, CursorKind, Effect, FetchSuccess, Input, PauseReason, Target, TaskMachine,
         TaskSettings, TaskState, TaskView,
     },
 };
@@ -21,8 +22,10 @@ use tokio::{
 
 const CURSOR_CAPACITY: usize = 64;
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct CursorUpdate {
+    #[serde(skip)]
+    pub(super) target: Target,
     pub x: f64,
     pub y: f64,
     pub kind: CursorKind,
@@ -100,10 +103,14 @@ enum PortMessage {
 }
 
 enum OpMessage {
+    App {
+        input: Input,
+        port: Option<(AgentPort, AgentEvents)>,
+    },
     Connected {
         connect: u64,
         epoch: u64,
-        result: Result<(AgentPort, AgentEvents), AgentError>,
+        result: Result<(AgentPort, AgentEvents), AcquireInput>,
     },
     LeaseDone {
         port: u64,
@@ -193,9 +200,30 @@ where
     C: Fn() -> F + Send + Sync + 'static,
     F: Future<Output = Result<(AgentPort, AgentEvents), AgentError>> + Send + 'static,
 {
-    let mut machine = TaskMachine::new(id, settings);
+    let connect: TaskConnect = Arc::new(move || Box::pin(connect()));
+    let targets = Targets {
+        apps: None,
+        connector: Arc::new(move |_| Arc::clone(&connect)),
+    };
+    spawn_task(id, text.into(), settings, engine, Target::Desktop, targets)
+}
+
+pub(super) fn spawn_task(
+    id: u64,
+    text: String,
+    settings: TaskSettings,
+    engine: Engine,
+    target: Target,
+    targets: Targets,
+) -> TaskHandle {
+    let initial_apps = targets.apps.as_ref().map(|_| {
+        targets
+            .list(&target)
+            .unwrap_or_else(|error| format!("Cannot list applications: {error}"))
+    });
+    let mut machine = TaskMachine::for_target(id, settings, target, initial_apps);
     let started_at = now();
-    let initial = machine.handle(Input::Start { text: text.into() }, started_at);
+    let initial = machine.handle(Input::Start { text }, started_at);
     let initial_view = initial
         .iter()
         .rev()
@@ -213,7 +241,7 @@ where
         id,
         machine,
         engine,
-        connect,
+        targets,
         view_tx,
         cursor.clone(),
         finished_tx,
@@ -231,11 +259,14 @@ where
     }
 }
 
-struct Runner<C> {
+struct Runner {
     id: u64,
     machine: TaskMachine,
     engine: Engine,
-    connect: Arc<C>,
+    targets: Targets,
+    app_task: Option<JoinHandle<()>>,
+    replacement: Option<(AgentPort, AgentEvents)>,
+    pending_acquire: Option<u64>,
     view_tx: watch::Sender<TaskView>,
     cursor_tx: broadcast::Sender<CursorUpdate>,
     finished_tx: watch::Sender<bool>,
@@ -264,12 +295,12 @@ struct Runner<C> {
     started_at: Instant,
 }
 
-impl<C> Runner<C> {
+impl Runner {
     fn new(
         id: u64,
         machine: TaskMachine,
         engine: Engine,
-        connect: C,
+        targets: Targets,
         view_tx: watch::Sender<TaskView>,
         cursor_tx: broadcast::Sender<CursorUpdate>,
         finished_tx: watch::Sender<bool>,
@@ -284,7 +315,10 @@ impl<C> Runner<C> {
             id,
             machine,
             engine,
-            connect: Arc::new(connect),
+            targets,
+            app_task: None,
+            replacement: None,
+            pending_acquire: None,
             view_tx,
             cursor_tx,
             finished_tx,
@@ -374,11 +408,7 @@ fn combine_pictures(
     }
 }
 
-impl<C, F> Runner<C>
-where
-    C: Fn() -> F + Send + Sync + 'static,
-    F: Future<Output = Result<(AgentPort, AgentEvents), AgentError>> + Send + 'static,
-{
+impl Runner {
     async fn run(mut self, initial: Vec<Effect>) {
         self.execute_effects(initial);
         loop {
@@ -441,6 +471,9 @@ where
     }
 
     fn handle_port_message(&mut self, message: PortMessage) {
+        if self.replacement.is_some() {
+            return;
+        }
         match message {
             PortMessage::Event { port, event } => {
                 if self.port.as_ref().is_none_or(|state| state.id != port) {
@@ -476,6 +509,16 @@ where
 
     fn handle_op_message(&mut self, message: OpMessage) {
         match message {
+            OpMessage::App { input, port } => {
+                let effects = self.machine.handle(input, now());
+                if effects
+                    .iter()
+                    .any(|effect| matches!(effect, Effect::ReplacePort { .. }))
+                {
+                    self.replacement = port;
+                }
+                self.execute_effects(effects);
+            }
             OpMessage::Connected {
                 connect,
                 epoch,
@@ -525,7 +568,7 @@ where
         &mut self,
         connect: u64,
         epoch: u64,
-        result: Result<(AgentPort, AgentEvents), AgentError>,
+        result: Result<(AgentPort, AgentEvents), AcquireInput>,
     ) {
         if self.connects.remove(&connect).is_none() {
             return;
@@ -540,10 +583,7 @@ where
                 self.queue_lease_op(port_id, LeaseOp::Acquire { epoch });
                 self.pump_lease_ops(port_id);
             }
-            Err(error) => self.handle_machine_input(Input::Acquire {
-                epoch,
-                result: AcquireInput::Failed(error.to_string()),
-            }),
+            Err(result) => self.handle_machine_input(Input::Acquire { epoch, result }),
         }
     }
 
@@ -595,6 +635,7 @@ where
             }
         }
         self.pump_lease_ops(port_id);
+        self.finish_replacement();
     }
 
     /// Events and acquire results come through different channels. What happened to
@@ -760,6 +801,44 @@ where
     fn execute_effects(&mut self, effects: Vec<Effect>) {
         for effect in effects {
             match effect {
+                Effect::List { epoch } => {
+                    let targets = self.targets.clone();
+                    let current = self.machine.target.clone();
+                    let tx = self.op_tx.clone();
+                    self.app_task = Some(tokio::task::spawn_blocking(move || {
+                        let result = targets.list(&current);
+                        let _ = tx.send(OpMessage::App {
+                            input: Input::Listed { epoch, result },
+                            port: None,
+                        });
+                    }));
+                }
+                Effect::Retarget { epoch, name, start } => {
+                    let targets = self.targets.clone();
+                    let current = self.machine.target.clone();
+                    let connected = self.port.is_some();
+                    let tx = self.op_tx.clone();
+                    self.app_task = Some(tokio::spawn(async move {
+                        let mut port = None;
+                        let result = targets
+                            .retarget(&current, connected, &name, start)
+                            .await
+                            .map(|new| {
+                                new.map(|(target, connection, events)| {
+                                    port = Some((connection, events));
+                                    target
+                                })
+                            });
+                        let _ = tx.send(OpMessage::App {
+                            input: Input::Retargeted { epoch, result },
+                            port,
+                        });
+                    }));
+                }
+                Effect::ReplacePort { .. } => {
+                    self.last_cursor = None;
+                    self.finish_replacement();
+                }
                 Effect::Acquire { epoch } => self.acquire(epoch),
                 Effect::Release { lease } => self.release(lease),
                 Effect::Fetch {
@@ -790,10 +869,33 @@ where
                 Effect::PublishCursor { x, y, kind } => self.publish_cursor(x, y, kind),
             }
         }
+        if !self.machine.waiting_for_app() {
+            if let Some(task) = self.app_task.take() {
+                task.abort();
+            }
+        }
+    }
+
+    fn finish_replacement(&mut self) {
+        if self.lease_ops_pending() {
+            return;
+        }
+        let Some((port, events)) = self.replacement.take() else {
+            return;
+        };
+        if let Some(old) = &self.port {
+            self.close_port(old.id);
+        }
+        self.install_port(port, events);
+        if let Some(epoch) = self.pending_acquire.take() {
+            self.acquire(epoch);
+        }
     }
 
     fn acquire(&mut self, epoch: u64) {
-        if let Some(port) = self.port.as_ref().map(|port| port.id) {
+        if self.replacement.is_some() {
+            self.pending_acquire = Some(epoch);
+        } else if let Some(port) = self.port.as_ref().map(|port| port.id) {
             self.queue_lease_op(port, LeaseOp::Acquire { epoch });
             self.pump_lease_ops(port);
         } else {
@@ -827,10 +929,17 @@ where
         }
         let id = self.next_connect;
         self.next_connect += 1;
-        let connect = Arc::clone(&self.connect);
+        let targets = self.targets.clone();
+        let target = self.machine.target.clone();
         let tx = self.op_tx.clone();
         let task = tokio::spawn(async move {
-            let result = (connect.as_ref())().await;
+            let result = if let Some(reason) = targets.unavailable(&target) {
+                Err(AcquireInput::Unavailable(reason))
+            } else {
+                (targets.connector)(&target)()
+                    .await
+                    .map_err(|error| AcquireInput::Failed(error.to_string()))
+            };
             let _ = tx.send(OpMessage::Connected {
                 connect: id,
                 epoch,
@@ -923,6 +1032,9 @@ where
     }
 
     fn publish_view(&mut self, view: TaskView) {
+        if view.state != TaskState::Running || view.activity.is_none() {
+            self.pending_acquire = None;
+        }
         let state = (view.state, view.reason);
         if self.last_state != Some(state) {
             match (view.state, view.reason) {
@@ -950,7 +1062,12 @@ where
             return;
         }
         self.last_cursor = Some((x, y));
-        let _ = self.cursor_tx.send(CursorUpdate { x, y, kind });
+        let _ = self.cursor_tx.send(CursorUpdate {
+            target: self.machine.target.clone(),
+            x,
+            y,
+            kind,
+        });
     }
 
     fn close_port(&mut self, port: u64) {
@@ -1035,6 +1152,10 @@ pub(crate) mod tests {
         super::port::{AgentLease, EventHub, TestPortBackend},
         *,
     };
+    use crate::apps::{
+        app::{AppStatus, AppType, ManagedApp},
+        store::AppStore,
+    };
     use crate::compositor::{
         agent_seat::ActionResult,
         observer::{Picture, SceneState, TextFocus},
@@ -1056,6 +1177,73 @@ pub(crate) mod tests {
     };
 
     static NEXT_LEASE: AtomicU64 = AtomicU64::new(1);
+
+    pub(crate) struct FakeApps {
+        pub store: AppStore,
+        runtimes: Mutex<HashMap<String, (AppStatus, Option<bool>)>>,
+        pub starting: Notify,
+        pub ready: Notify,
+        pub finished: Notify,
+    }
+
+    impl FakeApps {
+        pub fn new() -> Arc<Self> {
+            Arc::new(Self {
+                store: AppStore::in_memory(),
+                runtimes: Mutex::default(),
+                starting: Notify::new(),
+                ready: Notify::new(),
+                finished: Notify::new(),
+            })
+        }
+
+        pub fn add(&self, id: &str, name: &str, status: AppStatus) {
+            let mut app = ManagedApp::for_test(id, AppType::DesktopApp);
+            app.name = name.into();
+            self.store.add(&app).unwrap();
+            self.set(
+                id,
+                status,
+                matches!(status, AppStatus::Running | AppStatus::Starting).then_some(true),
+            );
+        }
+
+        pub fn set(&self, id: &str, status: AppStatus, worker: Option<bool>) {
+            self.runtimes
+                .lock()
+                .unwrap()
+                .insert(id.into(), (status, worker));
+        }
+    }
+
+    impl super::super::service::Applications for FakeApps {
+        fn store(&self) -> &AppStore {
+            &self.store
+        }
+
+        fn runtime(&self, id: &str) -> (AppStatus, Option<bool>) {
+            self.runtimes
+                .lock()
+                .unwrap()
+                .get(id)
+                .copied()
+                .unwrap_or((AppStatus::Stopped, None))
+        }
+
+        fn start(
+            self: Arc<Self>,
+            id: String,
+        ) -> futures::future::BoxFuture<'static, Result<(), String>> {
+            Box::pin(async move {
+                self.set(&id, AppStatus::Starting, Some(true));
+                self.starting.notify_one();
+                self.ready.notified().await;
+                self.set(&id, AppStatus::Running, Some(true));
+                self.finished.notify_one();
+                Ok(())
+            })
+        }
+    }
 
     #[derive(Clone)]
     struct Gate {
@@ -1085,6 +1273,7 @@ pub(crate) mod tests {
 
     #[derive(Clone)]
     pub(crate) struct ScriptControls {
+        lease: Option<u64>,
         acquire: Gate,
         release: Gate,
         fetch: Gate,
@@ -1095,6 +1284,7 @@ pub(crate) mod tests {
     impl Default for ScriptControls {
         fn default() -> Self {
             Self {
+                lease: None,
                 acquire: Gate::new(false),
                 release: Gate::new(false),
                 fetch: Gate::new(false),
@@ -1217,7 +1407,7 @@ pub(crate) mod tests {
             self.hub.emit(event);
         }
 
-        fn result(&self, command: u64, result: ActionResult) {
+        pub(crate) fn result(&self, command: u64, result: ActionResult) {
             self.emit(AgentPortEvent::Result { command, result });
         }
 
@@ -1243,7 +1433,10 @@ pub(crate) mod tests {
             Box::pin(async move {
                 self.record(PortOp::AcquireStarted);
                 self.controls.acquire.wait().await;
-                let lease = NEXT_LEASE.fetch_add(1, Ordering::Relaxed);
+                let lease = self
+                    .controls
+                    .lease
+                    .unwrap_or_else(|| NEXT_LEASE.fetch_add(1, Ordering::Relaxed));
                 self.state.lock().unwrap().lease = Some(lease);
                 self.record(PortOp::AcquireFinished);
                 if self.controls.preempt_on_acquire {
@@ -1345,6 +1538,20 @@ pub(crate) mod tests {
         pub(crate) fn script(&self, index: usize) -> Arc<ScriptedPort> {
             Arc::clone(&self.scripts.lock().unwrap()[index])
         }
+    }
+
+    pub(crate) fn factory_connector(
+        factory: &Arc<PortFactory>,
+    ) -> super::super::service::ConnectorFactory {
+        let factory = Arc::clone(factory);
+        Arc::new(move |_| {
+            let factory = Arc::clone(&factory);
+            let connect: TaskConnect = Arc::new(move || {
+                let factory = Arc::clone(&factory);
+                Box::pin(connect_port(factory))
+            });
+            connect
+        })
     }
 
     pub(crate) async fn connect_port(
@@ -1657,6 +1864,178 @@ pub(crate) mod tests {
             }
         })
         .await
+    }
+
+    #[tokio::test]
+    async fn switch_connects_then_releases_before_acquiring_and_ignores_the_old_port() {
+        let (base, _, server) = mock_server(|_, index| {
+            let reply = match index {
+                1 => "move 100 100\nswitch Editor\nclick 0 0\n",
+                2 => "move 100 100\n",
+                _ => "done\n",
+            };
+            vec![chat_response(reply, 1, 1)]
+        })
+        .await;
+        let apps = FakeApps::new();
+        apps.add("edit", "Editor", AppStatus::Running);
+        let factory = Arc::new(PortFactory::new(ScriptControls {
+            lease: Some(7),
+            release: Gate::new(true),
+            ..ScriptControls::default()
+        }));
+        let targets = Targets {
+            apps: Some(apps),
+            connector: factory_connector(&factory),
+        };
+        let handle = spawn_task(
+            1,
+            "edit".into(),
+            TaskSettings::default(),
+            test_engine(base),
+            Target::Desktop,
+            targets,
+        );
+        let mut cursors = handle.cursor();
+        factory.wait_connects(1).await;
+        let old = factory.script(0);
+        old.wait_actions(1).await;
+        old.result(1, ActionResult::Ok);
+        old.wait_releases(1).await;
+        let new = factory.script(1);
+        assert!(new.ops().is_empty());
+        old.preempt();
+        old.controls.release.open();
+        new.wait_actions(1).await;
+        assert_eq!(old.ops().last(), Some(&PortOp::ReleaseFinished));
+        assert!(matches!(
+            &new.ops()[..],
+            [
+                PortOp::AcquireStarted,
+                PortOp::AcquireFinished,
+                PortOp::FetchStarted { .. },
+                PortOp::Act {
+                    frame: 1,
+                    command: 2,
+                    ..
+                }
+            ]
+        ));
+        assert_eq!(soon(cursors.recv()).await.unwrap().target, Target::Desktop);
+        assert!(
+            matches!(soon(cursors.recv()).await.unwrap().target, Target::App { id, .. } if id == "edit")
+        );
+        old.emit(AgentPortEvent::Preempted {
+            lease: 7,
+            command: None,
+            escape: false,
+        });
+        old.result(2, ActionResult::Unknown);
+        old.close();
+        new.result(2, ActionResult::Ok);
+        soon(handle.wait()).await;
+        assert_eq!(handle.view.borrow().state, TaskState::Done);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_failed_connection_leaves_the_old_port_leased() {
+        let (base, mut requests, server) = mock_server(|_, index| {
+            vec![chat_response(
+                if index == 1 {
+                    "switch Editor\n"
+                } else {
+                    "key a\n"
+                },
+                1,
+                1,
+            )]
+        })
+        .await;
+        let apps = FakeApps::new();
+        apps.add("edit", "Editor", AppStatus::Running);
+        let factory = Arc::new(PortFactory::new(ScriptControls::default()));
+        let targets = Targets {
+            apps: Some(apps),
+            connector: Arc::new({
+                let factory = factory.clone();
+                move |target| {
+                    if matches!(target, Target::App { .. }) {
+                        return Arc::new(|| {
+                            Box::pin(async { Err(AgentError::Connect("worker refused".into())) })
+                        });
+                    }
+                    let factory = factory.clone();
+                    Arc::new(move || Box::pin(connect_port(factory.clone())))
+                }
+            }),
+        };
+        let handle = spawn_task(
+            1,
+            "edit".into(),
+            TaskSettings::default(),
+            test_engine(base),
+            Target::Desktop,
+            targets,
+        );
+        factory.wait_connects(1).await;
+        let old = factory.script(0);
+        old.wait_actions(1).await;
+        assert!(matches!(
+            &old.ops()[..],
+            [
+                PortOp::AcquireStarted,
+                PortOp::AcquireFinished,
+                PortOp::FetchStarted { .. },
+                PortOp::FetchStarted { .. },
+                PortOp::Act { .. }
+            ]
+        ));
+        let _ = requests.recv().await;
+        assert!(requests
+            .recv()
+            .await
+            .unwrap()
+            .json()
+            .to_string()
+            .contains("worker refused"));
+        assert_eq!(handle.view.borrow().target, Target::Desktop);
+        handle.stop();
+        soon(handle.wait()).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn takeover_during_launch_pauses_the_task_but_the_application_still_starts() {
+        let (base, _, server) =
+            mock_server(|_, _| vec![chat_response("start Editor\n", 1, 1)]).await;
+        let apps = FakeApps::new();
+        apps.add("edit", "Editor", AppStatus::Stopped);
+        let factory = Arc::new(PortFactory::new(ScriptControls::default()));
+        let targets = Targets {
+            apps: Some(apps.clone()),
+            connector: factory_connector(&factory),
+        };
+        let handle = spawn_task(
+            1,
+            "edit".into(),
+            TaskSettings::default(),
+            test_engine(base),
+            Target::Desktop,
+            targets,
+        );
+        soon(apps.starting.notified()).await;
+        let old = factory.script(0);
+        assert!(old.state.lock().unwrap().lease.is_some());
+        old.preempt();
+        wait_view(&handle, |view| view.reason == Some(PauseReason::Takeover)).await;
+        old.wait_releases(1).await;
+        handle.stop();
+        soon(handle.wait()).await;
+        apps.ready.notify_one();
+        soon(apps.finished.notified()).await;
+        assert_eq!(factory.scripts.lock().unwrap().len(), 1);
+        server.abort();
     }
 
     #[tokio::test]

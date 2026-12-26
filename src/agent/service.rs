@@ -1,14 +1,15 @@
 use super::{
     engine::Engine,
     port::{AgentError, AgentEvents, AgentPort},
-    run::{spawn, CursorUpdate, TaskHandle},
+    run::{spawn_task, CursorUpdate, TaskHandle},
     store::AgentStore,
-    task::{TaskState, TaskView},
+    task::{Retarget, Target, TaskState, TaskView},
 };
 use crate::apps::{
     api::AppsState,
-    app::{AppStatus, AppType},
+    app::{AppStatus, AppType, ManagedApp},
     error::ApiError,
+    store::AppStore,
 };
 use axum::{
     extract::{
@@ -18,7 +19,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use futures::{SinkExt, StreamExt};
+use futures::{future::BoxFuture, SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
@@ -33,19 +34,218 @@ const CURSOR_EVENTS: usize = 64;
 pub type ConnectFuture =
     Pin<Box<dyn Future<Output = Result<(AgentPort, AgentEvents), AgentError>> + Send>>;
 pub type TaskConnect = Arc<dyn Fn() -> ConnectFuture + Send + Sync>;
-type ConnectorFactory = Arc<dyn Fn(&Target) -> TaskConnect + Send + Sync>;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Target {
-    Desktop,
-    App { id: String, name: String },
-}
+pub(super) type ConnectorFactory = Arc<dyn Fn(&Target) -> TaskConnect + Send + Sync>;
 
 impl Target {
+    pub(super) fn label(&self) -> String {
+        match self {
+            Self::Desktop => "the shared desktop".into(),
+            Self::App { id, name } => format!("{:?} ({})", short_name(name), clean(id)),
+        }
+    }
+
     fn json(&self) -> Value {
         match self {
             Self::Desktop => serde_json::json!({"desktop": true}),
             Self::App { id, name } => serde_json::json!({"app": id, "name": name}),
+        }
+    }
+}
+
+fn clean(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).collect()
+}
+
+fn short_name(name: &str) -> String {
+    let name = clean(name);
+    if name.chars().count() > 48 {
+        format!("{}…", name.chars().take(47).collect::<String>())
+    } else {
+        name
+    }
+}
+
+pub(super) trait Applications: Send + Sync {
+    fn store(&self) -> &AppStore;
+    fn runtime(&self, id: &str) -> (AppStatus, Option<bool>);
+    fn start(self: Arc<Self>, id: String) -> BoxFuture<'static, Result<(), String>>;
+}
+
+impl Applications for AppsState {
+    fn store(&self) -> &AppStore {
+        &self.store
+    }
+
+    fn runtime(&self, id: &str) -> (AppStatus, Option<bool>) {
+        (self.process.status(id), self.process.in_worker(id))
+    }
+
+    fn start(self: Arc<Self>, id: String) -> BoxFuture<'static, Result<(), String>> {
+        Box::pin(async move {
+            self.start_app(&id, |app| eligible(app, self.process.in_worker(&app.id)))
+                .await
+                .map(|_| ())
+                .map_err(|(_, error)| error.message)
+        })
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Targets {
+    pub apps: Option<Arc<dyn Applications>>,
+    pub connector: ConnectorFactory,
+}
+
+impl Targets {
+    pub fn list(&self, current: &Target) -> Result<String, String> {
+        let apps = self
+            .apps
+            .as_ref()
+            .ok_or("Application management is unavailable")?;
+        let mut entries = Vec::new();
+        for app in apps.store().list()? {
+            let (status, worker) = apps.runtime(&app.id);
+            if eligible(&app, worker).is_ok() {
+                entries.push((app, status));
+            }
+        }
+        let is_current =
+            |app: &ManagedApp| matches!(current, Target::App { id, .. } if id == &app.id);
+        entries.sort_by_key(|(app, _)| !is_current(app));
+        let mut lines = vec![match current {
+            Target::Desktop => "Local apps (operating the shared desktop)".into(),
+            Target::App { .. } => "Local apps (* current)".into(),
+        }];
+        for (app, status) in entries.iter().take(30) {
+            let mark = if is_current(app) { "*" } else { "-" };
+            let state = match status {
+                AppStatus::Running => "running",
+                AppStatus::Starting => "starting",
+                AppStatus::Stopped | AppStatus::Crashed => "stopped",
+            };
+            let name = short_name(&app.name);
+            let key = app.name.to_lowercase();
+            let needs_id = name != app.name
+                || entries.iter().any(|(other, _)| {
+                    other.id != app.id && (other.name.to_lowercase() == key || other.id == name)
+                });
+            let id = if needs_id {
+                format!(" ({})", clean(&app.id))
+            } else {
+                String::new()
+            };
+            lines.push(format!("{mark} {name:?}{id} {state}"));
+        }
+        Ok(lines.join("\n"))
+    }
+
+    fn resolve(&self, name: &str) -> Result<(ManagedApp, AppStatus), String> {
+        let apps = self
+            .apps
+            .as_ref()
+            .ok_or("Application management is unavailable")?;
+        let key = name.to_lowercase();
+        let mut matches = Vec::new();
+        let mut rejection = None;
+        for app in apps.store().list()? {
+            if app.id != name && app.name.to_lowercase() != key {
+                continue;
+            }
+            let (status, worker) = apps.runtime(&app.id);
+            let allowed = eligible(&app, worker);
+            if app.id == name {
+                allowed?;
+                return Ok((app, status));
+            }
+            match allowed {
+                Ok(()) => matches.push((app, status)),
+                Err(error) => rejection = Some(error.message),
+            }
+        }
+        if matches.len() > 1 {
+            let ids = matches
+                .iter()
+                .map(|(app, _)| clean(&app.id))
+                .collect::<Vec<_>>();
+            return Err(format!(
+                "Ambiguous application name. Use one of these ids: {}",
+                ids.join(", ")
+            ));
+        }
+        matches.pop().ok_or_else(|| {
+            rejection.unwrap_or_else(|| "Unknown application. Use apps to list local apps.".into())
+        })
+    }
+
+    pub fn unavailable(&self, current: &Target) -> Option<String> {
+        let Target::App { id, .. } = current else {
+            return None;
+        };
+        let apps = self.apps.as_ref()?;
+        (apps.runtime(id) != (AppStatus::Running, Some(true))).then(|| {
+            format!(
+                "{} is not running. Use start to launch it again.",
+                current.label()
+            )
+        })
+    }
+
+    pub async fn retarget(
+        &self,
+        current: &Target,
+        connected: bool,
+        name: &str,
+        start: bool,
+    ) -> Result<Option<(Retarget, AgentPort, AgentEvents)>, String> {
+        let apps = self
+            .apps
+            .as_ref()
+            .ok_or("Application management is unavailable")?;
+        let (app, status) = self.resolve(name)?;
+        let launching = status != AppStatus::Running;
+        if launching && !start {
+            return Err("Application is not running. Use start to launch it.".into());
+        }
+        if !launching && connected && matches!(current, Target::App { id, .. } if id == &app.id) {
+            return Ok(None);
+        }
+        if matches!(status, AppStatus::Stopped | AppStatus::Crashed) {
+            // The launch, including failure cleanup, outlives the requesting task.
+            tokio::spawn(Arc::clone(apps).start(app.id.clone()))
+                .await
+                .map_err(|error| error.to_string())??;
+        }
+        let target = Target::App {
+            id: app.id.clone(),
+            name: app.name,
+        };
+        let connect = (self.connector)(&target);
+        loop {
+            match apps.runtime(&app.id) {
+                (AppStatus::Running, Some(true)) => match connect().await {
+                    Ok((port, events)) => {
+                        return Ok(Some((
+                            Retarget {
+                                target,
+                                wait_for_window: launching,
+                            },
+                            port,
+                            events,
+                        )))
+                    }
+                    Err(error) if !launching => return Err(error.to_string()),
+                    Err(_) => {}
+                },
+                (AppStatus::Starting, _) if launching => {}
+                (_, Some(false)) => return Err("Application belongs to the shared desktop".into()),
+                _ => {
+                    return Err(
+                        "Application stopped before its worker was ready. Use start to try again."
+                            .into(),
+                    )
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
     }
 }
@@ -75,7 +275,6 @@ struct ServiceSnapshot {
 
 struct TaskEntry {
     id: u64,
-    target: Target,
     handle: Arc<TaskHandle>,
 }
 
@@ -88,8 +287,7 @@ struct ServiceState {
 
 struct ServiceInner {
     store: Arc<AgentStore>,
-    apps: Option<Arc<AppsState>>,
-    connector: ConnectorFactory,
+    targets: Targets,
     state: Mutex<ServiceState>,
     views: watch::Sender<Published>,
     cursors: broadcast::Sender<CursorNotice>,
@@ -108,12 +306,16 @@ impl AgentService {
         agent_sender: mpsc::UnboundedSender<crate::compositor::agent_seat::AgentRequest>,
         observer: Arc<crate::compositor::observer::Observer>,
     ) -> Self {
-        Self::with_connector(store, apps, production_connector(agent_sender, observer))
+        Self::with_connector(
+            store,
+            apps.map(|apps| apps as Arc<dyn Applications>),
+            production_connector(agent_sender, observer),
+        )
     }
 
     fn with_connector(
         store: Arc<AgentStore>,
-        apps: Option<Arc<AppsState>>,
+        apps: Option<Arc<dyn Applications>>,
         connector: ConnectorFactory,
     ) -> Self {
         let configured = store
@@ -122,8 +324,7 @@ impl AgentService {
         Self {
             inner: Arc::new(ServiceInner {
                 store,
-                apps,
-                connector,
+                targets: Targets { apps, connector },
                 state: Mutex::new(ServiceState {
                     next_task: 1,
                     ..ServiceState::default()
@@ -150,10 +351,8 @@ impl AgentService {
             .task
             .as_ref()
             .map(|entry| {
-                (
-                    Some(entry.handle.view.borrow().clone()),
-                    Some(entry.target.json()),
-                )
+                let view = entry.handle.view.borrow();
+                (Some(view.clone()), Some(view.target.json()))
             })
             .unwrap_or((None, None));
         ServiceSnapshot {
@@ -216,13 +415,18 @@ impl AgentService {
         })?;
         state.next_task += 1;
         let id = state.next_task - 1;
-        let connector = (self.inner.connector)(&target);
-        let handle = Arc::new(spawn(id, text, task_settings, engine, move || connector()));
+        let handle = Arc::new(spawn_task(
+            id,
+            text,
+            task_settings,
+            engine,
+            target,
+            self.inner.targets.clone(),
+        ));
         handle.presence(state.connections > 0);
         let view = handle.view.borrow().clone();
         state.task = Some(TaskEntry {
             id,
-            target,
             handle: Arc::clone(&handle),
         });
         drop(state);
@@ -283,62 +487,22 @@ impl AgentService {
         if desktop.is_some() {
             return Err(target_invalid());
         }
-        let apps = self.inner.apps.as_ref().ok_or_else(|| {
+        let apps = self.inner.targets.apps.as_ref().ok_or_else(|| {
             ApiError::new(
                 "target_unavailable",
                 "Application management is not available on this instance",
             )
         })?;
         let app = apps
-            .store
+            .store()
             .get_optional(id)
             .map_err(ApiError::from)?
             .ok_or_else(|| {
                 ApiError::new("target_unknown", "The target application does not exist")
             })?;
-        if app.id == crate::proxy_panel::BUILTIN_MIAO_ID {
-            return Err(ApiError::new(
-                "target_miao",
-                "The built-in Miao service cannot be an agent target",
-            ));
-        }
-        match app.app_type {
-            AppType::RemoteApp => {
-                return Err(ApiError::new(
-                    "target_remote",
-                    "Remote applications cannot be agent targets",
-                ));
-            }
-            AppType::CliApp => {
-                return Err(ApiError::new(
-                    "target_cli",
-                    "CLI applications cannot be agent targets",
-                ));
-            }
-            AppType::BackgroundApp => {
-                return Err(ApiError::new(
-                    "target_service",
-                    "Services cannot be agent targets",
-                ));
-            }
-            AppType::DesktopApp => {}
-        }
-        match apps.process.in_worker(&app.id) {
-            Some(true) => {}
-            Some(false) => {
-                return Err(ApiError::new(
-                    "target_not_worker",
-                    "The application is not running in its own worker",
-                ));
-            }
-            None => {
-                return Err(ApiError::new(
-                    "target_not_running",
-                    "The target application is not running",
-                ));
-            }
-        }
-        if apps.process.status(&app.id) != AppStatus::Running {
+        let (status, worker) = apps.runtime(&app.id);
+        eligible(&app, worker)?;
+        if status != AppStatus::Running || worker != Some(true) {
             return Err(ApiError::new(
                 "target_not_running",
                 "The target application is not running",
@@ -349,6 +513,43 @@ impl AgentService {
             name: app.name,
         })
     }
+}
+
+fn eligible(app: &ManagedApp, worker: Option<bool>) -> Result<(), ApiError> {
+    if app.id == crate::proxy_panel::BUILTIN_MIAO_ID {
+        return Err(ApiError::new(
+            "target_miao",
+            "The built-in Miao service cannot be an agent target",
+        ));
+    }
+    match app.app_type {
+        AppType::RemoteApp => {
+            return Err(ApiError::new(
+                "target_remote",
+                "Remote applications cannot be agent targets",
+            ));
+        }
+        AppType::CliApp => {
+            return Err(ApiError::new(
+                "target_cli",
+                "CLI applications cannot be agent targets",
+            ));
+        }
+        AppType::BackgroundApp => {
+            return Err(ApiError::new(
+                "target_service",
+                "Services cannot be agent targets",
+            ));
+        }
+        AppType::DesktopApp => {}
+    }
+    if worker == Some(false) {
+        return Err(ApiError::new(
+            "target_not_worker",
+            "This application belongs to the shared desktop and has no separate worker",
+        ));
+    }
+    Ok(())
 }
 
 fn ended(handle: &TaskHandle) -> bool {
@@ -427,23 +628,24 @@ fn spawn_forwarder(inner: Weak<ServiceInner>, id: u64, handle: Arc<TaskHandle>) 
 
 /// Runs `publish` unless a newer task has replaced this one. The state stays locked
 /// meanwhile, so that a late view cannot cover the newer task.
-fn with_target(inner: &ServiceInner, id: u64, publish: impl FnOnce(Value)) {
+fn with_task(inner: &ServiceInner, id: u64, publish: impl FnOnce()) {
     let state = inner.state.lock().unwrap();
-    if let Some(entry) = state.task.as_ref().filter(|entry| entry.id == id) {
-        publish(entry.target.json());
+    if state.task.as_ref().is_some_and(|entry| entry.id == id) {
+        publish();
     }
 }
 
 fn publish_view(inner: &ServiceInner, id: u64, view: TaskView) {
-    with_target(inner, id, |target| {
+    with_task(inner, id, || {
+        let target = view.target.json();
         inner.views.send_replace(Some((view, target)));
     });
 }
 
 fn publish_cursor(inner: &ServiceInner, id: u64, cursor: CursorUpdate) {
-    with_target(inner, id, |target| {
+    with_task(inner, id, || {
         let _ = inner.cursors.send(CursorNotice {
-            target,
+            target: cursor.target.json(),
             x: cursor.x,
             y: cursor.y,
             kind: cursor.kind,
@@ -675,30 +877,18 @@ fn validate_text(text: &str) -> Result<(), ApiError> {
 mod tests {
     use super::{
         super::run::tests::{
-            chat_response, connect_port, mock_server, soon, PortFactory, ScriptControls,
+            chat_response, factory_connector, mock_server, soon, FakeApps, PortFactory,
+            ScriptControls,
         },
         super::store::parse_patch,
         *,
     };
-    use crate::apps::app::ManagedApp;
     use serde_json::json;
 
     fn unused_connector() -> ConnectorFactory {
         Arc::new(|_| {
             let connect: TaskConnect = Arc::new(|| {
                 Box::pin(async { Err(AgentError::Connect("unused connector".into())) })
-            });
-            connect
-        })
-    }
-
-    fn factory_connector(factory: &Arc<PortFactory>) -> ConnectorFactory {
-        let factory = Arc::clone(factory);
-        Arc::new(move |_| {
-            let factory = Arc::clone(&factory);
-            let connect: TaskConnect = Arc::new(move || {
-                let factory = Arc::clone(&factory);
-                Box::pin(connect_port(factory))
             });
             connect
         })
@@ -715,7 +905,7 @@ mod tests {
 
     fn service_with_connector(
         store: Arc<AgentStore>,
-        apps: Option<Arc<AppsState>>,
+        apps: Option<Arc<dyn Applications>>,
         connector: ConnectorFactory,
     ) -> Arc<AgentService> {
         Arc::new(AgentService::with_connector(store, apps, connector))
@@ -776,42 +966,39 @@ mod tests {
 
     #[test]
     fn target_validation_rejects_everything_but_a_running_local_worker_app() {
-        let apps = AppsState::for_test(None, Some(false));
+        let apps = FakeApps::new();
         for (id, app_type) in [
+            ("builtin-miao", AppType::DesktopApp),
             ("remote", AppType::RemoteApp),
             ("cli", AppType::CliApp),
             ("service", AppType::BackgroundApp),
-            ("starting", AppType::DesktopApp),
-            ("main-desktop", AppType::DesktopApp),
-            ("worker", AppType::DesktopApp),
         ] {
             let mut app = ManagedApp::for_test(id, app_type);
             app.name = id.into();
             apps.store.add(&app).unwrap();
         }
-        apps.process.testing_insert("starting", true);
-        apps.process.testing_insert("main-desktop", false);
-        apps.process.testing_insert("worker", true);
-        let pid = apps.process.pid("worker").unwrap();
-        let root = apps.process.runtime_dir("worker");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(
-            root.join("endpoint.json"),
-            serde_json::to_vec(&crate::remote::worker::Endpoint {
-                port: 1,
-                password: String::new(),
-                generation: String::new(),
-                supervisor: pid,
-            })
-            .unwrap(),
-        )
-        .unwrap();
-
+        apps.add("starting", "starting", AppStatus::Starting);
+        apps.add("main-desktop", "main-desktop", AppStatus::Running);
+        apps.set("main-desktop", AppStatus::Running, Some(false));
+        apps.add("worker", "worker", AppStatus::Running);
         let service = service_with_connector(
             Arc::new(AgentStore::in_memory()),
             Some(apps),
             unused_connector(),
         );
+        let list = service.inner.targets.list(&Target::Desktop).unwrap();
+        assert_eq!(list.lines().count(), 3);
+        assert!(list.contains("\"worker\" running") && list.contains("\"starting\" starting"));
+        for id in ["remote", "cli", "service", "builtin-miao", "main-desktop"] {
+            assert!(!list.contains(id));
+            assert!(service.inner.targets.resolve(id).is_err());
+        }
+        assert!(service
+            .inner
+            .targets
+            .resolve("main-desktop")
+            .unwrap_err()
+            .contains("shared desktop"));
         for (target, code) in [
             (json!({"app":"missing"}), "target_unknown"),
             (json!({"app":"remote"}), "target_remote"),
@@ -851,6 +1038,190 @@ mod tests {
                 "{target}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn list_is_bounded_and_names_resolve_over_all_eligible_apps() {
+        let apps = FakeApps::new();
+        apps.add("a", "Mail", AppStatus::Running);
+        apps.add("b", "MAIL", AppStatus::Starting);
+        apps.add("Mail", "Editor", AppStatus::Stopped);
+        apps.add(
+            "long",
+            &format!("Notes\n\t{}", "字".repeat(60)),
+            AppStatus::Crashed,
+        );
+        for i in 1..=32 {
+            apps.add(&format!("id-{i}"), &format!("App {i}"), AppStatus::Running);
+        }
+        let targets = Targets {
+            apps: Some(apps),
+            connector: unused_connector(),
+        };
+        let current = Target::App {
+            id: "id-32".into(),
+            name: "App 32".into(),
+        };
+        let list = targets.list(&current).unwrap();
+        assert_eq!(list.lines().count(), 31);
+        assert!(list.contains("* \"App 32\" running"));
+        assert!(list.contains("\"Mail\" (a) running"));
+        assert!(list.contains("\"MAIL\" (b) starting"));
+        assert!(list.contains("…\" (long) stopped"));
+        assert!(!list.contains('\t') && !list.contains(&"字".repeat(48)));
+        assert_eq!(targets.resolve("Mail").unwrap().0.name, "Editor");
+        assert_eq!(targets.resolve("eDitor").unwrap().0.id, "Mail");
+        assert_eq!(targets.resolve("app 31").unwrap().0.id, "id-31");
+        assert!(targets.resolve("mail").unwrap_err().contains("a, b"));
+        assert!(targets.resolve("Editor --argument").is_err());
+        let Err(error) = targets.retarget(&current, true, "Editor", false).await else {
+            panic!()
+        };
+        assert!(error.contains("use start") || error.contains("Use start"));
+        for start in [true, false] {
+            assert!(targets
+                .retarget(&current, true, "App 32", start)
+                .await
+                .unwrap()
+                .is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn published_views_and_queued_cursors_keep_their_own_targets() {
+        let (base, mut requests, server) = mock_server(|_, index| {
+            let reply = if index == 1 {
+                "move 100 200\nstart \"editor\"\n"
+            } else {
+                "move 100 200\n"
+            };
+            vec![chat_response(reply, 1, 1)]
+        })
+        .await;
+        let apps = FakeApps::new();
+        apps.add("mail", "Mail", AppStatus::Running);
+        apps.add("edit", "Editor", AppStatus::Stopped);
+        let factory = Arc::new(PortFactory::new(ScriptControls::default()));
+        let service = service_with_connector(
+            configured_store(&base),
+            Some(apps.clone()),
+            factory_connector(&factory),
+        );
+        let _connection = service.attach();
+        let mut events = service.events();
+        let mail = json!({"app":"mail","name":"Mail"});
+        let editor = json!({"app":"edit","name":"Editor"});
+        service.start("work".into(), &mail).unwrap();
+        let first = soon(requests.recv()).await.unwrap().json();
+        assert!(first.to_string().contains("Local apps"));
+        let old = factory.script(0);
+        old.wait_actions(1).await;
+        old.result(1, crate::compositor::agent_seat::ActionResult::Ok);
+        soon(apps.starting.notified()).await;
+        assert_eq!(service.snapshot().target, Some(mail.clone()));
+        let old_view = service.snapshot().task.unwrap();
+        assert_eq!(
+            old_view.activity.as_ref().unwrap().kind,
+            super::super::task::ActivityKind::App
+        );
+        apps.ready.notify_one();
+        let second = soon(requests.recv()).await.unwrap().json().to_string();
+        assert!(second.contains("Now operating") && !second.contains("Local apps"));
+        factory.script(1).wait_actions(1).await;
+        let snapshot = service.snapshot();
+        assert_eq!(snapshot.target, Some(editor.clone()));
+        let new_view = snapshot.task.unwrap();
+        assert!(serde_json::to_value(&new_view)
+            .unwrap()
+            .get("target")
+            .is_none());
+        soon(async {
+            loop {
+                if events
+                    .views
+                    .borrow_and_update()
+                    .as_ref()
+                    .is_some_and(|(view, target)| {
+                        view.revision >= new_view.revision && target == &editor
+                    })
+                {
+                    break;
+                }
+                events.views.changed().await.unwrap();
+            }
+        })
+        .await;
+        assert_eq!(soon(events.cursors.recv()).await.unwrap().target, mail);
+        assert_eq!(soon(events.cursors.recv()).await.unwrap().target, editor);
+        service.stop().unwrap();
+        soon(service.task().unwrap().wait()).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn resume_after_an_exit_names_the_missing_app_and_can_restart_it() {
+        let (base, mut requests, server) = mock_server(|_, index| {
+            let reply = match index {
+                1 => "key a\n",
+                2 => "apps\n",
+                3 => "start Mail\n",
+                _ => "done\n",
+            };
+            vec![chat_response(reply, 1, 1)]
+        })
+        .await;
+        let apps = FakeApps::new();
+        apps.add("mail", "Mail", AppStatus::Running);
+        let factory = Arc::new(PortFactory::new(ScriptControls::default()));
+        let service = service_with_connector(
+            configured_store(&base),
+            Some(apps.clone()),
+            factory_connector(&factory),
+        );
+        let _connection = service.attach();
+        service
+            .start("work".into(), &json!({"app":"mail"}))
+            .unwrap();
+        soon(requests.recv()).await.unwrap();
+        let old = factory.script(0);
+        old.wait_actions(1).await;
+        apps.set("mail", AppStatus::Stopped, None);
+        old.close();
+        wait_task(&service, |view| view.state == TaskState::Paused).await;
+        service.resume().unwrap();
+        soon(apps.starting.notified()).await;
+        assert!(service
+            .snapshot()
+            .task
+            .unwrap()
+            .detail
+            .unwrap()
+            .contains("Mail"));
+        for _ in 0..2 {
+            let text = soon(requests.recv()).await.unwrap().json().to_string();
+            assert!(text.contains("Mail") && text.contains("is not running"));
+            assert!(!text.contains("image_url"));
+        }
+        apps.ready.notify_one();
+        let text = soon(requests.recv()).await.unwrap().json().to_string();
+        assert!(text.contains("image_url"));
+        let view = wait_task(&service, |view| view.state == TaskState::Done).await;
+        assert_eq!(view.detail, None);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn agent_start_records_launch_failure_and_rechecks_the_stored_app() {
+        let apps = AppsState::for_test(None, Some(false));
+        let mut app = ManagedApp::for_test("invalid worker id", AppType::DesktopApp);
+        apps.store.add(&app).unwrap();
+        let error = apps.clone().start(app.id.clone()).await.unwrap_err();
+        assert_eq!(apps.process.failure(&app.id).unwrap().message, error);
+        assert_eq!(apps.process.in_worker(&app.id), None);
+        app.app_type = AppType::RemoteApp;
+        apps.store.update(&app).unwrap();
+        let error = apps.clone().start(app.id.clone()).await.unwrap_err();
+        assert!(error.contains("Remote applications"));
     }
 
     #[tokio::test]

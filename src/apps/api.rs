@@ -440,6 +440,39 @@ impl AppsState {
         Ok(())
     }
 
+    pub(crate) async fn start_app(
+        &self,
+        id: &str,
+        validate: impl FnOnce(&ManagedApp) -> Result<(), ApiError>,
+    ) -> Result<Option<u32>, (StatusCode, ApiError)> {
+        let _configuration = self.config_operations.lock().await;
+        if id == BUILTIN_MIAO_ID && !self.proxy_panel.status().enabled {
+            return Err((
+                StatusCode::FORBIDDEN,
+                ApiError::new("proxy_disabled", "Proxy disabled by administrator"),
+            ));
+        }
+        let app = self
+            .store
+            .get(id)
+            .map_err(|e| (StatusCode::NOT_FOUND, e.into()))?;
+        // The configuration may have changed while the caller waited for the lock.
+        validate(&app).map_err(|e| (StatusCode::FORBIDDEN, e))?;
+        match self.start_app_processes(&app).await {
+            Ok(pid) => Ok(pid),
+            Err(e) if e.code == "app_already_running" => Ok(self.app_pid(&app)),
+            Err(e) => {
+                if id != BUILTIN_MIAO_ID && app.app_type != AppType::RemoteApp {
+                    let _ = self.stop_app_processes(&app).await;
+                }
+                if app.app_type == AppType::DesktopApp {
+                    self.process.record_failure(id, e.clone());
+                }
+                Err((StatusCode::INTERNAL_SERVER_ERROR, e.or("app_start_failed")))
+            }
+        }
+    }
+
     async fn start_app_processes(&self, app: &ManagedApp) -> Result<Option<u32>, ApiError> {
         let result = self.launch_app(app).await;
         self.refresh_stream_apps();
@@ -1896,32 +1929,9 @@ async fn delete_app(State(state): State<Arc<AppsState>>, Path(id): Path<String>)
 }
 
 async fn start_app(State(state): State<Arc<AppsState>>, Path(id): Path<String>) -> Response {
-    let _configuration = state.config_operations.lock().await;
-    if id == BUILTIN_MIAO_ID && !state.proxy_panel.status().enabled {
-        return err_response(
-            StatusCode::FORBIDDEN,
-            ApiError::new("proxy_disabled", "Proxy disabled by administrator"),
-        );
-    }
-    let app = match state.store.get(&id) {
-        Ok(a) => a,
-        Err(e) => return err_response(StatusCode::NOT_FOUND, e),
-    };
-
-    match state.start_app_processes(&app).await {
+    match state.start_app(&id, |_| Ok(())).await {
         Ok(pid) => json_response(StatusCode::OK, json!({"ok": true, "pid": pid})),
-        Err(e) if e.code == "app_already_running" => {
-            json_response(StatusCode::OK, json!({"ok":true,"pid":state.app_pid(&app)}))
-        }
-        Err(e) => {
-            if id != BUILTIN_MIAO_ID && app.app_type != AppType::RemoteApp {
-                let _ = state.stop_app_processes(&app).await;
-            }
-            if app.app_type == AppType::DesktopApp {
-                state.process.record_failure(&id, e.clone());
-            }
-            err_response(StatusCode::INTERNAL_SERVER_ERROR, e.or("app_start_failed"))
-        }
+        Err((status, error)) => err_response(status, error),
     }
 }
 
@@ -2866,6 +2876,27 @@ mod tests {
             assert!(state.store.get_optional(&app.id).unwrap().is_none());
         }
         std::fs::remove_dir_all(&state.test_entries).unwrap();
+    }
+
+    #[tokio::test]
+    async fn start_checks_the_current_configuration_under_the_same_lock_as_http() {
+        let state = state(None, None);
+        let mut app = ManagedApp::for_test("tool", AppType::CliApp);
+        state.store.add(&app).unwrap();
+        let guard = state.config_operations.lock().await;
+        let id = app.id.clone();
+        let start = state.start_app(&id, |current| {
+            assert_eq!(current.app_type, AppType::RemoteApp);
+            assert!(state.config_operations.try_lock().is_err());
+            Err(ApiError::new("not_desktop", "Not a desktop application"))
+        });
+        tokio::pin!(start);
+        assert!(futures::poll!(&mut start).is_pending());
+        app.app_type = AppType::RemoteApp;
+        state.store.update(&app).unwrap();
+        drop(guard);
+        assert_eq!(start.await.unwrap_err().1.code, "not_desktop");
+        assert_eq!(state.app_status(&app), AppStatus::Stopped);
     }
 
     #[tokio::test]

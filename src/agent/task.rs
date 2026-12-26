@@ -17,6 +17,8 @@ use std::{
 // Until the lease is held, a person's Escape still goes to the application.
 const ACQUIRE_RETRY: Duration = Duration::from_millis(100);
 const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
+const APP_TIMEOUT: Duration = Duration::from_secs(100);
+const WINDOW_TIMEOUT: Duration = Duration::from_secs(15);
 const PRESENCE_GRACE: Duration = Duration::from_secs(10);
 const WATCH_AFTER_INPUT: Duration = Duration::from_millis(120);
 const LARGE_CHANGE_SHARE: f32 = 0.3;
@@ -98,6 +100,7 @@ impl Default for TaskSettings {
 pub enum ActivityKind {
     Acquire,
     Fetch,
+    App,
     Model,
     Command,
     Wait,
@@ -143,8 +146,20 @@ pub struct RoundTimingView {
     pub next_change: Option<f64>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Target {
+    #[default]
+    Desktop,
+    App {
+        id: String,
+        name: String,
+    },
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct TaskView {
+    #[serde(skip)]
+    pub(super) target: Target,
     pub id: u64,
     pub revision: u64,
     pub state: TaskState,
@@ -171,7 +186,14 @@ pub enum CursorKind {
 pub enum AcquireInput {
     Acquired { lease: u64 },
     Busy,
+    Unavailable(String),
     Failed(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct Retarget {
+    pub target: Target,
+    pub wait_for_window: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -193,6 +215,14 @@ pub enum Input {
     Stop,
     Presence(bool),
     Port(AgentPortEvent),
+    Listed {
+        epoch: u64,
+        result: Result<String, String>,
+    },
+    Retargeted {
+        epoch: u64,
+        result: Result<Option<Retarget>, String>,
+    },
     Acquire {
         epoch: u64,
         result: AcquireInput,
@@ -219,6 +249,17 @@ pub enum Input {
 
 #[derive(Clone, Debug)]
 pub enum Effect {
+    List {
+        epoch: u64,
+    },
+    Retarget {
+        epoch: u64,
+        name: String,
+        start: bool,
+    },
+    ReplacePort {
+        epoch: u64,
+    },
     Acquire {
         epoch: u64,
     },
@@ -269,6 +310,7 @@ enum PreflightStage {
     Acquire,
     AcquireWait,
     Fetch,
+    WindowWait,
 }
 
 #[derive(Clone, Debug)]
@@ -291,6 +333,7 @@ enum Phase {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum CommandOutcome {
     Ok,
+    Listed(String),
     Rejected(String),
     Stale,
     Preempted { partial: bool },
@@ -313,6 +356,7 @@ impl CommandOutcome {
     fn text(&self) -> String {
         match self {
             Self::Ok => "ok".into(),
+            Self::Listed(list) => list.clone(),
             Self::Rejected(reason) => format!("rejected: {reason}"),
             Self::Stale => "stale".into(),
             Self::Preempted { partial } => {
@@ -330,7 +374,7 @@ impl CommandOutcome {
 
     fn step_result(&self) -> StepResult {
         match self {
-            Self::Ok => StepResult::Ok,
+            Self::Ok | Self::Listed(_) => StepResult::Ok,
             Self::Rejected(reason) => StepResult::Rejected(reason.clone()),
             Self::Stale => StepResult::Stale,
             Self::Preempted { partial } => StepResult::Preempted { partial: *partial },
@@ -359,6 +403,7 @@ struct QueuedInput {
 #[derive(Clone, Debug)]
 enum QueuedItem {
     Input(QueuedInput),
+    App(QueuedInput),
     Wait {
         sequence: u64,
         ms: u64,
@@ -420,7 +465,7 @@ struct Round {
     logical: u64,
     turn: u64,
     epoch: u64,
-    picture: Picture,
+    picture: Option<Picture>,
     parser: LineParser,
     quiet_at_picture: bool,
     change_restart_used: bool,
@@ -437,6 +482,7 @@ struct Round {
     items: VecDeque<QueuedItem>,
     records: Vec<CommandRecord>,
     active: Option<ActiveCommand>,
+    app: Option<CommandRecord>,
     watch: Option<WatchState>,
     wait: Option<WaitState>,
     ignore_rest: bool,
@@ -513,6 +559,13 @@ struct UsageDrain {
 
 pub struct TaskMachine {
     id: u64,
+    pub(super) target: Target,
+    apps_enabled: bool,
+    initial_apps: Option<String>,
+    target_notice: Option<String>,
+    missing: bool,
+    window_deadline: Option<Instant>,
+    switches: usize,
     settings: TaskSettings,
     context: TaskContext,
     state: TaskState,
@@ -566,13 +619,30 @@ pub struct TaskMachine {
 
 impl TaskMachine {
     pub fn new(id: u64, settings: TaskSettings) -> Self {
+        Self::for_target(id, settings, Target::Desktop, None)
+    }
+
+    pub(super) fn for_target(
+        id: u64,
+        settings: TaskSettings,
+        target: Target,
+        initial_apps: Option<String>,
+    ) -> Self {
         let context = TaskContext::new(
             settings.coordinate_space,
             settings.mode.command_limit(),
             settings.custom_instructions.as_deref(),
+            initial_apps.is_some(),
         );
         Self {
             id,
+            target,
+            apps_enabled: initial_apps.is_some(),
+            initial_apps,
+            target_notice: None,
+            missing: false,
+            window_deadline: None,
+            switches: 0,
             settings,
             context,
             state: TaskState::Running,
@@ -652,12 +722,18 @@ impl TaskMachine {
                 if preflight.stage == PreflightStage::AcquireWait {
                     deadlines.push(preflight.next_acquire);
                 }
+                if preflight.stage == PreflightStage::WindowWait {
+                    deadlines.extend(self.window_deadline);
+                }
             }
         }
         if let Some(absent) = self.absent_since {
             deadlines.push(absent + PRESENCE_GRACE);
         }
         if let Some(round) = &self.round {
+            if let Some(app) = &round.app {
+                deadlines.push(app.started_at + APP_TIMEOUT);
+            }
             if let Some(watch) = &round.watch {
                 deadlines.push(watch.until);
             }
@@ -701,6 +777,7 @@ impl TaskMachine {
 
     pub fn view(&self, now: Instant) -> TaskView {
         TaskView {
+            target: self.target.clone(),
             id: self.id,
             revision: self.revision,
             state: self.state,
@@ -756,6 +833,25 @@ impl TaskMachine {
             Input::Stop => self.stop(now, effects),
             Input::Presence(present) => self.presence(present, now, effects),
             Input::Port(event) => self.port_event(event, now, effects),
+            Input::Listed { epoch, result } => {
+                if self
+                    .pending_app(epoch, now)
+                    .is_some_and(|app| matches!(app, Command::Apps))
+                {
+                    self.app_result(result.map(CommandOutcome::Listed), None, now, effects);
+                }
+            }
+            Input::Retargeted { epoch, result } => {
+                if self
+                    .pending_app(epoch, now)
+                    .is_some_and(|app| !matches!(app, Command::Apps))
+                {
+                    match result {
+                        Ok(target) => self.app_result(Ok(CommandOutcome::Ok), target, now, effects),
+                        Err(error) => self.app_result(Err(error), None, now, effects),
+                    }
+                }
+            }
             Input::Acquire { epoch, result } => self.acquire_result(epoch, result, now, effects),
             Input::Fetch {
                 epoch,
@@ -796,6 +892,7 @@ impl TaskMachine {
         if !self.started {
             return;
         }
+        self.switches = 0;
         if self.state == TaskState::Paused {
             self.context.add_user_text(&text);
             self.touch();
@@ -884,6 +981,8 @@ impl TaskMachine {
             self.limit_running_total = Duration::ZERO;
         }
         self.run_epoch += 1;
+        self.switches = 0;
+        self.missing = false;
         self.state = TaskState::Running;
         self.reason = None;
         self.detail = None;
@@ -998,6 +1097,10 @@ impl TaskMachine {
             self.pending_seed = Some(seed);
             return;
         }
+        if self.missing {
+            self.start_round(seed, None, now, effects);
+            return;
+        }
         let stage = if self.lease.is_some() {
             PreflightStage::Fetch
         } else {
@@ -1044,10 +1147,12 @@ impl TaskMachine {
     ) {
         if epoch != self.run_epoch
             || self.phase != Phase::Preflight
-            || self
-                .preflight
-                .as_ref()
-                .is_none_or(|preflight| preflight.stage == PreflightStage::Fetch)
+            || self.preflight.as_ref().is_none_or(|preflight| {
+                !matches!(
+                    preflight.stage,
+                    PreflightStage::Acquire | PreflightStage::AcquireWait
+                )
+            })
         {
             if let AcquireInput::Acquired { lease } = result {
                 effects.push(Effect::Release { lease });
@@ -1082,6 +1187,14 @@ impl TaskMachine {
             AcquireInput::Failed(error) => {
                 self.pause(PauseReason::Error, error, now, effects);
             }
+            AcquireInput::Unavailable(error) => {
+                if let Some(mut preflight) = self.preflight.take() {
+                    self.missing = true;
+                    self.detail = Some(error);
+                    preflight.seed.notices.clear();
+                    self.start_round(preflight.seed, None, now, effects);
+                }
+            }
         }
     }
 
@@ -1105,14 +1218,13 @@ impl TaskMachine {
     ) {
         let valid = epoch == self.run_epoch
             && self.phase == Phase::Preflight
-            && self
-                .preflight
-                .as_ref()
-                .is_some_and(|preflight| preflight.seed.logical == round_id);
+            && self.preflight.as_ref().is_some_and(|preflight| {
+                preflight.stage == PreflightStage::Fetch && preflight.seed.logical == round_id
+            });
         if !valid {
             return;
         }
-        let Some(preflight) = self.preflight.take() else {
+        let Some(mut preflight) = self.preflight.take() else {
             return;
         };
         self.phase = Phase::Idle;
@@ -1132,21 +1244,49 @@ impl TaskMachine {
             self.latest_focus = success.picture.scene.focused_window_key;
             self.latest_windows = success.picture.scene.window_count;
         }
+        if success.picture.scene.window_count == 0
+            && self.window_deadline.is_some_and(|deadline| now < deadline)
+        {
+            preflight.stage = PreflightStage::WindowWait;
+            self.preflight = Some(preflight);
+            self.phase = Phase::Preflight;
+            self.touch();
+            return;
+        }
+        self.window_deadline = None;
+        self.start_round(preflight.seed, Some(success), now, effects);
+    }
+
+    fn start_round(
+        &mut self,
+        mut seed: RoundSeed,
+        fetch: Option<FetchSuccess>,
+        now: Instant,
+        effects: &mut Vec<Effect>,
+    ) {
         let turn = self.next_turn;
         self.next_turn += 1;
         let quiet_at_picture = self
             .last_change_at
             .is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_millis(300));
         self.timing = TimingInstants {
-            picture_ready: Some(now),
+            picture_ready: fetch.as_ref().map(|_| now),
             ..TimingInstants::default()
         };
+        if fetch.is_some() {
+            seed.notices.extend(self.target_notice.take());
+        }
+        let mut notices = seed.notices.clone();
+        notices.extend(self.initial_apps.take());
+        if self.missing {
+            notices.extend(self.detail.clone());
+        }
         let prompt = super::context::RoundPrompt {
-            picture: &success.picture,
-            zoom: success.zoom.as_ref(),
+            picture: fetch.as_ref().map(|success| &success.picture),
+            zoom: fetch.as_ref().and_then(|success| success.zoom.as_ref()),
             elapsed: self.running_elapsed(now),
             changed_since_fetch: self.latest_changed_since_fetch,
-            notices: &preflight.seed.notices,
+            notices: &notices,
             effort: self.effort_override.clone(),
         };
         let request = self.context.build_request(prompt);
@@ -1157,14 +1297,14 @@ impl TaskMachine {
             request,
         });
         self.round = Some(Round {
-            seed: preflight.seed.clone(),
-            logical: round_id,
+            logical: seed.logical,
             turn,
             epoch: self.run_epoch,
-            picture: success.picture,
+            picture: fetch.map(|success| success.picture),
             parser: LineParser::default(),
             quiet_at_picture,
-            change_restart_used: preflight.seed.change_restart_used,
+            change_restart_used: seed.change_restart_used,
+            seed,
             text_started: false,
             text_done: false,
             turn_cancelled: false,
@@ -1178,6 +1318,7 @@ impl TaskMachine {
             items: VecDeque::new(),
             records: Vec::new(),
             active: None,
+            app: None,
             watch: None,
             wait: None,
             ignore_rest: false,
@@ -1216,14 +1357,16 @@ impl TaskMachine {
             AgentPortEvent::Cursor { .. } => {}
             AgentPortEvent::Closed => {
                 if self.state == TaskState::Running {
-                    self.pause(
-                        PauseReason::Error,
-                        "the application was closed".into(),
-                        now,
-                        effects,
-                    );
+                    self.pause(PauseReason::Error, self.closed_message(), now, effects);
                 }
             }
+        }
+    }
+
+    fn closed_message(&self) -> String {
+        match self.target {
+            Target::Desktop => "the application was closed".into(),
+            Target::App { .. } => format!("{} was closed", self.target.label()),
         }
     }
 
@@ -1242,12 +1385,9 @@ impl TaskMachine {
         }
         self.lease = None;
         match reason {
-            LeaseEndReason::Closed => self.pause(
-                PauseReason::Error,
-                "the application was closed".into(),
-                now,
-                effects,
-            ),
+            LeaseEndReason::Closed => {
+                self.pause(PauseReason::Error, self.closed_message(), now, effects)
+            }
             // Nobody here asked for this release, so it is a loss like the others.
             LeaseEndReason::Released | LeaseEndReason::Expired | LeaseEndReason::Resized => {
                 if self.state != TaskState::Running {
@@ -1403,7 +1543,9 @@ impl TaskMachine {
                 CommandOutcome::Preempted { .. } => {
                     post = Some((PauseReason::Takeover, "the person took control".into()));
                 }
-                CommandOutcome::Skipped | CommandOutcome::Interrupted => {}
+                CommandOutcome::Skipped
+                | CommandOutcome::Interrupted
+                | CommandOutcome::Listed(_) => {}
             }
         }
         self.note_command_step(&command, &outcome, now, effects);
@@ -1475,12 +1617,13 @@ impl TaskMachine {
                 for line in lines {
                     self.process_model_line(&mut round, line, now, effects);
                 }
-                let preview_idle = round.active.is_none() && round.items.is_empty();
+                let preview_idle =
+                    !round.ignore_rest && round.active.is_none() && round.items.is_empty();
                 if preview_idle {
                     if let Some((x, y)) = round
                         .parser
                         .preview()
-                        .and_then(|point| self.normalized_point(point, &round.picture))
+                        .and_then(|point| self.normalized_point(point, round.picture.as_ref()?))
                     {
                         effects.push(Effect::PublishCursor {
                             x,
@@ -1540,6 +1683,30 @@ impl TaskMachine {
             }
             Line::Command(command) => command,
         };
+        let app_command = matches!(
+            line,
+            Command::Apps | Command::Switch { .. } | Command::Start { .. }
+        );
+        if app_command && !self.apps_enabled {
+            round.invalid.push(ContextInvalidLine {
+                line: line.source(),
+                reason: "unknown command".into(),
+            });
+            return;
+        }
+        if round.picture.is_none()
+            && !app_command
+            && !matches!(line, Command::Note { .. } | Command::Ask { .. })
+        {
+            round.invalid.push(ContextInvalidLine {
+                line: line.describe(),
+                reason: "a picture is required".into(),
+            });
+            return;
+        }
+        if !matches!(line, Command::Switch { .. } | Command::Start { .. }) {
+            self.switches = 0;
+        }
         round.valid_commands += 1;
         if self.timing.first_command_complete.is_none() {
             self.timing.first_command_complete = Some(now);
@@ -1557,12 +1724,19 @@ impl TaskMachine {
                 round.items.push_back(QueuedItem::Look);
                 round.ignore_rest = true;
             }
+            Command::Apps | Command::Switch { .. } | Command::Start { .. } => {
+                round.text_done = true;
+                round.items.push_back(QueuedItem::App(QueuedInput {
+                    sequence,
+                    command: line,
+                }));
+                round.ignore_rest = true;
+            }
             Command::Zoom { x1, y1, x2, y2 } => {
-                match zoom_rect(
-                    (x1, y1, x2, y2),
-                    self.settings.coordinate_space,
-                    &round.picture,
-                ) {
+                let Some(picture) = &round.picture else {
+                    return;
+                };
+                match zoom_rect((x1, y1, x2, y2), self.settings.coordinate_space, picture) {
                     Ok(rect) => {
                         round.text_done = true;
                         round.items.push_back(QueuedItem::Zoom {
@@ -1692,7 +1866,11 @@ impl TaskMachine {
                 }
             }
             if let Some((at, _, share)) = new_change {
-                if update.frame > round.picture.frame {
+                if round
+                    .picture
+                    .as_ref()
+                    .is_some_and(|picture| update.frame > picture.frame)
+                {
                     round.largest_share_since_picture =
                         round.largest_share_since_picture.max(share);
                 }
@@ -1785,6 +1963,16 @@ impl TaskMachine {
         let Some(preflight) = self.preflight.as_mut() else {
             return;
         };
+        if preflight.stage == PreflightStage::WindowWait {
+            if self.latest_windows > 0
+                || self.window_deadline.is_none_or(|deadline| now >= deadline)
+            {
+                preflight.stage = PreflightStage::Fetch;
+                self.emit_fetch(effects);
+                self.touch();
+            }
+            return;
+        }
         if preflight.stage != PreflightStage::AcquireWait {
             return;
         }
@@ -1813,6 +2001,17 @@ impl TaskMachine {
         loop {
             if self.phase != Phase::Round || self.state != TaskState::Running {
                 return;
+            }
+            if let Some(app) = self.round.as_ref().and_then(|round| round.app.as_ref()) {
+                if now < app.started_at + APP_TIMEOUT {
+                    return;
+                }
+                self.app_result(
+                    Err("timed out waiting for the application".into()),
+                    None,
+                    now,
+                    effects,
+                );
             }
             let mut progressed = false;
 
@@ -1885,6 +2084,7 @@ impl TaskMachine {
             let ready = self.round.as_ref().is_some_and(|round| {
                 round.text_over()
                     && round.active.is_none()
+                    && round.app.is_none()
                     && round.wait.is_none()
                     && round.items.is_empty()
             });
@@ -1976,6 +2176,30 @@ impl TaskMachine {
             QueuedItem::Input(input) => {
                 self.start_input(input.sequence, input.command, now, effects)
             }
+            QueuedItem::App(input) => {
+                let Some(round) = self.round.as_mut() else {
+                    return;
+                };
+                let epoch = self.run_epoch;
+                effects.push(match &input.command {
+                    Command::Apps => Effect::List { epoch },
+                    Command::Switch { name } | Command::Start { name } => Effect::Retarget {
+                        epoch,
+                        name: name.clone(),
+                        start: matches!(input.command, Command::Start { .. }),
+                    },
+                    _ => return,
+                });
+                round.assistant_lines.push(input.command.source());
+                round.app = Some(CommandRecord {
+                    sequence: input.sequence,
+                    command: input.command,
+                    outcome: CommandOutcome::Interrupted,
+                    started_at: now,
+                    result_at: now,
+                });
+                self.touch();
+            }
             QueuedItem::Wait { sequence, ms } => {
                 if let Some(round) = self.round.as_mut() {
                     round.assistant_lines.push(Command::Wait { ms }.source());
@@ -2030,6 +2254,83 @@ impl TaskMachine {
         }
     }
 
+    pub(super) fn waiting_for_app(&self) -> bool {
+        self.round.as_ref().is_some_and(|round| round.app.is_some())
+    }
+
+    fn pending_app(&self, epoch: u64, now: Instant) -> Option<&Command> {
+        let app = self.round.as_ref()?.app.as_ref()?;
+        (epoch == self.run_epoch && now < app.started_at + APP_TIMEOUT).then_some(&app.command)
+    }
+
+    fn app_result(
+        &mut self,
+        result: Result<CommandOutcome, String>,
+        replacement: Option<Retarget>,
+        now: Instant,
+        effects: &mut Vec<Effect>,
+    ) {
+        let Some(round) = self.round.as_mut() else {
+            return;
+        };
+        let Some(mut app) = round.app.take() else {
+            return;
+        };
+        self.run_epoch += 1;
+        let command = app.command.clone();
+        if round.valid_commands == 1 && !matches!(command, Command::Apps) {
+            self.switches += 1;
+        }
+        let outcome = result.unwrap_or_else(CommandOutcome::Rejected);
+        app.outcome = outcome.clone();
+        app.result_at = now;
+        round.records.push(app);
+        self.timing.first_command_result.get_or_insert(now);
+        let switched = replacement.is_some();
+        if let Some(replacement) = replacement {
+            self.close_interrupted_round(now, effects);
+            self.release_lease(effects);
+            effects.push(Effect::ReplacePort {
+                epoch: self.run_epoch,
+            });
+            let reminder = if self.target == replacement.target {
+                "Ignore pictures from the previous session."
+            } else {
+                "Previous pictures belonged to another application."
+            };
+            self.target = replacement.target;
+            self.target_notice = Some(format!("Now operating {}. {reminder}", self.target.label()));
+            self.window_deadline = replacement.wait_for_window.then_some(now + WINDOW_TIMEOUT);
+            self.missing = false;
+            self.detail = None;
+            self.released_leases.clear();
+            self.lease_losses = 0;
+            self.latest_frame = 0;
+            self.latest_focus = None;
+            self.latest_windows = 0;
+            self.latest_changed_since_fetch = None;
+            self.last_change_at = None;
+            self.last_non_small_change_at = None;
+            self.last_change_share = 0.0;
+            self.repetition = Repetition::default();
+            self.no_valid_rounds = 0;
+            self.engine_failures = 0;
+            self.done_check_used = false;
+        }
+        self.note_command_step(&command, &outcome, now, effects);
+        if self.switches >= BACK_AND_FORTH_LIMIT {
+            self.pause(
+                PauseReason::Stuck,
+                "kept switching applications without doing anything else".into(),
+                now,
+                effects,
+            );
+        } else if switched && self.state == TaskState::Running {
+            let seed = self.fresh_seed(Vec::new());
+            self.begin_seed(seed, now, effects);
+        }
+    }
+
     fn start_input(
         &mut self,
         sequence: u64,
@@ -2037,13 +2338,16 @@ impl TaskMachine {
         now: Instant,
         effects: &mut Vec<Effect>,
     ) {
-        let Some((picture_size, desktop_size, picture_frame, picture_focus)) =
-            self.round.as_ref().map(|round| {
+        let Some((picture_size, desktop_size, picture_frame, picture_focus)) = self
+            .round
+            .as_ref()
+            .and_then(|round| round.picture.as_ref())
+            .map(|picture| {
                 (
-                    (round.picture.image_width, round.picture.image_height),
-                    (round.picture.width, round.picture.height),
-                    round.picture.frame,
-                    round.picture.scene.focused_window_key,
+                    (picture.image_width, picture.image_height),
+                    (picture.width, picture.height),
+                    picture.frame,
+                    picture.scene.focused_window_key,
                 )
             })
         else {
@@ -2112,7 +2416,7 @@ impl TaskMachine {
     }
 
     fn cursor_for_command(&self, command: &Command) -> Option<(f64, f64, CursorKind)> {
-        let picture = self.round.as_ref().map(|round| &round.picture)?;
+        let picture = self.round.as_ref()?.picture.as_ref()?;
         let (point, kind) = match command {
             Command::Click { x, y, .. } => ((*x, *y), CursorKind::Click),
             Command::Move { x, y, .. } | Command::Scroll { x, y, .. } => {
@@ -2167,6 +2471,13 @@ impl TaskMachine {
 
     fn close_interrupted_round(&mut self, now: Instant, effects: &mut Vec<Effect>) {
         if let Some(mut round) = self.round.take() {
+            if let Some(mut app) = round.app.take() {
+                // A correction can abandon a request without releasing the lease.
+                self.run_epoch += 1;
+                app.result_at = now;
+                self.record_command_step(&app.command, &app.outcome, now);
+                round.records.push(app);
+            }
             resolve_unfinished(&mut round, now);
             self.retire_turn(&round, now, effects);
             self.push_round_context(&round);
@@ -2228,7 +2539,14 @@ impl TaskMachine {
         self.last_timing = self.timing;
         self.lease_losses = 0;
 
-        if attempted_input == 0 {
+        if attempted_input == 0
+            && !round.records.iter().any(|record| {
+                matches!(
+                    record.command,
+                    Command::Apps | Command::Switch { .. } | Command::Start { .. }
+                ) && record.outcome != CommandOutcome::Skipped
+            })
+        {
             self.note_round_step(now, effects);
             if self.state != TaskState::Running {
                 return;
@@ -2349,6 +2667,18 @@ impl TaskMachine {
         now: Instant,
         effects: &mut Vec<Effect>,
     ) {
+        self.record_command_step(command, outcome, now);
+        if self.steps_in_quota >= self.settings.step_limit {
+            self.pause(
+                PauseReason::Limit,
+                "the step limit was reached".into(),
+                now,
+                effects,
+            );
+        }
+    }
+
+    fn record_command_step(&mut self, command: &Command, outcome: &CommandOutcome, now: Instant) {
         self.step_views_total += 1;
         self.steps_in_quota += 1;
         self.steps.push(StepView {
@@ -2363,14 +2693,6 @@ impl TaskMachine {
             self.steps.drain(..extra);
         }
         self.touch();
-        if self.steps_in_quota >= self.settings.step_limit {
-            self.pause(
-                PauseReason::Limit,
-                "the step limit was reached".into(),
-                now,
-                effects,
-            );
-        }
     }
 
     fn note_round_step(&mut self, now: Instant, effects: &mut Vec<Effect>) {
@@ -2399,6 +2721,9 @@ impl TaskMachine {
     }
 
     fn update_repetition(&mut self, round: &Round) -> (bool, Option<String>) {
+        let Some(picture) = &round.picture else {
+            return (false, None);
+        };
         let mut notice = None;
         for record in round.input_records() {
             if record.outcome != CommandOutcome::Ok {
@@ -2416,11 +2741,8 @@ impl TaskMachine {
                 self.repetition.warned = false;
                 continue;
             }
-            let signature = CommandSignature::new(
-                &record.command,
-                self.settings.coordinate_space,
-                &round.picture,
-            );
+            let signature =
+                CommandSignature::new(&record.command, self.settings.coordinate_space, picture);
             let same = self
                 .repetition
                 .signature
@@ -2448,6 +2770,9 @@ impl TaskMachine {
     /// Alternating between two actions that both work is not a repetition, but
     /// usually means the model forgot what an earlier picture showed.
     fn going_back_and_forth(&mut self, round: &Round) -> bool {
+        let Some(picture) = &round.picture else {
+            return false;
+        };
         let before = self.repetition.recent.len();
         for record in round.input_records() {
             if record.outcome != CommandOutcome::Ok {
@@ -2456,7 +2781,7 @@ impl TaskMachine {
             self.repetition.recent.push(CommandSignature::new(
                 &record.command,
                 self.settings.coordinate_space,
-                &round.picture,
+                picture,
             ));
         }
         let recent = &mut self.repetition.recent;
@@ -2564,11 +2889,12 @@ impl TaskMachine {
         }
         match self.phase {
             Phase::Preflight => {
-                let kind = if self
-                    .preflight
-                    .as_ref()
-                    .is_some_and(|preflight| preflight.stage == PreflightStage::Fetch)
-                {
+                let kind = if self.preflight.as_ref().is_some_and(|preflight| {
+                    matches!(
+                        preflight.stage,
+                        PreflightStage::Fetch | PreflightStage::WindowWait
+                    )
+                }) {
                     ActivityKind::Fetch
                 } else {
                     ActivityKind::Acquire
@@ -2577,6 +2903,12 @@ impl TaskMachine {
             }
             Phase::Round => {
                 let round = self.round.as_ref()?;
+                if let Some(app) = &round.app {
+                    return Some(ActivityView {
+                        kind: ActivityKind::App,
+                        label: Some(app.command.describe()),
+                    });
+                }
                 if let Some(active) = round.active.as_ref() {
                     return Some(ActivityView {
                         kind: ActivityKind::Command,
@@ -2736,6 +3068,9 @@ fn command_kind(command: &Command) -> &'static str {
         Command::Key { .. } => "key",
         Command::Wait { .. } => "wait",
         Command::Look => "look",
+        Command::Apps => "apps",
+        Command::Switch { .. } => "switch",
+        Command::Start { .. } => "start",
         Command::Zoom { .. } => "zoom",
         Command::Note { .. } => "note",
         Command::Ask { .. } => "ask",
@@ -2746,7 +3081,7 @@ fn command_kind(command: &Command) -> &'static str {
 fn skip_queued(round: &mut Round, now: Instant) {
     let items: Vec<_> = round.items.drain(..).collect();
     for item in items {
-        if let QueuedItem::Input(input) = item {
+        if let QueuedItem::Input(input) | QueuedItem::App(input) = item {
             round.records.push(CommandRecord {
                 sequence: input.sequence,
                 command: input.command,
@@ -3020,6 +3355,18 @@ mod tests {
     }
 
     impl Harness {
+        fn apps() -> Self {
+            Self {
+                machine: TaskMachine::for_target(
+                    1,
+                    TaskSettings::default(),
+                    target("Mail"),
+                    Some("Local apps (* current)\n* \"Mail\" running\n- \"Editor\" stopped".into()),
+                ),
+                now: Instant::now(),
+            }
+        }
+
         fn new(settings: TaskSettings) -> Self {
             Self {
                 machine: TaskMachine::new(1, settings),
@@ -3190,6 +3537,396 @@ mod tests {
             Effect::PublishView(view) => Some(view),
             _ => None,
         })
+    }
+
+    fn target(name: &str) -> Target {
+        Target::App {
+            id: name.to_lowercase(),
+            name: name.into(),
+        }
+    }
+
+    fn connected(epoch: u64, name: &str, wait_for_window: bool) -> Input {
+        Input::Retargeted {
+            epoch,
+            result: Ok(Some(Retarget {
+                target: target(name),
+                wait_for_window,
+            })),
+        }
+    }
+
+    fn request(effects: &[Effect]) -> &super::super::engine::TurnRequest {
+        effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::StartTurn { request, .. } => Some(request),
+                _ => None,
+            })
+            .expect("missing model turn")
+    }
+
+    #[test]
+    fn app_commands_are_conditional_and_listing_waits_for_the_batch() {
+        let mut plain = Harness::new(TaskSettings::default());
+        assert!(!request(&plain.start_task()).instructions.contains("apps"));
+        assert_eq!(
+            act_commands(&plain.text(1, "apps\nswitch Mail\nstart Editor\nkey a\n")),
+            [1]
+        );
+
+        let mut h = Harness::apps();
+        let first = h.start_task();
+        assert!(request_text(&first).contains("* \"Mail\" running"));
+        let instructions = &request(&first).instructions;
+        assert!(instructions.contains("apps lists"));
+        assert!(!instructions.contains("Mail"));
+        let effects = h.text(1, "click 100 200\napps\nstart Editor\nnote \"later\"\n");
+        assert_eq!(act_commands(&effects), [1]);
+        assert!(!effects.iter().any(|e| matches!(e, Effect::List { .. })));
+        h.result(1, ActionResult::Ok);
+        let effects = h.tick(120);
+        let epoch = h.machine.run_epoch;
+        assert!(
+            matches!(&effects[..], [Effect::List { epoch: e }, Effect::PublishView(_)] if *e == epoch)
+        );
+        assert_eq!(
+            view(&effects).unwrap().activity.as_ref().unwrap().kind,
+            ActivityKind::App
+        );
+        h.input(Input::Listed {
+            epoch,
+            result: Ok("Editor running".into()),
+        });
+        assert_eq!(h.machine.steps.len(), 2);
+        assert_eq!(h.machine.steps[1].text, "apps");
+        assert_eq!(h.machine.steps[1].result, StepResult::Ok);
+        h.tick(280);
+        let next = h.start_round(2, 2);
+        assert_eq!(&request(&next).instructions, instructions);
+        let text = request_text(&next);
+        assert!(text.contains("apps -> Editor running"));
+        assert!(!text.contains("Local apps") && !text.contains("later"));
+    }
+
+    #[test]
+    fn switch_orders_effects_keeps_notes_and_forgets_the_old_scene() {
+        let mut h = Harness::apps();
+        let first = h.start_task();
+        h.text(1, "note \"order 42\"\nzoom 0 0 500 500\n");
+        h.start_round(2, 99);
+        h.change(100, h.now, false, 0.1);
+        let effects = h.text(2, "key a\nswitch Editor\ndone \"too early\"\n");
+        assert_eq!(act_commands(&effects), [1]);
+        h.result(1, ActionResult::Ok);
+        let effects = h.tick(120);
+        let epoch = h.machine.run_epoch;
+        assert!(
+            matches!(&effects[..], [Effect::Retarget { name, start: false, .. }, Effect::PublishView(_)] if name == "Editor")
+        );
+        assert_eq!(h.machine.lease, Some(LEASE));
+        assert!(h.text(2, "click 2 3 ").is_empty());
+        let effects = h.input(connected(epoch, "Editor", false));
+        assert!(matches!(
+            &effects[..],
+            [
+                Effect::Release { lease: LEASE },
+                Effect::ReplacePort { .. },
+                Effect::Acquire { .. },
+                Effect::PublishView(_)
+            ]
+        ));
+        assert_eq!(h.machine.steps.len(), 3);
+        assert_eq!(h.machine.steps[2].text, "switch \"Editor\"");
+        assert_eq!(h.machine.latest_frame, 0);
+        assert_eq!(h.machine.latest_focus, None);
+        assert_eq!(h.machine.latest_windows, 0);
+        assert_eq!(h.machine.last_change_at, None);
+        assert_eq!(h.machine.last_non_small_change_at, None);
+        assert!(h.machine.settle_since.is_none() && h.machine.round.is_none());
+        assert!(h
+            .input(Input::Fetch {
+                epoch: 1,
+                round: 2,
+                result: Err("old port".into())
+            })
+            .is_empty());
+        let effects = h.input(Input::Acquire {
+            epoch: h.machine.run_epoch,
+            result: AcquireInput::Acquired { lease: LEASE },
+        });
+        assert!(matches!(
+            effects[0],
+            Effect::Fetch {
+                round: 3,
+                zoom: None,
+                ..
+            }
+        ));
+        let next = h.start_round(3, 1);
+        assert_eq!(request(&first).instructions, request(&next).instructions);
+        let text = request_text(&next);
+        assert!(text.contains("Now operating \"Editor\"") && text.contains("Previous pictures"));
+        assert!(text.contains("order 42") && text.contains("key a -> ok"));
+        assert!(!text.contains("too early") && !text.contains("Local apps"));
+        assert_eq!(h.machine.latest_frame, 1);
+        let effects = h.input(Input::Port(AgentPortEvent::LeaseEnded {
+            lease: LEASE,
+            reason: LeaseEndReason::Expired,
+        }));
+        assert!(matches!(
+            effects[0],
+            Effect::CancelTurn { .. } | Effect::Acquire { .. }
+        ));
+        assert!(effects.iter().any(|e| matches!(e, Effect::Acquire { .. })));
+    }
+
+    #[test]
+    fn failed_timed_out_or_current_target_keeps_the_port_and_fetches_again() {
+        let mut h = Harness::apps();
+        h.start_task();
+        for turn in 1..=3 {
+            let effects = h.text(turn, "start \"Editor\"\nclick 0 0\n");
+            h.ended(turn, 5, 1);
+            let epoch = h.machine.run_epoch;
+            assert!(matches!(effects[0], Effect::Retarget { start: true, .. }));
+            let effects = match turn {
+                1 => h.input(Input::Retargeted {
+                    epoch,
+                    result: Err("launch failed".into()),
+                }),
+                2 => {
+                    h.now += APP_TIMEOUT;
+                    h.input(connected(epoch, "Editor", true))
+                }
+                _ => h.input(Input::Retargeted {
+                    epoch,
+                    result: Ok(None),
+                }),
+            };
+            assert!(matches!(
+                &effects[..],
+                [Effect::Fetch { .. }, Effect::PublishView(_)]
+            ));
+            assert!(h.input(connected(epoch, "Editor", false)).is_empty());
+            assert_eq!(h.machine.target, target("Mail"));
+            assert_eq!(h.machine.lease, Some(LEASE));
+            assert_eq!(h.machine.steps.len(), turn as usize);
+            let text = request_text(&h.start_round(turn + 1, 1));
+            assert!(text.contains(match turn {
+                1 => "rejected: launch failed",
+                2 => "rejected: timed out",
+                _ => "start \"Editor\" -> ok",
+            }));
+            assert!(!text.contains("click 0 0"));
+        }
+    }
+
+    #[test]
+    fn app_waits_obey_controls_and_limits_and_discard_late_answers() {
+        for command in ["apps\n", "start Editor\n"] {
+            for (input, reason) in [
+                (Input::Pause, Some(PauseReason::User)),
+                (Input::Stop, None),
+                (Input::Presence(false), Some(PauseReason::Disconnected)),
+                (Input::Tick, Some(PauseReason::Limit)),
+                (
+                    Input::Port(AgentPortEvent::Preempted {
+                        lease: LEASE,
+                        command: None,
+                        escape: false,
+                    }),
+                    Some(PauseReason::Takeover),
+                ),
+            ] {
+                let mut h = Harness::apps();
+                h.start_task();
+                h.text(1, command);
+                let epoch = h.machine.run_epoch;
+                if reason == Some(PauseReason::Limit) {
+                    h.machine.settings.running_limit = Duration::from_millis(1);
+                    h.now += Duration::from_millis(1);
+                }
+                let mut effects = h.input(input);
+                if reason == Some(PauseReason::Disconnected) {
+                    effects = h.tick(10_000);
+                }
+                assert!(effects
+                    .iter()
+                    .any(|e| matches!(e, Effect::Release { lease: LEASE })));
+                assert_eq!(h.machine.reason, reason);
+                assert_eq!(
+                    h.machine.state,
+                    if reason.is_some() {
+                        TaskState::Paused
+                    } else {
+                        TaskState::Stopped
+                    }
+                );
+                assert_eq!(h.machine.steps[0].result, StepResult::Interrupted);
+                assert!(h.input(connected(epoch, "Editor", true)).is_empty());
+                assert!(h
+                    .input(Input::Listed {
+                        epoch,
+                        result: Ok("late".into())
+                    })
+                    .is_empty());
+                assert_eq!(h.machine.target, target("Mail"));
+            }
+            let mut h = Harness::apps();
+            h.start_task();
+            h.text(1, command);
+            let epoch = h.machine.run_epoch;
+            let effects = h.input(Input::Say {
+                text: "new plan".into(),
+            });
+            assert!(matches!(effects[0], Effect::Fetch { .. }));
+            assert!(request_text(&h.start_round(2, 2)).contains("new plan"));
+            h.text(2, command);
+            assert!(h.input(connected(epoch, "Editor", true)).is_empty());
+            assert!(h
+                .input(Input::Listed {
+                    epoch,
+                    result: Ok("late".into())
+                })
+                .is_empty());
+            assert!(h.machine.waiting_for_app());
+            assert_eq!(h.machine.lease, Some(LEASE));
+        }
+    }
+
+    #[test]
+    fn start_waits_for_a_window_but_only_for_fifteen_seconds() {
+        for window_appears in [true, false] {
+            let mut h = Harness::apps();
+            h.start_task();
+            h.text(1, "start Editor\ndone\n");
+            h.ended(1, 5, 1);
+            let epoch = h.machine.run_epoch;
+            h.input(connected(epoch, "Editor", true));
+            let epoch = h.machine.run_epoch;
+            h.input(Input::Acquire {
+                epoch,
+                result: AcquireInput::Acquired { lease: LEASE },
+            });
+            let mut empty = picture(1);
+            empty.scene.window_count = 0;
+            let fetch = Input::Fetch {
+                epoch,
+                round: 2,
+                result: Ok(FetchSuccess {
+                    picture: empty,
+                    zoom: None,
+                }),
+            };
+            assert!(!has_start_turn(&h.input(fetch.clone()), 2));
+            assert_eq!(h.machine.next_deadline(), Some(h.now + WINDOW_TIMEOUT));
+            assert!(h.tick(14_999).is_empty());
+            let effects = if window_appears {
+                h.change(2, h.now, false, 0.1)
+            } else {
+                h.tick(1)
+            };
+            assert!(matches!(effects[0], Effect::Fetch { round: 2, .. }));
+            let effects = if window_appears {
+                h.start_round(2, 2)
+            } else {
+                h.input(fetch)
+            };
+            assert!(has_start_turn(&effects, 2));
+            assert!(request_text(&effects).contains(if window_appears {
+                "windows=1"
+            } else {
+                "windows=0"
+            }));
+            h.text(2, "done\n");
+            assert_eq!(h.machine.state, TaskState::Done);
+        }
+    }
+
+    #[test]
+    fn gone_target_can_be_restarted_without_a_picture_but_cannot_act_or_finish() {
+        let mut h = Harness::apps();
+        h.start_task();
+        h.input(Input::Port(AgentPortEvent::Closed));
+        assert_eq!(h.machine.reason, Some(PauseReason::Error));
+        h.input(Input::Say {
+            text: "start it again".into(),
+        });
+        let effects = h.input(Input::Acquire {
+            epoch: h.machine.run_epoch,
+            result: AcquireInput::Unavailable("Mail is not running".into()),
+        });
+        let text = request_text(&effects);
+        assert!(text.contains("start it again") && text.contains("Mail is not running"));
+        assert!(request(&effects)
+            .messages
+            .iter()
+            .flat_map(|m| &m.parts)
+            .all(|part| matches!(part, super::super::engine::Part::Text(_))));
+        let effects = h.text(2, "click 1 2\nzoom 1 2 3 4\ndone\napps\n");
+        assert!(matches!(effects[0], Effect::List { .. }));
+        assert!(act_commands(&effects).is_empty());
+        let effects = h.input(Input::Listed {
+            epoch: h.machine.run_epoch,
+            result: Ok("Mail stopped".into()),
+        });
+        assert!(request_text(&effects).contains("a picture is required"));
+        h.text(3, "start Mail\n");
+        let effects = h.input(connected(h.machine.run_epoch, "Mail", true));
+        assert!(matches!(
+            &effects[..],
+            [
+                Effect::ReplacePort { .. },
+                Effect::Acquire { .. },
+                Effect::PublishView(_)
+            ]
+        ));
+        assert!(has_start_turn(&h.start_round(4, 1), 4));
+        h.text(4, "done\n");
+        assert_eq!(h.machine.state, TaskState::Done);
+    }
+
+    #[test]
+    fn switching_resets_action_patterns_but_switching_alone_gets_stuck() {
+        let mut h = Harness::apps();
+        h.start_task();
+        for turn in 1..=20 {
+            let next = if turn % 2 == 1 { "Editor" } else { "Mail" };
+            if turn <= 12 {
+                h.text(turn, if turn % 2 == 1 { "key a\n" } else { "key b\n" });
+                h.result(turn, ActionResult::Ok);
+                h.tick(120);
+            }
+            h.text(turn, &format!("switch {next}\n"));
+            h.input(connected(h.machine.run_epoch, next, false));
+            if turn < 20 {
+                assert_eq!(h.machine.state, TaskState::Running);
+                let text = request_text(&h.start_round(turn + 1, 1));
+                assert!(!text.contains(BACK_AND_FORTH_NOTICE));
+            }
+        }
+        assert_eq!(h.machine.reason, Some(PauseReason::Stuck));
+        assert_eq!(h.machine.steps.len(), 32);
+    }
+
+    #[test]
+    fn app_commands_count_once_against_the_step_limit() {
+        let mut h = Harness::apps();
+        h.machine.settings.step_limit = 2;
+        h.start_task();
+        h.text(1, "apps\n");
+        h.input(Input::Listed {
+            epoch: h.machine.run_epoch,
+            result: Ok("Mail running".into()),
+        });
+        h.start_round(2, 2);
+        h.text(2, "switch Editor\n");
+        let effects = h.input(connected(h.machine.run_epoch, "Editor", false));
+        assert_eq!(h.machine.reason, Some(PauseReason::Limit));
+        assert_eq!(h.machine.steps.len(), 2);
+        assert_eq!(h.machine.target, target("Editor"));
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Acquire { .. })));
     }
 
     #[test]

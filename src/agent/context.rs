@@ -9,6 +9,9 @@ const ASSISTANT_LIMIT: usize = 4 * 1024;
 const RECENT_ROUNDS: usize = 8;
 const FOLDED_LINE_LIMIT: usize = 60;
 const TITLE_CHARS: usize = 120;
+const APP_COMMANDS: &str = "apps lists local apps and ends the batch\n\
+    switch \"name or id\" changes apps and ends the batch\n\
+    start \"name or id\" launches or switches to an app and ends the batch\n";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InvalidLine {
@@ -36,7 +39,7 @@ enum Entry {
 }
 
 pub struct RoundPrompt<'a> {
-    pub picture: &'a Picture,
+    pub picture: Option<&'a Picture>,
     pub zoom: Option<&'a Picture>,
     pub elapsed: Duration,
     pub changed_since_fetch: Option<NormalizedRect>,
@@ -55,9 +58,10 @@ impl TaskContext {
         space: CoordinateSpace,
         command_limit: usize,
         custom_instructions: Option<&str>,
+        apps: bool,
     ) -> Self {
         Self {
-            instructions: instructions(space, command_limit, custom_instructions),
+            instructions: operator_instructions(space, command_limit, custom_instructions, apps),
             entries: Vec::new(),
             notes: Vec::new(),
         }
@@ -150,7 +154,9 @@ impl TaskContext {
         }
 
         let mut parts = vec![Part::Text(round_prompt_text(self, &prompt))];
-        parts.push(Part::Jpeg(Arc::clone(&prompt.picture.jpeg)));
+        if let Some(picture) = prompt.picture {
+            parts.push(Part::Jpeg(Arc::clone(&picture.jpeg)));
+        }
         if let Some(zoom) = prompt.zoom {
             parts.push(Part::Text(
                 "Zoomed detail for the requested region; coordinates still refer to the full picture:".into(),
@@ -174,6 +180,16 @@ pub(crate) fn instructions(
     command_limit: usize,
     custom_instructions: Option<&str>,
 ) -> String {
+    operator_instructions(space, command_limit, custom_instructions, false)
+}
+
+fn operator_instructions(
+    space: CoordinateSpace,
+    command_limit: usize,
+    custom_instructions: Option<&str>,
+    apps: bool,
+) -> String {
+    let app_commands = if apps { APP_COMMANDS } else { "" };
     let coordinates = match space {
         CoordinateSpace::Normalized => {
             "Coordinates use a 0-1000 grid over the picture; (0,0) is top-left."
@@ -192,7 +208,7 @@ pub(crate) fn instructions(
          key combo (example: key ctrl+l)\n\
          wait MS (example: wait 1000; ends early when the screen changes)\n\
          look (example: look) ends the batch and inspects a fresh picture\n\
-         zoom X1 Y1 X2 Y2 (example: zoom 100 100 500 400) attaches a detailed view next round; coordinates still refer to the full picture\n\
+         {app_commands}zoom X1 Y1 X2 Y2 (example: zoom 100 100 500 400) attaches a detailed view next round; coordinates still refer to the full picture\n\
          note \"fact\" (example: note \"order total is 12\") is remembered for the whole task\n\
          ask \"question\" (example: ask \"What is the verification code?\")\n\
          done \"summary or answer\" (example: done \"The form was submitted\"; only after you finished every step yourself and a picture has shown the result; the only way to answer the user)\n\
@@ -258,7 +274,10 @@ fn round_results_text(round: &RoundRecord) -> String {
 }
 
 fn status_line(prompt: &RoundPrompt<'_>) -> String {
-    let scene = &prompt.picture.scene;
+    let Some(picture) = prompt.picture else {
+        return "No picture. Use apps, start or switch to get a new picture before acting or finishing.".into();
+    };
+    let scene = &picture.scene;
     let title = scene
         .focused_window_title
         .as_deref()
@@ -272,7 +291,7 @@ fn status_line(prompt: &RoundPrompt<'_>) -> String {
     };
     format!(
         "[frame {} t={:.1}s] window=\"{}\" windows={} focus={} changed={}",
-        prompt.picture.frame,
+        picture.frame,
         prompt.elapsed.as_secs_f64(),
         title,
         scene.window_count,
@@ -368,7 +387,7 @@ mod tests {
 
     fn prompt<'a>(picture: &'a Picture, notices: &'a [String]) -> RoundPrompt<'a> {
         RoundPrompt {
-            picture,
+            picture: Some(picture),
             zoom: None,
             elapsed: Duration::from_millis(12800),
             changed_since_fetch: Some(NormalizedRect {
@@ -416,7 +435,8 @@ mod tests {
 
     #[test]
     fn message_order_notes_status_and_prompt_details() {
-        let mut context = TaskContext::new(CoordinateSpace::Normalized, 6, Some("be careful"));
+        let mut context =
+            TaskContext::new(CoordinateSpace::Normalized, 6, Some("be careful"), false);
         context.add_user_text("start");
         context.push_round(round(1, "ok"));
         context.add_user_text("correction");
@@ -455,11 +475,17 @@ mod tests {
         assert!(!request.instructions.contains("apps"));
         assert!(!request.instructions.contains("draw"));
         assert!(request.instructions.len() < 3100);
+        let enabled = TaskContext::new(CoordinateSpace::Normalized, 6, Some("be careful"), true);
+        assert_eq!(
+            enabled.instructions.replace(APP_COMMANDS, ""),
+            request.instructions
+        );
+        assert!(enabled.instructions.len() < 3100 + APP_COMMANDS.len());
     }
 
     #[test]
     fn folding_happens_in_stable_blocks_of_eight_and_keeps_outcomes() {
-        let mut context = TaskContext::new(CoordinateSpace::Normalized, 6, None);
+        let mut context = TaskContext::new(CoordinateSpace::Normalized, 6, None, false);
         context.add_user_text("start");
         for index in 0..15 {
             context.push_round(round(
@@ -505,7 +531,7 @@ mod tests {
 
     #[test]
     fn invalid_lines_are_limited_to_five_and_pictures_are_only_last() {
-        let mut context = TaskContext::new(CoordinateSpace::Normalized, 6, None);
+        let mut context = TaskContext::new(CoordinateSpace::Normalized, 6, None, false);
         context.add_user_text("start");
         context.push_round(RoundRecord {
             assistant_text: String::new(),
