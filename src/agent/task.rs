@@ -576,6 +576,12 @@ struct Round {
     largest_share_since_picture: f32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IdleRound {
+    Drawing,
+    Apps,
+}
+
 impl Round {
     fn text_over(&self) -> bool {
         self.text_done || self.turn_cancelled || self.engine_terminal
@@ -591,6 +597,30 @@ impl Round {
         self.input_records()
             .filter(|record| !matches!(record.outcome, CommandOutcome::Skipped))
             .count()
+    }
+
+    fn idle_kind(&self) -> Option<IdleRound> {
+        if self.input_lines_seen > 0 {
+            return None;
+        }
+        let drawings = self
+            .records
+            .iter()
+            .filter(|record| matches!(record.command, Command::Draw(_)))
+            .count();
+        if drawings > 0 {
+            return (drawings == self.valid_commands).then_some(IdleRound::Drawing);
+        }
+        // A real switch closes the round separately when it replaces the port.
+        self.records
+            .iter()
+            .any(|record| {
+                matches!(
+                    record.command,
+                    Command::Apps | Command::Switch { .. } | Command::Start { .. }
+                ) && record.outcome != CommandOutcome::Skipped
+            })
+            .then_some(IdleRound::Apps)
     }
 }
 
@@ -623,7 +653,7 @@ const DRAWING_NOTICE: &str =
 const NO_COMMAND_LIMIT: usize = 3;
 /// Rounds in a row that may alternate before the task pauses.
 const BACK_AND_FORTH_LIMIT: usize = 8;
-/// Ineffective actions in a row before every round says so, and before the task pauses.
+/// Ineffective actions in a row before a warning and before the task pauses.
 const INEFFECTIVE_WARNING: usize = 4;
 const INEFFECTIVE_LIMIT: usize = 12;
 
@@ -655,7 +685,7 @@ pub struct TaskMachine {
     missing: bool,
     window_deadline: Option<Instant>,
     switches: usize,
-    draw_rounds: usize,
+    idle_rounds: Option<(IdleRound, usize)>,
     has_marks: bool,
     settings: TaskSettings,
     context: TaskContext,
@@ -739,7 +769,7 @@ impl TaskMachine {
             missing: false,
             window_deadline: None,
             switches: 0,
-            draw_rounds: 0,
+            idle_rounds: None,
             has_marks: false,
             settings,
             context,
@@ -1084,7 +1114,7 @@ impl TaskMachine {
         }
         self.save = true;
         self.switches = 0;
-        self.draw_rounds = 0;
+        self.idle_rounds = None;
         if self.state == TaskState::Paused {
             self.context.add_user_text(&text);
             self.touch();
@@ -1178,7 +1208,7 @@ impl TaskMachine {
         }
         self.run_epoch += 1;
         self.switches = 0;
-        self.draw_rounds = 0;
+        self.idle_rounds = None;
         self.missing = false;
         self.state = TaskState::Running;
         self.reason = None;
@@ -1918,9 +1948,6 @@ impl TaskMachine {
         if !matches!(line, Command::Switch { .. } | Command::Start { .. }) {
             self.switches = 0;
         }
-        if !matches!(line, Command::Draw(_)) {
-            self.draw_rounds = 0;
-        }
         round.valid_commands += 1;
         if self.timing.first_command_complete.is_none() {
             self.timing.first_command_complete = Some(now);
@@ -2503,7 +2530,9 @@ impl TaskMachine {
         };
         self.run_epoch += 1;
         let command = app.command.clone();
-        if round.valid_commands == 1 && !matches!(command, Command::Apps) {
+        if result.is_ok() && replacement.is_none() {
+            self.switches = 0;
+        } else if round.valid_commands == 1 && !matches!(command, Command::Apps) {
             self.switches += 1;
         }
         let outcome = result.unwrap_or_else(CommandOutcome::Rejected);
@@ -2513,6 +2542,7 @@ impl TaskMachine {
         self.timing.first_command_result.get_or_insert(now);
         let switched = replacement.is_some();
         if let Some(replacement) = replacement {
+            self.idle_rounds = None;
             self.clear_marks(effects);
             self.close_interrupted_round(now, effects);
             self.release_lease(effects);
@@ -2845,29 +2875,34 @@ impl TaskMachine {
             }
         }
 
-        if valid_commands > 0
-            && round
-                .records
-                .iter()
-                .filter(|r| matches!(r.command, Command::Draw(_)))
-                .count()
-                == valid_commands
-        {
-            self.draw_rounds += 1;
-            if self.draw_rounds >= BACK_AND_FORTH_LIMIT {
-                self.pause(
-                    PauseReason::Stuck,
-                    "kept drawing without doing anything else".into(),
-                    now,
-                    effects,
-                );
+        self.idle_rounds = round.idle_kind().map(|kind| {
+            let count = match self.idle_rounds {
+                Some((previous, count)) if previous == kind => count + 1,
+                _ => 1,
+            };
+            (kind, count)
+        });
+        if let Some((kind, count)) = self.idle_rounds {
+            if count >= BACK_AND_FORTH_LIMIT {
+                let reason = match kind {
+                    IdleRound::Drawing => "kept drawing without doing anything else",
+                    IdleRound::Apps => "kept checking applications without making progress",
+                };
+                self.pause(PauseReason::Stuck, reason.into(), now, effects);
                 return;
             }
-            if self.draw_rounds > 1 {
-                notices.push(DRAWING_NOTICE.into());
+            if count > 1 {
+                notices.push(match kind {
+                    IdleRound::Drawing => DRAWING_NOTICE.into(),
+                    IdleRound::Apps if round.picture.is_none() => {
+                        "You already have the application list. Use start or switch to get a picture, or ask for help.".into()
+                    }
+                    IdleRound::Apps => format!(
+                        "You already have the application list and are in {}. Act in this picture, finish with done, or ask for missing information.",
+                        self.target.label()
+                    ),
+                });
             }
-        } else {
-            self.draw_rounds = 0;
         }
 
         let (stuck, repetition_notice) = self.update_repetition(&round);
@@ -2898,14 +2933,18 @@ impl TaskMachine {
             );
             return;
         }
-        if self.repetition.ineffective >= INEFFECTIVE_WARNING {
+        if self.repetition.ineffective >= INEFFECTIVE_WARNING
+            && round
+                .input_records()
+                .any(|r| r.outcome == CommandOutcome::Ok)
+        {
             let hint = if self.apps_enabled {
-                "What you need may be in another application: use apps, then switch."
+                "What you need may be in another application: use apps, then switch. Otherwise finish"
             } else {
-                "Use a completely different way."
+                "Use a completely different way, or finish"
             };
             notices.push(format!(
-                "Your last {} actions changed nothing on the screen. Do not try variations of them. {hint}",
+                "Your last {} actions changed nothing on the screen. Do not try variations of them. {hint} with done using what you know, or ask for missing information.",
                 self.repetition.ineffective
             ));
         }
@@ -4149,6 +4188,182 @@ mod tests {
             }
         }
         assert_eq!(h.machine.reason, Some(PauseReason::Stuck));
+    }
+
+    #[test]
+    fn waiting_between_marks_allows_a_long_presentation() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        for turn in 1..=9 {
+            h.text(turn, "draw circle 100 200 30\nwait 500\n");
+            h.text_done(turn, false);
+            h.tick(500);
+            let next = h.start_round(turn + 1, 1);
+            assert!(has_start_turn(&next, turn + 1));
+            assert!(!request_text(&next).contains(DRAWING_NOTICE));
+        }
+        h.text(10, "done \"All steps shown\"\n");
+        assert_eq!(h.machine.state, TaskState::Done);
+    }
+
+    #[test]
+    fn ineffective_invoice_clicks_then_eight_lists_pause_without_repeating_the_hint() {
+        let mut h = Harness::apps();
+        h.start_task();
+        for (turn, reply) in (1..).zip([
+            "click 891 285 \"逾期9天\"\nlook\nlook\n",
+            "click 355 285 \"发票 INV-713\"\nlook",
+            "click 895 285 \"逾期9天\"\nlook",
+            "click 355 395 \"发票 INV-718\"\nlook",
+        ]) {
+            h.text(turn, reply);
+            h.text_done(turn, false);
+            h.result(turn, ActionResult::Ok);
+            h.tick(400);
+            let text = request_text(&h.start_round(turn + 1, 1));
+            assert_eq!(text.contains("changed nothing on the screen"), turn == 4);
+            if turn == 4 {
+                assert!(text.contains("use apps, then switch"));
+                assert!(text.contains("done") && text.contains("ask"));
+            }
+        }
+        for turn in 5..=12 {
+            h.text(turn, "apps\napps\nswitch \"Chrome\"\nlook\n");
+            h.input(Input::Listed {
+                epoch: h.machine.run_epoch,
+                result: Ok("Mail running".into()),
+            });
+            if turn < 12 {
+                let next = h.start_round(turn + 1, 1);
+                assert!(has_start_turn(&next, turn + 1));
+                let text = request_text(&next);
+                assert!(!text.contains("changed nothing on the screen"));
+                assert!(!text.contains("use apps, then switch"));
+                assert_eq!(
+                    text.contains("already have the application list"),
+                    turn >= 6
+                );
+                if turn >= 6 {
+                    assert!(text.contains("in \"Mail\"") && text.contains("Act in this picture"));
+                    assert!(text.contains("done") && text.contains("ask"));
+                }
+            }
+        }
+        assert_eq!(h.machine.steps.len(), 12);
+        assert_eq!(h.machine.reason, Some(PauseReason::Stuck));
+    }
+
+    #[test]
+    fn listing_and_reselecting_the_current_app_count_together() {
+        let mut h = Harness::apps();
+        h.start_task();
+        for turn in 1..=8 {
+            if turn % 3 == 1 {
+                h.text(turn, "note \"check\"\nwait 500\napps\nlook\n");
+                h.tick(500);
+                h.input(Input::Listed {
+                    epoch: h.machine.run_epoch,
+                    result: Ok("Mail running".into()),
+                });
+            } else {
+                h.text(
+                    turn,
+                    if turn % 3 == 2 {
+                        "switch Mail\n"
+                    } else {
+                        "start Mail\n"
+                    },
+                );
+                h.input(Input::Retargeted {
+                    epoch: h.machine.run_epoch,
+                    result: Ok(None),
+                });
+            }
+            if turn < 8 {
+                let text = request_text(&h.start_round(turn + 1, 1));
+                assert_eq!(
+                    text.contains("already have the application list"),
+                    turn >= 2
+                );
+            }
+        }
+        assert_eq!(h.machine.reason, Some(PauseReason::Stuck));
+    }
+
+    #[test]
+    fn listing_between_failed_switches_does_not_reset_the_count() {
+        let mut h = Harness::apps();
+        h.start_task();
+        for turn in 1..=8 {
+            let epoch = h.machine.run_epoch;
+            if turn % 2 == 1 {
+                h.text(turn, "apps\n");
+                h.input(Input::Listed {
+                    epoch,
+                    result: Ok("Mail running".into()),
+                });
+            } else {
+                h.text(turn, "switch Nowhere\n");
+                h.input(Input::Retargeted {
+                    epoch,
+                    result: Err("no such application".into()),
+                });
+            }
+            if turn < 8 {
+                h.start_round(turn + 1, 1);
+            }
+        }
+        assert_eq!(h.machine.reason, Some(PauseReason::Stuck));
+    }
+
+    #[test]
+    fn work_or_user_intervention_breaks_a_run_of_app_lists() {
+        let mut h = Harness::apps();
+        h.start_task();
+        for turn in 1..=11 {
+            match turn {
+                2 => {
+                    h.text(turn, "key a\napps\n");
+                    h.result(1, ActionResult::Ok);
+                    h.tick(120);
+                    h.change(2, h.now, false, 0.1);
+                    h.input(Input::Listed {
+                        epoch: h.machine.run_epoch,
+                        result: Ok("Mail running".into()),
+                    });
+                    h.tick(400);
+                }
+                4 => {
+                    h.text(turn, "start Editor\n");
+                    h.input(connected(h.machine.run_epoch, "Editor", true));
+                }
+                6 => {
+                    h.text(turn, "switch Mail\n");
+                    h.input(connected(h.machine.run_epoch, "Mail", false));
+                }
+                8 => {
+                    h.input(Input::Say {
+                        text: "check again".into(),
+                    });
+                }
+                10 => {
+                    h.input(Input::Pause);
+                    h.input(Input::Resume);
+                }
+                _ => {
+                    h.text(turn, "apps\n");
+                    h.input(Input::Listed {
+                        epoch: h.machine.run_epoch,
+                        result: Ok("Mail and Editor".into()),
+                    });
+                }
+            }
+            let next = h.start_round(turn + 1, turn + 1);
+            assert!(has_start_turn(&next, turn + 1));
+            assert!(!request_text(&next).contains("already have the application list"));
+        }
+        h.text(12, "done \"Finished\"\n");
+        assert_eq!(h.machine.state, TaskState::Done);
     }
 
     #[test]

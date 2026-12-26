@@ -225,7 +225,7 @@ fn operator_instructions(
          draw arrow X1 Y1 X2 Y2 \"label\" (points at X2 Y2)\n\
          draw text X Y \"text\"\n\
          draw clear\n\
-         Labels are optional. Only the user sees marks. They are absent from the picture. If asked to show or explain, mark the places without operating the application, use wait between steps, then finish with done explaining in words. Otherwise do not draw.\n\
+         Labels are optional. Only the user sees marks. They are absent from the picture. If asked to show, point out, mark or explain, use draw without operating the application, use wait between steps, then finish with done explaining in words. Otherwise do not draw.\n\
          note \"fact\" (example: note \"order total is 12\") is remembered for the whole task\n\
          ask \"question\" (example: ask \"What is the verification code?\")\n\
          done \"summary or answer\" (example: done \"The form was submitted\"; only after you finished every step yourself and a picture has shown the result; the only way to answer the user)\n\
@@ -499,6 +499,7 @@ mod tests {
             "draw text X Y",
             "draw clear",
             "absent from the picture",
+            "show, point out, mark or explain, use draw",
             "Otherwise do not draw",
         ] {
             assert!(request.instructions.contains(line));
