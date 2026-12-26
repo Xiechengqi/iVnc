@@ -2,6 +2,7 @@
 //!
 //! Smithay's text-input manager forwards requests to an external input method.
 //! iVnc is itself the input method, so it owns enable/commit state directly.
+use super::observer::TextFocus;
 use super::Compositor;
 use smithay::reexports::{
     wayland_protocols::wp::text_input::zv3::server::{
@@ -20,6 +21,7 @@ use std::sync::Mutex;
 pub struct InputState {
     serial: u32,
     enabled: bool,
+    ever_enabled: bool,
     pending_enabled: Option<bool>,
     purpose: u32,
     pending_purpose: Option<u32>,
@@ -37,6 +39,7 @@ impl InputState {
         if let Some(enabled) = self.pending_enabled.take() {
             self.enabled = enabled;
         }
+        self.ever_enabled |= self.enabled;
         if let Some(purpose) = self.pending_purpose.take() {
             self.purpose = purpose;
         }
@@ -130,6 +133,38 @@ impl TextInputState {
         self.focus
             .as_ref()
             .is_some_and(|s| s.is_alive() && s.id().same_client_as(object))
+    }
+
+    pub fn focus_state(&self) -> TextFocus {
+        let Some(focus) = self.focus.as_ref().filter(|surface| surface.is_alive()) else {
+            return TextFocus::None;
+        };
+        let mut was_enabled = false;
+        for instance in self
+            .instances
+            .iter()
+            .rev()
+            .filter(|instance| instance.is_alive() && instance.id().same_client_as(&focus.id()))
+        {
+            let state = instance
+                .data::<Mutex<InputState>>()
+                .unwrap()
+                .lock()
+                .unwrap();
+            if state.enabled {
+                return if matches!(state.purpose, 8 | 9) {
+                    TextFocus::Password
+                } else {
+                    TextFocus::Text
+                };
+            }
+            was_enabled |= state.ever_enabled;
+        }
+        if was_enabled {
+            TextFocus::None
+        } else {
+            TextFocus::Unknown
+        }
     }
 }
 
@@ -302,11 +337,13 @@ mod tests {
         assert_eq!(state.cursor, None);
         state.commit();
         assert!(state.enabled);
+        assert!(state.ever_enabled);
         assert_eq!(state.purpose, 6);
         assert_eq!(state.cursor, Some([20, 30, 1, 18]));
         state.pending_enabled = Some(false);
         state.commit();
         assert!(!state.enabled);
+        assert!(state.ever_enabled);
         assert_eq!(state.purpose, 0);
         assert_eq!(state.cursor, None);
     }

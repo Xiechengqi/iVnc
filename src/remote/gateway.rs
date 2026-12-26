@@ -2103,6 +2103,8 @@ mod tests {
         assert!(!data_path("app/files"));
         assert!(!data_path("api/console/display"));
         assert!(!data_path("api/console/clipboard-policy"));
+        assert!(!data_path("internal/agent"));
+        assert!(!data_path("internal/worker"));
     }
 
     fn gateway(apps: Arc<AppsState>) -> Arc<Gateway> {

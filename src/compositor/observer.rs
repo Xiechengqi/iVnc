@@ -1,0 +1,1704 @@
+//! Desktop observation reusing frames already rendered for the video encoder.
+//!
+//! The compositor owns frame production. This module only receives ownership of
+//! those pixels while a guard is live; analysis, encoding and history stay off
+//! the compositor thread.
+
+use smithay::reexports::wayland_server::Resource;
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Condvar, Mutex, RwLock, Weak,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use tokio::sync::watch;
+
+pub const GRID_WIDTH: usize = 96;
+pub const GRID_HEIGHT: usize = 60;
+const GRID_CELLS: usize = GRID_WIDTH * GRID_HEIGHT;
+/// Mean luminance units in a 20x18 cell at 1920x1080. A normal-width typed
+/// character changes that mean by several times this value.
+const CELL_LUMINANCE_THRESHOLD: f32 = 4.0;
+const NOISY_WINDOW: Duration = Duration::from_millis(500);
+const NOISY_WINDOWS: u8 = 4;
+const NOISY_QUIET: Duration = Duration::from_secs(2);
+const PROCESS_INTERVAL: Duration = Duration::from_millis(33);
+const REMEMBERED_FRAMES: usize = 8;
+const REMEMBERED_WIDTH: usize = 960;
+const FETCH_CACHE_ENTRIES: usize = 8;
+const STALENESS_RADIUS: u32 = 24;
+/// Grey levels a remembered pixel must move before it counts as different.
+const STALENESS_PIXEL_DIFF: u8 = 16;
+/// Differences covering less than this many desktop pixels are ignored.
+const STALENESS_MIN_AREA: f32 = 24.0;
+/// A blinking caret differs only within a strip this wide, in desktop pixels.
+/// Shape is what tells it from a target: the outline of a checkbox covers no
+/// more pixels than a caret does, and an average would hide both.
+const STALENESS_CARET_WIDTH: f32 = 3.0;
+
+pub(crate) mod uuid_option_serde {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S>(value: &Option<uuid::Uuid>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match value {
+            Some(uuid) => serializer.serialize_some(&uuid.to_string()),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<uuid::Uuid>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Option::<String>::deserialize(deserializer)?
+            .map(|value| uuid::Uuid::parse_str(&value).map_err(serde::de::Error::custom))
+            .transpose()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub enum TextFocus {
+    Unknown,
+    #[default]
+    None,
+    Text,
+    Password,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct SceneState {
+    pub focused_window_title: Option<String>,
+    #[serde(default, with = "uuid_option_serde")]
+    pub focused_window_key: Option<uuid::Uuid>,
+    pub window_count: usize,
+    pub text_focus: TextFocus,
+}
+
+#[derive(Clone, Copy, Debug, Hash, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct NormalizedRect {
+    pub x1: u16,
+    pub y1: u16,
+    pub x2: u16,
+    pub y2: u16,
+}
+
+impl NormalizedRect {
+    fn valid(self) -> bool {
+        self.x1 < self.x2 && self.y1 < self.y2 && self.x2 <= 1000 && self.y2 <= 1000
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ObserverUpdate {
+    pub frame: u64,
+    pub width: u32,
+    pub height: u32,
+    pub scene: SceneState,
+    pub last_change_at: Option<Instant>,
+    pub last_change_small: bool,
+    pub changed_since_fetch: Option<NormalizedRect>,
+}
+
+#[derive(Clone)]
+pub struct Picture {
+    pub jpeg: Arc<[u8]>,
+    pub frame: u64,
+    /// Desktop dimensions of the frame the JPEG belongs to.
+    pub width: u32,
+    pub height: u32,
+    /// Dimensions of the encoded JPEG after cropping and scaling.
+    pub image_width: u32,
+    pub image_height: u32,
+    pub scene: SceneState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Staleness {
+    Same,
+    Changed,
+    Unknown,
+}
+
+#[derive(Clone, PartialEq)]
+struct Grid {
+    width: u32,
+    height: u32,
+    cells: Vec<f32>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct NoiseState {
+    last_window: Option<u64>,
+    changed_windows: u8,
+    noisy: bool,
+    last_change: Option<Instant>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct CellBounds {
+    x1: usize,
+    y1: usize,
+    x2: usize,
+    y2: usize,
+    set: bool,
+}
+
+impl CellBounds {
+    fn add(&mut self, x: usize, y: usize) {
+        if self.set {
+            self.x1 = self.x1.min(x);
+            self.y1 = self.y1.min(y);
+            self.x2 = self.x2.max(x);
+            self.y2 = self.y2.max(y);
+        } else {
+            *self = Self {
+                x1: x,
+                y1: y,
+                x2: x,
+                y2: y,
+                set: true,
+            };
+        }
+    }
+
+    fn full() -> Self {
+        Self {
+            x1: 0,
+            y1: 0,
+            x2: GRID_WIDTH - 1,
+            y2: GRID_HEIGHT - 1,
+            set: true,
+        }
+    }
+
+    fn normalized(self) -> Option<NormalizedRect> {
+        if !self.set {
+            return None;
+        }
+        let edge_start = |cell: usize, cells: usize| (cell * 1000 / cells) as u16;
+        let edge_end = |cell: usize, cells: usize| ((cell + 1) * 1000).div_ceil(cells) as u16;
+        Some(NormalizedRect {
+            x1: edge_start(self.x1, GRID_WIDTH),
+            y1: edge_start(self.y1, GRID_HEIGHT),
+            x2: edge_end(self.x2, GRID_WIDTH),
+            y2: edge_end(self.y2, GRID_HEIGHT),
+        })
+    }
+}
+
+struct FrameAnalysis {
+    frame: u64,
+    grid: Grid,
+    changed_cells: usize,
+    changed_since_fetch: Option<NormalizedRect>,
+}
+
+struct ChangeDetector {
+    next_frame: u64,
+    current_frame: u64,
+    previous: Option<Grid>,
+    previous_pixels: Option<Arc<Vec<u8>>>,
+    epoch: Option<Instant>,
+    noise: Vec<NoiseState>,
+    last_change_at: Option<Instant>,
+    last_change_small: bool,
+}
+
+impl ChangeDetector {
+    fn new(next_frame: u64) -> Self {
+        Self {
+            next_frame: next_frame.max(1),
+            current_frame: 0,
+            previous: None,
+            previous_pixels: None,
+            epoch: None,
+            noise: vec![NoiseState::default(); GRID_CELLS],
+            last_change_at: None,
+            last_change_small: false,
+        }
+    }
+
+    fn next_frame_to_assign(&self) -> u64 {
+        self.next_frame
+    }
+
+    fn process(
+        &mut self,
+        pixels: &Arc<Vec<u8>>,
+        width: u32,
+        height: u32,
+        at: Instant,
+        reference: Option<&Grid>,
+    ) -> Result<FrameAnalysis, String> {
+        let grid = reduce_grid(pixels, width, height)?;
+        // Numbers follow the exact pixels: something moving inside one cell
+        // keeps the cell's mean, but must not be served from the JPEG cache.
+        let mut new_frame = self.previous_pixels.as_ref() != Some(pixels);
+        let mut full_change = false;
+        let mut changed_cells = 0;
+
+        match self.previous.take() {
+            None => {
+                self.epoch = Some(at);
+                self.noise = vec![NoiseState::default(); GRID_CELLS];
+                full_change = true;
+                new_frame = true;
+            }
+            Some(previous) if previous.width != width || previous.height != height => {
+                self.noise = vec![NoiseState::default(); GRID_CELLS];
+                full_change = true;
+                new_frame = true;
+            }
+            Some(previous) => {
+                for index in 0..GRID_CELLS {
+                    let changed = (grid.cells[index] - previous.cells[index]).abs()
+                        > CELL_LUMINANCE_THRESHOLD;
+                    if self.note_cell(index, changed, at) {
+                        changed_cells += 1;
+                    }
+                }
+            }
+        }
+
+        if full_change {
+            changed_cells = GRID_CELLS;
+            self.last_change_at = Some(at);
+            self.last_change_small = false;
+        } else if changed_cells > 0 {
+            self.last_change_at = Some(at);
+            self.last_change_small = changed_cells <= 2;
+        }
+
+        if new_frame {
+            self.current_frame = self.next_frame;
+            self.next_frame += 1;
+        }
+        self.previous = Some(grid.clone());
+        self.previous_pixels = Some(Arc::clone(pixels));
+
+        let changed_since_fetch = if full_change {
+            CellBounds::full().normalized()
+        } else {
+            bbox_since_reference(&grid, reference, &self.noise)
+        };
+
+        Ok(FrameAnalysis {
+            frame: self.current_frame,
+            grid,
+            changed_cells,
+            changed_since_fetch,
+        })
+    }
+
+    fn note_cell(&mut self, index: usize, changed: bool, at: Instant) -> bool {
+        let state = &mut self.noise[index];
+        if state.noisy
+            && state
+                .last_change
+                .is_some_and(|last| at.saturating_duration_since(last) >= NOISY_QUIET)
+        {
+            state.noisy = false;
+            state.last_window = None;
+            state.changed_windows = 0;
+        }
+        if !changed {
+            return false;
+        }
+        state.last_change = Some(at);
+        if state.noisy {
+            return false;
+        }
+
+        let epoch = self.epoch.unwrap_or(at);
+        let window =
+            (at.saturating_duration_since(epoch).as_millis() / NOISY_WINDOW.as_millis()) as u64;
+        match state.last_window {
+            Some(last) if last == window => {}
+            Some(last) if window == last + 1 => {
+                state.changed_windows = state.changed_windows.saturating_add(1)
+            }
+            _ => state.changed_windows = 1,
+        }
+        state.last_window = Some(window);
+        if state.changed_windows >= NOISY_WINDOWS {
+            state.noisy = true;
+            return false;
+        }
+        true
+    }
+}
+
+fn bbox_since_reference(
+    grid: &Grid,
+    reference: Option<&Grid>,
+    noise: &[NoiseState],
+) -> Option<NormalizedRect> {
+    let Some(reference) = reference else {
+        return CellBounds::full().normalized();
+    };
+    if reference.width != grid.width || reference.height != grid.height {
+        return CellBounds::full().normalized();
+    }
+    let mut bounds = CellBounds::default();
+    for index in 0..GRID_CELLS {
+        if noise[index].noisy {
+            continue;
+        }
+        if (grid.cells[index] - reference.cells[index]).abs() > CELL_LUMINANCE_THRESHOLD {
+            bounds.add(index % GRID_WIDTH, index / GRID_WIDTH);
+        }
+    }
+    bounds.normalized()
+}
+
+fn luminance(xrgb: &[u8]) -> u64 {
+    u64::from(xrgb[0]) * 29 + u64::from(xrgb[1]) * 150 + u64::from(xrgb[2]) * 77
+}
+
+fn reduce_grid(pixels: &[u8], width: u32, height: u32) -> Result<Grid, String> {
+    let width_len = width as usize;
+    let height_len = height as usize;
+    let expected = width_len
+        .checked_mul(height_len)
+        .and_then(|pixels_len| pixels_len.checked_mul(4))
+        .ok_or_else(|| "frame dimensions overflow".to_string())?;
+    if width == 0 || height == 0 || pixels.len() != expected {
+        return Err("unexpected frame size".into());
+    }
+
+    let x_cells: Vec<usize> = (0..width_len).map(|x| x * GRID_WIDTH / width_len).collect();
+    let mut sums = vec![0u64; GRID_CELLS];
+    let mut counts = vec![0u32; GRID_CELLS];
+    for y in 0..height_len {
+        let gy = y * GRID_HEIGHT / height_len;
+        let row = &pixels[y * width_len * 4..(y + 1) * width_len * 4];
+        for (x, pixel) in row.as_chunks::<4>().0.iter().enumerate() {
+            let index = gy * GRID_WIDTH + x_cells[x];
+            // The coefficients sum to 256; division happens with the mean, so
+            // unchanged input produces exactly the same grid every time.
+            sums[index] += luminance(pixel);
+            counts[index] += 1;
+        }
+    }
+    let cells = sums
+        .iter()
+        .zip(&counts)
+        .map(|(sum, count)| {
+            if *count == 0 {
+                0.0
+            } else {
+                (*sum as f32) / (*count as f32 * 256.0)
+            }
+        })
+        .collect();
+    Ok(Grid {
+        width,
+        height,
+        cells,
+    })
+}
+
+struct FrameInput {
+    pixels: Vec<u8>,
+    width: u32,
+    height: u32,
+    scene: SceneState,
+    at: Instant,
+}
+
+#[derive(Clone)]
+struct FrameSnapshot {
+    frame: u64,
+    width: u32,
+    height: u32,
+    scene: SceneState,
+    pixels: Arc<Vec<u8>>,
+    grid: Arc<Grid>,
+}
+
+struct Control {
+    slot: Option<FrameInput>,
+    shutdown: bool,
+    running: bool,
+    taken_generation: u64,
+    processed_generation: u64,
+}
+
+impl Default for Control {
+    fn default() -> Self {
+        Self {
+            slot: None,
+            shutdown: true,
+            running: false,
+            taken_generation: 0,
+            processed_generation: 0,
+        }
+    }
+}
+
+#[derive(Default)]
+struct FetchCache {
+    entries: HashMap<FetchKey, Arc<[u8]>>,
+    order: VecDeque<FetchKey>,
+}
+
+impl FetchCache {
+    fn get(&mut self, key: FetchKey) -> Option<Arc<[u8]>> {
+        let bytes = self.entries.get(&key).cloned()?;
+        if let Some(index) = self.order.iter().position(|entry| *entry == key) {
+            if let Some(key) = self.order.remove(index) {
+                self.order.push_back(key);
+            }
+        }
+        Some(bytes)
+    }
+
+    fn insert(&mut self, key: FetchKey, bytes: Arc<[u8]>) {
+        if self.entries.insert(key, bytes).is_some() {
+            if let Some(index) = self.order.iter().position(|entry| *entry == key) {
+                self.order.remove(index);
+            }
+        }
+        self.order.push_back(key);
+        while self.order.len() > FETCH_CACHE_ENTRIES {
+            if let Some(old) = self.order.pop_front() {
+                self.entries.remove(&old);
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+}
+
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+struct FetchKey {
+    frame: u64,
+    max_side: u32,
+    region: Option<NormalizedRect>,
+}
+
+struct RememberedFrame {
+    width: u32,
+    height: u32,
+    copy_width: usize,
+    copy_height: usize,
+    pixels: Vec<u8>,
+}
+
+#[derive(Default)]
+struct RememberedFrames {
+    frames: HashMap<u64, Arc<RememberedFrame>>,
+    order: VecDeque<u64>,
+}
+
+impl RememberedFrames {
+    fn get(&self, frame: u64) -> Option<Arc<RememberedFrame>> {
+        self.frames.get(&frame).cloned()
+    }
+
+    fn insert(&mut self, frame: u64, remembered: RememberedFrame) {
+        if self.frames.contains_key(&frame) {
+            return;
+        }
+        self.frames.insert(frame, Arc::new(remembered));
+        self.order.push_back(frame);
+        while self.order.len() > REMEMBERED_FRAMES {
+            if let Some(old) = self.order.pop_front() {
+                self.frames.remove(&old);
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.frames.clear();
+        self.order.clear();
+    }
+}
+
+pub struct Observer {
+    active: AtomicUsize,
+    control: Mutex<Control>,
+    frame_cv: Condvar,
+    stop_cv: Condvar,
+    processed_cv: Condvar,
+    latest: RwLock<Option<FrameSnapshot>>,
+    updates: watch::Sender<ObserverUpdate>,
+    reference_grid: Mutex<Option<Grid>>,
+    fetch_cache: Mutex<FetchCache>,
+    remembered: Mutex<RememberedFrames>,
+    next_frame: Mutex<u64>,
+}
+
+impl Default for Observer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Observer {
+    pub fn new() -> Self {
+        let (updates, _) = watch::channel(ObserverUpdate::default());
+        Self {
+            active: AtomicUsize::new(0),
+            control: Mutex::new(Control::default()),
+            frame_cv: Condvar::new(),
+            stop_cv: Condvar::new(),
+            processed_cv: Condvar::new(),
+            latest: RwLock::new(None),
+            updates,
+            reference_grid: Mutex::new(None),
+            fetch_cache: Mutex::new(FetchCache::default()),
+            remembered: Mutex::new(RememberedFrames::default()),
+            next_frame: Mutex::new(1),
+        }
+    }
+
+    pub fn observe(self: &Arc<Self>) -> ObserverGuard {
+        // The count and the worker's shutdown flag change together under the
+        // lock; otherwise a guard being dropped could stop the worker that a
+        // concurrent `observe` has just started.
+        let mut control = self.control.lock().unwrap();
+        if self.active.fetch_add(1, Ordering::AcqRel) == 0 {
+            self.start_worker(&mut control);
+        }
+        drop(control);
+        ObserverGuard {
+            observer: Arc::clone(self),
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire) != 0
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<ObserverUpdate> {
+        self.updates.subscribe()
+    }
+
+    pub fn push(&self, pixels: Vec<u8>, width: u32, height: u32, scene: SceneState, at: Instant) {
+        if !self.is_active() {
+            return;
+        }
+        let input = FrameInput {
+            pixels,
+            width,
+            height,
+            scene,
+            at,
+        };
+        let replaced = {
+            let mut control = self.control.lock().unwrap();
+            std::mem::replace(&mut control.slot, Some(input))
+        };
+        drop(replaced);
+        self.frame_cv.notify_one();
+    }
+
+    /// CPU-bound encoding; callers on async threads must use a blocking thread.
+    pub fn fetch(&self, max_side: u32, region: Option<NormalizedRect>) -> Result<Picture, String> {
+        if max_side == 0 {
+            return Err("max_side must be positive".into());
+        }
+        if region.is_some_and(|region| !region.valid()) {
+            return Err("invalid region".into());
+        }
+        let frame = self
+            .latest
+            .read()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| "no observed frame".to_string())?;
+        let key = FetchKey {
+            frame: frame.frame,
+            max_side,
+            region,
+        };
+        if let Some(jpeg) = self.fetch_cache.lock().unwrap().get(key) {
+            return self.picture(frame, jpeg, max_side, region);
+        }
+
+        let (jpeg, image_width, image_height) =
+            encode_picture(&frame.pixels, frame.width, frame.height, max_side, region)?;
+        let jpeg: Arc<[u8]> = Arc::from(jpeg);
+        self.fetch_cache
+            .lock()
+            .unwrap()
+            .insert(key, Arc::clone(&jpeg));
+        if region.is_none() {
+            self.remember_full_frame(&frame);
+            *self.reference_grid.lock().unwrap() = Some((*frame.grid).clone());
+        }
+        Ok(Picture {
+            jpeg,
+            frame: frame.frame,
+            width: frame.width,
+            height: frame.height,
+            image_width,
+            image_height,
+            scene: frame.scene,
+        })
+    }
+
+    pub fn changed_near(
+        &self,
+        frame: u64,
+        x: u32,
+        y: u32,
+        current: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Staleness {
+        let Some(remembered) = self.remembered.lock().unwrap().get(frame) else {
+            return Staleness::Unknown;
+        };
+        if remembered.width != width || remembered.height != height || x >= width || y >= height {
+            return Staleness::Unknown;
+        }
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|pixels| pixels.checked_mul(4));
+        if expected != Some(current.len()) {
+            return Staleness::Unknown;
+        }
+
+        let diameter = STALENESS_RADIUS * 2;
+        let left = if width <= diameter {
+            0
+        } else {
+            x.saturating_sub(STALENESS_RADIUS).min(width - diameter)
+        } as usize;
+        let right = (left + diameter as usize).min(width as usize);
+        let top = if height <= diameter {
+            0
+        } else {
+            y.saturating_sub(STALENESS_RADIUS).min(height - diameter)
+        } as usize;
+        let bottom = (top + diameter as usize).min(height as usize);
+        if left >= right || top >= bottom {
+            return Staleness::Unknown;
+        }
+
+        let copy_width = remembered.copy_width;
+        let copy_height = remembered.copy_height;
+        let x1 = copy_axis_start(left, width as usize, copy_width);
+        let x2 = copy_axis_end(right, width as usize, copy_width);
+        let y1 = copy_axis_start(top, height as usize, copy_height);
+        let y2 = copy_axis_end(bottom, height as usize, copy_height);
+        if x1 >= x2 || y1 >= y2 {
+            return Staleness::Unknown;
+        }
+        let mut changed = 0u32;
+        let (mut first_x, mut last_x) = (usize::MAX, 0);
+        for cy in y1..y2 {
+            for cx in x1..x2 {
+                let before = remembered.pixels[cy * copy_width + cx];
+                let now = sample_gray_cell(
+                    current,
+                    width as usize,
+                    height as usize,
+                    copy_width,
+                    copy_height,
+                    cx,
+                    cy,
+                );
+                if before.abs_diff(now) > STALENESS_PIXEL_DIFF {
+                    changed += 1;
+                    first_x = first_x.min(cx);
+                    last_x = last_x.max(cx);
+                }
+            }
+        }
+        if changed == 0 {
+            return Staleness::Same;
+        }
+        let sample_width = width as f32 / copy_width as f32;
+        let sample_height = height as f32 / copy_height as f32;
+        let area = changed as f32 * sample_width * sample_height;
+        let strip = (last_x - first_x + 1) as f32 * sample_width;
+        // Unaligned, a strip touches up to one extra sample on each side.
+        let caret_strip = STALENESS_CARET_WIDTH + 2.0 * sample_width;
+        if area >= STALENESS_MIN_AREA && strip > caret_strip {
+            Staleness::Changed
+        } else {
+            Staleness::Same
+        }
+    }
+
+    fn picture(
+        &self,
+        frame: FrameSnapshot,
+        jpeg: Arc<[u8]>,
+        max_side: u32,
+        region: Option<NormalizedRect>,
+    ) -> Result<Picture, String> {
+        let (_, _, crop_width, crop_height) = pixel_region(frame.width, frame.height, region)?;
+        let (image_width, image_height, _) = crate::web::window_preview::fit(
+            crop_width as i32,
+            crop_height as i32,
+            max_side,
+            max_side,
+        )
+        .ok_or_else(|| "invalid frame size".to_string())?;
+        Ok(Picture {
+            jpeg,
+            frame: frame.frame,
+            width: frame.width,
+            height: frame.height,
+            image_width,
+            image_height,
+            scene: frame.scene,
+        })
+    }
+
+    fn remember_full_frame(&self, frame: &FrameSnapshot) {
+        if self
+            .remembered
+            .lock()
+            .unwrap()
+            .frames
+            .contains_key(&frame.frame)
+        {
+            return;
+        }
+        let copy_width = REMEMBERED_WIDTH;
+        let copy_height = ((frame.height as u64 * copy_width as u64 + frame.width as u64 / 2)
+            / frame.width as u64)
+            .max(1) as usize;
+        let mut copy = Vec::with_capacity(copy_width * copy_height);
+        for cy in 0..copy_height {
+            for cx in 0..copy_width {
+                copy.push(sample_gray_cell(
+                    &frame.pixels,
+                    frame.width as usize,
+                    frame.height as usize,
+                    copy_width,
+                    copy_height,
+                    cx,
+                    cy,
+                ));
+            }
+        }
+        self.remembered.lock().unwrap().insert(
+            frame.frame,
+            RememberedFrame {
+                width: frame.width,
+                height: frame.height,
+                copy_width,
+                copy_height,
+                pixels: copy,
+            },
+        );
+    }
+
+    fn start_worker(self: &Arc<Self>, control: &mut Control) {
+        control.shutdown = false;
+        if control.running {
+            self.frame_cv.notify_all();
+            self.stop_cv.notify_all();
+            return;
+        }
+        control.running = true;
+        let weak = Arc::downgrade(self);
+        if let Err(error) = thread::Builder::new()
+            .name("desktop-observer".into())
+            .spawn(move || worker_main(weak))
+        {
+            control.running = false;
+            control.shutdown = true;
+            log::warn!("Failed to start desktop observer: {error}");
+        }
+    }
+
+    fn process_input(&self, detector: &mut ChangeDetector, input: FrameInput) {
+        let FrameInput {
+            pixels,
+            width,
+            height,
+            scene,
+            at,
+        } = input;
+        let pixels = Arc::new(pixels);
+        let reference = self.reference_grid.lock().unwrap().clone();
+        let analysis = match detector.process(&pixels, width, height, at, reference.as_ref()) {
+            Ok(analysis) => analysis,
+            Err(error) => {
+                log::warn!("Dropping invalid observed frame: {error}");
+                return;
+            }
+        };
+        if reference.is_none() {
+            *self.reference_grid.lock().unwrap() = Some(analysis.grid.clone());
+        }
+        let (last_change_at, last_change_small) = if analysis.changed_cells > 0 {
+            (Some(at), analysis.changed_cells <= 2)
+        } else {
+            (detector.last_change_at, detector.last_change_small)
+        };
+        let grid = Arc::new(analysis.grid);
+        let snapshot = FrameSnapshot {
+            frame: analysis.frame,
+            width,
+            height,
+            scene,
+            pixels,
+            grid,
+        };
+        let update = ObserverUpdate {
+            frame: analysis.frame,
+            width,
+            height,
+            scene: snapshot.scene.clone(),
+            last_change_at,
+            last_change_small,
+            changed_since_fetch: analysis.changed_since_fetch,
+        };
+        let old = self.latest.write().unwrap().replace(snapshot);
+        drop(old);
+        self.updates.send_replace(update);
+        *self.next_frame.lock().unwrap() = detector.next_frame_to_assign();
+        let mut control = self.control.lock().unwrap();
+        control.processed_generation += 1;
+        self.processed_cv.notify_all();
+    }
+
+    fn stop_inside_control_lock(&self, control: &mut Control) {
+        control.slot = None;
+        self.latest.write().unwrap().take();
+        self.reference_grid.lock().unwrap().take();
+        self.fetch_cache.lock().unwrap().clear();
+        self.remembered.lock().unwrap().clear();
+        self.updates.send_replace(ObserverUpdate::default());
+        control.running = false;
+        self.frame_cv.notify_all();
+        self.stop_cv.notify_all();
+        self.processed_cv.notify_all();
+    }
+
+    #[cfg(test)]
+    fn wait_taken(&self, generation: u64) {
+        let mut control = self.control.lock().unwrap();
+        while control.taken_generation < generation {
+            control = self.frame_cv.wait(control).unwrap();
+        }
+    }
+
+    #[cfg(test)]
+    fn wait_processed(&self, generation: u64) {
+        let mut control = self.control.lock().unwrap();
+        while control.processed_generation < generation {
+            control = self.processed_cv.wait(control).unwrap();
+        }
+    }
+
+    #[cfg(test)]
+    fn wait_worker_stopped(&self) {
+        let mut control = self.control.lock().unwrap();
+        while control.running {
+            control = self.stop_cv.wait(control).unwrap();
+        }
+    }
+}
+
+pub struct ObserverGuard {
+    observer: Arc<Observer>,
+}
+
+impl Drop for ObserverGuard {
+    fn drop(&mut self) {
+        let mut control = self.observer.control.lock().unwrap();
+        if self.observer.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+            control.shutdown = true;
+            self.observer.frame_cv.notify_all();
+            self.observer.stop_cv.notify_all();
+        }
+    }
+}
+
+fn worker_main(weak: Weak<Observer>) {
+    let Some(observer) = weak.upgrade() else {
+        return;
+    };
+    let first_frame = *observer.next_frame.lock().unwrap();
+    let mut detector = ChangeDetector::new(first_frame);
+    loop {
+        let input = {
+            let mut control = observer.control.lock().unwrap();
+            loop {
+                if control.shutdown {
+                    observer.stop_inside_control_lock(&mut control);
+                    return;
+                }
+                if let Some(input) = control.slot.take() {
+                    control.taken_generation += 1;
+                    observer.frame_cv.notify_all();
+                    break input;
+                }
+                control = observer.frame_cv.wait(control).unwrap();
+            }
+        };
+        let started = Instant::now();
+        observer.process_input(&mut detector, input);
+        if let Some(remaining) = PROCESS_INTERVAL.checked_sub(started.elapsed()) {
+            let control = observer.control.lock().unwrap();
+            if !control.shutdown {
+                let _ = observer.stop_cv.wait_timeout(control, remaining).unwrap();
+            }
+        }
+    }
+}
+
+impl super::Compositor {
+    pub fn observer_scene(&self) -> SceneState {
+        let focused = self
+            .seat
+            .get_keyboard()
+            .and_then(|keyboard| keyboard.current_focus());
+        let focused_window = focused
+            .as_ref()
+            .map(|surface| self.toplevel_surface(surface));
+        let focused_window_key = focused_window
+            .as_ref()
+            .and_then(|surface| self.window_keys.get(&surface.id()).copied());
+        let focused_window_title = focused_window.as_ref().and_then(|surface| {
+            smithay::wayland::compositor::with_states(surface, |states| {
+                states
+                    .data_map
+                    .get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>()
+                    .and_then(|data| data.lock().unwrap().title.clone())
+            })
+        });
+        let window_count = self
+            .window_registry
+            .iter()
+            .filter(|surface| self.window_for_surface(surface).is_some())
+            .count();
+        SceneState {
+            focused_window_title,
+            focused_window_key,
+            window_count,
+            text_focus: self.text_input.focus_state(),
+        }
+    }
+}
+
+fn normalized_axis(start: u16, end: u16, extent: u32) -> (usize, usize) {
+    let extent = u64::from(extent);
+    let first = u64::from(start) * extent / 1000;
+    let last = (u64::from(end) * extent).div_ceil(1000);
+    (first as usize, last.max(first + 1).min(extent) as usize)
+}
+
+fn pixel_region(
+    width: u32,
+    height: u32,
+    region: Option<NormalizedRect>,
+) -> Result<(usize, usize, u32, u32), String> {
+    let Some(region) = region else {
+        return Ok((0, 0, width, height));
+    };
+    if !region.valid() {
+        return Err("invalid region".into());
+    }
+    let (x1, x2) = normalized_axis(region.x1, region.x2, width);
+    let (y1, y2) = normalized_axis(region.y1, region.y2, height);
+    Ok((x1, y1, (x2 - x1) as u32, (y2 - y1) as u32))
+}
+
+fn encode_picture(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    max_side: u32,
+    region: Option<NormalizedRect>,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    let (crop_x, crop_y, crop_width, crop_height) = pixel_region(width, height, region)?;
+    let (out_width, out_height, _) =
+        crate::web::window_preview::fit(crop_width as i32, crop_height as i32, max_side, max_side)
+            .ok_or_else(|| "invalid frame size".to_string())?;
+    let scaled;
+    let encoded_input = if crop_x == 0
+        && crop_y == 0
+        && crop_width == width
+        && crop_height == height
+        && out_width == width
+        && out_height == height
+    {
+        pixels
+    } else {
+        scaled = resize_xrgb_box(
+            pixels,
+            width as usize,
+            crop_x,
+            crop_y,
+            crop_width as usize,
+            crop_height as usize,
+            out_width as usize,
+            out_height as usize,
+        );
+        &scaled
+    };
+    let jpeg = crate::web::window_preview::encode_jpeg_with_quality(
+        out_width,
+        out_height,
+        encoded_input,
+        80,
+    )?;
+    Ok((jpeg, out_width, out_height))
+}
+
+fn resize_xrgb_box(
+    pixels: &[u8],
+    source_stride: usize,
+    crop_x: usize,
+    crop_y: usize,
+    source_width: usize,
+    source_height: usize,
+    out_width: usize,
+    out_height: usize,
+) -> Vec<u8> {
+    let mut out = vec![0u8; out_width * out_height * 4];
+    for ty in 0..out_height {
+        let sy1 = crop_y + ty * source_height / out_height;
+        let sy2 = crop_y + (ty + 1) * source_height / out_height;
+        for tx in 0..out_width {
+            let sx1 = crop_x + tx * source_width / out_width;
+            let sx2 = crop_x + (tx + 1) * source_width / out_width;
+            let mut sums = [0u64; 3];
+            let mut count = 0u64;
+            for sy in sy1..sy2 {
+                let row = sy * source_stride * 4;
+                for sx in sx1..sx2 {
+                    let offset = row + sx * 4;
+                    sums[0] += u64::from(pixels[offset]);
+                    sums[1] += u64::from(pixels[offset + 1]);
+                    sums[2] += u64::from(pixels[offset + 2]);
+                    count += 1;
+                }
+            }
+            let out_offset = (ty * out_width + tx) * 4;
+            for channel in 0..3 {
+                out[out_offset + channel] = ((sums[channel] + count / 2) / count) as u8;
+            }
+            out[out_offset + 3] = 255;
+        }
+    }
+    out
+}
+
+fn axis_range(position: usize, source: usize, copy: usize) -> (usize, usize) {
+    let start = position * source / copy;
+    let end = (position + 1) * source / copy;
+    if end > start {
+        (start, end)
+    } else {
+        let nearest = ((2 * position + 1) * source / (2 * copy)).min(source - 1);
+        (nearest, nearest + 1)
+    }
+}
+
+fn sample_gray_cell(
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+    copy_width: usize,
+    copy_height: usize,
+    cx: usize,
+    cy: usize,
+) -> u8 {
+    let (x1, x2) = axis_range(cx, width, copy_width);
+    let (y1, y2) = axis_range(cy, height, copy_height);
+    let mut sum = 0u64;
+    let mut count = 0u64;
+    for y in y1..y2 {
+        let row = y * width * 4;
+        for x in x1..x2 {
+            sum += luminance(&pixels[row + x * 4..row + x * 4 + 4]);
+            count += 1;
+        }
+    }
+    ((sum + count * 128) / (count * 256)) as u8
+}
+
+fn copy_axis_start(source_start: usize, source: usize, copy: usize) -> usize {
+    (source_start * copy / source).min(copy.saturating_sub(1))
+}
+
+fn copy_axis_end(source_end: usize, source: usize, copy: usize) -> usize {
+    (source_end * copy).div_ceil(source).min(copy)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BLACK: [u8; 4] = [0, 0, 0, 255];
+    const WHITE: [u8; 4] = [255, 255, 255, 255];
+    const RED: [u8; 4] = [0, 0, 255, 255];
+
+    fn solid_frame(width: usize, height: usize, color: [u8; 4]) -> Vec<u8> {
+        color.repeat(width * height)
+    }
+
+    fn fill_rect(
+        frame: &mut [u8],
+        width: usize,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        color: [u8; 4],
+    ) {
+        for row in y..y + h {
+            for col in x..x + w {
+                let offset = (row * width + col) * 4;
+                frame[offset..offset + 4].copy_from_slice(&color);
+            }
+        }
+    }
+
+    fn patterned_frame(width: usize, height: usize) -> Vec<u8> {
+        let mut frame = vec![0u8; width * height * 4];
+        for y in 0..height {
+            for x in 0..width {
+                let offset = (y * width + x) * 4;
+                frame[offset] = ((x * 3 + y * 5) % 251) as u8;
+                frame[offset + 1] = ((x * 7 + y * 11) % 241) as u8;
+                frame[offset + 2] = ((x * 13 + y * 17) % 239) as u8;
+                frame[offset + 3] = 255;
+            }
+        }
+        frame
+    }
+
+    fn analyze(
+        detector: &mut ChangeDetector,
+        pixels: &[u8],
+        width: usize,
+        height: usize,
+        at: Instant,
+        reference: Option<&Grid>,
+    ) -> FrameAnalysis {
+        detector
+            .process(
+                &Arc::new(pixels.to_vec()),
+                width as u32,
+                height as u32,
+                at,
+                reference,
+            )
+            .unwrap()
+    }
+
+    fn snapshot(pixels: Vec<u8>, width: u32, height: u32, frame: u64) -> FrameSnapshot {
+        let grid = reduce_grid(&pixels, width, height).unwrap();
+        FrameSnapshot {
+            frame,
+            width,
+            height,
+            scene: SceneState::default(),
+            pixels: Arc::new(pixels),
+            grid: Arc::new(grid),
+        }
+    }
+
+    fn install(observer: &Observer, pixels: Vec<u8>, width: u32, height: u32, frame: u64) {
+        observer
+            .latest
+            .write()
+            .unwrap()
+            .replace(snapshot(pixels, width, height, frame));
+    }
+
+    #[test]
+    fn identical_frames_keep_their_number_and_a_typed_character_is_small() {
+        let width = 1920;
+        let height = 1080;
+        let base = solid_frame(width, height, WHITE);
+        let mut detector = ChangeDetector::new(1);
+        let t0 = Instant::now();
+        let first = analyze(&mut detector, &base, width, height, t0, None);
+        assert_eq!(first.frame, 1);
+        assert_eq!(first.changed_cells, GRID_CELLS);
+        let baseline = first.grid.clone();
+
+        let identical = analyze(
+            &mut detector,
+            &base,
+            width,
+            height,
+            t0 + Duration::from_secs(1),
+            Some(&baseline),
+        );
+        assert_eq!(identical.frame, 1);
+        assert_eq!(identical.changed_cells, 0);
+        assert_eq!(detector.last_change_at, Some(t0));
+        assert_eq!(identical.changed_since_fetch, None);
+
+        let mut typed = base.clone();
+        // A sparse 4x12 black glyph on white in a 20x18 cell at 1080p.
+        fill_rect(&mut typed, width, 20 * 20 + 3, 10 * 18 + 2, 4, 12, BLACK);
+        let typed = analyze(
+            &mut detector,
+            &typed,
+            width,
+            height,
+            t0 + Duration::from_secs(2),
+            Some(&baseline),
+        );
+        assert_eq!(typed.frame, 2);
+        assert_eq!(typed.changed_cells, 1);
+        assert!(detector.last_change_small);
+        assert_eq!(
+            typed.changed_since_fetch,
+            Some(NormalizedRect {
+                x1: 208,
+                y1: 166,
+                x2: 219,
+                y2: 184,
+            })
+        );
+    }
+
+    #[test]
+    fn large_area_is_not_small_and_has_the_cell_bounding_box() {
+        let width = 960;
+        let height = 600;
+        let base = solid_frame(width, height, BLACK);
+        let mut detector = ChangeDetector::new(1);
+        let t0 = Instant::now();
+        let first = analyze(&mut detector, &base, width, height, t0, None);
+        let baseline = first.grid.clone();
+
+        let mut large = base.clone();
+        fill_rect(&mut large, width, 100, 50, 200, 200, WHITE);
+        let large = analyze(
+            &mut detector,
+            &large,
+            width,
+            height,
+            t0 + Duration::from_millis(100),
+            Some(&baseline),
+        );
+        assert_eq!(large.frame, 2);
+        assert_eq!(large.changed_cells, 400);
+        assert!(!detector.last_change_small);
+        assert_eq!(
+            large.changed_since_fetch,
+            Some(NormalizedRect {
+                x1: 104,
+                y1: 83,
+                x2: 313,
+                y2: 417,
+            })
+        );
+    }
+
+    #[test]
+    fn size_changes_are_always_full_changes() {
+        let mut detector = ChangeDetector::new(1);
+        let t0 = Instant::now();
+        let first_frame = solid_frame(960, 600, BLACK);
+        analyze(&mut detector, &first_frame, 960, 600, t0, None);
+        let resized = solid_frame(480, 300, BLACK);
+        let resized = analyze(
+            &mut detector,
+            &resized,
+            480,
+            300,
+            t0 + Duration::from_millis(10),
+            None,
+        );
+        assert_eq!(resized.frame, 2);
+        assert_eq!(resized.changed_cells, GRID_CELLS);
+        assert!(!detector.last_change_small);
+        assert_eq!(
+            resized.changed_since_fetch,
+            Some(NormalizedRect {
+                x1: 0,
+                y1: 0,
+                x2: 1000,
+                y2: 1000,
+            })
+        );
+    }
+
+    #[test]
+    fn rapid_toggling_becomes_noisy_and_recovers_after_stillness() {
+        let width = 960;
+        let height = 600;
+        let base = solid_frame(width, height, BLACK);
+        let mut detector = ChangeDetector::new(1);
+        let t0 = Instant::now();
+        let first = analyze(&mut detector, &base, width, height, t0, None);
+        let baseline = first.grid.clone();
+        let mut current = base.clone();
+        let noisy_x = 100;
+        let noisy_y = 100;
+        let mut noisy_became_inactive = None;
+
+        for step in 1..=8u64 {
+            let at = t0 + Duration::from_millis(step * 250);
+            let color = if step % 2 == 1 { WHITE } else { BLACK };
+            fill_rect(&mut current, width, noisy_x, noisy_y, 10, 10, color);
+            let analysis = analyze(&mut detector, &current, width, height, at, Some(&baseline));
+            if analysis.changed_cells == 0 && noisy_became_inactive.is_none() {
+                noisy_became_inactive = Some(at);
+            }
+        }
+        let noisy_at = noisy_became_inactive.expect("toggle becomes noisy");
+        assert!(noisy_at <= t0 + Duration::from_millis(1750));
+
+        fill_rect(&mut current, width, 500, 300, 10, 10, WHITE);
+        let elsewhere_at = t0 + Duration::from_millis(2250);
+        let elsewhere = analyze(
+            &mut detector,
+            &current,
+            width,
+            height,
+            elsewhere_at,
+            Some(&baseline),
+        );
+        assert_eq!(elsewhere.changed_cells, 1);
+        assert!(detector.last_change_small);
+
+        let still_at = t0 + Duration::from_millis(3900);
+        analyze(
+            &mut detector,
+            &current,
+            width,
+            height,
+            still_at,
+            Some(&baseline),
+        );
+        let recovered_still_at = t0 + Duration::from_millis(4100);
+        analyze(
+            &mut detector,
+            &current,
+            width,
+            height,
+            recovered_still_at,
+            Some(&baseline),
+        );
+        fill_rect(&mut current, width, noisy_x, noisy_y, 10, 10, WHITE);
+        let recovered_at = t0 + Duration::from_millis(4200);
+        let recovered = analyze(
+            &mut detector,
+            &current,
+            width,
+            height,
+            recovered_at,
+            Some(&baseline),
+        );
+        assert_eq!(recovered.changed_cells, 1);
+        assert_eq!(detector.last_change_at, Some(recovered_at));
+    }
+
+    #[test]
+    fn push_replaces_an_unprocessed_frame_and_the_newest_is_processed() {
+        let observer = Arc::new(Observer::new());
+        let _guard = observer.observe();
+        let write_block = observer.latest.write().unwrap();
+        let make = |value| solid_frame(96, 60, [value, value, value, 255]);
+
+        observer.push(make(20), 96, 60, SceneState::default(), Instant::now());
+        observer.wait_taken(1);
+        observer.push(make(40), 96, 60, SceneState::default(), Instant::now());
+        observer.push(make(80), 96, 60, SceneState::default(), Instant::now());
+        {
+            let control = observer.control.lock().unwrap();
+            assert_eq!(control.slot.as_ref().unwrap().pixels[0], 80);
+        }
+        drop(write_block);
+
+        observer.wait_processed(2);
+        let latest = observer.latest.read().unwrap();
+        let latest = latest.as_ref().unwrap();
+        assert_eq!(latest.pixels[0], 80);
+        assert_eq!(latest.frame, 2);
+    }
+
+    #[test]
+    fn fetch_scales_crops_reuses_bytes_and_reports_the_source_frame() {
+        let observer = Observer::new();
+        let width = 1600usize;
+        let height = 900usize;
+        let mut pixels = solid_frame(width, height, RED);
+        fill_rect(&mut pixels, width, 800, 0, 800, 900, [255, 0, 0, 255]);
+        install(&observer, pixels, width as u32, height as u32, 7);
+
+        let full = observer.fetch(1280, None).unwrap();
+        assert_eq!(full.frame, 7);
+        assert_eq!((full.width, full.height), (1600, 900));
+        assert_eq!((full.image_width, full.image_height), (1280, 720));
+        assert_eq!(&full.jpeg[..2], &[0xff, 0xd8]);
+        let decoded = image::load_from_memory(&full.jpeg).unwrap();
+        assert_eq!(decoded.width(), 1280);
+        assert_eq!(decoded.height(), 720);
+
+        let repeat = observer.fetch(1280, None).unwrap();
+        assert!(Arc::ptr_eq(&full.jpeg, &repeat.jpeg));
+
+        let left_half = observer
+            .fetch(
+                1000,
+                Some(NormalizedRect {
+                    x1: 0,
+                    y1: 0,
+                    x2: 500,
+                    y2: 1000,
+                }),
+            )
+            .unwrap();
+        assert_eq!((left_half.image_width, left_half.image_height), (800, 900));
+        let decoded = image::load_from_memory(&left_half.jpeg).unwrap().to_rgb8();
+        let pixel = decoded.get_pixel(400, 450);
+        assert!(pixel[0] > 180 && pixel[1] < 80 && pixel[2] < 80);
+
+        install(&observer, solid_frame(320, 180, BLACK), 320, 180, 8);
+        let small = observer.fetch(1280, None).unwrap();
+        assert_eq!(small.frame, 8);
+        assert_eq!((small.image_width, small.image_height), (320, 180));
+    }
+
+    #[test]
+    fn unchanged_odd_sizes_and_corners_are_same() {
+        for (width, height) in [(1366usize, 768usize), (1919, 1079)] {
+            let observer = Observer::new();
+            let current = patterned_frame(width, height);
+            let snap = snapshot(current.clone(), width as u32, height as u32, 3);
+            observer.remember_full_frame(&snap);
+            for (x, y) in [
+                (0, 0),
+                (width as u32 - 1, 0),
+                (0, height as u32 - 1),
+                (width as u32 - 1, height as u32 - 1),
+                (width as u32 / 2, height as u32 / 2),
+            ] {
+                assert_eq!(
+                    observer.changed_near(3, x, y, &current, width as u32, height as u32,),
+                    Staleness::Same,
+                    "{width}x{height} at {x},{y}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn moved_buttons_are_stale_but_caret_sized_differences_are_not() {
+        let width = 1366usize;
+        let height = 768usize;
+        let observer = Observer::new();
+        let base = solid_frame(width, height, BLACK);
+        let snap = snapshot(base.clone(), width as u32, height as u32, 4);
+        observer.remember_full_frame(&snap);
+
+        let mut button = base.clone();
+        fill_rect(&mut button, width, 100, 100, 40, 20, WHITE);
+        assert_eq!(
+            observer.changed_near(4, 120, 110, &button, width as u32, height as u32),
+            Staleness::Changed
+        );
+
+        let mut caret = base;
+        fill_rect(&mut caret, width, 100, 100, 2, 16, WHITE);
+        assert_eq!(
+            observer.changed_near(4, 101, 108, &caret, width as u32, height as u32),
+            Staleness::Same
+        );
+    }
+
+    #[test]
+    fn thin_or_pale_targets_that_move_are_stale() {
+        for (width, height) in [(1280usize, 720usize), (1920, 1080), (2560, 1440)] {
+            let observer = Observer::new();
+            let outline = |x: usize, y: usize| {
+                let mut frame = solid_frame(width, height, WHITE);
+                let grey = [150, 150, 150, 255];
+                fill_rect(&mut frame, width, x, y, 16, 1, grey);
+                fill_rect(&mut frame, width, x, y + 15, 16, 1, grey);
+                fill_rect(&mut frame, width, x, y, 1, 16, grey);
+                fill_rect(&mut frame, width, x + 15, y, 1, 16, grey);
+                frame
+            };
+            let base = outline(300, 300);
+            observer.remember_full_frame(&snapshot(base, width as u32, height as u32, 1));
+            let near = |current: &[u8]| {
+                observer.changed_near(1, 308, 308, current, width as u32, height as u32)
+            };
+            assert_eq!(near(&outline(300, 300)), Staleness::Same);
+            assert_eq!(near(&outline(300, 325)), Staleness::Changed, "{width}");
+            assert_eq!(near(&outline(300, 500)), Staleness::Changed, "{width}");
+
+            // A widest-case caret next to an unmoved target is not a change,
+            // wherever it falls relative to the remembered samples.
+            for offset in 0..4 {
+                let mut caret = outline(300, 300);
+                fill_rect(&mut caret, width, 288 + offset, 298 + offset, 3, 20, BLACK);
+                assert_eq!(near(&caret), Staleness::Same, "{width} +{offset}");
+            }
+        }
+    }
+
+    #[test]
+    fn movement_inside_one_cell_gets_a_new_number() {
+        let (width, height) = (1920usize, 1080usize);
+        let mut detector = ChangeDetector::new(1);
+        let t0 = Instant::now();
+        let caret_at = |x| {
+            let mut frame = solid_frame(width, height, WHITE);
+            fill_rect(&mut frame, width, x, 182, 2, 12, BLACK);
+            frame
+        };
+        let first = analyze(&mut detector, &caret_at(402), width, height, t0, None);
+        let moved = analyze(&mut detector, &caret_at(410), width, height, t0, None);
+        assert_eq!(moved.changed_cells, 0);
+        assert_eq!((first.frame, moved.frame), (1, 2));
+    }
+
+    #[test]
+    fn overlapping_guards_never_leave_the_observer_without_a_worker() {
+        let observer = Arc::new(Observer::new());
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let observer = Arc::clone(&observer);
+                thread::spawn(move || {
+                    for _ in 0..500 {
+                        drop(observer.observe());
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let _guard = observer.observe();
+        for _ in 0..500 {
+            let other = observer.observe();
+            drop(other);
+        }
+        let control = observer.control.lock().unwrap();
+        assert!(control.running && !control.shutdown);
+    }
+
+    #[test]
+    fn evicted_or_differently_sized_frames_are_unknown() {
+        let observer = Observer::new();
+        let width = 320u32;
+        let height = 200u32;
+        let pixels = solid_frame(width as usize, height as usize, BLACK);
+        for frame in 1..=9 {
+            observer.remember_full_frame(&snapshot(pixels.clone(), width, height, frame));
+        }
+        assert_eq!(
+            observer.changed_near(1, 10, 10, &pixels, width, height),
+            Staleness::Unknown
+        );
+        assert_eq!(
+            observer.changed_near(9, 10, 10, &pixels, width + 2, height),
+            Staleness::Unknown
+        );
+        assert_eq!(
+            observer.changed_near(9, 10, 10, &pixels, width, height),
+            Staleness::Same
+        );
+    }
+
+    #[test]
+    fn watch_updates_carry_scene_change_and_bbox_until_a_full_fetch() {
+        let observer = Arc::new(Observer::new());
+        let _guard = observer.observe();
+        let receiver = observer.subscribe();
+        let key = uuid::Uuid::from_u128(42);
+        let scene = |windows, focus| SceneState {
+            focused_window_title: Some("editor".into()),
+            focused_window_key: Some(key),
+            window_count: windows,
+            text_focus: focus,
+        };
+        let width = 960usize;
+        let height = 600usize;
+        let base = solid_frame(width, height, BLACK);
+        observer.push(
+            base.clone(),
+            width as u32,
+            height as u32,
+            scene(1, TextFocus::Text),
+            Instant::now(),
+        );
+        observer.wait_processed(1);
+
+        let mut changed = base;
+        fill_rect(&mut changed, width, 100, 100, 10, 10, WHITE);
+        observer.push(
+            changed.clone(),
+            width as u32,
+            height as u32,
+            scene(2, TextFocus::Password),
+            Instant::now(),
+        );
+        observer.wait_processed(2);
+        let update = receiver.borrow().clone();
+        assert_eq!(update.frame, 2);
+        assert_eq!((update.width, update.height), (960, 600));
+        assert_eq!(update.scene, scene(2, TextFocus::Password));
+        assert!(update.last_change_at.is_some());
+        assert!(update.last_change_small);
+        assert!(update.changed_since_fetch.is_some());
+
+        let picture = observer.fetch(960, None).unwrap();
+        assert_eq!(picture.scene, scene(2, TextFocus::Password));
+        observer.push(
+            changed,
+            width as u32,
+            height as u32,
+            scene(2, TextFocus::Password),
+            Instant::now(),
+        );
+        observer.wait_processed(3);
+        let update = receiver.borrow().clone();
+        assert_eq!(update.frame, 2);
+        assert_eq!(update.changed_since_fetch, None);
+    }
+
+    #[test]
+    fn guard_drop_stops_the_worker_clears_frames_and_numbers_continue() {
+        let observer = Arc::new(Observer::new());
+        let guard = observer.observe();
+        let pixels = solid_frame(320, 200, BLACK);
+        observer.push(pixels, 320, 200, SceneState::default(), Instant::now());
+        observer.wait_processed(1);
+        assert!(observer.fetch(320, None).is_ok());
+        let first_frame = observer.latest.read().unwrap().as_ref().unwrap().frame;
+        drop(guard);
+        observer.wait_worker_stopped();
+
+        assert!(!observer.is_active());
+        assert!(observer.latest.read().unwrap().is_none());
+        assert!(observer.control.lock().unwrap().slot.is_none());
+        assert!(observer.fetch_cache.lock().unwrap().entries.is_empty());
+        assert!(observer.remembered.lock().unwrap().frames.is_empty());
+
+        let guard = observer.observe();
+        observer.push(
+            solid_frame(320, 200, BLACK),
+            320,
+            200,
+            SceneState::default(),
+            Instant::now(),
+        );
+        observer.wait_processed(2);
+        let restarted_frame = observer.latest.read().unwrap().as_ref().unwrap().frame;
+        assert!(restarted_frame > first_frame);
+        drop(guard);
+        observer.wait_worker_stopped();
+    }
+}

@@ -3,6 +3,8 @@
 //! Defines the input event data structures used by the data channel
 //! and compositor input injection.
 
+pub mod human;
+pub mod keysym;
 pub mod scroll;
 pub mod text_commit;
 
@@ -47,6 +49,7 @@ pub struct InputEventData {
     pub window_key: Option<uuid::Uuid>,
     pub paste: Option<crate::clipboard::paste::PasteCommand>,
     pub text_commit: Option<text_commit::TextCommit>,
+    pub human_takeover: bool,
 }
 
 impl Default for InputEventData {
@@ -71,6 +74,7 @@ impl Default for InputEventData {
             window_key: None,
             paste: None,
             text_commit: None,
+            human_takeover: false,
         }
     }
 }

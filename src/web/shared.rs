@@ -3,9 +3,10 @@
 //! Manages shared configuration and WebRTC sessions.
 
 use crate::audio::AudioPacket;
+use crate::compositor::agent_seat::AgentRequest;
 use crate::config::ui::UiConfig;
 use crate::config::Config;
-use crate::input::InputEventData;
+use crate::input::{human::HumanInput, InputEventData};
 use crate::proxy_panel::ProxyPanelManager;
 use crate::runtime_settings::RuntimeSettings;
 use base64::Engine;
@@ -158,6 +159,13 @@ pub struct SharedState {
     /// Input event sender
     pub input_sender: mpsc::UnboundedSender<InputEventData>,
 
+    /// Agent requests are serviced only on the compositor thread.
+    pub agent_sender: mpsc::UnboundedSender<AgentRequest>,
+    agent_receiver: Arc<Mutex<Option<mpsc::UnboundedReceiver<AgentRequest>>>>,
+
+    /// When a person last touched this desktop, across all browser sessions.
+    pub human_input: Arc<HumanInput>,
+
     /// Independent desktop and encoded-frame geometry.
     pub display: Arc<crate::display::DisplayController>,
 
@@ -179,6 +187,9 @@ pub struct SharedState {
 
     /// Toolbar hover thumbnails waiting for the compositor loop.
     pub window_previews: Arc<super::window_preview::WindowPreviewQueue>,
+
+    /// Rendered desktop observation, inactive unless a guard is held.
+    pub observer: Arc<crate::compositor::observer::Observer>,
 
     /// UI configuration
     pub ui_config: Arc<UiConfig>,
@@ -259,6 +270,7 @@ impl SharedState {
             proxy_ip,
             proxy_autostart,
         ));
+        let (agent_sender, agent_receiver) = mpsc::unbounded_channel();
 
         Self {
             auth: Arc::new(super::auth::AuthStore::new(&config.http)),
@@ -270,6 +282,9 @@ impl SharedState {
             config: Arc::new(config),
             ui_config: Arc::new(ui_config),
             input_sender,
+            agent_sender,
+            agent_receiver: Arc::new(Mutex::new(Some(agent_receiver))),
+            human_input: Arc::new(HumanInput::new(std::time::Instant::now())),
             display: Arc::new(crate::display::DisplayController::new(initial_size, locked)),
             video_receive_levels: Arc::new(Mutex::new(BTreeMap::new())),
             clipboard: Arc::new(Mutex::new(None)),
@@ -277,6 +292,7 @@ impl SharedState {
             stats: Arc::new(Mutex::new(RuntimeStats::default())),
             render_state: Arc::new(AtomicU64::new(RenderState::Active as u64)),
             window_previews: Arc::default(),
+            observer: Arc::new(crate::compositor::observer::Observer::new()),
             start_time: std::time::Instant::now(),
             webrtc_session_count: Arc::new(AtomicU64::new(0)),
             datachannel_open_count: Arc::new(AtomicU64::new(0)),
@@ -294,6 +310,11 @@ impl SharedState {
             apps_state: std::sync::OnceLock::new(),
             shutdown_flag: std::sync::OnceLock::new(),
         }
+    }
+
+    pub fn take_agent_receiver(&self) -> Option<mpsc::UnboundedReceiver<AgentRequest>> {
+        debug_assert!(!self.agent_sender.is_closed());
+        self.agent_receiver.lock().unwrap().take()
     }
 
     /// Publishes one consistent app/order/identity snapshot; unchanged snapshots do not resend.

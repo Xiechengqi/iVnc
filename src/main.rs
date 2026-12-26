@@ -2,6 +2,7 @@
 //!
 //! Wayland compositor + WebRTC streaming using smithay and GStreamer.
 
+pub mod agent;
 mod apps;
 mod args;
 mod audio;
@@ -30,10 +31,16 @@ use args::{Cli, Command, RunArgs};
 use audio::{run_audio_capture, AudioConfig as RuntimeAudioConfig};
 use base64::Engine;
 use clap::Parser;
-use compositor::{Compositor, HeadlessBackend};
+use compositor::{
+    agent_seat::{
+        AgentInjector, AgentPasteHandle, AgentSeat, HumanEventDecision, AGENT_PASTE_TIMEOUT,
+    },
+    observer::Staleness,
+    Compositor, HeadlessBackend,
+};
 use config::Config;
 use gstreamer::PipelineConfig;
-use input::{InputEvent, InputEventData};
+use input::{keysym::keysym_to_keycode, InputEvent, InputEventData};
 use log::{error, info, warn};
 use smithay::reexports::wayland_server::Resource;
 use std::env;
@@ -45,6 +52,9 @@ use web::shared::RenderState;
 use webrtc::SessionManager;
 
 const VIEWER_QUIET_IDLE_AFTER: Duration = Duration::from_secs(30);
+const OBSERVER_FRAME_INTERVAL: Duration = Duration::from_millis(33);
+/// Observing without viewers has no frame sleep to pace the loop.
+const OBSERVER_DISPATCH_TIMEOUT: Duration = Duration::from_millis(5);
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -557,12 +567,29 @@ fn run(
     let mut render_state = RenderState::Active;
     let mut last_visual_activity_at = Instant::now();
     let mut video_update_retry_at = Instant::now();
+    let mut observer_was_active = false;
+    let mut last_observer_frame = Instant::now() - OBSERVER_FRAME_INTERVAL;
+    let agent_rx = shared_state
+        .take_agent_receiver()
+        .expect("agent receiver is taken only by the compositor loop");
+    let mut agent_seat = AgentSeat::new(
+        agent_rx,
+        shared_state.human_input.clone(),
+        shared_state.observer.clone(),
+    );
     info!("Compositor loop starting at {} fps", target_fps);
 
     while running.load(Ordering::Relaxed) {
+        let observer_active = shared_state.observer.is_active();
+        if observer_active && !observer_was_active {
+            comp.needs_redraw = true;
+        }
+        observer_was_active = observer_active;
         let dispatch_state = desired_render_state(&shared_state, last_visual_activity_at);
         let dispatch_timeout = if dispatch_state == RenderState::Active {
             Duration::from_millis(1)
+        } else if observer_active {
+            OBSERVER_DISPATCH_TIMEOUT
         } else {
             Duration::from_millis(50)
         };
@@ -580,14 +607,36 @@ fn run(
         comp.popups.cleanup();
         comp.display_handle.flush_clients().ok();
 
-        if drain_input_events(
-            &mut input_rx,
-            &mut comp,
-            &shared_state,
-            &mut prev_button_mask,
-            &mut prev_cursor_pos,
-        ) {
+        let had_input = {
+            let mut injector = MainAgentInjector {
+                state: &mut comp,
+                backend: &mut backend,
+                shared: &shared_state,
+                source_width: pipeline.config().source_width,
+                source_height: pipeline.config().source_height,
+                prev_cursor_pos: &mut prev_cursor_pos,
+            };
+            drain_input_events(
+                &mut input_rx,
+                &mut injector,
+                &shared_state,
+                &mut prev_button_mask,
+                &mut agent_seat,
+            )
+        };
+        if had_input {
             last_visual_activity_at = Instant::now();
+        }
+        {
+            let mut injector = MainAgentInjector {
+                state: &mut comp,
+                backend: &mut backend,
+                shared: &shared_state,
+                source_width: pipeline.config().source_width,
+                source_height: pipeline.config().source_height,
+                prev_cursor_pos: &mut prev_cursor_pos,
+            };
+            agent_seat.service(&mut injector, Instant::now());
         }
         comp.display_handle.flush_clients().ok(); // flush injected input events immediately
 
@@ -897,12 +946,25 @@ fn run(
                     Some(pixels) => {
                         render_frames += 1;
                         last_render = Instant::now();
-                        if let Err(e) = pipeline.push_frame(&pixels) {
+                        let frame_at = last_render;
+                        let pixel_len = pixels.len() as u64;
+                        let push_result = pipeline.push_frame(&pixels);
+                        if observer_active {
+                            push_observer_frame(
+                                &shared_state,
+                                &comp,
+                                pixels,
+                                pipeline.config().source_width,
+                                pipeline.config().source_height,
+                                frame_at,
+                            );
+                        }
+                        if let Err(e) = push_result {
                             warn!("Failed to push frame: {}", e);
                             continue;
                         }
                         frame_count += 1;
-                        byte_count += pixels.len() as u64;
+                        byte_count += pixel_len;
                     }
                     None => {
                         warn!(
@@ -912,6 +974,35 @@ fn run(
                     }
                 }
             }
+        } else if observer_active && last_observer_frame.elapsed() >= OBSERVER_FRAME_INTERVAL {
+            // Refresh once a second as with viewers, so a still desktop also
+            // reaches an observer that just restarted, with its current focus.
+            if comp.needs_redraw || last_render.elapsed() >= Duration::from_secs(1) {
+                comp.needs_redraw = false;
+                match backend.render_frame(&mut comp) {
+                    Some(pixels) => {
+                        render_frames += 1;
+                        last_render = Instant::now();
+                        push_observer_frame(
+                            &shared_state,
+                            &comp,
+                            pixels,
+                            pipeline.config().source_width,
+                            pipeline.config().source_height,
+                            last_render,
+                        );
+                    }
+                    None => {
+                        warn!(
+                            "render_frame returned None (windows={})",
+                            comp.space.elements().count()
+                        );
+                    }
+                }
+            }
+            backend.send_frame_callbacks(&comp);
+            comp.display_handle.flush_clients().ok();
+            last_observer_frame = Instant::now();
         }
 
         if render_state == RenderState::Active {
@@ -1004,24 +1095,45 @@ fn run(
 
 fn drain_input_events(
     input_rx: &mut mpsc::UnboundedReceiver<InputEventData>,
-    state: &mut Compositor,
+    injector: &mut MainAgentInjector<'_>,
     shared: &Arc<web::SharedState>,
     prev_button_mask: &mut u32,
-    prev_cursor_pos: &mut (f64, f64),
+    agent_seat: &mut AgentSeat,
 ) -> bool {
     use smithay::utils::SERIAL_COUNTER;
 
     let mut had_input = false;
-    while let Some(mut ev) = {
-        if state.ime_paste_pending && state.clipboard_paste.busy() {
-            return had_input;
+    loop {
+        let next = {
+            let paste_blocked = {
+                let state = &*injector.state;
+                state.ime_paste_pending && state.clipboard_paste.busy()
+            };
+            if paste_blocked {
+                agent_seat.preempt_if_epoch_changed(injector, Instant::now());
+                let still_blocked = {
+                    let state = &*injector.state;
+                    state.ime_paste_pending && state.clipboard_paste.busy()
+                };
+                if still_blocked {
+                    return had_input;
+                }
+            }
+            let state = &mut *injector.state;
+            state.ime_paste_pending = false;
+            state
+                .deferred_input
+                .pop_front()
+                .or_else(|| input_rx.try_recv().ok())
+        };
+        let Some(mut ev) = next else {
+            break;
+        };
+        let now = Instant::now();
+        match agent_seat.before_human_event(injector, &ev, now) {
+            HumanEventDecision::Inject => {}
+            HumanEventDecision::Swallow | HumanEventDecision::Suppress => continue,
         }
-        state.ime_paste_pending = false;
-        state
-            .deferred_input
-            .pop_front()
-            .or_else(|| input_rx.try_recv().ok())
-    } {
         // Events can have queued while an administrator changed the desktop.
         if ev
             .geometry_revision
@@ -1030,6 +1142,7 @@ fn drain_input_events(
             continue;
         }
         had_input = true;
+        let state = &mut *injector.state;
         let serial = SERIAL_COUNTER.next_serial();
         // Use monotonic clock for Wayland event timestamps (milliseconds).
         // The frontend doesn't send timestamps for keyboard events, so
@@ -1038,68 +1151,14 @@ fn drain_input_events(
 
         match ev.event_type {
             InputEvent::MouseMove => {
-                let (mut x, mut y) = if ev.text == "relative" {
-                    (
-                        prev_cursor_pos.0 + ev.mouse_x as f64,
-                        prev_cursor_pos.1 + ev.mouse_y as f64,
-                    )
-                } else {
-                    (ev.mouse_x as f64, ev.mouse_y as f64)
-                };
-                let (disp_w, disp_h) = shared.display_size();
-                x = x.clamp(0.0, disp_w.saturating_sub(1) as f64);
-                y = y.clamp(0.0, disp_h.saturating_sub(1) as f64);
-                let ptr = state.seat.get_pointer().unwrap();
-                let old = ptr.current_location();
-                let delta = if ev.text == "relative" {
-                    (ev.mouse_x as f64, ev.mouse_y as f64).into()
-                } else {
-                    smithay::utils::Point::from((x, y)) - old
-                };
-                let pos = state.constrained_pointer_position((x, y).into());
-                *prev_cursor_pos = (pos.x, pos.y);
-                let under = state.surface_under(pos);
-                ptr.relative_motion(
+                let (x, y) = inject_pointer_motion(
                     state,
-                    under.clone(),
-                    &smithay::input::pointer::RelativeMotionEvent {
-                        delta,
-                        delta_unaccel: delta,
-                        utime: state.start_time.elapsed().as_micros() as u64,
-                    },
+                    &ev,
+                    shared,
+                    injector.prev_cursor_pos,
+                    serial,
+                    time,
                 );
-                // The lock protocol forbids wl_pointer.motion while locked.
-                // Sending unchanged absolute coordinates resets Chromium's
-                // relative motion accumulator and discards the raw deltas.
-                if !state.pointer_locked() {
-                    ptr.motion(
-                        state,
-                        under.clone(),
-                        &smithay::input::pointer::MotionEvent {
-                            location: pos,
-                            serial,
-                            time,
-                        },
-                    );
-                }
-                ptr.frame(state);
-                state.activate_pointer_constraint();
-
-                // Re-send keyboard focus after the first pointer enter.
-                // Chromium's Ozone/Wayland layer ignores keyboard events received
-                // before wl_pointer.enter, so we re-send wl_keyboard.enter once
-                // the pointer has entered the surface.
-                if state.kbd_focus_needs_reenter && under.is_some() {
-                    let keyboard = state.seat.get_keyboard().unwrap();
-                    if let Some(focus) = keyboard.current_focus() {
-                        let reenter_serial = SERIAL_COUNTER.next_serial();
-                        info!("Re-sending keyboard focus after first pointer enter");
-                        keyboard.set_focus(state, None, reenter_serial);
-                        let reenter_serial2 = SERIAL_COUNTER.next_serial();
-                        keyboard.set_focus(state, Some(focus), reenter_serial2);
-                    }
-                    state.kbd_focus_needs_reenter = false;
-                }
 
                 // Synthesize button events from buttonMask changes.
                 // The frontend sends m,x,y,buttonMask,0 — button state is
@@ -1140,10 +1199,14 @@ fn drain_input_events(
             }
             InputEvent::KeyboardReset => {
                 state.release_pointer_constraint();
-                // Release every pressed key and pointer button to clear stuck state.
+                // Release every pressed key and pointer button to clear stuck state,
+                // except the keys an agent holds and releases by itself.
                 let keyboard = state.seat.get_keyboard().unwrap();
                 let pressed = keyboard.pressed_keys();
                 for kc in pressed {
+                    if agent_seat.agent_holds_key(kc.raw()) {
+                        continue;
+                    }
                     let s = smithay::utils::SERIAL_COUNTER.next_serial();
                     keyboard.input::<(), _>(
                         state,
@@ -1196,32 +1259,32 @@ fn drain_input_events(
                             };
                             if valid {
                                 let formats = [clipboard::paste::FormatSpec {
-                                    mime: ev.mime_type,
+                                    mime: std::mem::take(&mut ev.mime_type),
                                     size: bytes.len(),
                                 }];
                                 state.install_clipboard_formats(Arc::from(bytes), &formats, None);
                             }
                         } else if std::str::from_utf8(&bytes).is_ok() {
                             let revision = state.install_clipboard(Arc::from(bytes), None);
-                            shared.set_clipboard(ev.text, revision, "browser");
+                            shared.set_clipboard(std::mem::take(&mut ev.text), revision, "browser");
                         }
                     }
                 }
             }
             InputEvent::PasteStart => {
-                if let Some(command) = ev.paste {
-                    state.reserve_paste(&command);
+                if let Some(command) = ev.paste.as_ref() {
+                    state.reserve_paste(command);
                 }
             }
             InputEvent::Paste => {
-                if let Some(command) = ev.paste {
+                if let Some(command) = ev.paste.as_ref() {
                     if !command.formats.is_empty()
                         && !shared.runtime_settings.binary_clipboard_enabled()
                     {
                         command.respond("disabled", None);
                         continue;
                     }
-                    match state.paste(&command) {
+                    match state.paste(command) {
                         Ok(revision) => {
                             if let Some(text) = command.plain_text() {
                                 shared.set_clipboard(
@@ -1281,8 +1344,244 @@ fn drain_input_events(
                 }
             }
         }
+        agent_seat.after_human_event(&ev);
     }
     had_input
+}
+
+fn inject_pointer_motion(
+    state: &mut Compositor,
+    ev: &InputEventData,
+    shared: &Arc<web::SharedState>,
+    prev_cursor_pos: &mut (f64, f64),
+    serial: smithay::utils::Serial,
+    time: u32,
+) -> (f64, f64) {
+    let (mut x, mut y) = if ev.text == "relative" {
+        (
+            prev_cursor_pos.0 + ev.mouse_x as f64,
+            prev_cursor_pos.1 + ev.mouse_y as f64,
+        )
+    } else {
+        (ev.mouse_x as f64, ev.mouse_y as f64)
+    };
+    let (disp_w, disp_h) = shared.display_size();
+    x = x.clamp(0.0, disp_w.saturating_sub(1) as f64);
+    y = y.clamp(0.0, disp_h.saturating_sub(1) as f64);
+    let ptr = state.seat.get_pointer().unwrap();
+    let old = ptr.current_location();
+    let delta = if ev.text == "relative" {
+        (ev.mouse_x as f64, ev.mouse_y as f64).into()
+    } else {
+        smithay::utils::Point::from((x, y)) - old
+    };
+    let pos = state.constrained_pointer_position((x, y).into());
+    *prev_cursor_pos = (pos.x, pos.y);
+    let under = state.surface_under(pos);
+    ptr.relative_motion(
+        state,
+        under.clone(),
+        &smithay::input::pointer::RelativeMotionEvent {
+            delta,
+            delta_unaccel: delta,
+            utime: state.start_time.elapsed().as_micros() as u64,
+        },
+    );
+    // The lock protocol forbids wl_pointer.motion while locked.
+    // Sending unchanged absolute coordinates resets Chromium's
+    // relative motion accumulator and discards the raw deltas.
+    if !state.pointer_locked() {
+        ptr.motion(
+            state,
+            under.clone(),
+            &smithay::input::pointer::MotionEvent {
+                location: pos,
+                serial,
+                time,
+            },
+        );
+    }
+    ptr.frame(state);
+    state.activate_pointer_constraint();
+
+    // Re-send keyboard focus after the first pointer enter.
+    // Chromium's Ozone/Wayland layer ignores keyboard events received
+    // before wl_pointer.enter, so we re-send wl_keyboard.enter once
+    // the pointer has entered the surface.
+    if state.kbd_focus_needs_reenter && under.is_some() {
+        let keyboard = state.seat.get_keyboard().unwrap();
+        if let Some(focus) = keyboard.current_focus() {
+            let reenter_serial = smithay::utils::SERIAL_COUNTER.next_serial();
+            info!("Re-sending keyboard focus after first pointer enter");
+            keyboard.set_focus(state, None, reenter_serial);
+            let reenter_serial2 = smithay::utils::SERIAL_COUNTER.next_serial();
+            keyboard.set_focus(state, Some(focus), reenter_serial2);
+        }
+        state.kbd_focus_needs_reenter = false;
+    }
+    (x, y)
+}
+
+struct MainAgentInjector<'a> {
+    state: &'a mut Compositor,
+    backend: &'a mut HeadlessBackend,
+    shared: &'a Arc<web::SharedState>,
+    source_width: u32,
+    source_height: u32,
+    prev_cursor_pos: &'a mut (f64, f64),
+}
+
+impl MainAgentInjector<'_> {
+    fn time_ms(&self, now: Instant) -> u32 {
+        (now.saturating_duration_since(self.state.start_time)
+            .as_millis()
+            & 0xFFFFFFFF) as u32
+    }
+}
+
+impl AgentInjector for MainAgentInjector<'_> {
+    fn desktop_size(&self) -> (u32, u32) {
+        (self.source_width, self.source_height)
+    }
+
+    fn motion(&mut self, x: f64, y: f64, now: Instant) {
+        let ev = InputEventData {
+            event_type: InputEvent::MouseMove,
+            mouse_x: x.round() as i32,
+            mouse_y: y.round() as i32,
+            ..Default::default()
+        };
+        inject_pointer_motion(
+            self.state,
+            &ev,
+            self.shared,
+            self.prev_cursor_pos,
+            smithay::utils::SERIAL_COUNTER.next_serial(),
+            self.time_ms(now),
+        );
+    }
+
+    fn button(&mut self, button: u8, pressed: bool, now: Instant) {
+        let ev = InputEventData {
+            event_type: InputEvent::MouseButton,
+            mouse_button: button,
+            button_pressed: pressed,
+            ..Default::default()
+        };
+        inject_button(
+            self.state,
+            &ev,
+            smithay::utils::SERIAL_COUNTER.next_serial(),
+            self.time_ms(now),
+        );
+    }
+
+    fn scroll(&mut self, dx: f64, dy: f64, now: Instant) {
+        let Some(scroll) = crate::input::scroll::ScrollDelta::from_pixels(dx, dy) else {
+            return;
+        };
+        let ev = InputEventData {
+            event_type: InputEvent::MouseWheel,
+            scroll: Some(scroll),
+            ..Default::default()
+        };
+        inject_scroll(self.state, &ev, self.time_ms(now));
+    }
+
+    fn key(&mut self, keysym: u32, pressed: bool, now: Instant) {
+        let ev = InputEventData {
+            event_type: InputEvent::Keyboard,
+            keysym,
+            key_pressed: pressed,
+            ..Default::default()
+        };
+        inject_key_quiet(
+            self.state,
+            &ev,
+            smithay::utils::SERIAL_COUNTER.next_serial(),
+            self.time_ms(now),
+        );
+    }
+
+    fn commit_text(&mut self, text: &str) -> bool {
+        self.state.text_input.commit_text(text)
+    }
+
+    fn begin_paste(
+        &mut self,
+        text: Arc<[u8]>,
+        shortcut: clipboard::paste::Shortcut,
+        now: Instant,
+    ) -> Result<AgentPasteHandle, &'static str> {
+        let (reply, completion) = mpsc::unbounded_channel();
+        let valid = Arc::new(AtomicBool::new(true));
+        let paste_age = clipboard::paste::TRANSFER_TIMEOUT - AGENT_PASTE_TIMEOUT;
+        let command = clipboard::paste::PasteCommand {
+            id: 0,
+            text,
+            formats: Vec::new(),
+            shortcut,
+            target: None,
+            focus: Arc::new(std::sync::Mutex::new(None)),
+            valid: valid.clone(),
+            started: now.checked_sub(paste_age).unwrap_or(now),
+            reply,
+            text_commit: None,
+        };
+        self.state.reserve_paste(&command);
+        if let Err(reason) = self.state.paste(&command) {
+            valid.store(false, Ordering::Release);
+            command.respond(reason, None);
+            return Err(reason);
+        }
+        self.state.ime_paste_pending = true;
+        Ok(AgentPasteHandle { valid, completion })
+    }
+
+    fn caps_lock(&self) -> bool {
+        self.state
+            .seat
+            .get_keyboard()
+            .is_some_and(|keyboard| keyboard.modifier_state().caps_lock)
+    }
+
+    fn focused_window_key(&self) -> Option<uuid::Uuid> {
+        self.state.observer_scene().focused_window_key
+    }
+
+    fn focused_app_id(&self) -> Option<String> {
+        let focused = self.state.seat.get_keyboard()?.current_focus()?;
+        let surface = self.state.toplevel_surface(&focused);
+        smithay::wayland::compositor::with_states(&surface, |states| {
+            states
+                .data_map
+                .get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>()
+                .and_then(|data| data.lock().unwrap().app_id.clone())
+        })
+    }
+
+    fn render_staleness(&mut self, frame: u64, x: u32, y: u32, now: Instant) -> Staleness {
+        let Some(pixels) = self.backend.render_frame(self.state) else {
+            return Staleness::Unknown;
+        };
+        let staleness = self.shared.observer.changed_near(
+            frame,
+            x,
+            y,
+            &pixels,
+            self.source_width,
+            self.source_height,
+        );
+        push_observer_frame(
+            self.shared,
+            self.state,
+            pixels,
+            self.source_width,
+            self.source_height,
+            now,
+        );
+        staleness
+    }
 }
 
 fn inject_button(
@@ -1358,6 +1657,25 @@ fn inject_key(
     serial: smithay::utils::Serial,
     time: u32,
 ) {
+    inject_key_impl(state, ev, serial, time, true);
+}
+
+fn inject_key_quiet(
+    state: &mut Compositor,
+    ev: &InputEventData,
+    serial: smithay::utils::Serial,
+    time: u32,
+) {
+    inject_key_impl(state, ev, serial, time, false);
+}
+
+fn inject_key_impl(
+    state: &mut Compositor,
+    ev: &InputEventData,
+    serial: smithay::utils::Serial,
+    time: u32,
+    log_keysym: bool,
+) {
     use smithay::input::keyboard::{FilterResult, Keycode};
     let keyboard = state.seat.get_keyboard().unwrap();
     let key_state = if ev.key_pressed {
@@ -1381,10 +1699,12 @@ fn inject_key(
         }
     }
     let has_focus = keyboard.current_focus().is_some();
-    info!(
-        "inject_key: keysym=0x{:x} keycode={} pressed={} has_focus={}",
-        ev.keysym, keycode, ev.key_pressed, has_focus
-    );
+    if log_keysym {
+        info!(
+            "inject_key: keysym=0x{:x} keycode={} pressed={} has_focus={}",
+            ev.keysym, keycode, ev.key_pressed, has_focus
+        );
+    }
     keyboard.input::<(), _>(
         state,
         Keycode::from(keycode),
@@ -1393,112 +1713,6 @@ fn inject_key(
         time,
         |_, _, _| FilterResult::Forward,
     );
-}
-
-/// Convert X11 keysym to xkb keycode (evdev keycode + 8).
-fn keysym_to_keycode(keysym: u32) -> Option<u32> {
-    match keysym {
-        // Letters (a-z / A-Z)
-        0x61 | 0x41 => 38,
-        0x62 | 0x42 => 56,
-        0x63 | 0x43 => 54,
-        0x64 | 0x44 => 40,
-        0x65 | 0x45 => 26,
-        0x66 | 0x46 => 41,
-        0x67 | 0x47 => 42,
-        0x68 | 0x48 => 43,
-        0x69 | 0x49 => 31,
-        0x6a | 0x4a => 44,
-        0x6b | 0x4b => 45,
-        0x6c | 0x4c => 46,
-        0x6d | 0x4d => 58,
-        0x6e | 0x4e => 57,
-        0x6f | 0x4f => 32,
-        0x70 | 0x50 => 33,
-        0x71 | 0x51 => 24,
-        0x72 | 0x52 => 27,
-        0x73 | 0x53 => 39,
-        0x74 | 0x54 => 28,
-        0x75 | 0x55 => 30,
-        0x76 | 0x56 => 55,
-        0x77 | 0x57 => 25,
-        0x78 | 0x58 => 53,
-        0x79 | 0x59 => 29,
-        0x7a | 0x5a => 52,
-        // Digits 0-9 and shifted symbols on same keys
-        0x30 | 0x29 => 19,
-        0x31 | 0x21 => 10,
-        0x32 | 0x40 => 11,
-        0x33 | 0x23 => 12,
-        0x34 | 0x24 => 13,
-        0x35 | 0x25 => 14,
-        0x36 | 0x5e => 15,
-        0x37 | 0x26 => 16,
-        0x38 | 0x2a => 17,
-        0x39 | 0x28 => 18,
-        // Function keys F1-F12
-        0xffbe => 67,
-        0xffbf => 68,
-        0xffc0 => 69,
-        0xffc1 => 70,
-        0xffc2 => 71,
-        0xffc3 => 72,
-        0xffc4 => 73,
-        0xffc5 => 74,
-        0xffc6 => 75,
-        0xffc7 => 76,
-        0xffc8 => 95,
-        0xffc9 => 96,
-        // Modifiers
-        0xffe1 => 50,
-        0xffe2 => 62, // Shift L/R
-        0xffe3 => 37,
-        0xffe4 => 105, // Control L/R
-        0xffe9 => 64,
-        0xffea => 108, // Alt L/R
-        0xffeb => 133,
-        0xffec => 134, // Super L/R
-        0xffe5 => 66,  // Caps_Lock
-        // Navigation
-        0xff0d => 36,
-        0xff1b => 9,
-        0xff08 => 22,
-        0xff09 => 23,
-        0x20 => 65,
-        0xffff => 119,
-        0xff63 => 118,
-        0xff50 => 110,
-        0xff57 => 115,
-        0xff55 => 112,
-        0xff56 => 117,
-        // Arrows
-        0xff51 => 113,
-        0xff52 => 111,
-        0xff53 => 114,
-        0xff54 => 116,
-        // Symbols (key and shifted variant grouped)
-        0x2d | 0x5f => 20, // minus / underscore
-        0x3d | 0x2b => 21, // equal / plus
-        0x5b | 0x7b => 34, // bracketleft / braceleft
-        0x5d | 0x7d => 35, // bracketright / braceright
-        0x5c | 0x7c => 51, // backslash / bar
-        0x3b | 0x3a => 47, // semicolon / colon
-        0x27 | 0x22 => 48, // apostrophe / quotedbl
-        0x60 | 0x7e => 49, // grave / tilde
-        0x2c | 0x3c => 59, // comma / less
-        0x2e | 0x3e => 60, // period / greater
-        0x2f | 0x3f => 61, // slash / question
-        // Misc
-        0xff13 => 127,
-        0xff14 => 78,
-        0xff61 => 107,
-        0xff7f => 77,
-        _ => {
-            log::debug!("Unknown keysym 0x{:x}, no keycode mapping", keysym);
-            return None;
-        }
-    }
-    .into()
 }
 
 /// Check if an RTP packet contains an H.264 keyframe NAL unit.
@@ -1624,6 +1838,18 @@ fn apply_runtime_settings(
     if new_ki != pipeline.config().keyframe_interval {
         pipeline.set_keyframe_interval(new_ki);
     }
+}
+
+fn push_observer_frame(
+    shared_state: &web::SharedState,
+    comp: &Compositor,
+    pixels: Vec<u8>,
+    width: u32,
+    height: u32,
+    at: Instant,
+) {
+    let scene = comp.observer_scene();
+    shared_state.observer.push(pixels, width, height, scene, at);
 }
 
 /// Answers toolbar hover thumbnails without waking the desktop encoder.

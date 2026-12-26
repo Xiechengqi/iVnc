@@ -171,7 +171,8 @@ pub async fn run_http_server_with_webrtc(
         .route("/proxy/", any(proxy_panel_handler))
         .route("/proxy/{*path}", any(proxy_panel_handler))
         .route("/proxy-ws/{*path}", get(proxy_panel_ws_handler))
-        .route("/terminal/ws", get(terminal_ws_handler));
+        .route("/terminal/ws", get(terminal_ws_handler))
+        .route("/internal/agent", get(crate::agent::worker::handler));
 
     app = app
         .route("/api/console/overview", get(console_overview_handler))
@@ -489,6 +490,7 @@ fn worker_path_allowed(path: &str) -> bool {
             | "/api/render-status"
             | "/api/console/display"
             | "/api/console/clipboard-policy"
+            | "/internal/agent"
     )
 }
 

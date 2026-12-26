@@ -1,0 +1,155 @@
+use crate::compositor::{
+    agent_seat::{ActionResult, AgentAction, LeaseEndReason},
+    observer::{NormalizedRect, ObserverUpdate, Picture, SceneState},
+};
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+
+pub(crate) const WORKER_MESSAGE_LIMIT: usize = 64 * 1024;
+pub(crate) const CLIENT_MESSAGE_LIMIT: usize = 16 * 1024 * 1024;
+const PICTURE_HEADER_LIMIT: usize = 64 * 1024;
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum ClientMessage {
+    Acquire {
+        id: u64,
+    },
+    Renew {
+        id: u64,
+    },
+    Release {
+        id: u64,
+    },
+    Act {
+        id: u64,
+        lease: u64,
+        command: u64,
+        frame: u64,
+        #[serde(default, with = "crate::compositor::observer::uuid_option_serde")]
+        focus: Option<uuid::Uuid>,
+        action: AgentAction,
+    },
+    Fetch {
+        id: u64,
+        max_side: u32,
+        region: Option<NormalizedRect>,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum ServerMessage {
+    AcquireResult {
+        id: u64,
+        lease: Option<u64>,
+    },
+    RenewResult {
+        id: u64,
+    },
+    ReleaseResult {
+        id: u64,
+    },
+    Error {
+        id: u64,
+        error: String,
+    },
+    Result {
+        id: u64,
+        command: u64,
+        result: ActionResult,
+    },
+    Changed {
+        frame: u64,
+        width: u32,
+        height: u32,
+        scene: SceneState,
+        last_change_age_ms: Option<u64>,
+        last_change_small: bool,
+        changed_since_fetch: Option<NormalizedRect>,
+    },
+    Preempted {
+        lease: u64,
+        command: Option<u64>,
+        escape: bool,
+    },
+    StopRequested,
+    LeaseEnded {
+        lease: u64,
+        reason: LeaseEndReason,
+    },
+    Cursor {
+        x: u32,
+        y: u32,
+    },
+    Closed,
+}
+
+impl ServerMessage {
+    pub(crate) fn changed(update: &ObserverUpdate) -> Self {
+        Self::Changed {
+            frame: update.frame,
+            width: update.width,
+            height: update.height,
+            scene: update.scene.clone(),
+            last_change_age_ms: update
+                .last_change_at
+                .map(|at| at.elapsed().as_millis().min(u64::MAX as u128) as u64),
+            last_change_small: update.last_change_small,
+            changed_since_fetch: update.changed_since_fetch,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct PictureHeader {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub id: u64,
+    pub frame: u64,
+    pub width: u32,
+    pub height: u32,
+    pub image_width: u32,
+    pub image_height: u32,
+    pub scene: SceneState,
+}
+
+pub(crate) fn encode_picture(id: u64, picture: &Picture) -> Result<Vec<u8>, String> {
+    let header = PictureHeader {
+        kind: "fetch_result".into(),
+        id,
+        frame: picture.frame,
+        width: picture.width,
+        height: picture.height,
+        image_width: picture.image_width,
+        image_height: picture.image_height,
+        scene: picture.scene.clone(),
+    };
+    let header = serde_json::to_vec(&header).map_err(|e| e.to_string())?;
+    let header_len = u32::try_from(header.len()).map_err(|_| "picture header too large")?;
+    let mut frame = Vec::with_capacity(4 + header.len() + picture.jpeg.len());
+    frame.extend_from_slice(&header_len.to_be_bytes());
+    frame.extend_from_slice(&header);
+    frame.extend_from_slice(&picture.jpeg);
+    Ok(frame)
+}
+
+pub(crate) fn decode_picture(bytes: &[u8]) -> Result<(PictureHeader, Arc<[u8]>), String> {
+    if bytes.len() < 4 {
+        return Err("short picture frame".into());
+    }
+    let header_len = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    if header_len == 0 || header_len > PICTURE_HEADER_LIMIT || header_len + 4 > bytes.len() {
+        return Err("invalid picture header length".into());
+    }
+    let header: PictureHeader = serde_json::from_slice(&bytes[4..4 + header_len])
+        .map_err(|_| "invalid picture header".to_string())?;
+    if header.kind != "fetch_result" {
+        return Err("invalid picture type".into());
+    }
+    Ok((header, Arc::from(&bytes[4 + header_len..])))
+}
+
+pub(crate) fn text<T: Serialize>(message: &T) -> Result<String, String> {
+    serde_json::to_string(message).map_err(|e| e.to_string())
+}

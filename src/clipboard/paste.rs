@@ -1,6 +1,6 @@
 //! A paste is one compositor command, not an unrelated clipboard write and key.
 use super::MAX_CLIPBOARD_BYTES;
-use crate::input::{InputEvent, InputEventData};
+use crate::input::{human::HumanInputSender, InputEvent, InputEventData};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Deserialize;
 use std::{
@@ -173,7 +173,7 @@ struct Transfer {
 pub struct PasteReceiver {
     enabled: bool,
     binary_enabled: bool,
-    input: mpsc::UnboundedSender<InputEventData>,
+    input: HumanInputSender,
     reply: mpsc::UnboundedSender<String>,
     highest_id: u64,
     transfer: Option<Transfer>,
@@ -183,7 +183,7 @@ pub struct PasteReceiver {
 impl PasteReceiver {
     pub fn new(
         enabled: bool,
-        input: mpsc::UnboundedSender<InputEventData>,
+        input: HumanInputSender,
         reply: mpsc::UnboundedSender<String>,
     ) -> Self {
         Self {
@@ -446,7 +446,11 @@ mod tests {
     ) {
         let (tx, rx) = mpsc::unbounded_channel();
         let (reply, replies) = mpsc::unbounded_channel();
-        (PasteReceiver::new(enabled, tx, reply), rx, replies)
+        let input = HumanInputSender::new(
+            tx,
+            Arc::new(crate::input::human::HumanInput::new(Instant::now())),
+        );
+        (PasteReceiver::new(enabled, input, reply), rx, replies)
     }
     fn next_paste(rx: &mut mpsc::UnboundedReceiver<InputEventData>) -> Option<PasteCommand> {
         while let Ok(event) = rx.try_recv() {

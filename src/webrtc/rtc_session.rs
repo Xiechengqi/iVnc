@@ -12,6 +12,7 @@ use super::WebRTCError;
 use crate::clipboard::ClipboardReceiver;
 use crate::config::VideoCodec;
 use crate::file_upload::FileUploadHandler;
+use crate::input::human::HumanInputSender;
 use crate::input::{InputEvent, InputEventData};
 use crate::runtime_settings::RuntimeSettings;
 use crate::web::SharedState;
@@ -601,6 +602,7 @@ pub async fn drive_session(
         warn!("Session {} failed to set TCP_NODELAY: {}", session_id, e);
     }
 
+    let input_tx = HumanInputSender::new(input_tx, shared_state.human_input.clone());
     let last_pong = Arc::new(AtomicU64::new(now_millis()));
     let (paste_reply_tx, mut paste_reply_rx) = mpsc::unbounded_channel();
     let paste = Mutex::new(crate::clipboard::paste::PasteReceiver::new(
@@ -933,7 +935,7 @@ async fn drain_outputs(
 /// Context passed to event handlers so they can dispatch DataChannel messages.
 struct EventContext<'a> {
     uplink_tx: &'a mpsc::Sender<String>,
-    input_tx: &'a mpsc::UnboundedSender<InputEventData>,
+    input_tx: &'a HumanInputSender,
     upload_handler: &'a Arc<Mutex<FileUploadHandler>>,
     clipboard: &'a Arc<Mutex<ClipboardReceiver>>,
     runtime_settings: &'a Arc<RuntimeSettings>,
@@ -1112,6 +1114,7 @@ fn handle_datachannel_data(session: &mut RtcSession, data: ChannelData, ctx: &Ev
         return;
     }
     if text == "kr" {
+        ctx.input_tx.reset_button_mask();
         ctx.shared_state.release_connection_input(&session.id, true);
         return;
     }

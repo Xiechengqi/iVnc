@@ -95,6 +95,15 @@ pub fn fit(width: i32, height: i32, max_w: u32, max_h: u32) -> Option<(u32, u32,
 }
 
 pub fn encode_jpeg(width: u32, height: u32, xrgb: &[u8]) -> Result<Vec<u8>, String> {
+    encode_jpeg_with_quality(width, height, xrgb, 78)
+}
+
+pub fn encode_jpeg_with_quality(
+    width: u32,
+    height: u32,
+    xrgb: &[u8],
+    quality: u8,
+) -> Result<Vec<u8>, String> {
     let pixels = (width as usize) * (height as usize);
     if width == 0 || height == 0 || xrgb.len() != pixels * 4 {
         return Err("unexpected frame size".into());
@@ -104,7 +113,7 @@ pub fn encode_jpeg(width: u32, height: u32, xrgb: &[u8]) -> Result<Vec<u8>, Stri
         rgb.extend_from_slice(&[px[2], px[1], px[0]]);
     }
     let mut out = Vec::new();
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 78)
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality)
         .encode(&rgb, width, height, image::ExtendedColorType::Rgb8)
         .map_err(|e| e.to_string())?;
     Ok(out)

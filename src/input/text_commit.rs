@@ -1,6 +1,6 @@
 //! Optional, connection-local receipts for browser IME commits. Legacy `t,`
 //! input remains supported; new clients use this only when advertised.
-use super::{InputEvent, InputEventData};
+use super::{human::HumanInputSender, InputEvent, InputEventData};
 use serde::Deserialize;
 use std::{
     collections::HashMap,
@@ -59,17 +59,14 @@ enum Request {
 }
 
 pub struct TextCommitReceiver {
-    input: mpsc::UnboundedSender<InputEventData>,
+    input: HumanInputSender,
     reply: mpsc::UnboundedSender<String>,
     highest_id: u64,
     pending: HashMap<u64, TextCommit>,
 }
 
 impl TextCommitReceiver {
-    pub fn new(
-        input: mpsc::UnboundedSender<InputEventData>,
-        reply: mpsc::UnboundedSender<String>,
-    ) -> Self {
+    pub fn new(input: HumanInputSender, reply: mpsc::UnboundedSender<String>) -> Self {
         Self {
             input,
             reply,
@@ -165,6 +162,13 @@ impl Drop for TextCommitReceiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn input_sender(input: mpsc::UnboundedSender<InputEventData>) -> HumanInputSender {
+        HumanInputSender::new(
+            input,
+            Arc::new(crate::input::human::HumanInput::new(Instant::now())),
+        )
+    }
+
     fn status(rx: &mut mpsc::UnboundedReceiver<String>) -> String {
         let value: serde_json::Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
         assert_eq!(value["type"], "text_input_result");
@@ -176,7 +180,7 @@ mod tests {
     fn commits_are_bounded_fenced_cancellable_and_never_replayed() {
         let (input, mut events) = mpsc::unbounded_channel();
         let (reply, mut results) = mpsc::unbounded_channel();
-        let mut receiver = TextCommitReceiver::new(input, reply);
+        let mut receiver = TextCommitReceiver::new(input_sender(input), reply);
         let focus = uuid::Uuid::new_v4();
         let message = format!(
             "ti,{}",
@@ -207,7 +211,7 @@ mod tests {
     fn expiry_and_disconnect_invalidate_queued_input() {
         let (input, mut events) = mpsc::unbounded_channel();
         let (reply, mut results) = mpsc::unbounded_channel();
-        let mut receiver = TextCommitReceiver::new(input, reply);
+        let mut receiver = TextCommitReceiver::new(input_sender(input), reply);
         let message = |id| {
             format!(
                 "ti,{}",
@@ -229,8 +233,8 @@ mod tests {
         let (input, mut events) = mpsc::unbounded_channel();
         let (reply_a, mut results_a) = mpsc::unbounded_channel();
         let (reply_b, mut results_b) = mpsc::unbounded_channel();
-        let mut a = TextCommitReceiver::new(input.clone(), reply_a);
-        let mut b = TextCommitReceiver::new(input, reply_b);
+        let mut a = TextCommitReceiver::new(input_sender(input.clone()), reply_a);
+        let mut b = TextCommitReceiver::new(input_sender(input), reply_b);
         let message = format!(
             "ti,{}",
             serde_json::json!({"type":"commit","id":1,"focus":uuid::Uuid::new_v4().to_string(),"text":"中文"})

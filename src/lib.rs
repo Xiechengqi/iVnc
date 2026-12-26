@@ -2,6 +2,7 @@
 //!
 //! A high-performance WebRTC streaming solution using smithay Wayland compositor and GStreamer.
 
+pub mod agent;
 pub mod apps;
 pub mod audio;
 pub mod capabilities;
