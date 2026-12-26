@@ -2,7 +2,7 @@
 // BROWSERS=chromium narrows local iteration; default covers Chromium and WebKit.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { readFileSync, mkdtempSync, mkdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 const require = createRequire(new URL('../web/ivnc/package.json', import.meta.url));
 const { createServer } = require('vite'), engines = require('playwright'), { WebSocketServer } = require('ws');
 const root = fileURLToPath(new URL('../web/ivnc/', import.meta.url));
+const shots = path.resolve(root,'../../target/live/shots');
 const source = readFileSync(path.join(root, 'ivnc-wr-core.js'), 'utf8');
 const styles = source.slice(source.indexOf('\t.taskbar {'), source.indexOf('\t.web-terminal-modal {'));
 const fixture = `<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -25,10 +26,21 @@ import {createAgentCursorControl,createAgentCursorOverlay} from '/agent-overlay.
 import {setLang} from '/lib/i18n.js?v=1';
 setLang('zh');
 const data={windows:[{id:1,window_key:'w1',managed_app_id:'alpha',managed_app_name:'Chrome',title:'Chrome',focused:true}]};
-const toolbar=createToolbar({element:document.querySelector('#taskbar'),activateWindow:()=>true});
-let streams;
+const remote=[],frameRemote=[],capture=[];
+const toolbar=createToolbar({element:document.querySelector('#taskbar'),activateWindow:(id,key)=>{
+ remote.push('focus-key,'+key);streams.activate(null);return true;
+}});
+let streams,input;
 function render(){toolbar.update(data,streams.tabs(),streams.coversDesktop());panel?.refreshTarget()}
-streams=createAppStreams({viewport:document.querySelector('#desktop'),onChange:()=>{render();window.fixtureCursorControl?.sync()},onEdgeHover:()=>{}});
+streams=createAppStreams({viewport:document.querySelector('#desktop'),onChange:()=>{
+ input?.setViewActive(!streams.coversDesktop());render();window.fixtureCursorControl?.sync();
+},onCaptureTarget:explicit=>capture.push(explicit),imeMode:()=>false,onEdgeHover:()=>{}});
+toolbar.addAppControl(streams.multiAppButton);
+const apps=[{id:'shared',name:'共享应用',kind:'shared',status:'running'},{id:'remote',name:'远程应用',kind:'remote',status:'connected'}];
+function addApp(id){
+ apps.push({id,name:id,kind:'shared',status:'running'});
+ streams.update(apps);render();
+}
 function currentTarget(){
  const active=streams.activeId();
  if(active){
@@ -65,11 +77,12 @@ const panel=createAgentPanel({host:document.querySelector('#taskbar'),client,get
   if(streams.activeId())streams.focusActive();
   else if(data.windows.length&&!streams.coversDesktop())overlayInput.focus({preventScroll:true});
  },
- activateTarget:target=>streams.activate(target?.app||null),onInteraction:()=>{},openSettings:()=>{fixture.settings=(fixture.settings||0)+1}});
+ activateTarget:target=>streams.activate(target?.app||null),followTarget:streams.follow,
+ onInteraction:()=>{},openSettings:()=>{fixture.settings=(fixture.settings||0)+1}});
 toolbar.addTool(panel.button);
-streams.update([{id:'shared',name:'共享应用',kind:'shared',status:'running'},{id:'remote',name:'远程应用',kind:'remote',status:'connected'}]);
+streams.update(apps);
 render();
-const remote=[],input=new Input(overlayInput,message=>{remote.push(message);return true});input.attach();
+input=new Input(overlayInput,message=>{remote.push(message);return true});input.attach();
 input.setDisplayState({protocol:1,revision:1,desktop:{width:1920,height:1080},encoded:{width:1600,height:900}});
 const cursorOverlay=createAgentCursorOverlay({video,inputElement:overlayInput,container:desktop,displayState:()=>input.displayState,hideAfter:260});
 window.fixtureCursorOverlay=cursorOverlay;
@@ -81,16 +94,20 @@ const cursorState=()=>{
  const host=element?.parentElement?.getBoundingClientRect();
  return {hidden:!element||element.hidden,x:(host?.left||0)+matrix.m41,y:(host?.top||0)+matrix.m42};
 };
-window.fixture={toolbar,streams,panel,client,render,data,remote,input,layoutVideo,cursorOverlay,cursorControl,cursorState};
+window.fixture={toolbar,streams,panel,client,render,data,remote,frameRemote,capture,addApp,setLang,input,layoutVideo,cursorOverlay,cursorControl,cursorState};
 </script>`;
 const embedded=`<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
 <style>html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#234}#app,#view{width:100%;height:100%}#view{position:relative;overflow:hidden}#stream,#overlayInput{position:absolute}#overlayInput{opacity:0}</style>
 <div id="app"><div id="view"><video id="stream"></video><input id="overlayInput" readonly></div></div>
 <script type="module">
 import {createAgentCursorOverlay} from '/agent-overlay.js';
-window.keys=parent.frameKeys||(parent.frameKeys=[]);addEventListener('keydown',e=>keys.push(e.key));
-addEventListener('keyup',e=>keys.push('up:'+e.key));
+import {Input} from '/lib/input2.js';
+window.keys=parent.frameKeys||(parent.frameKeys=[]);addEventListener('keydown',e=>keys.push(e.key),true);
+addEventListener('keyup',e=>keys.push('up:'+e.key),true);
 const video=document.querySelector('#stream'),overlayInput=document.querySelector('#overlayInput');
+window.__ivncViewActive=false;
+const input=window.__ivncInput=new Input(overlayInput,message=>{parent.fixture.frameRemote.push(message);return true});
+input.attach();
 Object.defineProperties(video,{videoWidth:{get:()=>1600},videoHeight:{get:()=>900}});
 let cursorMessages=0;
 function layoutVideo(mode='fit',shift=0){
@@ -123,6 +140,8 @@ addEventListener('message',event=>{
   if(!message.hidden)cursorMessages++;
   if(message.hidden)cursor.hide();else cursor.cursor(message);
  }else if(message.type==='setDisplayMode')layoutVideo(message.value);
+ else if(message.type==='ivnc-view-active')input.setViewActive(message.active);
+ else if(message.type==='ivnc-ime-mode'){input.setImeMode(message.enabled,false);input.restoreImeFocus()}
 });
 window.fixtureEmbedded={cursor,cursorState,layoutVideo,cursorMessages:()=>cursorMessages};
 parent.postMessage({type:'ivnc-view-ready',view:location.pathname},location.origin);
@@ -130,6 +149,63 @@ parent.postMessage({type:'ivnc-view-state',state:'connected',view:location.pathn
 </script>`;
 const task=(over={})=>({id:'task-1',revision:1,state:'running',reason:null,detail:'',request:'打开设置',question:'',summary:'',activity:{kind:'model',label:''},steps:[],usage:{input:12,cached_input:3,output:4},elapsed_running:9,last_round:{picture_ready:1,request_sent:2,response_headers:3,first_text:4,first_command_complete:5,first_command_result:6,next_change:7},...over});
 let messages=[];
+async function startDesktop(page){
+ await page.locator('#agent-toggle').click();
+ await page.locator('.agent-input').fill('打开设置');
+ await page.keyboard.press('Enter');
+ await page.locator('.agent-capsule').waitFor();
+ await page.locator('.agent-body').waitFor({state:'hidden'});
+}
+async function moveTask(page,app,revision,over={},type='task'){
+ const target=app?{app,name:app}:{desktop:true};
+ push({type,configured:true,task:task({revision,...over}),target});
+ await page.waitForFunction(n=>fixture.client.state().task?.revision===n,revision);
+}
+async function activeFrame(page,id){
+ await page.waitForFunction(id=>fixture.streams.activeId()===id&&fixture.streams.activeInput()?.inputAttached
+    &&fixture.streams.activeInput()._viewActive,id);
+}
+async function noRemoteInput(page){
+ const {remote,frameRemote,capture}=await page.evaluate(()=>({remote:fixture.remote,frameRemote:fixture.frameRemote,capture:fixture.capture}));
+ assert.deepEqual([...remote,...frameRemote].filter(m=>m!=='kr'),[]);
+ assert(!capture.includes(true));
+}
+async function shot(page,name){
+ if(page.context().browser().browserType().name()!=='chromium')return;
+ mkdirSync(shots,{recursive:true});
+ await page.screenshot({path:path.join(shots,name+'.png'),scale:'css'});
+}
+function record(id,request,over={}){
+ const steps=[
+  {number:1,kind:'apps',text:'apps',result:'ok'},
+  {number:2,kind:'switch',text:'switch "文档"',result:'ok'},
+  {number:3,kind:'click',text:'click "上周的会议记录"',result:'ok'},
+  {number:4,kind:'start',text:'start "编辑器"',result:'ok'},
+  {number:5,kind:'type',text:'type 126 characters',result:'ok'},
+  {number:6,kind:'key',text:'key Ctrl+s',result:'ok'},
+ ];
+ return task({id,state:'done',request,summary:'已将会议记录整理为三项待办，并保存到文档。',target:{app:'editor',name:'编辑器'},
+  started_at:1798250400000+id*300000,ended_at:1798250491000+id*300000,step_count:steps.length,elapsed_running:91,
+  usage:{input:3518,cached_input:1500,output:196},steps,last_round:null,...over});
+}
+function historyRows(){
+ return [
+  record(8,'整理上周的会议记录，提取待办事项并保存到文档'),
+  record(7,'查看下载目录中的最新文件',{state:'stopped',target:{desktop:true}}),
+  record(6,'打开浏览器，查看周末的天气预报',{target:{app:'browser',name:'浏览器'}}),
+  record(5,'把报告中的英文段落翻译成中文'),
+  record(4,'查找上个月的发票',{target:{app:'mail',name:'邮件'}}),
+  record(3,'新建一份工作计划'),
+  record(2,'检查邮件草稿中的错别字',{target:{app:'mail',name:'邮件'}}),
+  record(1,'打开设置',{state:'stopped',target:{desktop:true}}),
+ ];
+}
+async function openHistory(page){
+ if(await page.locator('.toolbar-assist').isVisible())await page.locator('.toolbar-assist').tap();
+ else if(await page.locator('.toolbar-more').isVisible())await page.locator('.toolbar-more').click();
+ await page.locator('#agent-toggle').click();
+ await page.locator('.agent-history-link').click();
+}
 async function checkPanelKeys(page,app){
  for(const key of ['Enter','Escape']){
   if(key==='Escape')await page.locator('#agent-toggle').click();
@@ -146,6 +222,270 @@ async function checkPanelKeys(page,app){
  assert.deepEqual(messages.map(m=>m.type),['start']);
 }
 const cases=[
+['history lists ended tasks, shows shared details, restores scroll and keeps Escape local',async page=>{
+ api.tasks=[task(),...historyRows()];
+ const unsafe=api.tasks[8];
+ unsafe.request='<img src=x onerror=alert(1)>'.repeat(6);
+ unsafe.steps[2].text='click "<b>确认</b>"';
+ await openHistory(page);
+ const rows=page.locator('.agent-history-open'),list=page.locator('.agent-history-list');
+ await rows.first().waitFor();
+ assert.equal(await rows.count(),8);
+ assert(await page.locator('.agent-form').isHidden());
+ assert(await page.evaluate(()=>fixture.panel.interacting()&&document.activeElement.matches('.agent-history-back')));
+ const time=await page.evaluate(ms=>new Date(ms).toLocaleString(),api.tasks[1].started_at);
+ await assertText(page,'.agent-history-row','完成 · 编辑器 · '+time+' · 6 步');
+ await assertText(page,'.agent-history-row','已停止 · 桌面');
+ await shot(page,'history-list');
+ await page.keyboard.press('Tab');
+ assert(await page.evaluate(()=>document.activeElement.matches('.agent-history-action')));
+ await page.keyboard.press('Tab');await page.keyboard.press('Enter');
+ await assertText(page,'.agent-result',api.tasks[1].summary);
+ await assertText(page,'.agent-meta','Token：输入 3518 · 缓存 1500 · 输出 196');
+ await assertText(page,'.agent-result','用时 1 分 31 秒');
+ await assertText(page,'.agent-step-text','启动 编辑器');
+ await page.setViewportSize({width:420,height:740});
+ await shot(page,'history-detail-420');
+ await page.locator('.agent-history-back').click();
+ await list.evaluate(node=>{node.scrollTop=node.scrollHeight});
+ const scroll=await list.evaluate(node=>node.scrollTop);
+ assert(scroll>0);
+ await rows.last().click();
+ await assertText(page,'.agent-result',unsafe.request);
+ await assertText(page,'.agent-step-text','点击 <b>确认</b>');
+ assert.equal(await page.locator('.agent-panel img,.agent-panel b').count(),0);
+ await page.evaluate(()=>{fixture.remote.length=0});
+ for(const selector of ['.agent-history-open','.agent-history-link','#overlayInput']){
+  await page.keyboard.down('Escape');await page.keyboard.down('Escape');await page.keyboard.up('Escape');
+  assert.equal(await page.evaluate(selector=>document.activeElement.matches(selector),selector),true,selector);
+  if(selector==='.agent-history-open')assert.equal(await list.evaluate(node=>node.scrollTop),scroll);
+ }
+ assert.deepEqual(await page.evaluate(()=>fixture.remote.filter(m=>/^k[du],/.test(m))),[]);
+ assert.deepEqual(api.history,['GET /api/agent/tasks','GET /api/agent/tasks/8','GET /api/agent/tasks/1']);
+}],
+['history refreshes after completion, deletes from either view and confirms clearing',async page=>{
+ const shown=record(9,'当前任务');
+ api.tasks=historyRows().slice(0,3);
+ await moveTask(page,null,10,{id:shown.id});
+ await page.locator('.agent-capsule-main').click();
+ await page.locator('.agent-input').fill('下一项任务');
+ await page.locator('.agent-history-link').click();
+ const rows=page.locator('.agent-history-open'),action=page.locator('.agent-history-action');
+ await rows.first().waitFor();
+ api.tasks.unshift(shown);
+ push({type:'task',task:last=shown,target:shown.target});
+ await assertText(page,'.agent-history-open',shown.request);
+ await page.locator('.agent-history-delete').first().click();
+ await page.locator('.agent-capsule').waitFor({state:'hidden'});
+ await rows.first().waitFor();
+ assert.equal(await rows.count(),3);
+ assert(await rows.first().evaluate(n=>n===document.activeElement));
+ await page.keyboard.press('Enter');await assertText(page,'.agent-history-action','删除');
+ await action.click();
+ await rows.first().waitFor();
+ assert.equal(await rows.count(),2);
+ assert(await rows.first().evaluate(n=>n===document.activeElement));
+ await action.click();await assertText(page,'.agent-history-action','确认清空');
+ assert.equal(api.tasks.length,2);
+ await page.mouse.move(600,200);
+ assert.equal(await action.textContent(),'清空');
+ await action.focus();await page.keyboard.press('Enter');await page.keyboard.press('Tab');
+ assert.equal(await action.textContent(),'清空');
+ await action.click();await action.click();
+ await assertText(page,'.agent-history-status','还没有任务记录');
+ assert(await page.evaluate(()=>document.activeElement.matches('.agent-history-back')));
+ await page.keyboard.press('Escape');
+ await assertText(page,'.agent-title','操作：Chrome');
+ assert.equal(await page.locator('.agent-input').inputValue(),'下一项任务');
+ assert(await page.locator('.agent-error').isHidden());
+ assert.deepEqual(api.history.filter(line=>line.startsWith('DELETE')),['DELETE /api/agent/tasks/9','DELETE /api/agent/tasks/8','DELETE /api/agent/tasks']);
+ assert.equal(api.history.filter(line=>line==='GET /api/agent/tasks').length,5);
+}],
+['history handles errors, retry, late answers and an already deleted row',async page=>{
+ api.tasks=historyRows().slice(0,2);
+ await page.route('**/api/agent/tasks',route=>route.fulfill({status:500}),{times:1});
+ await openHistory(page);
+ await assertText(page,'.agent-history-status','无法加载任务记录');
+ await page.locator('.agent-history-retry').click();
+ const rows=page.locator('.agent-history-open');
+ await rows.first().waitFor();
+ await page.evaluate(()=>{
+  const fetch=window.fetch;
+  window.fetch=(url,init)=>{
+   window.fetch=fetch;
+   return new Promise(resolve=>{fixture.late=data=>resolve(Response.json(data))});
+  };
+ });
+ await rows.first().click();
+ await assertText(page,'.agent-history-status','加载中');
+ await page.keyboard.press('Escape');
+ await rows.last().click();await assertText(page,'.agent-result',api.tasks[1].request);
+ await page.evaluate(data=>fixture.late(data),api.tasks[0]);
+ assert((await page.locator('.agent-details').textContent()).includes(api.tasks[1].request));
+ await page.keyboard.press('Escape');await page.keyboard.press('Escape');
+ api.tasks=[record(10,'重新打开时获取列表')];
+ await page.locator('.agent-history-link').click();
+ await assertText(page,'.agent-history-open',api.tasks[0].request);
+ api.tasks=[];
+ await page.locator('.agent-history-delete').first().click();
+ await assertText(page,'.agent-history-status','还没有任务记录');
+}],
+['history fits a 320 px touch screen above the keyboard',async page=>{
+ api.tasks=historyRows();
+ api.tasks[1].request='查看下载目录中的最新文件，按日期归档到对应的项目目录中，再生成一份文件清单。';
+ api.tasks[1].steps[1].result={rejected:'X'.repeat(150)};
+ await openHistory(page);
+ await page.locator('.agent-history-open').first().waitFor();
+ const layout=async()=>page.evaluate(()=>{
+  const body=document.querySelector('.agent-body');
+  return [...body.querySelectorAll('button,.agent-history-row')].filter(n=>n.getClientRects().length).every(n=>n.getBoundingClientRect().height>=40)
+   &&[body,...body.querySelectorAll('.agent-history-list,.agent-details,.agent-steps')].every(n=>n.scrollWidth<=n.clientWidth)
+   &&body.getBoundingClientRect().top>=0&&body.getBoundingClientRect().right<=innerWidth;
+ });
+ assert(await layout());
+ assert(await page.locator('.agent-history-request').nth(1).evaluate(n=>n.offsetHeight<=2*parseFloat(getComputedStyle(n).lineHeight)+1));
+ await shot(page,'history-list-320');
+ await page.evaluate(()=>document.querySelector('#taskbar').style.setProperty('--ivnc-keyboard-inset','280px'));
+ assert(await layout());
+ const box=await page.locator('.agent-body').boundingBox();
+ assert(box.y+box.height<=360);
+ await page.locator('.agent-history-open').nth(1).tap();
+ await page.locator('.agent-details').waitFor();
+ assert(await layout());
+ await page.locator('.agent-history-back').tap();await page.locator('.agent-history-back').tap();
+ assert(await page.evaluate(()=>document.activeElement.matches('.agent-history-link')));
+}],
+['application activity and restarted tasks use readable text and keep open questions',async page=>{
+ await moveTask(page,null,10,{activity:{kind:'app',label:'switch "My Editor"'}});
+ await assertText(page,'.agent-capsule-activity','正在切换到 My Editor');
+ await moveTask(page,null,11,{activity:{kind:'app',label:'start "文档"'}});
+ await assertText(page,'.agent-capsule-activity','正在启动 文档');
+ await moveTask(page,null,12,{activity:{kind:'app',label:'apps'}});
+ await assertText(page,'.agent-capsule-activity','正在查看应用列表');
+ await moveTask(page,null,13,{activity:{kind:'something_new'}});
+ await assertText(page,'.agent-capsule-activity','任务正在运行');
+ await moveTask(page,null,14,{state:'paused',reason:'something_new'});
+ await assertText(page,'.agent-capsule-activity','任务已暂停');
+ const paused={state:'paused',reason:'restarted',steps:[
+  {number:1,kind:'switch',text:'switch "文档"',result:{rejected:'target_not_running'}},
+  {number:2,kind:'start',text:'start "My Editor"',result:{rejected:'Unknown application.'}},
+  {number:3,kind:'apps',text:'apps',result:'interrupted'},
+ ]};
+ await moveTask(page,null,15,paused);
+ await page.locator('.agent-capsule-main').click();
+ await assertText(page,'.agent-result','iVnc 重启过，点“继续”接着做');
+ await assertText(page,'.agent-step-text','切换到 文档');
+ await assertText(page,'.agent-step-result','应用未运行');
+ await assertText(page,'.agent-step-result','Unknown application.');
+ await assertText(page,'.agent-step-result','已中断');
+ assert(await page.locator('.agent-question').isHidden());
+ await moveTask(page,null,16,{...paused,question:'保存到哪儿？'});
+ await assertText(page,'.agent-question','保存到哪儿？');
+ await assertText(page,'.agent-title','回答');
+ assert.match(await page.locator('.agent-input').getAttribute('placeholder'),/回答/);
+ await page.evaluate(()=>fixture.setLang('en'));
+ await assertText(page,'.agent-result','iVnc restarted');
+ await assertText(page,'.agent-title','Answer');
+ await assertText(page,'.agent-step-text','Start My Editor');
+ await assertText(page,'.agent-step-text','View the application list');
+ await page.locator('.agent-input').fill('Documents');await page.keyboard.press('Enter');
+ assert.equal((await waitMessage('say')).text,'Documents');
+}],
+['a null task removes the capsule, cursor and errors but keeps the draft',async page=>{
+ await moveTask(page,null,10);
+ await page.locator('.agent-capsule-main').click();
+ await page.locator('.agent-input').fill('保留草稿');
+ push({type:'cursor',target:{desktop:true},x:.5,y:.5,kind:'click'});
+ await page.locator('.agent-cursor-ring.click').waitFor();
+ push({type:'task',task:null,target:null});
+ await page.locator('.agent-capsule').waitFor({state:'hidden'});
+ assert(await page.evaluate(()=>fixture.cursorState().hidden));
+ await assertText(page,'.agent-title','操作：Chrome');
+ assert(await page.locator('.agent-details').isHidden());
+ assert(await page.locator('.agent-error').isHidden());
+ assert.equal(await page.locator('.agent-input').inputValue(),'保留草稿');
+}],
+['follow a local task from desktop to app and between apps without input or stealing focus',async page=>{
+ await startDesktop(page);
+ await page.evaluate(()=>{fixture.addApp('editor');fixture.remote.length=fixture.capture.length=0});
+ await moveTask(page,'shared',10);
+ await activeFrame(page,'shared');
+ await page.waitForFunction(()=>document.activeElement.matches('.app-stream.active iframe'));
+ await noRemoteInput(page);
+ push({type:'cursor',target:{app:'shared'},x:.3,y:.4,kind:'moving'});
+ await page.waitForFunction(()=>!document.querySelector('.app-stream.active iframe').contentWindow.fixtureEmbedded.cursorState().hidden);
+ await page.locator('.agent-capsule-main').click();
+ await page.keyboard.type('draft');
+ await page.evaluate(()=>{fixture.remote.length=fixture.frameRemote.length=0});
+ await moveTask(page,'editor',11,{},'snapshot');
+ await activeFrame(page,'editor');
+ await page.waitForFunction(()=>document.querySelector('.app-stream:not(.active) iframe').contentWindow.fixtureEmbedded.cursorState().hidden);
+ push({type:'cursor',target:{app:'editor'},x:.5,y:.6,kind:'moving'});
+ await page.waitForFunction(()=>!document.querySelector('.app-stream.active iframe').contentWindow.fixtureEmbedded.cursorState().hidden);
+ assert(await page.locator('.agent-input').evaluate(node=>document.activeElement===node));
+ await page.keyboard.type(' kept');
+ assert.equal(await page.locator('.agent-input').inputValue(),'draft kept');
+ await noRemoteInput(page);
+}],
+['follow a late tab only while the same view and task still apply',async page=>{
+ await startDesktop(page);
+ await moveTask(page,'late',10);
+ assert.equal(await page.evaluate(()=>fixture.streams.activeId()),null);
+ await page.evaluate(()=>fixture.addApp('late'));
+ await activeFrame(page,'late');
+ await moveTask(page,'other',11);
+ await page.evaluate(()=>{fixture.streams.activate('shared');fixture.streams.activate('late');fixture.addApp('other')});
+ assert.equal(await page.evaluate(()=>fixture.streams.activeId()),'late');
+ await moveTask(page,'shared',12);
+ assert.equal(await page.evaluate(()=>fixture.streams.activeId()),'late');
+ await page.locator('.agent-capsule-action',{hasText:'查看'}).click();
+ await activeFrame(page,'shared');
+ await moveTask(page,'old',13);
+ await moveTask(page,'new',14);
+ await page.evaluate(()=>{fixture.addApp('old');fixture.addApp('new')});
+ assert.equal(await page.evaluate(()=>fixture.streams.activeId()),'shared');
+ await page.evaluate(()=>fixture.streams.activate('new'));
+ await moveTask(page,'done',15);
+ await moveTask(page,'done',16,{state:'done'});
+ await page.evaluate(()=>fixture.addApp('done'));
+ assert.equal(await page.evaluate(()=>fixture.streams.activeId()),'new');
+}],
+['follow requires a successful instruction here and is forgotten on reload',async page=>{
+ await moveTask(page,null,10);
+ await moveTask(page,'shared',11);
+ assert.equal(await page.evaluate(()=>fixture.streams.activeId()),null);
+ await moveTask(page,null,12,{state:'paused',reason:'user'});
+ await page.locator('.agent-capsule-action',{hasText:'继续'}).click();
+ await page.waitForFunction(()=>fixture.client.state().task.revision===3);
+ await moveTask(page,'shared',13);
+ await activeFrame(page,'shared');
+ await page.evaluate(()=>fixture.streams.activate(null));
+ await page.reload();
+ await page.locator('.agent-capsule').waitFor();
+ await moveTask(page,'shared',14);
+ assert.equal(await page.evaluate(()=>fixture.streams.activeId()),null);
+ await moveTask(page,null,15);
+ await page.locator('.agent-capsule-main').click();
+ await page.locator('.agent-input').fill('继续操作');
+ await page.keyboard.press('Enter');
+ await page.waitForFunction(()=>fixture.client.state().task.revision===2);
+ await moveTask(page,'shared',16);
+ await activeFrame(page,'shared');
+}],
+['follow leaves a multi-app view and an empty desktop alone',async page=>{
+ await startDesktop(page);
+ await page.evaluate(()=>{fixture.data.windows=[];fixture.render()});
+ await moveTask(page,'shared',10);
+ assert.equal(await page.evaluate(()=>fixture.streams.activeId()),null);
+ await moveTask(page,null,11);
+ await page.evaluate(()=>{fixture.data.windows=[{id:1,focused:true}];fixture.addApp('editor');fixture.streams.multiAppButton.click()});
+ await page.locator('.multi-app-row select').first().selectOption('shared');
+ await page.locator('.multi-app-row select').last().selectOption('editor');
+ await page.locator('.multi-app-actions .primary').click();
+ await moveTask(page,'shared',12);
+ assert(await page.evaluate(()=>fixture.streams.isPreviewing()));
+ await page.locator('.agent-capsule-action',{hasText:'查看'}).waitFor();
+}],
 ['input panel starts a desktop task, collapses and caps width',async page=>{
  await page.locator('#agent-toggle').click();
  await assertText(page,'.agent-title','操作：Chrome');
@@ -487,11 +827,23 @@ const cases=[
 ];
 // The settings page talks to this server, because a routed reply cannot be streamed.
 let api;
-const resetApi=()=>{api={config:{api:'chat',base_url:'https://models.example/v1',model:'vision-model',proxy:'',effort:'',coordinates:'normalized',max_side:1280,mode:'balanced',instructions:'',max_steps:100,max_minutes:30,key_set:true,configured:true},puts:[],tests:[],waiting:[]}};
+const resetApi=()=>{api={config:{api:'chat',base_url:'https://models.example/v1',model:'vision-model',proxy:'',effort:'',coordinates:'normalized',max_side:1280,mode:'balanced',instructions:'',max_steps:100,max_minutes:30,key_set:true,configured:true},puts:[],tests:[],waiting:[],tasks:[],history:[]}};
 async function serveApi(req,res){
  let raw=''; for await(const chunk of req)raw+=chunk;
  const send=(status,body)=>{res.statusCode=status;res.setHeader('Content-Type','application/json');res.end(JSON.stringify(body))};
  if(api.missing){res.statusCode=404;return res.end('Not found')}
+ if(req.url.startsWith('/api/agent/tasks')){
+  const id=Number(req.url.split('/')[4]);
+  const item=api.tasks.find(row=>row.id===id);
+  api.history.push(req.method+' '+req.url);
+  if(id&&!item)return send(404,{code:'task_not_found'});
+  if(req.method==='DELETE'){
+   api.tasks=api.tasks.filter(row=>!row.ended_at||(id&&row.id!==id));
+   if(last?.ended_at&&(!id||last.id===id))push({type:'task',task:last=null,target:null});
+   return send(200,{ok:true});
+  }
+  return send(200,id?item:{tasks:api.tasks.map(({steps,...row})=>row)});
+ }
  if(req.url==='/api/agent/test'){
   const stream={res,body:JSON.parse(raw),closed:new Promise(resolve=>res.on('close',resolve))};
   res.setHeader('Content-Type','application/x-ndjson'); res.flushHeaders();
@@ -548,7 +900,7 @@ await test('agent UI browser behaviour',async t=>{
     push=message=>ws.send(JSON.stringify(message)); ws.on('error',()=>{}); ws.on('message',raw=>{
      const incoming=JSON.parse(raw); messages.push(incoming);
      const reply=(ok,extra={})=>ws.send(JSON.stringify({type:'reply',id:incoming.id,ok,...extra}));
-     if(incoming.type==='start'){reply(true);ws.send(JSON.stringify({type:'task',task:last=task({request:incoming.text}),target:{desktop:true}}))}
+     if(incoming.type==='start'){reply(true);ws.send(JSON.stringify({type:'task',task:last=task({request:incoming.text}),target:incoming.target}))}
      else if(incoming.type==='say'){
       if(mode==='ended')reply(false,{code:'task_ended',message:'Task ended'});
       else{reply(true);ws.send(JSON.stringify({type:'task',task:task({revision:2}),target:{desktop:true}}))}
@@ -566,9 +918,13 @@ await test('agent UI browser behaviour',async t=>{
    const browser=await engines[name].launch({headless:true,...(name==='chromium'&&process.env.CHROME_BIN?{executablePath:process.env.CHROME_BIN}:{})});
    try{for(const [title,run] of cases)await t.test(title,async()=>{
     mode=title.includes('late task_ended')?'ended':title.includes('snapshot')?'finished':title.includes('unconfigured')?'unconfigured':'normal'; messages=[]; last=null; resetApi();
-    const context=await browser.newContext({viewport:{width:1280,height:800},deviceScaleFactor:2,locale:'zh-CN'}); const page=await context.newPage(),errors=[];
+    const phone=title.includes('320 px');
+    const context=await browser.newContext({viewport:phone?{width:320,height:640}:{width:1280,height:800},hasTouch:phone,isMobile:phone,deviceScaleFactor:2,locale:'zh-CN'}); const page=await context.newPage(),errors=[];
     page.on('pageerror',error=>errors.push(error.message));
-    await page.route('**/api/**',route=>route.fulfill({json:{url:'/app-view/shared/'}}));
+    await page.route('**/api/apps/*/view',route=>{
+     const id=new URL(route.request().url()).pathname.split('/')[3];
+     return route.fulfill({json:{url:'/app-view/'+id+'/'}})
+    });
     try{
      await page.goto(`${base}/__agent-test`); await page.waitForFunction(()=>!!window.fixture&&!!fixture.client.state().connected);
      await run(page); assert.deepEqual(errors,[]);

@@ -1,12 +1,16 @@
 // Input panel and task capsule of AI operation. All remote/model text is
 // assigned with textContent; markup below is fixed UI chrome only.
 import agentStyles from './agent.css?inline';
+import { createAgentHistory } from './agent-history.js';
 import { getLang, onLangChange } from './lib/i18n.js?v=1';
 
 const STRINGS = {
     zh: {
         pair: (name, value) => `${name}：${value}`,
         tool: 'AI 操作', settings: '设置', send: '发送', sending: '发送中…', close: '关闭',
+        history: '历史', taskDetails: '任务详情', back: '返回', delete: '删除', clear: '清空', confirmClear: '确认清空',
+        done: '完成', stopped: '已停止', loading: '加载中…', emptyHistory: '还没有任务记录',
+        loadFailed: '无法加载任务记录', deleteFailed: '删除失败', retry: '重试',
         pause: '暂停', resume: '继续', stop: '停止', view: '查看', desktop: '桌面',
         operate: name => `操作：${name}`, addInstruction: '补充指令：', answer: '回答：',
         inputPlaceholder: '输入要 AI 完成的操作…', sayPlaceholder: '输入补充指令或更正…', answerPlaceholder: '输入回答，发送后任务继续…',
@@ -23,7 +27,10 @@ const STRINGS = {
         no_task: '当前没有任务', text_invalid: '指令需为 1–8000 个字符', invalid_message: '控制消息无效', disconnected: '连接未建立',
         pause_takeover: '你接手了操作', pause_user: '已手动暂停', pause_disconnected: '所有页面断开', pause_question: '需要你的回答',
         pause_limit: '达到任务上限，继续会追加一份额度', pause_stuck: '操作连续没有进展', pause_error: '任务出错',
+        pause_restarted: 'iVnc 重启过，点“继续”接着做',
         act_acquire: '正在取得控制权', act_fetch: '正在读取画面', act_model: '正在等待模型', act_wait: '正在等待', act_settle: '正在等待画面稳定',
+        act_switch: name => `正在切换到 ${name}`, act_start: name => `正在启动 ${name}`, act_apps: () => '正在查看应用列表',
+        cmd_switch: name => `切换到 ${name}`, cmd_start: name => `启动 ${name}`, cmd_apps: '查看应用列表',
         cmd_click: label => label ? `点击 ${label}` : '点击', cmd_move: label => label ? `移动光标到 ${label}` : '移动光标',
         cmd_drag: label => label ? `拖动 ${label}` : '拖动', cmd_scroll: label => label ? `滚动 ${label}` : '滚动',
         cmd_type: '输入文字', cmd_key: '按键', cmd_wait: '等待', cmd_look: '查看画面', cmd_zoom: '放大查看', cmd_note: '记录',
@@ -37,6 +44,9 @@ const STRINGS = {
     en: {
         pair: (name, value) => `${name}: ${value}`,
         tool: 'AI operation', settings: 'Settings', send: 'Send', sending: 'Sending…', close: 'Close',
+        history: 'History', taskDetails: 'Task details', back: 'Back', delete: 'Delete', clear: 'Clear', confirmClear: 'Confirm clear',
+        done: 'Done', stopped: 'Stopped', loading: 'Loading…', emptyHistory: 'No task history yet',
+        loadFailed: 'Could not load task history', deleteFailed: 'Could not delete task history', retry: 'Retry',
         pause: 'Pause', resume: 'Resume', stop: 'Stop', view: 'View', desktop: 'Desktop',
         operate: name => `Operate: ${name}`, addInstruction: 'Add instructions:', answer: 'Answer:',
         inputPlaceholder: 'Describe what AI should do…', sayPlaceholder: 'Add instructions or a correction…', answerPlaceholder: 'Enter an answer; sending continues the task…',
@@ -53,7 +63,10 @@ const STRINGS = {
         no_task: 'There is no task', text_invalid: 'Instructions must be 1–8000 characters', invalid_message: 'Invalid control message', disconnected: 'Not connected',
         pause_takeover: 'You took over', pause_user: 'Paused manually', pause_disconnected: 'All pages disconnected', pause_question: 'Your answer is needed',
         pause_limit: 'A task limit was reached; resuming adds one more allowance', pause_stuck: 'The task is making no progress', pause_error: 'Task error',
+        pause_restarted: 'iVnc restarted. Select Resume to continue.',
         act_acquire: 'Taking control', act_fetch: 'Reading the screen', act_model: 'Waiting for the model', act_wait: 'Waiting', act_settle: 'Waiting for the screen to settle',
+        act_switch: name => `Switching to ${name}`, act_start: name => `Starting ${name}`, act_apps: () => 'Viewing the application list',
+        cmd_switch: name => `Switch to ${name}`, cmd_start: name => `Start ${name}`, cmd_apps: 'View the application list',
         cmd_click: label => label ? `Click ${label}` : 'Click', cmd_move: label => label ? `Move to ${label}` : 'Move pointer',
         cmd_drag: label => label ? `Drag ${label}` : 'Drag', cmd_scroll: label => label ? `Scroll ${label}` : 'Scroll',
         cmd_type: 'Type text', cmd_key: 'Press keys', cmd_wait: 'Wait', cmd_look: 'Look at the screen', cmd_zoom: 'Zoom in', cmd_note: 'Note',
@@ -104,11 +117,18 @@ function commandText(kind, text) {
 function activityText(activity) {
     if (!activity) return tr('taskRunning');
     if (activity.kind === 'command') return commandText('', activity.label || '');
-    return tr(`act_${activity.kind}`) || tr('taskRunning');
+    if (activity.kind === 'app') {
+        const label = activity.label || '';
+        const command = label.split(/\s+/, 1)[0];
+        const describe = tr(`act_${command}`);
+        if (typeof describe === 'function') return describe(quotedLabel(label));
+    }
+    const text = tr(`act_${activity.kind}`);
+    return typeof text === 'string' ? text : tr('taskRunning');
 }
 
 function pauseText(task) {
-    const text = tr(`pause_${task.reason}`) || tr('pause_error');
+    const text = tr(`pause_${task.reason}`) || tr('taskPaused');
     return task.reason === 'error' && task.detail ? tr('pair')(text, task.detail) : text;
 }
 
@@ -132,7 +152,7 @@ function resultText(result) {
     const [kind, detail] = resultParts(result);
     if (kind === 'preempted') return tr('result_preempted')(!!detail?.partial);
     if (kind === 'rejected') {
-        const translated = detail && STRINGS[getLang()][`reject_${detail}`];
+        const translated = tr(`reject_${detail}`) || (detail?.startsWith('target_') && tr(detail));
         return detail ? tr('pair')(tr('result_rejected'), translated || detail) : tr('result_rejected');
     }
     return tr(`result_${kind}`) || kind;
@@ -156,10 +176,9 @@ function timingText(timing) {
     return present.map(([field, key]) => `${tr(key)} ${(timing[field] - base).toFixed(1)} s`).join(' · ');
 }
 
-// The server keeps the last result; a closed one must not return on reload. Task
-// numbers restart with the server, the exact running time tells them apart.
+// Task ids persist across restarts, so a dismissed result stays closed on reload.
 const CLOSED_KEY = 'ivnc_agent_closed_result';
-const resultKey = task => `${task.id}:${task.elapsed_running}`;
+const resultKey = task => String(task.id);
 function readClosed() {
     try { return localStorage.getItem(CLOSED_KEY); } catch (_) { return null; }
 }
@@ -175,6 +194,7 @@ export function createAgentPanel({
     getTarget,
     focusApplication = () => {},
     activateTarget = () => {},
+    followTarget = () => {},
     openSettings = () => {},
     onInteraction = () => {},
 }) {
@@ -228,10 +248,13 @@ export function createAgentPanel({
     titleRow.className = 'agent-title-row';
     const title = document.createElement('div');
     title.className = 'agent-title';
+    const historyButton = document.createElement('button');
+    historyButton.type = 'button';
+    historyButton.className = 'agent-small-button agent-history-link';
     const settingsButton = document.createElement('button');
     settingsButton.type = 'button';
     settingsButton.className = 'agent-settings-link';
-    titleRow.append(title, settingsButton);
+    titleRow.append(title, historyButton, settingsButton);
     const problem = document.createElement('div');
     problem.className = 'agent-problem';
     const question = document.createElement('div');
@@ -274,7 +297,16 @@ export function createAgentPanel({
     const liveRegion = document.createElement('div');
     liveRegion.className = 'agent-live';
     liveRegion.setAttribute('aria-live', 'polite');
-    body.append(titleRow, problem, question, form, error, details);
+    const compose = document.createElement('div');
+    compose.append(titleRow, problem, question, form, error);
+    const history = createAgentHistory({
+        tr, ended, renderDetails,
+        onExit() {
+            render();
+            historyButton.focus({ preventScroll: true });
+        },
+    });
+    body.append(compose, history.element, details);
     // Outside the body: it has to speak while only the capsule is shown.
     root.append(capsule, body, liveRegion);
 
@@ -284,6 +316,8 @@ export function createAgentPanel({
     let connected = false;
     let task = null;
     let target = null;
+    let instructedId = null;
+    let started = null;
     let dismissed = false;
     let sending = false;
     let heldKey = '';
@@ -324,7 +358,10 @@ export function createAgentPanel({
         if (destroyed) return;
         const changed = expanded !== value;
         const restore = !value && (focus || (changed && root.contains(document.activeElement)));
-        if (!value) sendError = '';
+        if (!value) {
+            sendError = '';
+            if (history.active()) history.close();
+        }
         expanded = value;
         if (changed) onInteraction(value);
         render();
@@ -337,8 +374,11 @@ export function createAgentPanel({
 
     async function control(action) {
         sendError = '';
-        try { await client[action](); }
-        catch (errorValue) {
+        const id = task?.id;
+        try {
+            await client[action]();
+            if (action === 'resume' && task?.id === id) instructedId = id;
+        } catch (errorValue) {
             // Task ended meanwhile: the capsule already shows its result.
             if (errorValue?.code === 'task_ended') return;
             sendError = errorText(errorValue);
@@ -352,6 +392,7 @@ export function createAgentPanel({
         if (!text.trim()) return;
         sendError = '';
         const continuing = live(task);
+        const id = task?.id;
         let key = '';
         let name = '';
         if (!continuing) {
@@ -367,8 +408,15 @@ export function createAgentPanel({
         sending = true;
         render();
         try {
-            if (continuing) await client.say(text);
-            else await client.start(text, targetInfo().target);
+            if (continuing) {
+                await client.say(text);
+                if (task?.id === id) instructedId = id;
+            } else {
+                await client.start(text, targetInfo().target);
+                // The reply has no task id and can arrive on either side of the first view.
+                if (task?.id === id) started = { text, key };
+                else if (task?.request === text) instructedId = task.id;
+            }
             input.value = '';
             rememberTarget(key, name);
             // Disabling the submit button can leave focus on the body.
@@ -411,10 +459,13 @@ export function createAgentPanel({
         viewButton.textContent = tr('view');
     }
 
-    function renderDetails() {
-        const show = expanded && !!task && !dismissed;
-        details.hidden = !show;
-        if (!show) return;
+    function renderDetails(task) {
+        details.hidden = !task;
+        if (!task) return;
+        if (history.active()) {
+            details.tabIndex = 0;
+            details.scrollTop = 0;
+        } else details.removeAttribute('tabindex');
         let outcome = '';
         if (task.state === 'paused') outcome = pauseText(task);
         else if (ended(task)) outcome = `${task.summary || tr(task.state === 'done' ? 'taskDone' : 'taskStopped')} · ${tr('elapsed')(durationText(task.elapsed_running))}`;
@@ -472,10 +523,14 @@ export function createAgentPanel({
         body.hidden = !expanded;
         renderCapsule(info);
         if (!expanded) return;
+        compose.hidden = history.active();
+        body.classList.toggle('show-history', history.active());
+        if (history.active()) return;
 
         const continuing = live(task);
-        const questioning = task?.state === 'paused' && task.reason === 'question';
+        const questioning = task?.state === 'paused' && (task.reason === 'question' || !!task.question);
         title.textContent = continuing ? tr(questioning ? 'answer' : 'addInstruction') : tr('operate')(info.name || tr('desktop'));
+        historyButton.textContent = tr('history');
         settingsButton.textContent = tr('settings');
         problem.hidden = continuing || validTarget(info);
         problem.textContent = problem.hidden ? '' : tr(info.reason || 'target_invalid');
@@ -488,7 +543,7 @@ export function createAgentPanel({
         sendButton.disabled = sending || !connected || (!continuing && !validTarget(info));
         error.hidden = !sendError;
         error.textContent = sendError;
-        renderDetails();
+        renderDetails(dismissed ? null : task);
     }
 
     function announce() {
@@ -504,11 +559,22 @@ export function createAgentPanel({
 
     function acceptState(value) {
         const previousId = task?.id;
+        const wasEnded = ended(task);
+        let previousKey = taskKey();
         configured = !!value.configured;
         connected = !!value.connected;
         task = value.task || null;
         target = value.target || null;
         if (task?.id !== previousId) {
+            instructedId = null;
+            if (started && task?.request === started.text) {
+                instructedId = task.id;
+                previousKey = started.key;
+            }
+            started = null;
+            if (!task) {
+                sendError = announced = liveRegion.textContent = '';
+            }
             dismissed = ended(task) && readClosed() === resultKey(task);
             renderedStepsKey = '';
             const key = taskKey();
@@ -517,6 +583,13 @@ export function createAgentPanel({
                 if (info.key === key && info.name) rememberTarget(key, info.name);
             }
         }
+        if (task?.id !== previousId || taskKey() !== previousKey || ended(task)) {
+            const stillViewing = () => targetInfo().key === previousKey;
+            const follow = live(task) && task.id === instructedId && target?.app && taskKey() !== previousKey
+                && previousKey && !document.hidden && stillViewing();
+            followTarget(follow ? target.app : null, stillViewing);
+        }
+        if (ended(task) && (!wasEnded || task.id !== previousId)) history.refresh();
         render();
         announce();
     }
@@ -556,6 +629,10 @@ export function createAgentPanel({
         event.stopPropagation();
         openSettings();
     });
+    historyButton.addEventListener('click', () => {
+        history.open();
+        render();
+    });
     form.addEventListener('submit', event => {
         event.preventDefault();
         submit(true);
@@ -569,15 +646,35 @@ export function createAgentPanel({
         }
         if (event.isComposing || event.keyCode === 229) return;
         if (!expanded && event.target !== closeButton) return;
+        if (expanded && root.contains(event.target) && event.key === 'Escape') {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            heldKey = event.key;
+            if (history.active()) history.back();
+            else setExpanded(false);
+            return;
+        }
+        if (history.active() && root.contains(event.target) && event.key === 'Tab') {
+            event.preventDefault();
+            const controls = [...root.querySelectorAll('button:enabled, [tabindex="0"]')].filter(node => node.getClientRects().length);
+            const index = controls.indexOf(event.target);
+            controls[(index + (event.shiftKey ? -1 : 1) + controls.length) % controls.length]?.focus();
+            return;
+        }
         if (event.target === input) {
-            if (event.key === 'Escape' || (event.key === 'Enter' && !event.shiftKey)) heldKey = event.key;
-        } else if ([button, capsuleMain, closeButton, sendButton].includes(event.target)
+            if (event.key === 'Enter' && !event.shiftKey) heldKey = event.key;
+        } else if ((event.target === button || root.contains(event.target))
             && (event.key === 'Enter' || event.key === ' ')) heldKey = event.key;
     }
     function releaseKey(event) {
         if (event.key !== heldKey) return;
         heldKey = '';
-        if (!expanded && (document.activeElement === button || document.activeElement === document.body)) {
+        if (event.key === 'Escape') {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+        }
+        if (!expanded && (document.activeElement === button || document.activeElement === document.body
+            || body.contains(document.activeElement))) {
             event.preventDefault();
             event.stopImmediatePropagation();
             focusApplication();
@@ -591,9 +688,6 @@ export function createAgentPanel({
         if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
             event.preventDefault();
             submit();
-        } else if (event.key === 'Escape' && !event.isComposing && event.keyCode !== 229) {
-            event.preventDefault();
-            setExpanded(false);
         }
     });
     root.addEventListener('pointerdown', event => event.stopPropagation());
@@ -608,6 +702,7 @@ export function createAgentPanel({
         button.dataset.toolLabel = tr('tool');
         button.setAttribute('aria-label', tr('tool'));
         root.setAttribute('aria-label', tr('tool'));
+        history.translate();
         render();
     });
     button.title = tr('tool');
@@ -625,6 +720,7 @@ export function createAgentPanel({
             window.removeEventListener('keydown', trackKey, true);
             window.removeEventListener('keyup', releaseKey, true);
             window.removeEventListener('blur', clearKey);
+            history.close();
             offState();
             untranslate();
             client.destroy();

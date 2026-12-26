@@ -111,6 +111,7 @@
     border-radius: 10px;
     background: rgba(25, 33, 44, .96);
     backdrop-filter: blur(8px);
+    overflow-wrap: anywhere;
 }
 
 .agent-title-row {
@@ -129,12 +130,64 @@
     text-overflow: ellipsis;
 }
 
-.agent-settings-link {
+.agent-settings-link,
+.agent-small-button {
     flex: 0 0 auto;
     padding: 2px 8px;
     font-size: 12px;
     text-decoration: none;
 }
+
+.agent-body.show-history {
+    display: flex;
+    flex-direction: column;
+}
+
+.agent-history:not([hidden]) { display: contents; }
+.agent-history .agent-title-row { flex: none; }
+.agent-history-status { padding: 12px 0; text-align: center; }
+.agent-history-retry { margin-left: 8px; }
+
+.agent-history-list {
+    max-height: 400px;
+    margin: 0;
+    padding: 0;
+    overflow: auto;
+    overscroll-behavior: contain;
+    list-style: none;
+}
+
+.agent-history-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    border-top: 1px solid rgba(126, 151, 178, .3);
+}
+
+.agent-history-open {
+    flex: 1 1 auto;
+    min-width: 0;
+    padding: 8px 4px;
+    border: 0;
+    border-radius: 5px;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    overflow-wrap: anywhere;
+}
+
+.agent-history-request {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow: hidden;
+}
+
+.agent-history-open .agent-meta { display: block; margin: 4px 0 0; }
+.agent-history-count { white-space: nowrap; }
+.show-history .agent-details { margin-top: 0; overflow: auto; overscroll-behavior: contain; }
+.show-history .agent-steps { max-height: none; }
 
 .agent-problem,
 .agent-error {
@@ -243,7 +296,7 @@
 .agent-step:last-child { border-bottom: 0; }
 .agent-step-number { color: #7f93a8; }
 .agent-step-text { min-width: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
-.agent-step-result { color: #aab9c9; text-align: right; }
+.agent-step-result { max-width: 12em; color: #aab9c9; text-align: right; }
 .agent-step-result.bad { color: #ffc9c9; }
 
 .agent-live {
@@ -262,6 +315,9 @@
 }
 
 @media (hover: none), (pointer: coarse), (max-width: 700px) {
+    /* Keep the floating toolbar shortcut behind the history rows. */
+    .taskbar:has(.agent-history:not([hidden])) { z-index: 1202; }
+
     .agent-panel {
         right: 8px;
         left: 8px;
@@ -269,6 +325,8 @@
     }
 
     .agent-input { min-height: 52px; }
+    .agent-panel button { min-height: 40px; }
+    .agent-step-result { max-width: 9em; }
 }
 
 @media (prefers-reduced-motion: reduce) {

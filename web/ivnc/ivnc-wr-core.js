@@ -3533,6 +3533,7 @@ export default function webrtc() {
 						if (!appStreams || !target) return;
 						appStreams.activate(target.app || null, { explicit: true });
 					},
+					followTarget: (id, stillViewing) => appStreams?.follow(id, stillViewing),
 					openSettings: () => consoleController.openSection('agent'),
 					onInteraction: active => {
 						if (active) taskbarVisibility?.show();

@@ -167,6 +167,8 @@ export function createAgentCursorControl({ client, overlay, streams = () => null
     const offMessage = client.onMessage(message => {
         if (message.type !== 'cursor') return;
         const target = message.target;
+        // Cursor events can precede the rate-limited task view for a switch.
+        if (cursorTarget && targetKey(cursorTarget) !== targetKey(target)) hideTarget(cursorTarget);
         if (target?.desktop === true) {
             cursorTarget = target;
             overlay?.cursor(message);

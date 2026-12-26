@@ -98,7 +98,7 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 	const inPreview = s => slot(s.id) >= 0 && canPreview(s);
 	// A toolbar hover preview: visible and muted, never interactive.
 	const peeking = s => s.peeking > 0 && (s.unlocked || canPreview(s));
-	const wantsView = s => s.unlocked || ((inPreview(s) || peeking(s)) && !document.hidden);
+	const wantsView = s => s.id === activeId || s.unlocked || ((inPreview(s) || peeking(s)) && !document.hidden);
 
 	function tile(parent) {
 		const wrap = document.createElement('div');
@@ -204,8 +204,8 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 		sendImeMode(s);
 		post(s, { type: 'ivnc-virtual-keyboard-state', active: virtualKeyboardActive });
 		// unlocked: the user has activated this tab, so audio may play.
-		if (s.unlocked) post(s, { type: 'ivnc-unmute' });
-		if (s.id === activeId && s.state !== 'ended') focusFrame(s);
+		if (s.unlocked && !s.followed) post(s, { type: 'ivnc-unmute' });
+		if (s.id === activeId && s.state !== 'ended') focusFrame(s, s.followed);
 	}
 
 	function syncPresentation(s, force = false) {
@@ -218,8 +218,8 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 			// still be waiting for a frame or a manual play gesture.
 			active: single && s.state !== 'ended',
 			visible: single || ((preview || peeking(s)) && ready(s) && !document.hidden && !s.withdrawn),
-			preview: !s.unlocked || preview,
-			muted: previews.length > 0,
+			preview: (!single && !s.unlocked) || preview,
+			muted: previews.length > 0 || (single && !s.unlocked),
 		};
 		const key = JSON.stringify(state);
 		if (!force && s.presentation === key) return;
@@ -234,10 +234,11 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 		post(s, state);
 	}
 
-    function focusFrame(s) {
+    function focusFrame(s, following = false) {
         if (document.hidden || !document.hasFocus() || multiApp.isEditing() || document.querySelector('.toolbar-app-menu:not([hidden])')
             || document.documentElement.hasAttribute('data-ivnc-modal-blocked')) return;
         const target = document.activeElement;
+        if (following && target && !target.matches('body, html, #overlayInput, .ivnc-text-input, .app-streams iframe')) return;
         if (target?.closest?.('.web-terminal-modal, .clipboard-assist, .pwd-overlay, .update-overlay, .toolbar-rename, .agent-panel')) return;
         s.frame?.contentWindow?.focus();
     }
@@ -390,7 +391,7 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 		} catch (_) {}
 	}
 
-	function activate(id, { keepPending = false, restoring = false, explicit = false } = {}) {
+	function activate(id, { keepPending = false, restoring = false, explicit = false, following = false } = {}) {
 		if (disposed) return;
 		if (!restoring) restoreSelect = null;
 		if (!keepPending && pendingSelect?.id !== id) pendingSelect = null;
@@ -398,20 +399,22 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 		if (!next && !activeId && !previews.length) return;
 		previews = [];
 		activeId = next ? next.id : null;
-		if (next) next.unlocked = true;
+		if (next) {
+			next.followed = following;
+			if (!following) next.unlocked = true;
+		}
 		onCaptureTarget(explicit);
 		updatePresentation();
 		if (next) {
 			sendDisplayMode(next);
 			sendImeMode(next);
-			// Activation follows a user gesture, so the view may play audio.
 			if (next.state === null || next.state === 'ended') {
 				next.withdrawn = false;
 				next.delay = 0;
 				open(next);
 			}
-			post(next, { type: 'ivnc-unmute' });
-			focusFrame(next);
+			if (!following) post(next, { type: 'ivnc-unmute' });
+			focusFrame(next, following);
 		} else leaveFrameFocus();
 		persistActive(activeId);
 		refresh();
@@ -430,11 +433,23 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 	function selectPending() {
 		const intent = pendingSelect;
 		if (!intent || intent.phase === 'restarting') return;
-		if (Date.now() > intent.until) { pendingSelect = null; return; }
+		const following = !!intent.stillViewing;
+		if (Date.now() > intent.until || (following && (document.hidden || !intent.stillViewing()))) {
+			pendingSelect = null;
+			return;
+		}
 		const s = streams.get(intent.id);
 		if (!s) return;
 		if (intent.phase !== 'reconnecting' || s.state === 'connected') pendingSelect = null;
-		if (s.id !== activeId) activate(s.id, { keepPending: true });
+		if (following && (s.app.kind !== 'shared' || s.withdrawn)) return;
+		if (s.id !== activeId) activate(s.id, { keepPending: true, following });
+	}
+
+	function follow(id, stillViewing) {
+		if (pendingSelect?.stillViewing) pendingSelect = null;
+		if (!id || pendingSelect || previews.length || disposed) return;
+		pendingSelect = { id, stillViewing, until: Date.now() + STARTED_SELECT_MS };
+		selectPending();
 	}
 
 	function beginRestart(s) {
@@ -580,7 +595,10 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 		}
 	};
 	window.addEventListener('message', receiveMessage);
-	const visibilityChanged = () => updatePresentation();
+	const visibilityChanged = () => {
+		if (document.hidden && pendingSelect?.stillViewing) pendingSelect = null;
+		updatePresentation();
+	};
 	document.addEventListener('visibilitychange', visibilityChanged);
 	const untranslate = onLangChange(paint);
 
@@ -599,7 +617,7 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 		if (!s?.frame) return null;
 		const single = s.id === activeId;
 		const visible = single || (inPreview(s) && ready(s) && !document.hidden && !s.withdrawn);
-		if (!visible || s.frame.hidden) return false;
+		if (!message.hidden && (!visible || s.frame.hidden)) return false;
 		post(s, { type: 'ivnc-agent-cursor', ...message });
 		return true;
 	}
@@ -623,6 +641,7 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 		update,
 		tabs,
 		activate: id => activate(id, { explicit: true }),
+		follow,
 		layout,
 		syncDisplayMode() {
 			if (!disposed) for (const s of streams.values()) sendDisplayMode(s);
