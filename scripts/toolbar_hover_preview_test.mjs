@@ -182,8 +182,11 @@ const cases = [
         api.missing = true;
         await hover(page, 'beta'); await shown(page);
         await popup(page).locator('.toolbar-hover-preview-status').filter({ hasText: '窗口已关闭' }).waitFor();
-        await page.evaluate(() => { fixture.data.windows.splice(1, 1); fixture.render(); });
-        await gone(page);
+        // The next tab slides under the resting mouse and soon opens its own preview.
+        assert(await page.evaluate(() => {
+            fixture.data.windows.splice(1, 1); fixture.render();
+            return document.querySelector('.toolbar-hover-preview').hidden;
+        }));
     }],
     ['the switch is on by default and turning it off stops hover previews immediately', async page => {
         assert.equal(await page.evaluate(() => localStorage.getItem('ivnc.toolbar-hover-preview.v1')), null);
