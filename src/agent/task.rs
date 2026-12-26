@@ -612,6 +612,9 @@ const SWITCHING_NOTICE: &str = "You switched again without doing anything else. 
 const NO_COMMAND_LIMIT: usize = 3;
 /// Rounds in a row that may alternate before the task pauses.
 const BACK_AND_FORTH_LIMIT: usize = 8;
+/// Ineffective actions in a row before every round says so, and before the task pauses.
+const INEFFECTIVE_WARNING: usize = 4;
+const INEFFECTIVE_LIMIT: usize = 12;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Repetition {
@@ -622,6 +625,8 @@ struct Repetition {
     recent: Vec<CommandSignature>,
     /// Rounds in a row that continued such a pattern.
     alternating: usize,
+    /// Actions in a row, of any kind, that changed nothing on the screen.
+    ineffective: usize,
 }
 
 struct UsageDrain {
@@ -2772,6 +2777,28 @@ impl TaskMachine {
             return;
         }
 
+        if self.repetition.ineffective >= INEFFECTIVE_LIMIT {
+            self.repetition.ineffective = 0;
+            self.pause(
+                PauseReason::Stuck,
+                format!("{INEFFECTIVE_LIMIT} actions in a row changed nothing on the screen"),
+                now,
+                effects,
+            );
+            return;
+        }
+        if self.repetition.ineffective >= INEFFECTIVE_WARNING {
+            let hint = if self.apps_enabled {
+                "What you need may be in another application: use apps, then switch."
+            } else {
+                "Use a completely different way."
+            };
+            notices.push(format!(
+                "Your last {} actions changed nothing on the screen. Do not try variations of them. {hint}",
+                self.repetition.ineffective
+            ));
+        }
+
         if self.repetition.alternating >= BACK_AND_FORTH_LIMIT {
             self.repetition.recent.clear();
             self.repetition.alternating = 0;
@@ -2941,8 +2968,10 @@ impl TaskMachine {
                 self.repetition.signature = None;
                 self.repetition.count = 0;
                 self.repetition.warned = false;
+                self.repetition.ineffective = 0;
                 continue;
             }
+            self.repetition.ineffective += 1;
             let signature =
                 CommandSignature::new(&record.command, self.settings.coordinate_space, picture);
             let same = self
@@ -4797,6 +4826,33 @@ mod tests {
         h.result(5, ActionResult::Ok);
         h.tick(400);
         assert!(!request_text(&h.start_round(6, 6)).contains(BACK_AND_FORTH_NOTICE));
+    }
+
+    #[test]
+    fn different_actions_without_effect_are_pointed_out_then_pause() {
+        for change_at in [None, Some(6)] {
+            let mut h = Harness::apps();
+            h.start_task();
+            for turn in 1..=12u64 {
+                if turn > 1 {
+                    let text = request_text(&h.start_round(turn, turn));
+                    let since = change_at.filter(|at| turn > *at).unwrap_or(0);
+                    let ineffective = turn - 1 - since;
+                    assert_eq!(text.contains("use apps, then switch"), ineffective >= 4);
+                }
+                let x = 100 + 60 * turn;
+                h.text(turn, &format!("click {x} 100 \"tab\"\n"));
+                h.text_done(turn, false);
+                if change_at == Some(turn) {
+                    h.change(100 + turn, h.now, false, 0.1);
+                }
+                h.result(turn, ActionResult::Ok);
+                h.tick(400);
+            }
+            let stuck = (h.machine.state == TaskState::Paused).then_some(PauseReason::Stuck);
+            assert_eq!(h.machine.reason, stuck);
+            assert_eq!(stuck.is_some(), change_at.is_none());
+        }
     }
 
     fn alternate(h: &mut Harness, turn: u64, command: u64) {
