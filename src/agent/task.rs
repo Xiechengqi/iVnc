@@ -10,7 +10,7 @@ use crate::compositor::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     time::{Duration, Instant},
 };
 
@@ -204,6 +204,14 @@ struct Continuation {
     no_valid_rounds: usize,
     repetition: Repetition,
     done_check_used: bool,
+    #[serde(default)]
+    cleanup: Option<AppCleanup>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct AppCleanup {
+    pub original: Target,
+    pub started: BTreeMap<String, String>,
 }
 
 impl TaskRecord {
@@ -297,6 +305,19 @@ pub enum Input {
         epoch: u64,
         result: Result<String, String>,
     },
+    AppStarted {
+        id: String,
+        generation: String,
+    },
+    Closed {
+        epoch: u64,
+        result: Result<String, String>,
+    },
+    AppsChecked {
+        turn: u64,
+        text: Option<String>,
+        remaining: Vec<String>,
+    },
     Retargeted {
         epoch: u64,
         result: Result<Option<Retarget>, String>,
@@ -329,6 +350,14 @@ pub enum Input {
 pub enum Effect {
     List {
         epoch: u64,
+    },
+    Close {
+        epoch: u64,
+        name: String,
+    },
+    CheckApps {
+        turn: u64,
+        text: Option<String>,
     },
     Retarget {
         epoch: u64,
@@ -569,7 +598,8 @@ struct Round {
     ignore_rest: bool,
     batch_notice: Option<String>,
     zoom_next: Option<NormalizedRect>,
-    done_check_pending: bool,
+    checking_apps: bool,
+    done_check_pending: Option<Vec<String>>,
     say_pending: bool,
     say_texts: Vec<String>,
     next_sequence: u64,
@@ -619,6 +649,8 @@ impl Round {
                     record.command,
                     Command::Apps | Command::Switch { .. } | Command::Start { .. }
                 ) && record.outcome != CommandOutcome::Skipped
+                    || matches!(record.command, Command::Close { .. })
+                        && matches!(record.outcome, CommandOutcome::Rejected(_))
             })
             .then_some(IdleRound::Apps)
     }
@@ -680,6 +712,7 @@ pub struct TaskMachine {
     id: u64,
     pub(super) target: Target,
     apps_enabled: bool,
+    pub(super) cleanup: AppCleanup,
     initial_apps: Option<String>,
     target_notice: Option<String>,
     missing: bool,
@@ -762,6 +795,10 @@ impl TaskMachine {
         );
         Self {
             id,
+            cleanup: AppCleanup {
+                original: target.clone(),
+                started: BTreeMap::new(),
+            },
             target,
             apps_enabled: initial_apps.is_some(),
             initial_apps,
@@ -869,6 +906,9 @@ impl TaskMachine {
         task.no_valid_rounds = saved.no_valid_rounds;
         task.repetition = saved.repetition;
         task.done_check_used = saved.done_check_used;
+        if let Some(cleanup) = saved.cleanup {
+            task.cleanup = cleanup;
+        }
         Some(task)
     }
 
@@ -891,6 +931,7 @@ impl TaskMachine {
                 no_valid_rounds: self.no_valid_rounds,
                 repetition: self.repetition.clone(),
                 done_check_used: self.done_check_used,
+                cleanup: Some(self.cleanup.clone()),
             }
         });
         TaskRecord {
@@ -1075,11 +1116,36 @@ impl TaskMachine {
                     self.app_result(result.map(CommandOutcome::Listed), None, now, effects);
                 }
             }
-            Input::Retargeted { epoch, result } => {
+            Input::AppStarted { id, generation } => {
+                self.cleanup.started.insert(id, generation);
+                self.save = true;
+            }
+            Input::Closed { epoch, result } => {
+                if matches!(self.pending_app(epoch, now), Some(Command::Close { .. })) {
+                    let outcome = result.map(|id| {
+                        self.cleanup.started.remove(&id);
+                        CommandOutcome::Ok
+                    });
+                    self.app_result(outcome, None, now, effects);
+                }
+            }
+            Input::AppsChecked {
+                turn,
+                text,
+                remaining,
+            } => {
                 if self
-                    .pending_app(epoch, now)
-                    .is_some_and(|app| !matches!(app, Command::Apps))
+                    .round
+                    .as_ref()
+                    .is_some_and(|r| r.turn == turn && r.checking_apps)
                 {
+                    self.check_done(text, remaining, now, effects);
+                }
+            }
+            Input::Retargeted { epoch, result } => {
+                if self.pending_app(epoch, now).is_some_and(|app| {
+                    matches!(app, Command::Start { .. } | Command::Switch { .. })
+                }) {
                     match result {
                         Ok(target) => self.app_result(Ok(CommandOutcome::Ok), target, now, effects),
                         Err(error) => self.app_result(Err(error), None, now, effects),
@@ -1579,7 +1645,8 @@ impl TaskMachine {
             ignore_rest: false,
             batch_notice: None,
             zoom_next: None,
-            done_check_pending: false,
+            checking_apps: false,
+            done_check_pending: None,
             say_pending: false,
             say_texts: Vec::new(),
             next_sequence: 1,
@@ -1941,7 +2008,7 @@ impl TaskMachine {
         };
         let app_command = matches!(
             line,
-            Command::Apps | Command::Switch { .. } | Command::Start { .. }
+            Command::Apps | Command::Switch { .. } | Command::Start { .. } | Command::Close { .. }
         );
         if app_command && !self.apps_enabled {
             round.invalid.push(ContextInvalidLine {
@@ -1984,7 +2051,10 @@ impl TaskMachine {
                 round.items.push_back(QueuedItem::Look);
                 round.ignore_rest = true;
             }
-            Command::Apps | Command::Switch { .. } | Command::Start { .. } => {
+            Command::Apps
+            | Command::Switch { .. }
+            | Command::Start { .. }
+            | Command::Close { .. } => {
                 round.text_done = true;
                 round.items.push_back(QueuedItem::App(QueuedInput {
                     sequence,
@@ -2268,6 +2338,9 @@ impl TaskMachine {
             if self.phase != Phase::Round || self.state != TaskState::Running {
                 return;
             }
+            if self.round.as_ref().is_some_and(|r| r.checking_apps) {
+                return;
+            }
             if let Some(app) = self.round.as_ref().and_then(|round| round.app.as_ref()) {
                 if now < app.started_at + APP_TIMEOUT {
                     return;
@@ -2349,6 +2422,7 @@ impl TaskMachine {
             }
             let ready = self.round.as_ref().is_some_and(|round| {
                 round.text_over()
+                    && !round.checking_apps
                     && round.active.is_none()
                     && round.app.is_none()
                     && round.wait.is_none()
@@ -2450,6 +2524,10 @@ impl TaskMachine {
                 let epoch = self.run_epoch;
                 effects.push(match &input.command {
                     Command::Apps => Effect::List { epoch },
+                    Command::Close { name } => Effect::Close {
+                        epoch,
+                        name: name.clone(),
+                    },
                     Command::Switch { name } | Command::Start { name } => Effect::Retarget {
                         epoch,
                         name: name.clone(),
@@ -2500,29 +2578,47 @@ impl TaskMachine {
                 self.pause(PauseReason::Question, text, now, effects);
             }
             QueuedItem::Done { text } => {
-                let accept = self
-                    .round
-                    .as_ref()
-                    .is_some_and(|round| round.input_started == 0 || self.done_check_used);
                 if let Some(round) = self.round.as_mut() {
                     round
                         .assistant_lines
                         .push(Command::Done { text: text.clone() }.source());
-                    if !accept {
-                        round.done_check_pending = true;
+                    if !self.done_check_used && !self.cleanup.started.is_empty() {
+                        round.checking_apps = true;
+                        effects.push(Effect::CheckApps {
+                            turn: round.turn,
+                            text,
+                        });
+                        return;
                     }
                 }
-                if accept {
-                    self.finish_done(text, now, effects);
-                } else {
-                    self.done_check_used = true;
-                }
+                self.check_done(text, Vec::new(), now, effects);
             }
         }
     }
 
+    fn check_done(
+        &mut self,
+        text: Option<String>,
+        remaining: Vec<String>,
+        now: Instant,
+        effects: &mut Vec<Effect>,
+    ) {
+        let Some(round) = self.round.as_mut() else {
+            return;
+        };
+        round.checking_apps = false;
+        if self.done_check_used || (round.input_started == 0 && remaining.is_empty()) {
+            self.finish_done(text, now, effects);
+        } else {
+            round.done_check_pending = Some(remaining);
+            self.done_check_used = true;
+        }
+    }
+
     pub(super) fn waiting_for_app(&self) -> bool {
-        self.round.as_ref().is_some_and(|round| round.app.is_some())
+        self.round
+            .as_ref()
+            .is_some_and(|round| round.app.is_some() || round.checking_apps)
     }
 
     fn pending_app(&self, epoch: u64, now: Instant) -> Option<&Command> {
@@ -2592,7 +2688,9 @@ impl TaskMachine {
             self.repetition = Repetition::default();
             self.no_valid_rounds = 0;
             self.engine_failures = 0;
-            self.done_check_used = false;
+            if self.cleanup.started.is_empty() {
+                self.done_check_used = false;
+            }
         }
         self.note_command_step(&command, &outcome, now, effects);
         if self.switches >= BACK_AND_FORTH_LIMIT {
@@ -2880,6 +2978,7 @@ impl TaskMachine {
                     Command::Apps
                         | Command::Switch { .. }
                         | Command::Start { .. }
+                        | Command::Close { .. }
                         | Command::Draw(_)
                 ) && record.outcome != CommandOutcome::Skipped
             })
@@ -3023,11 +3122,14 @@ impl TaskMachine {
         }
         self.engine_failures = 0;
 
-        if round.done_check_pending {
-            notices.push(
-                "Check the result in this new picture. If the task is complete, reply with done; otherwise continue."
-                    .into(),
-            );
+        if let Some(remaining) = round.done_check_pending {
+            if !remaining.is_empty() {
+                notices.push(format!(
+                    "Applications you started that are still running: {}.",
+                    remaining.join(", ")
+                ));
+            }
+            notices.push("Check the result in this new picture. If safe, close temporary items you opened. Keep requested results. If complete, reply with done.".into());
         }
         let mut seed = self.fresh_seed(notices);
         seed.zoom = round.zoom_next;
@@ -3477,6 +3579,7 @@ fn command_kind(command: &Command) -> &'static str {
         Command::Apps => "apps",
         Command::Switch { .. } => "switch",
         Command::Start { .. } => "start",
+        Command::Close { .. } => "close",
         Command::Zoom { .. } => "zoom",
         Command::Draw(_) => "draw",
         Command::Note { .. } => "note",
@@ -4386,7 +4489,7 @@ mod tests {
         let mut plain = Harness::new(TaskSettings::default());
         assert!(!request(&plain.start_task()).instructions.contains("apps"));
         assert_eq!(
-            act_commands(&plain.text(1, "apps\nswitch Mail\nstart Editor\nkey a\n")),
+            act_commands(&plain.text(1, "apps\nswitch Mail\nstart Editor\nclose Editor\nkey a\n")),
             [1]
         );
 
@@ -4395,6 +4498,7 @@ mod tests {
         assert!(request_text(&first).contains("* \"Mail\" running"));
         let instructions = &request(&first).instructions;
         assert!(instructions.contains("apps lists"));
+        assert!(instructions.contains("close \"name or id\""));
         assert!(!instructions.contains("Mail"));
         let effects = h.text(1, "click 100 200\napps\nstart Editor\nnote \"later\"\n");
         assert_eq!(act_commands(&effects), [1]);
@@ -5114,6 +5218,63 @@ mod tests {
         let effects = h.text(2, "click 100 100 \"still there\"\n");
         assert_eq!(act_commands(&effects), vec![1]);
     }
+    #[test]
+    fn read_only_done_needs_no_extra_picture_even_if_a_launch_is_gone() {
+        for launched in [false, true] {
+            let mut h = Harness::apps();
+            h.start_task();
+            if launched {
+                h.input(Input::AppStarted {
+                    id: "edit".into(),
+                    generation: "old".into(),
+                });
+            }
+            let effects = h.text(1, "done \"read\"\n");
+            if launched {
+                assert!(matches!(effects[0], Effect::CheckApps { turn: 1, .. }));
+                h.input(Input::AppsChecked {
+                    turn: 1,
+                    text: Some("read".into()),
+                    remaining: vec![],
+                });
+            }
+            assert_eq!(h.machine.state, TaskState::Done);
+            assert_eq!(h.machine.next_turn - 1, 1);
+        }
+    }
+
+    #[test]
+    fn app_cleanup_uses_the_same_single_check_as_unseen_input() {
+        for launched in [false, true] {
+            let mut h = Harness::apps();
+            h.start_task();
+            if launched {
+                h.input(Input::AppStarted {
+                    id: "edit".into(),
+                    generation: "new".into(),
+                });
+            }
+            h.text(1, "key enter\ndone\n");
+            h.result(1, ActionResult::Ok);
+            let effects = h.tick(120);
+            if launched {
+                assert!(matches!(effects[0], Effect::CheckApps { turn: 1, .. }));
+                h.input(Input::AppsChecked {
+                    turn: 1,
+                    text: None,
+                    remaining: vec!["Editor (edit)".into()],
+                });
+            }
+            h.tick(280);
+            let text = request_text(&h.start_round(2, 2));
+            assert!(text.contains("close temporary items you opened"));
+            assert_eq!(text.contains("Editor (edit)"), launched);
+            h.text(2, "done \"verified\"\n");
+            assert_eq!(h.machine.state, TaskState::Done);
+            assert_eq!(h.machine.next_turn - 1, 2);
+        }
+    }
+
     #[test]
     fn done_after_unseen_input_is_checked_once_then_accepted() {
         let mut h = Harness::new(TaskSettings::default());

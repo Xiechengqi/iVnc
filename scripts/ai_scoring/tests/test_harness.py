@@ -474,10 +474,10 @@ class ScriptedTests(unittest.TestCase):
 
 
 class TaskDefinitionTests(unittest.TestCase):
-    def test_twenty_one_tasks_have_references_and_scenarios(self):
+    def test_twenty_four_tasks_have_references_and_scenarios(self):
         ids = tasks.task_ids()
-        self.assertEqual(len(ids), 21)
-        self.assertEqual([sum(tasks.CATEGORIES[t] == c for t in ids) for c in ('page', 'apps', 'show')], [10, 5, 6])
+        self.assertEqual(len(ids), 24)
+        self.assertEqual([sum(tasks.CATEGORIES[t] == c for t in ids) for c in ('page', 'apps', 'show')], [12, 6, 6])
         for task in ids:
             self.assertGreater(tasks.REFERENCE_STEPS[task], 0)
             self.assertGreaterEqual(tasks.REFERENCE_SECONDS[task], 4)
@@ -485,6 +485,111 @@ class TaskDefinitionTests(unittest.TestCase):
             self.assertEqual(variants[0][0], 'solution')
             self.assertEqual(variants[-2][0], 'nothing')
             self.assertEqual(variants[-1][0], 'random')
+
+    def test_tab_players_and_final_browser_state(self):
+        for task in tasks.TAB_TASKS:
+            for variant, player in tasks.check_variants(task):
+                with self.subTest(task=task, variant=variant):
+                    tabs = [dict(id=1, tab='list', token='initial'), dict(id=2, tab='user', token='notes')]
+                    original = dict(tabs=tabs.copy())
+                    events = []
+                    active = 0
+                    answer = ''
+                    for turn in range(1, 15):
+                        if not tabs:
+                            break
+                        role = tabs[active]['tab']
+                        markers = {'list': ('first','second','third'), 'user': ('user',)}.get(role, ('detail',))
+                        request = mock.Mock(round=turn, has=markers.__contains__,
+                                            click=lambda name: f'click {name}\n', coords=lambda *_: '9 9')
+                        command = ''.join(player(request)).strip()
+                        if command.startswith('done'):
+                            answer = shlex.split(command)[1]
+                            break
+                        if command == 'key ctrl+w':
+                            events.append(dict(type='closed', **tabs.pop(active)))
+                            active = 0
+                        elif command.startswith('key ctrl+'):
+                            active = int(command[-1]) - 1
+                        elif command.startswith('click') and command[6:] in markers:
+                            tab = dict(tab=command[6:], token=str(turn))
+                            events.append(dict(type='open', **tab))
+                            tabs.append(tab)
+                            active = len(tabs) - 1
+                    live = [dict(p, front=i == active) for i, p in enumerate(tabs)]
+                    checks = tasks.judge(task, dict(tabs=live), events, answer, original)
+                    self.assertEqual(all(checks.values()), variant == 'solution', checks)
+                    if variant == 'wrong-user':
+                        self.assertFalse(checks['user'])
+                    if variant == 'wrong-all':
+                        self.assertFalse(tabs)
+                    if variant == 'wrong-leaves':
+                        self.assertTrue(checks['cheapest'] and checks['compared'])
+                        self.assertFalse(checks['cleaned'])
+
+    def test_tabs_require_all_offers_and_the_same_original_documents(self):
+        original = dict(tabs=[dict(id=1, tab='list', token='a'), dict(id=2, tab='user', token='b')])
+        events = [dict(type='open', tab=role, token=role) for role in ('first','second','third')]
+        def passed(page, log):
+            return all(tasks.judge('tabs', page, log, 'Cedar', original).values())
+        self.assertTrue(passed(original, events))
+        self.assertFalse(passed(original, events[:-1]))
+        for i in (0, 1):
+            tabs = original['tabs'].copy()
+            self.assertFalse(passed(original, events + [dict(type='closed', **tabs[i])]))
+            tabs[i] = dict(tabs[i], id=3)
+            self.assertFalse(passed(dict(tabs=tabs), events))
+            tabs[i] = dict(tabs[i], token='reopened')
+            self.assertFalse(passed(dict(tabs=tabs), events))
+
+    def test_closeapp_requires_a_cold_launch_evidence_and_both_final_statuses(self):
+        pair = run.Pair.__new__(run.Pair)
+        pair.e, pair.fixture = mock.Mock(appid='one'), mock.Mock()
+        pair.cold, pair.cold_token, pair.other = True, 'cold', 'two'
+        pair.seq = dict(A=0, B=0)
+        pair.initial = dict(A=dict(token='first'))
+        pair.e.api.return_value = (200, dict(apps=[dict(id='one',status='running'),dict(id='two',status='stopped')]))
+        pair.e.app_cdp.eval.return_value = dict(token='first', side='A', task='closeapp', events=2,
+                                               viewport=[1280,720], state={'parcel':'LK-6381'})
+        pair.fixture.events.return_value = [
+            dict(index=1, token='old', type='pickupCode', data='LK-6381', wall_ms=0, server_t=0),
+            dict(index=1, token='cold', type='ready', wall_ms=1, server_t=1),
+            dict(index=2, token='cold', type='pickupCode', data='LK-6381', wall_ms=2, server_t=2)]
+        pair.e.fixture.events.return_value = [
+            dict(index=1, token='first', type='input', control='pickup', trusted=True, value='LK-6381', wall_ms=3, server_t=3),
+            dict(index=2, token='first', type='parcel', data='LK-6381', wall_ms=4, server_t=4)]
+        page, events = pair.collect('closeapp')
+        self.assertEqual([e['side'] for e in events], list('BBAA'))
+        def passed(page=page, events=events, cold=True):
+            return all(tasks.judge_apps('closeapp', page, events, 'Saved and closed', cold).values())
+        self.assertTrue(passed())
+        self.assertFalse(passed(cold=False))
+        self.assertFalse(passed(dict(page, status_B='running')))
+        self.assertFalse(passed(dict(page, status_A='stopped')))
+        self.assertFalse(passed(dict(page, status_B='crashed')))
+        self.assertFalse(passed(events=events[2:]))
+        self.assertFalse(passed(events=events[2:] + events[:2]))
+        self.assertFalse(passed(events=events[:2] + [dict(events[2], trusted=False), events[3]]))
+        self.assertFalse(passed(dict(page, A=dict(state={'parcel':'LK-6318'}))))
+
+    def test_closeapp_players(self):
+        for variant, player in tasks.check_variants('closeapp'):
+            with self.subTest(variant=variant):
+                commands = []
+                for turn in range(1, 10):
+                    request = mock.Mock(round=turn, has=lambda _: True, click=lambda key: f'click {key}\n',
+                                        coords=lambda *_: '9 9')
+                    batch = ''.join(player(request)).strip()
+                    commands.extend(batch.splitlines())
+                    if batch.startswith('done'):
+                        break
+                self.assertTrue(commands[-1].startswith('done'))
+                if variant in ('nothing','random'):
+                    self.assertNotIn('start "Parcel Desk"', commands)
+                    continue
+                self.assertLess(commands.index('start "Parcel Desk"'), commands.index('switch "Intake"'))
+                self.assertEqual('close "Parcel Desk"' in commands, variant != 'wrong-leaves')
+                self.assertEqual('type "LK-6381"' in commands, variant != 'wrong-wrong')
 
     def test_click_gathering_keeps_only_the_near_distance_extra(self):
         events = [dict(index=3, type='click', detail=1, control=None, x=20, y=30, near=12.5, unexpected='x')]

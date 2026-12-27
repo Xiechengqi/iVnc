@@ -242,6 +242,7 @@ key Enter
 | `look` | 本批到此为止，看结果再决定 |
 | `zoom X1 Y1 X2 Y2` | 下一轮附上该区域原始分辨率的图片 |
 | `apps`、`switch "名称或 ID"`、`start "名称或 ID"` | 列出、切换、启动本机应用 |
+| `close "名称或 ID"` | 停止本任务启动且未重启过的应用。须先切换到别处，不能关闭发起任务的应用 |
 | `draw circle X Y R "文字"` | 画圆，半径按横向坐标计 |
 | `draw box X1 Y1 X2 Y2 "文字"`、`draw arrow X1 Y1 X2 Y2 "文字"` | 画方框；画箭头，指向第二个点 |
 | `draw text X Y "文字"`、`draw clear` | 在一点放文字；清除全部标注 |

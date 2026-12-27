@@ -434,7 +434,7 @@ def commands(text):
                 continue
             yield verb, coords
         elif (verb == "done" or (verb in ("look", "apps", "clear") and not rest)
-              or (verb in ("switch", "start", "ask", "note") and rest)
+              or (verb in ("switch", "start", "close", "ask", "note") and rest)
               or (verb == "key" and len(rest.split()) == 1)
               or (verb == "wait" and rest.isdecimal())
               or (verb == "type" and len(rest) > 2 and rest.startswith('"') and rest.endswith('"'))):

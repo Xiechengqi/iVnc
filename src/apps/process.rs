@@ -301,7 +301,17 @@ impl ProcessManager {
     }
 
     pub fn stop(&self, app_id: &str) -> Result<(), ApiError> {
+        self.stop_if(app_id, || Ok(()))
+    }
+
+    pub(super) fn stop_if(
+        &self,
+        app_id: &str,
+        validate: impl FnOnce() -> Result<(), ApiError>,
+    ) -> Result<(), ApiError> {
         let _operation = self.operations.lock().unwrap();
+        // The watchdog must not replace the process between validation and stop.
+        validate()?;
         // Mark as user-stopped so watchdog won't restart it
         self.stopped_by_user
             .lock()
@@ -374,6 +384,18 @@ impl ProcessManager {
     pub fn pid(&self, app_id: &str) -> Option<u32> {
         let procs = self.processes.lock().unwrap();
         procs.get(app_id).map(|r| r.pid)
+    }
+
+    pub(crate) fn worker_generation(&self, id: &str, launched: Option<u32>) -> Option<String> {
+        let endpoint = crate::remote::worker::endpoint_in(&self.runtimes, id).ok()?;
+        let mut processes = self.processes.lock().unwrap();
+        let running = processes.get_mut(id)?;
+        (running.worker
+            && running.pid == endpoint.supervisor
+            && launched.is_none_or(|pid| pid == running.pid)
+            && !endpoint.generation.is_empty()
+            && matches!(running.child.try_wait(), Ok(None)))
+        .then_some(endpoint.generation)
     }
 
     pub fn failure(&self, app_id: &str) -> Option<ApiError> {
@@ -728,7 +750,7 @@ mod tests {
             let endpoint = crate::remote::worker::Endpoint {
                 port: 1,
                 password: String::new(),
-                generation: String::new(),
+                generation: "current".into(),
                 supervisor,
             };
             std::fs::write(
@@ -740,8 +762,21 @@ mod tests {
         // An endpoint left by another supervisor does not count.
         publish(std::process::id());
         assert_eq!(manager.status(&shared), AppStatus::Starting);
+        assert_eq!(manager.worker_generation(&shared, None), None);
         publish(pid);
         assert_eq!(manager.status(&shared), AppStatus::Running);
+        assert_eq!(manager.worker_generation(&shared, Some(local_pid)), None);
+        assert_eq!(
+            manager.worker_generation(&shared, Some(pid)).as_deref(),
+            Some("current")
+        );
+        let refused = manager.stop_if(&shared, || {
+            assert!(manager.operations.try_lock().is_err());
+            Err("generation changed".into())
+        });
+        assert!(refused.is_err());
+        assert_eq!(manager.status(&shared), AppStatus::Running);
+        assert!(!manager.stopped_by_user.lock().unwrap().contains(&shared));
 
         for id in [local, shared] {
             let mut running = manager.processes.lock().unwrap().remove(&id).unwrap();

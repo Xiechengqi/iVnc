@@ -112,6 +112,7 @@ class WSClient:
         head, _, extra = data.partition(b'\r\n\r\n')
         self.status = int(head.split(b' ', 2)[1])
         if self.status != 101:
+            self.sock.close()
             raise WSError('handshake status %s: %r' % (self.status, head[:300]))
         self.sock.settimeout(None)
         self.buf = bytearray(extra)
@@ -289,6 +290,7 @@ class Fixture:
         self.lock = threading.Lock()
         self.port = free_port()
         self.page = page_html.encode()
+        self.cold_url = '/'
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -304,6 +306,12 @@ class Fixture:
                 self.wfile.write(body)
 
             def do_GET(self):
+                if self.path == '/cold':
+                    self.send_response(302)
+                    self.send_header('Location', outer.cold_url)
+                    self.send_header('Cache-Control', 'no-store')
+                    self.end_headers()
+                    return
                 if self.path.split('?', 1)[0] == '/':
                     self.send_page(200, outer.page, 'text/html; charset=utf-8')
                 else:
@@ -789,6 +797,94 @@ def alignment():
     return time.time() - mono
 
 
+class TabBrowser:
+    """A fresh tabbed window. Closing every tab must not take down the script's JPEG decoder."""
+
+    def __init__(self, env, task):
+        self.e = env
+        self.appid = None
+        self.port = free_port()
+        self.trial = secrets.token_hex(12)
+        self.seq = env.fixture.seq
+        base = f'http://127.0.0.1:{env.fixture.port}/'
+        self.url = f'{base}?case={task}&trial={self.trial}&tab='
+        self.command = env.initial_command.replace(
+            f'--remote-debugging-port={env.debug_port}', f'--remote-debugging-port={self.port}'
+        ).replace('--kiosk --start-fullscreen', '--start-maximized').replace(
+            '--app=' + base, shlex.quote(self.url + 'list'))
+
+    def prepare(self):
+        e = self.e
+        st, result = e.api('/api/apps', 'POST', dict(name='Browser', app_type='desktop',
+                           desktop_preset='custom', exec_command=self.command, autostart=False))
+        if st >= 300:
+            raise RuntimeError('create tabbed browser')
+        self.appid = result['app']['id']
+        if e.api(f'/api/apps/{self.appid}/start', 'POST', timeout=25)[0] >= 300:
+            raise RuntimeError('start tabbed browser')
+        browser = cdp_connect_port(self.port, 15)
+        try:
+            waitfor(lambda: browser.eval('!!window.loadedToken'), 7, 'offer list')
+            browser.cmd('Target.createTarget', dict(url=self.url + 'user', background=True))
+            browser.cmd('Page.bringToFront')
+            def ready():
+                page = self.snapshot()
+                if sorted((p.get('tab',''), p.get('front')) for p in page['tabs']) == [('list', True), ('user', False)]:
+                    return page
+            page = waitfor(ready, 7, 'initial tabs', .1)
+            browser.eval('document.fonts.ready.then(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(()=>r(true)))))', True, 5)
+            endpoint = e.root / 'home/runtimes' / self.appid / 'endpoint.json'
+            agent = e.connect_agent(json.loads(endpoint.read_text()))
+            try:
+                agent.fetch(W)
+            finally:
+                agent.release()
+                agent.close()
+            e.record()
+            return page
+        finally:
+            browser.close()
+
+    def targets(self):
+        with DIRECT_HTTP.open(f'http://127.0.0.1:{self.port}/json/list', timeout=2) as response:
+            return {p['id']: p['webSocketDebuggerUrl'] for p in json.load(response) if p['type'] == 'page'}
+
+    def snapshot(self):
+        tabs = []
+        for target, url in self.targets().items():
+            try:
+                browser = CDP(url)
+                try:
+                    page = browser.eval('window.loadedToken && window.report()', True) or {}
+                finally:
+                    browser.close()
+            except (WSError, RuntimeError, OSError):
+                # Chrome can still list a tab while it is tearing down its renderer.
+                if target not in self.targets():
+                    continue
+                raise
+            tabs.append(dict(id=target, **(page if page.get('trial') == self.trial else {})))
+        return dict(tabs=tabs)
+
+    def collect(self):
+        st, apps = self.e.api('/api/apps')
+        if st != 200:
+            raise RuntimeError('browser status')
+        status = next(a['status'] for a in apps['apps'] if a['id'] == self.appid)
+        page = self.snapshot() if status == 'running' else dict(tabs=[])
+        events = [ev for ev in self.e.fixture.events(self.seq) if ev.get('trial') == self.trial]
+        events.sort(key=lambda v: (v['wall_ms'], v['server_t']))
+        for index, ev in enumerate(events, 1):
+            ev.update(local_index=ev['index'], index=index)
+        return page, events
+
+    def close(self):
+        if self.appid:
+            if self.e.api('/api/apps/' + self.appid, 'DELETE', timeout=25)[0] >= 300:
+                raise RuntimeError('remove trial browser')
+            self.appid = None
+
+
 class Pair:
     """Two managed applications with independent profiles, ports and event logs."""
 
@@ -799,7 +895,7 @@ class Pair:
         self.fixture = Fixture(root, env.page_html)
         self.port = free_port()
         old = f'http://127.0.0.1:{env.fixture.port}/'
-        cold = f'http://127.0.0.1:{self.fixture.port}/?case=directory&side=B'
+        cold = f'http://127.0.0.1:{self.fixture.port}/cold'
         cmd = env.initial_command.replace(old, shlex.quote(cold)).replace(
             f'--remote-debugging-port={env.debug_port}', f'--remote-debugging-port={self.port}'
         ).replace('$HOME/p"', '$HOME/hub"')
@@ -882,6 +978,11 @@ class Pair:
                               {'name': name, 'base_revision': app['name_revision']})
                 if st >= 300:
                     raise RuntimeError('application rename')
+        if self.cold:
+            self.cold_token = secrets.token_hex(12)
+            self.fixture.cold_url = f'/?case={task}&side=B&fresh={self.cold_token}'
+        else:
+            self.fixture.cold_url = '/'
         if not self.cold and self.running() != 'running':
             st, _ = e.api('/api/apps/' + self.other + '/start', 'POST', timeout=25)
             if st >= 300:
@@ -898,8 +999,23 @@ class Pair:
 
     def collect(self, task):
         results, events = {}, []
+        if task == 'closeapp':
+            st, apps = self.e.api('/api/apps')
+            if st != 200:
+                raise RuntimeError('application status')
+            statuses = {a['id']: a['status'] for a in apps['apps']}
+            results.update(status_A=statuses[self.e.appid], status_B=statuses[self.other])
         for side, fixture in [('A', self.e.fixture), ('B', self.fixture)]:
+            if side == 'A' and results.get('status_A', 'running') != 'running':
+                continue
             if side == 'B' and self.running() not in ('running', 'starting'):
+                if self.cold:
+                    # The task can stop B before we can ask its document for a report.
+                    items = [v for v in fixture.events(self.seq[side]) if v.get('token') == self.cold_token]
+                    for ev in items:
+                        ev.update(side=side, local_index=ev['index'])
+                    events.extend(items)
+                    results[side] = dict(state={v['type']: v['data'] for v in items if 'data' in v})
                 continue
             browser = self.e.app_cdp if side == 'A' else self.attach()
             page = results[side] = browser.eval('report()', True)

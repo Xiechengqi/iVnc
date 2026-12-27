@@ -64,6 +64,9 @@ pub enum Command {
     Start {
         name: String,
     },
+    Close {
+        name: String,
+    },
     Zoom {
         x1: f64,
         y1: f64,
@@ -170,7 +173,11 @@ impl Command {
             Self::Key { keysyms } => format!("key {}", describe_keysyms(keysyms)),
             Self::Wait { ms } => format!("wait {ms}"),
             Self::Look => "look".into(),
-            Self::Apps | Self::Switch { .. } | Self::Start { .. } | Self::Draw(_) => self.source(),
+            Self::Apps
+            | Self::Switch { .. }
+            | Self::Start { .. }
+            | Self::Close { .. }
+            | Self::Draw(_) => self.source(),
             Self::Zoom { x1, y1, x2, y2 } => format!(
                 "zoom {} {} {} {}",
                 number_text(*x1),
@@ -267,6 +274,7 @@ impl Command {
             Self::Apps => "apps".into(),
             Self::Switch { name } => format!("switch \"{}\"", escape_quoted(name)),
             Self::Start { name } => format!("start \"{}\"", escape_quoted(name)),
+            Self::Close { name } => format!("close \"{}\"", escape_quoted(name)),
             Self::Draw(drawing) => {
                 let shape = match drawing.shape {
                     Shape::Circle { x, y, r } => format!("circle {x} {y} {r}"),
@@ -572,12 +580,14 @@ fn parse_command(line: &str) -> Result<Command, String> {
         "look" if scanner.rest().trim().is_empty() => Ok(Command::Look),
         "apps" if scanner.rest().trim().is_empty() => Ok(Command::Apps),
         "look" | "apps" => Err("unexpected trailing text".into()),
-        "switch" | "start" => {
+        "switch" | "start" | "close" => {
             let app = parse_text_command(scanner, false)?
                 .filter(|text| !text.trim().is_empty())
                 .ok_or("missing application name")?;
             if name.eq_ignore_ascii_case("switch") {
                 Ok(Command::Switch { name: app })
+            } else if name.eq_ignore_ascii_case("close") {
+                Ok(Command::Close { name: app })
             } else {
                 Ok(Command::Start { name: app })
             }
@@ -625,6 +635,7 @@ fn known_command(name: &str) -> bool {
             | "apps"
             | "switch"
             | "start"
+            | "close"
             | "zoom"
             | "draw"
             | "note"
@@ -1290,6 +1301,7 @@ pub fn to_agent_action(
         | Command::Apps
         | Command::Switch { .. }
         | Command::Start { .. }
+        | Command::Close { .. }
         | Command::Zoom { .. }
         | Command::Draw(_)
         | Command::Note { .. }
@@ -1897,6 +1909,9 @@ mod tests {
             "switch \"\"",
             "start \"App\" --option",
             "start \"  \"",
+            "close",
+            "close \"  \"",
+            "close \"Mail\" extra",
         ] {
             let mut parser = LineParser::default();
             let lines = parser.push(&format!("{line}\n"));
@@ -1931,12 +1946,13 @@ mod tests {
             "apps\n",
             "switch Mail Client\n",
             "start \"Editor \\\"A\\\"\"\n",
+            "close \"Editor \\\"A\\\"\"\n",
             "zoom 10.5 20 300 400\n",
             "note \"remember \\\"this\\\"\"\n",
             "ask \"what now?\"\n",
             "done \"finished\\nwell\"\n",
         ));
-        assert_eq!(cases.len(), 15);
+        assert_eq!(cases.len(), 16);
         for parsed in cases {
             assert_eq!(command(&parsed.source()), parsed, "{}", parsed.source());
         }

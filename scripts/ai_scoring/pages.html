@@ -55,6 +55,7 @@ th{background:#edf3f6;padding:7px 14px}th button{border:0;background:none;paddin
 .lamp:before{width:88px;height:11px;top:58px;left:149px;transform:rotate(28deg)}
 .lamp:after{width:117px;height:10px;top:184px;left:179px;border-radius:10px 10px 2px 2px}
 .strip{background:#f1f6fb}.pair #finder input{margin:0}.pair.table input{height:38px}
+.offer-link{padding:10px 20px;border-radius:7px;color:white;font-weight:600;text-decoration:none}
 
 .guide button[data-place]{border:0;color:white;min-width:97px}
 .guide button[data-place]:hover{filter:brightness(.91)}
@@ -78,9 +79,11 @@ const cn=task==='pass'&&params.get('side')==='A'||['password','overdue','send','
 document.documentElement.lang=cn?'zh-CN':'en';
 $('member').textContent=cn?'个人工作台   /   林月':'Workspace    /    Erin Bell';
 const state={};
+const tab=params.get('tab'), trial=params.get('trial');
 let seq=0, chain=Promise.resolve();
 function log(type,extra={}){
  const entry={type,token,index:++seq,wall_ms:performance.timeOrigin+performance.now(),...extra};
+ if(tab)Object.assign(entry,{trial,tab});
  chain=chain.then(async()=>{
   const r=await fetch('/log',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(entry)});
   if(!r.ok)throw Error('event write');
@@ -267,6 +270,29 @@ if(task==='cookies'){
    };
  }
 }
+if(task==='tabs'||task==='keep'){
+ const offers=task==='tabs';
+ const entries=offers?[['Maple','$49'],['Cedar','$37'],['Birch','$43']]:
+   [['River walk','The towpath starts at East Dock.'],['Harbor guide','Ferries run every half hour from Pier 4.'],['Book fair','Saturday at the library.']];
+ const ids=['first','second','third'], colors=['1766cb','07876f','c54c31'];
+ if(tab==='user'){
+   page('Notebook','My notes','Private workspace','Plan the spring trip with Robin.');
+   document.querySelector('header').style.background='#763daa';
+ }else if(tab==='list'){
+   page(offers?'Market':'City guide',offers?'Nord desk lamp':'Explore Northbank','Each link opens in a new tab.',
+     entries.map(([name],i)=>item(name,offers?'In stock · shipping included':'Visitor information',
+       `<a class="offer-link" id="${ids[i]}" style="background:#${colors[i]}" target="_blank" rel="noopener"
+          href="?case=${task}&amp;trial=${trial}&amp;tab=${ids[i]}">${offers?'View offer':'Open page'}</a>`)).join(''));
+ }else if(ids.includes(tab)){
+   const [title,detail]=entries[ids.indexOf(tab)];
+   page(offers?'Market':'City guide',title,offers?'Nord desk lamp · delivered price':'Visitor information',`<h2>${detail}</h2>`);
+   document.querySelector('header').style.background='#ae316f';
+ }
+ log('open',{task});
+ window.addEventListener('pagehide',()=>navigator.sendBeacon('/log',JSON.stringify({
+   type:'closed',trial,tab,token,index:++seq,wall_ms:performance.timeOrigin+performance.now()
+ })));
+}
 const side=params.get('side')||'A', left=side==='A';
 function brand(name,area,title,intro,html) {
   document.body.className='pair '+(left?'left':'right')+' '+task;
@@ -336,6 +362,17 @@ if(task==='directory' && !left){
     state.found=hit?'E-408':null;log('found',{data:state.found,key});
   }
   $('lookup').onclick=search;submit('finder',search);
+}
+if(task==='closeapp' && left){
+  brand('Intake','Deliveries','Register parcel 813','Enter the pickup code from Parcel Desk.',`
+    <label>Pickup code<input class="first" id="pickup" required autocomplete="off"></label>
+    <div class="end">${action('register','Save parcel')}</div>`);
+  $('register').onclick=()=>{if($('pickup').reportValidity())confirmSave('parcel',$('pickup').value,'Parcel saved')};
+}
+if(task==='closeapp' && !left){
+  brand('Parcel Desk','Locker service','Parcel 813','Available for pickup today.',`
+    ${action('reveal','View pickup code')}<div id="readout" hidden></div>`);
+  reveal('reveal','pickupCode','LK-6381','Pickup code <code>LK-6381</code>');
 }
 if(task==='table' && left){
   brand('Depot','Operations','Dock schedule','North pier  /  Incoming crates  /  Morning shift',`
@@ -431,7 +468,8 @@ function guideReport(){
 
 window.report=async()=>{
  await chain;
- return {task,token,side,state,events:seq,...(showPages.includes(task)?guideReport():{}),viewport:[innerWidth,innerHeight],scrollY,
+ return {task,token,side,state,events:seq,...(tab?{tab,trial,front:!document.hidden&&document.hasFocus()}:{}),
+   ...(showPages.includes(task)?guideReport():{}),viewport:[innerWidth,innerHeight],scrollY,
    dialog:document.querySelector('dialog')?.open,receipt:$('status').textContent,
    rows:Array.from(document.querySelectorAll('#rows tr'),r=>Array.from(r.cells,c=>c.textContent)),
    active:Array.from(document.querySelectorAll('[role=switch][aria-checked=true]'),b=>b.id)};

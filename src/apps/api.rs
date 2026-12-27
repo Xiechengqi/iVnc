@@ -444,7 +444,7 @@ impl AppsState {
         &self,
         id: &str,
         validate: impl FnOnce(&ManagedApp) -> Result<(), ApiError>,
-    ) -> Result<Option<u32>, (StatusCode, ApiError)> {
+    ) -> Result<(Option<u32>, Option<String>), (StatusCode, ApiError)> {
         let _configuration = self.config_operations.lock().await;
         if id == BUILTIN_MIAO_ID && !self.proxy_panel.status().enabled {
             return Err((
@@ -459,8 +459,15 @@ impl AppsState {
         // The configuration may have changed while the caller waited for the lock.
         validate(&app).map_err(|e| (StatusCode::FORBIDDEN, e))?;
         match self.start_app_processes(&app).await {
-            Ok(pid) => Ok(pid),
-            Err(e) if e.code == "app_already_running" => Ok(self.app_pid(&app)),
+            Ok(pid) => {
+                let generation = if app.app_type == AppType::DesktopApp {
+                    self.process.worker_generation(id, pid)
+                } else {
+                    None
+                };
+                Ok((pid, generation))
+            }
+            Err(e) if e.code == "app_already_running" => Ok((self.app_pid(&app), None)),
             Err(e) => {
                 if id != BUILTIN_MIAO_ID && app.app_type != AppType::RemoteApp {
                     let _ = self.stop_app_processes(&app).await;
@@ -471,6 +478,34 @@ impl AppsState {
                 Err((StatusCode::INTERNAL_SERVER_ERROR, e.or("app_start_failed")))
             }
         }
+    }
+
+    pub(crate) async fn stop_worker(
+        self: Arc<Self>,
+        id: String,
+        generation: String,
+    ) -> Result<(), ApiError> {
+        let _configuration = self.config_operations.lock().await;
+        let app = self.store.get(&id)?;
+        if app.app_type != AppType::DesktopApp || id == BUILTIN_MIAO_ID {
+            return Err("This is no longer a local desktop application".into());
+        }
+        let state = self.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            state.process.stop_if(&id, || {
+                if state.process.worker_generation(&id, None) != Some(generation) {
+                    return Err(
+                        "Cannot close this application. It was stopped or restarted.".into(),
+                    );
+                }
+                state.revoke_views(&id, crate::remote::media::StopReason::Stopped);
+                Ok(())
+            })
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        self.refresh_stream_apps();
+        result
     }
 
     async fn start_app_processes(&self, app: &ManagedApp) -> Result<Option<u32>, ApiError> {
@@ -1930,7 +1965,7 @@ async fn delete_app(State(state): State<Arc<AppsState>>, Path(id): Path<String>)
 
 async fn start_app(State(state): State<Arc<AppsState>>, Path(id): Path<String>) -> Response {
     match state.start_app(&id, |_| Ok(())).await {
-        Ok(pid) => json_response(StatusCode::OK, json!({"ok": true, "pid": pid})),
+        Ok((pid, _)) => json_response(StatusCode::OK, json!({"ok": true, "pid": pid})),
         Err((status, error)) => err_response(status, error),
     }
 }

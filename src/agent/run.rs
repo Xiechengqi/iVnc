@@ -820,6 +820,35 @@ impl Runner {
                         });
                     }));
                 }
+                Effect::Close { epoch, name } => {
+                    let targets = self.targets.clone();
+                    let current = self.machine.target.clone();
+                    let cleanup = self.machine.cleanup.clone();
+                    let tx = self.op_tx.clone();
+                    self.app_task = Some(tokio::spawn(async move {
+                        let result = targets.close(&current, &cleanup, &name).await;
+                        let _ = tx.send(OpMessage::App {
+                            input: Input::Closed { epoch, result },
+                            port: None,
+                        });
+                    }));
+                }
+                Effect::CheckApps { turn, text } => {
+                    let targets = self.targets.clone();
+                    let cleanup = self.machine.cleanup.clone();
+                    let tx = self.op_tx.clone();
+                    self.app_task = Some(tokio::task::spawn_blocking(move || {
+                        let remaining = targets.remaining(&cleanup);
+                        let _ = tx.send(OpMessage::App {
+                            input: Input::AppsChecked {
+                                turn,
+                                text,
+                                remaining,
+                            },
+                            port: None,
+                        });
+                    }));
+                }
                 Effect::Retarget { epoch, name, start } => {
                     let targets = self.targets.clone();
                     let current = self.machine.target.clone();
@@ -827,8 +856,14 @@ impl Runner {
                     let tx = self.op_tx.clone();
                     self.app_task = Some(tokio::spawn(async move {
                         let mut port = None;
+                        let launched = tx.clone();
                         let result = targets
-                            .retarget(&current, connected, &name, start)
+                            .retarget(&current, connected, &name, start, move |id, generation| {
+                                let _ = launched.send(OpMessage::App {
+                                    input: Input::AppStarted { id, generation },
+                                    port: None,
+                                });
+                            })
                             .await
                             .map(|new| {
                                 new.map(|(target, connection, events)| {
@@ -1168,6 +1203,7 @@ pub(crate) mod tests {
     pub(crate) struct FakeApps {
         pub store: AppStore,
         runtimes: Mutex<HashMap<String, (AppStatus, Option<bool>)>>,
+        generations: Mutex<HashMap<String, String>>,
         pub starting: Notify,
         pub ready: Notify,
         pub finished: Notify,
@@ -1178,6 +1214,7 @@ pub(crate) mod tests {
             Arc::new(Self {
                 store: AppStore::in_memory(),
                 runtimes: Mutex::default(),
+                generations: Mutex::default(),
                 starting: Notify::new(),
                 ready: Notify::new(),
                 finished: Notify::new(),
@@ -1196,6 +1233,12 @@ pub(crate) mod tests {
         }
 
         pub fn set(&self, id: &str, status: AppStatus, worker: Option<bool>) {
+            let mut generations = self.generations.lock().unwrap();
+            if status == AppStatus::Running && worker == Some(true) {
+                generations.insert(id.into(), uuid::Uuid::new_v4().to_string());
+            } else {
+                generations.remove(id);
+            }
             self.runtimes
                 .lock()
                 .unwrap()
@@ -1217,17 +1260,35 @@ pub(crate) mod tests {
                 .unwrap_or((AppStatus::Stopped, None))
         }
 
+        fn generation(&self, id: &str) -> Option<String> {
+            self.generations.lock().unwrap().get(id).cloned()
+        }
+
+        fn stop(
+            self: Arc<Self>,
+            id: String,
+            generation: String,
+        ) -> futures::future::BoxFuture<'static, Result<(), String>> {
+            Box::pin(async move {
+                if self.generation(&id) != Some(generation) {
+                    return Err("Application was stopped or restarted.".into());
+                }
+                self.set(&id, AppStatus::Stopped, None);
+                Ok(())
+            })
+        }
+
         fn start(
             self: Arc<Self>,
             id: String,
-        ) -> futures::future::BoxFuture<'static, Result<(), String>> {
+        ) -> futures::future::BoxFuture<'static, Result<Option<String>, String>> {
             Box::pin(async move {
                 self.set(&id, AppStatus::Starting, Some(true));
                 self.starting.notify_one();
                 self.ready.notified().await;
                 self.set(&id, AppStatus::Running, Some(true));
                 self.finished.notify_one();
-                Ok(())
+                Ok(self.generation(&id))
             })
         }
     }

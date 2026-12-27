@@ -28,7 +28,7 @@ import isolation
 import scripted as scripted_mod
 import tasks as task_mod
 from evidence import Evidence, correlate
-from instance import H, W, Control, Instance, Pair, alignment, jwrite, now, waitfor
+from instance import H, W, Control, Instance, Pair, TabBrowser, alignment, jwrite, now, waitfor
 
 PAGE_HTML = (HERE / 'pages.html').read_text()
 SERVICE_STATUSES = {408, 409, 429, *range(500, 600)}
@@ -186,6 +186,7 @@ class ChildRuntime:
         self.evidence = None
         self.ws = None
         self.pair = None
+        self.tabs = None
         self.cfg = None
         self.setup_info = None
         self.current = None
@@ -254,7 +255,7 @@ class ChildRuntime:
 
     def ensure_pair(self):
         if not self.pair:
-            self.pair = Pair(self.env, {'directory'})
+            self.pair = Pair(self.env, {'directory', 'closeapp'})
 
     def prepare(self, msg):
         task = msg['task']
@@ -263,11 +264,18 @@ class ChildRuntime:
         dest = Path(msg['dest'])
         shutil.rmtree(dest, ignore_errors=True)
         dest.mkdir(parents=True)
+        if self.tabs:
+            self.tabs.close()
+            self.tabs = None
         if category == 'apps':
             self.ensure_pair()
             initial = self.pair.prepare(task, task_mod.APPS[task][1:3])
             page0 = initial
             seq = None
+        elif task in task_mod.TAB_TASKS:
+            self.tabs = TabBrowser(self.env, task)
+            page0 = self.tabs.prepare()
+            initial = seq = None
         else:
             initial = None
             seq = self.env.fixture.seq
@@ -294,6 +302,8 @@ class ChildRuntime:
                 scenario = task_mod.scripted(task, 'solve')
             # Similar colours in the two fixtures share bins in the JPEG decoder.
             palette = {'apps': task_mod.APP_PALETTE, 'show': task_mod.PALETTE}.get(category)
+            if self.tabs:
+                palette = task_mod.TAB_PALETTE
             self.model.set(self.env.root / 'scripted' / dest.name, scenario, palette)
         self.current = dict(msg, category=category, page0=page0, initial=initial, seq=seq,
                             request_start=self.evidence.count(), message_mark=len(self.evidence.messages))
@@ -309,7 +319,8 @@ class ChildRuntime:
         mark = c['message_mark']
         old_id = self.ws.view.get('id')
         offset = alignment()
-        t0 = self.ws.send('start', target={'app': e.appid}, text=instruction)
+        appid = self.tabs.appid if self.tabs else e.appid
+        t0 = self.ws.send('start', target={'app': appid}, text=instruction)
         deadline = t0 + 300
         capped = False
         view = self.ws.view
@@ -347,6 +358,8 @@ class ChildRuntime:
             view = self.ws.view
         if category == 'apps':
             page, events = self.pair.collect(task)
+        elif self.tabs:
+            page, events = self.tabs.collect()
         else:
             page = e.app_cdp.eval('window.report()', True)
             events = [v for v in e.fixture.events(c['seq']) if v.get('token') == c['page0']['token']]
@@ -364,7 +377,9 @@ class ChildRuntime:
         elif category == 'apps':
             tests = task_mod.judge_apps(task, page, events, answer or '', self.pair.cold)
         else:
-            tests = task_mod.judge(task, page, events, answer or '')
+            tests = task_mod.judge(task, page, events, answer or '', c['page0'])
+        if task in (*task_mod.TAB_TASKS, 'closeapp'):
+            tests['done'] = view.get('state') == 'done'
         hit = task_mod.clicks(task, events, task_mod.SHOW[task][1] if category == 'show' else None)
         expected = True if self.model is None else c.get('variant') == 'solution'
         last = self.evidence.count()
@@ -409,6 +424,11 @@ class ChildRuntime:
         try:
             if self.ws:
                 self.ws.close()
+        except Exception:
+            pass
+        try:
+            if self.tabs:
+                self.tabs.close()
         except Exception:
             pass
         try:

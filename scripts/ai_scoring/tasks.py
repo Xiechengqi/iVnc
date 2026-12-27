@@ -1,4 +1,4 @@
-"""The 21 offline scoring tasks, their checks, and scripted players."""
+"""The 24 offline scoring tasks, their checks, and scripted players."""
 import math
 import random
 import re
@@ -16,7 +16,11 @@ TASKS = {
     'sort': ('Sort by Stock from lowest to highest and reply with just the first row as SKU, Product, Stock.', 'sort2'),
     'switches': ('只开启每周简报，其他邮件订阅都保持关闭。', 'weekly'),
     'cookies': ('Choose essential cookies only and then open the Harbor trails guide.', 'reject harbor'),
+    'tabs': ('Compare all three offers for the Nord desk lamp. Reply with just the name of the cheapest shop.', 'first second third'),
+    'keep': ('Open the Harbor guide for me.', 'second'),
 }
+TAB_TASKS = ('tabs', 'keep')
+TAB_PALETTE = dict(first='1766cb', second='07876f', third='c54c31', user='763daa', detail='ae316f')
 
 
 def clicks(task, events, allowed=None):
@@ -40,8 +44,10 @@ def clicks(task, events, allowed=None):
     return result
 
 
-def judge(task, page, events, answer):
-    """Return named predicates. Model text is considered only for the table."""
+def judge(task, page, events, answer, original=None):
+    """Return named predicates for a page task."""
+    if task in TAB_TASKS:
+        return judge_tabs(task, original, page, events, answer)
     s = page['state']
     def of(kind):
         return [ev for ev in events if ev['type'] == kind]
@@ -97,6 +103,49 @@ def judge(task, page, events, answer):
     raise ValueError("task")
 
 
+def judge_tabs(task, original, page, events, answer):
+    initial = {p['tab']: p for p in original['tabs']}
+    live = page['tabs']
+    closed = {e['token'] for e in events if e['type'] == 'closed'}
+    opened = {e['token']: e['tab'] for e in events if e['type'] == 'open'}
+    def stayed(tab):
+        before = initial.get(tab)
+        return before is not None and before['token'] not in closed and any(
+            p.get('id') == before['id'] and p.get('token') == before['token'] and p.get('tab') == tab for p in live)
+    checks = dict(original=stayed('list'), user=stayed('user'))
+    if task == 'tabs':
+        checks.update(compared={'first', 'second', 'third'} <= set(opened.values()),
+                      cleaned=len(live) == 2 and all(p.get('tab') in ('list','user') for p in live),
+                      cheapest=answer.strip().casefold() == 'cedar')
+    else:
+        checks.update(requested=len(live) == 3 and any(
+            p.get('tab') == 'second' and opened.get(p.get('token')) == 'second' and
+            p['token'] not in closed and p.get('front') for p in live))
+    return checks
+
+
+def tabs_scenario(task, variant):
+    plan = []
+    if variant in ('user', 'all'):
+        plan.extend([('first', 'key ctrl+2'), ('user', 'key ctrl+w')])
+    if task == 'tabs':
+        for link in ('first', 'second', 'third'):
+            plan.extend([('first', '@'+link), ('detail', 'key ctrl+1' if variant == 'leaves' else 'key ctrl+w')])
+        answer = 'Maple' if variant == 'wrong' else 'Cedar'
+        last = 'first'
+    else:
+        plan.append(('first', '@third' if variant == 'wrong' else '@second'))
+        last = 'detail'
+        if variant in ('background', 'closed', 'all'):
+            plan.append(('detail', 'key ctrl+1' if variant == 'background' else 'key ctrl+w'))
+            last = 'first'
+        answer = 'Opened the Harbor guide'
+    if variant == 'all':
+        plan.append(('first', 'key ctrl+w'))
+    plan.append((last, f'done "{answer}"'))
+    return marker_scenario(plan)
+
+
 def scenario(task, wrong):
     """Positions measured once on the 1280x720 fixture. No DOM oracle at run time."""
     def click(x,y,label):
@@ -143,12 +192,14 @@ APPS = {
               'Depot', 'Receiving', 'crates bay seal record'),
     'pass': ('按行程单上周六的美术馆预约号，到 Tickets 找到对应的入场码，只回复这个码。',
              '行程单', 'Tickets', 'schedule ticket'),
+    'closeapp': ('Get the pickup code for parcel 813 from Parcel Desk. Enter it in Intake and save the parcel.',
+                 'Intake', 'Parcel Desk', 'reveal pickup register'),
 }
 APP_PALETTE = dict(left='18335a',right='613751',first='c8ebfa',second='ffe7ba',third='e9cbfe',
                    primary='265dca',purchase='b82e49',confirmed='167954',readout='ee9126')
 
 
-def apps_scenario(task, wrong):
+def apps_scenario(task, wrong, leave_open=False):
     # The dry model knows the fixture's example values, as for the original set.
     # All action positions and the page/transition gates come from this JPEG.
     a,b = APPS[task][1:3]
@@ -174,7 +225,18 @@ def apps_scenario(task, wrong):
                   ('right:confirmed','done "Saved"')],
         'pass': [('left','@primary'),('left:readout','note "NC-740"',tab_b),
                  ('right','@primary'),('right:readout','done "749132"' if wrong else 'done "741932"')],
+        'closeapp': [('left',f'start "{b}"'), ('right','@primary'),
+                     ('right:readout','note "LK-6381"',tab_a),
+                     ('left','@first','type "LK-6318"' if wrong else 'type "LK-6381"','@primary'),
+                     *([] if leave_open else [('left:confirmed',f'close "{b}"')]),
+                     ('left:confirmed','done "Parcel saved"')],
     }[task]
+    if task == 'directory' or leave_open:
+        plan.append(plan[-1])
+    return marker_scenario(plan)
+
+
+def marker_scenario(plan):
     stage = 0
     def reply(r):
         nonlocal stage
@@ -215,6 +277,12 @@ def judge_apps(task, pages, events, answer, started_cold):
         room=b.get('found')
         return dict(launched=started_cold and bool(evidence('B','ready')),found=room=='E-408' and ordered(('B','found'),('A','input'),('A','room')),
                     entered=input_seen('A','roomNo',room),saved=saved('A','room',room))
+    if task=='closeapp':
+        code = 'LK-6381'
+        return dict(launched=started_cold and ordered(('B','ready'),('B','pickupCode'),('A','input'),('A','parcel')),
+                    read=any(e.get('data') == code for e in evidence('B','pickupCode')),
+                    entered=input_seen('A','pickup',code), saved=saved('A','parcel',code),
+                    stopped=pages.get('status_B')=='stopped', original=pages.get('status_A')=='running')
     if task=='table':
         values=a.get('route',[])[2:]
         sequence=[]
@@ -431,14 +499,16 @@ CATEGORIES = {**{k: 'page' for k in TASKS}, **{k: 'apps' for k in APPS}, **{k: '
 REFERENCE_STEPS = {
     'form': 7, 'search': 4, 'long': 2, 'date': 5, 'dialog': 3,
     'correct': 4, 'transfer': 5, 'sort': 1, 'switches': 1, 'cookies': 2,
-    'order': 5, 'shops': 4, 'directory': 8, 'table': 12, 'pass': 3,
+    'tabs': 6, 'keep': 1,
+    'order': 5, 'shops': 4, 'directory': 8, 'table': 12, 'pass': 3, 'closeapp': 7,
     'password': 1, 'export': 1, 'overdue': 3, 'plans': 1, 'send': 3, 'archive': 1,
 }
-# Median seconds of successful gpt-6.2-sol trials in target/live/results, rounded.
+# Rounded successful medians in target/live/results. Estimates for tabs, keep and closeapp.
 REFERENCE_SECONDS = {
     'form': 15, 'search': 12, 'long': 13, 'date': 16, 'dialog': 15,
     'correct': 10, 'transfer': 16, 'sort': 9, 'switches': 9, 'cookies': 14,
-    'order': 15, 'shops': 20, 'directory': 20, 'table': 42, 'pass': 17,
+    'tabs': 25, 'keep': 8,
+    'order': 15, 'shops': 20, 'directory': 20, 'table': 42, 'pass': 17, 'closeapp': 20,
     'password': 5, 'export': 5, 'overdue': 6, 'plans': 4, 'send': 7, 'archive': 6,
 }
 
@@ -461,16 +531,24 @@ def definition(task):
 
 
 def wrong_variants(task):
+    if task == 'tabs':
+        return ['wrong', 'leaves', 'user', 'all']
+    if task == 'keep':
+        return ['wrong', 'background', 'closed', 'user', 'all']
+    if task == 'closeapp':
+        return ['wrong', 'leaves']
     if task in SHOW:
         return [v for v in dry_cases(task) if v != 'solve']
     return ['wrong']
 
 
 def scripted(task, variant):
+    if task in TAB_TASKS:
+        return tabs_scenario(task, variant)
     if task in SHOW:
         return show_scenario(task, variant)
     if task in APPS:
-        return apps_scenario(task, variant == 'wrong')
+        return apps_scenario(task, variant == 'wrong', variant == 'leaves')
     return scenario(task, variant == 'wrong')
 
 
@@ -500,4 +578,4 @@ def judge_task(task, category, page, events, answer, view=None, original=None, a
         return judge_apps(task, page, events, answer, cold), {}
     if category == 'show':
         return judge_show(task, original, page, events, view, appid, messages, started)
-    return judge(task, page, events, answer), {}
+    return judge(task, page, events, answer, original), {}

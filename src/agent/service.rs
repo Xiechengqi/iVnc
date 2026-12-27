@@ -4,8 +4,8 @@ use super::{
     run::{spawn_machine, CursorUpdate, TaskHandle},
     store::AgentStore,
     task::{
-        Annotation, Input, Retarget, Target, TaskMachine, TaskRecord, TaskSettings, TaskState,
-        TaskView,
+        Annotation, AppCleanup, Input, Retarget, Target, TaskMachine, TaskRecord, TaskSettings,
+        TaskState, TaskView,
     },
 };
 use crate::apps::{
@@ -73,7 +73,13 @@ fn short_name(name: &str) -> String {
 pub(super) trait Applications: Send + Sync {
     fn store(&self) -> &AppStore;
     fn runtime(&self, id: &str) -> (AppStatus, Option<bool>);
-    fn start(self: Arc<Self>, id: String) -> BoxFuture<'static, Result<(), String>>;
+    fn generation(&self, id: &str) -> Option<String>;
+    fn start(self: Arc<Self>, id: String) -> BoxFuture<'static, Result<Option<String>, String>>;
+    fn stop(
+        self: Arc<Self>,
+        id: String,
+        generation: String,
+    ) -> BoxFuture<'static, Result<(), String>>;
 }
 
 impl Applications for AppsState {
@@ -85,13 +91,25 @@ impl Applications for AppsState {
         (self.process.status(id), self.process.in_worker(id))
     }
 
-    fn start(self: Arc<Self>, id: String) -> BoxFuture<'static, Result<(), String>> {
+    fn generation(&self, id: &str) -> Option<String> {
+        self.process.worker_generation(id, None)
+    }
+
+    fn start(self: Arc<Self>, id: String) -> BoxFuture<'static, Result<Option<String>, String>> {
         Box::pin(async move {
             self.start_app(&id, |app| eligible(app, self.process.in_worker(&app.id)))
                 .await
-                .map(|_| ())
+                .map(|(_, generation)| generation)
                 .map_err(|(_, error)| error.message)
         })
+    }
+
+    fn stop(
+        self: Arc<Self>,
+        id: String,
+        generation: String,
+    ) -> BoxFuture<'static, Result<(), String>> {
+        Box::pin(async move { self.stop_worker(id, generation).await.map_err(Into::into) })
     }
 }
 
@@ -202,12 +220,63 @@ impl Targets {
         })
     }
 
+    pub fn remaining(&self, cleanup: &AppCleanup) -> Vec<String> {
+        let Some(apps) = &self.apps else {
+            return Vec::new();
+        };
+        cleanup
+            .started
+            .iter()
+            .filter_map(|(id, generation)| {
+                if apps.generation(id).as_ref() != Some(generation) {
+                    return None;
+                }
+                let app = apps.store().get(id).ok()?;
+                Some(
+                    Target::App {
+                        id: app.id,
+                        name: app.name,
+                    }
+                    .label(),
+                )
+            })
+            .collect()
+    }
+
+    pub async fn close(
+        &self,
+        current: &Target,
+        cleanup: &AppCleanup,
+        name: &str,
+    ) -> Result<String, String> {
+        let apps = self
+            .apps
+            .as_ref()
+            .ok_or("Application management is unavailable")?;
+        let (app, _) = self.resolve(name)?;
+        if matches!(&cleanup.original, Target::App { id, .. } if id == &app.id) {
+            return Err("Cannot close the application where the user started this task.".into());
+        }
+        if matches!(current, Target::App { id, .. } if id == &app.id) {
+            return Err("Cannot close the current application. Use switch first.".into());
+        }
+        let generation = cleanup
+            .started
+            .get(&app.id)
+            .ok_or("This task did not start that application.")?;
+        Arc::clone(apps)
+            .stop(app.id.clone(), generation.clone())
+            .await?;
+        Ok(app.id)
+    }
+
     pub async fn retarget(
         &self,
         current: &Target,
         connected: bool,
         name: &str,
         start: bool,
+        on_started: impl FnOnce(String, String) + Send + 'static,
     ) -> Result<Option<(Retarget, AgentPort, AgentEvents)>, String> {
         let apps = self
             .apps
@@ -226,16 +295,24 @@ impl Targets {
             name: app.name,
         };
         let connect = (self.connector)(&target);
-        let mut started = false;
+        let mut launch = start.then_some(on_started);
         loop {
+            let started = start && launch.is_none();
             match apps.runtime(&app.id) {
                 // A killed application looks alive until its supervisor has cleaned up.
                 (AppStatus::Stopped | AppStatus::Crashed, _) if start && !started => {
-                    started = true;
+                    let notify = launch.take().ok_or("Application start already attempted")?;
+                    let id = app.id.clone();
+                    let apps = Arc::clone(apps);
                     // The launch, including failure cleanup, outlives the requesting task.
-                    tokio::spawn(Arc::clone(apps).start(app.id.clone()))
-                        .await
-                        .map_err(|error| error.to_string())??;
+                    tokio::spawn(async move {
+                        if let Some(generation) = apps.start(id.clone()).await? {
+                            notify(id, generation);
+                        }
+                        Ok::<_, String>(())
+                    })
+                    .await
+                    .map_err(|error| error.to_string())??;
                     continue;
                 }
                 (AppStatus::Running, Some(true)) => match connect().await {
@@ -1252,6 +1329,145 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn close_after_recovery_protects_original_and_current_apps_and_keeps_the_port() {
+        let (base, mut requests, server) = mock_server(|_, index| {
+            let reply = match index {
+                1 => "start Editor\n",
+                2 => "ask \"Continue?\"\n",
+                3 => "close mail\n",
+                4 => "close Editor\n",
+                5 => "switch Mail\n",
+                6 => "close \"edit\"\ndone \"too early\"\n",
+                _ => "done \"finished\"\n",
+            };
+            vec![chat_response(reply, 1, 1)]
+        })
+        .await;
+        let apps = FakeApps::new();
+        apps.add("mail", "Mail", AppStatus::Running);
+        apps.add("edit", "Editor", AppStatus::Stopped);
+        apps.ready.notify_one();
+        let factory = Arc::new(PortFactory::new(ScriptControls::default()));
+        let store = configured_store(&base);
+        let service = service_with_connector(
+            store.clone(),
+            Some(apps.clone()),
+            factory_connector(&factory),
+        );
+        let _connection = service.attach();
+        service
+            .start("work".into(), &json!({"app":"mail"}))
+            .unwrap();
+        wait_task(&service, |view| view.reason == Some(PauseReason::Question)).await;
+        drop(service);
+
+        let service =
+            service_with_connector(store, Some(apps.clone()), factory_connector(&factory));
+        let _connection = service.attach();
+        service.say("yes".into()).unwrap();
+        let done = wait_task(&service, |view| view.state == TaskState::Done).await;
+        let closes: Vec<_> = done
+            .steps
+            .iter()
+            .filter(|step| step.kind == "close")
+            .collect();
+        use super::super::task::StepResult;
+        assert_eq!(closes.len(), 3);
+        assert!(matches!(&closes[0].result, StepResult::Rejected(e) if e.contains("user started")));
+        assert!(matches!(&closes[1].result, StepResult::Rejected(e) if e.contains("switch first")));
+        assert_eq!(closes[2].result, StepResult::Ok);
+        assert_eq!(done.summary.as_deref(), Some("finished"));
+        assert_eq!(done.target.json()["app"], "mail");
+        assert_eq!(requests.len(), 7);
+        while let Ok(request) = requests.try_recv() {
+            assert!(request.json().to_string().contains("image_url"));
+        }
+        assert_eq!(apps.runtime("mail").0, AppStatus::Running);
+        assert_eq!(apps.runtime("edit").0, AppStatus::Stopped);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn done_names_only_new_launches_once_and_leaves_the_decision_to_the_model() {
+        for status in [AppStatus::Running, AppStatus::Stopped] {
+            let (base, mut requests, server) = mock_server(|_, index| {
+                let reply = match index {
+                    1 => "start Editor\n",
+                    2 => "switch Mail\n",
+                    _ => "done \"opened\"\n",
+                };
+                vec![chat_response(reply, 1, 1)]
+            })
+            .await;
+            let apps = FakeApps::new();
+            apps.add("mail", "Mail", AppStatus::Running);
+            apps.add("edit", "Editor", status);
+            apps.ready.notify_one();
+            let factory = Arc::new(PortFactory::new(ScriptControls::default()));
+            let service = service_with_connector(
+                configured_store(&base),
+                Some(apps.clone()),
+                factory_connector(&factory),
+            );
+            let _connection = service.attach();
+            service
+                .start("open Editor".into(), &json!({"app":"mail"}))
+                .unwrap();
+            wait_task(&service, |view| view.state == TaskState::Done).await;
+            let launched = status == AppStatus::Stopped;
+            assert_eq!(requests.len(), if launched { 4 } else { 3 });
+            let mut notices = 0;
+            while let Ok(request) = requests.try_recv() {
+                let text = request.json().to_string();
+                if text.contains("Applications you started that are still running") {
+                    assert!(text.contains("Editor") && text.contains("(edit)"));
+                    notices += 1;
+                }
+            }
+            assert_eq!(notices, usize::from(launched));
+            assert_eq!(apps.runtime("edit").0, AppStatus::Running);
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn close_refuses_unowned_stopped_and_restarted_applications() {
+        let apps = FakeApps::new();
+        apps.add("edit", "Editor", AppStatus::Running);
+        let targets = Targets {
+            apps: Some(apps.clone()),
+            connector: unused_connector(),
+        };
+        let mut cleanup = AppCleanup {
+            original: Target::Desktop,
+            started: Default::default(),
+        };
+        assert!(targets
+            .close(&Target::Desktop, &cleanup, "Editor")
+            .await
+            .unwrap_err()
+            .contains("did not start"));
+        cleanup
+            .started
+            .insert("edit".into(), apps.generation("edit").unwrap());
+        assert_eq!(targets.remaining(&cleanup).len(), 1);
+        for status in [AppStatus::Stopped, AppStatus::Running] {
+            apps.set(
+                "edit",
+                status,
+                (status == AppStatus::Running).then_some(true),
+            );
+            assert!(targets.remaining(&cleanup).is_empty());
+            assert!(targets
+                .close(&Target::Desktop, &cleanup, "Editor")
+                .await
+                .unwrap_err()
+                .contains("stopped or restarted"));
+            assert_eq!(apps.runtime("edit").0, status);
+        }
+    }
+
+    #[tokio::test]
     async fn restored_stop_needs_no_model_and_late_saves_cannot_undo_delete() {
         let store = configured_store("http://localhost");
         let service = service_with_connector(store.clone(), None, unused_connector());
@@ -1422,13 +1638,16 @@ mod tests {
         assert_eq!(targets.resolve("app 31").unwrap().0.id, "id-31");
         assert!(targets.resolve("mail").unwrap_err().contains("a, b"));
         assert!(targets.resolve("Editor --argument").is_err());
-        let Err(error) = targets.retarget(&current, true, "Editor", false).await else {
+        let Err(error) = targets
+            .retarget(&current, true, "Editor", false, |_, _| panic!())
+            .await
+        else {
             panic!()
         };
         assert!(error.contains("use start") || error.contains("Use start"));
         for start in [true, false] {
             assert!(targets
-                .retarget(&current, true, "App 32", start)
+                .retarget(&current, true, "App 32", start, |_, _| panic!())
                 .await
                 .unwrap()
                 .is_none());
@@ -1571,7 +1790,7 @@ mod tests {
         let targets = service.inner.targets.clone();
         let retarget = tokio::spawn(async move {
             targets
-                .retarget(&Target::Desktop, true, "Mail", true)
+                .retarget(&Target::Desktop, true, "Mail", true, |_, _| {})
                 .await
                 .map(|result| result.unwrap().0)
         });

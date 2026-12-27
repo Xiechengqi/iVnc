@@ -683,6 +683,8 @@ const cases=[
  assert(await page.evaluate(()=>document.activeElement.matches('.agent-history-link')));
 }],
 ['application activity and restarted tasks use readable text and keep open questions',async page=>{
+ await moveTask(page,null,9,{activity:{kind:'app',label:'close "文档"'}});
+ await assertText(page,'.agent-capsule-activity','正在关闭 文档');
  await moveTask(page,null,10,{activity:{kind:'app',label:'switch "My Editor"'}});
  await assertText(page,'.agent-capsule-activity','正在切换到 My Editor');
  await moveTask(page,null,11,{activity:{kind:'app',label:'start "文档"'}});
@@ -697,11 +699,13 @@ const cases=[
   {number:1,kind:'switch',text:'switch "文档"',result:{rejected:'target_not_running'}},
   {number:2,kind:'start',text:'start "My Editor"',result:{rejected:'Unknown application.'}},
   {number:3,kind:'apps',text:'apps',result:'interrupted'},
+  {number:4,kind:'close',text:'close "文档"',result:'ok'},
  ]};
  await moveTask(page,null,15,paused);
  await page.locator('.agent-capsule-main').click();
  await assertText(page,'.agent-result','iVnc 重启过，点“继续”接着做');
  await assertText(page,'.agent-step-text','切换到 文档');
+ await assertText(page,'.agent-step-text','关闭 文档');
  await assertText(page,'.agent-step-result','应用未运行');
  await assertText(page,'.agent-step-result','Unknown application.');
  await assertText(page,'.agent-step-result','已中断');
