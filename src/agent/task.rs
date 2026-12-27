@@ -238,7 +238,10 @@ pub struct RemainingApp {
 struct DoneCheck {
     #[serde(rename = "done_check_used")]
     used: bool,
-    input_only_at: Option<u64>,
+    rechecks: u8,
+    input_since_check: bool,
+    answer: Option<String>,
+    closed_window: bool,
     first_windows: BTreeMap<String, (Option<String>, usize)>,
     windows_changed: bool,
 }
@@ -266,9 +269,35 @@ impl DoneCheck {
         }
     }
 
-    fn can_check_cleanup(&self, next_command: u64) -> bool {
-        !self.used || self.input_only_at.is_some_and(|at| next_command > at)
+    fn can_check_cleanup(&self) -> bool {
+        !self.used || (self.input_since_check && self.rechecks < 2)
     }
+
+    fn given(&mut self, answer: Option<String>) {
+        if self.used {
+            self.rechecks += 1;
+        }
+        self.used = true;
+        self.input_since_check = false;
+        self.answer = answer;
+    }
+
+    fn answer_notice(&self) -> Option<String> {
+        if !self.closed_window {
+            return None;
+        }
+        let answer: String = self.answer.as_ref()?.chars().take(600).collect();
+        Some(format!(
+            "Your answer {answer:?} is kept for the user; you need not see it again. If the task is complete, only close what is left of what you opened, then write done with this answer."
+        ))
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PendingDoneCheck {
+    remaining: Vec<RemainingApp>,
+    had_input: bool,
+    answer: Option<String>,
 }
 
 fn cleanup_notice(
@@ -510,7 +539,7 @@ pub enum Effect {
 struct RoundSeed {
     logical: u64,
     notices: Vec<String>,
-    done_check: Option<(Vec<RemainingApp>, bool)>,
+    done_check: Option<PendingDoneCheck>,
     zoom: Option<NormalizedRect>,
     change_restart_used: bool,
 }
@@ -700,7 +729,7 @@ struct Round {
     batch_notice: Option<String>,
     zoom_next: Option<NormalizedRect>,
     checking_apps: bool,
-    done_check_pending: Option<Vec<RemainingApp>>,
+    done_check_pending: Option<PendingDoneCheck>,
     say_pending: bool,
     say_texts: Vec<String>,
     next_sequence: u64,
@@ -1322,6 +1351,7 @@ impl TaskMachine {
             return;
         }
         self.save = true;
+        self.done_check.answer = None;
         self.switches = 0;
         self.idle_rounds = None;
         if self.state == TaskState::Paused {
@@ -1366,6 +1396,13 @@ impl TaskMachine {
                 // The picture has not been submitted yet; the same acquire,
                 // fetch, or change restart can serve the correction because it
                 // is taken afterwards.
+                if let Some(check) = self
+                    .preflight
+                    .as_mut()
+                    .and_then(|p| p.seed.done_check.as_mut())
+                {
+                    check.answer = None;
+                }
                 self.context.add_user_text(&text);
                 self.touch();
             }
@@ -1457,7 +1494,11 @@ impl TaskMachine {
         self.abandon_work(now, effects);
         self.release_lease(effects);
         self.state = TaskState::Done;
-        self.summary = Some(summary.unwrap_or_else(|| "Task completed".into()));
+        self.summary = Some(
+            summary
+                .or_else(|| self.done_check.answer.take())
+                .unwrap_or_else(|| "Task completed".into()),
+        );
         self.reason = None;
         self.detail = None;
         self.question = None;
@@ -1689,23 +1730,20 @@ impl TaskMachine {
         };
         if let Some(success) = &fetch {
             self.save |= self.done_check.observe(&self.target, &success.picture);
-            if let Some((remaining, had_input)) = seed.done_check.take() {
-                // The picture used to verify input may itself show the new tab.
-                self.done_check.input_only_at = (remaining.is_empty()
-                    && !self.done_check.windows_changed)
-                    .then_some(self.next_command);
-                self.done_check.used = true;
+            if let Some(check) = seed.done_check.take() {
+                self.done_check.given(check.answer);
                 self.save = true;
                 seed.notices.push(cleanup_notice(
                     &self.request_text,
                     &self.context.history,
-                    &remaining,
-                    had_input,
+                    &check.remaining,
+                    check.had_input,
                 ));
             }
             seed.notices.extend(self.target_notice.take());
         }
         let mut notices = seed.notices.clone();
+        notices.extend(self.done_check.answer_notice());
         notices.extend(self.initial_apps.take());
         if self.missing {
             notices.extend(self.detail.clone());
@@ -1925,6 +1963,7 @@ impl TaskMachine {
             }
             match &outcome {
                 CommandOutcome::Ok => {
+                    self.done_check.input_since_check |= !command.closes_window();
                     if needs_watch {
                         let watch = WatchState {
                             until: now + WATCH_AFTER_INPUT,
@@ -2677,9 +2716,7 @@ impl TaskMachine {
                     round
                         .assistant_lines
                         .push(Command::Done { text: text.clone() }.source());
-                    if !self.cleanup.started.is_empty()
-                        && self.done_check.can_check_cleanup(self.next_command)
-                    {
+                    if !self.cleanup.started.is_empty() && self.done_check.can_check_cleanup() {
                         round.checking_apps = true;
                         effects.push(Effect::CheckApps {
                             turn: round.turn,
@@ -2704,12 +2741,17 @@ impl TaskMachine {
             return;
         };
         round.checking_apps = false;
+        let text = text.filter(|answer| !answer.trim().is_empty());
         let cleanup =
             !remaining.is_empty() || (self.next_command > 1 && self.done_check.windows_changed);
-        if (cleanup && self.done_check.can_check_cleanup(self.next_command))
+        if (cleanup && self.done_check.can_check_cleanup())
             || (round.input_started > 0 && !self.done_check.used)
         {
-            round.done_check_pending = Some(remaining);
+            round.done_check_pending = Some(PendingDoneCheck {
+                remaining,
+                had_input: round.input_started > 0,
+                answer: text,
+            });
         } else {
             self.finish_done(text, now, effects);
         }
@@ -2788,10 +2830,6 @@ impl TaskMachine {
             self.repetition = Repetition::default();
             self.no_valid_rounds = 0;
             self.engine_failures = 0;
-            if self.cleanup.started.is_empty() {
-                self.done_check.used = false;
-                self.done_check.input_only_at = None;
-            }
         }
         self.note_command_step(&command, &outcome, now, effects);
         if self.switches >= BACK_AND_FORTH_LIMIT {
@@ -3223,15 +3261,16 @@ impl TaskMachine {
         self.engine_failures = 0;
 
         let mut seed = self.fresh_seed(notices);
-        seed.done_check = round
-            .done_check_pending
-            .map(|apps| (apps, round.input_started > 0));
+        seed.done_check = round.done_check_pending;
         seed.zoom = round.zoom_next;
         self.begin_seed(seed, now, effects);
     }
 
     fn push_round_context(&mut self, round: &Round) {
         self.save = true;
+        self.done_check.closed_window = round
+            .input_records()
+            .any(|record| record.outcome == CommandOutcome::Ok && record.command.closes_window());
         if round.assistant_lines.is_empty() && round.records.is_empty() && round.invalid.is_empty()
         {
             return;
@@ -5434,9 +5473,206 @@ mod tests {
         h.text(2, "key ctrl+w\n");
         h.result(2, ActionResult::Ok);
         h.tick(400);
-        h.start_round(3, 3);
+        assert!(!request_text(&h.start_round(3, 3)).contains("Your answer"));
         h.text(3, "done\n");
         assert_eq!(h.machine.state, TaskState::Done);
+        assert_eq!(h.machine.summary.as_deref(), Some("Task completed"));
+    }
+
+    #[test]
+    fn an_older_saved_check_still_requires_new_input() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        h.text(1, "key enter\ndone\n");
+        h.result(1, ActionResult::Ok);
+        h.tick(400);
+        let mut old = serde_json::to_value(saved(&h.start_round(2, 2)).unwrap()).unwrap();
+        let continuation = old["continuation"].as_object_mut().unwrap();
+        for key in ["rechecks", "input_since_check", "answer", "closed_window"] {
+            continuation.remove(key);
+        }
+        continuation.insert("done_check_used".into(), true.into());
+        continuation.insert("input_only_at".into(), 2.into());
+        let mut record: TaskRecord = serde_json::from_value(old).unwrap();
+        record.restart();
+        h.machine = TaskMachine::restore(record, TaskSettings::default(), None, h.now, 0).unwrap();
+        h.input(Input::Resume);
+        let mut other = scene();
+        other.window_count += 1;
+        h.round_with_scene(3, 3, other);
+        h.text(3, "done\n");
+        assert_eq!(h.machine.state, TaskState::Done);
+    }
+
+    #[test]
+    fn closing_after_a_pause_and_restarting_keeps_the_full_answer() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        let prefix = "渡轮\"间隔\"\n";
+        let answer = format!("{prefix}{}", "字".repeat(610));
+        h.text(1, &format!("click 100 100\ndone {answer:?}\n"));
+        h.result(1, ActionResult::Ok);
+        h.tick(400);
+        let mut guide = scene();
+        guide.focused_window_title = Some("Harbor guide".into());
+        h.round_with_scene(2, 2, guide);
+        h.input(Input::Pause);
+        h.input(Input::Resume);
+        h.start_round(3, 3);
+        h.text(3, "key ctrl+w\n");
+        h.result(2, ActionResult::Ok);
+        let effects = h.tick(400);
+
+        let data = serde_json::to_vec(saved(&effects).unwrap()).unwrap();
+        let mut record: TaskRecord = serde_json::from_slice(&data).unwrap();
+        record.restart();
+        h.machine = TaskMachine::restore(record, TaskSettings::default(), None, h.now, 0).unwrap();
+        h.input(Input::Resume);
+        let text = request_text(&h.start_round(5, 4));
+        let suffix = "字".repeat(600 - prefix.chars().count());
+        assert!(text.contains(&format!(
+            r#"Your answer "渡轮\"间隔\"\n{suffix}" is kept for the user; you need not see it again. If the task is complete, only close what is left of what you opened, then write done with this answer."#
+        )));
+        h.text(4, "done\n");
+        assert_eq!(h.machine.state, TaskState::Done);
+        assert_eq!(h.machine.summary, Some(answer));
+    }
+
+    #[test]
+    fn reopening_a_closed_tab_checks_again_and_keeps_the_latest_answer() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        let mut guide = scene();
+        guide.focused_window_title = Some("Harbor guide".into());
+        for (turn, command, answer) in [(1, 1, "60"), (4, 3, "30")] {
+            h.text(turn, "click 100 100\nlook\n");
+            h.result(command, ActionResult::Ok);
+            h.tick(400);
+            let text = request_text(&h.round_with_scene(turn + 1, turn + 1, guide.clone()));
+            assert!(!text.contains("Your answer"));
+            h.text(turn + 1, &format!("done \"{answer}\"\n"));
+            let text = request_text(&h.round_with_scene(turn + 2, turn + 2, guide.clone()));
+            assert!(text.contains("Before the user gets this answer, clean up."));
+            h.text(turn + 2, "key ctrl+w\n");
+            h.result(command + 1, ActionResult::Ok);
+            h.tick(400);
+            let text = request_text(&h.start_round(turn + 3, turn + 3));
+            assert!(text.contains(&format!("Your answer \"{answer}\" is kept for the user")));
+        }
+        h.text(7, "done\n");
+        assert_eq!(h.machine.state, TaskState::Done);
+        assert_eq!(h.machine.summary.as_deref(), Some("30"));
+    }
+
+    #[test]
+    fn three_checks_at_most_even_across_application_switches() {
+        let mut h = Harness::apps();
+        h.start_task();
+        for turn in 1..=3 {
+            h.text(turn, "key enter\ndone \"early\"\n");
+            h.result(turn, ActionResult::Ok);
+            h.tick(400);
+            let mut other = scene();
+            other.window_count += 1;
+            let text = request_text(&h.round_with_scene(turn + 1, turn + 1, other));
+            assert!(text.contains("Before the user gets this answer, clean up."));
+        }
+        h.text(4, "switch Editor\n");
+        h.input(connected(h.machine.run_epoch, "Editor", false));
+        h.start_round(5, 1);
+        h.text(5, "key a\ndone \"finished\"\n");
+        h.result(4, ActionResult::Ok);
+        h.tick(400);
+        assert_eq!(h.machine.state, TaskState::Done);
+        assert_eq!(h.machine.summary.as_deref(), Some("finished"));
+    }
+
+    #[test]
+    fn more_work_rechecks_a_running_app_but_closing_it_needs_no_answer_notice() {
+        let mut h = Harness::apps();
+        h.start_task();
+        h.input(Input::AppStarted {
+            id: "edit".into(),
+            generation: "new".into(),
+        });
+        for (turn, answer) in [(1, "early"), (3, "saved")] {
+            let effects = h.text(turn, &format!("done \"{answer}\"\n"));
+            assert!(matches!(effects[0], Effect::CheckApps { .. }));
+            h.input(Input::AppsChecked {
+                turn,
+                text: Some(answer.into()),
+                remaining: vec![RemainingApp {
+                    label: r#""Editor" (edit)"#.into(),
+                    close_by: "Editor".into(),
+                }],
+            });
+            let text = request_text(&h.start_round(turn + 1, turn + 1));
+            assert!(text.contains(r#"You started "Editor" (edit); it still runs."#));
+            if turn == 1 {
+                h.text(2, "key enter\nlook\n");
+                h.result(1, ActionResult::Ok);
+                h.tick(400);
+                assert!(!request_text(&h.start_round(3, 3)).contains("Your answer"));
+            }
+        }
+        h.text(4, "close Editor\n");
+        h.input(Input::Closed {
+            epoch: h.machine.run_epoch,
+            result: Ok("edit".into()),
+        });
+        assert!(!request_text(&h.start_round(5, 5)).contains("Your answer"));
+        h.text(5, "done\n");
+        assert_eq!(h.machine.state, TaskState::Done);
+        assert_eq!(h.machine.summary.as_deref(), Some("saved"));
+    }
+
+    #[test]
+    fn say_discards_a_pending_or_kept_answer() {
+        for pending in [true, false] {
+            let mut h = Harness::new(TaskSettings::default());
+            h.start_task();
+            h.text(1, "key enter\ndone \"old answer\"\n");
+            h.result(1, ActionResult::Ok);
+            h.tick(400);
+            if !pending {
+                h.start_round(2, 2);
+                h.input(Input::Pause);
+            }
+            h.input(Input::Say {
+                text: "Use the new timetable".into(),
+            });
+            let turn = if pending { 2 } else { 3 };
+            h.start_round(turn, turn);
+            h.text(turn, "key ctrl+w\n");
+            h.result(2, ActionResult::Ok);
+            h.tick(400);
+            let text = request_text(&h.start_round(turn + 1, turn + 1));
+            assert!(text.contains("Use the new timetable"));
+            assert!(!text.contains("Your answer"));
+            h.text(turn + 1, "done\n");
+            assert_eq!(h.machine.summary.as_deref(), Some("Task completed"));
+        }
+    }
+
+    #[test]
+    fn stale_keys_neither_remind_nor_trigger_another_check() {
+        for key in ["ctrl+w", "enter"] {
+            let mut h = Harness::new(TaskSettings::default());
+            h.start_task();
+            h.text(1, "click 100 100\ndone \"30\"\n");
+            h.result(1, ActionResult::Ok);
+            h.tick(400);
+            let mut guide = scene();
+            guide.window_count += 1;
+            h.round_with_scene(2, 2, guide);
+            h.text(2, &format!("key {key}\nlook\n"));
+            h.result(2, ActionResult::Stale);
+            h.tick(400);
+            let text = request_text(&h.start_round(3, 3));
+            assert!(!text.contains("Your answer"));
+            h.text(3, "done\n");
+            assert_eq!(h.machine.summary.as_deref(), Some("30"));
+        }
     }
 
     #[test]
