@@ -227,7 +227,7 @@
 }
 .ivnc-toolbar .toolbar-more-menu .toolbar-tool-label { display: inline; }
 .ivnc-toolbar .toolbar-info { right: 0; width: max-content; }
-.ivnc-toolbar .toolbar-notice { right: 8px; max-width: min(420px, calc(100vw - 16px)); }
+.ivnc-toolbar .toolbar-notice { right: calc(8px + var(--ivnc-sidebar-width, 0px)); max-width: min(420px, calc(100vw - 16px)); }
 .ivnc-toolbar .toolbar-rename { width: 320px; z-index: 3; white-space: normal; }
 .toolbar-app-menu-shield { position: fixed; inset: 0; z-index: 1920; touch-action: none; }
 .toolbar-app-menu-shield[hidden] { display: none; }

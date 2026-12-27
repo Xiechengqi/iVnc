@@ -2729,7 +2729,7 @@ export class Input {
     }
 
     _overlayIsOpen() {
-        return !!document.querySelector('.web-terminal-modal:not(.minimized), .clipboard-assist:not([hidden]), .pwd-overlay, .update-overlay');
+        return !!document.querySelector('.web-terminal-modal:not(.minimized), .clipboard-assist:not([hidden]), .pwd-overlay, .update-overlay, .agent-sidebar:not([hidden])');
     }
 
     _onOverlayInteraction() {
@@ -2743,6 +2743,7 @@ export class Input {
 
     _localChrome(target) {
         return this._targetHasClass(target, 'taskbar')
+            || this._targetHasClass(target, 'agent-sidebar')
             || this._targetHasClass(target, 'ivnc-virtual-keyboard')
             || this._targetHasClass(target, 'toolbar-assist')
             || this._targetHasClass(target, 'toolbar-more-menu');

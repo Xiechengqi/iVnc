@@ -151,7 +151,7 @@ export function createAgentClient({
     connect();
 
     return {
-        start: (text, target, conversation) => send('start', { text, target, conversation }),
+        start: (text, target, conversation, fromList) => send('start', { text, target, conversation, from_list: fromList }),
         say: text => send('say', { text }),
         pause: () => send('pause'),
         resume: () => send('resume'),

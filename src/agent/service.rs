@@ -548,6 +548,16 @@ impl AgentService {
         target: Option<&Value>,
         conversation: Option<u64>,
     ) -> Result<TaskView, ApiError> {
+        self.start_task(text, target, conversation, false)
+    }
+
+    fn start_task(
+        &self,
+        text: String,
+        target: Option<&Value>,
+        conversation: Option<u64>,
+        from_list: bool,
+    ) -> Result<TaskView, ApiError> {
         // Serialize starts and deletions without blocking the forwarder on storage.
         let _change = self.inner.history_change.lock().unwrap();
         if self
@@ -574,6 +584,7 @@ impl AgentService {
         }
         let target = match target {
             Some(target) => self.validate_target(target)?,
+            None if from_list => Target::None,
             None => match prior.first().map(|record| &record.view.target) {
                 Some(Target::App { id, .. }) => self.validate_app(id).unwrap_or(Target::None),
                 _ => Target::None,
@@ -1180,6 +1191,8 @@ enum ClientMessage {
         text: String,
         target: Option<Value>,
         conversation: Option<u64>,
+        #[serde(default)]
+        from_list: bool,
     },
     Say {
         text: String,
@@ -1203,9 +1216,10 @@ fn handle_client_text(service: &AgentService, text: &str) -> Value {
             text,
             target,
             conversation,
+            from_list,
         }) => validate_text(&text).and_then(|_| {
             service
-                .start(text, target.as_ref(), conversation)
+                .start_task(text, target.as_ref(), conversation, from_list)
                 .map(|view| reply["conversation"] = view.conversation.into())
         }),
         Ok(ClientMessage::Say { text }) => validate_text(&text).and_then(|_| service.say(text)),
@@ -2404,6 +2418,19 @@ mod tests {
             .json()
             .to_string()
             .contains("image_url"));
+        assert_eq!(factory.connect_count(), 3);
+        // A desktop follow-up from the overview must not reopen Mail.
+        let reply = handle_client_text(
+            &service,
+            &json!({"type":"start", "text":"list the apps", "conversation":first.conversation, "from_list":true}).to_string(),
+        );
+        assert_eq!(reply["conversation"], first.conversation);
+        assert_eq!(service.snapshot().target, Some(json!({"none":true})));
+        let request = soon(requests.recv()).await.unwrap().json().to_string();
+        assert!(request.contains("Earlier tasks in this conversation"));
+        assert!(request.contains("The picture is blank."));
+        service.stop().unwrap();
+        wait_task(&service, |view| view.ended_at.is_some()).await;
         assert_eq!(factory.connect_count(), 3);
         model.abort();
     }

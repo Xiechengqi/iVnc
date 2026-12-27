@@ -1,6 +1,6 @@
 # AI 操作：对话与专用页面
 
-状态：方案已定，尚未实施。现有功能见 [AI_OPERATION.md](AI_OPERATION.md)，结构见 [SKYDIVE.md](SKYDIVE.md)。
+状态：步骤 1 至 3 已实施，尚未发布。现有功能见 [AI_OPERATION.md](AI_OPERATION.md)，结构见 [SKYDIVE.md](SKYDIVE.md)。
 
 ## 1. 问题
 

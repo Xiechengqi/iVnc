@@ -49,7 +49,7 @@ import { installOverlayGuard, minimizeOtherOverlays, createConsoleShield, releas
 import { computeOverlaySizes, computeTerminalOverlaySize } from "./overlay-layout.js";
 import { createMediaCapture, mediaCaptureAvailable } from "./media-capture.js";
 import { createAgentClient } from "./agent-client.js";
-import { createAgentPanel } from "./agent-panel.js";
+import { createAgentPanel, currentAgentTarget } from "./agent-panel.js";
 import { createAgentCursorControl, createAgentCursorOverlay } from "./agent-overlay.js";
 
 const MAIN_I18N = {
@@ -468,7 +468,7 @@ function InitUI() {
 	.upload-toast {
 		position: fixed;
 		top: 20px;
-		right: 20px;
+		right: calc(20px + var(--ivnc-sidebar-width, 0px));
 		min-width: 300px;
 		max-width: 400px;
 		background: rgba(30, 30, 30, 0.95);
@@ -804,8 +804,8 @@ function InitUI() {
 	.web-terminal-pin[aria-pressed="true"]:hover,
 	.web-terminal-pin[aria-pressed="true"]:focus-visible { color: #c4deff; background: #355d8e; }
 	.web-terminal-pin[aria-pressed="true"]:active { color: #c4deff; background: #244268; }
-	#capture-notice { position: fixed; z-index: 10005; top: max(8px, env(safe-area-inset-top)); left: 50%; transform: translateX(-50%);
-		max-width: 92vw; width: max-content; padding: 6px 8px 6px 12px; color: #fff; background: #522024; border: 1px solid #bd636a;
+	#capture-notice { position: fixed; z-index: 10005; top: max(8px, env(safe-area-inset-top)); left: calc((100% - var(--ivnc-sidebar-width, 0px)) / 2); transform: translateX(-50%);
+		max-width: calc((100vw - var(--ivnc-sidebar-width, 0px)) * .92); width: max-content; padding: 6px 8px 6px 12px; color: #fff; background: #522024; border: 1px solid #bd636a;
 		border-radius: 10px; font: 13px/1.5 system-ui,sans-serif; box-shadow: 0 2px 12px #0004; overflow-wrap: anywhere; }
 	#capture-notice button { margin-left: 10px; border: 0; border-radius: 6px; padding: 5px 9px; color: #42171b; background: white; cursor: pointer; }
 	#mic-toggle:disabled, #camera-toggle:disabled { opacity: .45; cursor: default; }
@@ -1031,8 +1031,9 @@ function usesCoarseOverlayPointer() {
 function getOverlayViewportMetrics() {
 	const visual = window.visualViewport;
 	if (visual && Math.abs(visual.scale - 1) >= .01) return null;
+	const column = parseFloat(document.documentElement.style.getPropertyValue('--ivnc-sidebar-width')) || 0;
 	return {
-		width: visual?.width ?? window.innerWidth,
+		width: (visual?.width ?? window.innerWidth) - column,
 		height: visual?.height ?? window.innerHeight,
 		left: visual?.offsetLeft ?? 0,
 		top: visual?.offsetTop ?? 0,
@@ -3499,24 +3500,6 @@ export default function webrtc() {
 				}
 			}
 
-			function currentAgentTarget() {
-				if (!appStreams) return { reason: 'target_none' };
-				const activeId = appStreams.activeId();
-				if (activeId) {
-					const tab = appStreams.tabs().find(item => item.appId === activeId);
-					if (!tab) return { reason: 'target_unknown' };
-					if (tab.kind === 'remote') return { key: `app:${activeId}`, name: tab.appName || tab.label, reason: 'target_remote' };
-					if (!tab.running || tab.available === false) return { key: `app:${activeId}`, name: tab.appName || tab.label, reason: 'target_not_running' };
-					return { key: `app:${activeId}`, name: tab.appName || tab.label, target: { app: activeId } };
-				}
-				if (appStreams.isPreviewing()) return { reason: 'target_choose' };
-				const windows = lastTaskbarData.windows || [];
-				if (!windows.length) return { reason: 'target_none' };
-				const focused = windows.find(item => item.focused) || windows[0];
-				const name = focused.managed_app_name || focused.title || focused.display_name || focused.app_id || tt('captureDesktop');
-				return { key: 'desktop', name, target: { desktop: true } };
-			}
-
 			if (!window.__IVNC_APP_VIEW__ && !window.__IVNC_EMBED__ && toolbarFeatures.agent === true) {
 				agentPanel?.destroy();
 				const agentClient = createAgentClient();
@@ -3529,7 +3512,7 @@ export default function webrtc() {
 				agentPanel = createAgentPanel({
 					host: taskbar,
 					client: agentClient,
-					getTarget: currentAgentTarget,
+					getTarget: () => currentAgentTarget(appStreams, lastTaskbarData.windows),
 					focusApplication: () => {
 						if (appStreams?.activeId()) appStreams.focusActive();
 						else if (lastTaskbarData.windows?.length) focusDesktopInput();
@@ -3540,10 +3523,7 @@ export default function webrtc() {
 					},
 					followTarget: (id, stillViewing) => appStreams?.follow(id, stillViewing),
 					openSettings: () => consoleController.openSection('agent'),
-					onInteraction: active => {
-						if (active) taskbarVisibility?.show();
-						else if (!taskbar.matches(':hover')) taskbarVisibility?.hide();
-					},
+					onInteraction: () => viewportController?.layout(),
 				});
 				toolbarController.addTool(agentPanel.button);
 			}
@@ -3551,7 +3531,7 @@ export default function webrtc() {
 			let taskbarPinned = getBoolParam('taskbar_pinned', true);
 			taskbarVisibility?.destroy();
 			taskbarVisibility = createToolbarVisibility({ element: taskbar, pinned: taskbarPinned,
-				interacting: () => toolbarController?.interacting() || toolbarController?.holdingNotice() || !!agentPanel?.interacting(), onChange: () => viewportController?.layout() });
+				interacting: () => toolbarController?.interacting() || toolbarController?.holdingNotice(), onChange: () => viewportController?.layout() });
 			// SVG icons for pin states
 			// Unpinned: tilted pin (📌 style)
 			const pinSvgUnpinned = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><g transform="rotate(-45 12 12)"><path d="M12 17v5"/><path d="M9 11V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v7"/><path d="M5 15h14"/><path d="M9 11l-2 4h10l-2-4"/></g></svg>`;
@@ -4029,6 +4009,7 @@ export default function webrtc() {
 			viewportController?.destroy();
 			viewportController = createViewport({
 				root: appDiv, container: videoContainer, video: videoElement, overlay: overlayInput,
+				sidebar: agentPanel?.sidebar,
 				toolbar: taskbar, isToolbarReserved: () => taskbarVisibility.isReserved(), embedded: !!window.__IVNC_EMBED__,
 				onChange: ({ changed }) => {
 					input?.resize();

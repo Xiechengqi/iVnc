@@ -46,35 +46,6 @@
     padding-left: 8px;
     font-weight: 650;
 }
-#talks { list-style: none; padding: 0; margin: 0; overflow: auto; }
-#talks li { display: flex; align-items: center; position: relative; margin-bottom: 2px; }
-#talks button:first-child {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr);
-    gap: 2px;
-    width: 100%;
-    padding: 9px 44px 9px 10px;
-    text-align: left;
-    background: transparent;
-    border-color: transparent;
-}
-#talks button:focus-visible { outline-offset: -3px; }
-#talks button:first-child[aria-current] { background: var(--chat-surface); border-color: var(--chat-border); }
-#talks button:first-child:hover { border-color: var(--chat-accent); }
-#talks b, #talks small, .ai-page h1 { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-#talks b { font-weight: 550; }
-#talks small { font-size: 13px; color: var(--chat-muted); }
-.ai-delete {
-    position: absolute;
-    right: 0;
-    display: grid;
-    place-items: center;
-    padding: 0;
-    border: 0;
-    color: var(--chat-muted);
-    background: none;
-}
-.ai-delete:hover { color: var(--chat-danger); }
 .ai-page main {
     background: var(--chat-surface);
     min-width: 0;
@@ -88,7 +59,7 @@
     padding: 8px 16px;
     border-bottom: 1px solid var(--chat-border);
 }
-.ai-page h1 { flex: 1; margin: 0; font-size: 16px; font-weight: 650; }
+.ai-page h1 { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; margin: 0; font-size: 16px; font-weight: 650; }
 #desktop { text-decoration: none; display: flex; align-items: center; }
 #notice:not(:empty) { padding: 6px 16px; font-size: 14px; color: var(--chat-muted); }
 #chat { flex: 1; min-height: 0; }

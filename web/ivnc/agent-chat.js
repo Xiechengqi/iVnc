@@ -1,4 +1,4 @@
-import './agent-chat.css';
+import chatStyles from './agent-chat.css?inline';
 import { getLang, onLangChange } from './lib/i18n.js?v=1';
 import {
     tr, live, ended, durationText, activityText, pauseText, errorText, commandText,
@@ -155,6 +155,7 @@ function createPicture(root) {
             shot.setAttribute('aria-label', t().picture);
             dialog.setAttribute('aria-label', t().screen);
             close.setAttribute('aria-label', tr('close'));
+            close.title = tr('close');
             thumbnail.alt = full.alt = t().screen;
             if (shot.parentElement !== card) card.append(shot);
             wanted = task.picture;
@@ -164,7 +165,14 @@ function createPicture(root) {
     };
 }
 
-export function createAgentChat(host, { client, onSelect, onMissing, onTarget = () => {}, getTarget } = {}) {
+export function createAgentChat(host, { client, onSelect, onMissing, onTarget = () => {}, desktop } = {}) {
+    // The desktop loads its entry module directly, without a stylesheet link.
+    if (!document.getElementById('ivnc-chat-styles')) {
+        const style = document.createElement('style');
+        style.id = 'ivnc-chat-styles';
+        style.textContent = chatStyles;
+        document.head.append(style);
+    }
     const root = node('div', 'agent-chat allow-native-input');
     const scroll = node('div', 'chat-scroll'), flow = node('div', 'chat-flow');
     scroll.setAttribute('role', 'region');
@@ -193,6 +201,9 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
     const halt = button('chat-stop', '', () => control('stop'));
     blocked.append(other, view, halt);
     form.append(error, blocked, settings, box);
+    const targetLine = node('div', 'chat-target');
+    const showApp = button('chat-show-app', '', () => desktop.activateTarget(current.target));
+    if (desktop) form.insertBefore(targetLine, box);
     const shortcuts = node('div', 'chat-shortcuts');
     shortcuts.hidden = true;
     root.append(status, shortcuts, scroll, form, liveRegion);
@@ -218,7 +229,11 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
 
     async function control(action) {
         error.textContent = '';
-        try { await client[action](); }
+        const id = current?.id;
+        try {
+            await client[action]();
+            if (action === 'resume') desktop?.instructed(id);
+        }
         catch (e) { error.textContent = errorText(e); }
     }
 
@@ -260,8 +275,13 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
         error.textContent = '';
         renderInput();
         try {
-            const reply = adding ? await client.say(text) : await client.start(text, getTarget?.(), id ?? undefined);
+            const info = adding ? null : desktop?.getTarget();
+            const taskId = current?.id;
+            const fromList = info && id && !info.target ? true : undefined;
+            const reply = adding ? await client.say(text) : await client.start(text, info?.target, id ?? undefined, fromList);
             if (destroyed) return;
+            if (adding) desktop?.instructed(taskId);
+            else desktop?.started(taskId, text, info);
             if (selected !== id) {
                 if (drafts.get(id) === draft) drafts.delete(id);
                 return;
@@ -270,6 +290,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
             sticky = true;
             if (!adding && !id) onSelect(reply.conversation);
             resize();
+            if (!adding) desktop?.fold();
         } catch (e) {
             if (selected === id) error.textContent = errorText(e);
         } finally {
@@ -279,8 +300,8 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
     }
 
     form.onsubmit = event => { event.preventDefault(); submit(); };
-    input.oncompositionstart = () => { composing = true; };
-    input.oncompositionend = () => { composing = false; };
+    input.addEventListener('compositionstart', () => { composing = true; });
+    input.addEventListener('compositionend', () => { composing = false; });
     input.onkeydown = event => {
         if (event.key === 'Enter' && !event.shiftKey && !composing && !event.isComposing && event.keyCode !== 229) {
             event.preventDefault();
@@ -292,6 +313,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
     function renderInput() {
         const wasHidden = box.hidden;
         box.hidden = !configured || busy();
+        targetLine.hidden = box.hidden || own();
         if (wasHidden && !box.hidden) resize();
         settings.hidden = !ready || configured;
         blocked.hidden = !busy();
@@ -369,7 +391,8 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
                 else if (done && next.summary) answer.append(message('chat-text', next.summary));
                 answer.classList.toggle('chat-question', !!question);
             }
-            heading.textContent = next.state === 'running' ? t().working(next.target?.name) : stateText(next);
+            const name = next.target?.name || (next.target?.desktop && desktop?.taskName());
+            heading.textContent = next.state === 'running' ? t().working(name) : stateText(next);
             activity.textContent = done || question ? '' : next.state === 'paused' ? pauseText(next) : activityText(next.activity);
             pause.hidden = stop.hidden = done;
             pause.textContent = question ? t().respond : tr(next.state === 'paused' ? 'resume' : 'pause');
@@ -433,13 +456,26 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
             if (card.task !== task) card.update(task);
             if (live(task)) card.pause.disabled = card.stop.disabled = !connected || !visible;
         }
-        picture.show(current, visible && cards.get(current.id)?.body);
+        refreshTarget();
         watchControls(own() ? cards.get(current.id) : null);
         const last = thread.at(-1);
         onTarget(last?.target);
         renderInput();
         announce(busy() ? current : last);
-        if (sticky) scroll.scrollTop = scroll.scrollHeight;
+        if (sticky) scroll.scrollTop = examples ? 0 : scroll.scrollHeight;
+    }
+
+    function refreshTarget() {
+        const card = current && current.conversation === selected && cards.get(current.id);
+        if (!desktop) return picture.show(current, card?.body);
+        const info = desktop.getTarget();
+        targetLine.textContent = tr('startIn')(info.target && info.name);
+        const elsewhere = card && !host.hidden && desktop.canView(current.target, info);
+        if (elsewhere) {
+            showApp.textContent = tr('view');
+            if (showApp.parentElement !== card.actions) card.actions.append(showApp);
+        } else showApp.remove();
+        picture.show(elsewhere ? current : null, card?.body);
     }
 
     async function load() {
@@ -471,7 +507,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
         render();
     }
 
-    function select(id) {
+    function select(id, keepDraft = false) {
         if (selected === id) return;
         if (selected !== undefined) {
             if (input.value) drafts.set(selected, input.value);
@@ -481,7 +517,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
         selected = id;
         tasks = [];
         error.textContent = '';
-        input.value = drafts.get(id) || '';
+        if (!keepDraft) input.value = drafts.get(id) || '';
         reset();
         resize();
         load();
@@ -499,7 +535,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
     }
 
     scroll.onscroll = () => { sticky = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 32; };
-    const observer = new ResizeObserver(() => { if (sticky) scroll.scrollTop = scroll.scrollHeight; });
+    const observer = new ResizeObserver(() => { if (sticky && !examples) scroll.scrollTop = scroll.scrollHeight; });
     observer.observe(flow);
     observer.observe(scroll);
     const clock = setInterval(() => {
@@ -538,7 +574,10 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
     if (client.state().connected) receive({ type: 'snapshot' });
     translate();
     return {
-        select,
+        select, refreshTarget,
+        focus() {
+            (box.hidden ? view : input).focus({ preventScroll: true });
+        },
         forget: id => drafts.delete(id),
         destroy() {
             destroyed = true;

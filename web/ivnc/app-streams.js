@@ -245,7 +245,7 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
             || document.documentElement.hasAttribute('data-ivnc-modal-blocked')) return;
         const target = document.activeElement;
         if (following && target && !target.matches('body, html, #overlayInput, .ivnc-text-input, .app-streams iframe')) return;
-        if (target?.closest?.('.web-terminal-modal, .clipboard-assist, .pwd-overlay, .update-overlay, .toolbar-rename, .agent-panel')) return;
+        if (target?.closest?.('.web-terminal-modal, .clipboard-assist, .pwd-overlay, .update-overlay, .toolbar-rename, .agent-capsule, .agent-sidebar')) return;
         s.frame?.contentWindow?.focus();
     }
 

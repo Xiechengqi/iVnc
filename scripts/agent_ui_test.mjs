@@ -1,4 +1,4 @@
-// Production AI operation panel, socket protocol and toolbar placement in real browsers.
+// Production AI operation sidebar, socket protocol and toolbar placement in real browsers.
 // BROWSERS=chromium narrows local iteration; default covers Chromium and WebKit.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -10,31 +10,38 @@ import { fileURLToPath } from 'node:url';
 const require = createRequire(new URL('../web/ivnc/package.json', import.meta.url));
 const { createServer } = require('vite'), engines = require('playwright'), { WebSocketServer } = require('ws');
 const root = fileURLToPath(new URL('../web/ivnc/', import.meta.url));
-const shots = path.resolve(root,'../../target/live/shots');
+const shots = path.resolve(root,'../../target/ui/ai-sidebar');
 const source = readFileSync(path.join(root, 'ivnc-wr-core.js'), 'utf8');
-const styles = source.slice(source.indexOf('\t.taskbar {'), source.indexOf('\t.web-terminal-modal {'));
-const fixture = `<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
-<style>${styles} #desktop{position:fixed;inset:0 0 36px;background:#123;overflow:hidden}#stream{position:absolute}</style>
-<div id="desktop"><video id="stream"></video><input id="overlayInput" readonly style="position:absolute;opacity:0"></div><div id="taskbar" class="taskbar pinned"></div>
+const styles = source.match(/function InitUI\(\) \{[\s\S]*?style\.textContent = `([\s\S]*?)`;/)[1];
+const overlayMetrics = source.slice(source.indexOf('function usesCoarseOverlayPointer'),source.indexOf('function updateSettingsViewport'));
+const fixture = `<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<style>${styles} #desktop{background:#25323d}</style>
+<div id="app"><div id="desktop" class="video-container"><video id="stream"></video><input id="overlayInput" readonly></div></div><div id="taskbar" class="taskbar pinned"></div>
 <script type="module">
+import {createViewport} from '/viewport.js';
+import {createToolbarVisibility} from '/toolbar-visibility.js';
 import {createToolbar} from '/toolbar.js';
 import {Input} from '/lib/input2.js';
 import {createAppStreams} from '/app-streams.js';
 import {createAgentClient} from '/agent-client.js';
-import {createAgentPanel} from '/agent-panel.js';
+import {createAgentPanel,currentAgentTarget} from '/agent-panel.js';
 import {createAgentCursorControl,createAgentCursorOverlay} from '/agent-overlay.js';
 import {setLang} from '/lib/i18n.js?v=1';
+${overlayMetrics}
 setLang('zh');
 const data={windows:[{id:1,window_key:'w1',managed_app_id:'alpha',managed_app_name:'Chrome',title:'Chrome',focused:true}]};
 const remote=[],frameRemote=[],capture=[];
 const toolbar=createToolbar({element:document.querySelector('#taskbar'),activateWindow:(id,key)=>{
  remote.push('focus-key,'+key);streams.activate(null);return true;
 }});
-let streams,input;
+let streams,input,viewport;
+const resizes=[];
+const bar=document.querySelector('#taskbar');
+const visibility=createToolbarVisibility({element:bar,pinned:true,onChange:()=>viewport?.layout()});
 function render(){toolbar.update(data,streams.tabs(),streams.coversDesktop());panel?.refreshTarget()}
 streams=createAppStreams({viewport:document.querySelector('#desktop'),onChange:()=>{
  input?.setViewActive(!streams.coversDesktop());render();window.fixtureCursorControl?.sync();
-},onCaptureTarget:explicit=>capture.push(explicit),imeMode:()=>false,onEdgeHover:()=>{},
+},displayMode:()=>video.style.objectFit==='fill'?'fill':'fit',onCaptureTarget:explicit=>capture.push(explicit),imeMode:()=>false,onEdgeHover:()=>{},
  onAgentDismiss:(id,through)=>window.fixtureCursorControl?.dismissMarks(id,through)});
 toolbar.addAppControl(streams.multiAppButton);
 const apps=[{id:'shared',name:'共享应用',kind:'shared',status:'running'},{id:'remote',name:'远程应用',kind:'remote',status:'connected'}];
@@ -42,36 +49,15 @@ function addApp(id){
  apps.push({id,name:id,kind:'shared',status:'running'});
  streams.update(apps);render();
 }
-function currentTarget(){
- const active=streams.activeId();
- if(active){
-  const tab=streams.tabs().find(item=>item.appId===active);
-  if(tab.kind==='remote')return{key:'app:'+active,name:tab.appName||tab.label,reason:'target_remote'};
-  return{key:'app:'+active,name:tab.appName||tab.label,target:{app:active}};
- }
- if(streams.isPreviewing())return{reason:'target_choose'};
- const win=data.windows.find(item=>item.focused);
- if(!win)return{reason:'target_none'};
- return{key:'desktop',name:win.managed_app_name,target:{desktop:true}};
-}
+const currentTarget=()=>currentAgentTarget(streams,data.windows);
 const desktop=document.querySelector('#desktop'),video=document.querySelector('#stream'),overlayInput=document.querySelector('#overlayInput');
 Object.defineProperties(video,{videoWidth:{get:()=>1600,configurable:true},videoHeight:{get:()=>900,configurable:true}});
 function layoutVideo(mode='fit',shift=0){
- const width=desktop.clientWidth,height=desktop.clientHeight;
- let left=0,top=0,boxWidth=width,boxHeight=height;
+ viewport.mode(mode);
  desktop.style.transform=shift?'translateY('+(-shift)+'px)':'none';
- video.style.objectFit=mode==='fit'?'contain':'fill';
- if(mode==='fit'){
-  const scale=Math.min(width/1600,height/900);
-  boxWidth=1600*scale;boxHeight=900*scale;left=(width-boxWidth)/2;top=(height-boxHeight)/2;
- }
- for(const element of [video,overlayInput]){
-  element.style.left=left+'px';element.style.top=top+'px';element.style.width=boxWidth+'px';element.style.height=boxHeight+'px';
- }
  window.fixtureCursorOverlay?.layout();
- return {left,top,width:boxWidth,height:boxHeight};
+ return video.getBoundingClientRect().toJSON();
 }
-layoutVideo();
 const client=createAgentClient();
 const panel=createAgentPanel({host:document.querySelector('#taskbar'),client,getTarget:currentTarget,
  focusApplication:()=>{
@@ -79,7 +65,7 @@ const panel=createAgentPanel({host:document.querySelector('#taskbar'),client,get
   else if(data.windows.length&&!streams.coversDesktop())overlayInput.focus({preventScroll:true});
  },
  activateTarget:target=>streams.activate(target?.app||null),followTarget:streams.follow,
- onInteraction:()=>{},openSettings:()=>{fixture.settings=(fixture.settings||0)+1}});
+ onInteraction:()=>viewport.layout(),openSettings:()=>{fixture.settings=(fixture.settings||0)+1}});
 toolbar.addTool(panel.button);
 streams.update(apps);
 render();
@@ -88,6 +74,11 @@ input.setDisplayState({protocol:1,revision:1,desktop:{width:1920,height:1080},en
 const cursorOverlay=createAgentCursorOverlay({video,inputElement:overlayInput,container:desktop,displayState:()=>input.displayState,hideAfter:260,
  onDismiss:through=>cursorControl.dismissMarks(undefined,through)});
 window.fixtureCursorOverlay=cursorOverlay;
+viewport=createViewport({root:document.querySelector('#app'),container:desktop,video,overlay:overlayInput,
+ toolbar:bar,sidebar:panel.sidebar,isToolbarReserved:()=>visibility.isReserved(),onChange:({changed})=>{
+  input.resize();streams.layout();cursorOverlay.layout();
+  if(changed)resizes.push(input.getWindowResolution());
+ }});
 const cursorControl=createAgentCursorControl({client,overlay:cursorOverlay,streams:()=>streams});
 window.fixtureCursorControl=cursorControl;
 const cursorState=()=>{
@@ -96,13 +87,14 @@ const cursorState=()=>{
  const host=element?.parentElement?.getBoundingClientRect();
  return {hidden:!element||element.hidden,x:(host?.left||0)+matrix.m41,y:(host?.top||0)+matrix.m42};
 };
-window.fixture={toolbar,streams,panel,client,render,data,remote,frameRemote,capture,addApp,setLang,input,layoutVideo,cursorOverlay,cursorControl,cursorState};
+window.fixture={getOverlayViewportMetrics,viewport,visibility,resizes,toolbar,streams,panel,client,render,data,remote,frameRemote,capture,addApp,setLang,input,layoutVideo,cursorOverlay,cursorControl,cursorState};
 </script>`;
 const embedded=`<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
-<style>html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#234}#app,#view{width:100%;height:100%}#view{position:relative;overflow:hidden}#stream,#overlayInput{position:absolute}#overlayInput{opacity:0}</style>
-<div id="app"><div id="view"><video id="stream"></video><input id="overlayInput" readonly></div></div>
+<style>${styles} #view{background:#234}</style>
+<div id="app"><div id="view" class="video-container"><video id="stream"></video><input id="overlayInput" readonly></div></div>
 <script type="module">
 import {createAgentCursorOverlay} from '/agent-overlay.js';
+import {createViewport} from '/viewport.js';
 import {Input} from '/lib/input2.js';
 window.keys=parent.frameKeys||(parent.frameKeys=[]);addEventListener('keydown',e=>keys.push(e.key),true);
 addEventListener('keyup',e=>keys.push('up:'+e.key),true);
@@ -112,23 +104,18 @@ const input=window.__ivncInput=new Input(overlayInput,message=>{window.fixtureEm
 input.attach();
 Object.defineProperties(video,{videoWidth:{get:()=>1600},videoHeight:{get:()=>900}});
 let cursorMessages=0;
+const resizes=[];
 function layoutVideo(mode='fit',shift=0){
- const width=innerWidth,height=innerHeight;
- let left=0,top=shift,boxWidth=width,boxHeight=height;
- video.style.objectFit=mode==='fit'?'contain':'fill';
- if(mode==='fit'){
-  const scale=Math.min(width/1600,height/900);
-  boxWidth=1600*scale;boxHeight=900*scale;left=(width-boxWidth)/2;top=(height-boxHeight)/2+shift;
- }
- for(const element of [video,overlayInput]){
-  element.style.left=left+'px';element.style.top=top+'px';element.style.width=boxWidth+'px';element.style.height=boxHeight+'px';
- }
- cursor?.layout();
- return {left,top,width:boxWidth,height:boxHeight};
+ viewport.mode(mode);
+ document.querySelector('#view').style.transform=shift?'translateY('+shift+'px)':'none';
+ cursor.layout();
 }
 const cursor=createAgentCursorOverlay({video,inputElement:overlayInput,container:document.querySelector('#view'),
  onDismiss:through=>parent.postMessage({type:'ivnc-agent-dismiss',through,view:location.pathname},location.origin)});
-layoutVideo();
+const viewport=createViewport({root:document.querySelector('#app'),container:document.querySelector('#view'),video,
+ overlay:overlayInput,toolbar:document.createElement('div'),embedded:true,onChange:({changed})=>{
+  input.resize();cursor.layout();if(changed)resizes.push(input.getWindowResolution());
+ }});
 const cursorState=()=>{
  const element=document.querySelector('.agent-cursor');
  const matrix=new DOMMatrixReadOnly(element?.style.transform||'none');
@@ -147,7 +134,7 @@ addEventListener('message',event=>{
  else if(message.type==='ivnc-view-active')input.setViewActive(message.active);
  else if(message.type==='ivnc-ime-mode'){input.setImeMode(message.enabled,false);input.restoreImeFocus()}
 });
-window.fixtureEmbedded={cursor,cursorState,layoutVideo,cursorMessages:()=>cursorMessages};
+window.fixtureEmbedded={resizes,cursor,cursorState,layoutVideo,cursorMessages:()=>cursorMessages};
 parent.postMessage({type:'ivnc-view-ready',view:location.pathname},location.origin);
 parent.postMessage({type:'ivnc-view-state',state:'connected',view:location.pathname},location.origin);
 </script>`;
@@ -155,10 +142,11 @@ const task=(over={})=>({id:'task-1',conversation:1,revision:1,state:'running',re
 let messages=[];
 async function startDesktop(page){
  await page.locator('#agent-toggle').click();
- await page.locator('.agent-input').fill('打开设置');
+ await page.locator('.chat-input').fill('打开设置');
  await page.keyboard.press('Enter');
+ await page.locator('.chat-task[data-state=running]').waitFor();
+ await page.locator('.agent-sidebar .agent-close').click();
  await page.locator('.agent-capsule').waitFor();
- await page.locator('.agent-body').waitFor({state:'hidden'});
 }
 async function moveTask(page,app,revision,over={},type='task'){
  const target=app?{app,name:app}:{desktop:true};
@@ -174,10 +162,10 @@ async function noRemoteInput(page){
  assert.deepEqual([...remote,...frameRemote].filter(m=>m!=='kr'),[]);
  assert(!capture.includes(true));
 }
-async function shot(page,name){
+async function shot(page,name,clip){
  if(page.context().browser().browserType().name()!=='chromium')return;
  mkdirSync(shots,{recursive:true});
- await page.screenshot({path:path.join(shots,name+'.png'),scale:'css'});
+ await page.screenshot({path:path.join(shots,name+'.png'),scale:'css',clip});
 }
 function record(id,request,over={}){
  const steps=[
@@ -188,7 +176,7 @@ function record(id,request,over={}){
   {number:5,kind:'type',text:'type 126 characters',result:'ok'},
   {number:6,kind:'key',text:'key Ctrl+s',result:'ok'},
  ];
- return task({id,state:'done',request,summary:'已将会议记录整理为三项待办，并保存到文档。',target:{app:'editor',name:'编辑器'},
+ return task({id,conversation:id,state:'done',request,summary:'已将会议记录整理为三项待办，并保存到文档。',target:{app:'editor',name:'编辑器'},
   started_at:1798250400000+id*300000,ended_at:1798250491000+id*300000,step_count:steps.length,elapsed_running:91,
   usage:{input:3518,cached_input:1500,output:196},steps,last_round:null,...over});
 }
@@ -204,25 +192,30 @@ function historyRows(){
   record(1,'打开设置',{state:'stopped',target:{none:true}}),
  ];
 }
-async function openHistory(page){
- if(await page.locator('.toolbar-assist').isVisible())await page.locator('.toolbar-assist').tap();
+async function openSidebar(page){
+ if(await page.locator('.toolbar-assist').isVisible())await page.locator('.toolbar-assist').click();
  else if(await page.locator('.toolbar-more').isVisible())await page.locator('.toolbar-more').click();
  await page.locator('#agent-toggle').click();
- await page.locator('.agent-history-link').click();
+ await page.locator('.agent-sidebar').waitFor();
+}
+async function openHistory(page){
+ await openSidebar(page);
+ await page.locator('.agent-list').click();
 }
 async function checkPanelKeys(page,app){
- for(const key of ['Enter','Escape']){
-  if(key==='Escape')await page.locator('#agent-toggle').click();
-  await page.evaluate(()=>{fixture.remote.length=0;if(window.frameKeys)frameKeys.length=0});
-  await page.keyboard.down(key);
-  await page.locator('.agent-body').waitFor({state:'hidden'});
-  await page.keyboard.down(key);
-  await page.keyboard.up(key);
-  assert.equal(await page.evaluate(()=>document.activeElement?.matches('.app-stream.active iframe')?'frame':document.activeElement?.id),app?'frame':'overlayInput');
-  await page.keyboard.press('x');
-  assert.deepEqual(await page.evaluate(()=>fixture.remote.filter(m=>/^k[du],/.test(m))),app?[]:['kd,120','ku,120']);
-  if(app)assert.deepEqual(await page.evaluate(()=>frameKeys),['x','up:x']);
- }
+ await page.evaluate(()=>{fixture.remote.length=0;if(window.frameKeys)frameKeys.length=0});
+ await page.keyboard.down('Enter');
+ await page.locator('.chat-task[data-state=running]').waitFor();
+ await page.keyboard.down('Enter');await page.keyboard.up('Enter');
+ assert(await page.locator('.chat-input').evaluate(n=>n===document.activeElement));
+ assert(await page.locator('.agent-capsule').isHidden());
+ await page.keyboard.down('Escape');
+ await page.locator('.agent-sidebar').waitFor({state:'hidden'});
+ await page.keyboard.down('Escape');await page.keyboard.up('Escape');
+ assert.equal(await page.evaluate(()=>document.activeElement?.matches('.app-stream.active iframe')?'frame':document.activeElement?.id),app?'frame':'overlayInput');
+ await page.keyboard.press('x');
+ assert.deepEqual(await page.evaluate(()=>fixture.remote.filter(m=>/^k[du],/.test(m))),app?[]:['kd,120','ku,120']);
+ if(app)assert.deepEqual(await page.evaluate(()=>frameKeys),['x','up:x']);
  assert.deepEqual(messages.map(m=>m.type),['start']);
 }
 const desktopTarget={desktop:true};
@@ -291,17 +284,267 @@ async function checkLabels(page){
   assert(!labels.slice(i+1).some(other=>overlap(rect,other)),JSON.stringify(labels));
  }
 }
+async function keyboard(page,height,offsetTop=0){
+ await page.evaluate(({height,offsetTop})=>{
+  Object.defineProperties(visualViewport,{height:{configurable:true,value:height},offsetTop:{configurable:true,value:offsetTop}});
+  visualViewport.dispatchEvent(new Event('resize'));visualViewport.dispatchEvent(new Event('scroll'));
+ },{height,offsetTop});
+ await page.waitForFunction(bottom=>Math.abs(document.querySelector('#taskbar').getBoundingClientRect().bottom-bottom)<1,height+offsetTop);
+}
+async function expenseForm(page){
+ await page.evaluate(()=>{
+  const form=document.createElement('div');
+  form.id='expense';
+  form.innerHTML='<header>差旅报销单</header><main>车次<span>G102</span>出发时间<span>06:26</span>金额<span></span><b>提交</b></main>';
+  document.querySelector('#desktop').prepend(form);
+  fixture.data.windows[0].managed_app_name=fixture.data.windows[0].title='报销单';fixture.render();
+ });
+ await page.addStyleTag({content:`
+ #expense{position:absolute;inset:16% 3%;background:#fbfdfe;color:#48606f;font:22px/2 system-ui}
+ #expense header{background:#36566d;color:white;padding:4px 3%}
+ #expense main{margin:4% auto;display:grid;grid-template-columns:25% 65%;gap:30px 0;width:78%}
+ #expense span{padding:0 14px;border:2px solid #a9bbc7;border-radius:8px;color:#22303a;background:white}
+ #expense span:last-of-type{border:3px solid #0973c7}
+ #expense b{grid-column:2;background:#0973c7;color:white;text-align:center;width:140px;border-radius:8px}
+ @media(max-width:500px){#expense{font-size:16px;inset:4% 3% auto;padding-bottom:6%} #expense main{width:92%;gap:16px 0;grid-template-columns:30% 70%}}`});
+}
 const cases=[
+...['desktop','application'].flatMap(view=>[true,false].map(pinned=>[
+ view+' picture, clicks and a single resize with the '+(pinned?'pinned':'self-hiding')+' toolbar',async page=>{
+ const app=view==='application';
+ await page.emulateMedia({reducedMotion:'reduce'});
+ if(app){
+  await page.evaluate(()=>fixture.streams.activate('shared'));
+  await activeFrame(page,'shared');
+ }
+ const surface=app?page.frame({url:/\/app-view\/shared\//}):page;
+ if(!pinned){
+  await page.evaluate(()=>fixture.visibility.setPinned(false));
+  await page.waitForFunction(()=>!fixture.visibility.isReserved());
+ }
+ const measured=async(width,height,mode)=>{
+  await surface.waitForFunction(({width,height,mode})=>{
+   const video=document.querySelector('#stream');
+   return video.parentElement.clientWidth===width&&video.parentElement.clientHeight===height
+    &&video.style.objectFit===(mode==='fill'?'fill':'contain')
+    &&Math.abs(video.getBoundingClientRect().width-(mode==='fill'?width:Math.min(width,height*16/9)))<.1;
+  },{width,height,mode});
+  assert.equal(await page.evaluate(()=>fixture.getOverlayViewportMetrics().width),width);
+  const video=await surface.locator('#stream').boundingBox();
+  const overlay=await surface.locator('#overlayInput').boundingBox();
+  for(const key of ['x','y','width','height'])assert(Math.abs(video[key]-overlay[key])<.1,JSON.stringify({video,overlay}));
+  const w=mode==='fill'?width:Math.min(width,height*16/9);
+  const h=mode==='fill'?height:w*9/16;
+  assert(Math.abs(video.x-(width-w)/2)<.1&&Math.abs(video.y-(height-h)/2)<.1&&Math.abs(video.height-h)<.1,JSON.stringify({video,h}));
+  assert(video.x+video.width<=width+.1);
+  if(app)assert.deepEqual(await page.locator('.app-stream.active iframe').boundingBox(),{x:0,y:0,width,height});
+  const x=Math.floor(video.x+w*.83),y=Math.floor(video.y+h*.64);
+  await page.evaluate(()=>{fixture.remote.length=fixture.frameRemote.length=0});
+  await page.mouse.click(x,y);
+  await page.keyboard.press('x');
+  const sent=await page.evaluate(app=>app?fixture.frameRemote:fixture.remote,app);
+  const click=sent.find(m=>/^(i,\d+,)?m,\d+,\d+,1,0$/.test(m));
+  assert(click&&sent.includes('kd,120'),JSON.stringify(sent));
+  const [px,py]=click.split('m,')[1].split(',').map(Number);
+  assert.equal(px,Math.round((x-video.x)/video.width*(app?1600:1920)));
+  assert.equal(py,Math.round((y-video.y)/video.height*(app?900:1080)));
+ };
+ for(const [width,height] of [[1280,800],[1920,1080]]){
+  await page.setViewportSize({width,height});
+  const workHeight=height-(pinned?36:0);
+  for(const mode of ['fit','fill']){
+   await page.evaluate(mode=>{fixture.viewport.mode(mode);fixture.streams.syncDisplayMode()},mode);
+   await measured(width,workHeight,mode);
+   for(const open of [true,false]){
+    await page.evaluate(()=>{
+     fixture.resizes.length=0;
+     const frame=document.querySelector('.app-stream.active iframe');
+     if(frame)frame.contentWindow.fixtureEmbedded.resizes.length=0;
+    });
+    if(!open)await page.locator('.agent-sidebar .agent-close').click();
+    else if(pinned)await openSidebar(page);
+    else await page.evaluate(()=>fixture.panel.button.click());
+    const w=width-(open?380:0);
+    await measured(w,workHeight,mode);
+    if(open)assert.deepEqual(await page.locator('.agent-sidebar').boundingBox(),{x:w,y:0,width:380,height:workHeight});
+    const sizes=await page.evaluate(()=>fixture.resizes);
+    assert.deepEqual(sizes,[[w,workHeight]]);
+    if(app)assert.deepEqual(await surface.evaluate(()=>fixtureEmbedded.resizes),sizes);
+   }
+  }
+ }
+ if(!pinned){
+  await page.evaluate(()=>fixture.visibility.show());
+  await openSidebar(page);
+  await page.evaluate(()=>fixture.visibility.hide({immediate:true}));
+  await page.waitForFunction(()=>!fixture.visibility.isReserved());
+  await measured(1540,1080,'fill');
+  await page.evaluate(()=>fixture.visibility.show());
+  await measured(1540,1044,'fill');
+ }
+} ])),
+['overview and the 900 px boundary reserve only a wide column and start without a target',async page=>{
+ await page.evaluate(()=>{fixture.addApp('editor');fixture.streams.multiAppButton.click()});
+ await page.locator('.multi-app-row select').first().selectOption('shared');
+ await page.locator('.multi-app-row select').last().selectOption('editor');
+ await page.locator('.multi-app-actions .primary').click();
+ await page.waitForFunction(()=>document.querySelectorAll('.app-stream.preview iframe').length===2);
+ await openSidebar(page);
+ await assertText(page,'.chat-target','从应用列表开始');
+ for(const width of [900,899,1280]){
+  await page.setViewportSize({width,height:800});
+  const right=width>=900?width-380:width;
+  await page.waitForFunction(right=>document.querySelector('.app-streams').getBoundingClientRect().right===right,right);
+  assert(await page.locator('.app-stream.preview iframe').evaluateAll((nodes,right)=>nodes.every(n=>n.getBoundingClientRect().right<=right),right));
+ }
+ await page.locator('.chat-examples button').first().click();
+ await page.locator('.chat-task').waitFor();
+ assert(!('target' in await waitMessage('start')));
+ assert(await page.evaluate(()=>fixture.streams.isPreviewing()));
+}],
+['local gestures, clipboard and IME stay in the sidebar while a click returns keys to the desktop',async page=>{
+ await openSidebar(page);
+ const input=page.locator('.chat-input');
+ await page.evaluate(()=>{fixture.remote.length=0});
+ await input.fill('拼音');
+ await input.dispatchEvent('compositionstart');
+ await page.keyboard.press('Enter');
+ await input.dispatchEvent('compositionend');
+ await page.keyboard.press('Control+v');
+ await input.dispatchEvent('paste');
+ await input.dispatchEvent('dragover');await input.dispatchEvent('drop');
+ await input.dispatchEvent('touchstart');await input.dispatchEvent('touchmove');await input.dispatchEvent('touchend');
+ await input.hover();await page.mouse.wheel(0,120);
+ await page.keyboard.press('Control+a');
+ await page.keyboard.press('ArrowDown');
+ assert.deepEqual(messages,[]);
+ await noRemoteInput(page);
+ await page.mouse.click(350,300);await page.keyboard.press('z');
+ assert(await page.evaluate(()=>fixture.remote.includes('kd,122')));
+ assert(await page.locator('.agent-sidebar').isVisible());
+ await input.click();
+ await page.keyboard.press('z');
+ assert.equal(await page.evaluate(()=>fixture.remote.filter(m=>m==='kd,122').length),1);
+}],
+['another page, a question, a different conversation and a thumbnail only away from the target',async page=>{
+ await moveTask(page,null,1,{picture:1});
+ await page.locator('.agent-capsule-main').click();
+ await page.waitForFunction(()=>document.querySelector('.ai-talks li'));
+ assert.equal(api.pictures,0);
+ assert(await page.locator('.chat-shot').isHidden());
+ assert(await page.locator('.chat-show-app').isHidden());
+ assert.deepEqual(await page.locator('.agent-sidebar header button').evaluateAll(buttons=>buttons.map(n=>n.title===n.getAttribute('aria-label')&&n.title)),
+  ['新对话','对话列表','在新页面打开','设置','关闭']);
+ await page.locator('.agent-settings').click();
+ assert.equal(await page.evaluate(()=>fixture.settings),1);
+ const [peer]=await Promise.all([page.context().waitForEvent('page'),page.locator('.agent-page').click()]);
+ await peer.waitForURL('**/ai#1');
+ await assertText(peer,'.chat-said','打开设置');
+ await page.bringToFront();
+ await page.locator('.agent-newTalk').click();
+ await assertText(page,'.chat-blocked','另一个对话');
+ assert(await page.locator('.chat-input').isHidden());
+ await page.locator('.chat-view').click();
+ await moveTask(page,'shared',2,{picture:2,state:'paused',reason:'question',question:'保存到哪里？'});
+ await assertText(page,'.chat-question','保存到哪里？');
+ await assertText(peer,'.chat-question','保存到哪里？');
+ await page.locator('.chat-shot').waitFor();
+ await page.locator('.chat-shot').click();
+ await page.keyboard.press('Escape');
+ await page.locator('.chat-zoom').waitFor({state:'hidden'});
+ await page.locator('.chat-show-app').click();
+ await activeFrame(page,'shared');
+ await page.locator('.chat-shot').waitFor({state:'detached'});
+ assert(await page.locator('.chat-show-app').isHidden());
+ await page.locator('.chat-input').fill('文档');
+ await page.locator('.chat-input').press('Enter');
+ await assertText(peer,'.chat-additions','文档');
+ await assertText(page,'.chat-additions','文档');
+ await page.locator('.agent-newTalk').click();
+ await page.locator('.chat-blocked .chat-stop').click();
+ await peer.locator('.chat-task[data-state=stopped]').waitFor();
+ await page.locator('.chat-examples').waitFor();
+ await peer.close();
+}],
+['390 px sheet follows the keyboard and folds to the capsule after a successful start',async page=>{
+ await expenseForm(page);
+ await openSidebar(page);
+ await page.locator('.toolbar-assist-menu').waitFor({state:'hidden'});
+ const sheet=page.locator('.agent-sidebar[data-sheet]');
+ const check=async(height,top)=>{
+  const b=await sheet.boundingBox(),input=await page.locator('.chat-input').boundingBox();
+  assert.equal(b.width,390);assert(b.height<=height*.7+.1);
+  assert(Math.abs(b.y+b.height-(height+top-36))<1,JSON.stringify(b));
+  assert(input.y+input.height<=b.y+b.height&&input.y>=b.y);
+  assert(await sheet.evaluate(el=>[...el.querySelectorAll('button, textarea')].filter(n=>n.getClientRects().length)
+   .every(n=>n.offsetWidth>=44&&n.offsetHeight>=44)));
+ };
+ await check(844,0);
+ await shot(page,'narrow-sheet');
+ await keyboard(page,480,22);
+ await check(480,22);
+ await page.locator('.chat-input').fill('把刚才那趟填到报销单里');
+ await shot(page,'narrow-keyboard',{x:0,y:22,width:390,height:480});
+ api.firstView=true;
+ await page.evaluate(()=>fixture.remote.length=0);
+ await page.keyboard.down('Enter');
+ await sheet.waitFor({state:'hidden'});
+ await page.keyboard.down('Enter');await page.keyboard.up('Enter');
+ await noRemoteInput(page);
+ await keyboard(page,844);
+ await page.locator('.agent-capsule').waitFor();
+ await shot(page,'narrow-folded');
+ await page.locator('.agent-capsule-main').tap();
+ await page.locator('.chat-task').waitFor();
+ await page.locator('.chat-input').fill('再检查一次');
+ await page.locator('.chat-send').tap();
+ await assertText(page,'.chat-additions','再检查一次');
+ assert(await sheet.isVisible());
+ await page.locator('.agent-sidebar .agent-close').tap();
+ await page.locator('.agent-capsule-action',{hasText:'停止'}).tap();
+ await assertText(page,'.agent-capsule-activity','任务已停止');
+}],
+['wide light and dark sidebar states beside the expense form',async page=>{
+ await expenseForm(page);
+ const first=record(11,'查一下明天上海到北京最早的高铁，告诉我车次和价格',{
+  summary:'最早的是 G102，06:26 从上海虹桥出发，二等座 ¥553，目前有票。',target:{app:'browser',name:'Chrome'},elapsed_running:38});
+ api.tasks=[first,...historyRows().slice(0,5)];
+ const over={id:12,conversation:11,request:'把刚才那趟填到报销单里',activity:{kind:'command',label:'type 3 characters'},steps:first.steps,elapsed_running:21};
+ const state=async(revision,changes={})=>{
+  push({type:'task',target:desktopTarget,task:task({...over,...changes,revision})});
+  await page.waitForFunction(revision=>fixture.client.state().task?.revision===revision,revision);
+ };
+ const capture=async name=>{
+  await page.mouse.move(400,300);
+  for(const theme of ['light','dark']){
+   await page.emulateMedia({colorScheme:theme});
+   await shot(page,'wide-'+theme+'-'+name);
+  }
+ };
+ await state(1);
+ await openSidebar(page);
+ await assertText(page,'.agent-sidebar header h2',first.request);
+ await assertText(page,'.chat-answer',first.summary);
+ await assertText(page,'.chat-state','正在操作 报销单');
+ await capture('running');
+ await state(2,{state:'paused',reason:'question',question:'报销单要选成本中心，有“市场部”和“产品部”，选哪一个？'});
+ await assertText(page,'.chat-question','成本中心');
+ await capture('question');
+ await state(3,{state:'done',summary:'已经填好并提交，车次 G102，06:26 出发，¥553，成本中心为产品部。'});
+ await assertText(page,'.chat-answer','已经填好');
+ await capture('ended');
+ await page.locator('.agent-list').click();
+ await assertText(page,'.ai-talks li',first.request);
+ await capture('list');
+ await page.locator('.agent-newTalk').click();
+ await assertText(page,'.chat-target','在 报销单 中操作');
+ await capture('empty');
+}],
 ['draw uses picture coordinates through display changes, letterboxing, resolution and keyboard shifts',async page=>{
  await moveTask(page,null,1);
  for(const shape of shapes)mark(shape);
  await checkMarks(page);
- await page.evaluate(async()=>{
-  const {createViewport}=await import('/viewport.js');
-  fixture.viewport=createViewport({root:document.body,container:document.querySelector('#desktop'),
-   video:document.querySelector('#stream'),overlay:document.querySelector('#overlayInput'),toolbar:document.querySelector('#taskbar'),
-   isPinned:()=>false,onChange:()=>fixture.cursorOverlay.layout()});
- });
+ await page.locator('.agent-capsule-main').click();
  for(const mode of ['fit','fill','native']){
   await page.evaluate(mode=>fixture.viewport.mode(mode),mode);
   await checkMarks(page);
@@ -310,10 +553,11 @@ const cases=[
  await page.evaluate(()=>fixture.viewport.layout());
  await checkMarks(page);
  await page.evaluate(()=>{
-  fixture.viewport.destroy();
   fixture.layoutVideo('fill',90);
+  fixture.viewport.destroy();
   const video=document.querySelector('#stream');
   video.style.transform='none';
+  video.style.width=video.style.height='100%';
   video.style.objectFit='contain';
   video.dispatchEvent(new Event('resize'));
  });
@@ -480,7 +724,7 @@ const cases=[
  assert(await page.evaluate(()=>fixture.remote.includes('t,输入')));
  await show();
  await page.locator('.agent-capsule-main').click();
- await page.locator('.agent-input').pressSequentially('hello');
+ await page.locator('.chat-input').pressSequentially('hello');
  assert.equal(await label.count(),1);
 }],
 ['draw activity and steps are localized and keep HTML as text',async page=>{
@@ -492,12 +736,14 @@ const cases=[
  ]});
  await assertText(page,'.agent-capsule-activity','标注：<b>密码</b>');
  await page.locator('.agent-capsule-main').click();
- await assertText(page,'.agent-step-text','标注：<b>密码</b>');
- await assertText(page,'.agent-step-text','标注：箭头');
+ await page.locator('.chat-steps summary').click();
+ await assertText(page,'.chat-steps li','标注：<b>密码</b>');
+ await assertText(page,'.chat-steps li','标注：箭头');
  await page.evaluate(()=>fixture.setLang('en'));
- await assertText(page,'.agent-capsule-activity','Mark: <b>密码</b>');
- await assertText(page,'.agent-step-text','Mark: Clear marks');
- assert.equal(await page.locator('.agent-step-text b,.agent-capsule-activity b').count(),0);
+ await assertText(page,'.chat-activity','Mark: <b>密码</b>');
+ await page.locator('.chat-steps summary').click();
+ await assertText(page,'.chat-steps li','Mark: Clear marks');
+ assert.equal(await page.locator('.chat-steps li b,.agent-capsule-activity b').count(),0);
 }],
 ['draw remains legible over light and dark settings pages at desktop and phone widths',async page=>{
  await page.evaluate(()=>{
@@ -549,139 +795,140 @@ const cases=[
   await page.locator('.agent-marks').waitFor({state:'detached'});
  }
 }],
-['history lists ended tasks, shows shared details, restores scroll and keeps Escape local',async page=>{
- api.tasks=[task(),...historyRows()];
- const unsafe=api.tasks[8];
+['conversations show state and time, shared details, scroll position and local Escape',async page=>{
+ api.tasks=historyRows();
+ const unsafe=api.tasks.at(-1);
  unsafe.request='<img src=x onerror=alert(1)>'.repeat(6);
  unsafe.steps[2].text='click "<b>确认</b>"';
  await openHistory(page);
- const rows=page.locator('.agent-history-open'),list=page.locator('.agent-history-list');
+ const rows=page.locator('.ai-talks li button:first-child'),list=page.locator('.ai-talks');
  await rows.first().waitFor();
  assert.equal(await rows.count(),8);
- assert(await page.locator('.agent-form').isHidden());
- assert(await page.evaluate(()=>fixture.panel.interacting()&&document.activeElement.matches('.agent-history-back')));
- const time=await page.evaluate(ms=>new Date(ms).toLocaleString(),api.tasks[1].started_at);
- await assertText(page,'.agent-history-row','完成 · 编辑器 · '+time+' · 6 步');
- await assertText(page,'.agent-history-row','已停止 · 桌面');
- await assertText(page,'.agent-history-row','已停止 · 尚未选择应用');
- await shot(page,'history-list');
+ assert(await page.locator('.chat-compose').isHidden());
+ assert(await page.evaluate(()=>document.activeElement.matches('.agent-back')));
+ assert.match(await rows.first().textContent(),/已完成.*\d+:\d+/);
+ assert.match(await rows.nth(1).textContent(),/已停止.*\d+:\d+/);
  await page.keyboard.press('Tab');
- assert(await page.evaluate(()=>document.activeElement.matches('.agent-history-action')));
+ assert(await page.evaluate(()=>document.activeElement.matches('.agent-clear')));
  await page.keyboard.press('Tab');await page.keyboard.press('Enter');
- await assertText(page,'.agent-result',api.tasks[1].summary);
- await assertText(page,'.agent-meta','Token：输入 3518 · 缓存 1500 · 输出 196');
- await assertText(page,'.agent-result','用时 1 分 31 秒');
- await assertText(page,'.agent-step-text','启动 编辑器');
+ await assertText(page,'.chat-answer',api.tasks[0].summary);
+ await page.locator('.chat-details summary').click();
+ await assertText(page,'.chat-details','Token：输入 3518 · 缓存 1500 · 输出 196');
+ await assertText(page,'.chat-time','6 步 · 1 分 31 秒 · 编辑器');
+ await page.locator('.chat-steps summary').click();
+ await assertText(page,'.chat-steps li','启动 编辑器');
  await page.setViewportSize({width:420,height:740});
- await shot(page,'history-detail-420');
- await page.locator('.agent-history-back').click();
+ await page.locator('.agent-list').click();
  await list.evaluate(node=>{node.scrollTop=node.scrollHeight});
  const scroll=await list.evaluate(node=>node.scrollTop);
  assert(scroll>0);
  await rows.last().click();
- await assertText(page,'.agent-result',unsafe.request);
- await assertText(page,'.agent-step-text','点击 <b>确认</b>');
- assert.equal(await page.locator('.agent-panel img,.agent-panel b').count(),0);
+ await assertText(page,'.chat-said',unsafe.request);
+ await page.locator('.chat-steps summary').click();
+ await assertText(page,'.chat-steps li','点击 <b>确认</b>');
+ assert.equal(await page.locator('.chat-task img,.chat-task b,.ai-talks img').count(),0);
+ await page.locator('.agent-list').click();
+ assert.equal(await list.evaluate(node=>node.scrollTop),scroll);
  await page.evaluate(()=>{fixture.remote.length=0});
- for(const selector of ['.agent-history-open','.agent-history-link','#overlayInput']){
+ for(const selector of ['.agent-list','#overlayInput']){
   await page.keyboard.down('Escape');await page.keyboard.down('Escape');await page.keyboard.up('Escape');
   assert.equal(await page.evaluate(selector=>document.activeElement.matches(selector),selector),true,selector);
-  if(selector==='.agent-history-open')assert.equal(await list.evaluate(node=>node.scrollTop),scroll);
  }
  assert.deepEqual(await page.evaluate(()=>fixture.remote.filter(m=>/^k[du],/.test(m))),[]);
- assert.deepEqual(api.history,['GET /api/agent/tasks','GET /api/agent/tasks/8','GET /api/agent/tasks/1']);
+ assert.deepEqual(api.history.filter(line=>line.match(/conversations\//)),['GET /api/agent/conversations/8','GET /api/agent/conversations/1']);
 }],
-['history refreshes after completion, deletes from either view and confirms clearing',async page=>{
+['conversations refresh on completion, confirm deletion and disarm clear on blur or pointer leave',async page=>{
  const shown=record(9,'当前任务');
  api.tasks=historyRows().slice(0,3);
- await moveTask(page,null,10,{id:shown.id});
+ await moveTask(page,null,10,{id:9,conversation:9,request:shown.request});
  await page.locator('.agent-capsule-main').click();
- await page.locator('.agent-input').fill('下一项任务');
- await page.locator('.agent-history-link').click();
- const rows=page.locator('.agent-history-open'),action=page.locator('.agent-history-action');
- await rows.first().waitFor();
- api.tasks.unshift(shown);
- push({type:'task',task:last=shown,target:shown.target});
- await assertText(page,'.agent-history-open',shown.request);
- await page.locator('.agent-history-delete').first().click();
- await page.locator('.agent-capsule').waitFor({state:'hidden'});
- await rows.first().waitFor();
+ await page.locator('.chat-input').fill('下一项任务');
+ await page.locator('.agent-list').click();
+ const rows=page.locator('.ai-talks li'),del=page.locator('.ai-delete'),action=page.locator('.agent-clear');
+ await assertText(page,'.ai-talks li:first-child','进行中');
+ page.once('dialog',dialog=>dialog.accept());
+ await del.first().click();
+ await assertText(page,'.agent-sidebar > .chat-error','请先停止任务');
+ push({type:'task',task:shown,target:shown.target});
+ await assertText(page,'.ai-talks li:first-child','已完成');
+ page.once('dialog',dialog=>dialog.dismiss());
+ await del.nth(1).click();
+ assert.equal(await rows.count(),4);
+ page.once('dialog',dialog=>dialog.accept());
+ await del.nth(1).click();
+ await rows.nth(3).waitFor({state:'detached'});
  assert.equal(await rows.count(),3);
- assert(await rows.first().evaluate(n=>n===document.activeElement));
- await page.keyboard.press('Enter');await assertText(page,'.agent-history-action','删除');
- await action.click();
- await rows.first().waitFor();
- assert.equal(await rows.count(),2);
- assert(await rows.first().evaluate(n=>n===document.activeElement));
- await action.click();await assertText(page,'.agent-history-action','确认清空');
+ await action.click();await assertText(page,'.agent-clear','确认清空');
  assert.equal(api.tasks.length,2);
  await page.mouse.move(600,200);
  assert.equal(await action.textContent(),'清空');
  await action.focus();await page.keyboard.press('Enter');await page.keyboard.press('Tab');
  assert.equal(await action.textContent(),'清空');
  await action.click();await action.click();
- await assertText(page,'.agent-history-status','还没有任务记录');
- assert(await page.evaluate(()=>document.activeElement.matches('.agent-history-back')));
- await page.keyboard.press('Escape');
- await assertText(page,'.agent-title','操作：Chrome');
- assert.equal(await page.locator('.agent-input').inputValue(),'下一项任务');
- assert(await page.locator('.agent-error').isHidden());
- assert.deepEqual(api.history.filter(line=>line.startsWith('DELETE')),['DELETE /api/agent/tasks/9','DELETE /api/agent/tasks/8','DELETE /api/agent/tasks']);
- assert.equal(api.history.filter(line=>line==='GET /api/agent/tasks').length,5);
+ await page.locator('.agent-list[aria-pressed=false]').waitFor();
+ await assertText(page,'.chat-target','在 Chrome 中操作');
+ assert.equal(await page.locator('.chat-input').inputValue(),'下一项任务');
+ assert(await page.locator('.chat-compose .chat-error').isHidden());
+ await page.locator('.agent-list').click();
+ await assertText(page,'.agent-sidebar nav [role=status]','还没有对话');
+ assert(await page.locator('.agent-capsule').isHidden());
+ assert.deepEqual(api.history.filter(line=>line.startsWith('DELETE')),['DELETE /api/agent/conversations/9','DELETE /api/agent/conversations/8','DELETE /api/agent/tasks']);
 }],
-['history handles errors, retry, late answers and an already deleted row',async page=>{
+['conversations handle errors, retry, late answers and an already deleted row',async page=>{
  api.tasks=historyRows().slice(0,2);
- await page.route('**/api/agent/tasks',route=>route.fulfill({status:500}),{times:1});
- await openHistory(page);
- await assertText(page,'.agent-history-status','无法加载任务记录');
- await page.locator('.agent-history-retry').click();
- const rows=page.locator('.agent-history-open');
+ await openSidebar(page);
+ await page.locator('.ai-talks li').first().waitFor({state:'attached'});
+ await page.route('**/api/agent/conversations',route=>route.fulfill({status:500}),{times:1});
+ await page.locator('.agent-list').click();
+ await assertText(page,'.agent-sidebar nav [role=status]','无法加载对话列表');
+ await page.locator('.agent-sidebar nav [role=status] button').click();
+ const rows=page.locator('.ai-talks li button:first-child');
  await rows.first().waitFor();
  await page.evaluate(()=>{
   const fetch=window.fetch;
   window.fetch=(url,init)=>{
+   if(!url.endsWith('/8'))return fetch(url,init);
    window.fetch=fetch;
-   return new Promise(resolve=>{fixture.late=data=>resolve(Response.json(data))});
+   return new Promise(resolve=>{fixture.late=data=>resolve(Response.json({tasks:[data]}))});
   };
  });
  await rows.first().click();
- await assertText(page,'.agent-history-status','加载中');
- await page.keyboard.press('Escape');
- await rows.last().click();await assertText(page,'.agent-result',api.tasks[1].request);
+ await page.locator('.agent-list').click();
+ await rows.last().click();await assertText(page,'.chat-said',api.tasks[1].request);
  await page.evaluate(data=>fixture.late(data),api.tasks[0]);
- assert((await page.locator('.agent-details').textContent()).includes(api.tasks[1].request));
- await page.keyboard.press('Escape');await page.keyboard.press('Escape');
+ assert.equal(await page.locator('.chat-said').textContent(),api.tasks[1].request);
  api.tasks=[record(10,'重新打开时获取列表')];
- await page.locator('.agent-history-link').click();
- await assertText(page,'.agent-history-open',api.tasks[0].request);
+ await page.locator('.agent-list').click();
+ await assertText(page,'.ai-talks li',api.tasks[0].request);
  api.tasks=[];
- await page.locator('.agent-history-delete').first().click();
- await assertText(page,'.agent-history-status','还没有任务记录');
+ page.once('dialog',dialog=>dialog.accept());
+ await page.locator('.ai-delete').first().click();
+ await assertText(page,'.agent-sidebar nav [role=status]','还没有对话');
 }],
-['history fits a 320 px touch screen above the keyboard',async page=>{
+['conversations fit a 320 px touch screen above the keyboard',async page=>{
  api.tasks=historyRows();
  api.tasks[1].request='查看下载目录中的最新文件，按日期归档到对应的项目目录中，再生成一份文件清单。';
  api.tasks[1].steps[1].result={rejected:'X'.repeat(150)};
  await openHistory(page);
- await page.locator('.agent-history-open').first().waitFor();
+ await page.locator('.ai-talks li').first().waitFor();
  const layout=async()=>page.evaluate(()=>{
-  const body=document.querySelector('.agent-body');
-  return [...body.querySelectorAll('button,.agent-history-row')].filter(n=>n.getClientRects().length).every(n=>n.getBoundingClientRect().height>=40)
-   &&[body,...body.querySelectorAll('.agent-history-list,.agent-details,.agent-steps')].every(n=>n.scrollWidth<=n.clientWidth)
+  const body=document.querySelector('.agent-sidebar');
+  return [...body.querySelectorAll('button,summary')].filter(n=>n.getClientRects().length).every(n=>n.getBoundingClientRect().height>=44&&n.getBoundingClientRect().width>=44)
+   &&[body,...body.querySelectorAll('.ai-talks,.chat-scroll,.chat-steps')].every(n=>n.scrollWidth<=n.clientWidth)
    &&body.getBoundingClientRect().top>=0&&body.getBoundingClientRect().right<=innerWidth;
  });
  assert(await layout());
- assert(await page.locator('.agent-history-request').nth(1).evaluate(n=>n.offsetHeight<=2*parseFloat(getComputedStyle(n).lineHeight)+1));
- await shot(page,'history-list-320');
- await page.evaluate(()=>document.querySelector('#taskbar').style.setProperty('--ivnc-keyboard-inset','280px'));
+ assert(await page.locator('.ai-talks b').nth(1).evaluate(n=>n.offsetHeight<=2*parseFloat(getComputedStyle(n).lineHeight)+1));
+ await keyboard(page,360);
  assert(await layout());
- const box=await page.locator('.agent-body').boundingBox();
+ const box=await page.locator('.agent-sidebar').boundingBox();
  assert(box.y+box.height<=360);
- await page.locator('.agent-history-open').nth(1).tap();
- await page.locator('.agent-details').waitFor();
+ await page.locator('.ai-talks b').nth(1).tap();
+ await page.locator('.chat-steps summary').tap();
+ await assertText(page,'.chat-steps li','XXXX');
  assert(await layout());
- await page.locator('.agent-history-back').tap();await page.locator('.agent-history-back').tap();
- assert(await page.evaluate(()=>document.activeElement.matches('.agent-history-link')));
+ await page.locator('.agent-list').tap();await page.locator('.agent-back').tap();
+ assert(await page.evaluate(()=>document.activeElement.matches('.agent-list')));
 }],
 ['application activity and restarted tasks use readable text and keep open questions',async page=>{
  await moveTask(page,null,9,{activity:{kind:'app',label:'close "文档"'}});
@@ -704,38 +951,39 @@ const cases=[
  ]};
  await moveTask(page,null,15,paused);
  await page.locator('.agent-capsule-main').click();
- await assertText(page,'.agent-result','iVnc 重启过，点“继续”接着做');
- await assertText(page,'.agent-step-text','切换到 文档');
- await assertText(page,'.agent-step-text','关闭 文档');
- await assertText(page,'.agent-step-result','应用未运行');
- await assertText(page,'.agent-step-result','Unknown application.');
- await assertText(page,'.agent-step-result','已中断');
- assert(await page.locator('.agent-question').isHidden());
+ await page.locator('.chat-steps summary').click();
+ await assertText(page,'.chat-activity','iVnc 重启过，点“继续”接着做');
+ await assertText(page,'.chat-steps li','切换到 文档');
+ await assertText(page,'.chat-steps li','关闭 文档');
+ await assertText(page,'.chat-steps li span','应用未运行');
+ await assertText(page,'.chat-steps li span','Unknown application.');
+ await assertText(page,'.chat-steps li span','已中断');
+ assert(await page.locator('.chat-question').isHidden());
  await moveTask(page,null,16,{...paused,question:'保存到哪儿？'});
- await assertText(page,'.agent-question','保存到哪儿？');
- await assertText(page,'.agent-title','回答');
- assert.match(await page.locator('.agent-input').getAttribute('placeholder'),/回答/);
+ await assertText(page,'.chat-question','保存到哪儿？');
+ await assertText(page,'.chat-state','等你回答');
+ assert.match(await page.locator('.chat-input').getAttribute('placeholder'),/回答/);
  await page.evaluate(()=>fixture.setLang('en'));
- await assertText(page,'.agent-result','iVnc restarted');
- await assertText(page,'.agent-title','Answer');
- await assertText(page,'.agent-step-text','Start My Editor');
- await assertText(page,'.agent-step-text','View the application list');
- await page.locator('.agent-input').fill('Documents');await page.keyboard.press('Enter');
+ await assertText(page,'.chat-question','Your answer is needed');
+ await page.locator('.chat-steps summary').click();
+ await assertText(page,'.chat-steps li','Start My Editor');
+ await assertText(page,'.chat-steps li','View the application list');
+ await page.locator('.chat-input').fill('Documents');await page.keyboard.press('Enter');
  assert.equal((await waitMessage('say')).text,'Documents');
 }],
 ['a null task removes the capsule, cursor and errors but keeps the draft',async page=>{
  await moveTask(page,null,10);
  await page.locator('.agent-capsule-main').click();
- await page.locator('.agent-input').fill('保留草稿');
+ await page.locator('.chat-input').fill('保留草稿');
  push({type:'cursor',target:{desktop:true},x:.5,y:.5,kind:'click'});
  await page.locator('.agent-cursor-ring.click').waitFor();
  push({type:'task',task:null,target:null});
  await page.locator('.agent-capsule').waitFor({state:'hidden'});
  assert(await page.evaluate(()=>fixture.cursorState().hidden));
- await assertText(page,'.agent-title','操作：Chrome');
- assert(await page.locator('.agent-details').isHidden());
- assert(await page.locator('.agent-error').isHidden());
- assert.equal(await page.locator('.agent-input').inputValue(),'保留草稿');
+ await assertText(page,'.chat-target','在 Chrome 中操作');
+ assert(await page.locator('.chat-task').isHidden());
+ assert(await page.locator('.chat-compose .chat-error').isHidden());
+ assert.equal(await page.locator('.chat-input').inputValue(),'保留草稿');
 }],
 ['follow a local task from desktop to app and between apps without input or stealing focus',async page=>{
  await startDesktop(page);
@@ -754,9 +1002,9 @@ const cases=[
  await page.waitForFunction(()=>document.querySelector('.app-stream:not(.active) iframe').contentWindow.fixtureEmbedded.cursorState().hidden);
  push({type:'cursor',target:{app:'editor'},x:.5,y:.6,kind:'moving'});
  await page.waitForFunction(()=>!document.querySelector('.app-stream.active iframe').contentWindow.fixtureEmbedded.cursorState().hidden);
- assert(await page.locator('.agent-input').evaluate(node=>document.activeElement===node));
+ assert(await page.locator('.chat-input').evaluate(node=>document.activeElement===node));
  await page.keyboard.type(' kept');
- assert.equal(await page.locator('.agent-input').inputValue(),'draft kept');
+ assert.equal(await page.locator('.chat-input').inputValue(),'draft kept');
  await noRemoteInput(page);
 }],
 ['follow a late tab only while the same view and task still apply',async page=>{
@@ -798,7 +1046,7 @@ const cases=[
  assert.equal(await page.evaluate(()=>fixture.streams.activeId()),null);
  await moveTask(page,null,15);
  await page.locator('.agent-capsule-main').click();
- await page.locator('.agent-input').fill('继续操作');
+ await page.locator('.chat-input').fill('继续操作');
  await page.keyboard.press('Enter');
  await page.waitForFunction(()=>fixture.client.state().task.revision===2);
  await moveTask(page,'shared',16);
@@ -818,20 +1066,22 @@ const cases=[
  assert(await page.evaluate(()=>fixture.streams.isPreviewing()));
  await page.locator('.agent-capsule-action',{hasText:'查看'}).waitFor();
 }],
-['input panel starts a desktop task, collapses and caps width',async page=>{
+['sidebar starts a desktop task, stays open until Escape and reserves 380 px',async page=>{
  await page.locator('#agent-toggle').click();
- await assertText(page,'.agent-title','操作：Chrome');
- const panel=page.locator('.agent-panel'), input=page.locator('.agent-input');
+ await assertText(page,'.chat-target','在 Chrome 中操作');
+ const panel=page.locator('.agent-sidebar'), input=page.locator('.chat-input');
  assert(await input.evaluate(node=>node===document.activeElement));
- assert((await panel.boundingBox()).width<=420);
+ assert.equal((await panel.boundingBox()).width,380);
  await input.fill('打开设置 <img src=x>');
  await checkPanelKeys(page,false);
  const sent=await waitMessage('start');
  assert.deepEqual(sent.target,{desktop:true}); assert.equal(sent.text,'打开设置 <img src=x>');
  await page.locator('.agent-capsule').waitFor();
- assert(!(await page.locator('.agent-body').isVisible()));
- assert.equal(await page.locator('.agent-input').inputValue(),'');
- assert.equal(await page.locator('.agent-body img').count(),0);
+ assert(await panel.isHidden());
+ assert.equal(await page.locator('.chat-input').inputValue(),'');
+ await page.locator('.agent-capsule-main').click();
+ await assertText(page,'.chat-said','打开设置 <img src=x>');
+ assert.equal(await page.locator('.chat-said img').count(),0);
 }],
 ['a task without an application has no desktop shortcut',async page=>{
  push({type:'task',task:task(),target:{none:true}});
@@ -840,73 +1090,94 @@ const cases=[
 }],
 ['ended results continue their conversation until closed',async page=>{
  await page.locator('#agent-toggle').click();
- await page.locator('.agent-input').fill('第一件事');
- await page.locator('.agent-input').press('Enter');
- await page.locator('.agent-capsule-action',{hasText:'停止'}).click();
- await page.locator('.agent-close').waitFor();
+ const start=async text=>{
+  await page.locator('.chat-input').fill(text);
+  await page.locator('.chat-input').press('Enter');
+  await page.locator('.chat-task[data-state=running]').waitFor();
+  await page.locator('.agent-sidebar .agent-close').click();
+  await page.locator('.agent-capsule-action',{hasText:'停止'}).click();
+  await page.locator('.agent-capsule .agent-close').waitFor();
+ };
+ await start('第一件事');
  await page.locator('.agent-capsule-main').click();
- await page.locator('.agent-input').fill('接着改');
- await page.locator('.agent-input').press('Enter');
- await page.locator('.agent-capsule-action',{hasText:'停止'}).waitFor();
+ await start('接着改');
  const starts=messages.filter(m=>m.type==='start');
  assert(!('conversation' in starts[0]));
  assert.equal(starts[1].conversation,1);
- await page.locator('.agent-capsule-action',{hasText:'停止'}).click();
- await page.locator('.agent-close').click();
+ await page.locator('.agent-capsule .agent-close').click();
  await page.locator('#agent-toggle').click();
- await page.locator('.agent-input').fill('新对话');
- await page.locator('.agent-input').press('Enter');
- await page.locator('.agent-capsule-action',{hasText:'停止'}).waitFor();
- const third=messages.filter(m=>m.type==='start')[2];
- assert(!('conversation' in third));
+ await page.locator('.chat-examples').waitFor();
+ await start('新对话');
+ assert(!('conversation' in messages.filter(m=>m.type==='start')[2]));
 }],
-['remote and CLI-like targets are explained and cannot be sent',async page=>{
+['remote, CLI, stopped tabs and an empty desktop start from the application list',async page=>{
+ await openSidebar(page);
  await page.evaluate(()=>fixture.streams.activate('remote'));
- await page.waitForFunction(()=>fixture.streams.activeId()==='remote');
- await page.locator('#agent-toggle').click();
- await assertText(page,'.agent-problem','远程应用不能由 AI 操作');
- assert(await page.locator('.agent-send').isDisabled());
- await page.keyboard.press('Escape');
+ await assertText(page,'.chat-target','从应用列表开始');
+ await page.evaluate(()=>fixture.setLang('en'));
+ await assertText(page,'.chat-target','Starting from the application list');
  await page.evaluate(()=>fixture.streams.activate(null));
- await page.locator('#agent-toggle').click();
- assert(!(await page.locator('.agent-problem').isVisible()));
- assert(await page.locator('.agent-send').isEnabled());
+ await assertText(page,'.chat-target','Working in Chrome');
+ for(const kind of ['remote','cli','stopped','empty']){
+  await page.evaluate(kind=>{
+   if(kind==='remote')fixture.streams.activate('remote');
+   else if(kind==='stopped'){
+    fixture.streams.update([{id:'old',kind:'shared',name:'Old',status:'stopped'}]);
+    fixture.streams.activate('old');
+   }else{
+    fixture.streams.activate(null);
+    fixture.data.windows=kind==='empty'?[]:[{id:2,app_type:'cli',focused:true}];
+   }
+   fixture.render();
+  },kind);
+  await assertText(page,'.chat-target','Starting from the application list');
+  await page.locator('.chat-input').fill(kind);
+  await page.locator('.chat-send').click();
+  await page.locator('.chat-task[data-state=running]').waitFor();
+  const sent=messages.at(-1);
+  assert.equal(sent.type,'start');assert(!('target' in sent));
+  if(kind!=='remote')assert.equal(sent.from_list,true);
+  await page.locator('.chat-task[data-state=running] .chat-stop').click();
+  await page.locator('.chat-task[data-state=running]').waitFor({state:'detached'});
+ }
 }],
 ['question answers use say and a late task_ended keeps typed text',async page=>{
  await page.locator('#agent-toggle').click();
- await page.locator('.agent-input').fill('做一件事');
- await page.locator('.agent-input').press('Enter');
- await page.locator('.agent-capsule').waitFor();
- await page.locator('.agent-capsule-main').click();
- await page.locator('.agent-input').fill('补充说明');
- await page.locator('.agent-input').press('Enter');
+ await moveTask(page,null,4,{state:'paused',reason:'question',question:'继续吗？'});
+ await page.locator('.chat-view').click();
+ await assertText(page,'.chat-question','继续吗？');
+ await page.locator('.chat-input').fill('补充说明');
+ await page.locator('.chat-input').press('Enter');
  await waitMessage('say');
- assert.equal(await page.locator('.agent-input').inputValue(),'补充说明');
- await assertText(page,'.agent-error','任务已结束');
- assert(await page.locator('.agent-body').isVisible());
+ assert.equal(await page.locator('.chat-input').inputValue(),'补充说明');
+ await assertText(page,'.chat-compose .chat-error','任务已结束');
+ assert(await page.locator('.agent-sidebar').isVisible());
 }],
 ['snapshot restores a finished task with details and local close',async page=>{
  await page.locator('.agent-capsule').waitFor();
  await assertText(page,'.agent-capsule-name','Chrome');
  await page.locator('.agent-capsule-main').click();
- await assertText(page,'.agent-result','安装完成');
- await assertText(page,'.agent-meta','Token：输入 12 · 缓存 3 · 输出 4');
- await assertText(page,'.agent-meta','图片 0.0 s');
- await assertText(page,'.agent-step-text','点击 安装');
- assert.equal(await page.locator('.agent-details img').count(),0);
- await page.locator('.agent-close').click();
- assert(!(await page.locator('.agent-panel').isVisible()));
+ await assertText(page,'.chat-answer','安装完成');
+ await page.locator('.chat-steps summary').click();
+ await page.locator('.chat-details summary').click();
+ await assertText(page,'.chat-details','Token：输入 12 · 缓存 3 · 输出 4');
+ await assertText(page,'.chat-details','图片 0.0 s');
+ await assertText(page,'.chat-steps li','点击 安装');
+ assert.equal(await page.locator('.chat-task img').count(),0);
+ await page.locator('.agent-sidebar .agent-close').click();
+ await page.locator('.agent-capsule .agent-close').click();
+ assert(!(await page.locator('.agent-sidebar').isVisible()));
  assert.equal(await page.evaluate(()=>document.activeElement?.id),'overlayInput');
 }],
 ['IME Enter is not sent and reduced width follows narrow touch layout',async page=>{
  await page.locator('#agent-toggle').click();
- await page.locator('.agent-input').fill('中文');
- await page.locator('.agent-input').evaluate(node=>node.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',keyCode:229,bubbles:true,cancelable:true})));
- await new Promise(resolve=>setTimeout(resolve,100));
+ await page.locator('.chat-input').fill('中文');
+ await page.locator('.chat-input').evaluate(node=>node.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',keyCode:229,bubbles:true,cancelable:true})));
+ await page.locator('.chat-input').press('Shift+Enter');
  assert(!messages.some(m=>m.type==='start'));
  await page.setViewportSize({width:390,height:700});
- const box=await page.locator('.agent-panel').boundingBox();
- assert(box.width<=374);
+ const box=await page.locator('.agent-sidebar[data-sheet]').boundingBox();
+ assert.equal(box.width,390);assert(box.height<=490);
 }],
 ['nothing reaches the application while typing or using the capsule',async page=>{
  const remote=()=>page.evaluate(()=>fixture.remote.filter(message=>!/^kr/.test(message)));
@@ -916,8 +1187,10 @@ const cases=[
  await page.locator('#agent-toggle').hover(); await page.evaluate(()=>{fixture.remote.length=0});
  await page.locator('#agent-toggle').click();
  await page.keyboard.type('open it'); await page.keyboard.press('Shift+Enter'); await page.keyboard.press('Control+a'); await page.keyboard.press('ArrowRight');
- assert.equal(await page.locator('.agent-input').inputValue(),'open it\n');
- await page.keyboard.press('Enter'); await page.locator('.agent-capsule').waitFor();
+ assert.equal(await page.locator('.chat-input').inputValue(),'open it\n');
+ await page.keyboard.press('Enter'); await page.locator('.chat-task').waitFor();
+ await page.locator('.agent-sidebar .agent-close').click();
+ await page.locator('.agent-capsule').waitFor();
  for(const [label,next] of [['暂停','继续'],['继续','暂停']]){
   await page.locator('.agent-capsule-action',{hasText:label}).click();
   await page.locator('.agent-capsule-action',{hasText:next}).waitFor();
@@ -934,10 +1207,10 @@ const cases=[
  await page.locator('.app-stream.active iframe').click({position:{x:300,y:200}}); await page.waitForFunction(()=>document.activeElement?.tagName==='IFRAME');
  const keys=()=>page.evaluate(()=>window.frameKeys);
  await page.keyboard.press('a'); await page.waitForFunction(()=>window.frameKeys.length===2,null,{timeout:3000});
- await page.locator('#agent-toggle').click(); await assertText(page,'.agent-title','操作：共享应用');
+ await page.locator('#agent-toggle').click(); await assertText(page,'.chat-target','在 共享应用 中操作');
  await page.keyboard.type('ab');
  await page.evaluate(()=>{fixture.streams.activate('shared');fixture.streams.update([{id:'shared',name:'共享应用',kind:'shared',status:'running'}]);fixture.render()});
- await page.keyboard.type('cd'); assert.equal(await page.locator('.agent-input').inputValue(),'abcd'); assert.deepEqual(await keys(),['a','up:a']);
+ await page.keyboard.type('cd'); assert.equal(await page.locator('.chat-input').inputValue(),'abcd'); assert.deepEqual(await keys(),['a','up:a']);
  await checkPanelKeys(page,true); assert.deepEqual((await waitMessage('start')).target,{app:'shared'});
 }],
 ['toggling the panel restores the picture or keeps focus on the button with no picture',async page=>{
@@ -949,21 +1222,27 @@ const cases=[
  assert.equal(await page.evaluate(()=>document.activeElement?.id),'agent-toggle');
 }],
 ['a reload keeps a running task and forgets a closed result',async page=>{
- await page.locator('#agent-toggle').click(); await page.locator('.agent-input').fill('做一件事'); await page.locator('.agent-input').press('Enter');
+ await startDesktop(page);
  await page.locator('.agent-capsule-action',{hasText:'暂停'}).click(); await assertText(page,'.agent-capsule-activity','已手动暂停');
  await page.reload(); await assertText(page,'.agent-capsule-activity','已手动暂停');
- await page.locator('.agent-capsule-action',{hasText:'停止'}).click(); await page.locator('.agent-close').click();
+ await page.locator('.agent-capsule-action',{hasText:'停止'}).click(); await page.locator('.agent-capsule .agent-close').click();
  await page.reload(); await page.waitForFunction(()=>window.fixture?.client.state().task);
- assert(!(await page.locator('.agent-panel').isVisible()));
+ assert(!(await page.locator('.agent-sidebar').isVisible()));
 }],
 ['task views do not move a scrolled step list and pauses are announced',async page=>{
  const steps=Array.from({length:60},(_,i)=>({number:i+1,kind:'click',text:'click "x"',result:'ok',time_offset:i}));
  const show=over=>push({type:'task',task:last=task({steps,...over}),target:{desktop:true}});
  show({}); await page.locator('.agent-capsule-main').click();
- const list=page.locator('.agent-steps'); await list.evaluate(node=>{node.scrollTop=300});
+ await page.locator('.chat-steps summary').click();
+ await page.locator('.chat-steps li').last().waitFor();
+ const list=page.locator('.chat-scroll');
+ await list.evaluate(node=>new Promise(resolve=>{
+  node.addEventListener('scroll',()=>resolve(),{once:true});node.scrollTop=300;
+ }));
+ await page.waitForFunction(()=>document.querySelector('.chat-scroll').scrollTop===300);
  show({revision:2,elapsed_running:10}); await page.waitForFunction(()=>fixture.client.state().task.revision===2);
  assert.equal(await list.evaluate(node=>node.scrollTop),300);
- await page.locator('.agent-capsule-main').click();
+ await page.locator('.agent-sidebar .agent-close').click();
  show({revision:3,state:'paused',reason:'takeover'}); await assertText(page,'.agent-live','你接手了操作');
  assert(await page.locator('.agent-live').evaluate(node=>node.getClientRects().length>0));
 }],
@@ -1083,7 +1362,7 @@ const cases=[
 }],
 ['unconfigured opens the settings instead of the panel',async page=>{
  await page.locator('#agent-toggle').click();
- assert.equal(await page.evaluate(()=>fixture.settings),1); assert(!(await page.locator('.agent-panel').isVisible()));
+ assert.equal(await page.evaluate(()=>fixture.settings),1); assert(!(await page.locator('.agent-sidebar').isVisible()));
 }],
 ['settings load, send only changes and never keep the key',async page=>{
  const logs=[],urls=[];
@@ -1190,22 +1469,38 @@ const cases=[
 ];
 // The settings page talks to this server, because a routed reply cannot be streamed.
 let api;
-const resetApi=()=>{api={config:{api:'chat',base_url:'https://models.example/v1',model:'vision-model',proxy:'',effort:'',coordinates:'normalized',max_side:1280,mode:'balanced',instructions:'',max_steps:100,max_minutes:30,key_set:true,configured:true},puts:[],tests:[],waiting:[],tasks:[],history:[]}};
+const resetApi=()=>{api={config:{api:'chat',base_url:'https://models.example/v1',model:'vision-model',proxy:'',effort:'',coordinates:'normalized',max_side:1280,mode:'balanced',instructions:'',max_steps:100,max_minutes:30,key_set:true,configured:true},puts:[],tests:[],waiting:[],tasks:[],history:[],pictures:0}};
 async function serveApi(req,res){
  let raw=''; for await(const chunk of req)raw+=chunk;
  const send=(status,body)=>{res.statusCode=status;res.setHeader('Content-Type','application/json');res.end(JSON.stringify(body))};
  if(api.missing){res.statusCode=404;return res.end('Not found')}
- if(req.url.startsWith('/api/agent/tasks')){
+ if(req.url==='/auth/session')return send(200,{authenticated:true,enabled:true,kind:'session',csrf:'test-token'});
+ if(req.url==='/api/agent/picture'){
+  api.pictures++;
+  res.setHeader('Content-Type','image/svg+xml');
+  return res.end('<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180"><rect width="320" height="180" fill="#37566d"/></svg>');
+ }
+ if(req.url.startsWith('/api/agent/conversations')||req.url==='/api/agent/tasks'){
   const id=Number(req.url.split('/')[4]);
-  const item=api.tasks.find(row=>row.id===id);
+  const tasks=last?[{...last,target:lastTarget},...api.tasks.filter(t=>t.id!==last.id)]:api.tasks;
+  const thread=tasks.filter(row=>row.conversation===id);
   api.history.push(req.method+' '+req.url);
-  if(id&&!item)return send(404,{code:'task_not_found'});
+  if(id&&!thread.length)return send(404,{code:'conversation_unknown'});
   if(req.method==='DELETE'){
-   api.tasks=api.tasks.filter(row=>!row.ended_at||(id&&row.id!==id));
-   if(last?.ended_at&&(!id||last.id===id))push({type:'task',task:last=null,target:null});
+   if(id&&thread.some(t=>!['done','stopped'].includes(t.state)))return send(409,{code:'conversation_running'});
+   api.tasks=api.tasks.filter(t=>!['done','stopped'].includes(t.state)||(id&&t.conversation!==id));
+   if(last&&['done','stopped'].includes(last.state)&&(!id||last.conversation===id))push({type:'task',task:null,target:null});
+   push({type:'history'});
    return send(200,{ok:true});
   }
-  return send(200,id?item:{tasks:api.tasks.map(({steps,...row})=>row)});
+  if(id)return send(200,{id,tasks:thread.reverse()});
+  const rows=new Map();
+  for(const t of tasks){
+   const row=rows.get(t.conversation);
+   if(row)row.title=t.request;
+   else rows.set(t.conversation,{id:t.conversation,state:t.state,time:t.ended_at||t.started_at||1798250400000,title:t.request});
+  }
+  return send(200,{conversations:[...rows.values()]});
  }
  if(req.url==='/api/agent/test'){
   const stream={res,body:JSON.parse(raw),closed:new Promise(resolve=>res.on('close',resolve))};
@@ -1229,7 +1524,7 @@ async function openSettings(page,ready=true){
  await page.evaluate(()=>window.__ivncOpenSettingsSection('agent'));
  if(ready)await page.locator('#agent-model:enabled').waitFor();
 }
-let push=()=>{}, last=null;
+let push=()=>{}, last=null,lastTarget=null;
 // Messages keep their order: once this view is known, the earlier ones are handled.
 async function delivered(page,revision){
  push({type:'task',task:task({revision}),target:{app:'shared',name:'共享应用'}});
@@ -1250,7 +1545,8 @@ await test('agent UI browser behaviour',async t=>{
  const work=mkdtempSync(path.join(tmpdir(),'ivnc-agent-ui-'));
  let mode='normal', sockets;
  const server=await createServer({configFile:false,root,cacheDir:path.join(work,'vite'),logLevel:'error',optimizeDeps:{noDiscovery:true,include:[]},server:{host:'127.0.0.1',port:0,hmr:false},plugins:[{name:'agent-fixture',configureServer(s){s.middlewares.use((req,res,next)=>{
-  if(req.url.startsWith('/api/agent/'))return void serveApi(req,res);
+  if(req.url.startsWith('/api/agent/')||req.url==='/auth/session')return void serveApi(req,res);
+  if(req.url==='/ai')req.url='/ai.html';
   const url=new URL(req.url,'http://localhost'); const body=url.pathname==='/__agent-test'?fixture:url.pathname.startsWith('/app-view/')?embedded:null;
   if(body===null)return next(); res.setHeader('Content-Type','text/html; charset=utf-8');res.end(body);
  })}}]});
@@ -1261,36 +1557,54 @@ await test('agent UI browser behaviour',async t=>{
   server.httpServer.on('upgrade',(request,socket,head)=>{
    if(new URL(request.url,'http://localhost').pathname!=='/api/agent/ws')return;
    sockets.handleUpgrade(request,socket,head,ws=>{
-    push=message=>ws.send(JSON.stringify(message)); ws.on('error',()=>{}); ws.on('message',raw=>{
+    push=message=>{
+     if(['task','snapshot'].includes(message.type)){last=message.task;lastTarget=message.target}
+     for(const peer of sockets.clients)if(peer.readyState===1)peer.send(JSON.stringify(message));
+    };
+    ws.on('error',()=>{}); ws.on('message',raw=>{
      const incoming=JSON.parse(raw); messages.push(incoming);
      const reply=(ok,extra={})=>ws.send(JSON.stringify({type:'reply',id:incoming.id,ok,...extra}));
-     if(incoming.type==='start'){reply(true);startCount++;ws.send(JSON.stringify({type:'task',task:last=task({id:'task-'+startCount,request:incoming.text,conversation:incoming.conversation??startCount}),target:incoming.target}))}
-     else if(incoming.type==='say'){
+     if(incoming.type==='start'){
+      if(last)api.tasks.unshift({...last,target:lastTarget});
+      const conversation=incoming.conversation??(startCount+1);
+      const next=task({id:'task-'+(++startCount),request:incoming.text,conversation});
+      const update=()=>push({type:'task',task:next,target:incoming.target||{none:true}});
+      if(api.firstView)update();
+      reply(true,{conversation});
+      if(!api.firstView)update();
+     }else if(incoming.type==='say'){
       if(mode==='ended')reply(false,{code:'task_ended',message:'Task ended'});
-      else{reply(true);ws.send(JSON.stringify({type:'task',task:task({revision:2}),target:{desktop:true}}))}
-     } else{
+      else{
+       reply(true);
+       push({type:'task',task:{...last,state:'running',reason:null,question:'',corrections:[...(last.corrections||[]),incoming.text],revision:2},target:lastTarget});
+      }
+     }else{
       reply(true);
-      const over={pause:{state:'paused',reason:'user'},resume:{state:'running'},stop:{state:'stopped',elapsed_running:12.5}}[incoming.type];
-      if(over){const base=last||task();ws.send(JSON.stringify({type:'task',task:last=task({id:base.id,conversation:base.conversation,request:base.request,revision:3,...over}),target:{desktop:true}}))}
+      const over={pause:{state:'paused',reason:'user'},resume:{state:'running',reason:null},stop:{state:'stopped',elapsed_running:12.5}}[incoming.type];
+      if(over)push({type:'task',task:{...last,revision:3,...over},target:lastTarget});
      }
     });
-    if(mode==='finished')ws.send(JSON.stringify({type:'snapshot',configured:true,target:{desktop:true},task:task({state:'done',summary:'安装完成',elapsed_running:61,request:'安装 <img src=x>',steps:[{number:1,kind:'click',text:'click "安装"',result:'ok',time_offset:2}]})}));
-    else ws.send(JSON.stringify({type:'snapshot',configured:mode!=='unconfigured',task:last,target:last?{desktop:true}:null}));
+    if(mode==='finished'&&!last){
+     last=task({state:'done',summary:'安装完成',elapsed_running:61,request:'安装 <img src=x>',steps:[{number:1,kind:'click',text:'click "安装"',result:'ok',time_offset:2}]});
+     lastTarget={desktop:true};
+    }
+    ws.send(JSON.stringify({type:'snapshot',configured:mode!=='unconfigured',task:last,target:lastTarget}));
    });
   });
   for(const name of (process.env.BROWSERS||'chromium,webkit').split(','))await t.test(name,async t=>{
    const browser=await engines[name].launch({headless:true,...(name==='chromium'&&process.env.CHROME_BIN?{executablePath:process.env.CHROME_BIN}:{})});
    try{for(const [title,run] of cases)await t.test(title,async()=>{
-    mode=title.includes('late task_ended')?'ended':title.includes('snapshot')?'finished':title.includes('unconfigured')?'unconfigured':'normal'; messages=[]; last=null; startCount=0; resetApi();
-    const phone=title.includes('320 px');
-    const context=await browser.newContext({viewport:phone?{width:320,height:640}:{width:1280,height:800},hasTouch:phone,isMobile:phone,deviceScaleFactor:2,locale:'zh-CN'}); const page=await context.newPage(),errors=[];
+    mode=title.includes('late task_ended')?'ended':title.includes('snapshot')?'finished':title.includes('unconfigured')?'unconfigured':'normal'; messages=[]; last=lastTarget=null; startCount=0; resetApi();
+    const phone=title.includes('320 px')||title.includes('390 px');
+    const context=await browser.newContext({viewport:phone?(title.includes('320 px')?{width:320,height:640}:{width:390,height:844}):{width:1280,height:800},hasTouch:phone,isMobile:phone,deviceScaleFactor:2,locale:'zh-CN'}); const page=await context.newPage(),errors=[];
+    page.setDefaultTimeout(5000);
     page.on('pageerror',error=>errors.push(error.message));
     await page.route('**/api/apps/*/view',route=>{
      const id=new URL(route.request().url()).pathname.split('/')[3];
      return route.fulfill({json:{url:'/app-view/'+id+'/'}})
     });
     try{
-     await page.goto(`${base}/__agent-test`); await page.waitForFunction(()=>!!window.fixture&&!!fixture.client.state().connected);
+     await page.goto(`${base}/__agent-test`); await page.waitForFunction(()=>window.fixture?.client.state().connected);
      await run(page); assert.deepEqual(errors,[]);
     }finally{await context.close()}
    })}finally{await browser.close()}

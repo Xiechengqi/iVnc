@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
+const geometry = readFileSync(new URL('../web/ivnc/lib/picture-geometry.js', import.meta.url));
+const { pictureGeometry } = await import('data:text/javascript;base64,' + geometry.toString('base64'));
 
 // Exercise the real input methods against measured frame and work-area bounds.
 function inputFor({ rect, width, height, fit = 'fill', dpr = 1 }) {
@@ -9,7 +11,7 @@ function inputFor({ rect, width, height, fit = 'fill', dpr = 1 }) {
         .replace(/^import .*;\s*$/gm, '').replace('export class Input', 'class Input');
     const video = { videoWidth: width, videoHeight: height, style: { objectFit: fit }, getBoundingClientRect: () => rect };
     const element = { getBoundingClientRect: () => rect, parentElement: { clientWidth: 1001, clientHeight: 765 } };
-    const ctx = { document: { getElementById: id => id === 'stream' ? video : null }, window: { devicePixelRatio: dpr }, navigator: {}, setTimeout, clearTimeout };
+    const ctx = { pictureGeometry, document: { getElementById: id => id === 'stream' ? video : null }, window: { devicePixelRatio: dpr }, navigator: {}, setTimeout, clearTimeout };
     vm.createContext(ctx); vm.runInContext(source + '\nglobalThis.InputClass = Input;', ctx);
     const sent = [];
     const input = Object.assign(Object.create(ctx.InputClass.prototype), {

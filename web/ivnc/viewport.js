@@ -5,7 +5,7 @@ export function normalizeDisplayMode(value) {
 }
 
 // One work area for the desktop, input surface and embedded application views.
-export function createViewport({ root, container, video, overlay, toolbar, isPinned, isToolbarReserved = isPinned, embedded, onChange }) {
+export function createViewport({ root, container, video, overlay, toolbar, sidebar, isPinned, isToolbarReserved = isPinned, embedded, onChange }) {
     let disposed = false, frame = 0, mode = 'fit', previousSize = '', pixelRatioQuery;
     let occlusion = { top: 0, inset: 0, left: 0, right: 0 };
     let caretRect = null, caretDesktop = null, caretActive = false, appliedShift = 0, virtualOverlayElement = null;
@@ -41,7 +41,6 @@ export function createViewport({ root, container, video, overlay, toolbar, isPin
         const visibleWidth = window.innerWidth - visibleLeft - right;
         root.style.setProperty('--ivnc-visible-height', `${height}px`);
         root.style.setProperty('--ivnc-visible-top', `${top}px`);
-        root.style.setProperty('--ivnc-visible-width', `${visibleWidth}px`);
         root.style.setProperty('--ivnc-visible-left', `${visibleLeft}px`);
         toolbar.style.setProperty('--ivnc-keyboard-inset', `${inset}px`);
         toolbar.style.setProperty('--ivnc-visible-width', `${visibleWidth}px`);
@@ -50,6 +49,21 @@ export function createViewport({ root, container, video, overlay, toolbar, isPin
             && (!fullscreen || fullscreen.contains(toolbar));
         const reserved = reservesToolbar ? Math.min(height, toolbar.getBoundingClientRect().height) : 0;
         root.style.setProperty('--ivnc-toolbar-height', `${reserved}px`);
+        let column = 0;
+        if (sidebar && !sidebar.hidden && !embedded && (!fullscreen || fullscreen.contains(sidebar))) {
+            const sheet = visibleWidth < 900;
+            column = sheet ? 0 : 380;
+            const visibleHeight = height - inset;
+            const available = Math.max(0, visibleHeight - reserved);
+            const panelHeight = sheet ? Math.min(available, visibleHeight * .7) : available;
+            sidebar.toggleAttribute('data-sheet', sheet);
+            set(sidebar, 'left', `${visibleLeft + (sheet ? 0 : visibleWidth - column)}px`);
+            set(sidebar, 'top', `${top + available - panelHeight}px`);
+            set(sidebar, 'width', `${column || visibleWidth}px`);
+            set(sidebar, 'height', `${panelHeight}px`);
+        }
+        if (sidebar) document.documentElement.style.setProperty('--ivnc-sidebar-width', `${column}px`);
+        root.style.setProperty('--ivnc-visible-width', `${visibleWidth - column}px`);
         const width = container.clientWidth, areaHeight = container.clientHeight;
         let virtualInset = 0;
         if (virtualOverlayElement?.isConnected && !virtualOverlayElement.hidden) {
@@ -169,6 +183,7 @@ export function createViewport({ root, container, video, overlay, toolbar, isPin
             root.style.removeProperty('--ivnc-visible-width');
             root.style.removeProperty('--ivnc-visible-left');
             toolbar.style.removeProperty('--ivnc-keyboard-inset');
+            if (sidebar) document.documentElement.style.removeProperty('--ivnc-sidebar-width');
             toolbar.style.removeProperty('--ivnc-visible-width');
             toolbar.style.removeProperty('--ivnc-visible-left');
         },
