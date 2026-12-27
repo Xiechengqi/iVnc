@@ -730,7 +730,7 @@ mod tests {
                 id: "mail".into(),
                 name: "Private inbox".into(),
             },
-            None,
+            false,
             1000,
         );
         task.handle(
@@ -961,7 +961,7 @@ mod tests {
         assert_eq!(restored.view.reason, Some(PauseReason::Restarted));
         let now = Instant::now();
         let mut machine =
-            TaskMachine::restore(*restored, TaskSettings::default(), None, now, 2000).unwrap();
+            TaskMachine::restore(*restored, TaskSettings::default(), false, now, 2000).unwrap();
         machine.handle(Input::Resume, now);
         assert_eq!(machine.view(now).state, TaskState::Running);
     }

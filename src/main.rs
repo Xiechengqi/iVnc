@@ -740,6 +740,11 @@ fn run(
         if comp.taskbar_dirty {
             comp.taskbar_dirty = false;
             let focused_wl = comp.seat.get_keyboard().and_then(|kb| kb.current_focus());
+            if remote::worker::is_worker() {
+                shared_state
+                    .observer
+                    .update_app_window(&comp, focused_wl.as_ref());
+            }
             let mut windows_json = Vec::new();
             let snapshot = shared_state.taskbar_apps();
             let mut window_pids = std::collections::HashSet::new();
@@ -797,7 +802,7 @@ fn run(
             if json != prev_taskbar_json {
                 prev_taskbar_json = json.clone();
                 let msg = format!("taskbar,{}", json);
-                info!("Taskbar broadcast: {}", msg);
+                info!("Taskbar broadcast: {cur_window_count} windows");
                 shared_state.send_text(msg);
                 // Cache for the taskbar window list
                 *shared_state.last_taskbar_json.lock().unwrap() = Some(json);

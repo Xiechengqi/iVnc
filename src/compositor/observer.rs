@@ -4,7 +4,9 @@
 //! those pixels while a guard is live; analysis, encoding and history stay off
 //! the compositor thread.
 
-use smithay::reexports::wayland_server::Resource;
+use smithay::reexports::wayland_server::{
+    protocol::wl_surface::WlSurface, Resource, Weak as WeakResource,
+};
 use std::{
     collections::{HashMap, VecDeque},
     sync::{
@@ -546,6 +548,7 @@ impl RememberedFrames {
 
 pub struct Observer {
     active: AtomicUsize,
+    app_window: Mutex<Option<WeakResource<WlSurface>>>,
     control: Mutex<Control>,
     frame_cv: Condvar,
     stop_cv: Condvar,
@@ -569,6 +572,7 @@ impl Observer {
         let (updates, _) = watch::channel(ObserverUpdate::default());
         Self {
             active: AtomicUsize::new(0),
+            app_window: Mutex::default(),
             control: Mutex::new(Control::default()),
             frame_cv: Condvar::new(),
             stop_cv: Condvar::new(),
@@ -598,6 +602,23 @@ impl Observer {
 
     pub fn is_active(&self) -> bool {
         self.active.load(Ordering::Acquire) != 0
+    }
+
+    // The taskbar has a stable order, not the stacking order. Keep only a weak
+    // reference so title changes are visible even without a new frame.
+    pub fn update_app_window(&self, compositor: &super::Compositor, focus: Option<&WlSurface>) {
+        let window = focus
+            .map(|surface| compositor.toplevel_surface(surface).downgrade())
+            .or_else(|| {
+                let top = compositor.space.elements().next_back()?.toplevel()?;
+                Some(top.wl_surface().downgrade())
+            });
+        *self.app_window.lock().unwrap() = window;
+    }
+
+    pub fn app_window_title(&self) -> Option<String> {
+        let window = self.app_window.lock().ok()?.clone()?;
+        window_title(&window.upgrade().ok()?)
     }
 
     pub fn subscribe(&self) -> watch::Receiver<ObserverUpdate> {
@@ -986,6 +1007,18 @@ fn worker_main(weak: Weak<Observer>) {
     }
 }
 
+fn window_title(surface: &WlSurface) -> Option<String> {
+    smithay::wayland::compositor::with_states(surface, |states| {
+        states
+            .data_map
+            .get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>()?
+            .lock()
+            .ok()?
+            .title
+            .clone()
+    })
+}
+
 impl super::Compositor {
     pub fn observer_scene(&self) -> SceneState {
         let focused = self
@@ -998,14 +1031,7 @@ impl super::Compositor {
         let focused_window_key = focused_window
             .as_ref()
             .and_then(|surface| self.window_keys.get(&surface.id()).copied());
-        let focused_window_title = focused_window.as_ref().and_then(|surface| {
-            smithay::wayland::compositor::with_states(surface, |states| {
-                states
-                    .data_map
-                    .get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>()
-                    .and_then(|data| data.lock().unwrap().title.clone())
-            })
-        });
+        let focused_window_title = focused_window.as_ref().and_then(window_title);
         let window_count = self
             .window_registry
             .iter()

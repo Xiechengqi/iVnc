@@ -355,7 +355,7 @@ fn status_line(space: CoordinateSpace, prompt: &RoundPrompt<'_>) -> String {
     let title = scene
         .focused_window_title
         .as_deref()
-        .map(sanitize_title)
+        .map(|title| sanitize_title(title, TITLE_CHARS).replace('"', "\\\""))
         .unwrap_or_default();
     let focus = match scene.text_focus {
         TextFocus::Unknown => "unknown",
@@ -375,13 +375,12 @@ fn status_line(space: CoordinateSpace, prompt: &RoundPrompt<'_>) -> String {
     )
 }
 
-fn sanitize_title(title: &str) -> String {
+pub(super) fn sanitize_title(title: &str, limit: usize) -> String {
     title
         .chars()
         .filter(|c| !c.is_control())
-        .take(TITLE_CHARS)
-        .collect::<String>()
-        .replace('"', "\\\"")
+        .take(limit)
+        .collect()
 }
 
 fn changed_region(rect: Option<NormalizedRect>) -> &'static str {
@@ -793,7 +792,7 @@ mod tests {
             })),
             "center"
         );
-        let long = sanitize_title(&"x".repeat(160));
+        let long = sanitize_title(&"x".repeat(160), TITLE_CHARS);
         assert_eq!(long.chars().count(), 120);
     }
 }

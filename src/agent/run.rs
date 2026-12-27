@@ -217,8 +217,7 @@ pub(super) fn spawn_task(
     target: Target,
     targets: Targets,
 ) -> TaskHandle {
-    let initial_apps = targets.initial_apps(&target);
-    let machine = TaskMachine::for_target(id, settings, target, initial_apps, 0);
+    let machine = TaskMachine::for_target(id, settings, target, targets.apps.is_some(), 0);
     spawn_machine(machine, Input::Start { text }, engine, targets, None, None)
 }
 
@@ -405,6 +404,13 @@ fn combine_pictures(
 
 impl Runner {
     async fn run(mut self) {
+        // Connect in parallel, but let the first request see the list even
+        // when there's no target and the connection result is immediate.
+        let targets = self.targets.clone();
+        let target = self.machine.target.clone();
+        let mut listing = targets.apps.is_some();
+        let initial_apps = targets.list(&target);
+        tokio::pin!(initial_apps);
         loop {
             if self.finish_if_ready() {
                 break;
@@ -430,7 +436,13 @@ impl Runner {
                         self.handle_port_message(message);
                     }
                 }
-                message = self.op_rx.recv() => {
+                result = &mut initial_apps, if listing => {
+                    self.machine.initial_apps = Some(result.unwrap_or_else(|error| {
+                        format!("Cannot list applications: {error}")
+                    }));
+                    listing = false;
+                }
+                message = self.op_rx.recv(), if !listing => {
                     if let Some(message) = message {
                         self.handle_op_message(message);
                     }
@@ -806,8 +818,8 @@ impl Runner {
                     let targets = self.targets.clone();
                     let current = self.machine.target.clone();
                     let tx = self.op_tx.clone();
-                    self.app_task = Some(tokio::task::spawn_blocking(move || {
-                        let result = targets.list(&current);
+                    self.app_task = Some(tokio::spawn(async move {
+                        let result = targets.list(&current).await;
                         let _ = tx.send(OpMessage::App {
                             input: Input::Listed { epoch, result },
                             port: None,
@@ -1197,6 +1209,8 @@ pub(crate) mod tests {
     pub(crate) struct FakeApps {
         pub store: AppStore,
         runtimes: Mutex<HashMap<String, (AppStatus, Option<bool>)>>,
+        pub endpoints: Mutex<HashMap<String, crate::remote::worker::Endpoint>>,
+        pub title_requests: Mutex<Vec<String>>,
         generations: Mutex<HashMap<String, String>>,
         pub starting: Notify,
         pub ready: Notify,
@@ -1208,6 +1222,8 @@ pub(crate) mod tests {
             Arc::new(Self {
                 store: AppStore::in_memory(),
                 runtimes: Mutex::default(),
+                endpoints: Mutex::default(),
+                title_requests: Mutex::default(),
                 generations: Mutex::default(),
                 starting: Notify::new(),
                 ready: Notify::new(),
@@ -1256,6 +1272,11 @@ pub(crate) mod tests {
 
         fn generation(&self, id: &str) -> Option<String> {
             self.generations.lock().unwrap().get(id).cloned()
+        }
+
+        fn worker_endpoint(&self, id: &str) -> Option<crate::remote::worker::Endpoint> {
+            self.title_requests.lock().unwrap().push(id.to_owned());
+            self.endpoints.lock().unwrap().get(id).cloned()
         }
 
         fn stop(

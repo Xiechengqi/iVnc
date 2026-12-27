@@ -868,7 +868,7 @@ pub struct TaskMachine {
     pub(super) target: Target,
     apps_enabled: bool,
     pub(super) cleanup: AppCleanup,
-    initial_apps: Option<String>,
+    pub(super) initial_apps: Option<String>,
     target_notice: Option<String>,
     missing: bool,
     window_deadline: Option<Instant>,
@@ -932,21 +932,21 @@ pub struct TaskMachine {
 
 impl TaskMachine {
     pub fn new(id: u64, settings: TaskSettings) -> Self {
-        Self::for_target(id, settings, Target::Desktop, None, 0)
+        Self::for_target(id, settings, Target::Desktop, false, 0)
     }
 
     pub(super) fn for_target(
         id: u64,
         settings: TaskSettings,
         target: Target,
-        initial_apps: Option<String>,
+        apps_enabled: bool,
         started_at_ms: u64,
     ) -> Self {
         let context = TaskContext::new(
             settings.coordinate_space,
             settings.mode.command_limit(),
             settings.custom_instructions.as_deref(),
-            initial_apps.is_some(),
+            apps_enabled,
         );
         Self {
             id,
@@ -957,8 +957,8 @@ impl TaskMachine {
                 inherited: BTreeMap::new(),
             },
             target,
-            apps_enabled: initial_apps.is_some(),
-            initial_apps,
+            apps_enabled,
+            initial_apps: None,
             target_notice: None,
             missing: false,
             window_deadline: None,
@@ -1036,7 +1036,7 @@ impl TaskMachine {
     pub(super) fn restore(
         record: TaskRecord,
         settings: TaskSettings,
-        initial_apps: Option<String>,
+        apps_enabled: bool,
         now: Instant,
         timestamp: u64,
     ) -> Option<Self> {
@@ -1046,7 +1046,7 @@ impl TaskMachine {
             view.id,
             settings,
             view.target.clone(),
-            initial_apps,
+            apps_enabled,
             view.started_at,
         );
         if view.conversation != view.id {
@@ -4047,14 +4047,12 @@ mod tests {
 
     impl Harness {
         fn apps() -> Self {
+            let mut machine =
+                TaskMachine::for_target(1, TaskSettings::default(), target("Mail"), true, 0);
+            machine.initial_apps =
+                Some("Local apps (* current)\n* \"Mail\" running\n- \"Editor\" stopped".into());
             Self {
-                machine: TaskMachine::for_target(
-                    1,
-                    TaskSettings::default(),
-                    target("Mail"),
-                    Some("Local apps (* current)\n* \"Mail\" running\n- \"Editor\" stopped".into()),
-                    0,
-                ),
+                machine,
                 now: Instant::now(),
             }
         }
@@ -4322,7 +4320,7 @@ mod tests {
                     step_limit: 2,
                     ..TaskSettings::default()
                 },
-                Some("Mail running".into()),
+                true,
                 h.now,
                 100500,
             )
@@ -5492,7 +5490,7 @@ mod tests {
             let mut record: TaskRecord = serde_json::from_slice(&data).unwrap();
             record.restart();
             h.machine =
-                TaskMachine::restore(record, TaskSettings::default(), None, h.now, 0).unwrap();
+                TaskMachine::restore(record, TaskSettings::default(), false, h.now, 0).unwrap();
             let round = h.machine.next_round;
             h.input(Input::Resume);
             h.start_round(round, turn);
@@ -5545,7 +5543,7 @@ mod tests {
         continuation.insert("input_only_at".into(), 2.into());
         let mut record: TaskRecord = serde_json::from_value(old).unwrap();
         record.restart();
-        h.machine = TaskMachine::restore(record, TaskSettings::default(), None, h.now, 0).unwrap();
+        h.machine = TaskMachine::restore(record, TaskSettings::default(), false, h.now, 0).unwrap();
         h.input(Input::Resume);
         let mut other = scene();
         other.window_count += 1;
@@ -5576,7 +5574,7 @@ mod tests {
         let data = serde_json::to_vec(saved(&effects).unwrap()).unwrap();
         let mut record: TaskRecord = serde_json::from_slice(&data).unwrap();
         record.restart();
-        h.machine = TaskMachine::restore(record, TaskSettings::default(), None, h.now, 0).unwrap();
+        h.machine = TaskMachine::restore(record, TaskSettings::default(), false, h.now, 0).unwrap();
         h.input(Input::Resume);
         let text = request_text(&h.start_round(5, 4));
         let suffix = "字".repeat(600 - prefix.chars().count());

@@ -15,6 +15,7 @@ use crate::apps::{
     error::ApiError,
     store::AppStore,
 };
+use crate::remote::worker::Endpoint;
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
@@ -31,12 +32,14 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{Arc, Mutex, Weak},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{broadcast, mpsc, watch};
 
 const CURSOR_EVENTS: usize = 64;
 const ANNOTATION_EVENTS: usize = 64;
+// Leave a few milliseconds of the 300 ms budget for timer granularity and dispatch.
+const TITLE_TIMEOUT: Duration = Duration::from_millis(295);
 
 pub type ConnectFuture =
     Pin<Box<dyn Future<Output = Result<(AgentPort, AgentEvents), AgentError>> + Send>>;
@@ -77,6 +80,7 @@ fn short_name(name: &str) -> String {
 pub(super) trait Applications: Send + Sync {
     fn store(&self) -> &AppStore;
     fn runtime(&self, id: &str) -> (AppStatus, Option<bool>);
+    fn worker_endpoint(&self, id: &str) -> Option<Endpoint>;
     fn generation(&self, id: &str) -> Option<String>;
     fn start(self: Arc<Self>, id: String) -> BoxFuture<'static, Result<Option<String>, String>>;
     fn stop(
@@ -93,6 +97,11 @@ impl Applications for AppsState {
 
     fn runtime(&self, id: &str) -> (AppStatus, Option<bool>) {
         (self.process.status(id), self.process.in_worker(id))
+    }
+
+    fn worker_endpoint(&self, id: &str) -> Option<Endpoint> {
+        let endpoint = crate::remote::worker::endpoint(id).ok()?;
+        (self.process.pid(id)? == endpoint.supervisor).then_some(endpoint)
     }
 
     fn generation(&self, id: &str) -> Option<String> {
@@ -123,35 +132,51 @@ pub(super) struct Targets {
     pub connector: ConnectorFactory,
 }
 
-impl Targets {
-    pub(super) fn initial_apps(&self, target: &Target) -> Option<String> {
-        self.apps.as_ref().map(|_| {
-            self.list(target)
-                .unwrap_or_else(|error| format!("Cannot list applications: {error}"))
-        })
-    }
+async fn app_title(apps: Arc<dyn Applications>, app: &ManagedApp) -> Option<String> {
+    let id = app.id.clone();
+    let (endpoint, client) = tokio::task::spawn_blocking(move || {
+        Some((
+            apps.worker_endpoint(&id)?,
+            crate::remote::gateway::http_client().ok()?,
+        ))
+    })
+    .await
+    .ok()??;
+    let title = super::worker::window_title(&client, endpoint).await?;
+    let title = super::context::sanitize_title(&title, 80);
+    (!title.trim().is_empty() && title != super::context::sanitize_title(&app.name, 80))
+        .then_some(title)
+}
 
-    pub fn list(&self, current: &Target) -> Result<String, String> {
+impl Targets {
+    pub async fn list(&self, current: &Target) -> Result<String, String> {
+        let deadline = tokio::time::Instant::now() + TITLE_TIMEOUT;
         let apps = self
             .apps
-            .as_ref()
+            .clone()
             .ok_or("Application management is unavailable")?;
-        let mut entries = Vec::new();
-        for app in apps.store().list()? {
-            let (status, worker) = apps.runtime(&app.id);
-            if eligible(&app, worker).is_ok() {
-                entries.push((app, status));
+        let source = Arc::clone(&apps);
+        let mut entries = tokio::task::spawn_blocking(move || {
+            let mut entries = Vec::new();
+            for app in source.store().list()? {
+                let (status, worker) = source.runtime(&app.id);
+                if eligible(&app, worker).is_ok() {
+                    entries.push((app, status, worker == Some(true)));
+                }
             }
-        }
+            Ok::<_, String>(entries)
+        })
+        .await
+        .map_err(|error| error.to_string())??;
         let is_current =
             |app: &ManagedApp| matches!(current, Target::App { id, .. } if id == &app.id);
-        entries.sort_by_key(|(app, _)| !is_current(app));
+        entries.sort_by_key(|(app, ..)| !is_current(app));
         let mut lines = vec![match current {
             Target::Desktop => "Local apps (operating the shared desktop)".into(),
             Target::None => "Local apps (no application yet)".into(),
             Target::App { .. } => "Local apps (* current)".into(),
         }];
-        for (app, status) in entries.iter().take(30) {
+        for (app, status, _) in entries.iter().take(30) {
             let mark = if is_current(app) { "*" } else { "-" };
             let state = match status {
                 AppStatus::Running => "running",
@@ -161,7 +186,7 @@ impl Targets {
             let name = short_name(&app.name);
             let key = app.name.to_lowercase();
             let needs_id = name != app.name
-                || entries.iter().any(|(other, _)| {
+                || entries.iter().any(|(other, ..)| {
                     other.id != app.id && (other.name.to_lowercase() == key || other.id == name)
                 });
             let id = if needs_id {
@@ -171,6 +196,23 @@ impl Targets {
             };
             lines.push(format!("{mark} {name:?}{id} {state}"));
         }
+        // Update each line in place so a timeout keeps all completed replies.
+        let titles =
+            entries
+                .iter()
+                .zip(&mut lines[1..])
+                .filter_map(|((app, status, worker), line)| {
+                    if *status != AppStatus::Running || !worker {
+                        return None;
+                    }
+                    let apps = Arc::clone(&apps);
+                    Some(async move {
+                        if let Some(title) = app_title(apps, app).await {
+                            line.push_str(&format!(", window {title:?}"));
+                        }
+                    })
+                });
+        let _ = tokio::time::timeout_at(deadline, futures::future::join_all(titles)).await;
         Ok(lines.join("\n"))
     }
 
@@ -591,7 +633,7 @@ impl AgentService {
             },
         };
         let (settings, engine) = self.model()?;
-        let apps = self.inner.targets.initial_apps(&target);
+        let apps = self.inner.targets.apps.is_some();
         let id = self.inner.store.reserve_task()?;
         let mut machine = TaskMachine::for_target(id, settings, target, apps, timestamp());
         if let Some(conversation) = conversation {
@@ -707,7 +749,7 @@ impl AgentService {
     }
 
     fn continue_task(&self, text: Option<String>) -> Result<(), ApiError> {
-        let (id, target) = {
+        let id = {
             let state = self.inner.state.lock().unwrap();
             match state.live_task()? {
                 TaskEntry::Live(handle) => {
@@ -717,11 +759,11 @@ impl AgentService {
                     }
                     return Ok(());
                 }
-                TaskEntry::Restored(record) => (record.view.id, record.view.target.clone()),
+                TaskEntry::Restored(record) => record.view.id,
             }
         };
         let (settings, engine) = self.model()?;
-        let apps = self.inner.targets.initial_apps(&target);
+        let apps = self.inner.targets.apps.is_some();
         let mut state = self.inner.state.lock().unwrap();
         // A stop or another browser's resume may have won while reading settings.
         let entry = state.live_task()?;
@@ -1266,6 +1308,7 @@ mod tests {
         super::task::PauseReason,
         *,
     };
+    use axum::{routing::get, Json};
     use serde_json::json;
 
     fn unused_connector() -> ConnectorFactory {
@@ -1274,6 +1317,29 @@ mod tests {
                 Box::pin(async { Err(AgentError::Connect("unused connector".into())) })
             });
             connect
+        })
+    }
+
+    async fn title_worker(
+        apps: &FakeApps,
+        id: &str,
+        route: axum::routing::MethodRouter,
+    ) -> tokio::task::JoinHandle<()> {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        apps.endpoints.lock().unwrap().insert(
+            id.into(),
+            Endpoint {
+                port: listener.local_addr().unwrap().port(),
+                password: "test".into(),
+                generation: "test".into(),
+                supervisor: std::process::id(),
+            },
+        );
+        let router = axum::Router::new().route("/internal/agent", route);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
         })
     }
 
@@ -1723,8 +1789,160 @@ mod tests {
         server.abort();
     }
 
-    #[test]
-    fn target_validation_rejects_everything_but_a_running_local_worker_app() {
+    #[tokio::test]
+    async fn first_prompt_and_apps_read_fresh_titles_without_switching() {
+        let apps = FakeApps::new();
+        apps.add("chrome", "Chrome", AppStatus::Stopped);
+        apps.add("rail", "Railboard", AppStatus::Running);
+        let titles = Arc::new(Mutex::new(vec!["Updated", "读书会报名 · Northbank"]));
+        let worker = title_worker(
+            &apps,
+            "rail",
+            get(move |uri: axum::http::Uri, headers: HeaderMap| async move {
+                assert_eq!(uri.query(), Some("title"));
+                assert_eq!(headers["authorization"], "Basic d29ya2VyOnRlc3Q=");
+                Json(titles.lock().unwrap().pop())
+            }),
+        )
+        .await;
+        let (base, mut requests, model) = mock_server(|_, index| {
+            let reply = if index == 1 {
+                "apps\n"
+            } else {
+                "ask \"Which one?\"\n"
+            };
+            vec![chat_response(reply, 1, 1)]
+        })
+        .await;
+        let factory = Arc::new(PortFactory::new(ScriptControls::default()));
+        let store = configured_store(&base);
+        let service = service_with_connector(
+            store.clone(),
+            Some(apps.clone()),
+            factory_connector(&factory),
+        );
+        service
+            .start("fill the open form".into(), None, None)
+            .unwrap();
+        let first = soon(requests.recv()).await.unwrap().json();
+        assert!(first["messages"][2]["content"][0]["text"].as_str().unwrap().contains(
+            "Local apps (no application yet)\n- \"Chrome\" stopped\n- \"Railboard\" running, window \"读书会报名 · Northbank\"\n"
+        ));
+        let next = soon(requests.recv()).await.unwrap().json();
+        assert!(next["messages"][3]["content"].as_str().unwrap().contains(
+            "apps -> Local apps (no application yet)\n- \"Chrome\" stopped\n- \"Railboard\" running, window \"Updated\""
+        ));
+        assert_eq!(factory.connect_count(), 0);
+        assert_eq!(*apps.title_requests.lock().unwrap(), ["rail", "rail"]);
+        let paused = wait_task(&service, |v| v.reason == Some(PauseReason::Question)).await;
+        assert!(!serde_json::to_string(&paused).unwrap().contains("Updated"));
+        service.stop().unwrap();
+        worker.abort();
+        model.abort();
+    }
+
+    #[tokio::test]
+    async fn title_requests_run_in_parallel_and_keep_display_order() {
+        let apps = FakeApps::new();
+        let barrier = Arc::new(tokio::sync::Barrier::new(6));
+        let mut workers = Vec::new();
+        for i in 0..6 {
+            let id = format!("app{i}");
+            apps.add(&id, &format!("App {i}"), AppStatus::Running);
+            let barrier = barrier.clone();
+            workers.push(
+                title_worker(
+                    &apps,
+                    &id,
+                    get(move || async move {
+                        barrier.wait().await;
+                        Json(format!("Window {i}"))
+                    }),
+                )
+                .await,
+            );
+        }
+        let (base, mut requests, model) =
+            mock_server(|_, _| vec![chat_response("done\n", 1, 1)]).await;
+        let factory = Arc::new(PortFactory::new(ScriptControls::default()));
+        let service = service_with_connector(
+            configured_store(&base),
+            Some(apps),
+            factory_connector(&factory),
+        );
+        // Exclude the one-time system certificate load from the measurement.
+        service.model().unwrap();
+        let start = std::time::Instant::now();
+        service
+            .start("find a window".into(), Some(&json!({"app":"app4"})), None)
+            .unwrap();
+        let request = soon(requests.recv()).await.unwrap();
+        eprintln!(
+            "Task start to first model request with six loopback workers took {:?}",
+            start.elapsed()
+        );
+        let body = request.json();
+        let prompt = body["messages"][2]["content"][0]["text"].as_str().unwrap();
+        let mut expected = vec!["Local apps (* current)".to_string()];
+        for i in [4, 0, 1, 2, 3, 5] {
+            let mark = if i == 4 { "*" } else { "-" };
+            expected.push(format!("{mark} \"App {i}\" running, window \"Window {i}\""));
+        }
+        assert!(prompt.starts_with(&expected.join("\n")));
+        model.abort();
+        for worker in workers {
+            worker.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn unresponsive_or_old_workers_do_not_hide_other_titles() {
+        let apps = FakeApps::new();
+        let (seen, mut requests) = mpsc::unbounded_channel();
+        let routes = [
+            (
+                "Hung",
+                get(move || async move {
+                    let _ = seen.send(());
+                    std::future::pending::<StatusCode>().await
+                }),
+            ),
+            ("Old", get(|| async { StatusCode::BAD_REQUEST })),
+            ("Missing", get(|| async { Json(Value::Null) })),
+            ("Empty", get(|| async { Json("\n\t\u{7}") })),
+            ("Same", get(|| async { Json("Same") })),
+            (
+                "Hostile",
+                get(|| async { Json(format!("a\"\\\r\n\t\u{7}{}", "字".repeat(100))) }),
+            ),
+        ];
+        let mut workers = Vec::new();
+        for (name, route) in routes {
+            apps.add(name, name, AppStatus::Running);
+            workers.push(title_worker(&apps, name, route).await);
+        }
+        let targets = Targets {
+            apps: Some(apps),
+            connector: unused_connector(),
+        };
+        let start = std::time::Instant::now();
+        let list = soon(targets.list(&Target::None)).await.unwrap();
+        eprintln!(
+            "Application list with a stalled worker took {:?}",
+            start.elapsed()
+        );
+        assert!(requests.try_recv().is_ok());
+        assert_eq!(list, format!(
+            "Local apps (no application yet)\n- \"Hung\" running\n- \"Old\" running\n- \"Missing\" running\n- \"Empty\" running\n- \"Same\" running\n- \"Hostile\" running, window \"a\\\"\\\\{}\"",
+            "字".repeat(77)
+        ));
+        for worker in workers {
+            worker.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn target_validation_rejects_everything_but_a_running_local_worker_app() {
         let apps = FakeApps::new();
         for (id, app_type) in [
             ("builtin-miao", AppType::DesktopApp),
@@ -1735,6 +1953,7 @@ mod tests {
             let mut app = ManagedApp::for_test(id, app_type);
             app.name = id.into();
             apps.store.add(&app).unwrap();
+            apps.set(id, AppStatus::Running, Some(true));
         }
         apps.add("starting", "starting", AppStatus::Starting);
         apps.add("main-desktop", "main-desktop", AppStatus::Running);
@@ -1742,10 +1961,11 @@ mod tests {
         apps.add("worker", "worker", AppStatus::Running);
         let service = service_with_connector(
             Arc::new(AgentStore::in_memory()),
-            Some(apps),
+            Some(apps.clone()),
             unused_connector(),
         );
-        let list = service.inner.targets.list(&Target::Desktop).unwrap();
+        let list = service.inner.targets.list(&Target::Desktop).await.unwrap();
+        assert_eq!(*apps.title_requests.lock().unwrap(), ["worker"]);
         assert_eq!(list.lines().count(), 3);
         assert!(list.contains("\"worker\" running") && list.contains("\"starting\" starting"));
         for id in ["remote", "cli", "service", "builtin-miao", "main-desktop"] {
@@ -1814,15 +2034,23 @@ mod tests {
             apps.add(&format!("id-{i}"), &format!("App {i}"), AppStatus::Running);
         }
         let targets = Targets {
-            apps: Some(apps),
+            apps: Some(apps.clone()),
             connector: unused_connector(),
         };
         let current = Target::App {
             id: "id-32".into(),
             name: "App 32".into(),
         };
-        let list = targets.list(&current).unwrap();
+        let list = targets.list(&current).await.unwrap();
         assert_eq!(list.lines().count(), 31);
+        assert_eq!(list.lines().nth(1), Some("* \"App 32\" running"));
+        assert_eq!(list.lines().last(), Some("- \"App 25\" running"));
+        let mut queried = apps.title_requests.lock().unwrap().clone();
+        queried.sort();
+        let mut expected: Vec<_> = (1..=25).map(|i| format!("id-{i}")).collect();
+        expected.extend(["a".to_string(), "id-32".into()]);
+        expected.sort();
+        assert_eq!(queried, expected);
         assert!(list.contains("* \"App 32\" running"));
         assert!(list.contains("\"Mail\" (a) running"));
         assert!(list.contains("\"MAIL\" (b) starting"));

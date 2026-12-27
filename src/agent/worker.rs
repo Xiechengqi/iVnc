@@ -58,6 +58,13 @@ pub async fn handler(State(state): State<Arc<SharedState>>, request: Request<Bod
     {
         return status.into_response();
     }
+    if request.uri().query() == Some("title") {
+        let title = tokio::task::spawn_blocking(move || state.observer.app_window_title())
+            .await
+            .ok()
+            .flatten();
+        return axum::Json(title).into_response();
+    }
     let (mut parts, _) = request.into_parts();
     let ws = match WebSocketUpgrade::from_request_parts(&mut parts, &state).await {
         Ok(ws) => ws,
@@ -67,6 +74,24 @@ pub async fn handler(State(state): State<Arc<SharedState>>, request: Request<Bod
         .max_frame_size(WORKER_MESSAGE_LIMIT)
         .write_buffer_size(0)
         .on_upgrade(move |socket| serve(socket, state))
+}
+
+pub(super) async fn window_title(client: &reqwest::Client, endpoint: Endpoint) -> Option<String> {
+    let response = client
+        .get(format!(
+            "http://127.0.0.1:{}/internal/agent?title",
+            endpoint.port
+        ))
+        .basic_auth("worker", Some(endpoint.password))
+        .send()
+        .await
+        .ok()?;
+    if response.status() != StatusCode::OK
+        || response.content_length()? > WORKER_MESSAGE_LIMIT as u64
+    {
+        return None;
+    }
+    response.json().await.ok()
 }
 
 enum Outbound {
