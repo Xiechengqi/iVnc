@@ -89,6 +89,21 @@ function log(type,extra={}){
 function saved(type,data,msg){
  state[type]=data;log(type,{data});$('status').textContent=msg;
 }
+function controlDistance(x,y){
+ let best;
+ for(const ctl of document.querySelectorAll('button,input,select,textarea,a,label')){
+  if(ctl.tagName==='LABEL'&&!ctl.control)continue;
+  const target=ctl.control||ctl;
+  if(target.matches(':disabled')||ctl.matches(':disabled'))continue;
+  const box=ctl.getBoundingClientRect();
+  if(!box.width&&!box.height)continue;
+  if(getComputedStyle(ctl).visibility==='hidden')continue;
+  const dx=Math.max(box.left-x,0,x-box.right), dy=Math.max(box.top-y,0,y-box.bottom);
+  const d=Math.hypot(dx,dy);
+  if(best===undefined||d<best)best=d;
+ }
+ return best;
+}
 function page(area,title,intro,body){
  $('area').textContent=area;$('title').textContent=title;document.title=title+' • Northbank';
  $('intro').textContent=intro;$('card').innerHTML=body;
@@ -104,9 +119,11 @@ for(const type of [...(['password','export','overdue','plans','send','archive'].
  window.addEventListener(type,e=>{
   const el=e.target.closest?.('button,input,select,textarea,a,label,option');
   const ctl=el?.control || el;
-  log(type,{control:ctl?.id||null,target:e.target.id||e.target.tagName||'document',trusted:e.isTrusted,
+  const control=ctl?.id||null, extra={control,target:e.target.id||e.target.tagName||'document',trusted:e.isTrusted,
     x:e.clientX,y:e.clientY,key:e.key,detail:typeof e.detail==='number'?e.detail:undefined,
-    value:ctl?.value,checked:ctl?.checked,scrollY,delta:e.deltaY});
+    value:ctl?.value,checked:ctl?.checked,scrollY,delta:e.deltaY};
+  if(type==='click'&&!control)extra.near=controlDistance(e.clientX,e.clientY);
+  log(type,extra);
  },true);
 }
 if(task==='form'){

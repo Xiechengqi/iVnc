@@ -5,6 +5,7 @@ import random
 import re
 import statistics
 from collections import Counter, defaultdict
+from fractions import Fraction
 from functools import lru_cache
 from itertools import combinations
 from operator import itemgetter
@@ -21,6 +22,8 @@ CATEGORY_NAMES = {
 EFFICIENCY_WEIGHT = 10
 BOOTSTRAP_DRAWS = 2000
 BOOTSTRAP_SEED = 20261227
+PERMUTATION_ALPHA = Fraction(1, 20)
+NEAR_MISS_EDGE = 40
 
 
 def outcome(result):
@@ -273,27 +276,82 @@ def _difference(value, interval):
     return {"difference": value, "interval": interval, "verdict": verdict}
 
 
+@lru_cache(maxsize=128)
+def _label_weights(n, successes):
+    return tuple(
+        ((2 * k - successes), math.comb(successes, k) * math.comb(2 * n - successes, n - k))
+        for k in range(max(0, successes - n), min(n, successes) + 1)
+    )
+
+
+def _permutation_test(tasks):
+    """Exact label-permutation test of summed per-task success-rate differences."""
+    rows = []
+    for task, pairs in sorted(tasks.items()):
+        n = len(pairs)
+        new_successes = sum(new for new, _old in pairs)
+        successes = sum(new + old for new, old in pairs)
+        rows.append((n, new_successes, successes))
+    if not rows:
+        return None, None
+
+    scale = 1
+    for n, _new_successes, _successes in rows:
+        scale = math.lcm(scale, n)
+    observed = sum((2 * new_successes - successes) * (scale // n)
+                   for n, new_successes, successes in rows)
+    distribution = {0: 1}
+    denominator = 1
+    for n, _new_successes, successes in rows:
+        single = [(delta * (scale // n), count) for delta, count in _label_weights(n, successes)]
+        denominator *= math.comb(2 * n, n)
+        combined = defaultdict(int)
+        for value, weight in distribution.items():
+            for delta, count in single:
+                combined[value + delta] += weight * count
+        distribution = dict(combined)
+
+    cutoff = abs(observed)
+    probability = Fraction(
+        sum(weight for value, weight in distribution.items() if abs(value) >= cutoff), denominator)
+    return probability, Fraction(observed, scale)
+
+
 def compare_versions(run, new, old):
     paired = {}
+    success_pairs = {}
     for category, tasks in new.items():
         for task, repeats in tasks.items():
             other = old.get(category, {}).get(task, {})
             differences = {}
+            pairs = []
             for number, (success, effort) in repeats.items():
                 # Removing a harness error must not shift all the following pairs.
                 if number in other:
                     old_success, old_effort = other[number]
                     delta = None if None in (effort, old_effort) else effort - old_effort
                     differences[number] = (success - old_success, delta)
+                    pairs.append((success, old_success))
             if differences:
                 paired.setdefault(category, {})[task] = differences
+                success_pairs.setdefault(category, {})[task] = pairs
 
     scores = _scores(run, paired, True, paired=True)
     categories = {}
     for category, info in scores["categories"].items():
+        difference = _difference(info["rate"], info["interval"])
+        probability, statistic = _permutation_test(success_pairs.get(category, {}))
+        if difference["verdict"] in ("变好", "变差"):
+            direction = 1 if difference["verdict"] == "变好" else -1
+            agrees = (probability is not None and probability <= PERMUTATION_ALPHA
+                      and statistic * direction > 0)
+            if not agrees:
+                difference["verdict"] = "看不出差别"
         categories[category] = {
             "tasks": info["tasks"], "trials": info["trials"],
-            **_difference(info["rate"], info["interval"]),
+            "permutation_p": float(probability) if probability is not None else None,
+            "permutation_statistic": float(statistic) if statistic is not None else None,
+            **difference,
         }
 
     before = _fully_observed(run, old)
@@ -477,9 +535,15 @@ def classify_failure(result, records=None, max_steps=40):
             # neighbours must also be close to each other, not just to it.
             first, *rest = sorted(nothing, key=lambda c: _click_order(events, c))
             nearby = [c for c in rest if _nearby(first, c)]
-            repeated = any(_nearby(a, b) for a, b in combinations(nearby, 2))
+            pair = next(((a, b) for a, b in combinations(nearby, 2) if _nearby(a, b)), None)
+            repeated = pair is not None
+            close_to_control = repeated and all(
+                isinstance(c.get("near"), (int, float)) and math.isfinite(c["near"])
+                and c["near"] <= NEAR_MISS_EDGE
+                for c in (first, *pair)
+            )
             at, index = _click_order(events, first)
-            add(at, "来回绕圈" if repeated else "没点中", index)
+            add(at, "没点中" if not repeated or close_to_control else "来回绕圈", index)
 
     loop = _loop(steps)
     for i, step in enumerate(steps):

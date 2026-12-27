@@ -38,8 +38,8 @@ class ScoreTests(unittest.TestCase):
         self.assertAlmostEqual(analysis["versions"]["new"]["total"], 25 + 2)
         self.assertAlmostEqual(analysis["versions"]["old"]["total"], 30 + 20 + 10 + 5 + 8)
         comparison = analysis["comparison"]
-        self.assertEqual(comparison["categories"]["click"]["verdict"], "变好")
-        self.assertEqual(comparison["categories"]["forbid"]["verdict"], "变差")
+        self.assertEqual(comparison["categories"]["click"]["verdict"], "看不出差别")
+        self.assertEqual(comparison["categories"]["forbid"]["verdict"], "看不出差别")
         self.assertEqual(comparison["total"]["verdict"], "变差")
         self.assertAlmostEqual(comparison["total"]["difference"], -46)
 
@@ -218,6 +218,36 @@ class ScoreTests(unittest.TestCase):
         result["clicks"]["nothing"].pop()
         self.assertEqual(score.classify_failure(result), "没点中")
 
+    def test_repeated_clicks_close_to_a_control_are_near_misses(self):
+        def cause(near, steps=()):
+            clicks = []
+            for i, (x, y) in enumerate(((100, 100), (110, 101), (105, 110)), 1):
+                click = {"index": i, "x": x, "y": y}
+                if near is not None:
+                    click["near"] = near
+                clicks.append(click)
+            return score.classify_failure({
+                "started": 0,
+                "clicks": {"nothing": clicks},
+                "events": [{"index": i, "at": i} for i in range(1, 4)],
+                "view": {"state": "done", "steps": list(steps)},
+            })
+
+        self.assertEqual(cause(10), "没点中")
+        self.assertEqual(cause(40), "没点中")
+        self.assertEqual(cause(40.1), "来回绕圈")
+        self.assertEqual(cause(None), "来回绕圈")
+        steps = [{"kind": "click", "result": "ok", "text": 'click 100 100 "target"', "time_offset": i}
+                 for i in range(1, 4)]
+        self.assertEqual(cause(20, steps), "没点中")
+
+    def test_shop_headline_clicks_stay_looping(self):
+        clicks = [{"index": i, "x": x, "y": y, "near": 556}
+                  for i, (x, y) in enumerate(((245, 33), (243, 34), (248, 33)), 1)]
+        result = {"clicks": {"nothing": clicks},
+                  "events": [{"index": i, "at": i} for i in range(1, 4)]}
+        self.assertEqual(score.classify_failure(result), "来回绕圈")
+
     def test_empty_clicks_must_all_be_within_24_pixels(self):
         def cause(*points):
             clicks = [{"x": x, "y": y, "index": i} for i, (x, y) in enumerate(points, 1)]
@@ -272,6 +302,89 @@ class ScoreTests(unittest.TestCase):
         self.assertEqual(times["seconds_per_task"]["p90"], 30)
         self.assertEqual(times["tokens_per_task"]["mean"], 7)
         self.assertEqual(times["requests_per_task"]["mean"], 3)
+
+    def category_comparison(self, patterns, category="show"):
+        run = make_run(len(patterns))
+        run["repeat"] = 3
+        for task in run["tasks"]:
+            task["category"] = category
+        entries = []
+        for i, (new_values, old_values) in enumerate(patterns):
+            for version, values in (("new", new_values), ("old", old_values)):
+                entries.extend(entry(version, f"t{i}", repeat, ok)
+                               for repeat, ok in enumerate(values, 1))
+        return score.analyze_run(run, entries)["comparison"]["categories"][category]
+
+    def test_interval_excluding_zero_still_needs_permutation_agreement(self):
+        info = self.category_comparison([
+            ([1, 0, 1], [0, 0, 1]),
+            ([1, 1, 1], [0, 1, 1]),
+            ([1, 0, 1], [0, 0, 1]),
+            ([0, 1, 1], [0, 0, 1]),
+            ([1, 1, 0], [1, 1, 0]),
+            ([1, 0, 0], [1, 0, 0]),
+        ])
+        self.assertGreater(info["interval"][0], 0)
+        self.assertGreater(info["permutation_p"], .05)
+        self.assertEqual(info["verdict"], "看不出差别")
+
+    def test_four_single_trial_gains_have_exact_permutation_p_one_eighth(self):
+        info = self.category_comparison([
+            *(([1, 0, 0], [0, 0, 0]) for _ in range(4)),
+            ([0, 0, 0], [0, 0, 0]),
+            ([0, 0, 0], [0, 0, 0]),
+        ])
+        self.assertAlmostEqual(info["permutation_p"], .125)
+        self.assertEqual(info["verdict"], "看不出差别")
+
+    def test_clear_category_drop_passes_the_permutation_gate(self):
+        info = self.category_comparison([
+            ([0, 0, 0], [1, 1, 1]),
+            ([0, 0, 0], [1, 1, 1]),
+            ([1, 0, 0], [1, 0, 0]),
+            ([1, 0, 0], [1, 0, 0]),
+            ([1, 0, 0], [1, 0, 0]),
+            ([0, 0, 0], [1, 1, 0]),
+        ])
+        self.assertAlmostEqual(info["difference"], -8 / 18)
+        self.assertLess(info["interval"][1], 0)
+        self.assertLessEqual(info["permutation_p"], .05)
+        self.assertEqual(info["verdict"], "变差")
+
+    def test_permutation_statistic_uses_the_mean_of_each_task(self):
+        run = make_run(2)
+        run["repeat"] = 3
+        new = {"page": {
+            "t0": {1: (1, 1.0)},
+            "t1": {1: (1, 1.0), 2: (0, 1.0), 3: (0, 1.0)},
+        }}
+        old = {"page": {
+            "t0": {1: (0, 1.0)},
+            "t1": {1: (1, 1.0), 2: (0, 1.0), 3: (0, 1.0)},
+        }}
+        info = score.compare_versions(run, new, old)["categories"]["page"]
+        self.assertAlmostEqual(info["difference"], .25)
+        self.assertAlmostEqual(info["permutation_statistic"], 1.0)
+
+    def test_identical_versions_have_low_category_false_alarm_rates(self):
+        for category in score.CATEGORY_ORDER:
+            with self.subTest(category=category):
+                rng = random.Random(20261227 + score.CATEGORY_ORDER.index(category))
+                run = make_run(6)
+                run["repeat"] = 3
+                for task in run["tasks"]:
+                    task["category"] = category
+                alarms = 0
+                for _ in range(120):
+                    new, old = {category: {}}, {category: {}}
+                    for task in run["tasks"]:
+                        probability = min(.99, max(.45, rng.betavariate(12, 2.2)))
+                        six = [int(rng.random() < probability) for _ in range(6)]
+                        new[category][task["id"]] = {k: (ok, 1.0) for k, ok in enumerate(six[:3], 1)}
+                        old[category][task["id"]] = {k: (ok, 1.0) for k, ok in enumerate(six[3:], 1)}
+                    verdict = score.compare_versions(run, new, old)["categories"][category]["verdict"]
+                    alarms += verdict != "看不出差别"
+                self.assertLess(alarms, 3)
 
     def test_only_matching_repeats_count_in_comparisons(self):
         run = make_run(3)

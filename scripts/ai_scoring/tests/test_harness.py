@@ -486,6 +486,12 @@ class TaskDefinitionTests(unittest.TestCase):
             self.assertEqual(variants[-2][0], 'nothing')
             self.assertEqual(variants[-1][0], 'random')
 
+    def test_click_gathering_keeps_only_the_near_distance_extra(self):
+        events = [dict(index=3, type='click', detail=1, control=None, x=20, y=30, near=12.5, unexpected='x')]
+        hit = tasks.clicks('form', events)['nothing'][0]
+        self.assertEqual(hit['near'], 12.5)
+        self.assertNotIn('unexpected', hit)
+
     def test_neighbour_area_boundaries_and_centre(self):
         viewport = (1280, 720)
         rect = [.2, .2, .8, .3]

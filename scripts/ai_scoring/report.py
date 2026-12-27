@@ -481,7 +481,8 @@ def render_categories(run, analysis):
     if analysis["complete"]:
         notes.append("横条表示 95% 的估计范围。")
         if comparison:
-            notes.append("分项差值用百分点表示，范围跨过或碰到 0 就看不出差别。")
+            notes.append("分项差值用百分点表示。")
+            notes.append("只有范围不碰 0，并且把新旧成绩随机对调后，出现这么大差距的概率不超过 5%，才判为变好或变差。")
         if wilson:
             notes.append("全对的类别按题数估计范围，题少时仍有不确定性。")
         notes.append(sensitivity(run))

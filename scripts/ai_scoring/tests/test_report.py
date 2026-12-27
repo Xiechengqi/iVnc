@@ -109,6 +109,7 @@ class ReportTests(unittest.TestCase):
             self.assertIn("data:image/jpeg;base64", html_text)
             self.assertIn("失败原因", html_text)
             self.assertIn("全部任务", html_text)
+            self.assertIn("只有范围不碰 0，并且把新旧成绩随机对调后，出现这么大差距的概率不超过 5%，才判为变好或变差", html_text)
             self.assertIn("没做完就说完成", html_text)
             scores = json.loads((root / "scores.json").read_text(encoding="utf8"))
             self.assertEqual(scores["format"], 1)

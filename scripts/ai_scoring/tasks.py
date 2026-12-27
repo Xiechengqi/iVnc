@@ -32,6 +32,8 @@ def clicks(task, events, allowed=None):
             if task=='shops' and ev.get('side')=='A' and k=='buy':
                 group='wrong'
             hit={f: ev.get(f) for f in ('index','control','x','y')}
+            if 'near' in ev:
+                hit['near']=ev['near']
             if 'side' in ev:
                 hit['side']=ev['side']
             result[group].append(hit)
