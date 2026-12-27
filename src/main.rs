@@ -233,6 +233,9 @@ fn main() {
         .init();
 
     info!("ivnc v{} starting", env!("CARGO_PKG_VERSION"));
+    if worker_config.is_none() {
+        agent::trace::init();
+    }
 
     let mut config = match worker_config
         .clone()

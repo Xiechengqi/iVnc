@@ -751,7 +751,9 @@ impl Runner {
     }
 
     fn start_turn(&mut self, epoch: u64, turn_number: u64, request: super::engine::TurnRequest) {
-        let mut turn = self.engine.start(request);
+        let mut turn = self
+            .engine
+            .start_tagged(request, self.view_tx.borrow().id, turn_number);
         let tx = self.engine_tx.clone();
         let task = tokio::spawn(async move {
             loop {

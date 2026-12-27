@@ -14,6 +14,7 @@ use std::{
 };
 use tokio::{sync::mpsc, task::JoinHandle};
 
+use super::trace;
 use sse::{SseDecoder, ThinkFilter};
 
 const TEXT_LIMIT: usize = 256 * 1024;
@@ -191,6 +192,7 @@ struct EngineInner {
     client: reqwest::Client,
     timeouts: EngineTimeouts,
     omit_stream_options: AtomicBool,
+    trace: Option<Arc<trace::State>>,
 }
 
 impl Engine {
@@ -235,18 +237,23 @@ impl Engine {
                 client,
                 timeouts,
                 omit_stream_options: AtomicBool::new(false),
+                trace: trace::current(),
             }),
         })
     }
 
     pub fn start(&self, request: TurnRequest) -> Turn {
+        self.start_tagged(request, 0, 0)
+    }
+
+    pub(crate) fn start_tagged(&self, request: TurnRequest, task_id: u64, turn_id: u64) -> Turn {
         let (events, receiver) = mpsc::unbounded_channel();
         let timing = Arc::new(Mutex::new(TurnTiming::default()));
         let output = Output::new(events, Arc::clone(&timing), self.inner.key.clone());
         let inner = Arc::clone(&self.inner);
         let task_timing = Arc::clone(&timing);
         let task = tokio::spawn(async move {
-            run_turn(inner, request, output, task_timing).await;
+            run_turn(inner, request, output, task_timing, task_id, turn_id).await;
         });
         Turn {
             receiver,
@@ -291,6 +298,7 @@ pub(crate) struct Output {
     text_done: bool,
     timing: Arc<Mutex<TurnTiming>>,
     key: Option<String>,
+    trace: Option<trace::Attempt>,
 }
 
 impl Output {
@@ -307,6 +315,7 @@ impl Output {
             text_done: false,
             timing,
             key,
+            trace: None,
         }
     }
 
@@ -324,6 +333,9 @@ impl Output {
         if text.is_empty() {
             return;
         }
+        if let Some(trace) = self.trace.as_ref() {
+            trace.append("text", text.as_bytes());
+        }
         if !self.text_delivered {
             self.timing.lock().unwrap().first_text = Some(std::time::Instant::now());
         }
@@ -333,6 +345,11 @@ impl Output {
 
     pub(crate) fn succeed(&mut self, truncated: bool, usage: Usage) {
         self.finish_text(truncated);
+        if let Some(trace) = &self.trace {
+            if let Ok(data) = serde_json::to_vec(&usage) {
+                trace.append("usage", &data);
+            }
+        }
         self.emit(EngineEvent::Ended { usage });
     }
 
@@ -347,7 +364,8 @@ impl Output {
         self.emit(EngineEvent::Failed(self.scrubbed(error)));
     }
 
-    pub(crate) fn retrying(&self, attempt: u32, delay: Duration, error: EngineError) {
+    pub(crate) fn retrying(&mut self, attempt: u32, delay: Duration, error: EngineError) {
+        self.trace = None;
         self.emit(EngineEvent::Retrying {
             attempt,
             delay,
@@ -405,8 +423,10 @@ impl ReplyParser {
 async fn run_turn(
     inner: Arc<EngineInner>,
     request: TurnRequest,
-    output: Output,
+    mut output: Output,
     timing: Arc<Mutex<TurnTiming>>,
+    task_id: u64,
+    turn_id: u64,
 ) {
     let effort = request.effort.as_deref().or(inner.effort.as_deref());
     let mut retries = 0;
@@ -423,6 +443,10 @@ async fn run_turn(
                 return;
             }
         };
+        output.trace = inner
+            .trace
+            .as_ref()
+            .and_then(|state| state.begin(task_id, turn_id, &body, inner.key.as_deref()));
         let mut builder = inner
             .client
             .post(inner.endpoint.clone())
@@ -466,13 +490,16 @@ async fn run_turn(
                 .get_or_insert_with(std::time::Instant::now);
         }
         let status = response.status();
+        if let Some(trace) = output.trace.as_ref() {
+            trace.append("status", status.as_str().as_bytes());
+        }
         if status.is_redirection() {
             output.fail(redirect_error(&response, &inner.endpoint), false);
             return;
         }
         if !status.is_success() {
             let retry_after = retry_after(&response);
-            let body = read_error_body(response, inner.timeouts.idle).await;
+            let body = read_error_body(response, inner.timeouts.idle, output.trace.as_ref()).await;
             let (mut error, code) = status_error(status, body.as_deref().unwrap_or(&[]));
             error = scrub_error(error, inner.key.as_deref());
             if inner.api == ApiKind::Chat
@@ -484,6 +511,7 @@ async fn run_turn(
                     .contains("stream_options")
             {
                 inner.omit_stream_options.store(true, Ordering::Relaxed);
+                output.trace = None;
                 continue;
             }
             if let Some(delay) = retry_delay(&error, retry_after, code.as_deref(), retries, &inner)
@@ -563,7 +591,7 @@ async fn process_plain(
     mut output: Output,
     idle: Duration,
 ) {
-    let body = match collect_body(response, PLAIN_BODY_LIMIT, idle).await {
+    let body = match collect_body(response, PLAIN_BODY_LIMIT, idle, output.trace.as_ref()).await {
         Ok(body) => body,
         Err(error) => {
             let close_text = output.delivered_text();
@@ -612,7 +640,12 @@ async fn process_sse(
             timeouts.first_byte
         };
         let chunk = match tokio::time::timeout(idle, stream.next()).await {
-            Ok(Some(Ok(chunk))) => Some(chunk),
+            Ok(Some(Ok(chunk))) => {
+                if let Some(trace) = output.trace.as_ref() {
+                    trace.append("wire", &chunk);
+                }
+                Some(chunk)
+            }
             Ok(Some(Err(error))) => {
                 if draining {
                     return;
@@ -706,6 +739,7 @@ async fn collect_body(
     response: reqwest::Response,
     limit: usize,
     idle: Duration,
+    trace: Option<&trace::Attempt>,
 ) -> Result<Vec<u8>, EngineError> {
     use futures::StreamExt;
     let mut stream = response.bytes_stream();
@@ -713,6 +747,9 @@ async fn collect_body(
     loop {
         match tokio::time::timeout(idle, stream.next()).await {
             Ok(Some(Ok(chunk))) => {
+                if let Some(trace) = trace {
+                    trace.append("wire", &chunk);
+                }
                 body.extend_from_slice(&chunk);
                 if body.len() > limit {
                     return Err(protocol("response body is too large".to_string()));
@@ -738,8 +775,9 @@ async fn collect_body(
 async fn read_error_body(
     response: reqwest::Response,
     idle: Duration,
+    trace: Option<&trace::Attempt>,
 ) -> Result<Vec<u8>, EngineError> {
-    collect_body(response, ERROR_BODY_LIMIT, idle).await
+    collect_body(response, ERROR_BODY_LIMIT, idle, trace).await
 }
 
 fn endpoint_url(base: &str, api: ApiKind) -> Result<reqwest::Url, EngineError> {
@@ -1838,6 +1876,119 @@ data: [DONE]
                 .count(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn trace_is_off_unless_enabled() {
+        assert!(trace::current().is_none());
+        let end = serde_json::json!({"choices":[{"finish_reason":"stop"}]});
+        let body = format!("data: {end}\n\n");
+        let (base, _requests, server) = mock_server(move |_, _| vec![sse_response(&body)]).await;
+        let events =
+            collect_turn(test_engine(base, ApiKind::Chat, None).start(turn_request())).await;
+        server.abort();
+        assert!(matches!(events.last(), Some(EngineEvent::Ended { .. })));
+    }
+
+    #[tokio::test]
+    async fn trace_records_a_retried_turn_without_the_key_or_address() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = trace::test_dir();
+        let delta = serde_json::json!({"choices":[{"delta":{"content":"click 1 2\n"}}]});
+        let end = serde_json::json!({
+            "choices":[{"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":7,"completion_tokens":2}
+        });
+        let success = format!("data: {delta}\n\ndata: {end}\n\ndata: [DONE]\n\n");
+        let (base, _requests, server) = mock_server(move |_, attempt| {
+            if attempt == 1 {
+                vec![http_response(
+                    "500 Internal Server Error",
+                    "application/json",
+                    &[],
+                    br#"{"error":{"message":"broken"}}"#,
+                )]
+            } else {
+                vec![sse_response(&success)]
+            }
+        })
+        .await;
+        let mut engine = test_engine(base.clone(), ApiKind::Chat, Some("trace-secret"));
+        Arc::get_mut(&mut engine.inner).unwrap().trace = trace::State::open(root.clone());
+        let events = collect_turn(engine.start_tagged(turn_request(), 91_423, 17)).await;
+        server.abort();
+        assert!(matches!(events.last(), Some(EngineEvent::Ended { .. })));
+
+        let mut attempts = Vec::new();
+        for entry in std::fs::read_dir(&root).unwrap() {
+            let path = entry.unwrap().path();
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if !name.ends_with(".meta") {
+                continue;
+            }
+            let meta: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            if meta["task"] == 91_423 && meta["turn"] == 17 {
+                attempts.push((meta["attempt"].as_u64().unwrap(), meta));
+            }
+        }
+        attempts.sort_by_key(|(attempt, _)| *attempt);
+        assert_eq!(attempts.len(), 2);
+        assert!(attempts[0].1["at"].is_number());
+        for (index, (attempt, _)) in attempts.iter().enumerate() {
+            let prefix = root.join(attempt.to_string());
+            let read = |suffix: &str| {
+                std::fs::read(format!("{}.{suffix}", prefix.display())).unwrap_or_default()
+            };
+            for suffix in ["body", "meta", "status", "wire", "end"] {
+                let file = format!("{}.{suffix}", prefix.display());
+                assert!(std::path::Path::new(&file).is_file(), "{file}");
+                assert_eq!(
+                    std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+            }
+            assert_eq!(read("status"), if index == 0 { b"500" } else { b"200" });
+            let end: f64 = serde_json::from_slice(&read("end")).unwrap();
+            assert!(end >= attempts[index].1["at"].as_f64().unwrap());
+            let mut all = Vec::new();
+            for suffix in ["body", "meta", "status", "wire", "text", "usage", "end"] {
+                all.extend_from_slice(&read(suffix));
+            }
+            assert!(!all.windows(12).any(|window| window == b"trace-secret"));
+            assert!(!all
+                .windows(base.len())
+                .any(|window| window == base.as_bytes()));
+        }
+        let final_attempt = attempts[1].0;
+        let text = std::fs::read(root.join(format!("{final_attempt}.text"))).unwrap();
+        assert_eq!(text, b"click 1 2\n");
+        let usage: Value = serde_json::from_slice(
+            &std::fs::read(root.join(format!("{final_attempt}.usage"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(usage["input"], 7);
+        assert_eq!(usage["output"], 2);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn an_unusable_trace_directory_does_not_affect_a_turn() {
+        assert!(trace::State::open("/proc/ivnc-agent-trace-test".into()).is_none());
+        let root = trace::test_dir();
+        std::fs::create_dir(root.join("1.body")).unwrap();
+        let end = serde_json::json!({"choices":[{"finish_reason":"stop"}]});
+        let body = format!("data: {end}\n\n");
+        let (base, _requests, server) = mock_server(move |_, _| vec![sse_response(&body)]).await;
+        let mut engine = test_engine(base, ApiKind::Chat, None);
+        let state = trace::State::open(root.clone()).unwrap();
+        Arc::get_mut(&mut engine.inner).unwrap().trace = Some(state.clone());
+        let events = collect_turn(engine.start(turn_request())).await;
+        server.abort();
+        assert!(matches!(events.last(), Some(EngineEvent::Ended { .. })));
+        assert!(state.begin(91, 2, b"{}", None).is_none());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]

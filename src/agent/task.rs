@@ -902,8 +902,23 @@ impl TaskMachine {
     pub fn handle(&mut self, input: Input, now: Instant) -> Vec<Effect> {
         let mut effects = Vec::new();
         let previous = (self.state, self.reason);
+        let times = |timing: TimingInstants| {
+            [
+                timing.picture_ready,
+                timing.request_sent,
+                timing.response_headers,
+                timing.first_text,
+                timing.first_command_complete,
+                timing.first_command_result,
+            ]
+        };
+        let before = times(self.timing);
         self.handle_input(input, now, &mut effects);
         self.service(now, &mut effects);
+        let after = times(self.timing);
+        if after[0].is_some() && before != after {
+            super::trace::timing(self.id, self.next_turn - 1, after);
+        }
         if self.dirty {
             self.revision += 1;
         }
