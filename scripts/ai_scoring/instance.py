@@ -619,7 +619,7 @@ terminal=false
 
     def start_app(self):
         page = f'http://127.0.0.1:{self.fixture.port}/'
-        flags = ' '.join(CHROME_FLAGS)
+        flags = shlex.join(CHROME_FLAGS)
         cmd = (f'profile_dir="$HOME/p"; crash_dir="$HOME/c"; export TMPDIR={self.root}/ctmp; '
                'mkdir -p "$profile_dir" "$crash_dir" "$TMPDIR"; '
                'export XDG_CONFIG_HOME="$HOME/.config" XDG_CACHE_HOME="$HOME/.cache" '
@@ -832,10 +832,11 @@ class TabBrowser:
                 if sorted((p.get('tab',''), p.get('front')) for p in page['tabs']) == [('list', True), ('user', False)]:
                     return page
             page = waitfor(ready, 7, 'initial tabs', .1)
-            browser.eval('document.fonts.ready.then(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(()=>r(true)))))', True, 5)
             endpoint = e.root / 'home/runtimes' / self.appid / 'endpoint.json'
+            # Without an observer the page gets no animation frames.
             agent = e.connect_agent(json.loads(endpoint.read_text()))
             try:
+                browser.eval('document.fonts.ready.then(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(()=>r(true)))))', True, 5)
                 agent.fetch(W)
             finally:
                 agent.release()
