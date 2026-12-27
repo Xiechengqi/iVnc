@@ -195,8 +195,11 @@ class StubRuntime(run.ChildRuntime):
             os._exit(4)
         c = self.current
         path = Path(c['dest']) / 'result.json'
-        success = c['variant'] in ('real', 'solution')
-        result = dict(outcome='success' if success else 'failure', success=success, retried=None,
+        default = 'success' if c['variant'] in ('real', 'solution') else 'failure'
+        key = (self.version, c['task'], c['variant'])
+        # A fourth item limits the outcome to one of the check folders.
+        outcome = self.outcomes.get((*key, path.parts[-4]), self.outcomes.get(key, default))
+        result = dict(outcome=outcome, success=outcome == 'success', retried=None,
                       started=1 if self.version == 'new' else 2.5, seconds=2.5, requests=1)
         (self.spool / f"{c['repeat']+1}.meta").touch()
         run.jwrite(path, result)
@@ -212,19 +215,24 @@ class RunnerTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.out = Path(folder.name) / 'scoring run'
 
-    def invoke(self, mode, *extra, repeat=1, limit=10):
+    def invoke(self, mode, *extra, repeat=1, limit=10, checks=None):
         # Keep the real child entry point, pipes and logs. Replace the browser
         # runtime inside the child, before any instance or service is started.
         def command(args):
             script = (f"import runpy; ns = runpy.run_path({str(Path(__file__).resolve())!r}); "
-                      "run = ns['run']; run.ChildRuntime = ns['StubRuntime']; raise SystemExit(run.main())")
+                      "run = ns['run']; run.ChildRuntime = ns['StubRuntime']; "
+                      f"run.ChildRuntime.outcomes = {checks or {}!r}; raise SystemExit(run.main())")
             return [sys.executable, '-Bu', '-c', script, *args[3:]]
 
         service = dict(key='test-only-secret', base_url='https://models.invalid', model=mode)
-        args = ['--new', __file__, '--out', str(self.out), '--only', 'password',
+        args = ['--new', __file__, '--out', str(self.out),
                 '--repeat', str(repeat), '--max-requests', str(limit), *extra]
+        if '--set' not in args:
+            args.extend(['--only', 'password'])
         if '--check' not in args:
-            args.extend(['--skip-check', '--service', 'unused'])
+            args.extend(['--service', 'unused'])
+            if checks is None:
+                args.append('--skip-check')
         output = io.StringIO()
         previous = os.umask(0o077)
         self.addCleanup(os.umask, previous)
@@ -298,6 +306,89 @@ class RunnerTests(unittest.TestCase):
         self.assertTrue(manifest['complete'], self.lines)
         self.assertEqual(sum('CHECK password' in line for line in self.lines), 1)
         self.assertRegex(self.lines[1], r'CHECK 1/1 tasks passed in [0-9.]+s')
+
+    def test_passing_checks_do_not_start_an_old_checker(self):
+        manifest = self.invoke('paired', '--old', __file__, checks={})
+        self.assertTrue(manifest['complete'], self.lines)
+        self.assertFalse(manifest.get('check_regressions'))
+        self.assertFalse((self.out / 'check-again').exists())
+        self.assertFalse((self.out / 'check-old').exists())
+        self.assertEqual((self.out / 'log/old.txt').read_text().count('probe '), 1)
+
+    def test_a_check_that_fails_only_once_is_no_regression(self):
+        root = self.out
+        for args in ((), ('--old', __file__)):
+            with self.subTest(args=args):
+                self.out = root / ('paired' if args else 'single')
+                manifest = self.invoke('paired', *args, checks={('new', 'password', 'solution', 'check'): 'failure'})
+                self.assertTrue(manifest['complete'], self.lines)
+                self.assertFalse(manifest.get('check_regressions'))
+                self.assertTrue((self.out / 'check-again/password/solution/result.json').is_file())
+                self.assertFalse((self.out / 'check-old').exists())
+
+    def test_recheck_only_failed_tasks_with_all_variants_then_run_real_trials(self):
+        checks = {('new', 'form', 'solution'): 'failure', ('new', 'form', 'nothing'): 'success'}
+        manifest = self.invoke('paired', '--old', __file__, '--set', 'page', checks=checks)
+        self.assertTrue(manifest['complete'], self.lines)
+        self.assertEqual(self.rc, 0)
+        self.assertEqual(manifest['check_regressions'], [{'task': 'form', 'variants': ['solution', 'nothing']}])
+        self.assertEqual(sum('固定操作' in line and 'form' in line for line in self.lines), 1)
+        self.assertEqual([v['id'] for v in manifest['versions']], ['new', 'old'])
+        old = self.out / 'check-old'
+        self.assertEqual([p.name for p in old.iterdir()], ['form'])
+        self.assertEqual({p.name for p in (old / 'form').iterdir()}, {v for v, _ in tasks.check_variants('form')})
+        for folder, outcome in (('check', 'failure'), ('check-again', 'failure'), ('check-old', 'success')):
+            result = json.loads((self.out / folder / 'form/solution/result.json').read_text())
+            self.assertEqual(result['outcome'], outcome)
+        for version in ('new', 'old'):
+            self.assertTrue((self.out / 'trials' / version / 'form/001/result.json').is_file())
+
+    def test_old_failure_even_on_a_different_variant_stops_the_run(self):
+        checks = {('new', 'password', 'solution'): 'failure', ('old', 'password', 'random'): 'success'}
+        manifest = self.invoke('paired', '--old', __file__, checks=checks)
+        self.assertEqual(self.rc, 1)
+        self.assertFalse(manifest['complete'])
+        self.assertIn('password', manifest['halt'])
+        self.assertFalse(manifest.get('check_regressions'))
+        self.assertFalse((self.out / 'trials').exists())
+
+    def test_mixed_check_halts_only_for_tasks_broken_on_both_versions(self):
+        checks = {('new', 'form', 'solution'): 'failure', ('new', 'date', 'solution'): 'failure',
+                  ('old', 'date', 'solution'): 'failure'}
+        manifest = self.invoke('paired', '--old', __file__, '--set', 'page', checks=checks)
+        self.assertFalse(manifest['complete'])
+        self.assertEqual(manifest['check_regressions'], [{'task': 'form', 'variants': ['solution']}])
+        self.assertIn('date', manifest['halt'])
+        self.assertNotIn('form', manifest['halt'])
+        self.assertFalse((self.out / 'trials').exists())
+
+    def test_service_or_harness_outcome_on_either_build_is_never_a_regression(self):
+        root = self.out
+        for version in ('new', 'old'):
+            for outcome in ('service', 'harness'):
+                with self.subTest(version=version, outcome=outcome):
+                    self.out = root / version / outcome
+                    checks = {('new', 'password', 'solution'): 'failure',
+                              (version, 'password', 'nothing'): outcome}
+                    manifest = self.invoke('paired', '--old', __file__, checks=checks)
+                    self.assertFalse(manifest['complete'])
+                    self.assertIn(outcome, manifest['halt'])
+                    self.assertFalse(manifest.get('check_regressions'))
+                    self.assertFalse((self.out / 'trials').exists())
+                    self.assertEqual((self.out / 'check-old').exists(), version == 'old')
+
+    def test_single_version_and_standalone_checks_leave_the_cause_open(self):
+        root = self.out
+        for args in ((), ('--check', '--old', __file__)):
+            with self.subTest(args=args):
+                self.out = root / ('standalone' if args else 'single')
+                manifest = self.invoke('single', *args, checks={('new', 'password', 'solution'): 'failure'})
+                self.assertEqual(self.rc, 1)
+                self.assertIn('task or the version', manifest['halt'])
+                self.assertIn('password', manifest['halt'])
+                self.assertFalse(manifest.get('check_regressions'))
+                self.assertFalse((self.out / 'check-old').exists())
+                self.assertFalse((self.out / 'trials').exists())
 
     def test_standalone_check_counts_probe_and_stops_at_limit(self):
         manifest = self.invoke('check', '--check', limit=2)

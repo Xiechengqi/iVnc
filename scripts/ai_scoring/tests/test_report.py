@@ -115,6 +115,58 @@ class ReportTests(unittest.TestCase):
             self.assertIn("new", scores["analysis"]["versions"])
             self.assertIsNotNone(scores["analysis"]["comparison"])
 
+    def test_scripted_regression_leads_summary_and_links_only_new_check_replays(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.make_run(root)
+            run = report.load_json(root / "run.json")
+            run["check_regressions"] = [{"task": "task<x>", "variants": ["solution", "random"]}]
+            write_json(root / "run.json", run)
+            for folder in ("check", "check-again", "check-old"):
+                for variant in ("solution", "random", "nothing"):
+                    trial = root / folder / "task<x>" / variant
+                    write_json(trial / "result.json", {
+                        "coordinates": "image_pixels", "success": variant == "random", "checks": {"done": False},
+                    })
+                    write_json(trial / "r0001.json", {
+                        "turn": 1, "text": f'click 500 250 "{folder}/{variant}"',
+                        "pictures": [{"file": "r0001-0.jpg"}],
+                    })
+                    (trial / "r0001-0.jpg").write_bytes(b"check picture")
+            lines = report.build(root)
+            page = (root / "report.html").read_text()
+            overview = page.split('<div class="totals">')[0]
+            for text in ("变差", "不合格", "固定操作", "1 题", "task<x>"):
+                self.assertIn(text, " ".join(lines[:2]))
+                self.assertIn(report.esc(text), overview)
+            for i, variant in enumerate(("random", "solution"), 1):
+                self.assertIn(f'href="#check-{i}"', overview)
+                replay = page.split(f'id="check-{i}"')[1].split("</details>")[0]
+                self.assertIn(f'href="check-again/task%3Cx%3E/{variant}/result.json"', replay)
+                self.assertIn('cx="500.00" cy="250.00"', replay)
+                self.assertIn(f"check-again/{variant}", replay)
+            self.assertNotIn("check-old/", page)
+            self.assertNotIn("check-again/nothing", page)
+            scores = report.load_json(root / "scores.json")["analysis"]
+            self.assertEqual(scores["comparison"]["total"]["verdict"], "变差")
+            self.assertEqual(scores["versions"]["new"]["trials"], 1)
+
+    def test_check_regression_without_evidence_still_names_the_task_and_halt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.make_run(root)
+            run = report.load_json(root / "run.json")
+            run.update(complete=False, halt="request limit",
+                       check_regressions=[{"task": "task<x>", "variants": ["solution"]}])
+            write_json(root / "run.json", run)
+            lines = report.build(root)
+            page = (root / "report.html").read_text()
+            for text in ("变差", "不合格", "已达到请求上限", "固定操作在新版本上做不成", "task<x>"):
+                self.assertIn(text, " ".join(lines[:2]))
+                self.assertIn(report.esc(text), page.split('<div class="totals">')[0])
+            self.assertNotIn('href="#check-', page)
+            self.assertNotIn("不判断好坏", page + "\n".join(lines))
+
     def test_endings_and_first_errors_in_counts_and_replays(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

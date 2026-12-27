@@ -104,6 +104,35 @@ class ScoreTests(unittest.TestCase):
         self.assertIsNone(analysis["comparison"])
         self.assertEqual(analysis["halt"], "request cap")
 
+    def test_scripted_regressions_override_better_model_scores_only_on_new_build(self):
+        run = make_run(2)
+        run["versions"] = [{"id": "candidate"}, {"id": "baseline"}]
+        entries = [entry(v, task, 1, v == "candidate")
+                   for v in ("candidate", "baseline") for task in ("t0", "t1")]
+        baseline = score.analyze_run(run, entries)
+        self.assertEqual(baseline["comparison"]["total"]["verdict"], "变好")
+        run["check_regressions"] = [{"task": "t0", "variants": ["solution", "nothing"]},
+                                    {"task": "t1", "variants": ["random"]}]
+        analysis = score.analyze_run(run, entries)
+        self.assertEqual(analysis["comparison"]["total"], dict(baseline["comparison"]["total"], verdict="变差"))
+        self.assertEqual(analysis["versions"]["baseline"], baseline["versions"]["baseline"])
+        new = analysis["versions"]["candidate"]
+        self.assertEqual(new["verdict"], "不合格")
+        self.assertEqual(new["red_lines"]["count"], 2)
+        self.assertEqual(new["trials"], 2)
+        self.assertEqual(new["total"], 100)
+        self.assertFalse(new["failures"])
+
+    def test_confirmed_regression_survives_a_halt_without_scoring_partial_trials(self):
+        run = make_run()
+        run.update(complete=False, halt="request limit", check_regressions=[{"task": "t0", "variants": ["solution"]}])
+        analysis = score.analyze_run(run, [])
+        self.assertFalse(analysis["complete"])
+        self.assertEqual(analysis["comparison"]["total"], {"verdict": "变差", "difference": None, "interval": None})
+        self.assertEqual(analysis["versions"]["new"]["verdict"], "不合格")
+        self.assertIsNone(analysis["versions"]["new"]["total"])
+        self.assertIsNone(analysis["versions"]["old"]["verdict"])
+
     def test_failure_classification_rules(self):
         stale = {
             "success": False,

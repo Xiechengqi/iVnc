@@ -228,7 +228,8 @@ def summarize_version(run, version, grouped, data, infer):
     scores = _scores(run, data, infer)
     full = _fully_observed(run, data)
     reliable = sum(results == {1} for results in full.values())
-    red = []
+    regressions = run.get("check_regressions") if version == run["versions"][0]["id"] else []
+    red = [f'{item["task"]} 未通过固定操作检查' for item in regressions or []]
     failures = []
     max_steps = version_settings(run, version).get("max_steps", 40)
     for entry in entries:
@@ -243,7 +244,7 @@ def summarize_version(run, version, grouped, data, infer):
                 "outcome": outcome(result), "path": entry.get("path"),
             })
     verdict = None
-    if infer and (red or scores["total"] is not None):
+    if regressions or (infer and (red or scores["total"] is not None)):
         verdict = "不合格" if red else "合格"
     return {
         "id": version, "verdict": verdict, "trials": len(entries), "outcomes": dict(counts),
@@ -299,10 +300,13 @@ def compare_versions(run, new, old):
     after = _fully_observed(run, new)
     common = before.keys() & after.keys()
     efficiency = scores["efficiency"]
+    total = _difference(scores["total"], scores["total_interval"])
+    if run.get("check_regressions"):
+        total["verdict"] = "变差"
     return {
         "categories": categories,
         "efficiency": _difference(efficiency["mean"], efficiency["interval"]),
-        "total": _difference(scores["total"], scores["total_interval"]),
+        "total": total,
         "became_wrong": sorted(t for t in common if before[t] == {1} and after[t] == {0}),
         "became_right": sorted(t for t in common if before[t] == {0} and after[t] == {1}),
     }
@@ -321,11 +325,17 @@ def analyze_run(run, entries):
     data = [_observations(run, grouped[v]) for v in order]
     versions = {v: summarize_version(run, v, grouped[v], observations, complete)
                 for v, observations in zip(order, data)}
-    return {
+    analysis = {
         "complete": complete, "halt": halt,
         "versions": versions, "version_order": order,
         "comparison": compare_versions(run, *data) if complete and len(order) == 2 else None,
     }
+    if run.get("check_regressions"):
+        analysis["check_regressions"] = run["check_regressions"]
+        if not analysis["comparison"]:
+            # A later halt invalidates model scores, not the completed scripted comparison.
+            analysis["comparison"] = compare_versions(run, {}, {})
+    return analysis
 
 
 _TOOL_MARKUP = re.compile(r"DSML|<\s*/?\s*(?:tool(?:_calls?)?|invoke|function(?:_call)?)\b", re.I)

@@ -10,8 +10,8 @@ import sys
 from pathlib import Path
 from urllib.parse import quote
 
-from score import (CATEGORY_NAMES, CATEGORY_ORDER, EFFICIENCY_WEIGHT, analyze_run,
-                   commands, outcome, version_settings)
+from score import (CATEGORY_NAMES, CATEGORY_ORDER, EFFICIENCY_WEIGHT, analyze_failure,
+                   analyze_run, commands, outcome, version_settings)
 
 CHECK_NAMES = {
     "done": "模型报告完成",
@@ -205,8 +205,12 @@ def executed_commands(result, turn, reply):
                      and ready[turn] <= result["started"] + s["time_offset"] < end)
 
 
+def trial_path(entry):
+    return Path(entry.get("root", "trials")) / entry["path"]
+
+
 def file_link(entry, name, text):
-    path = quote(f'trials/{entry["path"]}/{name}', safe="/")
+    path = quote((trial_path(entry) / name).as_posix(), safe="/")
     return f'<a href="{path}">{esc(text)}</a>'
 
 
@@ -217,7 +221,7 @@ def render_round(entry, turn, records, run_dir, settings, embed):
     image = "没有记录画面"
     links = []
     if pictures and embed:
-        data = (run_dir / "trials" / entry["path"] / pictures[0]).read_bytes()
+        data = (run_dir / trial_path(entry) / pictures[0]).read_bytes()
         size = jpeg_size(data) or (1280, 720)
         text = executed_commands(entry["result"], turn, record["text"])
         image = (f'<div class="shot"><img alt="{esc(heading)}画面" '
@@ -262,6 +266,39 @@ def render_failure(entry, anchor, label, cause, ending, run_dir, settings):
     )
 
 
+def render_check_replays(run, run_dir):
+    wanted = {(item["task"], variant) for item in run.get("check_regressions") or []
+              for variant in item["variants"]}
+    if not wanted:
+        return "", ""
+    links, replays = [], []
+    root = run_dir.resolve() / "check-again"
+    for path in sorted(root.glob("*/*/result.json")):
+        relative = path.parent.relative_to(root)
+        if relative.parts not in wanted or path.resolve() != path:
+            continue
+        records = load_records(path.parent)
+        if not records:
+            continue
+        task, variant = relative.parts
+        result = load_json(path)
+        entry = {"root": "check-again", "path": relative.as_posix(), "result": result, "records": records}
+        anchor = f"check-{len(replays) + 1}"
+        label = f"{task} · {variant}"
+        links.append(f'<a href="#{anchor}">{esc(label)}</a>')
+        if variant == "solution":
+            failure = analyze_failure(result, records)
+        else:
+            failure = {"cause": "执行了错误操作", "ending": "本应失败却通过了检查"}
+        settings = result if "coordinates" in result else version_settings(run, run["versions"][0]["id"])
+        replays.append(render_failure(entry, anchor, label, failure["cause"], failure["ending"],
+                                      run_dir, settings))
+    if not replays:
+        return "", ""
+    return ("　回放　" + "　".join(links),
+            f'<section><h2>新版固定操作回放</h2>{"".join(replays)}</section>')
+
+
 def number(value, digits=1, signed=False):
     if value is None:
         return "—"
@@ -285,10 +322,20 @@ def roles(analysis):
     return dict(zip(order, ("新版", "旧版") if len(order) == 2 else ("本版",)))
 
 
+def check_summary(regressions):
+    names = "、".join(item["task"] for item in regressions)
+    issue = ("固定操作在新版本上做不成" if all("solution" in item["variants"] for item in regressions)
+             else "新版本未通过固定操作检查")
+    return f"{issue}，共 {len(regressions)} 题（{names}）。"
+
+
 def conclusion(analysis):
+    regression = "新版变差，触碰红线，不合格。" if analysis.get("check_regressions") else ""
     if not analysis["complete"]:
         reason = analysis["halt"] or "没有记录中止原因"
-        return f'本次运行未完成，{HALTS.get(reason, reason)}。'
+        return f'{regression}本次运行未完成，{HALTS.get(reason, reason)}。'
+    if regression:
+        return regression
     versions = analysis["versions"]
     failed = [name for v, name in roles(analysis).items() if versions[v]["verdict"] == "不合格"]
     if failed:
@@ -308,7 +355,10 @@ def conclusion(analysis):
 
 def warnings(analysis):
     if not analysis["complete"]:
-        yield "只列出已记录的结果，不给总分，也不判断好坏。"
+        if analysis.get("check_regressions"):
+            yield "判定依据是固定操作检查。模型试验未完成，只列出已记录的结果，不给总分。"
+        else:
+            yield "只列出已记录的结果，不给总分，也不判断好坏。"
     versions = analysis["versions"]
     for v, role in roles(analysis).items():
         info = versions[v]
@@ -325,16 +375,22 @@ def warnings(analysis):
             yield "差值只比较两版都有记录的同一题、同一次，可能与两列直接相减不同。"
 
 
-def render_overview(run, analysis):
+def render_overview(run, analysis, check_links=""):
     cards = []
     alerts = []
+    regressions = analysis.get("check_regressions")
+    if regressions:
+        alerts.append(f'<p class="bad">{esc(check_summary(regressions))}{check_links}</p>')
     labels = {v["id"]: v.get("label") or v["id"] for v in run["versions"]}
     for version, role in roles(analysis).items():
         info = analysis["versions"][version]
         red = info["red_lines"]
-        if red["count"]:
+        texts = red["texts"]
+        if regressions and version == analysis["version_order"][0]:
+            texts = texts[len(regressions):]
+        if texts:
             alerts.append(f'<p class="bad">{role}触碰红线 {red["count"]} 次　'
-                          + "、".join(esc(s) for s in red["texts"]) + "</p>")
+                          + "、".join(esc(s) for s in texts) + "</p>")
         if info["total"] is None:
             label = f'{role}成功次数'
             value = f'{info["outcomes"].get("success", 0)} / {info["trials"] - info["harness_trials"]}'
@@ -348,8 +404,9 @@ def render_overview(run, analysis):
     comparison = analysis["comparison"]
     if comparison and comparison["total"]["difference"] is not None:
         total = comparison["total"]
+        note = "仅计模型试验得分" if regressions else total["verdict"]
         cards.append(f'<div>新版减旧版（分）<strong>{number(total["difference"], signed=True)}</strong>'
-                     f'<small>95% 范围 {bounds(total["interval"])}</small><small>{total["verdict"]}</small></div>')
+                     f'<small>95% 范围 {bounds(total["interval"])}</small><small>{note}</small></div>')
     notices = "".join(f'<p class="warn">{esc(w)}</p>' for w in warnings(analysis))
     model = esc(run.get("model") or "未记录模型")
     return (
@@ -391,7 +448,7 @@ def sensitivity(run):
 
 
 def render_categories(run, analysis):
-    comparison = analysis["comparison"]
+    comparison = analysis["comparison"] if analysis["complete"] else None
     versions = list(analysis["versions"].values())
     if not versions:
         return ""
@@ -543,6 +600,9 @@ def render_trials(run, analysis, entries, run_dir):
 
 def summary_lines(run, analysis):
     lines = [conclusion(analysis)]
+    regressions = analysis.get("check_regressions")
+    if regressions:
+        lines.append(check_summary(regressions))
     for v, role in roles(analysis).items():
         info = analysis["versions"][v]
         total = ""
@@ -554,10 +614,11 @@ def summary_lines(run, analysis):
                      f'稳定率 {percent(info["reliability"]["rate"])}，红线 {info["red_lines"]["count"]} 次{verdict}。')
     lines.extend(warnings(analysis))
     comparison = analysis["comparison"]
-    if comparison and comparison["total"]["verdict"]:
+    if comparison and comparison["total"]["difference"] is not None:
         total = comparison["total"]
+        verdict = "仅计模型试验得分" if regressions else total["verdict"]
         lines.append(f'新版比旧版相差 {number(total["difference"], signed=True)} 分，'
-                     f'95% 范围为 {bounds(total["interval"])} 分，{total["verdict"]}。')
+                     f'95% 范围为 {bounds(total["interval"])} 分，{verdict}。')
         lines.append("，".join(CATEGORY_NAMES[c] + info["verdict"]
                               for c, info in comparison["categories"].items()) + "。")
     if analysis["versions"]:
@@ -667,16 +728,18 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55;background:var(
 
 
 def render_html(run, analysis, entries, run_dir):
+    check_links, check_replays = render_check_replays(run, run_dir)
     return f"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'none'; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>AI 操作打分报告</title><style>{CSS}</style></head><body><main>
-{render_overview(run, analysis)}
+{render_overview(run, analysis, check_links)}
 {render_categories(run, analysis)}
 {render_causes(analysis)}
 {render_metrics(analysis)}
 {render_trials(run, analysis, entries, run_dir)}
+{check_replays}
 </main></body></html>"""
 
 

@@ -20,7 +20,14 @@ python3 scripts/ai_scoring/run.py \
   --service /path/to/service --out /tmp/ai-score-run --repeat 3
 ```
 
-`--check` 不访问真实服务，用内置脚本模型先检查题目和裁判；真实运行默认也会先做这个检查，`--skip-check` 可跳过。还可以用 `--set page,apps,show` 选任务组、`--only task` 选一题、`--max-requests N` 改请求上限。
+`--check` 只用内置脚本检查新版，要求标准解法成功、所有错误变体失败，不访问真实服务。真实运行默认也先做这项检查，`--skip-check` 可跳过。
+
+- 真实运行时，未通过的题在新版上重做一次，第二次通过的按偶发处理。两次都未通过的，指定了 `--old` 时再在旧版上做，每题重跑全部变体。三次的记录分别在 `check/`、`check-again/` 和 `check-old/`。新版全通过时没有后两步。
+- 旧版通过的题及新版未通过的变体记入 `run.json` 的 `check_regressions`。即使模型得分更高，新版也判为**变差、不合格**。报告开头列出这些题，有逐轮记录时可点开回放。
+- 两版都未通过的题会让运行停止，需检查题目或打分程序。任一版本检查时遇到服务或打分程序故障也会停止。其余情况继续真实模型试验。
+- 单独用 `--check` 或未指定 `--old` 时，检查未通过就停止，原因可能在题目，也可能在被测版本。
+
+还可以用 `--set page,apps,show` 选任务组、`--only task` 选一题、`--max-requests N` 改请求上限。
 
 结果在 `--out` 指定的目录：`run.json` 是总清单，`trials/<版本>/<任务>/<重复次数>/` 里有 `result.json`、请求证据、屏幕图片和消息记录，`probe/<版本>/probe.ndjson` 是产品自己的模型测试输出。密钥和服务地址不得写入这些文件。
 

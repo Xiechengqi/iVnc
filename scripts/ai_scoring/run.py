@@ -378,6 +378,9 @@ class ChildRuntime:
                       tokens=view.get('usage'), category=category, repeat=int(c['repeat']),
                       version=c['version'], outcome=outcome, retried=None, red_lines=[])
         result.update(proof)
+        if self.model:
+            # The real model's probe may select a different unit for the same build.
+            result['coordinates'] = self.setup_info['coordinates']
         if category == 'show':
             result['variant'] = c.get('variant') if self.model else 'real'
         dest = Path(c['dest'])
@@ -779,30 +782,96 @@ def run_trial(vp, task, repeat, variant, dest, control, first=None):
     return result
 
 
-def check_tasks(vp, selected, out, control, started):
-    failures = []
+def check_expected(variant):
+    return 'success' if variant == 'solution' else 'failure'
+
+
+def check_failure(task, errors):
+    details = ', '.join(f'{variant} expected {check_expected(variant)}, got {actual}'
+                        for variant, actual in errors.items())
+    return f'CHECK {task} failed, {details}'
+
+
+def check_tasks(vp, selected, out, control, started, folder='check'):
+    failures = {}
+    prefix = {'check': '', 'check-again': 'AGAIN ', 'check-old': 'OLD '}[folder]
     if limit_decision(vp.requests(), vp.max_requests):
         raise Halt('request limit')
     for task in selected:
-        errors = []
+        errors = {}
         variants = task_mod.check_variants(task)
         for variant, _scenario in variants:
-            dest = out / 'check' / task / variant
+            dest = out / folder / task / variant
             result = run_trial(vp, task, 1, variant, dest, control)
             if limit_decision(vp.requests(), vp.max_requests):
                 raise Halt('request limit')
-            expected = 'success' if variant == 'solution' else 'failure'
-            if result['outcome'] != expected:
-                errors.append(f"{variant} expected {expected}, got {result['outcome']}")
+            if result['outcome'] != check_expected(variant):
+                errors[variant] = result['outcome']
         if errors:
-            line = f"CHECK {task} failed, " + ', '.join(errors)
-            failures.append(line)
-            print(line, file=sys.stderr, flush=True)
+            failures[task] = errors
+            print(prefix + check_failure(task, errors), file=sys.stderr, flush=True)
         else:
-            print(f'CHECK {task} passed ({len(variants)} variants)', flush=True)
-    print(f'CHECK {len(selected) - len(failures)}/{len(selected)} tasks passed in {now() - started:.1f}s',
+            print(f'{prefix}CHECK {task} passed ({len(variants)} variants)', flush=True)
+    print(f'{prefix}CHECK {len(selected) - len(failures)}/{len(selected)} tasks passed in {now() - started:.1f}s',
           flush=True)
     return failures
+
+
+def scripted_checks(args, selected, out, run, control):
+    def check(label, binary, tasks, folder='check'):
+        started = now()
+        checker = VersionProcess(label, binary, {}, out, check=True)
+        if args.check and args.max_requests:
+            checker.max_requests = args.max_requests
+        control.start(checker)
+        if args.check:
+            run['versions'].append(checker.version_info)
+            run['settings'][label] = checker.settings
+        failures = check_tasks(checker, tasks, out, control, started, folder)
+        if not args.check:
+            checker.close()
+            if checker.cleanup_error:
+                raise Halt('scripted check cleanup failed')
+            control.children.remove(checker)
+        return checker.version_info, failures
+
+    def describe(failures):
+        return '; '.join(check_failure(task, errors) for task, errors in failures.items())
+
+    if args.check:
+        run.update(model='scripted-local', api='chat', effort='low', repeat=1)
+    new, failed = check('new', args.new, selected)
+    if not failed:
+        return
+    if args.check:
+        return 'The task or the version may be at fault. ' + describe(failed)
+
+    def faults(failures):
+        return {task: errors for task, errors in failures.items()
+                if any(actual in ('service', 'harness') for actual in errors.values())}
+
+    if faults(failed):
+        return describe(faults(failed))
+    # One chance failure must not condemn a version: only what fails twice counts.
+    _, failed = check('new', args.new, list(failed), 'check-again')
+    if faults(failed):
+        return describe(faults(failed))
+    if not failed:
+        return
+    if not args.old:
+        return 'The task or the version may be at fault. ' + describe(failed)
+
+    old, broken = check('old', args.old, list(failed), 'check-old')
+    regressions = [dict(task=task, variants=list(errors)) for task, errors in failed.items()
+                   if task not in broken]
+    if regressions:
+        # Keep both builds identifiable even if another task stops the run here.
+        run.update(versions=[new, old], check_regressions=regressions)
+        write_run(out, run)
+        names = '、'.join(item['task'] for item in regressions)
+        print(f'旧版通过、新版未通过固定操作检查的有 {len(regressions)} 题（{names}）。', flush=True)
+    if broken:
+        return 'The task or the harness failed on both versions. ' + describe(broken)
 
 
 def write_run(path, data):
@@ -831,7 +900,8 @@ def real_trials(args, selected, service, out, run, control):
         processes.append(VersionProcess('old', args.old, service, out, max_requests=limit))
     for vp in processes:
         control.start(vp)
-        run['versions'].append(vp.version_info)
+        if not run.get('check_regressions'):
+            run['versions'].append(vp.version_info)
         run['settings'][vp.label] = vp.settings
     write_run(out, run)
 
@@ -903,25 +973,10 @@ def main(argv=None):
     rc = 0
     try:
         if args.check or not args.skip_check:
-            started = now()
-            checker = VersionProcess('new', args.new, {}, out, check=True)
-            if args.check:
-                run.update(model='scripted-local', api='chat', effort='low', repeat=1)
-                if args.max_requests:
-                    checker.max_requests = args.max_requests
-            control.start(checker)
-            if args.check:
-                run['versions'].append(checker.version_info)
-                run['settings'][checker.label] = checker.settings
-            failures = check_tasks(checker, selected, out, control, started)
-            if not args.check:
-                checker.close()
-                if checker.cleanup_error:
-                    raise Halt('scripted check cleanup failed')
-                control.children.remove(checker)
-            if failures:
+            problem = scripted_checks(args, selected, out, run, control)
+            if problem:
                 rc = 1
-                raise Halt('; '.join(failures[:10]))
+                raise Halt(problem)
         if not args.check:
             real_trials(args, selected, service, out, run, control)
     except Halt as exc:
