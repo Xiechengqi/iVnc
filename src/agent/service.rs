@@ -1412,7 +1412,9 @@ mod tests {
         ] {
             assert!(text.contains(expected), "{expected}");
         }
-        assert!(!text.contains("image_url"));
+        assert!(text.contains("The picture is blank."));
+        assert!(text.contains("The list is above; you need not call apps."));
+        assert_eq!(text.matches("data:image/jpeg;base64,").count(), 1);
         assert_eq!(factory.connect_count(), 1);
         service.stop().unwrap();
         server.abort();
@@ -1918,10 +1920,12 @@ mod tests {
             .detail
             .unwrap()
             .contains("Mail"));
-        for _ in 0..2 {
+        for listed in [false, true] {
             let text = soon(requests.recv()).await.unwrap().json().to_string();
             assert!(text.contains("Mail") && text.contains("is not running"));
-            assert!(!text.contains("image_url"));
+            assert!(text.contains("The picture is blank.") && !text.contains("[frame "));
+            assert_eq!(text.contains("The list is above"), listed);
+            assert_eq!(text.matches("data:image/jpeg;base64,").count(), 1);
         }
         apps.ready.notify_one();
         let text = soon(requests.recv()).await.unwrap().json().to_string();
@@ -2284,8 +2288,9 @@ mod tests {
         for _ in 0..2 {
             let request = soon(requests.recv()).await.unwrap().json().to_string();
             assert!(request.contains("start over without it"));
-            assert!(request.contains("No picture."));
-            assert!(!request.contains("image_url"));
+            assert!(request.contains("The picture is blank.") && !request.contains("[frame "));
+            assert!(request.contains("The list is above; you need not call apps."));
+            assert_eq!(request.matches("data:image/jpeg;base64,").count(), 1);
             assert_eq!(
                 request
                     .matches("Earlier tasks in this conversation")

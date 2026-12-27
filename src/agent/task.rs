@@ -4970,19 +4970,19 @@ mod tests {
         });
         let text = request_text(&effects);
         assert!(text.contains("start it again") && text.contains("Mail is not running"));
-        assert!(request(&effects)
-            .messages
-            .iter()
-            .flat_map(|m| &m.parts)
-            .all(|part| matches!(part, super::super::engine::Part::Text(_))));
+        assert!(text.contains("The picture is blank.") && !text.contains("The list is above"));
+        assert!(h.machine.timing.picture_ready.is_none());
+        assert!(h.machine.round.as_ref().unwrap().picture.is_none());
         let effects = h.text(2, "click 1 2\nzoom 1 2 3 4\ndone\napps\n");
         assert!(matches!(effects[0], Effect::List { .. }));
         assert!(act_commands(&effects).is_empty());
         let effects = h.input(Input::Listed {
             epoch: h.machine.run_epoch,
-            result: Ok("Mail stopped".into()),
+            result: Ok("Local apps (* current)\n* \"Mail\" stopped".into()),
         });
-        assert!(request_text(&effects).contains("a picture is required"));
+        let text = request_text(&effects);
+        assert_eq!(text.matches("a picture is required").count(), 3);
+        assert!(text.contains("The list is above; you need not call apps."));
         h.text(3, "start Mail\n");
         let effects = h.input(connected(h.machine.run_epoch, "Mail", true));
         assert!(matches!(
@@ -4994,7 +4994,10 @@ mod tests {
                 Effect::PublishView(_)
             ]
         ));
-        assert!(has_start_turn(&h.start_round(4, 1), 4));
+        let effects = h.start_round(4, 1);
+        assert!(has_start_turn(&effects, 4));
+        assert!(request_text(&effects).contains("[frame 1 "));
+        assert!(!request_text(&effects).contains("The picture is blank."));
         h.text(4, "done\n");
         assert_eq!(h.machine.state, TaskState::Done);
     }

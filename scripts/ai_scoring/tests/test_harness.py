@@ -626,6 +626,15 @@ class TaskDefinitionTests(unittest.TestCase):
                     self.assertEqual(''.join(player(request)).strip(), commands[-1])
                 self.assertEqual('type "LK-6381"' in commands, variant != 'wrong-wrong')
 
+    def test_cold_requires_just_the_blank_picture_before_switching(self):
+        blank = dict(w=640, h=360, targets={}, blank=True)
+        app = dict(w=1280, h=720, targets={'left': {}})
+        for images in ([], [app], [dict(w=640, h=360, targets={})], [blank, app]):
+            with self.subTest(images=images):
+                request = mock.Mock(round=1, images=images)
+                player = tasks.marker_scenario([(None, 'apps')])
+                self.assertTrue(''.join(player(request)).startswith('ask '))
+
     def test_conversation_players_and_final_judgments(self):
         forms = {'again': ('B', 'train', 'expense'), 'correct2': ('A', 'warehouse', 'delivery'),
                  'cold': ('A', 'coldPickup', 'coldParcel')}
@@ -639,8 +648,9 @@ class TaskDefinitionTests(unittest.TestCase):
                     for turn in range(1, 16):
                         # The first done for a newly launched app triggers its cleanup check.
                         follow = len(answers) >= (2 if name == 'cold' else 1)
-                        image = not (name == 'cold' and follow and not any('switch' in b for b in batches))
-                        request = mock.Mock(round=turn, has=lambda _: True, images=[1] if image else [],
+                        blank = name == 'cold' and follow and not any('switch' in b for b in batches)
+                        image = dict(w=640, h=360, targets={}, blank=True) if blank else dict(w=1280, h=720)
+                        request = mock.Mock(round=turn, has=lambda _: True, images=[image],
                                             click=lambda key: f'click {key}\n', coords=lambda *_: '9 9')
                         batch = ''.join(player(request))
                         batches.append(batch)
@@ -729,7 +739,7 @@ class TaskDefinitionTests(unittest.TestCase):
         self.assertIsNone(pair.follow_up('cold', {'app':'locker'}))
         pair.e.api.assert_called_once_with('/api/apps/locker/stop', 'POST', timeout=22)
 
-    def test_evidence_keeps_distinct_turns_for_retries_and_a_pictureless_follow_up(self):
+    def test_evidence_keeps_distinct_turns_for_retries_and_a_blank_follow_up(self):
         with tempfile.TemporaryDirectory() as directory:
             spool = Path(directory)
             env = mock.Mock(password='secret', endpoint={'password':'other'}, spool=spool)
@@ -737,12 +747,21 @@ class TaskDefinitionTests(unittest.TestCase):
             for attempt, task in enumerate([15, 15, 16], 1):
                 (spool / f'{attempt}.meta').write_text(json.dumps(dict(task=task, turn=1)))
                 (spool / f'{attempt}.body').write_text('{}')
+            parts = [dict(text='Local apps (no application yet)\n\nThe picture is blank. Use switch'),
+                     dict(image_url='data:image/jpeg;base64,AQID'), dict(text='Format reminder')]
+            (spool / '3.body').write_text(json.dumps(dict(input=[dict(content=parts)])))
             (spool / 't15-1.timing').write_text('{"picture_ready": 12}')
             dest = spool / 'trial'
             rounds = evidence.archive(dest, 0, [], [15,16])
             self.assertEqual([r['attempts'] for r in rounds], [[1,2],[3]])
             self.assertEqual([r['picture_ready'] for r in rounds], [12,None])
             self.assertEqual(json.loads((dest/'r0003.json').read_text())['trial_turn'], 2)
+            self.assertEqual((dest / 'r0003-0.jpg').read_bytes(), b'\x01\x02\x03')
+            self.assertEqual(json.loads((dest / 'index.json').read_text())[-1]['pictures'], 1)
+            (spool / 't16-1.timing').write_text('{"request_sent": 14}')
+            follow = evidence.archive(dest, 0, [], [15,16])[-1]
+            self.assertIsNone(follow['picture_ready'])
+            self.assertEqual(follow['request_sent'], 14)
             with self.assertRaisesRegex(RuntimeError, 'different task'):
                 evidence.archive(dest, 0, [], [15])
 

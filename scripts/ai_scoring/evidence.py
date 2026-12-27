@@ -30,6 +30,12 @@ def pictures(obj, dest, label):
     return saved
 
 
+def blank_picture(body):
+    messages = body.get('messages', body.get('input', []))
+    parts = messages[-1]['content']
+    return parts[0].get('text', '').rsplit('\n', 1)[-1].startswith('The picture is blank.')
+
+
 def correlate(rounds, events, end):
     for i, row in enumerate(rounds):
         start = row['first_command_complete']
@@ -160,7 +166,8 @@ class Evidence:
                 if key not in rounds:
                     timing = {k: None for k in FIELDS}
                     path = self.spool / f't{task}-{turn}.timing'
-                    if record['pictures'] or path.is_file():
+                    # A blank request cancelled before the first reply may have no timing yet.
+                    if path.is_file() or (record['pictures'] and not blank_picture(record['body'])):
                         timing.update(json.loads(path.read_text()))
                     number = len(rounds) + 1 if len(tasks) > 1 else turn
                     rounds[key] = dict(turn=number, attempts=[], **timing)

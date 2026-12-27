@@ -284,8 +284,8 @@ def marker_scenario(plan):
             yield 'ask "Dry fixture mismatch"\n'
             return
         expected,*commands = plan[stage]
-        if expected is None and r.images:
-            yield 'ask "Expected a start without a picture"\n'
+        if expected is None and (len(r.images) != 1 or not r.images[0].get('blank')):
+            yield 'ask "Expected only the blank picture"\n'
             return
         markers=(expected.split(':') if expected else [])+[cmd[1:] for cmd in commands if cmd.startswith('@')]
         if not all(r.has(marker) for marker in markers):

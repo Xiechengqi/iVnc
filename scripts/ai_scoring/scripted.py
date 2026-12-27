@@ -11,6 +11,8 @@ async (src,colors,digits=false) => {
  const w=im.width,h=im.height,c=new OffscreenCanvas(w,h),ctx=c.getContext('2d');
  ctx.drawImage(im,0,0);const p=ctx.getImageData(0,0,w,h).data;
  let result={w,h,targets:{}};
+ if(w===640&&h===360&&[60,64,70].every((v,i)=>Math.abs(p[i]-v)<=2)
+    &&p.every((v,i)=>v===p[i%4]))return {...result,blank:true};
  if(digits){
   let masks=[],number='';
   for(let j=0;j<4;j++){

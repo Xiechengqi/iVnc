@@ -4,7 +4,10 @@ use super::{
 };
 use crate::compositor::observer::{NormalizedRect, Picture, TextFocus};
 use serde::{Deserialize, Serialize};
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, LazyLock},
+    time::Duration,
+};
 
 const ASSISTANT_LIMIT: usize = 4 * 1024;
 const RECENT_ROUNDS: usize = 8;
@@ -15,6 +18,16 @@ const APP_COMMANDS: &str = "apps lists local apps and ends the batch\n\
     switch \"name or id\" changes apps and ends the batch\n\
     start \"name or id\" launches or switches to an app and ends the batch\n\
     close \"name or id\" stops an app you launched and ends the batch. Switch away first. Never close the app where the task began.\n";
+
+// Some vision services treat a text-only request as an image generation request.
+static BLANK_JPEG: LazyLock<Arc<[u8]>> = LazyLock::new(|| {
+    let image = image::RgbImage::from_pixel(640, 360, image::Rgb([60, 64, 70]));
+    let mut bytes = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new(&mut bytes)
+        .encode_image(&image)
+        .expect("encode fixed-size blank JPEG");
+    bytes.into()
+});
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InvalidLine {
@@ -123,23 +136,32 @@ impl TaskContext {
         let folded_count =
             (round_positions.len().saturating_sub(RECENT_ROUNDS) / RECENT_ROUNDS) * RECENT_ROUNDS;
         let folded_positions: Vec<usize> = round_positions[..folded_count].to_vec();
+        let mut listed = prompt.notices.iter().any(|s| s.starts_with("Local apps ("));
+        let lists_apps = |result: &RoundResult| {
+            result.command == "apps" && result.outcome.starts_with("Local apps (")
+        };
         let mut folded_blocks: Vec<(usize, Vec<String>)> = Vec::new();
         for chunk in folded_positions.chunks(RECENT_ROUNDS) {
-            let mut lines = Vec::new();
+            let mut results = Vec::new();
             for position in chunk {
                 if let Entry::Round(round) = &entries[*position] {
-                    lines.extend(round.results.iter().map(|result| {
-                        if result.outcome == "ok" {
-                            result.command.clone()
-                        } else {
-                            format!("{} -> {}", result.command, result.outcome)
-                        }
-                    }));
+                    results.extend(&round.results);
                 }
             }
-            if lines.len() > FOLDED_LINE_LIMIT {
-                lines.drain(..lines.len() - FOLDED_LINE_LIMIT);
+            if results.len() > FOLDED_LINE_LIMIT {
+                results.drain(..results.len() - FOLDED_LINE_LIMIT);
             }
+            listed |= results.iter().copied().any(lists_apps);
+            let lines = results
+                .into_iter()
+                .map(|result| {
+                    if result.outcome == "ok" {
+                        result.command.clone()
+                    } else {
+                        format!("{} -> {}", result.command, result.outcome)
+                    }
+                })
+                .collect();
             folded_blocks.push((chunk[0], lines));
         }
 
@@ -150,6 +172,7 @@ impl TaskContext {
                     parts: vec![Part::Text(text.clone())],
                 }),
                 Entry::Round(round) if !folded_positions.contains(&index) => {
+                    listed |= round.results.iter().any(lists_apps);
                     if !round.assistant_text.is_empty() {
                         messages.push(Message {
                             role: Role::Assistant,
@@ -183,10 +206,15 @@ impl TaskContext {
             }
         }
 
-        let mut parts = vec![Part::Text(round_prompt_text(self, &prompt))];
-        if let Some(picture) = prompt.picture {
-            parts.push(Part::Jpeg(Arc::clone(&picture.jpeg)));
+        let mut text = round_prompt_text(self, &prompt);
+        if prompt.picture.is_none() && listed {
+            text.push_str(" The list is above; you need not call apps.");
         }
+        let jpeg = match prompt.picture {
+            Some(picture) => Arc::clone(&picture.jpeg),
+            None => Arc::clone(&BLANK_JPEG),
+        };
+        let mut parts = vec![Part::Text(text), Part::Jpeg(jpeg)];
         if let Some(zoom) = prompt.zoom {
             parts.push(Part::Text(
                 "Zoomed detail for the requested region; coordinates still refer to the full picture:".into(),
@@ -321,7 +349,7 @@ pub(super) fn picture_size(space: CoordinateSpace, width: u32, height: u32) -> S
 
 fn status_line(space: CoordinateSpace, prompt: &RoundPrompt<'_>) -> String {
     let Some(picture) = prompt.picture else {
-        return "No picture. Use apps, start or switch to get a new picture before acting or finishing.".into();
+        return "The picture is blank. Use switch for a running app or start for a stopped one before acting or finishing.".into();
     };
     let scene = &picture.scene;
     let title = scene
@@ -591,6 +619,67 @@ mod tests {
             assert!(!text.contains("picture="));
             assert!(text.ends_with(reminder));
             assert_eq!(text.matches(reminder).count(), 1);
+        }
+    }
+
+    #[test]
+    fn missing_picture_sends_one_shared_grey_jpeg_without_frame_metadata() {
+        let context = TaskContext::new(CoordinateSpace::ImagePixels, 6, None, true);
+        let missing = |notices: &[String]| {
+            let full = picture(1);
+            let mut current = prompt(&full, notices);
+            current.picture = None;
+            context.build_request(current).messages.pop().unwrap().parts
+        };
+        let first = missing(&["Local apps (no application yet)\n- \"Mail\" running".into()]);
+        let second = missing(&["Cannot list applications: unavailable".into()]);
+        let [Part::Text(text), Part::Jpeg(jpeg), Part::Text(reminder)] = &first[..] else {
+            panic!()
+        };
+        let status = "The picture is blank. Use switch for a running app or start for a stopped one before acting or finishing.";
+        assert!(text.ends_with(&format!(
+            "{status} The list is above; you need not call apps."
+        )));
+        assert!(!text.contains("[frame ") && !text.contains("picture="));
+        assert_eq!(reminder, FORMAT_REMINDER);
+        let [Part::Text(text), Part::Jpeg(again), Part::Text(_)] = &second[..] else {
+            panic!()
+        };
+        assert!(text.ends_with(status));
+        assert!(Arc::ptr_eq(jpeg, again));
+        let image = image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg)
+            .unwrap()
+            .into_rgb8();
+        assert_eq!(image.dimensions(), (640, 360));
+        let color = image.get_pixel(0, 0);
+        assert!(image.pixels().all(|pixel| pixel == color));
+        assert!(color
+            .0
+            .into_iter()
+            .zip([60, 64, 70])
+            .all(|(a, b)| a.abs_diff(b) <= 2));
+    }
+
+    #[test]
+    fn blank_picture_refers_only_to_app_lists_kept_in_the_request() {
+        for trim in [false, true] {
+            let mut context = TaskContext::new(CoordinateSpace::Normalized, 6, None, true);
+            let mut list = round(0, "Local apps (* current)\n- \"Mail\" stopped");
+            list.results[0].command = "apps".into();
+            context.push_round(list);
+            for index in 1..16 {
+                let mut record = round(index, "ok");
+                if trim {
+                    record.results.resize(10, record.results[0].clone());
+                }
+                context.push_round(record);
+            }
+            let full = picture(1);
+            let mut current = prompt(&full, &[]);
+            current.picture = None;
+            let text = all_text(&context.build_request(current));
+            assert_eq!(text.contains("Local apps"), !trim);
+            assert_eq!(text.contains("The list is above"), !trim);
         }
     }
 
