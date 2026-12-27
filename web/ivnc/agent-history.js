@@ -83,7 +83,7 @@ export function createAgentHistory({ tr, ended, renderDetails, onExit }) {
             });
             const request = element('span', 'agent-history-request', task.request);
             request.id = `agent-history-request-${i}`;
-            const name = task.target?.name || task.target?.app || tr('desktop');
+            const name = task.target?.none ? tr('noApplicationYet') : task.target?.name || task.target?.app || tr('desktop');
             const time = new Date(task.started_at).toLocaleString();
             const outcome = tr(task.state === 'done' ? 'done' : 'stopped');
             const meta = element('span', 'agent-meta', `${outcome} · ${name} · ${time} · `);

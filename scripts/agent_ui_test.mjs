@@ -151,7 +151,7 @@ window.fixtureEmbedded={cursor,cursorState,layoutVideo,cursorMessages:()=>cursor
 parent.postMessage({type:'ivnc-view-ready',view:location.pathname},location.origin);
 parent.postMessage({type:'ivnc-view-state',state:'connected',view:location.pathname},location.origin);
 </script>`;
-const task=(over={})=>({id:'task-1',revision:1,state:'running',reason:null,detail:'',request:'打开设置',question:'',summary:'',activity:{kind:'model',label:''},steps:[],usage:{input:12,cached_input:3,output:4},elapsed_running:9,last_round:{picture_ready:1,request_sent:2,response_headers:3,first_text:4,first_command_complete:5,first_command_result:6,next_change:7},...over});
+const task=(over={})=>({id:'task-1',conversation:1,revision:1,state:'running',reason:null,detail:'',request:'打开设置',question:'',summary:'',activity:{kind:'model',label:''},steps:[],usage:{input:12,cached_input:3,output:4},elapsed_running:9,last_round:{picture_ready:1,request_sent:2,response_headers:3,first_text:4,first_command_complete:5,first_command_result:6,next_change:7},...over});
 let messages=[];
 async function startDesktop(page){
  await page.locator('#agent-toggle').click();
@@ -201,7 +201,7 @@ function historyRows(){
   record(4,'查找上个月的发票',{target:{app:'mail',name:'邮件'}}),
   record(3,'新建一份工作计划'),
   record(2,'检查邮件草稿中的错别字',{target:{app:'mail',name:'邮件'}}),
-  record(1,'打开设置',{state:'stopped',target:{desktop:true}}),
+  record(1,'打开设置',{state:'stopped',target:{none:true}}),
  ];
 }
 async function openHistory(page){
@@ -563,6 +563,7 @@ const cases=[
  const time=await page.evaluate(ms=>new Date(ms).toLocaleString(),api.tasks[1].started_at);
  await assertText(page,'.agent-history-row','完成 · 编辑器 · '+time+' · 6 步');
  await assertText(page,'.agent-history-row','已停止 · 桌面');
+ await assertText(page,'.agent-history-row','已停止 · 尚未选择应用');
  await shot(page,'history-list');
  await page.keyboard.press('Tab');
  assert(await page.evaluate(()=>document.activeElement.matches('.agent-history-action')));
@@ -831,6 +832,33 @@ const cases=[
  assert(!(await page.locator('.agent-body').isVisible()));
  assert.equal(await page.locator('.agent-input').inputValue(),'');
  assert.equal(await page.locator('.agent-body img').count(),0);
+}],
+['a task without an application has no desktop shortcut',async page=>{
+ push({type:'task',task:task(),target:{none:true}});
+ await assertText(page,'.agent-capsule-name','尚未选择应用');
+ assert(await page.locator('.agent-capsule-action',{hasText:'查看'}).isHidden());
+}],
+['ended results continue their conversation until closed',async page=>{
+ await page.locator('#agent-toggle').click();
+ await page.locator('.agent-input').fill('第一件事');
+ await page.locator('.agent-input').press('Enter');
+ await page.locator('.agent-capsule-action',{hasText:'停止'}).click();
+ await page.locator('.agent-close').waitFor();
+ await page.locator('.agent-capsule-main').click();
+ await page.locator('.agent-input').fill('接着改');
+ await page.locator('.agent-input').press('Enter');
+ await page.locator('.agent-capsule-action',{hasText:'停止'}).waitFor();
+ const starts=messages.filter(m=>m.type==='start');
+ assert(!('conversation' in starts[0]));
+ assert.equal(starts[1].conversation,1);
+ await page.locator('.agent-capsule-action',{hasText:'停止'}).click();
+ await page.locator('.agent-close').click();
+ await page.locator('#agent-toggle').click();
+ await page.locator('.agent-input').fill('新对话');
+ await page.locator('.agent-input').press('Enter');
+ await page.locator('.agent-capsule-action',{hasText:'停止'}).waitFor();
+ const third=messages.filter(m=>m.type==='start')[2];
+ assert(!('conversation' in third));
 }],
 ['remote and CLI-like targets are explained and cannot be sent',async page=>{
  await page.evaluate(()=>fixture.streams.activate('remote'));
@@ -1226,6 +1254,7 @@ await test('agent UI browser behaviour',async t=>{
   const url=new URL(req.url,'http://localhost'); const body=url.pathname==='/__agent-test'?fixture:url.pathname.startsWith('/app-view/')?embedded:null;
   if(body===null)return next(); res.setHeader('Content-Type','text/html; charset=utf-8');res.end(body);
  })}}]});
+ let startCount=0;
  sockets=new WebSocketServer({noServer:true});
  try{
   await server.listen(); const base=`http://127.0.0.1:${server.httpServer.address().port}`;
@@ -1235,14 +1264,14 @@ await test('agent UI browser behaviour',async t=>{
     push=message=>ws.send(JSON.stringify(message)); ws.on('error',()=>{}); ws.on('message',raw=>{
      const incoming=JSON.parse(raw); messages.push(incoming);
      const reply=(ok,extra={})=>ws.send(JSON.stringify({type:'reply',id:incoming.id,ok,...extra}));
-     if(incoming.type==='start'){reply(true);ws.send(JSON.stringify({type:'task',task:last=task({request:incoming.text}),target:incoming.target}))}
+     if(incoming.type==='start'){reply(true);startCount++;ws.send(JSON.stringify({type:'task',task:last=task({id:'task-'+startCount,request:incoming.text,conversation:incoming.conversation??startCount}),target:incoming.target}))}
      else if(incoming.type==='say'){
       if(mode==='ended')reply(false,{code:'task_ended',message:'Task ended'});
       else{reply(true);ws.send(JSON.stringify({type:'task',task:task({revision:2}),target:{desktop:true}}))}
      } else{
       reply(true);
       const over={pause:{state:'paused',reason:'user'},resume:{state:'running'},stop:{state:'stopped',elapsed_running:12.5}}[incoming.type];
-      if(over)ws.send(JSON.stringify({type:'task',task:last=task({revision:3,...over}),target:{desktop:true}}));
+      if(over){const base=last||task();ws.send(JSON.stringify({type:'task',task:last=task({id:base.id,conversation:base.conversation,request:base.request,revision:3,...over}),target:{desktop:true}}))}
      }
     });
     if(mode==='finished')ws.send(JSON.stringify({type:'snapshot',configured:true,target:{desktop:true},task:task({state:'done',summary:'安装完成',elapsed_running:61,request:'安装 <img src=x>',steps:[{number:1,kind:'click',text:'click "安装"',result:'ok',time_offset:2}]})}));
@@ -1252,7 +1281,7 @@ await test('agent UI browser behaviour',async t=>{
   for(const name of (process.env.BROWSERS||'chromium,webkit').split(','))await t.test(name,async t=>{
    const browser=await engines[name].launch({headless:true,...(name==='chromium'&&process.env.CHROME_BIN?{executablePath:process.env.CHROME_BIN}:{})});
    try{for(const [title,run] of cases)await t.test(title,async()=>{
-    mode=title.includes('late task_ended')?'ended':title.includes('snapshot')?'finished':title.includes('unconfigured')?'unconfigured':'normal'; messages=[]; last=null; resetApi();
+    mode=title.includes('late task_ended')?'ended':title.includes('snapshot')?'finished':title.includes('unconfigured')?'unconfigured':'normal'; messages=[]; last=null; startCount=0; resetApi();
     const phone=title.includes('320 px');
     const context=await browser.newContext({viewport:phone?{width:320,height:640}:{width:1280,height:800},hasTouch:phone,isMobile:phone,deviceScaleFactor:2,locale:'zh-CN'}); const page=await context.newPage(),errors=[];
     page.on('pageerror',error=>errors.push(error.message));

@@ -12,7 +12,7 @@ const STRINGS = {
         done: '完成', stopped: '已停止', loading: '加载中…', emptyHistory: '还没有任务记录',
         loadFailed: '无法加载任务记录', deleteFailed: '删除失败', retry: '重试',
         pause: '暂停', resume: '继续', stop: '停止', view: '查看', desktop: '桌面',
-        operate: name => `操作：${name}`, addInstruction: '补充指令：', answer: '回答：',
+        operate: name => `操作：${name}`, noApplicationYet: '尚未选择应用', addInstruction: '补充指令：', answer: '回答：',
         inputPlaceholder: '输入要 AI 完成的操作…', sayPlaceholder: '输入补充指令或更正…', answerPlaceholder: '输入回答，发送后任务继续…',
         connecting: '连接中断，正在重连…', connected: '已连接', stepCount: n => `${n} 步`, stepsTitle: '步骤',
         tokens: (input, cached, output) => `Token：输入 ${input} · 缓存 ${cached} · 输出 ${output}`,
@@ -24,8 +24,8 @@ const STRINGS = {
         target_miao: '内置服务不能由 AI 操作', target_not_running: '应用未运行', target_not_worker: '应用未在独立工作进程中运行',
         target_unknown: '应用已经不存在', target_unavailable: '此实例不能操作应用', target_invalid: '无法识别操作目标',
         agent_not_configured: '尚未配置模型', task_running: '已有另一个任务正在运行', task_ended: '任务已结束',
-        no_task: '当前没有任务', text_invalid: '指令需为 1–8000 个字符', invalid_message: '控制消息无效', disconnected: '连接未建立',
-        pause_takeover: '你接手了操作', pause_user: '已手动暂停', pause_disconnected: '所有页面断开', pause_question: '需要你的回答',
+        no_task: '当前没有任务', text_invalid: '指令需为 1–8000 个字符', invalid_message: '控制消息无效', disconnected: '连接未建立', conversation_unknown: '对话不存在或已删除',
+        pause_takeover: '你接手了操作', pause_user: '已手动暂停', pause_question: '需要你的回答',
         pause_limit: '达到任务上限，继续会追加一份额度', pause_stuck: '操作连续没有进展', pause_error: '任务出错',
         pause_restarted: 'iVnc 重启过，点“继续”接着做',
         act_acquire: '正在取得控制权', act_fetch: '正在读取画面', act_model: '正在等待模型', act_wait: '正在等待', act_settle: '正在等待画面稳定',
@@ -50,7 +50,7 @@ const STRINGS = {
         done: 'Done', stopped: 'Stopped', loading: 'Loading…', emptyHistory: 'No task history yet',
         loadFailed: 'Could not load task history', deleteFailed: 'Could not delete task history', retry: 'Retry',
         pause: 'Pause', resume: 'Resume', stop: 'Stop', view: 'View', desktop: 'Desktop',
-        operate: name => `Operate: ${name}`, addInstruction: 'Add instructions:', answer: 'Answer:',
+        operate: name => `Operate: ${name}`, noApplicationYet: 'No application yet', addInstruction: 'Add instructions:', answer: 'Answer:',
         inputPlaceholder: 'Describe what AI should do…', sayPlaceholder: 'Add instructions or a correction…', answerPlaceholder: 'Enter an answer; sending continues the task…',
         connecting: 'Connection lost; reconnecting…', connected: 'Connected', stepCount: n => `${n} ${n === 1 ? 'step' : 'steps'}`, stepsTitle: 'Steps',
         tokens: (input, cached, output) => `Tokens: input ${input} · cached ${cached} · output ${output}`,
@@ -62,8 +62,8 @@ const STRINGS = {
         target_miao: 'The built-in service cannot be operated by AI', target_not_running: 'The application is not running', target_not_worker: 'The application is not running in its own worker',
         target_unknown: 'The application no longer exists', target_unavailable: 'Applications cannot be operated on this instance', target_invalid: 'The operation target is invalid',
         agent_not_configured: 'No model is configured', task_running: 'Another task is already running', task_ended: 'The task has ended',
-        no_task: 'There is no task', text_invalid: 'Instructions must be 1–8000 characters', invalid_message: 'Invalid control message', disconnected: 'Not connected',
-        pause_takeover: 'You took over', pause_user: 'Paused manually', pause_disconnected: 'All pages disconnected', pause_question: 'Your answer is needed',
+        no_task: 'There is no task', text_invalid: 'Instructions must be 1–8000 characters', invalid_message: 'Invalid control message', disconnected: 'Not connected', conversation_unknown: 'The conversation does not exist or was deleted',
+        pause_takeover: 'You took over', pause_user: 'Paused manually', pause_question: 'Your answer is needed',
         pause_limit: 'A task limit was reached; resuming adds one more allowance', pause_stuck: 'The task is making no progress', pause_error: 'Task error',
         pause_restarted: 'iVnc restarted. Select Resume to continue.',
         act_acquire: 'Taking control', act_fetch: 'Reading the screen', act_model: 'Waiting for the model', act_wait: 'Waiting', act_settle: 'Waiting for the screen to settle',
@@ -347,6 +347,7 @@ export function createAgentPanel({
     function taskName() {
         const key = taskKey();
         if (target?.app) return target.name || rememberedNames.get(key) || target.app;
+        if (target?.none) return tr('noApplicationYet');
         return rememberedNames.get(key) || tr('desktop');
     }
 
@@ -417,7 +418,8 @@ export function createAgentPanel({
                 await client.say(text);
                 if (task?.id === id) instructedId = id;
             } else {
-                await client.start(text, targetInfo().target);
+                const conversation = ended(task) && !dismissed ? task.conversation : undefined;
+                await client.start(text, targetInfo().target, conversation);
                 // The reply has no task id and can arrive on either side of the first view.
                 if (task?.id === id) started = { text, key };
                 else if (task?.request === text) instructedId = task.id;

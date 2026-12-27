@@ -18,6 +18,7 @@ use std::{
 
 const KEY_AAD: &str = "agent.settings.key";
 const TASK_VERSION: u8 = 1;
+const HISTORY_LIMIT: usize = 200;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -307,13 +308,7 @@ impl AgentStore {
         )
         .map_err(|_| ())?;
         if ended {
-            tx.execute(
-                "DELETE FROM tasks WHERE id IN (
-                   SELECT id FROM tasks WHERE ended=1 ORDER BY id DESC LIMIT -1 OFFSET 50
-                 )",
-                [],
-            )
-            .map_err(|_| ())?;
+            self.prune_ended_tx(&tx).map_err(|_| ())?;
         }
         tx.commit().map_err(|_| ())
     }
@@ -328,12 +323,89 @@ impl AgentStore {
             return None;
         }
         record.view.target = target;
+        if record.view.conversation == 0 {
+            record.view.conversation = id;
+        }
         Some(record)
+    }
+
+    fn prune_ended_tx(&self, tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+        let mut count: usize =
+            tx.query_row("SELECT COUNT(*) FROM tasks WHERE ended=1", [], |row| {
+                row.get(0)
+            })?;
+        if count <= HISTORY_LIMIT {
+            return Ok(());
+        }
+        let mut active = HashSet::new();
+        let mut groups: HashMap<u64, Vec<u64>> = HashMap::new();
+        let mut query =
+            tx.prepare("SELECT id,ended,data FROM tasks WHERE data IS NOT NULL ORDER BY id")?;
+        let mut rows = query.query([])?;
+        while let Some(row) = rows.next()? {
+            let id = row.get(0)?;
+            let ended = row.get(1)?;
+            let Some(record) = self.decode_task(id, ended, &row.get::<_, Vec<u8>>(2)?) else {
+                continue;
+            };
+            if ended {
+                groups.entry(record.view.conversation).or_default().push(id);
+            } else {
+                active.insert(record.view.conversation);
+            }
+        }
+        let mut groups: Vec<_> = groups.into_iter().collect();
+        groups.sort_by_key(|(_, ids)| ids.last().copied());
+        // Even a single conversation longer than the limit must stay intact.
+        groups.pop();
+        for (conversation, ids) in groups {
+            if count <= HISTORY_LIMIT {
+                break;
+            }
+            if active.contains(&conversation) {
+                continue;
+            }
+            Self::delete_ids(tx, &ids)?;
+            count -= ids.len();
+        }
+        Ok(())
+    }
+
+    fn delete_ids(tx: &rusqlite::Transaction<'_>, ids: &[u64]) -> rusqlite::Result<()> {
+        let mut delete = tx.prepare("DELETE FROM tasks WHERE ended=1 AND id=?1")?;
+        for id in ids {
+            delete.execute([id])?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn delete_conversation(&self, conversation: u64) -> Result<Vec<u64>, String> {
+        let mut db = self.db.lock().unwrap();
+        self.flush(&mut db);
+        let tx = db.transaction().map_err(|e| e.to_string())?;
+        let ids: Vec<_> = self
+            .read_tasks(&tx, true, None)?
+            .into_iter()
+            .filter(|record| record.view.conversation == conversation)
+            .map(|record| record.view.id)
+            .collect();
+        Self::delete_ids(&tx, &ids).map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(ids)
     }
 
     pub(super) fn tasks(&self, ended: bool, id: Option<u64>) -> Result<Vec<TaskRecord>, String> {
         let mut db = self.db.lock().unwrap();
         self.flush(&mut db);
+        self.read_tasks(&db, ended, id)
+    }
+
+    fn read_tasks(
+        &self,
+        db: &Connection,
+        ended: bool,
+        id: Option<u64>,
+    ) -> Result<Vec<TaskRecord>, String> {
         let mut query = db
             .prepare(
                 "SELECT id,data FROM tasks WHERE ended=?1 AND (?2 IS NULL OR id=?2)
@@ -718,7 +790,15 @@ mod tests {
                 epoch: 1,
                 turn: 1,
                 timing: TurnTiming::default(),
-                event: EngineEvent::Text("type \"private password\"\n".into()),
+                event: EngineEvent::Text(
+                    "note \"private note\"\ntype \"private password\"\n".into(),
+                ),
+            },
+            now,
+        );
+        task.handle(
+            Input::Say {
+                text: "private correction".into(),
             },
             now,
         );
@@ -746,6 +826,8 @@ mod tests {
             .pop()
             .unwrap();
         assert_eq!(ended.view, read.view);
+        assert_eq!(ended.notes, ["private note"]);
+        assert_eq!(ended.corrections, ["private correction"]);
         assert!(!serde_json::to_string(&ended)
             .unwrap()
             .contains("private password"));
@@ -756,6 +838,8 @@ mod tests {
             "private password",
             "Private inbox",
             "private summary",
+            "private note",
+            "private correction",
         ] {
             assert!(!data.windows(text.len()).any(|w| w == text.as_bytes()));
         }
@@ -766,16 +850,135 @@ mod tests {
     fn pruning_and_deletion_keep_unfinished_tasks_and_never_reuse_ids() {
         let store = AgentStore::in_memory();
         let paused = write(&store, Input::Pause);
-        for _ in 0..52 {
+        for _ in 0..202 {
             write(&store, Input::Stop);
         }
         let ended = store.tasks(true, None).unwrap();
-        assert_eq!(ended.len(), 50);
-        assert_eq!(ended[0].view.id, 53);
-        assert_eq!(ended[49].view.id, 4);
-        assert_eq!(store.delete_tasks(None).unwrap().len(), 50);
+        assert_eq!(ended.len(), 200);
+        assert_eq!(ended[0].view.id, 203);
+        assert_eq!(ended[199].view.id, 4);
+        assert_eq!(store.delete_tasks(None).unwrap().len(), 200);
         assert_eq!(store.tasks(false, None).unwrap()[0].view.id, paused.view.id);
-        assert!(store.reserve_task().unwrap() > 53);
+        assert!(store.reserve_task().unwrap() > 203);
+    }
+
+    #[test]
+    fn pruning_keeps_or_drops_whole_conversations_without_middle_holes() {
+        let store = AgentStore::in_memory();
+        for _ in 0..200 {
+            write(&store, Input::Stop);
+        }
+        let mut straddling = store.tasks(true, Some(3)).unwrap().pop().unwrap();
+        straddling.view.conversation = 2;
+        store
+            .write_task(&mut store.db.lock().unwrap(), &straddling)
+            .unwrap();
+        for _ in 0..2 {
+            write(&store, Input::Stop);
+        }
+        let ids: Vec<u64> = store
+            .tasks(true, None)
+            .unwrap()
+            .into_iter()
+            .map(|record| record.view.id)
+            .collect();
+        assert_eq!(ids.len(), 199);
+        assert!(!ids.contains(&1) && !ids.contains(&2) && !ids.contains(&3));
+
+        write(&store, Input::Stop);
+        let ids: Vec<u64> = store
+            .tasks(true, None)
+            .unwrap()
+            .into_iter()
+            .map(|record| record.view.id)
+            .collect();
+        assert_eq!(ids.len(), 200);
+        assert_eq!(ids[0], 203);
+        assert_eq!(ids[199], 4);
+        assert!(!ids.contains(&2) && !ids.contains(&3));
+    }
+
+    #[test]
+    fn pruning_keeps_a_conversation_while_any_task_in_it_is_unfinished() {
+        let store = AgentStore::in_memory();
+        let paused = write(&store, Input::Pause);
+        for _ in 0..200 {
+            write(&store, Input::Stop);
+        }
+        let mut linked = store.tasks(true, Some(2)).unwrap().pop().unwrap();
+        linked.view.conversation = paused.view.conversation;
+        store
+            .write_task(&mut store.db.lock().unwrap(), &linked)
+            .unwrap();
+        for _ in 0..5 {
+            write(&store, Input::Stop);
+        }
+        let ids: Vec<u64> = store
+            .tasks(true, None)
+            .unwrap()
+            .into_iter()
+            .map(|record| record.view.id)
+            .collect();
+        assert!(ids.contains(&2));
+        assert_eq!(store.tasks(false, None).unwrap()[0].view.id, paused.view.id);
+    }
+
+    #[test]
+    fn old_records_load_as_separate_conversations_and_disconnected_tasks_can_resume() {
+        let store = AgentStore::in_memory();
+        let ended = write(&store, Input::Stop);
+        let paused = write(&store, Input::Pause);
+        for record in [ended, paused] {
+            let id = record.view.id;
+            let mut old = serde_json::to_value(&record).unwrap();
+            old["view"].as_object_mut().unwrap().remove("conversation");
+            for key in ["corrections", "notes", "end_question", "started_apps"] {
+                old.as_object_mut().unwrap().remove(key);
+            }
+            if record.view.state == TaskState::Paused {
+                old["view"]["reason"] = json!("disconnected");
+                old["continuation"]["cleanup"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("inherited");
+            }
+            let data = serde_json::to_vec(&(TASK_VERSION, record.view.target, old)).unwrap();
+            let sealed = store
+                .secrets
+                .seal(format!("agent.task.{id}").as_bytes(), &data)
+                .unwrap();
+            store
+                .db
+                .lock()
+                .unwrap()
+                .execute("UPDATE tasks SET data=? WHERE id=?", params![sealed, id])
+                .unwrap();
+        }
+        let read = store.tasks(true, None).unwrap().pop().unwrap();
+        assert_eq!(read.view.conversation, 1);
+        let restored = store.recover(2000).unwrap().unwrap();
+        assert_eq!(restored.view.conversation, 2);
+        assert_eq!(restored.view.reason, Some(PauseReason::Restarted));
+        let now = Instant::now();
+        let mut machine =
+            TaskMachine::restore(*restored, TaskSettings::default(), None, now, 2000).unwrap();
+        machine.handle(Input::Resume, now);
+        assert_eq!(machine.view(now).state, TaskState::Running);
+    }
+
+    #[test]
+    fn delete_conversation_removes_every_task_in_it_only() {
+        let store = AgentStore::in_memory();
+        let first = write(&store, Input::Stop);
+        let second = write(&store, Input::Stop);
+        let mut shared = second.clone();
+        shared.view.conversation = first.view.conversation;
+        store
+            .write_task(&mut store.db.lock().unwrap(), &shared)
+            .unwrap();
+        let deleted = store.delete_conversation(first.view.conversation).unwrap();
+        assert_eq!(deleted, vec![second.view.id, first.view.id]);
+        assert!(store.tasks(true, None).unwrap().is_empty());
     }
 
     #[tokio::test]

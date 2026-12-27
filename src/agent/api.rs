@@ -21,6 +21,7 @@ async fn blocking<T: Send + 'static>(
 fn task_json(view: TaskView, detail: bool) -> Value {
     let mut value = serde_json::json!({
         "id": view.id,
+        "conversation": view.conversation,
         "state": view.state,
         "reason": view.reason,
         "detail": view.detail,
@@ -89,6 +90,64 @@ pub async fn tasks(
             let status = match error.code {
                 "task_not_found" => StatusCode::NOT_FOUND,
                 "task_running" => StatusCode::CONFLICT,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            error_response(status, error)
+        }
+    }
+}
+
+pub async fn conversations(
+    State(state): State<Arc<SharedState>>,
+    path: Option<Path<String>>,
+    method: Method,
+    headers: HeaderMap,
+) -> Response {
+    if !state.config.agent.enabled || crate::remote::worker::is_worker() {
+        return not_found();
+    }
+    if method == Method::DELETE && !crate::remote::gateway::same_origin(&headers) {
+        return (StatusCode::FORBIDDEN, "Invalid request origin").into_response();
+    }
+    let result = blocking(move || {
+        let unknown = || ApiError::new("conversation_unknown", "Unknown agent conversation");
+        let id = path
+            .map(|Path(id)| {
+                id.parse::<u64>()
+                    .ok()
+                    .filter(|id| *id <= i64::MAX as u64)
+                    .ok_or_else(unknown)
+            })
+            .transpose()?;
+        let service = state.agent_service()?;
+        match (method, id) {
+            (Method::GET, None) => Ok(serde_json::json!({
+                "conversations": service.conversations()?
+            })),
+            (Method::GET, Some(id)) => {
+                let tasks: Vec<_> = service
+                    .conversation_tasks(id)?
+                    .into_iter()
+                    .map(|view| task_json(view, true))
+                    .collect();
+                Ok(serde_json::json!({"id":id,"tasks":tasks}))
+            }
+            (Method::DELETE, Some(id)) => {
+                if !service.delete_conversation(id)? {
+                    return Err(unknown());
+                }
+                Ok(serde_json::json!({"ok":true}))
+            }
+            _ => Err(unknown()),
+        }
+    })
+    .await;
+    match result {
+        Ok(body) => json_response(StatusCode::OK, body),
+        Err(error) => {
+            let status = match error.code {
+                "conversation_unknown" => StatusCode::NOT_FOUND,
+                "conversation_running" => StatusCode::CONFLICT,
                 _ => StatusCode::INTERNAL_SERVER_ERROR,
             };
             error_response(status, error)

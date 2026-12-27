@@ -61,10 +61,6 @@ impl TaskHandle {
         let _ = self.control.send(Control::Shutdown);
     }
 
-    pub fn presence(&self, present: bool) {
-        let _ = self.control.send(Control::Presence(present));
-    }
-
     pub fn cursor(&self) -> broadcast::Receiver<CursorUpdate> {
         self.cursor.subscribe()
     }
@@ -99,7 +95,6 @@ enum Control {
     Resume,
     Stop,
     Shutdown,
-    Presence(bool),
 }
 
 #[derive(Debug)]
@@ -466,7 +461,6 @@ impl Runner {
                 }
                 Input::Stop
             }
-            Control::Presence(present) => Input::Presence(present),
         };
         self.handle_machine_input(input);
     }

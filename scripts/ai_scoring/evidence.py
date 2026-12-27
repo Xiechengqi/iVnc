@@ -124,7 +124,7 @@ class Evidence:
                 self.write(dest / (label + '.json'), self.capture(dest, label, n))
                 self.write(dest / 'messages.json', self.messages)
 
-    def archive(self, dest, start, messages, task=0, capped=False):
+    def archive(self, dest, start, messages, tasks=(), capped=False):
         dest.mkdir(parents=True, exist_ok=True)
         self.write(dest / 'messages.json', messages)
         count = self.count() - start
@@ -152,17 +152,23 @@ class Evidence:
                 if observed['pieces'] and record['text'].rstrip('\n') != text.rstrip('\n'):
                     raise RuntimeError('scripted reply mismatch')
                 self.checked += 1
+            if tasks:
+                task, turn = record['task'], record['turn']
+                if task not in tasks:
+                    raise RuntimeError('attempt assigned to a different task')
+                key = task, turn
+                if key not in rounds:
+                    timing = {k: None for k in FIELDS}
+                    path = self.spool / f't{task}-{turn}.timing'
+                    if record['pictures'] or path.is_file():
+                        timing.update(json.loads(path.read_text()))
+                    number = len(rounds) + 1 if len(tasks) > 1 else turn
+                    rounds[key] = dict(turn=number, attempts=[], **timing)
+                rounds[key]['attempts'].append(n)
+                if len(tasks) > 1:
+                    record['trial_turn'] = rounds[key]['turn']
             self.write(dest / (label + '.json'), record)
             self.exported.add(n)
             records.append(dict(attempt=n, record=label + '.json', pictures=len(record['pictures'])))
-            if task:
-                turn = record['turn']
-                if record['task'] != task:
-                    raise RuntimeError('attempt assigned to a different task')
-                if turn not in rounds:
-                    timing = {k: None for k in FIELDS}
-                    timing.update(json.loads((self.spool / f't{task}-{turn}.timing').read_text()))
-                    rounds[turn] = dict(turn=turn, attempts=[], **timing)
-                rounds[turn]['attempts'].append(n)
         self.write(dest / 'index.json', records)
         return list(rounds.values())

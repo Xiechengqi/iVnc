@@ -510,7 +510,12 @@ def classify_failure(result, records=None, max_steps=40):
     if outcome(result) == "service":
         return "服务故障"
 
-    started = result.get("started") or 0
+    if result.get("failed_request") and "previous_request" in result.get("checks", {}):
+        cause = result.get("request_failure")
+        detail = {"locker_not_open": "没有停在取件应用", "first_form_not_saved": "没有保存第一项",
+                  "wrong_conversation": "对话编号不一致", "stopped": "任务停止"}.get(cause)
+        return f"第 {result['failed_request']} 个请求失败（{detail or classify_ending(result, records, max_steps)}）"
+    started = (result.get("request_starts") or [result.get("started") or 0])[-1]
     checks = result.get("checks") or {}
     view = result.get("view") or {}
     steps = view.get("steps") or []

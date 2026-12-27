@@ -2107,6 +2107,8 @@ mod tests {
         assert!(!data_path("api/agent/ws"));
         assert!(!data_path("api/agent/tasks"));
         assert!(!data_path("api/agent/tasks/42"));
+        assert!(!data_path("api/agent/conversations"));
+        assert!(!data_path("api/agent/conversations/42"));
         assert!(!data_path("internal/worker"));
     }
 

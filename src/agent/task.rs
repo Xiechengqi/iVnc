@@ -20,7 +20,6 @@ const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 const APP_TIMEOUT: Duration = Duration::from_secs(100);
 const WINDOW_TIMEOUT: Duration = Duration::from_secs(15);
 const FIRST_DRAWING_TIMEOUT: Duration = Duration::from_secs(5);
-const PRESENCE_GRACE: Duration = Duration::from_secs(10);
 const WATCH_AFTER_INPUT: Duration = Duration::from_millis(120);
 const LARGE_CHANGE_SHARE: f32 = 0.3;
 const SETTLE_QUIET: Duration = Duration::from_millis(80);
@@ -47,11 +46,11 @@ pub enum TaskState {
 pub enum PauseReason {
     Takeover,
     User,
-    Disconnected,
     Question,
     Limit,
     Stuck,
     Error,
+    #[serde(alias = "disconnected")]
     Restarted,
 }
 
@@ -153,6 +152,7 @@ pub struct RoundTimingView {
 pub enum Target {
     #[default]
     Desktop,
+    None,
     App {
         id: String,
         name: String,
@@ -164,6 +164,8 @@ pub struct TaskView {
     #[serde(skip)]
     pub(super) target: Target,
     pub id: u64,
+    #[serde(default)]
+    pub conversation: u64,
     pub revision: u64,
     pub state: TaskState,
     pub reason: Option<PauseReason>,
@@ -191,6 +193,14 @@ pub struct TaskRecord {
     pub(super) view: TaskView,
     #[serde(skip_serializing_if = "Option::is_none")]
     continuation: Option<Continuation>,
+    #[serde(default)]
+    pub(super) corrections: Vec<String>,
+    #[serde(default)]
+    pub(super) notes: Vec<String>,
+    #[serde(default)]
+    pub(super) end_question: Option<String>,
+    #[serde(default)]
+    pub(super) started_apps: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -212,6 +222,8 @@ struct Continuation {
 pub(super) struct AppCleanup {
     pub original: Target,
     pub started: BTreeMap<String, String>,
+    #[serde(default)]
+    pub inherited: BTreeMap<String, String>,
 }
 
 impl TaskRecord {
@@ -242,14 +254,24 @@ impl TaskRecord {
         }
     }
 
+    fn remember(&mut self, history: &History, cleanup: Option<&AppCleanup>) {
+        self.corrections = history.user_texts().skip(1).map(str::to_owned).collect();
+        self.notes = history.notes().to_vec();
+        if let Some(cleanup) = cleanup {
+            self.started_apps.clone_from(&cleanup.started);
+        }
+    }
+
     pub(super) fn stop(&mut self, timestamp: u64) {
-        self.continuation = None;
+        if let Some(saved) = self.continuation.take() {
+            self.remember(&saved.history, saved.cleanup.as_ref());
+        }
+        self.end_question = self.view.question.take();
         self.view.revision += 1;
         self.view.state = TaskState::Stopped;
         self.view.reason = None;
         self.view.detail = None;
         self.view.activity = None;
-        self.view.question = None;
         self.view.ended_at = Some(timestamp);
     }
 }
@@ -299,7 +321,6 @@ pub enum Input {
     Pause,
     Resume,
     Stop,
-    Presence(bool),
     Port(AgentPortEvent),
     Listed {
         epoch: u64,
@@ -710,6 +731,7 @@ struct UsageDrain {
 
 pub struct TaskMachine {
     id: u64,
+    conversation: u64,
     pub(super) target: Target,
     apps_enabled: bool,
     pub(super) cleanup: AppCleanup,
@@ -728,6 +750,8 @@ pub struct TaskMachine {
     question: Option<String>,
     summary: Option<String>,
     request_text: String,
+    prior_context: Option<String>,
+    end_question: Option<String>,
     started: bool,
     run_epoch: u64,
     phase: Phase,
@@ -735,11 +759,8 @@ pub struct TaskMachine {
     round: Option<Round>,
     settle_since: Option<Instant>,
     change_seed: Option<RoundSeed>,
-    pending_seed: Option<RoundSeed>,
     lease: Option<u64>,
     released_leases: Vec<u64>,
-    presence: bool,
-    absent_since: Option<Instant>,
     next_round: u64,
     next_turn: u64,
     next_command: u64,
@@ -795,9 +816,11 @@ impl TaskMachine {
         );
         Self {
             id,
+            conversation: id,
             cleanup: AppCleanup {
                 original: target.clone(),
                 started: BTreeMap::new(),
+                inherited: BTreeMap::new(),
             },
             target,
             apps_enabled: initial_apps.is_some(),
@@ -816,6 +839,8 @@ impl TaskMachine {
             question: None,
             summary: None,
             request_text: String::new(),
+            prior_context: None,
+            end_question: None,
             started: false,
             run_epoch: 1,
             phase: Phase::Idle,
@@ -823,11 +848,8 @@ impl TaskMachine {
             round: None,
             settle_since: None,
             change_seed: None,
-            pending_seed: None,
             lease: None,
             released_leases: Vec::new(),
-            presence: true,
-            absent_since: None,
             next_round: 1,
             next_turn: 1,
             next_command: 1,
@@ -864,6 +886,18 @@ impl TaskMachine {
         }
     }
 
+    pub(super) fn follow_up(
+        &mut self,
+        conversation: u64,
+        context: Option<String>,
+        inherited: BTreeMap<String, String>,
+    ) {
+        self.context.allow_conversation_close();
+        self.conversation = conversation;
+        self.prior_context = context;
+        self.cleanup.inherited = inherited;
+    }
+
     pub(super) fn restore(
         record: TaskRecord,
         settings: TaskSettings,
@@ -880,6 +914,10 @@ impl TaskMachine {
             initial_apps,
             view.started_at,
         );
+        if view.conversation != view.id {
+            task.context.allow_conversation_close();
+        }
+        task.conversation = view.conversation;
         task.started = true;
         task.started_at = Some(
             now.checked_sub(Duration::from_millis(
@@ -913,7 +951,17 @@ impl TaskMachine {
     }
 
     fn record(&self, now: Instant) -> TaskRecord {
-        let continuation = (!terminal(self.state)).then(|| {
+        let mut record = TaskRecord {
+            view: self.view(now),
+            continuation: None,
+            corrections: Vec::new(),
+            notes: Vec::new(),
+            end_question: self.end_question.clone(),
+            started_apps: BTreeMap::new(),
+        };
+        if terminal(self.state) {
+            record.remember(&self.context.history, Some(&self.cleanup));
+        } else {
             let mut history = self.context.history.clone();
             // A correction may still be waiting for the active command's result.
             if let Some(round) = &self.round {
@@ -921,7 +969,7 @@ impl TaskMachine {
                     history.add_user_text(text);
                 }
             }
-            Continuation {
+            record.continuation = Some(Continuation {
                 history,
                 next_round: self.next_round,
                 next_turn: self.next_turn,
@@ -932,12 +980,9 @@ impl TaskMachine {
                 repetition: self.repetition.clone(),
                 done_check_used: self.done_check_used,
                 cleanup: Some(self.cleanup.clone()),
-            }
-        });
-        TaskRecord {
-            view: self.view(now),
-            continuation,
+            });
         }
+        record
     }
 
     pub fn handle(&mut self, input: Input, now: Instant) -> Vec<Effect> {
@@ -957,7 +1002,7 @@ impl TaskMachine {
         self.handle_input(input, now, &mut effects);
         self.service(now, &mut effects);
         let after = times(self.timing);
-        if after[0].is_some() && before != after {
+        if (after[0].is_some() || after[1].is_some()) && before != after {
             super::trace::timing(self.id, self.next_turn - 1, after);
         }
         if self.dirty {
@@ -998,9 +1043,6 @@ impl TaskMachine {
                     deadlines.extend(self.window_deadline);
                 }
             }
-        }
-        if let Some(absent) = self.absent_since {
-            deadlines.push(absent + PRESENCE_GRACE);
         }
         if let Some(round) = &self.round {
             if let Some(app) = &round.app {
@@ -1051,6 +1093,7 @@ impl TaskMachine {
         TaskView {
             target: self.target.clone(),
             id: self.id,
+            conversation: self.conversation,
             revision: self.revision,
             state: self.state,
             reason: self.reason,
@@ -1106,7 +1149,6 @@ impl TaskMachine {
             }
             Input::Resume => self.resume(now, effects),
             Input::Stop => self.stop(now, effects),
-            Input::Presence(present) => self.presence(present, now, effects),
             Input::Port(event) => self.port_event(event, now, effects),
             Input::Listed { epoch, result } => {
                 if self
@@ -1124,6 +1166,7 @@ impl TaskMachine {
                 if matches!(self.pending_app(epoch, now), Some(Command::Close { .. })) {
                     let outcome = result.map(|id| {
                         self.cleanup.started.remove(&id);
+                        self.cleanup.inherited.remove(&id);
                         CommandOutcome::Ok
                     });
                     self.app_result(outcome, None, now, effects);
@@ -1180,8 +1223,13 @@ impl TaskMachine {
         }
         self.started = true;
         self.save = true;
-        self.request_text = text.clone();
-        self.context.add_user_text(&text);
+        if let Some(context) = self.prior_context.take() {
+            self.context
+                .add_user_text(&format!("{context}\n\nCurrent request:\n{text}"));
+        } else {
+            self.context.add_user_text(&text);
+        }
+        self.request_text = text;
         self.started_at = Some(now);
         self.running_since = Some(now);
         self.touch();
@@ -1317,9 +1365,9 @@ impl TaskMachine {
         self.release_lease(effects);
         self.run_epoch += 1;
         self.state = TaskState::Stopped;
+        self.end_question = self.question.take();
         self.reason = None;
         self.detail = None;
-        self.question = None;
         self.stop_running_clock(now);
         self.phase = Phase::Idle;
         self.touch();
@@ -1335,35 +1383,6 @@ impl TaskMachine {
         self.question = None;
         self.stop_running_clock(now);
         self.phase = Phase::Idle;
-        self.touch();
-    }
-
-    fn presence(&mut self, present: bool, now: Instant, effects: &mut Vec<Effect>) {
-        if !self.started || self.presence == present {
-            return;
-        }
-        self.presence = present;
-        if present {
-            self.absent_since = None;
-            if self.phase == Phase::Idle {
-                if let Some(seed) = self.pending_seed.take() {
-                    self.begin_seed(seed, now, effects);
-                }
-            }
-        } else {
-            self.absent_since = Some(now);
-            if self.phase == Phase::Preflight {
-                if let Some(preflight) = self.preflight.take() {
-                    self.pending_seed = Some(preflight.seed);
-                }
-                self.phase = Phase::Idle;
-            } else if self.phase == Phase::ChangeSettling {
-                if let Some(seed) = self.change_seed.take() {
-                    self.pending_seed = Some(seed);
-                }
-                self.phase = Phase::Idle;
-            }
-        }
         self.touch();
     }
 
@@ -1403,10 +1422,6 @@ impl TaskMachine {
 
     fn begin_seed(&mut self, seed: RoundSeed, now: Instant, effects: &mut Vec<Effect>) {
         if self.state != TaskState::Running {
-            return;
-        }
-        if !self.presence {
-            self.pending_seed = Some(seed);
             return;
         }
         if self.missing {
@@ -1550,10 +1565,6 @@ impl TaskMachine {
                 return;
             }
         };
-        if !self.presence {
-            self.pending_seed = Some(preflight.seed);
-            return;
-        }
         if self.latest_frame < success.picture.frame {
             self.latest_frame = success.picture.frame;
             self.latest_focus = success.picture.scene.focused_window_key;
@@ -1687,7 +1698,7 @@ impl TaskMachine {
 
     fn closed_message(&self) -> String {
         match self.target {
-            Target::Desktop => "the application was closed".into(),
+            Target::Desktop | Target::None => "the application was closed".into(),
             Target::App { .. } => format!("{} was closed", self.target.label()),
         }
     }
@@ -2257,9 +2268,6 @@ impl TaskMachine {
 
     fn service(&mut self, now: Instant, effects: &mut Vec<Effect>) {
         self.expire_usage_drains(now, effects);
-        if self.state == TaskState::Running {
-            self.service_presence(now, effects);
-        }
         if self.state != TaskState::Running {
             return;
         }
@@ -2271,20 +2279,6 @@ impl TaskMachine {
         self.service_settling(now, effects);
         self.service_change_settling(now, effects);
         self.check_time_limit(now, effects);
-    }
-
-    fn service_presence(&mut self, now: Instant, effects: &mut Vec<Effect>) {
-        if self
-            .absent_since
-            .is_some_and(|since| now.saturating_duration_since(since) >= PRESENCE_GRACE)
-        {
-            self.pause(
-                PauseReason::Disconnected,
-                "everyone disconnected for more than 10 seconds".into(),
-                now,
-                effects,
-            );
-        }
     }
 
     fn service_acquire(&mut self, now: Instant, effects: &mut Vec<Effect>) {
@@ -2927,7 +2921,6 @@ impl TaskMachine {
     fn abandon_work(&mut self, now: Instant, effects: &mut Vec<Effect>) {
         self.preflight = None;
         self.change_seed = None;
-        self.pending_seed = None;
         if self.round.is_some() {
             self.close_interrupted_round(now, effects);
         }
@@ -4111,7 +4104,6 @@ mod tests {
             None,
             Some(PauseReason::Takeover),
             Some(PauseReason::User),
-            Some(PauseReason::Disconnected),
             Some(PauseReason::Question),
             Some(PauseReason::Limit),
             Some(PauseReason::Stuck),
@@ -4653,7 +4645,6 @@ mod tests {
             for (input, reason) in [
                 (Input::Pause, Some(PauseReason::User)),
                 (Input::Stop, None),
-                (Input::Presence(false), Some(PauseReason::Disconnected)),
                 (Input::Tick, Some(PauseReason::Limit)),
                 (
                     Input::Port(AgentPortEvent::Preempted {
@@ -4672,10 +4663,7 @@ mod tests {
                     h.machine.settings.running_limit = Duration::from_millis(1);
                     h.now += Duration::from_millis(1);
                 }
-                let mut effects = h.input(input);
-                if reason == Some(PauseReason::Disconnected) {
-                    effects = h.tick(10_000);
-                }
+                let effects = h.input(input);
                 assert!(effects
                     .iter()
                     .any(|e| matches!(e, Effect::Release { lease: LEASE })));
@@ -5523,43 +5511,6 @@ mod tests {
         assert_eq!(h.machine.reason, Some(PauseReason::Limit));
     }
 
-    #[test]
-    fn presence_return_within_grace_continues_without_pause() {
-        let mut h = Harness::new(TaskSettings::default());
-        h.start_task();
-        h.input(Input::Presence(false));
-        h.tick(9999);
-        assert_eq!(h.machine.state, TaskState::Running);
-        h.input(Input::Presence(true));
-        h.tick(10000);
-        assert_eq!(h.machine.state, TaskState::Running);
-    }
-
-    #[test]
-    fn absence_over_grace_pauses_disconnected() {
-        let mut h = Harness::new(TaskSettings::default());
-        h.start_task();
-        h.input(Input::Presence(false));
-        h.tick(10000);
-        assert_eq!(h.machine.state, TaskState::Paused);
-        assert_eq!(h.machine.reason, Some(PauseReason::Disconnected));
-    }
-
-    #[test]
-    fn no_new_turn_starts_while_everyone_is_absent() {
-        let mut h = Harness::new(TaskSettings::default());
-        h.start_task();
-        h.input(Input::Presence(false));
-        h.text(1, "look\n");
-        let effects = h.text_done(1, false);
-        assert!(!effects
-            .iter()
-            .any(|effect| matches!(effect, Effect::Fetch { .. })));
-        let effects = h.input(Input::Presence(true));
-        assert!(effects
-            .iter()
-            .any(|effect| matches!(effect, Effect::Fetch { round: 2, .. })));
-    }
     #[test]
     fn truncated_stream_failure_before_a_command_retries_once_then_reports_the_error() {
         for (text, kind, message) in [

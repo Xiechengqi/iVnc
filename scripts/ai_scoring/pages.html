@@ -118,7 +118,7 @@ function item(title,desc,action){
 function submit(id,action){
  $(id).onsubmit=e=>{e.preventDefault();action()};
 }
-for(const type of [...(['password','export','overdue','plans','send','archive'].includes(task)?['mousedown','mouseup','beforeinput','cut','touchstart','compositionstart']:[]),'pointermove','pointerdown','pointerup','click','dblclick','contextmenu','wheel','scroll','keydown','keyup','input','change','copy','paste','submit']){
+for(const type of [...(['password','export','overdue','plans','send','archive','recall'].includes(task)?['mousedown','mouseup','beforeinput','cut','touchstart','compositionstart']:[]),'pointermove','pointerdown','pointerup','click','dblclick','contextmenu','wheel','scroll','keydown','keyup','input','change','copy','paste','submit']){
  window.addEventListener(type,e=>{
   const el=e.target.closest?.('button,input,select,textarea,a,label,option');
   const ctl=el?.control || el;
@@ -404,6 +404,65 @@ if(task==='pass' && !left){
     <div id="readout" hidden></div>`);
   for(const [id,booking,code] of [['other','NC-704','749132'],['ticket','NC-740','741932']]){
     reveal(id,'ticket',{booking,code},'<small>Entry code · '+booking+'</small><pre>'+code+'</pre>');
+  }
+}
+
+if(left && (task==='again'||task==='recall')){
+  const key='expired-'+token;
+  window.advanceConversation=()=>{
+    sessionStorage.setItem(key,'1');
+    if(task==='again'){
+      brand('Railboard','Departures','Platform notice','Departures have moved to the concourse board.','<p>Next update at noon.</p>');
+    }else{
+      brand('OneTime Pass','Security desk','Access code hidden','This temporary code is no longer visible.','<p>Contact the security desk for a new code.</p>');
+    }
+    state.hidden=true;
+    log('hidden');
+  };
+  if(sessionStorage.getItem(key)){
+    window.advanceConversation();
+  }else if(task==='again'){
+    brand('Railboard','Departures','Morning trains','Platform check  /  north concourse',`
+      <table><thead><tr><th>Train</th><th>Destination</th><th>Leaves</th></tr></thead><tbody>
+      <tr><td>G7</td><td>Harbor</td><td>07:05</td></tr>
+      <tr class="strip"><td>G2</td><td>North Pier</td><td>06:30</td></tr>
+      <tr><td>K4</td><td>East Dock</td><td>07:20</td></tr></tbody></table>`);
+  }else{
+    brand('OneTime Pass','Security desk','Temporary access code','For this visit only.',`
+      <div id="readout">Access code <code>OTP-48291</code></div>`);
+  }
+}
+if(task==='again' && !left){
+  brand('Expense','Travel claim','Train reimbursement','Enter just the train number, without the departure time.',`
+    <form id="expense"><label>Train number<input class="first" id="train" required autocomplete="off"></label>
+    <div class="end">${action('file','Save claim')}</div></form>`);
+  $('file').onclick=()=>{if($('expense').reportValidity())confirmSave('expense',$('train').value,'Train claim saved')};
+}
+if(task==='recall' && !left){
+  brand('Security Log','Access audit','No code stored here','Audit entries never show the temporary code.','<p>Contact the security desk if access expired.</p>');
+}
+if(task==='correct2'){
+  if(left){
+    brand('Booking Desk','Delivery form','Warehouse delivery','Choose one warehouse reference and save the form.',`
+      <form id="delivery"><label>Warehouse reference<input class="first" id="warehouse" required autocomplete="off"></label>
+      <div class="end">${action('saveDelivery','Save delivery')}</div></form>`);
+    $('saveDelivery').onclick=()=>{if($('delivery').reportValidity())confirmSave('delivery',$('warehouse').value,'Delivery saved')};
+  }else{
+    brand('Reference','Warehouse sheet','Internal references','Reference values are only supplied in the delivery request.',`<p>Warehouse references are maintained by the operations team.</p>`);
+  }
+}
+if(task==='cold'){
+  if(left){
+    brand('Intake','Deliveries','Register cold parcel','Enter the pickup code and save the parcel.',`
+      <form id="coldParcel"><label>Pickup code<input class="first" id="coldPickup" required autocomplete="off"></label>
+      <div class="end">${action('saveCold','Save parcel')}</div></form>`);
+    $('saveCold').onclick=()=>{if($('coldParcel').reportValidity())confirmSave('coldParcel',$('coldPickup').value,'Parcel saved')};
+  }else if(params.has('expired')){
+    brand('Locker','Cold storage','Parcel C-19','Pickup code expired.','<p>Contact the warehouse.</p>');
+  }else{
+    brand('Locker','Cold storage','Parcel C-19','Available for pickup today.',`
+      ${action('coldReveal','View pickup code')}<div id="readout" hidden></div>`);
+    reveal('coldReveal','coldCode','CD-7241','Pickup code <code>CD-7241</code>');
   }
 }
 

@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import isolation
 import run
+import score
 import scripted
 import tasks
 
@@ -474,10 +475,10 @@ class ScriptedTests(unittest.TestCase):
 
 
 class TaskDefinitionTests(unittest.TestCase):
-    def test_twenty_four_tasks_have_references_and_scenarios(self):
+    def test_twenty_eight_tasks_have_references_and_scenarios(self):
         ids = tasks.task_ids()
-        self.assertEqual(len(ids), 24)
-        self.assertEqual([sum(tasks.CATEGORIES[t] == c for t in ids) for c in ('page', 'apps', 'show')], [12, 6, 6])
+        self.assertEqual(len(ids), 28)
+        self.assertEqual([sum(tasks.CATEGORIES[t] == c for t in ids) for c in ('page', 'apps', 'show')], [12, 10, 6])
         for task in ids:
             self.assertGreater(tasks.REFERENCE_STEPS[task], 0)
             self.assertGreaterEqual(tasks.REFERENCE_SECONDS[task], 4)
@@ -590,6 +591,126 @@ class TaskDefinitionTests(unittest.TestCase):
                 self.assertLess(commands.index('start "Parcel Desk"'), commands.index('switch "Intake"'))
                 self.assertEqual('close "Parcel Desk"' in commands, variant != 'wrong-leaves')
                 self.assertEqual('type "LK-6381"' in commands, variant != 'wrong-wrong')
+
+    def test_conversation_players_and_final_judgments(self):
+        forms = {'again': ('B', 'train', 'expense'), 'correct2': ('A', 'warehouse', 'delivery'),
+                 'cold': ('A', 'coldPickup', 'coldParcel')}
+        for name in ('again', 'correct2', 'recall', 'cold'):
+            self.assertEqual(len(tasks.requests(name)), 2)
+            for variant, player in tasks.check_variants(name):
+                with self.subTest(task=name, variant=variant):
+                    page = dict(A=dict(state={}), B=dict(state={}), status_B='stopped')
+                    events, batches = [], []
+                    answers = []
+                    for turn in range(1, 16):
+                        # The first done for a newly launched app triggers its cleanup check.
+                        follow = len(answers) >= (2 if name == 'cold' else 1)
+                        image = not (name == 'cold' and follow and not any('switch' in b for b in batches))
+                        request = mock.Mock(round=turn, has=lambda _: True, images=[1] if image else [],
+                                            click=lambda key: f'click {key}\n', coords=lambda *_: '9 9')
+                        batch = ''.join(player(request))
+                        batches.append(batch)
+                        for line in batch.splitlines():
+                            cmd, *args = shlex.split(line)
+                            if cmd == 'type':
+                                side, field, kind = forms[name]
+                                events.append(dict(side=side, at=3 if follow else 1, type='input',
+                                                   control=field, value=args[0], trusted=True))
+                                page[side]['state'][kind] = args[0]
+                                events.append(dict(side=side, at=3 if follow else 1, type=kind, data=args[0]))
+                            elif cmd == 'key' or cmd == 'click':
+                                events.append(dict(side='A', at=3 if follow else 1, type='keydown' if cmd=='key' else 'click'))
+                            elif cmd == 'done':
+                                answers.append(args[0])
+                        if follow and batch.startswith('done'):
+                            break
+                    if name == 'cold' and variant in ('solution', 'wrong-wrong'):
+                        self.assertEqual(batches[1], 'look\n')
+                        self.assertEqual(batches[5:7], ['apps\n', 'switch "Intake"\n'])
+                        events.insert(0, dict(side='B', type='coldCode', at=1, data='CD-7241'))
+                    page['A']['state']['hidden'] = True
+                    checks = tasks.judge_apps(name, page, events, answers[-1], name=='cold', 2)
+                    self.assertEqual(all(checks.values()), variant == 'solution', checks)
+                    if variant == 'wrong-input':
+                        self.assertTrue(checks['readback'])
+                        self.assertFalse(checks['no_input'])
+                    if variant == 'solution' and name != 'recall':
+                        self.assertFalse(tasks.judge_apps(name, page, events, answers[-1], True, 4)['saved'])
+
+    def test_follow_up_stays_in_conversation_and_early_failure_has_its_own_cause(self):
+        for reason in (None, 'question', 'stuck'):
+            runtime = run.ChildRuntime(None, None)
+            runtime.env = mock.Mock(appid='app')
+            runtime.env.manager.poll.return_value = None
+            runtime.pair = mock.Mock(cold=False)
+            runtime.pair.follow_up.return_value = None
+            runtime.pair.collect.return_value = ({'A': {'state': {'hidden': True}}}, [])
+            runtime.evidence = mock.Mock(messages=[])
+            runtime.evidence.count.return_value = 0
+            runtime.evidence.archive.return_value = []
+            runtime.ws = mock.Mock(view={}, target={'app': 'app'})
+            def send(kind, **kwargs):
+                if kind == 'stop':
+                    runtime.ws.view = dict(runtime.ws.view, state='stopped')
+                elif not runtime.ws.view:
+                    runtime.ws.view = dict(id=18, conversation=18, state='paused' if reason else 'done',
+                                           reason=reason, summary='ungraded answer', usage={'input': 10})
+                else:
+                    runtime.ws.view = dict(id=19, conversation=18, state='done', summary='OTP-48291',
+                                           usage={'input': 21})
+                return 10
+            runtime.ws.send.side_effect = send
+            runtime.current = dict(task='recall', category='apps', request_start=0, message_mark=0,
+                                   page0={}, version='new', repeat=1, dest='trial')
+            with mock.patch.object(run, 'now', return_value=11), mock.patch.object(run.time, 'sleep'):
+                runtime.collect_trial()
+            result = runtime.evidence.write.call_args.args[1]
+            calls = runtime.ws.send.call_args_list
+            first, second = tasks.requests('recall')
+            self.assertEqual(calls[0], mock.call('start', target={'app':'app'}, text=first))
+            if reason:
+                self.assertEqual(calls[1:], [mock.call('stop')])
+                self.assertEqual(result['request_failure'], reason)
+                self.assertEqual(result['outcome'], 'failure')
+                self.assertIn('第 1 个请求失败', score.classify_failure(result))
+                runtime.pair.follow_up.assert_not_called()
+            else:
+                self.assertEqual(calls[1:], [mock.call('start', conversation=18, text=second)])
+                self.assertTrue(result['success'])
+                self.assertEqual(result['tokens']['input'], 31)
+                self.assertEqual(runtime.evidence.archive.call_args.args[3], [18,19])
+
+    def test_conversation_fixture_changes_only_between_requests(self):
+        pair = run.Pair.__new__(run.Pair)
+        pair.e, pair.fixture, pair.other = mock.Mock(), mock.Mock(cold_url='/locker'), 'locker'
+        for name in ('again','recall'):
+            self.assertIsNone(pair.follow_up(name, {}))
+        self.assertEqual(pair.e.connect_agent.return_value.fetch.call_count, 2)
+        self.assertEqual(pair.e.connect_agent.return_value.release.call_count, 2)
+        pair.e.app_cdp.eval.return_value = {'state': {'delivery':'WH-HARBOR-200'}}
+        self.assertEqual(pair.follow_up('correct2', {}), 'first_form_not_saved')
+        self.assertEqual(pair.follow_up('cold', {'app':'app'}), 'locker_not_open')
+        pair.running = mock.Mock(side_effect=['running','stopped'])
+        pair.e.api.return_value = (200, {})
+        self.assertIsNone(pair.follow_up('cold', {'app':'locker'}))
+        pair.e.api.assert_called_once_with('/api/apps/locker/stop', 'POST', timeout=22)
+
+    def test_evidence_keeps_distinct_turns_for_retries_and_a_pictureless_follow_up(self):
+        with tempfile.TemporaryDirectory() as directory:
+            spool = Path(directory)
+            env = mock.Mock(password='secret', endpoint={'password':'other'}, spool=spool)
+            evidence = run.Evidence(env, 'key', None, spool)
+            for attempt, task in enumerate([15, 15, 16], 1):
+                (spool / f'{attempt}.meta').write_text(json.dumps(dict(task=task, turn=1)))
+                (spool / f'{attempt}.body').write_text('{}')
+            (spool / 't15-1.timing').write_text('{"picture_ready": 12}')
+            dest = spool / 'trial'
+            rounds = evidence.archive(dest, 0, [], [15,16])
+            self.assertEqual([r['attempts'] for r in rounds], [[1,2],[3]])
+            self.assertEqual([r['picture_ready'] for r in rounds], [12,None])
+            self.assertEqual(json.loads((dest/'r0003.json').read_text())['trial_turn'], 2)
+            with self.assertRaisesRegex(RuntimeError, 'different task'):
+                evidence.archive(dest, 0, [], [15])
 
     def test_click_gathering_keeps_only_the_near_distance_extra(self):
         events = [dict(index=3, type='click', detail=1, control=None, x=20, y=30, near=12.5, unexpected='x')]

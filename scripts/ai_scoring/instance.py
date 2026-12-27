@@ -766,6 +766,7 @@ class Control:
                 msg = json.loads(data)
                 self.owner.msg(msg, t)
                 if 'task' in msg:
+                    self.target = msg.get('target') or {}
                     self.view = msg['task'] or {}
                 if msg['type'] == 'snapshot':
                     self.snap = msg
@@ -998,9 +999,30 @@ class Pair:
         time.sleep(.18)
         return self.initial
 
+    def follow_up(self, task, target):
+        if task == 'cold':
+            if target.get('app') != self.other or self.running() != 'running':
+                return 'locker_not_open'
+            if self.e.api('/api/apps/' + self.other + '/stop', 'POST', timeout=22)[0] >= 300:
+                raise RuntimeError('close the conversation application')
+            waitfor(lambda: self.running() == 'stopped', 8, 'conversation application closed', .1)
+            self.fixture.cold_url += '&expired=1'
+        elif task == 'correct2':
+            if self.e.app_cdp.eval('report()', True)['state'].get('delivery') != 'WH-NORTH-100':
+                return 'first_form_not_saved'
+        elif task in ('again', 'recall'):
+            # Keep an observer until Chrome has painted the replacement page.
+            agent = self.e.connect_agent()
+            try:
+                self.e.app_cdp.eval('advanceConversation(); new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(()=>r(true))))', True, 5)
+                agent.fetch(W)
+            finally:
+                agent.release()
+                agent.close()
+
     def collect(self, task):
         results, events = {}, []
-        if task == 'closeapp':
+        if task in ('closeapp', 'cold'):
             st, apps = self.e.api('/api/apps')
             if st != 200:
                 raise RuntimeError('application status')
@@ -1009,9 +1031,10 @@ class Pair:
         for side, fixture in [('A', self.e.fixture), ('B', self.fixture)]:
             if side == 'A' and results.get('status_A', 'running') != 'running':
                 continue
-            if side == 'B' and self.running() not in ('running', 'starting'):
+            # A reopened Locker has a different document. The original evidence
+            # comes from its event log even if the model tries to reopen it.
+            if side == 'B' and (task == 'cold' or self.running() not in ('running', 'starting')):
                 if self.cold:
-                    # The task can stop B before we can ask its document for a report.
                     items = [v for v in fixture.events(self.seq[side]) if v.get('token') == self.cold_token]
                     for ev in items:
                         ev.update(side=side, local_index=ev['index'])

@@ -15,6 +15,10 @@ from score import (CATEGORY_NAMES, CATEGORY_ORDER, EFFICIENCY_WEIGHT, analyze_fa
 
 CHECK_NAMES = {
     "done": "模型报告完成",
+    "previous_request": "上一项请求已完成",
+    "hidden": "原来的信息已隐藏",
+    "read": "已查看取件码",
+    "closed": "上一个应用保持关闭",
     "answer": "给出了回答",
     "every_place": "所有该标的位置都标出",
     "no_wrong_control": "没有标错对象",
@@ -125,7 +129,7 @@ def load_records(trial_dir):
                 if not image.is_symlink() and image.is_file():
                     pictures.append(name)
         records.append({
-            "turn": data.get("turn") or int(path.stem[1:]),
+            "turn": data.get("trial_turn") or data.get("turn") or int(path.stem[1:]),
             "at": data.get("at"), "ended": data.get("ended"), "status": data.get("status"),
             "text": data.get("text") or "", "pictures": pictures, "file": path.name,
         })
@@ -195,7 +199,12 @@ def overlay_svg(text, settings, size):
 def executed_commands(result, turn, reply):
     # Streamed replies can run on well beyond the executed batch. Use the
     # product's log when possible, e.g. after a stale click or an early look.
-    steps = (result.get("view") or {}).get("steps") or []
+    if result.get("request_views"):
+        steps = [dict(step, time_offset=step["time_offset"] + start - result["started"])
+                 for view, start in zip(result["request_views"], result["request_starts"])
+                 for step in view.get("steps", [])]
+    else:
+        steps = (result.get("view") or {}).get("steps") or []
     ready = {row["turn"]: row["picture_ready"] for row in result.get("rounds") or []
              if row.get("picture_ready") is not None}
     if not steps or turn not in ready or result.get("started") is None:

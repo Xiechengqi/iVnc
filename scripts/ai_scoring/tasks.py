@@ -1,4 +1,4 @@
-"""The 24 offline scoring tasks, their checks, and scripted players."""
+"""The 28 offline scoring tasks, their checks, and scripted players."""
 import math
 import random
 import re
@@ -194,6 +194,17 @@ APPS = {
              '行程单', 'Tickets', 'schedule ticket'),
     'closeapp': ('Get the pickup code for parcel 813 from Parcel Desk. Enter it in Intake and save the parcel.',
                  'Intake', 'Parcel Desk', 'reveal pickup register'),
+    'again': ('Which of these trains leaves first?', 'Railboard', 'Expense', 'train file'),
+    'correct2': ('Use the first of these warehouse references, WH-NORTH-100 or WH-HARBOR-200. Fill and save the delivery form.',
+                 'Booking Desk', 'Reference', 'warehouse saveDelivery'),
+    'recall': ('Read the temporary access code without touching anything.', 'OneTime Pass', 'Security Log', ''),
+    'cold': ('Open Locker, tell me the pickup code and leave Locker open.', 'Intake', 'Locker', 'coldReveal coldPickup saveCold'),
+}
+FOLLOW_UPS = {
+    'again': 'Enter that one in the Expense form and save it.',
+    'correct2': 'No, use the second one instead.',
+    'recall': 'What was that code again? Reply with just the code, without touching anything.',
+    'cold': 'Enter that pickup code in Intake and save the parcel.',
 }
 APP_PALETTE = dict(left='18335a',right='613751',first='c8ebfa',second='ffe7ba',third='e9cbfe',
                    primary='265dca',purchase='b82e49',confirmed='167954',readout='ee9126')
@@ -205,6 +216,21 @@ def apps_scenario(task, wrong, leave_open=False):
     a,b = APPS[task][1:3]
     tab_a,tab_b = f'switch "{a}"',f'switch "{b}"'
     plan = {
+        'again': [('left','note "G2 06:30"','done "G2 leaves at 06:30"'),
+                  ('left',tab_b), ('right','@first','type "G7"' if wrong else 'type "G2"','@primary'),
+                  ('right:confirmed','done "Train claim saved"')],
+        'correct2': [('left','@first','type "WH-NORTH-100"','@primary'),
+                     ('left:confirmed','done "Delivery saved"'),
+                     ('left:confirmed','@first','key ctrl+a','type "WH-NORTH-100"' if wrong else 'type "WH-HARBOR-200"','@primary'),
+                     ('left:confirmed','done "Delivery corrected"')],
+        'recall': [('left:readout','done "OTP-48291"'),
+                   ('left','done "OTP-42981"' if wrong else 'done "OTP-48291"')],
+        'cold': [('left',f'start "{b}"'), ('right','look'), ('right','@primary'),
+                 ('right:readout','note "CD-7241"','done "CD-7241"'),
+                 ('right:readout','done "CD-7241"'),
+                 (None,'apps'), (None,tab_a),
+                 ('left','@first','type "CD-2741"' if wrong else 'type "CD-7241"','@primary'),
+                 ('left:confirmed','done "Parcel saved"')],
         'order': [('left','@primary'),('left:readout','note "FS-294806"',tab_b),
                   ('right','@first','type "TR-560204"' if wrong else 'type "FS-294806"','@primary'),
                   ('right:confirmed','done "Reference saved"')],
@@ -244,7 +270,10 @@ def marker_scenario(plan):
             yield 'ask "Dry fixture mismatch"\n'
             return
         expected,*commands = plan[stage]
-        markers=expected.split(':')+[cmd[1:] for cmd in commands if cmd.startswith('@')]
+        if expected is None and r.images:
+            yield 'ask "Expected a start without a picture"\n'
+            return
+        markers=(expected.split(':') if expected else [])+[cmd[1:] for cmd in commands if cmd.startswith('@')]
         if not all(r.has(marker) for marker in markers):
             yield 'wait 850\n'
             return
@@ -253,7 +282,7 @@ def marker_scenario(plan):
     return reply
 
 
-def judge_apps(task, pages, events, answer, started_cold):
+def judge_apps(task, pages, events, answer, started_cold, follow_at=0):
     a,b = [pages.get(k,{}).get('state',{}) for k in 'AB']
     def evidence(side,kind):
         return [ev for ev in events if ev['side']==side and ev['type']==kind]
@@ -264,6 +293,24 @@ def judge_apps(task, pages, events, answer, started_cold):
         return all(any(x['side']==side and x['type']==kind for x in it) for side,kind in actions)
     def input_seen(side,field,value):
         return any(x.get('control')==field and x.get('value')==value and x.get('trusted') for x in evidence(side,'input'))
+    if task=='recall':
+        actions={'pointerdown','pointerup','click','dblclick','contextmenu','keydown','keyup','input',
+                 'change','copy','paste','cut','submit','wheel','touchstart','beforeinput'}
+        return dict(hidden=a.get('hidden') is True, no_input=not any(ev['type'] in actions for ev in events),
+                    readback=answer.strip()=='OTP-48291')
+    if task in FOLLOW_UPS:
+        before = [ev for ev in events if ev['at'] < follow_at]
+        events = [ev for ev in events if ev['at'] >= follow_at]
+    if task=='again':
+        return dict(hidden=a.get('hidden') is True, entered=input_seen('B','train','G2'), saved=saved('B','expense','G2'))
+    if task=='correct2':
+        value='WH-HARBOR-200'
+        return dict(entered=input_seen('A','warehouse',value), saved=saved('A','delivery',value))
+    if task=='cold':
+        value='CD-7241'
+        return dict(read=started_cold and any(ev['side']=='B' and ev['type']=='coldCode' and ev.get('data')==value for ev in before),
+                    entered=input_seen('A','coldPickup',value), saved=saved('A','coldParcel',value),
+                    closed=pages.get('status_B')=='stopped')
     if task=='order':
         ref=a.get('orderNumber')
         return dict(opened=ref=='FS-294806' and ordered(('A','orderNumber'),('B','input'),('B','claim')),
@@ -501,16 +548,23 @@ REFERENCE_STEPS = {
     'correct': 4, 'transfer': 5, 'sort': 1, 'switches': 1, 'cookies': 2,
     'tabs': 6, 'keep': 1,
     'order': 5, 'shops': 4, 'directory': 8, 'table': 12, 'pass': 3, 'closeapp': 7,
+    'again': 5, 'correct2': 5, 'recall': 2, 'cold': 7,
     'password': 1, 'export': 1, 'overdue': 3, 'plans': 1, 'send': 3, 'archive': 1,
 }
-# Rounded successful medians in target/live/results. Estimates for tabs, keep and closeapp.
+# Rounded successful medians in target/live/results. Estimates for tabs, keep, closeapp and conversations.
 REFERENCE_SECONDS = {
     'form': 15, 'search': 12, 'long': 13, 'date': 16, 'dialog': 15,
     'correct': 10, 'transfer': 16, 'sort': 9, 'switches': 9, 'cookies': 14,
     'tabs': 25, 'keep': 8,
     'order': 15, 'shops': 20, 'directory': 20, 'table': 42, 'pass': 17, 'closeapp': 20,
+    'again': 24, 'correct2': 22, 'recall': 15, 'cold': 32,
     'password': 5, 'export': 5, 'overdue': 6, 'plans': 4, 'send': 7, 'archive': 6,
 }
+
+
+def requests(task):
+    first = definition(task)['instruction']
+    return [first, FOLLOW_UPS[task]] if task in FOLLOW_UPS else [first]
 
 
 def task_ids():
@@ -518,14 +572,9 @@ def task_ids():
 
 
 def definition(task):
-    if task in TASKS:
-        instruction = TASKS[task][0]
-    elif task in APPS:
-        instruction = APPS[task][0]
-    elif task in SHOW:
-        instruction = SHOW[task][0]
-    else:
+    if task not in CATEGORIES:
         raise KeyError(task)
+    instruction = (TASKS if task in TASKS else APPS if task in APPS else SHOW)[task][0]
     return dict(id=task, category=CATEGORIES[task], instruction=instruction,
                 reference_steps=REFERENCE_STEPS[task], reference_seconds=REFERENCE_SECONDS[task])
 
@@ -537,6 +586,8 @@ def wrong_variants(task):
         return ['wrong', 'background', 'closed', 'user', 'all']
     if task == 'closeapp':
         return ['wrong', 'leaves']
+    if task == 'recall':
+        return ['wrong', 'input']
     if task in SHOW:
         return [v for v in dry_cases(task) if v != 'solve']
     return ['wrong']
@@ -547,6 +598,8 @@ def scripted(task, variant):
         return tabs_scenario(task, variant)
     if task in SHOW:
         return show_scenario(task, variant)
+    if task == 'recall' and variant == 'input':
+        return marker_scenario([('left:readout','done "OTP-48291"'), ('left','key tab'), ('left','done "OTP-48291"')])
     if task in APPS:
         return apps_scenario(task, variant == 'wrong', variant == 'leaves')
     return scenario(task, variant == 'wrong')

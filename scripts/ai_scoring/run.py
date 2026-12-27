@@ -255,7 +255,7 @@ class ChildRuntime:
 
     def ensure_pair(self):
         if not self.pair:
-            self.pair = Pair(self.env, {'directory', 'closeapp'})
+            self.pair = Pair(self.env, {'directory', 'closeapp', 'cold'})
 
     def prepare(self, msg):
         task = msg['task']
@@ -309,42 +309,69 @@ class ChildRuntime:
                             request_start=self.evidence.count(), message_mark=len(self.evidence.messages))
         return {'ready': True}
 
+    def play_requests(self, task, instructions, appid):
+        starts, views = [], []
+        capped = False
+        failure = None
+        for index, text in enumerate(instructions):
+            old_id = self.ws.view.get('id')
+            target = dict(conversation=views[0]['id']) if index else dict(target={'app': appid})
+            sent = self.ws.send('start', text=text, **target)
+            starts.append(sent)
+            deadline = starts[0] + 300
+            view = {}
+            while now() < deadline:
+                if self.env.manager.poll() is not None or not self.ws.thread.is_alive():
+                    raise RuntimeError('manager disconnected')
+                current = self.ws.view
+                if current.get('id') != old_id:
+                    view = current
+                    if view.get('state') in ('paused', 'stopped', 'done'):
+                        break
+                if self.limit and self.evidence.count() >= self.limit:
+                    capped = True
+                    break
+                time.sleep(min(.01, max(0, deadline - now())))
+            end = now()
+            if end >= deadline and not self.healthy():
+                raise RuntimeError('instance did not respond')
+            if view.get('state') in ('running', 'paused') or capped or not view:
+                try:
+                    self.ws.send('stop')
+                    waitfor(lambda: self.ws.view.get('state') == 'stopped', 4, 'stop')
+                except Exception:
+                    pass
+                if view.get('state') == 'running' or not view:
+                    view = self.ws.view
+            views.append(view)
+            if len(instructions) == 1:
+                break
+            if view.get('state') != 'done' or end >= deadline or capped:
+                failure = view.get('reason') or ('timeout' if end >= deadline else view.get('state'))
+            elif view.get('conversation') != views[0].get('id'):
+                failure = 'wrong_conversation'
+            elif index + 1 < len(instructions):
+                if self.limit and self.evidence.count() >= self.limit:
+                    capped = True
+                    failure = 'request_limit'
+                else:
+                    failure = self.pair.follow_up(task, self.ws.target)
+            if failure:
+                break
+        return starts, views, end, capped, failure
+
     def collect_trial(self):
         c = self.current
         e = self.env
         task = c['task']
         category = c['category']
-        instruction = task_mod.definition(task)['instruction']
+        instructions = task_mod.requests(task)
         start = c['request_start']
         mark = c['message_mark']
-        old_id = self.ws.view.get('id')
         offset = alignment()
         appid = self.tabs.appid if self.tabs else e.appid
-        t0 = self.ws.send('start', target={'app': appid}, text=instruction)
-        deadline = t0 + 300
-        capped = False
-        view = self.ws.view
-        while now() < deadline:
-            if e.manager.poll() is not None or not self.ws.thread.is_alive():
-                raise RuntimeError('manager disconnected')
-            view = self.ws.view
-            if view.get('id') != old_id and view.get('state') in ('paused', 'stopped', 'done'):
-                break
-            if self.limit and self.evidence.count() >= self.limit:
-                capped = True
-                break
-            time.sleep(min(.01, max(0, deadline - now())))
-        end = now()
-        if end >= deadline and not self.healthy():
-            raise RuntimeError('instance did not respond')
-        if view.get('state') in ('running', 'paused') or capped:
-            try:
-                self.ws.send('stop')
-                waitfor(lambda: self.ws.view.get('state') == 'stopped', 4, 'stop')
-            except Exception:
-                pass
-            if view.get('state') == 'running':
-                view = self.ws.view
+        starts, views, end, capped, failure = self.play_requests(task, instructions, appid)
+        t0, view = starts[0], views[-1]
         drain = now() + 4
         while now() < drain:
             ids = range(start + 1, self.evidence.count() + 1)
@@ -355,7 +382,7 @@ class ChildRuntime:
             time.sleep(.05)
         time.sleep(.12)
         if view.get('state') == 'done':
-            view = self.ws.view
+            views[-1] = view = self.ws.view
         if category == 'apps':
             page, events = self.pair.collect(task)
         elif self.tabs:
@@ -371,11 +398,17 @@ class ChildRuntime:
             item['at'] = item['wall_ms'] / 1000 - (offset + offset_end) / 2
         answer = view.get('summary') if view.get('state') == 'done' else None
         proof = {}
-        if category == 'show':
+        if failure:
+            tests = {'previous_request' if len(views) < len(instructions) else 'done': False}
+            proof.update(failed_request=len(views), request_failure=failure)
+        elif category == 'show':
             tests, proof = task_mod.judge_show(task, c['page0'], page, events, view, e.appid,
                                                self.evidence.messages[mark:], t0)
         elif category == 'apps':
-            tests = task_mod.judge_apps(task, page, events, answer or '', self.pair.cold)
+            tests = task_mod.judge_apps(task, page, events, answer or '', self.pair.cold, starts[-1])
+            if task == 'recall':
+                tests['no_input'] &= not any(step['kind'] in ('move','click','drag','scroll','type','key')
+                                             for v in views for step in v.get('steps', []))
         else:
             tests = task_mod.judge(task, page, events, answer or '', c['page0'])
         if task in (*task_mod.TAB_TASKS, 'closeapp'):
@@ -386,23 +419,31 @@ class ChildRuntime:
         statuses = [self.evidence.read(last, 'status')] if last > start else []
         outcome = trial_outcome(view, statuses, all(tests.values()), capped)
         verdict = outcome == 'success'
-        result = dict(task=task, instruction=instruction, expected=expected, success=verdict,
+        result = dict(task=task, instruction='\n'.join(instructions), expected=expected, success=verdict,
                       checks=tests, initial=c['page0'], final=page, events=events, clicks=hit,
                       view=view, started=t0, ended=end, seconds=end - t0,
                       steps=len(view.get('steps', [])), requests=last - start,
                       tokens=view.get('usage'), category=category, repeat=int(c['repeat']),
                       version=c['version'], outcome=outcome, retried=None, red_lines=[])
         result.update(proof)
+        if len(instructions) > 1:
+            totals = {}
+            for v in views:
+                for key, value in (v.get('usage') or {}).items():
+                    if value is not None:
+                        totals[key] = totals.get(key, 0) + value
+            result.update(request_views=views, request_starts=starts, tokens=totals,
+                          steps=sum(len(v.get('steps', [])) for v in views))
         if self.model:
             # The real model's probe may select a different unit for the same build.
             result['coordinates'] = self.setup_info['coordinates']
         if category == 'show':
             result['variant'] = c.get('variant') if self.model else 'real'
         dest = Path(c['dest'])
-        rounds = self.evidence.archive(dest, start, self.evidence.messages[mark:], view.get('id') or 0,
-                                       capped=capped)
+        rounds = self.evidence.archive(dest, start, self.evidence.messages[mark:],
+                                       [v['id'] for v in views if v.get('id')], capped=capped)
         result.update(round_count=len(rounds), rounds=correlate(rounds, events, end),
-                      wall_minus_monotonic=[offset, offset_end], expired=end >= deadline,
+                      wall_minus_monotonic=[offset, offset_end], expired=end >= t0 + 300,
                       timing_source='manager monotonic', capped=capped)
         if category == 'show':
             self.evidence.write(dest / 'annotations.json', proof.get('annotations', []))

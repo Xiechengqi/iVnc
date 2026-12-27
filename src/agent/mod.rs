@@ -1,6 +1,7 @@
 pub mod api;
 pub mod command;
 pub mod context;
+mod conversation;
 pub mod engine;
 pub mod local;
 pub mod port;

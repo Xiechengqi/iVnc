@@ -60,6 +60,17 @@ impl History {
     pub(super) fn add_user_text(&mut self, text: &str) {
         self.entries.push(Entry::UserText(text.to_string()));
     }
+
+    pub(super) fn user_texts(&self) -> impl Iterator<Item = &str> {
+        self.entries.iter().filter_map(|entry| match entry {
+            Entry::UserText(text) => Some(text.as_str()),
+            Entry::Round(_) => None,
+        })
+    }
+
+    pub(super) fn notes(&self) -> &[String] {
+        &self.notes
+    }
 }
 
 pub struct TaskContext {
@@ -80,6 +91,10 @@ impl TaskContext {
             space,
             history: History::default(),
         }
+    }
+
+    pub(super) fn allow_conversation_close(&mut self) {
+        self.instructions.push_str("\nException for close: if the user asks, you may close an app you launched earlier in this conversation if it has not restarted. Still protect the app where this task began and any unsaved work.");
     }
 
     pub fn add_user_text(&mut self, text: &str) {

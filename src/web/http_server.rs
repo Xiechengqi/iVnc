@@ -186,6 +186,14 @@ pub async fn run_http_server_with_webrtc(
             get(crate::agent::api::tasks).delete(crate::agent::api::tasks),
         )
         .route(
+            "/api/agent/conversations",
+            get(crate::agent::api::conversations),
+        )
+        .route(
+            "/api/agent/conversations/{id}",
+            get(crate::agent::api::conversations).delete(crate::agent::api::conversations),
+        )
+        .route(
             "/api/agent/tasks/{id}",
             get(crate::agent::api::tasks).delete(crate::agent::api::tasks),
         )
@@ -2838,6 +2846,8 @@ mod tests {
             "/api/agent/ws",
             "/api/agent/tasks",
             "/api/agent/tasks/42",
+            "/api/agent/conversations",
+            "/api/agent/conversations/42",
             "/api/shutdown",
             "/api/restart",
             "/api/upgrade/ws",
@@ -2899,6 +2909,8 @@ mod tests {
             "/api/agent/ws",
             "/api/agent/tasks",
             "/api/agent/tasks/42",
+            "/api/agent/conversations",
+            "/api/agent/conversations/42",
             "/api/shutdown",
             "/terminal/ws",
         ] {
@@ -2914,6 +2926,8 @@ mod tests {
             "/api/agent/test",
             "/api/agent/tasks",
             "/api/agent/tasks/42",
+            "/api/agent/conversations",
+            "/api/agent/conversations/42",
         ] {
             assert!(state_change_needs_same_origin(path), "{path}");
         }
