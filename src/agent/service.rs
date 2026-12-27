@@ -5,8 +5,8 @@ use super::{
     run::{spawn_machine, CursorUpdate, TaskHandle},
     store::AgentStore,
     task::{
-        Annotation, AppCleanup, Input, Retarget, Target, TaskMachine, TaskRecord, TaskSettings,
-        TaskState, TaskView,
+        Annotation, AppCleanup, Input, RemainingApp, Retarget, Target, TaskMachine, TaskRecord,
+        TaskSettings, TaskState, TaskView,
     },
 };
 use crate::apps::{
@@ -228,7 +228,7 @@ impl Targets {
         })
     }
 
-    pub fn remaining(&self, cleanup: &AppCleanup) -> Vec<String> {
+    pub fn remaining(&self, cleanup: &AppCleanup) -> Vec<RemainingApp> {
         let Some(apps) = &self.apps else {
             return Vec::new();
         };
@@ -240,13 +240,22 @@ impl Targets {
                     return None;
                 }
                 let app = apps.store().get(id).ok()?;
-                Some(
-                    Target::App {
+                let name = short_name(&app.name);
+                let close_by = if name == app.name
+                    && self.resolve(&name).is_ok_and(|(found, _)| found.id == *id)
+                {
+                    name
+                } else {
+                    clean(id)
+                };
+                Some(RemainingApp {
+                    label: Target::App {
                         id: app.id,
                         name: app.name,
                     }
                     .label(),
-                )
+                    close_by,
+                })
             })
             .collect()
     }
@@ -1497,8 +1506,10 @@ mod tests {
             let mut notices = 0;
             while let Ok(request) = requests.try_recv() {
                 let text = request.json().to_string();
-                if text.contains("Applications you started that are still running") {
-                    assert!(text.contains("Editor") && text.contains("(edit)"));
+                if text.contains("Before the user gets this answer, clean up.") {
+                    assert!(text.contains(r#"The request was: \"open Editor\" You started \"Editor\" (edit); it still runs."#));
+                    assert!(text.contains(r#"Otherwise close it: close \"Editor\"."#));
+                    assert!(!text.contains("Check the result in this new picture first."));
                     notices += 1;
                 }
             }
@@ -1506,6 +1517,36 @@ mod tests {
             assert_eq!(apps.runtime("edit").0, AppStatus::Running);
             server.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn cleanup_uses_ids_for_names_ambiguous_even_outside_the_task() {
+        let apps = FakeApps::new();
+        apps.add("one", "Editor", AppStatus::Running);
+        apps.add("two", "editor", AppStatus::Running);
+        let targets = Targets {
+            apps: Some(apps.clone()),
+            connector: unused_connector(),
+        };
+        let mut cleanup = AppCleanup {
+            original: Target::Desktop,
+            started: Default::default(),
+            inherited: Default::default(),
+        };
+        for id in ["one", "two"] {
+            cleanup
+                .started
+                .insert(id.into(), apps.generation(id).unwrap());
+            let remaining = targets.remaining(&cleanup);
+            assert_eq!(remaining.last().unwrap().close_by, id);
+        }
+        for app in targets.remaining(&cleanup) {
+            targets
+                .close(&Target::Desktop, &cleanup, &app.close_by)
+                .await
+                .unwrap();
+        }
+        assert!(targets.remaining(&cleanup).is_empty());
     }
 
     #[tokio::test]

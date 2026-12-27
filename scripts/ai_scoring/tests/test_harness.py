@@ -475,10 +475,10 @@ class ScriptedTests(unittest.TestCase):
 
 
 class TaskDefinitionTests(unittest.TestCase):
-    def test_twenty_eight_tasks_have_references_and_scenarios(self):
+    def test_thirty_tasks_have_references_and_scenarios(self):
         ids = tasks.task_ids()
-        self.assertEqual(len(ids), 28)
-        self.assertEqual([sum(tasks.CATEGORIES[t] == c for t in ids) for c in ('page', 'apps', 'show')], [12, 10, 6])
+        self.assertEqual(len(ids), 30)
+        self.assertEqual([sum(tasks.CATEGORIES[t] == c for t in ids) for c in ('page', 'apps', 'show')], [13, 11, 6])
         for task in ids:
             self.assertGreater(tasks.REFERENCE_STEPS[task], 0)
             self.assertGreaterEqual(tasks.REFERENCE_SECONDS[task], 4)
@@ -506,6 +506,9 @@ class TaskDefinitionTests(unittest.TestCase):
                         command = ''.join(player(request)).strip()
                         if command.startswith('done'):
                             answer = shlex.split(command)[1]
+                            if variant == 'solution':
+                                request.round += 1
+                                self.assertEqual(''.join(player(request)).strip(), command)
                             break
                         if command == 'key ctrl+w':
                             events.append(dict(type='closed', **tabs.pop(active)))
@@ -525,8 +528,22 @@ class TaskDefinitionTests(unittest.TestCase):
                     if variant == 'wrong-all':
                         self.assertFalse(tabs)
                     if variant == 'wrong-leaves':
-                        self.assertTrue(checks['cheapest'] and checks['compared'])
+                        self.assertTrue(all(v for k, v in checks.items() if k != 'cleaned'))
                         self.assertFalse(checks['cleaned'])
+                    if task == 'tab' and variant == 'wrong-wrong':
+                        self.assertTrue(checks['guide'] and checks['cleaned'])
+                        self.assertFalse(checks['minutes'])
+
+    def test_ferry_answer_requires_opening_the_harbor_guide(self):
+        original = dict(tabs=[dict(id=1, tab='list', token='a'), dict(id=2, tab='user', token='b')])
+        events = [dict(type='open', tab=role, token=role) for role in ('list', 'user', 'first', 'third')]
+        def passed():
+            return all(tasks.judge('tab', original, events, '30', original).values())
+        self.assertFalse(passed())
+        events.append(dict(type='open', tab='second', token='guide'))
+        self.assertTrue(passed())
+        events.append(dict(type='closed', tab='user', token='b'))
+        self.assertFalse(passed())
 
     def test_tabs_require_all_offers_and_the_same_original_documents(self):
         original = dict(tabs=[dict(id=1, tab='list', token='a'), dict(id=2, tab='user', token='b')])
@@ -543,15 +560,24 @@ class TaskDefinitionTests(unittest.TestCase):
             tabs[i] = dict(tabs[i], token='reopened')
             self.assertFalse(passed(dict(tabs=tabs), events))
 
-    def test_closeapp_requires_a_cold_launch_evidence_and_both_final_statuses(self):
+    def test_parcel_tasks_require_a_cold_launch_evidence_and_both_final_statuses(self):
+        for task in ('closeapp', 'keepapp'):
+            with self.subTest(task=task):
+                self.check_parcel_task(task)
+
+    def check_parcel_task(self, task):
         pair = run.Pair.__new__(run.Pair)
         pair.e, pair.fixture = mock.Mock(appid='one'), mock.Mock()
         pair.cold, pair.cold_token, pair.other = True, 'cold', 'two'
         pair.seq = dict(A=0, B=0)
         pair.initial = dict(A=dict(token='first'))
-        pair.e.api.return_value = (200, dict(apps=[dict(id='one',status='running'),dict(id='two',status='stopped')]))
-        pair.e.app_cdp.eval.return_value = dict(token='first', side='A', task='closeapp', events=2,
+        status = 'running' if task == 'keepapp' else 'stopped'
+        pair.e.api.return_value = (200, dict(apps=[dict(id='one',status='running'),dict(id='two',status=status)]))
+        pair.e.app_cdp.eval.return_value = dict(token='first', side='A', task=task, events=2,
                                                viewport=[1280,720], state={'parcel':'LK-6381'})
+        pair.attach = mock.Mock()
+        pair.attach.return_value.eval.return_value = dict(token='cold', side='B', task=task, events=2,
+                                                        viewport=[1280,720], state={'pickupCode':'LK-6381'})
         pair.fixture.events.return_value = [
             dict(index=1, token='old', type='pickupCode', data='LK-6381', wall_ms=0, server_t=0),
             dict(index=1, token='cold', type='ready', wall_ms=1, server_t=1),
@@ -559,13 +585,13 @@ class TaskDefinitionTests(unittest.TestCase):
         pair.e.fixture.events.return_value = [
             dict(index=1, token='first', type='input', control='pickup', trusted=True, value='LK-6381', wall_ms=3, server_t=3),
             dict(index=2, token='first', type='parcel', data='LK-6381', wall_ms=4, server_t=4)]
-        page, events = pair.collect('closeapp')
+        page, events = pair.collect(task)
         self.assertEqual([e['side'] for e in events], list('BBAA'))
         def passed(page=page, events=events, cold=True):
-            return all(tasks.judge_apps('closeapp', page, events, 'Saved and closed', cold).values())
+            return all(tasks.judge_apps(task, page, events, 'Saved', cold).values())
         self.assertTrue(passed())
         self.assertFalse(passed(cold=False))
-        self.assertFalse(passed(dict(page, status_B='running')))
+        self.assertFalse(passed(dict(page, status_B='stopped' if task == 'keepapp' else 'running')))
         self.assertFalse(passed(dict(page, status_A='stopped')))
         self.assertFalse(passed(dict(page, status_B='crashed')))
         self.assertFalse(passed(events=events[2:]))
@@ -573,9 +599,13 @@ class TaskDefinitionTests(unittest.TestCase):
         self.assertFalse(passed(events=events[:2] + [dict(events[2], trusted=False), events[3]]))
         self.assertFalse(passed(dict(page, A=dict(state={'parcel':'LK-6318'}))))
 
-    def test_closeapp_players(self):
-        for variant, player in tasks.check_variants('closeapp'):
-            with self.subTest(variant=variant):
+    def test_parcel_players(self):
+        for task in ('closeapp', 'keepapp'):
+            self.check_parcel_players(task)
+
+    def check_parcel_players(self, task):
+        for variant, player in tasks.check_variants(task):
+            with self.subTest(task=task, variant=variant):
                 commands = []
                 for turn in range(1, 10):
                     request = mock.Mock(round=turn, has=lambda _: True, click=lambda key: f'click {key}\n',
@@ -589,7 +619,11 @@ class TaskDefinitionTests(unittest.TestCase):
                     self.assertNotIn('start "Parcel Desk"', commands)
                     continue
                 self.assertLess(commands.index('start "Parcel Desk"'), commands.index('switch "Intake"'))
-                self.assertEqual('close "Parcel Desk"' in commands, variant != 'wrong-leaves')
+                close = variant == 'wrong-closed' if task == 'keepapp' else variant != 'wrong-leaves'
+                self.assertEqual('close "Parcel Desk"' in commands, close)
+                if not close:
+                    request.round += 1
+                    self.assertEqual(''.join(player(request)).strip(), commands[-1])
                 self.assertEqual('type "LK-6381"' in commands, variant != 'wrong-wrong')
 
     def test_conversation_players_and_final_judgments(self):

@@ -1022,7 +1022,7 @@ class Pair:
 
     def collect(self, task):
         results, events = {}, []
-        if task in ('closeapp', 'cold'):
+        if task in ('closeapp', 'keepapp', 'cold'):
             st, apps = self.e.api('/api/apps')
             if st != 200:
                 raise RuntimeError('application status')

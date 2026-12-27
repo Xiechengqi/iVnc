@@ -86,6 +86,19 @@ pub enum Command {
 }
 
 impl Command {
+    pub(super) fn closes_window(&self) -> bool {
+        let Self::Key { keysyms } = self else {
+            return false;
+        };
+        match keysyms.as_slice() {
+            [CTRL_L | ALT_L, 0xffc1] => true,
+            [CTRL_L, key] | [CTRL_L, SHIFT_L, key] => {
+                matches!(char::from_u32(*key), Some('w' | 'W' | 'q' | 'Q'))
+            }
+            _ => false,
+        }
+    }
+
     pub fn label(&self) -> Option<&str> {
         match self {
             Self::Click { label, .. }

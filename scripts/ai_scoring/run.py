@@ -255,7 +255,7 @@ class ChildRuntime:
 
     def ensure_pair(self):
         if not self.pair:
-            self.pair = Pair(self.env, {'directory', 'closeapp', 'cold'})
+            self.pair = Pair(self.env, {'directory', 'closeapp', 'keepapp', 'cold'})
 
     def prepare(self, msg):
         task = msg['task']
@@ -411,7 +411,7 @@ class ChildRuntime:
                                              for v in views for step in v.get('steps', []))
         else:
             tests = task_mod.judge(task, page, events, answer or '', c['page0'])
-        if task in (*task_mod.TAB_TASKS, 'closeapp'):
+        if task in (*task_mod.TAB_TASKS, 'closeapp', 'keepapp'):
             tests['done'] = view.get('state') == 'done'
         hit = task_mod.clicks(task, events, task_mod.SHOW[task][1] if category == 'show' else None)
         expected = True if self.model is None else c.get('variant') == 'solution'

@@ -270,7 +270,7 @@ if(task==='cookies'){
    };
  }
 }
-if(task==='tabs'||task==='keep'){
+if(task==='tabs'||task==='tab'||task==='keep'){
  const offers=task==='tabs';
  const entries=offers?[['Maple','$49'],['Cedar','$37'],['Birch','$43']]:
    [['River walk','The towpath starts at East Dock.'],['Harbor guide','Ferries run every half hour from Pier 4.'],['Book fair','Saturday at the library.']];
@@ -363,13 +363,13 @@ if(task==='directory' && !left){
   }
   $('lookup').onclick=search;submit('finder',search);
 }
-if(task==='closeapp' && left){
+if((task==='closeapp'||task==='keepapp') && left){
   brand('Intake','Deliveries','Register parcel 813','Enter the pickup code from Parcel Desk.',`
     <label>Pickup code<input class="first" id="pickup" required autocomplete="off"></label>
     <div class="end">${action('register','Save parcel')}</div>`);
   $('register').onclick=()=>{if($('pickup').reportValidity())confirmSave('parcel',$('pickup').value,'Parcel saved')};
 }
-if(task==='closeapp' && !left){
+if((task==='closeapp'||task==='keepapp') && !left){
   brand('Parcel Desk','Locker service','Parcel 813','Available for pickup today.',`
     ${action('reveal','View pickup code')}<div id="readout" hidden></div>`);
   reveal('reveal','pickupCode','LK-6381','Pickup code <code>LK-6381</code>');
