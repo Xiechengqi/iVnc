@@ -1253,6 +1253,7 @@ async fn view_data(
     // Only trusted A assets are embedded. No HTML or JavaScript is loaded from B.
     if path.contains("..")
         || path.starts_with("api/")
+        || matches!(path.trim_start_matches('/'), "ai" | "ai.html" | "ai.js")
         || path == "console"
         || path == "console.html"
         || path == "console.js"
@@ -2106,6 +2107,8 @@ mod tests {
         assert!(!data_path("internal/agent"));
         assert!(!data_path("api/agent/ws"));
         assert!(!data_path("api/agent/tasks"));
+        assert!(!data_path("api/agent/picture"));
+        assert!(!data_path("ai"));
         assert!(!data_path("api/agent/tasks/42"));
         assert!(!data_path("api/agent/conversations"));
         assert!(!data_path("api/agent/conversations/42"));

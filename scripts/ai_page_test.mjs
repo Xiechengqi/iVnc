@@ -1,0 +1,606 @@
+// Production chat page against an in-memory agent, with a shared history and control socket.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+const root = fileURLToPath(new URL('../web/ivnc/', import.meta.url));
+const require = createRequire(new URL('../web/ivnc/package.json', import.meta.url));
+const { build, createServer } = require('vite'), engines = require('playwright'), { WebSocketServer } = require('ws');
+const shots = path.resolve(root, '../../target/ui/ai-page');
+const desktop = { width: 1280, height: 800 }, phone = { width: 390, height: 844 };
+const first = '查一下明天上海到北京最早的高铁，告诉我车次和价格';
+const second = '把刚才那趟填到报销单里';
+const question = '报销单要选成本中心，有“市场部”和“产品部”，选哪一个？';
+const summary = '已经填好并提交。G102，06:26 出发，¥553，成本中心为产品部。';
+const steps = [
+    { number: 1, kind: 'switch', text: 'switch "报销单"', result: 'ok' },
+    { number: 2, kind: 'click', text: 'click 10 20 "金额"', result: 'ok' },
+    { number: 3, kind: 'type', text: 'type 3 characters', result: 'ok' },
+];
+const time = id => 1798250400000 + id * 300000;
+function task(id, request, extra = {}) {
+    return {
+        id, conversation: id, request, state: 'done', summary: '完成了。', corrections: [], revision: 1,
+        steps, elapsed_running: 38, started_at: time(id), ended_at: time(id) + 38000, target: { app: 'browser', name: '浏览器' },
+        usage: { input: 300, cached_input: 8, output: 42 }, last_round: { picture_ready: 1, first_text: 1.4 },
+        ...extra,
+    };
+}
+function running(id, request, extra = {}) {
+    return task(id, request, { state: 'running', summary: null, ended_at: null, elapsed_running: 21,
+        target: { app: 'form', name: '报销单' }, activity: { kind: 'command', label: 'type 3 characters' }, ...extra });
+}
+
+const fixture = `<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">
+<style>#toolbar{position:fixed;inset:auto 0 0;z-index:5;height:38px}</style>
+<div id="host"></div><div id="toolbar"></div>
+<script type="module">
+import { createAgentChat } from '/agent-chat.js';
+import { createAgentClient } from '/agent-client.js';
+import { createAgentPanel } from '/agent-panel.js';
+import { createAppStreams } from '/app-streams.js';
+const host=document.querySelector('#host'), toolbar=document.querySelector('#toolbar');
+const streams=window.streams=createAppStreams({viewport:host,onChange:()=>{},onEdgeHover:()=>{}});
+streams.update([{id:'form',name:'Form',kind:'shared',status:'running'},{id:'old',name:'Old',kind:'shared',status:'stopped'}]);
+const client=window.client=createAgentClient();
+const panel=createAgentPanel({host:toolbar,client,getTarget:()=>({key:'desktop',name:'Desktop',target:{desktop:true}})});
+toolbar.append(panel.button);
+window.mount=()=>createAgentChat(host,{client,onSelect:()=>{},onMissing:()=>{}});
+window.chat=window.mount();
+chat.select(null);
+</script>`;
+
+function agent(jpeg) {
+    const sockets = new Set(), messages = [], deleted = [];
+    let tasks = [
+        task(1, '标出所有逾期的账单'), task(2, '整理下载文件夹里的发票'),
+        task(3, first, { summary: '最早的是 G102，06:26 从上海虹桥出发，二等座 ¥553，目前有票。' }),
+    ];
+    let current = null, configured = true, fail = false, blocked = false, pictures = 0;
+    function send(socket, message) { socket.send(JSON.stringify(message)); }
+    function broadcast(message) { for (const socket of sockets) send(socket, message); }
+    function state(type = 'task') {
+        if (!current) return { type, configured, task: null, target: null };
+        const { target, ...view } = current;
+        return { type, configured, task: view, target };
+    }
+    function update(changes) {
+        Object.assign(current, changes);
+        current.revision++;
+        broadcast(state());
+    }
+    function connect(socket) {
+        if (blocked) return socket.close();
+        sockets.add(socket);
+        socket.on('close', () => sockets.delete(socket));
+        socket.on('error', () => {});
+        socket.on('message', raw => {
+            const msg = JSON.parse(raw);
+            messages.push(msg);
+            const reply = extra => send(socket, { type: 'reply', id: msg.id, ok: true, ...extra });
+            if (fail) {
+                fail = false;
+                return reply({ ok: false, code: 'task_ended' });
+            }
+            if (msg.type === 'start') {
+                const id = tasks.at(-1).id + 1;
+                current = running(id, msg.text, { conversation: msg.conversation ?? id });
+                tasks.push(current);
+                if (!msg.conversation) broadcast(state());
+                reply({ conversation: current.conversation });
+                if (msg.conversation) broadcast(state());
+            } else {
+                reply();
+                if (msg.type === 'say') update({ state: 'running', reason: null, question: null, corrections: [...current.corrections, msg.text] });
+                if (msg.type === 'pause') update({ state: 'paused', reason: 'user' });
+                if (msg.type === 'resume') update({ state: 'running', reason: null });
+                if (msg.type === 'stop') update({ state: 'stopped', reason: null, question: null, ended_at: time(current.id) + 1000 });
+            }
+        });
+        send(socket, state('snapshot'));
+    }
+    function api(req, res) {
+        const json = data => { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(data)); };
+        if (req.url === '/auth/session') return json({ enabled: true, authenticated: true, kind: 'session', csrf: 'test-token' });
+        if (req.url === '/api/agent/config') return json({ base_url: '', configured, key_set: false });
+        if (req.url === '/api/agent/picture') {
+            pictures++;
+            res.setHeader('content-type', 'image/jpeg');
+            res.setHeader('cache-control', 'no-store');
+            return res.end(jpeg);
+        }
+        if (req.url === '/api/agent/conversations') {
+            const rows = new Map();
+            for (const task of tasks) {
+                const row = rows.get(task.conversation);
+                rows.set(task.conversation, { id: task.conversation, title: row?.title ?? task.request,
+                    time: task.ended_at || task.started_at, state: task.state, task_count: (row?.task_count ?? 0) + 1 });
+            }
+            return json({ conversations: [...rows.values()].sort((a, b) => b.time - a.time) });
+        }
+        const match = /^\/api\/agent\/conversations\/(\d+)$/.exec(req.url);
+        if (match) {
+            const id = Number(match[1]), found = tasks.filter(task => task.conversation === id);
+            if (!found.length) { res.statusCode = 404; return json({ code: 'conversation_unknown' }); }
+            if (req.method === 'DELETE') {
+                assert.equal(req.headers['x-ivnc-csrf'], 'test-token');
+                if (found.some(task => !task.ended_at)) { res.statusCode = 409; return json({ code: 'conversation_running' }); }
+                deleted.push(id);
+                tasks = tasks.filter(task => task.conversation !== id);
+                if (current?.conversation === id) { current = null; broadcast(state()); }
+                broadcast({ type: 'history' });
+                return json({ ok: true });
+            }
+            return json({ id, tasks: found });
+        }
+        if (req.url === '/api/apps/form/view') return json({ url: '/app-view/form/' });
+        if (req.url.startsWith('/api/agent/')) throw Error(req.url);
+        return json({});
+    }
+    return {
+        api, connect, messages, deleted, update,
+        count: () => pictures,
+        config(value) { configured = value; broadcast({ type: 'config', configured }); },
+        fail() { fail = true; },
+        disconnect() { blocked = true; for (const socket of sockets) socket.close(); },
+        reconnect() { blocked = false; },
+        many() { tasks = Array.from({ length: 200 }, (_, i) => task(i + 1, '对话 ' + (i + 1))); },
+    };
+}
+
+async function samplePicture(browser) {
+    const page = await browser.newPage();
+    const data = await page.evaluate(() => {
+        const canvas = document.createElement('canvas');
+        canvas.width = 800;
+        canvas.height = 450;
+        const c = canvas.getContext('2d');
+        c.fillStyle = '#f4f7f9'; c.fillRect(0, 0, 800, 450);
+        c.fillStyle = '#36566d'; c.fillRect(0, 0, 800, 50);
+        c.fillStyle = '#fff'; c.font = '24px sans-serif'; c.fillText('差旅报销单', 25, 34);
+        for (const [i, [name, value]] of [['车次', 'G102'], ['出发时间', '06:26'], ['金额', '']].entries()) {
+            const y = 85 + i * 80;
+            c.fillStyle = '#fff'; c.fillRect(230, y, 400, 50);
+            c.strokeStyle = i === 2 ? '#0984e3' : '#a9bbc7'; c.lineWidth = 3; c.strokeRect(230, y, 400, 50);
+            c.fillStyle = '#2d3436'; c.fillText(name, 80, y + 34); c.fillText(value, 245, y + 34);
+        }
+        c.fillStyle = '#0984e3'; c.fillRect(230, 340, 130, 50);
+        c.fillStyle = '#fff'; c.fillText('提交', 268, 374);
+        return canvas.toDataURL('image/jpeg');
+    });
+    await page.close();
+    return Buffer.from(data.split(',')[1], 'base64');
+}
+
+const visible = (page, selector) => page.locator(selector).waitFor();
+const hasText = (page, selector, text) => page.waitForFunction(([selector, text]) =>
+    [...document.querySelectorAll(selector)].some(node => node.textContent.includes(text)), [selector, text]);
+const picture = page => page.waitForFunction(() => document.querySelector('.chat-shot img')?.naturalWidth > 0);
+const ready = page => visible(page, '.chat-input');
+async function menu(page) {
+    if (await page.locator('#open-list').isVisible()) await page.locator('#open-list').click();
+    await visible(page, '#conversations');
+}
+async function choose(page, index) {
+    await menu(page);
+    await page.locator('#talks li button:first-child').nth(index).click();
+}
+async function fit(page) {
+    const errors = await page.evaluate(() => {
+        const problems = [];
+        for (const element of document.querySelectorAll('html, body, main, .chat-scroll, .chat-flow, .chat-task, #talks')) {
+            if (element.scrollWidth > element.clientWidth + 1) problems.push(element.className || element.tagName);
+        }
+        for (const element of document.querySelectorAll('button, summary, #desktop, .chat-settings')) {
+            const r = element.getBoundingClientRect();
+            if (r.width && r.height && (r.height < 44 || r.width < 44)) problems.push(element.outerHTML.slice(0, 70));
+        }
+        return problems;
+    });
+    assert.deepEqual(errors, []);
+}
+
+async function conversation(page, api, base, label) {
+    const input = page.locator('.chat-input');
+    const shot = async name => {
+        await fit(page);
+        if (page.context().browser().browserType().name() === 'chromium') {
+            await page.screenshot({ path: path.join(shots, label + '-' + name + '.png'), animations: 'disabled', scale: 'css' });
+        }
+    };
+    await page.goto(base + '/ai');
+    await visible(page, '.chat-examples');
+    await hasText(page, '#talks', first);
+    assert.equal(await page.locator('.chat-examples button').count(), 3);
+    assert.equal(await page.locator('video, iframe').count(), 0);
+    assert.equal(await page.getByRole('heading', { level: 1 }).count(), 1);
+    await shot('empty');
+    await choose(page, 0);
+    await hasText(page, '.chat-answer', 'G102');
+    await input.fill(second);
+    await input.press('Enter');
+    await visible(page, '[data-state=running]');
+    assert.deepEqual(api.messages[0], { id: 'agent-1', type: 'start', conversation: 3, text: second });
+    api.update({ picture: 1 });
+    await picture(page);
+    assert.equal(await page.locator('#desktop').getAttribute('href'), '/?app=form');
+    assert.equal(await page.locator('details[open]').count(), 0);
+    await shot('running');
+    const live = await page.locator('[aria-live=polite]').textContent();
+    api.update({ activity: { kind: 'model' }, steps: [...steps, { number: 4, kind: 'look', text: 'look', result: 'ok' }] });
+    await hasText(page, '.chat-activity', '正在等待模型');
+    assert.equal(await page.locator('[aria-live=polite]').textContent(), live);
+    assert.equal(api.count(), 1);
+    await page.locator('.chat-shot').click();
+    await visible(page, 'dialog[open]');
+    await page.keyboard.press('Escape');
+    await page.locator('dialog').waitFor({ state: 'hidden' });
+    assert.equal(api.count(), 1);
+    await page.locator('.chat-pause:visible').click();
+    await hasText(page, '.chat-activity', '已手动暂停');
+    await page.locator('.chat-pause:visible').click();
+    await hasText(page, '.chat-activity', '正在等待模型');
+    api.update({ reason: 'question', state: 'paused', question });
+    await hasText(page, '.chat-question', question);
+    assert.match(await input.getAttribute('placeholder'), /回答/);
+    await shot('question');
+    await input.fill('产品部');
+    await input.press('Enter');
+    await hasText(page, '.chat-additions', '产品部');
+    assert.equal(api.messages.at(-1).type, 'say');
+    api.update({ state: 'done', summary, ended_at: time(4) + 31000, elapsed_running: 31 });
+    await hasText(page, '.chat-answer', summary);
+    await shot('ended');
+    assert.equal(api.count(), 1);
+    await page.locator('.chat-details summary').last().click();
+    await hasText(page, '.chat-details[open]', 'Token');
+    await hasText(page, '.chat-details[open]', '计时');
+    await page.locator('.chat-steps summary').last().click();
+    await hasText(page, '.chat-steps[open]', '切换到 报销单');
+    await page.locator('.chat-again').last().click();
+    assert.equal(await input.inputValue(), second);
+    assert.equal(api.messages.length, 4);
+    await page.reload();
+    await hasText(page, '.chat-answer', summary);
+    await picture(page);
+    assert.equal(await input.inputValue(), '');
+    assert.equal(await page.locator('.chat-task').count(), 2);
+    assert.equal(await page.locator('.chat-shot').count(), 1);
+    await fit(page);
+}
+
+test('AI conversation page', async t => {
+    process.chdir(root);
+    mkdirSync(shots, { recursive: true });
+    const { output } = await build({ logLevel: 'error' });
+    const assets = new Set(output.map(asset => '/' + asset.fileName));
+    const work = mkdtempSync(path.join(tmpdir(), 'ivnc-ai-'));
+    let api;
+    const sockets = new WebSocketServer({ noServer: true });
+    const server = await createServer({
+        configFile: false, root, cacheDir: work, logLevel: 'error', optimizeDeps: { noDiscovery: true, include: [] },
+        server: { host: '127.0.0.1', port: 0, hmr: false },
+        plugins: [{ name: 'ai-page-fixture', configureServer(server) {
+            server.middlewares.use((req, res, next) => {
+                const pathname = new URL(req.url, 'http://localhost').pathname;
+                if (pathname.startsWith('/api/') || pathname === '/auth/session') return api.api(req, res);
+                if (pathname === '/' || pathname.startsWith('/app-view/')) {
+                    res.setHeader('content-type', 'text/html; charset=utf-8');
+                    return res.end(pathname === '/' ? fixture : '<!doctype html>');
+                }
+                const file = ({ '/ai': '/ai.html', '/console': '/console.html', '/auth/login': '/login.html' })[pathname] || pathname;
+                if (!assets.has(file)) return next();
+                const mime = { '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript' }[path.extname(file)];
+                res.setHeader('content-type', (mime || 'application/octet-stream') + '; charset=utf-8');
+                res.end(readFileSync(path.join(root, 'dist', file)));
+            });
+        } }],
+    });
+    try {
+        await server.listen();
+        const base = 'http://127.0.0.1:' + server.httpServer.address().port;
+        server.httpServer.on('upgrade', (request, socket, head) => {
+            if (request.url === '/api/agent/ws') sockets.handleUpgrade(request, socket, head, ws => api.connect(ws));
+        });
+        for (const name of (process.env.BROWSERS || 'chromium,webkit').split(',')) await t.test(name, async t => {
+            const browser = await engines[name].launch({ headless: true, ...(name === 'chromium' && process.env.CHROME_BIN ? { executablePath: process.env.CHROME_BIN } : {}) });
+            try {
+                const jpeg = await samplePicture(browser);
+                async function run(label, viewport, colorScheme, scenario, locale = 'zh-CN') {
+                    await t.test(label, async () => {
+                        api = agent(jpeg);
+                        const context = await browser.newContext({ viewport, hasTouch: viewport === phone, isMobile: viewport === phone,
+                            locale, colorScheme, reducedMotion: 'reduce', timezoneId: 'Asia/Shanghai' });
+                        const errors = [], requests = new Set();
+                        context.on('page', page => {
+                            page.setDefaultTimeout(5000);
+                            page.on('pageerror', error => errors.push(error.message));
+                            page.on('websocket', socket => { if (new URL(page.url()).pathname === '/ai' && !socket.url().endsWith('/api/agent/ws')) errors.push(socket.url()); });
+                        });
+                        context.on('request', request => requests.add(new URL(request.url()).pathname));
+                        await context.addInitScript(() => {
+                            window.RTCPeerConnection = class { constructor() { throw Error('Unexpected video connection'); } };
+                        });
+                        const page = await context.newPage();
+                        try {
+                            await scenario(page, api, base, label);
+                            if (scenario === conversation) {
+                                const files = [...requests].filter(url => /\.(js|css)$/.test(url)).sort();
+                                const sizes = { 'ai.html': readFileSync('dist/ai.html').length };
+                                for (const file of files) {
+                                    assert(assets.has(file));
+                                    const bytes = readFileSync(path.join(root, 'dist', file));
+                                    assert.doesNotMatch(bytes.toString(), /RTCPeerConnection|RTCSessionDescription|\/webrtc|ivnc-core/);
+                                    sizes[file] = bytes.length;
+                                }
+                                if (label === 'desktop-light') t.diagnostic(JSON.stringify(sizes));
+                                assert(![...requests].some(url => /video|webrtc|signaling|ws-config/.test(url)));
+                            }
+                            assert.deepEqual(errors, []);
+                        } catch (error) {
+                            if (errors.length) t.diagnostic(errors.join('\n'));
+                            throw error;
+                        } finally { await context.close(); }
+                    });
+                }
+                for (const [device, viewport] of Object.entries({ desktop, phone })) {
+                    for (const color of ['light', 'dark']) {
+                        const label = device + '-' + color;
+                        await run(label, viewport, color, conversation);
+                        await run(label + ' messages, unsafe text, long answer and IME', viewport, color, textAndInput);
+                        await run(label + ' 200 conversations, two pages, drafts and recovery', viewport, color, historyAndConnections);
+                        await run(label + ' picture rate and keyboard', viewport, color, pictureAndViewport);
+                        await run(label + ' login, settings, panel, reuse and desktop links', viewport, color, entryPoints, 'en-US');
+                    }
+                }
+            } finally { await browser.close(); }
+        });
+    } finally {
+        await server.close();
+        sockets.close();
+        rmSync(work, { recursive: true, force: true });
+    }
+});
+
+async function textAndInput(page, api, base) {
+    await page.addInitScript(() => {
+        Object.defineProperty(navigator, 'clipboard', { value: { writeText: async text => { window.copied = text; } } });
+    });
+    await page.goto(base + '/ai');
+    const input = page.locator('.chat-input');
+    await ready(page);
+    const hostile = '<img src=x onerror=alert(1)> & <script>bad()</script>';
+    await input.fill(hostile);
+    await input.press('Shift+Enter');
+    await input.pressSequentially('next');
+    const request = hostile + '\nnext';
+    assert.equal(await input.inputValue(), request);
+    await input.dispatchEvent('compositionstart');
+    await input.evaluate(el => el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: true })));
+    await input.dispatchEvent('compositionend');
+    assert.equal(api.messages.length, 0);
+    api.fail();
+    await input.press('Enter');
+    await visible(page, '.chat-error');
+    assert.equal(await input.inputValue(), request);
+    await input.press('Enter');
+    await page.waitForURL('**/ai#4');
+    await hasText(page, '.chat-said', request);
+    assert.equal('target' in api.messages.at(-1), false);
+    assert.equal('conversation' in api.messages.at(-1), false);
+    const correction = '补充 ' + hostile;
+    await input.fill(correction);
+    api.fail();
+    await input.press('Enter');
+    await visible(page, '.chat-error');
+    assert.equal(await input.inputValue(), correction);
+    await input.press('Enter');
+    await hasText(page, '.chat-additions', correction);
+    assert.equal(api.messages.at(-1).type, 'say');
+    api.update({ state: 'paused', reason: 'error', detail: hostile, target: { app: 'editor/1', name: hostile },
+        steps: [{ number: 1, kind: 'click', text: 'click 1 2 "' + hostile + '"', result: { rejected: hostile } }] });
+    await hasText(page, '.chat-activity', hostile);
+    assert.equal(await page.locator('#desktop').getAttribute('href'), '/?app=editor%2F1');
+    await page.locator('.chat-steps summary').click();
+    await hasText(page, '.chat-steps', hostile);
+    await page.locator('.chat-steps summary').click();
+    const long = hostile + '\nhttp://example.org/x?q=1&x=2 https://example.org/。javascript:alert(2) file:///etc/a\n'
+        + '第二行文字。\n'.repeat(190) + 'a'.repeat(1800) + '最后一行';
+    api.update({ state: 'done', summary: long, reason: null, ended_at: time(4) + 50000 });
+    await hasText(page, '.chat-answer', '最后一行');
+    assert.equal(await page.locator('.chat-text').textContent(), long);
+    assert.equal(await page.locator('main img[src=x], nav img, main script, nav script').count(), 0);
+    const links = await page.locator('.chat-answer a').evaluateAll(links => links.map(a => [a.href, a.target, a.rel]));
+    assert.deepEqual(links, ['http://example.org/x?q=1&x=2', 'https://example.org/'].map(href => [href, '_blank', 'noopener noreferrer']));
+    assert.equal(await page.locator('.chat-text').evaluate(el => getComputedStyle(el).whiteSpace), 'pre-wrap');
+    await page.locator('.chat-copy').click();
+    assert.equal(await page.evaluate(() => window.copied), long);
+    await fit(page);
+}
+
+async function historyAndConnections(page, api, base) {
+    api.many();
+    await page.goto(base + '/ai#9999');
+    await hasText(page, '#notice', '不存在');
+    assert.equal(page.url(), base + '/ai');
+    await ready(page);
+    await menu(page);
+    await visible(page, '#talks li:nth-child(200)');
+    assert.equal(await page.locator('#talks li b').first().textContent(), '对话 200');
+    assert.equal(await page.locator('#talks li b').last().textContent(), '对话 1');
+    assert.match(await page.locator('#talks li small').last().textContent(), /已完成.*\d+:\d+/);
+    await fit(page);
+    if (await page.locator('#close-list').isVisible()) {
+        assert.equal(await page.evaluate(() => document.activeElement.id), 'close-list');
+        await page.keyboard.press('Escape');
+        assert.equal(await page.evaluate(() => document.activeElement.id), 'open-list');
+        await menu(page);
+    }
+    await page.locator('#talks li b').last().click();
+    await page.waitForURL('**/ai#1');
+    const input = page.locator('.chat-input');
+    await input.fill('第一份草稿');
+    await choose(page, 0);
+    await input.fill('第二份草稿');
+    await page.goBack();
+    await page.waitForURL('**/ai#1');
+    assert.equal(await input.inputValue(), '第一份草稿');
+    await page.goForward();
+    assert.equal(await input.inputValue(), '第二份草稿');
+    await page.reload();
+    await ready(page);
+    assert.equal(await input.inputValue(), '');
+    await input.fill('接着做');
+    await input.press('Enter');
+    await visible(page, '[data-state=running]');
+    const peer = await page.context().newPage();
+    await peer.goto(base + '/ai#1');
+    await hasText(peer, '.chat-blocked', '另一个对话');
+    assert(!await peer.locator('.chat-input').isVisible());
+    await peer.locator('.chat-view').click();
+    await peer.waitForURL('**/ai#200');
+    await hasText(peer, '.chat-said', '接着做');
+    await peer.locator('.chat-pause:visible').click();
+    await hasText(page, '.chat-activity', '手动暂停');
+    await input.fill('断线前的草稿');
+    api.disconnect();
+    await visible(page, '.chat-notice');
+    assert.equal(await input.inputValue(), '断线前的草稿');
+    assert(await page.locator('.chat-send').isDisabled());
+    assert(await page.locator('.chat-task[data-state=paused]').isVisible());
+    api.update({ state: 'done', reason: null, summary, ended_at: time(201) + 35000 });
+    api.reconnect();
+    for (const p of [page, peer]) {
+        await hasText(p, '.chat-answer', summary);
+        await p.locator('.chat-notice').waitFor({ state: 'hidden' });
+    }
+    assert.equal(await input.inputValue(), '断线前的草稿');
+    await menu(page);
+    await page.locator('#new-talk').click();
+    const example = page.locator('.chat-examples button').first();
+    const text = await example.textContent();
+    await example.click();
+    await page.waitForURL('**/ai#202');
+    assert.equal(api.messages.at(-1).text, text);
+    await visible(peer, '.chat-blocked');
+    await peer.locator('.chat-blocked .chat-stop').click();
+    await visible(page, '[data-state=stopped]');
+    await ready(peer);
+    await menu(page);
+    await hasText(page, '#talks li:first-child', text);
+    const del = page.locator('#talks .ai-delete').nth(1);
+    page.once('dialog', dialog => dialog.dismiss());
+    await del.click();
+    assert.deepEqual(api.deleted, []);
+    page.once('dialog', dialog => dialog.accept());
+    await del.click();
+    await hasText(peer, '#notice', '已删除');
+    assert.deepEqual(api.deleted, [200]);
+    assert.equal(peer.url(), base + '/ai');
+    assert.equal(await peer.locator('.chat-task').count(), 0);
+    await fit(page);
+}
+
+async function pictureAndViewport(page, api, base) {
+    await page.clock.install({ time: new Date('2026-12-27T00:00:00Z') });
+    await page.clock.pauseAt(new Date('2026-12-27T00:01:00Z'));
+    await page.goto(base + '/ai');
+    await ready(page);
+    await page.locator('.chat-examples button').nth(1).click();
+    await visible(page, '[data-state=running]');
+    api.update({ picture: 7, activity: { kind: 'fetch' } });
+    await hasText(page, '.chat-activity', '读取画面');
+    await page.clock.runFor(5);
+    await picture(page);
+    assert.equal(api.count(), 1);
+    api.update({ picture: 8 });
+    api.update({ picture: 9, activity: { kind: 'wait' } });
+    await hasText(page, '.chat-activity', '正在等待');
+    await page.clock.fastForward(950);
+    assert.equal(api.count(), 1);
+    const next = page.waitForResponse('**/api/agent/picture');
+    await page.clock.fastForward(100);
+    await next;
+    assert.equal(api.count(), 2);
+    api.update({ picture: 9, activity: { kind: 'model' } });
+    await hasText(page, '.chat-activity', '等待模型');
+    await page.clock.fastForward(3000);
+    assert.equal(api.count(), 2);
+    assert.equal(await page.locator('.chat-state').evaluate(el => getComputedStyle(el, '::before').animationName), 'none');
+    const pause = await page.locator('.chat-task .chat-pause').boundingBox();
+    const shot = await page.locator('.chat-shot').boundingBox();
+    if (page.viewportSize().width === 390) assert(pause.y + pause.height <= shot.y);
+    await page.locator('.chat-input').focus();
+    await page.evaluate(() => {
+        Object.defineProperties(visualViewport, { height: { value: 320 }, offsetTop: { value: 48 } });
+        visualViewport.dispatchEvent(new Event('resize'));
+    });
+    await page.clock.runFor(100);
+    const input = await page.locator('.chat-input').boundingBox();
+    assert(input.y >= 48 && input.y + input.height <= 368);
+    api.update({ steps: Array.from({ length: 50 }, (_, i) => ({ ...steps[1], number: i + 1 })) });
+    await hasText(page, '.chat-time', '50 步');
+    await page.locator('.chat-steps summary').evaluate(el => el.click());
+    await visible(page, '.chat-steps li:nth-child(50)');
+    await page.locator('.chat-scroll').evaluate(el => { el.scrollTop = el.scrollHeight; });
+    await page.clock.runFor(100);
+    await visible(page, '.chat-shortcuts');
+    await page.locator('.chat-shortcuts .chat-stop').evaluate(el => el.click());
+    await visible(page, '[data-state=stopped]');
+    await page.locator('.chat-input').fill('再来一次');
+    await page.locator('.chat-input').press('Enter');
+    await visible(page, '[data-state=running]');
+    assert.equal(await page.locator('.chat-shot').count(), 0);
+    await fit(page);
+}
+
+async function entryPoints(page, api, base) {
+    api.config(false);
+    await page.goto(base + '/auth/login?next=%2Fai#3');
+    await page.waitForURL('**/ai#3');
+    await visible(page, '.chat-settings');
+    assert(!await page.locator('.chat-input').isVisible());
+    assert.equal(await page.locator('.chat-settings').getAttribute('href'), '/console#agent');
+    await page.goto(base + '/console#agent');
+    await visible(page, '#section-agent.active');
+    const popup = page.context().waitForEvent('page');
+    await page.locator('#nav-ai').click();
+    const chat = await popup;
+    await chat.waitForURL('**/ai');
+    await visible(chat, '.chat-settings');
+    api.config(true);
+    await ready(chat);
+    assert.equal(await chat.locator('h1').textContent(), 'New conversation');
+    await chat.keyboard.press('Tab');
+    assert.equal(await chat.evaluate(() => document.activeElement.id), 'skip');
+    assert.notEqual(await chat.locator('#skip').evaluate(el => getComputedStyle(el).outlineStyle), 'none');
+    await chat.keyboard.press('Enter');
+    assert.equal(await chat.evaluate(() => document.activeElement.id), 'title');
+    await chat.locator('.chat-examples button').last().click();
+    await chat.waitForURL('**/ai#4');
+    await chat.close();
+    for (const id of ['old', 'unknown', 'form']) {
+        await page.goto(base + '/?app=' + id);
+        await page.waitForFunction(() => window.client?.state().task);
+        assert.equal(await page.evaluate(() => streams.activeId()), id === 'form' ? 'form' : null);
+    }
+    await page.evaluate(() => {
+        chat.destroy();
+        window.chat = mount();
+        chat.select(4);
+    });
+    await visible(page, '#host .chat-task[data-state=running]');
+    await page.evaluate(() => chat.destroy());
+    assert.equal(await page.locator('#host .agent-chat').count(), 0);
+    await page.locator('#agent-toggle').click();
+    const [linked] = await Promise.all([
+        page.context().waitForEvent('page', { timeout: 5000 }),
+        page.getByRole('button', { name: 'Open as page' }).click(),
+    ]);
+    await linked.waitForURL('**/ai#4');
+    await visible(linked, '.chat-task[data-state=running]');
+    await fit(linked);
+}

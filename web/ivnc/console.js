@@ -59,6 +59,7 @@ const I18N = {
         navApps: 'Apps',
         navSettings: 'Connection',
         navAgent: 'AI operation',
+        navAi: 'AI chat',
         sectionAgentDesc: 'Let a model operate an application by looking at its picture.',
         navAdvanced: 'Advanced',
         sectionAdvancedDesc: 'Manage passwordless sign-in by client IP.',
@@ -299,6 +300,7 @@ const I18N = {
         navApps: '应用',
         navSettings: '连接质量',
         navAgent: 'AI 操作',
+        navAi: 'AI 对话',
         sectionAgentDesc: '让模型看着画面操作应用。',
         navAdvanced: '高级',
         sectionAdvancedDesc: '按客户端来源 IP 配置免密登录。',
@@ -598,6 +600,7 @@ function applyTranslations() {
     setText('nav-apps', 'navApps');
     setText('nav-settings', 'navSettings');
     setText('nav-agent', 'navAgent');
+    setText('nav-ai', 'navAi');
     setText('nav-advanced', 'navAdvanced');
     setText('overview-meta-auto', 'metaAutoRefresh');
 
@@ -2400,7 +2403,8 @@ document.addEventListener('DOMContentLoaded', () => {
     launchModeControl = enhanceSelect(document.getElementById('f-desktop-compat'), document.getElementById('label-desktop-compat'));
     sandboxControl = enhanceSelect(document.getElementById('f-desktop-sandbox'), document.getElementById('label-desktop-sandbox'));
     document.getElementById('nav-overview').setAttribute('aria-current', 'page');
-    document.querySelectorAll('.nav-item').forEach(btn => {
+    document.getElementById('nav-ai').onclick = () => window.open('/ai', '_blank', 'noopener,noreferrer');
+    document.querySelectorAll('.nav-item[data-section]').forEach(btn => {
         btn.addEventListener('click', () => switchSection(btn.dataset.section));
     });
     document.getElementById('add-app-btn').addEventListener('click', showAdd);
@@ -2474,7 +2478,11 @@ document.addEventListener('DOMContentLoaded', () => {
     window.__ivncOpenToolbarAppAction = openToolbarAppAction;
     window.__ivncOpenSettingsSection = switchSection;
     // The tab exists only while AI operation is enabled on the server.
-    agentSettings.load().then(available => { document.getElementById('nav-agent').hidden = !available; });
+    agentSettings.load().then(available => {
+        document.getElementById('nav-agent').hidden = !available;
+        document.getElementById('nav-ai').hidden = !available;
+        if (available && location.hash === '#agent') switchSection('agent');
+    });
     window.addEventListener('ivnc-console-show', () => loadSection());
     loadSection();
     setInterval(() => {

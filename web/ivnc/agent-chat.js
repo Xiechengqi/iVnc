@@ -1,0 +1,557 @@
+import './agent-chat.css';
+import { getLang, onLangChange } from './lib/i18n.js?v=1';
+import {
+    tr, live, ended, durationText, activityText, pauseText, errorText, commandText,
+    resultText, resultBad, timingText, fmtNumber,
+} from './agent-text.js';
+
+const strings = {
+    zh: {
+        messages: '对话消息', message: '消息', prompt: '要我在桌面上做什么？', input: '要我做什么？',
+        follow: '接着说…', add: '补充或更正，下一步开始生效', answer: '输入回答，任务会继续',
+        other: '另一个对话的任务还没结束。', settings: '在设置中配置模型', retry: '再做一次',
+        examples: ['看看有哪些应用可以使用', '总结当前打开的页面', '找出画面中的日期和金额'],
+        copy: '复制', copied: '已复制', copyFailed: '复制失败，请选中文字复制。',
+        running: '进行中', paused: '已暂停', done: '已完成', stopped: '已停止', question: '等你回答',
+        working: name => name ? `正在操作 ${name}` : '正在操作', ask: '需要你回答', respond: '回答',
+        details: '详情', picture: '放大画面', screen: '模型上次看到的画面', user: '你',
+        failed: '无法加载对话。', elapsed: time => '已用 ' + time,
+    },
+    en: {
+        messages: 'Messages', message: 'Message', prompt: 'What should I do on the desktop?', input: 'What should I do?',
+        follow: 'Continue the conversation…', add: 'Add instructions or a correction for the next step', answer: 'Answer to continue the task',
+        other: 'A task in another conversation is still active.', settings: 'Configure a model in settings', retry: 'Do it again',
+        examples: ['Show me which applications are available', 'Summarize the open page', 'Find dates and amounts on the screen'],
+        copy: 'Copy', copied: 'Copied', copyFailed: 'Could not copy. Select the text to copy it.',
+        running: 'Running', paused: 'Paused', done: 'Done', stopped: 'Stopped', question: 'Waiting for you',
+        working: name => name ? `Working in ${name}` : 'Working', ask: 'Your answer is needed', respond: 'Answer',
+        details: 'Details', picture: 'Enlarge picture', screen: 'Last picture seen by the model', user: 'You',
+        failed: 'Could not load conversation.', elapsed: time => time + ' elapsed',
+    },
+};
+const t = () => strings[getLang()];
+const asking = task => task?.state === 'paused' && (task.reason === 'question' || !!task.question);
+export const stateText = task => t()[asking(task) ? 'question' : task.state];
+
+function node(tag, className, text) {
+    const element = document.createElement(tag);
+    element.className = className;
+    if (text) element.textContent = text;
+    return element;
+}
+
+function button(className, label, action) {
+    const element = node('button', className, label);
+    element.type = 'button';
+    element.onclick = action;
+    return element;
+}
+
+function message(className, text) {
+    const body = node('div', className);
+    let offset = 0;
+    for (const match of text.matchAll(/\bhttps?:\/\/[^\s<>"'，。！？、（）【】]+/gi)) {
+        const address = match[0].replace(/[.,!?;:）)\]]+$/, '');
+        let url;
+        try { url = new URL(address); } catch { continue; }
+        const link = node('a', '', address);
+        link.href = url.href;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        body.append(text.slice(offset, match.index), link);
+        offset = match.index + address.length;
+    }
+    body.append(text.slice(offset));
+    return body;
+}
+
+function renderSteps(list, task) {
+    list.replaceChildren();
+    if (!task.steps?.length) return list.append(tr('noSteps'));
+    for (const step of task.steps) {
+        const row = node('li', '', commandText(step.kind, step.text));
+        row.value = step.number;
+        row.append(node('span', resultBad(step.result) ? 'chat-bad' : '', ' · ' + resultText(step.result)));
+        list.append(row);
+    }
+}
+
+function metrics(task) {
+    const { input, cached_input, output } = task.usage || {};
+    const tokens = [input, cached_input, output].some(Number.isFinite)
+        ? tr('tokens')(fmtNumber(input), fmtNumber(cached_input), fmtNumber(output)) : '';
+    const timing = timingText(task.last_round);
+    return [tokens, timing && tr('pair')(tr('timingTitle'), timing)].filter(Boolean).join('\n');
+}
+
+function createPicture(root) {
+    const dialog = node('dialog', 'chat-zoom');
+    const full = node('img', ''), thumbnail = node('img', '');
+    const close = button('chat-close', '×', () => dialog.close());
+    const shot = button('chat-shot', '', () => dialog.showModal());
+    shot.append(thumbnail);
+    shot.hidden = true;
+    dialog.append(close, full);
+    dialog.onclick = event => { if (event.target === dialog) dialog.close(); };
+    root.append(dialog);
+    let id, wanted, loaded, timer, url, request;
+    let last = -Infinity;
+
+    function clear() {
+        clearTimeout(timer);
+        timer = null;
+        request?.abort();
+        request = null;
+        dialog.close();
+        shot.hidden = true;
+        shot.remove();
+        thumbnail.removeAttribute('src');
+        full.removeAttribute('src');
+        if (url) URL.revokeObjectURL(url);
+        url = loaded = wanted = null;
+    }
+
+    function schedule() {
+        if (timer || request || !shot.isConnected || !wanted || loaded === wanted) return;
+        timer = setTimeout(load, Math.ceil(Math.max(0, last + 1000 - performance.now())));
+    }
+
+    async function load() {
+        timer = null;
+        last = performance.now();
+        const number = wanted;
+        const { signal } = request = new AbortController();
+        try {
+            const response = await fetch('/api/agent/picture', { cache: 'no-store', signal });
+            if (!response.ok) return;
+            const blob = await response.blob();
+            if (signal.aborted) return;
+            if (url) URL.revokeObjectURL(url);
+            url = URL.createObjectURL(blob);
+            thumbnail.src = full.src = url;
+            shot.hidden = false;
+        } catch {
+            // A lost connection will be reconciled by the next snapshot.
+        } finally {
+            if (!signal.aborted) {
+                request = null;
+                loaded = number;
+                schedule();
+            }
+        }
+    }
+
+    return {
+        show(task, card) {
+            if (task?.id !== id || !task?.picture) {
+                clear();
+                id = task?.id;
+            }
+            if (!card || !task?.picture) {
+                dialog.close();
+                shot.remove();
+                return;
+            }
+            shot.setAttribute('aria-label', t().picture);
+            dialog.setAttribute('aria-label', t().screen);
+            close.setAttribute('aria-label', tr('close'));
+            thumbnail.alt = full.alt = t().screen;
+            if (shot.parentElement !== card) card.append(shot);
+            wanted = task.picture;
+            schedule();
+        },
+        destroy: clear,
+    };
+}
+
+export function createAgentChat(host, { client, onSelect, onMissing, onTarget = () => {}, getTarget } = {}) {
+    const root = node('div', 'agent-chat allow-native-input');
+    const scroll = node('div', 'chat-scroll'), flow = node('div', 'chat-flow');
+    scroll.setAttribute('role', 'region');
+    scroll.tabIndex = 0;
+    scroll.append(flow);
+    const form = node('form', 'chat-compose');
+    const status = node('div', 'chat-notice'), error = node('div', 'chat-error');
+    status.setAttribute('role', 'status');
+    error.setAttribute('role', 'alert');
+    const liveRegion = node('div', 'chat-live');
+    liveRegion.setAttribute('aria-live', 'polite');
+    liveRegion.setAttribute('aria-atomic', 'true');
+    const settings = node('a', 'chat-settings');
+    settings.href = '/console#agent';
+    settings.target = '_blank';
+    settings.rel = 'noopener noreferrer';
+    const box = node('div', 'chat-box'), input = node('textarea', 'chat-input');
+    input.autocomplete = 'off';
+    input.rows = 1;
+    const send = node('button', 'chat-send');
+    send.type = 'submit';
+    box.append(input, send);
+    const blocked = node('div', 'chat-blocked');
+    const other = node('span', '');
+    const view = button('chat-view', '', () => onSelect(current.conversation));
+    const halt = button('chat-stop', '', () => control('stop'));
+    blocked.append(other, view, halt);
+    form.append(error, blocked, settings, box);
+    const shortcuts = node('div', 'chat-shortcuts');
+    shortcuts.hidden = true;
+    root.append(status, shortcuts, scroll, form, liveRegion);
+    host.append(root);
+    const picture = createPicture(root);
+    const drafts = new Map(), cards = new Map();
+    let selected, tasks = [], current, received, connected = false, configured = false;
+    let sending = false, composing = false, destroyed = false, ready = false;
+    let loading, copyTimer, copied, announced = '', examples, sticky = true;
+    const own = () => live(current) && current.conversation === selected;
+    const busy = () => live(current) && current.conversation !== selected;
+
+    function resize() {
+        input.style.height = 'auto';
+        input.style.height = input.scrollHeight + 'px';
+    }
+
+    function fill(text) {
+        input.value = text;
+        resize();
+        input.focus();
+    }
+
+    async function control(action) {
+        error.textContent = '';
+        try { await client[action](); }
+        catch (e) { error.textContent = errorText(e); }
+    }
+
+    function pauseOrResume() {
+        if (asking(current)) input.focus();
+        else control(current.state === 'paused' ? 'resume' : 'pause');
+    }
+
+    const quickPause = button('chat-pause', '', pauseOrResume);
+    const quickStop = button('chat-stop', '', () => control('stop'));
+    shortcuts.append(quickPause, quickStop);
+    let observed;
+    const controls = new IntersectionObserver(entries => {
+        for (const entry of entries) {
+            if (entry.target === observed) shortcuts.hidden = entry.intersectionRatio >= .95;
+        }
+    }, { root: scroll, threshold: .95 });
+
+    function watchControls(card) {
+        if (observed !== card?.actions) {
+            controls.disconnect();
+            shortcuts.hidden = true;
+            observed = card?.actions;
+            if (observed) controls.observe(observed);
+        }
+        if (card) {
+            quickPause.textContent = card.pause.textContent;
+            quickStop.textContent = tr('stop');
+            quickPause.disabled = quickStop.disabled = !connected;
+        }
+    }
+
+    async function submit() {
+        const draft = input.value;
+        const text = draft.trim();
+        if (!text || !connected || sending || !configured || busy() || composing) return;
+        const id = selected, adding = own();
+        sending = true;
+        error.textContent = '';
+        renderInput();
+        try {
+            const reply = adding ? await client.say(text) : await client.start(text, getTarget?.(), id ?? undefined);
+            if (destroyed) return;
+            if (selected !== id) {
+                if (drafts.get(id) === draft) drafts.delete(id);
+                return;
+            }
+            if (input.value === draft) input.value = '';
+            sticky = true;
+            if (!adding && !id) onSelect(reply.conversation);
+            resize();
+        } catch (e) {
+            if (selected === id) error.textContent = errorText(e);
+        } finally {
+            sending = false;
+            if (!destroyed) renderInput();
+        }
+    }
+
+    form.onsubmit = event => { event.preventDefault(); submit(); };
+    input.oncompositionstart = () => { composing = true; };
+    input.oncompositionend = () => { composing = false; };
+    input.onkeydown = event => {
+        if (event.key === 'Enter' && !event.shiftKey && !composing && !event.isComposing && event.keyCode !== 229) {
+            event.preventDefault();
+            if (!event.repeat) submit();
+        }
+    };
+    input.oninput = resize;
+
+    function renderInput() {
+        const wasHidden = box.hidden;
+        box.hidden = !configured || busy();
+        if (wasHidden && !box.hidden) resize();
+        settings.hidden = !ready || configured;
+        blocked.hidden = !busy();
+        halt.disabled = send.disabled = !connected || sending;
+        input.placeholder = own() ? (asking(current) ? t().answer : t().add) : selected ? t().follow : t().input;
+        send.textContent = tr(sending ? 'sending' : 'send');
+        if (examples) {
+            examples.hidden = !configured || busy();
+            for (const item of examples.querySelectorAll('button')) item.disabled = send.disabled;
+        }
+    }
+
+    async function copy(text, button) {
+        try {
+            if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(text);
+            else {
+                const source = node('textarea', 'chat-live');
+                source.value = text;
+                root.append(source);
+                source.select();
+                const ok = document.execCommand('copy');
+                source.remove();
+                if (!ok) throw Error();
+                button.focus();
+            }
+            if (destroyed) return;
+            if (copied) copied.textContent = t().copy;
+            copied = button;
+            button.textContent = t().copied;
+            clearTimeout(copyTimer);
+            copyTimer = setTimeout(() => { button.textContent = t().copy; }, 1800);
+        } catch {
+            error.textContent = t().copyFailed;
+        }
+    }
+
+    function makeCard(task) {
+        const article = node('article', 'chat-task');
+        const request = message('chat-said', task.request);
+        request.setAttribute('aria-label', t().user);
+        const additions = node('div', 'chat-additions');
+        const answer = node('div', 'chat-answer');
+        const body = node('section', 'chat-card');
+        const info = node('div', 'chat-info'), heading = node('h2', 'chat-state');
+        const activity = node('div', 'chat-activity'), time = node('div', 'chat-time');
+        const actions = node('div', 'chat-actions');
+        const pause = button('chat-pause', '', pauseOrResume);
+        const stop = button('chat-stop', tr('stop'), () => control('stop'));
+        const again = button('chat-again', t().retry, () => fill(task.request));
+        const copyAnswer = button('chat-copy', t().copy, () => copy(card.task.summary, copyAnswer));
+        actions.append(pause, stop, copyAnswer, again);
+        info.append(heading, activity, time, actions);
+        body.append(info);
+        const meta = node('div', 'chat-meta');
+        const steps = node('details', 'chat-steps'), list = node('ol', '');
+        steps.append(node('summary', '', tr('stepsTitle')), list);
+        const details = node('details', 'chat-details'), stats = node('div', '');
+        details.append(node('summary', '', t().details), stats);
+        meta.append(steps, details);
+        article.append(request, additions, answer, body, meta);
+        flow.append(article);
+        const card = { article, body, time, actions, pause, stop, task: null };
+        steps.ontoggle = () => { if (steps.open) renderSteps(list, card.task); };
+        card.update = next => {
+            const previous = card.task;
+            card.task = next;
+            const done = ended(next), question = asking(next);
+            article.dataset.state = next.state;
+            if (next.corrections?.length !== previous?.corrections?.length) {
+                additions.replaceChildren(...(next.corrections || []).map(text => message('chat-said', text)));
+            }
+            if (!previous || previous.state !== next.state || previous.summary !== next.summary || previous.question !== next.question) {
+                answer.replaceChildren();
+                if (question) answer.append(node('strong', '', t().ask), message('chat-text', next.question || ''));
+                else if (done && next.summary) answer.append(message('chat-text', next.summary));
+                answer.classList.toggle('chat-question', !!question);
+            }
+            heading.textContent = next.state === 'running' ? t().working(next.target?.name) : stateText(next);
+            activity.textContent = done || question ? '' : next.state === 'paused' ? pauseText(next) : activityText(next.activity);
+            pause.hidden = stop.hidden = done;
+            pause.textContent = question ? t().respond : tr(next.state === 'paused' ? 'resume' : 'pause');
+            pause.disabled = stop.disabled = !connected;
+            copyAnswer.hidden = !done || !next.summary;
+            again.hidden = !done;
+            const count = next.step_count ?? next.steps?.at(-1)?.number ?? 0;
+            card.count = tr('stepCount')(count);
+            stats.textContent = metrics(next);
+            details.hidden = !stats.textContent;
+            if (steps.open && previous?.steps?.at(-1)?.number !== next.steps?.at(-1)?.number) renderSteps(list, next);
+            updateTime(card);
+        };
+        return card;
+    }
+
+    function updateTime(card) {
+        const { task, time, count } = card;
+        const delta = connected && task === current && task.state === 'running' ? (performance.now() - received) / 1000 : 0;
+        const duration = durationText((task.elapsed_running || 0) + delta);
+        time.textContent = [count, ended(task) ? duration : t().elapsed(duration), ended(task) && task.target?.name].filter(Boolean).join(' · ');
+    }
+
+    function announce(task) {
+        if (!task) return;
+        const key = [task.id, task.state, task.reason, task.corrections?.length || 0, task.question, task.summary].join('/');
+        if (announced === key) return;
+        const text = asking(task) ? task.question : ended(task) ? task.summary
+            : task.state === 'paused' ? pauseText(task) : task.corrections?.at(-1) || task.request;
+        liveRegion.textContent = [stateText(task), text].filter(Boolean).join(' · ');
+        announced = key;
+    }
+
+    function render() {
+        if (destroyed) return;
+        const visible = current && current.conversation === selected;
+        const thread = tasks.filter(task => task.id !== current?.id);
+        if (visible) thread.push(current);
+        const ids = new Set(thread.map(task => task.id));
+        for (const [id, card] of cards) {
+            if (!ids.has(id)) {
+                card.article.remove();
+                cards.delete(id);
+            }
+        }
+        if (!selected && !examples) {
+            examples = node('div', 'chat-examples');
+            examples.append(node('h2', '', t().prompt));
+            for (const text of t().examples) {
+                examples.append(button('', text, () => { fill(text); submit(); }));
+            }
+            flow.append(examples);
+        }
+        for (const [index, task] of thread.entries()) {
+            let card = cards.get(task.id);
+            if (!card) {
+                card = makeCard(task);
+                cards.set(task.id, card);
+            }
+            if (flow.children[index] !== card.article) flow.insertBefore(card.article, flow.children[index]);
+            if (card.task !== task) card.update(task);
+            if (live(task)) card.pause.disabled = card.stop.disabled = !connected || !visible;
+        }
+        picture.show(current, visible && cards.get(current.id)?.body);
+        watchControls(own() ? cards.get(current.id) : null);
+        const last = thread.at(-1);
+        onTarget(last?.target);
+        renderInput();
+        announce(busy() ? current : last);
+        if (sticky) scroll.scrollTop = scroll.scrollHeight;
+    }
+
+    async function load() {
+        if (!selected) return;
+        loading?.abort();
+        const { signal } = loading = new AbortController();
+        try {
+            const response = await fetch('/api/agent/conversations/' + selected, { cache: 'no-store', signal });
+            if (signal.aborted) return;
+            if (response.status === 404) return onMissing();
+            if (!response.ok) throw Error();
+            const data = await response.json();
+            if (signal.aborted) return;
+            tasks = data.tasks;
+            render();
+        } catch {
+            if (!signal.aborted) {
+                error.replaceChildren(t().failed, button('', tr('retry'), () => { error.textContent = ''; load(); }));
+            }
+        }
+    }
+
+    function reset() {
+        cards.clear();
+        flow.replaceChildren();
+        examples = null;
+        announced = '';
+        sticky = true;
+        render();
+    }
+
+    function select(id) {
+        if (selected === id) return;
+        if (selected !== undefined) {
+            if (input.value) drafts.set(selected, input.value);
+            else drafts.delete(selected);
+        }
+        loading?.abort();
+        selected = id;
+        tasks = [];
+        error.textContent = '';
+        input.value = drafts.get(id) || '';
+        reset();
+        resize();
+        load();
+    }
+
+    function translate() {
+        scroll.setAttribute('aria-label', t().messages);
+        input.setAttribute('aria-label', t().message);
+        other.textContent = t().other;
+        view.textContent = tr('view');
+        halt.textContent = tr('stop');
+        settings.textContent = t().settings;
+        status.textContent = connected ? '' : tr('connecting');
+        reset();
+    }
+
+    scroll.onscroll = () => { sticky = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 32; };
+    const observer = new ResizeObserver(() => { if (sticky) scroll.scrollTop = scroll.scrollHeight; });
+    observer.observe(flow);
+    observer.observe(scroll);
+    const clock = setInterval(() => {
+        const card = cards.get(current?.id);
+        if (card && current.state === 'running' && connected) updateTime(card);
+    }, 1000);
+
+    const untranslate = onLangChange(translate);
+    const unstate = client.onState(state => {
+        if (!state.connected) {
+            connected = false;
+            status.textContent = tr('connecting');
+            render();
+        }
+    });
+    function receive(message) {
+        if (message.type === 'history') return load();
+        if (!['snapshot', 'task', 'config'].includes(message.type)) return;
+        const state = client.state();
+        if (message.type === 'snapshot') ready = connected = true;
+        const previous = current;
+        configured = state.configured;
+        status.textContent = connected ? '' : tr('connecting');
+        if (message.type !== 'config') {
+            current = state.task && { ...state.task, target: state.target };
+            received = performance.now();
+        }
+        if (previous && previous.id !== current?.id && previous.conversation === selected) {
+            tasks = tasks.filter(task => task.id !== previous.id);
+            if (ended(previous)) tasks.push(previous);
+            load();
+        } else if (message.type === 'snapshot' && previous !== undefined) load();
+        render();
+    }
+    const unmessage = client.onMessage(receive);
+    if (client.state().connected) receive({ type: 'snapshot' });
+    translate();
+    return {
+        select,
+        forget: id => drafts.delete(id),
+        destroy() {
+            destroyed = true;
+            untranslate();
+            unstate();
+            unmessage();
+            loading?.abort();
+            clearInterval(clock);
+            clearTimeout(copyTimer);
+            observer.disconnect();
+            controls.disconnect();
+            picture.destroy();
+            root.remove();
+        },
+    };
+}

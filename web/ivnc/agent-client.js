@@ -132,6 +132,7 @@ export function createAgentClient({
 
     function destroy() {
         destroyed = true;
+        if (typeof window !== 'undefined') window.removeEventListener('ivnc-auth-ended', destroy);
         clearTimeout(reconnectTimer);
         reconnectTimer = null;
         failPending(disconnectedError());

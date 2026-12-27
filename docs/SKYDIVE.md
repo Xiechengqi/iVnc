@@ -106,13 +106,14 @@ Skydive 用 WebRTC，是因为要把用户电脑的画面传到云端。iVnc 的
 | `src/agent/command.rs` | 逐行命令解析、参数校验、坐标换算 |
 | `src/agent/engine/{mod,chat,responses,sse}.rs` | 引擎接口和两种格式的适配 |
 | `src/agent/store.rs` | `agent.db`：配置、任务记录和历史 |
-| `src/agent/api.rs`、`probe.rs` | 配置接口、“测试模型” |
+| `src/agent/api.rs`、`probe.rs` | 配置、对话、任务和画面接口、“测试模型” |
 | `src/agent/port.rs` | `AgentPort` trait：主桌面走进程内，应用走回环 WebSocket |
 | `src/compositor/observer.rs` | 接收画面、计算变化、保存最近几张画面 |
 | `src/compositor/agent_seat.rs` | 租约、动作队列、按下状态、过期检查 |
 | `src/input/human.rs` | 接管标记，以及会话输入发送端的封装 |
 | `src/secrets.rs` | 从 `src/remote/store.rs` 提取的加解密，两处共用 |
 | `web/ivnc/agent-client.js`、`agent-panel.js`、`agent-history.js`、`agent-overlay.js`、`agent-settings.js`、`agent.css` | 连接、面板、AI 光标、设置页 |
+| `web/ivnc/ai.html`、`ai.js`、`ai.css`、`agent-chat.js`、`agent-chat.css`、`agent-text.js` | 对话页、可复用的对话组件、与面板共用的状态和步骤文案 |
 
 需要改动的现有代码：
 
@@ -459,7 +460,9 @@ enum EngineEvent {
 
 | 接口 | 用途 |
 | --- | --- |
+| `GET /ai` | 对话页，登录后返回原对话。关闭 AI 操作或在工作进程中访问时返回 404 |
 | `GET /api/agent/ws` | 任务控制和状态 |
+| `GET /api/agent/picture` | 当前或最近一次任务发给模型的最后一张画面，JPEG，`Cache-Control: no-store`。没有画面时返回 404，访问权限与任务接口相同 |
 | `GET/PUT /api/agent/config` | 配置；返回 `key_set: true`，不返回密钥 |
 | `POST /api/agent/test` | 测试模型 |
 | `GET/DELETE /api/agent/tasks` | 任务列表；清空历史 |
@@ -471,9 +474,11 @@ WebSocket 上行：`start{text,target?,conversation?}`、`say{text}`、`pause`�
 
 `start` 不带 `conversation` 时新建对话，带编号时继续该对话。编号未知或已删除时返回 `conversation_unknown`。指定 `target` 时仍按原规则校验桌面或应用。省略时优先使用上次任务结束时的应用，要求它仍在运行且允许操作。没有合适的应用时，目标为 `{"none":true}`，模型收到空白图和提示，先用 `switch` 切换到运行中的应用，或用 `start` 启动已停止的应用。本次请求已包含应用列表时，提示中还会说明无需再调用 `apps`。
 
-任务列表、详情、`snapshot` 和 `task` 中的任务视图均带 `conversation`，不附前文。对话列表的时间为最后一个任务的结束时间，未结束时用开始时间，单位为 Unix 毫秒。
+任务列表、详情、`snapshot` 和 `task` 中的任务视图均带 `conversation`，不附前文。中途补充和对模型提问的回答按发送顺序放在 `corrections` 中。有画面时才有数字字段 `picture`，每次发给模型新画面时更新。只在内存中共享原 JPEG，开始下一个任务、删除所属对话或重启后清除。对话列表的时间为最后一个任务的结束时间，未结束时用开始时间，单位为 Unix 毫秒。
 
 下行：`snapshot`（连接时的完整状态）、`task`（完整的任务视图：状态、当前动作、步骤、用量、计时，以及操作目标；每秒最多 10 次，最新的一定送达）、`cursor`、`annotate`（一个标注或清除，带任务编号、应用和 0–1 的坐标）、`config`（只说明是否已配置）、`reply`（对应每条上行消息）。`annotate` 与 `cursor` 分开排队，密集的光标消息不会挤掉标注；标注不保存，重新连接后不补发。
+
+`start` 成功的 `reply` 带 `conversation`，即使任务更新先到，发起页也能定位新对话。删除任务或对话后发送 `history`，通知各页重新读取列表和当前对话。
 
 服务端每 10 秒发送一次 ping，30 秒没有收到任何内容即断开。接收和发送互不等待，发送堵住时“停止”仍然有效。握手时校验登录态和 Origin。多个页面看到同一份状态，都能暂停和停止。每个 iVnc 实例同时只有一个任务。
 
@@ -488,6 +493,9 @@ WebSocket 上行：`start{text,target?,conversation?}`、`say{text}`、`pause`�
 
 ### 10.3 界面
 
+- `/ai#<对话编号>` 显示整段对话，`/ai` 打开新对话。控制台的“AI 对话”和桌面面板的“在新页面打开”都可进入。未配置模型时链接到 `/console#agent`。对话页只连接控制通道，不建立视频连接。
+- 对话页的 `start` 省略 `target`。当前对话的任务尚未结束时，输入框发送 `say`。其他对话有任务时提供查看和停止。草稿按对话留在页面内存中，断线保留内容，重连后用快照和对话接口更新。
+- 任务卡显示当前操作、用时和步骤数。画面编号变化才加载，每秒最多一次。步骤默认折叠，用量和分段计时放在“详情”里。“再做一次”只把要求放回输入框。“打开桌面”使用 `/?app=<应用编号>`，应用不存在或已停止时照常打开桌面。
 - 工具栏工具区增加一个“AI 操作”按钮，手机上进入现有圆钮菜单。`[agent].enabled = false` 时不显示。未配置模型时，点击打开设置中的配置页。
 - 点击后在工具栏上方展开输入框；速度档位在设置中选择，“历史”按钮列出以前的任务。结果还在显示时再次发送会继续同一对话，点 × 关闭结果后再发送则新建对话。手机上为底部面板，避让软键盘。
 - 运行时收起为状态胶囊：“正在操作 Chrome · 点击登录按钮”，附暂停和停止。暂停时说明原因并显示“继续”。
@@ -510,7 +518,7 @@ enabled = true   # false 时关闭全部接口和按钮，网页无法重新打�
 | --- | --- |
 | 单次任务步数 | 100 |
 | 单次任务运行时间 | 30 分钟，不含暂停 |
-| 单次任务 token | 不限；用量始终显示 |
+| 单次任务 token | 不限；对话页可展开“详情”查看用量 |
 | 历史 | 通常保留 200 个已结束的任务。按各对话最后一个任务的顺序从旧到新淘汰整段对话，保留使用中和最新的对话，即使单段已超过 200 个任务 |
 
 **密钥**：用现有 ChaCha20-Poly1305 方式加密，AAD 绑定配置项名称。修改 Base URL 时必须重新填写 Key，防止有人改地址后把已保存的 Key 发到别处。通过 HTTP 打开设置页时，提示 Key 会明文经过网络。日志不记录请求头。

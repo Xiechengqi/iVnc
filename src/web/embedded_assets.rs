@@ -45,9 +45,7 @@ pub fn has_embedded_assets() -> bool {
 
 /// Determine cache control header based on file type
 fn cache_control_for_path(path: &str) -> &'static str {
-    if path == "index.html" {
-        "no-store, max-age=0"
-    } else if path == "sw.js" {
+    if matches!(path, "index.html" | "ai.html" | "sw.js") {
         "no-store, max-age=0"
     } else if path == "manifest.json" {
         "no-cache, max-age=0"

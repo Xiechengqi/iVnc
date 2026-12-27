@@ -125,6 +125,8 @@ pub async fn run_http_server_with_webrtc(
         .route("/", get(index_handler))
         .route("/index.html", get(index_handler))
         .route("/connect", get(index_handler))
+        .route("/ai", get(ai_handler))
+        .route("/ai.html", get(ai_handler))
         .route(
             "/auth/login",
             get(auth::login_page)
@@ -181,6 +183,7 @@ pub async fn run_http_server_with_webrtc(
             post(crate::agent::api::test_post).layer(DefaultBodyLimit::max(32768)),
         )
         .route("/api/agent/ws", get(crate::agent::service::ws_handler))
+        .route("/api/agent/picture", get(crate::agent::api::picture))
         .route(
             "/api/agent/tasks",
             get(crate::agent::api::tasks).delete(crate::agent::api::tasks),
@@ -845,6 +848,9 @@ async fn console_remote_access_middleware(
     req: Request<Body>,
     next: middleware::Next,
 ) -> Response {
+    if !state.config.agent.enabled && matches!(req.uri().path(), "/ai" | "/ai.html" | "/ai.js") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     if state.config.ui_features.console_enabled || !is_console_management_path(req.uri().path()) {
         return next.run(req).await;
     }
@@ -1108,16 +1114,24 @@ async fn change_password_handler(
 
 /// Console page handler - serves the Apps management UI
 async fn console_handler(State(_state): State<Arc<SharedState>>) -> Response {
+    serve_page("console.html").await
+}
+
+async fn ai_handler() -> Response {
+    serve_page("ai.html").await
+}
+
+async fn serve_page(file: &'static str) -> Response {
     // Check for embedded assets first, then fall back to filesystem
     let use_embedded = has_embedded_assets() && std::env::var("IVNC_WEB_ROOT").is_err();
 
     if use_embedded {
-        return get_embedded_file("console.html");
+        return get_embedded_file(file);
     }
 
     // Fallback to filesystem
     let static_root = std::env::var("IVNC_WEB_ROOT").unwrap_or_else(|_| "web/ivnc".to_string());
-    let path = PathBuf::from(&static_root).join("console.html");
+    let path = PathBuf::from(&static_root).join(file);
     match tokio::fs::read(&path).await {
         Ok(data) => Response::builder()
             .status(StatusCode::OK)
@@ -1127,7 +1141,7 @@ async fn console_handler(State(_state): State<Arc<SharedState>>) -> Response {
             .unwrap(),
         Err(_) => Response::builder()
             .status(StatusCode::NOT_FOUND)
-            .body(Body::from("console.html not found"))
+            .body(Body::from(format!("{file} not found")))
             .unwrap(),
     }
 }
@@ -2590,7 +2604,10 @@ mod tests {
     };
 
     fn shutdown_test_state() -> std::sync::Arc<SharedState> {
-        let config = crate::config::Config::default();
+        http_test_state(crate::config::Config::default())
+    }
+
+    fn http_test_state(config: crate::config::Config) -> std::sync::Arc<SharedState> {
         let (input_tx, _) = tokio::sync::mpsc::unbounded_channel();
         std::sync::Arc::new(SharedState::new(
             config.clone(),
@@ -2600,6 +2617,64 @@ mod tests {
             None,
             Some(false),
         ))
+    }
+
+    #[tokio::test]
+    async fn ai_page_uses_login_and_is_hidden_when_disabled() {
+        use super::{auth, get, header, middleware, Body, Request, Router, Service};
+        for (enabled, login, expected) in [
+            (false, true, StatusCode::NOT_FOUND),
+            (true, true, StatusCode::SEE_OTHER),
+            (true, false, StatusCode::OK),
+        ] {
+            let mut config = crate::config::Config::default();
+            config.agent.enabled = enabled;
+            config.http.basic_auth_enabled = login;
+            config.ui_features.console_enabled = false;
+            let state = http_test_state(config);
+            let mut app = Router::new()
+                .route("/ai", get(super::ai_handler))
+                .route("/ai.html", get(super::ai_handler))
+                .route("/api/agent/picture", get(crate::agent::api::picture))
+                .layer(middleware::from_fn_with_state(
+                    state.clone(),
+                    auth::middleware,
+                ))
+                .layer(middleware::from_fn_with_state(
+                    state.clone(),
+                    super::console_remote_access_middleware,
+                ))
+                .layer(middleware::from_fn(super::worker_boundary))
+                .with_state(state);
+            for path in ["/ai", "/ai.html"] {
+                let req = Request::get(path)
+                    .header(header::ACCEPT, "text/html")
+                    .body(Body::empty())
+                    .unwrap();
+                let response = app.call(req).await.unwrap();
+                assert_eq!(response.status(), expected);
+                if expected == StatusCode::SEE_OTHER {
+                    assert_eq!(
+                        response.headers()[header::LOCATION],
+                        format!("/auth/login?next=%2F{}", &path[1..])
+                    );
+                } else if expected == StatusCode::OK {
+                    let body = super::to_bytes(response.into_body(), 64 * 1024)
+                        .await
+                        .unwrap();
+                    assert!(String::from_utf8(body.to_vec()).unwrap().contains("ai.js"));
+                }
+            }
+            if login && enabled {
+                let req = Request::get("/api/agent/picture")
+                    .body(Body::empty())
+                    .unwrap();
+                assert_eq!(
+                    app.call(req).await.unwrap().status(),
+                    StatusCode::UNAUTHORIZED
+                );
+            }
+        }
     }
 
     async fn window_preview(
@@ -2839,6 +2914,10 @@ mod tests {
         assert!(worker_path_allowed("/api/console/clipboard-policy"));
         assert!(is_console_management_path("/api/console/display"));
         for path in [
+            "/ai",
+            "/ai.html",
+            "/ai.js",
+            "/api/agent/picture",
             "/api/console/display/",
             "/api/console/clipboard-policy/",
             "/api/console/settings",
@@ -2899,6 +2978,10 @@ mod tests {
     #[test]
     fn non_console_paths_are_not_restricted() {
         for path in [
+            "/ai",
+            "/ai.html",
+            "/ai.js",
+            "/api/agent/picture",
             "/",
             "/ui-config",
             "/ws-config",
@@ -2921,6 +3004,7 @@ mod tests {
     #[test]
     fn agent_state_changes_use_the_same_origin_boundary_as_app_routes() {
         for path in [
+            "/api/agent/picture",
             "/api/agent",
             "/api/agent/config",
             "/api/agent/test",

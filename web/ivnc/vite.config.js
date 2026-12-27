@@ -77,6 +77,7 @@ export default defineConfig({
     rollupOptions: {
       input: {
         main: './index.html',
+        ai: './ai.html',
         console: './console.html',
         settings: './settings.html',
         'ivnc-core': './ivnc-core.js',

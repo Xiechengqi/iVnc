@@ -11,6 +11,10 @@ use crate::compositor::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, VecDeque},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -159,6 +163,14 @@ pub enum Target {
     },
 }
 
+#[derive(Clone, Debug, Serialize, PartialEq)]
+#[serde(transparent)]
+pub(super) struct TaskPicture {
+    pub number: u64,
+    #[serde(skip)]
+    pub jpeg: Arc<[u8]>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct TaskView {
     #[serde(skip)]
@@ -171,6 +183,10 @@ pub struct TaskView {
     pub reason: Option<PauseReason>,
     pub detail: Option<String>,
     pub request: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub corrections: Vec<String>,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub(super) picture: Option<TaskPicture>,
     pub question: Option<String>,
     pub summary: Option<String>,
     pub activity: Option<ActivityView>,
@@ -345,6 +361,14 @@ impl TaskRecord {
 
     pub(super) fn restart(&mut self) {
         let view = &mut self.view;
+        if let Some(saved) = &self.continuation {
+            view.corrections = saved
+                .history
+                .user_texts()
+                .skip(1)
+                .map(str::to_owned)
+                .collect();
+        }
         if view.reason == Some(PauseReason::Limit) {
             if let Some(saved) = &mut self.continuation {
                 saved.steps_in_quota = 0;
@@ -859,6 +883,7 @@ pub struct TaskMachine {
     question: Option<String>,
     summary: Option<String>,
     request_text: String,
+    last_picture: Option<TaskPicture>,
     prior_context: Option<String>,
     end_question: Option<String>,
     started: bool,
@@ -948,6 +973,7 @@ impl TaskMachine {
             question: None,
             summary: None,
             request_text: String::new(),
+            last_picture: None,
             prior_context: None,
             end_question: None,
             started: false,
@@ -1068,6 +1094,9 @@ impl TaskMachine {
             end_question: self.end_question.clone(),
             started_apps: BTreeMap::new(),
         };
+        // Pictures only live in memory. The record already retains user text separately.
+        record.view.picture = None;
+        record.view.corrections.clear();
         if terminal(self.state) {
             record.remember(&self.context.history, Some(&self.cleanup));
         } else {
@@ -1208,6 +1237,19 @@ impl TaskMachine {
             reason: self.reason,
             detail: self.detail.clone(),
             request: self.request_text.clone(),
+            corrections: self
+                .context
+                .history
+                .user_texts()
+                .skip(1)
+                .map(str::to_owned)
+                .chain(
+                    self.round
+                        .iter()
+                        .flat_map(|round| round.say_texts.iter().cloned()),
+                )
+                .collect(),
+            picture: self.last_picture.clone(),
             question: self.question.clone(),
             summary: self.summary.clone(),
             activity: self.activity(),
@@ -1729,6 +1771,11 @@ impl TaskMachine {
             ..TimingInstants::default()
         };
         if let Some(success) = &fetch {
+            static NEXT_PICTURE: AtomicU64 = AtomicU64::new(1);
+            self.last_picture = Some(TaskPicture {
+                number: NEXT_PICTURE.fetch_add(1, Ordering::Relaxed),
+                jpeg: Arc::clone(&success.picture.jpeg),
+            });
             self.save |= self.done_check.observe(&self.target, &success.picture);
             if let Some(check) = seed.done_check.take() {
                 self.done_check.given(check.answer);

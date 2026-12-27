@@ -374,6 +374,7 @@ type Published = Option<(TaskView, Value)>;
 
 struct ServiceEvents {
     views: watch::Receiver<Published>,
+    history: watch::Receiver<()>,
     cursors: broadcast::Receiver<CursorNotice>,
     annotations: broadcast::Receiver<Annotation>,
     configured: watch::Receiver<bool>,
@@ -417,6 +418,7 @@ struct ServiceInner {
     targets: Targets,
     state: Mutex<ServiceState>,
     history_change: Mutex<()>,
+    history: watch::Sender<()>,
     views: watch::Sender<Published>,
     cursors: broadcast::Sender<CursorNotice>,
     annotations: broadcast::Sender<Annotation>,
@@ -478,6 +480,7 @@ impl AgentService {
                 targets: Targets { apps, connector },
                 state: Mutex::new(ServiceState { task }),
                 history_change: Mutex::new(()),
+                history: watch::channel(()).0,
                 views: watch::channel(None).0,
                 cursors: broadcast::channel(CURSOR_EVENTS).0,
                 annotations: broadcast::channel(ANNOTATION_EVENTS).0,
@@ -489,6 +492,7 @@ impl AgentService {
     fn events(&self) -> ServiceEvents {
         ServiceEvents {
             views: self.inner.views.subscribe(),
+            history: self.inner.history.subscribe(),
             cursors: self.inner.cursors.subscribe(),
             annotations: self.inner.annotations.subscribe(),
             configured: self.inner.configured.subscribe(),
@@ -512,6 +516,11 @@ impl AgentService {
 
     pub fn settings_changed(&self, configured: bool) {
         self.inner.configured.send_replace(configured);
+    }
+
+    pub(super) fn picture(&self) -> Option<super::task::TaskPicture> {
+        let state = self.inner.state.lock().unwrap();
+        state.task.as_ref()?.read(|view| view.picture.clone())
     }
 
     fn model(&self) -> Result<(TaskSettings, Engine), ApiError> {
@@ -664,6 +673,9 @@ impl AgentService {
         ));
         let view = handle.view.borrow().clone();
         state.task = Some(TaskEntry::Live(Arc::clone(&handle)));
+        self.inner
+            .views
+            .send_replace(Some((view.clone(), view.target.json())));
         spawn_forwarder(Arc::downgrade(&self.inner), view.id, handle);
         view
     }
@@ -756,7 +768,10 @@ impl AgentService {
             .store
             .tasks(true, id)?
             .into_iter()
-            .map(|record| record.view)
+            .map(|mut record| {
+                record.view.corrections = record.corrections;
+                record.view
+            })
             .filter(|view| current.as_ref().is_none_or(|current| current.id != view.id))
             .collect();
         if let Some(view) = current {
@@ -795,6 +810,9 @@ impl AgentService {
         {
             state.task = None;
             self.inner.views.send_replace(None);
+        }
+        if !deleted.is_empty() {
+            self.inner.history.send_replace(());
         }
     }
 
@@ -1105,6 +1123,10 @@ async fn write_browser(
                 changed.map_err(|_| ())?;
                 view_dirty = true;
             }
+            changed = events.history.changed() => {
+                changed.map_err(|_| ())?;
+                send_json(&mut sink, serde_json::json!({"type":"history"})).await?;
+            }
             annotation = events.annotations.recv() => {
                 if let Ok(mark) = annotation {
                     let mut message = serde_json::json!(mark.drawing);
@@ -1175,6 +1197,7 @@ fn handle_client_text(service: &AgentService, text: &str) -> Value {
         .and_then(|value| value.get("id").cloned())
         .unwrap_or(Value::Null);
     let message = raw.and_then(serde_json::from_value);
+    let mut reply = serde_json::json!({"type":"reply","id":id,"ok":true});
     let result = match message {
         Ok(ClientMessage::Start {
             text,
@@ -1183,7 +1206,7 @@ fn handle_client_text(service: &AgentService, text: &str) -> Value {
         }) => validate_text(&text).and_then(|_| {
             service
                 .start(text, target.as_ref(), conversation)
-                .map(|_| ())
+                .map(|view| reply["conversation"] = view.conversation.into())
         }),
         Ok(ClientMessage::Say { text }) => validate_text(&text).and_then(|_| service.say(text)),
         Ok(ClientMessage::Pause) => service.pause(),
@@ -1195,7 +1218,7 @@ fn handle_client_text(service: &AgentService, text: &str) -> Value {
         )),
     };
     match result {
-        Ok(()) => serde_json::json!({"type":"reply","id":id,"ok":true}),
+        Ok(()) => reply,
         Err(error) => serde_json::json!({
             "type":"reply",
             "id":id,
@@ -1990,6 +2013,14 @@ mod tests {
         let store = configured_store(&base_url);
         let factory = Arc::new(PortFactory::new(ScriptControls::default()));
         let service = service_with_connector(Arc::clone(&store), None, factory_connector(&factory));
+        let state = browser_state(enabled, &service);
+        (state, service, factory, model_server)
+    }
+
+    fn browser_state(
+        enabled: bool,
+        service: &Arc<AgentService>,
+    ) -> Arc<crate::web::shared::SharedState> {
         let mut config = crate::config::Config::default();
         config.agent.enabled = enabled;
         config.http.basic_auth_enabled = false;
@@ -2002,9 +2033,9 @@ mod tests {
             None,
             Some(false),
         ));
-        state.set_agent_store(store);
-        state.set_agent_service(Arc::clone(&service));
-        (state, service, factory, model_server)
+        state.set_agent_store(service.inner.store.clone());
+        state.set_agent_service(Arc::clone(service));
+        state
     }
 
     fn browser_router(state: Arc<crate::web::shared::SharedState>) -> axum::Router {
@@ -2012,6 +2043,7 @@ mod tests {
         use axum::routing::get;
         axum::Router::new()
             .route("/api/agent/ws", get(ws_handler))
+            .route("/api/agent/picture", get(crate::agent::api::picture))
             .route("/api/agent/tasks", get(tasks).delete(tasks))
             .route("/api/agent/tasks/{id}", get(tasks).delete(tasks))
             .route("/api/agent/conversations", get(conversations))
@@ -2094,6 +2126,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn picture_tracks_model_rounds_and_never_enters_saved_history() {
+        let (base, _, model) = mock_server(|_, index| {
+            let answer = if index == 1 {
+                "ask \"Which?\"\n"
+            } else {
+                "done \"OK\"\n"
+            };
+            vec![chat_response(answer, 1, 1)]
+        })
+        .await;
+        let store = configured_store(&base);
+        let factory = Arc::new(PortFactory::new(ScriptControls::default()));
+        let service = service_with_connector(store.clone(), None, factory_connector(&factory));
+        let state = browser_state(true, &service);
+        let (url, server) = listen(browser_router(state)).await;
+        let picture = url
+            .replace("ws://", "http://")
+            .replace("/agent/ws", "/agent/picture");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let get = || client.get(&picture).send();
+        assert_eq!(get().await.unwrap().status(), StatusCode::NOT_FOUND);
+        let target = json!({"desktop":true});
+        service.start("first".into(), Some(&target), None).unwrap();
+        let paused = wait_task(&service, |v| v.question.is_some()).await;
+        let first = serde_json::to_value(&paused).unwrap();
+        assert!(first["picture"].is_number());
+        assert!(first.get("jpeg").is_none());
+        assert!(Arc::ptr_eq(
+            &service.picture().unwrap().jpeg,
+            &paused.picture.unwrap().jpeg
+        ));
+        service.say("the invoice".into()).unwrap();
+        let done = wait_task(&service, |v| v.state == TaskState::Done).await;
+        assert_ne!(first["picture"], done.picture.unwrap().number);
+        assert_eq!(done.corrections, ["the invoice"]);
+        let response = get().await.unwrap();
+        assert_eq!(response.headers()["content-type"], "image/jpeg");
+        assert!(response.headers()["cache-control"]
+            .to_str()
+            .unwrap()
+            .contains("no-store"));
+        assert_eq!(response.bytes().await.unwrap().as_ref(), &[1, 2, 3]);
+        let restarted = service_with_connector(store, None, unused_connector());
+        assert!(restarted.picture().is_none());
+        let saved = restarted.conversation_tasks(done.conversation).unwrap();
+        assert_eq!(saved[0].corrections, done.corrections);
+        assert!(saved[0].picture.is_none());
+
+        service.start("second".into(), None, None).unwrap();
+        assert_eq!(get().await.unwrap().status(), StatusCode::NOT_FOUND);
+        service.stop().unwrap();
+        wait_task(&service, |v| v.ended_at.is_some()).await;
+        service.start("third".into(), Some(&target), None).unwrap();
+        let last = wait_task(&service, |v| v.state == TaskState::Done).await;
+        assert!(last.picture.is_some());
+        service.delete_conversation(last.conversation).unwrap();
+        assert_eq!(get().await.unwrap().status(), StatusCode::NOT_FOUND);
+        server.abort();
+        model.abort();
+    }
+
+    #[tokio::test]
     async fn task_routes_match_the_socket_and_deletion_clears_the_displayed_task() {
         let (state, service, factory, model) = browser_fixture(true).await;
         let (url, server) = listen(browser_router(state)).await;
@@ -2127,6 +2221,9 @@ mod tests {
             "id",
             "conversation",
             "request",
+            "picture",
+            "last_round",
+            "activity",
             "state",
             "reason",
             "detail",
@@ -2161,6 +2258,7 @@ mod tests {
         assert_eq!(rows[1]["id"], first.id);
         assert_eq!(rows[1]["step_count"], 1);
         assert!(rows[1]["ended_at"].is_number());
+        assert!(rows[1].get("picture").is_none());
         assert!(rows.iter().all(|row| row.get("steps").is_none()));
         for path in [&tasks, &item] {
             let response = client
@@ -2643,6 +2741,10 @@ mod tests {
         }
         assert_eq!(replies[0]["id"], 7);
         assert_eq!(replies[0]["ok"], true);
+        assert_eq!(
+            replies[0]["conversation"],
+            task.as_ref().unwrap()["task"]["conversation"]
+        );
         assert_eq!(replies[1]["id"], 8);
         assert_eq!(replies[1]["code"], "task_running");
         let task = task.unwrap();
@@ -2744,6 +2846,15 @@ mod tests {
         let tasks = url
             .replace("ws://", "http://")
             .replace("/agent/ws", "/agent/tasks");
+        assert_eq!(
+            client
+                .get(tasks.replace("/tasks", "/picture"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
         for path in [&tasks, &format!("{tasks}/1")] {
             assert_eq!(
                 client.get(path).send().await.unwrap().status(),

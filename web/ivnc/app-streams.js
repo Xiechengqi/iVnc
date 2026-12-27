@@ -45,6 +45,7 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 	const placeholders = new Map();
 	let pendingSelect = null;
 	let restoreSelect = null;
+	let linkedApp = new URLSearchParams(location.search).get('app');
 	let disposed = false;
 	try {
 		const stored = JSON.parse(sessionStorage.getItem(activeStorageKey));
@@ -508,6 +509,11 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 		}
 		for (const s of Array.from(streams.values())) {
 			if (!order.includes(s.id)) remove(s);
+		}
+		if (linkedApp) {
+			const stream = streams.get(linkedApp);
+			linkedApp = null;
+			if (stream && ready(stream)) activate(stream.id);
 		}
 		selectPending();
 		restoreActive();

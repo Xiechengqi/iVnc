@@ -1,0 +1,108 @@
+.ai-page {
+    margin: 0;
+    overflow: hidden;
+    background: var(--chat-bg);
+    color: var(--chat-text);
+    font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+}
+.ai-page * { box-sizing: border-box; }
+#ai-shell {
+    position: fixed;
+    inset: 0 0 auto;
+    display: grid;
+    grid-template-columns: 264px minmax(0, 1fr);
+    grid-template-rows: 100%;
+    height: 100dvh;
+    padding-top: env(safe-area-inset-top);
+    padding-inline: env(safe-area-inset-left) env(safe-area-inset-right);
+}
+.ai-page :where(button, #desktop) {
+    cursor: pointer;
+    font: inherit;
+    color: inherit;
+    border: 1px solid var(--chat-border);
+    background: var(--chat-surface);
+    border-radius: 7px;
+    padding: 6px 12px;
+    min-width: 44px;
+    min-height: 44px;
+}
+.ai-page :where(button, #desktop):hover { border-color: var(--chat-accent); }
+.ai-page :focus-visible { outline: 2px solid var(--chat-accent); outline-offset: 2px; }
+#skip { position: absolute; top: -200px; left: 10px; z-index: 3; }
+#skip:focus { top: 10px; }
+#conversations {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 14px 12px max(12px, env(safe-area-inset-bottom));
+    background: var(--chat-bg);
+    border-right: 1px solid var(--chat-border);
+}
+.ai-brand {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding-left: 8px;
+    font-weight: 650;
+}
+#talks { list-style: none; padding: 0; margin: 0; overflow: auto; }
+#talks li { display: flex; align-items: center; position: relative; margin-bottom: 2px; }
+#talks button:first-child {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 2px;
+    width: 100%;
+    padding: 9px 44px 9px 10px;
+    text-align: left;
+    background: transparent;
+    border-color: transparent;
+}
+#talks button:focus-visible { outline-offset: -3px; }
+#talks button:first-child[aria-current] { background: var(--chat-surface); border-color: var(--chat-border); }
+#talks button:first-child:hover { border-color: var(--chat-accent); }
+#talks b, #talks small, .ai-page h1 { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#talks b { font-weight: 550; }
+#talks small { font-size: 13px; color: var(--chat-muted); }
+.ai-delete {
+    position: absolute;
+    right: 0;
+    display: grid;
+    place-items: center;
+    padding: 0;
+    border: 0;
+    color: var(--chat-muted);
+    background: none;
+}
+.ai-delete:hover { color: var(--chat-danger); }
+.ai-page main {
+    background: var(--chat-surface);
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+}
+.ai-page header {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 16px;
+    border-bottom: 1px solid var(--chat-border);
+}
+.ai-page h1 { flex: 1; margin: 0; font-size: 16px; font-weight: 650; }
+#desktop { text-decoration: none; display: flex; align-items: center; }
+#notice:not(:empty) { padding: 6px 16px; font-size: 14px; color: var(--chat-muted); }
+#chat { flex: 1; min-height: 0; }
+.ai-mobile { display: none; }
+@media (max-width: 760px) {
+    #ai-shell { grid-template-columns: minmax(0, 1fr); }
+    #conversations { display: none; }
+    .ai-mobile { display: block; }
+    .show-list #conversations {
+        position: absolute;
+        display: flex;
+        inset: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left);
+        z-index: 2;
+        border: 0;
+    }
+    .show-list #skip { display: none; }
+}

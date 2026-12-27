@@ -27,6 +27,7 @@ fn task_json(view: TaskView, detail: bool) -> Value {
         "detail": view.detail,
         "question": view.question,
         "request": view.request,
+        "corrections": view.corrections,
         "summary": view.summary,
         "target": view.target.json(),
         "started_at": view.started_at,
@@ -35,10 +36,34 @@ fn task_json(view: TaskView, detail: bool) -> Value {
         "usage": view.usage,
         "elapsed_running": view.elapsed_running,
     });
+    if let Some(picture) = view.picture {
+        value["picture"] = picture.number.into();
+    }
     if detail {
         value["steps"] = serde_json::json!(view.steps);
+        value["last_round"] = serde_json::json!(view.last_round);
+        value["activity"] = serde_json::json!(view.activity);
+        value["revision"] = view.revision.into();
     }
     value
+}
+
+pub async fn picture(State(state): State<Arc<SharedState>>) -> Response {
+    if !state.config.agent.enabled || crate::remote::worker::is_worker() {
+        return not_found();
+    }
+    match blocking(move || Ok(state.agent_service()?.picture())).await {
+        Ok(Some(picture)) => (
+            [
+                (header::CONTENT_TYPE, "image/jpeg"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            Bytes::from_owner(picture.jpeg),
+        )
+            .into_response(),
+        Ok(None) => not_found(),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error),
+    }
 }
 
 pub async fn tasks(
