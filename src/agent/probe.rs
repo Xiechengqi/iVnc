@@ -81,8 +81,29 @@ struct Probe<E> {
 }
 
 struct NumberRead {
-    correct: bool,
+    /// Digits read correctly, of four.
+    digits: usize,
     detail: Value,
+}
+
+/// Digits needed over two pictures. Guessing reaches this in 4 % of all tests.
+const SEEN_DIGITS: usize = 3;
+
+fn matching_digits(reply: &str, number: u32) -> usize {
+    let number = number.to_string();
+    if reply.contains(&number) {
+        return number.len();
+    }
+    reply
+        .split(|c: char| !c.is_ascii_digit())
+        .find(|digits| digits.len() == number.len())
+        .map_or(0, |digits| {
+            digits
+                .bytes()
+                .zip(number.bytes())
+                .filter(|(a, b)| a == b)
+                .count()
+        })
 }
 
 impl<E: FnMut(Value)> Probe<E> {
@@ -220,14 +241,16 @@ impl<E: FnMut(Value)> Probe<E> {
     }
 
     async fn vision(&mut self) -> bool {
-        // A model that can see may still misread a digit, so a wrong answer
-        // gets a second picture with another number.
+        // This asks whether pictures arrive, not how well small digits are read:
+        // a wrong answer gets a second picture, and most digits of both suffice.
         let mut detail = Value::Null;
-        for _ in 0..2 {
+        let mut digits = 0;
+        for second in [false, true] {
             match self.read_number().await {
                 Ok(read) => {
                     detail = read.detail;
-                    if read.correct {
+                    digits += read.digits;
+                    if read.digits == 4 || (second && digits >= SEEN_DIGITS) {
                         self.emit(json!({"step": "vision", "ok": true, "detail": detail}));
                         return true;
                     }
@@ -251,12 +274,12 @@ impl<E: FnMut(Value)> Probe<E> {
             self.request_effort(),
         );
         let collected = self.collect(request).await?;
-        let correct = collected.text.contains(&number.to_string());
+        let digits = matching_digits(&collected.text, number);
         let mut detail = json!({"expected": number});
-        if !correct {
+        if digits < 4 {
             detail["reply"] = short_text(&collected.text).into();
         }
-        Ok(NumberRead { correct, detail })
+        Ok(NumberRead { digits, detail })
     }
 
     async fn coordinates_step(&mut self) {
@@ -1548,6 +1571,51 @@ mod tests {
         assert_eq!(events[2]["ok"], true);
         assert_eq!(events[2]["detail"]["expected"], expected.number);
         assert_eq!(events[3]["ok"], true, "{}", events[3]);
+    }
+
+    #[test]
+    fn digits_count_by_their_place() {
+        // Both pairs are from real models that could see the pictures.
+        assert_eq!(matching_digits("5190\n", 5790), 3);
+        assert_eq!(matching_digits("The number is 9580.", 9630), 2);
+        assert_eq!(matching_digits("In 2 words: 1234", 1234), 4);
+        assert_eq!(matching_digits("I cannot see a picture", 5790), 0);
+        assert_eq!(matching_digits("57901", 5791), 0);
+    }
+
+    #[tokio::test]
+    async fn two_slightly_misread_numbers_still_prove_that_pictures_arrive() {
+        for (wrong_digits, seen) in [(2, true), (3, false)] {
+            let seed = 17;
+            let mut rng = ProbeRng::seeded(seed);
+            let numbers = [1000 + rng.below(9000), 1000 + rng.below(9000)];
+            let expected = Expected {
+                number: 0,
+                squares: coordinate_positions(&mut rng),
+            };
+            let asked = std::sync::atomic::AtomicUsize::new(0);
+            let (base, _requests, server) = mock_server(move |request| {
+                if user_text(&request.json()).0.contains("four-digit number") {
+                    let turn = asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let reply: String = numbers[turn]
+                        .to_string()
+                        .bytes()
+                        .enumerate()
+                        .map(|(place, digit)| {
+                            let off = u8::from(place < wrong_digits);
+                            char::from(b'0' + (digit - b'0' + off) % 10)
+                        })
+                        .collect();
+                    return chat_response(&reply);
+                }
+                scripted_response(&request, Behavior::Good, expected)
+            })
+            .await;
+            let events = run_probe(base, "", seed).await;
+            server.abort();
+            assert_eq!(events[2]["step"], "vision");
+            assert_eq!(events[2]["ok"], seen);
+        }
     }
 
     #[tokio::test]
