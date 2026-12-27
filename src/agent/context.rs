@@ -10,6 +10,7 @@ const ASSISTANT_LIMIT: usize = 4 * 1024;
 const RECENT_ROUNDS: usize = 8;
 const FOLDED_LINE_LIMIT: usize = 60;
 const TITLE_CHARS: usize = 120;
+pub(super) const FORMAT_REMINDER: &str = "Never use tool calls. Write each command as plain text on its own line, starting with the command name.";
 const APP_COMMANDS: &str = "apps lists local apps and ends the batch\n\
     switch \"name or id\" changes apps and ends the batch\n\
     start \"name or id\" launches or switches to an app and ends the batch\n";
@@ -62,6 +63,7 @@ impl History {
 
 pub struct TaskContext {
     instructions: String,
+    space: CoordinateSpace,
     pub(super) history: History,
 }
 
@@ -74,6 +76,7 @@ impl TaskContext {
     ) -> Self {
         Self {
             instructions: operator_instructions(space, command_limit, custom_instructions, apps),
+            space,
             history: History::default(),
         }
     }
@@ -174,6 +177,7 @@ impl TaskContext {
             ));
             parts.push(Part::Jpeg(Arc::clone(&zoom.jpeg)));
         }
+        parts.push(Part::Text(FORMAT_REMINDER.into()));
         messages.push(Message {
             role: Role::User,
             parts,
@@ -255,7 +259,7 @@ fn round_prompt_text(context: &TaskContext, prompt: &RoundPrompt<'_>) -> String 
     if !prompt.notices.is_empty() {
         sections.push(prompt.notices.join("\n"));
     }
-    sections.push(status_line(prompt));
+    sections.push(status_line(context.space, prompt));
     sections.join("\n\n")
 }
 
@@ -291,7 +295,14 @@ fn round_results_text(round: &RoundRecord) -> String {
     }
 }
 
-fn status_line(prompt: &RoundPrompt<'_>) -> String {
+pub(super) fn picture_size(space: CoordinateSpace, width: u32, height: u32) -> String {
+    match space {
+        CoordinateSpace::ImagePixels => format!(" picture={width}x{height}"),
+        CoordinateSpace::Normalized => String::new(),
+    }
+}
+
+fn status_line(space: CoordinateSpace, prompt: &RoundPrompt<'_>) -> String {
     let Some(picture) = prompt.picture else {
         return "No picture. Use apps, start or switch to get a new picture before acting or finishing.".into();
     };
@@ -308,13 +319,14 @@ fn status_line(prompt: &RoundPrompt<'_>) -> String {
         TextFocus::Password => "password",
     };
     format!(
-        "[frame {} t={:.1}s] window=\"{}\" windows={} focus={} changed={}",
+        "[frame {} t={:.1}s] window=\"{}\" windows={} focus={} changed={}{}",
         picture.frame,
         prompt.elapsed.as_secs_f64(),
         title,
         scene.window_count,
         focus,
-        changed_region(prompt.changed_since_fetch)
+        changed_region(prompt.changed_since_fetch),
+        picture_size(space, picture.image_width, picture.image_height)
     )
 }
 
@@ -511,6 +523,51 @@ mod tests {
             request.instructions
         );
         assert!(enabled.instructions.len() < 3100 + APP_COMMANDS.len());
+    }
+
+    #[test]
+    fn current_picture_size_and_final_reminder_follow_each_round() {
+        let reminder = "Never use tool calls. Write each command as plain text on its own line, starting with the command name.";
+        for space in [CoordinateSpace::ImagePixels, CoordinateSpace::Normalized] {
+            let mut context = TaskContext::new(space, 6, None, false);
+            context.add_user_text("start");
+            let zoom = picture(2);
+            for (frame, width, height) in [(1, 1280, 627), (2, 985, 1280)] {
+                let mut full = picture(frame);
+                full.image_width = width;
+                full.image_height = height;
+                let mut current = prompt(&full, &[]);
+                if frame == 2 {
+                    current.zoom = Some(&zoom);
+                }
+                let request = context.build_request(current);
+                let last = request.messages.last().unwrap();
+                assert_eq!(last.role, Role::User);
+                let Part::Text(status) = &last.parts[0] else {
+                    panic!()
+                };
+                let text = all_text(&request);
+                if space == CoordinateSpace::ImagePixels {
+                    assert!(status.lines().any(|line| line.starts_with("[frame ")
+                        && line.contains(&format!(" picture={width}x{height}"))));
+                    assert_eq!(text.matches("picture=").count(), 1);
+                } else {
+                    assert!(!text.contains("picture="));
+                }
+                assert!(
+                    matches!(&last.parts[..], [.., Part::Jpeg(_), Part::Text(s)] if s == reminder)
+                );
+                assert_eq!(text.matches(reminder).count(), 1);
+                context.push_round(round(frame as usize, "ok"));
+            }
+            let mut missing = prompt(&zoom, &[]);
+            missing.picture = None;
+            let request = context.build_request(missing);
+            let text = all_text(&request);
+            assert!(!text.contains("picture="));
+            assert!(text.ends_with(reminder));
+            assert_eq!(text.matches(reminder).count(), 1);
+        }
     }
 
     #[test]

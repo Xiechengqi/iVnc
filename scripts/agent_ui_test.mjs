@@ -1094,7 +1094,7 @@ const cases=[
  await page.locator('#nav-general').click(); await page.locator('#nav-agent').click();
  assert.equal(await page.locator('#agent-base-url').inputValue(),'https://elsewhere.example/v1');
 }],
-['settings test shows lines as they arrive and takes over the suggestion',async page=>{
+['settings test shows lines as they arrive, applies coordinates at the end and suggests effort',async page=>{
  await openSettings(page);
  await page.locator('#agent-model').fill('new-model');
  await page.locator('#agent-test').click();
@@ -1110,16 +1110,20 @@ const cases=[
  assert.equal(await page.locator('.agent-settings-test img').count(),0);
  for(const line of [
   {step:'effort',ok:true,detail:{configured:null,accepted:'low',attempts:[]}},
-  {step:'coordinates',ok:true,detail:{lines_parse:true,convention:'image_pixels',mean_error:.008}},
+  {step:'coordinates',ok:true,detail:{image_pixels:{hits:11,total:12},normalized:{hits:4,total:12},suggested:'image_pixels'}},
   {step:'context',ok:false,warning:'cut',detail:{input_chars:9000,reply:'?'}},
   {step:'speed',ok:true,detail:{picture:{count:5,first_command_ms:{median:1900,slowest:2400}},text:{},picture_extra_ms:{first_command:400},missing_commands:0,errors:[]}},
   {step:'end',suggested:{effort:'low',coordinates:'image_pixels'}},
  ])stream.res.write(JSON.stringify(line)+'\n');
  stream.res.end();
- await assertText(page,'.agent-settings-test li','点击误差 0.8 %');
+ await assertText(page,'.agent-settings-test li','真实界面上 12 个按钮点中 11 个');
  await assertText(page,'.agent-settings-test li','首条命令 1.9 秒，最慢 2.4 秒，其中图片多花 0.4 秒');
  await assertText(page,'.agent-settings-test li[data-state=warning]','OLLAMA_CONTEXT_LENGTH');
- await assertText(page,'#agent-test-status','建议：思考强度 low，坐标方式 图片像素');
+ await assertText(page,'#agent-test-status','坐标方式已改为图片像素，保存后生效');
+ await assertText(page,'#agent-test-status','建议将思考强度设为 low');
+ assert.equal(await page.locator('#agent-coordinates').inputValue(),'image_pixels');
+ assert.equal(await page.locator('#agent-effort').inputValue(),'');
+ assert.equal(api.puts.length,0);
  await page.locator('#agent-suggestion').click();
  assert.equal(await page.locator('#agent-effort').inputValue(),'low'); assert.equal(await page.locator('#agent-coordinates').inputValue(),'image_pixels');
  assert(await page.locator('#agent-suggestion').isHidden());

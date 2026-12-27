@@ -20,12 +20,12 @@ const STRINGS = {
         agent_instructions_invalid: '附带的说明最多 4000 个字。',
         connectOk: '能连接，模型有回复', connectBad: '没有连接成功', hint_container: '这里的 localhost 指容器自己，不是运行它的主机。',
         visionOk: '能看图', visionBad: '没有读对图片里的数字 {expected}，模型回答：{reply}', visionFail: '图片请求失败',
-        coordinatesOk: '点击误差 {error} %', coordinatesBad: '没有按要求的格式给出点击命令，模型回答：{reply}', coordinatesFail: '点击测试失败',
-        coordinatesWarning: '点击误差 {error} %，偏大，操作时可能点不准',
+        coordinatesOk: '真实界面上 {total} 个按钮点中 {hits} 个', coordinatesBad: '模型没有给出点击命令，回复为“{reply}”', coordinatesFail: '点击测试失败',
+        coordinatesWarning: '。这个模型经常点不中小按钮。', coordinatesChanged: '坐标方式已改为{coordinates}，保存后生效。',
         contextOk: '较长的内容没有被截断', contextBad: '较长的内容开头丢失，服务可能截断了输入。使用 Ollama 时请调大 num_ctx 或 OLLAMA_CONTEXT_LENGTH', contextFail: '长内容测试失败',
         effortOk: '可用的最低思考强度：{effort}', effortNone: '不支持设置思考强度', effortFail: '思考强度测试失败',
         speed: '首条命令 {time} 秒，最慢 {slowest} 秒', speedExtra: '，其中图片多花 {extra} 秒', speedMissing: '；{count} 次回复里没有命令', speedErrors: '；{count} 次失败', speedFail: '速度测试失败',
-        suggestion: '建议：思考强度 {effort}，坐标方式 {coordinates}', effortBlank: '留空', useSuggestion: '填入建议值',
+        suggestion: '建议将思考强度设为 {effort}。', effortBlank: '建议将思考强度留空。', useSuggestion: '填入建议值',
         auth: 'Key 无效或没有权限', not_found: '接口地址或模型名不存在', rejected: '服务拒绝了请求', rate_limited: '请求过于频繁或额度用完', server: '服务出错', timeout: '等待超时', connect: '无法连接', protocol: '回复的格式无法识别', interrupted: '回复中途断开', config: '配置无效',
     },
     en: {
@@ -46,18 +46,19 @@ const STRINGS = {
         agent_instructions_invalid: 'The added instructions may have at most 4000 characters.',
         connectOk: 'Connected, the model replies', connectBad: 'Not connected', hint_container: 'localhost means this container, not the machine running it.',
         visionOk: 'Can read pictures', visionBad: 'Did not read the number {expected} in the picture. The model replied: {reply}', visionFail: 'The picture request failed',
-        coordinatesOk: 'Click error {error} %', coordinatesBad: 'Did not give the click commands in the required format. The model replied: {reply}', coordinatesFail: 'The click test failed',
-        coordinatesWarning: 'Click error {error} %, which is large. Clicks may miss their target',
+        coordinatesOk: 'Hit {hits} of {total} buttons on real pages', coordinatesBad: 'The model gave no click commands. It replied “{reply}”', coordinatesFail: 'The click test failed',
+        coordinatesWarning: '. This model often misses small buttons.', coordinatesChanged: 'Coordinates changed to {coordinates} and will take effect when you save.',
         contextOk: 'Longer input is kept', contextBad: 'The beginning of a longer input was lost; the service may cut its input. With Ollama, raise num_ctx or OLLAMA_CONTEXT_LENGTH', contextFail: 'The long input test failed',
         effortOk: 'Lowest accepted reasoning effort: {effort}', effortNone: 'Reasoning effort cannot be set', effortFail: 'The reasoning effort test failed',
         speed: 'First command after {time} s, slowest {slowest} s', speedExtra: ', of which the picture took {extra} s', speedMissing: '; {count} replies had no command', speedErrors: '; {count} failed', speedFail: 'The speed test failed',
-        suggestion: 'Suggested: reasoning effort {effort}, coordinates {coordinates}', effortBlank: 'empty', useSuggestion: 'Use the suggestion',
+        suggestion: 'Try {effort} reasoning effort.', effortBlank: 'Leave reasoning effort blank.', useSuggestion: 'Use the suggestion',
         auth: 'The key is invalid or lacks permission', not_found: 'The address or the model does not exist', rejected: 'The service refused the request', rate_limited: 'Too many requests, or no quota left', server: 'The service failed', timeout: 'Timed out', connect: 'Cannot connect', protocol: 'The reply has an unknown format', interrupted: 'The reply broke off', config: 'Invalid configuration',
     },
 };
 export const agentText = key => STRINGS[getLang()][key];
 const text = (key, values = {}) => agentText(key).replace(/\{(\w+)\}/g, (_, name) => String(values[name] ?? ''));
 const seconds = ms => (ms / 1000).toFixed(1);
+const unitName = unit => agentText(unit === 'image_pixels' ? 'pixels' : 'normalized');
 
 const FIELDS = { api: 'api', base_url: 'base-url', model: 'model', mode: 'mode', proxy: 'proxy', effort: 'effort',
     coordinates: 'coordinates', max_side: 'max-side', instructions: 'instructions', max_steps: 'max-steps', max_minutes: 'max-minutes' };
@@ -83,9 +84,10 @@ export function describeTestStep(event) {
             return detail.kind ? failure('visionFail') : { state, text: text('visionBad', detail) };
         case 'coordinates': {
             if (detail.kind) return failure('coordinatesFail');
-            if (!event.ok) return { state, text: text('coordinatesBad', detail) };
-            const error = (detail.mean_error * 100).toFixed(1);
-            return event.warning ? { state: 'warning', text: text('coordinatesWarning', { error }) } : { state, text: text('coordinatesOk', { error }) };
+            if (!event.ok && !event.warning) return { state, text: text('coordinatesBad', detail) };
+            const best = detail.image_pixels.hits >= detail.normalized.hits ? detail.image_pixels : detail.normalized;
+            const result = text('coordinatesOk', best);
+            return event.warning ? { state: 'warning', text: result + agentText('coordinatesWarning') } : { state, text: result };
         }
         case 'context':
             if (event.ok) return { state, text: agentText('contextOk') };
@@ -125,7 +127,7 @@ export function createAgentSettings(element) {
         <details class="agent-settings-more"><summary data-text="more"></summary>
             ${input('proxy', 'proxy', 'type="text" inputmode="url" placeholder="http://127.0.0.1:7890"')}
             ${input('effort', 'effort', 'type="text"')}
-            ${select('coordinates', 'coordinates', [['normalized', 'normalized'], ['image_pixels', 'pixels']])}
+            ${select('coordinates', 'coordinates', [['image_pixels', 'pixels'], ['normalized', 'normalized']])}
             ${input('max-side', 'maxSide', 'type="number" min="768" max="2048"')}
             ${input('max-steps', 'maxSteps', 'type="number" min="1" max="1000"')}
             ${input('max-minutes', 'maxMinutes', 'type="number" min="1" max="240"')}
@@ -190,11 +192,14 @@ export function createAgentSettings(element) {
             words.textContent = line.text; item.append(mark, words);
             return item;
         }));
-        const suggested = test.suggested;
-        const differs = !!suggested && !!snapshot && (suggested.effort !== value('effort') || suggested.coordinates !== value('coordinates'));
-        suggestion.hidden = !differs;
-        testStatus.textContent = test.state ? agentText(test.state) : differs
-            ? text('suggestion', { effort: suggested.effort || agentText('effortBlank'), coordinates: agentText(suggested.coordinates === 'image_pixels' ? 'pixels' : 'normalized') }) : '';
+        const effort = test.suggestedEffort;
+        suggestion.hidden = !!test.state || typeof effort !== 'string' || effort === value('effort');
+        const notices = [];
+        if (test.changedCoordinates && test.changedCoordinates !== snapshot.coordinates) {
+            notices.push(text('coordinatesChanged', { coordinates: unitName(test.changedCoordinates) }));
+        }
+        if (!suggestion.hidden) notices.push(effort ? text('suggestion', { effort }) : agentText('effortBlank'));
+        testStatus.textContent = test.state ? agentText(test.state) : notices.join(' ');
     }
 
     function showError(error) {
@@ -223,7 +228,7 @@ export function createAgentSettings(element) {
     }
     function accept(data) {
         snapshot = data;
-        for (const [field, control] of Object.entries(controls)) control.value = String(data[field] ?? '');
+        for (const [field, control] of Object.entries(controls)) control.value = String(snapshot[field] ?? '');
         key.value = '';
     }
 
@@ -260,14 +265,23 @@ export function createAgentSettings(element) {
         const patch = checked();
         if (!patch) return;
         if (!value('base_url') || !value('model')) { showError({ code: 'required' }); render(); return; }
-        const controller = new AbortController(), run = { events: [], suggested: null, state: 'testing' };
+        const controller = new AbortController(), run = { events: [], state: 'testing', coordinatesEdited: false };
         testRequest = controller; test = run; status = null; render();
         let ended = false;
         const receive = line => {
-            if (!line.trim()) return;
+            if (ended || controller.signal.aborted || !line.trim()) return;
             const event = JSON.parse(line);
-            if (event.step === 'end') { ended = true; run.suggested = event.suggested || null; }
-            else run.events.push(event);
+            if (event.step === 'end') {
+                ended = true;
+                run.suggestedEffort = event.suggested.effort;
+                const scores = run.events.find(step => step.step === 'coordinates')?.detail;
+                const unit = scores?.suggested, current = value('coordinates');
+                if (!run.coordinatesEdited && unit && scores[unit]?.hits > scores[current]?.hits + 1) {
+                    controls.coordinates.value = unit;
+                    run.changedCoordinates = unit;
+                    status = null;
+                }
+            } else run.events.push(event);
             renderTest();
         };
         try {
@@ -298,7 +312,13 @@ export function createAgentSettings(element) {
     const leave = () => testRequest?.abort();
 
     const listen = (target, type, handler) => target.addEventListener(type, handler, { signal: events.signal });
-    listen(form, 'input', () => { status = null; render(); });
+    listen(form, 'input', event => {
+        if (test && event.target === controls.coordinates) {
+            test.coordinatesEdited = true;
+            test.changedCoordinates = null;
+        }
+        status = null; render();
+    });
     listen(form, 'submit', event => {
         event.preventDefault();
         if (save.disabled) return;
@@ -308,7 +328,7 @@ export function createAgentSettings(element) {
     listen(removeKey, 'click', () => { key.value = ''; store({ key: '' }, true); });
     listen(testButton, 'click', () => { if (testRequest) leave(); else runTest(); });
     listen(suggestion, 'click', () => {
-        controls.effort.value = test.suggested.effort; controls.coordinates.value = test.suggested.coordinates;
+        controls.effort.value = test.suggestedEffort;
         more.open = true; status = null; render();
     });
     // Sent by the desktop page when it puts the settings window away.

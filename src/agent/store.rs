@@ -4,7 +4,7 @@ use super::{
     task::{Target, TaskMode, TaskRecord, TaskSettings},
 };
 use crate::apps::error::ApiError;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -43,7 +43,7 @@ impl Default for AgentSettings {
             model: String::new(),
             proxy: String::new(),
             effort: String::new(),
-            coordinates: CoordinateSpace::Normalized,
+            coordinates: CoordinateSpace::ImagePixels,
             max_side: 1280,
             mode: TaskMode::Balanced,
             instructions: String::new(),
@@ -161,7 +161,10 @@ impl AgentStore {
         Self::open_connection(Connection::open(path).map_err(|e| e.to_string())?, secrets)
     }
 
-    fn open_connection(db: Connection, secrets: crate::secrets::SecretBox) -> Result<Self, String> {
+    fn open_connection(
+        mut db: Connection,
+        secrets: crate::secrets::SecretBox,
+    ) -> Result<Self, String> {
         db.busy_timeout(Duration::from_secs(5))
             .map_err(|e| e.to_string())?;
         db.execute_batch(
@@ -178,6 +181,7 @@ impl AgentStore {
              DELETE FROM tasks WHERE data IS NULL;",
         )
         .map_err(|e| e.to_string())?;
+        migrate_coordinates(&mut db).map_err(|e| e.to_string())?;
         let data = serde_json::to_string(&AgentSettings::default()).map_err(|e| e.to_string())?;
         db.execute(
             "INSERT OR IGNORE INTO settings(id,data) VALUES(1,?1)",
@@ -381,6 +385,20 @@ impl AgentStore {
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
     }
+}
+
+fn migrate_coordinates(db: &mut Connection) -> rusqlite::Result<()> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version == 0 {
+        // Old settings always included the grid, even when nobody chose it.
+        tx.execute_batch(
+            "UPDATE settings SET data=json_set(data, '$.coordinates', 'image_pixels')
+             WHERE id=1 AND json_valid(data) AND json_extract(data, '$.coordinates')='normalized';
+             PRAGMA user_version=1;",
+        )?;
+    }
+    tx.commit()
 }
 
 fn merge_patch(current: StoredSettings, patch: &SettingsPatch) -> Result<StoredSettings, ApiError> {
@@ -841,6 +859,54 @@ mod tests {
     }
 
     #[test]
+    fn migrate_the_old_default_once_without_changing_the_key_or_other_fields() {
+        let root = tempdir();
+        let secrets = crate::secrets::SecretBox::open_key_file(&root.join("agent.key")).unwrap();
+        let key = secrets.seal(KEY_AAD.as_bytes(), b"secret-key").unwrap();
+        let mut data = json!({
+            "coordinates":"normalized", "model":"previous", "instructions":"normalized",
+            "max_side":1536, "other":42
+        });
+        let db = Connection::open(root.join("agent.db")).unwrap();
+        db.execute(
+            "CREATE TABLE settings(id INTEGER PRIMARY KEY, data TEXT NOT NULL, key BLOB)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO settings VALUES(1,?1,?2)",
+            params![data.to_string(), key],
+        )
+        .unwrap();
+        drop(db);
+
+        let store = AgentStore::open_at(&root).unwrap();
+        let stored = store.settings().unwrap();
+        assert_eq!(stored.settings.coordinates, CoordinateSpace::ImagePixels);
+        assert_eq!(stored.key.as_deref(), Some("secret-key"));
+        let (updated, sealed): (String, Vec<u8>) = store
+            .db
+            .lock()
+            .unwrap()
+            .query_row("SELECT data,key FROM settings WHERE id=1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        data["coordinates"] = json!("image_pixels");
+        assert_eq!(serde_json::from_str::<Value>(&updated).unwrap(), data);
+        assert_eq!(sealed, key);
+
+        save(&store, json!({"coordinates":"normalized"})).unwrap();
+        drop(store);
+        let store = AgentStore::open_at(&root).unwrap();
+        let stored = store.settings().unwrap();
+        assert_eq!(stored.settings.coordinates, CoordinateSpace::Normalized);
+        assert_eq!(stored.key.as_deref(), Some("secret-key"));
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn settings_round_trip_and_convert_without_exposing_the_key() {
         let store = AgentStore::in_memory();
         let stored = save(
@@ -1009,6 +1075,11 @@ mod tests {
         assert_eq!(engine.effort, None);
         let task = stored.settings.task_settings();
         assert_eq!(task.custom_instructions, None);
+        assert_eq!(task.coordinate_space, CoordinateSpace::ImagePixels);
+        assert_eq!(
+            TaskSettings::default().coordinate_space,
+            CoordinateSpace::ImagePixels
+        );
         assert_eq!(task.max_side, 1280);
         assert_eq!(task.step_limit, 100);
         save(
@@ -1027,7 +1098,7 @@ mod tests {
             let store = AgentStore::open_at(&root).unwrap();
             save(
                 &store,
-                json!({"base_url":"http://models.example","model":"vision","key":"secret-key"}),
+                json!({"base_url":"http://models.example","model":"vision","key":"secret-key","coordinates":"normalized"}),
             )
             .unwrap();
         }
@@ -1040,6 +1111,7 @@ mod tests {
         let store = AgentStore::open_at(&root).unwrap();
         let stored = store.settings().unwrap();
         assert_eq!(stored.settings.model, "vision");
+        assert_eq!(stored.settings.coordinates, CoordinateSpace::Normalized);
         assert_eq!(stored.key.as_deref(), Some("secret-key"));
         let _ = fs::remove_dir_all(root);
     }

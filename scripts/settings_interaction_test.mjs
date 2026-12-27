@@ -38,6 +38,22 @@ const openShutdown = async frame => { await frame.locator('#settings-shutdown').
 const closed = frame => wait(frame, () => !document.querySelector('.settings-dialog-bg'));
 const locked = frame => wait(frame, () => window.__ivncConsoleDialogState.locked);
 const unlocked = frame => wait(frame, () => !window.__ivncConsoleDialogState.locked);
+const agentConfig = {api:'chat',base_url:'',model:'',proxy:'',effort:'',coordinates:'image_pixels',max_side:1280,mode:'balanced',instructions:'',max_steps:100,max_minutes:30,key_set:false,configured:false};
+async function openModelSettings(page, frame, coordinates) {
+    const config = {...agentConfig,base_url:'https://models.example/v1',model:'vision',configured:true,coordinates};
+    await page.route('**/api/agent/config', route => {
+        if (route.request().method()==='PUT') Object.assign(config,route.request().postDataJSON());
+        return route.fulfill({json:config});
+    });
+    await frame.locator('#nav-agent').click();
+    await frame.locator('#agent-model:enabled').waitFor();
+    await frame.locator('.agent-settings-more summary').click();
+}
+const scores = (pixels,grid,suggested) => ({image_pixels:{hits:pixels,total:12},normalized:{hits:grid,total:12},suggested});
+function testResult(step, effort='') {
+    const end = {step:'end',suggested:{coordinates:step.detail.suggested,effort}};
+    return {contentType:'application/x-ndjson',body:JSON.stringify({step:'coordinates',...step})+'\n'+JSON.stringify(end)+'\n'};
+}
 
 const cases = [
     ['settings and proxy windows use proportional mobile geometry without changing desktop caps', async ({ page, url }) => {
@@ -108,8 +124,7 @@ const cases = [
         await frame.locator('#section-advanced.active').waitFor();
     }],
     ['the AI button opens its settings from a cold or another page and stops the test when put away', async ({page, url}) => {
-        const config = {api:'chat',base_url:'',model:'',proxy:'',effort:'',coordinates:'normalized',max_side:1280,mode:'balanced',instructions:'',max_steps:100,max_minutes:30,key_set:false,configured:false};
-        await page.route('**/api/agent/config', route => route.fulfill({json:config}));
+        await page.route('**/api/agent/config', route => route.fulfill({json:agentConfig}));
         await page.goto(url + '?cold=1');
         await page.waitForFunction(() => !!window.fixture);
         await page.evaluate(() => fixture.controller.openSection('agent'));
@@ -127,6 +142,78 @@ const cases = [
         await page.goto(url);
         await frame.locator('#settings-password').waitFor();
         assert(await frame.locator('#nav-agent').isHidden());
+    }],
+    ['model test fills the better coordinates without saving and suggests only effort', async ({page,frame,calls}) => {
+        await openModelSettings(page,frame,'image_pixels');
+        const unit=frame.locator('#agent-coordinates'), status=frame.locator('#agent-test-status');
+        assert.equal(await unit.inputValue(),'image_pixels');
+        await page.route('**/api/agent/test',route=>route.fulfill(testResult({ok:true,detail:scores(5,11,'normalized')},'low')));
+        await frame.locator('#agent-test').click();
+        await status.filter({hasText:'坐标方式已改为0–1000 网格，保存后生效'}).waitFor();
+        assert.match(await frame.locator('.agent-settings-test li[data-state=ok]').textContent(),/真实界面上 12 个按钮点中 11 个/);
+        assert.equal(await unit.inputValue(),'normalized');
+        assert.equal(await frame.locator('#agent-effort').inputValue(),'');
+        assert(await frame.locator('#agent-save').isEnabled());
+        await frame.locator('#lang-toggle').click();
+        await frame.locator('.agent-settings-test li').filter({hasText:'Hit 11 of 12 buttons on real pages'}).waitFor();
+        assert.match(await status.textContent(),/Coordinates changed to 0–1000 grid.*save/);
+        assert.equal(await unit.inputValue(),'normalized');
+        await frame.locator('#agent-suggestion').click();
+        assert.equal(await frame.locator('#agent-effort').inputValue(),'low');
+        assert(await frame.locator('#agent-suggestion').isHidden());
+        const puts=()=>calls.filter(c=>c.url==='/api/agent/config'&&c.method==='PUT');
+        assert.equal(puts().length,0);
+        await frame.locator('#agent-save').click();
+        await frame.locator('#agent-settings-message').filter({hasText:'Saved.'}).waitFor();
+        assert.deepEqual(puts().map(c=>c.body),[{coordinates:'normalized',effort:'low'}]);
+        assert.equal(await status.textContent(),'');
+    }],
+    ['model test keeps edits made during the request even after switching back', async ({page,frame}) => {
+        await openModelSettings(page,frame,'normalized');
+        const unit=frame.locator('#agent-coordinates'), effort=frame.locator('#agent-effort');
+        let release;
+        const pending=new Promise(resolve=>{release=resolve;});
+        await page.route('**/api/agent/test',async route=>{
+            await pending;
+            await route.fulfill(testResult({ok:true,detail:scores(12,3,'image_pixels')},'low'));
+        });
+        await frame.locator('#agent-test').click();
+        await frame.locator('#agent-test-status').filter({hasText:'正在测试'}).waitFor();
+        await unit.selectOption('image_pixels');
+        await unit.selectOption('normalized');
+        await effort.fill('high');
+        release();
+        await frame.locator('#agent-suggestion').waitFor();
+        assert.equal(await unit.inputValue(),'normalized');
+        assert.equal(await effort.inputValue(),'high');
+        assert.doesNotMatch(await frame.locator('#agent-test-status').textContent(),/坐标|像素|网格/);
+        await frame.locator('#agent-suggestion').click();
+        assert.equal(await effort.inputValue(),'low');
+        assert.equal(await unit.inputValue(),'normalized');
+    }],
+    ['model test distinguishes a close score, missed buttons, refusal and a clear pixel win', async ({page,frame}) => {
+        await openModelSettings(page,frame,'normalized');
+        const unit=frame.locator('#agent-coordinates'), status=frame.locator('#agent-test-status');
+        for (const [step,state,words] of [
+            [{ok:true,detail:scores(11,10,'image_pixels')},'ok','12 个按钮点中 11 个'],
+            [{ok:false,warning:'misses',detail:scores(4,8,'normalized')},'warning','8 个。这个模型经常点不中小按钮'],
+            [{ok:false,detail:{...scores(0,0,null),reply:'Cannot click'}},'error','没有给出点击命令'],
+        ]) {
+            await page.route('**/api/agent/test',route=>route.fulfill(testResult(step)),{times:1});
+            await frame.locator('#agent-test').click();
+            await frame.locator('.agent-settings-test li[data-state='+state+']').filter({hasText:words}).waitFor();
+            await frame.locator('#agent-test').filter({hasText:'测试模型'}).waitFor();
+            assert.equal(await unit.inputValue(),'normalized');
+            assert(await frame.locator('#agent-save').isDisabled());
+            assert(await frame.locator('#agent-suggestion').isHidden());
+            assert.equal(await status.textContent(),'');
+        }
+        await page.route('**/api/agent/test',route=>route.fulfill(testResult({ok:true,detail:scores(11,9,'image_pixels')})));
+        await frame.locator('#agent-test').click();
+        await status.filter({hasText:'坐标方式已改为图片像素，保存后生效'}).waitFor();
+        assert.equal(await unit.inputValue(),'image_pixels');
+        assert(await frame.locator('#agent-suggestion').isHidden());
+        assert(await frame.locator('#agent-save').isEnabled());
     }],
     ['a failed dialog load releases the opener and retries on the next click', async ({page, url}) => {
         await page.goto(url + '?cold=1');

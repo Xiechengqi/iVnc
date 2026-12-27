@@ -8,20 +8,20 @@ use super::{
     store::{AgentSettings, StoredSettings},
 };
 use rand_core::{OsRng, RngCore};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
+    future::Future,
     sync::Arc,
     time::{Duration, Instant},
 };
 
 const TEST_LIMIT: Duration = Duration::from_secs(5 * 60);
-const COORD_WIDTH: u32 = 1280;
-const COORD_HEIGHT: u32 = 800;
-const SQUARE_SIDE: u32 = 48;
+const TARGETS_PER_PAGE: usize = 6;
+const CLICK_TOTAL: usize = 2 * TARGETS_PER_PAGE;
 /// Requests of the speed step: with a picture, text only.
 const SPEED_REQUESTS: (usize, usize) = (5, 3);
 const REPLY_CHARS: usize = 200;
-const USABLE_ERROR: f64 = 0.1;
 
 pub(crate) async fn run_test(stored: StoredSettings, emit: impl FnMut(Value) + Send) {
     run_test_with(
@@ -117,9 +117,10 @@ impl<E: FnMut(Value)> Probe<E> {
             self.finish();
             return;
         }
-        self.coordinates_step().await;
+        let pages = click_pages();
+        self.coordinates_step(&pages).await;
         self.context().await;
-        self.speed().await;
+        self.speed(&pages).await;
         self.finish();
     }
 
@@ -131,16 +132,20 @@ impl<E: FnMut(Value)> Probe<E> {
         self.emit(end_object(&self.effort, self.coordinates));
     }
 
-    async fn collect(&mut self, request: TurnRequest) -> Result<Collected, EngineError> {
-        let remaining = self
-            .deadline
-            .saturating_duration_since(std::time::Instant::now());
-        if remaining.is_zero() {
-            return Err(test_timeout());
-        }
-        match tokio::time::timeout(remaining, collect_turn(&self.engine, request)).await {
-            Ok(result) => result,
-            Err(_) => Err(test_timeout()),
+    fn collect(
+        &self,
+        request: TurnRequest,
+    ) -> impl Future<Output = Result<Collected, EngineError>> + '_ {
+        let engine = &self.engine;
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        async move {
+            if remaining.is_zero() {
+                return Err(test_timeout());
+            }
+            match tokio::time::timeout(remaining, collect_turn(engine, request)).await {
+                Ok(result) => result,
+                Err(_) => Err(test_timeout()),
+            }
         }
     }
 
@@ -282,60 +287,29 @@ impl<E: FnMut(Value)> Probe<E> {
         Ok(NumberRead { digits, detail })
     }
 
-    async fn coordinates_step(&mut self) {
-        let (jpeg, squares) = match coordinate_image(&mut self.rng) {
-            Ok(image) => image,
-            Err(error) => {
-                self.emit(step_error("coordinates", &error, None));
-                return;
+    async fn coordinates_step(&mut self, pages: &[ClickPage; 2]) {
+        // Both units get exactly the same buttons in the same order.
+        let targets = pages.each_ref().map(|page| page.sample(&mut self.rng));
+        let mut report = CoordinateReport::default();
+        let mut failure = None;
+        for space in [CoordinateSpace::ImagePixels, CoordinateSpace::Normalized] {
+            let request = |i: usize| pages[i].request(space, &targets[i], self.request_effort());
+            let (wide, tall) = tokio::join!(self.collect(request(0)), self.collect(request(1)));
+            for (i, result) in [wide, tall].into_iter().enumerate() {
+                match result {
+                    Ok(reply) => report.score(space, &pages[i], &targets[i], &reply),
+                    Err(error) => failure = Some(error),
+                }
             }
-        };
-        // The size is only named where it is needed: it would invite pixel coordinates.
-        let size = match self.settings.coordinates {
-            CoordinateSpace::Normalized => String::new(),
-            CoordinateSpace::ImagePixels => {
-                format!("The picture is {COORD_WIDTH}x{COORD_HEIGHT} pixels. ")
-            }
-        };
-        let prompt = "The picture contains red, green and blue squares. Click the center of each square. Reply with exactly three command lines in this order: click X Y \"red\", click X Y \"green\", click X Y \"blue\".";
-        let request = picture_request(
-            &context::instructions(self.settings.coordinates, 3, None),
-            &format!("{size}{prompt}"),
-            jpeg,
-            self.request_effort(),
-        );
-        match self.collect(request).await {
-            Ok(collected) => {
-                let report = coordinate_report(&collected, &squares);
-                // Clicks that are off in both conventions say nothing about either.
-                if report.scored && report.mean_error_share <= USABLE_ERROR {
-                    self.coordinates = report.convention;
-                }
-                let mut detail = json!({
-                    "lines_parse": report.lines_parse,
-                    "convention": report.scored.then_some(report.convention),
-                    "mean_error": report.scored.then(|| round4(report.mean_error_share)),
-                    "mean_error_pixels": report.scored.then(|| round1(report.mean_error_pixels)),
-                    "errors": report.errors,
-                });
-                if !report.invalid.is_empty() {
-                    detail["invalid"] = json!(report.invalid);
-                }
-                if !report.lines_parse {
-                    detail["reply"] = json!(short_text(&collected.text));
-                }
-                let mut step = json!({
-                    "step": "coordinates",
-                    "ok": report.lines_parse,
-                    "detail": detail,
-                });
-                if report.lines_parse && report.mean_error_share > 0.03 {
-                    step["warning"] = json!("mean coordinate error is over 3% of the image size");
-                }
-                self.emit(step);
-            }
-            Err(error) => self.emit(step_error("coordinates", &error, None)),
         }
+        if let Some(error) = failure {
+            self.emit(step_error("coordinates", &error, None));
+            return;
+        }
+        if let Some(space) = report.suggested() {
+            self.coordinates = space;
+        }
+        self.emit(report.event());
     }
 
     async fn context(&mut self) {
@@ -370,24 +344,15 @@ impl<E: FnMut(Value)> Probe<E> {
         }
     }
 
-    async fn speed(&mut self) {
+    async fn speed(&mut self, pages: &[ClickPage; 2]) {
         let mut pictures = Vec::new();
         let mut texts = Vec::new();
         let mut errors = Vec::new();
         let (picture_requests, text_requests) = self.speed_requests;
-        for _ in 0..picture_requests {
-            let request = match coordinate_image(&mut self.rng) {
-                Ok((jpeg, _)) => picture_request(
-                    &context::instructions(self.coordinates, 1, None),
-                    "Practice reply: click the center of the red square. Reply with exactly one command line.",
-                    jpeg,
-                    self.request_effort(),
-                ),
-                Err(error) => {
-                    errors.push(error_json(&error));
-                    continue;
-                }
-            };
+        for i in 0..picture_requests {
+            let page = &pages[i % pages.len()];
+            let target = &page.targets[self.rng.below(page.targets.len() as u32) as usize];
+            let request = page.request(self.coordinates, &[target], self.request_effort());
             match self.measure_speed(request).await {
                 Ok(measurement) => pictures.push(measurement),
                 Err(error) => errors.push(error_json(&error)),
@@ -396,7 +361,7 @@ impl<E: FnMut(Value)> Probe<E> {
         for _ in 0..text_requests {
             let request = text_request(
                 &context::instructions(self.coordinates, 1, None),
-                "Practice reply without a picture: answer with exactly this command line:\nlook",
+                &format!("Practice reply without a picture: answer with exactly this command line:\nlook\n{}", context::FORMAT_REMINDER),
                 self.request_effort(),
             );
             match self.measure_speed(request).await {
@@ -672,113 +637,116 @@ fn number_image(number: u32) -> Result<Arc<[u8]>, EngineError> {
     encode_picture(WIDTH, HEIGHT, &pixels)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Square {
-    color: &'static str,
-    x: u32,
-    y: u32,
-    rgb: [u8; 3],
+#[derive(Deserialize)]
+struct Button {
+    label: String,
+    left: u32,
+    top: u32,
+    right: u32,
+    bottom: u32,
 }
 
-fn coordinate_image(rng: &mut ProbeRng) -> Result<(Arc<[u8]>, [Square; 3]), EngineError> {
-    let squares = coordinate_positions(rng);
-    let mut pixels = xrgb(COORD_WIDTH, COORD_HEIGHT, [31, 32, 36]);
-    for square in squares {
-        fill_rect(
-            &mut pixels,
-            COORD_WIDTH,
-            COORD_HEIGHT,
-            square.x - SQUARE_SIDE / 2,
-            square.y - SQUARE_SIDE / 2,
-            SQUARE_SIDE,
-            SQUARE_SIDE,
-            square.rgb,
-        );
-    }
-    encode_picture(COORD_WIDTH, COORD_HEIGHT, &pixels).map(|jpeg| (jpeg, squares))
+#[derive(Deserialize)]
+struct ClickPage {
+    width: u32,
+    height: u32,
+    targets: Vec<Button>,
+    #[serde(skip)]
+    jpeg: Arc<[u8]>,
 }
 
-fn coordinate_positions(rng: &mut ProbeRng) -> [Square; 3] {
-    const COLORS: [(&str, [u8; 3]); 3] = [
-        ("red", [225, 38, 38]),
-        ("green", [35, 180, 65]),
-        ("blue", [55, 95, 230]),
-    ];
-    for _ in 0..200 {
-        let mut squares = [Square {
-            color: COLORS[0].0,
-            x: 0,
-            y: 0,
-            rgb: COLORS[0].1,
-        }; 3];
-        for (index, (color, rgb)) in COLORS.iter().enumerate() {
-            squares[index] = Square {
-                color,
-                x: 160 + rng.below(COORD_WIDTH - 320 + 1),
-                y: 130 + rng.below(COORD_HEIGHT - 260 + 1),
-                rgb: *rgb,
-            };
-        }
-        if good_coordinate_positions(&squares) {
-            return squares;
-        }
-    }
+fn click_pages() -> [ClickPage; 2] {
+    let load = |jpeg: &[u8], metadata: &str| {
+        let mut page: ClickPage =
+            serde_json::from_str(metadata).expect("embedded button positions");
+        page.jpeg = Arc::from(jpeg);
+        page
+    };
     [
-        Square {
-            color: COLORS[0].0,
-            x: 300,
-            y: 200,
-            rgb: COLORS[0].1,
-        },
-        Square {
-            color: COLORS[1].0,
-            x: 700,
-            y: 500,
-            rgb: COLORS[1].1,
-        },
-        Square {
-            color: COLORS[2].0,
-            x: 1000,
-            y: 260,
-            rgb: COLORS[2].1,
-        },
+        load(
+            include_bytes!("assets/click-wide.jpg"),
+            include_str!("assets/click-wide.json"),
+        ),
+        load(
+            include_bytes!("assets/click-tall.jpg"),
+            include_str!("assets/click-tall.json"),
+        ),
     ]
 }
 
-fn good_coordinate_positions(squares: &[Square; 3]) -> bool {
-    for i in 0..3 {
-        for j in i + 1..3 {
-            let dx = squares[i].x as f64 - squares[j].x as f64;
-            let dy = squares[i].y as f64 - squares[j].y as f64;
-            if dx.hypot(dy) < 120.0 {
-                return false;
-            }
+impl ClickPage {
+    fn sample(&self, rng: &mut ProbeRng) -> [&Button; TARGETS_PER_PAGE] {
+        let mut pick = |group: &str, skip_row: Option<u32>| {
+            let buttons: Vec<_> = self
+                .targets
+                .iter()
+                .filter(|b| b.label.contains(group) && Some(b.top) != skip_row)
+                .collect();
+            buttons[rng.below(buttons.len() as u32) as usize]
+        };
+        let edit = pick("Edit for ", None);
+        let mut targets = [
+            pick("(top bar)", None),
+            pick("(left menu)", None),
+            pick("(toolbar above the table)", None),
+            edit,
+            pick("Delete for ", Some(edit.top)),
+            pick("(bottom right)", None),
+        ];
+        for i in 1..targets.len() {
+            targets.swap(i, rng.below(i as u32 + 1) as usize);
+        }
+        targets
+    }
+
+    fn request(
+        &self,
+        space: CoordinateSpace,
+        targets: &[&Button],
+        effort: Option<String>,
+    ) -> TurnRequest {
+        let size = context::picture_size(space, self.width, self.height);
+        let mut prompt = format!("Click the center of each button in the order listed. Reply with exactly one click line per button.{size}");
+        for button in targets {
+            prompt.push_str("\n- ");
+            prompt.push_str(&button.label);
+        }
+        TurnRequest {
+            instructions: context::instructions(space, targets.len(), None),
+            messages: vec![Message {
+                role: Role::User,
+                parts: vec![
+                    Part::Text(prompt),
+                    Part::Jpeg(Arc::clone(&self.jpeg)),
+                    Part::Text(context::FORMAT_REMINDER.into()),
+                ],
+            }],
+            effort,
         }
     }
-    let (x1, y1) = (squares[0].x as f64, squares[0].y as f64);
-    let (x2, y2) = (squares[1].x as f64, squares[1].y as f64);
-    let (x3, y3) = (squares[2].x as f64, squares[2].y as f64);
-    let twice_area = ((x2 - x1) * (y3 - y1) - (x3 - x1) * (y2 - y1)).abs();
-    if twice_area < 20_000.0 {
-        return false;
+
+    fn hit(&self, space: CoordinateSpace, (x, y): (f64, f64), button: &Button) -> bool {
+        let (x, y) = match space {
+            CoordinateSpace::ImagePixels => (x, y),
+            CoordinateSpace::Normalized => {
+                let size = (self.width, self.height);
+                let Ok((x, y)) = point_to_desktop(x, y, space, size, size) else {
+                    return false;
+                };
+                (f64::from(x), f64::from(y))
+            }
+        };
+        (f64::from(button.left) - 3.0..=f64::from(button.right) + 3.0).contains(&x)
+            && (f64::from(button.top) - 3.0..=f64::from(button.bottom) + 3.0).contains(&y)
     }
-    squares.iter().all(|square| {
-        let normalized_x = square.x as f64 / (COORD_WIDTH - 1) as f64 * 1000.0;
-        let normalized_y = square.y as f64 / (COORD_HEIGHT - 1) as f64 * 1000.0;
-        let dx = square.x as f64 - normalized_x;
-        let dy = square.y as f64 - normalized_y;
-        dx.hypot(dy) >= 55.0
-    })
 }
 
 struct Collected {
     text: String,
     usage: Usage,
-    truncated: bool,
     first_text_ms: Option<f64>,
     first_command_ms: Option<f64>,
-    commands: Vec<Command>,
-    invalid: Vec<(String, String)>,
+    clicks: Vec<(f64, f64)>,
     retries: u32,
 }
 
@@ -787,11 +755,9 @@ impl Collected {
         Self {
             text: String::new(),
             usage: Usage::default(),
-            truncated: false,
             first_text_ms: None,
             first_command_ms: None,
-            commands: Vec::new(),
-            invalid: Vec::new(),
+            clicks: Vec::new(),
             retries: 0,
         }
     }
@@ -810,21 +776,17 @@ async fn collect_turn(engine: &Engine, request: TurnRequest) -> Result<Collected
         turn: &super::engine::Turn,
         started: Instant,
     ) {
-        match line {
-            Line::Command(command) => {
-                if collected.first_command_ms.is_none() {
-                    let elapsed = turn
-                        .timing()
-                        .request_sent
-                        .map_or_else(|| started.elapsed(), |sent| sent.elapsed());
-                    collected.first_command_ms = Some(elapsed.as_secs_f64() * 1000.0);
-                }
-                collected.commands.push(command);
-            }
-            Line::Invalid { line, reason } => {
-                if collected.invalid.len() < 5 {
-                    collected.invalid.push((line, reason));
-                }
+        let Line::Command(command) = line else { return };
+        if collected.first_command_ms.is_none() {
+            let elapsed = turn
+                .timing()
+                .request_sent
+                .map_or_else(|| started.elapsed(), |sent| sent.elapsed());
+            collected.first_command_ms = Some(elapsed.as_secs_f64() * 1000.0);
+        }
+        if let Command::Click { x, y, .. } = command {
+            if collected.clicks.len() < TARGETS_PER_PAGE {
+                collected.clicks.push((x, y));
             }
         }
     }
@@ -848,7 +810,6 @@ async fn collect_turn(engine: &Engine, request: TurnRequest) -> Result<Collected
                 }
             }
             EngineEvent::TextDone { truncated } => {
-                collected.truncated = truncated;
                 if !parser_finished {
                     parser_finished = true;
                     if let Some(line) = parser.finish(truncated) {
@@ -928,130 +889,67 @@ fn short_text(text: &str) -> String {
     text.chars().take(REPLY_CHARS).collect()
 }
 
+#[derive(Default)]
 struct CoordinateReport {
-    lines_parse: bool,
-    scored: bool,
-    convention: CoordinateSpace,
-    mean_error_share: f64,
-    mean_error_pixels: f64,
-    errors: Value,
-    invalid: Vec<Value>,
+    pixels: usize,
+    grid: usize,
+    has_clicks: bool,
+    reply: String,
 }
 
-fn coordinate_report(collected: &Collected, squares: &[Square; 3]) -> CoordinateReport {
-    let click_count = collected
-        .commands
-        .iter()
-        .filter(|command| matches!(command, Command::Click { .. }))
-        .count();
-    let clicks = clicks_by_color(&collected.commands, squares);
-    let lines_parse =
-        collected.invalid.is_empty() && collected.commands.len() == 3 && click_count == 3;
-    let scored = !clicks.is_empty();
-    let normalized = mean_coordinate_error(&clicks, squares, CoordinateSpace::Normalized);
-    let pixels = mean_coordinate_error(&clicks, squares, CoordinateSpace::ImagePixels);
-    let (convention, mean_error_pixels) = if normalized <= pixels {
-        (CoordinateSpace::Normalized, normalized)
-    } else {
-        (CoordinateSpace::ImagePixels, pixels)
-    };
-    let diagonal = ((COORD_WIDTH.pow(2) + COORD_HEIGHT.pow(2)) as f64).sqrt();
-    let errors = if scored {
-        let mut values = serde_json::Map::new();
-        for (index, square) in squares.iter().enumerate() {
-            let error = coordinate_error(clicks[index], square, convention);
-            values.insert(square.color.into(), json!(round1(error)));
+impl CoordinateReport {
+    fn score(
+        &mut self,
+        space: CoordinateSpace,
+        page: &ClickPage,
+        targets: &[&Button],
+        reply: &Collected,
+    ) {
+        if reply.clicks.is_empty() {
+            if self.reply.is_empty() {
+                self.reply = short_text(&reply.text);
+            }
+            return;
         }
-        Value::Object(values)
-    } else {
-        Value::Null
-    };
-    CoordinateReport {
-        lines_parse,
-        scored,
-        convention,
-        mean_error_share: mean_error_pixels / diagonal,
-        mean_error_pixels,
-        errors,
-        invalid: collected
-            .invalid
+        self.has_clicks = true;
+        let hits = reply
+            .clicks
             .iter()
-            .map(|(line, reason)| json!({"line": line, "reason": reason}))
-            .collect(),
+            .zip(targets)
+            .filter(|(point, target)| page.hit(space, **point, target))
+            .count();
+        match space {
+            CoordinateSpace::ImagePixels => self.pixels += hits,
+            CoordinateSpace::Normalized => self.grid += hits,
+        }
     }
-}
 
-fn clicks_by_color(commands: &[Command], squares: &[Square; 3]) -> Vec<(f64, f64)> {
-    let clicks: Vec<(f64, f64, Option<&str>)> = commands
-        .iter()
-        .filter_map(|command| match command {
-            Command::Click { x, y, label, .. } => Some((*x, *y, label.as_deref())),
-            _ => None,
+    fn suggested(&self) -> Option<CoordinateSpace> {
+        self.has_clicks.then_some(if self.grid > self.pixels + 1 {
+            CoordinateSpace::Normalized
+        } else {
+            CoordinateSpace::ImagePixels
         })
-        .collect();
-    if clicks.len() < 3 {
-        return Vec::new();
     }
-    let mut used = vec![false; clicks.len()];
-    let mut assigned: [Option<(f64, f64)>; 3] = [None, None, None];
-    for (color_index, square) in squares.iter().enumerate() {
-        if let Some((click_index, click)) =
-            clicks.iter().enumerate().find(|(click_index, click)| {
-                !used[*click_index]
-                    && click
-                        .2
-                        .is_some_and(|label| label.to_ascii_lowercase().contains(square.color))
-            })
-        {
-            used[click_index] = true;
-            assigned[color_index] = Some((click.0, click.1));
-        }
-    }
-    for color_index in 0..3 {
-        if assigned[color_index].is_some() {
-            continue;
-        }
-        let Some((click_index, click)) = clicks
-            .iter()
-            .enumerate()
-            .find(|(click_index, _)| !used[*click_index])
-        else {
-            return Vec::new();
-        };
-        used[click_index] = true;
-        assigned[color_index] = Some((click.0, click.1));
-    }
-    assigned.into_iter().flatten().collect()
-}
 
-fn mean_coordinate_error(
-    clicks: &[(f64, f64)],
-    squares: &[Square; 3],
-    space: CoordinateSpace,
-) -> f64 {
-    if clicks.len() < 3 {
-        return ((COORD_WIDTH.pow(2) + COORD_HEIGHT.pow(2)) as f64).sqrt() * 2.0;
+    fn event(&self) -> Value {
+        let ok = self.pixels.max(self.grid) >= 10;
+        let mut event = json!({
+            "step": "coordinates",
+            "ok": ok,
+            "detail": {
+                "image_pixels": {"hits": self.pixels, "total": CLICK_TOTAL},
+                "normalized": {"hits": self.grid, "total": CLICK_TOTAL},
+                "suggested": self.suggested(),
+            },
+        });
+        if !self.has_clicks {
+            event["detail"]["reply"] = json!(self.reply);
+        } else if !ok {
+            event["warning"] = json!("This model often misses small buttons.");
+        }
+        event
     }
-    let total: f64 = squares
-        .iter()
-        .enumerate()
-        .map(|(index, square)| coordinate_error(clicks[index], square, space))
-        .sum();
-    total / 3.0
-}
-
-fn coordinate_error(click: (f64, f64), square: &Square, space: CoordinateSpace) -> f64 {
-    let converted = point_to_desktop(
-        click.0,
-        click.1,
-        space,
-        (COORD_WIDTH, COORD_HEIGHT),
-        (COORD_WIDTH, COORD_HEIGHT),
-    );
-    let Ok((x, y)) = converted else {
-        return ((COORD_WIDTH.pow(2) + COORD_HEIGHT.pow(2)) as f64).sqrt() * 2.0;
-    };
-    (x as f64 - square.x as f64).hypot(y as f64 - square.y as f64)
 }
 
 fn context_input(word: &str) -> String {
@@ -1066,10 +964,6 @@ fn context_input(word: &str) -> String {
 
 fn round1(value: f64) -> f64 {
     (value * 10.0).round() / 10.0
-}
-
-fn round4(value: f64) -> f64 {
-    (value * 10_000.0).round() / 10_000.0
 }
 
 struct SpeedMeasurement {
@@ -1286,24 +1180,13 @@ mod tests {
         events
     }
 
-    #[derive(Clone, Copy)]
-    struct Expected {
-        number: u32,
-        squares: [Square; 3],
-    }
-
-    fn expected(seed: u64) -> Expected {
-        let mut rng = ProbeRng::seeded(seed);
-        let number = 1000 + rng.below(9000);
-        let squares = coordinate_positions(&mut rng);
-        Expected { number, squares }
-    }
-
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Behavior {
         Good,
         Pixels,
         Lost,
+        TooFew,
+        RefusingClicks,
         Blind,
         Truncating,
         RefusingEffort,
@@ -1337,28 +1220,45 @@ mod tests {
         (text, image)
     }
 
-    fn click_lines(squares: &[Square; 3], pixels: bool) -> String {
+    fn requested_page(body: &Value) -> ClickPage {
+        use base64::Engine as _;
+        let url = body["messages"][1]["content"][1]["image_url"]["url"]
+            .as_str()
+            .unwrap();
+        let jpg = base64::engine::general_purpose::STANDARD
+            .decode(url.strip_prefix("data:image/jpeg;base64,").unwrap())
+            .unwrap();
+        click_pages()
+            .into_iter()
+            .find(|p| p.jpeg.as_ref() == jpg)
+            .unwrap()
+    }
+
+    fn click_lines(body: &Value, behavior: Behavior) -> String {
+        let page = requested_page(body);
+        let text = body["messages"][1]["content"][0]["text"].as_str().unwrap();
+        let grid = body["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("0-1000 grid");
         let mut lines = String::new();
-        for square in squares {
-            if pixels {
-                lines.push_str(&format!(
-                    "click {} {} \"{}\"\n",
-                    square.x, square.y, square.color
-                ));
-            } else {
-                let x = square.x as f64 / (COORD_WIDTH - 1) as f64 * 1000.0;
-                let y = square.y as f64 / (COORD_HEIGHT - 1) as f64 * 1000.0;
-                lines.push_str(&format!("click {x:.6} {y:.6} \"{}\"\n", square.color));
+        for label in text.lines().filter_map(|line| line.strip_prefix("- ")) {
+            let button = page.targets.iter().find(|b| b.label == label).unwrap();
+            let mut x = f64::from(button.left + button.right) / 2.0;
+            let mut y = f64::from(button.top + button.bottom) / 2.0;
+            if grid && behavior != Behavior::Pixels {
+                x *= 1000.0 / f64::from(page.width - 1);
+                y *= 1000.0 / f64::from(page.height - 1);
+            }
+            lines.push_str(&format!("click {x:.2} {y:.2} \"{label}\"\n"));
+            if behavior == Behavior::TooFew && lines.lines().count() == 4 {
+                break;
             }
         }
         lines
     }
 
-    fn scripted_response(
-        request: &RecordedRequest,
-        behavior: Behavior,
-        expected: Expected,
-    ) -> Vec<u8> {
+    fn scripted_response(request: &RecordedRequest, behavior: Behavior, number: u32) -> Vec<u8> {
         let body = request.json();
         let (text, image) = user_text(&body);
         if text.contains("Reply with the word ready.") {
@@ -1374,17 +1274,15 @@ mod tests {
         if image && text.contains("four-digit number") {
             return match behavior {
                 Behavior::Blind => chat_response("0000\n"),
-                _ => chat_response(&format!("{}\n", expected.number)),
+                _ => chat_response(&format!("{number}\n")),
             };
         }
-        if image && text.contains("red, green and blue squares") {
-            if behavior == Behavior::Lost {
-                return chat_response(
-                    "click 990 10 \"red\"\nclick 990 10 \"green\"\nclick 990 10 \"blue\"\n",
-                );
-            }
-            let pixels = behavior == Behavior::Pixels;
-            return chat_response(&click_lines(&expected.squares, pixels));
+        if image && text.contains("Click the center") {
+            return match behavior {
+                Behavior::Lost => chat_response(&"click 0 0\n".repeat(6)),
+                Behavior::RefusingClicks => chat_response("I cannot do that."),
+                _ => chat_response(&click_lines(&body, behavior)),
+            };
         }
         if text.len() > 10_000 && text.contains("very first word") {
             return match behavior {
@@ -1394,9 +1292,6 @@ mod tests {
                     chat_response(&format!("{word}\n"))
                 }
             };
-        }
-        if image && text.contains("Practice reply: click") {
-            return chat_response("click 10 10 \"red\"\n");
         }
         if text.contains("Practice reply without a picture") {
             return chat_response("look\n");
@@ -1412,8 +1307,8 @@ mod tests {
         mpsc::UnboundedReceiver<RecordedRequest>,
         JoinHandle<()>,
     ) {
-        let expected = expected(seed);
-        mock_server(move |request| scripted_response(&request, behavior, expected)).await
+        let number = 1000 + ProbeRng::seeded(seed).below(9000);
+        mock_server(move |request| scripted_response(&request, behavior, number)).await
     }
 
     fn step_names(events: &[Value]) -> Vec<&str> {
@@ -1432,20 +1327,86 @@ mod tests {
     }
 
     #[test]
-    fn generated_probe_pictures_are_jpegs_at_the_requested_sizes() {
+    fn probe_pictures_match_their_sizes_and_sample_distinct_buttons_across_the_page() {
         let mut rng = ProbeRng::seeded(4);
         let number = number_image(1234).unwrap();
         assert_eq!(&number[..2], &[0xff, 0xd8]);
         let decoded = image::load_from_memory(&number).unwrap();
         assert_eq!((decoded.width(), decoded.height()), (360, 180));
-        let (coordinates, squares) = coordinate_image(&mut rng).unwrap();
-        assert_eq!(&coordinates[..2], &[0xff, 0xd8]);
-        let decoded = image::load_from_memory(&coordinates).unwrap();
-        assert_eq!(
-            (decoded.width(), decoded.height()),
-            (COORD_WIDTH, COORD_HEIGHT)
-        );
-        assert!(good_coordinate_positions(&squares));
+        for page in click_pages() {
+            let decoded = image::load_from_memory(&page.jpeg).unwrap();
+            assert_eq!(
+                (decoded.width(), decoded.height()),
+                (page.width, page.height)
+            );
+            let first = page.sample(&mut rng).map(|b| &b.label);
+            let second = page.sample(&mut rng).map(|b| &b.label);
+            assert_ne!(first, second);
+            for labels in [first, second] {
+                assert_eq!(
+                    labels
+                        .into_iter()
+                        .collect::<std::collections::HashSet<_>>()
+                        .len(),
+                    6
+                );
+                for group in [
+                    "top bar",
+                    "left menu",
+                    "toolbar",
+                    "Edit for",
+                    "Delete for",
+                    "bottom right",
+                ] {
+                    assert!(labels.iter().any(|name| name.contains(group)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clicks_are_scored_in_order_with_three_pixels_of_tolerance() {
+        let [page, _] = click_pages();
+        let help = &page.targets[0];
+        let settings = &page.targets[1];
+        assert_eq!(help.label, "Help (top bar)");
+        let pixels = CoordinateSpace::ImagePixels;
+        assert!(page.hit(pixels, (1147.0, 5.0), help));
+        assert!(page.hit(pixels, (1181.0, 29.0), help));
+        assert!(!page.hit(pixels, (1146.0, 8.0), help));
+        assert!(!page.hit(pixels, (1178.0, 30.0), help));
+        assert!(page.hit(CoordinateSpace::Normalized, (910.0, 27.0), help));
+        assert!(!page.hit(CoordinateSpace::Normalized, (1164.0, 17.0), help));
+
+        let mut report = CoordinateReport::default();
+        let mut reply = Collected::new();
+        reply.clicks = vec![(1200.0, 17.0), (1164.0, 17.0), (1200.0, 17.0)];
+        report.score(pixels, &page, &[help, settings], &reply);
+        assert_eq!(report.pixels, 0);
+        report.score(pixels, &page, &[settings, help], &reply);
+        assert_eq!(report.pixels, 2);
+    }
+
+    #[test]
+    fn close_scores_prefer_pixels_and_ten_hits_pass() {
+        for (pixels, grid, suggested, ok) in [
+            (9, 9, "image_pixels", false),
+            (9, 10, "image_pixels", true),
+            (7, 9, "normalized", false),
+            (8, 10, "normalized", true),
+            (12, 11, "image_pixels", true),
+        ] {
+            let report = CoordinateReport {
+                pixels,
+                grid,
+                has_clicks: true,
+                ..Default::default()
+            };
+            let event = report.event();
+            assert_eq!(event["detail"]["suggested"], suggested);
+            assert_eq!(event["ok"], ok);
+            assert_eq!(event.get("warning").is_some(), !ok);
+        }
     }
 
     #[tokio::test]
@@ -1470,11 +1431,17 @@ mod tests {
             assert_eq!(event["ok"], true, "{event}");
         }
         assert_eq!(events[1]["detail"]["accepted"], "none");
-        assert_eq!(events[3]["detail"]["convention"], "normalized");
-        assert!(events[3]["detail"]["mean_error"].as_f64().unwrap() < 0.001);
+        assert_eq!(
+            events[3]["detail"],
+            json!({
+                "suggested":"image_pixels",
+                "image_pixels":{"hits":12,"total":12},
+                "normalized":{"hits":12,"total":12}
+            })
+        );
         assert!(events[3].get("warning").is_none());
         assert_eq!(events[6]["suggested"]["effort"], "none");
-        assert_eq!(events[6]["suggested"]["coordinates"], "normalized");
+        assert_eq!(events[6]["suggested"]["coordinates"], "image_pixels");
         assert!(events[5]["detail"]["picture"]["first_text_ms"]["median"].is_number());
         assert!(events[5]["detail"]["text"]["first_command_ms"]["slowest"].is_number());
 
@@ -1482,38 +1449,60 @@ mod tests {
         while let Ok(request) = requests.try_recv() {
             recorded.push(request.json());
         }
-        assert_eq!(recorded.len(), 7);
-        let coordinate_request = recorded
-            .iter()
-            .find(|request| user_text(request).0.contains("red, green and blue squares"))
-            .unwrap();
-        let system = coordinate_request["messages"][0]["content"]
-            .as_str()
-            .unwrap();
-        assert!(system.contains("You are iVnc's desktop operator"));
-        assert!(system.contains("0-1000 grid"));
+        assert_eq!(recorded.len(), 10);
+        let mut targets = std::collections::HashMap::new();
+        for request in &recorded[3..7] {
+            let system = &request["messages"][0]["content"];
+            let content = &request["messages"][1]["content"];
+            let prompt = content[0]["text"].as_str().unwrap();
+            let page = requested_page(request);
+            let size = format!("picture={}x{}", page.width, page.height);
+            let space = if prompt.contains(&size) {
+                CoordinateSpace::ImagePixels
+            } else {
+                assert!(!prompt.contains("picture="));
+                CoordinateSpace::Normalized
+            };
+            assert_eq!(*system, context::instructions(space, 6, None));
+            assert_eq!(content.as_array().unwrap().len(), 3);
+            assert_eq!(content[2]["text"], context::FORMAT_REMINDER);
+            assert!(prompt.contains("in the order listed"));
+            let labels: Vec<_> = prompt.lines().skip(1).collect();
+            assert_eq!(labels.len(), 6);
+            let key = (page.width, space == CoordinateSpace::ImagePixels);
+            assert!(targets.insert(key, labels).is_none());
+        }
+        for width in [1280, 985] {
+            assert_eq!(targets[&(width, true)], targets[&(width, false)]);
+        }
     }
 
     #[tokio::test]
-    async fn pixel_coordinate_model_is_detected_and_recommended() {
+    async fn pixels_in_reply_to_a_grid_request_are_not_reinterpreted() {
         let seed = 12;
         let (base, _requests, server) = scripted_server(seed, Behavior::Pixels).await;
         let events = run_probe(base, "", seed).await;
         server.abort();
         assert_eq!(events[3]["step"], "coordinates");
         assert_eq!(events[3]["ok"], true);
-        assert_eq!(events[3]["detail"]["convention"], "image_pixels");
-        assert!(events[3]["detail"]["mean_error"].as_f64().unwrap() < 0.001);
+        let detail = &events[3]["detail"];
+        assert_eq!(detail["image_pixels"]["hits"], 12);
+        assert!(detail["normalized"]["hits"].as_u64().unwrap() < 6);
+        assert_eq!(detail["suggested"], "image_pixels");
         assert_eq!(events[6]["suggested"]["coordinates"], "image_pixels");
     }
 
     #[tokio::test]
-    async fn clicks_that_miss_in_both_conventions_keep_the_configured_one() {
-        for configured in [CoordinateSpace::Normalized, CoordinateSpace::ImagePixels] {
+    async fn missed_or_missing_clicks_are_warnings_but_no_click_lines_fail() {
+        for (behavior, hits) in [
+            (Behavior::Lost, 0),
+            (Behavior::TooFew, 8),
+            (Behavior::RefusingClicks, 0),
+        ] {
             let seed = 16;
-            let (base, mut requests, server) = scripted_server(seed, Behavior::Lost).await;
+            let (base, _, server) = scripted_server(seed, behavior).await;
             let mut stored = stored(base, "");
-            stored.settings.coordinates = configured;
+            stored.settings.coordinates = CoordinateSpace::Normalized;
             let mut events = Vec::new();
             run_test_with(
                 stored,
@@ -1525,18 +1514,23 @@ mod tests {
             )
             .await;
             server.abort();
-            assert!(events[3]["warning"].is_string(), "{}", events[3]);
-            assert_eq!(events[6]["suggested"]["coordinates"], json!(configured));
-
-            let mut texts = Vec::new();
-            while let Ok(request) = requests.try_recv() {
-                texts.push(user_text(&request.json()).0);
+            let step = &events[3];
+            assert_eq!(step["ok"], false);
+            for unit in ["image_pixels", "normalized"] {
+                assert_eq!(step["detail"][unit], json!({"hits":hits,"total":12}));
             }
-            let task = texts.iter().find(|text| text.contains("squares")).unwrap();
-            assert_eq!(
-                task.contains("1280x800"),
-                configured == CoordinateSpace::ImagePixels
-            );
+            if behavior == Behavior::RefusingClicks {
+                assert!(step.get("warning").is_none());
+                assert!(step["detail"]["suggested"].is_null());
+                assert_eq!(step["detail"]["reply"], "I cannot do that.");
+                assert_eq!(events[6]["suggested"]["coordinates"], "normalized");
+            } else {
+                assert!(step["warning"]
+                    .as_str()
+                    .unwrap()
+                    .contains("misses small buttons"));
+                assert_eq!(events[6]["suggested"]["coordinates"], "image_pixels");
+            }
         }
     }
 
@@ -1557,11 +1551,8 @@ mod tests {
         let seed = 17;
         let mut rng = ProbeRng::seeded(seed);
         let first = 1000 + rng.below(9000);
-        let expected = Expected {
-            number: 1000 + rng.below(9000),
-            squares: coordinate_positions(&mut rng),
-        };
-        assert_ne!(first, expected.number);
+        let expected = 1000 + rng.below(9000);
+        assert_ne!(first, expected);
         // The scripted model already answers the second number to the first picture.
         let (base, _requests, server) =
             mock_server(move |request| scripted_response(&request, Behavior::Good, expected)).await;
@@ -1569,7 +1560,7 @@ mod tests {
         server.abort();
         assert_eq!(events[2]["step"], "vision");
         assert_eq!(events[2]["ok"], true);
-        assert_eq!(events[2]["detail"]["expected"], expected.number);
+        assert_eq!(events[2]["detail"]["expected"], expected);
         assert_eq!(events[3]["ok"], true, "{}", events[3]);
     }
 
@@ -1589,10 +1580,6 @@ mod tests {
             let seed = 17;
             let mut rng = ProbeRng::seeded(seed);
             let numbers = [1000 + rng.below(9000), 1000 + rng.below(9000)];
-            let expected = Expected {
-                number: 0,
-                squares: coordinate_positions(&mut rng),
-            };
             let asked = std::sync::atomic::AtomicUsize::new(0);
             let (base, _requests, server) = mock_server(move |request| {
                 if user_text(&request.json()).0.contains("four-digit number") {
@@ -1608,7 +1595,7 @@ mod tests {
                         .collect();
                     return chat_response(&reply);
                 }
-                scripted_response(&request, Behavior::Good, expected)
+                scripted_response(&request, Behavior::Good, 0)
             })
             .await;
             let events = run_probe(base, "", seed).await;
@@ -1662,11 +1649,10 @@ mod tests {
         while let Ok(request) = requests.try_recv() {
             recorded.push(request.json());
         }
-        assert_eq!(recorded.len(), 10);
+        assert_eq!(recorded.len(), 13);
         assert!(recorded
             .iter()
-            .filter(|request| user_text(request).0.contains("four-digit number")
-                || user_text(request).0.contains("Practice reply"))
+            .filter(|request| !user_text(request).0.contains("Reply with the word ready."))
             .all(|request| request["reasoning_effort"] == "low"));
     }
 }

@@ -268,6 +268,7 @@ mod tests {
         let body = body_json(response).await;
         assert_eq!(body["configured"], false);
         assert_eq!(body["key_set"], false);
+        assert_eq!(body["coordinates"], "image_pixels");
         assert!(body.get("key").is_none());
 
         let response = config_put(
@@ -278,7 +279,7 @@ mod tests {
                 "key":"secret-key",
                 "model":"vision-model",
                 "effort":"low",
-                "coordinates":"image_pixels",
+                "coordinates":"normalized",
                 "max_side":1024,
                 "mode":"careful",
                 "instructions":"Check before deleting",
@@ -293,7 +294,7 @@ mod tests {
         assert_eq!(body["key_set"], true);
         assert_eq!(body["api"], "responses");
         assert_eq!(body["model"], "vision-model");
-        assert_eq!(body["coordinates"], "image_pixels");
+        assert_eq!(body["coordinates"], "normalized");
         assert!(!body.to_string().contains("secret-key"));
 
         let response = config_put(
@@ -305,6 +306,7 @@ mod tests {
         let response = config_get(State(Arc::clone(&state))).await;
         let body = body_json(response).await;
         assert_eq!(body["model"], "other-model");
+        assert_eq!(body["coordinates"], "normalized");
         assert_eq!(body["key_set"], true);
         assert!(!body.to_string().contains("secret-key"));
 

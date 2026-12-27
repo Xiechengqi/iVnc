@@ -88,7 +88,7 @@ impl Default for TaskSettings {
     fn default() -> Self {
         Self {
             max_side: 1280,
-            coordinate_space: CoordinateSpace::Normalized,
+            coordinate_space: CoordinateSpace::ImagePixels,
             mode: TaskMode::Balanced,
             custom_instructions: None,
             effort: None,
