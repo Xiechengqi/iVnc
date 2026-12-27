@@ -776,9 +776,10 @@ def select_tasks(value, only=None):
         raise ValueError('unknown task set ' + ','.join(sorted(unknown)))
     ids = [task for task in task_mod.task_ids() if task_mod.CATEGORIES[task] in selected]
     if only:
-        if only not in task_mod.CATEGORIES:
-            raise ValueError('unknown task ' + only)
-        ids = [only]
+        ids = only.split(',')
+        for name in ids:
+            if name not in task_mod.CATEGORIES:
+                raise ValueError('unknown task ' + name)
     return ids
 
 

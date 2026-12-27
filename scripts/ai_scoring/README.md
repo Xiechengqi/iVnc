@@ -27,7 +27,7 @@ python3 scripts/ai_scoring/run.py \
 - 两版都未通过的题会让运行停止，需检查题目或打分程序。任一版本检查时遇到服务或打分程序故障也会停止。其余情况继续真实模型试验。
 - 单独用 `--check` 或未指定 `--old` 时，检查未通过就停止，原因可能在题目，也可能在被测版本。
 
-现有 30 道题。可以用 `--set page,apps,show` 选任务组、`--only task` 选一题、`--max-requests N` 改请求上限。
+现有 30 道题。可以用 `--set page,apps,show` 选任务组、`--only a,b` 选指定的题、`--max-requests N` 改请求上限。
 
 | 任务组 | 题数 | 题目 |
 | --- | --- | --- |
