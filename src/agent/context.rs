@@ -60,6 +60,7 @@ pub struct RoundPrompt<'a> {
     pub elapsed: Duration,
     pub changed_since_fetch: Option<NormalizedRect>,
     pub notices: &'a [String],
+    pub other_apps: Option<&'a [String]>,
     pub effort: Option<String>,
 }
 
@@ -289,6 +290,14 @@ fn operator_instructions(
 
 fn round_prompt_text(context: &TaskContext, prompt: &RoundPrompt<'_>) -> String {
     let mut sections = Vec::new();
+    if let Some(apps) = prompt.other_apps {
+        if !apps.is_empty() {
+            sections.push(format!(
+                "Other running apps: {}. They are separate applications; switch \"name\" opens one.",
+                apps.join(", ")
+            ));
+        }
+    }
     if !context.history.notes.is_empty() {
         sections.push(format!(
             "Remembered notes:\n{}",
@@ -472,6 +481,7 @@ mod tests {
                 y2: 300,
             }),
             notices,
+            other_apps: None,
             effort: Some("medium".into()),
         }
     }
@@ -574,6 +584,34 @@ mod tests {
             request.instructions
         );
         assert!(enabled.instructions.len() < 3100 + APP_COMMANDS.len());
+    }
+
+    #[test]
+    fn other_running_apps_open_the_round_prompt() {
+        let mut context = TaskContext::new(CoordinateSpace::Normalized, 6, None, true);
+        context.add_note("remember this");
+        let picture = picture(42);
+        let notices = vec!["Use the new picture.".into()];
+        let apps = vec!["\"Mail\" (mail)".to_string(), "\"Editor\"".to_string()];
+        let mut current = prompt(&picture, &notices);
+        current.other_apps = Some(&apps);
+        let request = context.build_request(current);
+        let Part::Text(text) = &request.messages.last().unwrap().parts[0] else {
+            panic!()
+        };
+        assert!(text.starts_with(
+            "Other running apps: \"Mail\" (mail), \"Editor\". They are separate applications; switch \"name\" opens one.\n\nRemembered notes:"
+        ));
+        assert!(text.contains("\n\nUse the new picture.\n\n[frame 42 "));
+
+        let empty: Vec<String> = Vec::new();
+        let mut current = prompt(&picture, &notices);
+        current.other_apps = Some(&empty);
+        let request = context.build_request(current);
+        let Part::Text(text) = &request.messages.last().unwrap().parts[0] else {
+            panic!()
+        };
+        assert!(!text.contains("Other running apps:"));
     }
 
     #[test]

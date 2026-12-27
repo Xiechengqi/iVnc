@@ -360,6 +360,7 @@ async fn fetch_pair(
             .map(|picture| FetchSuccess {
                 picture,
                 zoom: None,
+                running_apps: None,
             })
             .map_err(|error| error.to_string());
     };
@@ -370,6 +371,7 @@ async fn fetch_pair(
             return Ok(FetchSuccess {
                 picture,
                 zoom: Some(zoom_picture),
+                running_apps: None,
             });
         }
         Ok(_) => {}
@@ -381,6 +383,7 @@ async fn fetch_pair(
     Ok(FetchSuccess {
         picture,
         zoom: Some(zoom_picture),
+        running_apps: None,
     })
 }
 
@@ -695,8 +698,27 @@ impl Runner {
         let operation = self.next_operation;
         self.next_operation += 1;
         let tx = self.op_tx.clone();
+        let targets = self.targets.clone();
+        let current = self.machine.target.clone();
+        let query_apps = targets.apps.is_some();
         let task = tokio::spawn(async move {
-            let result = fetch_pair(port, max_side, zoom).await;
+            let running_apps = query_apps
+                .then(|| tokio::task::spawn_blocking(move || targets.running_apps(&current)));
+            let (mut result, running_apps) =
+                tokio::join!(fetch_pair(port, max_side, zoom), async move {
+                    match running_apps {
+                        Some(query) => Some(
+                            query
+                                .await
+                                .map_err(|error| error.to_string())
+                                .and_then(|result| result),
+                        ),
+                        None => None,
+                    }
+                });
+            if let Ok(success) = &mut result {
+                success.running_apps = running_apps;
+            }
             let _ = tx.send(OpMessage::FetchDone {
                 port: port_id,
                 operation,
@@ -895,6 +917,26 @@ impl Runner {
                     max_side,
                     zoom,
                 } => self.fetch(epoch, round, max_side, zoom),
+                Effect::RunningApps { epoch, round } => {
+                    let targets = self.targets.clone();
+                    let current = self.machine.target.clone();
+                    let tx = self.op_tx.clone();
+                    tokio::spawn(async move {
+                        let result =
+                            tokio::task::spawn_blocking(move || targets.running_apps(&current))
+                                .await
+                                .map_err(|error| error.to_string())
+                                .and_then(|result| result);
+                        let _ = tx.send(OpMessage::App {
+                            input: Input::RunningApps {
+                                epoch,
+                                round,
+                                result,
+                            },
+                            port: None,
+                        });
+                    });
+                }
                 Effect::StartTurn {
                     epoch,
                     turn,

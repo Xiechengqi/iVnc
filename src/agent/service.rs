@@ -148,6 +148,39 @@ async fn app_title(apps: Arc<dyn Applications>, app: &ManagedApp) -> Option<Stri
         .then_some(title)
 }
 
+type TargetEntries = Vec<(ManagedApp, AppStatus, bool)>;
+
+fn is_current(app: &ManagedApp, current: &Target) -> bool {
+    matches!(current, Target::App { id, .. } if id == &app.id)
+}
+
+fn target_entries(apps: &dyn Applications, current: &Target) -> Result<TargetEntries, String> {
+    let mut entries = Vec::new();
+    for app in apps.store().list()? {
+        let (status, worker) = apps.runtime(&app.id);
+        if eligible(&app, worker).is_ok() {
+            entries.push((app, status, worker == Some(true)));
+        }
+    }
+    entries.sort_by_key(|(app, ..)| !is_current(app, current));
+    Ok(entries)
+}
+
+fn display_name(app: &ManagedApp, entries: &TargetEntries) -> String {
+    let name = short_name(&app.name);
+    let key = app.name.to_lowercase();
+    let needs_id = name != app.name
+        || entries.iter().any(|(other, ..)| {
+            other.id != app.id && (other.name.to_lowercase() == key || other.id == name)
+        });
+    let id = if needs_id {
+        format!(" ({})", clean(&app.id))
+    } else {
+        String::new()
+    };
+    format!("{name:?}{id}")
+}
+
 impl Targets {
     pub async fn list(&self, current: &Target) -> Result<String, String> {
         let deadline = tokio::time::Instant::now() + TITLE_TIMEOUT;
@@ -156,45 +189,24 @@ impl Targets {
             .clone()
             .ok_or("Application management is unavailable")?;
         let source = Arc::clone(&apps);
-        let mut entries = tokio::task::spawn_blocking(move || {
-            let mut entries = Vec::new();
-            for app in source.store().list()? {
-                let (status, worker) = source.runtime(&app.id);
-                if eligible(&app, worker).is_ok() {
-                    entries.push((app, status, worker == Some(true)));
-                }
-            }
-            Ok::<_, String>(entries)
-        })
-        .await
-        .map_err(|error| error.to_string())??;
-        let is_current =
-            |app: &ManagedApp| matches!(current, Target::App { id, .. } if id == &app.id);
-        entries.sort_by_key(|(app, ..)| !is_current(app));
+        let current_entries = current.clone();
+        let entries =
+            tokio::task::spawn_blocking(move || target_entries(source.as_ref(), &current_entries))
+                .await
+                .map_err(|error| error.to_string())??;
         let mut lines = vec![match current {
             Target::Desktop => "Local apps (operating the shared desktop)".into(),
             Target::None => "Local apps (no application yet)".into(),
             Target::App { .. } => "Local apps (* current)".into(),
         }];
         for (app, status, _) in entries.iter().take(30) {
-            let mark = if is_current(app) { "*" } else { "-" };
+            let mark = if is_current(app, current) { "*" } else { "-" };
             let state = match status {
                 AppStatus::Running => "running",
                 AppStatus::Starting => "starting",
                 AppStatus::Stopped | AppStatus::Crashed => "stopped",
             };
-            let name = short_name(&app.name);
-            let key = app.name.to_lowercase();
-            let needs_id = name != app.name
-                || entries.iter().any(|(other, ..)| {
-                    other.id != app.id && (other.name.to_lowercase() == key || other.id == name)
-                });
-            let id = if needs_id {
-                format!(" ({})", clean(&app.id))
-            } else {
-                String::new()
-            };
-            lines.push(format!("{mark} {name:?}{id} {state}"));
+            lines.push(format!("{mark} {} {state}", display_name(app, &entries)));
         }
         // Update each line in place so a timeout keeps all completed replies.
         let titles =
@@ -214,6 +226,22 @@ impl Targets {
                 });
         let _ = tokio::time::timeout_at(deadline, futures::future::join_all(titles)).await;
         Ok(lines.join("\n"))
+    }
+
+    pub fn running_apps(&self, current: &Target) -> Result<Vec<String>, String> {
+        let apps = self
+            .apps
+            .as_ref()
+            .ok_or("Application management is unavailable")?;
+        let entries = target_entries(apps.as_ref(), current)?;
+        Ok(entries
+            .iter()
+            .filter(|(app, status, in_worker)| {
+                *status == AppStatus::Running && *in_worker && !is_current(app, current)
+            })
+            .take(10)
+            .map(|(app, ..)| display_name(app, &entries))
+            .collect())
     }
 
     fn resolve(&self, name: &str) -> Result<(ManagedApp, AppStatus), String> {
@@ -2078,6 +2106,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn running_apps_for_prompts_are_current_named_and_bounded() {
+        let apps = FakeApps::new();
+        apps.add("current", "Current", AppStatus::Running);
+        apps.add("one", "Shop", AppStatus::Running);
+        apps.add("two", "shop", AppStatus::Running);
+        apps.add("notes", "Notes", AppStatus::Stopped);
+        apps.add("starting", "Starting", AppStatus::Starting);
+        let targets = Targets {
+            apps: Some(apps.clone()),
+            connector: unused_connector(),
+        };
+        let current = Target::App {
+            id: "current".into(),
+            name: "Current".into(),
+        };
+        assert_eq!(
+            targets.running_apps(&current).unwrap(),
+            ["\"Shop\" (one)", "\"shop\" (two)"]
+        );
+        assert!(apps.title_requests.lock().unwrap().is_empty());
+
+        apps.set("two", AppStatus::Crashed, None);
+        apps.set("notes", AppStatus::Running, Some(true));
+        assert_eq!(
+            targets.running_apps(&current).unwrap(),
+            ["\"Shop\" (one)", "\"Notes\""]
+        );
+        assert!(targets
+            .running_apps(&Target::App {
+                id: "one".into(),
+                name: "Shop".into()
+            })
+            .unwrap()
+            .contains(&"\"Notes\"".to_string()));
+
+        let crowded = FakeApps::new();
+        for index in 0..12 {
+            crowded.add(
+                &format!("id{index}"),
+                &format!("App {index}"),
+                AppStatus::Running,
+            );
+        }
+        let targets = Targets {
+            apps: Some(crowded),
+            connector: unused_connector(),
+        };
+        let names = targets.running_apps(&Target::Desktop).unwrap();
+        assert_eq!(names.len(), 10);
+        assert_eq!(names[0], "\"App 0\"");
+        assert_eq!(names[9], "\"App 9\"");
+
+        let empty = FakeApps::new();
+        empty.add("current", "Current", AppStatus::Running);
+        let targets = Targets {
+            apps: Some(empty),
+            connector: unused_connector(),
+        };
+        assert!(targets.running_apps(&current).unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn published_views_and_queued_cursors_keep_their_own_targets() {
         let (base, mut requests, server) = mock_server(|_, index| {
             let reply = if index == 1 {
@@ -2114,7 +2204,14 @@ mod tests {
             super::super::task::ActivityKind::App
         );
         apps.ready.notify_one();
-        let second = soon(requests.recv()).await.unwrap().json().to_string();
+        let second = soon(requests.recv()).await.unwrap().json();
+        let prompt = second["messages"].as_array().unwrap().last().unwrap()["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(prompt.starts_with(
+            "Other running apps: \"Mail\". They are separate applications; switch \"name\" opens one."
+        ));
+        let second = second.to_string();
         assert!(second.contains("Now operating") && !second.contains("Local apps"));
         factory.script(1).wait_actions(1).await;
         let snapshot = service.snapshot();
@@ -2161,6 +2258,7 @@ mod tests {
         .await;
         let apps = FakeApps::new();
         apps.add("mail", "Mail", AppStatus::Running);
+        apps.add("edit", "Editor", AppStatus::Running);
         let factory = Arc::new(PortFactory::new(ScriptControls::default()));
         let service = service_with_connector(
             configured_store(&base),
@@ -2186,7 +2284,15 @@ mod tests {
             .unwrap()
             .contains("Mail"));
         for listed in [false, true] {
-            let text = soon(requests.recv()).await.unwrap().json().to_string();
+            let request = soon(requests.recv()).await.unwrap().json();
+            let prompt = request["messages"].as_array().unwrap().last().unwrap()["content"][0]
+                ["text"]
+                .as_str()
+                .unwrap();
+            assert!(prompt.starts_with(
+                "Other running apps: \"Editor\". They are separate applications; switch \"name\" opens one."
+            ));
+            let text = request.to_string();
             assert!(text.contains("Mail") && text.contains("is not running"));
             assert!(text.contains("The picture is blank.") && !text.contains("[frame "));
             assert_eq!(text.contains("The list is above"), listed);

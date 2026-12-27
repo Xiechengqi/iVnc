@@ -440,6 +440,7 @@ pub struct Retarget {
 pub struct FetchSuccess {
     pub picture: Picture,
     pub zoom: Option<Picture>,
+    pub running_apps: Option<Result<Vec<String>, String>>,
 }
 
 #[derive(Clone, Debug)]
@@ -483,6 +484,11 @@ pub enum Input {
         epoch: u64,
         round: u64,
         result: Result<FetchSuccess, String>,
+    },
+    RunningApps {
+        epoch: u64,
+        round: u64,
+        result: Result<Vec<String>, String>,
     },
     ActSend {
         epoch: u64,
@@ -532,6 +538,10 @@ pub enum Effect {
         max_side: u32,
         zoom: Option<NormalizedRect>,
     },
+    RunningApps {
+        epoch: u64,
+        round: u64,
+    },
     StartTurn {
         epoch: u64,
         turn: u64,
@@ -574,6 +584,7 @@ enum PreflightStage {
     AcquireWait,
     Fetch,
     WindowWait,
+    RunningApps,
 }
 
 #[derive(Clone, Debug)]
@@ -869,6 +880,7 @@ pub struct TaskMachine {
     apps_enabled: bool,
     pub(super) cleanup: AppCleanup,
     pub(super) initial_apps: Option<String>,
+    last_running_apps: Option<Vec<String>>,
     target_notice: Option<String>,
     missing: bool,
     window_deadline: Option<Instant>,
@@ -959,6 +971,7 @@ impl TaskMachine {
             target,
             apps_enabled,
             initial_apps: None,
+            last_running_apps: None,
             target_notice: None,
             missing: false,
             window_deadline: None,
@@ -1352,6 +1365,11 @@ impl TaskMachine {
                 round,
                 result,
             } => self.fetch_result(epoch, round, result, now, effects),
+            Input::RunningApps {
+                epoch,
+                round,
+                result,
+            } => self.running_apps_result(epoch, round, result, now, effects),
             Input::ActSend {
                 epoch,
                 turn,
@@ -1590,7 +1608,23 @@ impl TaskMachine {
             return;
         }
         if self.missing {
-            self.start_round(seed, None, now, effects);
+            if self.apps_enabled {
+                let round = seed.logical;
+                self.preflight = Some(Preflight {
+                    seed,
+                    stage: PreflightStage::RunningApps,
+                    acquire_started: now,
+                    next_acquire: now,
+                });
+                self.phase = Phase::Preflight;
+                effects.push(Effect::RunningApps {
+                    epoch: self.run_epoch,
+                    round,
+                });
+                self.touch();
+            } else {
+                self.start_round(seed, None, None, now, effects);
+            }
             return;
         }
         let stage = if self.lease.is_some() {
@@ -1687,7 +1721,17 @@ impl TaskMachine {
                         .seed
                         .notices
                         .retain(|notice| notice == RESTART_NOTICE);
-                    self.start_round(preflight.seed, None, now, effects);
+                    if self.apps_enabled {
+                        let round = preflight.seed.logical;
+                        preflight.stage = PreflightStage::RunningApps;
+                        self.preflight = Some(preflight);
+                        effects.push(Effect::RunningApps {
+                            epoch: self.run_epoch,
+                            round,
+                        });
+                    } else {
+                        self.start_round(preflight.seed, None, None, now, effects);
+                    }
                 }
             }
         }
@@ -1701,6 +1745,43 @@ impl TaskMachine {
         {
             effects.push(Effect::Release { lease: *lease });
         }
+    }
+
+    fn running_apps_for_prompt(
+        &mut self,
+        result: Option<&Result<Vec<String>, String>>,
+    ) -> Option<Vec<String>> {
+        if !self.apps_enabled {
+            return None;
+        }
+        if let Some(Ok(names)) = result {
+            self.last_running_apps = Some(names.clone());
+        }
+        self.last_running_apps.clone()
+    }
+
+    fn running_apps_result(
+        &mut self,
+        epoch: u64,
+        round_id: u64,
+        result: Result<Vec<String>, String>,
+        now: Instant,
+        effects: &mut Vec<Effect>,
+    ) {
+        let valid = epoch == self.run_epoch
+            && self.phase == Phase::Preflight
+            && self.preflight.as_ref().is_some_and(|preflight| {
+                preflight.stage == PreflightStage::RunningApps && preflight.seed.logical == round_id
+            });
+        if !valid {
+            return;
+        }
+        let Some(preflight) = self.preflight.take() else {
+            return;
+        };
+        self.phase = Phase::Idle;
+        let running_apps = self.running_apps_for_prompt(Some(&result));
+        self.start_round(preflight.seed, None, running_apps, now, effects);
     }
 
     fn fetch_result(
@@ -1730,6 +1811,7 @@ impl TaskMachine {
                 return;
             }
         };
+        let running_apps = self.running_apps_for_prompt(success.running_apps.as_ref());
         if self.latest_frame < success.picture.frame {
             self.latest_frame = success.picture.frame;
             self.latest_focus = success.picture.scene.focused_window_key;
@@ -1751,13 +1833,14 @@ impl TaskMachine {
                 .notices
                 .push("The application is running but has not opened a window yet.".into());
         }
-        self.start_round(preflight.seed, Some(success), now, effects);
+        self.start_round(preflight.seed, Some(success), running_apps, now, effects);
     }
 
     fn start_round(
         &mut self,
         mut seed: RoundSeed,
         fetch: Option<FetchSuccess>,
+        running_apps: Option<Vec<String>>,
         now: Instant,
         effects: &mut Vec<Effect>,
     ) {
@@ -1795,12 +1878,17 @@ impl TaskMachine {
         if self.missing {
             notices.extend(self.detail.clone());
         }
+        let has_full_list = notices
+            .iter()
+            .any(|notice| notice.starts_with("Local apps ("));
+        let other_apps = if has_full_list { None } else { running_apps };
         let prompt = super::context::RoundPrompt {
             picture: fetch.as_ref().map(|success| &success.picture),
             zoom: fetch.as_ref().and_then(|success| success.zoom.as_ref()),
             elapsed: self.running_elapsed(now),
             changed_since_fetch: self.latest_changed_since_fetch,
             notices: &notices,
+            other_apps: other_apps.as_deref(),
             effort: self.effort_override.clone(),
         };
         let request = self.context.build_request(prompt);
@@ -3570,7 +3658,9 @@ impl TaskMachine {
                 let kind = if self.preflight.as_ref().is_some_and(|preflight| {
                     matches!(
                         preflight.stage,
-                        PreflightStage::Fetch | PreflightStage::WindowWait
+                        PreflightStage::Fetch
+                            | PreflightStage::WindowWait
+                            | PreflightStage::RunningApps
                     )
                 }) {
                     ActivityKind::Fetch
@@ -4068,12 +4158,27 @@ mod tests {
             self.machine.handle(input, self.now)
         }
 
+        fn running_apps(&mut self, round: u64, result: Result<Vec<String>, String>) -> Vec<Effect> {
+            self.input(Input::RunningApps {
+                epoch: self.machine.run_epoch,
+                round,
+                result,
+            })
+        }
+
         fn tick(&mut self, ms: u64) -> Vec<Effect> {
             self.now += Duration::from_millis(ms);
             self.input(Input::Tick)
         }
 
         fn start_task(&mut self) -> Vec<Effect> {
+            self.start_task_with_apps(None)
+        }
+
+        fn start_task_with_apps(
+            &mut self,
+            running_apps: Option<Result<Vec<String>, String>>,
+        ) -> Vec<Effect> {
             let effects = self.input(Input::Start {
                 text: "fill the form".into(),
             });
@@ -4093,6 +4198,7 @@ mod tests {
                 result: Ok(FetchSuccess {
                     picture: picture(1),
                     zoom: None,
+                    running_apps,
                 }),
             })
         }
@@ -4102,6 +4208,25 @@ mod tests {
         }
 
         fn round_with_scene(&mut self, round: u64, frame: u64, scene: SceneState) -> Vec<Effect> {
+            self.round_with_scene_apps(round, frame, scene, None)
+        }
+
+        fn round_with_apps(
+            &mut self,
+            round: u64,
+            frame: u64,
+            running_apps: Option<Result<Vec<String>, String>>,
+        ) -> Vec<Effect> {
+            self.round_with_scene_apps(round, frame, scene(), running_apps)
+        }
+
+        fn round_with_scene_apps(
+            &mut self,
+            round: u64,
+            frame: u64,
+            scene: SceneState,
+            running_apps: Option<Result<Vec<String>, String>>,
+        ) -> Vec<Effect> {
             if self.machine.phase == Phase::Preflight
                 && self.machine.lease.is_none()
                 && self.machine.preflight.as_ref().is_some_and(|preflight| {
@@ -4127,6 +4252,7 @@ mod tests {
                         ..picture(frame)
                     },
                     zoom: None,
+                    running_apps,
                 }),
             })
         }
@@ -4241,6 +4367,43 @@ mod tests {
             Effect::Save(record) => Some(record.as_ref()),
             _ => None,
         })
+    }
+
+    #[test]
+    fn running_apps_skip_the_full_list_round_and_survive_query_failure() {
+        let names = || vec!["\"Editor\"".to_string()];
+        let line = "Other running apps: \"Editor\". They are separate applications; switch \"name\" opens one.";
+        let mut h = Harness::apps();
+        let first = h.start_task_with_apps(Some(Ok(names())));
+        assert!(!request_text(&first).contains("Other running apps"));
+
+        h.text(1, "look\n");
+        let second = h.round_with_apps(2, 2, Some(Ok(names())));
+        assert!(request_text(&second).contains(line));
+        h.text(2, "look\n");
+        let third = h.round_with_apps(3, 3, Some(Err("store failed".into())));
+        assert!(request_text(&third).contains(line));
+        h.text(3, "look\n");
+        let fourth = h.round_with_apps(4, 4, Some(Ok(Vec::new())));
+        assert!(!request_text(&fourth).contains("Other running apps"));
+    }
+
+    #[test]
+    fn running_apps_need_app_commands_and_blank_rounds_query_them() {
+        let mut h = Harness::new(TaskSettings::default());
+        let first = h.start_task_with_apps(Some(Ok(vec!["\"Editor\"".to_string()])));
+        assert!(!request_text(&first).contains("Other running apps"));
+
+        let mut h = Harness::apps();
+        h.start_task();
+        h.machine.missing = true;
+        h.text(1, "look\n");
+        let effects = h.input(Input::RunningApps {
+            epoch: h.machine.run_epoch,
+            round: 2,
+            result: Ok(vec!["\"Editor\"".to_string()]),
+        });
+        assert!(request_text(&effects).contains("Other running apps: \"Editor\""));
     }
 
     #[test]
@@ -4922,6 +5085,7 @@ mod tests {
                 result: Ok(FetchSuccess {
                     picture: empty,
                     zoom: None,
+                    running_apps: None,
                 }),
             };
             assert!(!has_start_turn(&h.input(fetch.clone()), 2));
@@ -4975,6 +5139,7 @@ mod tests {
                 result: Ok(FetchSuccess {
                     picture: undrawn,
                     zoom: None,
+                    running_apps: None,
                 }),
             };
             assert!(!has_start_turn(&h.input(fetch.clone()), 2));
@@ -5013,6 +5178,10 @@ mod tests {
             epoch: h.machine.run_epoch,
             result: AcquireInput::Unavailable("Mail is not running".into()),
         });
+        assert!(effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::RunningApps { round: 2, .. })));
+        let effects = h.running_apps(2, Ok(Vec::new()));
         let text = request_text(&effects);
         assert!(text.contains("start it again") && text.contains("Mail is not running"));
         assert!(text.contains("The picture is blank.") && !text.contains("The list is above"));
@@ -5025,6 +5194,10 @@ mod tests {
             epoch: h.machine.run_epoch,
             result: Ok("Local apps (* current)\n* \"Mail\" stopped".into()),
         });
+        assert!(effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::RunningApps { round: 3, .. })));
+        let effects = h.running_apps(3, Ok(Vec::new()));
         let text = request_text(&effects);
         assert_eq!(text.matches("a picture is required").count(), 3);
         assert!(text.contains("The list is above; you need not call apps."));
@@ -5315,6 +5488,7 @@ mod tests {
             result: Ok(FetchSuccess {
                 picture: picture(2),
                 zoom: None,
+                running_apps: None,
             }),
         });
         assert!(has_start_turn(&effects, 2));
@@ -5391,6 +5565,7 @@ mod tests {
             result: Ok(FetchSuccess {
                 picture: picture(2),
                 zoom: None,
+                running_apps: None,
             }),
         });
         assert!(has_start_turn(&effects, 2));
@@ -6260,6 +6435,7 @@ mod tests {
                 result: Ok(FetchSuccess {
                     picture: picture(index + 2),
                     zoom: None,
+                    running_apps: None,
                 }),
             });
         }
@@ -6331,6 +6507,7 @@ mod tests {
             result: Ok(FetchSuccess {
                 picture: picture(2),
                 zoom: None,
+                running_apps: None,
             }),
         });
         let effects = h.input(Input::Fetch {
@@ -6339,6 +6516,7 @@ mod tests {
             result: Ok(FetchSuccess {
                 picture: picture(1),
                 zoom: None,
+                running_apps: None,
             }),
         });
         assert!(effects.is_empty());
@@ -6392,6 +6570,7 @@ mod tests {
             result: Ok(FetchSuccess {
                 picture: picture(2),
                 zoom: Some(detail),
+                running_apps: None,
             }),
         });
         let request = effects
@@ -6641,6 +6820,7 @@ mod tests {
             result: Ok(FetchSuccess {
                 picture: picture(2),
                 zoom: None,
+                running_apps: None,
             }),
         });
         let at = h.now;
@@ -6738,6 +6918,7 @@ mod tests {
             result: Ok(FetchSuccess {
                 picture: picture(1),
                 zoom: None,
+                running_apps: None,
             }),
         });
         assert_eq!(h.machine.latest_changed_since_fetch, None);

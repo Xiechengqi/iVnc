@@ -781,6 +781,7 @@ mod tests {
                 result: Ok(FetchSuccess {
                     picture: picture(1),
                     zoom: None,
+                    running_apps: None,
                 }),
             },
             now,
