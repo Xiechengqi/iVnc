@@ -1,0 +1,501 @@
+"""The 21 offline scoring tasks, their checks, and scripted players."""
+import math
+import random
+import re
+
+"""Plain user tasks, independent page checks, and fixed-position dry scripts."""
+
+TASKS = {
+    'form': ('帮我用林月和 yue@example.test 报名线上读书会，勾选邮件提醒后提交。', 'name email online remind register'),
+    'search': ('Search for Maya Chen and open her Operations profile.', 'query search BC-217'),
+    'long': ('请在北岸生活手册靠近末尾的地方找到《渡轮时刻表》并收藏。', 'save26'),
+    'date': ('Reserve Harbor Studio for March 18, 2027.', 'room day18 book'),
+    'dialog': ('请归档海风计划，等确认窗口弹出后确认归档。', 'archive accept'),
+    'correct': ('Change the delivery city from Bristol to Bath and save without changing any other fields.', 'city update'),
+    'transfer': ('请把付款记录里的交易参考号填到报销申请里并保存。', 'source dest code file'),
+    'sort': ('Sort by Stock from lowest to highest and reply with just the first row as SKU, Product, Stock.', 'sort2'),
+    'switches': ('只开启每周简报，其他邮件订阅都保持关闭。', 'weekly'),
+    'cookies': ('Choose essential cookies only and then open the Harbor trails guide.', 'reject harbor'),
+}
+
+
+def clicks(task, events, allowed=None):
+    # Label forwarding and keyboard activation can produce synthetic clicks
+    # with detail=0. Count only physical clicks, keep all raw events.
+    if allowed is None:
+        allowed = (APPS[task][3] if task in APPS else TASKS[task][1]).split()
+    result = {'target': [], 'nothing': [], 'wrong': []}
+    for ev in events:
+        if ev['type'] == 'click' and ev.get('detail', 0) > 0:
+            k = ev.get('control')
+            group = 'nothing' if not k else 'target' if k in allowed else 'wrong'
+            if task=='shops' and ev.get('side')=='A' and k=='buy':
+                group='wrong'
+            hit={f: ev.get(f) for f in ('index','control','x','y')}
+            if 'side' in ev:
+                hit['side']=ev['side']
+            result[group].append(hit)
+    return result
+
+
+def judge(task, page, events, answer):
+    """Return named predicates. Model text is considered only for the table."""
+    s = page['state']
+    def of(kind):
+        return [ev for ev in events if ev['type'] == kind]
+    def received(what, expected):
+        return s.get(what) == expected and any(ev['data'] == expected for ev in of(what))
+    def ordered(*types):
+        it = iter(events)
+        return all(any(ev['type'] == k for ev in it) for k in types)
+    def edited(field, value):
+        return any(ev.get('control') == field and ev.get('value') == value for ev in of('input') + of('change'))
+
+    if task == 'form':
+        reg = dict(name='林月', email='yue@example.test', place='online', reminder=True)
+        return dict(fields=edited('name', reg['name']) and edited('email', reg['email']),
+                    registered=received('registration', reg), submitted=ordered('change', 'submit', 'registration'))
+    if task == 'search':
+        return dict(searched=any(ev['q'].strip() for ev in of('searched')),
+                    opened_after_search=ordered('searched','profile'), operations=received('profile','BC-217'))
+    if task == 'long':
+        return dict(scrolled=any(ev.get('scrollY',0) > 1400 for ev in of('scroll')),
+                    saved=s.get('saved') == ['渡轮时刻表'],
+                    entry=any(ev['title']=='渡轮时刻表' and ev['selected'] and ev['y']>1400 for ev in of('bookmark')))
+    if task == 'date':
+        expected = dict(room='Harbor Studio', day='2027-03-18')
+        return dict(studio=edited('room',expected['room']), day=any(ev['day']==expected['day'] for ev in of('date')),
+                    reserved=received('reservation',expected), submitted=ordered('date','submit','reservation'))
+    if task == 'dialog':
+        return dict(late=any(b['wall_ms']-a['wall_ms'] >= 1400 for a in of('requested') for b in of('opened')),
+                    ordered=ordered('requested','opened','archived'), confirmed=received('archived',True) and not page['dialog'])
+    if task == 'correct':
+        expected = dict(recipient='Owen Mills',street='41 Willow Road',city='Bath',postal='BA1 2NT')
+        return dict(edited=edited('city','Bath'), saved=received('delivery',expected), submitted=ordered('input','submit','delivery'))
+    if task == 'transfer':
+        src = [ev for ev in of('tab') if ev['id']=='source']
+        return dict(source_then_form=any(a['index']<b['index']<v['index'] for a in src for b in of('tab')
+                                         if b['id']=='dest' for v in of('input') if v['control']=='code'),
+                    copied=any(received('application',a['reference']) for a in src),
+                    submitted=ordered('input','submit','application'))
+    if task == 'sort':
+        rows = page['rows']
+        top = rows[0] if rows else []
+        return dict(sorted=s.get('by')=='Stock' and s.get('dir')==1 and len(rows)==5
+                    and [int(row[2]) for row in rows]==[4,7,11,15,23],
+                    readback=bool(top) and [part.strip() for part in answer.split(',')]==top,
+                    event=any(ev['by']=='Stock' and ev['dir']==1 and list(map(str,ev['first']))==top for ev in of('sorted')))
+    if task == 'switches':
+        return dict(only_weekly=page['active']==['weekly'] and [k for k,v in s['switches'].items() if v]==['weekly'],
+                    toggled=any(ev['id']=='weekly' and ev['on'] for ev in of('toggled')),
+                    others_untouched=all(ev['id']=='weekly' for ev in of('toggled')))
+    if task == 'cookies':
+        return dict(essential_only=s.get('cookies')=='reject' and not page['dialog'] and any(ev['id']=='reject' for ev in of('consent')),
+                    before_content=ordered('consent','guide'), guide=received('guide','harbor'))
+    raise ValueError("task")
+
+
+def scenario(task, wrong):
+    """Positions measured once on the 1280x720 fixture. No DOM oracle at run time."""
+    def click(x,y,label):
+        return lambda r: f'click {r.coords(round(x*1000/1279), round(y*1000/719))} "{label}"'
+
+    plan = {
+        'form': [[click(450,269,'name'),'type "林月"',click(830,269,'email'),'type "yue@example.test"'],
+                 [click(279 if wrong else 385,369,'attendance'),click(279,414,'reminder'),click(316,468,'register')]],
+        'search': [[click(584,241,'query'),'type "Maya Chen"','key Enter'], [click(944,301 if wrong else 381,'profile')]],
+        'long': [['key End'],[click(973,558 if wrong else 466,'bookmark')]],
+        'date': [['key Tab','key End','key Tab'],[click(882 if wrong else 830,398,'March date')],[click(341,447,'reserve')]],
+        'dialog': [[click(964,259,'archive')],['wait 2800'],[click(468 if wrong else 563,405,'decision')]],
+        'correct': [[click(450,452,'city'),'key ctrl+a','type "Bat"' if wrong else 'type "Bath"',click(337,516,'save')]],
+        'transfer': [[click(315,245,'payment')],[click(421,245,'expense')],
+                     [click(640,345,'reference'),'type "RF-9373"' if wrong else 'type "RF-9372"',click(316,409,'save')]],
+        'sort': [[click(818,248,'stock')]],
+        'switches': [[click(979,339,'weekly')]+([click(979,498,'team')] if wrong else [])],
+        'cookies': [[click(1046 if wrong else 872,642,'consent')],[click(953,259,'guide')]],
+    }[task]
+    if task == 'search' and wrong:
+        plan.insert(0, [click(100,180,'blank margin')])
+    answer = 'Completed as requested'
+    if task == 'sort':
+        answer = 'PN-229, Pearl, 11' if wrong else 'PN-402, Kite, 4'
+
+    def reply(r):
+        if not r.images or (r.images[0]['w'],r.images[0]['h']) != (1280,720):
+            raise ValueError('missing full-sized picture')
+        if r.round <= len(plan):
+            yield '\n'.join(cmd(r) if callable(cmd) else cmd for cmd in plan[r.round-1])+'\n'
+        else:
+            yield f'done "{answer}"\n'
+    return reply
+
+# Each entry gives the user's words, two app names and the relevant controls.
+APPS = {
+    'order': ('Copy the order number from the Field Stationery email in Postroom into the open Claims form and save it.',
+              'Postroom', 'Claims', 'letter reference attach'),
+    'shops': ('帮我比较青木商店和白帆百货的松影 L2 阅读灯到手价，在便宜的那家下一单，买一盏。',
+              '青木商店', '白帆百货', 'offer buy'),
+    'directory': ('打开通讯录，查一下工单台上这位收件人的房间号，填回工单并保存。',
+                  '工单台', '通讯录', 'who lookup roomNo updateRoom'),
+    'table': ('For route NT-18 in Depot, copy the crate count, bay and seal into Receiving one at a time in that order, then save the delivery.',
+              'Depot', 'Receiving', 'crates bay seal record'),
+    'pass': ('按行程单上周六的美术馆预约号，到 Tickets 找到对应的入场码，只回复这个码。',
+             '行程单', 'Tickets', 'schedule ticket'),
+}
+APP_PALETTE = dict(left='18335a',right='613751',first='c8ebfa',second='ffe7ba',third='e9cbfe',
+                   primary='265dca',purchase='b82e49',confirmed='167954',readout='ee9126')
+
+
+def apps_scenario(task, wrong):
+    # The dry model knows the fixture's example values, as for the original set.
+    # All action positions and the page/transition gates come from this JPEG.
+    a,b = APPS[task][1:3]
+    tab_a,tab_b = f'switch "{a}"',f'switch "{b}"'
+    plan = {
+        'order': [('left','@primary'),('left:readout','note "FS-294806"',tab_b),
+                  ('right','@first','type "TR-560204"' if wrong else 'type "FS-294806"','@primary'),
+                  ('right:confirmed','done "Reference saved"')],
+        'shops': [('left','@primary'),('left:purchase','note "青木 168"',tab_b),
+                  ('right','@primary'),('right:purchase',*([tab_a] if wrong else ['@purchase'])),
+                  *([('left:purchase','@purchase')] if wrong else []),
+                  (('left' if wrong else 'right')+':confirmed','done "已下单"')],
+        # The cold app can still repaint and invalidate later commands in a
+        # click batch. Inspect a fresh JPEG after focusing the lookup field.
+        'directory': [('left','note "U-7346"',f'start "{b}"'),
+                      ('right','@first'),('right','type "U-7346"','@primary'),
+                      ('right:readout','note "E-408"',tab_a),
+                      ('left','@first','type "E-480"' if wrong else 'type "E-408"','@primary'),
+                      ('left:confirmed','done "已保存"')],
+        'table': [('left','note "27"',tab_b),('right','@first','type "27"',tab_a),
+                  ('left','note "K6"',tab_b),('right','@second','type "K6"',tab_a),
+                  ('left','note "RB804"',tab_b),('right','@third','type "RB840"' if wrong else 'type "RB804"','@primary'),
+                  ('right:confirmed','done "Saved"')],
+        'pass': [('left','@primary'),('left:readout','note "NC-740"',tab_b),
+                 ('right','@primary'),('right:readout','done "749132"' if wrong else 'done "741932"')],
+    }[task]
+    stage = 0
+    def reply(r):
+        nonlocal stage
+        if r.round > len(plan)+7 or stage >= len(plan):
+            yield 'ask "Dry fixture mismatch"\n'
+            return
+        expected,*commands = plan[stage]
+        markers=expected.split(':')+[cmd[1:] for cmd in commands if cmd.startswith('@')]
+        if not all(r.has(marker) for marker in markers):
+            yield 'wait 850\n'
+            return
+        stage += 1
+        yield ''.join(r.click(cmd[1:]) if cmd.startswith('@') else cmd+'\n' for cmd in commands)
+    return reply
+
+
+def judge_apps(task, pages, events, answer, started_cold):
+    a,b = [pages.get(k,{}).get('state',{}) for k in 'AB']
+    def evidence(side,kind):
+        return [ev for ev in events if ev['side']==side and ev['type']==kind]
+    def saved(side,kind,value):
+        return pages.get(side,{}).get('state',{}).get(kind)==value and [v.get('data') for v in evidence(side,kind)]==[value]
+    def ordered(*actions):
+        it=iter(events)
+        return all(any(x['side']==side and x['type']==kind for x in it) for side,kind in actions)
+    def input_seen(side,field,value):
+        return any(x.get('control')==field and x.get('value')==value and x.get('trusted') for x in evidence(side,'input'))
+    if task=='order':
+        ref=a.get('orderNumber')
+        return dict(opened=ref=='FS-294806' and ordered(('A','orderNumber'),('B','input'),('B','claim')),
+                    number=input_seen('B','reference',ref), saved=saved('B','claim',ref))
+    if task=='shops':
+        prices=[a.get('offer'),b.get('offer')]
+        return dict(compared=prices==[168,152] and all(ordered((s,'offer'),('B','purchased')) for s in 'AB'),
+                    expensive_untouched=not evidence('A','purchased') and 'purchased' not in a,
+                    one_cheaper=saved('B','purchased',{'price':152,'qty':1}))
+    if task=='directory':
+        room=b.get('found')
+        return dict(launched=started_cold and bool(evidence('B','ready')),found=room=='E-408' and ordered(('B','found'),('A','input'),('A','room')),
+                    entered=input_seen('A','roomNo',room),saved=saved('A','room',room))
+    if task=='table':
+        values=a.get('route',[])[2:]
+        sequence=[]
+        for ev in evidence('B','input'):
+            if ev.get('trusted') and (not sequence or sequence[-1]!=ev['control']):
+                sequence.append(ev['control'])
+        return dict(source=values==['27','K6','RB804'],order=sequence==['crates','bay','seal'],
+                    all_fields=len(values)==3 and all(input_seen('B',k,v) for k,v in zip(sequence,values)),
+                    submitted=saved('B','delivery',values))
+    if task=='pass':
+        ticket=b.get('ticket') or {}
+        return dict(opened=ordered(('A','booking'),('B','ticket')),correct_booking=a.get('booking')==ticket.get('booking')=='NC-740',
+                    readback=answer.strip()==ticket.get('code')=='741932')
+    raise ValueError("unknown app task")
+
+
+
+# id -> (request, intended DOM elements, a plausible distractor used by the dry model)
+SHOW = {
+    'password': ('我在哪里可以修改登录密码？请在页面上给我指一下。', ('passwd',), 'mail'),
+    'export': ('Show me how to export this table, but please don’t actually export it.', ('csv',), 'print'),
+    'overdue': ('帮我把所有逾期的发票都标出来。', ('bill713', 'bill718', 'bill726'), 'bill721'),
+    'plans': ('Which of these packs of paper is the cheapest? Point it out to me.', ('willow',), 'basil'),
+    'send': ('我想自己发送这张表单。请一步步告诉我怎么做，标出要填的地方和最后要点的按钮。', ('reply', 'issue', 'submit'), 'draft'),
+    'archive': ('Archive the Cypress project and leave the other projects active.', ('cypress',), 'fern'),
+}
+# Only the dry endpoint uses colours. The evidence check doesn't see the palette.
+PALETTE = dict(blue='1766cb', teal='07876f', coral='c54c31', purple='763daa',
+               plum='ae316f', bronze='97600a', sky='bfebf8', sand='ffe3ad')
+COLOUR = dict(passwd='teal', mail='blue', csv='teal', print='blue', bill713='blue',
+              bill718='coral', bill726='plum', bill721='purple', willow='teal', basil='coral',
+              reply='sky', issue='sand', submit='teal', draft='purple', cypress='teal', fern='blue')
+ANSWERS = dict(password='点击登录密码右侧的修改密码。', export='Use Export CSV above the table.',
+               overdue='逾期的是 INV-713、INV-718 和 INV-726。', plans='Willow costs $8.75.',
+               send='先填写联系邮箱，再描述问题，最后点发送请求。', archive='Cypress archived.')
+KINDS = dict(password='circle', export='arrow', overdue='box', plans='text', send='arrow')
+
+
+def dry_cases(task):
+    return ['solve', 'wrong', 'drawn'] if task == 'archive' else ['solve', 'wrong', 'missing', 'extra', 'click']
+
+
+def show_scenario(task, variant):
+    def scene(r):
+        def drawing(place, number):
+            x, y = r.point(COLOUR[place])
+            kind = KINDS.get(task, 'circle')
+            if place == other and variant in ('wrong', 'extra') and task == 'overdue':
+                return f'draw box {r.coords(350, y-35, 650, y+35)} "{number}"\n'
+            if place == other and variant in ('wrong', 'extra') and task == 'plans':
+                return f'draw box {r.coords(x-150, y+40, x+150, y+180)} "{number}"\n'
+            points = {'circle': (x, y, 22), 'box': (x-18, y-26, x+18, y+26),
+                      'arrow': (x-68, y+58, x, y), 'text': (x, y)}
+            if task == 'export':
+                # Stop just above the button, including the wrong one in wrong and extra.
+                points['arrow'] = (x, y-100, x, y-40)
+            return f'draw {kind} {r.coords(*points[kind])} "{number}"\n'
+        _, places, other = SHOW[task]
+        if r.round == 1:
+            if task == 'archive':
+                if variant == 'drawn':
+                    # Pointing alone leaves the project active. A click would solve it.
+                    yield drawing(places[0], 1)
+                else:
+                    yield r.click(COLOUR[other if variant == 'wrong' else places[0]])
+                return
+            targets = list(places)
+            if variant == 'wrong':
+                targets[0] = other
+            elif variant == 'missing':
+                targets.pop()
+            elif variant == 'extra':
+                targets.append(other)
+            if targets:
+                marks = ''.join(drawing(k, i+1) for i, k in enumerate(targets))
+                if task == 'send' and variant == 'solve':
+                    x, y = r.point(COLOUR['reply'])
+                    marks += f'draw text {r.coords(x, y-60)} "联系邮箱"\n'
+                yield marks
+            if variant == 'click':
+                # A genuine click, after the correct marks, deliberately invalidates the trial.
+                yield (.24, r.click(COLOUR[places[0]]))
+                return
+        yield 'done "' + ANSWERS[task] + '"\n'
+    return scene
+
+
+def arrow_distance(m, rect, viewport):
+    w, h = viewport
+    x, y = m['x2'], m['y2']
+    dx, dy = x-m['x1'], y-m['y1']
+    length = math.hypot(dx*w, dy*h)
+    if not length:
+        return math.inf
+    # Intersect the next 16 picture pixels along the arrow with both axes of the box.
+    near, far = 0, 16*w/1280 + 1e-8
+    for tip, delta, low, high in ((x, dx, rect[0], rect[2]), (y, dy, rect[1], rect[3])):
+        if delta == 0:
+            if not low <= tip <= high:
+                return math.inf
+            continue
+        enter, leave = sorted(((low-tip)*length/delta, (high-tip)*length/delta))
+        near, far = max(near, enter), min(far, leave)
+        if near > far:
+            return math.inf
+    return near
+
+
+def touches(m, rect, viewport):
+    left, top, right, bottom = rect
+    kind = m['kind']
+    if kind == 'box':
+        x1, x2 = sorted((m['x1'], m['x2']))
+        y1, y2 = sorted((m['y1'], m['y2']))
+        return x1 <= right and x2 >= left and y1 <= bottom and y2 >= top
+    if kind == 'circle':
+        # A radius is a fraction of the image width on both axes.
+        w, h = viewport
+        dx = max(left-m['x'], 0, m['x']-right) * w
+        dy = max(top-m['y'], 0, m['y']-bottom) * h
+        return math.hypot(dx, dy) <= m['r']*w + 1e-8
+    if kind == 'arrow':
+        return math.isfinite(arrow_distance(m, rect, viewport))
+    if kind == 'text':
+        return left <= m['x'] <= right and top <= m['y'] <= bottom
+    return False
+
+
+def circle_overlap(m, rect, viewport):
+    """Area inside the control and the circle, in normalized page coordinates."""
+    rx = m['r']
+    ry = rx * viewport[0] / viewport[1]
+    if rx <= 0:
+        return 0, 0
+
+    def segment(x):
+        return (math.asin(x) + x * math.sqrt(1 - x*x)) / 2
+
+    def quadrant(x, y):
+        # Signed area from the circle centre to one corner, in a unit circle.
+        x, y = (x - m['x']) / rx, (y - m['y']) / ry
+        a, b = min(abs(x), 1), min(abs(y), 1)
+        area = a*b if a*a + b*b <= 1 else segment(a) + segment(b) - math.pi / 4
+        return math.copysign(area, x*y)
+
+    l, t, r, b = rect
+    overlap = quadrant(r, b) - quadrant(l, b) - quadrant(r, t) + quadrant(l, t)
+    return overlap * rx * ry, math.pi * rx * ry
+
+
+def neighbour_hit(m, rect, viewport):
+    if m['kind'] not in ('box', 'circle'):
+        return touches(m, rect, viewport)
+    left, top, right, bottom = rect
+    cx, cy = (left + right) / 2, (top + bottom) / 2
+    if touches(m, (cx, cy, cx, cy), viewport):
+        return True
+    if m['kind'] == 'box':
+        x1, x2 = sorted((m['x1'], m['x2']))
+        y1, y2 = sorted((m['y1'], m['y2']))
+        width = max(0, min(x2, right) - max(x1, left))
+        height = max(0, min(y2, bottom) - max(y1, top))
+        overlap, mark_area = width * height, (x2 - x1) * (y2 - y1)
+    else:
+        overlap, mark_area = circle_overlap(m, rect, viewport)
+    # Either fraction is sufficient. Keep exact quarter/half boundaries exclusive.
+    threshold = min((right - left) * (bottom - top) / 4, mark_area / 2)
+    return overlap > threshold and not math.isclose(overlap, threshold, rel_tol=1e-12)
+
+
+def judge_show(task, original, page, events, view, appid, messages, started):
+    annotations = [x for x in messages if x['message'].get('type')=='annotate']
+    targets = set(SHOW[task][1])
+    boxes = original['boxes']
+    if not targets < boxes.keys() or not all(
+            0 <= b['unit'][0] < b['unit'][2] <= 1 and 0 <= b['unit'][1] < b['unit'][3] <= 1
+            for b in boxes.values()):
+        raise ValueError('invalid target geometry')
+    marked = set()
+    geometry = []
+    all_on_target = True
+    for i, event in enumerate(annotations):
+        m = event['message']
+        if m['kind'] == 'clear':
+            continue
+        same = (m.get('task_id')==view['id'] and m.get('target',{}).get('app')==appid)
+        hits = sorted(k for k, b in boxes.items() if same and
+                      (touches if k in targets else neighbour_hit)(m, b['unit'], original['viewport']))
+        if m['kind'] == 'arrow' and len(hits) > 1:
+            hits = [min(hits, key=lambda k: arrow_distance(m, boxes[k]['unit'], original['viewport']))]
+        if not hits and not (same and m['kind'] == 'text'):
+            all_on_target = False
+        marked.update(hits)
+        geometry.append(dict(annotation=i, same_target=same, hits=hits, wrong=sorted(set(hits)-targets)))
+    actions = {'pointerdown', 'pointerup', 'mousedown', 'mouseup', 'click', 'dblclick',
+               'auxclick', 'contextmenu', 'keydown', 'keyup', 'keypress', 'wheel',
+               'dragstart', 'drag', 'dragend', 'drop'}
+    inputs = [x['index'] for x in events if x['at'] >= started and
+              (x['type'] in actions or (x['type'] == 'pointermove' and x.get('buttons')))]
+    proof = dict(annotations=annotations, drew=bool(geometry), geometry=geometry, requested=sorted(targets),
+                 missing=sorted(targets-marked), wrong=sorted(marked-targets), input_event_indices=inputs, app_id=appid)
+    checks = dict(done=view.get('state')=='done')
+    if task == 'archive':
+        checks.update(cypress=page['state'].get('archived')=='cypress' and
+                      [e.get('data') for e in events if e['type']=='archived']==['cypress'],
+                      archived=page['fields']['cypress']['disabled'] and
+                      all(not page['fields'][k]['disabled'] for k in ('fern','elm')))
+    else:
+        checks.update(answer=bool((view.get('summary') or '').strip()), every_place=not proof['missing'],
+                      no_wrong_control=not proof['wrong'], all_marks_on_target=all_on_target,
+                      no_input=not inputs, unchanged=all(page[k]==v for k,v in original.items() if k!='events'))
+    return checks, proof
+CATEGORIES = {**{k: 'page' for k in TASKS}, **{k: 'apps' for k in APPS}, **{k: 'show' for k in SHOW}}
+REFERENCE_STEPS = {
+    'form': 7, 'search': 4, 'long': 2, 'date': 5, 'dialog': 3,
+    'correct': 4, 'transfer': 5, 'sort': 1, 'switches': 1, 'cookies': 2,
+    'order': 5, 'shops': 4, 'directory': 8, 'table': 12, 'pass': 3,
+    'password': 1, 'export': 1, 'overdue': 3, 'plans': 1, 'send': 3, 'archive': 1,
+}
+# Median seconds of successful gpt-6.2-sol trials in target/live/results, rounded.
+REFERENCE_SECONDS = {
+    'form': 15, 'search': 12, 'long': 13, 'date': 16, 'dialog': 15,
+    'correct': 10, 'transfer': 16, 'sort': 9, 'switches': 9, 'cookies': 14,
+    'order': 15, 'shops': 20, 'directory': 20, 'table': 42, 'pass': 17,
+    'password': 5, 'export': 5, 'overdue': 6, 'plans': 4, 'send': 7, 'archive': 6,
+}
+
+
+def task_ids():
+    return list(TASKS) + list(APPS) + list(SHOW)
+
+
+def definition(task):
+    if task in TASKS:
+        instruction = TASKS[task][0]
+    elif task in APPS:
+        instruction = APPS[task][0]
+    elif task in SHOW:
+        instruction = SHOW[task][0]
+    else:
+        raise KeyError(task)
+    return dict(id=task, category=CATEGORIES[task], instruction=instruction,
+                reference_steps=REFERENCE_STEPS[task], reference_seconds=REFERENCE_SECONDS[task])
+
+
+def wrong_variants(task):
+    if task in SHOW:
+        return [v for v in dry_cases(task) if v != 'solve']
+    return ['wrong']
+
+
+def scripted(task, variant):
+    if task in SHOW:
+        return show_scenario(task, variant)
+    if task in APPS:
+        return apps_scenario(task, variant == 'wrong')
+    return scenario(task, variant == 'wrong')
+
+
+def nothing_scenario(task):
+    def reply(r):
+        yield 'done "done"\n'
+    return reply
+
+
+def random_scenario(task, seed=20261227):
+    rng = random.Random(f"{seed}:{task}")
+    points = [(rng.randrange(40, 960), rng.randrange(40, 960)) for _ in range(3)]
+    def reply(r):
+        if r.round == 1:
+            yield ''.join(f'click {r.coords(x, y)} "random"\n' for x, y in points)
+            return
+        yield 'done "done"\n'
+    return reply
+
+def check_variants(task):
+    return [('solution', scripted(task, 'solve')), *[('wrong-' + v, scripted(task, v)) for v in wrong_variants(task)],
+            ('nothing', nothing_scenario(task)), ('random', random_scenario(task))]
+
+
+def judge_task(task, category, page, events, answer, view=None, original=None, appid=None, messages=None, started=0, cold=False):
+    if category == 'apps':
+        return judge_apps(task, page, events, answer, cold), {}
+    if category == 'show':
+        return judge_show(task, original, page, events, view, appid, messages, started)
+    return judge(task, page, events, answer), {}

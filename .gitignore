@@ -33,3 +33,4 @@ coverage/
 
 /ivnc
 /reviews
+__pycache__/

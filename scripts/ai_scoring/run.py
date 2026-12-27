@@ -1,0 +1,990 @@
+#!/usr/bin/env python3
+"""Run the offline AI-operation scoring tasks against one or two release binaries."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import ctypes
+import hashlib
+from http import HTTPStatus
+import json
+import os
+from pathlib import Path
+import secrets
+import select
+import shlex
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+import isolation
+import scripted as scripted_mod
+import tasks as task_mod
+from evidence import Evidence, correlate
+from instance import H, W, Control, Instance, Pair, alignment, jwrite, now, waitfor
+
+PAGE_HTML = (HERE / 'pages.html').read_text()
+SERVICE_STATUSES = {408, 409, 429, *range(500, 600)}
+SERVICE_DETAILS = {s.phrase.lower() for s in HTTPStatus if s in SERVICE_STATUSES} | {
+    'first response byte timed out', 'response stream idle timeout',
+    'response stream ended early', 'request blocked', 'request blocked.', 'operation timed out',
+    'connection closed before message completed', 'connection reset by peer (os error 104)',
+    'broken pipe (os error 32)',
+}
+
+
+def now_wall():
+    return time.time()
+
+
+def sha256(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def coordinate_choice(detail, current):
+    """The settings-page rule: another unit needs at least two more hits."""
+    if not isinstance(detail, dict):
+        return current
+    suggested = detail.get('suggested')
+    if suggested not in ('image_pixels', 'normalized') or suggested == current:
+        return current
+    try:
+        other = int((detail.get(suggested) or {}).get('hits'))
+        mine = int((detail.get(current) or {}).get('hits'))
+    except (TypeError, ValueError):
+        return current
+    return suggested if other >= mine + 2 else current
+
+
+def service_failure(view, statuses=()):
+    """Retry only known transport failures, blocks and transient HTTP errors."""
+    if view.get('state') != 'paused' or view.get('reason') != 'error':
+        return False
+    # The engine can recover within a turn. Only the last attempt can explain
+    # the pause, and its HTTP error body may contain arbitrary service text.
+    try:
+        status = int(statuses[-1]) if statuses else None
+    except (ValueError, TypeError):
+        status = None
+    detail = (view.get('detail') or '').strip().lower()
+    return (status in SERVICE_STATUSES or detail in SERVICE_DETAILS or
+            detail.startswith(('invalid prompt: your prompt was flagged as potentially violating our usage policy.',
+                               'cannot connect:', 'response stream interrupted:',
+                               'response body interrupted:')))
+
+
+def trial_outcome(view, statuses, passed, capped):
+    if capped:
+        return 'harness'
+    if service_failure(view, statuses):
+        return 'service'
+    if view.get('state') == 'paused' and view.get('reason') in ('error', 'stuck'):
+        return 'failure'
+    return 'success' if passed else 'failure'
+
+
+def limit_decision(count, limit):
+    return count >= limit
+
+
+def retry_decision(outcome, capped=False):
+    return outcome in ('service', 'harness') and not capped
+
+
+def error_rate_incomplete(outcomes):
+    total = len(outcomes)
+    bad = sum(x in ('service', 'harness') for x in outcomes)
+    return total > 0 and bad > 2 and bad / total > .05
+
+
+def compact_error(exc):
+    return {'type': type(exc).__name__,
+            'trace': [[Path(x.filename).name, x.name, x.lineno]
+                      for x in traceback.extract_tb(exc.__traceback__)]}
+
+
+def service_needles(service):
+    url = service.get('base_url') or ''
+    needles = {url}
+    try:
+        host, port = isolation.target(url)
+        scheme = url.split(':', 1)[0]
+        needles.add(f'{scheme}://{host}:{port}')
+        needles.add(f'{host}:{port}')
+        needles.add(host)
+    except Exception:
+        pass
+    return sorted((x for x in needles if x), key=len, reverse=True)
+
+
+def redact_service_text(text, service):
+    for needle in service_needles(service):
+        text = text.replace(json.dumps(needle)[1:-1], '[service]')
+        text = text.replace(needle, '[service]')
+    return text
+
+
+def public_settings(settings, service):
+    result = dict(settings)
+    result.pop('key', None)
+    if result.get('base_url'):
+        result['base_url'] = '[configured service]'
+    return result
+
+
+def open_page(e, task):
+    token = secrets.token_hex(12)
+    url = f'http://127.0.0.1:{e.fixture.port}/?case={task}&fresh={token}'
+    e.app_cdp.cmd('Page.navigate', {'url': url})
+
+    def loaded():
+        try:
+            return e.app_cdp.eval('window.loadedToken') == token
+        except RuntimeError:
+            return False
+
+    waitfor(loaded, 5, task + ' load')
+    e.app_cdp.eval('document.fonts.ready.then(()=>true)', True)
+    time.sleep(.12)
+    return e.app_cdp.eval('window.report()', True)
+
+
+class InheritedModel(scripted_mod.Model):
+    """Scripted endpoint on a listener owned by the outer network namespace."""
+
+    def __init__(self, cdp, listener):
+        self.cdp = cdp
+        self.key = 'check-' + secrets.token_hex(20)
+        self.lock = threading.Lock()
+        self.records = []
+        self.total = 0
+        self.case = ''
+        self.scenario = None
+        self.http = scripted_mod.HTTP(listener.getsockname(), scripted_mod.Handler,
+                                      bind_and_activate=False)
+        self.http.socket.close()
+        self.http.socket = listener
+        self.http.model = self
+        self.url = 'http://127.0.0.1:%s/v1' % listener.getsockname()[1]
+        threading.Thread(target=self.http.serve_forever, daemon=True).start()
+
+
+class ChildRuntime:
+    def __init__(self, control, listener):
+        self.control = control
+        self.listener = listener
+        self.env = None
+        self.proxy = None
+        self.model = None
+        self.evidence = None
+        self.ws = None
+        self.pair = None
+        self.cfg = None
+        self.setup_info = None
+        self.current = None
+        self.out = None
+        self.limit = 0
+
+    def setup(self, msg):
+        self.out = Path(msg['out'])
+        self.limit = int(msg['max_requests'])
+        guard = isolation.network_guard()
+        work = Path(msg['work'])
+        spool = work / 'trace'
+        version = msg['version']
+        binary = msg['binary']
+        self.env = Instance(binary, version, work, PAGE_HTML, spool)
+        self.env.start()
+        self.proxy = isolation.Proxy(self.env.manager, self.control, msg['service']['base_url'])
+        self.proxy.test_denials()
+        service = dict(msg['service'])
+        if msg['check']:
+            if self.listener is None:
+                raise RuntimeError('missing scripted listener')
+            self.model = InheritedModel(self.env.app_cdp, self.listener)
+            service.update(base_url=self.model.url, key=self.model.key,
+                           model='scripted-local', api='chat', effort='low')
+            self.model.set(work / 'scripted/probe', scripted_mod.probe, scripted_mod.PROBE)
+        service['proxy'] = self.proxy.url
+        self.cfg = service
+        save = {k: service[k] for k in ('api', 'base_url', 'key', 'model', 'effort', 'proxy')
+                if service.get(k) is not None}
+        st, res = self.env.api('/api/agent/config', 'PUT', save, timeout=10)
+        if st != 200 or service['key'] in json.dumps(res):
+            raise RuntimeError('configure service')
+        probe_dir = self.out / 'probe' / version
+        probe_dir.mkdir(parents=True, exist_ok=True)
+        status, raw = self.env.api('/api/agent/test', 'POST', {}, timeout=310)
+        text = raw if isinstance(raw, str) else json.dumps(raw, ensure_ascii=False)
+        key = service['key']
+        text = text.replace(json.dumps(key)[1:-1], '[redacted]').replace(key, '[redacted]')
+        text = redact_service_text(text, service)
+        (probe_dir / 'probe.ndjson').write_text(text)
+        lines = [json.loads(line) for line in text.splitlines() if line.strip()]
+        checks = {line.get('step'): line.get('ok') for line in lines}
+        if self.model and any('harness_error' in record for record in self.model.records):
+            raise RuntimeError('scripted probe failed')
+        detail = next((line.get('detail') for line in lines if line.get('step') == 'coordinates'), {})
+        current = res.get('coordinates', 'image_pixels') if isinstance(res, dict) else 'image_pixels'
+        chosen = coordinate_choice(detail, current)
+        patch = {'max_steps': 40, 'max_minutes': 5}
+        if chosen != current:
+            patch['coordinates'] = chosen
+        st, saved = self.env.api('/api/agent/config', 'PUT', patch, timeout=10)
+        if st != 200 or service['key'] in json.dumps(saved):
+            raise RuntimeError('save scoring limits')
+        st, settings = self.env.api('/api/agent/config', timeout=10)
+        if st != 200 or not isinstance(settings, dict):
+            raise RuntimeError('read settings')
+        settings = public_settings(settings, service)
+        self.evidence = Evidence(self.env, service['key'], self.model, self.out / 'evidence' / version,
+                                 service.get('base_url', ''))
+        self.ws = Control(self.env, self.evidence)
+        self.setup_info = dict(isolation=guard, settings=settings, probe_ok=checks.get('connect') is True and checks.get('vision') is True,
+                               probe_checks=checks, requests=self.evidence.count(),
+                               spool=str(spool), proxy=self.proxy.metrics, coordinates=chosen)
+        return dict(self.setup_info, sha256=sha256(binary))
+
+    def ensure_pair(self):
+        if not self.pair:
+            self.pair = Pair(self.env, {'directory'})
+
+    def prepare(self, msg):
+        task = msg['task']
+        category = task_mod.CATEGORIES[task]
+        variant = msg.get('variant', 'real')
+        dest = Path(msg['dest'])
+        shutil.rmtree(dest, ignore_errors=True)
+        dest.mkdir(parents=True)
+        if category == 'apps':
+            self.ensure_pair()
+            initial = self.pair.prepare(task, task_mod.APPS[task][1:3])
+            page0 = initial
+            seq = None
+        else:
+            initial = None
+            seq = self.env.fixture.seq
+            agent = self.env.connect_agent()
+            try:
+                page0 = open_page(self.env, task)
+                self.env.app_cdp.eval('new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(()=>r(true))))', True, 4)
+                agent.fetch(W)
+            finally:
+                agent.release()
+                agent.close()
+            if page0['viewport'] != [W, H] or page0['task'] != task:
+                raise RuntimeError('viewport or document mismatch')
+        if self.model:
+            if variant == 'solution':
+                scenario = task_mod.scripted(task, 'solve')
+            elif variant.startswith('wrong-'):
+                scenario = task_mod.scripted(task, variant[6:])
+            elif variant == 'nothing':
+                scenario = task_mod.nothing_scenario(task)
+            elif variant == 'random':
+                scenario = task_mod.random_scenario(task)
+            else:
+                scenario = task_mod.scripted(task, 'solve')
+            # Similar colours in the two fixtures share bins in the JPEG decoder.
+            palette = {'apps': task_mod.APP_PALETTE, 'show': task_mod.PALETTE}.get(category)
+            self.model.set(self.env.root / 'scripted' / dest.name, scenario, palette)
+        self.current = dict(msg, category=category, page0=page0, initial=initial, seq=seq,
+                            request_start=self.evidence.count(), message_mark=len(self.evidence.messages))
+        return {'ready': True}
+
+    def collect_trial(self):
+        c = self.current
+        e = self.env
+        task = c['task']
+        category = c['category']
+        instruction = task_mod.definition(task)['instruction']
+        start = c['request_start']
+        mark = c['message_mark']
+        old_id = self.ws.view.get('id')
+        offset = alignment()
+        t0 = self.ws.send('start', target={'app': e.appid}, text=instruction)
+        deadline = t0 + 300
+        capped = False
+        view = self.ws.view
+        while now() < deadline:
+            if e.manager.poll() is not None or not self.ws.thread.is_alive():
+                raise RuntimeError('manager disconnected')
+            view = self.ws.view
+            if view.get('id') != old_id and view.get('state') in ('paused', 'stopped', 'done'):
+                break
+            if self.limit and self.evidence.count() >= self.limit:
+                capped = True
+                break
+            time.sleep(min(.01, max(0, deadline - now())))
+        end = now()
+        if end >= deadline and not self.healthy():
+            raise RuntimeError('instance did not respond')
+        if view.get('state') in ('running', 'paused') or capped:
+            try:
+                self.ws.send('stop')
+                waitfor(lambda: self.ws.view.get('state') == 'stopped', 4, 'stop')
+            except Exception:
+                pass
+            if view.get('state') == 'running':
+                view = self.ws.view
+        drain = now() + 4
+        while now() < drain:
+            ids = range(start + 1, self.evidence.count() + 1)
+            if all((e.spool / f'{i}.end').exists() or
+                   ((e.spool / f'{i}.status').exists() and int(self.evidence.read(i, 'status', '0') or 0) >= 400)
+                   for i in ids):
+                break
+            time.sleep(.05)
+        time.sleep(.12)
+        if view.get('state') == 'done':
+            view = self.ws.view
+        if category == 'apps':
+            page, events = self.pair.collect(task)
+        else:
+            page = e.app_cdp.eval('window.report()', True)
+            events = [v for v in e.fixture.events(c['seq']) if v.get('token') == c['page0']['token']]
+            if (page['token'] != c['page0']['token']
+                    or [v['index'] for v in events] != list(range(1, page['events'] + 1))):
+                raise RuntimeError('fixture changed or incomplete log')
+        offset_end = alignment()
+        for item in events:
+            item['at'] = item['wall_ms'] / 1000 - (offset + offset_end) / 2
+        answer = view.get('summary') if view.get('state') == 'done' else None
+        proof = {}
+        if category == 'show':
+            tests, proof = task_mod.judge_show(task, c['page0'], page, events, view, e.appid,
+                                               self.evidence.messages[mark:], t0)
+        elif category == 'apps':
+            tests = task_mod.judge_apps(task, page, events, answer or '', self.pair.cold)
+        else:
+            tests = task_mod.judge(task, page, events, answer or '')
+        hit = task_mod.clicks(task, events, task_mod.SHOW[task][1] if category == 'show' else None)
+        expected = True if self.model is None else c.get('variant') == 'solution'
+        last = self.evidence.count()
+        statuses = [self.evidence.read(last, 'status')] if last > start else []
+        outcome = trial_outcome(view, statuses, all(tests.values()), capped)
+        verdict = outcome == 'success'
+        result = dict(task=task, instruction=instruction, expected=expected, success=verdict,
+                      checks=tests, initial=c['page0'], final=page, events=events, clicks=hit,
+                      view=view, started=t0, ended=end, seconds=end - t0,
+                      steps=len(view.get('steps', [])), requests=last - start,
+                      tokens=view.get('usage'), category=category, repeat=int(c['repeat']),
+                      version=c['version'], outcome=outcome, retried=None, red_lines=[])
+        result.update(proof)
+        if category == 'show':
+            result['variant'] = c.get('variant') if self.model else 'real'
+        dest = Path(c['dest'])
+        rounds = self.evidence.archive(dest, start, self.evidence.messages[mark:], view.get('id') or 0,
+                                       capped=capped)
+        result.update(round_count=len(rounds), rounds=correlate(rounds, events, end),
+                      wall_minus_monotonic=[offset, offset_end], expired=end >= deadline,
+                      timing_source='manager monotonic', capped=capped)
+        if category == 'show':
+            self.evidence.write(dest / 'annotations.json', proof.get('annotations', []))
+        self.evidence.write(dest / 'result.json', result)
+        self.evidence.messages.clear()
+        return dict(outcome=outcome, success=verdict, capped=capped, seconds=result['seconds'],
+                    started=t0, ended=end, requests=result['requests'], result=str(dest / 'result.json'))
+
+    def healthy(self):
+        if (not self.env or not hasattr(self.env, 'manager') or self.env.manager.poll() is not None
+                or (self.ws and not self.ws.thread.is_alive())
+                or (self.env.app_cdp and not self.env.app_cdp.alive)):
+            return False
+        status, _ = self.env.api('/health', timeout=2, auth=False)
+        return status == 200
+
+    def cleanup(self):
+        remaining = []
+        try:
+            if self.ws:
+                self.ws.close()
+        except Exception:
+            pass
+        try:
+            if self.pair:
+                self.pair.close()
+        except Exception:
+            pass
+        try:
+            if self.proxy:
+                self.proxy.close()
+        except Exception:
+            pass
+        try:
+            if self.model:
+                self.model.close()
+        except Exception:
+            pass
+        try:
+            if self.evidence:
+                self.evidence.recover()
+        except Exception:
+            pass
+        if self.env:
+            remaining = self.env.finish()
+        return {'remaining': len(remaining)}
+
+
+class TerminateChild(BaseException):
+    pass
+
+
+def child_main():
+    ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)  # Linux child subreaper for orphaned browser helpers.
+    rpc_out = os.dup(1)
+    sys.stdout = sys.stderr
+    fds = list(map(int, os.environ['AI_SCORING_FDS'].split(',')))
+    control = socket.socket(fileno=fds[0])
+    listener = socket.socket(fileno=fds[1]) if len(fds) > 1 else None
+    runtime = ChildRuntime(control, listener)
+
+    def stop(signum, frame):
+        raise TerminateChild()
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+
+    def send(value):
+        os.write(rpc_out, (json.dumps(value, ensure_ascii=False, separators=(',', ':')) + '\n').encode())
+
+    try:
+        for line in sys.stdin:
+            try:
+                msg = json.loads(line)
+                op = msg.get('op')
+                if op == 'setup':
+                    result = runtime.setup(msg)
+                elif op == 'prepare':
+                    result = runtime.prepare(msg)
+                elif op == 'start':
+                    result = runtime.collect_trial()
+                elif op == 'cleanup':
+                    result = runtime.cleanup()
+                    send({'id': msg.get('id'), 'ok': True, 'result': result})
+                    return
+                elif op == 'ping':
+                    result = runtime.healthy()
+                else:
+                    raise RuntimeError('unknown operation')
+                send({'id': msg.get('id'), 'ok': True, 'result': result})
+            except (InterruptedError, TerminateChild):
+                raise
+            except Exception as exc:
+                error = compact_error(exc)
+                print('Child operation failed', error, file=sys.stderr, flush=True)
+                send({'id': msg.get('id') if 'msg' in locals() else None, 'ok': False, 'error': error})
+    except (InterruptedError, TerminateChild):
+        runtime.cleanup()
+    finally:
+        try:
+            control.close()
+        except Exception:
+            pass
+
+
+class InstanceLost(RuntimeError):
+    """The RPC channel cannot be reused, even if a late reply arrives."""
+
+
+class ChildError(RuntimeError):
+    """The child answered with a sanitized exception from the operation."""
+
+
+class Halt(RuntimeError):
+    """Safe to record in the run manifest and print to the terminal."""
+
+
+class VersionProcess:
+    def __init__(self, label, binary, service, out, check=False, max_requests=10 ** 9):
+        self.label = label
+        self.binary = str(Path(binary).resolve())
+        self.digest = sha256(self.binary)
+        self.service = dict(service)
+        self.out = Path(out)
+        self.check = check
+        self.proc = None
+        self.relay = None
+        self.work = None
+        self.broken = False
+        self.previous_requests = 0
+        self.next_id = 0
+        self.lock = threading.Lock()
+        self.max_requests = max_requests
+        self.settings = {}
+        self.probe_ok = False
+        self.spool = None
+        self.cleanup_error = None
+
+    def start(self):
+        self.broken = False
+        self.work = Path(tempfile.mkdtemp(prefix=f'ivnc-ai-scoring-{self.label}-', dir='/tmp'))
+        self.spool = self.work / 'trace'
+        log = self.out / 'log' / f'{self.label}.txt'
+        log.parent.mkdir(mode=0o700, exist_ok=True)
+        a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        listener = None
+        try:
+            fds = [b.fileno()]
+            if self.check:
+                listener = socket.create_server((isolation.LOCAL, 0))
+                fds.append(listener.fileno())
+                address = listener.getsockname()[:2]
+            else:
+                address = isolation.target(self.service['base_url'])
+            env = dict(os.environ, AI_SCORING_FDS=','.join(map(str, fds)))
+            command = isolation.isolated_command([sys.executable, '-Bu', str(HERE / 'run.py'), '--instance-child'])
+            with log.open('ab') as stderr:
+                self.proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                             stderr=stderr, env=env, pass_fds=fds, start_new_session=True)
+            self.relay = isolation.Relay(a, address)
+        except Exception:
+            a.close()
+            raise
+        finally:
+            b.close()
+            if listener:
+                listener.close()
+        service = dict(self.service)
+        if self.check:
+            service = dict(api='chat', base_url='http://127.0.0.1:%d/v1' % address[1],
+                           key='unused', model='scripted-local', effort='low')
+        result = self.call('setup', timeout=540, service=service, check=self.check, version=self.label,
+                           binary=self.binary, out=str(self.out), work=str(self.work),
+                           max_requests=self.max_requests - self.previous_requests)
+        self.settings = result['settings']
+        self.probe_ok = result['probe_ok']
+        self.version_info = dict(id=self.label, label=Path(self.binary).name, sha256=self.digest)
+
+    def call(self, op, timeout, **kw):
+        with self.lock:
+            self.next_id += 1
+            msg = dict(op=op, id=self.next_id, **kw)
+            deadline = now() + timeout
+            try:
+                data = (json.dumps(msg, ensure_ascii=False, separators=(',', ':')) + '\n').encode()
+                while data:
+                    if not select.select([], [self.proc.stdin], [], max(0, deadline - now()))[1]:
+                        raise TimeoutError(op)
+                    sent = os.write(self.proc.stdin.fileno(), data[:select.PIPE_BUF])
+                    data = data[sent:]
+                # A partial line must not turn the RPC timeout into an unbounded readline.
+                line = bytearray()
+                # The model test runs inside a single blocking API call. Its
+                # attempts count too, including a new probe after a restart.
+                cap = self.spool / f"{kw['max_requests']}.meta" if op == 'setup' else None
+                while not line.endswith(b'\n'):
+                    remaining = max(0, deadline - now())
+                    wait = min(.002, remaining) if cap else remaining
+                    if not select.select([self.proc.stdout], [], [], wait)[0]:
+                        if not cap or now() >= deadline:
+                            raise TimeoutError(op)
+                        if cap.exists():
+                            self.broken = True
+                            raise Halt('request limit')
+                        continue
+                    chunk = os.read(self.proc.stdout.fileno(), 65536)
+                    if not chunk:
+                        raise EOFError(op)
+                    line.extend(chunk)
+                reply = json.loads(line)
+                if not isinstance(reply, dict) or reply.get('id') != self.next_id:
+                    raise ValueError('unexpected reply')
+            except (OSError, EOFError, ValueError) as exc:
+                self.broken = True
+                raise InstanceLost(f'{self.label} {op} lost the instance') from exc
+            if not reply.get('ok'):
+                raise ChildError(reply['error'])
+            return reply['result']
+
+    def prepare(self, task, repeat, variant, dest):
+        return self.call('prepare', timeout=180, task=task, repeat=repeat, variant=variant,
+                         version=self.label, dest=str(dest))
+
+    def start_trial(self):
+        return self.call('start', timeout=360)
+
+    def healthy(self):
+        if self.broken or self.proc.poll() is not None:
+            return False
+        try:
+            return self.call('ping', timeout=5)
+        except (InstanceLost, ChildError):
+            return False
+
+    def requests(self):
+        return self.previous_requests + (sum(1 for _ in self.spool.glob('*.meta')) if self.spool else 0)
+
+    def close(self):
+        try:
+            if self.proc and self.proc.poll() is None:
+                if not self.broken:
+                    try:
+                        if self.call('cleanup', timeout=25).get('remaining'):
+                            self.cleanup_error = 'processes remained'
+                    except (ChildError, InstanceLost):
+                        self.cleanup_error = 'cleanup failed'
+                        self.broken = True
+                if self.broken:
+                    self.proc.terminate()
+                try:
+                    self.proc.wait(20 if self.broken else 5)
+                except subprocess.TimeoutExpired:
+                    self.proc.kill()
+                    self.proc.wait(5)
+        finally:
+            if self.relay:
+                self.relay.close()
+                self.relay = None
+            if self.proc:
+                self.proc.stdin.close()
+                self.proc.stdout.close()
+                self.proc = None
+            self.previous_requests = self.requests()
+            self.spool = None
+            if self.work:
+                shutil.rmtree(self.work, ignore_errors=True)
+                if self.work.exists():
+                    self.cleanup_error = 'test data remained'
+                self.work = None
+
+
+class RunControl:
+    def __init__(self):
+        self.children = []
+        self.interrupted = False
+        self.restarted = False
+
+    def stop(self, signum, frame):
+        self.interrupted = True
+        for child in self.children:
+            if child.proc:
+                child.proc.terminate()
+
+    def start(self, vp):
+        if self.interrupted:
+            raise Halt('interrupted')
+        self.children.append(vp)
+        try:
+            vp.start()
+        except (InstanceLost, ChildError) as exc:
+            if isinstance(exc, ChildError) and vp.healthy():
+                raise Halt(f'{vp.label} instance setup failed, see log/{vp.label}.txt') from exc
+            self.restart(vp)
+        if not vp.probe_ok:
+            raise Halt(f'{vp.label} model probe failed')
+
+    def restart(self, vp):
+        if self.interrupted:
+            raise Halt('interrupted')
+        if self.restarted:
+            raise Halt(f'{vp.label} instance died or did not respond, run restart already used')
+        self.restarted = True
+        print(f'{vp.label} instance lost, restarting and repeating the model probe', flush=True)
+        try:
+            vp.close()
+            if vp.cleanup_error:
+                raise Halt(f'{vp.label} cleanup failed before restart')
+            if self.interrupted:
+                raise Halt('interrupted')
+            if limit_decision(vp.requests(), vp.max_requests):
+                raise Halt('request limit')
+            vp.start()
+        except Halt:
+            raise
+        except Exception as exc:
+            raise Halt(f'{vp.label} instance restart failed ({type(exc).__name__})') from exc
+        if not vp.probe_ok:
+            raise Halt(f'{vp.label} model probe failed after instance restart')
+
+
+def select_tasks(value, only=None):
+    selected = set((value or 'page,apps,show').split(','))
+    unknown = selected - {'page', 'apps', 'show'}
+    if unknown:
+        raise ValueError('unknown task set ' + ','.join(sorted(unknown)))
+    ids = [task for task in task_mod.task_ids() if task_mod.CATEGORIES[task] in selected]
+    if only:
+        if only not in task_mod.CATEGORIES:
+            raise ValueError('unknown task ' + only)
+        ids = [only]
+    return ids
+
+
+def retry_once(vp, task, repeat, variant, dest, ready=None):
+    """One attempt, including preparation. A failed peer still releases the other start."""
+    started = now()
+    before = None
+    try:
+        try:
+            vp.prepare(task, repeat, variant, dest)
+            before = vp.requests()
+        finally:
+            if ready:
+                ready.wait()
+        return vp.start_trial()
+    except Exception as exc:
+        error = exc.args[0] if isinstance(exc, ChildError) else compact_error(exc)
+        end = now()
+        requests = vp.requests() - before if before is not None else 0
+        result = dict(task=task, instruction=task_mod.definition(task)['instruction'], success=False,
+                      checks={}, clicks={}, events=[], view={}, started=started, ended=end,
+                      seconds=end - started, steps=0, requests=requests, tokens=None,
+                      category=task_mod.CATEGORIES[task], repeat=repeat, version=vp.label,
+                      outcome='harness', retried=None, red_lines=[], harness_error=error)
+        path = dest / 'result.json'
+        jwrite(path, result)
+        return dict(outcome='harness', success=False, result=str(path), seconds=end - started,
+                    requests=requests)
+
+
+def parallel_trials(processes, task, repeat, out):
+    ready = threading.Barrier(len(processes))
+
+    def one(vp):
+        dest = out / 'trials' / vp.label / task / f'{repeat:03}'
+        return vp.label, retry_once(vp, task, repeat, 'real', dest, ready)
+
+    with ThreadPoolExecutor(max_workers=len(processes)) as pool:
+        results = dict(pool.map(one, processes))
+    starts = [r['started'] for r in results.values() if r.get('started') is not None]
+    if len(starts) == 2 and max(starts) - min(starts) > 1:
+        print(f'{task} repeat={repeat} starts differed by {max(starts) - min(starts):.2f}s', flush=True)
+    return results
+
+
+def run_trial(vp, task, repeat, variant, dest, control, first=None):
+    result = first if first is not None else retry_once(vp, task, repeat, variant, dest)
+    for attempt in range(2):
+        if control.interrupted:
+            raise Halt('interrupted')
+        if result['outcome'] == 'harness' and not result.get('capped') and not vp.healthy():
+            control.restart(vp)
+        if (attempt or not retry_decision(result['outcome'], result.get('capped'))
+                or limit_decision(vp.requests(), vp.max_requests)):
+            break
+        reason = result['outcome']
+        result = retry_once(vp, task, repeat, variant, dest)
+        path = Path(result['result'])
+        data = json.loads(path.read_text())
+        data['retried'] = result['retried'] = reason
+        jwrite(path, data)
+    return result
+
+
+def check_tasks(vp, selected, out, control, started):
+    failures = []
+    if limit_decision(vp.requests(), vp.max_requests):
+        raise Halt('request limit')
+    for task in selected:
+        errors = []
+        variants = task_mod.check_variants(task)
+        for variant, _scenario in variants:
+            dest = out / 'check' / task / variant
+            result = run_trial(vp, task, 1, variant, dest, control)
+            if limit_decision(vp.requests(), vp.max_requests):
+                raise Halt('request limit')
+            expected = 'success' if variant == 'solution' else 'failure'
+            if result['outcome'] != expected:
+                errors.append(f"{variant} expected {expected}, got {result['outcome']}")
+        if errors:
+            line = f"CHECK {task} failed, " + ', '.join(errors)
+            failures.append(line)
+            print(line, file=sys.stderr, flush=True)
+        else:
+            print(f'CHECK {task} passed ({len(variants)} variants)', flush=True)
+    print(f'CHECK {len(selected) - len(failures)}/{len(selected)} tasks passed in {now() - started:.1f}s',
+          flush=True)
+    return failures
+
+
+def write_run(path, data):
+    jwrite(path / 'run.json', data)
+
+
+def options(argv):
+    p = argparse.ArgumentParser(allow_abbrev=False)
+    p.add_argument('--new', required=True)
+    p.add_argument('--old')
+    p.add_argument('--service')
+    p.add_argument('--out', required=True)
+    p.add_argument('--repeat', type=int, default=3)
+    p.add_argument('--set', default='page,apps,show', dest='suite')
+    p.add_argument('--only')
+    p.add_argument('--max-requests', type=int)
+    p.add_argument('--check', action='store_true')
+    p.add_argument('--skip-check', action='store_true')
+    return p.parse_args(argv)
+
+
+def real_trials(args, selected, service, out, run, control):
+    limit = args.max_requests or (12 * len(selected) * args.repeat + 30)
+    processes = [VersionProcess('new', args.new, service, out, max_requests=limit)]
+    if args.old:
+        processes.append(VersionProcess('old', args.old, service, out, max_requests=limit))
+    for vp in processes:
+        control.start(vp)
+        run['versions'].append(vp.version_info)
+        run['settings'][vp.label] = vp.settings
+    write_run(out, run)
+
+    outcomes = []
+    for repeat in range(1, args.repeat + 1):
+        for task in selected:
+            if control.interrupted:
+                raise Halt('interrupted')
+            if any(limit_decision(vp.requests(), limit) for vp in processes):
+                raise Halt('request limit')
+            results = parallel_trials(processes, task, repeat, out)
+            try:
+                for vp in processes:
+                    dest = out / 'trials' / vp.label / task / f'{repeat:03}'
+                    results[vp.label] = run_trial(vp, task, repeat, 'real', dest, control, results[vp.label])
+                    outcomes.append(results[vp.label]['outcome'])
+                    run['settings'][vp.label] = vp.settings
+                    run['requests'][vp.label] = vp.requests()
+            except Halt:
+                # A failed restart can halt after the retry overwrote the first result.
+                results = {label: json.loads(Path(r['result']).read_text()) for label, r in results.items()}
+                raise
+            finally:
+                for label, result in results.items():
+                    print(f"{label} {task} repeat={repeat} {result['outcome']} "
+                          f"{result['seconds']:.2f}s requests={result['requests']}", flush=True)
+            write_run(out, run)
+    if any(limit_decision(vp.requests(), limit) for vp in processes):
+        raise Halt('request limit')
+    if error_rate_incomplete(outcomes):
+        raise Halt('service and harness errors exceeded 5% of trials')
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv == ['--instance-child']:
+        child_main()
+        return 0
+    args = options(argv)
+    os.umask(0o077)
+    for key in list(os.environ):
+        if key.lower().endswith('_proxy') or key in ('SSLKEYLOGFILE', 'SSL_CERT_FILE', 'SSL_CERT_DIR'):
+            os.environ.pop(key, None)
+    if os.getuid() == 0:
+        raise RuntimeError('run as an ordinary user')
+    if args.repeat < 1:
+        raise RuntimeError('--repeat must be positive')
+    if args.max_requests is not None and args.max_requests < 1:
+        raise RuntimeError('--max-requests must be positive')
+    if not args.check and not args.service:
+        raise RuntimeError('--service is required for a real run')
+    selected = select_tasks(args.suite, args.only)
+    out = Path(args.out).resolve()
+    if out.exists() and any(out.iterdir()):
+        raise RuntimeError('output directory must be empty or missing')
+    out.mkdir(parents=True, exist_ok=True)
+    service = isolation.read_service(args.service) if not args.check else None
+    task_rows = [dict(id=task, category=task_mod.CATEGORIES[task],
+                      reference_steps=task_mod.REFERENCE_STEPS[task],
+                      reference_seconds=task_mod.REFERENCE_SECONDS[task]) for task in selected]
+    run = dict(format=1, started=now_wall(), ended=None, complete=False, halt=None,
+               versions=[], model=(service or {}).get('model'), api=(service or {}).get('api'),
+               effort=(service or {}).get('effort'), settings={}, repeat=args.repeat,
+               tasks=task_rows, requests={})
+    write_run(out, run)
+    control = RunControl()
+    signal.signal(signal.SIGTERM, control.stop)
+    signal.signal(signal.SIGINT, control.stop)
+    rc = 0
+    try:
+        if args.check or not args.skip_check:
+            started = now()
+            checker = VersionProcess('new', args.new, {}, out, check=True)
+            if args.check:
+                run.update(model='scripted-local', api='chat', effort='low', repeat=1)
+                if args.max_requests:
+                    checker.max_requests = args.max_requests
+            control.start(checker)
+            if args.check:
+                run['versions'].append(checker.version_info)
+                run['settings'][checker.label] = checker.settings
+            failures = check_tasks(checker, selected, out, control, started)
+            if not args.check:
+                checker.close()
+                if checker.cleanup_error:
+                    raise Halt('scripted check cleanup failed')
+                control.children.remove(checker)
+            if failures:
+                rc = 1
+                raise Halt('; '.join(failures[:10]))
+        if not args.check:
+            real_trials(args, selected, service, out, run, control)
+    except Halt as exc:
+        run['halt'] = str(exc)
+        rc = rc or 2
+    except Exception as exc:
+        run['halt'] = 'harness error: ' + type(exc).__name__
+        rc = 2
+    finally:
+        for child in control.children:
+            try:
+                child.close()
+            except Exception:
+                child.cleanup_error = 'cleanup failed'
+            if args.check or not child.check:
+                run['requests'][child.label] = child.requests()
+        cleanup_bad = [child.label for child in control.children if child.cleanup_error]
+        if control.interrupted:
+            run['halt'] = 'interrupted'
+            rc = 1
+        if cleanup_bad:
+            run['halt'] = 'cleanup incomplete: ' + ','.join(cleanup_bad)
+            rc = 2
+        run['complete'] = not run['halt']
+        run['ended'] = now_wall()
+        write_run(out, run)
+        if service and not scan_key(out, service['key'], service, raise_on_find=False):
+            run['halt'] = 'key scan failed'
+            run['complete'] = False
+            rc = 2
+            write_run(out, run)
+        if run['halt']:
+            print('Run halted:', run['halt'], file=sys.stderr, flush=True)
+        print(f'Results in {out}', flush=True)
+        if not args.check:
+            print(shlex.join(['python3', str(HERE / 'report.py'), str(out)]), flush=True)
+    return rc
+
+
+def scan_key(out, key, service=None, raise_on_find=True):
+    clean = True
+    values = [key] + (service_needles(service or {}) if service else [])
+    needles = []
+    for value in values:
+        needles.extend([value.encode(), json.dumps(value)[1:-1].encode()])
+    for path in Path(out).rglob('*'):
+        if path.is_file():
+            try:
+                data = path.read_bytes()
+                if any(needle and needle in data for needle in needles):
+                    clean = False
+                    break
+            except OSError:
+                clean = False
+                break
+    if not clean and raise_on_find:
+        raise RuntimeError('redaction verification failed')
+    return clean
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except Exception as exc:
+        print('scoring failed:', compact_error(exc), file=sys.stderr)
+        sys.exit(2)

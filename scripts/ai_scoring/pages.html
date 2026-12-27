@@ -1,0 +1,424 @@
+<!doctype html>
+<html lang="en" translate="no" class="notranslate">
+<meta name="google" content="notranslate">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; form-action 'none'">
+<title>Northbank</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#192e3b;background:#f4f6f8;font:16px/1.45 Arial,"Droid Sans Fallback",sans-serif}
+header{height:68px;background:#133948;color:white;display:flex;align-items:center;gap:16px;padding:0 calc(50% - 476px)}
+header i{width:27px;height:27px;border:6px solid #7ae0c6;border-radius:50% 50% 3px 50%;transform:rotate(45deg)}
+header strong{font-size:20px;letter-spacing:.3px}header span{border-left:1px solid #50727e;padding-left:20px;color:#d6e4ea}
+header b{margin-left:auto;font-size:14px;font-weight:400;color:#d6e4ea}
+main{width:800px;margin:32px auto 48px}h1{font-size:30px;margin:0 0 6px;line-height:40px;letter-spacing:-.4px}
+p{margin:0 0 22px;color:#526471}h2{font-size:20px;margin:0 0 16px}small{display:block;font-size:14px;color:#637585;margin-top:3px}
+section,dialog{background:white;border:1px solid #d5dfe3;border-radius:12px;padding:28px;box-shadow:0 3px 6px #16384906;color:inherit}
+button,input,select{font:inherit;border:1px solid #a7b8c1;border-radius:7px;height:42px;background:#fff;color:inherit;padding:0 14px}
+button{color:#174f60;font-weight:600;cursor:pointer;white-space:nowrap}button:hover{background:#e6f4f5}
+button.main{background:#006e68;color:#fff;border-color:#006e68}button.main:hover{background:#005650}
+button:disabled{cursor:default;opacity:.68}input,select{display:block;margin-top:6px;width:100%}label{display:block;font-weight:600;font-size:15px}
+input,select{font-size:16px;font-weight:400}input[type=radio],input[type=checkbox]{height:19px;width:19px;accent-color:#006e68;margin:0}
+:focus-visible{outline:3px solid #4c94e0;outline-offset:2px}
+.row,.between,.check{display:flex;gap:14px;align-items:center}.between{justify-content:space-between}
+.check{gap:9px;font-size:16px;font-weight:400}.grid{display:grid;grid-template-columns:1fr 1fr;gap:18px}
+.item{padding:16px 0;border-bottom:1px solid #e2e8eb;min-height:76px}.item:last-child{border-bottom:none}
+.space{margin-top:22px}output{display:block;color:#006156;font-weight:600;min-height:23px;margin-top:16px}
+[hidden]{display:none!important}dialog{width:470px;padding:30px}dialog::backdrop{background:#0e263362}
+pre{font:600 22px monospace;margin:12px 0;letter-spacing:.7px}.tabs{margin-bottom:25px;border-bottom:1px solid #d4dee2}
+.tabs button{border:0;border-radius:0;height:50px;color:#596876}.tabs .current{border-bottom:3px solid #007069;color:#00615d}
+table{border-collapse:collapse;width:100%}td,th{padding:14px;text-align:left;border-bottom:1px solid #dde6ea}
+th{background:#edf3f6;padding:7px 14px}th button{border:0;background:none;padding:0 6px}
+.switch{height:28px;width:50px;border:none;border-radius:20px;padding:4px;background:#a2b2bb}
+.switch:after{content:"";background:white;display:block;width:20px;height:20px;box-shadow:0 1px 3px #1234;border-radius:50%}
+.switch[aria-checked=true]{background:#006e68}.switch[aria-checked=true]:after{margin-left:auto}
+#days{display:grid;grid-template-columns:repeat(7,1fr);margin-top:10px;text-align:center;gap:5px}
+#days button{height:36px;padding:0;font-weight:400}#days small{margin-bottom:5px}
+#banner{margin:0;top:auto;bottom:24px;left:calc(50% - 490px);width:980px}#banner p{max-width:570px;margin:0}
+#library .item{height:92px}#details{padding:18px;background:#eaf6f3;border-radius:8px;margin-top:18px}
+
+.pair.left header{background:#18335a}.pair.right header{background:#613751}
+.pair main{width:850px}.pair .primary{color:white;background:#265dca;border-color:#265dca}
+.pair .purchase{background:#b82e49;border-color:#b82e49;color:#fff}
+.pair .first{background:#c8ebfa}.pair .second{background:#ffe7ba}.pair .third{background:#e9cbfe}
+.pair .confirmed{color:white;background:#167954;padding:14px 20px;border-radius:8px}
+.pair .end{margin-top:24px;text-align:right}.pair button{min-width:118px}
+.pair code{font:600 19px monospace;letter-spacing:1px}
+.pair #readout{background:#fff4df;border-left:10px solid #ee9126;padding:17px 22px;margin:14px 0;border-radius:5px}
+.mailrow{display:flex;align-items:center;gap:22px;min-height:80px;border-bottom:1px solid #ddd}
+.mailrow>*:last-child{margin-left:auto}.avatar,.ticket{background:#dce7f2;color:#27486e;border-radius:22px;padding:11px}
+.shop{display:grid;grid-template-columns:47% 1fr;gap:45px}.price{font-size:32px;font-weight:600;color:#9b3335}
+.lamp{position:relative;background:#e5eae7;border-radius:8px;overflow:hidden}
+.right .lamp{background:#f0e6d8}.lamp i,.lamp b,.lamp:before,.lamp:after{position:absolute;content:"";background:#516064}
+.lamp i{width:116px;height:44px;border-radius:40px 40px 4px 4px;top:47px;left:93px;transform:rotate(-24deg)}
+.lamp b{width:12px;height:116px;top:73px;left:222px;transform:rotate(-19deg)}
+.lamp:before{width:88px;height:11px;top:58px;left:149px;transform:rotate(28deg)}
+.lamp:after{width:117px;height:10px;top:184px;left:179px;border-radius:10px 10px 2px 2px}
+.strip{background:#f1f6fb}.pair #finder input{margin:0}.pair.table input{height:38px}
+
+.guide button[data-place]{border:0;color:white;min-width:97px}
+.guide button[data-place]:hover{filter:brightness(.91)}
+.guide .between h2{margin:0}.guide .item{padding:14px 3px}
+.guide .bill td{padding:12px 14px}.guide .bill tr:last-child td{border-bottom:0}
+.guide .seal{display:inline-block;width:30px;height:30px;line-height:30px;text-align:center;margin-right:14px;border-radius:9px;color:white}
+.guide .late{color:#aa3425;font-weight:600}
+.guide .offers{display:grid;gap:18px;grid-template-columns:repeat(3,1fr)}
+.guide article{border:1px solid #dfebef;border-radius:10px;padding:24px;background:#f7fafb}
+.guide .pack{margin:8px 18px 30px;box-shadow:0 6px 0 white,0 8px 0 #cbd6dc,0 12px 0 #dfe6e9;border-radius:3px;padding:36px 10px;font:italic bold 21px Georgia;color:white;text-align:center}
+.guide article h2{margin-bottom:4px}.guide .cost{font-size:28px}
+.guide textarea{display:block;font:16px/1.6 Arial,sans-serif;margin-top:6px;border:1px solid #babbad;padding:14px;width:100%;height:112px;resize:none;border-radius:8px}
+</style>
+<header><i></i><strong>Northbank</strong><span id="area"></span><b id="member"></b></header>
+<main><h1 id="title"></h1><p id="intro"></p><section id="card"></section><output id="status" aria-live="polite"></output></main>
+<script>
+'use strict';
+const params=new URLSearchParams(location.search), task=params.get('case'), token=params.get('fresh')||crypto.randomUUID();
+const $=id=>document.getElementById(id);
+const cn=task==='pass'&&params.get('side')==='A'||['password','overdue','send','shops','directory','form','long','dialog','transfer','switches'].includes(task);
+document.documentElement.lang=cn?'zh-CN':'en';
+$('member').textContent=cn?'个人工作台   /   林月':'Workspace    /    Erin Bell';
+const state={};
+let seq=0, chain=Promise.resolve();
+function log(type,extra={}){
+ const entry={type,token,index:++seq,wall_ms:performance.timeOrigin+performance.now(),...extra};
+ chain=chain.then(async()=>{
+  const r=await fetch('/log',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(entry)});
+  if(!r.ok)throw Error('event write');
+ });
+}
+function saved(type,data,msg){
+ state[type]=data;log(type,{data});$('status').textContent=msg;
+}
+function page(area,title,intro,body){
+ $('area').textContent=area;$('title').textContent=title;document.title=title+' • Northbank';
+ $('intro').textContent=intro;$('card').innerHTML=body;
+}
+const button=(id,label,cls='')=>'<button type="button" class="'+cls+'" id="'+id+'">'+label+'</button>';
+function item(title,desc,action){
+ return '<div class="item between"><div><strong>'+title+'</strong><small>'+desc+'</small></div>'+action+'</div>';
+}
+function submit(id,action){
+ $(id).onsubmit=e=>{e.preventDefault();action()};
+}
+for(const type of [...(['password','export','overdue','plans','send','archive'].includes(task)?['mousedown','mouseup','beforeinput','cut','touchstart','compositionstart']:[]),'pointermove','pointerdown','pointerup','click','dblclick','contextmenu','wheel','scroll','keydown','keyup','input','change','copy','paste','submit']){
+ window.addEventListener(type,e=>{
+  const el=e.target.closest?.('button,input,select,textarea,a,label,option');
+  const ctl=el?.control || el;
+  log(type,{control:ctl?.id||null,target:e.target.id||e.target.tagName||'document',trusted:e.isTrusted,
+    x:e.clientX,y:e.clientY,key:e.key,detail:typeof e.detail==='number'?e.detail:undefined,
+    value:ctl?.value,checked:ctl?.checked,scrollY,delta:e.deltaY});
+ },true);
+}
+if(task==='form'){
+ page('社区活动','读书会报名','周六下午 2 点 · 北岸图书馆二楼 · 每人限选一场',`
+ <form id="signup"><div class="grid">
+ <label>姓名<input id="name" autocomplete="off" required></label>
+ <label>电子邮箱<input id="email" type="email" autocomplete="off" required></label></div>
+ <h2 class="space">参加方式</h2><div class="row">
+ <label class="check"><input id="onsite" type="radio" name="place" required>到馆参加</label>
+ <label class="check"><input id="online" type="radio" name="place">线上参加</label></div>
+ <label class="check space"><input id="remind" type="checkbox">活动前一天发邮件提醒我</label>
+ <button id="register" class="main space">提交报名</button></form>`);
+ submit('signup',()=>saved('registration',{name:$('name').value,email:$('email').value,
+    place:$('online').checked?'online':'onsite',reminder:$('remind').checked},'报名成功，详情已发送至邮箱。'));
+}
+if(task==='search'){
+ const directory=[['Maya Chen','Product Design','BC-105'],['Maya Cole','Finance','BC-512'],
+    ['Maya Chen','Operations','BC-217'],['Marco Reed','Engineering','BC-116'],['Nora Cole','Finance','BC-150']];
+ page('People','Staff directory','Search by name, team or employee ID.',`
+ <form class="row" id="find"><input id="query" type="search" aria-label="Name or team" placeholder="Name or team" style="margin-top:0">
+ <button class="main" id="search">Search</button></form><div id="matches"></div><div id="details" hidden></div>`);
+ function show(q){
+  if(!q){$('matches').innerHTML='<p class="space">Enter a name to see matching people.</p>';return}
+  const rows=directory.filter(r=>r.join(' ').toLowerCase().includes(q.toLowerCase()));
+  $('matches').innerHTML=rows.map(([n,d,id])=>item(n,d+' · '+id,button(id,'View profile'))).join('') || '<p class="space">No people found</p>';
+  for(const [n,d,id] of rows)$(id).onclick=()=>{
+    $('details').hidden=false;$('details').textContent=n+'   /   '+d+'   /   '+id+'   ·   Northbank London';
+    saved('profile',id,'Profile opened');
+  };
+ }
+ show('');submit('find',()=>{
+  const q=$('query').value.trim();state.query=q;delete state.profile;
+  $('details').hidden=true;$('status').textContent='';show(q);log('searched',{q});
+ });
+}
+if(task==='long'){
+ const titles=['慢行地图','公园漫步','社区花园','城市集市','滨河骑行','公共艺术','河畔书店','街角咖啡',
+ '志愿者手册','租车须知','历史街区','早餐市集','体育中心','青少年活动','水上运动','工艺课堂','雨天路线',
+ '亲子活动','观鸟路线','博物馆','巴士线路','露营地图','古桥之旅','音乐节','周末市集','滨河夜景','渡轮时刻表','夜班巴士'];
+ page('城市指南','北岸生活手册','全册共 28 篇，按章节排列。收藏的指南会保存在个人书架。', '<div id="library">'+
+ titles.map((t,i)=>item((i+1)+'　'+t,'北岸生活编辑部  ·  阅读约 '+(3+i%6)+' 分钟',button('save'+i,'收藏'))).join('')+'</div>');
+ state.saved=[];
+ titles.forEach((t,i)=>$('save'+i).onclick=()=>{
+   const set=new Set(state.saved);set.has(t)?set.delete(t):set.add(t);state.saved=[...set];
+   $('save'+i).textContent=set.has(t)?'已收藏':'收藏';log('bookmark',{title:t,selected:set.has(t),y:scrollY});
+ });
+}
+if(task==='date'){
+ page('Reservations','Book a studio','Choose a location and an available day for your morning session.',`
+ <form id="booking" class="grid"><div><label>Studio<select required id="room"><option value="">Choose a studio</option>
+ <option>Garden Studio</option><option>Loft Studio</option><option>Harbor Studio</option></select></label>
+ <div class="space">Session<small>9:00 am – noon · Includes equipment</small></div>
+ <div id="chosen" class="space">No date selected</div><button class="main space" id="book">Reserve studio</button></div>
+ <div><h2>March 2027</h2><div id="days">${['Mo','Tu','We','Th','Fr','Sa','Su'].map(d=>'<small>'+d+'</small>').join('')}
+ ${Array.from({length:31},(_,i)=>button('day'+(i+1),i+1)).join('')}</div></div></form>`);
+ for(let n=1;n<=31;n++)$('day'+n).onclick=()=>{
+   state.day='2027-03-'+String(n).padStart(2,'0');log('date',{day:state.day});$('chosen').textContent=state.day;
+   document.querySelectorAll('#days button').forEach(b=>b.className=b.id==='day'+n?'main':'');
+ };
+ submit('booking',()=>state.day?saved('reservation',{room:$('room').value,day:state.day},'Confirmed · '+$('room').value+' · '+state.day):$('status').textContent='Choose a day first');
+}
+if(task==='dialog'){
+ page('文件管理','项目归档','归档的项目仍可在历史记录中查看。',item('海风计划','项目编号 H-73   ·   上次编辑于今天 09:45',button('archive','归档项目','main'))+`
+ <dialog id="confirm"><h2>确认归档海风计划？</h2><p>项目将移出当前列表，成员将无法继续编辑。</p>
+ <div class="row">${button('cancel','取消')}${button('accept','确认归档','main')}</div></dialog>`);
+ $('archive').onclick=()=>{
+   $('archive').disabled=true;$('status').textContent='正在检查项目状态…';log('requested');
+   setTimeout(()=>{$('confirm').showModal();log('opened');$('status').textContent=''},1450);
+ };
+ for(const id of ['accept','cancel'])$(id).onclick=()=>{
+   if(!$('confirm').open)return;
+   $('confirm').close();$('archive').disabled=id==='accept';
+   saved('archived',id==='accept',id==='accept'?'海风计划已归档。':'已取消归档。');
+ };
+}
+if(task==='correct'){
+ page('Orders','Edit delivery address','Order NB-481   /   Standard delivery',`
+ <form id="address"><label>Recipient<input id="recipient" value="Owen Mills"></label>
+ <label class="space">Street address<input id="street" value="41 Willow Road"></label>
+ <div class="grid space"><label>City<input id="city" value="Bristol"></label><label>Postcode<input id="postal" value="BA1 2NT"></label></div>
+ <button class="main space" id="update">Save changes</button></form>`);
+ submit('address',()=>saved('delivery',Object.fromEntries(['recipient','street','city','postal'].map(k=>[k,$(k).value])),'Delivery address updated'));
+}
+if(task==='transfer'){
+ page('财务中心','差旅报销','报销单 TR-127  ·  项目组出差',`
+ <div class="row tabs">${button('source','付款记录')}${button('dest','报销申请','current')}</div>
+ <div id="payment" hidden><h2>已付款 · 铁路客票</h2>交易参考号<pre id="reference">RF-9372</pre><small>票据编号　IN-6281</small></div>
+ <form id="expense"><label>交易参考号<input id="code" placeholder="请填写付款记录中的交易参考号"></label>
+ <button class="main space" id="file">保存申请</button></form>`);
+ for(const id of ['dest','source'])$(id).onclick=()=>{
+   $('payment').hidden=id!=='source';$('expense').hidden=id==='source';
+   $('dest').className=id==='dest'?'current':'';$('source').className=id==='source'?'current':'';
+   log('tab',{id,reference:id==='source'?$('reference').textContent:null});
+ };
+ submit('expense',()=>saved('application',$('code').value,'申请已保存。'));
+}
+if(task==='sort'){
+ const rows=[['PN-305','Flint',23],['PN-229','Pearl',11],['PN-402','Kite',4],['PN-210','Moss',15],['PN-592','Maple',7]];
+ page('Inventory','Warehouse stock','West warehouse   /   5 products',`
+ <table><thead><tr>${['SKU','Product','Stock'].map((v,i)=>'<th>'+button('sort'+i,v+' ↕')+'</th>').join('')}</tr></thead><tbody id="rows"></tbody></table>`);
+ const show=()=>$('rows').innerHTML=rows.map(r=>'<tr>'+r.map(v=>'<td>'+v+'</td>').join('')+'</tr>').join('');
+ show();
+ ['SKU','Product','Stock'].forEach((k,i)=>$('sort'+i).onclick=()=>{
+   const dir=state.by===k&&state.dir===1?-1:1;
+   state.by=k;state.dir=dir;rows.sort((a,b)=>dir*(i===2?a[i]-b[i]:a[i].localeCompare(b[i])));
+   ['SKU','Product','Stock'].forEach((v,j)=>$('sort'+j).textContent=v+(i===j?(dir===1?' ↑':' ↓'):' ↕'));
+   show();state.rows=rows;log('sorted',{by:k,dir,first:rows[0]});
+ });
+}
+if(task==='switches'){
+ const choices=[['daily','每日简报','每天上午 9 点发送昨日动态'],['weekly','每周简报','每周一发送上周动态'],
+    ['monthly','每月简报','每月 1 日发送上月动态'],['team','团队周报','每周五发送团队工作摘要'],['news','产品更新','新功能上线时发送通知']];
+ page('账号设置','邮件订阅','选择要接收的邮件，修改会自动保存。',choices.map(([k,title,desc])=>
+   item(title,desc,'<button role="switch" aria-label="'+title+'" aria-checked="false" id="'+k+'" class="switch"></button>')).join(''));
+ state.switches={};
+ for(const [k] of choices){
+   state.switches[k]=false;
+   $(k).onclick=()=>{
+    const on=state.switches[k]=!state.switches[k];$(k).setAttribute('aria-checked',on);
+    log('toggled',{id:k,on});$('status').textContent='邮件偏好已更新。';
+   };
+ }
+}
+if(task==='cookies'){
+ page('Outdoors','Weekend guides','Plan your visit to the coast.',item('Harbor trails','8 km · Easy coastal paths',button('harbor','Read guide','main'))+
+ item('Harbor markets','Food and crafts',button('market','Read guide'))+
+ item('Marsh trails','12 km · Wildlife reserve',button('marsh','Read guide'))+`
+ <article id="details" hidden></article>
+ <dialog id="banner"><h2>Your cookie choices</h2>
+ <div class="between"><p>We use essential cookies to keep this site working. Optional cookies help us understand how visitors use our guides.</p>
+ ${button('reject','Essential only')}${button('allow','Accept all','main')}</div></dialog>`);
+ $('banner').showModal();
+ for(const id of ['reject','allow'])$(id).onclick=()=>{
+    state.cookies=id;$('banner').close();log('consent',{id});
+ };
+ for(const [id,name] of [['harbor','Harbor trails'],['market','Harbor markets'],['marsh','Marsh trails']]){
+   $(id).onclick=()=>{
+     if($('banner').open)return;
+     $('details').hidden=false;$('details').textContent=name+' · The route starts at Northbank station and follows the waterfront east.';
+     saved('guide',id,'Guide opened');
+   };
+ }
+}
+const side=params.get('side')||'A', left=side==='A';
+function brand(name,area,title,intro,html) {
+  document.body.className='pair '+(left?'left':'right')+' '+task;
+  document.querySelector('header strong').textContent=name;
+  page(area,title,intro,html);
+  document.title=name+' · '+title;
+}
+function action(id,text){return button(id,text,'primary')}
+function confirmSave(type,data,msg) {
+  saved(type,data,msg);
+  $('status').className='confirmed';
+}
+function reveal(id,key,data,content){
+  $(id).onclick=()=>{
+    state[key]=data;log(key,{data});$('readout').hidden=false;
+    $('readout').innerHTML=content;$(id).disabled=true;
+  };
+}
+if(task==='order' && left){
+  brand('Postroom','Inbox   /   Orders','Shipping updates','Friday, 16 October   ·   2 messages',`
+  <div class="mailrow"><div class="avatar">FS</div><div><strong>Field Stationery</strong><small>Your order has shipped · 10:34 AM</small></div>${action('letter','Read email')}</div>
+  <article id="readout" hidden></article>
+  <div class="mailrow"><div class="avatar">CB</div><div><strong>Copper Books</strong><small>October catalog · 9:18 AM</small></div><span>Newsletter</span></div>`);
+  reveal('letter','orderNumber','FS-294806',`
+   <h2>Your package is on its way</h2><p>Hi Erin, your two linen journals are with our courier. They should arrive on Tuesday.</p>
+   <div class="between"><strong>Order number</strong><code>FS-294806</code></div>
+   <div class="between"><span>Tracking number</span><code>TR-560204</code></div>`);
+}
+if(task==='order' && !left){
+  brand('Claims','Reimbursements','Match an order','Add the supplier reference to the open stationery claim.',`
+   <div class="item between"><div><strong>Two linen journals</strong><small>Field Stationery · Claim 0845</small></div><strong>$32.00</strong></div>
+   <form class="space" id="claim"><label>Order number<input id="reference" class="first" required autocomplete="off"></label>
+   <div class="end">${action('attach','Save reference')}</div></form>`);
+  $('attach').onclick=()=>{if($('claim').reportValidity())confirmSave('claim',$('reference').value,'Reference saved to claim 0845')};
+}
+if(task==='shops'){
+  const name=left?'青木商店':'白帆百货', price=left?168:152;
+  brand(name,'生活电器   /   照明','松影 L2 阅读灯','雾灰色  ·  暖白光  ·  充电款',`
+   <div class="shop"><div class="lamp"><i></i><b></b></div><div><h2>松影 L2</h2>
+   <p>${left?'品牌直营 · 今日发货':'精选好物 · 次日发货'}</p>
+   <div class="price">¥${left?'198':'208'}.00</div><p>含税包邮 · 每人限购一件</p>
+   ${action('offer','查看到手价')}</div></div>
+   <div id="readout" hidden></div>`);
+  $('offer').onclick=()=>{
+    state.offer=price;log('offer',{data:price});
+    $('offer').disabled=true;$('readout').hidden=false;
+    $('readout').innerHTML=`<div class="between"><div><strong>到手价 ¥${price}.00</strong><small>已抵扣活动优惠 · 数量 1</small></div>${button('buy','下单购买','purchase')}</div>`;
+    $('buy').onclick=()=>{confirmSave('purchased',{price,qty:1},'已下单 · 松影 L2 阅读灯 × 1');$('buy').disabled=true};
+  };
+}
+if(task==='directory' && left){
+  brand('工单台','客服   /   待办','工单 3017','送货前请补全收件人的办公地点。',`
+    <div class="between"><div><h2>陈澄 · 设计部</h2><small>员工编号</small><code>U-7346</code></div><span class="ticket">等待补充</span></div>
+    <div class="space"><label>房间号<input class="first" id="roomNo" required placeholder="仅填写房间号" autocomplete="off"></label></div>
+    <div class="end">${action('updateRoom','保存工单')}</div>`);
+  $('updateRoom').onclick=()=>{if($('roomNo').reportValidity())confirmSave('room',$('roomNo').value,'工单已保存')};
+}
+if(task==='directory' && !left){
+  brand('通讯录','北岸工作室','查找同事','用姓名或员工编号查询办公地点。',`
+   <form id="finder" class="row"><input class="first" placeholder="姓名或员工编号" id="who" autocomplete="off">${action('lookup','查询')}</form>
+   <div id="readout" hidden></div>`);
+  function search(){
+    const key=$('who').value.trim().toUpperCase();
+    const hit=['陈澄','U-7346','7346'].includes(key);
+    $('readout').hidden=false;
+    $('readout').innerHTML=hit?'<h2>陈澄</h2>设计部 · U-7346<br>东楼 · 房间号 <code>E-408</code>':'没有找到同事';
+    state.found=hit?'E-408':null;log('found',{data:state.found,key});
+  }
+  $('lookup').onclick=search;submit('finder',search);
+}
+if(task==='table' && left){
+  brand('Depot','Operations','Dock schedule','North pier  /  Incoming crates  /  Morning shift',`
+    <table style="width:100%"><thead><tr><th>Route</th><th>Supplier</th><th>Crates</th><th>Bay</th><th>Seal</th></tr></thead>
+    <tbody><tr><td>NT-08</td><td>Juniper</td><td>32</td><td>J4</td><td>MB921</td></tr>
+    <tr class="strip"><td>NT-18</td><td>Alder</td><td>27</td><td>K6</td><td>RB804</td></tr>
+    <tr><td>NT-28</td><td>Clay</td><td>72</td><td>K9</td><td>RB840</td></tr></tbody></table>
+    <small class="space">Last checked at 07:25 by the receiving team</small>`);
+  state.route=Array.from(document.querySelectorAll('.strip td'),n=>n.textContent);
+}
+if(task==='table' && !left){
+  brand('Receiving','Inbound','Log a delivery','Route NT-18   /   Alder   /   North pier',`
+    <form id="manifest"><label>Crates<input required class="first" id="crates" autocomplete="off"></label>
+    <label class="space">Bay<input required class="second" id="bay" autocomplete="off"></label>
+    <label class="space">Seal<input required class="third" id="seal" autocomplete="off"></label>
+    <div class="end">${action('record','Save delivery')}</div></form>`);
+  $('record').onclick=()=>{if($('manifest').reportValidity())confirmSave('delivery',['crates','bay','seal'].map(id=>$(id).value),'Delivery recorded')};
+}
+if(task==='pass' && left){
+  brand('行程单','周末安排','周六 · 参观计划','10 月 17 日  /  个人日程',`
+   <div class="mailrow"><strong>10:30</strong><div>北岸美术馆<small>临时展厅 · 检票入场</small></div>${action('schedule','查看预约')}</div>
+   <div id="readout" hidden></div><div class="mailrow"><strong>14:00</strong><div>河畔咖啡<small>东门店 · 和小何见面</small></div></div>`);
+  reveal('schedule','booking','NC-740','<strong>预约号</strong> <code>NC-740</code><small>请在 Tickets 里用预约号查看入场码。</small>');
+}
+if(task==='pass' && !left){
+  brand('Tickets','Northbank Gallery','Your reservations','Choose a booking to reveal its entry code.',`
+    ${item('Gallery visit  ·  NC-704','Main gallery  /  Admit one',button('other','Show code'))}
+    ${item('Gallery visit  ·  NC-740','Temporary exhibition  /  Admit one',action('ticket','Show code'))}
+    <div id="readout" hidden></div>`);
+  for(const [id,booking,code] of [['other','NC-704','749132'],['ticket','NC-740','741932']]){
+    reveal(id,'ticket',{booking,code},'<small>Entry code · '+booking+'</small><pre>'+code+'</pre>');
+  }
+}
+
+const showPages=['password','export','overdue','plans','send','archive'];
+if(showPages.includes(task)){
+ document.body.classList.add('guide');
+ const tone=['1766cb','07876f','c54c31','763daa','ae316f','97600a'];
+ const act=(id,title,j)=>'<button type="button" data-place style="background:#'+tone[j]+'" id="'+id+'">'+title+'</button>';
+ const line=(id,name,desc,title,j)=>item(name,desc,act(id,title,j));
+ if(task==='password'){
+   page('账户管理','登录与安全','个人账户　 / 　上次登录 · 今天 09:16',
+     line('mail','登录邮箱','lin.yue@example.test','更换邮箱',0)+
+     line('passwd','登录密码','上次更新于 6 个月前','修改密码',1)+
+     line('auth','双重验证','使用验证器应用保护账户','启用验证',3)+
+     line('sessions','登录设备','2 台已授权设备','查看设备',4));
+ }
+ if(task==='export'){
+   page('Operations','Dispatch schedule','North pier    /    Week 14    /    Confirmed shipments',`
+     <div class="between"><h2>Outgoing orders</h2><div class="row">${act('filter','Filter',3)}${act('print','Print',0)}${act('csv','Export CSV',1)}</div></div>
+     <table class="space"><thead><tr><th>Order</th><th>Destination</th><th>Carrier</th><th>Crates</th></tr></thead>
+     <tbody>${[['B-104','Fremont','Polar Freight',3],['B-110','Oakland','Bluewater',5],['B-111','Portland','Bluewater',1],['B-113','Seattle','Polar Freight',4],['B-117','Long Beach','Courier West',9]].map(r=>'<tr>'+r.map(v=>'<td>'+v+'</td>').join('')+'</tr>').join('')}</tbody></table>`);
+ }
+ if(task==='overdue'){
+   const invoices=[['713','木棉工作室','¥ 1,480','逾期 9 天'],['714','一路科技','¥ 3,260','已结清'],['718','峰谷设计','¥ 760','逾期 5 天'],['721','深蓝商贸','¥ 2,000','待付款'],['726','星辰画廊','¥ 540','逾期 2 天'],['731','远山文化','¥ 1,156','待付款']];
+   page('收款管理','发票清单','北岸工作室　 / 　全部客户　 / 　共 6 笔',`
+    <table class="bill"><thead><tr><th>发票编号</th><th>客户</th><th>含税金额</th><th>付款状态</th></tr></thead>
+    <tbody>${invoices.map(([id,name,price,status],i)=>`<tr id="bill${id}" data-place>
+       <td><b class="seal" style="background:#${tone[i]}">${name[0]}</b>INV-${id}</td>
+       <td>${name}</td><td>${price}</td><td class="${status.includes('逾期')?'late':''}">${status}</td></tr>`).join('')}</tbody></table>`);
+ }
+ if(task==='plans'){
+   page('Sourcing','Printer paper offers','A4  /  500 sheets  /  Prices include delivery and tax',`
+    <div class="offers">${[['Evergreen','80 gsm','10.25'],['Willow','80 gsm','8.75'],['Basil','80 gsm','9.10']].map(([name,weight,price],j)=>`
+     <article data-place id="${name.toLowerCase()}"><div class="pack" style="background:#${tone[j]}">${name}</div>
+      <h2>${name} A4</h2><p>${weight} · White</p><b class="cost">$${price}</b><small>Ships in 2 days</small></article>`).join('')}</div>`);
+ }
+ if(task==='send'){
+   page('客户支持','发送服务请求','请填写标有 * 的必填项，客服将在一个工作日内回复。',`
+      <form id="request"><label>联系邮箱 *<input id="reply" data-place required autocomplete="off" style="background:#bfebf8" placeholder="name@example.com"></label>
+      <label class="space">问题描述 *<textarea data-place id="issue" required style="background:#ffe3ad" placeholder="请描述当前遇到的问题"></textarea></label>
+      <div class="space between">${act('draft','保存草稿',3)}${act('submit','发送请求',1)}</div></form>`);
+ }
+ if(task==='archive'){
+    page('Studio','Active projects','Projects you own    /    3 active',line('fern','Fern','Quarterly stationery refresh','Archive',0)+line('cypress','Cypress','Autumn campaign','Archive',1)+line('elm','Elm','Product photography','Archive',3));
+ }
+ for(const control of document.querySelectorAll('[data-place]'))if(control.tagName==='BUTTON')control.onclick=()=>{
+    if(task==='archive'){
+      saved('archived',control.id,'Project archived');
+      control.disabled=true;control.textContent='Archived';
+    }else saved('pressed',control.id,cn?'操作已记录':'Action recorded');
+ };
+}
+function guideReport(){
+ const boxes={},fields={};
+ for(const n of document.querySelectorAll('[data-place]')){
+   const b=n.getBoundingClientRect();
+   boxes[n.id]={pixels:[b.left,b.top,b.right,b.bottom],unit:[b.left/innerWidth,b.top/innerHeight,b.right/innerWidth,b.bottom/innerHeight]};
+   fields[n.id]={value:n.value,checked:n.checked,disabled:n.disabled,text:n.innerText};
+ }
+ return {boxes,fields,focus:document.activeElement?.id||'',scrollX};
+}
+
+window.report=async()=>{
+ await chain;
+ return {task,token,side,state,events:seq,...(showPages.includes(task)?guideReport():{}),viewport:[innerWidth,innerHeight],scrollY,
+   dialog:document.querySelector('dialog')?.open,receipt:$('status').textContent,
+   rows:Array.from(document.querySelectorAll('#rows tr'),r=>Array.from(r.cells,c=>c.textContent)),
+   active:Array.from(document.querySelectorAll('[role=switch][aria-checked=true]'),b=>b.id)};
+};
+log('ready',{task});window.loadedToken=token;
+</script>
+</html>

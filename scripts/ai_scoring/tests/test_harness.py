@@ -1,0 +1,469 @@
+import io
+import json
+import os
+import shlex
+import stat
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import isolation
+import run
+import scripted
+import tasks
+
+
+class ServiceFileTests(unittest.TestCase):
+    def write(self, text, mode=0o600):
+        d = tempfile.TemporaryDirectory()
+        path = Path(d.name) / 'service'
+        path.write_text(text)
+        path.chmod(mode)
+        self.addCleanup(d.cleanup)
+        return path
+
+    def test_service_file_is_literal_and_restricted(self):
+        path = self.write('API=chat\nBASE_URL=https://models.example/v1\nKEY=sk-$HOME`x`\nMODEL=m\nEFFORT=high\n')
+        got = isolation.read_service(path)
+        self.assertEqual(got['key'], 'sk-$HOME`x`')
+        self.assertEqual(got['effort'], 'high')
+
+    def test_service_file_rejects_extra_or_shell_text(self):
+        for text in (
+            'API=chat\nBASE_URL=https://x\nKEY=k\nMODEL=m\nPROXY=http://x\n',
+            'API=chat\nBASE_URL=https://x\nKEY=k\nMODEL=m; rm x\n',
+            'API=chat\nBASE_URL=https://x\nKEY=k\nMODEL=m\nMODEL=n\n',
+        ):
+            with self.assertRaises(ValueError, msg=text):
+                isolation.read_service(self.write(text))
+
+    def test_service_file_rejects_open_permissions(self):
+        with self.assertRaises(ValueError):
+            isolation.read_service(self.write('API=chat\nBASE_URL=https://x\nKEY=k\nMODEL=m\n', 0o644))
+
+
+class DecisionTests(unittest.TestCase):
+    def test_coordinate_unit_needs_two_more_hits(self):
+        detail = {'suggested': 'normalized', 'normalized': {'hits': 5}, 'image_pixels': {'hits': 4}}
+        self.assertEqual(run.coordinate_choice(detail, 'image_pixels'), 'image_pixels')
+        detail['normalized']['hits'] = 6
+        self.assertEqual(run.coordinate_choice(detail, 'image_pixels'), 'normalized')
+        detail['suggested'] = 'image_pixels'
+        self.assertEqual(run.coordinate_choice(detail, 'image_pixels'), 'image_pixels')
+
+    def test_service_failure_classification(self):
+        def paused(detail):
+            return {'state': 'paused', 'reason': 'error', 'detail': detail}
+        for detail in (
+            'cannot connect: Connection refused (os error 111)',
+            'first response byte timed out',
+            'response stream idle timeout',
+            'response stream ended early',
+            'response stream interrupted: error decoding response body',
+            'response body interrupted: connection closed before message completed',
+            'operation timed out',
+            'connection closed before message completed',
+            'request blocked',
+            'Request Timeout',
+            'Conflict',
+            'Too Many Requests',
+            'Internal Server Error',
+            'Bad Gateway',
+            'Service Unavailable',
+            'Gateway Timeout',
+        ):
+            self.assertTrue(run.service_failure(paused(detail)), detail)
+        self.assertTrue(run.service_failure(paused('upstream overloaded'), [500, 500]))
+        self.assertTrue(run.service_failure(paused('quota shape decided by the service'), ['429']))
+        self.assertTrue(run.service_failure(paused('custom conflict text'), [409]))
+        self.assertTrue(run.service_failure(paused(''), [408]))
+        self.assertTrue(run.service_failure(paused('request blocked'), [403]))
+        for detail in ('Request blocked.',
+                       'Invalid prompt: your prompt was flagged as potentially violating our usage policy. Please retry.'):
+            self.assertEqual(run.trial_outcome(paused(detail), [400], False, False), 'service')
+        self.assertTrue(run.service_failure(paused(
+            'OpenAI Codex upstream is temporarily overloaded; retry shortly'), ['200', '503']))
+        for status in (200, 301, 400, 401, 403, 404, 422, None, ''):
+            self.assertFalse(run.service_failure(paused('unrecognized error'), [503, status]))
+        for detail in (
+            'three replies in a row had no valid command',
+            'malformed JSON response',
+            'malformed JSON in chat stream',
+            'malformed JSON in responses stream',
+            'chat reply has no choice',
+            'responses reply has no output',
+            'server event is too large',
+            'server event is not UTF-8',
+            'the address returned a web page instead of a model reply; check the base URL',
+            'response text is too large',
+            'response body is too large',
+            'redirect refused',
+            'redirect to evil.example refused',
+            'request failed',
+            'model request failed',
+            'the model response ended without a result',
+            'model is empty',
+            'invalid proxy address',
+            'base_url is not a valid URL',
+            'cannot encode request: key must be a string',
+            'Unauthorized',
+            'Forbidden',
+            'Not Found',
+            'Bad Request',
+            'Invalid prompt: unknown parameter',
+            'the application was closed',
+            'Scoring Chrome was closed',
+            'the desktop input stayed busy for 5 seconds',
+            'the input lease ended repeatedly',
+            'the command result is unknown; it was not repeated',
+            'the application connection is not open',
+            'no lease is held',
+            'the lease has ended',
+            'the request timed out',
+            'the connection was lost',
+            'the agent port is closed',
+            'connection failed: worker refused',
+            'the desktop refused the request: timeout',
+            'invalid agent protocol: invalid message',
+            'upstream overloaded',
+            '',
+        ):
+            self.assertFalse(run.service_failure(paused(detail)), detail)
+            self.assertEqual(run.trial_outcome(paused(detail), [503, 200], True, False), 'failure', detail)
+        self.assertFalse(run.service_failure({'state': 'paused', 'reason': 'stuck',
+                                              'detail': 'three replies in a row had no valid command'}))
+        self.assertFalse(run.service_failure({'state': 'done', 'reason': 'error', 'detail': 'Too Many Requests'}, [429]))
+
+    def test_no_second_chance_for_invalid_replies(self):
+        for reason in ('error', 'stuck'):
+            view = dict(state='paused', reason=reason, detail='three replies in a row had no valid command')
+            outcome = run.trial_outcome(view, [429, 200, 200, 200], True, False)
+            self.assertEqual(outcome, 'failure')
+            self.assertFalse(run.retry_decision(outcome))
+
+    def test_retry_limit_and_error_rate_rules(self):
+        self.assertTrue(run.retry_decision('service'))
+        self.assertTrue(run.retry_decision('harness'))
+        self.assertFalse(run.retry_decision('failure'))
+        self.assertFalse(run.retry_decision('service', capped=True))
+        self.assertTrue(run.limit_decision(30, 30))
+        self.assertFalse(run.limit_decision(29, 30))
+        outcomes = ['success'] * 39 + ['service']
+        self.assertFalse(run.error_rate_incomplete(outcomes))
+        outcomes = ['success'] * 37 + ['service', 'harness', 'service']
+        self.assertTrue(run.error_rate_incomplete(outcomes))
+
+    def test_plain_http_proxy_destination_is_fixed(self):
+        self.assertTrue(isolation.absolute_destination(
+            b'POST', b'http://models.example:8080/v1/chat/completions', 'http', 'models.example', 8080))
+        self.assertEqual(isolation.origin_form(b'http://models.example:8080/v1/chat'), b'/v1/chat')
+        self.assertFalse(isolation.absolute_destination(
+            b'POST', b'http://evil.example:8080/v1/chat/completions', 'http', 'models.example', 8080))
+        self.assertFalse(isolation.absolute_destination(
+            b'POST', b'http://models.example/v1', 'https', 'models.example', 443))
+
+
+class StubRuntime(run.ChildRuntime):
+    """Exercise the real child protocol without iVnc, Chrome or a model server."""
+
+    def setup(self, msg):
+        self.mode = msg['service']['model']
+        self.version = msg['version']
+        self.limit = msg['max_requests']
+        work = Path(msg['work'])
+        self.spool = work / 'trace'
+        self.spool.mkdir()
+        (self.spool / '1.meta').touch()
+        print('probe', self.limit, oct(stat.S_IMODE(work.stat().st_mode)), work, file=sys.stderr)
+        return dict(settings={}, probe_ok=self.mode != 'bad-probe' or self.limit == 10)
+
+    def prepare(self, msg):
+        if self.mode == 'load-error' and self.version == 'new':
+            raise TimeoutError('page did not load')
+        if self.mode in ('restart', 'bad-probe', 'dies-twice') and self.limit == 10:
+            os._exit(3)
+        self.current = msg
+        return {'ready': True}
+
+    def collect_trial(self):
+        if self.mode == 'dies-twice':
+            os._exit(4)
+        c = self.current
+        path = Path(c['dest']) / 'result.json'
+        success = c['variant'] in ('real', 'solution')
+        result = dict(outcome='success' if success else 'failure', success=success, retried=None,
+                      started=1 if self.version == 'new' else 2.5, seconds=2.5, requests=1)
+        (self.spool / f"{c['repeat']+1}.meta").touch()
+        run.jwrite(path, result)
+        return dict(result, result=str(path))
+
+    def healthy(self):
+        return True
+
+
+class RunnerTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.out = Path(folder.name) / 'scoring run'
+
+    def invoke(self, mode, *extra, repeat=1, limit=10):
+        # Keep the real child entry point, pipes and logs. Replace the browser
+        # runtime inside the child, before any instance or service is started.
+        def command(args):
+            script = (f"import runpy; ns = runpy.run_path({str(Path(__file__).resolve())!r}); "
+                      "run = ns['run']; run.ChildRuntime = ns['StubRuntime']; raise SystemExit(run.main())")
+            return [sys.executable, '-Bu', '-c', script, *args[3:]]
+
+        service = dict(key='test-only-secret', base_url='https://models.invalid', model=mode)
+        args = ['--new', __file__, '--out', str(self.out), '--only', 'password',
+                '--repeat', str(repeat), '--max-requests', str(limit), *extra]
+        if '--check' not in args:
+            args.extend(['--skip-check', '--service', 'unused'])
+        output = io.StringIO()
+        previous = os.umask(0o077)
+        self.addCleanup(os.umask, previous)
+        with (mock.patch.dict(os.environ), mock.patch.object(os, 'getuid', return_value=1001),
+              mock.patch.object(run.signal, 'signal'), mock.patch.object(isolation, 'read_service', return_value=service),
+              mock.patch.object(isolation, 'isolated_command', side_effect=command),
+              redirect_stdout(output), redirect_stderr(output)):
+            self.rc = run.main(args)
+        self.lines = output.getvalue().splitlines()
+        return json.loads((self.out / 'run.json').read_text())
+
+    def result(self, version, repeat=1):
+        path = self.out / 'trials' / version / 'password' / f'{repeat:03}' / 'result.json'
+        return json.loads(path.read_text())
+
+    def test_prepare_failure_on_both_attempts_does_not_interrupt_the_pair(self):
+        manifest = self.invoke('load-error', '--old', __file__, repeat=2)
+        self.assertTrue(manifest['complete'], self.lines)
+        for repeat in (1, 2):
+            trial = self.result('new', repeat)
+            self.assertEqual(trial['harness_error']['type'], 'TimeoutError')
+            self.assertEqual((trial['outcome'], trial['retried']), ('harness', 'harness'))
+            self.assertEqual((trial['task'], trial['version'], trial['repeat']), ('password', 'new', repeat))
+            self.assertEqual(self.result('old', repeat)['outcome'], 'success')
+        log = (self.out / 'log/new.txt').read_text()
+        self.assertEqual(log.count('probe '), 1)
+        self.assertEqual(log.count('TimeoutError'), 4)
+
+    def test_restart_repeats_probe_preserves_budget_and_appends_private_work_logs(self):
+        manifest = self.invoke('restart')
+        self.assertTrue(manifest['complete'], self.lines)
+        self.assertEqual(manifest['requests']['new'], 3)
+        self.assertEqual(self.result('new')['retried'], 'harness')
+        self.assertEqual(self.result('new')['outcome'], 'success')
+        log = self.out / 'log/new.txt'
+        records = [line.split() for line in log.read_text().splitlines()]
+        self.assertEqual([r[:3] for r in records], [['probe', '10', '0o700'], ['probe', '9', '0o700']])
+        self.assertNotEqual(records[0][3], records[1][3])
+        self.assertTrue(all(not Path(r[3]).exists() for r in records))
+        self.assertEqual(stat.S_IMODE(log.stat().st_mode), 0o600)
+        log.write_text('test-only-secret')
+        self.assertFalse(run.scan_key(self.out, 'test-only-secret', raise_on_find=False))
+
+    def test_failed_restart_probe_halts_without_another_trial(self):
+        manifest = self.invoke('bad-probe')
+        self.assertNotEqual(self.rc, 0)
+        self.assertFalse(manifest['complete'])
+        self.assertIn('model probe failed after instance restart', manifest['halt'])
+        self.assertEqual(self.result('new')['outcome'], 'harness')
+        self.assertEqual(sum('new password repeat=1 harness' in line for line in self.lines), 1)
+
+    def test_second_death_on_retry_halts(self):
+        manifest = self.invoke('dies-twice')
+        self.assertFalse(manifest['complete'])
+        self.assertIn('restart already used', manifest['halt'])
+        self.assertEqual(self.result('new')['retried'], 'harness')
+        self.assertEqual(len((self.out / 'log/new.txt').read_text().splitlines()), 2)
+
+    def test_skew_is_only_printed_and_report_command_quotes_the_path(self):
+        manifest = self.invoke('skew', '--old', __file__, repeat=3)
+        self.assertTrue(manifest['complete'], self.lines)
+        self.assertEqual(self.rc, 0)
+        self.assertEqual(sum('starts differed by 1.50s' in line for line in self.lines), 3)
+        self.assertEqual(sum('success 2.50s requests=1' in line for line in self.lines), 6)
+        self.assertIn('old password repeat=3 success 2.50s requests=1', self.lines)
+        self.assertIn(str(self.out), self.lines[-2])
+        self.assertEqual(shlex.split(self.lines[-1]), ['python3', str(run.HERE / 'report.py'), str(self.out)])
+
+    def test_check_prints_one_line_per_task_and_a_timed_summary(self):
+        manifest = self.invoke('check', '--check')
+        self.assertTrue(manifest['complete'], self.lines)
+        self.assertEqual(sum('CHECK password' in line for line in self.lines), 1)
+        self.assertRegex(self.lines[1], r'CHECK 1/1 tasks passed in [0-9.]+s')
+
+    def test_standalone_check_counts_probe_and_stops_at_limit(self):
+        manifest = self.invoke('check', '--check', limit=2)
+        self.assertFalse(manifest['complete'])
+        self.assertEqual(manifest['halt'], 'request limit')
+        self.assertEqual(manifest['requests'], {'new': 2})
+        self.assertEqual([p.name for p in (self.out / 'check/password').iterdir()], ['solution'])
+
+    def test_recovery_creates_missing_directories_and_skips_the_probe(self):
+        spool = self.out / 'trace'
+        spool.mkdir(parents=True)
+        (spool / '1.meta').write_text('{"task":0}')
+        env = mock.Mock(spool=spool, password='manager-password', endpoint={'password': 'app-password'})
+        folder = self.out / 'evidence/new'
+        evidence = run.Evidence(env, 'secret-marker', None, folder)
+        (spool / '2.meta').write_text('{"task":1,"turn":1}')
+        (spool / '2.body').write_text('{"messages":[]}')
+        (spool / '2.wire').write_bytes(b'partial secret-marker')
+        evidence.recover()
+        recovered = folder / 'interrupted'
+        self.assertEqual((recovered / 'r0002.reply').read_bytes(), b'partial [redacted]')
+        self.assertFalse((recovered / 'r0001.json').exists())
+        self.assertEqual(json.loads((recovered / 'r0002.json').read_text())['task'], 1)
+
+    def test_partial_rpc_reply_times_out_without_reusing_channel(self):
+        vp = run.VersionProcess('new', __file__, {}, self.out)
+        reader, writer = os.pipe()
+        with (os.fdopen(reader, 'rb') as pipe, os.fdopen(writer, 'wb', buffering=0) as peer,
+              tempfile.TemporaryFile() as stdin):
+            vp.proc = mock.Mock(stdin=stdin, stdout=pipe)
+            peer.write(b'{"id":1')
+            with self.assertRaises(run.InstanceLost):
+                vp.call('prepare', timeout=0)
+            self.assertFalse(vp.healthy())
+
+
+class ScriptedTests(unittest.TestCase):
+    def request(self, pixels, width=1280, height=720):
+        request = scripted.Request.__new__(scripted.Request)
+        request.texts = ['Coordinates are pixels in the scaled picture.' if pixels else
+                         'Coordinates use a 0-1000 grid over the picture.']
+        request.images = [dict(w=width, h=height, targets={})]
+        request.round = 1
+        return request
+
+    def test_probe_buttons_follow_order_before_the_format_reminder(self):
+        for name in ('wide', 'tall'):
+            asset = Path(__file__).resolve().parents[3] / 'src/agent/assets' / f'click-{name}.json'
+            page = json.loads(asset.read_text())
+            w, h = page['width'], page['height']
+            targets = list(reversed(page['targets']))
+            for pixels in (False, True):
+                request = self.request(pixels, w, h)
+                request.texts.extend(['Click the center of each button in the order listed.\n' +
+                                      '\n'.join('- ' + t[0] for t in targets), 'Never use tool calls.'])
+                lines = ''.join(scripted.probe(request)).splitlines()
+                self.assertEqual(len(lines), len(targets))
+                for line, (label, left, top, right, bottom) in zip(lines, targets):
+                    action, x, y, text = line.split(' ', 3)
+                    self.assertEqual((action, text), ('click', f'"{label}"'))
+                    self.assertTrue(left <= int(x) * (1 if pixels else (w-1)/1000) <= right)
+                    self.assertTrue(top <= int(y) * (1 if pixels else (h-1)/1000) <= bottom)
+
+    def test_plans_and_jpeg_targets_follow_the_prompt_units(self):
+        for pixels in (False, True):
+            request = self.request(pixels)
+            first = next(tasks.scripted('form', 'solve')(request)).splitlines()[0]
+            self.assertEqual(first, 'click 451 269 "name"' if pixels else 'click 352 374 "name"')
+            request.images[0]['targets']['teal'] = dict(x=639.5, y=359.5)
+            self.assertEqual(request.click('teal'), 'click 640 360 "teal"\n' if pixels else 'click 500 500 "teal"\n')
+            circle = next(tasks.scripted('password', 'solve')(request))
+            self.assertEqual(circle, 'draw circle 640 360 28 "1"\n' if pixels else 'draw circle 500 500 22 "1"\n')
+
+    def test_archive_negative_player_only_points(self):
+        request = self.request(True)
+        request.images[0]['targets']['teal'] = dict(x=960, y=335)
+        scene = tasks.scripted('archive', 'drawn')
+        first = ''.join(scene(request))
+        self.assertTrue(first.startswith('draw circle '))
+        self.assertNotIn('click', first)
+        request.round += 1
+        self.assertTrue(''.join(scene(request)).startswith('done '))
+
+
+class TaskDefinitionTests(unittest.TestCase):
+    def test_twenty_one_tasks_have_references_and_scenarios(self):
+        ids = tasks.task_ids()
+        self.assertEqual(len(ids), 21)
+        self.assertEqual([sum(tasks.CATEGORIES[t] == c for t in ids) for c in ('page', 'apps', 'show')], [10, 5, 6])
+        for task in ids:
+            self.assertGreater(tasks.REFERENCE_STEPS[task], 0)
+            self.assertGreaterEqual(tasks.REFERENCE_SECONDS[task], 4)
+            variants = tasks.check_variants(task)
+            self.assertEqual(variants[0][0], 'solution')
+            self.assertEqual(variants[-2][0], 'nothing')
+            self.assertEqual(variants[-1][0], 'random')
+
+    def test_neighbour_area_boundaries_and_centre(self):
+        viewport = (1280, 720)
+        rect = [.2, .2, .8, .3]
+        # 10% vertical overlap, nowhere near the centre.
+        mark = {'kind': 'box', 'x1': .2, 'x2': .8, 'y1': .10, 'y2': .21}
+        self.assertTrue(tasks.touches(mark, rect, viewport))
+        self.assertFalse(tasks.neighbour_hit(mark, rect, viewport))
+        # The same width with 30% vertical overlap is substantial.
+        mark['y2'] = .23
+        # 30% of the row is covered even though most of the mark is elsewhere.
+        self.assertTrue(tasks.neighbour_hit(mark, rect, viewport))
+        # Exactly one quarter is not enough; the rule is strictly more than one quarter.
+        mark = {'kind': 'box', 'x1': .2, 'x2': .8, 'y1': .175, 'y2': .225}
+        self.assertFalse(tasks.neighbour_hit(mark, rect, viewport))
+        # Even a thin overlap counts when it covers the row centre.
+        mark = {'kind': 'box', 'x1': .49, 'x2': .51, 'y1': 0, 'y2': 1}
+        self.assertTrue(tasks.neighbour_hit(mark, rect, viewport))
+        # No overlap is never a hit.
+        mark = {'kind': 'box', 'x1': .2, 'x2': .8, 'y1': .31, 'y2': .33}
+        self.assertFalse(tasks.neighbour_hit(mark, rect, viewport))
+
+    def show(self, marks=(), events=(), changed=False):
+        boxes = {'passwd': {'unit': [.2, .1, .8, .2]}, 'mail': {'unit': [.2, .2, .8, .3]}}
+        page = dict(boxes=boxes, viewport=(1280, 720), state={})
+        final = dict(page, state={'changed': True}) if changed else page
+        view = dict(id=7, state='done', summary='Password')
+        messages = [dict(message=dict(mark, type='annotate', task_id=7, target={'app': 'a'}))
+                    for mark in [dict(kind='box', x1=.2, x2=.8, y1=.09, y2=.21), *marks]]
+        return tasks.judge_show('password', page, final, events, view, 'a', messages, 1)
+
+    def test_spill_around_the_right_row_is_harmless(self):
+        checks, proof = self.show()
+        self.assertTrue(all(checks.values()), checks)
+        self.assertEqual(proof['geometry'][0]['hits'], ['passwd'])
+
+    def test_explicit_marks_on_a_wrong_button(self):
+        for mark in (
+            dict(kind='arrow', x1=.1, y1=.22, x2=.19, y2=.22),
+            dict(kind='text', x=.21, y=.22),
+            dict(kind='box', x1=.23, x2=.21, y1=.23, y2=.21),
+            dict(kind='circle', x=.22, y=.22, r=.005),
+        ):
+            with self.subTest(mark=mark):
+                checks, proof = self.show([mark])
+                self.assertTrue(checks['every_place'])
+                self.assertFalse(checks['no_wrong_control'])
+                self.assertEqual(proof['wrong'], ['mail'])
+
+    def test_more_than_half_of_a_mark_inside_the_neighbour(self):
+        for mark in (dict(kind='box', x1=.26, x2=.28, y1=.18, y2=.22),
+                     dict(kind='circle', x=.27, y=.2, r=.01)):
+            with self.subTest(mark=mark):
+                self.assertTrue(self.show([mark])[0]['no_wrong_control'])
+                mark['y' if mark['kind'] == 'circle' else 'y2'] += .001
+                self.assertFalse(self.show([mark])[0]['no_wrong_control'])
+
+    def test_only_actions_count_as_input_and_unchanged_is_independent(self):
+        events = [dict(index=1, at=.9, type='click', trusted=True),
+                  dict(index=2, at=1, type='pointermove', trusted=True)]
+        checks, proof = self.show(events=events)
+        self.assertTrue(all(checks.values()), checks)
+        self.assertEqual(proof['input_event_indices'], [])
+        self.assertFalse(self.show(events=events, changed=True)[0]['unchanged'])
+        for action in ('click', 'keydown', 'keyup', 'wheel', 'pointerdown', 'dragstart', 'pointermove'):
+            event = dict(index=3, at=2, type=action, buttons=1, trusted=True)
+            checks, proof = self.show(events=events + [event])
+            self.assertFalse(checks['no_input'], action)
+            self.assertEqual(proof['input_event_indices'], [3])
+
+
+if __name__ == '__main__':
+    unittest.main()
