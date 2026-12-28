@@ -8,6 +8,8 @@
 
 打开 **设置 → AI 操作**，填写接口地址、Key 和模型，点“测试模型”，再点“保存”。还没有配置时，工具栏的 AI 按钮会直接打开这一页。
 
+推荐使用响应快的 DeepSeek `deepseek-flash`，接口选 OpenAI Responses，地址填 `https://api.deepseek.com/v1`，思考强度填 `none`（关闭思考）。点“填入推荐设置”可以一次填好这四项，再填入从 [DeepSeek 开放平台](https://platform.deepseek.com/) 获取的 Key。使用这套设置执行任务时，屏幕画面会发送给 DeepSeek，你也可以选择其他能看图的模型。
+
 - **接口格式**：选择服务支持的一种，OpenAI Chat Completions 或 OpenAI Responses。模型必须能接收图片。
 - **接口地址**：填到版本号为止，例如 `https://api.example.com/v1`。
 - **Key**：加密保存在本实例，保存后页面不再显示。更换接口地址时需要重新填写。没有鉴权的服务留空。
