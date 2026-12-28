@@ -4356,16 +4356,24 @@ impl TaskMachine {
                 self.begin_seed(seed, now, effects);
                 return;
             }
+            // The engine has already retried HTTP errors. A server error without a status
+            // arrived inside a reply that had started normally.
             let retryable = matches!(
                 error.kind,
                 EngineErrorKind::Interrupted | EngineErrorKind::Protocol | EngineErrorKind::Timeout
-            );
+            ) || (error.kind == EngineErrorKind::Server && error.status.is_none());
             if !retryable {
                 self.pause(PauseReason::Error, error.message, now, effects);
                 return;
             }
             self.engine_failures += 1;
-            if self.engine_failures >= 2 {
+            // A timeout has already cost the person a long wait.
+            let limit = if error.kind == EngineErrorKind::Timeout {
+                2
+            } else {
+                3
+            };
+            if self.engine_failures >= limit {
                 self.pause(PauseReason::Error, error.message, now, effects);
                 return;
             }
@@ -10275,18 +10283,24 @@ mod tests {
     }
 
     #[test]
-    fn truncated_stream_failure_before_a_command_retries_once_then_reports_the_error() {
-        for (text, kind, message) in [
-            ("", EngineErrorKind::Timeout, "response stream idle timeout"),
+    fn truncated_stream_failure_before_a_command_retries_then_reports_the_error() {
+        for (text, kind, message, last) in [
+            (
+                "",
+                EngineErrorKind::Timeout,
+                "response stream idle timeout",
+                2,
+            ),
             (
                 "click 100",
                 EngineErrorKind::Interrupted,
                 "response stream ended early",
+                3,
             ),
         ] {
             let mut h = Harness::new(TaskSettings::default());
             h.start_task();
-            for turn in 1..=2 {
+            for turn in 1..=last {
                 if !text.is_empty() {
                     h.text(turn, text);
                 }
@@ -10305,11 +10319,11 @@ mod tests {
                     }),
                     timing: TurnTiming::default(),
                 });
-                if turn == 1 {
-                    assert!(effects
-                        .iter()
-                        .any(|effect| matches!(effect, Effect::Fetch { round: 2, .. })));
-                    h.start_round(2, 2);
+                if turn < last {
+                    assert!(effects.iter().any(
+                        |effect| matches!(effect, Effect::Fetch { round, .. } if *round == turn + 1)
+                    ));
+                    h.start_round(turn + 1, turn + 1);
                 }
             }
             assert_eq!(h.machine.state, TaskState::Paused);
@@ -10319,32 +10333,50 @@ mod tests {
     }
 
     #[test]
-    fn retryable_engine_failure_retries_once_then_pauses() {
-        let mut h = Harness::new(TaskSettings::default());
-        h.start_task();
-        let error = EngineError {
-            kind: EngineErrorKind::Interrupted,
-            message: "stream interrupted".into(),
-            status: None,
+    fn broken_replies_are_retried_a_few_times_in_a_row() {
+        let failed = |h: &mut Harness, turn, kind, status| {
+            h.input(Input::Engine {
+                epoch: 1,
+                turn,
+                event: EngineEvent::Failed(EngineError {
+                    kind,
+                    message: "stream interrupted".into(),
+                    status,
+                }),
+                timing: TurnTiming::default(),
+            })
         };
-        let effects = h.input(Input::Engine {
-            epoch: 1,
-            turn: 1,
-            event: EngineEvent::Failed(error.clone()),
-            timing: TurnTiming::default(),
-        });
-        assert!(effects
-            .iter()
-            .any(|effect| matches!(effect, Effect::Fetch { round: 2, .. })));
-        h.start_round(2, 2);
-        h.input(Input::Engine {
-            epoch: 1,
-            turn: 2,
-            event: EngineEvent::Failed(error),
-            timing: TurnTiming::default(),
-        });
-        assert_eq!(h.machine.state, TaskState::Paused);
-        assert_eq!(h.machine.reason, Some(PauseReason::Error));
+        for (kind, status, retries) in [
+            (EngineErrorKind::Interrupted, None, 2),
+            (EngineErrorKind::Server, None, 2),
+            (EngineErrorKind::Timeout, None, 1),
+            (EngineErrorKind::Server, Some(502), 0),
+        ] {
+            let mut h = Harness::new(TaskSettings::default());
+            h.start_task();
+            for turn in 1..=retries {
+                let effects = failed(&mut h, turn, kind, status);
+                assert!(effects
+                    .iter()
+                    .any(|e| matches!(e, Effect::Fetch { round, .. } if *round == turn + 1)));
+                h.start_round(turn + 1, turn + 1);
+            }
+            if kind == EngineErrorKind::Interrupted {
+                // A good reply starts the count over.
+                h.text(3, "note \"May\"\nlook\n");
+                h.start_round(4, 4);
+                failed(&mut h, 4, kind, status);
+                h.start_round(5, 5);
+                failed(&mut h, 5, kind, status);
+                h.start_round(6, 6);
+                assert_eq!(h.machine.state, TaskState::Running);
+                failed(&mut h, 6, kind, status);
+            } else {
+                failed(&mut h, retries + 1, kind, status);
+            }
+            assert_eq!(h.machine.state, TaskState::Paused, "{kind:?} {status:?}");
+            assert_eq!(h.machine.reason, Some(PauseReason::Error));
+        }
     }
 
     #[test]
