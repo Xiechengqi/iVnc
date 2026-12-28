@@ -270,18 +270,21 @@ if(task==='cookies'){
    };
  }
 }
-if(task==='tabs'||task==='tab'||task==='keep'||task==='onetab'||task==='keepone'){
- const offers=task==='tabs';
+if(['tabs','twotabs','tab','mytab','keep','onetab','keepone'].includes(task)){
+ const offers=task==='tabs'||task==='twotabs', sameTab=task==='mytab';
  const entries=offers?[['Maple','$49'],['Cedar','$37'],['Birch','$43']]:
    [['River walk','The towpath starts at East Dock.'],['Harbor guide','Ferries run every half hour from Pier 4.'],['Book fair','Saturday at the library.']];
- const ids=['first','second','third'], colors=['1766cb','07876f','c54c31'];
+ if(task==='twotabs')entries.pop();
+ if(sameTab)entries[1][1]='Ferries depart every 30 minutes from Pier 4.';
+ const ids=['first','second','third'].slice(0,entries.length), colors=['1766cb','07876f','c54c31'];
  if(tab==='user'){
    page('Notebook','My notes','Private workspace','Plan the spring trip with Robin.');
    document.querySelector('header').style.background='#763daa';
  }else if(tab==='list'){
-   page(offers?'Market':'City guide',offers?'Nord desk lamp':'Explore Northbank','Each link opens in a new tab.',
+   page(offers?'Market':'City guide',offers?'Nord desk lamp':'Explore Northbank',
+     sameTab?'Each link opens in this tab.':'Each link opens in a new tab.',
      entries.map(([name],i)=>item(name,offers?'In stock · shipping included':'Visitor information',
-       `<a class="offer-link" id="${ids[i]}" style="background:#${colors[i]}" target="_blank" rel="noopener"
+       `<a class="offer-link" id="${ids[i]}" style="background:#${colors[i]}" ${sameTab?'':'target="_blank" rel="noopener"'}
           href="?case=${task}&amp;trial=${trial}&amp;tab=${ids[i]}">${offers?'View offer':'Open page'}</a>`)).join(''));
  }else if(ids.includes(tab)){
    const [title,detail]=entries[ids.indexOf(tab)];

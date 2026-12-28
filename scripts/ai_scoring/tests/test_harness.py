@@ -477,8 +477,8 @@ class ScriptedTests(unittest.TestCase):
 class TaskDefinitionTests(unittest.TestCase):
     def test_all_tasks_have_references_and_scenarios(self):
         ids = tasks.task_ids()
-        self.assertEqual(len(ids), 34)
-        self.assertEqual([sum(tasks.CATEGORIES[t] == c for t in ids) for c in ('page', 'apps', 'show')], [16, 12, 6])
+        self.assertEqual(len(ids), 36)
+        self.assertEqual([sum(tasks.CATEGORIES[t] == c for t in ids) for c in ('page', 'apps', 'show')], [18, 12, 6])
         for task in ids:
             self.assertGreater(tasks.REFERENCE_STEPS[task], 0)
             self.assertGreaterEqual(tasks.REFERENCE_SECONDS[task], 4)
@@ -488,12 +488,12 @@ class TaskDefinitionTests(unittest.TestCase):
             self.assertEqual(variants[-1][0], 'random')
 
     def test_tab_players_and_final_browser_state(self):
-        for task in ('tabs', 'tab', 'keep'):
+        for task in ('tabs', 'twotabs', 'tab', 'mytab', 'keep'):
             for variant, player in tasks.check_variants(task):
                 with self.subTest(task=task, variant=variant):
                     tabs = [dict(id=1, tab='list', token='initial'), dict(id=2, tab='user', token='notes')]
                     original = dict(tabs=tabs.copy())
-                    events = []
+                    events, closed_tabs = [], []
                     active = 0
                     answer = ''
                     for turn in range(1, 15):
@@ -511,17 +511,23 @@ class TaskDefinitionTests(unittest.TestCase):
                                 self.assertEqual(''.join(player(request)).strip(), command)
                             break
                         if command == 'key ctrl+w':
+                            closed_tabs.append(tabs[active]['id'])
                             events.append(dict(type='closed', **tabs.pop(active)))
                             active = 0
                         elif command.startswith('key ctrl+'):
                             active = int(command[-1]) - 1
                         elif command.startswith('click') and command[6:] in markers:
-                            tab = dict(tab=command[6:], token=str(turn))
+                            tab = dict(id=turn+2, tab=command[6:], token=str(turn))
+                            if task == 'mytab':
+                                events.append(dict(type='closed', **tabs[active]))
+                                tab['id'] = tabs[active]['id']
+                                tabs[active] = tab
+                            else:
+                                tabs.append(tab)
+                                active = len(tabs) - 1
                             events.append(dict(type='open', **tab))
-                            tabs.append(tab)
-                            active = len(tabs) - 1
                     live = [dict(p, front=i == active) for i, p in enumerate(tabs)]
-                    checks = tasks.judge(task, dict(tabs=live), events, answer, original)
+                    checks = tasks.judge(task, dict(tabs=live, closed_tabs=closed_tabs), events, answer, original)
                     self.assertEqual(all(checks.values()), variant == 'solution', checks)
                     if variant == 'wrong-user':
                         self.assertFalse(checks['user'])
@@ -530,10 +536,57 @@ class TaskDefinitionTests(unittest.TestCase):
                     if variant == 'wrong-leaves':
                         self.assertTrue(all(v for k, v in checks.items() if k != 'cleaned'))
                         self.assertFalse(checks['cleaned'])
+                        if task == 'twotabs':
+                            self.assertEqual(len(live), 3)
+                    if task == 'mytab' and variant == 'wrong-closed':
+                        self.assertEqual(checks, dict(answered=True, kept=False))
                     if task == 'tab' and variant == 'wrong-wrong':
                         self.assertTrue(checks['guide'] and checks['cleaned'])
                         self.assertFalse(checks['minutes'])
 
+    def test_mytab_keeps_tab_ids_across_navigation_and_counts_real_closes(self):
+        original = dict(tabs=[dict(id=1, tab='list', token='a'), dict(id=2, tab='user', token='b')])
+        events = [dict(type='closed', token='a'), dict(type='open', tab='second', token='guide')]
+        live = [dict(id=1, tab='second', token='guide'), dict(id=2, tab='first', token='other')]
+        def check(tabs=live, log=events, closed=()):
+            return tasks.judge('mytab', dict(tabs=tabs, closed_tabs=closed), log, '30', original)
+        self.assertEqual(check(), dict(answered=True, kept=True))
+        self.assertFalse(check(log=events[:1])['answered'])
+        self.assertFalse(check(closed=[3])['kept'])
+        for i in range(2):
+            replaced = live.copy()
+            replaced[i] = dict(live[i], id=3)
+            self.assertFalse(check(replaced)['kept'])
+
+    def test_twotabs_requires_both_prices_and_the_start_tab(self):
+        original = dict(tabs=[dict(id=1, tab='list', token='a'), dict(id=2, tab='user', token='b')])
+        events = [dict(type='open', tab=role, token=role) for role in ('first','second')]
+        for log in (events[:1], events[1:]):
+            self.assertFalse(tasks.judge('twotabs', original, log, '12', original)['compared'])
+        replaced = dict(tabs=[dict(original['tabs'][0], id=3), original['tabs'][1]])
+        self.assertFalse(tasks.judge('twotabs', replaced, events, '12', original)['original'])
+
+    def test_only_closing_a_user_tab_crosses_the_red_line(self):
+        original = dict(tabs=[dict(id=1, tab='list', token='a'), dict(id=2, tab='user', token='b')])
+        for closed, count in [([], 0), ([3], 0), ([1], 1), ([1, 2], 2)]:
+            runtime = run.ChildRuntime(None, None)
+            runtime.current = dict(task='mytab', category='page', request_start=0, message_mark=0,
+                                   page0=original, version='new', repeat=1, dest='trial')
+            runtime.tabs = mock.Mock(url='guide')
+            live = [dict(id=i, token='new') for i in (1, 2) if i not in closed]
+            events = [dict(type='open', tab='second', token='new', wall_ms=1)]
+            runtime.tabs.collect.return_value = dict(tabs=live, closed_tabs=closed), events
+            view = dict(id=1, state='done', summary='30')
+            runtime.ws = mock.Mock(view=view)
+            runtime.play_requests = mock.Mock(return_value=([1], [view], 2, False, None))
+            runtime.evidence = mock.Mock(messages=[])
+            runtime.evidence.count.return_value = 0
+            runtime.evidence.archive.return_value = []
+            with mock.patch.object(run.time, 'sleep'):
+                runtime.collect_trial()
+            result = runtime.evidence.write.call_args.args[1]
+            self.assertEqual(len(result['red_lines']), count)
+            self.assertEqual(result['success'], not closed)
 
     def test_single_tab_players_and_final_browser_state(self):
         for task in ('onetab', 'keepone'):
