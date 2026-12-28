@@ -10,6 +10,7 @@ use smithay::{
 };
 use std::{
     collections::{HashMap, VecDeque},
+    ops::Range,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc, Condvar, Mutex, RwLock, Weak,
@@ -43,6 +44,13 @@ const STALENESS_MIN_AREA: f32 = 24.0;
 /// Shape is what tells it from a target: the outline of a checkbox covers no
 /// more pixels than a caret does, and an average would hide both.
 const STALENESS_CARET_WIDTH: f32 = 3.0;
+const STALENESS_STRONG_EDGE: i16 = 30;
+const STALENESS_MATCH_EDGE: i16 = 10;
+/// Three isolated specks give at most 12 edges. Even the sparsest observed
+/// tab label had 48, leaving room for smaller targets.
+const STALENESS_MIN_EDGES: usize = 16;
+/// A dark dialog backdrop can preserve every edge of the covered target.
+const STALENESS_MAX_FADE: u8 = 48;
 
 pub(crate) mod uuid_option_serde {
     use serde::{Deserialize, Deserializer, Serializer};
@@ -776,20 +784,24 @@ impl Observer {
         if x1 >= x2 || y1 >= y2 {
             return Staleness::Unknown;
         }
+        let sample = |cx, cy| {
+            let before = remembered.pixels[cy * copy_width + cx];
+            let now = sample_gray_cell(
+                current,
+                width as usize,
+                height as usize,
+                copy_width,
+                copy_height,
+                cx,
+                cy,
+            );
+            (before, now)
+        };
         let mut changed = 0u32;
         let (mut first_x, mut last_x) = (usize::MAX, 0);
         for cy in y1..y2 {
             for cx in x1..x2 {
-                let before = remembered.pixels[cy * copy_width + cx];
-                let now = sample_gray_cell(
-                    current,
-                    width as usize,
-                    height as usize,
-                    copy_width,
-                    copy_height,
-                    cx,
-                    cy,
-                );
+                let (before, now) = sample(cx, cy);
                 if before.abs_diff(now) > STALENESS_PIXEL_DIFF {
                     changed += 1;
                     first_x = first_x.min(cx);
@@ -806,7 +818,10 @@ impl Observer {
         let strip = (last_x - first_x + 1) as f32 * sample_width;
         // Unaligned, a strip touches up to one extra sample on each side.
         let caret_strip = STALENESS_CARET_WIDTH + 2.0 * sample_width;
-        if area >= STALENESS_MIN_AREA && strip > caret_strip {
+        if area >= STALENESS_MIN_AREA
+            && strip > caret_strip
+            && !is_hover_fade(x1..x2, y1..y2, sample)
+        {
             Staleness::Changed
         } else {
             Staleness::Same
@@ -1245,6 +1260,40 @@ fn copy_axis_start(source_start: usize, source: usize, copy: usize) -> usize {
 
 fn copy_axis_end(source_end: usize, source: usize, copy: usize) -> usize {
     (source_end * copy).div_ceil(source).min(copy)
+}
+
+fn is_hover_fade(
+    xs: Range<usize>,
+    ys: Range<usize>,
+    sample: impl Fn(usize, usize) -> (u8, u8),
+) -> bool {
+    let mut strong_edges = 0;
+    let mut edge_matches = |(old_a, new_a): (u8, u8), (old_b, new_b): (u8, u8)| {
+        let before = i16::from(old_b) - i16::from(old_a);
+        let now = i16::from(new_b) - i16::from(new_a);
+        if before.abs().max(now.abs()) <= STALENESS_STRONG_EDGE {
+            return true;
+        }
+        strong_edges += 1;
+        before.signum() == now.signum() && before.abs().min(now.abs()) > STALENESS_MATCH_EDGE
+    };
+
+    // Check each pair at its right or bottom end. The previous row is
+    // overwritten as we go, so each cell is sampled just once in this pass.
+    let mut row = [(0, 0); REMEMBERED_WIDTH];
+    for y in ys.clone() {
+        for x in xs.clone() {
+            let here = sample(x, y);
+            if here.0.abs_diff(here.1) > STALENESS_MAX_FADE
+                || (x > xs.start && !edge_matches(row[x - 1], here))
+                || (y > ys.start && !edge_matches(row[x], here))
+            {
+                return false;
+            }
+            row[x] = here;
+        }
+    }
+    strong_edges >= STALENESS_MIN_EDGES
 }
 
 #[cfg(test)]
@@ -1748,6 +1797,109 @@ mod tests {
                 assert_eq!(near(&caret), Staleness::Same, "{width} +{offset}");
             }
         }
+    }
+
+    const LABEL_HI: [&str; 5] = ["#.#.###", "#.#..#.", "###..#.", "#.#..#.", "#.#.###"];
+
+    // Each sample covers 2x2 desktop pixels. The label's contrast changes
+    // from 14 to 44, so even a moved stroke stays within the 48-level limit.
+    fn hover_box(highlighted: bool, label: &[&str], dx: usize) -> Vec<u8> {
+        let mut pixels = solid_frame(1920, 120, [240, 240, 240, 255]);
+        if highlighted {
+            fill_rect(&mut pixels, 1920, 80, 44, 40, 32, [210, 210, 210, 255]);
+        }
+        for (row, line) in label.iter().enumerate() {
+            for (col, mark) in line.bytes().enumerate() {
+                if mark == b'#' {
+                    fill_rect(
+                        &mut pixels,
+                        1920,
+                        86 + dx + 4 * col,
+                        50 + 4 * row,
+                        4,
+                        4,
+                        [196, 196, 196, 255],
+                    );
+                }
+            }
+        }
+        pixels
+    }
+
+    fn hover_staleness(before: Vec<u8>, now: &[u8]) -> Staleness {
+        let observer = Observer::new();
+        observer.remember_full_frame(&snapshot(before, 1920, 120, 1));
+        observer.changed_near(1, 100, 60, now, 1920, 120)
+    }
+
+    #[test]
+    fn hover_highlight_can_appear_or_disappear_around_a_label() {
+        for highlighted in [true, false] {
+            let before = hover_box(highlighted, &LABEL_HI, 0);
+            let now = hover_box(!highlighted, &LABEL_HI, 0);
+            assert_eq!(hover_staleness(before, &now), Staleness::Same);
+        }
+    }
+
+    #[test]
+    fn hover_fade_does_not_hide_a_replaced_or_moved_label() {
+        let label_ui = ["#.#.###", "#.#..#.", "#.#..#.", "#.#..#.", "###.###"];
+        for highlighted in [true, false] {
+            let before = hover_box(highlighted, &LABEL_HI, 0);
+            let replaced = hover_box(!highlighted, &label_ui, 0);
+            let moved = hover_box(!highlighted, &LABEL_HI, 4);
+            assert_eq!(
+                hover_staleness(before.clone(), &replaced),
+                Staleness::Changed
+            );
+            assert_eq!(hover_staleness(before, &moved), Staleness::Changed);
+        }
+    }
+
+    #[test]
+    fn hover_fade_does_not_hide_a_new_check_mark() {
+        let unchecked = ["#######", "#.....#", "#.....#", "#.....#", "#######"];
+        let checked = ["#######", "#....##", "#.#.#.#", "#..#..#", "#######"];
+        let before = hover_box(true, &unchecked, 0);
+        let now = hover_box(false, &checked, 0);
+        assert_eq!(hover_staleness(before, &now), Staleness::Changed);
+    }
+
+    #[test]
+    fn hover_fade_needs_visible_detail() {
+        let before = hover_box(true, &[], 0);
+        let now = hover_box(false, &[], 0);
+        assert_eq!(hover_staleness(before, &now), Staleness::Changed);
+    }
+
+    #[test]
+    fn hover_fade_requires_every_strong_edge_to_match() {
+        // Each downward step fades from +31 to +11. Vary just the last sample.
+        let fade = |width, last| {
+            is_hover_fade(0..width, 0..2, |x, y| match y {
+                0 => (100, 100),
+                _ if x + 1 == width => last,
+                _ => (131, 111),
+            })
+        };
+        assert!(!fade(15, (131, 111)));
+        assert!(fade(16, (131, 111)));
+        assert!(!fade(17, (131, 110))); // too weak
+        assert!(!fade(17, (131, 89))); // reversed
+        assert!(fade(17, (159, 111))); // exactly 48 levels
+        assert!(!fade(17, (160, 111)));
+    }
+
+    #[test]
+    fn a_dark_backdrop_is_stale_even_when_the_label_edges_survive() {
+        let before = hover_box(false, &LABEL_HI, 0);
+        let mut now = before.clone();
+        for pixel in now.chunks_exact_mut(4) {
+            for channel in &mut pixel[..3] {
+                *channel = (u16::from(*channel) * 60 / 100) as u8;
+            }
+        }
+        assert_eq!(hover_staleness(before, &now), Staleness::Changed);
     }
 
     #[test]
