@@ -75,6 +75,7 @@ pub struct TurnRequest {
     pub instructions: String,
     pub messages: Vec<Message>,
     pub effort: Option<String>,
+    pub has_tab_strip: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -106,6 +107,14 @@ pub struct EngineError {
 }
 
 impl EngineError {
+    pub(super) fn request_rejected(&self) -> bool {
+        matches!(self.status, Some(400..=499))
+            && !matches!(
+                self.kind,
+                EngineErrorKind::Auth | EngineErrorKind::RateLimited
+            )
+    }
+
     fn new(kind: EngineErrorKind, message: impl Into<String>) -> Self {
         Self {
             kind,
@@ -502,6 +511,11 @@ async fn run_turn(
             let body = read_error_body(response, inner.timeouts.idle, output.trace.as_ref()).await;
             let (mut error, code) = status_error(status, body.as_deref().unwrap_or(&[]));
             error = scrub_error(error, inner.key.as_deref());
+            // The task retries these with a single picture and different instructions.
+            if request.has_tab_strip && error.request_rejected() {
+                output.fail(error, false);
+                return;
+            }
             if inner.api == ApiKind::Chat
                 && include_usage
                 && matches!(status.as_u16(), 400 | 422)
@@ -1213,6 +1227,7 @@ mod tests {
 
     fn turn_request() -> TurnRequest {
         TurnRequest {
+            has_tab_strip: false,
             instructions: "rules".into(),
             messages: vec![
                 Message {
@@ -1666,6 +1681,29 @@ data: [DONE]
             assert!(requests.try_recv().is_ok());
         }
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn rejected_strip_goes_back_to_the_task_before_any_http_retry() {
+        for (status, message) in [
+            ("408 Request Timeout", "timeout"),
+            ("400 Bad Request", "unknown stream_options"),
+        ] {
+            let (base, mut requests, server) = mock_server(move |_, _| {
+                vec![http_response(status, "text/plain", &[], message.as_bytes())]
+            })
+            .await;
+            let mut request = turn_request();
+            request.has_tab_strip = true;
+            request.messages[0]
+                .parts
+                .insert(1, Part::Jpeg(TestArc::from([4, 5, 6])));
+            let events = collect_turn(test_engine(base, ApiKind::Chat, None).start(request)).await;
+            assert!(failure(&events).request_rejected());
+            assert!(requests.try_recv().is_ok());
+            assert!(requests.try_recv().is_err());
+            server.abort();
+        }
     }
 
     #[tokio::test]

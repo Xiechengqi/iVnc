@@ -56,6 +56,7 @@ enum Entry {
 
 pub struct RoundPrompt<'a> {
     pub picture: Option<&'a Picture>,
+    pub tab_strip: Option<Arc<[u8]>>,
     pub zoom: Option<&'a Picture>,
     pub elapsed: Duration,
     pub changed_since_fetch: Option<NormalizedRect>,
@@ -215,7 +216,12 @@ impl TaskContext {
             Some(picture) => Arc::clone(&picture.jpeg),
             None => Arc::clone(&BLANK_JPEG),
         };
-        let mut parts = vec![Part::Text(text), Part::Jpeg(jpeg)];
+        let mut parts = vec![Part::Text(text)];
+        let has_tab_strip = prompt.tab_strip.is_some();
+        if let Some(strip) = prompt.tab_strip {
+            parts.push(Part::Jpeg(strip));
+        }
+        parts.push(Part::Jpeg(jpeg));
         if let Some(zoom) = prompt.zoom {
             parts.push(Part::Text(
                 "Zoomed detail for the requested region; coordinates still refer to the full picture:".into(),
@@ -231,6 +237,7 @@ impl TaskContext {
             instructions: self.instructions.clone(),
             messages,
             effort: prompt.effort,
+            has_tab_strip,
         }
     }
 }
@@ -472,6 +479,7 @@ mod tests {
     fn prompt<'a>(picture: &'a Picture, notices: &'a [String]) -> RoundPrompt<'a> {
         RoundPrompt {
             picture: Some(picture),
+            tab_strip: None,
             zoom: None,
             elapsed: Duration::from_millis(12800),
             changed_since_fetch: Some(NormalizedRect {

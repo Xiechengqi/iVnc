@@ -193,6 +193,7 @@ mod tests {
     #[test]
     fn request_uses_responses_content_types() {
         let request = TurnRequest {
+            has_tab_strip: true,
             instructions: "rules".into(),
             messages: vec![
                 Message {
@@ -200,6 +201,7 @@ mod tests {
                     parts: vec![
                         Part::Text("look".into()),
                         Part::Jpeg(Arc::from(&[1, 2][..])),
+                        Part::Jpeg(Arc::from(&[3, 4][..])),
                     ],
                 },
                 Message {
@@ -217,6 +219,14 @@ mod tests {
         assert_eq!(body["reasoning"]["effort"], "low");
         assert_eq!(body["input"][0]["content"][0]["type"], "input_text");
         assert_eq!(body["input"][0]["content"][1]["type"], "input_image");
+        assert_eq!(
+            body["input"][0]["content"][1]["image_url"],
+            "data:image/jpeg;base64,AQI="
+        );
+        assert_eq!(
+            body["input"][0]["content"][2]["image_url"],
+            "data:image/jpeg;base64,AwQ="
+        );
         assert_eq!(body["input"][1]["content"][0]["type"], "output_text");
     }
 }

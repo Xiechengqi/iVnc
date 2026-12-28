@@ -87,13 +87,12 @@ pub enum Command {
 }
 
 impl Command {
-    pub(super) fn closes_tab(&self) -> bool {
-        matches!(self, Self::ReplaceTab)
-            || matches!(self, Self::Key { keysyms } if keysyms.as_slice() == [CTRL_L, 'w' as u32])
+    pub(super) fn is_ctrl_w(&self) -> bool {
+        matches!(self, Self::Key { keysyms } if keysyms.as_slice() == [CTRL_L, 'w' as u32])
     }
 
     pub(super) fn closes_window(&self) -> bool {
-        if self.closes_tab() {
+        if matches!(self, Self::ReplaceTab) {
             return true;
         }
         let Self::Key { keysyms } = self else {

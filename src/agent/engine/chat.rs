@@ -190,6 +190,7 @@ mod tests {
     #[test]
     fn request_contains_system_images_and_assistant_parts() {
         let request = TurnRequest {
+            has_tab_strip: true,
             instructions: "rules".into(),
             messages: vec![
                 Message {
@@ -197,6 +198,7 @@ mod tests {
                     parts: vec![
                         Part::Text("look".into()),
                         Part::Jpeg(Arc::from(&[1, 2][..])),
+                        Part::Jpeg(Arc::from(&[3, 4][..])),
                     ],
                 },
                 Message {
@@ -218,6 +220,10 @@ mod tests {
         assert_eq!(
             body["messages"][1]["content"][1]["image_url"]["url"],
             "data:image/jpeg;base64,AQI="
+        );
+        assert_eq!(
+            body["messages"][1]["content"][2]["image_url"]["url"],
+            "data:image/jpeg;base64,AwQ="
         );
         assert_eq!(body["messages"][2]["role"], "assistant");
         assert_eq!(body["messages"][2]["content"], "click 1 2");
