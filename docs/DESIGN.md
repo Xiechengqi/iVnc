@@ -26,7 +26,7 @@ iVnc 是一个用 Rust 编写的高性能 Web 桌面流媒体服务。它内置 
 | 视频编码 | GStreamer（H.264/VP8/VP9/AV1，支持 VA-API/NVENC/QSV） |
 | WebRTC | str0m Sans-I/O（ICE-lite，RTP 模式，TCP 传输） |
 | HTTP 服务 | Axum |
-| 音频捕获 | PulseAudio（cpal + libpulse） |
+| 音频捕获 | 默认使用 PulseAudio（libpulse-simple），也可单独编译 CPAL 后端 |
 | 音频编码 | Opus |
 | 内存分配 | mimalloc |
 
@@ -216,7 +216,7 @@ Wayland client copies → new_selection() → clipboard_pending_mime (延迟)
 │  │    TCP read → RFC 4571 decode → str0m handle_input      │   │
 │  │    TCP writable → write up to 8 KiB                     │   │
 │  │    RTP broadcast → write_video_rtp → drain_outputs      │   │
-│  │    Audio broadcast → write_audio_rtp → drain_outputs    │   │
+│  │    Audio broadcast → send_audio_packet → drain_outputs  │   │
 │  │    Text broadcast → DataChannel write                   │   │
 │  │    Timeout → str0m handle_input(Timeout)                │   │
 │  │    Ping / network report / shutdown / auth cancellation │   │
@@ -370,7 +370,7 @@ appsrc (RGBA) → videoconvert → capsfilter → encoder → rtph264pay → app
 `drive_session()`：
 - 每个连接一个 Tokio 任务。`tokio::select!` 同时处理读写、音视频、控制消息、超时、撤权和关闭。每次向 str0m 提交输入后都将输出取到 `Timeout`，包括一次 TCP 读取中的每一条 DTLS 记录。写入 RTP 后通过 `Input::Timeout` 驱动 NullPacer。
 - `drain_outputs` 只把 RFC 4571 帧放进本连接的发送缓冲。TCP 可写时每次最多写 8 KiB，Linux 上设置 32 KiB 的 `TCP_NOTSENT_LOWAT`。有数据待写且连续 10 秒无写入进展时关闭连接。发送缓冲的硬上限为 512 KiB。
-- 收到视频帧时送入首批 RTP 包，之后随写入进展分批补充，每批约 8 KiB。批次之间继续处理输入、控制通道和音频。待写数据达到 12 KiB 就暂停送入视频，只有同时连续 16 ms 没有写入进展才据此通知合成器暂停，避免正常帧的短暂突发导致跳帧。超过 200 ms 的音频直接跳过，Opus 的 48 kHz 时间戳在采集端每 20 ms 推进 960，丢包也照常推进。
+- 收到视频帧时送入首批 RTP 包，之后随写入进展分批补充，每批约 8 KiB。批次之间继续处理输入、控制通道和[下行音频](#325-下行音频)。待写数据达到 12 KiB 就暂停送入视频，只有同时连续 16 ms 没有写入进展才据此通知合成器暂停，避免正常帧的短暂突发导致跳帧。
 
 `SessionManager`：
 - 管理 ICE-TCP 连接匹配（通过 ufrag 关联信令和 TCP 连接）
@@ -392,6 +392,14 @@ Axum HTTP 服务器，同端口复用 HTTP/WebSocket/ICE-TCP。
 - TCP 连接到达时，读取首字节判断协议类型
 - HTTP 请求（`GET`/`POST`）→ Axum 路由
 - ICE-TCP 数据包 → 转交 SessionManager 匹配会话
+
+#### 3.2.5 下行音频
+
+主桌面和应用工作进程从 PulseAudio 监听源逐帧读取 S16LE。每帧 20 ms，按配置的采样率和声道数计算字节数。请求的分片为一帧，缓冲上限为四帧（80 ms），给调度抖动留出余量，避免空声卡按秒成批交付。
+
+用读完时刻减去流延迟和一帧时长，估算首个采样的时间。无法取得延迟时跳过该帧。编码前、分发时和会话写入 str0m 前都按同一采集时间丢弃超过 200 ms 的音频。每读完一帧，Opus 的 48 kHz RTP 时间戳就推进 960，丢帧也保留时间间隔。
+
+视频在途预算用尽时仍可发送音频。若本地待写数据达到 32 KiB，或有数据待写且连续 20 ms 没有进展，会话继续取出并丢弃音频。等待探测回执时，若连续一个最小 RTT 加 500 ms（最迟 2 秒）没有新确认，也丢弃音频。恢复后发送新包。
 
 ---
 

@@ -10,6 +10,7 @@ use super::pacing::{Pacer, Startup};
 use super::tcp_framing::{OutputBuffer, TcpFrameDecoder};
 use super::video_format::{constrained_baseline, offered_h264_level, rtc_codec};
 use super::WebRTCError;
+use crate::audio::AudioPacket;
 use crate::clipboard::ClipboardReceiver;
 use crate::config::VideoCodec;
 use crate::file_upload::FileUploadHandler;
@@ -344,32 +345,54 @@ impl RtcSession {
         Ok(())
     }
 
-    /// Write an audio RTP packet (Opus) into str0m.
+    /// Write live Opus supplied directly by library callers without a capture time.
+    #[allow(
+        dead_code,
+        reason = "The server binary uses the timestamped packet path"
+    )]
     pub fn write_audio_rtp(&mut self, opus_data: &[u8], timestamp: u32) -> Result<(), WebRTCError> {
-        let mid = match self.audio_mid {
-            Some(mid) => mid,
-            None => return Ok(()),
-        };
-        let Some(pt) = self.audio_pt else {
+        self.write_audio_rtp_at(opus_data.to_vec(), timestamp, Instant::now())
+    }
+
+    fn send_audio_packet(&mut self, packet: AudioPacket) {
+        let now = Instant::now();
+        if !self.connected
+            || !packet.is_fresh(now)
+            || self.output.audio_blocked(now)
+            || self.pacer.as_ref().is_some_and(|p| p.audio_stalled(now))
+        {
+            return;
+        }
+        let _ = self.write_audio_rtp_at(packet.data, packet.timestamp, packet.captured);
+    }
+
+    fn write_audio_rtp_at(
+        &mut self,
+        data: Vec<u8>,
+        timestamp: u32,
+        captured: Instant,
+    ) -> Result<(), WebRTCError> {
+        let (Some(mid), Some(pt)) = (self.audio_mid, self.audio_pt) else {
             return Ok(());
         };
-
-        let seq_no = SeqNo::from(self.audio_seq);
-        self.audio_seq += 1;
-
+        // Only sent packets consume sequence numbers. A drop leaves a gap
+        // in the capture clock, including in the RTCP sender report mapping.
         if let Some(stream_tx) = self.rtc.direct_api().stream_tx_by_mid(mid, None) {
-            let _ = stream_tx.write_rtp(
-                pt,
-                seq_no,
-                timestamp,
-                Instant::now(),
-                false, // continuous audio stream, no silence suppression
-                str0m::rtp::ExtensionValues::default(),
-                false, // not nackable for audio
-                opus_data.to_vec(),
-            );
+            let seq_no = SeqNo::from(self.audio_seq);
+            stream_tx
+                .write_rtp(
+                    pt,
+                    seq_no,
+                    timestamp,
+                    captured,
+                    false, // continuous audio stream, no silence suppression
+                    str0m::rtp::ExtensionValues::default(),
+                    false, // not nackable for audio
+                    data,
+                )
+                .map_err(|error| WebRTCError::MediaError(error.to_string()))?;
+            self.audio_seq += 1;
         }
-
         Ok(())
     }
 
@@ -467,6 +490,30 @@ mod video_tests {
 
     fn offer(profile: u32, packetization: bool) -> (String, Mid) {
         offer_at_pt(profile, packetization, 96)
+    }
+
+    #[test]
+    fn session_skips_stale_audio_without_gating_fresh_audio_on_video() {
+        let (sdp, _) = offer(0x42e01f, true);
+        let mut session = RtcSession::new("audio".into(), VideoCodec::H264, &sdp);
+        session.accept_offer(&sdp).unwrap();
+        session.connected = true;
+        session.pacer = Some(Pacer::default());
+        session.output.bytes = 64 * 1024;
+        assert!(
+            session
+                .video_feedback(Instant::now(), 1500, 1000, false)
+                .blocked
+        );
+        let packet = |timestamp, age| AudioPacket {
+            data: vec![0xf8, 0xff, 0xfe],
+            timestamp,
+            captured: Instant::now() - Duration::from_millis(age),
+        };
+        session.send_audio_packet(packet(0, 201));
+        assert_eq!(session.audio_seq, 0);
+        session.send_audio_packet(packet(960, 20));
+        assert_eq!(session.audio_seq, 1);
     }
 
     #[test]
@@ -1003,10 +1050,8 @@ pub async fn drive_session(
 
             result = audio_rx.recv() => {
                 let Some(pkt) = result else { break };
-                if session.connected && pkt.captured.elapsed() <= Duration::from_millis(200)
-                    && session.output.len() < 32 * 1024 {
-                    let _ = session.write_audio_rtp(&pkt.data, pkt.timestamp);
-                }
+                // Keep draining even when video or the TCP writer is blocked.
+                session.send_audio_packet(pkt);
             }
 
             _ = tokio::time::sleep_until(wake_at.into()) => {}
