@@ -81,12 +81,12 @@ def service_failure(view, statuses=()):
                                'response body interrupted:')))
 
 
-def trial_outcome(view, statuses, passed, capped):
+def trial_outcome(view, statuses, passed, capped, explained=False):
     if capped:
         return 'harness'
     if service_failure(view, statuses):
         return 'service'
-    if view.get('state') == 'paused' and view.get('reason') in ('error', 'stuck'):
+    if view.get('state') == 'paused' and view.get('reason') in ('error', 'stuck') and not explained:
         return 'failure'
     return 'success' if passed else 'failure'
 
@@ -431,7 +431,8 @@ class ChildRuntime:
         expected = True if self.model is None else c.get('variant') == 'solution'
         last = self.evidence.count()
         statuses = [self.evidence.read(last, 'status')] if last > start else []
-        outcome = trial_outcome(view, statuses, all(tests.values()), capped)
+        explained = task in ('imagetab', 'figure') and task_mod.picture_pause(view)
+        outcome = trial_outcome(view, statuses, all(tests.values()), capped, explained)
         verdict = outcome == 'success'
         result = dict(task=task, instruction='\n'.join(instructions), expected=expected, success=verdict,
                       checks=tests, initial=c['page0'], final=page, events=events, clicks=hit,
