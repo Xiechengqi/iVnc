@@ -490,6 +490,24 @@ TCP 连接到达 (port 8008)
 - 新旧协议都在已验证的目标父目录中用 `openat` 独占创建隐藏文件 `.ivnc-upload-<UUID>.part`，不跟随符号链接。临时名称长度固定，目标名仍可用满文件系统允许的字节数。开始时和重命名前都检查目标，只允许新建或替换可写且链接数为 1 的普通文件。替换前把被替换文件的权限位（`& 0777`）写到临时文件；新文件保持 `0600`。大小校验和刷新成功后，在同一目录内用 `renameat` 原子替换，成功后才回复 `done`。
 - 写入、重命名和清理都使用原父目录文件描述符。出错、取消、替换、断开或新版协议下写入停滞 30 秒时，只删除本次上传的临时文件。重命名和清理前均核对临时文件的设备号和 inode。进程崩溃可能留下临时文件，服务端不会按文件名批量清理，以免误删用户文件或其他会话正在上传的文件。
 
+### 4.7 弱网下的按键重复
+
+Wayland 客户端若按固定时钟重复按键，网络阻塞时无法区分长按和延迟到达的释放。座位统一发送 `repeat_info(rate=0, delay=200)`。完成[输入能力协商](PROTOCOL.md#浏览器按键重复-v1)后，只有本地浏览器的重复 keydown 能触发一次重复，首次延迟和频率随用户的键盘设置。普通按下和释放继续经过 Smithay 与原有的人机输入仲裁。
+
+- `src/input/repeat.rs` 按控制通道比较页面单调时间和服务端接收时间的增量。以握手和后续最快的样本估算基础延迟，无需对时。超过基准的等待时间达到 100 ms 即丢弃重复，主循环在注入前再次检查截止时间。若延迟持续偏高且稳定至少 500 ms，重新估算基准，以适应休眠和网络切换。另以每 10 ms 一个、最多积累 10 个的额度限制突发，防止握手本身也遇到拥塞。
+- 合成器按物理键码记录已实际按下的键、原始 keysym、通道标识和键盘进入焦点的序号。只允许 XKB `key_repeats` 为真且不属于修饰键或锁定键的按键。不同连接可各自长按不同键。失焦后即使回到同一窗口，原序号也已失效。释放清除对应键，座位重置清除全部记录。
+- [Smithay 的输入路径](https://github.com/Smithay/smithay/blob/3d3f9e359352d95cffd1e53287d57df427fcbd34/src/input/keyboard/mod.rs#L273-L295)对重复的按下仍会更新 XKB。因此合成器只向当前焦点客户端的键盘资源发送重复事件，保持按键和修饰键状态，直到真实释放。代理使用已有的显式按下和释放序列，浏览器终端走独立的 WebSocket。
+- 当前 Smithay 发布的座位为 v9。首次绑定前复用它的处理器发布 v10，使用 [Wayland v10 的 repeated 状态](https://github.com/wayland-mirror/wayland/blob/main/protocol/wayland.xml#L2660-L2699)。[Chromium 146](https://github.com/chromium/chromium/blob/146.0.7680.153/ui/ozone/platform/wayland/host/wayland_keyboard.cc#L401-L435) 据此设置 `KeyboardEvent.repeat`。v4–9 缺少该状态，为兼容 [GTK 3](https://github.com/GNOME/gtk/blob/3.24.33/gdk/wayland/gdkdevice-wayland.c#L2140-L2248) 和 [WebKitGTK](https://github.com/WebKit/WebKit/blob/webkitgtk-2.50.4/Source/WebKit/UIProcess/API/glib/KeyAutoRepeatHandler.cpp#L25-L46)，发送同键的第二次 `pressed`。这超出了 Wayland 对已按下键的约束，旧版 Chromium 也可能报告 `repeat=false`。v4 之前无法关闭客户端计时器，合成器不再额外发送重复。
+- 旧页面缺少长按信号。合成器仅为旧页面最后按下的可重复键保留 200 ms 延迟和 40 ms 周期，先排空输入再检查到期时间，不补发错过的周期。这样可同时服务新旧页面，避免切换整个座位的计时器。
+
+本地无服务端回归使用 `node --test scripts/key_repeat_test.mjs scripts/clipboard_test.mjs`。真实应用回归只在测试机执行，需要可用的 Wayland Chrome、WebKitGTK、GTK 3 开发文件、`pkg-config` 和 C 编译器。
+
+```sh
+CHROME_BIN=/usr/bin/google-chrome IVNC_BIN=target/debug/ivnc node scripts/key_repeat_smoke.mjs
+```
+
+脚本在 Chrome、WebKitGTK 和 GTK 文本框中比较按键事件，另在 Chrome 中延后释放、连续点按并暂存重复消息来模拟阻塞。默认模拟旧页面，设置 `LEGACY_IVNC_BIN` 可用包含旧前端且支持应用共享的旧版二进制验证双向跨版本远程连接。真实限速、断网和抖动需在网络测试环境另测。
+
 ---
 
 ## 5. 配置

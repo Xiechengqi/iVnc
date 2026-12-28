@@ -4064,11 +4064,13 @@ export default function webrtc() {
 				console.log("Data channel opened");
 				routeMediaCapture();
 				// Bind input handlers.
+				input.setInputCapabilities(null);
 				input.attach();
 				clipboardController?.connected();
 				input.setDisplayState(null);
 				webrtc.sendDataChannelMessage("_probe,1");
 				webrtc.sendDataChannelMessage("_display,1");
+				webrtc.sendDataChannelMessage(`_key_repeat,1,${Math.floor(performance.now())}`);
 				webrtc.sendDataChannelMessage("_input,1");
 				loadLastSessionSettings();
 				fetchInitialIPv4();

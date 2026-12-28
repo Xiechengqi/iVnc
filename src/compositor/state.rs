@@ -134,7 +134,8 @@ impl Compositor {
 
         let mut seat_state = SeatState::new();
         let mut seat: Seat<Self> = seat_state.new_wl_seat(&dh, "ivnc");
-        seat.add_keyboard(Default::default(), 200, 25).unwrap();
+        crate::input::repeat::advertise_seat_v10::<Self>(&dh, seat.global().unwrap());
+        seat.add_keyboard(Default::default(), 200, 0).unwrap();
         seat.add_pointer();
 
         let space = Space::default();

@@ -15,6 +15,7 @@ use crate::clipboard::ClipboardReceiver;
 use crate::config::VideoCodec;
 use crate::file_upload::FileUploadHandler;
 use crate::input::human::HumanInputSender;
+use crate::input::repeat::RepeatClock;
 use crate::input::{InputEvent, InputEventData};
 use crate::runtime_settings::RuntimeSettings;
 use crate::web::SharedState;
@@ -872,6 +873,7 @@ pub async fn drive_session(
         video_tx: &video_tx,
         uplink_tx: &uplink_tx,
         input_tx: &input_tx,
+        key_repeat: None,
         upload_handler,
         clipboard: &clipboard,
         runtime_settings: &runtime_settings,
@@ -1275,6 +1277,7 @@ struct EventContext<'a> {
     video_tx: &'a mpsc::Sender<QueuedFrame>,
     uplink_tx: &'a mpsc::Sender<String>,
     input_tx: &'a HumanInputSender,
+    key_repeat: Option<RepeatClock>,
     upload_handler: FileUploadHandler,
     clipboard: &'a Arc<Mutex<ClipboardReceiver>>,
     runtime_settings: &'a Arc<RuntimeSettings>,
@@ -1349,6 +1352,7 @@ fn handle_event(session: &mut RtcSession, event: Event, ctx: &mut EventContext) 
                     .cancel_all();
                 ctx.shared_state
                     .release_connection_input(&session.id, false);
+                ctx.key_repeat = None;
                 session.uplink.cancel();
                 session.dc_id = None;
                 session.pacer = None;
@@ -1507,9 +1511,31 @@ fn handle_datachannel_data(session: &mut RtcSession, data: ChannelData, ctx: &mu
         let _ = session.send_datachannel_text(&ctx.shared_state.display_message());
         return;
     }
+    if let Some(timestamp) = text.strip_prefix("_key_repeat,1,") {
+        if session.dc_id == Some(data.id) && ctx.key_repeat.is_none() {
+            ctx.key_repeat = RepeatClock::new(timestamp, Instant::now());
+        }
+        return;
+    }
     if text == "_input,1" {
-        let _ = session
-            .send_datachannel_text(r#"{"type":"input_capabilities","data":{"scroll_pixels":1}}"#);
+        let capabilities = if ctx.key_repeat.is_some() {
+            r#"{"type":"input_capabilities","data":{"scroll_pixels":1,"key_repeat":1}}"#
+        } else {
+            r#"{"type":"input_capabilities","data":{"scroll_pixels":1}}"#
+        };
+        let _ = session.send_datachannel_text(capabilities);
+        return;
+    }
+    if let Some(payload) = text.strip_prefix("krep,") {
+        if session.dc_id == Some(data.id) {
+            if let Some(event) = ctx
+                .key_repeat
+                .as_mut()
+                .and_then(|clock| clock.event(payload, Instant::now()))
+            {
+                let _ = ctx.input_tx.send(event);
+            }
+        }
         return;
     }
     if let Some(viewport) = text.strip_prefix("_viewport,") {
@@ -1581,7 +1607,13 @@ fn handle_datachannel_data(session: &mut RtcSession, data: ChannelData, ctx: &mu
 
     // Fall through to input event parsing (mouse, keyboard, etc.)
     match InputDataChannel::parse_display_input(text, &ctx.shared_state.display.snapshot()) {
-        Ok(event) => {
+        Ok(mut event) => {
+            if event.event_type == InputEvent::Keyboard {
+                if session.dc_id != Some(data.id) {
+                    return;
+                }
+                event.key_source = ctx.key_repeat.as_ref().map(|clock| clock.source);
+            }
             let affects_seat = matches!(
                 event.event_type,
                 InputEvent::Keyboard | InputEvent::MouseMove | InputEvent::MouseButton

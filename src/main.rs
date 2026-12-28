@@ -43,7 +43,7 @@ use compositor::{
 };
 use config::Config;
 use gstreamer::PipelineConfig;
-use input::{keysym::keysym_to_keycode, InputEvent, InputEventData};
+use input::{keysym::keysym_to_keycode, repeat::KeyRepeats, InputEvent, InputEventData};
 use log::{error, info, warn};
 use picture::{Picture, Submission};
 use smithay::reexports::wayland_server::Resource;
@@ -583,6 +583,7 @@ fn run(
     let mut rate_rebuild_at = Instant::now();
     let mut last_render = Instant::now();
     let mut prev_button_mask: u32 = 0;
+    let mut key_repeats = KeyRepeats::default();
     let (disp_w, disp_h) = shared_state.display_size();
     let mut prev_cursor_pos: (f64, f64) = (disp_w as f64 / 2.0, disp_h as f64 / 2.0);
     let mut prev_cursor_message: String = "default".to_string();
@@ -657,6 +658,7 @@ fn run(
                 &mut injector,
                 &shared_state,
                 &mut prev_button_mask,
+                &mut key_repeats,
                 &mut agent_seat,
             )
         };
@@ -1186,6 +1188,7 @@ fn drain_input_events(
     injector: &mut MainAgentInjector<'_>,
     shared: &Arc<web::SharedState>,
     prev_button_mask: &mut u32,
+    key_repeats: &mut KeyRepeats,
     agent_seat: &mut AgentSeat,
 ) -> bool {
     use smithay::utils::SERIAL_COUNTER;
@@ -1283,9 +1286,16 @@ fn drain_input_events(
                 inject_scroll(state, &ev, time);
             }
             InputEvent::Keyboard => {
-                inject_key(state, &ev, serial, time);
+                inject_key(state, &ev, serial, time, Some(key_repeats));
+            }
+            InputEvent::KeyboardRepeat { .. } => {
+                let keyboard = state.seat.get_keyboard().unwrap();
+                if let Some(code) = key_repeats.browser(&ev, keyboard.last_enter(), now) {
+                    repeat_key(state, code, serial, time);
+                }
             }
             InputEvent::KeyboardReset => {
+                *key_repeats = KeyRepeats::default();
                 state.release_pointer_constraint();
                 // Release every pressed key and pointer button to clear stuck state,
                 // except the keys an agent holds and releases by itself.
@@ -1433,6 +1443,13 @@ fn drain_input_events(
             }
         }
         agent_seat.after_human_event(&ev);
+    }
+    let state = &mut *injector.state;
+    let keyboard = state.seat.get_keyboard().unwrap();
+    if let Some(code) = key_repeats.legacy(keyboard.last_enter(), Instant::now()) {
+        let time = state.start_time.elapsed().as_millis() as u32;
+        repeat_key(state, code, SERIAL_COUNTER.next_serial(), time);
+        had_input = true;
     }
     had_input
 }
@@ -1583,11 +1600,12 @@ impl AgentInjector for MainAgentInjector<'_> {
             key_pressed: pressed,
             ..Default::default()
         };
-        inject_key_quiet(
+        inject_key(
             self.state,
             &ev,
             smithay::utils::SERIAL_COUNTER.next_serial(),
             self.time_ms(now),
+            None,
         );
     }
 
@@ -1744,25 +1762,7 @@ fn inject_key(
     ev: &InputEventData,
     serial: smithay::utils::Serial,
     time: u32,
-) {
-    inject_key_impl(state, ev, serial, time, true);
-}
-
-fn inject_key_quiet(
-    state: &mut Compositor,
-    ev: &InputEventData,
-    serial: smithay::utils::Serial,
-    time: u32,
-) {
-    inject_key_impl(state, ev, serial, time, false);
-}
-
-fn inject_key_impl(
-    state: &mut Compositor,
-    ev: &InputEventData,
-    serial: smithay::utils::Serial,
-    time: u32,
-    log_keysym: bool,
+    repeats: Option<&mut KeyRepeats>,
 ) {
     use smithay::input::keyboard::{FilterResult, Keycode};
     let keyboard = state.seat.get_keyboard().unwrap();
@@ -1787,7 +1787,7 @@ fn inject_key_impl(
         }
     }
     let has_focus = keyboard.current_focus().is_some();
-    if log_keysym {
+    if repeats.is_some() {
         info!(
             "inject_key: keysym=0x{:x} keycode={} pressed={} has_focus={}",
             ev.keysym, keycode, ev.key_pressed, has_focus
@@ -1799,8 +1799,49 @@ fn inject_key_impl(
         key_state,
         serial,
         time,
-        |_, _, _| FilterResult::Forward,
+        |_, _, key| {
+            if let Some(repeats) = repeats {
+                let xkb = key.xkb().lock().unwrap();
+                // SAFETY: update only reads the map while the XKB guard is held.
+                let map = unsafe { xkb.keymap() };
+                repeats.update(
+                    ev,
+                    key.raw_code(),
+                    keyboard.last_enter(),
+                    map,
+                    Instant::now(),
+                );
+            }
+            FilterResult::Forward
+        },
     );
+}
+
+fn repeat_key(
+    state: &mut Compositor,
+    code: smithay::input::keyboard::Keycode,
+    serial: smithay::utils::Serial,
+    time: u32,
+) {
+    use smithay::reexports::wayland_server::protocol::wl_keyboard::KeyState;
+    let keyboard = state.seat.get_keyboard().unwrap();
+    let Some(surface) = keyboard.current_focus() else {
+        return;
+    };
+    let Some(client) = surface.client() else {
+        return;
+    };
+    // A repeat is not a new XKB down. Older GTK clients accept another
+    // press, while v10 lets Chromium set KeyboardEvent.repeat explicitly.
+    for resource in keyboard.client_keyboards(&client) {
+        let key_state = match resource.version() {
+            10.. => KeyState::Repeated,
+            4.. => KeyState::Pressed,
+            _ => continue, // No repeat_info, the client still runs its timer.
+        };
+        resource.key(serial.into(), time, code.raw() - 8, key_state);
+    }
+    state.last_user_serial = Some((serial, Instant::now(), surface));
 }
 
 #[derive(Default)]
