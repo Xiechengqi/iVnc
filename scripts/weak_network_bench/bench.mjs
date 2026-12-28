@@ -36,8 +36,9 @@ if (!process.env.WN_CHILD) {
     console.log('opened in', ((Date.now() - opened) / 1000).toFixed(1), 's');
     if (!sc.early) { await delay(3000); shape(sc.net || {}); } await delay(sc.settle ?? 3000);
     const marks = []; for (const v of views) v.kid.send({ type: 'start', typing: v.name !== 'slow' });
-    for (const [mode, secs, net] of phases) { if (net && !net.wave) shape(net); srv.send({ type: 'mode', mode }); marks.push({ mode, net, at: Date.now() });
-      if (mode === 'upload') views[0].kid.send({ type: 'upload' });
+    for (const [mode, secs, net, arg] of phases) { if (net && !net.wave) shape(net); srv.send({ type: 'mode', mode }); marks.push({ mode, net, at: Date.now() });
+      if (arg?.sh) execFileSync('bash', ['-c', arg.sh], { cwd: out });
+      if (mode === 'upload' || mode === 'leave') views[0].kid.send({ type: mode, sizes: arg?.sizes });
       // wave: the round trip wanders like on a mobile network (one-way ms, a new value every 200 ms).
       const end = Date.now() + secs * 1000; for (let i = 0; Date.now() < end; i++) { if (net?.wave) sh('delay', net.wave[i % net.wave.length]); await delay(Math.min(200, Math.max(0, end - Date.now()))); } }
     marks.push({ mode: 'end', at: Date.now() });
@@ -57,7 +58,7 @@ if (!process.env.WN_CHILD) {
     writeFileSync(path.join(out, 'raw.json'), JSON.stringify({ sc, marks, views: views.map(({ name, samples, sent }) => ({ name, samples, sent })), keysSeen, ends }));
     writeFileSync(path.join(out, 'report.json'), JSON.stringify(report, null, 1));
     console.table(report.map(({ net, ...r }) => ({ net: net ? `${net.kbit ?? '-'}k/${net.wave ? 'wave' : (net.delay ?? 1) * 2 + 'ms'}` : '-', ...r })));
-    if (sc.upload) console.log('upload', JSON.stringify(ends[0].upload), 'sent', ends[0].sha256, 'arrived', execFileSync('bash', ['-c', `find '${out}' -name 'bench-upload*' -exec stat -c '%y %s' {} + -exec sha256sum {} +; date`]).toString().trim() || 'nothing');
+    if (sc.upload || phases.some(p => p[3])) console.log('upload', JSON.stringify(ends[0].upload), 'sent', ends[0].sha256, 'arrived', execFileSync('bash', ['-c', `find '${out}' -name 'bench-upload*' -exec stat -c '%y %s' {} + -exec sha256sum {} +; date`]).toString().trim() || 'nothing');
     for (const [i, v] of views.entries()) console.log(v.name, 'reconnects', ends[i].reconnects, 'state', ends[i].state, 'badge', ends[i].badge);
   } catch (e) { console.error(e); code = 1; } finally { for (const k of [srv, cli, fast].filter(Boolean)) { try { k.send({ type: 'quit' }); } catch {} } await delay(1500); try { sh('down'); } catch {} process.exit(code); }
 }
@@ -120,7 +121,13 @@ if (process.env.WN_CHILD === 'srv') {
       if (m.typing) globalThis.typing = setInterval(async () => { n = (n + 1) & 63; process.send({ type: 'sent', n, at: Date.now() }); const k = { key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65 }; await v.call('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...k }); await v.call('Input.dispatchKeyEvent', { type: 'keyUp', ...k }); }, 1000);
       globalThis.pull = setInterval(async () => process.send({ type: 'samples', samples: await v.eval('S.splice(0)') }), 1000); }
     // Drop random bytes on the app's own file input, as the upload button does.
-    if (m.type === 'upload') await v.eval(`(()=>{const w=W(),b=new Uint8Array(${sc.upload});for(let i=0;i<b.length;i+=65536)crypto.getRandomValues(b.subarray(i,i+65536));
+    // Leave the application view in the middle of whatever it is doing.
+    if (m.type === 'leave') await v.eval(`W().location.replace('about:blank')`);
+    // Several files with only their sizes given: failures and their messages, not speed.
+    if (m.type === 'upload' && m.sizes) await v.eval(`(()=>{const w=W();if(!window.UP){window.UP=[];w.addEventListener('message',e=>{if(e.data?.type==='fileUpload'&&!['progress','start'].includes(e.data.payload.status))window.UP.push([e.data.payload.fileName,e.data.payload.status,e.data.payload.reason,e.data.payload.message])})}
+      const t=new w.DataTransfer();window.N=window.N||0;for(const n of ${JSON.stringify(m.sizes)})t.items.add(new w.File([new w.Blob(Array(Math.floor(n/1048576)).fill(new Uint8Array(1048576)).concat(new Uint8Array(n%1048576)))],'bench-upload-'+(++window.N)+'.bin'));
+      const f=w.document.getElementById('globalFileInput');f.files=t.files;f.dispatchEvent(new w.Event('change'))})()`);
+    else if (m.type === 'upload') await v.eval(`(()=>{const w=W(),b=new Uint8Array(${sc.upload});for(let i=0;i<b.length;i+=65536)crypto.getRandomValues(b.subarray(i,i+65536));
       window.UP=[];const t0=Date.now();w.addEventListener('message',e=>{if(e.data?.type==='fileUpload'&&(e.data.payload.status!=='progress'||e.data.payload.progress===100))window.UP.push([Date.now()-t0,e.data.payload.status,e.data.payload.message])});
       const t=new w.DataTransfer();t.items.add(new w.File([b],'bench-upload.bin'));const f=w.document.getElementById('globalFileInput');f.files=t.files;f.dispatchEvent(new w.Event('change'));
       return crypto.subtle?.digest('SHA-256',b).then(h=>{window.UPHASH=[...new Uint8Array(h)].map(x=>x.toString(16).padStart(2,'0')).join('')})})()`);
