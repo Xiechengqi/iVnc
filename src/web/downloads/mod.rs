@@ -147,9 +147,50 @@ impl Transfer {
 }
 
 enum Source {
-    Disk(Arc<File>, String),
+    Disk(Disk),
     Relay(reqwest::Response),
 }
+
+struct Disk {
+    file: Arc<File>,
+    etag: String,
+    spare: Spare,
+}
+
+impl Disk {
+    fn new(file: File, etag: String) -> Self {
+        Self {
+            file: Arc::new(file),
+            etag,
+            spare: Spare::default(),
+        }
+    }
+}
+
+type Spare = Arc<Mutex<Vec<Vec<u8>>>>;
+
+// Blocks come back once they are sent. Allocating each on another thread of
+// the pool left tens of MB in the allocator.
+struct Block {
+    data: Vec<u8>,
+    spare: Spare,
+}
+
+impl AsRef<[u8]> for Block {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+impl Drop for Block {
+    fn drop(&mut self) {
+        self.spare
+            .lock()
+            .unwrap()
+            .push(std::mem::take(&mut self.data));
+    }
+}
+
 struct Stream {
     transfer: Transfer,
     source: Source,
@@ -161,18 +202,21 @@ struct Stream {
 impl Stream {
     async fn read(&mut self) -> io::Result<Bytes> {
         match &mut self.source {
-            Source::Disk(file, etag) => {
-                let file = file.clone();
-                let expected = etag.clone();
+            Source::Disk(disk) => {
+                let file = disk.file.clone();
+                let expected = disk.etag.clone();
+                let spare = disk.spare.clone();
                 let count = self.remaining.min(128 * 1024) as usize;
                 let offset = self.offset;
                 tokio::task::spawn_blocking(move || {
-                    let mut buf = vec![0; count];
-                    file.read_exact_at(&mut buf, offset)?;
+                    let data = spare.lock().unwrap().pop().unwrap_or_default();
+                    let mut block = Block { data, spare };
+                    block.data.resize(count, 0);
+                    file.read_exact_at(&mut block.data, offset)?;
                     if files::etag(&file.metadata()?) != expected {
                         return Err(io::ErrorKind::InvalidData.into());
                     }
-                    Ok(Bytes::from(buf))
+                    Ok(Bytes::from_owner(block))
                 })
                 .await?
             }
@@ -244,7 +288,7 @@ pub async fn file(
         },
         &headers,
     );
-    Ok(transfer.response(&name, method, selected, Source::Disk(Arc::new(file), etag)))
+    Ok(transfer.response(&name, method, selected, Source::Disk(Disk::new(file, etag))))
 }
 
 pub struct Relay {
@@ -568,13 +612,19 @@ mod tests {
                 Transfer::start(None, connection.clone(), std::future::pending()).unwrap();
             let stream = Stream {
                 transfer,
-                source: Source::Disk(Arc::new(input), tag),
+                source: Source::Disk(Disk::new(input, tag)),
                 offset: size - 256 * 1024,
                 remaining: 256 * 1024,
                 pending: Bytes::new(),
             };
             let (first, stream) = stream.next().await.unwrap().unwrap();
             assert_eq!(first.len(), 128 * 1024);
+            let Source::Disk(disk) = &stream.source else {
+                unreachable!()
+            };
+            assert!(disk.spare.lock().unwrap().is_empty());
+            drop(first);
+            assert_eq!(disk.spare.lock().unwrap().len(), 1);
             if shrink {
                 file.set_len(1).unwrap();
             } else {
