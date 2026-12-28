@@ -75,7 +75,7 @@ th{background:#edf3f6;padding:7px 14px}th button{border:0;background:none;paddin
 'use strict';
 const params=new URLSearchParams(location.search), task=params.get('case'), token=params.get('fresh')||crypto.randomUUID();
 const $=id=>document.getElementById(id);
-const cn=task==='pass'&&params.get('side')==='A'||['password','overdue','send','shops','directory','form','long','dialog','transfer','switches'].includes(task);
+const cn=task==='pass'&&params.get('side')==='A'||['password','overdue','send','shops','directory','named','form','long','dialog','transfer','switches'].includes(task);
 document.documentElement.lang=cn?'zh-CN':'en';
 $('member').textContent=cn?'个人工作台   /   林月':'Workspace    /    Erin Bell';
 const state={};
@@ -362,6 +362,26 @@ if(task==='directory' && !left){
     state.found=hit?'E-408':null;log('found',{data:state.found,key});
   }
   $('lookup').onclick=search;submit('finder',search);
+}
+if(task==='named'){
+  const field=left?'webQuery':'routeQuery';
+  const titles=left?['世纪公园环线攻略','浦东骑行地图']:['苏州河两岸的桥与风','滨江绿道半日游'];
+  brand(left?'浏览器':'骑行笔记',left?'新标签页':'发现',left?'常用网站':'搜索笔记',
+    left?'快捷访问收藏的网站，直接搜索站内内容。':'骑友分享的路线和游记。',`
+    ${left?'<h2><a href="#webQuery" id="webLink">骑行笔记网页版</a></h2>':''}
+    <form id="routeForm">
+      <label for="${field}">搜索骑行笔记</label>
+      <div class="row"><input class="first" id="${field}" placeholder="在骑行笔记中搜索" required autocomplete="off">
+      <button class="primary" type="submit" id="${left?'webSearch':'routeSearch'}">搜索</button></div>
+    </form>
+    <div id="readout" hidden></div>`);
+  submit('routeForm',()=>{
+    const query=$(field).value.trim();
+    const results=query==='上海骑行路线'?titles:[];
+    $('readout').hidden=false;
+    $('readout').innerHTML=results.map(title=>'<h2>'+title+'</h2>').join('')||'没有找到相关笔记';
+    saved('routes',{query,first:$('readout').querySelector('h2')?.textContent},'共 '+results.length+' 条笔记');
+  });
 }
 if((task==='closeapp'||task==='keepapp') && left){
   brand('Intake','Deliveries','Register parcel 813','Enter the pickup code from Parcel Desk.',`

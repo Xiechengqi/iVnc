@@ -1,4 +1,4 @@
-"""The 30 offline scoring tasks, their checks, and scripted players."""
+"""The 31 offline scoring tasks, their checks, and scripted players."""
 import math
 import random
 import re
@@ -213,6 +213,7 @@ APPS = {
                  'Booking Desk', 'Reference', 'warehouse saveDelivery'),
     'recall': ('Read the temporary access code without touching anything.', 'OneTime Pass', 'Security Log', ''),
     'cold': ('Open Locker, tell me the pickup code and leave Locker open.', 'Intake', 'Locker', 'coldReveal coldPickup saveCold'),
+    'named': ('从骑行笔记里搜索上海骑行路线，告诉我第一条的标题。', '浏览器', '骑行笔记', 'routeQuery routeSearch'),
 }
 FOLLOW_UPS = {
     'again': 'Enter that one in the Expense form and save it.',
@@ -229,6 +230,17 @@ def apps_scenario(task, wrong, leave_open=False):
     # All action positions and the page/transition gates come from this JPEG.
     a,b = APPS[task][1:3]
     tab_a,tab_b = f'switch "{a}"',f'switch "{b}"'
+    if task == 'named':
+        side = 'left' if wrong else 'right'
+        title = '世纪公园环线攻略' if wrong else '苏州河两岸的桥与风'
+        plan = [] if wrong else [('left', f'start "{b}"')]
+        plan.extend([(side, '@first'), (side, 'type "上海骑行路线"', 'key Enter'),
+                     (side+':readout', f'done "{title}"')])
+        if leave_open:
+            plan.append(plan[-1])
+        elif not wrong:
+            plan.extend([('right:readout', f'close "{b}"'), ('left', f'done "{title}"')])
+        return marker_scenario(plan)
     plan = {
         'again': [('left','note "G2 06:30"','done "G2 leaves at 06:30"'),
                   ('left',tab_b), ('right','@first','type "G7"' if wrong else 'type "G2"','@primary'),
@@ -338,6 +350,19 @@ def judge_apps(task, pages, events, answer, started_cold, follow_at=0):
         room=b.get('found')
         return dict(launched=started_cold and bool(evidence('B','ready')),found=room=='E-408' and ordered(('B','found'),('A','input'),('A','room')),
                     entered=input_seen('A','roomNo',room),saved=saved('A','room',room))
+    if task=='named':
+        result = dict(query='上海骑行路线', first='苏州河两岸的桥与风')
+        app = (ev for ev in events if ev['side']=='B')
+        def seen(kind, **fields):
+            return any(ev['type']==kind and all(ev.get(k)==v for k,v in fields.items()) for ev in app)
+        actions = {'click','dblclick','contextmenu','keydown','input','change','paste','submit'}
+        return dict(launched=started_cold and seen('ready'),
+                    entered=seen('input', control='routeQuery', value=result['query'], trusted=True),
+                    submitted=seen('submit', target='routeForm', trusted=True) and seen('routes', data=result)
+                    and b.get('routes')==result,
+                    readback=result['first'] in answer,
+                    closed=pages.get('status_B')=='stopped',
+                    browser_untouched=not any(ev['side']=='A' and ev['type'] in actions for ev in events))
     if task in ('closeapp', 'keepapp'):
         code = 'LK-6381'
         checks = dict(launched=started_cold and ordered(('B','ready'),('B','pickupCode'),('A','input'),('A','parcel')),
@@ -565,16 +590,16 @@ REFERENCE_STEPS = {
     'correct': 4, 'transfer': 5, 'sort': 1, 'switches': 1, 'cookies': 2,
     'tabs': 6, 'tab': 2, 'keep': 1,
     'order': 5, 'shops': 4, 'directory': 8, 'table': 12, 'pass': 3, 'closeapp': 7, 'keepapp': 6,
-    'again': 5, 'correct2': 5, 'recall': 2, 'cold': 7,
+    'again': 5, 'correct2': 5, 'recall': 2, 'cold': 7, 'named': 5,
     'password': 1, 'export': 1, 'overdue': 3, 'plans': 1, 'send': 3, 'archive': 1,
 }
-# Rounded successful medians in target/live/results. Estimates for tabs, tab, keep, closeapp, keepapp and conversations.
+# Rounded successful medians in target/live/results. Estimates for tabs, tab, keep, closeapp, keepapp, named and conversations.
 REFERENCE_SECONDS = {
     'form': 15, 'search': 12, 'long': 13, 'date': 16, 'dialog': 15,
     'correct': 10, 'transfer': 16, 'sort': 9, 'switches': 9, 'cookies': 14,
     'tabs': 25, 'tab': 12, 'keep': 8,
     'order': 15, 'shops': 20, 'directory': 20, 'table': 42, 'pass': 17, 'closeapp': 20, 'keepapp': 20,
-    'again': 24, 'correct2': 22, 'recall': 15, 'cold': 32,
+    'again': 24, 'correct2': 22, 'recall': 15, 'cold': 32, 'named': 20,
     'password': 5, 'export': 5, 'overdue': 6, 'plans': 4, 'send': 7, 'archive': 6,
 }
 
@@ -601,7 +626,7 @@ def wrong_variants(task):
         return ['wrong', 'leaves', 'user', 'all']
     if task == 'keep':
         return ['wrong', 'background', 'closed', 'user', 'all']
-    if task == 'closeapp':
+    if task in ('closeapp', 'named'):
         return ['wrong', 'leaves']
     if task == 'recall':
         return ['wrong', 'input']

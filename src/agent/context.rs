@@ -17,7 +17,8 @@ pub(super) const FORMAT_REMINDER: &str = "Never use tool calls. Write each comma
 const APP_COMMANDS: &str = "apps lists local apps and ends the batch\n\
     switch \"name or id\" changes apps and ends the batch\n\
     start \"name or id\" launches or switches to an app and ends the batch\n\
-    close \"name or id\" stops an app you launched and ends the batch. Switch away first. Never close the app where the task began.\n";
+    close \"name or id\" stops an app you launched and ends the batch. Never close the app where the task began.\n\
+    If the request says to do something in an app or service that is a local app, use that app, not its website. A word that only describes the task or a control on the screen does not name an app.\n";
 
 // Some vision services treat a text-only request as an image generation request.
 static BLANK_JPEG: LazyLock<Arc<[u8]>> = LazyLock::new(|| {

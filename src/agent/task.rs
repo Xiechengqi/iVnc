@@ -258,6 +258,7 @@ struct DoneCheck {
     input_since_check: bool,
     answer: Option<String>,
     closed_window: bool,
+    changed_app: bool,
     first_windows: BTreeMap<String, (Option<String>, usize)>,
     windows_changed: bool,
 }
@@ -295,11 +296,12 @@ impl DoneCheck {
         }
         self.used = true;
         self.input_since_check = false;
+        self.changed_app = false;
         self.answer = answer;
     }
 
     fn answer_notice(&self) -> Option<String> {
-        if !self.closed_window {
+        if !self.closed_window && !self.changed_app {
             return None;
         }
         let answer: String = self.answer.as_ref()?.chars().take(600).collect();
@@ -437,6 +439,12 @@ pub struct Retarget {
 }
 
 #[derive(Clone, Debug)]
+pub struct CloseApp {
+    pub(super) id: String,
+    pub(super) generation: String,
+}
+
+#[derive(Clone, Debug)]
 pub struct FetchSuccess {
     pub picture: Picture,
     pub zoom: Option<Picture>,
@@ -462,6 +470,11 @@ pub enum Input {
     AppStarted {
         id: String,
         generation: String,
+    },
+    ReturningForClose {
+        epoch: u64,
+        replacement: Retarget,
+        app: CloseApp,
     },
     Closed {
         epoch: u64,
@@ -758,6 +771,7 @@ struct Round {
     records: Vec<CommandRecord>,
     active: Option<ActiveCommand>,
     app: Option<CommandRecord>,
+    close_after_switch: Option<CloseApp>,
     watch: Option<WatchState>,
     wait: Option<WaitState>,
     ignore_rest: bool,
@@ -1325,6 +1339,20 @@ impl TaskMachine {
             Input::AppStarted { id, generation } => {
                 self.cleanup.started.insert(id, generation);
                 self.save = true;
+            }
+            Input::ReturningForClose {
+                epoch,
+                replacement,
+                app,
+            } => {
+                if matches!(self.pending_app(epoch, now), Some(Command::Close { .. })) {
+                    // Keep the original command and deadline until the stop finishes.
+                    self.round.as_mut().unwrap().close_after_switch = Some(app);
+                    self.run_epoch += 1;
+                    self.replace_target(replacement, now, effects);
+                    self.save = true;
+                    self.touch();
+                }
             }
             Input::Closed { epoch, result } => {
                 if matches!(self.pending_app(epoch, now), Some(Command::Close { .. })) {
@@ -1921,6 +1949,7 @@ impl TaskMachine {
             records: Vec::new(),
             active: None,
             app: None,
+            close_after_switch: None,
             watch: None,
             wait: None,
             ignore_rest: false,
@@ -2900,7 +2929,16 @@ impl TaskMachine {
 
     fn pending_app(&self, epoch: u64, now: Instant) -> Option<&Command> {
         let app = self.round.as_ref()?.app.as_ref()?;
-        (epoch == self.run_epoch && now < app.started_at + APP_TIMEOUT).then_some(&app.command)
+        (epoch == self.run_epoch
+            && now < app.started_at + APP_TIMEOUT
+            && self.limit_running_elapsed(now) < self.settings.running_limit)
+            .then_some(&app.command)
+    }
+
+    pub(super) fn close_after_switch(&self, now: Instant) -> Option<(u64, CloseApp)> {
+        self.pending_app(self.run_epoch, now)?;
+        let app = self.round.as_ref()?.close_after_switch.clone()?;
+        Some((self.run_epoch, app))
     }
 
     fn app_result(
@@ -2918,7 +2956,7 @@ impl TaskMachine {
         };
         self.run_epoch += 1;
         let command = app.command.clone();
-        if result.is_ok() && replacement.is_none() {
+        if matches!(command, Command::Close { .. }) || (result.is_ok() && replacement.is_none()) {
             self.switches = 0;
         } else if round.valid_commands == 1 && !matches!(command, Command::Apps) {
             self.switches += 1;
@@ -2928,43 +2966,12 @@ impl TaskMachine {
         app.result_at = now;
         round.records.push(app);
         self.timing.first_command_result.get_or_insert(now);
-        let switched = replacement.is_some();
-        if let Some(replacement) = replacement {
-            self.idle_rounds = None;
-            self.clear_marks(effects);
+        let switched = replacement.is_some() || round.close_after_switch.is_some();
+        if switched {
             self.close_interrupted_round(now, effects);
-            self.release_lease(effects);
-            effects.push(Effect::ReplacePort {
-                epoch: self.run_epoch,
-            });
-            let reminder = if self.target == replacement.target {
-                "Ignore pictures from the previous session."
-            } else {
-                "Previous pictures belonged to another application."
-            };
-            self.target = replacement.target;
-            let mut notice = format!("Now operating {}. {reminder}", self.target.label());
-            if self.switches > 1 {
-                notice.push(' ');
-                notice.push_str(SWITCHING_NOTICE);
-            }
-            self.target_notice = Some(notice);
-            self.window_deadline = replacement.wait_for_window.then_some(now + WINDOW_TIMEOUT);
-            self.missing = false;
-            self.detail = None;
-            self.released_leases.clear();
-            self.lease_losses = 0;
-            self.latest_frame = 0;
-            self.latest_focus = None;
-            self.latest_windows = 0;
-            self.latest_blank = false;
-            self.latest_changed_since_fetch = None;
-            self.last_change_at = None;
-            self.last_non_small_change_at = None;
-            self.last_change_share = 0.0;
-            self.repetition = Repetition::default();
-            self.no_valid_rounds = 0;
-            self.engine_failures = 0;
+        }
+        if let Some(replacement) = replacement {
+            self.replace_target(replacement, now, effects);
         }
         self.note_command_step(&command, &outcome, now, effects);
         if self.switches >= BACK_AND_FORTH_LIMIT {
@@ -2978,6 +2985,44 @@ impl TaskMachine {
             let seed = self.fresh_seed(Vec::new());
             self.begin_seed(seed, now, effects);
         }
+    }
+
+    fn replace_target(&mut self, replacement: Retarget, now: Instant, effects: &mut Vec<Effect>) {
+        self.idle_rounds = None;
+        self.clear_marks(effects);
+        self.release_lease(effects);
+        effects.push(Effect::ReplacePort {
+            epoch: self.run_epoch,
+        });
+        let reminder = if self.target == replacement.target {
+            "Ignore pictures from the previous session."
+        } else {
+            self.done_check.changed_app |= self.done_check.answer.is_some();
+            "Previous pictures belonged to another application."
+        };
+        self.target = replacement.target;
+        let mut notice = format!("Now operating {}. {reminder}", self.target.label());
+        if self.switches > 1 {
+            notice.push(' ');
+            notice.push_str(SWITCHING_NOTICE);
+        }
+        self.target_notice = Some(notice);
+        self.window_deadline = replacement.wait_for_window.then_some(now + WINDOW_TIMEOUT);
+        self.missing = false;
+        self.detail = None;
+        self.released_leases.clear();
+        self.lease_losses = 0;
+        self.latest_frame = 0;
+        self.latest_focus = None;
+        self.latest_windows = 0;
+        self.latest_blank = false;
+        self.latest_changed_since_fetch = None;
+        self.last_change_at = None;
+        self.last_non_small_change_at = None;
+        self.last_change_share = 0.0;
+        self.repetition = Repetition::default();
+        self.no_valid_rounds = 0;
+        self.engine_failures = 0;
     }
 
     fn annotate(&mut self, drawing: Drawing, effects: &mut Vec<Effect>) {
@@ -4532,6 +4577,20 @@ mod tests {
         }
     }
 
+    fn returning_for_close(epoch: u64) -> Input {
+        Input::ReturningForClose {
+            epoch,
+            replacement: Retarget {
+                target: target("Mail"),
+                wait_for_window: false,
+            },
+            app: CloseApp {
+                id: "editor".into(),
+                generation: "started".into(),
+            },
+        }
+    }
+
     fn request(effects: &[Effect]) -> &super::super::engine::TurnRequest {
         effects
             .iter()
@@ -4846,6 +4905,11 @@ mod tests {
         let instructions = &request(&first).instructions;
         assert!(instructions.contains("apps lists"));
         assert!(instructions.contains("close \"name or id\""));
+        assert!(instructions.contains("use that app, not its website."));
+        assert!(instructions.contains(
+            "A word that only describes the task or a control on the screen does not name an app."
+        ));
+        assert!(!instructions.contains("Switch away"));
         assert!(!instructions.contains("Mail"));
         let effects = h.text(1, "click 100 200\napps\nstart Editor\nnote \"later\"\n");
         assert_eq!(act_commands(&effects), [1]);
@@ -4935,6 +4999,7 @@ mod tests {
         assert_eq!(request(&first).instructions, request(&next).instructions);
         let text = request_text(&next);
         assert!(text.contains("Now operating \"Editor\"") && text.contains("Previous pictures"));
+        assert!(!text.contains("Your answer"));
         assert!(text.contains("order 42") && text.contains("key a -> ok"));
         assert!(!text.contains("too early") && !text.contains("Local apps"));
         assert_eq!(h.machine.latest_frame, 1);
@@ -4996,7 +5061,7 @@ mod tests {
 
     #[test]
     fn app_waits_obey_controls_and_limits_and_discard_late_answers() {
-        for command in ["apps\n", "start Editor\n"] {
+        for command in ["apps\n", "start Editor\n", "close Editor\n"] {
             for (input, reason) in [
                 (Input::Pause, Some(PauseReason::User)),
                 (Input::Stop, None),
@@ -5032,6 +5097,7 @@ mod tests {
                     }
                 );
                 assert_eq!(h.machine.steps[0].result, StepResult::Interrupted);
+                assert!(h.input(returning_for_close(epoch)).is_empty());
                 assert!(h.input(connected(epoch, "Editor", true)).is_empty());
                 assert!(h
                     .input(Input::Listed {
@@ -5051,6 +5117,7 @@ mod tests {
             assert!(matches!(effects[0], Effect::Fetch { .. }));
             assert!(request_text(&h.start_round(2, 2)).contains("new plan"));
             h.text(2, command);
+            assert!(h.input(returning_for_close(epoch)).is_empty());
             assert!(h.input(connected(epoch, "Editor", true)).is_empty());
             assert!(h
                 .input(Input::Listed {
@@ -5060,6 +5127,46 @@ mod tests {
                 .is_empty());
             assert!(h.machine.waiting_for_app());
             assert_eq!(h.machine.lease, Some(LEASE));
+        }
+    }
+
+    #[test]
+    fn closing_the_current_app_keeps_one_deadline_across_the_return() {
+        for connected_in_time in [false, true] {
+            let mut h = Harness::apps();
+            h.start_task();
+            h.text(1, "start Editor\n");
+            h.input(connected(h.machine.run_epoch, "Editor", true));
+            h.start_round(2, 1);
+            h.text(2, "draw circle 20 30 5\nclose Editor\n");
+            let epoch = h.machine.run_epoch;
+            h.now += APP_TIMEOUT - Duration::from_millis(1);
+            if connected_in_time {
+                let effects = h.input(returning_for_close(epoch));
+                assert!(effects
+                    .iter()
+                    .any(|effect| matches!(effect, Effect::Annotate(mark)
+                    if mark.target == target("Editor") && mark.drawing.shape == Shape::Clear)));
+                assert!(h.machine.close_after_switch(h.now).is_some());
+            }
+            h.now += Duration::from_millis(1);
+            assert!(h.machine.close_after_switch(h.now).is_none());
+            let result_epoch = h.machine.run_epoch;
+            h.input(returning_for_close(epoch));
+            assert!(h
+                .input(Input::Closed {
+                    epoch: result_epoch,
+                    result: Ok("editor".into())
+                })
+                .is_empty());
+            assert_eq!(
+                h.machine.target,
+                target(if connected_in_time { "Mail" } else { "Editor" })
+            );
+            let text = request_text(&h.start_round(3, 2));
+            assert!(text.contains("rejected: timed out"));
+            assert_eq!(text.contains("Now operating"), connected_in_time);
+            assert!(!text.contains(SWITCHING_NOTICE));
         }
     }
 
@@ -5711,7 +5818,13 @@ mod tests {
         h.tick(400);
         let mut old = serde_json::to_value(saved(&h.start_round(2, 2)).unwrap()).unwrap();
         let continuation = old["continuation"].as_object_mut().unwrap();
-        for key in ["rechecks", "input_since_check", "answer", "closed_window"] {
+        for key in [
+            "rechecks",
+            "input_since_check",
+            "answer",
+            "closed_window",
+            "changed_app",
+        ] {
             continuation.remove(key);
         }
         continuation.insert("done_check_used".into(), true.into());
@@ -5725,6 +5838,41 @@ mod tests {
         h.round_with_scene(3, 3, other);
         h.text(3, "done\n");
         assert_eq!(h.machine.state, TaskState::Done);
+    }
+
+    #[test]
+    fn changing_apps_during_cleanup_keeps_reminding_until_new_user_text_even_after_restart() {
+        for command in ["switch Editor\n", "start Editor\n"] {
+            let mut h = Harness::apps();
+            h.start_task();
+            h.text(1, "key enter\ndone \"30 minutes\"\n");
+            h.result(1, ActionResult::Ok);
+            h.tick(400);
+            let notice = r#"Your answer "30 minutes" is kept for the user"#;
+            assert!(!request_text(&h.start_round(2, 2)).contains(notice));
+            h.text(2, command);
+            h.input(connected(h.machine.run_epoch, "Editor", false));
+            assert!(request_text(&h.start_round(3, 1)).contains(notice));
+            h.text(3, "look\n");
+            let effects = h.start_round(4, 2);
+            assert!(request_text(&effects).contains(notice));
+
+            let data = serde_json::to_vec(&h.machine.record(h.now)).unwrap();
+            let mut record: TaskRecord = serde_json::from_slice(&data).unwrap();
+            record.view.target = h.machine.target.clone();
+            record.restart();
+            h.machine =
+                TaskMachine::restore(record, TaskSettings::default(), true, h.now, 0).unwrap();
+            h.input(Input::Resume);
+            assert!(request_text(&h.start_round(5, 3)).contains(notice));
+            h.input(Input::Say {
+                text: "Use the new timetable".into(),
+            });
+            let text = request_text(&h.start_round(6, 4));
+            assert!(text.contains("Use the new timetable") && !text.contains(notice));
+            h.text(6, "done\n");
+            assert_eq!(h.machine.summary.as_deref(), Some("Task completed"));
+        }
     }
 
     #[test]

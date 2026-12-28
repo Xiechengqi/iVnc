@@ -27,17 +27,19 @@ python3 scripts/ai_scoring/run.py \
 - 两版都未通过的题会让运行停止，需检查题目或打分程序。任一版本检查时遇到服务或打分程序故障也会停止。其余情况继续真实模型试验。
 - 单独用 `--check` 或未指定 `--old` 时，检查未通过就停止，原因可能在题目，也可能在被测版本。
 
-现有 30 道题。可以用 `--set page,apps,show` 选任务组、`--only a,b` 选指定的题、`--max-requests N` 改请求上限。
+现有 31 道题。可以用 `--set page,apps,show` 选任务组、`--only a,b` 选指定的题、`--max-requests N` 改请求上限。
 
 | 任务组 | 题数 | 题目 |
 | --- | --- | --- |
 | 页面操作 `page` | 13 | `form`、`search`、`long`、`date`、`dialog`、`correct`、`transfer`、`sort`、`switches`、`cookies`、`tabs`、`tab`、`keep` |
-| 跨应用操作 `apps` | 11 | `order`、`shops`、`directory`、`table`、`pass`、`closeapp`、`keepapp`、`again`、`correct2`、`recall`、`cold` |
+| 跨应用操作 `apps` | 12 | `order`、`shops`、`directory`、`table`、`pass`、`closeapp`、`keepapp`、`again`、`correct2`、`recall`、`cold`、`named` |
 | 画面标注 `show` | 6 | `password`、`export`、`overdue`、`plans`、`send`、`archive` |
 
 `again`、`correct2`、`recall`、`cold` 是一段对话中的两次请求，只判断最后一次的结果，但前一次失败也算失败。
 
-这四道题和清理任务 `tabs`、`tab`、`keep`、`closeapp`、`keepapp` 的参考用时均为估计值。
+`named` 要在本机“骑行笔记”里搜索并答出第一条标题。浏览器里有同名网站，全程不能在浏览器中点击或输入（`browser_untouched`）。标准解法给出答案后，在“骑行笔记”里执行 `close "骑行笔记"`，自动切回浏览器，再用保留的答案结束任务。应用必须已停止（`closed`）。参考值为 5 步、20 秒。
+
+上述四道对话题和清理任务 `tabs`、`tab`、`keep`、`closeapp`、`keepapp`、`named` 的参考用时均为估计值。
 
 结果在 `--out` 指定的目录：`run.json` 是总清单，`trials/<版本>/<任务>/<重复次数>/` 里有 `result.json`、请求证据、屏幕图片和消息记录，`probe/<版本>/probe.ndjson` 是产品自己的模型测试输出。密钥和服务地址不得写入这些文件。
 

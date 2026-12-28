@@ -5,8 +5,8 @@ use super::{
     run::{spawn_machine, CursorUpdate, TaskHandle},
     store::AgentStore,
     task::{
-        Annotation, AppCleanup, Input, RemainingApp, Retarget, Target, TaskMachine, TaskRecord,
-        TaskSettings, TaskState, TaskView,
+        Annotation, AppCleanup, CloseApp, Input, RemainingApp, Retarget, Target, TaskMachine,
+        TaskRecord, TaskSettings, TaskState, TaskView,
     },
 };
 use crate::apps::{
@@ -149,6 +149,11 @@ async fn app_title(apps: Arc<dyn Applications>, app: &ManagedApp) -> Option<Stri
 }
 
 type TargetEntries = Vec<(ManagedApp, AppStatus, bool)>;
+
+pub(super) enum CloseOutcome {
+    Stopped(String),
+    Return(CloseApp, Retarget, AgentPort, AgentEvents),
+}
 
 fn is_current(app: &ManagedApp, current: &Target) -> bool {
     matches!(current, Target::App { id, .. } if id == &app.id)
@@ -335,25 +340,72 @@ impl Targets {
         current: &Target,
         cleanup: &AppCleanup,
         name: &str,
-    ) -> Result<String, String> {
+    ) -> Result<CloseOutcome, String> {
+        const SWITCH_FIRST: &str = "Cannot close the current application. Use switch first.";
         let apps = self
             .apps
             .as_ref()
             .ok_or("Application management is unavailable")?;
         let (app, _) = self.resolve(name)?;
-        if matches!(&cleanup.original, Target::App { id, .. } if id == &app.id) {
+        if is_current(&app, &cleanup.original) {
             return Err("Cannot close the application where the user started this task.".into());
-        }
-        if matches!(current, Target::App { id, .. } if id == &app.id) {
-            return Err("Cannot close the current application. Use switch first.".into());
         }
         let generation = cleanup
             .started
             .get(&app.id)
             .or_else(|| cleanup.inherited.get(&app.id))
             .ok_or("This task or conversation did not start that application")?;
-        Arc::clone(apps)
-            .stop(app.id.clone(), generation.clone())
+        let close = CloseApp {
+            id: app.id.clone(),
+            generation: generation.clone(),
+        };
+        if !is_current(&app, current) {
+            return self.stop(close).await.map(CloseOutcome::Stopped);
+        }
+
+        // Connecting can take time. Check both before connecting and before moving.
+        // The worker also verifies the generation under the stop lock.
+        let check_generation = || {
+            (apps.generation(&app.id).as_ref() == Some(generation))
+                .then_some(())
+                .ok_or("Cannot close this application. It was stopped or restarted.")
+        };
+        check_generation()?;
+        let (replacement, port, events) = match &cleanup.original {
+            Target::App { id, .. } => self
+                .retarget(current, true, id, false, |_, _| unreachable!())
+                .await
+                .ok()
+                .flatten()
+                .filter(|(r, ..)| matches!(&r.target, Target::App { id: found, .. } if found == id))
+                .ok_or(SWITCH_FIRST)?,
+            Target::Desktop => {
+                let (port, events) = (self.connector)(&Target::Desktop)()
+                    .await
+                    .map_err(|_| SWITCH_FIRST)?;
+                (
+                    Retarget {
+                        target: Target::Desktop,
+                        wait_for_window: false,
+                    },
+                    port,
+                    events,
+                )
+            }
+            Target::None => return Err(SWITCH_FIRST.into()),
+        };
+        check_generation()?;
+        if self.unavailable(&replacement.target).is_some() {
+            return Err(SWITCH_FIRST.into());
+        }
+        Ok(CloseOutcome::Return(close, replacement, port, events))
+    }
+
+    pub async fn stop(&self, app: CloseApp) -> Result<String, String> {
+        self.apps
+            .clone()
+            .ok_or("Application management is unavailable")?
+            .stop(app.id.clone(), app.generation)
             .await?;
         Ok(app.id)
     }
@@ -1552,16 +1604,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn close_after_recovery_protects_original_and_current_apps_and_keeps_the_port() {
+    async fn close_after_recovery_protects_the_original_and_returns_to_it_with_the_answer() {
         let (base, mut requests, server) = mock_server(|_, index| {
             let reply = match index {
                 1 => "start Editor\n",
                 2 => "ask \"Continue?\"\n",
                 3 => "close mail\n",
-                4 => "close Editor\n",
-                5 => "switch Mail\n",
-                6 => "close \"edit\"\ndone \"too early\"\n",
-                _ => "done \"finished\"\n",
+                4 => "done \"finished\"\n",
+                5 => "close \"edit\"\ndone \"too early\"\n",
+                _ => "done\n",
             };
             vec![chat_response(reply, 1, 1)]
         })
@@ -1593,15 +1644,31 @@ mod tests {
             .filter(|step| step.kind == "close")
             .collect();
         use super::super::task::StepResult;
-        assert_eq!(closes.len(), 3);
+        assert_eq!(closes.len(), 2);
         assert!(matches!(&closes[0].result, StepResult::Rejected(e) if e.contains("user started")));
-        assert!(matches!(&closes[1].result, StepResult::Rejected(e) if e.contains("switch first")));
-        assert_eq!(closes[2].result, StepResult::Ok);
+        assert_eq!(closes[1].result, StepResult::Ok);
         assert_eq!(done.summary.as_deref(), Some("finished"));
         assert_eq!(done.target.json()["app"], "mail");
-        assert_eq!(requests.len(), 7);
-        while let Ok(request) = requests.try_recv() {
-            assert!(request.json().to_string().contains("image_url"));
+        assert_eq!(service.snapshot().target.unwrap()["app"], "mail");
+        assert_eq!(factory.connect_count(), 4);
+        assert_eq!(requests.len(), 6);
+        for turn in 1..=6 {
+            let request = requests.try_recv().unwrap().json();
+            let content = &request["messages"].as_array().unwrap().last().unwrap()["content"];
+            assert!(content.to_string().contains("image_url"));
+            let text = content[0]["text"].as_str().unwrap();
+            assert_eq!(
+                text.contains("Before the user gets this answer, clean up."),
+                turn == 5
+            );
+            assert_eq!(
+                text.contains(r#"Your answer "finished" is kept for the user"#),
+                turn == 6
+            );
+            if turn == 6 {
+                assert!(text.contains(r#"Now operating "Mail" (mail)"#));
+                assert!(!text.contains("You switched again"));
+            }
         }
         assert_eq!(apps.runtime("mail").0, AppStatus::Running);
         assert_eq!(apps.runtime("edit").0, AppStatus::Stopped);
@@ -1683,6 +1750,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn close_current_requires_ownership_and_a_reachable_original() {
+        let apps = FakeApps::new();
+        apps.add("edit", "Editor", AppStatus::Running);
+        apps.add("mail", "Mail", AppStatus::Running);
+        let current = Target::App {
+            id: "edit".into(),
+            name: "Editor".into(),
+        };
+        let mut cleanup = AppCleanup {
+            original: current.clone(),
+            started: Default::default(),
+            inherited: Default::default(),
+        };
+        let mut targets = Targets {
+            apps: Some(apps.clone()),
+            connector: Arc::new(|_| panic!("must reject before connecting")),
+        };
+        let generation = apps.generation("edit").unwrap();
+        cleanup.started.insert("edit".into(), generation.clone());
+        let rejected = async |targets: &Targets, cleanup: &AppCleanup, reason: &str| {
+            let result = targets.close(&current, cleanup, "Editor").await;
+            assert!(result.is_err_and(|error| error.contains(reason)));
+            assert_eq!(apps.generation("edit").as_ref(), Some(&generation));
+        };
+        rejected(&targets, &cleanup, "user started").await;
+        cleanup.original = Target::App {
+            id: "mail".into(),
+            name: "Mail".into(),
+        };
+        cleanup.started.clear();
+        rejected(&targets, &cleanup, "did not start").await;
+        cleanup.inherited.insert("edit".into(), "old".into());
+        rejected(&targets, &cleanup, "stopped or restarted").await;
+        cleanup.inherited.insert("edit".into(), generation.clone());
+        apps.set("mail", AppStatus::Stopped, None);
+        rejected(&targets, &cleanup, "Use switch first.").await;
+        apps.set("mail", AppStatus::Running, Some(true));
+        targets.connector = unused_connector();
+        rejected(&targets, &cleanup, "Use switch first.").await;
+        let connect = factory_connector(&Arc::new(PortFactory::new(ScriptControls::default())));
+        let source = apps.clone();
+        targets.connector = Arc::new(move |target| {
+            source.set("mail", AppStatus::Stopped, None);
+            connect(target)
+        });
+        rejected(&targets, &cleanup, "Use switch first.").await;
+        cleanup.original = Target::None;
+        rejected(&targets, &cleanup, "Use switch first.").await;
+    }
+
+    #[tokio::test]
     async fn close_refuses_unowned_stopped_and_restarted_applications() {
         let apps = FakeApps::new();
         apps.add("edit", "Editor", AppStatus::Running);
@@ -1698,8 +1816,7 @@ mod tests {
         assert!(targets
             .close(&Target::Desktop, &cleanup, "Editor")
             .await
-            .unwrap_err()
-            .contains("did not start"));
+            .is_err_and(|e| e.contains("did not start")));
         cleanup
             .started
             .insert("edit".into(), apps.generation("edit").unwrap());
@@ -1714,8 +1831,7 @@ mod tests {
             assert!(targets
                 .close(&Target::Desktop, &cleanup, "Editor")
                 .await
-                .unwrap_err()
-                .contains("stopped or restarted"));
+                .is_err_and(|e| e.contains("stopped or restarted")));
             assert_eq!(apps.runtime("edit").0, status);
         }
     }
@@ -1736,21 +1852,20 @@ mod tests {
         cleanup
             .inherited
             .insert("edit".into(), apps.generation("edit").unwrap());
-        assert_eq!(
+        assert!(matches!(
             targets
                 .close(&Target::Desktop, &cleanup, "Editor")
                 .await
                 .unwrap(),
-            "edit"
-        );
+            CloseOutcome::Stopped(id) if id == "edit"
+        ));
         assert_eq!(apps.runtime("edit").0, AppStatus::Stopped);
 
         apps.set("edit", AppStatus::Running, Some(true));
         assert!(targets
             .close(&Target::Desktop, &cleanup, "Editor")
             .await
-            .unwrap_err()
-            .contains("stopped or restarted"));
+            .is_err_and(|e| e.contains("stopped or restarted")));
     }
 
     #[tokio::test]

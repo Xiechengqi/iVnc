@@ -255,7 +255,7 @@ class ChildRuntime:
 
     def ensure_pair(self):
         if not self.pair:
-            self.pair = Pair(self.env, {'directory', 'closeapp', 'keepapp', 'cold'})
+            self.pair = Pair(self.env, {'directory', 'closeapp', 'keepapp', 'cold', 'named'})
 
     def prepare(self, msg):
         task = msg['task']
