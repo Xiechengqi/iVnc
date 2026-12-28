@@ -35,6 +35,7 @@ const STRINGS = {
         result_completed: '完成', result_preempted: partial => partial ? '被接管（部分输入）' : '被接管', result_rejected: '被拒绝',
         reject_busy: '应用正忙', reject_timeout: '操作超时', reject_delivery_failed: '输入未能送达', reject_focus_changed: '输入焦点已变化',
         reject_no_focus: '应用中没有输入焦点', reject_lease_ended: '控制权已结束', reject_invalid_button: '按键无效',
+        reject_picture_button: '要点的按钮只在图片里，无法点击',
         time_picture: '图片', time_request: '请求', time_headers: '响应头', time_first_text: '首个文字', time_first_command: '首条命令', time_command_result: '首个结果', time_next_change: '下次变化',
     },
     en: {
@@ -71,6 +72,7 @@ const STRINGS = {
         result_completed: 'completed', result_preempted: partial => partial ? 'preempted after partial input' : 'preempted', result_rejected: 'rejected',
         reject_busy: 'the application was busy', reject_timeout: 'the action timed out', reject_delivery_failed: 'input delivery failed', reject_focus_changed: 'the input focus changed',
         reject_no_focus: 'no input focus in the application', reject_lease_ended: 'control ended', reject_invalid_button: 'invalid button',
+        reject_picture_button: 'The button is only part of a picture',
         time_picture: 'picture', time_request: 'request', time_headers: 'headers', time_first_text: 'first text', time_first_command: 'first command', time_command_result: 'first result', time_next_change: 'next change',
     },
 };
@@ -125,6 +127,7 @@ function activityText(activity) {
 }
 
 function pauseText(task) {
+    if (task.reason === 'stuck' && task.detail === 'the button is only in a picture') return tr('reject_picture_button');
     const text = tr(`pause_${task.reason}`) || tr('taskPaused');
     return task.reason === 'error' && task.detail ? tr('pair')(text, task.detail) : text;
 }
