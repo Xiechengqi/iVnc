@@ -311,6 +311,11 @@ try {
     await click('#remote-test',true);await waitFor('held probe',()=>con('__held.length===1'));await closeChild();await openAdd();
     await con(`document.querySelector('#f-name').value='New draft';__held.shift()();window.fetch=__realFetch`);await delay(150);
     assert.equal(await con(`document.querySelector('#f-name').value`),'New draft');await closeChild();
+    // A message such as "saved" lies over the buttons for a moment; clicks still reach them.
+    assert(await con(`(()=>{const n=document.querySelector('#toast'),old=n.className,b=document.querySelector('#lang-toggle').getBoundingClientRect();n.className='toast show toast-ok';n.textContent='A message that is wide enough to cover the buttons';
+        const hit=document.elementFromPoint(b.x+b.width/2,b.y+b.height/2);n.className=old;return hit?.id==='lang-toggle'})()`),'message covers the language button');
+    // The first language follows the browser, which may be either one.
+    if(await con(`document.querySelector('#lang-toggle').textContent!=='English'`)){await click('#lang-toggle',true);await waitFor('Chinese labels',()=>con(`document.querySelector('#nav-overview').textContent==='概览'`));}
     await click('#lang-toggle',true);await waitFor('English labels',()=>con(`document.querySelector('#nav-overview').textContent==='Overview'`));
     await openAdd();assert.equal(await con(`document.querySelector('#f-app-type + .console-select').textContent`),'Background App');await closeChild();
     pass('remote probes are scoped to their dialog; translated selectors retain their value and disabled state');

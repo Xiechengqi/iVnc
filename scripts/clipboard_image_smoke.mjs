@@ -156,7 +156,7 @@ try {
         '--no-proxy-server',`--user-data-dir=${path.join(work,'viewer')}`,`--remote-debugging-port=${browserPort}`,'--window-size=1280,800',base],'viewer');
     local=await cdp(browserPort);await workerView();
     assert((await local.evaluate('caps.mime_types')).includes('image/png'));
-    await copied();await waitFor('automatic image write finishes',()=>local.evaluate('!document.querySelector(".clipboard-assist")||document.querySelector(".clipboard-assist").hidden'));
+    await copied();await waitFor('automatic image write finishes',()=>local.evaluate('__ivncClipboard.imageSnapshot()===null'));
     await pasteImage();pass('default settings copy a real Wayland Chrome PNG to a separate local native paste target');
 
     await copied(true);assert((await remote.evaluate('pngBytes'))>1024*1024);
