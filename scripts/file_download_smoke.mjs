@@ -221,7 +221,8 @@ try {
         await denied(base+'api/downloads',headers);
         await denied(fileUrl(base,'existing'),headers);
     }
-    const offPage = await main.context().newPage();
+    const offPage = await browser.newPage({ignoreHTTPSErrors:tls});
+    await signIn(offPage,B);
     await offPage.goto(off);
     await offPage.locator('#upload-btn').waitFor();
     assert.equal(await offPage.locator('#download-btn').count(),0);
