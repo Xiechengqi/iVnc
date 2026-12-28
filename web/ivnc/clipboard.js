@@ -72,11 +72,11 @@ export function createClipboard({ webrtc, overlay, imeTarget, isActive, getTarge
     let remoteCopy = null, lateCopy = null, receiving = null, selectionStatus = null;
     const copies = new Set();
     const open = () => webrtc._send_channel?.readyState === 'open';
-    const send = message => {
+    const send = (message, input = message !== 'kr') => {
         if (!open()) throw Error('disconnected');
-        return webrtc.sendDataChannelMessage(message);
+        return webrtc.sendDataChannelMessage(message, input);
     };
-    const command = message => send('paste,' + JSON.stringify(message));
+    const command = message => send('paste,' + JSON.stringify(message), message.type === 'commit');
     const remoteTarget = target => !!target && !target.closest?.(NATIVE_INPUT)
         && (target === overlay || target === imeTarget());
     const assistTarget = target => !!target?.closest?.('.clipboard-assist');

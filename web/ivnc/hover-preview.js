@@ -31,6 +31,7 @@ export function windowPreviewSource(key, fetchImpl = (...args) => fetch(...args)
     return {
         interval: WINDOW_INTERVAL_MS,
         async frame(signal) {
+            if (window.__ivncRecovery?.offline) return { unchanged: true };
             const dpr = Math.min(2, window.devicePixelRatio || 1);
             const w = Math.round(WIDTH * dpr), h = Math.round(MAX_HEIGHT * dpr);
             if (size !== `${w}x${h}`) { size = `${w}x${h}`; since = null; }

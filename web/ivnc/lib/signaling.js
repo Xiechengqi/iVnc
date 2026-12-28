@@ -33,14 +33,6 @@
 * @property {function} connect - initiate connection to server.
 * @property {function} disconnect - close connection to server.
 */
-import { t } from "./i18n.js?v=1";
-import { checkAuthentication } from '../auth-client.js';
-
-const LIB_I18N = {
-    zh: { forcedDisconnectReload: "您已被管理员断开连接，请刷新页面重新连接" },
-    en: { forcedDisconnectReload: "You have been disconnected by an administrator. Please refresh to reconnect." },
-};
-
 export class WebRTCDemoSignaling {
     /**
      * Interface to WebRTC demo signaling server.
@@ -117,11 +109,6 @@ export class WebRTCDemoSignaling {
          */
         this.state = 'disconnected';
 
-        /**
-         * @type {number}
-         */
-        this.retry_count = 0;
-
         this.currRes = null;
     }
 
@@ -194,37 +181,10 @@ export class WebRTCDemoSignaling {
     _onServerOpen() {
         this.state = 'connected';
         this._ws_conn.send(`HELLO ${this.peer_id}`);
-        this.retry_count = 0;
         this._setupCall();
 
         // Start WebSocket keepalive to prevent TCP proxy idle timeout
         this._startKeepalive();
-    }
-
-    /**
-     * Fired whenever the signaling websocket emits and error.
-     * Reconnects after 3 seconds.
-     *
-     * @private
-     * @event
-     */
-    async _onServerError() {
-        const socket = this._ws_conn;
-        if (await checkAuthentication() === false || this._destroyed || this._ws_conn !== socket || window.__ivncAuthRedirecting) return;
-        this._setStatus("Connection error, retry in 3 seconds.");
-        this.retry_count++;
-        if (this._ws_conn.readyState === this._ws_conn.CLOSED) {
-            this._retryTimer = setTimeout(() => {
-                if (this.retry_count > 3 && window.__IVNC_EMBED__) {
-                    // The view token is gone; the parent page mints a new one.
-                    window.parent.postMessage({ type: "ivnc-reopen", view: window.location.pathname }, window.location.origin);
-                } else if (this.retry_count > 3) {
-                    window.location.reload();
-                } else {
-                    this.connect();
-                }
-            }, 3000);
-        }
     }
 
     _setupCall() {
@@ -253,12 +213,6 @@ export class WebRTCDemoSignaling {
 
         if (event.data.startsWith("ERROR")) {
             this._setError(event.data.slice(6));
-            if (event.data === "ERROR peer '0' not found") {
-                this._setDebug("Peer not found. Retrying...");
-                this._sessionTimer = setTimeout(() => {
-                    this._setupCall();
-                }, 1000);
-            }
             return;
         }
 
@@ -291,40 +245,11 @@ export class WebRTCDemoSignaling {
         }
     }
 
-    /**
-     * Fired whenever the signaling websocket is closed.
-     * Reconnects after 1 second.
-     *
-     * @private
-     * @event
-     */
-    async _onServerClose(event) {
-        const socket = this._ws_conn;
-        this._stopKeepalive();
-        if (await checkAuthentication() === false || this._destroyed || this._ws_conn !== socket || window.__ivncAuthRedirecting) return;
-        if (this.state !== 'connecting') {
-            this.state = 'disconnected';
-
-            // Check if this is a forced disconnect from server
-            if (window.__FORCE_DISCONNECTED__) {
-                this._setError(t(LIB_I18N, "forcedDisconnectReload"));
-                if (this.ondisconnect !== null) {
-                    this.ondisconnect(false); // Don't reconnect
-                }
-                return;
-            }
-
-            this._setError("Server closed connection.");
-            if (this.ondisconnect !== null) {
-                if (event.code === 1000 || event.code === 1001) {
-                    this.ondisconnect(false);
-                } else {
-                    // abnormal closure, try to reconnect
-                    console.log("Reconnecting due to abnormal connection closure.");
-                    this.ondisconnect(true);
-                }
-            }
-        }
+    // Neither a clean close nor a failed upgrade identifies a refusal.
+    // Report a socket only once, even when error is followed by close.
+    _onServerClose() {
+        this.disconnect();
+        if (!window.__ivncAuthRedirecting && !window.__FORCE_DISCONNECTED__) this.ondisconnect?.();
     }
 
     /**
@@ -333,22 +258,18 @@ export class WebRTCDemoSignaling {
      * server and the server (peer) to negotiate ICE candidates and media capabilities.
      */
     connect() {
-        if (this._destroyed || window.__ivncAuthRedirecting) return;
-        clearTimeout(this._retryTimer);
-        clearTimeout(this._sessionTimer);
-        this._stopKeepalive();
-        // Late events from the previous socket must not renegotiate a new peer.
-        const previous = this._ws_conn;
-        this._ws_conn = null;
-        previous?.close();
+        if (this._destroyed || window.__ivncAuthRedirecting || window.__FORCE_DISCONNECTED__) return;
+        this.disconnect();
         this.state = 'connecting';
         this._setStatus("Connecting to server.");
 
-        const socket = new WebSocket(this._server);
+        let socket;
+        try { socket = new WebSocket(this._server); }
+        catch { this._onServerClose(); return; }
         this._ws_conn = socket;
 
         // Bind event handlers.
-        for (const [name, handler] of [['open', this._onServerOpen], ['error', this._onServerError],
+        for (const [name, handler] of [['open', this._onServerOpen], ['error', this._onServerClose],
             ['message', this._onServerMessage], ['close', this._onServerClose]]) {
             socket.addEventListener(name, event => {
                 if (!this._destroyed && this._ws_conn === socket) handler.call(this, event);
@@ -356,23 +277,17 @@ export class WebRTCDemoSignaling {
         }
     }
 
-    /**
-     * Closes connection to signaling server.
-     * Triggers onServerClose event.
-     */
     disconnect() {
         this._stopKeepalive();
-        this._ws_conn?.close();
+        this.state = 'disconnected';
+        const socket = this._ws_conn;
+        this._ws_conn = null;
+        socket?.close();
     }
 
     destroy() {
         this._destroyed = true;
-        clearTimeout(this._retryTimer);
-        clearTimeout(this._sessionTimer);
-        this._stopKeepalive();
-        const socket = this._ws_conn;
-        this._ws_conn = null;
-        socket?.close();
+        this.disconnect();
     }
 
     /**
@@ -410,7 +325,7 @@ export class WebRTCDemoSignaling {
      */
     sendICE(ice) {
         this._setDebug("sending ice candidate: " + JSON.stringify(ice));
-        this._ws_conn.send(JSON.stringify({ 'ice': ice }));
+        if (this.state === 'connected') this._ws_conn.send(JSON.stringify({ 'ice': ice }));
     }
 
     /**
@@ -420,6 +335,6 @@ export class WebRTCDemoSignaling {
      */
     sendSDP(sdp) {
         this._setDebug("sending local SDP");
-        this._ws_conn.send(JSON.stringify({ 'sdp': sdp }));
+        if (this.state === 'connected') this._ws_conn.send(JSON.stringify({ 'sdp': sdp }));
     }
 }

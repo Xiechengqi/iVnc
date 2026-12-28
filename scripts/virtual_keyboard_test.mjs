@@ -59,6 +59,26 @@ await test('application virtual keyboard',async t=>{
         for(const name of (process.env.BROWSERS||'webkit').split(','))await t.test(name,async t=>{
             const browser=await engines[name].launch({headless:true,...(name==='chromium'&&process.env.CHROME_BIN?{executablePath:process.env.CHROME_BIN}:{})});
             try{
+                await t.test('a disconnected target cannot accumulate composition or resume a held key',async()=>{
+                    const {context,page}=await openPage(browser,url,true);
+                    try{
+                        await page.evaluate(()=>{
+                            const {input,keyboard}=fixture;
+                            keyboard.open();
+                            keyboard.setMode('zh');
+                            const key=document.querySelector('.ivnc-vkbd-key[aria-label="⌫"]');
+                            key.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,cancelable:true}));
+                            keyboard.cancelComposition();
+                            input.detach_context();
+                            fixture.clear();
+                            fixture.press('a');
+                            input.attach_context();
+                        });
+                        await page.waitForTimeout(550);
+                        assert.equal(await page.evaluate(()=>fixture.keyboard.composition()),'');
+                        assert.deepEqual(await keyMessages(page),[]);
+                    }finally{await context.close()}
+                });
                 await t.test('opens without focusing editable input and English keys do not resize the video',async()=>{
                     const {context,page,errors}=await openPage(browser,url);
                     try{

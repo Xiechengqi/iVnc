@@ -1069,7 +1069,8 @@ pub async fn drive_session(
                 if let Some(pacer) = &session.pacer {
                     let delay = pacer.picture_delay(Instant::now()).map(|d| d.as_millis() as u64);
                     let report = serde_json::json!({
-                        "delay_ms": delay, "kbps": rate.kbps, "reduced": rate.kbps < rate.target
+                        "delay_ms": delay, "kbps": rate.kbps, "reduced": rate.kbps < rate.target,
+                        "input_ms": shared_state.uptime().as_millis()
                     });
                     let _ = session.send_datachannel_text(&format!("network,{report}"));
                 }
@@ -1080,7 +1081,7 @@ pub async fn drive_session(
             result = text_rx.recv(), if pending_text.is_none() => {
                 match result {
                     Some(msg) => {
-                        if session.connected {
+                        if session.connected && msg.messages.first().is_some_and(|m| for_session(m, &session_id)) {
                             pending_text = Some((msg, 0));
                         }
                     }
@@ -1389,6 +1390,32 @@ fn handle_event(session: &mut RtcSession, event: Event, ctx: &mut EventContext) 
     }
 }
 
+// The control broadcast is shared, but an administrator names just one viewer.
+fn for_session(text: &str, id: &str) -> bool {
+    text.strip_prefix("force_disconnect,")
+        .is_none_or(|target| target == id)
+}
+
+// The browser cannot withdraw input already in SCTP/TCP at the start of a
+// blackout. It returns our last clock sample (one per second), so no clock
+// sync is needed. Allow a sample interval, a short stall and normal RTT.
+fn fresh_input(payload: &str, now_ms: u128) -> Option<&str> {
+    let (stamp, text) = payload.split_once(',')?;
+    (now_ms.checked_sub(stamp.parse().ok()?)? < 3500).then_some(text)
+}
+
+#[test]
+fn delayed_input_and_targeted_disconnect() {
+    assert_eq!(fresh_input("1000,i,5,b,1", 4200), Some("i,5,b,1"));
+    assert_eq!(fresh_input("1000,kd,97", 4500), None);
+    assert_eq!(fresh_input("1000,ti,{}", 21000), None);
+    assert_eq!(fresh_input("2000,t,hi", 1000), None);
+    assert_eq!(fresh_input("bad,kd,97", 1000), None);
+    assert!(for_session("force_disconnect,one", "one"));
+    assert!(!for_session("force_disconnect,one", "two"));
+    assert!(for_session("stats,{}", "two"));
+}
+
 /// Handle incoming DataChannel data — reuses the existing input parsing logic.
 fn handle_datachannel_data(session: &mut RtcSession, data: ChannelData, ctx: &mut EventContext) {
     if data.binary {
@@ -1407,6 +1434,20 @@ fn handle_datachannel_data(session: &mut RtcSession, data: ChannelData, ctx: &mu
         }
     };
 
+    let text = if let Some(payload) = text.strip_prefix("live,") {
+        if session.dc_id != Some(data.id) {
+            return;
+        }
+        let Some(fresh) = fresh_input(payload, ctx.shared_state.uptime().as_millis()) else {
+            ctx.input_tx.reset_button_mask();
+            ctx.shared_state
+                .release_connection_input(&session.id, false);
+            return;
+        };
+        fresh
+    } else {
+        text
+    };
     if text == "_probe,1" {
         if session.dc_id == Some(data.id) {
             session.pacer.get_or_insert_with(Pacer::default);
@@ -1526,12 +1567,14 @@ fn handle_datachannel_data(session: &mut RtcSession, data: ChannelData, ctx: &mu
         return;
     }
     if text == "_input,1" {
-        let capabilities = if ctx.key_repeat.is_some() {
-            r#"{"type":"input_capabilities","data":{"scroll_pixels":1,"key_repeat":1}}"#
-        } else {
-            r#"{"type":"input_capabilities","data":{"scroll_pixels":1}}"#
-        };
-        let _ = session.send_datachannel_text(capabilities);
+        let mut data = serde_json::json!({
+            "scroll_pixels": 1, "input_ms": ctx.shared_state.uptime().as_millis()
+        });
+        if ctx.key_repeat.is_some() {
+            data["key_repeat"] = 1.into();
+        }
+        let message = serde_json::json!({"type": "input_capabilities", "data": data});
+        let _ = session.send_datachannel_text(&message.to_string());
         return;
     }
     if let Some(payload) = text.strip_prefix("krep,") {

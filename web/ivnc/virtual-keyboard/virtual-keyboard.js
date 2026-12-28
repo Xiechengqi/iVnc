@@ -442,6 +442,7 @@ export function createVirtualKeyboard({
     }
 
     function cancelComposition() {
+        releaseActive();
         inputGeneration++;
         composition = '';
         pinyinState = null;
@@ -581,6 +582,7 @@ export function createVirtualKeyboard({
         event.preventDefault();
         event.stopPropagation();
         releaseActive();
+        if (context()?.attached === false) return;
         button.classList.add('active');
         performKey(key);
         const state = { button, delay: 0, interval: 0 };
@@ -691,7 +693,6 @@ export function createVirtualKeyboard({
         if (!visible) return;
         if (pinned && ['manual', 'button', 'toggle'].includes(reason)) setPinned(false);
         if (collapsed) setCollapsed(false);
-        releaseActive();
         cancelComposition();
         visible = false;
         panel.hidden = true;

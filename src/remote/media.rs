@@ -24,6 +24,7 @@ pub enum StopReason {
     Closed = 1,
     Revoked = 2,
     Stopped = 3,
+    Replaced = 4,
 }
 impl StopReason {
     fn from_u8(value: u8) -> Option<Self> {
@@ -31,6 +32,7 @@ impl StopReason {
             1 => Some(Self::Closed),
             2 => Some(Self::Revoked),
             3 => Some(Self::Stopped),
+            4 => Some(Self::Replaced),
             _ => None,
         }
     }
@@ -39,6 +41,7 @@ impl StopReason {
             Self::Closed => "closed",
             Self::Revoked => "revoked",
             Self::Stopped => "stopped",
+            Self::Replaced => "replaced",
         }
     }
 }

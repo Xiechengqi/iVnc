@@ -25,7 +25,8 @@ function guardReplay(term, replaying) {
     };
 }
 
-export function createTerminalSession({ term, tt, setStatus, retryButton, checkAuthentication }) {
+export function createTerminalSession({ term, tt, setStatus, retryButton }) {
+    const recovery = window.__ivncRecovery;
     const key = 'ivnc.terminal.session';
     const owner = globalThis.crypto?.randomUUID?.() || `terminal-${Date.now()}-${Math.random().toString(36).slice(2)}`;
     const hiddenAckLimit = 8 * 1024 * 1024;
@@ -34,7 +35,7 @@ export function createTerminalSession({ term, tt, setStatus, retryButton, checkA
     // Only the renderer that still has the text can resume at a nonzero offset.
     let offset = 0, acked = 0, unparsed = 0, replay = 0, replaying = false;
     let socket = null, ready = false, destroyed = false, restarting = false;
-    let timer, attempt = 0, lastSeen = 0, lastSize = '', shell = '';
+    let timer, offlineTimer, attempt = 0, lastSeen = 0, lastSize = '', shell = '';
     let status = 'terminalConnecting', paused = false;
 
     function render() {
@@ -68,7 +69,7 @@ export function createTerminalSession({ term, tt, setStatus, retryButton, checkA
         close();
         status = 'terminalDisconnected';
         render();
-        if (await checkAuthentication() === false || destroyed || socket || paused) return;
+        if (document.hidden || recovery.offline || !await recovery.check() || destroyed || socket || paused) return;
         const delays = [300, 800, 1500, 3000, 5000, 8000];
         timer = setTimeout(connect, delays[Math.min(attempt++, delays.length - 1)]);
     }
@@ -151,12 +152,13 @@ export function createTerminalSession({ term, tt, setStatus, retryButton, checkA
     }
 
     function connect() {
-        if (destroyed || paused || window.__ivncAuthRedirecting) return;
+        if (destroyed || paused || window.__ivncAuthRedirecting || document.hidden || recovery.offline) return;
         if (socket && Date.now() - lastSeen < (ready ? 40000 : 10000)) return;
         close();
         lastSeen = Date.now();
         const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
         const ws = socket = new WebSocket(protocol + '//' + location.host + '/terminal/ws');
+        timer = setTimeout(() => { if (ws.readyState === WebSocket.CONNECTING) disconnected(ws); }, 2100);
         ws.binaryType = 'arraybuffer';
         status = attempt || id ? 'terminalDisconnected' : 'terminalConnecting';
         render();
@@ -186,16 +188,21 @@ export function createTerminalSession({ term, tt, setStatus, retryButton, checkA
 
     const ignoreFocus = guardReplay(term, () => replaying);
     term.onData(data => {
-        if (!ignoreFocus(data)) send({ type: 'input', data });
+        if (!recovery.offline && !ignoreFocus(data)) send({ type: 'input', data });
     });
     term.onBinary(data => {
-        if (ready && socket?.readyState === WebSocket.OPEN) {
+        if (!recovery.offline && ready && socket?.readyState === WebSocket.OPEN) {
             socket.send(Uint8Array.from(data, c => c.charCodeAt(0)));
         }
     });
 
     const visible = () => { if (!document.hidden) connect(); };
-    const offline = () => { if (socket) disconnected(socket); };
+    const unsubscribe = recovery.onAvailability(up => {
+        clearTimeout(offlineTimer);
+        if (up) connect();
+        // Keep a live terminal across a single slow desktop poll.
+        else offlineTimer = setTimeout(() => { if (socket) disconnected(socket); }, 1800);
+    });
     const watchdog = setInterval(() => {
         if (socket && Date.now() - lastSeen >= (ready ? 40000 : 10000)) disconnected(socket);
     }, 5000);
@@ -203,17 +210,17 @@ export function createTerminalSession({ term, tt, setStatus, retryButton, checkA
     const modal = retryButton.parentElement;
     modal.addEventListener('keydown', keydown, true);
     window.addEventListener('online', connect);
-    window.addEventListener('offline', offline);
     document.addEventListener('visibilitychange', visible);
 
     function destroy() {
         destroyed = true;
         close();
         clearInterval(watchdog);
+        clearTimeout(offlineTimer);
         retryButton.removeEventListener('click', retry);
         modal.removeEventListener('keydown', keydown, true);
         window.removeEventListener('online', connect);
-        window.removeEventListener('offline', offline);
+        unsubscribe();
         document.removeEventListener('visibilitychange', visible);
     }
 

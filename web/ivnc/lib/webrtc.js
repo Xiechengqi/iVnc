@@ -302,6 +302,7 @@ export class WebRTCDemo {
 	 * With str0m ICE-lite, the browser initiates the offer.
 	 */
 	_onReady() {
+		this.recovery?.negotiating();
 		this._setDebug("Server ready, creating SDP offer");
 		const peer = this.peerConnection;
 		if (!peer || this._destroyed) return;
@@ -358,6 +359,7 @@ export class WebRTCDemo {
 		const peer = this.peerConnection;
 		if (!peer || this._destroyed) return;
 		if (sdp.type === "answer") {
+			this.recovery?.negotiating();
 			// Rewrite ICE candidate IPs in the SDP answer to match the host
 			// the browser actually connected to. This is needed when the server
 			// is behind a TCP tunnel/proxy and advertises its internal IP.
@@ -493,6 +495,7 @@ export class WebRTCDemo {
 		this._send_channel.onclose = () => {
 			if (this._send_channel !== channel) return;
 			this.uplink?.close();
+			this.recovery?.failed();
 			this.ondatachannelclose?.();
 		};
 		this._send_channel.onerror = () => {
@@ -549,6 +552,10 @@ export class WebRTCDemo {
 			}
 		}
 
+		if ((msg.type === 'network' || msg.type === 'input_capabilities') && Number.isSafeInteger(msg.data?.input_ms)) {
+			this.inputStamp = msg.data.input_ms;
+		}
+		if (msg.type !== 'force_disconnect') this.recovery?.alive();
 		if (msg.type === 'probe') {
 			if (Number.isInteger(msg.data) && msg.data >= 0 && msg.data <= 0xffffffff) {
 				this.sendDataChannelMessage(`_echo,${msg.data}`);
@@ -657,6 +664,7 @@ export class WebRTCDemo {
 			// Server is forcing disconnect - prevent auto-reconnect
 			window.__FORCE_DISCONNECTED__ = true;
 			this._setStatus(t(LIB_I18N, "forcedDisconnect"));
+			window.dispatchEvent(new CustomEvent('ivnc-view-ended', { detail: 'administrator' }));
 		} else if (msg.type === 'system') {
 			if (msg.data !== null && msg.data.action !== undefined) {
 				if (msg.data.action !== 'bitrate') {
@@ -737,10 +745,19 @@ export class WebRTCDemo {
 	 *
 	 * @param {String} message
 	 */
-	sendDataChannelMessage(message) {
+	sendDataChannelMessage(message, input = false) {
+		if (input) {
+			if (this.inputBlocked) return false;
+			if (this.inputStamp != null) message = 'live,' + this.inputStamp + ',' + message;
+		}
 		if (this._send_channel !== null && this._send_channel.readyState === 'open') {
-			this._send_channel.send(message);
-			return true;
+			try {
+				this._send_channel.send(message);
+				return true;
+			} catch (error) {
+				this._setError(error.message);
+				return false;
+			}
 		} else {
 			this._setError("attempt to send data channel message before channel was open.");
 			return false;
@@ -1095,6 +1112,7 @@ export class WebRTCDemo {
 		this._send_channel.onclose = () => {
 			if (this._send_channel !== channel) return;
 			this.uplink?.close();
+			this.recovery?.failed();
 			this.ondatachannelclose?.();
 		};
 		this._send_channel.onerror = () => {
@@ -1123,28 +1141,19 @@ export class WebRTCDemo {
 			this._setConnectionState(this.peerConnection.connectionState);
 		};
 
+		this.recovery?.start();
 		this.signaling.peer_id = this.peer_id;
 		this.signaling.connect();
 	}
 
-	/**
-	 * Attempts to reset the webrtc connection by:
-	 *   1. Closing the data channel gracefully.
-	 *   2. Closing the RTC Peer Connection gracefully.
-	 *   3. Reconnecting to the signaling server.
-	 */
-	reset() {
-		if (this._destroyed) return;
-		clearTimeout(this._reconnectTimer);
+	// Invalidate outstanding SDP promises before closing a timed-out attempt.
+	closePeer() {
+		this.signaling.disconnect();
 		this.uplink?.close();
-		this.playback.reset();
-		// Clear cursor cache.
-		this.cursor_cache = new Map();
-
 		const peer = this.peerConnection;
-		const signalState = peer?.signalingState || "stable";
 		const channel = this._send_channel;
-		this.ondatachannelclose?.();
+		if (channel) this.ondatachannelclose?.();
+		this.inputStamp = null;
 		this._send_channel = null;
 		this.networkReport = null;
 		this.clipboardcontent.length = 0;
@@ -1154,19 +1163,21 @@ export class WebRTCDemo {
 		if (this._aux_channel) { this._aux_channel.close(); this._aux_channel = null; }
 		this.peerConnection = null;
 		if (peer) peer.close();
+		this.streams = [];
 		if (this._audioElement) this._audioElement.srcObject = null;
-		if (signalState !== "stable") {
-			this._reconnectTimer = setTimeout(() => {
-				this.connect();
-			}, 3000);
-		} else {
-			this.connect();
-		}
+	}
+
+	reset() {
+		if (this._destroyed) return;
+		this.closePeer();
+		this.playback.reset();
+		this.cursor_cache = new Map();
+		this.connect();
 	}
 
 	destroy() {
 		this._destroyed = true;
-		clearTimeout(this._reconnectTimer);
+		this.recovery?.destroy();
 		this.uplink?.close();
 		this.playback.destroy();
 		const peer = this.peerConnection;

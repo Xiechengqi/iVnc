@@ -149,10 +149,17 @@ export function bindLogoutButton(button) {
     });
 }
 
-channel?.addEventListener('message', event => { if (event.data === 'ended') redirectToLogin(); });
-window.addEventListener('storage', event => { if (event.key === channelName) redirectToLogin(); });
-window.addEventListener('pageshow', event => { if (event.persisted && !loginPage) checkAuthentication(); });
+// A cross-tab notice can arrive after the desktop lost its network.
+const desktop = () => window.__ivncRecovery || window.frameElement?.ownerDocument.defaultView.__ivncRecovery;
+function sessionEnded() {
+    if (desktop()) desktop().check();
+    else redirectToLogin();
+}
+channel?.addEventListener('message', event => { if (event.data === 'ended') sessionEnded(); });
+window.addEventListener('storage', event => { if (event.key === channelName) sessionEnded(); });
+window.addEventListener('pageshow', event => { if (event.persisted && !loginPage && !desktop()) checkAuthentication(); });
 document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && !loginPage) checkAuthentication();
+    // The desktop checks the authenticated /clients route once for all views.
+    if (document.visibilityState === 'visible' && !loginPage && !desktop()) checkAuthentication();
 });
 window.addEventListener('pagehide', event => { if (!event.persisted) channel?.close(); });

@@ -147,7 +147,7 @@ test('transient transport loss recovers and late rejection of an older play atte
         reject(new DOMException('old attempt', 'NotAllowedError')); await delay(1);
         assert.equal(t.player.state(), 'playing');
         t.player.connection('disconnected');
-        assert.equal(t.player.state(), 'connection-error');
+        assert.equal(t.player.state(), 'playing');
         t.player.connection('connected');
         assert.equal(t.player.state(), 'playing');
     } finally { t.player.destroy(); }
@@ -165,18 +165,14 @@ test('capability probes ignore unoffered, non-H264 and inactive fmtp lines', asy
     assert(medium.sdp.includes('profile-level-id=42e02a'));
 });
 
-test('replaced signaling sockets and disposed retry timers cannot renegotiate a new peer', async () => {
+test('signaling reports each close once and ignores errors from replaced sockets', () => {
     const source = readFileSync(new URL('../web/ivnc/lib/signaling.js', import.meta.url), 'utf8')
         .replace(/^import .*;\s*$/gm, '').replace('export class WebRTCDemoSignaling', 'class WebRTCDemoSignaling');
     class Socket extends EventTarget {
         close() { this.closed = true; }
         send(message) { (this.messages ||= []).push(message); }
     }
-    const timers = new Map(); let sequence = 0;
-    let authentication = Promise.resolve(true);
-    const context = { WebSocket: Socket, setInterval, clearInterval, console, window: {},
-        checkAuthentication: () => authentication,
-        setTimeout: fn => { const id = ++sequence; timers.set(id, fn); return id; }, clearTimeout: id => timers.delete(id) };
+    const context = { WebSocket: Socket, setInterval, clearInterval, console, window: {} };
     vm.createContext(context); vm.runInContext(source + '\nglobalThis.Signaling=WebRTCDemoSignaling;', context);
     const signal = new context.Signaling('ws://localhost/webrtc');
     let ready = 0; signal.onready = () => ready++;
@@ -193,20 +189,23 @@ test('replaced signaling sockets and disposed retry timers cannot renegotiate a 
     current.dispatchEvent(message());
     assert.equal(ready, 1);
     assert.equal(current.messages.length, 2);
-    // A delayed authentication response must not let a previous socket's
-    // close/error callback disconnect or schedule retries for its replacement.
-    let resolveAuthentication;
-    authentication = new Promise(resolve => { resolveAuthentication = resolve; });
-    const closing = signal._onServerClose({ code: 1006 }), failing = signal._onServerError();
     let disconnects = 0; signal.ondisconnect = () => disconnects++;
-    signal.connect(); current = signal._ws_conn; signal.state = 'connected';
-    resolveAuthentication(true); await Promise.all([closing, failing]);
-    assert.equal(disconnects, 0); assert.equal(signal.state, 'connected');
-    assert.equal(signal.retry_count, 0); assert.equal(timers.size, 0);
-    current.dispatchEvent(Object.assign(new Event('message'), { data: "ERROR peer '0' not found" }));
-    assert.equal(timers.size, 1);
+    const close = code => Object.assign(new Event('close'), { code });
+    old.dispatchEvent(close(1006)); old.dispatchEvent(new Event('error'));
+    assert.equal(disconnects, 0);
+    for (const code of [1000, 1001, 1006]) {
+        current.dispatchEvent(close(code)); current.dispatchEvent(new Event('error'));
+        assert.equal(signal.state, 'disconnected');
+        signal.connect(); current = signal._ws_conn;
+    }
+    current.dispatchEvent(new Event('error')); current.dispatchEvent(close(1006));
+    assert.equal(disconnects, 4);
+    signal.connect(); current = signal._ws_conn;
+    context.window.__FORCE_DISCONNECTED__ = true;
+    current.dispatchEvent(close(1000));
     signal.destroy(); signal.connect(); current.dispatchEvent(message());
-    assert.equal(timers.size, 0); assert.equal(signal._ws_conn, null); assert.equal(ready, 1);
+    assert.equal(disconnects, 4); assert.equal(signal._ws_conn, null); assert.equal(ready, 1);
+
 });
 
 test('picture probes echo synchronously on the current control channel, even when hidden', () => {

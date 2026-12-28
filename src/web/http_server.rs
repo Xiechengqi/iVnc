@@ -922,16 +922,12 @@ fn host_header_is_loopback(host: &str) -> bool {
     false
 }
 
-/// Clients handler - returns WebRTC session count
-async fn clients_handler(State(state): State<Arc<SharedState>>) -> String {
-    let webrtc_sessions = state.webrtc_sessions();
-
-    format!(
-        r#"{{
-  "webrtc_sessions": {}
-}}"#,
-        webrtc_sessions
-    )
+/// The desktop's session count poll also checks authenticated reachability.
+async fn clients_handler(State(state): State<Arc<SharedState>>) -> axum::Json<serde_json::Value> {
+    axum::Json(json!({
+        "webrtc_sessions": state.webrtc_sessions(),
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
 }
 
 /// UI configuration handler
@@ -966,6 +962,7 @@ async fn ws_config_handler(
         serde_json::Value::Null
     };
     let payload = json!({
+        "version": env!("CARGO_PKG_VERSION"),
         "ws_port": state.config.http.port,
         "tcp_only": state.config.webrtc.tcp_only,
         "web_navigation": crate::remote::worker::launch()
@@ -1002,15 +999,7 @@ async fn disconnect_handler(
     // Wait briefly for message to be sent
     tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
 
-    // Get the connection and send shutdown signal
-    let shutdown_tx = {
-        let mut conns = state.connections.lock().unwrap();
-        conns.remove(&id).and_then(|conn| conn.shutdown_tx)
-    };
-
-    if let Some(tx) = shutdown_tx {
-        let _ = tx.send(());
-    }
+    state.disconnect_connection(&id);
 
     Response::builder()
         .status(StatusCode::OK)

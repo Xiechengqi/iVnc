@@ -41,7 +41,7 @@ Client                                          Server
    │                                               │
 ```
 
-1. 浏览器并行请求 `/auth/session`、当前视图的 `ui-config` 和 `ws-config`。通过 `ws-config` 获取可选的 `uplink` 对象。只有 `v=1` 才启用协商。对象中的 `audio` 和 `video` 各含 `codecs` 数组和 `reason`，并提供 `remote`、`camera` 模式和可选的 `application` 显示名。
+1. 浏览器并行请求 `/auth/session`、当前视图的 `ui-config` 和 `ws-config`。主桌面记下 `ws-config` 的主实例版本 `version`。各视图通过自己的 `ws-config` 获取可选的 `uplink` 对象。只有 `v=1` 才启用协商。对象中的 `audio` 和 `video` 各含 `codecs` 数组和 `reason`，并提供 `remote`、`camera` 模式和可选的 `application` 显示名。
 2. WebSocket 打开后，浏览器依次发送兼容消息 `HELLO <peer_id>` 和 `SESSION 0`，随即创建并发送 SDP offer。服务端按顺序处理，`HELLO` 和 `SESSION_OK` 回应无需等待，也不会触发第二次协商。保留两段 recvonly 下行，按双方能力交集分别增加无轨道的 sendonly 麦克风、摄像头。缺少能力或版本未知时只保留下行。可选协商失败时最多重试一次纯下行。屏幕格式不兼容时保留显式错误。
 3. 服务端返回包含 ICE-lite TCP passive candidate 的 SDP answer。按每段的 MID、方向和已接受 PT 独立确定收发能力。浏览器在同端口完成 ICE-TCP、DTLS/SRTP 和有序 input DataChannel 握手。
 4. 开启采集时通过当前连接的 input 通道请求目标设备。网关只转发媒体，由来源端验证策略、授予独占写权限并单播响应。麦克风与摄像头独立仲裁。隔离模式下，`ws-config` 中的视频能力表示可协商的格式，节点在处理 `start` 时才分配。池中节点均被占用时返回 `busy`，释放后可用新 id 重试。
@@ -321,7 +321,7 @@ pong
 
 ```
 probe,42
-network,{"delay_ms":185,"kbps":1700,"reduced":true}
+network,{"delay_ms":185,"kbps":1700,"reduced":true,"input_ms":8300}
 ```
 
 - 收到能力声明后先发一次 `probe`，计入声明前已发送的视频。首次回执只覆盖控制消息时，视频仍受初始预算限制。视频探测跟在帧末包之后，首次视频探测和恢复关键帧后的探测可立即发送，其他视频探测通常至少间隔 32 ms。等待回执时约 250 ms 可补发一次新序号。序号为十进制无符号 32 位整数，允许回绕。
@@ -329,6 +329,12 @@ network,{"delay_ms":185,"kbps":1700,"reduced":true}
 - `kbps` 是公共视频编码器当前采用的 kbit/s。`reduced` 表示该值因网络自适应而低于配置和协商能力允许的目标值。工具栏按 ICE 往返时间与画面延迟中较大者判断网络等级，同时保留丢包和抖动判断。旧服务端没有此消息时沿用原有判断。
 
 ## 6. 客户端消息 (Client → Server via DataChannel)
+
+### 输入时效检查
+
+支持时效检查的服务端在 `input_capabilities` 和每秒的 `network` 中发送 `input_ms`，表示本进程启动以来的单调毫秒数。浏览器在有序的 `input` 通道上用最近一次采样包装键盘、鼠标、滚动、文本和粘贴提交等输入，例如 `live,8300,kd,97`。第二个逗号后是完整的原始消息。没有采样时沿用原格式，换连接时清除旧采样。释放所有按键的 `kr`、事务取消和文件数据不受此期限限制。
+
+服务端对照自己的时钟，丢弃采样无效、来自未来或已满 3500 ms 的输入，并清除该连接的按键和鼠标按钮状态。期限留出一次采样间隔、短暂停顿和链路往返时间。通过检查的 `krep` 仍须满足按键重复的时限。
 
 ### 6.1 鼠标移动 `m`
 
@@ -445,7 +451,7 @@ k,65507,0  # Ctrl 释放
 ```text
 _key_repeat,1,1300
 _input,1
-{"type":"input_capabilities","data":{"scroll_pixels":1,"key_repeat":1}}
+{"type":"input_capabilities","data":{"scroll_pixels":1,"key_repeat":1,"input_ms":7300}}
 ```
 
 只有收到当前通道的数字 `key_repeat: 1` 后，页面才为已按下的实体键转发浏览器标有 `event.repeat` 的 keydown。格式为 `krep,{keysym},{ms}`，沿用首次按下时转换后的 keysym。声明和重复消息中的时间均为页面的 `Math.floor(performance.now())`，单位为毫秒。一次长按可产生以下消息。
@@ -459,7 +465,7 @@ ku,97
 
 服务端只接受同一通道在当前焦点按下且仍保持的可重复键。修饰键、锁定键、未知键和无效消息不会触发重复。声明时间用于估算初始延迟，额外排队达到 100 ms 的重复会被丢弃，合成器等待时间也计入。粘贴阻塞期间页面直接跳过重复。输入法提交、移动端编辑键及屏幕键盘继续使用原有文本或成对按键消息。
 
-旧页面只发 `_input,1` 时，服务端只报告 `scroll_pixels`，并为旧输入保留 200 ms 后每秒 25 次的重复。旧服务端忽略 `_key_repeat`，新页面只发送原有按下和释放。任一端为旧版时，仍可能因释放延迟而重复。
+旧页面只发 `_input,1` 时，服务端不报告 `key_repeat`，并为旧输入保留 200 ms 后每秒 25 次的重复。旧服务端忽略 `_key_repeat`，新页面只发送原有按下和释放。任一端为旧版时，仍可能因释放延迟而重复。
 
 ### 6.5 文本输入 `t`
 
@@ -690,7 +696,9 @@ debug!("Session {} DC parse error: {}", session.id, e);
 
 - 服务端通过 ping/pong 机制检测连接活性（15 秒间隔，45 秒超时）
 - TCP 连接关闭时自动清理会话
-- 客户端应实现自动重连机制
+- 主桌面与同源应用视图共用一次 `GET /clients` 检查。控制通道静默时可再发 `_input,1` 请求回复。HTTP 可达而原连接持续静默时重建连接，详见[连接恢复](DESIGN.md#连接恢复)。
+- WebSocket 关闭码 1000、1001 也可能来自服务重启。主桌面的信令关闭时仍可保留活跃的媒体连接。应用视图的媒体中继随信令结束。管理员断开指定连接时只向该连接发送 `force_disconnect,<id>`，收到后停止自动重试。
+- 主实例明确返回不同的 `version` 时，只有顶层页面刷新一次。登录失效以服务端的认证响应为准，例如附带 `X-IVNC-Auth: required` 的 401。
 
 ## 9. HTTP 端点
 
@@ -701,9 +709,9 @@ debug!("Session {} DC parse error: {}", session.id, e);
 | `/terminal/ws` | GET (WS) | Web 终端接入、输入及输出回放 |
 | `/health` | GET | 健康检查（JSON） |
 | `/metrics` | GET | Prometheus 指标 |
-| `/clients` | GET | 活跃连接列表 |
+| `/clients` | GET | 需要登录时校验会话，返回 WebRTC 会话数 `webrtc_sessions` 和主实例版本 `version` |
 | `/ui-config` | GET | UI 配置 |
-| `/ws-config` | GET | WebSocket 端口、传输配置、媒体上行、文件上传和下载能力 |
+| `/ws-config` | GET | 服务版本 `version`、WebSocket 端口、传输配置、媒体上行、文件上传和下载能力 |
 | `/api/downloads` | GET | [当前视图的最近文件](#43-文件下载) |
 | `/api/downloads/file` | GET、HEAD | 下载单个附件，支持断点续传 |
 
@@ -785,6 +793,7 @@ WebKitGTK 的创建和更新请求支持 `web_config`。省略时保留，传 `n
 | `PUT /api/apps/{id}/sharing` | 修改远程访问设置，见下文 |
 | `POST /api/apps/{id}/view` | 为本机独立运行的应用或已启动的远程应用创建视图，返回 `{"url": "/app-view/{token}/", "name": "..."}`；每个页面为每个应用申请自己的令牌，一个令牌只允许一个连接 |
 | `POST /api/remote/test` | 请求体 `{"url", "password"}`，用连接地址和访问密码验证连接，返回 B 的 `info`（名称、`status` 为 `running`/`starting`/`stopped` 等、`ready`），或错误响应 |
+| `HEAD /app-view/{token}/` | 重连前检查视图令牌。200 可用，410 失效，409 本地运行环境代次变化或已不可用。检查不占用媒体连接 |
 | `POST /app-view/{token}/close` | 关闭视图及其信令和媒体 |
 
 `/api/apps`、`/api/remote/`、`/remote/v1/` 和应用视图接口的 JSON 错误响应为 `{"error": "...", "code": "...", "params"?: {...}}`。`error` 是原有的英文说明，iVnc CLI 和脚本读取它；`code` 是稳定的 snake_case 错误码，如 `app_name_exists`、`share_password_length`、`remote_url_not_share`、`remote_not_started`，无法归类的内部错误（数据库、文件读写等）为 `internal`；`params` 是说明中的动态部分，如 `name`、`status`，其中 `detail` 是无法翻译的底层说明，如网络错误的完整原因。控制台按 `code` 以界面语言显示，把 `detail` 附在后面；不认识的错误码显示通用文本并附上英文原文。
@@ -822,13 +831,13 @@ WebKitGTK 的创建和更新请求支持 `web_config`。省略时保留，传 `n
 
 ### 应用视图信令
 
-应用视图沿用 SDP 信令协议，所有连接都可以发送输入、剪贴板、上传和本地工作区报告，没有控制权消息。实际桌面尺寸由来源实例管理员管理，视图连接不能通过 DataChannel 修改。结束消息 `{"ivnc_revoked":true,"reason":"revoked|stopped|closed"}` 要求客户端停止自动重连：`revoked` 为共享关闭或密码修改，`stopped` 为应用停止（包括 A 停止远程应用），`closed` 为视图被关闭或连接配置被替换。
+应用视图沿用 SDP 信令协议，所有连接都可以发送输入、剪贴板、上传和本地工作区报告，没有控制权消息。实际桌面尺寸由来源实例管理员管理，视图连接不能通过 DataChannel 修改。结束消息 `{"ivnc_revoked":true,"reason":"revoked|stopped|replaced"}` 要求客户端停止当前视图的自动重连。`revoked` 表示共享关闭或密码修改，`stopped` 表示应用停止（包括 A 停止远程应用），`replaced` 表示另一连接接管同一个视图令牌。普通关闭不发送这条消息。
 
 ICE-TCP 通过已授权 SDP 中的 ICE ufrag 路由，仍需完成运行环境的 ICE/DTLS 握手。信令与媒体均绑定同一应用和运行代次，应用重启不复用旧媒体会话。
 
 ### 内嵌视图（postMessage）
 
-桌面页面把应用标签以同源 iframe 打开：`/app-view/{token}/?embed=1`。内嵌视图不显示自己的工具栏、底边触发区、连接指示、状态栏和“无窗口”提示，由父页面负责。双方只处理 `event.origin === location.origin` 且 `event.source` 为对方窗口的消息，发送时也指定同源。
+桌面页面把应用标签以同源 iframe 打开：`/app-view/{token}/?embed=1`。内嵌视图在画面上显示播放与重连提示。父页面负责工具栏、网络徽标、读屏播报和访问结束提示。双方只处理 `event.origin === location.origin` 且 `event.source` 为对方窗口的消息，发送时也指定同源。
 
 父页面 → iframe：
 
@@ -845,10 +854,10 @@ iframe → 父页面（每条消息另带 `view: <iframe 的 pathname>`，父页
 | --- | --- |
 | `{type: "ivnc-download", data: {count, file}}` | 当前应用的文件已就绪，父页面按该应用的视图地址生成下载链接 |
 | `{type: "ivnc-view-ready"}` | iframe 已安装消息监听；父页面随即重发当前的 `ivnc-view-active`，用户已选中过该标签时再发 `ivnc-unmute`。iframe `load` 时发出的同类消息可能早于监听而丢失 |
-| `{type: "ivnc-view-state", state: "connecting" \| "connected" \| "ended", reason?: string}` | 连接状态；`ended` 的 `reason` 来自 `ivnc_revoked` |
+| `{type: "ivnc-view-state", state: "connecting" \| "connected" \| "ended", playback?: string, reason?: string}` | `playback` 含播放状态或重连状态 `offline`、`reconnecting`。`ended` 报告终止原因 |
 | `{type: "ivnc-ime-state", active: bool}` | 输入法模式变化 |
 | `{type: "ivnc-edge-hover"}` | 指针到达底边，用于显示未固定的工具栏 |
-| `{type: "ivnc-reopen"}` | 运行代次变化，请父页面申请新令牌并重新打开 |
+| `{type: "ivnc-reopen"}` | 网关通过 410 或 409 确认原令牌失效，请父页面立即申请新令牌并重新打开 |
 
 应用标签或合看覆盖桌面时，桌面页面在自身的 `_client_activity` 中报告 `visible: false`，切回窗口标签时恢复可见。合看使用现有应用视图并将画面静音，进入单窗口后该应用接收输入。
 

@@ -270,7 +270,7 @@ test('reconnect clears clipboard chunks and ignores callbacks from old channels 
     const rtcSource = readFileSync(new URL('../web/ivnc/lib/webrtc.js', import.meta.url), 'utf8')
         .replace(/^import .*;\s*$/gm, '').replace('export class WebRTCDemo', 'class WebRTCDemo');
     class Peer {
-        signalingState = 'stable';
+        signalingState = 'have-local-offer';
         addTransceiver() {}
         createDataChannel(label) { return { label, readyState: 'open', close() { this.readyState = 'closed'; } }; }
         close() { this.connectionState = 'closed'; }
@@ -281,7 +281,8 @@ test('reconnect clears clipboard chunks and ignores callbacks from old channels 
     vm.createContext(ctx);
     vm.runInContext(uplinkSource, ctx);
     vm.runInContext(rtcSource + '\nglobalThis.RtcClass = WebRTCDemo;', ctx);
-    const rtc = new ctx.RtcClass({ connect() {} }, {}, 1);
+    const calls = [];
+    const rtc = new ctx.RtcClass({ connect() { calls.push('connect'); }, disconnect() { calls.push('disconnect'); } }, {}, 1);
     let opens = 0, closes = 0;
     const errors = [], messages = [], contents = [], states = [];
     rtc.ondatachannelopen = () => opens++;
@@ -297,7 +298,11 @@ test('reconnect clears clipboard chunks and ignores callbacks from old channels 
     const oldAux = rtc._aux_channel;
     oldChannel.onmessage({ target: oldChannel, data: 'clipboard_start,{"revision":1}' });
     oldChannel.onmessage({ target: oldChannel, data: 'clipboard_data,T0xE' });
+    oldChannel.onmessage({ target: oldChannel, data: 'network,{"input_ms":50}' });
+    assert.equal(rtc.inputStamp, 50);
     rtc.reset();
+    assert.deepEqual(calls, ['connect', 'disconnect', 'connect']);
+    assert.equal(rtc.inputStamp, null);
     assert.equal(closes, 1);
     assert.equal(rtc.clipboardcontent.length, 0);
     assert.equal(rtc._clipboardMetadata, null);
