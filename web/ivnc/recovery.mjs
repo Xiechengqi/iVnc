@@ -4,6 +4,7 @@
 const SILENCE_MS = 2950;
 const MAX_CONNECT_MS = 10000;
 const FAST_REFUSAL_MS = 250;
+const MIN_PROBE_MS = 1100;
 const HEALTHY_INTERVAL = 9000;
 const FAILURE_WINDOW = 200000;
 
@@ -13,6 +14,7 @@ export function createRecovery(host, uiVersion, now = Date.now, random = Math.ra
     let timer, lastTick = now(), pending, next = 0, offlineSince = null, stopped = false;
     const interval = 110 + Math.floor(random() * 30);
     let sessions = null, connected = false, latency = 0;
+    let lastSample, probeLatency = 0;
     let probe, probeStarted, viaProbe = false, httpFailures = 0, nextHttp = 0;
     const misses = [], successes = [];
     let nextHealthy = now() + HEALTHY_INTERVAL, nextOverride = 0, fetchFirst = false;
@@ -81,11 +83,25 @@ export function createRecovery(host, uiVersion, now = Date.now, random = Math.ra
         const recovered = offlineSince !== null;
         if (recovered) closeProbe();
         fetchFirst = false;
-        latency = Math.max(now() - started, latency * 0.75);
+        // A single slow check can extend connection deadlines without
+        // slowing every probe on an otherwise fast path.
+        const sample = now() - started;
+        probeLatency = Math.min(lastSample ?? sample, sample);
+        lastSample = sample;
+        latency = Math.max(sample, latency * 0.75);
         viaProbe = quick;
         availability(true);
         next = Math.max((recovered ? now() : started) + cadence(), now() + interval * 2);
         for (const peer of peers) peer.checked(started, recovered);
+    }
+
+    // A failed ARP lookup can end both connects well before their deadlines.
+    function retryCheck(started, http) {
+        const time = now();
+        if (!visible() || offlineSince === null || time - offlineSince >= 60000) return;
+        if (http) nextHttp = started + MIN_PROBE_MS;
+        else next = started + MIN_PROBE_MS;
+        search(time);
     }
 
     function healthCheck(started, healthy = false) {
@@ -98,8 +114,10 @@ export function createRecovery(host, uiVersion, now = Date.now, random = Math.ra
         probeStarted = started;
         const failed = () => {
             if (probe !== socket) return;
-            if (!healthy && now() - started < FAST_REFUSAL_MS) fetchFirst = true;
             closeProbe();
+            if (healthy) return;
+            if (now() - started < FAST_REFUSAL_MS) fetchFirst = true;
+            else retryCheck(started, false);
         };
         socket.addEventListener('error', failed);
         socket.addEventListener('close', failed);
@@ -140,7 +158,7 @@ export function createRecovery(host, uiVersion, now = Date.now, random = Math.ra
         // At 60 s only 30 s of pre-loss successes remain. After 20 s let
         // TCP send a second SYN at 1 s if we can't afford 55 short probes.
         const conserve = elapsed >= 20000 && successes.filter(t => t > offlineSince - 30000).length < 5;
-        const quickGap = Math.max(conserve ? 2100 : 1100, latency * 4);
+        const quickGap = Math.max(conserve ? 2100 : MIN_PROBE_MS, probeLatency * 4);
         next = time + (longOutage ? 5000 + random() * 300 : Math.min(5000, quickGap));
         healthCheck(time);
     }
@@ -218,7 +236,7 @@ export function createRecovery(host, uiVersion, now = Date.now, random = Math.ra
                 if (offlineSince !== null && now() - started < FAST_REFUSAL_MS) {
                     fetchFirst = true;
                     if (patient && now() - offlineSince < 60000) next = started + cadence();
-                }
+                } else if (patient) retryCheck(started, true);
             }
             return up;
         })();

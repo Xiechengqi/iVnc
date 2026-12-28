@@ -334,6 +334,47 @@ test('a patient HTTP answer wins on a newly slow path, and hiding cancels both c
     assert.equal(p.log.replaced.length, 1);
 });
 
+for (const delay of [450, 2820]) test('both checks retry promptly after a ' + delay + 'ms network failure', async () => {
+    const f = fixture();
+    const p = f.add();
+    f.host.httpDelay = 1300; // A five-second socket slot on this path.
+    await f.advance(1600);
+    p.alive();
+    await f.healthy(240000);
+    const start = f.now();
+    f.host.route = 'refused';
+    f.host.httpDelay = f.host.probeDelay = delay;
+    await f.advance(90000);
+    // The first failed poll starts both checks. ARP may fail both together.
+    const [, patient, retry] = f.requests.filter(r => r.time > start);
+    const [probe, replacement] = f.probes.filter(p => p.created >= patient.time);
+    assert.equal(probe.created, patient.time);
+    assert.equal(probe.failed - probe.created, delay);
+    for (const time of [replacement.created, retry.time]) {
+        if (delay >= 1100) assert.equal(time, probe.failed);
+        else assert(time - probe.created >= 1100 && time - probe.created < 1250);
+    }
+    withinBudget(f.probes);
+    const late = [...f.requests.map(r => r.time), ...f.probes.map(p => p.created)]
+        .filter(t => t >= patient.time + 60000).sort((a, b) => a - b);
+    assert(late.length >= 2);
+    assert(late.slice(1).every((t, i) => t - late[i] >= 5000));
+});
+
+test('one slow poll leaves the quick gap sized for the established path', async () => {
+    const f = fixture();
+    f.add().alive();
+    f.host.httpDelay = 600;
+    await f.healthy(3000);
+    f.host.httpDelay = 1400;
+    await f.healthy(1750);
+    assert.equal(f.recovery.socketTimeout(), 7000);
+    f.host.route = 'hang';
+    await f.advance(10000);
+    const gap = f.probes[1].created - f.probes[0].created;
+    assert(gap >= 2400 && gap < 2550, 'quick gap was ' + gap + ' ms');
+});
+
 test('quick handshakes use the last good latency and never grow with misses', async () => {
     const f = fixture();
     const p = f.add(); p.alive();
