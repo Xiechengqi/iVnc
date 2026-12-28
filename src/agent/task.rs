@@ -1004,6 +1004,7 @@ const BACK_AND_FORTH_LIMIT: usize = 8;
 /// Ineffective actions in a row before a warning and before the task pauses.
 const INEFFECTIVE_WARNING: usize = 4;
 const INEFFECTIVE_LIMIT: usize = 12;
+const PAINTED_CLICK_WAIT: Duration = Duration::from_millis(2500);
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Repetition {
@@ -1018,6 +1019,29 @@ struct Repetition {
     ineffective: usize,
     #[serde(default)]
     ineffective_clicks: usize,
+}
+
+impl Repetition {
+    fn reset_ineffective(&mut self) {
+        self.signature = None;
+        self.count = 0;
+        self.warned = false;
+        self.ineffective = 0;
+    }
+}
+
+enum ClickNotice {
+    Magnifier,
+    Painted,
+    Ordinary,
+}
+
+#[derive(Default)]
+struct ClickWait {
+    // Compare the start with observer timestamps and the result with the running clock.
+    last: Option<(Instant, Duration)>,
+    pending: Option<ClickNotice>,
+    firm_sent: bool,
 }
 
 struct UsageDrain {
@@ -1076,6 +1100,7 @@ pub struct TaskMachine {
     limit_running_total: Duration,
     no_valid_rounds: usize,
     repetition: Repetition,
+    click_wait: ClickWait,
     effort_override: Option<String>,
     engine_failures: usize,
     lease_losses: usize,
@@ -1172,6 +1197,7 @@ impl TaskMachine {
             limit_running_total: Duration::ZERO,
             no_valid_rounds: 0,
             repetition: Repetition::default(),
+            click_wait: ClickWait::default(),
             effort_override: None,
             engine_failures: 0,
             lease_losses: 0,
@@ -2080,6 +2106,10 @@ impl TaskMachine {
         let picture = fetch.as_ref().map(|success| &success.picture);
         let tab_strip = picture.and_then(|picture| self.tab_strip(&seed, picture));
         let mut notices = seed.notices.clone();
+        if picture.is_some() {
+            self.check_delayed_reaction();
+            self.picture_notice(now, &mut notices);
+        }
         if let Some(check) = &seed.done_check {
             notices.push(cleanup_notice(
                 &self.request_text,
@@ -3243,6 +3273,7 @@ impl TaskMachine {
         self.last_non_small_change_at = None;
         self.last_change_share = 0.0;
         self.repetition = Repetition::default();
+        self.click_wait = ClickWait::default();
         self.no_valid_rounds = 0;
         self.engine_failures = 0;
     }
@@ -3370,6 +3401,7 @@ impl TaskMachine {
                 return;
             }
         };
+        self.check_delayed_reaction();
         let id = self.next_command;
         self.next_command += 1;
         let focus = if matches!(
@@ -3766,6 +3798,62 @@ impl TaskMachine {
         }
     }
 
+    fn end_click_run(&mut self) {
+        self.repetition.ineffective_clicks = 0;
+        self.click_wait = ClickWait::default();
+    }
+
+    // A reaction can arrive after settling, while waiting for a picture or a reply.
+    fn check_delayed_reaction(&mut self) {
+        let Some((started_at, _)) = self.click_wait.last else {
+            return;
+        };
+        if self
+            .last_click_reaction_at
+            .is_some_and(|at| at >= started_at)
+        {
+            if self.last_click_effect_at.is_some_and(|at| at >= started_at) {
+                self.repetition.reset_ineffective();
+            }
+            self.end_click_run();
+            self.save = true;
+        }
+    }
+
+    fn allows_painted_notice(&self) -> bool {
+        !self.latest_cursor_shape.as_deref().is_some_and(|shape| {
+            matches!(shape, "pointer" | "text" | "grab") || shape.ends_with("-resize")
+        })
+    }
+
+    // Pick one notice for this picture. Retries must not copy a stale one from the seed.
+    fn picture_notice(&mut self, now: Instant, notices: &mut Vec<String>) {
+        let new_click = match self.click_wait.pending.take() {
+            Some(ClickNotice::Magnifier) => {
+                notices.push(MAGNIFIER_NOTICE.into());
+                return;
+            }
+            Some(ClickNotice::Ordinary) => return,
+            Some(ClickNotice::Painted) => true,
+            None => false,
+        };
+        let Some((_, result_elapsed)) = self.click_wait.last else {
+            return;
+        };
+        let n = self.repetition.ineffective_clicks;
+        if n < 2 || !self.allows_painted_notice() {
+            return;
+        }
+        if self.click_wait.firm_sent
+            || self.running_elapsed(now).saturating_sub(result_elapsed) >= PAINTED_CLICK_WAIT
+        {
+            self.click_wait.firm_sent = true;
+            notices.push(format!("You waited after your last {n} clicks and nothing changed: what you clicked is only painted, part of a picture or screenshot shown on the page. It never reacts. Do not click it again and do not wait again. The real control is somewhere else: scroll the page now to look for it, or open another page. Only if you have already looked everywhere, write done and tell the user that these buttons are only in a picture."));
+        } else if new_click {
+            notices.push(format!("Your last {n} clicks changed nothing. Either the application is still working, or what you clicked is only painted: part of a picture or screenshot shown on the page, which never reacts. If you have not waited yet, reply wait 3000 then look. If the screen is still the same after that, do not click there again: look for the real control outside the picture (scroll, another page). If there is none, write done and tell the user that these buttons are only in a picture."));
+        }
+    }
+
     fn update_repetition(&mut self, round: &Round, notices: &mut Vec<String>) {
         let Some(picture) = &round.picture else {
             return;
@@ -3810,14 +3898,14 @@ impl TaskMachine {
                         .is_some_and(|at| at >= record.started_at));
             if matches!(record.command, Command::Click { .. }) && !reacted {
                 self.repetition.ineffective_clicks += 1;
+                // A magnifier has its own notice, and zooming is not a delayed reaction.
+                self.click_wait.last = (!magnifying)
+                    .then(|| (record.started_at, self.running_elapsed(record.result_at)));
             } else {
-                self.repetition.ineffective_clicks = 0;
+                self.end_click_run();
             }
             if changed {
-                self.repetition.signature = None;
-                self.repetition.count = 0;
-                self.repetition.warned = false;
-                self.repetition.ineffective = 0;
+                self.repetition.reset_ineffective();
                 continue;
             }
             self.repetition.ineffective += 1;
@@ -3846,7 +3934,7 @@ impl TaskMachine {
             r.outcome == CommandOutcome::Ok
                 && matches!(r.command, Command::Switch { .. } | Command::Start { .. })
         }) {
-            self.repetition.ineffective_clicks = 0;
+            self.end_click_run();
         }
         if last.is_none() {
             return;
@@ -3855,17 +3943,16 @@ impl TaskMachine {
         let n = self.repetition.ineffective_clicks;
         if magnifier.is_some() {
             if n > 0 {
-                notices.push(MAGNIFIER_NOTICE.into());
+                self.click_wait.pending = Some(ClickNotice::Magnifier);
             }
             return;
         }
-        if n >= 2
-            && !self.latest_cursor_shape.as_deref().is_some_and(|shape| {
-                matches!(shape, "pointer" | "text" | "grab") || shape.ends_with("-resize")
-            })
-        {
-            notices.push(format!("Your last {n} clicks changed nothing. Either the application is still working, or what you clicked is only painted: part of a picture or screenshot shown on the page, which never reacts. If you have not waited yet, reply wait 3000 then look. If the screen is still the same after that, do not click there again: look for the real control outside the picture (scroll, another page). If there is none, write done and tell the user that these buttons are only in a picture."));
-            return;
+        if n >= 2 {
+            if self.allows_painted_notice() {
+                self.click_wait.pending = Some(ClickNotice::Painted);
+                return;
+            }
+            self.click_wait.pending = Some(ClickNotice::Ordinary);
         }
         if repeated {
             notices.push(
@@ -7202,7 +7289,7 @@ mod tests {
             h.text_done(turn, false);
             h.change_with_scene(turn + 1, h.now, 0.9, cursor(shape));
             h.result(turn, ActionResult::Ok);
-            h.tick(400);
+            h.tick(2500);
             assert_eq!(h.machine.repetition.ineffective, turn as usize);
             assert_eq!(h.machine.repetition.ineffective_clicks, turn as usize);
             let data = serde_json::to_string(&h.machine.record(h.now)).unwrap();
@@ -7210,6 +7297,7 @@ mod tests {
             if turn < 5 {
                 let text = request_text(&h.start_round(turn + 1, turn + 1));
                 assert_eq!(text.matches(MAGNIFIER_NOTICE).count(), 1);
+                assert!(!text.contains("only painted"));
                 assert!(!text.contains("three times") && !text.contains("changed nothing"));
                 assert!(text.contains("later commands in the batch were skipped"));
             }
@@ -7320,6 +7408,8 @@ mod tests {
             .tick(80)
             .iter()
             .any(|effect| matches!(effect, Effect::Fetch { round: 4, .. })));
+        h.tick(2500);
+        assert_firm_notice(&h.start_round(4, 4), 2);
     }
 
     #[test]
@@ -7343,15 +7433,31 @@ mod tests {
         }
     }
 
-    #[test]
-    fn different_clicks_count_across_wait_and_look_but_only_warn_on_new_clicks() {
-        let mut h = Harness::new(TaskSettings::default());
+    fn two_dead_clicks(h: &mut Harness) {
         h.start_task();
         h.text(1, "click 100 100\nclick 400 200\nlook\n");
         h.result(1, ActionResult::Ok);
         h.tick(120);
+        h.tick(200);
         h.result(2, ActionResult::Ok);
         h.tick(400);
+    }
+
+    fn assert_firm_notice(effects: &[Effect], n: usize) {
+        let text = request_text(effects);
+        assert!(text.contains(&format!(
+            "You waited after your last {n} clicks and nothing changed"
+        )));
+        assert!(text.contains("Do not click it again and do not wait again."));
+        assert!(text.contains("scroll the page now"));
+        assert_eq!(text.matches("only painted").count(), 1);
+        assert!(!text.contains("reply wait 3000") && !text.contains(MAGNIFIER_NOTICE));
+    }
+
+    #[test]
+    fn waiting_after_dead_clicks_keeps_the_firm_notice_on_looks_and_further_clicks() {
+        let mut h = Harness::new(TaskSettings::default());
+        two_dead_clicks(&mut h);
         let text = request_text(&h.start_round(2, 1));
         assert_eq!(h.machine.repetition.ineffective_clicks, 2);
         assert_eq!(
@@ -7361,13 +7467,165 @@ mod tests {
         assert!(text.contains("reply wait 3000 then look"));
         h.text(2, "wait 3000\nlook\n");
         h.tick(3000);
-        assert!(!request_text(&h.start_round(3, 1)).contains("only painted"));
+        assert_firm_notice(&h.start_round(3, 1), 2);
         h.text(3, "look\n");
-        assert!(!request_text(&h.start_round(4, 1)).contains("only painted"));
+        assert_firm_notice(&h.start_round(4, 1), 2);
         h.text(4, "click 700 100\nlook\n");
         h.result(3, ActionResult::Ok);
         h.tick(400);
-        assert!(request_text(&h.start_round(5, 1)).contains("Your last 3 clicks changed nothing."));
+        assert_firm_notice(&h.start_round(5, 1), 3);
+    }
+
+    #[test]
+    fn the_wait_runs_from_the_click_result_to_the_request_picture() {
+        let mut h = Harness::new(TaskSettings::default());
+        two_dead_clicks(&mut h);
+        h.tick(2099);
+        assert!(request_text(&h.start_round(2, 1)).contains("reply wait 3000 then look"));
+        h.text(2, "look\n");
+        h.tick(1);
+        assert_firm_notice(&h.start_round(3, 1), 2);
+    }
+
+    #[test]
+    fn a_minute_paused_between_clicks_does_not_count_as_waiting_after_them() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        click_cycle(&mut h, 1, 1, 1, 1);
+        h.input(Input::Pause);
+        h.tick(60_000);
+        h.input(Input::Resume);
+        click_cycle(&mut h, 3, 2, 2, 1);
+        let text = request_text(&h.start_round(4, 1));
+        assert!(text.contains("Your last 2 clicks changed nothing."));
+        assert!(!text.contains("You waited"));
+    }
+
+    fn interrupt_reply(h: &mut Harness, turn: u64) {
+        h.input(Input::Engine {
+            epoch: h.machine.run_epoch,
+            turn,
+            event: EngineEvent::Failed(EngineError {
+                kind: EngineErrorKind::Interrupted,
+                message: "stream interrupted".into(),
+                status: None,
+            }),
+            timing: TurnTiming::default(),
+        });
+    }
+
+    #[test]
+    fn a_retry_after_waiting_does_not_repeat_the_suggestion_to_wait() {
+        let mut h = Harness::new(TaskSettings::default());
+        two_dead_clicks(&mut h);
+        h.start_round(2, 1);
+        h.text(2, "wait 3000\n");
+        interrupt_reply(&mut h, 2);
+        h.tick(3000);
+        assert_firm_notice(&h.start_round(3, 1), 2);
+    }
+
+    #[test]
+    fn a_magnifier_takes_priority_but_does_not_follow_another_click_on_retry() {
+        let mut h = Harness::new(TaskSettings::default());
+        two_dead_clicks(&mut h);
+        h.tick(2100);
+        assert_firm_notice(&h.start_round(2, 1), 2);
+        h.text(2, "click 500 100\nlook\n");
+        h.change_with_scene(2, h.now, 0.1, cursor("zoom-in"));
+        h.result(3, ActionResult::Ok);
+        h.tick(400);
+        let text = request_text(&h.start_round(3, 2));
+        assert_eq!(text.matches(MAGNIFIER_NOTICE).count(), 1);
+        assert!(!text.contains("only painted"));
+        h.text(3, "click 700 100\n");
+        h.result(4, ActionResult::Ok);
+        interrupt_reply(&mut h, 3);
+        h.tick(400);
+        assert_firm_notice(&h.start_round(4, 2), 4);
+    }
+
+    #[test]
+    fn the_firm_notice_accompanies_notes_and_the_completion_check() {
+        let mut h = Harness::new(TaskSettings::default());
+        two_dead_clicks(&mut h);
+        h.tick(2100);
+        let mut other = scene();
+        other.focused_window_title = Some("Guide".into());
+        assert_firm_notice(&h.round_with_scene(2, 1, other), 2);
+        h.text(2, "note \"March report\"\n");
+        h.text_done(2, false);
+        assert_firm_notice(&h.start_round(3, 1), 2);
+        h.text(3, "done \"It is a picture.\"\n");
+        let check = h.start_round(4, 1);
+        assert!(request_text(&check).contains("Before the user gets this answer"));
+        assert_firm_notice(&check, 2);
+    }
+
+    #[test]
+    fn a_reaction_during_the_wait_ends_the_click_run_even_for_one_cell() {
+        for small in [true, false] {
+            let mut h = Harness::new(TaskSettings::default());
+            two_dead_clicks(&mut h);
+            h.start_round(2, 1);
+            h.text(2, "wait 3000\nlook\n");
+            h.tick(1000);
+            h.change(2, h.now, small, if small { 0.001 } else { 0.1 });
+            h.tick(2000);
+            let next = h.start_round(3, 2);
+            assert!(has_start_turn(&next, 3));
+            assert!(!request_text(&next).contains("only painted"));
+            assert_eq!(h.machine.repetition.ineffective_clicks, 0);
+            assert_eq!(h.machine.repetition.count, if small { 1 } else { 0 });
+            assert_eq!(h.machine.repetition.ineffective, if small { 2 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn pauses_during_the_wait_only_count_running_time() {
+        for interrupt in [
+            Input::Pause,
+            Input::Port(AgentPortEvent::Closed),
+            Input::Port(AgentPortEvent::Preempted {
+                lease: LEASE,
+                command: None,
+                escape: false,
+            }),
+        ] {
+            let mut h = Harness::new(TaskSettings::default());
+            two_dead_clicks(&mut h);
+            h.start_round(2, 1);
+            h.text(2, "wait 3000\nlook\n");
+            h.tick(1000);
+            h.input(interrupt);
+            assert_eq!(h.machine.state, TaskState::Paused);
+            h.tick(60_000);
+            h.input(Input::Resume);
+            let next = h.start_round(3, 1);
+            assert!(has_start_turn(&next, 3));
+            assert!(!request_text(&next).contains("only painted"));
+            h.tick(1100);
+            h.text(3, "look\n");
+            assert_firm_notice(&h.start_round(4, 1), 2);
+        }
+    }
+
+    #[test]
+    fn restarting_does_not_restore_the_wait_or_the_firm_notice() {
+        let mut h = Harness::new(TaskSettings::default());
+        two_dead_clicks(&mut h);
+        h.tick(2100);
+        assert_firm_notice(&h.start_round(2, 1), 2);
+        let mut record = h.machine.record(h.now);
+        record.restart();
+        h.machine = TaskMachine::restore(record, TaskSettings::default(), false, h.now, 0).unwrap();
+        h.input(Input::Resume);
+        let text = request_text(&h.start_round(3, 1));
+        assert!(text.contains(RESTART_NOTICE) && !text.contains("only painted"));
+        h.text(3, "click 700 100\nlook\n");
+        h.result(3, ActionResult::Ok);
+        h.tick(400);
+        assert!(request_text(&h.start_round(4, 1)).contains("Your last 3 clicks changed nothing."));
     }
 
     #[test]
@@ -7381,9 +7639,9 @@ mod tests {
             "start Mail",
         ] {
             let mut h = Harness::apps();
-            h.start_task();
-            click_cycle(&mut h, 1, 1, 1, 1);
-            h.start_round(2, 1);
+            two_dead_clicks(&mut h);
+            h.tick(2100);
+            assert_firm_notice(&h.start_round(2, 1), 2);
             h.text(2, &format!("{line}\nlook\n"));
             if line.ends_with("Mail") {
                 h.input(Input::Retargeted {
@@ -7391,10 +7649,13 @@ mod tests {
                     result: Ok(None),
                 });
             } else {
-                h.result(2, ActionResult::Ok);
+                h.result(3, ActionResult::Ok);
                 h.tick(400);
             }
             assert_eq!(h.machine.repetition.ineffective_clicks, 0, "{line}");
+            let next = h.start_round(3, 1);
+            assert!(has_start_turn(&next, 3), "{line}");
+            assert!(!request_text(&next).contains("only painted"), "{line}");
         }
     }
 
@@ -7419,12 +7680,17 @@ mod tests {
                     ..ObserverUpdate::default()
                 })));
                 h.result(turn, ActionResult::Ok);
-                h.tick(400);
+                h.tick(if turn == 4 { 2500 } else { 400 });
                 let text = request_text(&h.start_round(turn + 1, 1));
                 assert!(!text.contains("only painted"), "{shape}");
                 assert_eq!(text.contains("no visible effect three times"), turn == 3);
                 assert_eq!(text.contains("actions changed nothing"), turn == 4);
             }
+            h.text(5, "wait 3000\nlook\n");
+            h.tick(3000);
+            let next = h.round_with_scene(6, 1, cursor(shape));
+            assert!(has_start_turn(&next, 6));
+            assert!(!request_text(&next).contains("only painted"), "{shape}");
         }
     }
 
