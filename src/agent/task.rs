@@ -28,6 +28,7 @@ const APP_TIMEOUT: Duration = Duration::from_secs(100);
 const WINDOW_TIMEOUT: Duration = Duration::from_secs(15);
 const FIRST_DRAWING_TIMEOUT: Duration = Duration::from_secs(5);
 const WATCH_AFTER_INPUT: Duration = Duration::from_millis(120);
+const CLOSE_RETRY: Duration = Duration::from_secs(5);
 const LARGE_CHANGE_SHARE: f32 = 0.3;
 const SETTLE_QUIET: Duration = Duration::from_millis(80);
 const SETTLE_NO_CHANGE: Duration = Duration::from_millis(400);
@@ -419,9 +420,8 @@ impl DoneCheck {
     }
 
     fn protects_page(&self, id: &str, title: Option<&str>) -> bool {
-        self.cleaning_up()
-            && matches!(self.first_windows.get(id), Some(WindowHistory(Some(first), _))
-                if title == Some(first.as_str()) && browser_suffix(first).is_some())
+        matches!(self.first_windows.get(id), Some(WindowHistory(Some(first), _))
+            if title == Some(first.as_str()) && browser_suffix(first).is_some())
     }
 
     /// A stopped application leaves no windows to clean up.
@@ -958,6 +958,7 @@ struct ActiveCommand {
     id: u64,
     command: Command,
     started_at: Instant,
+    awaiting_close: bool,
     baseline_focus: Option<uuid::Uuid>,
     baseline_windows: usize,
     focus_changed: bool,
@@ -1571,6 +1572,8 @@ pub struct TaskMachine {
     no_valid_rounds: usize,
     repetition: Repetition,
     click_wait: ClickWait,
+    // Keep the shortcut's start and running time at return across intervening inputs.
+    last_close: Option<(Instant, Duration)>,
     effort_override: Option<String>,
     // Broken replies in a row that sent no input.
     engine_failures: Vec<EngineErrorKind>,
@@ -1670,6 +1673,7 @@ impl TaskMachine {
             no_valid_rounds: 0,
             repetition: Repetition::default(),
             click_wait: ClickWait::default(),
+            last_close: None,
             effort_override: None,
             engine_failures: Vec::new(),
             lease_losses: 0,
@@ -2889,6 +2893,9 @@ impl TaskMachine {
             match &outcome {
                 CommandOutcome::Ok => {
                     self.done_check.input_since_check |= !command.closes_window();
+                    if active.awaiting_close {
+                        self.last_close = Some((active.started_at, elapsed));
+                    }
                     self.click_wait.watch_input(&command, active.started_at);
                     if matches!(command, Command::ReplaceTab) {
                         self.click_wait
@@ -3243,9 +3250,17 @@ impl TaskMachine {
         if frame < self.latest_frame {
             return;
         }
+        let same_window = self.same_window(scene);
+        if !same_window || self.latest_windows != scene.window_count {
+            self.last_close = None;
+            // The new window can be visible before the shortcut returns.
+            if let Some(active) = self.round.as_mut().and_then(|r| r.active.as_mut()) {
+                active.awaiting_close = false;
+            }
+        }
         if self.latest_frame == 0 {
             self.click_wait.restore(self.target.app_id(), scene);
-        } else if !self.same_window(scene) {
+        } else if !same_window {
             self.click_wait.turn_page(
                 self.target.app_id(),
                 self.latest_title.take(),
@@ -3957,6 +3972,7 @@ impl TaskMachine {
         self.latest_blank = false;
         self.latest_cursor_shape = None;
         self.latest_changed_since_fetch = None;
+        self.last_close = None;
         self.last_change_at = None;
         self.last_click_reaction_at = None;
         self.last_click_effect_at = None;
@@ -4024,6 +4040,28 @@ impl TaskMachine {
         self.note_command_step(&input.command, &outcome, now, effects);
     }
 
+    fn blocked_close(&self, command: &Command, now: Instant) -> Option<&'static str> {
+        if command.is_ctrl_w() {
+            if let Some(reason) = self.round.as_ref()?.tab_protection {
+                return Some(reason);
+            }
+            if self
+                .done_check
+                .protects_page(self.target.app_id(), self.latest_title.as_deref())
+            {
+                return Some(if self.done_check.cleaning_up() {
+                    "this page was open when the task began. To close another tab, click the x on it."
+                } else {
+                    "this page was open when the task began. If the user asked you to close this tab, click the x on it."
+                });
+            }
+        }
+        let (start, returned) = self.last_close?;
+        (self.last_click_reaction_at.is_none_or(|at| at < start)
+            && self.running_elapsed(now).saturating_sub(returned) < CLOSE_RETRY)
+            .then_some("The last close has had no visible effect yet. Reply wait 2000 then look.")
+    }
+
     fn start_input(
         &mut self,
         sequence: u64,
@@ -4034,12 +4072,10 @@ impl TaskMachine {
         self.check_picture_reaction();
         self.check_delayed_reaction();
         self.capture_pending_click();
-        let blocked = if command.is_ctrl_w() {
-            self.round.as_ref().and_then(|r| r.tab_protection).or_else(|| {
-                self.done_check
-                    .protects_page(self.target.app_id(), self.latest_title.as_deref())
-                    .then_some("this page was open when the task began. To close another tab, click the x on it.")
-            }).map(CommandOutcome::ProtectedTab)
+        let closes_window = command.closes_window();
+        let blocked = if closes_window {
+            self.blocked_close(&command, now)
+                .map(CommandOutcome::ProtectedTab)
         } else {
             self.blocked_click(&command, now)
         };
@@ -4156,6 +4192,7 @@ impl TaskMachine {
             round.active = Some(ActiveCommand {
                 sequence,
                 id,
+                awaiting_close: closes_window,
                 command,
                 started_at: now,
                 baseline_focus: self.latest_focus,
@@ -7894,7 +7931,9 @@ mod tests {
         let first = tab_picture(1, START_PAGE, 520, 2, false);
         let guide = tab_picture(2, GUIDE, 520, 2, false);
         let mut h = browser_task("Close this tab", first.clone());
-        assert_eq!(act_commands(&h.text(1, "key ctrl+w\n")), [1]);
+        h.text(1, "look\n");
+        h.round_with_picture(2, guide.clone(), None);
+        assert_eq!(act_commands(&h.text(2, "key ctrl+w\n")), [1]);
 
         let mut h = browser_task("Read it", first);
         request_cleanup(&mut h);
@@ -8153,12 +8192,14 @@ mod tests {
         for (round, plain) in [(2, PLAIN_CLEANUP), (3, PLAIN_ANSWER)] {
             let mut h = browser_task("Read it", browser_picture(1, START_PAGE));
             request_cleanup(&mut h);
-            let mut effects = h.round_with_picture(2, browser_picture(2, GUIDE), None);
+            let mut page = browser_picture(2, GUIDE);
+            let mut effects = h.round_with_picture(2, page.clone(), None);
             if round == 3 {
-                h.text(2, "key ctrl+w\n");
+                assert_eq!(act_commands(&h.text(2, "key ctrl+w\n")), [2]);
                 h.result(2, ActionResult::Ok);
                 h.tick(400);
-                effects = h.round_with_picture(3, browser_picture(3, GUIDE), None);
+                page = browser_picture(3, "Map - Google Chrome");
+                effects = h.round_with_picture(3, page.clone(), None);
             }
             assert_eq!(request_images(&effects).len(), 2);
             let steps = h.machine.steps.len();
@@ -8166,13 +8207,13 @@ mod tests {
             assert!(retry
                 .iter()
                 .any(|e| matches!(e, Effect::Fetch {round: r, ..} if *r == round)));
-            let effects = h.round_with_picture(round, browser_picture(round, GUIDE), None);
+            let effects = h.round_with_picture(round, page, None);
             assert_eq!(request_images(&effects).len(), 1);
             assert!(request_text(&effects).contains(plain));
             assert!(!request_text(&effects).contains("narrow extra picture"));
             assert_eq!(h.machine.steps.len(), steps);
             assert_eq!(h.machine.done_check.rechecks, 0);
-            h.text(round + 1, "key ctrl+w\n");
+            assert_eq!(act_commands(&h.text(round + 1, "key ctrl+w\n")), [round]);
             h.result(round, ActionResult::Ok);
             h.tick(400);
             let effects = h.round_with_picture(round + 1, browser_picture(4, START_PAGE), None);
@@ -8219,23 +8260,136 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_w_is_allowed_outside_cleanup_or_after_a_correction_and_replacetab_is_unaffected() {
+    fn ctrl_w_protects_the_start_page_before_done_but_allows_a_different_title() {
         let mut h = browser_task("Close this", browser_picture(1, START_PAGE));
-        assert_eq!(act_commands(&h.text(1, "key ctrl+w\n")), [1]);
-        for command in ["key ctrl+w", "replacetab"] {
-            let mut h = browser_task("Read it", browser_picture(1, START_PAGE));
-            request_cleanup(&mut h);
-            h.round_with_picture(2, browser_picture(2, START_PAGE), None);
-            if command == "key ctrl+w" {
-                h.input(Input::Say {
-                    text: "Close it".into(),
-                });
-                let effects = h.round_with_picture(3, browser_picture(3, START_PAGE), None);
-                assert_eq!(request_images(&effects).len(), 1);
-                assert!(!request_text(&effects).contains("narrow extra picture"));
+        assert!(act_commands(&h.text(1, "key ctrl+w\n")).is_empty());
+        let next = h.round_with_picture(2, browser_picture(1, START_PAGE), None);
+        assert!(request_text(&next).contains("this page was open when the task began. If the user asked you to close this tab, click the x on it."));
+        assert_eq!(act_commands(&h.text(2, "click 120 10 \"x\"\nlook\n")), [1]);
+        h.result(1, ActionResult::Ok);
+        h.tick(400);
+        h.round_with_picture(3, browser_picture(2, GUIDE), None);
+        assert_eq!(act_commands(&h.text(3, "key ctrl+w\n")), [2]);
+    }
+
+    #[test]
+    fn a_correction_keeps_the_start_page_protected_and_replacetab_is_unaffected() {
+        let mut h = browser_task("Read it", browser_picture(1, START_PAGE));
+        request_cleanup(&mut h);
+        h.round_with_picture(2, browser_picture(2, START_PAGE), None);
+        h.input(Input::Say {
+            text: "Close it".into(),
+        });
+        let effects = h.round_with_picture(3, browser_picture(3, START_PAGE), None);
+        assert_eq!(request_images(&effects).len(), 1);
+        assert!(!request_text(&effects).contains("narrow extra picture"));
+        assert!(act_commands(&h.text(3, "key ctrl+w\n")).is_empty());
+
+        let mut h = browser_task("Read it", browser_picture(1, START_PAGE));
+        request_cleanup(&mut h);
+        h.round_with_picture(2, browser_picture(2, START_PAGE), None);
+        assert_eq!(act_commands(&h.text(2, "replacetab\n")), [2]);
+    }
+
+    #[test]
+    fn a_click_between_unchanged_pictures_does_not_allow_a_second_close() {
+        let mut h = browser_task("Read the tabs", browser_picture(1, START_PAGE));
+        let birch = "Birch - Google Chrome";
+        open_page(&mut h, 1, "click 80 80", birch, false);
+        assert_eq!(act_commands(&h.text(2, "key ctrl+w\nkey ctrl+w\n")), [2]);
+        h.result(2, ActionResult::Ok);
+        h.tick(400);
+        h.round_with_picture(3, browser_picture(2, birch), None);
+        h.text(3, "look\n");
+        h.round_with_picture(4, browser_picture(2, birch), None);
+        assert_eq!(
+            act_commands(&h.text(4, "click 100 10 \"Cedar\"\nkey ctrl+w\n")),
+            [3]
+        );
+        h.result(3, ActionResult::Ok);
+        assert!(act_commands(&h.tick(400)).is_empty());
+        let next = h.round_with_picture(5, browser_picture(2, birch), None);
+        assert!(request_text(&next).contains("- key ctrl+w -> not done: The last close has had no visible effect yet. Reply wait 2000 then look."));
+        h.text(5, "wait 2000\nlook\n");
+        h.tick(2000);
+        h.round_with_picture(6, browser_picture(3, "Cedar - Google Chrome"), None);
+        assert_eq!(act_commands(&h.text(6, "key ctrl+w\n")), [4]);
+    }
+
+    #[test]
+    fn a_close_can_be_retried_after_five_running_seconds_from_its_result() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        h.text(1, "key ctrl+w\n");
+        h.tick(1000);
+        h.result(1, ActionResult::Ok);
+        h.tick(400);
+        h.start_round(2, 1);
+        h.input(Input::Pause);
+        h.tick(60_000);
+        h.input(Input::Resume);
+        h.start_round(3, 1);
+        h.tick(4599);
+        assert!(act_commands(&h.text(3, "key alt+f4\n")).is_empty());
+        h.start_round(4, 1);
+        h.tick(1);
+        assert_eq!(act_commands(&h.text(4, "key ctrl+w\n")), [2]);
+    }
+
+    #[test]
+    fn a_moving_header_does_not_count_as_a_close_reaction_but_one_other_cell_does() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        h.change(2, h.now, true, 0.001);
+        h.tick(10);
+        h.text(1, "key ctrl+w\n");
+        h.result(1, ActionResult::Ok);
+        h.input(moving_header(3, h.now));
+        h.tick(400);
+        h.start_round(2, 3);
+        assert!(act_commands(&h.text(2, "replacetab\n")).is_empty());
+        h.start_round(3, 3);
+        h.change(4, h.now, true, 0.001);
+        assert_eq!(act_commands(&h.text(3, "key ctrl+w\n")), [2]);
+    }
+
+    #[test]
+    fn a_close_can_show_its_effect_before_the_result_arrives() {
+        for change in ["title", "key", "count", "pixels"] {
+            let mut h = Harness::new(TaskSettings::default());
+            h.start_task();
+            assert_eq!(act_commands(&h.text(1, "key ctrl+w\n")), [1]);
+            let mut update = ObserverUpdate {
+                frame: 2,
+                scene: scene(),
+                ..ObserverUpdate::default()
+            };
+            match change {
+                "title" => update.scene.focused_window_title = Some("Another tab".into()),
+                "key" => update.scene.focused_window_key = Some(uuid::Uuid::from_u128(11)),
+                "count" => update.scene.window_count += 1,
+                _ => update.last_click_reaction_at = Some(h.now),
             }
-            let turn = h.machine.next_turn - 1;
-            assert_eq!(act_commands(&h.text(turn, &format!("{command}\n"))), [2]);
+            let next = update.scene.clone();
+            h.input(Input::Port(AgentPortEvent::Changed(update)));
+            h.tick(50);
+            h.result(1, ActionResult::Ok);
+            h.tick(400);
+            h.round_with_scene(2, 2, next);
+            assert_eq!(act_commands(&h.text(2, "key ctrl+w\n")), [2], "{change}");
+        }
+    }
+
+    #[test]
+    fn an_unsuccessful_close_does_not_block_a_retry() {
+        for result in [ActionResult::Stale, ActionResult::Rejected("failed".into())] {
+            let mut h = Harness::new(TaskSettings::default());
+            h.start_task();
+            h.text(1, "key ctrl+w\n");
+            h.result(1, result);
+            h.tick(400);
+            h.start_round(2, 1);
+            assert_eq!(act_commands(&h.text(2, "key ctrl+w\n")), [2]);
         }
     }
 
@@ -8737,6 +8891,10 @@ mod tests {
                 "{combo}"
             );
             assert_eq!(h.machine.steps.len(), 1);
+            assert!(
+                act_commands(&h.text(2, "key ctrl+w\n")).is_empty(),
+                "{combo}"
+            );
         }
         let mut h = Harness::new(TaskSettings::default());
         h.start_task();
