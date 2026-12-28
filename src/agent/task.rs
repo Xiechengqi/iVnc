@@ -283,7 +283,7 @@ enum TabCleanup {
 const TAB_STRIP_HEIGHT: f64 = 44.0;
 const TAB_TOLERANCE: f64 = 40.0;
 const NO_EXTRA_TABS: &str = "This window has no extra tabs. Leave its tabs open.";
-const FILLED_BLANK: &str = "This browser started with one empty tab. Do not close the browser. If this page is temporary, use replacetab instead. Keep unsaved work and anything the user wants left open.";
+const FILLED_BLANK: &str = "This browser started with one empty tab, and you opened a page in it. If the user only wanted information from this page, reply replacetab now: it brings the empty tab back. Only if the user wants the page itself left open, or it holds unsaved work, repeat done with the same answer.";
 
 fn decode_picture(picture: &Picture) -> Option<image::DynamicImage> {
     image::load_from_memory_with_format(&picture.jpeg, image::ImageFormat::Jpeg).ok()
@@ -486,6 +486,7 @@ struct CleanupCheck {
     had_input: bool,
     answer: Option<String>,
     given: bool,
+    retried_invalid: bool,
 }
 
 fn may_want_app_open(request: &str) -> bool {
@@ -1212,6 +1213,7 @@ struct DeadSpot {
     size: (u32, u32),
     patch: image::RgbImage,
     clicks: usize,
+    magnifier: bool,
     // Running time when the last click here returned.
     at: Duration,
     // The page was left after the click, so a confirmed spot may be tried once more.
@@ -1227,6 +1229,15 @@ fn plain_left_click(command: &Command) -> bool {
 
 fn zoom_cursor(shape: Option<&str>) -> bool {
     matches!(shape, Some("zoom-in" | "zoom-out"))
+}
+
+fn wants_zoom(command: &Command) -> bool {
+    command.label().is_some_and(|label| {
+        let label = label.to_ascii_lowercase();
+        ["zoom", "enlarge", "magnif", "放大", "缩小"]
+            .iter()
+            .any(|word| label.contains(word))
+    })
 }
 
 fn click_point(command: &Command, space: CoordinateSpace, picture: &Picture) -> Option<(u32, u32)> {
@@ -1268,6 +1279,7 @@ impl DeadSpot {
             size,
             patch,
             clicks: 0,
+            magnifier: false,
             at,
             left: false,
             retried: false,
@@ -1438,8 +1450,7 @@ impl ClickWait {
                 if clicks >= 2 && nearby.clone().any(|(_, left, _)| *left) {
                     // A spot first confirmed during this visit gets its try on the next one.
                     place.left = nearby.filter(|(_, _, ready)| *ready).count() >= 2;
-                    place.clicks = clicks;
-                    self.spots.push_back(place);
+                    self.confirm(place, clicks);
                     continue;
                 }
             }
@@ -1483,13 +1494,37 @@ impl ClickWait {
         self.turned_at.is_some_and(|at| at >= start)
     }
 
-    fn add_place(&mut self, place: DeadSpot) {
-        self.places.push_back(place);
+    fn capture_click(
+        &mut self,
+        picture: &Picture,
+        point: (u32, u32),
+        at: Duration,
+        magnifier_clicks: Option<usize>,
+    ) {
+        let Some(image) = decode_picture(picture) else {
+            return;
+        };
+        if self.spots.iter().any(|spot| {
+            (magnifier_clicks.is_none() || spot.magnifier)
+                && spot.nearby(point)
+                && spot.matches(&image)
+        }) {
+            return;
+        }
+        let Some(mut place) = DeadSpot::capture(&image, point, at) else {
+            return;
+        };
+        if let Some(clicks) = magnifier_clicks {
+            place.magnifier = true;
+            self.confirm(place, clicks);
+        } else {
+            self.places.push_back(place);
+        }
         if self.places.len() + self.spots.len() > MAX_SPOTS {
             if self
                 .spots
                 .front()
-                .is_some_and(|spot| spot.at <= self.places[0].at)
+                .is_some_and(|spot| self.places.front().is_none_or(|place| spot.at <= place.at))
             {
                 self.spots.pop_front();
             } else {
@@ -1498,18 +1533,22 @@ impl ClickWait {
         }
     }
 
+    fn confirm(&mut self, mut place: DeadSpot, clicks: usize) {
+        if self.parked.len() == MAX_SPOT_PAGES {
+            self.parked.pop_front();
+        }
+        place.clicks = clicks;
+        self.spots.push_back(place);
+    }
+
     fn remember(&mut self, clicks: usize) {
         self.firm_sent = true;
         // A reminder about the previous page cannot confirm this page's clicks.
         if self.last.is_some_and(|(start, _)| self.turned_since(start)) {
             return;
         }
-        if !self.places.is_empty() && self.parked.len() == MAX_SPOT_PAGES {
-            self.parked.pop_front();
-        }
-        for mut place in self.places.drain(..) {
-            place.clicks = clicks;
-            self.spots.push_back(place);
+        for place in std::mem::take(&mut self.places) {
+            self.confirm(place, clicks);
         }
     }
 }
@@ -2603,7 +2642,9 @@ impl TaskMachine {
         let tabs = picture.and_then(|picture| self.tab_cleanup(&seed, picture));
         let tab_protection = match tabs {
             Some(TabCleanup::NoExtra) => Some(NO_EXTRA_TABS),
-            Some(TabCleanup::FilledBlank) => Some(FILLED_BLANK),
+            Some(TabCleanup::FilledBlank) => {
+                Some("Do not close the last tab — use replacetab instead.")
+            }
             _ => None,
         };
         if matches!(tabs, Some(TabCleanup::NoExtra)) {
@@ -2654,7 +2695,9 @@ impl TaskMachine {
                 self.done_check
                     .answer_notice(matches!(tabs, Some(TabCleanup::Compare(_)))),
             );
-            if let Some(reason) = tab_protection {
+            if matches!(tabs, Some(TabCleanup::FilledBlank)) {
+                notices.push(FILLED_BLANK.into());
+            } else if let Some(reason) = tab_protection {
                 notices.push(reason.into());
             }
         }
@@ -3778,6 +3821,19 @@ impl TaskMachine {
                 had_input: round.input_started > 0,
                 answer: text,
                 given: false,
+                retried_invalid: false,
+            });
+        } else if let Some(check) = round
+            .seed
+            .done_check
+            .take()
+            .filter(|check| !round.invalid.is_empty() && !check.retried_invalid)
+        {
+            // A malformed line may have been the cleanup command. Repeat this
+            // check once, keeping its answer and the rechecks for further work.
+            round.done_check_pending = Some(CleanupCheck {
+                retried_invalid: true,
+                ..check
             });
         } else {
             self.finish_done(text, now, effects);
@@ -4682,20 +4738,7 @@ impl TaskMachine {
         {
             return;
         }
-        let Some(image) = decode_picture(picture) else {
-            return;
-        };
-        if self
-            .click_wait
-            .spots
-            .iter()
-            .any(|spot| spot.nearby(point) && spot.matches(&image))
-        {
-            return;
-        }
-        if let Some(place) = DeadSpot::capture(&image, point, at) {
-            self.click_wait.add_place(place);
-        }
+        self.click_wait.capture_click(picture, point, at, None);
     }
 
     fn blocked_click(&self, command: &Command, now: Instant) -> Option<CommandOutcome> {
@@ -4704,11 +4747,7 @@ impl TaskMachine {
         if !plain_left_click(command)
             || !self.same_window(&picture.scene)
             || !self.allows_painted_notice()
-            || zoom_cursor(self.latest_cursor_shape.as_deref())
-            || matches!(
-                picture.scene.cursor_shape.as_deref(),
-                Some("zoom-in" | "zoom-out" | "pointer")
-            )
+            || picture.scene.cursor_shape.as_deref() == Some("pointer")
         {
             return None;
         }
@@ -4719,7 +4758,27 @@ impl TaskMachine {
                 && spot.nearby(point)
                 && image.as_ref().is_some_and(|image| spot.matches(image))
         };
-        let spots = || self.click_wait.spots.iter().filter(same);
+        // A magnifier can still be at the previous click, far from the new target.
+        let confirmed = &self.click_wait.spots;
+        if matches!(command, Command::Click { count: 1, .. }) && !wants_zoom(command) {
+            if let Some(spot) = confirmed
+                .iter()
+                .filter(|spot| spot.magnifier && (!spot.left || spot.retried))
+                .find(same)
+            {
+                return Some(CommandOutcome::Painted(spot.clicks));
+            }
+        }
+        if zoom_cursor(self.latest_cursor_shape.as_deref())
+            || zoom_cursor(picture.scene.cursor_shape.as_deref())
+        {
+            return None;
+        }
+        let spots = || {
+            confirmed
+                .iter()
+                .filter(|spot| !spot.magnifier && same(spot))
+        };
         if let Some(spot) = spots().next_back() {
             // Something done on another page may have enabled the button: allow one more click.
             if spots().all(|spot| spot.left && !spot.retried) {
@@ -4807,12 +4866,7 @@ impl TaskMachine {
             let changed = if magnifying {
                 // Intentional zoom breaks the run. Otherwise zooming is ineffective,
                 // even when it changes the entire picture.
-                record.command.label().is_some_and(|label| {
-                    let label = label.to_ascii_lowercase();
-                    ["zoom", "enlarge", "magnif", "放大", "缩小"]
-                        .iter()
-                        .any(|word| label.contains(word))
-                })
+                wants_zoom(&record.command)
             } else {
                 let at = match record.command {
                     Command::Click { .. } => self.last_click_effect_at,
@@ -4890,9 +4944,23 @@ impl TaskMachine {
         }
         let alternating = self.going_back_and_forth(round);
         let n = self.repetition.ineffective_clicks;
-        if magnifier.is_some() {
-            if n > 0 {
-                self.click_wait.pending = Some(ClickNotice::Magnifier);
+        if let Some(click) = magnifier {
+            if n == 0 {
+                return;
+            }
+            self.click_wait.pending = Some(ClickNotice::Magnifier);
+            if matches!(click.command, Command::Click { count: 1, .. })
+                && self.same_window(&picture.scene)
+            {
+                // Keep the patch from the picture that prompted the click, even
+                // when the zoom itself produces a delayed screen change.
+                self.click_wait.watch_reaction_from = None;
+                if let Some(point) =
+                    click_point(&click.command, self.settings.coordinate_space, picture)
+                {
+                    let at = self.running_elapsed(click.result_at);
+                    self.click_wait.capture_click(picture, point, at, Some(n));
+                }
             }
             return;
         }
@@ -7710,7 +7778,7 @@ mod tests {
             let effects = h.round_with_picture(3, tab_picture(3, GUIDE, 292, 1, false), None);
             assert_eq!(request_images(&effects).len(), 1);
             let text = request_text(&effects);
-            assert!(text.contains("use replacetab instead") && !text.contains(NO_EXTRA_TABS));
+            assert!(text.contains("reply replacetab now") && !text.contains(NO_EXTRA_TABS));
             assert_eq!(act_commands(&h.text(3, "replacetab\n")), [2]);
             h.result(2, ActionResult::Ok);
             h.tick(400);
@@ -7730,13 +7798,63 @@ mod tests {
         h.round_with_picture(2, tab_picture(2, GUIDE, 292, 2, false), None);
         assert!(act_commands(&h.text(2, "key ctrl+w\n")).is_empty());
         let next = h.round_with_picture(3, tab_picture(3, GUIDE, 292, 2, false), None);
-        assert!(request_text(&next).contains("replacetab"));
+        let text = request_text(&next);
+        assert!(text.contains(
+            "key ctrl+w -> not done: Do not close the last tab — use replacetab instead."
+        ));
+        assert!(text.contains(FILLED_BLANK));
         assert_eq!(act_commands(&h.text(3, "replacetab\n")), [2]);
         h.result(2, ActionResult::Ok);
         h.tick(400);
         h.round_with_picture(4, tab_picture(4, blank, 292, 2, false), None);
         assert_eq!(h.machine.state, TaskState::Done);
         assert_eq!(h.machine.summary.as_deref(), Some("30"));
+    }
+
+    #[test]
+    fn a_misspelled_cleanup_command_before_done_gets_one_more_try() {
+        let blank = "New Tab - Google Chrome";
+        let mut h = browser_task("How long?", tab_picture(1, blank, 292, 2, false));
+        click_cycle(&mut h, 1, 1, 1, 1);
+        h.round_with_picture(2, tab_picture(2, GUIDE, 292, 2, false), None);
+        h.text(2, "done \"30\"\n");
+        let check = h.round_with_picture(3, tab_picture(3, GUIDE, 292, 2, false), None);
+        assert!(request_text(&check).contains(FILLED_BLANK));
+        assert!(act_commands(&h.text(3, "replatab\ndone \"30\"\n")).is_empty());
+        assert_eq!(h.machine.state, TaskState::Running);
+        let retry = h.round_with_picture(4, tab_picture(4, GUIDE, 292, 2, false), None);
+        let text = request_text(&retry);
+        assert!(text.contains("Invalid lines:\n- `replatab`: unknown command"));
+        assert!(text.contains(FILLED_BLANK));
+        assert_eq!(act_commands(&h.text(4, "replacetab\n")), [2]);
+        h.result(2, ActionResult::Ok);
+        h.tick(400);
+        let effects = h.round_with_picture(5, tab_picture(5, blank, 292, 2, false), None);
+        assert!(!has_start_turn(&effects, 5));
+        assert_eq!(h.machine.state, TaskState::Done);
+        assert_eq!(h.machine.summary.as_deref(), Some("30"));
+    }
+
+    #[test]
+    fn prose_before_done_only_repeats_a_cleanup_check_once() {
+        for cleanup in [false, true] {
+            let mut h = Harness::new(TaskSettings::default());
+            h.start_task();
+            let reply = "All finished.\ndone \"30\"\n";
+            if cleanup {
+                request_cleanup(&mut h);
+                h.start_round(2, 2);
+                h.text(2, reply);
+                let text = request_text(&h.start_round(3, 2));
+                assert!(text.contains("Check the result in this new picture first."));
+                assert!(text.contains(PLAIN_CLEANUP) && text.contains("All finished."));
+                h.text(3, reply);
+            } else {
+                h.text(1, reply);
+            }
+            assert_eq!(h.machine.state, TaskState::Done);
+            assert_eq!(h.machine.summary.as_deref(), Some("30"));
+        }
     }
 
     #[test]
@@ -8982,6 +9100,118 @@ mod tests {
         h.text_done(turn, false);
         h.result(command, ActionResult::Ok);
         h.tick(400);
+    }
+
+    fn image_tab(frame: u64) -> Picture {
+        let (cx, cy, shape) = if frame % 2 == 1 {
+            (712, 127, "zoom-in")
+        } else {
+            (643, 255, "zoom-out")
+        };
+        let image = image::RgbImage::from_fn(768, 288, |x, y| {
+            let export = x.abs_diff(cx) < 16 && y.abs_diff(cy) < 8;
+            let value = if export || painted_button(x, y) {
+                255
+            } else {
+                0
+            };
+            image::Rgb([value; 3])
+        });
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+            .encode_image(&image)
+            .unwrap();
+        Picture {
+            jpeg: jpeg.into(),
+            frame,
+            width: image.width(),
+            height: image.height(),
+            image_width: image.width(),
+            image_height: image.height(),
+            scene: cursor(shape),
+        }
+    }
+
+    fn zoom_click(h: &mut Harness, turn: u64, click: &str, next: Picture) -> Vec<Effect> {
+        let id = h.machine.next_command;
+        assert_eq!(
+            act_commands(&h.text(turn, &format!("{click}\nlook\n"))),
+            [id]
+        );
+        h.change_with_scene(next.frame, h.now, 0.9, next.scene.clone());
+        h.result(id, ActionResult::Ok);
+        h.tick(400);
+        h.round_with_picture(turn + 1, next, None)
+    }
+
+    #[test]
+    fn alternating_zoom_views_refuse_the_third_click_and_pause_after_three_refusals() {
+        let mut h = browser_task("Export", image_tab(1));
+        let enlarged = image_tab(2);
+        let next = zoom_click(&mut h, 1, "click 712 127 \"Export\"", enlarged.clone());
+        assert!(request_text(&next).contains(MAGNIFIER_NOTICE));
+        h.text(2, "look\n");
+        h.round_with_picture(3, enlarged.clone(), None);
+        h.text(3, "wait 100\nlook\n");
+        h.tick(100);
+        h.round_with_picture(4, enlarged, None);
+        let next = zoom_click(&mut h, 4, "click 643 255 \"Export\"", image_tab(3));
+        assert!(request_text(&next).contains(MAGNIFIER_NOTICE));
+
+        for (turn, click) in [
+            (5, "click 712 127"),
+            (6, "click 643 254"),
+            (7, "click 712 127"),
+        ] {
+            assert!(act_commands(&h.text(turn, &format!("{click}\nlook\n"))).is_empty());
+            assert_eq!(
+                h.machine.steps.last().unwrap().result,
+                StepResult::Rejected("picture_button".into())
+            );
+            if turn < 7 {
+                let next = h.round_with_picture(turn + 1, image_tab(turn - 1), None);
+                assert!(request_text(&next).contains("not clicked: this spot"));
+            }
+        }
+        assert_eq!(h.machine.next_command, 3);
+        assert_eq!(h.machine.reason, Some(PauseReason::Stuck));
+        assert_eq!(
+            h.machine.detail.as_deref(),
+            Some("the button is only in a picture")
+        );
+    }
+
+    #[test]
+    fn a_magnifier_allows_other_controls_changed_patches_and_double_clicks() {
+        for (frame, click) in [
+            (2, "click 120 80 \"Close\""),
+            (2, "click 712 127"),
+            (3, "click 712 127 double"),
+        ] {
+            let mut h = browser_task("Export", image_tab(1));
+            zoom_click(&mut h, 1, "click 712 127", image_tab(frame));
+            assert_eq!(
+                act_commands(&h.text(2, &format!("{click}\n"))),
+                [2],
+                "{click}"
+            );
+        }
+    }
+
+    #[test]
+    fn intentional_zoom_can_repeat_even_at_a_remembered_spot() {
+        let mut h = browser_task("Export", image_tab(1));
+        zoom_click(&mut h, 1, "click 712 127", image_tab(2));
+        zoom_click(&mut h, 2, "click 643 255", image_tab(3));
+        for (turn, click) in [
+            (3, "click 712 127 \"Zoom in\""),
+            (4, "click 643 255 \"缩小\""),
+            (5, "click 712 127 \"ENLARGE\""),
+        ] {
+            let next = zoom_click(&mut h, turn, click, image_tab(turn + 1));
+            assert!(!request_text(&next).contains(MAGNIFIER_NOTICE));
+            assert_eq!(h.machine.repetition.ineffective_clicks, 0);
+        }
     }
 
     #[test]
