@@ -234,6 +234,7 @@ impl RtcSession {
         };
         Feedback {
             blocked: self.output.video_blocked(now) || blocked,
+            queued: self.output.len() != 0,
             // At 1500 kbit/s x264's initial 160 ms buffer holds about 30 KB.
             limit: if starting {
                 Some(minimum.max(1500))
@@ -936,12 +937,13 @@ pub async fn drive_session(
             pacer.expire(now);
         }
         let sending_recovery = video.as_ref().is_some_and(|(frame, _)| frame.recovery);
-        let status = session.video_feedback(
+        let mut status = session.video_feedback(
             now,
             rate.kbps,
             shared_state.config.webrtc.video_bitrate_min,
             sending_recovery,
         );
+        status.queued |= video.is_some();
         if status != feedback {
             if let Some(sender) = shared_state
                 .connections

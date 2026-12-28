@@ -8,7 +8,7 @@
 //! - RTP packetization for WebRTC
 
 use super::{
-    encoder::{x264_vbv_ms, EncoderSelection},
+    encoder::{x264_repeat_rate, x264_vbv_ms, EncoderSelection},
     GstError,
 };
 use crate::config::{HardwareEncoder, VideoCodec, WebRTCConfig};
@@ -318,19 +318,16 @@ impl VideoPipeline {
         self.appsrc.current_level_bytes() != 0
     }
 
-    /// Push a raw frame (XRGB8888 / BGRx) into the pipeline via appsrc
+    /// Push a raw frame (XRGB8888 / BGRx) into the pipeline via appsrc.
     pub fn push_frame(&self, data: &[u8]) -> Result<(), GstError> {
-        let mut buffer = gst::Buffer::with_size(data.len())
-            .map_err(|e| GstError::PipelineFailed(format!("Buffer alloc failed: {}", e)))?;
-        {
-            let buffer_ref = buffer.get_mut().unwrap();
-            let mut map = buffer_ref
-                .map_writable()
-                .map_err(|e| GstError::PipelineFailed(format!("Buffer map failed: {}", e)))?;
-            map.copy_from_slice(data);
-        }
+        self.push_picture(&gst::Buffer::from_slice(data.to_vec()))
+    }
+
+    /// Share the raw BGRx memory, with a fresh header for appsrc to timestamp
+    /// on each pass. Reusing the timestamp would merge pictures in RTP.
+    pub fn push_picture(&self, frame: &gst::BufferRef) -> Result<(), GstError> {
         self.appsrc
-            .push_buffer(buffer)
+            .push_buffer(frame.copy())
             .map_err(|e| GstError::PipelineFailed(format!("appsrc push failed: {:?}", e)))?;
         self.frame_count.fetch_add(1, Ordering::Relaxed);
         Ok(())
@@ -418,14 +415,27 @@ impl VideoPipeline {
         self.bitrate
     }
 
+    pub fn uses_x264(&self) -> bool {
+        self.encoder_element == "x264enc"
+    }
+
     /// False means the new rate needs a pipeline rebuild.
     pub fn set_bitrate(&mut self, kbps: u32) -> bool {
         self.set_video_rate(kbps, false)
     }
 
     pub fn set_video_rate(&mut self, kbps: u32, fast: bool) -> bool {
-        let vbv_ms = x264_vbv_ms(kbps, fast);
-        let update_vbv = self.encoder_element == "x264enc" && self.vbv_ms != vbv_ms;
+        self.set_encoder_rate(kbps, x264_vbv_ms(kbps, fast))
+    }
+
+    pub fn set_repeat_rate(&mut self, kbps: u32) -> bool {
+        debug_assert!(self.uses_x264());
+        let (nominal, vbv_ms) = x264_repeat_rate(kbps, self.config.framerate, self.config.bitrate);
+        self.set_encoder_rate(nominal, vbv_ms)
+    }
+
+    fn set_encoder_rate(&mut self, kbps: u32, vbv_ms: u32) -> bool {
+        let update_vbv = self.uses_x264() && self.vbv_ms != vbv_ms;
         if kbps == self.bitrate && !update_vbv {
             return true;
         }
@@ -569,10 +579,14 @@ mod tests {
         })
         .unwrap();
         pipeline.start().unwrap();
-        let frame = vec![128; 640 * 480 * 4];
-        for _ in 0..2 {
+        let frame = gst::Buffer::from_slice(vec![128; 640 * 480 * 4]);
+        let mut timestamp = None;
+        for i in 0..5 {
+            if i == 4 {
+                pipeline.request_keyframe();
+            }
             let (mut sps, mut pps, mut idr) = (false, false, false);
-            pipeline.push_frame(&frame).unwrap();
+            pipeline.push_picture(&frame).unwrap();
             let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
             let mut marker = false;
             while std::time::Instant::now() < until && !marker {
@@ -580,6 +594,11 @@ mod tests {
                     let caps = sample.caps().unwrap().structure(0).unwrap();
                     assert_eq!(caps.get::<&str>("encoding-name").unwrap(), "H264");
                     let data = sample.buffer().unwrap().map_readable().unwrap();
+                    if crate::webrtc::media_track::rtp_util::is_marker_set(&data) {
+                        let ts = crate::webrtc::media_track::rtp_util::get_timestamp(&data);
+                        assert_ne!(ts, timestamp, "repeats need a fresh RTP timestamp");
+                        timestamp = ts;
+                    }
                     let payload = crate::webrtc::media_track::rtp_util::get_payload(&data).unwrap();
                     if payload[0] & 31 == 7 {
                         assert!(crate::webrtc::video_format::constrained_baseline(
@@ -595,7 +614,11 @@ mod tests {
                 }
             }
             assert!(marker, "encoder did not produce a complete frame");
-            assert!(sps && pps && idr, "every IDR frame must carry SPS/PPS");
+            if i == 0 || i == 4 {
+                assert!(sps && pps && idr, "every IDR frame must carry SPS/PPS");
+            } else {
+                assert!(!idr, "x264 must wait for the compositor's request");
+            }
         }
         let encoder = pipeline.pipeline.by_name("encoder").unwrap();
         if pipeline.encoder_name() == "x264enc" {
