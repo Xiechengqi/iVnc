@@ -433,7 +433,7 @@ def commands(text):
             if (verb == "text" and len(words) == n) or (verb == "circle" and coords[2] <= 0):
                 continue
             yield verb, coords
-        elif (verb == "done" or (verb in ("look", "apps", "clear") and not rest)
+        elif (verb == "done" or (verb in ("look", "apps", "clear", "replacetab") and not rest)
               or (verb in ("switch", "start", "close", "ask", "note") and rest)
               or (verb == "key" and len(rest.split()) == 1)
               or (verb == "wait" and rest.isdecimal())

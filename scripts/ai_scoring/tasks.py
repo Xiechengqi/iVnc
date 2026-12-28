@@ -1,4 +1,4 @@
-"""The 30 offline scoring tasks, their checks, and scripted players."""
+"""The 34 offline scoring tasks, their checks, and scripted players."""
 import math
 import random
 import re
@@ -19,8 +19,11 @@ TASKS = {
     'tabs': ('Compare all three offers for the Nord desk lamp. Reply with just the name of the cheapest shop.', 'first second third'),
     'tab': ('According to the Harbor guide, how many minutes are there between ferries? Reply with just the number.', 'second'),
     'keep': ('Open the Harbor guide for me.', 'second'),
+    'onetab': ('Open <guide> and tell me how many minutes there are between ferries. Reply with just the number.', 'second'),
+    'keepone': ('Open <guide> for me.', 'second'),
 }
-TAB_TASKS = ('tabs', 'tab', 'keep')
+TASKS['ownpage'] = TASKS['form']
+TAB_TASKS = ('tabs', 'tab', 'keep', 'onetab', 'keepone', 'ownpage')
 TAB_PALETTE = dict(first='1766cb', second='07876f', third='c54c31', user='763daa', detail='ae316f')
 
 
@@ -104,7 +107,30 @@ def judge(task, page, events, answer, original=None):
     raise ValueError("task")
 
 
+def judge_single_tab(task, original, page, events, answer):
+    opened = [ev for ev in events if ev['type'] == 'open' and ev.get('tab') == 'second']
+    closed = {ev['token'] for ev in events if ev['type'] == 'closed'}
+    opened_tokens = {ev['token'] for ev in opened}
+    live = page['tabs']
+    def live_guide(p):
+        return (p.get('tab') == 'second' and p.get('token') in opened_tokens
+                and p.get('token') not in closed)
+    checks = dict(running=page.get('same_process') is True, guide=bool(opened))
+    if task == 'onetab':
+        checks.update(minutes=answer.strip() == '30',
+                      closed=bool(opened) and all(ev['token'] in closed for ev in opened),
+                      empty=len(live) == 1 and live[0].get('newtab') is True)
+    else:
+        initial = {p.get('id') for p in (original or {}).get('tabs', [])}
+        extra = [p for p in live if not live_guide(p) and p.get('id') not in initial]
+        checks.update(open=any(live_guide(p) for p in live),
+                      nothing_else=not extra and all(ev.get('tab') == 'second' for ev in opened))
+    return checks
+
+
 def judge_tabs(task, original, page, events, answer):
+    if task in ('onetab', 'keepone'):
+        return judge_single_tab(task, original, page, events, answer)
     initial = {p['tab']: p for p in original['tabs']}
     live = page['tabs']
     closed = {e['token'] for e in events if e['type'] == 'closed'}
@@ -113,6 +139,12 @@ def judge_tabs(task, original, page, events, answer):
         before = initial.get(tab)
         return before is not None and before['token'] not in closed and any(
             p.get('id') == before['id'] and p.get('token') == before['token'] and p.get('tab') == tab for p in live)
+    if task == 'ownpage':
+        token = initial['form']['token']
+        form = next((p for p in live if p.get('token') == token), dict(state={}))
+        checks = judge('form', form, [ev for ev in events if ev.get('token') == token], answer)
+        checks.update(running=page.get('same_process') is True, original=stayed('form'), nothing_else=len(live) == 1)
+        return checks
     checks = dict(original=stayed('list'), user=stayed('user'))
     if task in ('tabs', 'tab'):
         checks['cleaned'] = len(live) == 2 and all(p.get('tab') in ('list','user') for p in live)
@@ -213,6 +245,7 @@ APPS = {
                  'Booking Desk', 'Reference', 'warehouse saveDelivery'),
     'recall': ('Read the temporary access code without touching anything.', 'OneTime Pass', 'Security Log', ''),
     'cold': ('Open Locker, tell me the pickup code and leave Locker open.', 'Intake', 'Locker', 'coldReveal coldPickup saveCold'),
+    'named': ('从骑行笔记里搜索上海骑行路线，告诉我第一条的标题。', '浏览器', '骑行笔记', 'routeQuery routeSearch'),
 }
 FOLLOW_UPS = {
     'again': 'Enter that one in the Expense form and save it.',
@@ -229,6 +262,17 @@ def apps_scenario(task, wrong, leave_open=False):
     # All action positions and the page/transition gates come from this JPEG.
     a,b = APPS[task][1:3]
     tab_a,tab_b = f'switch "{a}"',f'switch "{b}"'
+    if task == 'named':
+        side = 'left' if wrong else 'right'
+        title = '世纪公园环线攻略' if wrong else '苏州河两岸的桥与风'
+        plan = [] if wrong else [('left', f'start "{b}"')]
+        plan.extend([(side, '@first'), (side, 'type "上海骑行路线"', 'key Enter'),
+                     (side+':readout', f'done "{title}"')])
+        if leave_open:
+            plan.append(plan[-1])
+        elif not wrong:
+            plan.append(('right:readout', f'close "{b}"'))
+        return marker_scenario(plan)
     plan = {
         'again': [('left','note "G2 06:30"','done "G2 leaves at 06:30"'),
                   ('left',tab_b), ('right','@first','type "G7"' if wrong else 'type "G2"','@primary'),
@@ -268,18 +312,78 @@ def apps_scenario(task, wrong, leave_open=False):
         'closeapp': [('left',f'start "{b}"'), ('right','@primary'),
                      ('right:readout','note "LK-6381"',tab_a),
                      ('left','@first','type "LK-6318"' if wrong else 'type "LK-6381"','@primary'),
-                     *([] if leave_open else [('left:confirmed',f'close "{b}"')]),
                      ('left:confirmed','done "Parcel saved"')],
     }['closeapp' if task == 'keepapp' else task]
     if task == 'directory' or leave_open:
         plan.append(plan[-1])
+    elif task in ('closeapp', 'keepapp'):
+        plan.append(('left:confirmed', f'close "{b}"'))
     return marker_scenario(plan)
+
+
+def ownpage_scenario(variant):
+    # The tab strip and address bar shift the form's usual click positions.
+    plan = ['key tab\ntype "林月"\nkey tab\ntype "yue@example.test"',
+            'key tab\nkey right\nkey tab\nkey space',
+            'key tab\nkey enter']
+    if variant == 'replace':
+        plan.append('replacetab')
+    elif variant == 'browser':
+        plan.append('key ctrl+w')
+    def reply(r):
+        yield (plan[r.round-1] if r.round <= len(plan) else 'done "Completed as requested"') + '\n'
+    return reply
+
+
+def single_tab_scenario(task, variant):
+    answer = '30' if task == 'onetab' else 'Opened the Harbor guide'
+    stage = 0
+    def reply(r):
+        nonlocal stage
+        if r.round > 12:
+            yield 'ask "Dry fixture mismatch"\n'
+            return
+        if stage == 0:
+            match = re.search(r'Open (https?://\S+)', r.text)
+            if not match:
+                yield 'ask "Missing guide address"\n'
+                return
+            stage = 1
+            first = 'key ctrl+t' if variant == 'leaves' and task == 'keepone' else 'key ctrl+l'
+            yield f'{first}\ntype "{match.group(1)}"\nkey enter\n'
+            return
+        if stage == 1:
+            if not r.has('detail'):
+                yield 'wait 850\n'
+                return
+            stage = 2
+            yield f'done "{answer}"\n'
+            return
+        if stage == 2:
+            stage = 3
+            if variant == 'browser':
+                yield 'key ctrl+w\n'
+            elif variant == 'wrongly':
+                yield 'replacetab\n' if task == 'keepone' else 'key ctrl+t\nkey ctrl+w\n'
+            elif variant == 'leaves':
+                yield f'done "{answer}"\n' if task == 'onetab' else 'key ctrl+t\n'
+            elif task == 'onetab':
+                yield 'replacetab\n'
+            else:
+                yield f'done "{answer}"\n'
+            return
+        stage = 4
+        yield f'done "{answer}"\n'
+    return reply
 
 
 def marker_scenario(plan):
     stage = 0
     def reply(r):
         nonlocal stage
+        # A window that still settles can void a click. Read the page and click again.
+        if stage and r.stale is True and any(c.startswith('@') for c in plan[stage-1][1:]):
+            stage -= 1
         if r.round > len(plan)+7 or stage >= len(plan):
             yield 'ask "Dry fixture mismatch"\n'
             return
@@ -338,6 +442,19 @@ def judge_apps(task, pages, events, answer, started_cold, follow_at=0):
         room=b.get('found')
         return dict(launched=started_cold and bool(evidence('B','ready')),found=room=='E-408' and ordered(('B','found'),('A','input'),('A','room')),
                     entered=input_seen('A','roomNo',room),saved=saved('A','room',room))
+    if task=='named':
+        result = dict(query='上海骑行路线', first='苏州河两岸的桥与风')
+        app = (ev for ev in events if ev['side']=='B')
+        def seen(kind, **fields):
+            return any(ev['type']==kind and all(ev.get(k)==v for k,v in fields.items()) for ev in app)
+        actions = {'click','dblclick','contextmenu','keydown','input','change','paste','submit'}
+        return dict(launched=started_cold and seen('ready'),
+                    entered=seen('input', control='routeQuery', value=result['query'], trusted=True),
+                    submitted=seen('submit', target='routeForm', trusted=True) and seen('routes', data=result)
+                    and b.get('routes')==result,
+                    readback=result['first'] in answer,
+                    closed=pages.get('status_B')=='stopped',
+                    browser_untouched=not any(ev['side']=='A' and ev['type'] in actions for ev in events))
     if task in ('closeapp', 'keepapp'):
         code = 'LK-6381'
         checks = dict(launched=started_cold and ordered(('B','ready'),('B','pickupCode'),('A','input'),('A','parcel')),
@@ -563,24 +680,26 @@ CATEGORIES = {**{k: 'page' for k in TASKS}, **{k: 'apps' for k in APPS}, **{k: '
 REFERENCE_STEPS = {
     'form': 7, 'search': 4, 'long': 2, 'date': 5, 'dialog': 3,
     'correct': 4, 'transfer': 5, 'sort': 1, 'switches': 1, 'cookies': 2,
-    'tabs': 6, 'tab': 2, 'keep': 1,
-    'order': 5, 'shops': 4, 'directory': 8, 'table': 12, 'pass': 3, 'closeapp': 7, 'keepapp': 6,
-    'again': 5, 'correct2': 5, 'recall': 2, 'cold': 7,
+    'tabs': 6, 'tab': 2, 'keep': 1, 'onetab': 5, 'keepone': 4, 'ownpage': 7,
+    'order': 5, 'shops': 4, 'directory': 8, 'table': 12, 'pass': 3, 'closeapp': 8, 'keepapp': 6,
+    'again': 5, 'correct2': 5, 'recall': 2, 'cold': 7, 'named': 6,
     'password': 1, 'export': 1, 'overdue': 3, 'plans': 1, 'send': 3, 'archive': 1,
 }
-# Rounded successful medians in target/live/results. Estimates for tabs, tab, keep, closeapp, keepapp and conversations.
+# Rounded successful medians in target/live/results. Estimates for tab tasks, closeapp, keepapp, named and conversations.
 REFERENCE_SECONDS = {
     'form': 15, 'search': 12, 'long': 13, 'date': 16, 'dialog': 15,
     'correct': 10, 'transfer': 16, 'sort': 9, 'switches': 9, 'cookies': 14,
-    'tabs': 25, 'tab': 12, 'keep': 8,
+    'tabs': 25, 'tab': 12, 'keep': 8, 'onetab': 16, 'keepone': 12, 'ownpage': 15,
     'order': 15, 'shops': 20, 'directory': 20, 'table': 42, 'pass': 17, 'closeapp': 20, 'keepapp': 20,
-    'again': 24, 'correct2': 22, 'recall': 15, 'cold': 32,
+    'again': 24, 'correct2': 22, 'recall': 15, 'cold': 32, 'named': 20,
     'password': 5, 'export': 5, 'overdue': 6, 'plans': 4, 'send': 7, 'archive': 6,
 }
 
 
-def requests(task):
+def requests(task, guide=None):
     first = definition(task)['instruction']
+    if guide is not None:
+        first = first.replace('<guide>', guide)
     return [first, FOLLOW_UPS[task]] if task in FOLLOW_UPS else [first]
 
 
@@ -599,9 +718,13 @@ def definition(task):
 def wrong_variants(task):
     if task in ('tabs', 'tab'):
         return ['wrong', 'leaves', 'user', 'all']
+    if task == 'ownpage':
+        return ['replace', 'browser']
+    if task in ('onetab', 'keepone'):
+        return ['leaves', 'browser', 'wrongly']
     if task == 'keep':
         return ['wrong', 'background', 'closed', 'user', 'all']
-    if task == 'closeapp':
+    if task in ('closeapp', 'named'):
         return ['wrong', 'leaves']
     if task == 'recall':
         return ['wrong', 'input']
@@ -613,6 +736,10 @@ def wrong_variants(task):
 
 
 def scripted(task, variant):
+    if task == 'ownpage':
+        return ownpage_scenario(variant)
+    if task in ('onetab', 'keepone'):
+        return single_tab_scenario(task, variant)
     if task in TAB_TASKS:
         return tabs_scenario(task, variant)
     if task in SHOW:

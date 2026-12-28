@@ -255,7 +255,7 @@ class ChildRuntime:
 
     def ensure_pair(self):
         if not self.pair:
-            self.pair = Pair(self.env, {'directory', 'closeapp', 'keepapp', 'cold'})
+            self.pair = Pair(self.env, {'directory', 'closeapp', 'keepapp', 'cold', 'named'})
 
     def prepare(self, msg):
         task = msg['task']
@@ -365,7 +365,7 @@ class ChildRuntime:
         e = self.env
         task = c['task']
         category = c['category']
-        instructions = task_mod.requests(task)
+        instructions = task_mod.requests(task, self.tabs.url + 'second' if self.tabs else None)
         start = c['request_start']
         mark = c['message_mark']
         offset = alignment()
@@ -407,7 +407,7 @@ class ChildRuntime:
         elif category == 'apps':
             tests = task_mod.judge_apps(task, page, events, answer or '', self.pair.cold, starts[-1])
             if task == 'recall':
-                tests['no_input'] &= not any(step['kind'] in ('move','click','drag','scroll','type','key')
+                tests['no_input'] &= not any(step['kind'] in ('move','click','drag','scroll','type','key','replacetab')
                                              for v in views for step in v.get('steps', []))
         else:
             tests = task_mod.judge(task, page, events, answer or '', c['page0'])

@@ -948,6 +948,7 @@ const cases=[
   {number:2,kind:'start',text:'start "My Editor"',result:{rejected:'Unknown application.'}},
   {number:3,kind:'apps',text:'apps',result:'interrupted'},
   {number:4,kind:'close',text:'close "文档"',result:'ok'},
+  {number:5,kind:'replacetab',text:'replacetab',result:'ok'},
  ]};
  await moveTask(page,null,15,paused);
  await page.locator('.agent-capsule-main').click();
@@ -955,6 +956,7 @@ const cases=[
  await assertText(page,'.chat-activity','iVnc 重启过，点“继续”接着做');
  await assertText(page,'.chat-steps li','切换到 文档');
  await assertText(page,'.chat-steps li','关闭 文档');
+ await assertText(page,'.chat-steps li','新建空标签页并关闭当前页');
  await assertText(page,'.chat-steps li span','应用未运行');
  await assertText(page,'.chat-steps li span','Unknown application.');
  await assertText(page,'.chat-steps li span','已中断');
@@ -968,6 +970,7 @@ const cases=[
  await page.locator('.chat-steps summary').click();
  await assertText(page,'.chat-steps li','Start My Editor');
  await assertText(page,'.chat-steps li','View the application list');
+ await assertText(page,'.chat-steps li','Replace the tab with an empty tab');
  await page.locator('.chat-input').fill('Documents');await page.keyboard.press('Enter');
  assert.equal((await waitMessage('say')).text,'Documents');
 }],

@@ -61,6 +61,7 @@ class Request:
                     part['image_url']=name; info['pictures'].append(name)
                     self.images.append(url)
         self.text='\n'.join(self.texts)
+        self.stale=any('The target changed before the command ran' in t for t in self.texts[-2:])
         self.images=[decode(model.cdp,url,model.palette,'four-digit number' in self.text) for url in self.images]
         info.update(decoded=self.images,decoded_at=now())
     def has(self,color):

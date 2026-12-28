@@ -808,11 +808,16 @@ class TabBrowser:
         self.trial = secrets.token_hex(12)
         self.seq = env.fixture.seq
         base = f'http://127.0.0.1:{env.fixture.port}/'
-        self.url = f'{base}?case={task}&trial={self.trial}&tab='
+        self.ownpage = task == 'ownpage'
+        case = 'form' if self.ownpage else task
+        self.url = f'{base}?case={case}&trial={self.trial}&tab='
+        self.blank = task in ('onetab', 'keepone')
+        self.process = None
+        start = 'chrome://newtab/' if self.blank else self.url + ('form' if self.ownpage else 'list')
         self.command = env.initial_command.replace(
             f'--remote-debugging-port={env.debug_port}', f'--remote-debugging-port={self.port}'
         ).replace('--kiosk --start-fullscreen', '--start-maximized').replace(
-            '--app=' + base, shlex.quote(self.url + 'list'))
+            '--app=' + base, shlex.quote(start))
 
     def prepare(self):
         e = self.e
@@ -825,14 +830,26 @@ class TabBrowser:
             raise RuntimeError('start tabbed browser')
         browser = cdp_connect_port(self.port, 15)
         try:
-            waitfor(lambda: browser.eval('!!window.loadedToken'), 7, 'offer list')
-            browser.cmd('Target.createTarget', dict(url=self.url + 'user', background=True))
-            browser.cmd('Page.bringToFront')
+            if not self.blank and not self.ownpage:
+                waitfor(lambda: browser.eval('!!window.loadedToken'), 7, 'offer list')
+                browser.cmd('Target.createTarget', dict(url=self.url + 'user', background=True))
+                browser.cmd('Page.bringToFront')
             def ready():
                 page = self.snapshot()
-                if sorted((p.get('tab',''), p.get('front')) for p in page['tabs']) == [('list', True), ('user', False)]:
+                if self.blank:
+                    if len(page['tabs']) == 1 and page['tabs'][0].get('newtab') is True:
+                        return page
+                elif self.ownpage:
+                    if len(page['tabs']) == 1:
+                        tab = page['tabs'][0]
+                        if tab.get('task') == tab.get('tab') == 'form' and tab.get('token') and tab.get('front'):
+                            return page
+                elif sorted((p.get('tab',''), p.get('front')) for p in page['tabs']) == [('list', True), ('user', False)]:
                     return page
             page = waitfor(ready, 7, 'initial tabs', .1)
+            self.process = self.chrome_process()
+            if self.process is None:
+                raise RuntimeError('tabbed browser process not found')
             endpoint = e.root / 'home/runtimes' / self.appid / 'endpoint.json'
             # Without an observer the page gets no animation frames.
             agent = e.connect_agent(json.loads(endpoint.read_text()))
@@ -849,13 +866,40 @@ class TabBrowser:
 
     def targets(self):
         with DIRECT_HTTP.open(f'http://127.0.0.1:{self.port}/json/list', timeout=2) as response:
-            return {p['id']: p['webSocketDebuggerUrl'] for p in json.load(response) if p['type'] == 'page'}
+            return {p['id']: p for p in json.load(response) if p['type'] == 'page'}
+
+    def chrome_process(self):
+        pid = None
+        try:
+            with DIRECT_HTTP.open(f'http://127.0.0.1:{self.port}/json/version', timeout=2) as response:
+                browser = CDP(json.load(response)['webSocketDebuggerUrl'])
+            try:
+                processes = browser.cmd('SystemInfo.getProcessInfo', timeout=2).get('processInfo', [])
+                pid = next((p.get('id') for p in processes if p.get('type') == 'browser'), None)
+            finally:
+                browser.close()
+        except Exception:
+            pass
+        if pid is None:
+            marker = f'--remote-debugging-port={self.port}'
+            for candidate in descendants(os.getpid()):
+                try:
+                    command = Path(f'/proc/{candidate}/cmdline').read_bytes().decode(errors='replace')
+                except OSError:
+                    continue
+                if marker in command and '--type=' not in command:
+                    pid = candidate
+                    break
+        if pid is not None:
+            stat = process_stat(pid)
+            if stat:
+                return dict(pid=pid, start=stat['start'])
 
     def snapshot(self):
         tabs = []
-        for target, url in self.targets().items():
+        for target, info in self.targets().items():
             try:
-                browser = CDP(url)
+                browser = CDP(info['webSocketDebuggerUrl'])
                 try:
                     page = browser.eval('window.loadedToken && window.report()', True) or {}
                 finally:
@@ -865,7 +909,10 @@ class TabBrowser:
                 if target not in self.targets():
                     continue
                 raise
-            tabs.append(dict(id=target, **(page if page.get('trial') == self.trial else {})))
+            tab = dict(id=target, url=info.get('url', ''))
+            tab.update(page if page.get('trial') == self.trial else {})
+            tab['newtab'] = tab.get('url') in ('chrome://newtab/', 'chrome://newtab', 'chrome://new-tab-page/') and 'tab' not in tab
+            tabs.append(tab)
         return dict(tabs=tabs)
 
     def collect(self):
@@ -874,6 +921,8 @@ class TabBrowser:
             raise RuntimeError('browser status')
         status = next(a['status'] for a in apps['apps'] if a['id'] == self.appid)
         page = self.snapshot() if status == 'running' else dict(tabs=[])
+        process = self.chrome_process() if status == 'running' else None
+        page['same_process'] = bool(process) and process == self.process
         events = [ev for ev in self.e.fixture.events(self.seq) if ev.get('trial') == self.trial]
         events.sort(key=lambda v: (v['wall_ms'], v['server_t']))
         for index, ev in enumerate(events, 1):
@@ -1022,7 +1071,7 @@ class Pair:
 
     def collect(self, task):
         results, events = {}, []
-        if task in ('closeapp', 'keepapp', 'cold'):
+        if task in ('closeapp', 'keepapp', 'cold', 'named'):
             st, apps = self.e.api('/api/apps')
             if st != 200:
                 raise RuntimeError('application status')

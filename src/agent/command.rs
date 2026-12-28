@@ -53,6 +53,7 @@ pub enum Command {
     Key {
         keysyms: Vec<u32>,
     },
+    ReplaceTab,
     Wait {
         ms: u64,
     },
@@ -87,6 +88,9 @@ pub enum Command {
 
 impl Command {
     pub(super) fn closes_window(&self) -> bool {
+        if matches!(self, Self::ReplaceTab) {
+            return true;
+        }
         let Self::Key { keysyms } = self else {
             return false;
         };
@@ -184,6 +188,7 @@ impl Command {
             ),
             Self::Type { text } => format!("type {} characters", text.chars().count()),
             Self::Key { keysyms } => format!("key {}", describe_keysyms(keysyms)),
+            Self::ReplaceTab => "replacetab".into(),
             Self::Wait { ms } => format!("wait {ms}"),
             Self::Look => "look".into(),
             Self::Apps
@@ -282,6 +287,7 @@ impl Command {
             ),
             Self::Type { text } => format!("type \"{}\"", escape_quoted(text)),
             Self::Key { keysyms } => format!("key {}", describe_keysyms(keysyms)),
+            Self::ReplaceTab => "replacetab".into(),
             Self::Wait { ms } => format!("wait {ms}"),
             Self::Look => "look".into(),
             Self::Apps => "apps".into(),
@@ -592,11 +598,13 @@ fn parse_command(line: &str) -> Result<Command, String> {
         "wait" => parse_wait(scanner),
         "look" if scanner.rest().trim().is_empty() => Ok(Command::Look),
         "apps" if scanner.rest().trim().is_empty() => Ok(Command::Apps),
-        "look" | "apps" => Err("unexpected trailing text".into()),
+        "replacetab" if scanner.rest().trim().is_empty() => Ok(Command::ReplaceTab),
+        "look" | "apps" | "replacetab" => Err("unexpected trailing text".into()),
         "switch" | "start" | "close" => {
-            let app = parse_text_command(scanner, false)?
-                .filter(|text| !text.trim().is_empty())
-                .ok_or("missing application name")?;
+            let app = parse_app_name(scanner.rest().trim())?;
+            if app.trim().is_empty() {
+                return Err("missing application name".into());
+            }
             if name.eq_ignore_ascii_case("switch") {
                 Ok(Command::Switch { name: app })
             } else if name.eq_ignore_ascii_case("close") {
@@ -643,6 +651,7 @@ fn known_command(name: &str) -> bool {
             | "scroll"
             | "type"
             | "key"
+            | "replacetab"
             | "wait"
             | "look"
             | "apps"
@@ -771,6 +780,28 @@ fn parse_type(scanner: Scanner<'_>) -> Result<Command, String> {
         return Err("empty text".into());
     }
     Ok(Command::Type { text })
+}
+
+fn parse_app_name(tail: &str) -> Result<String, String> {
+    let Some(quoted) = tail.strip_prefix('"') else {
+        return Ok(tail.to_owned());
+    };
+    let mut chars = quoted.char_indices();
+    while let Some((i, c)) = chars.next() {
+        if c == '\\' {
+            chars.next();
+        } else if c == '"' {
+            // A command glued to the quote (e.g. "Mail"look) is still invalid.
+            let suffix = &quoted[i + 1..];
+            if !suffix.starts_with(char::is_whitespace)
+                && suffix.split_whitespace().next().is_some_and(known_command)
+            {
+                return Err("unexpected trailing text".into());
+            }
+            return Ok(unescape(&quoted[..i]));
+        }
+    }
+    Err("missing closing quote".into())
 }
 
 fn parse_text_command(scanner: Scanner<'_>, optional: bool) -> Result<Option<String>, String> {
@@ -1308,6 +1339,7 @@ pub fn to_agent_action(
         Command::Key { keysyms } => AgentAction::Key {
             keysyms: keysyms.clone(),
         },
+        Command::ReplaceTab => AgentAction::ReplaceTab,
         Command::Type { text } => AgentAction::Type { text: text.clone() },
         Command::Wait { .. }
         | Command::Look
@@ -1382,9 +1414,9 @@ mod tests {
     #[test]
     fn parses_commands_and_ignores_fencing_and_comments() {
         let lines = commands(
-            "```\n# comment\n\nclick 262 507 \"Login button\"\n- type \"hello\"\n* key Ctrl+l\n1. wait 12000\nlook\ndone finished\n",
+            "```\n# comment\n\nclick 262 507 \"Login button\"\n- type \"hello\"\n* key Ctrl+l\n1. wait 12000\nreplacetab\nlook\ndone finished\n",
         );
-        assert_eq!(lines.len(), 6);
+        assert_eq!(lines.len(), 7);
         assert_eq!(
             lines[0],
             Command::Click {
@@ -1409,9 +1441,10 @@ mod tests {
             }
         );
         assert_eq!(lines[3], Command::Wait { ms: 10000 });
-        assert_eq!(lines[4], Command::Look);
+        assert_eq!(lines[4], Command::ReplaceTab);
+        assert_eq!(lines[5], Command::Look);
         assert_eq!(
-            lines[5],
+            lines[6],
             Command::Done {
                 text: Some("finished".into())
             }
@@ -1861,6 +1894,16 @@ mod tests {
         );
         assert_eq!(
             to_agent_action(
+                &Command::ReplaceTab,
+                CoordinateSpace::Normalized,
+                (0, 0),
+                (101, 101)
+            )
+            .unwrap(),
+            Some(AgentAction::ReplaceTab)
+        );
+        assert_eq!(
+            to_agent_action(
                 &Command::Look,
                 CoordinateSpace::Normalized,
                 (0, 0),
@@ -1902,6 +1945,30 @@ mod tests {
     }
 
     #[test]
+    fn only_quoted_app_names_ignore_trailing_text() {
+        for (line, expected) in [
+            (r#"start "骑行笔记" now"#, r#"start "骑行笔记""#),
+            (r#"start "App" --option"#, "start App"),
+            (
+                r#"switch "Mail Client" (app command)"#,
+                "switch Mail Client",
+            ),
+            (r#"close "Mail" extra"#, "close Mail"),
+            (r#"close "Editor \"A\"" then "B""#, r#"close Editor "A""#),
+            (r#"start "App\\" now"#, "start App\\"),
+            ("start Mail Client now", r#"start "Mail Client now""#),
+        ] {
+            assert_eq!(command(line), command(expected), "{line}");
+        }
+        let mut parser = LineParser::default();
+        assert!(parser.push("start \"X\"").is_empty());
+        assert!(matches!(
+            &parser.push("look\nlook\n")[..],
+            [Line::Invalid { line, .. }, Line::Command(Command::Look)] if line == "start \"X\"look"
+        ));
+    }
+
+    #[test]
     fn malformed_and_strict_forms_are_invalid() {
         for line in [
             "click -1 2",
@@ -1918,13 +1985,18 @@ mod tests {
             "zoom 1 1 1 2",
             "look extra",
             "apps extra",
+            "replacetab extra",
             "switch",
             "switch \"\"",
-            "start \"App\" --option",
+            "start \"App\\\"",
             "start \"  \"",
             "close",
             "close \"  \"",
-            "close \"Mail\" extra",
+            "close \"Mail\"key enter",
+            "note \"value\" now",
+            "ask \"value\" now",
+            "done \"value\" now",
+            "type \"value\" now",
         ] {
             let mut parser = LineParser::default();
             let lines = parser.push(&format!("{line}\n"));
@@ -1954,6 +2026,7 @@ mod tests {
             "scroll 5 6 down 1.5 \"list\"\n",
             "type \"line1\\nline2\\t\\\"q\\\" back\\\\slash\"\n",
             "key ctrl+l\n",
+            "replacetab\n",
             "wait 250\n",
             "look\n",
             "apps\n",
@@ -1965,7 +2038,7 @@ mod tests {
             "ask \"what now?\"\n",
             "done \"finished\\nwell\"\n",
         ));
-        assert_eq!(cases.len(), 16);
+        assert_eq!(cases.len(), 17);
         for parsed in cases {
             assert_eq!(command(&parsed.source()), parsed, "{}", parsed.source());
         }
