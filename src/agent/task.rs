@@ -31,6 +31,7 @@ const WATCH_AFTER_INPUT: Duration = Duration::from_millis(120);
 const CLOSE_RETRY: Duration = Duration::from_secs(5);
 const LARGE_CHANGE_SHARE: f32 = 0.3;
 const SETTLE_QUIET: Duration = Duration::from_millis(80);
+const TAB_SETTLE_QUIET: Duration = Duration::from_millis(250);
 const SETTLE_NO_CHANGE: Duration = Duration::from_millis(400);
 const SETTLE_MAX: Duration = Duration::from_millis(600);
 const STALE_SETTLE_MAX: Duration = Duration::from_millis(300);
@@ -402,7 +403,9 @@ struct DoneCheck {
     used: bool,
     rechecks: u8,
     #[serde(skip)]
-    retried_invalid: bool,
+    retried_cleanup: bool,
+    #[serde(skip)]
+    cleanup_failed: bool,
     input_since_check: bool,
     next_command_at_check: u64,
     answer: Option<String>,
@@ -446,9 +449,23 @@ impl DoneCheck {
     }
 
     fn protects_page(&self, id: &str, title: Option<&str>, focus: Option<uuid::Uuid>) -> bool {
+        fn without_unread_count(title: &str) -> &str {
+            let Some((count, rest)) = title.strip_prefix('(').and_then(|s| s.split_once(") "))
+            else {
+                return title;
+            };
+            let digits = count.strip_suffix('+').unwrap_or(count);
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                rest
+            } else {
+                title
+            }
+        }
+
         // Window keys are session-local. After a restart only the title survives.
         matches!(self.first_windows.get(id), Some(WindowHistory(Some(first), _, key))
-            if title == Some(first.as_str()) && browser_suffix(first).is_some()
+            if browser_suffix(first).is_some()
+                && title.map(without_unread_count) == Some(without_unread_count(first))
                 && key.zip(focus).is_none_or(|(a, b)| a == b))
     }
 
@@ -467,8 +484,10 @@ impl DoneCheck {
         self.next_command_at_check != 0
     }
 
-    fn can_retry_invalid(&self, round: &Round) -> bool {
-        self.cleaning_up() && !self.retried_invalid && !round.invalid.is_empty()
+    fn can_retry_cleanup(&self, round: &Round) -> bool {
+        self.cleaning_up()
+            && !self.retried_cleanup
+            && (!round.invalid.is_empty() || (self.cleanup_failed && round.input_started == 0))
     }
 
     fn given(&mut self, answer: Option<String>, next_command: u64) {
@@ -476,7 +495,8 @@ impl DoneCheck {
             self.rechecks += 1;
         }
         self.used = true;
-        self.retried_invalid = false;
+        self.retried_cleanup = false;
+        self.cleanup_failed = false;
         self.input_since_check = false;
         self.next_command_at_check = next_command;
         self.changed_app = false;
@@ -1279,10 +1299,6 @@ fn wants_zoom(command: &Command) -> bool {
     })
 }
 
-fn checks_magnifier(command: &Command) -> bool {
-    matches!(command, Command::Click { count: 1, .. }) && !wants_zoom(command)
-}
-
 fn click_point(command: &Command, space: CoordinateSpace, picture: &Picture) -> Option<(u32, u32)> {
     let Command::Click { x, y, .. } = command else {
         return None;
@@ -1365,18 +1381,13 @@ struct PageSpots {
     spots: VecDeque<DeadSpot>,
 }
 
-enum PictureInput {
-    Other,
-    PlainClick { remember_zoom: bool },
-}
-
 #[derive(Default)]
 struct PictureWatch {
     // Only a firm or magnifier notice starts counting, across applications.
     rounds: Option<usize>,
     warning_due: bool,
     // Start of the last input that can make progress, and whether it can zoom.
-    input: Option<(Instant, PictureInput)>,
+    input: Option<(Instant, bool)>,
 }
 
 #[derive(Default)]
@@ -1385,6 +1396,7 @@ struct ClickWait {
     last: Option<(Instant, Duration)>,
     pending: Option<ClickNotice>,
     firm_sent: bool,
+    scroll_stalled: bool,
     // Keep unconfirmed and confirmed patches separately, with one shared limit.
     places: VecDeque<DeadSpot>,
     spots: VecDeque<DeadSpot>,
@@ -1403,16 +1415,7 @@ impl ClickWait {
     fn watch_input(&mut self, command: &Command, started_at: Instant) {
         // Moving and scrolling can change the view without enabling a button.
         let keep = matches!(command, Command::Scroll { .. } | Command::Move { .. });
-        self.picture_watch.input = (!keep).then(|| {
-            let input = if plain_left_click(command) {
-                PictureInput::PlainClick {
-                    remember_zoom: checks_magnifier(command),
-                }
-            } else {
-                PictureInput::Other
-            };
-            (started_at, input)
-        });
+        self.picture_watch.input = (!keep).then(|| (started_at, plain_left_click(command)));
         self.watch_reaction_from = Some((started_at, keep));
     }
 
@@ -1462,6 +1465,8 @@ impl ClickWait {
         now: Instant,
     ) {
         self.turned_at = Some(now);
+        self.firm_sent = false;
+        self.scroll_stalled = false;
         let marks = || self.places.iter().chain(&self.spots);
         if self
             .clicked
@@ -1540,7 +1545,7 @@ impl ClickWait {
         let image = std::cell::LazyCell::new(|| decode_picture(picture));
         for spot in &mut self.spots {
             if spot.can_retry()
-                && (!spot.magnifier || checks_magnifier(command))
+                && (!spot.magnifier || !wants_zoom(command))
                 && spot.nearby(point)
                 && image.as_ref().is_some_and(|image| spot.matches(image))
             {
@@ -1606,7 +1611,6 @@ impl ClickWait {
     }
 
     fn remember(&mut self, clicks: usize) {
-        self.firm_sent = true;
         // A reminder about the previous page cannot confirm this page's clicks.
         if self.last.is_some_and(|(start, _)| self.turned_since(start)) {
             return;
@@ -1974,10 +1978,8 @@ impl TaskMachine {
                 deadlines.push(wait.ends_at());
             }
         }
-        if self.phase == Phase::Settling {
-            if let Some(since) = self.settle_since {
-                deadlines.push(self.settle_deadline(since));
-            }
+        if let Some((deadline, _)) = self.settle_deadline() {
+            deadlines.push(deadline);
         }
         if self.phase == Phase::ChangeSettling {
             if let Some(seed_since) = self.change_seed_since() {
@@ -2715,7 +2717,7 @@ impl TaskMachine {
             self.save |= self.done_check.changed_windows.remove(self.target.app_id());
             let only_tabs = match &seed.done_check {
                 Some(check) => {
-                    !self.done_check.retried_invalid
+                    !self.done_check.retried_cleanup
                         && !check.had_input
                         && check.remaining.is_empty()
                 }
@@ -3540,7 +3542,11 @@ impl TaskMachine {
         if self.state != TaskState::Running {
             return;
         }
-        self.service_settling(now, effects);
+        if let Some((deadline, completion)) = self.settle_deadline() {
+            if now >= deadline {
+                self.complete_round(completion, now, effects);
+            }
+        }
         self.service_change_settling(now, effects);
         self.check_time_limit(now, effects);
     }
@@ -3699,42 +3705,6 @@ impl TaskMachine {
         }
     }
 
-    fn service_settling(&mut self, now: Instant, effects: &mut Vec<Effect>) {
-        if self.phase != Phase::Settling {
-            return;
-        }
-        let Some(since) = self.settle_since else {
-            return;
-        };
-        let Some((effect_start, short)) = self.round.as_ref().map(|round| {
-            let effect_start = round
-                .input_records()
-                .filter(|record| !matches!(record.outcome, CommandOutcome::Skipped))
-                .map(|record| record.started_at)
-                .max()
-                .unwrap_or(since);
-            let short = round.input_records().any(|record| {
-                matches!(
-                    record.outcome,
-                    CommandOutcome::Stale | CommandOutcome::Rejected(_)
-                )
-            });
-            (effect_start, short)
-        }) else {
-            return;
-        };
-        if let Some(completion) = settle_finished(
-            since,
-            effect_start,
-            short,
-            self.last_change_at,
-            self.last_non_small_change_at,
-            now,
-        ) {
-            self.complete_round(completion, now, effects);
-        }
-    }
-
     fn service_change_settling(&mut self, now: Instant, effects: &mut Vec<Effect>) {
         if self.phase != Phase::ChangeSettling {
             return;
@@ -3855,7 +3825,7 @@ impl TaskMachine {
                     if !self.cleanup.started.is_empty()
                         && (self.done_check.can_check_cleanup()
                             || (round.seed.done_check.is_none()
-                                && self.done_check.can_retry_invalid(round)))
+                                && self.done_check.can_retry_cleanup(round)))
                     {
                         round.checking_apps = true;
                         effects.push(Effect::CheckApps {
@@ -3915,10 +3885,9 @@ impl TaskMachine {
                 answer: text,
                 given: false,
             });
-        } else if self.done_check.can_retry_invalid(round) {
-            // A look, a switch or a refused close can separate the typo from
-            // the first cleanup prompt. Retry once for the entire check.
-            self.done_check.retried_invalid = true;
+        } else if self.done_check.can_retry_cleanup(round) {
+            // Typos and unsuccessful cleanup commands share one retry per check.
+            self.done_check.retried_cleanup = true;
             if text.is_some() {
                 self.done_check.answer = text;
             }
@@ -4419,6 +4388,15 @@ impl TaskMachine {
         ))
     }
 
+    fn last_click_y(&self, round: &Round) -> Option<f64> {
+        let Command::Click { x, y, .. } = round.successful_inputs().next_back()?.command else {
+            return None;
+        };
+        let picture = round.picture.as_ref()?;
+        let (_, y) = self.normalized_point((x, y), picture)?;
+        Some(y * picture.height as f64)
+    }
+
     fn close_round_ready(&mut self, now: Instant, effects: &mut Vec<Effect>) {
         let say_pending = self.round.as_ref().is_some_and(|round| round.say_pending);
         if say_pending {
@@ -4657,18 +4635,10 @@ impl TaskMachine {
         self.engine_failures.clear();
 
         let mut seed = self.fresh_seed(notices);
-        seed.click_y = round.successful_inputs().next_back().and_then(|record| {
-            // A tab-strip click cannot have closed an extra tab if there was none.
-            if round.tab_protection.is_some() {
-                return None;
-            }
-            let Command::Click { x, y, .. } = record.command else {
-                return None;
-            };
-            let picture = round.picture.as_ref()?;
-            let (_, y) = self.normalized_point((x, y), picture)?;
-            Some(y * picture.height as f64)
-        });
+        // A tab-strip click cannot have closed an extra tab if there was none.
+        if round.tab_protection.is_none() {
+            seed.click_y = self.last_click_y(&round);
+        }
         seed.done_check = round.done_check_pending;
         seed.zoom = round.zoom_next;
         self.begin_seed(seed, now, effects);
@@ -4679,6 +4649,15 @@ impl TaskMachine {
         self.done_check.closed_window = round
             .successful_inputs()
             .any(|record| record.command.closes_window());
+        self.done_check.cleanup_failed = self.done_check.cleaning_up()
+            && round.records.iter().any(|record| {
+                (input_command(&record.command) || matches!(record.command, Command::Close { .. }))
+                    && (record.outcome.withheld()
+                        || matches!(
+                            record.outcome,
+                            CommandOutcome::Stale | CommandOutcome::Rejected(_)
+                        ))
+            });
         if round.assistant_lines.is_empty() && round.records.is_empty() && round.invalid.is_empty()
         {
             return;
@@ -4762,27 +4741,23 @@ impl TaskMachine {
         self.click_wait.last = None;
         self.click_wait.pending = None;
         self.click_wait.firm_sent = false;
+        self.click_wait.scroll_stalled = false;
     }
 
     // Check before the next input or switch can change the screen, and after settling.
     fn check_picture_reaction(&mut self) {
         let watch = &mut self.click_wait.picture_watch;
-        let Some((start, input)) = &watch.input else {
+        let Some((start, can_zoom)) = watch.input else {
             return;
         };
-        if let PictureInput::PlainClick { remember_zoom } = input {
-            if zoom_cursor(self.latest_cursor_shape.as_deref()) {
-                if *remember_zoom {
-                    // The click zoomed the picture. Neither that reaction nor
-                    // a later navigation can make it a successful link click.
-                    self.click_wait.watch_reaction_from = None;
-                    self.click_wait.clicked = None;
-                }
-                watch.input = None;
-                return;
-            }
+        if can_zoom && zoom_cursor(self.latest_cursor_shape.as_deref()) {
+            // Zooming, even intentionally, doesn't make a painted button work.
+            self.click_wait.watch_reaction_from = None;
+            self.click_wait.clicked = None;
+            watch.input = None;
+            return;
         }
-        if self.last_click_reaction_at.is_some_and(|at| at >= *start) {
+        if self.last_click_reaction_at.is_some_and(|at| at >= start) {
             *watch = PictureWatch::default();
         }
     }
@@ -4890,7 +4865,7 @@ impl TaskMachine {
         };
         // A magnifier can still be at the previous click, far from the new target.
         let confirmed = &self.click_wait.spots;
-        if checks_magnifier(command) {
+        if !wants_zoom(command) {
             if let Some(spot) = confirmed
                 .iter()
                 .filter(|spot| spot.magnifier && !spot.can_retry())
@@ -4957,9 +4932,6 @@ impl TaskMachine {
 
     // Pick one notice for this picture. Retries must not copy a stale one from the seed.
     fn picture_notice(&mut self, now: Instant, notices: &mut Vec<String>) {
-        let firm_notice = |n| {
-            format!("You waited after your last {n} clicks and nothing changed: what you clicked is only painted, part of a picture or screenshot shown on the page. It never reacts. Do not click it again and do not wait again. The real control is somewhere else: scroll the page now to look for it, or open another page. Only if you have already looked everywhere, write done and tell the user that these buttons are only in a picture.")
-        };
         let blocked = match self.click_wait.pending.take() {
             Some(ClickNotice::Magnifier) => {
                 self.click_wait.picture_watch.rounds.get_or_insert(0);
@@ -4981,9 +4953,16 @@ impl TaskMachine {
         if waited {
             self.click_wait.remember(n);
         }
-        if (waiting.is_some() && self.click_wait.firm_sent) || blocked.is_some() {
+        if waited || (waiting.is_some() && self.click_wait.firm_sent) || blocked.is_some() {
+            self.click_wait.firm_sent = true;
             self.click_wait.picture_watch.rounds.get_or_insert(0);
-            notices.push(firm_notice(blocked.unwrap_or(n)));
+            let n = blocked.unwrap_or(n);
+            let advice = if self.click_wait.scroll_stalled {
+                "You also scrolled and the page did not move: there is nothing more to see on this page. Do not scroll again. Nothing inside that picture can be used, not its rows and not its other buttons. Unless a link or menu outside the picture clearly leads to the real control, write done now and tell the user that these buttons are only in a picture."
+            } else {
+                "The real control is somewhere else: scroll the page now to look for it, or open another page. Only if you have already looked everywhere, write done and tell the user that these buttons are only in a picture."
+            };
+            notices.push(format!("You waited after your last {n} clicks and nothing changed: what you clicked is only painted, part of a picture or screenshot shown on the page. It never reacts. Do not click it again and do not wait again. {advice}"));
         } else if waiting.is_some() {
             notices.push(format!("Your last {n} clicks changed nothing. Either the application is still working, or what you clicked is only painted: part of a picture or screenshot shown on the page, which never reacts. If you have not waited yet, reply wait 3000 then look. If the screen is still the same after that, do not click there again: look for the real control outside the picture (scroll, another page). If there is none, write done and tell the user that these buttons are only in a picture."));
         }
@@ -5033,6 +5012,9 @@ impl TaskMachine {
                 self.click_wait.last = (!magnifying)
                     .then(|| (record.started_at, self.running_elapsed(record.result_at)));
             } else {
+                if self.click_wait.firm_sent && matches!(record.command, Command::Scroll { .. }) {
+                    self.click_wait.scroll_stalled = true;
+                }
                 // Keep listening for a delayed reaction after an input that did nothing.
                 self.click_wait.watch_reaction_from = Some((record.started_at, false));
             }
@@ -5087,9 +5069,7 @@ impl TaskMachine {
                 return;
             }
             self.click_wait.pending = Some(ClickNotice::Magnifier);
-            if matches!(click.command, Command::Click { count: 1, .. })
-                && self.same_window(&picture.scene)
-            {
+            if self.same_window(&picture.scene) {
                 if let Some(point) =
                     click_point(&click.command, self.settings.coordinate_space, picture)
                 {
@@ -5368,36 +5348,61 @@ impl TaskMachine {
             .flatten()
     }
 
-    fn settle_deadline(&self, since: Instant) -> Instant {
-        let (effect_start, short) = self.round.as_ref().map_or((since, false), |round| {
-            let effect_start = round
-                .input_records()
-                .filter(|record| !matches!(record.outcome, CommandOutcome::Skipped))
-                .map(|record| record.started_at)
-                .max()
-                .unwrap_or(since);
-            let short = round.input_records().any(|record| {
-                matches!(
-                    record.outcome,
-                    CommandOutcome::Stale | CommandOutcome::Rejected(_)
-                )
-            });
-            (effect_start, short)
-        });
-        let last_any = self.last_change_at.filter(|last| *last >= since);
-        let quiet_start = last_any.unwrap_or(since);
-        if short {
-            return (quiet_start + SETTLE_QUIET).min(since + STALE_SETTLE_MAX);
+    fn settle_deadline(&self) -> Option<(Instant, SettleCompletion)> {
+        if self.phase != Phase::Settling {
+            return None;
         }
-        let non_small_effect = self
-            .last_non_small_change_at
-            .is_some_and(|last| last >= effect_start);
-        let quiet_deadline = if non_small_effect {
-            quiet_start + SETTLE_QUIET
+        let since = self.settle_since?;
+        let round = self.round.as_ref()?;
+        // Closing a browser tab can leave the other tabs sliding into place.
+        let title = round
+            .picture
+            .as_ref()
+            .and_then(|picture| picture.scene.focused_window_title.as_deref());
+        let closing = round
+            .successful_inputs()
+            .next_back()
+            .is_some_and(|r| r.command.closes_window());
+        let in_strip = self
+            .last_click_y(round)
+            .is_some_and(|y| y < TAB_STRIP_HEIGHT);
+        let quiet = if (closing || in_strip) && title.and_then(browser_suffix).is_some() {
+            TAB_SETTLE_QUIET
         } else {
-            quiet_start + SETTLE_NO_CHANGE
+            SETTLE_QUIET
         };
-        quiet_deadline.min(since + SETTLE_MAX)
+        let quiet_start = self
+            .last_change_at
+            .filter(|last| *last >= since)
+            .unwrap_or(since);
+        if round.input_records().any(|record| {
+            matches!(
+                record.outcome,
+                CommandOutcome::Stale | CommandOutcome::Rejected(_)
+            )
+        }) {
+            return Some((
+                (quiet_start + quiet).min(since + STALE_SETTLE_MAX),
+                SettleCompletion::Short,
+            ));
+        }
+        let effect_start = round
+            .input_records()
+            .filter(|record| !matches!(record.outcome, CommandOutcome::Skipped))
+            .map(|record| record.started_at)
+            .max()
+            .unwrap_or(since);
+        let (delay, completion) = if self
+            .last_non_small_change_at
+            .is_some_and(|last| last >= effect_start)
+        {
+            (quiet, SettleCompletion::Effective)
+        } else if self.last_change_at.is_some_and(|last| last >= effect_start) {
+            (SETTLE_NO_CHANGE, SettleCompletion::SmallOnly)
+        } else {
+            (SETTLE_NO_CHANGE, SettleCompletion::NoChange)
+        };
+        Some(((quiet_start + delay).min(since + SETTLE_MAX), completion))
     }
 }
 
@@ -5567,42 +5572,6 @@ fn zoom_rect(
         return Err("zoom area is empty".into());
     }
     Ok(NormalizedRect { x1, y1, x2, y2 })
-}
-
-fn settle_finished(
-    since: Instant,
-    effect_start: Instant,
-    short: bool,
-    last_change: Option<Instant>,
-    last_non_small: Option<Instant>,
-    now: Instant,
-) -> Option<SettleCompletion> {
-    let last_any = last_change.filter(|last| *last >= since);
-    let quiet_start = last_any.unwrap_or(since);
-    let quiet = now.saturating_duration_since(quiet_start);
-    let elapsed = now.saturating_duration_since(since);
-    if short {
-        return (quiet >= SETTLE_QUIET || elapsed >= STALE_SETTLE_MAX)
-            .then_some(SettleCompletion::Short);
-    }
-    let effect_non_small = last_non_small.is_some_and(|last| last >= effect_start);
-    let effect_any = last_change.is_some_and(|last| last >= effect_start);
-    if effect_non_small && quiet >= SETTLE_QUIET {
-        return Some(SettleCompletion::Effective);
-    }
-    let effect = || {
-        if effect_non_small {
-            SettleCompletion::Effective
-        } else if effect_any {
-            SettleCompletion::SmallOnly
-        } else {
-            SettleCompletion::NoChange
-        }
-    };
-    if quiet >= SETTLE_NO_CHANGE {
-        return Some(effect());
-    }
-    (elapsed >= SETTLE_MAX).then(effect)
 }
 
 impl CommandSignature {
@@ -8017,6 +7986,37 @@ mod tests {
     }
 
     #[test]
+    fn done_after_the_next_tab_close_fails_repeats_cleanup_with_the_strip() {
+        for result in [ActionResult::Stale, ActionResult::Rejected("failed".into())] {
+            let mut h = browser_task("Read it", tab_picture(1, START_PAGE, 292, 2, false));
+            request_cleanup(&mut h);
+            h.round_with_picture(2, tab_picture(2, GUIDE, 758, 2, false), None);
+            assert_eq!(act_commands(&h.text(2, "key ctrl+w\n")), [2]);
+            h.result(2, ActionResult::Ok);
+            h.tick(400);
+            let last = tab_picture(3, START_PAGE, 530, 2, false);
+            h.round_with_picture(3, last.clone(), None);
+            let close = "click 240 10 \"x\"\nlook\n";
+            assert_eq!(act_commands(&h.text(3, close)), [3]);
+            h.result(3, result);
+            h.tick(80);
+            h.round_with_picture(4, last.clone(), None);
+            let saved = serde_json::to_value(h.machine.record(h.now)).unwrap();
+            assert!(saved["continuation"].get("cleanup_failed").is_none());
+            h.text(4, "done\n");
+            let retry = h.round_with_picture(5, last, None);
+            assert!(request_text(&retry).contains("Compare the two."));
+            assert_eq!(request_images(&retry).len(), 2);
+            assert_eq!(h.machine.done_check.rechecks, 0);
+            assert_eq!(act_commands(&h.text(5, close)), [4]);
+            h.result(4, ActionResult::Ok);
+            h.tick(400);
+            h.round_with_picture(6, tab_picture(4, START_PAGE, 292, 2, false), None);
+            assert_eq!(h.machine.summary.as_deref(), Some("30"));
+        }
+    }
+
+    #[test]
     fn a_cleanup_typo_after_closing_one_of_two_extra_tabs_repeats_the_strip() {
         let mut h = browser_task("Read it", tab_picture(1, START_PAGE, 292, 2, false));
         request_cleanup(&mut h);
@@ -8589,6 +8589,10 @@ mod tests {
         assert!(request_text(&effects).contains("- key ctrl+w -> not done: this page was open when the task began. To close another tab, click the x on it."));
         assert_eq!(request_images(&effects).len(), 1);
         h.text(3, "done\n");
+        let retry = h.round_with_picture(4, browser_picture(4, START_PAGE), None);
+        assert!(request_text(&retry).contains("Compare the two."));
+        // The refused close has already used the one retry for this check.
+        h.text(4, "kye ctrl+w\ndone\n");
         assert_eq!(h.machine.summary.as_deref(), Some("30"));
     }
 
@@ -8606,16 +8610,44 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_w_ignores_one_leading_unread_count_only_for_start_page_protection() {
+        for (first, next, protected) in [
+            ("(1) Inbox", "(2) Inbox", true),
+            ("(99+) Inbox", "Inbox", true),
+            ("Inbox", "(1) Inbox", true),
+            ("Inbox", "(1) (2) Inbox", false),
+            ("Inbox", "(+) Inbox", false),
+            ("Inbox", "(2)Inbox", false),
+            ("(1) Inbox", "(2) Drafts", false),
+        ] {
+            let page = |frame, name| browser_picture(frame, &format!("{name} - Google Chrome"));
+            let mut h = browser_task("Read it", page(1, first));
+            h.text(1, "look\n");
+            h.round_with_picture(2, page(2, next), None);
+            assert!(h.machine.done_check.changed_windows.contains(""));
+            assert_eq!(
+                act_commands(&h.text(2, "key ctrl+w\n")).is_empty(),
+                protected,
+                "{first} -> {next}"
+            );
+        }
+    }
+
+    #[test]
     fn ctrl_w_checks_both_the_picture_and_the_live_title() {
         let inbox = "(1) Inbox - Google Chrome";
         let mut h = browser_task("Read the mail", browser_picture(1, inbox));
-        let updated = browser_picture(2, "(2) Inbox - Google Chrome");
-        h.change_with_scene(2, h.now, 0.001, updated.scene.clone());
+        h.change_with_scene(2, h.now, 0.001, browser_picture(2, GUIDE).scene);
         assert!(act_commands(&h.text(1, "key ctrl+w\n")).is_empty());
         // The opposite race: the browser went back to the user's tab while
         // the reply to the other page was in flight.
         h.round_with_picture(2, browser_picture(3, GUIDE), None);
-        h.change_with_scene(4, h.now, 0.01, browser_picture(4, inbox).scene);
+        h.change_with_scene(
+            4,
+            h.now,
+            0.01,
+            browser_picture(4, "(2) Inbox - Google Chrome").scene,
+        );
         assert!(act_commands(&h.text(2, "key ctrl+w\n")).is_empty());
         assert_eq!(h.machine.next_command, 1);
     }
@@ -8939,6 +8971,21 @@ mod tests {
         assert!(text.contains(r#"Now operating "Mail" (mail)"#));
         assert!(!text.contains(SWITCHING_NOTICE));
         assert!(text.contains(r#"Your answer "saved" is kept for the user"#));
+        assert!(h
+            .text(4, "done\n")
+            .iter()
+            .any(|e| matches!(e, Effect::CheckApps { .. })));
+        h.input(Input::AppsChecked {
+            turn: 4,
+            text: None,
+            remaining: vec![RemainingApp {
+                label: "Editor".into(),
+                close_by: "editor".into(),
+            }],
+        });
+        assert!(request_text(&h.start_round(5, 3)).contains(r#"Reply close "editor" now"#));
+        close_other_app(&mut h, 5, "editor");
+        assert_eq!(h.machine.summary.as_deref(), Some("saved"));
     }
 
     fn app_cleanup_round(ids: &[&str], reply: &str, next: SceneState) -> Harness {
@@ -9113,8 +9160,12 @@ mod tests {
     }
 
     #[test]
-    fn stale_keys_neither_remind_nor_trigger_another_check() {
-        for key in ["ctrl+w", "enter"] {
+    fn stale_cleanup_keys_only_retry_on_an_immediate_done() {
+        for (key, next) in [
+            ("ctrl+w", "done"),
+            ("enter", "look"),
+            ("ctrl+w", "key ctrl+w"),
+        ] {
             let mut h = Harness::new(TaskSettings::default());
             h.start_task();
             h.text(1, "click 100 100\ndone \"30\"\n");
@@ -9128,7 +9179,14 @@ mod tests {
             h.tick(400);
             let text = request_text(&h.start_round(3, 3));
             assert!(!text.contains("Your answer"));
-            h.text(3, "done\n");
+            h.text(3, &format!("{next}\n"));
+            if next == "key ctrl+w" {
+                h.result(3, ActionResult::Ok);
+                h.tick(400);
+            }
+            let text = request_text(&h.start_round(4, 3));
+            assert_eq!(text.contains(PLAIN_CLEANUP), next == "done");
+            h.text(4, "done\n");
             assert_eq!(h.machine.summary.as_deref(), Some("30"));
         }
     }
@@ -9485,11 +9543,11 @@ mod tests {
         h.text(3, "wait 100\nlook\n");
         h.tick(100);
         h.round_with_picture(4, enlarged, None);
-        let next = zoom_click(&mut h, 4, "click 643 255 \"Export\"", image_tab(3));
+        let next = zoom_click(&mut h, 4, "click 643 255 double \"Export\"", image_tab(3));
         assert!(request_text(&next).contains(MAGNIFIER_NOTICE));
 
         for (turn, click) in [
-            (5, "click 712 127"),
+            (5, "click 712 127 double"),
             (6, "click 643 254"),
             (7, "click 712 127"),
         ] {
@@ -9512,14 +9570,14 @@ mod tests {
     }
 
     #[test]
-    fn a_magnifier_allows_other_controls_changed_patches_and_double_clicks() {
-        for (frame, click) in [
-            (2, "click 120 80 \"Close\""),
-            (2, "click 712 127"),
-            (3, "click 712 127 double"),
+    fn a_magnifier_allows_other_controls_and_changed_patches() {
+        for click in [
+            "click 120 80 \"Close\"",
+            "click 712 127",
+            "click 712 127 double",
         ] {
             let mut h = browser_task("Export", image_tab(1));
-            zoom_click(&mut h, 1, "click 712 127", image_tab(frame));
+            zoom_click(&mut h, 1, "click 712 127", image_tab(2));
             assert_eq!(
                 act_commands(&h.text(2, &format!("{click}\n"))),
                 [2],
@@ -9536,12 +9594,14 @@ mod tests {
         for (turn, click) in [
             (3, "click 712 127 \"Zoom in\""),
             (4, "click 643 255 \"缩小\""),
-            (5, "click 712 127 \"ENLARGE\""),
+            (5, "click 712 127 double \"ENLARGE\""),
         ] {
             let next = zoom_click(&mut h, turn, click, image_tab(turn + 1));
             assert!(!request_text(&next).contains(MAGNIFIER_NOTICE));
             assert_eq!(h.machine.repetition.ineffective_clicks, 0);
         }
+        assert!(act_commands(&h.text(6, "click 643 255\n")).is_empty());
+        assert_eq!(h.machine.click_wait.blocked, 1);
     }
 
     fn back_at_magnifier_spot() -> Harness {
@@ -9579,14 +9639,17 @@ mod tests {
     }
 
     #[test]
-    fn a_double_click_or_explicit_zoom_does_not_use_up_a_magnifier_retry() {
-        for click in ["click 712 127 double", "click 712 127 \"Zoom in\""] {
+    fn explicit_zoom_leaves_the_magnifier_retry_for_a_single_or_double_click() {
+        for click in ["click 712 127", "click 712 127 double"] {
             let mut h = back_at_magnifier_spot();
-            assert_eq!(act_commands(&h.text(5, &format!("{click}\nlook\n"))), [5]);
+            assert_eq!(
+                act_commands(&h.text(5, &format!("{click} \"Zoom in\"\nlook\n"))),
+                [5]
+            );
             h.result(5, ActionResult::Ok);
             h.tick(400);
             h.round_with_picture(6, image_tab(5), None);
-            zoom_click(&mut h, 6, "click 712 127", image_tab(7));
+            zoom_click(&mut h, 6, click, image_tab(7));
             assert!(
                 act_commands(&h.text(7, "click 712 127\n")).is_empty(),
                 "{click}"
@@ -9978,6 +10041,39 @@ mod tests {
     }
 
     #[test]
+    fn the_scroll_advice_resets_when_the_page_changes_or_a_scroll_moves_one_cell() {
+        let scroll = "scroll 100 80 down 1\nlook\n";
+        for leave in [false, true] {
+            let mut h = painted_page();
+            h.text(2, scroll);
+            h.result(3, ActionResult::Stale);
+            h.tick(80);
+            assert_firm_notice(&h.start_round(3, 1), 2);
+
+            assert_eq!(act_commands(&h.text(3, scroll)), [4]);
+            h.input(moving_header(2, h.now));
+            h.result(4, ActionResult::Ok);
+            h.tick(400);
+            let next = h.start_round(4, 2);
+            assert!(request_text(&next).contains("Do not scroll again."));
+            if leave {
+                h.text(4, "look\n");
+                assert_firm_notice(&h.round_with_picture(5, browser_picture(3, GUIDE), None), 2);
+            } else {
+                assert_eq!(act_commands(&h.text(4, scroll)), [5]);
+                h.change(3, h.now, true, 0.001);
+                h.result(5, ActionResult::Ok);
+                h.tick(400);
+                let page = browser_picture(3, "Window");
+                let next = h.round_with_picture(5, page.clone(), None);
+                assert!(!request_text(&next).contains("only painted"));
+                assert!(act_commands(&h.text(5, EXPORT)).is_empty());
+                assert_firm_notice(&h.round_with_picture(6, page, None), 2);
+            }
+        }
+    }
+
+    #[test]
     fn finding_the_real_button_after_a_long_scroll_ends_the_picture_watch() {
         for scrolls in [7, 13] {
             let mut h = painted_page();
@@ -10119,9 +10215,15 @@ mod tests {
                 advance(&mut h, 20);
                 continue;
             }
+            if turn == 4 {
+                assert_firm_notice(&request, 2);
+            } else if turn > 4 {
+                let text = request_text(&request);
+                assert!(text.contains("Do not click it again and do not wait again. You also scrolled and the page did not move: there is nothing more to see on this page. Do not scroll again. Nothing inside that picture can be used, not its rows and not its other buttons. Unless a link or menu outside the picture clearly leads to the real control, write done now and tell the user that these buttons are only in a picture."));
+                assert!(!text.contains("The real control is somewhere else"));
+            }
             let scroll = turn >= 4 && turn % 2 == 0;
             let line = if scroll {
-                assert_firm_notice(&request, 2);
                 "scroll 100 80 down 1\nlook\n"
             } else {
                 "click 120 80 \"Export\"\nlook\n"
@@ -12070,6 +12172,64 @@ mod tests {
     }
 
     #[test]
+    fn browser_closes_and_strip_clicks_wait_until_the_tabs_stop_moving() {
+        for (title, line, quiet) in [
+            (GUIDE, "key ctrl+w", 250),
+            (GUIDE, "replacetab", 250),
+            ("Guide - Chromium", "click 120 10 \"x\"", 250),
+            ("Guide — Mozilla Firefox", "click 120 21", 250),
+            (GUIDE, "click 120 22", 80), // 44 desktop pixels at half scale.
+            ("Editor", "click 120 10", 80),
+            ("Editor", "key ctrl+w", 80),
+        ] {
+            let mut h = browser_task("Read it", browser_picture(1, START_PAGE));
+            h.text(1, "look\n");
+            h.round_with_picture(2, browser_picture(2, title), None);
+            assert_eq!(act_commands(&h.text(2, &format!("{line}\n"))), [1]);
+            h.text_done(2, false);
+            h.result(1, ActionResult::Ok);
+            h.change(3, h.now, false, 0.1);
+            if quiet == 250 {
+                h.tick(180);
+                assert_eq!(h.machine.phase, Phase::Settling);
+                h.change(4, h.now, true, 0.001);
+            }
+            assert_eq!(
+                h.machine.next_deadline(),
+                Some(h.now + Duration::from_millis(quiet)),
+                "{line}"
+            );
+            h.tick(quiet - 1);
+            assert_eq!(h.machine.phase, Phase::Settling);
+            assert!(h
+                .tick(1)
+                .iter()
+                .any(|e| matches!(e, Effect::Fetch { round: 3, .. })));
+        }
+    }
+
+    #[test]
+    fn only_the_last_successful_input_sets_the_tab_quiet_time() {
+        for (result, quiet) in [(ActionResult::Ok, 80), (ActionResult::Stale, 250)] {
+            let mut h = browser_task("Read it", browser_picture(1, START_PAGE));
+            h.text(1, "click 120 10\nkey enter\n");
+            h.text_done(1, false);
+            h.result(1, ActionResult::Ok);
+            assert_eq!(act_commands(&h.tick(120)), [2]);
+            h.result(2, result);
+            h.change(2, h.now, false, 0.1);
+            assert_eq!(
+                h.machine.next_deadline(),
+                Some(h.now + Duration::from_millis(quiet))
+            );
+            assert!(h
+                .tick(quiet)
+                .iter()
+                .any(|e| matches!(e, Effect::Fetch { round: 2, .. })));
+        }
+    }
+
+    #[test]
     fn non_small_change_ends_settle_after_80ms_quiet() {
         let mut h = Harness::new(TaskSettings::default());
         h.start_task();
@@ -12346,12 +12506,21 @@ mod tests {
 
     #[test]
     fn endless_repainting_is_not_reported_as_a_small_change() {
-        let since = Instant::now();
-        let last = Some(since + Duration::from_millis(590));
-        assert!(matches!(
-            settle_finished(since, since, false, last, last, since + SETTLE_MAX),
-            Some(SettleCompletion::Effective)
-        ));
+        let mut h = browser_task("Read it", browser_picture(1, START_PAGE));
+        h.text(1, "click 120 10 \"x\"\n");
+        h.text_done(1, false);
+        h.result(1, ActionResult::Ok);
+        for frame in 2..=13 {
+            h.change(frame, h.now, false, 0.1);
+            assert_eq!(h.machine.phase, Phase::Settling);
+            h.tick(50);
+        }
+        let next = h.start_round(2, 13);
+        assert!(has_start_turn(&next, 2));
+        let text = request_text(&next);
+        assert!(
+            !text.contains("Only a very small change") && !text.contains("No change was visible")
+        );
     }
 
     #[test]
