@@ -6,7 +6,7 @@
 
 use super::data_channel::InputDataChannel;
 use super::media_track::{rtp_util, Feedback, QueuedFrame, VideoRtpClock, VideoSender};
-use super::pacing::Pacer;
+use super::pacing::{Pacer, Startup};
 use super::tcp_framing::{OutputBuffer, TcpFrameDecoder};
 use super::video_format::{constrained_baseline, offered_h264_level, rtc_codec};
 use super::WebRTCError;
@@ -60,6 +60,7 @@ pub struct RtcSession {
     video_seq: u64,
     video_bytes: u64,
     pub(super) output: OutputBuffer,
+    startup: Startup,
     pacer: Option<Pacer>,
     video_clock: VideoRtpClock,
     /// RTP sequence counter for audio
@@ -109,6 +110,7 @@ impl RtcSession {
             video_seq: 0,
             video_bytes: 0,
             output: OutputBuffer::default(),
+            startup: Startup::Local,
             pacer: None,
             video_clock: VideoRtpClock::default(),
             audio_seq: 0,
@@ -154,6 +156,10 @@ impl RtcSession {
                 .split_whitespace()
                 .collect();
             if fields.len() < 4 || fields[1] == "0" {
+                continue;
+            }
+            if fields[0] == "application" {
+                self.startup = Startup::WaitingForChannel;
                 continue;
             }
             let Some(mid) = section
@@ -210,6 +216,31 @@ impl RtcSession {
             )));
         }
         Ok(answer)
+    }
+
+    fn video_feedback(
+        &self,
+        now: Instant,
+        kbps: u32,
+        minimum: u32,
+        sending_recovery: bool,
+    ) -> Feedback {
+        let pacer = self.pacer.as_ref();
+        let starting = pacer.map_or_else(|| self.startup.waiting(now), Pacer::starting);
+        let blocked = match pacer {
+            Some(p) => !sending_recovery && p.blocked(self.output.bytes, kbps),
+            None => starting && self.video_bytes != 0,
+        };
+        Feedback {
+            blocked: self.output.video_blocked(now) || blocked,
+            // At 1500 kbit/s x264's initial 160 ms buffer holds about 30 KB.
+            limit: if starting {
+                Some(minimum.max(1500))
+            } else {
+                pacer.and_then(Pacer::limit)
+            },
+            fast: pacer.is_some_and(Pacer::fast),
+        }
     }
 
     pub fn register_video_limit(&mut self, state: Arc<SharedState>) {
@@ -608,6 +639,41 @@ mod video_tests {
     }
 
     #[test]
+    fn startup_limits_media_until_the_input_channel_can_announce() {
+        let negotiate = |channel| {
+            let mut peer = Rtc::builder()
+                .clear_codecs()
+                .enable_vp8(true)
+                .build(Instant::now());
+            let mut changes = peer.sdp_api();
+            changes.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+            if channel {
+                changes.add_channel("input".to_string());
+            }
+            let sdp = changes.apply().unwrap().0.to_sdp_string();
+            let mut session = RtcSession::new("test".into(), VideoCodec::VP8, &sdp);
+            session.accept_offer(&sdp).unwrap();
+            session
+        };
+        let now = Instant::now();
+        let feedback = |session: &RtcSession, at| session.video_feedback(at, 8000, 1000, false);
+        assert_eq!(feedback(&negotiate(false), now), Feedback::default());
+        let mut session = negotiate(true);
+        assert_eq!(feedback(&session, now).limit, Some(1500));
+        assert!(!feedback(&session, now).blocked);
+        session.video_bytes = 32_000;
+        session.output.bytes = 32_500;
+        let open = now + Duration::from_secs(5);
+        assert!(feedback(&session, open).blocked);
+        session.startup = Startup::Opened(open);
+        assert!(feedback(&session, open).blocked);
+        let later = open + Duration::from_secs(1);
+        assert_eq!(feedback(&session, later), Feedback::default());
+        session.pacer = Some(Pacer::default());
+        assert!(session.video_feedback(later, 1500, 1000, false).blocked);
+    }
+
+    #[test]
     fn active_viewer_has_priority_until_input_expires() {
         use crate::config::{ui::UiConfig, Config};
         let config = Config::default();
@@ -822,15 +888,13 @@ pub async fn drive_session(
         if let Some(pacer) = &mut session.pacer {
             pacer.expire(now);
         }
-        let pacer = session.pacer.as_ref();
         let sending_recovery = video.as_ref().is_some_and(|(frame, _)| frame.recovery);
-        let status = Feedback {
-            blocked: session.output.video_blocked(now)
-                || (!sending_recovery
-                    && pacer.is_some_and(|p| p.blocked(session.output.bytes, rate.kbps))),
-            limit: pacer.and_then(Pacer::limit),
-            fast: pacer.is_some_and(Pacer::fast),
-        };
+        let status = session.video_feedback(
+            now,
+            rate.kbps,
+            shared_state.config.webrtc.video_bitrate_min,
+            sending_recovery,
+        );
         if status != feedback {
             if let Some(sender) = shared_state
                 .connections
@@ -1162,6 +1226,13 @@ fn handle_event(session: &mut RtcSession, event: Event, ctx: &EventContext) {
     match event {
         Event::Connected => {
             session.connected = true;
+            let mut sender = VideoSender::new(ctx.video_tx.clone());
+            sender.feedback = session.video_feedback(
+                Instant::now(),
+                ctx.shared_state.video_rate.lock().unwrap().kbps,
+                ctx.shared_state.config.webrtc.video_bitrate_min,
+                false,
+            );
             if let Some(c) = ctx
                 .shared_state
                 .connections
@@ -1169,7 +1240,7 @@ fn handle_event(session: &mut RtcSession, event: Event, ctx: &EventContext) {
                 .unwrap()
                 .get_mut(&session.id)
             {
-                c.video = Some(VideoSender::new(ctx.video_tx.clone()));
+                c.video = Some(sender);
             }
             ctx.shared_state.request_keyframe();
             info!("Session {} WebRTC connected", session.id);
@@ -1190,6 +1261,7 @@ fn handle_event(session: &mut RtcSession, event: Event, ctx: &EventContext) {
             // File upload's auxiliary channel must not steal clipboard replies.
             if label != "data" && session.dc_id.is_none() {
                 session.dc_id = Some(id);
+                session.startup = Startup::Opened(Instant::now());
             }
             info!(
                 "Session {} DataChannel '{}' opened (id={:?})",
@@ -1215,6 +1287,7 @@ fn handle_event(session: &mut RtcSession, event: Event, ctx: &EventContext) {
                 session.uplink.cancel();
                 session.dc_id = None;
                 session.pacer = None;
+                session.startup = Startup::Local;
             }
             info!("Session {} DataChannel closed (id={:?})", session.id, id);
         }

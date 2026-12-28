@@ -1132,11 +1132,15 @@ fn view(g: &Gateway, id: &str) -> Result<View, Response> {
             )
         })
 }
-async fn view_index(State(g): State<Arc<Gateway>>, Path(id): Path<String>) -> Response {
+async fn view_index(
+    State(g): State<Arc<Gateway>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
     if let Err(e) = view(&g, &id) {
         return e;
     }
-    crate::web::embedded_assets::get_embedded_file("index.html")
+    crate::web::embedded_assets::get_embedded_file("index.html", &headers).await
 }
 async fn close_view(State(g): State<Arc<Gateway>>, Path(id): Path<String>) -> Response {
     let removed = g.shared.app_views.entries.lock().unwrap().remove(&id);
@@ -1149,6 +1153,16 @@ async fn close_view(State(g): State<Arc<Gateway>>, Path(id): Path<String>) -> Re
 fn data_path(path: &str) -> bool {
     matches!(path, "ui-config" | "ws-config" | "api/render-status")
 }
+fn data_headers(headers: &HeaderMap) -> HeaderMap {
+    let mut forwarded = HeaderMap::new();
+    for name in [header::ACCEPT_ENCODING, header::IF_NONE_MATCH] {
+        for value in headers.get_all(&name) {
+            forwarded.append(name.clone(), value.clone());
+        }
+    }
+    forwarded
+}
+
 /// Relays one small runtime document. The request is bounded and ends early
 /// when access ends.
 async fn fetch_data(
@@ -1164,21 +1178,20 @@ async fn fetch_data(
         }
         result = tokio::time::timeout(Duration::from_secs(30), async {
             let response = request.await?;
-            let status = response.status();
-            let content_type = response.headers().get(header::CONTENT_TYPE).cloned();
-            Ok::<_, String>((status, content_type, bounded_body(response, 1 << 20).await?))
+            let mut builder = Response::builder()
+                .status(response.status())
+                .header(header::CACHE_CONTROL, "no-store");
+            for name in [header::CONTENT_TYPE, header::CONTENT_ENCODING, header::ETAG, header::VARY] {
+                for value in response.headers().get_all(&name) {
+                    builder = builder.header(&name, value);
+                }
+            }
+            let body = bounded_body(response, 1 << 20).await?;
+            Ok::<_, String>(builder.body(Body::from(body)).unwrap())
         }) => result,
     };
     match result {
-        Ok(Ok((status, content_type, body))) => {
-            let mut builder = Response::builder()
-                .status(status)
-                .header(header::CACHE_CONTROL, "no-store");
-            if let Some(value) = content_type {
-                builder = builder.header(header::CONTENT_TYPE, value);
-            }
-            builder.body(Body::from(body)).unwrap()
-        }
+        Ok(Ok(response)) => response,
         Ok(Err(_)) => error(
             StatusCode::BAD_GATEWAY,
             ApiError::new(
@@ -1199,10 +1212,12 @@ fn local_data(
     endpoint: &worker::Endpoint,
     path: &str,
     remote: bool,
+    headers: &HeaderMap,
 ) -> impl Future<Output = Result<reqwest::Response, String>> {
     let request = http_client().map(|client| {
         client
             .get(format!("http://127.0.0.1:{}/{path}", endpoint.port))
+            .headers(data_headers(headers))
             .header("x-ivnc-remote", if remote { "1" } else { "0" })
             .basic_auth("worker", Some(&endpoint.password))
     });
@@ -1211,6 +1226,7 @@ fn local_data(
 async fn view_data(
     State(g): State<Arc<Gateway>>,
     Path((id, path)): Path<(String, String)>,
+    headers: HeaderMap,
 ) -> Response {
     let v = match view(&g, &id) {
         Ok(v) => v,
@@ -1223,13 +1239,18 @@ async fn view_data(
             authorization: None,
         };
         return match &v.target {
-            Source::Local(endpoint) => fetch_data(guard, local_data(endpoint, &path, false)).await,
+            Source::Local(endpoint) => {
+                fetch_data(guard, local_data(endpoint, &path, false, &headers)).await
+            }
             Source::Remote(epoch, target) => {
                 let url = remote_url(target, &format!("data/{path}"));
                 let request = async {
                     let result =
                         send_remote(&g.apps, &v.app, *epoch, target, false, |client, token| {
-                            client.get(&url).bearer_auth(token)
+                            client
+                                .get(&url)
+                                .headers(data_headers(&headers))
+                                .bearer_auth(token)
                         })
                         .await;
                     // Ending the view also ends this request with 410, which
@@ -1263,7 +1284,7 @@ async fn view_data(
             ApiError::new("not_found", "Not found"),
         );
     }
-    crate::web::embedded_assets::get_embedded_file(&path)
+    crate::web::embedded_assets::get_embedded_file(&path, &headers).await
 }
 async fn remote_data(
     State(g): State<Arc<Gateway>>,
@@ -1296,7 +1317,7 @@ async fn remote_data(
             owned: true,
             authorization: Some((g.apps.remote.clone(), id, bearer(&headers).to_owned())),
         },
-        local_data(&endpoint, &path, true),
+        local_data(&endpoint, &path, true, &headers),
     )
     .await
 }
@@ -1851,6 +1872,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn runtime_relay_preserves_encoding_and_conditional_responses_only() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = worker::Endpoint {
+            port: listener.local_addr().unwrap().port(),
+            password: "test".into(),
+            generation: "one".into(),
+            supervisor: std::process::id(),
+        };
+        let upstream = Router::new().route(
+            "/ui-config",
+            get(|headers: HeaderMap| async move {
+                assert_eq!(headers[header::ACCEPT_ENCODING], "gzip");
+                assert!(!headers.contains_key(header::COOKIE));
+                assert!(headers[header::AUTHORIZATION]
+                    .to_str()
+                    .unwrap()
+                    .starts_with("Basic "));
+                let mut response =
+                    crate::web::embedded_assets::get_embedded_file("manifest.json", &headers).await;
+                response
+                    .headers_mut()
+                    .insert(header::SET_COOKIE, "session=secret".parse().unwrap());
+                response
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ACCEPT_ENCODING, "gzip".parse().unwrap());
+        headers.insert(header::COOKIE, "session=private".parse().unwrap());
+        headers.insert(header::AUTHORIZATION, "Bearer private".parse().unwrap());
+        for remote in [false, true] {
+            for expected in [StatusCode::OK, StatusCode::NOT_MODIFIED] {
+                let guard = AccessLease {
+                    lease: Lease::new("app".into(), remote),
+                    owned: true,
+                    authorization: None,
+                };
+                let response =
+                    fetch_data(guard, local_data(&endpoint, "ui-config", remote, &headers)).await;
+                assert_eq!(response.status(), expected);
+                assert_eq!(response.headers()[header::CONTENT_ENCODING], "gzip");
+                assert_eq!(response.headers()[header::VARY], "Accept-Encoding");
+                assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+                assert!(!response.headers().contains_key(header::SET_COOKIE));
+                headers.insert(
+                    header::IF_NONE_MATCH,
+                    response.headers()[header::ETAG].clone(),
+                );
+                let body = axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap();
+                assert_eq!(body.is_empty(), expected == StatusCode::NOT_MODIFIED);
+            }
+            headers.remove(header::IF_NONE_MATCH);
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn closing_a_view_cancels_a_request_before_response_headers() {
         use tokio::io::AsyncReadExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1867,7 +1947,11 @@ mod tests {
             authorization: None,
         };
         let request = tokio::spawn(async move {
-            fetch_data(guard, local_data(&endpoint, "ui-config", false)).await
+            fetch_data(
+                guard,
+                local_data(&endpoint, "ui-config", false, &HeaderMap::new()),
+            )
+            .await
         });
         let (mut upstream, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
             .await
@@ -1921,7 +2005,11 @@ mod tests {
             generation: "one".into(),
             supervisor: std::process::id(),
         };
-        let response = fetch_data(guard, local_data(&endpoint, "ui-config", false)).await;
+        let response = fetch_data(
+            guard,
+            local_data(&endpoint, "ui-config", false, &HeaderMap::new()),
+        )
+        .await;
         assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
         assert!(!lease.active());
     }

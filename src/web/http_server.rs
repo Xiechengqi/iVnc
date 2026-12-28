@@ -1050,12 +1050,12 @@ async fn fetch_ipv4() -> Result<String, Box<dyn std::error::Error + Send + Sync>
     Ok(ip)
 }
 
-async fn index_handler(State(_state): State<Arc<SharedState>>) -> Response {
+async fn index_handler(headers: HeaderMap) -> Response {
     // Check for embedded assets first, then fall back to filesystem
     let use_embedded = has_embedded_assets() && std::env::var("IVNC_WEB_ROOT").is_err();
 
     if use_embedded {
-        return get_embedded_file("index.html");
+        return get_embedded_file("index.html", &headers).await;
     }
 
     // Fallback to filesystem
@@ -1076,8 +1076,11 @@ async fn index_handler(State(_state): State<Arc<SharedState>>) -> Response {
 }
 
 /// Handler for serving embedded static files
-async fn embedded_fallback_handler(uri: Uri) -> Response {
-    get_embedded_file(uri.path())
+async fn embedded_fallback_handler(method: Method, uri: Uri, headers: HeaderMap) -> Response {
+    if !matches!(method, Method::GET | Method::HEAD) {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+    get_embedded_file(uri.path(), &headers).await
 }
 
 /// Change password handler
@@ -1115,20 +1118,20 @@ async fn change_password_handler(
 }
 
 /// Console page handler - serves the Apps management UI
-async fn console_handler(State(_state): State<Arc<SharedState>>) -> Response {
-    serve_page("console.html").await
+async fn console_handler(headers: HeaderMap) -> Response {
+    serve_page("console.html", &headers).await
 }
 
-async fn ai_handler() -> Response {
-    serve_page("ai.html").await
+async fn ai_handler(headers: HeaderMap) -> Response {
+    serve_page("ai.html", &headers).await
 }
 
-async fn serve_page(file: &'static str) -> Response {
+async fn serve_page(file: &'static str, headers: &HeaderMap) -> Response {
     // Check for embedded assets first, then fall back to filesystem
     let use_embedded = has_embedded_assets() && std::env::var("IVNC_WEB_ROOT").is_err();
 
     if use_embedded {
-        return get_embedded_file(file);
+        return get_embedded_file(file, headers).await;
     }
 
     // Fallback to filesystem
@@ -2619,6 +2622,76 @@ mod tests {
             None,
             Some(false),
         ))
+    }
+
+    #[tokio::test]
+    async fn asset_validation_requires_access_and_only_static_files_can_be_cached() {
+        use super::{auth, get, header, middleware, Body, Request, Router, Service};
+        use base64::Engine;
+        let state = shutdown_test_state();
+        let http = &state.config.http;
+        let credentials = base64::engine::general_purpose::STANDARD.encode(format!(
+            "{}:{}",
+            http.basic_auth_user, http.basic_auth_password
+        ));
+        let mut app = Router::new()
+            .route("/", get(super::index_handler))
+            .route("/auth/login", get(auth::login_page))
+            .route("/auth/session", get(auth::status))
+            .route("/ui-config", get(super::ui_config_handler))
+            .fallback(super::embedded_fallback_handler)
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                auth::middleware,
+            ))
+            .layer(super::Extension(super::HttpPeerAddr(
+                "127.0.0.1:1234".parse().unwrap(),
+            )))
+            .with_state(state);
+        let get = |path| {
+            Request::get(path)
+                .header(header::AUTHORIZATION, format!("Basic {credentials}"))
+                .header(header::ACCEPT_ENCODING, "gzip")
+        };
+        for path in ["/", "/auth/login", "/auth/session", "/ui-config"] {
+            let response = app
+                .call(get(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                "no-store, max-age=0"
+            );
+            assert!(!response.headers().contains_key(header::ETAG));
+        }
+        let path = "/ivnc-core.js";
+        let response = app
+            .call(get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_ENCODING], "gzip");
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "private, no-cache"
+        );
+        let tag = &response.headers()[header::ETAG];
+        let validate = |request: axum::http::request::Builder| {
+            request
+                .header(header::IF_NONE_MATCH, tag)
+                .body(Body::empty())
+                .unwrap()
+        };
+        let hit = app.call(validate(get(path))).await.unwrap();
+        assert_eq!(hit.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(hit.headers()[header::CACHE_CONTROL], "private, no-cache");
+        let denied = app.call(validate(Request::get(path))).await.unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            denied.headers()[header::CACHE_CONTROL],
+            "no-store, max-age=0"
+        );
     }
 
     #[tokio::test]

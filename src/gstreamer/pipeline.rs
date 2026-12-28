@@ -498,6 +498,58 @@ mod tests {
     }
 
     #[test]
+    fn x264_shrinks_recovery_idrs_while_playing() {
+        gst::init().unwrap();
+        if gst::ElementFactory::find("x264enc").is_none() {
+            return;
+        }
+        let mut pipeline = VideoPipeline::new(PipelineConfig {
+            source_width: 1280,
+            source_height: 720,
+            width: 1280,
+            height: 720,
+            framerate: 60,
+            bitrate: 8000,
+            hardware_encoder: HardwareEncoder::Software,
+            ..Default::default()
+        })
+        .unwrap();
+        pipeline.start().unwrap();
+        // Repeat a detailed still so the VBV fills between forced IDRs.
+        let mut seed = 13u32;
+        let frame: Vec<_> = (0..1280 * 720 * 4)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed >> 24) as u8
+            })
+            .collect();
+        for i in 0..136 {
+            let recovery = i == 45 || i == 135;
+            assert!(pipeline.set_video_rate(8000, !recovery));
+            if recovery || i == 90 {
+                pipeline.request_keyframe();
+            }
+            pipeline.push_frame(&frame).unwrap();
+            let mut packets = vec![];
+            loop {
+                let sample = pipeline.try_pull_sample_timeout(3000).unwrap();
+                let data = sample.buffer().unwrap().map_readable().unwrap();
+                packets.push(data.to_vec());
+                if crate::webrtc::media_track::rtp_util::is_marker_set(&data) {
+                    break;
+                }
+            }
+            let keyframe = crate::webrtc::media_track::is_keyframe(VideoCodec::H264, &packets);
+            let size: usize = packets.iter().map(Vec::len).sum();
+            if recovery {
+                assert!(keyframe && size <= 72 * 1024, "recovery frame {i}: {size}");
+            } else if i == 90 {
+                assert!(keyframe && size > 72 * 1024, "LAN frame {i}: {size}");
+            }
+        }
+    }
+
+    #[test]
     fn software_h264_emits_420_constrained_baseline_with_parameter_sets() {
         gst::init().unwrap();
         if gst::ElementFactory::find("x264enc").is_none() {

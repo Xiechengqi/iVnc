@@ -186,7 +186,13 @@ test('replaced signaling sockets and disposed retry timers cannot renegotiate a 
     assert(old.closed);
     old.dispatchEvent(new Event('open')); old.dispatchEvent(message());
     assert.equal(ready, 0); assert.equal(old.messages, undefined);
-    current.dispatchEvent(message()); assert.equal(ready, 1);
+    current.dispatchEvent(new Event('open'));
+    assert.deepEqual(current.messages, ['HELLO 1', 'SESSION 0']);
+    assert.equal(ready, 1);
+    current.dispatchEvent(Object.assign(new Event('message'), { data: 'HELLO' }));
+    current.dispatchEvent(message());
+    assert.equal(ready, 1);
+    assert.equal(current.messages.length, 2);
     // A delayed authentication response must not let a previous socket's
     // close/error callback disconnect or schedule retries for its replacement.
     let resolveAuthentication;

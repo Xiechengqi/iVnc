@@ -194,8 +194,8 @@ export class WebRTCDemoSignaling {
     _onServerOpen() {
         this.state = 'connected';
         this._ws_conn.send(`HELLO ${this.peer_id}`);
-        this._setStatus("Registering with server, peer ID: " + this.peer_id);
         this.retry_count = 0;
+        this._setupCall();
 
         // Start WebSocket keepalive to prevent TCP proxy idle timeout
         this._startKeepalive();
@@ -230,6 +230,9 @@ export class WebRTCDemoSignaling {
     _setupCall() {
         this._setStatus("Initiating session with peer.");
         this._ws_conn.send(`SESSION 0`);
+        // iVnc accepts the offer on this ordered socket without waiting
+        // for the two compatibility acknowledgements.
+        this.onready?.();
     }
     /**
      * Fired whenever a message is received from the signaling server.
@@ -246,20 +249,7 @@ export class WebRTCDemoSignaling {
     _onServerMessage(event) {
         this._setDebug("received signaling message");
 
-        if (event.data === "HELLO") {
-            this._setStatus("Registered with server.");
-            this._setupCall();
-            return;
-        }
-
-        if (event.data === "SESSION_OK") {
-            this._setStatus("Session established, creating offer.");
-            // Signal the WebRTCDemo to create and send an offer
-            if (this.onready !== null) {
-                this.onready();
-            }
-            return;
-        }
+        if (event.data === "HELLO" || event.data === "SESSION_OK") return;
 
         if (event.data.startsWith("ERROR")) {
             this._setError(event.data.slice(6));

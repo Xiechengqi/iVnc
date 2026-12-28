@@ -74,6 +74,7 @@ impl VideoSender {
 pub struct VideoPlan {
     pub kbps: u32,
     pub fast: bool,
+    pub small_keyframes: bool,
     pub blocked: bool,
     pub recover: bool,
 }
@@ -91,6 +92,7 @@ pub fn video_plan<'a>(
     let active = newest.filter(|&t| t != 0 && now_ms.saturating_sub(t) <= 30_000);
     let mut kbps = target;
     let mut fast = true;
+    let mut small_keyframes = false;
     let mut any_visible = false;
     let mut any_ready = false;
     let mut recover = false;
@@ -104,7 +106,7 @@ pub fn video_plan<'a>(
         }
         // The bitrate follows the operator, but every viewer gets the same IDR.
         if !preview && viewer.needs_small_keyframe() {
-            fast = false;
+            small_keyframes = true;
         }
         if !viewer.blocked() {
             any_ready = true;
@@ -114,6 +116,7 @@ pub fn video_plan<'a>(
     VideoPlan {
         kbps,
         fast: any_visible && fast,
+        small_keyframes,
         blocked: any_visible && !any_ready,
         recover,
     }
@@ -280,7 +283,8 @@ mod tests {
             let viewers = [(&guest, false, start), (&driver, false, now)];
             let plan = video_plan(viewers.into_iter(), 8000, now);
             assert_eq!(plan.kbps, if second <= 3 { 1500 } else { 8000 });
-            assert!(!plan.fast);
+            assert_eq!(plan.fast, second > 3);
+            assert!(plan.small_keyframes);
             assert_eq!(
                 video_plan(viewers.into_iter(), 8000, now + 30_001).kbps,
                 1500
@@ -300,8 +304,8 @@ mod tests {
                 start + 5000,
             )
         };
-        assert!(!plan(false).fast);
-        assert!(plan(true).fast);
+        assert!(plan(false).fast && plan(false).small_keyframes);
+        assert!(plan(true).fast && !plan(true).small_keyframes);
     }
 
     #[test]

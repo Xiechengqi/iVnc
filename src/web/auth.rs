@@ -637,8 +637,17 @@ pub async fn middleware(
         {
             return failure(StatusCode::FORBIDDEN, "origin_invalid");
         }
+        let read = matches!(*req.method(), Method::GET | Method::HEAD);
         req.extensions_mut().insert(context);
         let response = next.run(req).await;
+        if read
+            && response
+                .extensions()
+                .get::<super::embedded_assets::StaticAsset>()
+                .is_some()
+        {
+            return response;
+        }
         return no_store(response);
     }
     if navigation(&req) {
@@ -663,11 +672,11 @@ pub async fn middleware(
     response
 }
 
-pub async fn login_page() -> Response {
+pub async fn login_page(headers: HeaderMap) -> Response {
     let mut response = if super::embedded_assets::has_embedded_assets()
         && std::env::var("IVNC_WEB_ROOT").is_err()
     {
-        super::embedded_assets::get_embedded_file("login.html")
+        super::embedded_assets::get_embedded_file("login.html", &headers).await
     } else {
         let root = std::env::var("IVNC_WEB_ROOT").unwrap_or_else(|_| "web/ivnc".into());
         match tokio::fs::read(std::path::Path::new(&root).join("login.html")).await {

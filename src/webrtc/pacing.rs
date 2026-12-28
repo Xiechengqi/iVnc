@@ -12,6 +12,24 @@ const IDLE_GAP: Duration = Duration::from_millis(300);
 const BURST_BYTES: u64 = 24 * 1024;
 const FAST_WINDOW: Duration = Duration::from_millis(400);
 
+/// No video backlog while the peer is still opening SCTP. A media-only
+/// offer never enters this state.
+pub(super) enum Startup {
+    Local,
+    WaitingForChannel,
+    Opened(Instant),
+}
+
+impl Startup {
+    pub fn waiting(&self, now: Instant) -> bool {
+        match self {
+            Self::Local => false,
+            Self::WaitingForChannel => true,
+            Self::Opened(at) => now - *at < Duration::from_millis(500),
+        }
+    }
+}
+
 fn kbps(bytes: u64, span: Duration) -> u32 {
     (bytes as f64 * 0.008 / span.as_secs_f64()) as u32
 }
@@ -49,6 +67,7 @@ pub(super) struct Pacer {
     seq: u32,
     pending: VecDeque<Probe>,
     acked: u64,
+    acked_video: u64,
     recovery_end: u64,
     samples: VecDeque<Sample>,
     minima: VecDeque<(Instant, Duration)>,
@@ -80,7 +99,7 @@ impl Pacer {
         } else {
             // Probe at channel open for a baseline, then retry lost echoes
             // even if the desktop is still.
-            if !after_frame && self.pending.is_empty() && last.is_some() {
+            if !after_frame && self.pending.is_empty() && !self.starting() {
                 return None;
             }
             Duration::from_millis(250)
@@ -94,8 +113,8 @@ impl Pacer {
     pub fn sent(&mut self, now: Instant, bytes: u64, video: u64) {
         let previous = self.last_probe();
         let delta = video - previous.map_or(0, |p| p.video);
-        let acked_video = self.samples.back().map_or(0, |s| s.probe.video);
-        let isolated = !self.timed_out && previous.is_none_or(|p| p.video - acked_video <= 4096);
+        let isolated =
+            !self.timed_out && previous.is_none_or(|p| p.video - self.acked_video <= 4096);
         if self.pending.is_empty()
             && self
                 .samples
@@ -141,9 +160,13 @@ impl Pacer {
     pub fn recovered(&mut self, bytes: u64) {
         // Allow small dependent frames behind one IDR. A second IDR can't
         // extend that allowance until the first one has been acknowledged.
-        if self.recovery_end <= self.acked {
+        if !self.starting() && self.recovery_end <= self.acked {
             self.recovery_end = bytes;
         }
+    }
+
+    pub fn starting(&self) -> bool {
+        self.acked_video == 0
     }
 
     pub fn limit(&self) -> Option<u32> {
@@ -159,11 +182,7 @@ impl Pacer {
     }
 
     pub fn flight(&self, bytes: u64) -> u64 {
-        if self.timed_out && self.last_rtt().is_none() {
-            0
-        } else {
-            bytes.saturating_sub(self.acked)
-        }
+        bytes.saturating_sub(self.acked)
     }
 
     pub fn last_rtt(&self) -> Option<Duration> {
@@ -180,8 +199,12 @@ impl Pacer {
 
     pub fn blocked(&self, bytes: u64, kbps: u32) -> bool {
         if self.timed_out {
-            // Only a peer that never echoed may fall back to local buffering.
-            return self.last_rtt().is_some();
+            return true;
+        }
+        if self.starting() {
+            // Include the picture sent before the announcement even if the
+            // channel isn't writable yet, or only the empty probe returned.
+            return self.flight(bytes) >= (u64::from(kbps) * 120 / 8).clamp(4096, INITIAL_WINDOW);
         }
         if self.pending.is_empty() {
             return false;
@@ -265,6 +288,8 @@ impl Pacer {
         self.pending.drain(..=index);
         self.timed_out = false;
         self.acked = probe.bytes;
+        let video_delta = probe.video - self.acked_video;
+        self.acked_video = probe.video;
         let sample = Sample {
             probe,
             received: now,
@@ -299,7 +324,9 @@ impl Pacer {
         {
             self.samples.pop_front();
         }
-        if probe.burst > 0 && rtt <= Duration::from_millis(20) {
+        if rtt <= Duration::from_millis(20)
+            && (probe.burst > 0 || (self.fast() && video_delta >= 8 * 1024))
+        {
             self.last_fast = Some(now);
         } else if self.last_fast.is_some() {
             // A single Wi-Fi delay can hold several echoes in the same TCP read.
@@ -495,6 +522,28 @@ mod tests {
         let mut link = Link::new();
         assert!(link.run(10, 20000, |_| 60) >= 7900);
         assert_eq!(link.rate().kbps, 8000);
+    }
+
+    #[test]
+    fn steady_lan_frames_renew_but_do_not_establish_fast_mode() {
+        let mut link = Link::new();
+        // One frame per echo, so no individual delta qualifies as a burst.
+        for i in 0..600 {
+            let video = if i == 1 { 32_000 } else { 17_000 };
+            link.bytes += video;
+            let seq = link.pacer.seq;
+            link.pacer.sent(link.now, link.bytes, link.bytes);
+            link.pacer
+                .echo(seq, link.now + Duration::from_millis(5), link.rate(), 1000);
+            assert_eq!(link.pacer.fast(), i >= 1, "frame {i}");
+            link.now += Duration::from_micros(16667);
+        }
+        // The next echoes are slow, even though delivery continues.
+        for _ in 0..24 {
+            link.step(100_000, 40, Some(17_000));
+        }
+        link.receive(link.rate());
+        assert!(!link.pacer.fast());
     }
 
     #[test]
@@ -738,6 +787,9 @@ mod tests {
     #[test]
     fn recovery_cannot_exempt_a_second_unacknowledged_keyframe() {
         let mut link = Link::new();
+        link.step(1000, 100, Some(1000));
+        link.now += Duration::from_millis(150);
+        link.receive(link.rate());
         link.send(1000, 100, 64_000, true);
         assert!(!link.pacer.blocked(link.bytes, 1000));
         link.send(1000, 100, 64_000, true);
@@ -755,6 +807,7 @@ mod tests {
         for (scrolling, idr_bytes) in [(false, 200_000), (false, 64_000), (true, 64_000)] {
             let mut link = Link::new();
             link.pacer.limit = Some(1000);
+            link.step(1000, 100, Some(1000));
             for _ in 0..12 {
                 link.step(1000, 100, Some(0));
             }
@@ -789,8 +842,9 @@ mod tests {
                 assert_eq!(plan.kbps, 8000);
                 let now = link.now;
                 let keyframe = plan.recover && now >= next_recovery;
+                assert!(plan.fast);
                 if keyframe {
-                    assert!(!plan.fast);
+                    assert!(plan.small_keyframes);
                     keyframes += 1;
                     next_recovery = now + RECOVERY_INTERVAL;
                 }
@@ -867,30 +921,31 @@ mod tests {
     }
 
     #[test]
-    fn missing_feedback_releases_the_gate_and_recovers() {
-        let mut pacer = Pacer::default();
-        let now = Instant::now();
-        assert!(!pacer.blocked(1_000_000, 2000));
-        pacer.sent(now, 50000, 50000);
-        assert!(pacer.blocked(50000, 2000));
-        let retry = now + Duration::from_millis(250);
-        assert_eq!(pacer.next_probe(retry, false), Some(1));
-        pacer.sent(retry, 50000, 50000);
-        pacer.expire(now + FEEDBACK_TIMEOUT);
-        assert!(!pacer.blocked(50000, 2000));
-        let later = now + Duration::from_secs(3);
-        pacer.sent(later, 90000, 90000);
-        pacer.echo(
-            2,
-            later + Duration::from_millis(100),
-            VideoRate::default(),
-            1000,
-        );
-        assert_eq!(pacer.acked, 90000);
-        assert_eq!(
-            pacer.picture_delay(later + Duration::from_millis(100)),
-            Some(Duration::from_millis(50))
-        );
+    fn five_seconds_without_a_first_echo_never_reopens_the_gate() {
+        for frame in [17_000, 64_000] {
+            let mut link = Link::new();
+            let start = link.now;
+            // Include video sent before _probe,1 and before the first probe write.
+            link.bytes = frame;
+            link.pacer.recovered(frame);
+            assert_eq!(link.pacer.blocked(frame, 8000), frame >= INITIAL_WINDOW);
+            let mut blocked = false;
+            for _ in 0..300 {
+                link.receive(link.rate());
+                let stop = link.pacer.blocked(link.bytes, 8000);
+                assert!(!blocked || stop);
+                blocked = stop;
+                link.send(100_000, 5000, if stop { 0 } else { frame }, false);
+                assert!(link.bytes <= INITIAL_WINDOW + frame);
+                assert_eq!(link.pacer.flight(link.bytes), link.bytes);
+            }
+            assert!(blocked && link.pacer.timed_out);
+            assert!(link.pacer.pending.len() > 10);
+            link.pacer
+                .echo(0, start + Duration::from_secs(5), link.rate(), 1000);
+            assert_eq!(link.pacer.last_rtt(), Some(Duration::from_secs(5)));
+            assert!(!link.pacer.blocked(link.bytes, 8000));
+        }
     }
 
     #[test]

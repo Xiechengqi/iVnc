@@ -297,7 +297,7 @@ export class WebRTCDemo {
 	}
 
 	/**
-	 * Called when the signaling server is ready (SESSION_OK).
+	 * Called when the signaling socket opens.
 	 * Creates an SDP offer and sends it to the server.
 	 * With str0m ICE-lite, the browser initiates the offer.
 	 */

@@ -718,7 +718,7 @@ fn run(
             );
             prev_window_count = cur_window_count;
             backend.reset_damage();
-            pipeline.request_keyframe();
+            rtp.force_keyframe = true;
             comp.needs_redraw = true;
             comp.taskbar_dirty = true;
             last_visual_activity_at = Instant::now();
@@ -850,8 +850,9 @@ fn run(
         );
         let plan = shared_state.video_plan(bitrate);
         let kbps = plan.kbps;
+        let wide_vbv = rtp.wide_vbv(&plan, current.keyframe_interval);
         let rebuild = format_changed
-            || (Instant::now() >= rate_rebuild_at && !pipeline.set_video_rate(kbps, plan.fast));
+            || (Instant::now() >= rate_rebuild_at && !pipeline.set_video_rate(kbps, wide_vbv));
         let mut display_changed = false;
         if resize.is_some() || (rebuild && Instant::now() >= video_update_retry_at) {
             video_update_retry_at = Instant::now() + Duration::from_secs(3);
@@ -916,7 +917,6 @@ fn run(
                 comp.taskbar_dirty = true;
                 // Never reuse packets from the previous encoder.
                 rtp.reset();
-                pipeline.request_keyframe();
                 video_update_retry_at = Instant::now();
                 info!(
                     "Desktop {}x{}, video {}x{} at {} fps, {} kbps",
@@ -944,7 +944,7 @@ fn run(
             kbps: pipeline.bitrate(),
         };
         if shared_state.take_keyframe_request() | runtime_settings.take_keyframe_request() {
-            pipeline.request_keyframe();
+            rtp.force_keyframe = true;
             comp.needs_redraw = true;
         }
         if comp.needs_redraw {
@@ -958,7 +958,6 @@ fn run(
                 next_render_state,
                 &mut backend,
                 &mut comp,
-                &pipeline,
                 &mut rtp,
                 &mut last_frame,
                 &mut last_render,
@@ -998,9 +997,7 @@ fn run(
                     last.elapsed() >= webrtc::media_track::RECOVERY_INTERVAL
                 })
             {
-                // A viewer can start waiting while we drain the previous picture.
-                pipeline.set_video_rate(pipeline.bitrate(), plan.fast);
-                pipeline.request_keyframe();
+                rtp.force_keyframe = true;
                 comp.needs_redraw = true;
                 last_recovery = Some(Instant::now());
             }
@@ -1023,6 +1020,13 @@ fn run(
                         last_render = Instant::now();
                         let frame_at = last_render;
                         let pixel_len = pixels.len() as u64;
+                        // Draining the previous picture can start or finish a recovery.
+                        let wide_vbv = rtp.wide_vbv(&plan, pipeline.config().keyframe_interval);
+                        pipeline.set_video_rate(plan.kbps, wide_vbv);
+                        if std::mem::take(&mut rtp.force_keyframe) {
+                            pipeline.request_keyframe();
+                            rtp.keyframe_pending = true;
+                        }
                         let push_result = pipeline.push_frame(&pixels);
                         if observer_active {
                             push_observer_frame(
@@ -1790,6 +1794,9 @@ fn inject_key_impl(
 
 #[derive(Default)]
 struct RtpOutput {
+    force_keyframe: bool,
+    keyframe_pending: bool,
+    frames_in_gop: u32,
     frame: Vec<Vec<u8>>,
     timestamp: Option<u32>,
     last_sample: Option<Instant>,
@@ -1799,7 +1806,19 @@ struct RtpOutput {
 }
 
 impl RtpOutput {
+    fn wide_vbv(&self, plan: &webrtc::media_track::VideoPlan, interval: u32) -> bool {
+        // Allow one frame in the encoder before a periodic IDR. For a forced
+        // one wait for the actual output marker before restoring the LAN VBV.
+        let keyframe_due = self.force_keyframe
+            || self.keyframe_pending
+            || self.frames_in_gop.saturating_add(1) >= interval;
+        plan.fast && !(plan.small_keyframes && keyframe_due)
+    }
+
     fn reset(&mut self) {
+        self.force_keyframe = true;
+        self.keyframe_pending = false;
+        self.frames_in_gop = 0;
         self.frame.clear();
         self.timestamp = None;
         self.last_sample = None;
@@ -1865,6 +1884,12 @@ impl RtpOutput {
         self.packets += self.frame.len() as u64;
         let keyframe =
             webrtc::media_track::is_keyframe(shared.config.webrtc.video_codec, &self.frame);
+        if keyframe {
+            self.keyframe_pending = false;
+            self.frames_in_gop = 1;
+        } else {
+            self.frames_in_gop = self.frames_in_gop.saturating_add(1);
+        }
         shared.broadcast_rtp(std::mem::take(&mut self.frame).into(), keyframe);
         if debug {
             if let Some(at) = self.pushed.pop_front() {
@@ -1999,7 +2024,6 @@ fn handle_render_state_transition(
     next: RenderState,
     backend: &mut HeadlessBackend,
     comp: &mut Compositor,
-    pipeline: &gstreamer::VideoPipeline,
     rtp: &mut RtpOutput,
     last_frame: &mut Instant,
     last_render: &mut Instant,
@@ -2016,7 +2040,6 @@ fn handle_render_state_transition(
             backend.reset_damage();
             comp.needs_redraw = true;
             comp.taskbar_dirty = true;
-            pipeline.request_keyframe();
             rtp.reset();
             *last_frame = Instant::now();
             *last_render = Instant::now() - Duration::from_secs(1);
@@ -2029,7 +2052,6 @@ fn handle_render_state_transition(
             backend.reset_damage();
             comp.needs_redraw = true;
             comp.taskbar_dirty = true;
-            pipeline.request_keyframe();
             rtp.reset();
             *last_frame = Instant::now();
             *last_render = Instant::now() - Duration::from_secs(1);
