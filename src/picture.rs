@@ -23,6 +23,10 @@ pub fn substantial_change(previous: &[u8], current: &[u8]) -> bool {
         .is_some()
 }
 
+/// Changes closer together than this are one movement. A sharpening pass in a
+/// gap of a scroll would take the frame and VBV room of the next real picture.
+const MOTION_GAP: Duration = Duration::from_millis(120);
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Picture {
     Motion,
@@ -62,9 +66,7 @@ impl Schedule {
         // Even a recent fast echo may have come from a repeat. Spend the
         // wide VBV only on sustained motion, never the first change at rest.
         let moving = picture == Picture::Motion
-            && self
-                .last_motion
-                .is_some_and(|last| at - last < Duration::from_millis(120));
+            && self.last_motion.is_some_and(|last| at - last < MOTION_GAP);
         if picture == Picture::Motion {
             self.last_motion = Some(at);
             self.motion_frames = self.motion_frames.saturating_add(1);
@@ -145,7 +147,7 @@ impl Refinement {
         self.passes < 48
             && self.tiny < 3
             && now >= self.next
-            && (Duration::from_millis(30)..Duration::from_secs(4)).contains(&(now - self.started))
+            && (MOTION_GAP..Duration::from_secs(4)).contains(&(now - self.started))
     }
 }
 
@@ -255,8 +257,8 @@ mod tests {
         let forced = schedule.render(at(5000), Picture::Update, true, &plan, 60);
         assert!(forced.keyframe && !forced.wide_vbv);
         schedule.output(sent(at(5000), Picture::Update), true, 60_000);
-        assert!(!schedule.repeat_due(at(5030)));
-        assert!(schedule.repeat_due(at(5070)));
+        assert!(!schedule.repeat_due(at(5110)));
+        assert!(schedule.repeat_due(at(5120)));
     }
 
     #[test]
@@ -265,16 +267,16 @@ mod tests {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
         schedule.output(sent(start, Picture::Motion), false, 1000);
-        assert!(!schedule.repeat_due(at(29)));
-        assert!(schedule.repeat_due(at(30)));
-        let mut repeat = sent(at(30), Picture::Repeat);
+        assert!(!schedule.repeat_due(at(119)));
+        assert!(schedule.repeat_due(at(120)));
+        let mut repeat = sent(at(120), Picture::Repeat);
         repeat.kbps = 1000;
         schedule.output(repeat, false, 11_250); // 100 ms at 90% of 1 Mbit/s
-        schedule.output(sent(at(50), Picture::Update), false, 18_000); // another 20 ms
-        assert!(!schedule.repeat_due(at(120)));
-        assert!(schedule.repeat_due(at(140)));
+        schedule.output(sent(at(140), Picture::Update), false, 18_000); // another 20 ms
+        assert!(!schedule.repeat_due(at(220)));
+        assert!(schedule.repeat_due(at(240)));
         for (i, size) in [160, 200, 5000, 180, 160, 200].into_iter().enumerate() {
-            let now = at(140 + i as u64 * 30);
+            let now = at(240 + i as u64 * 30);
             assert!(schedule.repeat_due(now));
             schedule.output(sent(now, Picture::Repeat), false, size);
         }
@@ -291,15 +293,15 @@ mod tests {
         let at = |ms| start + Duration::from_millis(ms);
         schedule.output(sent(start, Picture::Motion), false, 1000);
         for i in 1..=48 {
-            let now = at(i * 40);
+            let now = at(80 + i * 40);
             assert!(schedule.repeat_due(now));
             schedule.output(sent(now, Picture::Repeat), false, 5000);
         }
-        assert!(!schedule.repeat_due(at(2000)));
+        assert!(!schedule.repeat_due(at(2080)));
         schedule.output(sent(at(2100), Picture::Update), false, 5000);
         assert!(!schedule.repeat_due(at(2200)));
         schedule.output(sent(at(2300), Picture::Motion), false, 5000);
-        assert!(schedule.repeat_due(at(2400)));
+        assert!(schedule.repeat_due(at(2420)));
         assert!(!schedule.repeat_due(at(6300)));
     }
 }
