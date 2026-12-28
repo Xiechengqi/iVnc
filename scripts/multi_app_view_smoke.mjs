@@ -176,7 +176,7 @@ try {
     assert(revoke.revoked && !revoke.restart_required);
     await wait('revoked view ends in its existing cell', async () => {
         const message = await tile(page, 3).locator('.app-stream-status').textContent();
-        return /撤销|重新输入|revoked|password/i.test(message || '');
+        return /撤销|withdrawn/i.test(message || '');
     });
     assert.equal(await page.locator('.app-stream.preview').count(), 4);
     assert(await api(B.base, `/api/apps/${origin}`).then(app => app.status === 'running'));
