@@ -16,6 +16,7 @@ mod file_upload;
 mod gstreamer;
 mod input;
 mod paths;
+mod picture;
 mod proxy_panel;
 mod remote;
 mod runtime_settings;
@@ -42,8 +43,9 @@ use compositor::{
 };
 use config::Config;
 use gstreamer::PipelineConfig;
-use input::{keysym::keysym_to_keycode, InputEvent, InputEventData};
+use input::{keysym::keysym_to_keycode, repeat::KeyRepeats, InputEvent, InputEventData};
 use log::{error, info, warn};
+use picture::{Picture, Submission};
 use smithay::reexports::wayland_server::Resource;
 use std::env;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -51,6 +53,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use web::shared::RenderState;
+use webrtc::media_track::VideoPlan;
 use webrtc::SessionManager;
 
 const VIEWER_QUIET_IDLE_AFTER: Duration = Duration::from_secs(30);
@@ -580,6 +583,7 @@ fn run(
     let mut rate_rebuild_at = Instant::now();
     let mut last_render = Instant::now();
     let mut prev_button_mask: u32 = 0;
+    let mut key_repeats = KeyRepeats::default();
     let (disp_w, disp_h) = shared_state.display_size();
     let mut prev_cursor_pos: (f64, f64) = (disp_w as f64 / 2.0, disp_h as f64 / 2.0);
     let mut prev_cursor_message: String = "default".to_string();
@@ -654,6 +658,7 @@ fn run(
                 &mut injector,
                 &shared_state,
                 &mut prev_button_mask,
+                &mut key_repeats,
                 &mut agent_seat,
             )
         };
@@ -852,9 +857,12 @@ fn run(
         );
         let plan = shared_state.video_plan(bitrate);
         let kbps = plan.kbps;
-        let wide_vbv = rtp.wide_vbv(&plan, current.keyframe_interval);
+        // x264 is live-adjustable. Apply its settings at submission, so
+        // this iteration cannot undo a repeat's budget while it encodes.
         let rebuild = format_changed
-            || (Instant::now() >= rate_rebuild_at && !pipeline.set_video_rate(kbps, wide_vbv));
+            || (!pipeline.uses_x264()
+                && Instant::now() >= rate_rebuild_at
+                && !pipeline.set_bitrate(kbps));
         let mut display_changed = false;
         if resize.is_some() || (rebuild && Instant::now() >= video_update_retry_at) {
             video_update_retry_at = Instant::now() + Duration::from_secs(3);
@@ -943,7 +951,13 @@ fn run(
 
         *shared_state.video_rate.lock().unwrap() = webrtc::pacing::VideoRate {
             target: pipeline.config().bitrate,
-            kbps: pipeline.bitrate(),
+            // Delivery feedback always uses the actual link budget, even
+            // when x264 packs multiple frame intervals into one repeat.
+            kbps: if pipeline.uses_x264() {
+                kbps
+            } else {
+                pipeline.bitrate()
+            },
         };
         if shared_state.take_keyframe_request() | runtime_settings.take_keyframe_request() {
             rtp.force_keyframe = true;
@@ -1004,17 +1018,16 @@ fn run(
                 last_recovery = Some(Instant::now());
             }
 
-            // Render + encode if any client committed new content.
-            // Also force periodic renders when sessions are active to ensure
-            // the browser always has decodable video frames.
-            if !comp.needs_redraw && last_render.elapsed() >= Duration::from_secs(1) {
-                comp.needs_redraw = true;
-            }
-            if comp.needs_redraw && (plan.blocked || pipeline.frame_queued()) {
+            // The one-second refresh still renders for observers. Repeats
+            // never count as redraws, visual activity or observer frames.
+            let render = comp.needs_redraw
+                || rtp.force_keyframe
+                || last_render.elapsed() >= Duration::from_secs(1);
+            if render && (plan.blocked || pipeline.frame_queued()) {
                 if debug_video {
                     shared_state.record_video_skip();
                 }
-            } else if comp.needs_redraw {
+            } else if render {
                 comp.needs_redraw = false;
                 match backend.render_frame(&mut comp) {
                     Some(pixels) => {
@@ -1022,31 +1035,20 @@ fn run(
                         last_render = Instant::now();
                         let frame_at = last_render;
                         let pixel_len = pixels.len() as u64;
-                        // Draining the previous picture can start or finish a recovery.
-                        let wide_vbv = rtp.wide_vbv(&plan, pipeline.config().keyframe_interval);
-                        pipeline.set_video_rate(plan.kbps, wide_vbv);
-                        if std::mem::take(&mut rtp.force_keyframe) {
-                            pipeline.request_keyframe();
-                            rtp.keyframe_pending = true;
-                        }
-                        let push_result = pipeline.push_frame(&pixels);
                         if observer_active {
                             push_observer_frame(
                                 &shared_state,
                                 &comp,
-                                pixels,
+                                pixels.clone(),
                                 pipeline.config().source_width,
                                 pipeline.config().source_height,
                                 frame_at,
                             );
                         }
-                        if let Err(e) = push_result {
+                        if let Err(e) = rtp.submit(&mut pipeline, &plan, pixels, frame_at) {
                             comp.needs_redraw = true;
                             warn!("Failed to push frame: {}", e);
                             continue;
-                        }
-                        if debug_video {
-                            rtp.record_push(frame_at);
                         }
                         frame_count += 1;
                         byte_count += pixel_len;
@@ -1057,6 +1059,15 @@ fn run(
                             comp.space.elements().count()
                         );
                     }
+                }
+            } else if plan.can_refine
+                && !had_input
+                && input_rx.is_empty()
+                && comp.deferred_input.is_empty()
+            {
+                if let Some(size) = rtp.repeat(&mut pipeline, plan.still_kbps, Instant::now()) {
+                    frame_count += 1;
+                    byte_count += size;
                 }
             }
         } else if observer_active && observer_frame_due(last_observer_frame.elapsed(), first_frame)
@@ -1178,6 +1189,7 @@ fn drain_input_events(
     injector: &mut MainAgentInjector<'_>,
     shared: &Arc<web::SharedState>,
     prev_button_mask: &mut u32,
+    key_repeats: &mut KeyRepeats,
     agent_seat: &mut AgentSeat,
 ) -> bool {
     use smithay::utils::SERIAL_COUNTER;
@@ -1275,9 +1287,16 @@ fn drain_input_events(
                 inject_scroll(state, &ev, time);
             }
             InputEvent::Keyboard => {
-                inject_key(state, &ev, serial, time);
+                inject_key(state, &ev, serial, time, Some(key_repeats));
+            }
+            InputEvent::KeyboardRepeat { .. } => {
+                let keyboard = state.seat.get_keyboard().unwrap();
+                if let Some(code) = key_repeats.browser(&ev, keyboard.last_enter(), now) {
+                    repeat_key(state, code, serial, time);
+                }
             }
             InputEvent::KeyboardReset => {
+                *key_repeats = KeyRepeats::default();
                 state.release_pointer_constraint();
                 // Release every pressed key and pointer button to clear stuck state,
                 // except the keys an agent holds and releases by itself.
@@ -1425,6 +1444,13 @@ fn drain_input_events(
             }
         }
         agent_seat.after_human_event(&ev);
+    }
+    let state = &mut *injector.state;
+    let keyboard = state.seat.get_keyboard().unwrap();
+    if let Some(code) = key_repeats.legacy(keyboard.last_enter(), Instant::now()) {
+        let time = state.start_time.elapsed().as_millis() as u32;
+        repeat_key(state, code, SERIAL_COUNTER.next_serial(), time);
+        had_input = true;
     }
     had_input
 }
@@ -1575,11 +1601,12 @@ impl AgentInjector for MainAgentInjector<'_> {
             key_pressed: pressed,
             ..Default::default()
         };
-        inject_key_quiet(
+        inject_key(
             self.state,
             &ev,
             smithay::utils::SERIAL_COUNTER.next_serial(),
             self.time_ms(now),
+            None,
         );
     }
 
@@ -1736,25 +1763,7 @@ fn inject_key(
     ev: &InputEventData,
     serial: smithay::utils::Serial,
     time: u32,
-) {
-    inject_key_impl(state, ev, serial, time, true);
-}
-
-fn inject_key_quiet(
-    state: &mut Compositor,
-    ev: &InputEventData,
-    serial: smithay::utils::Serial,
-    time: u32,
-) {
-    inject_key_impl(state, ev, serial, time, false);
-}
-
-fn inject_key_impl(
-    state: &mut Compositor,
-    ev: &InputEventData,
-    serial: smithay::utils::Serial,
-    time: u32,
-    log_keysym: bool,
+    repeats: Option<&mut KeyRepeats>,
 ) {
     use smithay::input::keyboard::{FilterResult, Keycode};
     let keyboard = state.seat.get_keyboard().unwrap();
@@ -1779,7 +1788,7 @@ fn inject_key_impl(
         }
     }
     let has_focus = keyboard.current_focus().is_some();
-    if log_keysym {
+    if repeats.is_some() {
         info!(
             "inject_key: keysym=0x{:x} keycode={} pressed={} has_focus={}",
             ev.keysym, keycode, ev.key_pressed, has_focus
@@ -1791,49 +1800,160 @@ fn inject_key_impl(
         key_state,
         serial,
         time,
-        |_, _, _| FilterResult::Forward,
+        |_, _, key| {
+            if let Some(repeats) = repeats {
+                let xkb = key.xkb().lock().unwrap();
+                // SAFETY: update only reads the map while the XKB guard is held.
+                let map = unsafe { xkb.keymap() };
+                repeats.update(
+                    ev,
+                    key.raw_code(),
+                    keyboard.last_enter(),
+                    map,
+                    Instant::now(),
+                );
+            }
+            FilterResult::Forward
+        },
     );
+}
+
+fn repeat_key(
+    state: &mut Compositor,
+    code: smithay::input::keyboard::Keycode,
+    serial: smithay::utils::Serial,
+    time: u32,
+) {
+    use smithay::reexports::wayland_server::protocol::wl_keyboard::KeyState;
+    let keyboard = state.seat.get_keyboard().unwrap();
+    let Some(surface) = keyboard.current_focus() else {
+        return;
+    };
+    let Some(client) = surface.client() else {
+        return;
+    };
+    // A repeat is not a new XKB down. Older GTK clients accept another
+    // press, while v10 lets Chromium set KeyboardEvent.repeat explicitly.
+    for resource in keyboard.client_keyboards(&client) {
+        let key_state = match resource.version() {
+            10.. => KeyState::Repeated,
+            4.. => KeyState::Pressed,
+            _ => continue, // No repeat_info, the client still runs its timer.
+        };
+        resource.key(serial.into(), time, code.raw() - 8, key_state);
+    }
+    state.last_user_serial = Some((serial, Instant::now(), surface));
 }
 
 #[derive(Default)]
 struct RtpOutput {
     force_keyframe: bool,
-    keyframe_pending: bool,
-    frames_in_gop: u32,
+    schedule: picture::Schedule,
+    last_picture: Option<gst::Buffer>,
     frame: Vec<Vec<u8>>,
     timestamp: Option<u32>,
     last_sample: Option<Instant>,
     packets: u64,
-    pushed: std::collections::VecDeque<Instant>,
+    pushed: std::collections::VecDeque<Submission>,
     max_delay: Duration,
 }
 
 impl RtpOutput {
-    fn wide_vbv(&self, plan: &webrtc::media_track::VideoPlan, interval: u32) -> bool {
-        // Allow one frame in the encoder before a periodic IDR. For a forced
-        // one wait for the actual output marker before restoring the LAN VBV.
-        let keyframe_due = self.force_keyframe
-            || self.keyframe_pending
-            || self.frames_in_gop.saturating_add(1) >= interval;
-        plan.fast && !(plan.small_keyframes && keyframe_due)
+    fn submit(
+        &mut self,
+        pipeline: &mut gstreamer::VideoPipeline,
+        plan: &VideoPlan,
+        pixels: Vec<u8>,
+        at: Instant,
+    ) -> Result<(), gstreamer::GstError> {
+        let mut picture = Picture::Update;
+        let mut keyframe = self.force_keyframe;
+        if pipeline.uses_x264() {
+            if self
+                .last_picture
+                .as_ref()
+                .and_then(|buffer| buffer.map_readable().ok())
+                .is_none_or(|previous| picture::substantial_change(&previous, &pixels))
+            {
+                picture = Picture::Motion;
+            }
+            let encoding = self.schedule.render(
+                at,
+                picture,
+                keyframe,
+                plan,
+                pipeline.config().keyframe_interval,
+            );
+            pipeline.set_video_rate(encoding.kbps, encoding.wide_vbv);
+            keyframe = encoding.keyframe;
+        } else {
+            pipeline.set_bitrate(plan.kbps);
+        }
+        if keyframe {
+            pipeline.request_keyframe();
+        }
+        let frame = gst::Buffer::from_slice(pixels);
+        if let Err(e) = pipeline.push_picture(&frame) {
+            self.force_keyframe |= keyframe;
+            return Err(e);
+        }
+        self.force_keyframe = false;
+        if pipeline.uses_x264() {
+            self.last_picture = Some(frame);
+        }
+        self.record_push(Submission {
+            at,
+            picture,
+            kbps: plan.still_kbps,
+        });
+        Ok(())
+    }
+
+    fn repeat(
+        &mut self,
+        pipeline: &mut gstreamer::VideoPipeline,
+        kbps: u32,
+        at: Instant,
+    ) -> Option<u64> {
+        // appsrc can already be empty while x264 is still encoding. Wait
+        // for the previous RTP marker as well, without blocking the loop.
+        if !self.pushed.is_empty() || !self.schedule.repeat_due(at) || pipeline.frame_queued() {
+            return None;
+        }
+        let frame = self.last_picture.as_ref()?;
+        let size = frame.size() as u64;
+        if !pipeline.set_repeat_rate(kbps) {
+            return None;
+        }
+        if let Err(e) = pipeline.push_picture(frame) {
+            self.schedule = picture::Schedule::default();
+            warn!("Failed to repeat frame: {}", e);
+            return None;
+        }
+        self.record_push(Submission {
+            at,
+            picture: Picture::Repeat,
+            kbps,
+        });
+        Some(size)
     }
 
     fn reset(&mut self) {
         self.force_keyframe = true;
-        self.keyframe_pending = false;
-        self.frames_in_gop = 0;
+        self.schedule = picture::Schedule::default();
+        self.last_picture = None;
         self.frame.clear();
         self.timestamp = None;
         self.last_sample = None;
         self.pushed.clear();
     }
 
-    fn record_push(&mut self, at: Instant) {
-        // Bound diagnostic state even if an encoder stops producing packets.
+    fn record_push(&mut self, frame: Submission) {
+        // Bound tracking even if an encoder stops producing packets.
         if self.pushed.len() == 128 {
             self.pushed.pop_front();
         }
-        self.pushed.push_back(at);
+        self.pushed.push_back(frame);
     }
 
     fn pull_until(
@@ -1887,18 +2007,16 @@ impl RtpOutput {
         self.packets += self.frame.len() as u64;
         let keyframe =
             webrtc::media_track::is_keyframe(shared.config.webrtc.video_codec, &self.frame);
-        if keyframe {
-            self.keyframe_pending = false;
-            self.frames_in_gop = 1;
-        } else {
-            self.frames_in_gop = self.frames_in_gop.saturating_add(1);
-        }
-        shared.broadcast_rtp(std::mem::take(&mut self.frame).into(), keyframe);
-        if debug {
-            if let Some(at) = self.pushed.pop_front() {
-                self.max_delay = self.max_delay.max(at.elapsed());
+        if let Some(frame) = self.pushed.pop_front() {
+            if debug {
+                self.max_delay = self.max_delay.max(frame.at.elapsed());
+            }
+            if self.last_picture.is_some() {
+                self.schedule
+                    .output(frame, keyframe, self.frame.iter().map(Vec::len).sum());
             }
         }
+        shared.broadcast_rtp(std::mem::take(&mut self.frame).into(), keyframe);
     }
 }
 
@@ -2031,6 +2149,9 @@ fn handle_render_state_transition(
     last_frame: &mut Instant,
     last_render: &mut Instant,
 ) {
+    if next != RenderState::Active {
+        rtp.last_picture = None;
+    }
     match (previous, next) {
         (RenderState::Active, RenderState::ViewerQuietIdle) => {
             info!("Entering viewer quiet idle: no window activity");

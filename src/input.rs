@@ -5,6 +5,7 @@
 
 pub mod human;
 pub mod keysym;
+pub mod repeat;
 pub mod scroll;
 pub mod text_commit;
 
@@ -15,6 +16,7 @@ pub enum InputEvent {
     MouseButton,
     MouseWheel,
     Keyboard,
+    KeyboardRepeat { expires: std::time::Instant },
     KeyboardReset,
     TextInput,
     Clipboard,
@@ -41,6 +43,8 @@ pub struct InputEventData {
     pub scroll: Option<scroll::ScrollDelta>,
     pub keysym: u32,
     pub key_pressed: bool,
+    /// Set only on a control channel that supplies its own key repeats.
+    pub key_source: Option<uuid::Uuid>,
     pub button_mask: u32,
     pub text: String,
     pub mime_type: String,
@@ -66,6 +70,7 @@ impl Default for InputEventData {
             scroll: None,
             keysym: 0,
             key_pressed: false,
+            key_source: None,
             button_mask: 0,
             text: String::new(),
             mime_type: String::new(),

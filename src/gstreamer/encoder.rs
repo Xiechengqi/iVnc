@@ -20,6 +20,15 @@ pub(super) fn x264_vbv_ms(kbps: u32, fast: bool) -> u32 {
     }
 }
 
+/// x264 replenishes the VBV per frame at the caps FPS, even when pictures
+/// are sparse. Give a paced repeat up to 1/12 s worth of bits, subject to
+/// the negotiated target. Preserve the tight VBV's *byte* limit.
+pub(super) fn x264_repeat_rate(kbps: u32, fps: u32, target: u32) -> (u32, u32) {
+    let nominal = (kbps.saturating_mul(fps) / 12).max(kbps).min(target);
+    let vbv_ms = kbps.saturating_mul(x264_vbv_ms(kbps, false)) / nominal.max(1);
+    (nominal, vbv_ms.max(1))
+}
+
 /// Encoder availability information
 #[derive(Debug, Clone)]
 pub struct EncoderInfo {
@@ -262,7 +271,11 @@ impl EncoderSelection {
                 .property_from_str("pass", "cbr")
                 .property("vbv-buf-capacity", x264_vbv_ms(bitrate_kbps, false))
                 .property("bitrate", bitrate_kbps)
-                .property("key-int-max", keyframe_interval)
+                // X264_KEYINT_MAX_INFINITE. Zero selects an automatic GOP.
+                // The compositor schedules IDRs with force-key-unit when the
+                // picture and the current delivery budget justify one.
+                .property("key-int-max", i32::MAX as u32)
+                .property("option-string", "scenecut=0")
                 .property("threads", 4u32)
                 .property("b-adapt", false)
                 .property("bframes", 0u32)
@@ -442,6 +455,20 @@ pub fn list_available_encoders() -> Vec<(String, VideoCodec, HardwareEncoder)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paced_repeats_keep_the_tight_vbv_byte_limit_and_negotiated_ceiling() {
+        assert_eq!(x264_repeat_rate(1000, 60, 8000), (5000, 32));
+        assert_eq!(x264_repeat_rate(1600, 60, 8000), (8000, 32));
+        assert_eq!(x264_repeat_rate(8000, 60, 8000), (8000, 64));
+        for fps in [1, 15, 30, 60, 120] {
+            for kbps in [64, 500, 1000, 1500, 3250, 8000] {
+                let (nominal, vbv) = x264_repeat_rate(kbps, fps, 8000);
+                assert!((kbps..=8000).contains(&nominal));
+                assert!(vbv * nominal <= x264_vbv_ms(kbps, false) * kbps);
+            }
+        }
+    }
 
     #[test]
     fn test_encoder_selection_fallback() {

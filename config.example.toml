@@ -152,5 +152,6 @@ hardware_encoder = "auto"
 # GStreamer pipeline latency in milliseconds
 pipeline_latency_ms = 50
 
-# Keyframe interval in frames (lower = more keyframes = better error recovery)
+# Keyframe interval in frames. x264 counts substantial changes and defers
+# periodic IDRs until sustained motion with a wide VBV (docs/WEAK_NETWORK.md).
 keyframe_interval = 60

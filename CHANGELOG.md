@@ -40,6 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - File uploads now limit outstanding data to keep typing responsive. Progress reflects bytes written by the receiving server, and success requires its confirmation. Empty files are supported, failed uploads are cleaned up, and older remote servers show an unconfirmed result.
 - Uploads from both current and legacy clients now replace an existing file atomically after the complete upload passes validation. An interrupted upload leaves the original file intact.
 - Slow links now use end-to-end picture delivery feedback to skip frames and adapt video bitrate without changing saved settings. Input stays responsive during blocked writes, and the network badge reports picture delay and reduced quality.
+- x264 now sharpens text after scrolling or viewer recovery and defers periodic keyframes while the picture is still.
 - WebRTC migrated from webrtc-rs to str0m Sans-I/O library
   - ICE-lite mode with TCP passive candidates
   - RTP mode with NullPacer (no BWE)
@@ -69,6 +70,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `apps.before-isolation.db` backup, `public-ipv4` probe and `scripts/remote_isolation_smoke.py`
 
 ### Fixed
+- Prevented delayed key releases from typing extra characters or deleting text when both ends support browser key repeat. Holds follow the local keyboard settings and stale repeats expire after a stall.
 - Fixed delayed audio on playback start and resume by requesting 20 ms PulseAudio fragments and dropping stale audio before WebRTC transmission.
 - Remote app clipboard not syncing to browser (deferred read pattern)
 - Browser clipboard requiring two copies to update remote app (echo suppression)

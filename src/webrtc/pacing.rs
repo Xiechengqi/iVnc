@@ -859,6 +859,7 @@ mod tests {
                 link.receive(rate);
                 spectator.feedback = Feedback {
                     blocked: link.pacer.blocked(link.bytes, rate.kbps),
+                    queued: false,
                     limit: link.pacer.limit(),
                     fast: link.pacer.fast(),
                 };

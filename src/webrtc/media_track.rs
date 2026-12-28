@@ -21,6 +21,9 @@ pub struct QueuedFrame {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Feedback {
     pub blocked: bool,
+    /// A partially sent picture or pending TCP writes. Only optional work
+    /// waits for these to drain, so a normal write never stalls a redraw.
+    pub queued: bool,
     pub limit: Option<u32>,
     pub fast: bool,
 }
@@ -77,6 +80,9 @@ pub struct VideoPlan {
     pub small_keyframes: bool,
     pub blocked: bool,
     pub recover: bool,
+    /// A still picture shares the reference chain with every visible viewer.
+    pub still_kbps: u32,
+    pub can_refine: bool,
 }
 
 pub fn video_plan<'a>(
@@ -96,12 +102,15 @@ pub fn video_plan<'a>(
     let mut any_visible = false;
     let mut any_ready = false;
     let mut recover = false;
+    let mut still_kbps = target;
+    let mut can_refine = true;
     for (viewer, preview, input) in visible {
         any_visible = true;
+        let limit = viewer.feedback.limit.unwrap_or(target);
         if (!preview || newest.is_none())
             && active.is_none_or(|t| input != 0 && t.saturating_sub(input) <= 3_000)
         {
-            kbps = kbps.min(viewer.feedback.limit.unwrap_or(target));
+            kbps = kbps.min(limit);
             fast &= viewer.feedback.fast;
         }
         // The bitrate follows the operator, but every viewer gets the same IDR.
@@ -112,6 +121,13 @@ pub fn video_plan<'a>(
             any_ready = true;
             recover |= viewer.waiting;
         }
+        // Keep the limit even when the viewer is waiting. Its recovery IDR
+        // must be charged at this rate before any optional frames follow.
+        still_kbps = still_kbps.min(limit);
+        can_refine &= !viewer.waiting
+            && !viewer.feedback.blocked
+            && !viewer.feedback.queued
+            && viewer.tx.capacity() == viewer.tx.max_capacity();
     }
     VideoPlan {
         kbps,
@@ -119,6 +135,8 @@ pub fn video_plan<'a>(
         small_keyframes,
         blocked: any_visible && !any_ready,
         recover,
+        still_kbps,
+        can_refine: any_visible && can_refine,
     }
 }
 
@@ -314,6 +332,7 @@ mod tests {
         let mut slow = VideoSender::new(tx);
         slow.feedback = Feedback {
             blocked: true,
+            queued: false,
             limit: Some(1500),
             fast: false,
         };
@@ -359,6 +378,47 @@ mod tests {
         assert_eq!(queued.packets, frame);
         assert!(!plan(&viewer).blocked);
         assert!(!plan(&viewer).recover);
+    }
+
+    #[test]
+    fn optional_passes_require_empty_queues_and_room_for_every_visible_viewer() {
+        let (tx, mut rx) = mpsc::channel(2);
+        let mut guest = VideoSender::new(tx);
+        guest.feedback.limit = Some(1000);
+        let (tx, _rx) = mpsc::channel(2);
+        let driver = VideoSender::new(tx);
+        let plan = |guest: &VideoSender| {
+            video_plan(
+                [(&driver, false, 10_000), (guest, false, 0)].into_iter(),
+                8000,
+                10_000,
+            )
+        };
+        assert!(!video_plan(std::iter::empty(), 8000, 0).can_refine);
+        assert_eq!(plan(&guest).kbps, 8000);
+        assert!(plan(&guest).can_refine);
+        assert_eq!(plan(&guest).still_kbps, 1000);
+        let frame: VideoFrame = vec![vec![1]].into();
+        guest.send(&frame, false, true);
+        assert!(!guest.blocked());
+        assert!(!plan(&guest).can_refine);
+        rx.try_recv().unwrap();
+        guest.feedback.queued = true;
+        assert!(!guest.blocked());
+        assert!(!plan(&guest).can_refine);
+        guest.feedback.queued = false;
+        guest.feedback.blocked = true;
+        assert!(!plan(&guest).blocked);
+        assert!(!plan(&guest).can_refine);
+        guest.send(&frame, false, true);
+        guest.feedback.blocked = false;
+        assert!(plan(&guest).recover);
+        assert_eq!(plan(&guest).still_kbps, 1000);
+        assert!(!plan(&guest).can_refine);
+        guest.send(&frame, true, true);
+        assert!(rx.try_recv().unwrap().recovery);
+        assert!(plan(&guest).can_refine);
+        assert_eq!(plan(&guest).still_kbps, 1000);
     }
 
     #[test]
