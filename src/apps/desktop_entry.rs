@@ -1,5 +1,6 @@
+use super::{app::ManagedApp, desktop::shell_quote};
 use std::fs::{self, OpenOptions};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use xxhash_rust::xxh64::xxh64;
 
 fn applications_dir() -> Result<PathBuf, String> {
@@ -119,7 +120,10 @@ fn known_legacy_chrome_entry(content: &str) -> bool {
 }
 
 fn write_entry(path: PathBuf, name: &str, exec_command: &str) -> Result<PathBuf, String> {
-    let content = desktop_entry_content(name, exec_command);
+    write_content(path, desktop_entry_content(name, exec_command))
+}
+
+fn write_content(path: PathBuf, content: String) -> Result<PathBuf, String> {
     if fs::read_to_string(&path).ok().as_deref() == Some(content.as_str()) {
         return Ok(path);
     }
@@ -144,58 +148,115 @@ fn write_entry(path: PathBuf, name: &str, exec_command: &str) -> Result<PathBuf,
 }
 
 /// Desktop Exec does not interpret shell assignments/semicolons. A per-app
-/// script also gives identically named Chrome apps independent launch entries.
-pub fn ensure_app_entry(app: &super::app::ManagedApp) -> Result<PathBuf, String> {
+/// script also gives identically named browser apps independent launch entries.
+pub fn ensure_app_entry(app: &ManagedApp) -> Result<PathBuf, String> {
     ensure_app_entry_in(app, None)
 }
 
-#[cfg(test)]
-pub fn ensure_app_entry_for_test(
-    app: &super::app::ManagedApp,
-    root: &std::path::Path,
-) -> Result<PathBuf, String> {
-    ensure_app_entry_in(app, Some(root))
+fn script_path(app: &ManagedApp, base: Option<&Path>) -> PathBuf {
+    base.map(|p| p.join(&app.id))
+        .unwrap_or_else(|| crate::paths::app_dir(&app.id))
+        .join(if app.webkit_url().is_some() {
+            "launch-web.sh"
+        } else {
+            "launch-chrome.sh"
+        })
 }
 
-fn ensure_app_entry_in(
-    app: &super::app::ManagedApp,
-    base: Option<&std::path::Path>,
+fn entry_path(app: &ManagedApp, base: Option<&Path>) -> Result<PathBuf, String> {
+    if app.is_browser() {
+        let dir = base
+            .map(PathBuf::from)
+            .map(Ok)
+            .unwrap_or_else(applications_dir)?;
+        Ok(dir.join(format!("ivnc-{}.desktop", app.id)))
+    } else if let Some(dir) = base {
+        Ok(dir.join(format!("{}.desktop", app.id)))
+    } else {
+        desktop_file_path(&app.name)
+    }
+}
+
+pub(super) fn ensure_app_entry_in(
+    app: &ManagedApp,
+    base: Option<&Path>,
 ) -> Result<PathBuf, String> {
     let command = app
         .exec_command
         .as_deref()
         .ok_or("Missing desktop command")?;
-    if app.chrome.is_none() {
-        if let Some(base) = base {
-            fs::create_dir_all(base).map_err(|e| e.to_string())?;
-            validate_desktop_field("Name", &app.name)?;
-            validate_desktop_field("Exec", command)?;
-            return write_entry(base.join(format!("{}.desktop", app.id)), &app.name, command);
-        }
+    if !app.is_browser() && base.is_none() {
         return ensure_desktop_entry(&app.name, command);
     }
     validate_desktop_field("Name", &app.name)?;
-    let root = base
-        .map(|p| p.join(&app.id))
-        .unwrap_or_else(|| crate::paths::app_dir(&app.id));
-    fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-    let script = root.join("launch-chrome.sh");
-    let temp = root.join(format!("launch-chrome.sh.tmp-{}", uuid::Uuid::new_v4()));
+    let path = entry_path(app, base)?;
+    if let Some(dir) = base {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    if !app.is_browser() {
+        validate_desktop_field("Exec", command)?;
+        return write_entry(path, &app.name, command);
+    }
+    let script = script_path(app, base);
+    let root = script.parent().unwrap();
+    if fs::symlink_metadata(root).is_ok_and(|m| m.is_symlink()) {
+        return Err("Invalid application directory".into());
+    }
+    fs::create_dir_all(root).map_err(|e| e.to_string())?;
+    if app.webkit_url().is_some() {
+        super::web_config::snapshot(app, Some(root), false)?;
+        let path = root.join("web-icon.png");
+        if let Some(icon) = app.web.as_ref().and_then(|w| w.icon_bytes()) {
+            crate::remote::store::private_write(&path, &icon)?;
+        } else {
+            let _ = fs::remove_file(path);
+        }
+    }
+    write_script(&script, &script_content(app, command)?)?;
+    write_content(path, browser_content(app, &script)?)
+}
+
+fn browser_content(app: &ManagedApp, script: &Path) -> Result<String, String> {
+    let mut content = desktop_entry_content(&app.name, &script_exec(script));
+    if app.web.as_ref().is_some_and(|w| w.icon.is_some()) {
+        let icon = script.with_file_name("web-icon.png");
+        let value = icon.to_str().ok_or("Invalid icon path")?;
+        validate_desktop_field("Icon", value)?;
+        content.push_str(&format!("Icon={}\n", value.replace('\\', "\\\\")));
+    }
+    Ok(content)
+}
+
+fn script_content(app: &ManagedApp, command: &str) -> Result<String, String> {
     let mut content = format!(
         "#!/bin/bash\numask 077\nexport HOME={}\n",
-        super::chrome::shell_quote(&crate::paths::app_home(&app.id).to_string_lossy())
+        shell_quote(&crate::paths::app_home(&app.id).to_string_lossy())
     );
-    if super::chrome::generated(app) {
+    if app.webkit_url().is_some() {
+        content.push_str(&format!(
+            "export IVNC_WEB_CONFIG={}\n",
+            shell_quote(&super::web_config::snapshot(app, None, false)?)
+        ));
+        content.push_str(&format!(
+            "export IVNC_WEB_PROXY={}\n",
+            shell_quote(app.proxy_url.as_deref().unwrap_or_default())
+        ));
+    } else if super::chrome::generated(app) {
         let resolved = super::chrome::resolve(app).map_err(String::from)?;
         content.push_str(&format!(
             "export TMPDIR={}\nmkdir -p -- {} {} \"$HOME\" \"$TMPDIR\"\n",
-            super::chrome::shell_quote(&resolved.temp_dir.to_string_lossy()),
-            super::chrome::shell_quote(&resolved.profile_dir.to_string_lossy()),
-            super::chrome::shell_quote(&resolved.crash_dir.to_string_lossy())
+            shell_quote(&resolved.temp_dir.to_string_lossy()),
+            shell_quote(&resolved.profile_dir.to_string_lossy()),
+            shell_quote(&resolved.crash_dir.to_string_lossy())
         ));
     }
     content.push_str(command);
     content.push('\n');
+    Ok(content)
+}
+
+fn write_script(script: &Path, content: &str) -> Result<(), String> {
+    let temp = script.with_extension(format!("sh.tmp-{}", uuid::Uuid::new_v4()));
     use std::os::unix::fs::OpenOptionsExt;
     let mut file = OpenOptions::new()
         .write(true)
@@ -206,9 +267,16 @@ fn ensure_app_entry_in(
         .open(&temp)
         .map_err(|e| e.to_string())?;
     use std::io::Write;
-    file.write_all(content.as_bytes())
-        .map_err(|e| e.to_string())?;
-    fs::rename(&temp, &script).map_err(|e| e.to_string())?;
+    let result = file
+        .write_all(content.as_bytes())
+        .and_then(|_| fs::rename(&temp, script));
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result.map_err(|e| e.to_string())
+}
+
+fn script_exec(script: &Path) -> String {
     let quoted = script
         .to_string_lossy()
         .replace('\\', "\\\\\\\\")
@@ -216,12 +284,54 @@ fn ensure_app_entry_in(
         .replace('`', "\\`")
         .replace('$', "\\$")
         .replace('%', "%%");
-    let entries = base
-        .map(PathBuf::from)
-        .map(Ok)
-        .unwrap_or_else(applications_dir)?;
-    let path = entries.join(format!("ivnc-{}.desktop", app.id));
-    write_entry(path, &app.name, &format!("/bin/bash \"{quoted}\""))
+    format!("/bin/bash \"{quoted}\"")
+}
+
+// Custom commands and browser apps use different filenames. Only retire the
+// previous launcher after its replacement exists, preserving user edits.
+pub(super) fn retire_switched_entry(
+    app: &ManagedApp,
+    next: &ManagedApp,
+    base: Option<&Path>,
+) -> Result<(), String> {
+    fn remove_generated(path: &Path, expected: &str) -> Result<(), String> {
+        if fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == expected.len() as u64)
+            && fs::read_to_string(path).is_ok_and(|s| s == expected)
+        {
+            fs::remove_file(path).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    if app.is_browser() == next.is_browser() && app.chrome.is_some() == next.chrome.is_some() {
+        return Ok(());
+    }
+    let path = entry_path(app, base)?;
+    let command = app
+        .exec_command
+        .as_deref()
+        .ok_or("Missing desktop command")?;
+    if !app.is_browser() {
+        return remove_generated(&path, &desktop_entry_content(&app.name, command));
+    }
+    let script = script_path(app, base);
+    if app.webkit_url().is_some() && next.webkit_url().is_none() {
+        for file in ["web-icon.png", "web-settings.json"] {
+            let _ = fs::remove_file(script.with_file_name(file));
+        }
+    }
+    if next.is_browser() {
+        // The new browser entry uses the same stable path.
+        if script != script_path(next, base) {
+            remove_generated(&script, &script_content(app, command)?)?;
+        }
+        return Ok(());
+    }
+    remove_generated(&path, &browser_content(app, &script)?)?;
+    if !path.try_exists().map_err(|e| e.to_string())? {
+        remove_generated(&script, &script_content(app, command)?)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

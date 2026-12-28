@@ -51,8 +51,11 @@ pub struct ManagedApp {
     pub app_type: AppType,
     pub autostart: bool,
 
-    // BackgroundApp fields
+    /// Optional service address for background apps, or the start URL for a
+    /// desktop web app. A regular desktop command has no URL.
     pub url: Option<String>,
+
+    // BackgroundApp fields
     #[serde(skip_serializing_if = "Option::is_none")]
     pub launch_command: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -72,11 +75,16 @@ pub struct ManagedApp {
     /// clients still round-trip the field; launch no longer consults it.
     #[serde(default)]
     pub independent_runtime: bool,
-    /// Presence selects the Chrome desktop preset. None keeps custom commands.
+    /// Only the Chrome browser and web apps explicitly using Chrome need a profile lease.
     #[serde(default, rename = "chrome_config")]
     pub chrome: Option<super::chrome::ChromeConfig>,
-    /// Optional Chrome proxy URL (e.g. socks5://127.0.0.1:1080).
-    /// Empty means no proxy is injected into the launch command.
+    #[serde(
+        default,
+        rename = "web_config",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub web: Option<super::web_config::WebConfig>,
+    /// Optional browser proxy URL (e.g. socks5://127.0.0.1:1080).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_url: Option<String>,
 
@@ -93,6 +101,28 @@ pub struct ManagedApp {
 }
 
 impl ManagedApp {
+    pub(super) fn is_browser(&self) -> bool {
+        self.app_type == AppType::DesktopApp && (self.url.is_some() || self.chrome.is_some())
+    }
+
+    pub(super) fn desktop_preset(&self) -> &'static str {
+        if self.app_type == AppType::DesktopApp && self.url.is_some() {
+            "web"
+        } else if self.chrome.is_some() {
+            "chrome"
+        } else {
+            "custom"
+        }
+    }
+
+    pub(crate) fn webkit_url(&self) -> Option<&str> {
+        if self.app_type == AppType::DesktopApp && self.chrome.is_none() {
+            self.url.as_deref()
+        } else {
+            None
+        }
+    }
+
     /// Desktop apps always have their own compositor, so each browser can stay
     /// on a different application. Sharing still uses that same runtime.
     pub(super) fn uses_worker(&self, _sharing_enabled: bool) -> bool {
@@ -119,6 +149,7 @@ impl ManagedApp {
             env_vars: None,
             desktop_launch: Default::default(),
             independent_runtime: app_type == AppType::DesktopApp,
+            web: None,
             chrome: None,
             proxy_url: None,
             cli_binary_path: None,

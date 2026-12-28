@@ -461,10 +461,14 @@ pub fn private_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .mode(0o600)
         .open(&tmp)
         .map_err(|e| e.to_string())?;
-    file.write_all(bytes)
+    let result = file
+        .write_all(bytes)
         .and_then(|_| file.sync_all())
-        .map_err(|e| e.to_string())?;
-    fs::rename(&tmp, path).map_err(|e| e.to_string())
+        .and_then(|_| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result.map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

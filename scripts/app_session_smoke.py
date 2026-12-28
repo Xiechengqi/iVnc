@@ -2,10 +2,13 @@
 """Local regression: launch the real manager with an inherited controlling PTY.
 
 Run after building: IVNC_BIN=target/debug/ivnc python3 scripts/app_session_smoke.py
+Pass --web-only to exercise WebKitGTK without Chrome in PATH.
 Uses an isolated HOME, runtime, profile and ports; never touches a live instance.
 """
 
+import argparse
 import fcntl
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -17,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import termios
+import threading
 import time
 import urllib.request
 import urllib.error
@@ -80,6 +84,113 @@ def check_detached(pid):
     assert os.readlink(f"/proc/{pid}/fd/0") == "/dev/null"
 
 
+def wait_window(api, app_id, previous=None):
+    # Independent desktops report their first mapped window in launch-info.
+    def ready():
+        info = api(f"/api/apps/{app_id}/launch-info")["launch_info"]
+        return info if info and info["generation"] != previous and info["window_seen"] else None
+
+    return wait(f"window of {app_id}", ready)["generation"]
+
+
+def web_apps(api, details, stop, apps):
+    reports = {}
+
+    class Page(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            # Report after commit. A localStorage write can still be buffered
+            # when the test immediately stops the browser.
+            self.wfile.write(b"""<title>iVnc web app</title><script>
+                const cookie = document.cookie;
+                document.cookie = 'account=' + location.hash.slice(1) + '; Max-Age=3600; Path=/';
+                const db = indexedDB.open('session', 1);
+                db.onupgradeneeded = () => db.result.createObjectStore('account');
+                db.onsuccess = () => {
+                    const tx = db.result.transaction('account', 'readwrite', {durability: 'strict'});
+                    const store = tx.objectStore('account');
+                    const previous = store.get('id');
+                    store.put(location.hash, 'id');
+                    tx.oncomplete = () => fetch('/report', {method: 'POST', body: JSON.stringify({
+                        url: location.href, previous: previous.result ?? null,
+                        cookie, agent: navigator.userAgent, size: [innerWidth, innerHeight]
+                    })});
+                };
+            </script>""")
+
+        def do_POST(self):
+            report = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            self.send_response(204)
+            self.end_headers()
+            reports[report["url"]] = report
+
+        def log_message(self, *args):
+            pass
+
+    def launch(app_id, url, previous=None, agent=None):
+        apps.add(app_id)
+        api(f"/api/apps/{app_id}/start", "POST")
+        wait_window(api, app_id)
+        def loaded():
+            if url in reports:
+                return reports[url]
+            error = details(app_id).get("launch_error")
+            assert not error, error
+
+        report = wait("web app loaded its start URL", loaded)
+        assert report["previous"] == previous, report
+        assert report["cookie"] == ("account=" + previous[1:] if previous else ""), report
+        if agent:
+            assert report["agent"] == agent, report
+        else:
+            assert "AppleWebKit/" in report["agent"] and "Chrome/" not in report["agent"], report
+        assert report["size"] == [800, 600], report
+        names = set()
+        for pid in descendants(details(app_id)["pid"]):
+            try:
+                names.add(Path(os.readlink(f"/proc/{pid}/exe")).name)
+            except FileNotFoundError:
+                pass
+        assert "WebKitWebProcess" in names and not any("chrome" in n.lower() for n in names), names
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Page) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            base = f"http://127.0.0.1:{server.server_port}/inbox?x=1&y=2"
+            first = api("/api/apps", "POST", {"app_type": "desktop", "name": "Inbox A",
+                        "exec_command": base + "#A"})["app"]
+            second = api("/api/apps", "POST", {"app_type": "desktop", "name": "Inbox B",
+                         "desktop_preset": "web", "url": base + "#B"})["app"]
+            a, b = first["id"], second["id"]
+            assert details(a)["desktop_preset"] == "web"
+            assert all(app["web_engine"] == "webkitgtk" and not app.get("chrome_config")
+                       for app in [first, second])
+            launch(a, base + "#A")
+            launch(b, base + "#B")
+            api(f"/api/apps/{a}", "PUT", {"web_config": {"user_agent": "iVncSession/1"}})
+            api(f"/api/apps/{a}", "PUT", {"url": base + "#updated"})
+            stop(a)
+            launch(a, base + "#updated", previous="#A", agent="iVncSession/1")
+            stop(a)
+            api(f"/api/apps/{a}/clear-data", "POST", {})
+            api(f"/api/apps/{a}", "PUT", {"url": base + "#reset"})
+            launch(a, base + "#reset", agent="iVncSession/1")
+            stop(a)
+            stop(b)
+            print("PASS WebKitGTK windows preserve URLs, isolate and clear persistent cookies and IndexedDB", flush=True)
+            # The reserved .invalid domain can only load through the local HTTP proxy.
+            proxied = "http://web-app.invalid/path#proxy"
+            api(f"/api/apps/{a}", "PUT", {"url": proxied, "web_config": None,
+                                               "proxy_url": f"http://127.0.0.1:{server.server_port}"})
+            launch(a, proxied)
+            stop(a)
+            print("PASS WebKitGTK uses the configured HTTP proxy", flush=True)
+        finally:
+            server.shutdown()
+
+
 def chrome_presets(api, details, stop, apps):
     catalog = api("/api/apps/desktop-presets")
     assert next(p for p in catalog["presets"] if p["id"] == "chrome")["installation"]["status"] == "installed"
@@ -108,14 +219,14 @@ def chrome_presets(api, details, stop, apps):
     for app_id in [first_id, second_id]:
         apps.add(app_id)
         api(f"/api/apps/{app_id}/start", "POST")
-        wait("Chrome preset window", lambda: (api(f"/api/apps/{app_id}/launch-info")["launch_info"] or {}).get("window_seen"))
+        wait_window(api, app_id)
     for app, port in [(first, port_a), (second, port_b)]:
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=5) as response:
             assert "Chrome/" in json.load(response)["Browser"]
         effective = api(f"/api/apps/{app['id']}/launch-info")["launch_info"]["effective_command"]
         assert app["chrome_effective"]["profile_dir"] in effective
     assert a.joinpath("Default").is_dir() and b.joinpath("Default").is_dir()
-    print("PASS two generated Chrome instances open real main/worker windows with independent profiles and DevTools ports", flush=True)
+    print("PASS two generated Chrome instances open real windows with independent profiles and DevTools ports", flush=True)
 
     def conflict(body):
         try:
@@ -158,7 +269,11 @@ def chrome_presets(api, details, stop, apps):
 def main():
     binary = Path(os.environ.get("IVNC_BIN", "target/debug/ivnc")).resolve()
     assert binary.is_file(), f"Build iVnc first: {binary}"
-    assert shutil.which("google-chrome"), "Install google-chrome to test real windows"
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--web-only", action="store_true", help="Run WebKitGTK checks with a Chrome-free PATH")
+    web_only = parser.parse_args().web_only
+    if not web_only:
+        assert shutil.which("google-chrome"), "Use --web-only to test WebKitGTK without Chrome"
     work = Path(tempfile.mkdtemp(prefix="ivnc-app-session-"))
     env = os.environ.copy()
     for key, directory in (("HOME", "home"), ("IVNC_HOME", "ivnc"),
@@ -170,6 +285,13 @@ def main():
     for key in ("WAYLAND_DISPLAY", "WAYLAND_SOCKET", "DISPLAY", "LD_PRELOAD",
                 "DBUS_SESSION_BUS_ADDRESS", "PULSE_SERVER"):
         env.pop(key, None)
+    if web_only:
+        tools = work / "bin"
+        tools.mkdir()
+        for name in ("pulseaudio", "pactl", "gst-inspect-1.0", "bwrap", "xdg-dbus-proxy", "dbus-launch"):
+            if path := shutil.which(name):
+                (tools / name).symlink_to(path)
+        env["PATH"] = str(tools)
     http_port, chrome_port = free_port(), free_port()
     while chrome_port == http_port:
         chrome_port = free_port()
@@ -181,7 +303,7 @@ def main():
         "export PROFILE_FIXTURE=guarded-bashrc\nexport PROFILE_FIXTURE_HOME=$HOME\n")
     config = work / "config.toml"
     config.write_text("[audio]\nenabled=false\nsample_rate=48000\nchannels=2\nbitrate=128000\n"
-                      "[shell_profile]\napps=true\nterminal=true\n")
+                      f"[shell_profile]\napps={'false' if web_only else 'true'}\nterminal=true\n")
     base = f"http://127.0.0.1:{http_port}"
 
     def api(path, method="GET", body=None):
@@ -238,11 +360,20 @@ def main():
             assert details(app_id)["status"] == "stopped"
             apps.discard(app_id)
 
+        if web_only:
+            statuses = {p["id"]: p["installation"]["status"] for p in api("/api/apps/desktop-presets")["presets"]
+                        if p.get("installation")}
+            assert statuses["chrome"] == "missing" and statuses["web"] == "installed", statuses
+            print("PASS WebKitGTK available with google-chrome absent from manager and app PATH", flush=True)
+            web_apps(api, details, stop, apps)
+            successful = True
+            return
+
         chrome_id = "builtin-chrome"
         apps.add(chrome_id)
         api(f"/api/apps/{chrome_id}/start", "POST")
-        chrome = wait("Chrome window", lambda: (value if value.get("window_ready") else None)
-                      if (value := details(chrome_id)) else None)
+        generation = wait_window(api, chrome_id)
+        chrome = details(chrome_id)
         check_detached(chrome["pid"])
         with urllib.request.urlopen(f"http://127.0.0.1:{chrome_port}/json/version", timeout=5) as response:
             assert "Chrome/" in json.load(response)["Browser"]
@@ -252,12 +383,12 @@ def main():
 
         apps.add(chrome_id)
         api(f"/api/apps/{chrome_id}/start", "POST")
-        wait("Chrome restart window", lambda: details(chrome_id).get("window_ready"))
+        previous_generation = wait_window(api, chrome_id, generation)
         assert details(chrome_id)["pid"] != chrome["pid"]
-        previous_generation = api(f"/api/apps/{chrome_id}/launch-info")["launch_info"]["generation"]
         stop(chrome_id)
         print("PASS Chrome restarts successfully from the same foreground manager", flush=True)
         chrome_presets(api, details, stop, apps)
+        web_apps(api, details, stop, apps)
 
         report_path = work / "service-report.json"
         fixture = work / "service.py"
@@ -290,11 +421,7 @@ def main():
         apps.add(chrome_id)
         api(f"/api/apps/{chrome_id}/start", "POST")
 
-        def worker_ready():
-            report = api(f"/api/apps/{chrome_id}/launch-info")["launch_info"]
-            return report if report and report["generation"] != previous_generation and report["window_seen"] else None
-
-        wait("worker Chrome window", worker_ready)
+        wait_window(api, chrome_id, previous_generation)
         worker = details(chrome_id)
         assert worker["status"] == "running", worker
         check_detached(worker["pid"])

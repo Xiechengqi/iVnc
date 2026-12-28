@@ -99,6 +99,7 @@ impl AppStore {
         Self::ensure_column(&conn, "desktop_launch", "TEXT NOT NULL DEFAULT '{}'")?;
         Self::ensure_column(&conn, "proxy_url", "TEXT")?;
         Self::ensure_column(&conn, "chrome_config", "TEXT")?;
+        Self::ensure_column(&conn, "web_config", "TEXT")?;
         Self::ensure_column(&conn, "independent_runtime", "INTEGER NOT NULL DEFAULT 0")?;
 
         // Desktop apps always use their own runtime. Backfill once, and only
@@ -217,8 +218,8 @@ impl AppStore {
             .unwrap_or_default();
 
         conn.execute(
-            "INSERT INTO apps (id, name, app_type, url, autostart, exec_command, env_vars, created_at, launch_command, launch_env_vars, launch_cwd, launch_wait_timeout_secs, cli_binary_path, cli_env_vars, desktop_launch, sort_order, proxy_url, chrome_config, independent_runtime)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, (SELECT COALESCE(MAX(sort_order), -1)+1 FROM apps), ?16, ?17, ?18)",
+            "INSERT INTO apps (id, name, app_type, url, autostart, exec_command, env_vars, created_at, launch_command, launch_env_vars, launch_cwd, launch_wait_timeout_secs, cli_binary_path, cli_env_vars, desktop_launch, sort_order, proxy_url, chrome_config, independent_runtime, web_config)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, (SELECT COALESCE(MAX(sort_order), -1)+1 FROM apps), ?16, ?17, ?18, ?19)",
             params![
                 app.id, app.name, app.app_type.as_str(), url,
                 app.autostart as i32, exec_command, env_vars_json, app.created_at,
@@ -226,7 +227,7 @@ impl AppStore {
                 app.launch_cwd.as_deref(), app.launch_wait_timeout_secs.map(|v| v as i64),
                 app.cli_binary_path.as_deref(), cli_env_vars_json, serde_json::to_string(&app.desktop_launch).unwrap(),
                 app.proxy_url.as_deref(), app.chrome.as_ref().map(|c| serde_json::to_string(c).unwrap()),
-                app.independent_runtime,
+                app.independent_runtime, app.web.as_ref().map(|w| serde_json::to_string(w).unwrap()),
             ],
         ).map_err(|e| {
             if e.to_string().contains("UNIQUE") {
@@ -252,6 +253,17 @@ impl AppStore {
         &self,
         app: &ManagedApp,
         name: Option<(&str, u64)>,
+    ) -> Result<(), ApiError> {
+        self.update_with_entry(app, name, || Ok(()))
+    }
+
+    /// Write the launcher after validation, while SQLite can still roll back.
+    /// The callback must not access the store.
+    pub(super) fn update_with_entry(
+        &self,
+        app: &ManagedApp,
+        name: Option<(&str, u64)>,
+        write: impl FnOnce() -> Result<(), String>,
     ) -> Result<(), ApiError> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn
@@ -282,8 +294,8 @@ impl AppStore {
         let peers = Self::read_apps(&tx, "created_at, rowid")?;
         let _resources = super::chrome::configuration_lock(app, &peers)?;
         let changed = tx.execute(
-            "UPDATE apps SET app_type=?1, url=?2, autostart=?3, exec_command=?4, env_vars=?5, launch_command=?6, launch_env_vars=?7, launch_cwd=?8, launch_wait_timeout_secs=?9, cli_binary_path=?10, cli_env_vars=?11, desktop_launch=?13, proxy_url=?14, chrome_config=?15, independent_runtime=?16 WHERE id=?12",
-            params![app.app_type.as_str(), url, app.autostart as i32, exec_command, env_vars_json, app.launch_command.as_deref(), launch_env_vars_json, app.launch_cwd.as_deref(), app.launch_wait_timeout_secs.map(|v| v as i64), app.cli_binary_path.as_deref(), cli_env_vars_json, app.id, serde_json::to_string(&app.desktop_launch).unwrap(), app.proxy_url.as_deref(), app.chrome.as_ref().map(|c| serde_json::to_string(c).unwrap()), app.independent_runtime],
+            "UPDATE apps SET app_type=?1, url=?2, autostart=?3, exec_command=?4, env_vars=?5, launch_command=?6, launch_env_vars=?7, launch_cwd=?8, launch_wait_timeout_secs=?9, cli_binary_path=?10, cli_env_vars=?11, desktop_launch=?13, proxy_url=?14, chrome_config=?15, independent_runtime=?16, web_config=?17 WHERE id=?12",
+            params![app.app_type.as_str(), url, app.autostart as i32, exec_command, env_vars_json, app.launch_command.as_deref(), launch_env_vars_json, app.launch_cwd.as_deref(), app.launch_wait_timeout_secs.map(|v| v as i64), app.cli_binary_path.as_deref(), cli_env_vars_json, app.id, serde_json::to_string(&app.desktop_launch).unwrap(), app.proxy_url.as_deref(), app.chrome.as_ref().map(|c| serde_json::to_string(c).unwrap()), app.independent_runtime, app.web.as_ref().map(|w| serde_json::to_string(w).unwrap())],
         ).map_err(|e| format!("Failed to update app: {}", e))?;
         if changed == 0 {
             return Err(ApiError::new(
@@ -291,6 +303,7 @@ impl AppStore {
                 format!("App '{}' not found", app.id),
             ));
         }
+        write()?;
         tx.commit().map_err(|e| e.to_string())?;
         Ok(())
     }
@@ -379,9 +392,9 @@ impl AppStore {
     pub fn get_optional(&self, id: &str) -> Result<Option<ManagedApp>, String> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
-            "SELECT id, name, app_type, url, autostart, exec_command, env_vars, created_at, launch_command, launch_env_vars, launch_cwd, launch_wait_timeout_secs, cli_binary_path, cli_env_vars, sort_order, name_revision, desktop_launch, proxy_url, chrome_config, independent_runtime FROM apps WHERE id=?1",
+            "SELECT id, name, app_type, url, autostart, exec_command, env_vars, created_at, launch_command, launch_env_vars, launch_cwd, launch_wait_timeout_secs, cli_binary_path, cli_env_vars, sort_order, name_revision, desktop_launch, proxy_url, chrome_config, independent_runtime, web_config FROM apps WHERE id=?1",
             params![id],
-            |row| Ok(Self::row_to_app(row)),
+            Self::row_to_app,
         ).optional().map_err(|e| format!("Failed to read app: {}", e))
     }
 
@@ -392,11 +405,11 @@ impl AppStore {
 
     fn read_apps(conn: &Connection, order: &str) -> Result<Vec<ManagedApp>, String> {
         let mut stmt = conn.prepare(&format!(
-            "SELECT id, name, app_type, url, autostart, exec_command, env_vars, created_at, launch_command, launch_env_vars, launch_cwd, launch_wait_timeout_secs, cli_binary_path, cli_env_vars, sort_order, name_revision, desktop_launch, proxy_url, chrome_config, independent_runtime FROM apps ORDER BY {order}"
+            "SELECT id, name, app_type, url, autostart, exec_command, env_vars, created_at, launch_command, launch_env_vars, launch_cwd, launch_wait_timeout_secs, cli_binary_path, cli_env_vars, sort_order, name_revision, desktop_launch, proxy_url, chrome_config, independent_runtime, web_config FROM apps ORDER BY {order}"
         )).map_err(|e| format!("Failed to list apps: {}", e))?;
 
         let apps = stmt
-            .query_map([], |row| Ok(Self::row_to_app(row)))
+            .query_map([], Self::row_to_app)
             .map_err(|e| format!("Failed to query apps: {}", e))?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?;
@@ -494,7 +507,7 @@ impl AppStore {
         Ok(order)
     }
 
-    fn row_to_app(row: &rusqlite::Row) -> ManagedApp {
+    fn row_to_app(row: &rusqlite::Row) -> rusqlite::Result<ManagedApp> {
         let app_type_str: String = row.get(2).unwrap_or_else(|_| "background".to_string());
         let app_type = AppType::from_str(&app_type_str).unwrap_or(AppType::BackgroundApp);
 
@@ -519,7 +532,20 @@ impl AppStore {
         let cli_env_vars = cli_env_vars_json.and_then(|json| serde_json::from_str(&json).ok());
         let proxy_url: Option<String> = row.get(17).ok().filter(|s: &String| !s.is_empty());
 
-        ManagedApp {
+        let web = row
+            .get::<_, Option<String>>(20)?
+            .map(|value| {
+                serde_json::from_str(&value).map_err(|err| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        20,
+                        rusqlite::types::Type::Text,
+                        Box::new(err),
+                    )
+                })
+            })
+            .transpose()?;
+        Ok(ManagedApp {
+            web,
             id: row.get(0).unwrap_or_default(),
             name: row.get(1).unwrap_or_default(),
             name_revision: row.get(15).unwrap_or_default(),
@@ -548,13 +574,36 @@ impl AppStore {
             cli_env_vars,
             created_at: row.get(7).unwrap_or_default(),
             sort_order: row.get(14).unwrap_or_default(),
-        }
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn web_config_is_optional_for_old_databases_and_survives_updates() {
+        let store = AppStore::in_memory();
+        let mut a = ManagedApp::for_test("old-web", AppType::DesktopApp);
+        a.url = Some("https://example.org".into());
+        store.add(&a).unwrap();
+        let conn = store.conn.into_inner().unwrap();
+        conn.execute_batch("ALTER TABLE apps DROP COLUMN web_config")
+            .unwrap();
+        let store = AppStore::from_connection(conn).unwrap();
+        let mut loaded = store.get(&a.id).unwrap();
+        assert!(loaded.web.is_none());
+        loaded.web = Some(super::super::web_config::WebConfig {
+            user_agent: Some("WebTest".into()),
+            navigation_origins: Some(vec![]),
+            ..Default::default()
+        });
+        store.update(&loaded).unwrap();
+        let store = AppStore::from_connection(store.conn.into_inner().unwrap()).unwrap();
+        assert_eq!(store.list().unwrap()[0].web, loaded.web);
+        assert_eq!(store.get(&a.id).unwrap().web, loaded.web);
+    }
 
     #[test]
     fn chrome_configuration_migrates_and_reopens_without_changing_custom_commands() {

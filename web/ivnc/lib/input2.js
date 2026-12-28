@@ -1566,6 +1566,21 @@ export class Input {
         return true;
     }
 
+    // Same input channel as the physical keyboard. Never queue an action
+    // for a hidden preview or a future connection.
+    webNavigate(action) {
+        if (!window.__IVNC_WEB_NAVIGATION__ || !this._viewActive || document.hidden ||
+            this.isComposing || document.documentElement.hasAttribute('data-ivnc-modal-blocked') ||
+            window.__ivncWebRTC?._send_channel?.readyState !== 'open') return;
+        const key = action === 'reload' ? KeyTable.XK_F5 :
+            action === 'back' ? KeyTable.XK_Left : action === 'forward' ? KeyTable.XK_Right : null;
+        if (!key || Object.keys(this._keyDownList).length) return;
+        if (action !== 'reload') this._sendKeyEvent(KeyTable.XK_Alt_L, 'WebAlt', true);
+        this._sendKeyEvent(key, 'WebNavigation', true);
+        this._sendKeyEvent(key, 'WebNavigation', false);
+        if (action !== 'reload') this._sendKeyEvent(KeyTable.XK_Alt_L, 'WebAlt', false);
+    }
+
     _handleKeyDown(event) {
         if (!this._viewActive) return;
         if (document.documentElement.hasAttribute('data-ivnc-modal-blocked')) return;
@@ -1576,11 +1591,15 @@ export class Input {
 
         // Let browser dev tools, fullscreen, and refresh shortcuts pass through
         var _isMac = browser.isMac();
+        const refresh = event.code === 'F5' || (event.code === 'KeyR' &&
+            (_isMac ? event.metaKey : event.ctrlKey));
+        const webRefresh = window.__IVNC_WEB_NAVIGATION__ && !event.altKey && !event.shiftKey &&
+            !this.isComposing && !event.isComposing && document.hasFocus() &&
+            window.__ivncWebRTC?._send_channel?.readyState === 'open';
         if (
             event.code === 'F12' ||
             event.code === 'F11' ||
-            event.code === 'F5' ||
-            (event.code === 'KeyR' && ((_isMac && event.metaKey) || (!_isMac && event.ctrlKey))) ||
+            (refresh && !webRefresh) ||
             (event.code === 'KeyI' && ((_isMac && event.metaKey && event.altKey) || (!_isMac && event.ctrlKey && event.shiftKey))) ||
             (event.code === 'KeyJ' && ((_isMac && event.metaKey && event.altKey) || (!_isMac && event.ctrlKey && event.shiftKey))) ||
             (event.code === 'KeyC' && event.shiftKey && ((_isMac && event.metaKey) || (!_isMac && event.ctrlKey))) ||

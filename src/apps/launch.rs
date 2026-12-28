@@ -190,13 +190,20 @@ impl LogCursor {
 fn diagnose(log: &str) -> Option<ApiError> {
     // These are fatal startup signatures, not all ERROR messages: Electron
     // frequently prints harmless D-Bus / GPU warnings even when fully working.
-    let (code, message) = if log.contains("Running as root without --no-sandbox is not supported") {
+    let (code, message) = if log.contains("[iVnc] WebKitGTK 4.1 unavailable:") {
+        (
+            "webkitgtk_unavailable",
+            "Install WebKitGTK 4.1 (libwebkit2gtk-4.1-0) on the iVnc host",
+        )
+    } else if log.contains("Running as root without --no-sandbox is not supported") {
         ("desktop_root_sandbox", "Electron refuses to run as root with its sandbox. Run iVnc and the app as the same non-root user, or explicitly add --no-sandbox for this app.")
     } else if log.contains("Failed to initialize Wayland platform") {
         ("desktop_wayland_connect", "The app cannot connect to iVnc's Wayland session. Avoid su/sudo login wrappers: they change the user or remove the display environment. Check the runtime directory and socket permissions.")
     } else if log.contains("Missing X server or $DISPLAY") {
         ("desktop_x11_backend", "This app selected X11. Use its native Wayland backend (for Electron: --ozone-platform=wayland).")
     } else if log.contains("No usable sandbox!")
+        || log.contains("bwrap: Creating new namespace failed")
+        || log.contains("bwrap: No permissions to create new namespace")
         || log.contains("The SUID sandbox helper binary was found, but is not configured correctly")
     {
         ("desktop_sandbox_unavailable", "The app's sandbox is unavailable. Check its installation and the host's user namespace / AppArmor policy; do not disable sandboxing globally.")
@@ -220,6 +227,8 @@ pub fn permanent(error: &ApiError) -> bool {
             | "desktop_backend_conflict"
             | "desktop_sandbox_conflict"
             | "desktop_command_unsupported"
+            | "desktop_url_invalid"
+            | "webkitgtk_unavailable"
             | "chrome_path_invalid"
             | "chrome_directory_conflict"
             | "chrome_directory_unavailable"
@@ -291,6 +300,24 @@ mod tests {
             validate_session(&dir.0, &[]).unwrap_err().code,
             "desktop_runtime_missing"
         );
+    }
+
+    #[test]
+    fn unavailable_webkit_and_blocked_sandbox_need_operator_attention() {
+        for (log, code) in [
+            (
+                "[iVnc] WebKitGTK 4.1 unavailable: missing library",
+                "webkitgtk_unavailable",
+            ),
+            (
+                "bwrap: Creating new namespace failed: Operation not permitted",
+                "desktop_sandbox_unavailable",
+            ),
+        ] {
+            let error = diagnose(log).unwrap();
+            assert_eq!(error.code, code);
+            assert!(permanent(&error));
+        }
     }
 
     #[test]

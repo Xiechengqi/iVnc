@@ -1853,6 +1853,7 @@ dependencies = [
  "image",
  "ipnet",
  "libc",
+ "libloading",
  "libpulse-binding",
  "libpulse-simple-binding",
  "log",

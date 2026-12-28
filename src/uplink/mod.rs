@@ -29,6 +29,12 @@ impl Kind {
         if !policy.enabled || (remote && !policy.allow_remote) {
             return Err("policy");
         }
+        // A shared window cannot authenticate the person granting access.
+        // Until the site request can be attributed, don't capture or route
+        // devices to these workers. This covers negotiation and actual starts.
+        if crate::remote::worker::launch().is_some_and(|l| l.app.webkit_url().is_some()) {
+            return Err("webOrigin");
+        }
         match self {
             Self::Audio if !policy.microphone => Err("policy"),
             Self::Video if policy.camera == CameraMode::Off => Err("policy"),

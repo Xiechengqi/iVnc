@@ -94,6 +94,7 @@ try {
     const names = ['Chrome 0', 'Chrome 1', 'Chrome 2', 'Remote Chrome'];
     await wait('two Chrome streams', () => colors(page, firstColors.slice(0, 2)));
     await layout(page, names.slice(0, 2));
+    assert.equal(await page.locator('#web-reload').count(), 0, 'read-only multi-view has no web controls');
     for (const [index, id] of [third, fourth].entries()) {
         await editGroup(page);
         await editor(page).locator('button').filter({ hasText: /添加位置|Add slot/ }).click();
@@ -196,6 +197,7 @@ try {
     if (old) {
         await appTab(page, old).click();
         await wait('older remote source still plays in single view', () => colors(page, [firstColors[0]], '.app-stream.active'));
+        assert.equal(await page.locator('#web-reload').count(), 0, 'old sources without web_navigation keep normal input');
         await activeFrame(page).locator('#overlayInput').click();
         await page.keyboard.press('z');
         await wait('older remote source still accepts input', () => keys.some(([id, key]) => id === '4' && key === 'z'));

@@ -73,12 +73,14 @@ const MAIN_I18N = {
 		imeOff: '关闭中文输入 (Ctrl+Shift+Space)',
 		keyboardShow: '显示键盘',
 		keyboardHide: '收起键盘',
+		webBack: '网页后退', webForward: '网页前进', webReload: '刷新网页',
 		captureDesktop: '主桌面', captureApp: '当前应用', captureNone: '请选择单个接收目标',
 		captureStop: '停止共享', captureMic: '麦克风', captureVideo: '摄像头', captureRemote: '远程应用',
 		captureFollow: '手动切换本机视图时共享会跟随',
 		captureContext: '请通过受信任的 HTTPS 或 localhost 打开页面',
 		captureBrowser: '当前浏览器未提供设备采集接口',
 		captureReason: state => ({
+			webOrigin: 'WebKitGTK 4.1 无法验证设备请求来自哪个网页，已停用媒体上行',
 			cameraDesktop: '隔离模式下请先选择一个独立应用',
 			cameraSource: '来源端没有可用的虚拟摄像头，请检查 v4l2loopback 和挂载权限',
 			starting: '正在申请权限', switching: '正在切换', sending: '等待设备写入', on: '已写入', stopping: '正在释放',
@@ -170,6 +172,7 @@ const MAIN_I18N = {
 		imeOff: 'Disable Chinese IME (Ctrl+Shift+Space)',
 		keyboardShow: 'Show keyboard',
 		keyboardHide: 'Hide keyboard',
+		webBack: 'Back in web app', webForward: 'Forward in web app', webReload: 'Reload web page',
 		captureDesktop: 'Desktop', captureApp: 'Current application', captureNone: 'Select one receiver',
 		captureStop: 'Stop sharing', captureMic: 'Microphone', captureVideo: 'Camera', captureRemote: 'Remote app',
 		captureFollow: 'Sharing follows manual switches between local views',
@@ -177,6 +180,7 @@ const MAIN_I18N = {
 		captureBrowser: 'Device capture is unavailable in this browser',
 		captureReason: state => ({
 			cameraDesktop: 'Select an application to use the isolated camera',
+			webOrigin: 'Media input is disabled because WebKitGTK 4.1 cannot verify the requesting frame',
 			cameraSource: 'No virtual camera at the source. Check v4l2loopback and mount permissions.',
 			starting: 'Requesting permission', switching: 'Switching', sending: 'Waiting for device', on: 'Writing to device', stopping: 'Releasing',
 			busy: 'Device in use by another connection', device: 'No device available', ended: 'Device disconnected', unavailable: 'Input unavailable for this connection',
@@ -3737,6 +3741,27 @@ export default function webrtc() {
             syncImeButton();
 			toolbarController.addTool(imeBtn, true);
 
+            let navigationTarget = null;
+            if (!window.__IVNC_APP_VIEW__) {
+                for (const [action, key, path] of [
+                    ['back', 'webBack', 'M19 12H5m7-7-7 7 7 7'],
+                    ['forward', 'webForward', 'M5 12h14m-7-7 7 7-7 7'],
+                    ['reload', 'webReload', 'M20 4v6h-6M20 10a8 8 0 1 0 0 5'],
+                ]) {
+                    const button = document.createElement('div');
+                    button.id = 'web-' + action;
+                    button.className = 'taskbar-pin';
+                    button.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="' + path + '"/></svg>';
+                    setLiveTitle(button, key);
+                    button.addEventListener('click', event => {
+                        event.stopPropagation();
+                        if (navigationTarget && appStreams?.webNavigationTarget() === navigationTarget)
+                            navigationTarget.webNavigate(action);
+                    });
+                    toolbarController.addTool(button, false, () => !!navigationTarget);
+                }
+            }
+
 			// File upload button
 			const uploadSvg = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>`;
 			const uploadBtn = document.createElement('div');
@@ -3972,6 +3997,11 @@ export default function webrtc() {
 					onFrameReady: doc => doc?.documentElement?.classList.toggle('ivnc-gesture-navigation', !!gestureController?.enabled()),
 					onChange: () => {
 						agentCursorControl?.sync();
+                        const target = appStreams?.webNavigationTarget?.() || null;
+                        if (navigationTarget !== target) {
+                            navigationTarget = target;
+                            toolbarController.refreshTools();
+                        }
 						const currentVirtualTarget = appStreams?.activeInput?.() || input;
 						if (currentVirtualTarget !== lastVirtualTargetInput) {
 							lastVirtualTargetInput = currentVirtualTarget;

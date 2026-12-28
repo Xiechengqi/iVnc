@@ -579,6 +579,18 @@ export function createToolbar({ element, canReorder = false, canRename = false, 
             if (sortable) node.setAttribute('aria-description', tr('move'));
             else node.removeAttribute('aria-description');
             if (node._parts.text.data !== entry.label) node._parts.text.data = entry.label;
+            if (node._parts.iconVersion !== entry.iconVersion) {
+                node._parts.icon?.remove();
+                node._parts.iconVersion = entry.iconVersion;
+                if (entry.iconVersion) {
+                    const img = document.createElement('img');
+                    img.alt = ''; img.width = img.height = 16;
+                    img.onerror = () => img.remove();
+                    img.src = '/api/apps/' + encodeURIComponent(entry.appId) + '/icon?v=' + encodeURIComponent(entry.iconVersion);
+                    node.insertBefore(img, node._parts.label);
+                    node._parts.icon = img;
+                }
+            }
             node._parts.dot.hidden = !entry.dot;
             node._parts.dot.className = `taskbar-app-dot ${entry.dot || ''}`;
             if (node !== cursor) list.insertBefore(node, cursor);
@@ -617,6 +629,10 @@ export function createToolbar({ element, canReorder = false, canRename = false, 
         const compact = !floating && element.clientWidth <= 700;
         let toolCursor = more, menuCursor = assistPager;
         for (const tool of [...toolEntries].reverse()) {
+            if (tool.available && !tool.available()) {
+                tool.node.remove();
+                continue;
+            }
             const parent = (floating || (compact && !tool.primary)) ? menu : tools;
             const cursor = parent === tools ? toolCursor : menuCursor;
             if (tool.node.parentNode !== parent || tool.node.nextElementSibling !== cursor) parent.insertBefore(tool.node, cursor);
@@ -1097,9 +1113,9 @@ export function createToolbar({ element, canReorder = false, canRename = false, 
     };
     const untranslate = onLangChange(translate);
     translate();
-    function addTool(node, primary = false) {
+    function addTool(node, primary = false, available = null) {
         const label = make('span', 'toolbar-tool-label', node);
-        toolEntries.push({ node, label, primary });
+        toolEntries.push({ node, label, primary, available });
         node.setAttribute('role', 'button'); node.tabIndex = 0;
         listen(node, 'keydown', event => {
             if (['Enter', ' '].includes(event.key) && !node.classList.contains('disabled')) {
@@ -1124,7 +1140,7 @@ export function createToolbar({ element, canReorder = false, canRename = false, 
     }
     return {
         status,
-        addTool,
+        addTool, refreshTools: layout,
         addAppControl(node) { appStrip.prepend(node); layout(); },
         canNavigate: direction => !!navigationTarget(direction),
         navigate(direction) {

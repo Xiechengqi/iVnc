@@ -1,6 +1,6 @@
 # Chrome 桌面应用
 
-控制台添加应用时先选“桌面应用”，再从“应用”下拉框选择“自定义命令”或“Chrome”。Chrome 行显示安装检测结果；没有安装时仍可保存配置，启动时会报告 `google-chrome` 不可用。
+控制台添加应用时先选“桌面应用”，再从“应用”下拉框选择“自定义命令”、“Chrome”或“[网页应用](WEB_APPS.md)”。网页应用默认使用 WebKitGTK，和 Chrome 分别检测。选择 Chrome 引擎才需要 `google-chrome`，缺少它时仍可保存配置。
 
 检测使用运行 iVnc 的用户、应用环境变量和已启用的 Shell 启动文件，与实际启动环境一致。弹窗打开期间每 5 秒刷新，修改环境变量立即重新检测；关闭弹窗停止检测。检测本身不启动 Chrome，也不创建 profile。没有自动下载或安装浏览器的行为。
 
@@ -90,4 +90,4 @@ cargo build --features tls --bin ivnc
 IVNC_BIN=target/debug/ivnc python3 scripts/app_session_smoke.py
 ```
 
-浏览器交互测试使用 Chromium、WebKit；真实 Chrome smoke 使用临时 HOME、数据库、运行目录和端口，验证主桌面、独立共享会话及同时运行的两个 Chrome。所有浏览器测试仅在本地执行，见 [持续集成与本地验证](CI.md)。整体 review 记录见 [Chrome 应用 Review](CHROME_APPS_REVIEW.md)。
+浏览器交互测试使用 Chromium、WebKit。真实会话测试使用临时 HOME、数据库、运行目录和端口，验证独立桌面、共享会话、同时运行的两个 Chrome 和 WebKitGTK 网页应用的数据隔离。所有浏览器测试仅在本地执行，见 [持续集成与本地验证](CI.md)。整体 review 记录见 [Chrome 应用 Review](CHROME_APPS_REVIEW.md)。

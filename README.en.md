@@ -8,7 +8,7 @@ iVnc lets you use graphical apps on a Linux server from a browser on your comput
 
 ## Run with Docker
 
-The official image targets x86-64 Linux (`linux/amd64`). It is based on Ubuntu 24.04 and includes Google Chrome, GStreamer, and PulseAudio.
+The official image targets x86-64 Linux (`linux/amd64`). It is based on Ubuntu 24.04 and includes WebKitGTK, Google Chrome, GStreamer, and PulseAudio by default.
 
 Create `ivnc.toml` in an empty directory. Enter your login password between the empty quotes and change the username if you like.
 
@@ -18,7 +18,7 @@ basic_auth_user = "ivnc"
 basic_auth_password = ""
 ```
 
-Start the container from that directory. The `ivnc-data` volume holds app settings and Chrome profiles. The `miao-data` volume holds data for the Miao proxy.
+Start the container from that directory. The `ivnc-data` volume holds app settings and browser data. The `miao-data` volume holds data for the Miao proxy.
 
 ```bash
 chmod 600 ivnc.toml
@@ -48,6 +48,8 @@ Click the four-square icon in the bottom toolbar, select **2–4 running apps**,
 
 | Task | How it works |
 | --- | --- |
+| Open a website as a desktop app | Add a desktop app and paste an HTTP or HTTPS URL into **Launch command or URL**. The form switches to **Web app**. Save and start it to open a standalone WebKitGTK window. Chrome is optional. [Web apps](docs/WEB_APPS.md) |
+| Use a web app | Go back, forward or reload from the toolbar. In **Browser settings**, change the icon, proxy or User-Agent, limit navigation, block common ads or add site-specific CSS and JavaScript. Confirmed downloads go to the app’s `Downloads` folder on the server. |
 | Run an Electron app | Add a desktop app and enter its executable name or path. iVnc adds the Wayland launch flags for Electron apps it recognizes. The app must support native Wayland. [Electron support](docs/ELECTRON.md) |
 | Open an app from another server | Enable remote access for the app on its source iVnc instance. Use the connection URL and app password to add it to your instance, then start the connection to open it from the same toolbar. [Remote apps](docs/REMOTE_APPS.md) |
 | Fit different screens | **Fit window** preserves the aspect ratio. **Fill window** stretches the picture to the available space. Each browser sets its own display mode. [Display sizing](docs/DISPLAY_ADAPTATION.md) |
@@ -68,18 +70,23 @@ Most of the linked guides are in Chinese.
 
 ### Run the Linux binary
 
-Download `ivnc-linux-amd64` from Releases and install the runtime libraries and desktop apps on the host. On Ubuntu/Debian the runtime dependencies are:
+Download `ivnc-linux-amd64` from Releases and install the desktop apps you want to use on the host. On Ubuntu or Debian, run the following command to install the runtime dependencies.
 
 ```bash
 sudo apt-get install -y \
     openssh-client \
     libgstreamer1.0-0 libgstreamer-plugins-base1.0-0 \
     libpixman-1-0 libxkbcommon0 \
+    libwebkit2gtk-4.1-0 \
     gstreamer1.0-tools gstreamer1.0-plugins-base \
     gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
     gstreamer1.0-plugins-ugly gstreamer1.0-x \
     libpulse0 libopus0 pulseaudio pulseaudio-utils
 ```
+
+[Web apps](docs/WEB_APPS.md) use WebKitGTK 4.1 by default and work without Chrome. On an existing iVnc host, run `sudo apt install libwebkit2gtk-4.1-0` to install just the web engine. To build an image without Chrome, run `docker build --build-arg INSTALL_CHROME=0 -t ivnc-webkit .`. WebKitGTK needs user namespaces for its sandbox. Some Docker defaults block them even when the library is installed. See the [deployment guide](docs/DEPLOYMENT.md).
+
+Microphone and camera input stay disabled for WebKitGTK apps because the permission request does not reliably identify the requesting frame.
 
 The `plugins-good/base` packages cover both microphone (Opus) and camera (VP8) uplink decoding; `plugins-bad` adds the camera’s H.264 fallback decoder. The microphone needs nothing else. The **camera** additionally relies on the v4l2loopback kernel module to create the virtual device:
 

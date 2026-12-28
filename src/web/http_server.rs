@@ -950,6 +950,8 @@ async fn ws_config_handler(
     let payload = json!({
         "ws_port": state.config.http.port,
         "tcp_only": state.config.webrtc.tcp_only,
+        "web_navigation": crate::remote::worker::launch()
+            .filter(|l| l.app.webkit_url().is_some()).map(|_| 1),
         "uplink": uplink
     });
     Response::builder()

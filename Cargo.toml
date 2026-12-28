@@ -59,6 +59,7 @@ uuid = { version = "1.0", features = ["v4"] }
 # Memory management
 mimalloc = "0.1"
 libc = "0.2"
+libloading = "0.8"
 memchr = "2"
 
 # Audio capture/encoding (optional)

@@ -1,6 +1,7 @@
 //! Chrome's desktop preset: one resolver for previews, persistence and launches.
 //! Manual commands never consume these settings. Resource claims outlive edits
 //! and stay with the running process until its entire process tree has stopped.
+pub use super::desktop::{apply_input, shell_quote, validate_proxy};
 use super::{app::ManagedApp, error::ApiError};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -177,40 +178,6 @@ pub fn resolve(app: &ManagedApp) -> Result<Resolved, ApiError> {
     Ok(resolved)
 }
 
-pub fn shell_quote(value: &str) -> String {
-    if !value.is_empty()
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-'))
-    {
-        value.to_owned()
-    } else {
-        format!("'{}'", value.replace('\'', "'\\''"))
-    }
-}
-
-pub fn validate_proxy(proxy: Option<&str>) -> Result<(), ApiError> {
-    let Some(proxy) = proxy.filter(|s| !s.is_empty()) else {
-        return Ok(());
-    };
-    let valid = reqwest::Url::parse(proxy).is_ok_and(|url| {
-        matches!(
-            url.scheme(),
-            "http" | "https" | "socks4" | "socks5" | "socks5h"
-        ) && url.host_str().is_some()
-            && url.query().is_none()
-            && url.fragment().is_none()
-            && matches!(url.path(), "" | "/")
-    }) && !proxy.chars().any(char::is_whitespace);
-    if !valid {
-        return Err(ApiError::new(
-            "chrome_proxy_invalid",
-            "Enter a valid http, https, socks4, socks5 or socks5h proxy URL",
-        ));
-    }
-    Ok(())
-}
-
 pub fn command(app: &ManagedApp, resolved: &Resolved) -> String {
     let mut command = format!(
         "profile_dir={}; crash_dir={}; export TMPDIR={}; export XDG_CONFIG_HOME=\"$HOME/.config\" XDG_CACHE_HOME=\"$HOME/.cache\" XDG_DATA_HOME=\"$HOME/.local/share\"; exec google-chrome --user-data-dir=\"$profile_dir\" --crash-dumps-dir=\"$crash_dir\"",
@@ -219,16 +186,7 @@ pub fn command(app: &ManagedApp, resolved: &Resolved) -> String {
         shell_quote(&resolved.temp_dir.to_string_lossy()),
     );
     if let Some(proxy) = app.proxy_url.as_deref().filter(|s| !s.is_empty()) {
-        // Chromium's socks5 already resolves hostnames through the proxy.
-        // Keep the existing socks5h setting compatible, using its native name.
-        let proxy = if proxy
-            .get(..10)
-            .is_some_and(|s| s.eq_ignore_ascii_case("socks5h://"))
-        {
-            format!("socks5://{}", &proxy[10..])
-        } else {
-            proxy.to_owned()
-        };
+        let proxy = super::desktop::browser_proxy(proxy);
         command.push_str(&format!(" --proxy-server={}", shell_quote(&proxy)));
     }
     if let Some(port) = resolved.debug_port {
@@ -246,86 +204,24 @@ pub fn command(app: &ManagedApp, resolved: &Resolved) -> String {
         command.push_str(" --no-sandbox --disable-setuid-sandbox");
     }
     command.push_str(" --disable-dev-shm-usage");
+    if let Some(url) = app.url.as_deref() {
+        command.push_str(" --app=");
+        command.push_str(&shell_quote(url));
+    }
     command
+}
+
+fn validate_generated(app: &ManagedApp) -> Result<(), ApiError> {
+    if let Some(url) = &app.url {
+        super::desktop::validate_web_url(url)?;
+    }
+    validate_proxy(app.proxy_url.as_deref())
 }
 
 pub fn refresh_command(app: &mut ManagedApp) -> Result<(), ApiError> {
     if generated(app) {
-        validate_proxy(app.proxy_url.as_deref())?;
+        validate_generated(app)?;
         app.exec_command = Some(command(app, &resolve(app)?));
-    }
-    Ok(())
-}
-
-pub fn apply_input(app: &mut ManagedApp, body: &serde_json::Value) -> Result<(), ApiError> {
-    if let Some(preset) = body.get("desktop_preset") {
-        match preset.as_str() {
-            Some("chrome") => {
-                app.chrome.get_or_insert_default();
-            }
-            Some("custom") if app.id != super::datadir::BUILTIN_CHROME_ID => {
-                app.chrome = None;
-            }
-            _ => {
-                return Err(ApiError::new(
-                    "desktop_preset_invalid",
-                    "Choose custom or Chrome; built-in Chrome keeps its preset",
-                ))
-            }
-        }
-    }
-    if let Some(current) = app.chrome.as_ref() {
-        if let Some(value) = body.get("chrome_config") {
-            let mut merged = serde_json::to_value(current).unwrap();
-            let fields = value.as_object().ok_or_else(|| {
-                ApiError::new("chrome_config_invalid", "Expected Chrome configuration")
-            })?;
-            for (key, value) in fields {
-                merged[key] = value.clone();
-            }
-            app.chrome = Some(serde_json::from_value(merged).map_err(|e| {
-                ApiError::new(
-                    "chrome_config_invalid",
-                    format!("Invalid Chrome configuration: {e}"),
-                )
-            })?);
-        }
-    } else if body.get("chrome_config").is_some_and(|v| !v.is_null()) {
-        return Err(ApiError::new(
-            "desktop_preset_invalid",
-            "Select Chrome before setting Chrome configuration",
-        ));
-    }
-    if body.get("proxy_url").is_some() {
-        if !body["proxy_url"].is_null() && !body["proxy_url"].is_string() {
-            return Err(ApiError::new(
-                "chrome_proxy_invalid",
-                "Expected a proxy URL or null",
-            ));
-        }
-        app.proxy_url = body["proxy_url"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-    }
-    if generated(app) {
-        refresh_command(app)?;
-    } else if let Some(value) = body.get("exec_command") {
-        app.exec_command = value
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_owned);
-    }
-    if app
-        .exec_command
-        .as_ref()
-        .is_none_or(|s| s.trim().is_empty())
-    {
-        return Err(ApiError::new(
-            "exec_command_required",
-            "Enter a launch command",
-        ));
     }
     Ok(())
 }
@@ -377,7 +273,7 @@ pub fn configuration_lock(
 ) -> Result<ResourceLock, ApiError> {
     let guard = claims();
     if generated(app) {
-        validate_proxy(app.proxy_url.as_deref())?;
+        validate_generated(app)?;
         let resolved = resolve(app)?;
         validate_peers(app, &resolved, peers, &guard)?;
     }
@@ -544,7 +440,7 @@ pub fn acquire(app: &mut ManagedApp, peers: &[ManagedApp]) -> Result<Option<Leas
     }
     let mut guard = claims();
     let resolved = resolve(app)?;
-    validate_proxy(app.proxy_url.as_deref())?;
+    validate_generated(app)?;
     validate_peers(app, &resolved, peers, &guard)?;
     if let Some(port) = resolved.debug_port {
         let socket =
@@ -1005,6 +901,42 @@ mod tests {
         assert!(a.profile_dir.starts_with(&a.app_root));
         assert!(!a.app_root.exists());
         assert!(!first.exec_command.unwrap().contains("--remote-debugging"));
+    }
+
+    #[test]
+    fn web_url_is_one_literal_argument_in_both_launch_shells() {
+        let Some(root) = fixture("web_url_is_one_literal_argument_in_both_launch_shells") else {
+            return;
+        };
+        let mut web = ManagedApp::for_test("web", AppType::DesktopApp);
+        let url = "https://example.org/a'b?x=1&y=$HOME;$(printf>unexpected)#/inbox";
+        apply_input(
+            &mut web,
+            &serde_json::json!({"desktop_preset":"web", "web_engine":"chrome", "url": url}),
+        )
+        .unwrap();
+        assert_eq!(web.desktop_preset(), "web");
+        assert_eq!(web.url.as_deref(), Some(url));
+        web.exec_command = Some("stale-command".into());
+        let _lease = acquire(&mut web, &[]).unwrap().unwrap();
+        let mut plan = crate::apps::compat::plan(&web, &BTreeMap::new(), 0).unwrap();
+        for homes in [vec![], vec![root.join("home")]] {
+            plan.profile_homes = homes;
+            let output = plan
+                .command()
+                .current_dir(root.join("home"))
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let args = fs::read_to_string(root.join("argv")).unwrap();
+            let urls: Vec<_> = args
+                .lines()
+                .filter(|arg| arg.starts_with("--app="))
+                .collect();
+            assert_eq!(urls, [format!("--app={url}")]);
+            assert!(!args.contains("--remote-debugging"));
+            assert!(!root.join("home/unexpected").exists());
+        }
     }
 
     #[test]

@@ -42,6 +42,161 @@ async function edit(page, id = 'builtin-chrome') {
 }
 
 const cases = [
+    ['a URL in the command field saves as a web app and reopens as an editable URL', async ({ page, calls, apps, state }) => {
+        state.status = 'missing';
+        await add(page);
+        const url = 'https://example.org/inbox?label=a&sort=desc#unread';
+        await page.locator('#f-exec').fill(url);
+        assert.equal(await page.locator('#f-desktop-preset').inputValue(), 'web');
+        assert.equal(await page.locator('#label-exec').textContent(), '网址');
+        assert(await page.locator('#f-exec').isEditable());
+        assert(await page.locator('#desktop-launch-advanced').isHidden());
+        assert(await page.locator('#chrome-manual-control').isHidden());
+        assert(await page.locator('#f-chrome-profile').isHidden());
+        await page.waitForFunction(() => document.querySelector('#f-desktop-preset + button').textContent.includes('WebKitGTK · 已安装'));
+        assert.match(await page.locator('#f-desktop-preset option[value=chrome]').textContent(), /未安装/);
+        await page.locator('#web-settings-label').click();
+        assert.equal(await page.locator('#f-web-engine').inputValue(), 'webkitgtk');
+        assert(await page.locator('#f-chrome-profile').isHidden());
+        await page.locator('#f-proxy-url').fill('socks5://localhost:1080');
+        await page.locator('#modal-save').click(); await closed(page);
+        const { body } = writes(calls)[0];
+        assert.equal(body.app_type, 'desktop');
+        assert.equal(body.desktop_preset, 'web');
+        assert.equal(body.url, url);
+        assert.equal(body.proxy_url, 'socks5://localhost:1080');
+        assert.equal(body.web_engine, 'webkitgtk');
+        assert(!('chrome_config' in body));
+        assert(!('exec_command' in body));
+        assert(!calls.some(c => c.path.endsWith('/chrome-preview')));
+        const id = body.creation_id;
+        const app = apps.get(id);
+        app.status = 'running';
+        app.exec_command = 'generated web command';
+        await page.reload(); await page.locator('#nav-apps').click();
+        const row = page.locator('tr[data-app-id="' + id + '"]');
+        assert.equal(await row.locator('td').nth(2).getAttribute('title'), url);
+        await edit(page, id);
+        assert.equal(await page.locator('#f-exec').inputValue(), url);
+        assert.equal(await page.locator('#f-desktop-preset').inputValue(), 'web');
+        await page.locator('#f-exec').fill('http://[::1]:8080/new');
+        await page.locator('#modal-save').click();
+        await page.locator('#restart-notice:not([hidden])').waitFor();
+        assert.equal(writes(calls)[1].body.url, 'http://[::1]:8080/new');
+    }],
+    ['WebKit settings validate sites and require confirmation for scripts', async ({ page,calls }) => {
+        await add(page);
+        await page.locator('#f-exec').fill('https://example.org/');
+        await page.locator('#web-settings-label').click();
+        await page.locator('#f-web-agent').fill('TestClient/1');
+        await page.locator('#f-web-limit').check();
+        const origins = page.locator('#f-web-origins');
+        await origins.fill('https://login.example.org/path/..');
+        await page.locator('#modal-save').click();
+        assert.match(await page.locator('#err-f-web-origins').textContent(), /来源/);
+        assert.equal(writes(calls).length,0);
+        await origins.fill('https://login.example.org');
+        await page.locator('#f-web-block').check();
+        await page.locator('.web-custom summary').click();
+        await page.locator('#f-web-css').fill('body {color:red}');
+        await page.locator('#f-web-js').fill('document.title="ok"');
+        page.once('dialog', d => d.dismiss());
+        await page.locator('#modal-save').click();
+        assert.equal(writes(calls).length,0);
+        page.once('dialog', d => d.accept());
+        await page.locator('#modal-save').click();
+        await closed(page);
+        const {body} = writes(calls)[0];
+        assert.equal(body.confirm_web_origin,'https://example.org');
+        assert.deepEqual(body.web_config,{user_agent:'TestClient/1', icon:null,
+            navigation_origins:['https://login.example.org'],block_ads:true,css:'body {color:red}', js:'document.title="ok"'});
+        await edit(page,body.creation_id);
+        await page.locator('#web-settings-label').click();
+        assert.equal(await origins.inputValue(),'https://login.example.org');
+        assert(await page.locator('#f-web-block').isChecked());
+        await page.locator('#f-exec').fill('https://example.org:444/');
+        page.once('dialog', d => d.dismiss());
+        await page.locator('#modal-save').click();
+        assert.equal(writes(calls).length,1);
+    }],
+    ['a bad icon cannot silently replace a working configuration', async ({ page,calls }) => {
+        await add(page);
+        await page.locator('#f-exec').fill('https://example.org');
+        await page.locator('#web-settings-label').click();
+        await page.locator('#f-web-icon').setInputFiles({name:'x.png',mimeType:'image/png',buffer:Buffer.from('invalid')});
+        await page.locator('#err-f-web-icon').filter({hasText:'PNG'}).waitFor();
+        await page.locator('#modal-save').click();
+        assert.equal(writes(calls).length,0);
+        await page.locator('#web-icon-remove').click();
+        await page.locator('#modal-save').click();
+        await closed(page);
+        assert.equal(writes(calls).length,1);
+    }],
+    ['web, Chrome and command drafts stay separate even with a pending preview', async ({ page, state, calls }) => {
+        await edit(page, 'custom');
+        const preset = page.locator('#f-desktop-preset'), exec = page.locator('#f-exec');
+        const command = 'custom-app https://example.org';
+        await exec.fill(command);
+        assert.equal(await preset.inputValue(), 'custom');
+        await selectChrome(page);
+        state.delay = true;
+        await page.locator('#f-chrome-profile').fill('/data/old');
+        await page.waitForFunction(() => window.previewOldStarted === true);
+        await preset.selectOption('web', { force: true });
+        assert.equal(await exec.inputValue(), '');
+        await exec.fill('https://example.org/#test');
+        await new Promise(resolve => setTimeout(resolve, 650));
+        assert.equal(await exec.inputValue(), 'https://example.org/#test');
+        await preset.selectOption('custom', { force: true });
+        assert.equal(await exec.inputValue(), command);
+        await preset.selectOption('web', { force: true });
+        assert.equal(await exec.inputValue(), 'https://example.org/#test');
+        await page.locator('#modal-save').click(); await closed(page);
+        assert.equal(writes(calls)[0].body.url, 'https://example.org/#test');
+    }],
+    ['invalid web URLs and collapsed browser settings report errors before saving', async ({ page, calls }) => {
+        await add(page);
+        await page.locator('#f-desktop-preset').selectOption('web', { force: true });
+        for (const value of ['', 'https://', 'https:///example.org', 'http://user:pw@host/', 'file:///a',
+            'javascript:alert(1)', 'data:text/html,x', 'https://site/ --flag', 'https://site/\nexit']) {
+            await page.locator('#f-exec').fill(value);
+            await page.locator('#modal-save').click();
+            assert.match(await page.locator('#err-f-exec').textContent(), /HTTP/);
+        }
+        await page.locator('#f-exec').fill('https://example.org');
+        await page.locator('#web-settings-label').click();
+        await page.locator('#f-web-engine').selectOption('chrome', { force: true });
+        await page.locator('#f-chrome-port').fill('65536');
+        await page.locator('#web-settings-label').click();
+        await page.locator('#modal-save').click();
+        assert(await page.locator('#err-f-chrome-port').isVisible());
+        assert.equal(writes(calls).length, 0);
+    }],
+    ['missing WebKitGTK shows installation help and Chrome stays an explicit choice', async ({ page, calls, state }) => {
+        state.webkitStatus = 'missing';
+        await add(page);
+        await page.locator('#f-exec').fill('https://example.org');
+        await page.locator('#web-engine-warning:not([hidden])').waitFor();
+        assert.match(await page.locator('#web-engine-warning').textContent(), /libwebkit2gtk-4.1-0/);
+        await page.locator('#web-settings-label').click();
+        await page.locator('#f-web-engine + button').click();
+        await page.locator('#f-web-engine-listbox [role="option"]').nth(1).click();
+        assert(await page.locator('#web-engine-warning').isHidden());
+        assert(await page.locator('#f-chrome-profile').isVisible());
+        assert.equal(await page.locator('#f-exec').inputValue(), 'https://example.org');
+        await page.locator('#modal-save').click(); await closed(page);
+        const { body } = writes(calls)[0];
+        assert.equal(body.web_engine, 'chrome');
+        assert.deepEqual(body.chrome_config, baseConfig());
+        await edit(page, body.creation_id);
+        assert.equal(await page.locator('#f-web-engine').inputValue(), 'chrome');
+        await page.locator('#web-settings-label').click();
+        await page.locator('#f-chrome-port').fill('invalid');
+        await page.locator('#f-web-engine').selectOption('webkitgtk', { force: true });
+        await page.locator('#modal-save').click(); await closed(page);
+        assert.equal(writes(calls)[1].body.web_engine, 'webkitgtk');
+        assert(!('chrome_config' in writes(calls)[1].body));
+    }],
     ['new Chrome has automatic paths, empty optional fields and a read-only preview', async ({ page }) => {
         await add(page);
         assert.equal(await page.locator('#chrome-settings').isVisible(), false);
@@ -206,7 +361,10 @@ await test('Chrome desktop preset interaction', async t => {
                     const body = request.method() === 'GET' ? null : request.postDataJSON();
                     calls.push({ path: pathname, method: request.method(), body });
                     const respond = data => route.fulfill({ json: data }).catch(() => {});
-                    if (pathname === '/api/apps/desktop-presets') return respond({ presets: [{ id: 'chrome', installation: { status: state.status } }] });
+                    if (pathname === '/api/apps/desktop-presets') return respond({ presets: [
+                        { id: 'chrome', installation: { status: state.status } },
+                        { id: 'web', installation: { status: state.webkitStatus || 'installed' } },
+                    ] });
                     if (pathname === '/api/apps/chrome-preview') {
                         if (state.delay && body.chrome_config.profile_dir === '/data/old') {
                             await page.evaluate(() => { window.previewOldStarted = true; });
@@ -224,6 +382,7 @@ await test('Chrome desktop preset interaction', async t => {
                     if (apps.has(id) && pathname === `/api/apps/${id}`) {
                         if (request.method() === 'PUT') {
                             const app = { ...apps.get(id), ...body };
+                            if (app.web_engine === 'webkitgtk') app.chrome_config = null;
                             if (app.chrome_config?.mode === 'generated') Object.assign(app, preview({ ...app, id }));
                             apps.set(id, app); return respond({ ok: true, app });
                         }

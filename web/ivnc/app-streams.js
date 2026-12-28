@@ -535,7 +535,7 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 			return {
 				key: `app:${s.id}`, appId: s.id, dot,
 				label: s.app.name || s.id, title: `${s.app.name} · ${text}`,
-				appName: s.app.name, nameRevision: s.app.name_revision, canRename: s.app.can_rename,
+				iconVersion: s.app.kind === 'shared' ? s.app.icon_version : null, appName: s.app.name, nameRevision: s.app.name_revision, canRename: s.app.can_rename,
 				canManage: s.app.can_rename !== false, kind: s.app.kind,
 				running: s.app.status === 'running' || s.app.status === 'starting' || s.app.status === 'connected' || s.app.status === 'connecting',
 				statusText: text,
@@ -562,7 +562,7 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 		switch (message.type) {
 			case 'ivnc-view-ready':
 				sync(s);
-				if (s.id === activeId) onCaptureTarget(false);
+				if (s.id === activeId) { onCaptureTarget(false); onChange(); }
 				break;
 			case 'ivnc-agent-dismiss':
 				if (message.view === s.url && Number.isSafeInteger(message.through)) onAgentDismiss(s.id, message.through);
@@ -713,6 +713,17 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 		isPreviewing: () => previews.length > 0,
 		isActiveFrame: (frame) => !!activeId && streams.get(activeId)?.frame?.contentWindow === frame,
 		frames: () => Array.from(streams.values()).map(s => s.frame).filter(Boolean),
+        webNavigationTarget() {
+            const s = active();
+            if (!s || disposed || previews.length || s.withdrawn || !ready(s) || s.state !== 'connected'
+                || pendingSelect?.phase === 'restarting' || !s.url) return null;
+            try {
+                const frame = s.frame?.contentWindow;
+                if (frame?.location.pathname === s.url && frame.__IVNC_WEB_NAVIGATION__ &&
+                    frame.__ivncWebRTC?._send_channel?.readyState === 'open') return frame.__ivncInput;
+            } catch (_) {}
+            return null;
+        },
 		activeInput() {
 			try { return active()?.frame?.contentWindow?.__ivncInput || null; } catch (_) { return null; }
 		},

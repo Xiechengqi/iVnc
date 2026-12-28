@@ -253,7 +253,10 @@ const cases = [
         assert((await frame.locator('#access-rules').inputValue()).endsWith('\n192.0.2.8'));
     }],
     ['desktop header keeps navigation and exposes all actions without requests', async ({ page, frame, calls }) => {
-        assert.equal(await frame.locator('.nav-item').count(), 5);
+        // The standalone AI chat link is not a console section.
+        assert.deepEqual(await frame.locator('.nav-item[data-section]').evaluateAll(
+            nodes => nodes.map(node => node.dataset.section)), ['overview', 'apps', 'settings', 'agent', 'advanced']);
+        assert.equal(await frame.locator('.nav-item:not([data-section])#nav-ai').count(), 1);
         assert(await frame.locator('#settings-password').isVisible());
         assert(await frame.locator('#settings-update').isVisible());
         assert(await frame.locator('#settings-shutdown').isVisible());

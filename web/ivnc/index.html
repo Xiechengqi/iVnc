@@ -41,6 +41,7 @@
           .then((resp) => resp.ok ? resp.json() : null)
       ])
         .then(([wsConfig, uiConfig]) => {
+          window.__IVNC_WEB_NAVIGATION__ = window.__IVNC_APP_VIEW__ && wsConfig?.web_navigation === 1;
           window.__IVNC_UPLINK__ = wsConfig?.uplink?.v === 1 ? wsConfig.uplink : null;
           if (wsConfig && wsConfig.ws_port) {
             window.__IVNC_WS_PORT__ = String(wsConfig.ws_port);

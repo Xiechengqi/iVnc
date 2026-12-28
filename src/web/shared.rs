@@ -117,6 +117,8 @@ pub struct StreamApp {
     /// "shared": a local application in its own runtime; "remote": an application of another instance.
     pub kind: &'static str,
     pub status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon_version: Option<String>,
     pub preview_supported: bool,
 }
 
@@ -1181,6 +1183,7 @@ mod tests {
                 can_rename: true,
                 kind: "shared",
                 status: "starting",
+                icon_version: None,
                 preview_supported: true,
             },
             StreamApp {
@@ -1190,6 +1193,7 @@ mod tests {
                 can_rename: true,
                 kind: "remote",
                 status: "auth_required",
+                icon_version: None,
                 preview_supported: false,
             },
         ];
@@ -1230,6 +1234,7 @@ mod tests {
             can_rename: true,
             kind: "remote",
             status: "connecting",
+            icon_version: None,
             preview_supported: false,
         };
         state.set_taskbar_apps(TaskbarApps {

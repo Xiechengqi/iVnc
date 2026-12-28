@@ -59,6 +59,7 @@ FROM ${RUNTIME_IMAGE}
 
 ARG AGENT_BROWSER_VERSION=0.29.0
 ARG EXPECTED_RUNTIME_VERSION
+ARG INSTALL_CHROME=1
 
 # Ubuntu 24.04 uses deb822 .sources files; older fallback images use .list files.
 # Keep repository suites, components, signing keys and the security source intact.
@@ -86,8 +87,10 @@ RUN set -eu; \
     libgstreamer1.0-0 \
     libgstreamer-plugins-base1.0-0 \
     libegl1 \
+    libgl1-mesa-dri \
     libgbm1 \
     libpixman-1-0 \
+    libwebkit2gtk-4.1-0 \
     libxkbcommon0 \
     libxcb1 \
     libx11-6 \
@@ -97,14 +100,16 @@ RUN set -eu; \
     gstreamer1.0-plugins-bad \
     gstreamer1.0-plugins-ugly \
     gstreamer1.0-x \
-    && curl -fL https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb -o /tmp/google-chrome-stable_current_amd64.deb \
-    && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 install -y --no-install-recommends /tmp/google-chrome-stable_current_amd64.deb \
-    && rm -f /tmp/google-chrome-stable_current_amd64.deb \
+    && if [ "${INSTALL_CHROME:-1}" = 1 ]; then \
+        curl -fL https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb -o /tmp/google-chrome-stable_current_amd64.deb \
+        && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 install -y --no-install-recommends /tmp/google-chrome-stable_current_amd64.deb \
+        && rm -f /tmp/google-chrome-stable_current_amd64.deb \
+        && google-chrome --version; \
+    fi \
     && curl -fsSL "https://github.com/vercel-labs/agent-browser/releases/download/v${AGENT_BROWSER_VERSION}/agent-browser-linux-x64" -o /usr/local/bin/agent-browser \
     && chmod +x /usr/local/bin/agent-browser \
     && fc-cache -f \
     && grep -qx "VERSION_ID=\"${EXPECTED_RUNTIME_VERSION}\"" /etc/os-release \
-    && google-chrome --version \
     && ssh -V \
     && agent-browser --version \
     && gst-inspect-1.0 x264enc >/dev/null \

@@ -24,7 +24,20 @@ input.gestureNavigation=()=>nav;input._clock=()=>fixture.now||Date.now();
 window.fixture={input,el,messages,switches,nav,getScrollSpeed,setScrollSpeed,now:0,hold(value){hold=value},release(){hold=false;for(const item of held.splice(0))if(!item.isCurrent||item.isCurrent())messages.push(item.message)},
 clear(){input.resetScroll();nav.reset();messages.length=0;switches.length=0},
 wheel(x,y,mode=0,extras={}){el.dispatchEvent(new WheelEvent('wheel',{deltaX:x,deltaY:y,deltaMode:mode,clientX:60,clientY:60,bubbles:true,cancelable:true,...extras}))},
-touch(type,points,time){if(time!==undefined)fixture.now=time;const touches=points.map((p,i)=>new Touch({identifier:p.id??i,target:el,clientX:p.x,clientY:p.y}));el.dispatchEvent(new TouchEvent(type,{bubbles:true,cancelable:true,touches:type==='touchend'||type==='touchcancel'?[]:touches,targetTouches:type==='touchend'||type==='touchcancel'?[]:touches,changedTouches:touches}))},
+touch(type, points, time) {
+    if (time !== undefined) fixture.now = time;
+    // WebKit exposes Touch but requires its document factories for both a
+    // point and the TouchList passed to TouchEvent. Chromium accepts arrays.
+    const factory = document.createTouch && document.createTouchList;
+    const list = items => factory ? document.createTouchList(...items) : items;
+    const touches = list(points.map((p, i) => factory
+        ? document.createTouch(window, el, p.id ?? i, p.x, p.y, p.x, p.y)
+        : new Touch({ identifier:p.id ?? i, target:el, clientX:p.x, clientY:p.y })));
+    const active = type === 'touchend' || type === 'touchcancel' ? list([]) : touches;
+    el.dispatchEvent(new TouchEvent(type, {
+        bubbles:true, cancelable:true, touches:active, targetTouches:active, changedTouches:touches,
+    }));
+},
 frame(){const frame=document.createElement('iframe');frame.src='/__scroll-child';document.body.appendChild(frame)},
 hidden(value){Object.defineProperty(document,'hidden',{configurable:true,value});document.dispatchEvent(new Event('visibilitychange'))}};
 </script>`;

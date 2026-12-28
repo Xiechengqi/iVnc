@@ -246,6 +246,15 @@ impl ProcessManager {
             .map(|s| s.list())
             .transpose()?
             .unwrap_or_default();
+        if app.webkit_url().is_some() {
+            super::desktop::refresh_web_command(&mut app)?;
+            if super::desktop::webkit_status() == "missing" {
+                return Err(ApiError::new(
+                    "webkitgtk_unavailable",
+                    "Install WebKitGTK 4.1 (libwebkit2gtk-4.1-0) on the iVnc host",
+                ));
+            }
+        }
         let chrome = super::chrome::acquire(&mut app, &peers)?;
         let worker = native::runs_in_worker(&app, &self.remote)?;
         let mut command = native::build_command(&app, worker)?;

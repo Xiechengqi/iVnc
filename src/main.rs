@@ -25,6 +25,7 @@ mod terminal;
 mod transport;
 mod uplink;
 mod web;
+mod web_app;
 mod webrtc;
 
 use ::gstreamer as gst;
@@ -192,9 +193,26 @@ fn ensure_pulseaudio() {
 }
 
 fn main() {
-    // Owner of a desktop application's process tree; see `worker::reap`.
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--app-reaper")) {
-        std::process::exit(remote::worker::reap(std::env::args_os().skip(2).collect()));
+    // Handle private child modes before the CLI or the server initializes.
+    // GTK must run on the web app process's main thread.
+    let mut child_args = std::env::args_os().skip(1);
+    let web = match child_args.next().as_deref().and_then(|s| s.to_str()) {
+        Some("--app-reaper") => std::process::exit(remote::worker::reap(child_args.collect())),
+        Some("--check-webkit") => Some(web_app::check()),
+        Some("--web-app") => {
+            let url = child_args.next();
+            Some(web_app::run(
+                url.as_deref().and_then(|s| s.to_str()).unwrap_or_default(),
+            ))
+        }
+        _ => None,
+    };
+    if let Some(result) = web {
+        if let Err(error) = result {
+            eprintln!("[iVnc] {error}");
+            std::process::exit(1);
+        }
+        return;
     }
     let cli = Cli::parse();
 

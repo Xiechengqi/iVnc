@@ -73,13 +73,19 @@ pub fn application_command(
 ) -> Result<Command, super::error::ApiError> {
     let env: BTreeMap<OsString, OsString> = env.into_iter().collect();
     let mut plan = super::compat::plan(app, &env, unsafe { libc::geteuid() })?;
-    plan.profile_homes = profile_homes;
+    if app.webkit_url().is_none() {
+        plan.profile_homes = profile_homes;
+    }
     // A worker has its own IVNC_HOME. The app's HOME is the common durable
     // directory supplied by the manager; logs/reports live beside that HOME.
     let log_dir = env
         .get(std::ffi::OsStr::new("HOME"))
         .and_then(|p| Path::new(p).parent())
         .ok_or("Missing application HOME")?;
+    let web_revision = app
+        .webkit_url()
+        .map(|_| super::web_config::snapshot(app, Some(log_dir), true))
+        .transpose()?;
     plan.diagnostic_log = Some(log_dir.join("app.log"));
     plan.report_path = Some(log_dir.join("launch-info.json"));
     let mut cmd = Command::new("/proc/self/exe");
@@ -91,6 +97,13 @@ pub fn application_command(
         .env_clear()
         .envs(env)
         .envs(session);
+    if let Some(revision) = web_revision {
+        cmd.env("IVNC_WEB_CONFIG", revision);
+        cmd.env(
+            "IVNC_WEB_PROXY",
+            app.proxy_url.as_deref().unwrap_or_default(),
+        );
+    }
     Ok(cmd)
 }
 

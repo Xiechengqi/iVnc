@@ -147,18 +147,15 @@ const I18N = {
         accessUrl: 'Access Address',
         accessUrlDefault: '(Optional, default: none)',
         launchEnv: 'Environment Variables',
-        exec: 'Launch Command',
         env: 'Environment Variables',
         envDefault: '(Optional, default: none)',
         launchCommandHelp: 'Command to run when the app starts',
-        execHelp: 'Enter a program name or path. Recognized Electron apps automatically adapt to the desktop session.',
         proxyUrl: 'Proxy URL',
-        proxyUrlHelp: 'Proxy address for this Chrome application, e.g. socks5://127.0.0.1:1080. Leave empty to omit the proxy argument; restart the browser after changing it.',
+        proxyUrlHelp: 'Proxy for this app, e.g. socks5://127.0.0.1:1080. Leave empty for default settings. Restart the app to apply changes.',
         proxyUrlPlaceholder: 'e.g. socks5://127.0.0.1:1080',
         proxyUrlInvalid: 'Enter a valid proxy URL (socks5://, socks5h://, socks4://, http:// or https://) or leave it empty.',
         nameInputPlaceholder: 'App display name',
         backgroundCommandPlaceholder: 'Enter launch command, e.g. python3 app.py --host 0.0.0.0 --port 7860',
-        desktopCommandPlaceholder: 'e.g. amp-desktop or /path/to/app',
         launchAdvanced: 'Advanced launch settings',
         independentRuntimeHelp: 'Desktop apps always use their own view, so each browser can stay on a different app. Restart an app that is still on the main desktop.',
         launchCompatibility: 'Launch compatibility',
@@ -388,18 +385,15 @@ const I18N = {
         accessUrl: '访问地址',
         accessUrlDefault: '（可选，默认值：无）',
         launchEnv: '环境变量',
-        exec: '启动命令',
         env: '环境变量',
         envDefault: '（可选，默认值：无）',
         launchCommandHelp: '应用启动时要执行的命令',
-        execHelp: '输入程序名或路径，可识别的 Electron 应用会自动适配桌面环境。',
         proxyUrl: '代理地址',
-        proxyUrlHelp: '此 Chrome 应用使用的代理地址，例如 socks5://127.0.0.1:1080。留空不添加代理参数；修改后需重启浏览器生效。',
+        proxyUrlHelp: '此应用使用的代理地址，例如 socks5://127.0.0.1:1080。留空沿用默认设置，修改后需重启应用。',
         proxyUrlPlaceholder: '例如：socks5://127.0.0.1:1080',
         proxyUrlInvalid: '请输入有效的代理地址（socks5://、socks5h://、socks4://、http:// 或 https://），或留空。',
         nameInputPlaceholder: '应用显示名称',
         backgroundCommandPlaceholder: '请输入启动命令，例如： python3 app.py --host 0.0.0.0 --port 7860',
-        desktopCommandPlaceholder: '例如：amp-desktop 或 /path/to/app',
         launchAdvanced: '高级启动设置',
         independentRuntimeHelp: '桌面应用始终使用独立画面，不同浏览器可以各自停留在不同应用。已在主桌面运行的应用需重启一次。',
         launchCompatibility: '启动兼容',
@@ -566,6 +560,7 @@ function getHash(data) {
         skills: a.skill_paths,
         name: a.name,
         name_revision: a.name_revision,
+        icon_version: a.icon_version,
         sharing: a.sharing,
         started: a.started,
         remote: [a.remote_state, a.remote_detail, a.remote_detail_code, a.remote_detail_params, a.remote_plaintext]
@@ -700,8 +695,6 @@ function applyTranslations() {
     setText('label-access-url-default', 'accessUrlDefault');
     setText('label-launch-env', 'launchEnv');
     setText('label-launch-env-default', 'envDefault');
-    setText('label-exec', 'exec');
-    setText('label-exec-help', 'execHelp');
     setText('label-proxy-url', 'proxyUrl');
     setText('label-proxy-url-help', 'proxyUrlHelp');
     setPlaceholderById('f-proxy-url', t('proxyUrlPlaceholder'));
@@ -754,7 +747,6 @@ function applyTranslations() {
     document.getElementById('modal-close')?.setAttribute('aria-label', t('close'));
     setPlaceholderById('f-name', t('nameInputPlaceholder'));
     setPlaceholderById('f-launch-command', t('backgroundCommandPlaceholder'));
-    setPlaceholderById('f-exec', t('desktopCommandPlaceholder'));
     setPlaceholderById('f-launch-cwd', t('cwdPlaceholder'));
     setPlaceholderById('f-launch-timeout', t('timeoutPlaceholder'));
     setPlaceholderById('f-url', t('accessUrlPlaceholder'));
@@ -926,7 +918,7 @@ async function load() {
             const type = isRemote ? t('remote') : a.app_type === 'desktop' ? t('desktop') : (a.app_type === 'cli' ? t('cli') : t('background'));
             const capLines = cap ? capabilitySummaryLines(cap) : [];
             const configStr = isRemote ? (a.url || '') : a.builtin ? t('miaoService') : a.app_type === 'desktop'
-                ? (a.exec_command || '')
+                ? (a.desktop_preset === 'web' ? a.url : a.exec_command) || ''
                 : a.app_type === 'cli'
                     ? [a.cli_binary_path || '', ...capLines, ...(a.skill_paths || []).map(p => `skill: ${p}`)].filter(Boolean).join('\n')
                     : [a.url ? `${t('visit')}: ${a.url}` : '', a.launch_command ? `cmd: ${a.launch_command}` : ''].filter(Boolean).join('\n');
@@ -969,6 +961,14 @@ async function load() {
             }
 
             const editBtn = createBtn(t('edit'), 'btn-edit btn-sm', () => showEdit(a.id));
+            if (a.icon_version) {
+                const icon = new Image();
+                icon.alt = '';
+                icon.className = 'web-app-icon';
+                icon.onerror = () => icon.remove();
+                icon.src = API + '/' + encodeURIComponent(a.id) + '/icon?v=' + encodeURIComponent(a.icon_version);
+                tr.cells[0].prepend(icon);
+            }
             const logBtn = createBtn(t('log'), 'btn-log btn-sm', () => showLogs(a.id, a.name));
             const clearBtn = createBtn(t('clear'), 'btn-clear btn-sm', () => clearData(a));
             const delBtn = createBtn(t('delete'), 'btn-delete btn-sm', () => del(a.id, a.name));
@@ -1565,9 +1565,7 @@ async function showEdit(id) {
             document.getElementById('f-remote-url').value = a.url || '';
             syncPlaintextHint();
         } else if (appType === 'desktop') {
-            document.getElementById('f-exec').value = a.exec_command || '';
             document.getElementById('f-env').value = envToText(a.env_vars);
-            document.getElementById('f-proxy-url').value = a.proxy_url || '';
             setValue('f-desktop-compat', a.desktop_launch?.compatibility || 'auto');
             setValue('f-desktop-sandbox', a.desktop_launch?.sandbox || 'auto');
         } else if (appType === 'cli') {
@@ -1609,6 +1607,8 @@ function fieldError(id, message) {
     const input = document.getElementById(id);
     setTextById('err-' + id, message);
     if (input) {
+        const section = input.closest('details');
+        if (section) section.open = true;
         input.classList.add('invalid');
         input.focus();
     }
@@ -1923,11 +1923,9 @@ function readAppBody(appType) {
         body.url = document.getElementById('f-remote-url').value.trim();
         body.password = document.getElementById('f-remote-password').value;
     } else if (appType === 'desktop') {
-        body.exec_command = document.getElementById('f-exec').value.trim();
         body.env_vars = parseEnvText(document.getElementById('f-env').value);
         body.independent_runtime = true;
-        Object.assign(body, chromePreset?.read());
-        if (chromePreset?.generated()) delete body.exec_command;
+        Object.assign(body, chromePreset.read());
         body.desktop_launch = {
             compatibility: document.getElementById('f-desktop-compat').value,
             sandbox: document.getElementById('f-desktop-sandbox').value,
@@ -1984,7 +1982,11 @@ async function createDesktopRecord(attempt) {
         const response = await fetch(API, { method: 'POST', headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ ...attempt.body, creation_id: attempt.id }) });
         const data = await parseJsonResponse(response);
-        if (response.ok && !data.error && data.app?.id === attempt.id && data.app.app_type === 'desktop') return data.app;
+        if (response.ok && !data.error && data.app?.id === attempt.id && data.app.app_type === 'desktop') {
+            // The create response omits site code and icon data. A failed
+            // sharing step must leave the original settings in the open form.
+            return { web_config: attempt.body.web_config, ...data.app };
+        }
         rejected = response.status >= 400 && response.status < 500;
         failure = new Error(serverErrorText(data) || response.statusText);
     } catch (error) { failure = error; }
@@ -2012,7 +2014,6 @@ function adoptCreatedApp(app, session) {
     setText('modal-title', 'editModal');
     setValue('f-name', app.name);
     if (app.app_type === 'desktop') {
-        setValue('f-exec', app.exec_command || '');
         setValue('f-env', envToText(app.env_vars));
         chromePreset?.load(app);
         document.getElementById('f-autostart').checked = !!app.autostart;
@@ -2027,7 +2028,10 @@ function adoptCreatedApp(app, session) {
 function launchSignature(body) {
     // The server compares the effective runtime, including sharing. A change to
     // this checkbox alone can leave an already shared application in its worker.
-    return JSON.stringify({ ...body, independent_runtime: undefined });
+    // Icons take effect in the taskbar and launcher without a new worker.
+    const web = { ...body.web_config, icon: undefined };
+    const web_config = Object.values(web).some(Boolean) ? web : undefined;
+    return JSON.stringify({ ...body, web_config, independent_runtime: undefined, confirm_web_origin: undefined });
 }
 
 async function saveApp() {
@@ -2180,7 +2184,10 @@ async function clearData(app) {
         openClearDialog(app);
         return;
     }
-    if (!confirm(t('confirmClear')(app.name))) return;
+    const downloads = app.web_engine === 'webkitgtk' ? (getLang() === 'zh'
+        ? '\n应用 Downloads 中的下载和上传文件也会被删除。'
+        : '\nUploaded and downloaded files in the app’s Downloads folder will also be deleted.') : '';
+    if (!confirm(t('confirmClear')(app.name) + downloads)) return;
     try {
         const r = await fetch(`${API}/${app.id}/clear-data`, { method: 'POST' });
         const d = await r.json();
@@ -2378,7 +2385,7 @@ function updateAppTypeVisibility() {
 }
 
 function updateDesktopLaunchControls() {
-    const disabled = editBuiltin || !!appDialog?.saving || !!chromePreset?.isChrome();
+    const disabled = editBuiltin || !!appDialog?.saving || !!chromePreset?.isBrowser();
     document.getElementById('f-desktop-compat').disabled = disabled;
     document.getElementById('f-desktop-sandbox').disabled = disabled || document.getElementById('f-desktop-compat').value === 'raw';
     launchModeControl?.sync(); sandboxControl?.sync();

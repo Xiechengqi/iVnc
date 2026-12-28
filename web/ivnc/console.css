@@ -1651,8 +1651,25 @@ body.app-dialog-only > .console-shell { display: none; }
 
 #chrome-manual-control { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; }
 #chrome-manual-control[hidden] { display: none; }
+#webkit-settings .checkbox-row { margin: 12px 0; font-size: 13px; }
+#webkit-settings textarea { min-height: 64px; font: 13px/1.5 monospace; resize: vertical; }
+.web-icon-row { display: flex; align-items: center; gap: 8px; }
+.web-icon-row img { border-radius: 6px; object-fit: contain; }
+.web-icon-picker {
+  position: relative; overflow: hidden; padding: 7px 12px;
+  border: 1px solid #d1d8e0; border-radius: 6px;
+  background: white; color: #334155; font-size: 13px;
+}
+.web-icon-picker:hover { background: #f4f7fb; }
+.web-icon-picker:focus-within { outline: 2px solid #2563eb; }
+.web-icon-picker input[type=file] { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
+.web-icon-row button { flex-shrink: 0; }
+.web-custom { margin-bottom: 14px; }
+.web-app-icon { width: 18px; height: 18px; margin-right: 6px; vertical-align: middle; }
 #chrome-config:disabled { opacity: .55; }
 #chrome-profile-effective, #chrome-crash-effective { overflow-wrap: anywhere; }
+#f-exec[inputmode="url"] { min-height: 0; }
+#help-independent-runtime { margin-bottom: 14px; }
 
 @media (max-width: 600px) {
   .app-modal .form-label { position: relative; }

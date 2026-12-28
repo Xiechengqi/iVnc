@@ -8,7 +8,7 @@ iVnc 让你从电脑、平板或手机的浏览器里操作 Linux 服务器上�
 
 ## 用 Docker 启动
 
-官方镜像面向 Linux x86-64（`linux/amd64`），基于 Ubuntu 24.04，已包含 Google Chrome、GStreamer 和 PulseAudio。
+官方镜像面向 Linux x86-64（`linux/amd64`），基于 Ubuntu 24.04，默认构建包含 WebKitGTK、Google Chrome、GStreamer 和 PulseAudio。
 
 在空目录里创建 `ivnc.toml`。把你要使用的登录密码填入空引号中，也可以更改用户名。
 
@@ -18,7 +18,7 @@ basic_auth_user = "ivnc"
 basic_auth_password = ""
 ```
 
-在同一目录下启动容器。应用配置和 Chrome 用户数据保存在 `ivnc-data` 卷中，Miao 代理数据保存在 `miao-data` 卷中。
+在同一目录下启动容器。应用配置和浏览器数据保存在 `ivnc-data` 卷中，Miao 代理数据保存在 `miao-data` 卷中。
 
 ```bash
 chmod 600 ivnc.toml
@@ -48,7 +48,9 @@ docker run -d --name ivnc \
 
 | 场景 | 操作 |
 | --- | --- |
+| 把网页作为桌面应用打开 | 添加桌面应用，在“启动命令或网址”粘贴完整的 HTTP 或 HTTPS 网址，弹窗会自动切换到“网页应用”。保存并启动后，网页默认在独立的 WebKitGTK 窗口中打开，无需安装 Chrome。[网页应用](docs/WEB_APPS.md) |
 | 运行 Electron 应用 | 添加桌面应用并填入程序名或路径。iVnc 会为识别出的 Electron 应用补齐所需的 Wayland 参数。应用本身需要支持原生 Wayland。[Electron 支持](docs/ELECTRON.md) |
+| 操作网页应用 | 在底部工具栏后退、前进或刷新。打开“浏览器设置”可换图标、设代理和 User-Agent、限制跳转、过滤广告或添加站点样式与脚本。下载经确认后保存到服务器上该应用的 `Downloads`。 |
 | 使用另一台服务器的应用 | 在来源 iVnc 实例上开启该应用的远程访问，再用连接地址和应用密码将它添加到本实例。启动连接后，就能从同一工具栏打开它。[远程应用](docs/REMOTE_APPS.md) |
 | 适配不同屏幕 | “适应窗口”按原比例显示，“铺满窗口”将画面拉伸到可用区域。每个浏览器可独立选择显示模式。[显示适配](docs/DISPLAY_ADAPTATION.md) |
 | 使用本机输入法 | 在电脑上开启“中文输入”即可用本机输入法打字。在手机和平板上，点工具栏的键盘按钮唤起系统键盘。[中文输入](docs/IME_INPUT.md) · [移动输入](docs/MOBILE_INPUT.md) |
@@ -66,18 +68,21 @@ docker run -d --name ivnc \
 
 ### 直接运行 Linux 二进制
 
-从发布页下载 `ivnc-linux-amd64`，在主机上安装运行库和要使用的桌面应用。Ubuntu/Debian 的运行时依赖：
+从发布页下载 `ivnc-linux-amd64`，在主机上安装要使用的桌面应用。Ubuntu/Debian 可用以下命令安装运行时依赖。
 
 ```bash
 sudo apt-get install -y \
     openssh-client \
     libgstreamer1.0-0 libgstreamer-plugins-base1.0-0 \
     libpixman-1-0 libxkbcommon0 \
+    libwebkit2gtk-4.1-0 \
     gstreamer1.0-tools gstreamer1.0-plugins-base \
     gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
     gstreamer1.0-plugins-ugly gstreamer1.0-x \
     libpulse0 libopus0 pulseaudio pulseaudio-utils
 ```
+
+[网页应用](docs/WEB_APPS.md)默认使用 WebKitGTK 4.1，无需安装 Chrome。已有 iVnc 环境可单独运行 `sudo apt install libwebkit2gtk-4.1-0` 补装该运行库。自建镜像可用 `docker build --build-arg INSTALL_CHROME=0 -t ivnc-webkit .`。请确认主机和容器允许 WebKitGTK 建立网页沙箱，部分 Docker 默认策略会阻止它，详见[部署说明](docs/DEPLOYMENT.md)。WebKitGTK 应用目前无法可靠识别请求设备的网页框架，麦克风和摄像头上行保持关闭。
 
 其中 `plugins-good/base` 同时覆盖麦克风（Opus）与摄像头（VP8）上行解码注入，`plugins-bad` 提供摄像头的 H.264 回退解码。麦克风无其他依赖；**摄像头**额外需要 v4l2loopback 内核模块创建虚拟设备：
 

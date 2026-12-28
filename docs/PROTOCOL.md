@@ -625,6 +625,22 @@ debug!("Session {} DC parse error: {}", session.id, e);
 
 桌面应用始终独立运行。创建和更新请求仍可传布尔字段 `independent_runtime`：省略或传 `true`/`false` 都保存为 `true`，非布尔值返回 `independent_runtime_invalid`。更新成功返回保存的 `independent_runtime`（桌面应用为 `true`）和 `restart_required`。桌面应用更新时省略 `env_vars` 会保留原值，传 `null` 可清空。
 
+桌面应用支持 `desktop_preset` 为 `custom`、`chrome` 或 `web`。使用 `{"app_type":"desktop","desktop_preset":"web","name":"工作台","url":"https://example.org/"}` 创建[网页应用](WEB_APPS.md)，默认 `web_engine` 为 `webkitgtk`，由 iVnc 创建独立窗口。设为 `chrome` 时使用 Chrome 应用模式，可传生成模式的 `chrome_config`。修改已有网页应用时省略 `web_engine` 保留原引擎。服务端生成 `exec_command`，无效网址返回 HTTP 400 与 `desktop_url_invalid`。
+
+WebKitGTK 的创建和更新请求支持 `web_config`。省略时保留，传 `null` 清除所有设置，传对象按字段合并。切换到 Chrome 或自定义命令会移除 WebKitGTK 设置。完整配置只通过管理接口 `GET /api/apps/{id}` 获取。列表和本机工具栏仅暴露图标版本 `icon_version`，用 `GET /api/apps/{id}/icon?v=<version>` 读取 PNG，未配置时返回 404。远程共享接口不转发配置或图标。
+
+| `web_config` 字段 | 格式及边界 |
+| --- | --- |
+| `user_agent` | 至多 512 个可打印 ASCII 字符，空串或 `null` 恢复默认 |
+| `icon` | 原始 PNG 的标准 Base64，无数据 URL 前缀。原图至多 256 KiB、1024 × 1024，保存时等比缩放到 96 × 96 范围内并重新编码。`null` 移除 |
+| `navigation_origins` | `null` 不限制，`[]` 仅允许启动来源，可另列至多 32 个 HTTP(S) 来源。每个来源最多 512 字节，允许末尾的单个斜杠 |
+| `css`、`js` | 各至多 64 KiB UTF-8，空串或 `null` 清除。仅在启动来源的主视图顶层文档生效 |
+| `block_ads` | 布尔值，默认 `false`，启用内置广告域名过滤 |
+
+新增或修改非空 JS，或跨来源改网址并保留跳转限制、CSS 或 JS 时，请求顶层必须携带 `confirm_web_origin`，值为新网址的规范来源，例如 `https://example.org`。确认缺失或不匹配时返回 HTTP 400 和 `web_origin_confirmation`。其余配置错误码包括 `web_agent_invalid`、`web_icon_invalid`、`web_origins_invalid`、`web_config_invalid`。配置变更在下次启动时生效，图标可以即时更新。
+
+当前工作进程的 `ws-config` 返回 `web_navigation: 1` 表示支持网页导航。其他值或缺失视为不支持。仅当前活动的可交互视图使用既有 input 通道发送成对的 `kd` 和 `ku`，对应 F5、Alt+← 或 Alt+→。没有新增可执行网页代码的消息。WebKitGTK 视图的 `uplink.audio`、`uplink.video` 在策略允许时仍返回空编码列表和 `reason: "webOrigin"`，见[设备权限](MEDIA_UPLINK.md#webkitgtk-网页应用)。
+
 首次添加时的远程访问配置仍通过两个现有接口串行保存：先创建应用，再 `PUT /api/apps/{id}/sharing`。创建成功后应保留应用 ID；共享保存失败时重试同一个应用的配置，不能再次创建。应用配置与共享策略分库存储，此流程不提供跨库原子提交。创建和保存共享设置都不会自动启动应用。
 
 `GET /api/apps` 的每一项在原有字段之外包含：

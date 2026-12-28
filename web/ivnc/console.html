@@ -322,14 +322,15 @@
                     <select id="f-desktop-preset">
                         <option value="custom">自定义命令</option>
                         <option value="chrome">Chrome · 检测中…</option>
+                        <option value="web">网页应用</option>
                     </select>
                 </div>
                 <div class="form-line command-line">
-                    <label class="form-label info-label">
-                        <span id="label-exec">启动命令</span>
+                    <label class="form-label info-label" for="f-exec">
+                        <span id="label-exec">启动命令或网址</span>
                         <span class="info-tip">
                             <span class="info-icon" tabindex="0" role="img" aria-label="说明">?</span>
-                            <span class="default-text" id="label-exec-help">输入程序名或路径，可识别的 Electron 应用会自动适配桌面环境。</span>
+                            <span class="default-text" id="label-exec-help">输入程序名或路径，或粘贴完整的 HTTP 或 HTTPS 网址以创建网页应用。</span>
                         </span>
                     </label>
                     <div class="command-control">
@@ -337,44 +338,97 @@
                         <div id="desktop-autostart-slot"></div>
                         <label id="chrome-manual-control" class="checkbox-row" hidden><input type="checkbox" id="f-chrome-manual"><span id="label-chrome-manual">手动修改启动命令</span></label>
                         </div>
-                        <textarea id="f-exec" rows="3" placeholder="例如：amp-desktop 或 /path/to/app"></textarea>
+                        <textarea id="f-exec" rows="3" spellcheck="false" aria-describedby="label-exec-help err-f-exec" placeholder="amp-desktop 或 https://example.com"></textarea>
                     </div>
                     <div class="field-hint field-error" id="err-f-exec"></div>
                 </div>
-                <div id="chrome-settings" hidden>
-                <div class="field-hint" id="chrome-manual-hint" hidden>手动模式下，以下配置不参与启动。</div>
-                <fieldset id="chrome-config" style="border:0;padding:0;margin:0;min-width:0">
-                <div class="form-line">
-                    <label class="form-label" id="label-chrome-profile" for="f-chrome-profile">用户数据目录</label>
-                    <input type="text" id="f-chrome-profile" placeholder="留空自动配置">
-                    <div class="field-hint" id="chrome-profile-effective"></div>
-                    <div class="field-hint field-error" id="err-f-chrome-profile"></div>
-                </div>
-                <div class="form-line">
-                    <label class="form-label" id="label-chrome-crash" for="f-chrome-crash">崩溃日志目录</label>
-                    <input type="text" id="f-chrome-crash" placeholder="留空自动配置">
-                    <div class="field-hint" id="chrome-crash-effective"></div>
-                    <div class="field-hint field-error" id="err-f-chrome-crash"></div>
-                </div>
-                <div class="form-line">
-                    <label class="form-label" id="label-chrome-port" for="f-chrome-port">远程调试端口</label>
-                    <input type="text" inputmode="numeric" id="f-chrome-port" placeholder="留空关闭远程调试">
-                    <div class="field-hint field-error" id="err-f-chrome-port"></div>
-                </div>
-                <div class="form-line" id="proxy-url-line">
-                    <label class="form-label info-label">
-                        <span id="label-proxy-url">代理地址</span>
-                        <span class="info-tip">
-                            <span class="info-icon" tabindex="0" role="img" aria-label="说明">?</span>
-                            <span class="default-text" id="label-proxy-url-help">内置浏览器使用的代理地址，例如 socks5://127.0.0.1:1080。留空表示不使用代理；修改后需重启浏览器生效。</span>
-                        </span>
-                    </label>
-                    <input type="text" id="f-proxy-url" placeholder="例如：socks5://127.0.0.1:1080">
-                    <div class="field-hint field-error" id="err-f-proxy-url"></div>
-                </div>
-                </fieldset>
-                <div class="field-hint field-error" id="chrome-preview-error" role="status" aria-live="polite"></div>
-                </div>
+                <div class="field-hint" id="web-engine-warning" role="status" hidden></div>
+                <details id="chrome-settings" hidden>
+                    <summary id="web-settings-label">浏览器设置</summary>
+                    <div class="form-line" id="web-engine-line" hidden>
+                        <label class="form-label" id="label-web-engine" for="f-web-engine">网页引擎</label>
+                        <select id="f-web-engine" aria-describedby="web-engine-help">
+                            <option value="webkitgtk">WebKitGTK</option>
+                            <option value="chrome">Chrome</option>
+                        </select>
+                        <div class="field-hint" id="web-engine-help"></div>
+                    </div>
+                    <div class="field-hint" id="chrome-manual-hint" hidden>手动模式下，以下配置不参与启动。</div>
+                    <fieldset id="chrome-config" style="border:0;padding:0;margin:0;min-width:0">
+                        <div id="webkit-settings" hidden>
+                            <div class="form-line">
+                                <label class="form-label" for="f-web-agent">User-Agent</label>
+                                <input type="text" id="f-web-agent" maxlength="512" autocomplete="off" spellcheck="false">
+                                <div class="field-hint field-error" id="err-f-web-agent"></div>
+                            </div>
+                            <div class="form-line">
+                                <label class="form-label" for="f-web-icon" data-web-label="icon"></label>
+                                <div class="web-icon-row">
+                                    <img id="web-icon-preview" width="32" height="32" alt="" hidden>
+                                    <label class="web-icon-picker"><span data-web-label="choose"></span>
+                                        <input type="file" id="f-web-icon" accept="image/png">
+                                    </label>
+                                    <button type="button" id="web-icon-remove" class="btn-link btn-link-danger" data-web-label="remove" hidden></button>
+                                </div>
+                                <div class="field-hint" data-web-label="iconHint"></div>
+                                <div class="field-hint field-error" id="err-f-web-icon" role="alert"></div>
+                            </div>
+                            <label class="checkbox-row"><input type="checkbox" id="f-web-limit"><span data-web-label="limit"></span></label>
+                            <div class="form-line" id="web-origins-line" hidden>
+                                <label class="form-label" for="f-web-origins" data-web-label="origins"></label>
+                                <textarea id="f-web-origins" rows="2" placeholder="https://login.example.org" spellcheck="false"></textarea>
+                                <div class="field-hint" data-web-label="originsHint"></div>
+                                <div class="field-hint field-error" id="err-f-web-origins"></div>
+                            </div>
+                            <label class="checkbox-row"><input type="checkbox" id="f-web-block"><span data-web-label="block"></span></label>
+                            <details class="web-custom">
+                                <summary data-web-label="customize"></summary>
+                                <p class="field-hint" data-web-label="codeHint"></p>
+                                <div class="form-line">
+                                    <label class="form-label" for="f-web-css">CSS</label>
+                                    <textarea id="f-web-css" maxlength="65536" rows="3" spellcheck="false" autocomplete="off"></textarea>
+                                    <div class="field-hint field-error" id="err-f-web-css"></div>
+                                </div>
+                                <div class="form-line">
+                                    <label class="form-label" for="f-web-js">JavaScript</label>
+                                    <textarea id="f-web-js" maxlength="65536" rows="3" spellcheck="false" autocomplete="off"></textarea>
+                                    <div class="field-hint field-error" id="err-f-web-js"></div>
+                                </div>
+                            </details>
+                        </div>
+                        <div id="chrome-only">
+                            <div class="form-line">
+                                <label class="form-label" id="label-chrome-profile" for="f-chrome-profile">用户数据目录</label>
+                                <input type="text" id="f-chrome-profile" placeholder="留空自动配置">
+                                <div class="field-hint" id="chrome-profile-effective"></div>
+                                <div class="field-hint field-error" id="err-f-chrome-profile"></div>
+                            </div>
+                            <div class="form-line">
+                                <label class="form-label" id="label-chrome-crash" for="f-chrome-crash">崩溃日志目录</label>
+                                <input type="text" id="f-chrome-crash" placeholder="留空自动配置">
+                                <div class="field-hint" id="chrome-crash-effective"></div>
+                                <div class="field-hint field-error" id="err-f-chrome-crash"></div>
+                            </div>
+                            <div class="form-line">
+                                <label class="form-label" id="label-chrome-port" for="f-chrome-port">远程调试端口</label>
+                                <input type="text" inputmode="numeric" id="f-chrome-port" placeholder="留空关闭远程调试">
+                                <div class="field-hint field-error" id="err-f-chrome-port"></div>
+                            </div>
+                        </div>
+                        <div class="form-line" id="proxy-url-line">
+                            <label class="form-label info-label">
+                                <span id="label-proxy-url">代理地址</span>
+                                <span class="info-tip">
+                                    <span class="info-icon" tabindex="0" role="img" aria-label="说明">?</span>
+                                    <span class="default-text" id="label-proxy-url-help">此应用使用的代理地址，例如 socks5://127.0.0.1:1080。留空沿用默认设置，修改后需重启应用。</span>
+                                </span>
+                            </label>
+                            <input type="text" id="f-proxy-url" placeholder="例如：socks5://127.0.0.1:1080">
+                            <div class="field-hint field-error" id="err-f-proxy-url"></div>
+                        </div>
+                    </fieldset>
+                    <div class="field-hint field-error" id="chrome-preview-error" role="status" aria-live="polite"></div>
+                </details>
                 <p class="field-hint" id="help-independent-runtime">桌面应用始终使用独立画面，不同浏览器可以各自停留在不同应用。已在主桌面运行的应用需重启一次。</p>
                 <details id="desktop-launch-advanced" class="launch-advanced">
                     <summary id="desktop-launch-advanced-label">高级启动设置</summary>

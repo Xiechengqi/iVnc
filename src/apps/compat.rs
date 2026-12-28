@@ -384,6 +384,9 @@ pub struct Plan {
     pub generation: String,
     #[serde(default)]
     pub window_seen: bool,
+    /// An internal web view is launched directly, never interpreted by a shell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    webkit_url: Option<String>,
     pub original_command: String,
     pub effective_command: String,
     pub options: LaunchOptions,
@@ -491,6 +494,7 @@ pub fn plan(
     let mut plan = Plan {
         generation: uuid::Uuid::new_v4().to_string(),
         window_seen: false,
+        webkit_url: app.webkit_url().map(str::to_owned),
         original_command: original.clone(),
         effective_command: original,
         options: app.desktop_launch.clone(),
@@ -504,7 +508,7 @@ pub fn plan(
         report_path: None,
         profile_homes: Vec::new(),
     };
-    if app.chrome.is_some() || plan.options.compatibility == Compatibility::Raw {
+    if app.is_browser() || plan.options.compatibility == Compatibility::Raw {
         return Ok(plan);
     }
     let cwd = env
@@ -540,7 +544,11 @@ pub fn plan(
 
 impl Plan {
     pub fn command(&self) -> std::process::Command {
-        if self.profile_homes.is_empty() {
+        if let Some(url) = &self.webkit_url {
+            let mut command = std::process::Command::new("/proc/self/exe");
+            command.arg("--web-app").arg(url);
+            command
+        } else if self.profile_homes.is_empty() {
             let mut command = std::process::Command::new("/bin/sh");
             command.args(["-c", &self.effective_command]);
             command

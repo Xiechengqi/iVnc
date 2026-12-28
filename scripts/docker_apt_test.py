@@ -56,7 +56,7 @@ sys.exit(0)
 ''')
             mock.chmod(0o755)
 
-    def run_stage(self, stage, fail_indexes=False):
+    def run_stage(self, stage, fail_indexes=False, install_chrome=True):
         commands = apt_instructions()
         self.assertEqual(len(commands), 2, "expected builder and runtime APT instructions")
         command = commands[stage].replace("/etc/apt", str(self.apt))
@@ -65,6 +65,7 @@ sys.exit(0)
         return subprocess.run(
             ["/bin/sh", "-c", command], capture_output=True, text=True, timeout=10,
             env=dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}",
+                     INSTALL_CHROME=str(int(install_chrome)), AGENT_BROWSER_VERSION="test",
                      APT_TEST_LOG=str(self.log), APT_TEST_INDEX_FAILURE=str(int(fail_indexes))),
         )
 
@@ -116,6 +117,16 @@ sys.exit(0)
             self.assertIn("Acquire::Retries=5", call)
         self.assertIn("install", calls[1])
         self.assertEqual(calls[2][0], "curl")
+        self.assertIn("dl.google.com", " ".join(calls[2]))
+
+    def test_runtime_can_install_webkit_without_downloading_chrome(self):
+        result = self.run_stage(1, install_chrome=False)
+        self.assertEqual(result.returncode, 41, result.stderr)
+        update, install, download = self.calls()
+        self.assertIn("update", update)
+        self.assertIn("libwebkit2gtk-4.1-0", install)
+        self.assertIn("agent-browser", " ".join(download))
+        self.assertNotIn("google-chrome", str(self.calls()))
 
     def test_legacy_sources_and_third_party_lists_are_preserved(self):
         source = self.apt / "sources.list"

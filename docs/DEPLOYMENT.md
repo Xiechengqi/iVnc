@@ -105,6 +105,16 @@ sudo apt-get install -y \
     gstreamer1.0-x
 ```
 
+#### 网页应用
+
+[网页应用](WEB_APPS.md)默认使用 WebKitGTK 4.1，无需安装 Chrome。直接运行 Linux 二进制时，在 iVnc 服务器上安装以下运行库。默认 Docker 镜像已包含该依赖。
+
+```bash
+sudo apt install libwebkit2gtk-4.1-0
+```
+
+WebKitGTK 使用 Bubblewrap 隔离页面进程。请使用普通用户运行并确认部署环境支持非特权用户命名空间。安装状态只检测库和接口，首次部署还应使用实际网页验证。若提示 `desktop_sandbox_unavailable`，检查该用户及运行环境的 user namespace、AppArmor 和 seccomp 策略。限制创建嵌套命名空间的 Docker 主机可能出现此现象。在无法提供沙箱的环境中，可在支持用户命名空间的宿主机直接运行 iVnc。
+
 #### 音频支持
 
 以下命令适合新建的 PulseAudio 环境。主桌面使用 PipeWire-Pulse 时可保留现有服务。独立应用会另起私有 PulseAudio 进程，若发行版将两者标为冲突，请在独立运行环境中安装所需组件。
@@ -378,7 +388,7 @@ docker run -d --name ivnc --restart unless-stopped \
 代理模式会创建 TUN，因此宿主机必须提供 `/dev/net/tun`，容器也需要脚本中授予的
 `NET_ADMIN`。代理池端口如需从容器外连接，需要按实际端口范围扩展脚本的发布参数。
 
-桌面应用及其远程访问不需要额外的 `--security-opt`、`SYS_ADMIN` 或 `--privileged`。
+iVnc 的独立桌面与远程访问本身无需额外特权。WebKitGTK 还需要在容器内建立网页进程沙箱，部分 Docker 默认策略会阻止它。`INSTALL_CHROME=0` 只影响浏览器安装，不会修改运行时权限。不要为此关闭沙箱、授予 `SYS_ADMIN` 或启用 `--privileged`。
 HTTP(S)、信令和原始 ICE-TCP 共用发布端口，因此纯 HTTP 反向代理不能替代透明 TCP 入口。
 证书与私有 CA 配置见 [远程应用部署](REMOTE_APPS.md#部署与证书)。
 

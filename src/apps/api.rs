@@ -1,5 +1,6 @@
 use super::app::{AppStatus, AppType, ManagedApp};
 use super::datadir;
+use super::desktop::shell_quote;
 use super::desktop_entry;
 use super::error::ApiError;
 use super::native;
@@ -42,15 +43,19 @@ pub struct AppsState {
 }
 
 impl AppsState {
-    fn write_desktop_entry(&self, app: &ManagedApp) -> Result<std::path::PathBuf, String> {
+    fn desktop_entry_base(&self) -> Option<&std::path::Path> {
         #[cfg(test)]
         {
-            desktop_entry::ensure_app_entry_for_test(app, &self.test_entries)
+            Some(&self.test_entries)
         }
         #[cfg(not(test))]
         {
-            desktop_entry::ensure_app_entry(app)
+            None
         }
+    }
+
+    fn write_desktop_entry(&self, app: &ManagedApp) -> Result<std::path::PathBuf, String> {
+        desktop_entry::ensure_app_entry_in(app, self.desktop_entry_base())
     }
 
     pub fn new(proxy_panel: Arc<ProxyPanelManager>) -> Result<Self, String> {
@@ -265,6 +270,7 @@ impl AppsState {
                     name: app.name.clone(),
                     name_revision: app.name_revision,
                     can_rename: app.id != BUILTIN_MIAO_ID,
+                    icon_version: app.web.as_ref().and_then(|c| c.icon_version()),
                     kind,
                     status,
                     preview_supported,
@@ -724,6 +730,7 @@ fn ensure_builtin_miao(store: &AppStore) -> Result<(), String> {
                 env_vars: None,
                 desktop_launch: Default::default(),
                 independent_runtime: false,
+                web: None,
                 chrome: None,
                 proxy_url: None,
                 cli_binary_path: None,
@@ -773,8 +780,8 @@ fn ensure_builtin_chrome(store: &AppStore) -> Result<(), String> {
         Some(mut app) => {
             let was_legacy = app.app_type != AppType::DesktopApp;
             app.app_type = AppType::DesktopApp;
+            app.url = None;
             if was_legacy {
-                app.url = None;
                 app.launch_command = None;
                 app.launch_env_vars = None;
                 app.launch_cwd = None;
@@ -807,6 +814,7 @@ fn ensure_builtin_chrome(store: &AppStore) -> Result<(), String> {
                 env_vars: None,
                 desktop_launch: Default::default(),
                 independent_runtime: true,
+                web: None,
                 chrome: Some(super::chrome::ChromeConfig::builtin()),
                 proxy_url: None,
                 cli_binary_path: None,
@@ -844,18 +852,6 @@ fn remove_builtin_agent_browser_cli(store: &AppStore) -> Result<(), String> {
         Err(err) => return Err(err.to_string()),
     }
     Ok(())
-}
-
-fn shell_quote(value: &str) -> String {
-    if !value.is_empty()
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'-'))
-    {
-        return value.to_string();
-    }
-
-    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 /// Build the built-in Chrome launch command. When `proxy_url` is set it is
@@ -913,6 +909,7 @@ pub fn router(state: Arc<AppsState>) -> Router {
         .route("/api/apps/{id}/restart", post(restart_app))
         .route("/api/apps/{id}/data-size", get(data_size))
         .route("/api/apps/{id}/clear-data", post(clear_data))
+        .route("/api/apps/{id}/icon", get(app_icon))
         .route("/api/apps/{id}/logs", get(get_logs))
         .route("/api/apps/{id}/launch-info", get(get_launch_info))
         .with_state(state)
@@ -965,6 +962,7 @@ fn desktop_draft(state: &AppsState, body: &serde_json::Value) -> Result<ManagedA
             env_vars: None,
             desktop_launch: Default::default(),
             independent_runtime: true,
+            web: None,
             chrome: None,
             proxy_url: None,
             cli_binary_path: None,
@@ -997,13 +995,17 @@ async fn desktop_presets_for_app(
         Ok(app) => app,
         Err(error) => return err_response(StatusCode::BAD_REQUEST, error),
     };
-    let installation =
-        tokio::task::spawn_blocking(move || super::chrome::installation_for_app(&app)).await;
+    let (chrome, webkit) = tokio::join!(
+        tokio::task::spawn_blocking(move || super::chrome::installation_for_app(&app)),
+        tokio::task::spawn_blocking(super::desktop::webkit_status),
+    );
     json_response(
         StatusCode::OK,
         json!({"presets": [
             {"id": "custom", "name": "Custom command"},
-            {"id": "chrome", "name": "Chrome", "installation": installation.ok()},
+            {"id": "chrome", "name": "Chrome", "installation": chrome.ok()},
+            {"id": "web", "name": "Web app", "engine": "webkitgtk",
+                "installation": {"status": webkit.unwrap_or("unknown")}},
         ]}),
     )
 }
@@ -1188,8 +1190,12 @@ fn app_json(
                 .map(|category| category.as_str())
                 .collect::<Vec<_>>());
         }
-        // Chrome app exposes an editable proxy URL; other apps do
-        // not manage the launch command, so the field is only advertised here.
+    }
+    if app.webkit_url().is_some() {
+        obj["can_clear_data"] = json!(true);
+        obj["icon_version"] = json!(app.web.as_ref().and_then(|c| c.icon_version()));
+    }
+    if app.is_browser() {
         obj["proxy_url"] = json!(app.proxy_url);
         obj["proxy_configurable"] = json!(true);
     }
@@ -1273,11 +1279,15 @@ fn app_json(
             obj["env_vars"] = json!(app.env_vars);
             obj["desktop_launch"] = json!(app.desktop_launch);
             obj["independent_runtime"] = json!(app.independent_runtime);
-            obj["desktop_preset"] = json!(if app.chrome.is_some() {
-                "chrome"
-            } else {
-                "custom"
-            });
+            obj["desktop_preset"] = json!(app.desktop_preset());
+            if app.url.is_some() {
+                obj["web_engine"] = json!(if app.chrome.is_some() {
+                    "chrome"
+                } else {
+                    "webkitgtk"
+                });
+            }
+            obj["url"] = json!(app.url);
             obj["chrome_config"] = json!(app.chrome);
             if super::chrome::generated(app) {
                 obj["chrome_effective"] = json!(super::chrome::resolve(app).ok());
@@ -1420,9 +1430,9 @@ async fn rename_app(
     match state.store.rename(&id, &body.name, body.base_revision) {
         Ok(app) => {
             if let Ok(current) = state.store.get(&id) {
-                if current.chrome.is_some() {
+                if current.is_browser() {
                     if let Err(error) = state.write_desktop_entry(&current) {
-                        log::warn!("Could not refresh renamed Chrome desktop entry: {error}");
+                        log::warn!("Could not refresh renamed browser desktop entry: {error}");
                     }
                 }
             }
@@ -1529,13 +1539,11 @@ async fn add_app(
         launch_env_vars,
         launch_cwd,
         launch_wait_timeout_secs,
-        exec_command,
         env_vars,
         cli_binary_path,
         cli_env_vars,
-        proxy_url,
     ) = match app_type {
-        AppType::RemoteApp => (None, None, None, None, None, None, None, None, None, None),
+        AppType::RemoteApp => (None, None, None, None, None, None, None, None),
         AppType::BackgroundApp => {
             let url = parse_optional_string(body.get("url"));
             let launch_command = match body
@@ -1574,38 +1582,20 @@ async fn add_app(
                 None,
                 None,
                 None,
-                None,
-                None,
             )
         }
-        AppType::DesktopApp => {
-            let exec_command = match body.get("exec_command").and_then(|v| v.as_str()) {
-                Some(e) if !e.trim().is_empty() => Some(e.trim().to_string()),
-                _ if body["desktop_preset"] == "chrome" => None,
-                _ => {
-                    return err_response(
-                        StatusCode::BAD_REQUEST,
-                        ApiError::new(
-                            "exec_command_required",
-                            "missing exec_command for desktop app",
-                        ),
-                    );
-                }
-            };
-            let env_vars = parse_env_vars(body.get("env_vars"));
-            (
-                None,
-                None,
-                None,
-                None,
-                None,
-                exec_command,
-                env_vars,
-                None,
-                None,
-                parse_optional_string(body.get("proxy_url")),
-            )
-        }
+        // apply_input resolves the command, URL and proxy together for both
+        // creation and updates, including URLs pasted into a custom command.
+        AppType::DesktopApp => (
+            None,
+            None,
+            None,
+            None,
+            None,
+            parse_env_vars(body.get("env_vars")),
+            None,
+            None,
+        ),
         AppType::CliApp => {
             let cli_binary_path = match body.get("cli_binary_path").and_then(|v| v.as_str()) {
                 Some(path) if !path.trim().is_empty() => Some(path.trim().to_string()),
@@ -1624,10 +1614,8 @@ async fn add_app(
                 None,
                 None,
                 None,
-                None,
                 cli_binary_path,
                 cli_env_vars,
-                None,
             )
         }
     };
@@ -1665,12 +1653,13 @@ async fn add_app(
         launch_env_vars,
         launch_cwd,
         launch_wait_timeout_secs,
-        exec_command,
+        exec_command: None,
         env_vars,
         desktop_launch,
         independent_runtime,
+        web: None,
         chrome: None,
-        proxy_url,
+        proxy_url: None,
         cli_binary_path,
         cli_env_vars,
         created_at: chrono_now(),
@@ -1679,7 +1668,7 @@ async fn add_app(
     };
 
     if app_type == AppType::DesktopApp {
-        if let Err(error) = super::chrome::apply_input(&mut app, &body) {
+        if let Err(error) = super::desktop::apply_input(&mut app, &body) {
             return err_response(StatusCode::BAD_REQUEST, error);
         }
     }
@@ -1720,16 +1709,37 @@ async fn add_app(
     )
 }
 
+async fn app_icon(State(state): State<Arc<AppsState>>, Path(id): Path<String>) -> Response {
+    let Some(icon) = state
+        .store
+        .get(&id)
+        .ok()
+        .and_then(|app| app.web?.icon_bytes())
+    else {
+        return Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .body(Body::empty())
+            .unwrap();
+    };
+    Response::builder()
+        .header(header::CONTENT_TYPE, "image/png")
+        .header(header::CACHE_CONTROL, "private, no-cache")
+        .header("X-Content-Type-Options", "nosniff")
+        .body(Body::from(icon))
+        .unwrap()
+}
+
 async fn get_app(State(state): State<Arc<AppsState>>, Path(id): Path<String>) -> Response {
     match state.store.get(&id) {
         Ok(app) => {
             let st = state.app_status(&app);
             let pid = state.app_pid(&app);
             let size = datadir::durable_size(&app);
-            json_response(
-                StatusCode::OK,
-                app_json(&state, &app, &format!("{:?}", st).to_lowercase(), pid, size),
-            )
+            let mut detail = app_json(&state, &app, &format!("{:?}", st).to_lowercase(), pid, size);
+            if app.webkit_url().is_some() {
+                detail["web_config"] = json!(app.web);
+            }
+            json_response(StatusCode::OK, detail)
         }
         Err(e) => err_response(StatusCode::NOT_FOUND, e),
     }
@@ -1756,6 +1766,7 @@ async fn update_app(
         );
     }
 
+    let previous_desktop = (app.app_type == AppType::DesktopApp).then(|| app.clone());
     let rename = if app.app_type == AppType::RemoteApp && body.get("name").is_some() {
         let Some(name) = body["name"].as_str() else {
             return name_error(ApiError::new("app_name_invalid", "Expected a string name"));
@@ -1861,7 +1872,7 @@ async fn update_app(
                 Ok(None) => {}
                 Err(error) => return err_response(StatusCode::BAD_REQUEST, error),
             }
-            if let Err(error) = super::chrome::apply_input(&mut app, &body) {
+            if let Err(error) = super::desktop::apply_input(&mut app, &body) {
                 return err_response(StatusCode::BAD_REQUEST, error);
             }
         }
@@ -1885,17 +1896,38 @@ async fn update_app(
         app.autostart = app.app_type != AppType::CliApp && autostart;
     }
 
-    if let Err(e) = state.store.update_with_name(
+    let mut writing_entry = false;
+    if let Err(e) = state.store.update_with_entry(
         &app,
         rename
             .as_ref()
             .map(|(name, revision)| (name.as_str(), *revision)),
+        || {
+            if previous_desktop.is_some() {
+                writing_entry = true;
+                state.write_desktop_entry(&app)?;
+            }
+            Ok(())
+        },
     ) {
+        // The script and its settings are separate atomic writes. Restore any
+        // that already succeeded, including when the final SQL commit failed.
+        if let Some(previous) = previous_desktop.filter(|_| writing_entry) {
+            if let Err(error) = state.write_desktop_entry(&previous) {
+                log::warn!("Could not restore desktop entry for {id}: {error}");
+            } else if let Err(error) =
+                desktop_entry::retire_switched_entry(&app, &previous, state.desktop_entry_base())
+            {
+                log::warn!("Could not remove failed desktop entry for {id}: {error}");
+            }
+        }
         return name_error(e);
     }
-    if app.app_type == AppType::DesktopApp {
-        if let Err(error) = state.write_desktop_entry(&app) {
-            return err_response(StatusCode::INTERNAL_SERVER_ERROR, error);
+    if let Some(previous) = previous_desktop {
+        if let Err(error) =
+            desktop_entry::retire_switched_entry(&previous, &app, state.desktop_entry_base())
+        {
+            log::warn!("Could not retire the previous desktop entry for {id}: {error}");
         }
     }
     // Tabs show the name.
@@ -1939,7 +1971,7 @@ async fn delete_app(State(state): State<Arc<AppsState>>, Path(id): Path<String>)
             if root.exists() {
                 std::fs::remove_dir_all(root).map_err(|e| e.to_string())?;
             }
-            if app.chrome.is_some() {
+            if app.is_browser() {
                 let _ = std::fs::remove_file(
                     crate::paths::applications_dir().join(format!("ivnc-{}.desktop", app.id)),
                 );
@@ -2624,6 +2656,146 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn web_settings_are_rolled_back_when_the_launcher_cannot_be_written() {
+        let state = state(None, None);
+        let id = uuid::Uuid::new_v4().to_string();
+        let draft = json!({
+            "creation_id":id, "name":"Inbox", "app_type":"desktop",
+            "url":"https://example.org", "web_config":{"user_agent":"old"}
+        });
+        assert_eq!(
+            add_app(State(state.clone()), axum::Json(draft))
+                .await
+                .status(),
+            StatusCode::CREATED
+        );
+        let root = state.test_entries.join(&id);
+        let settings = root.join("web-settings.json");
+        let old = std::fs::read(&settings).unwrap();
+        // Fail between the settings write and the script rename, even as root.
+        let script = root.join("launch-web.sh");
+        std::fs::remove_file(&script).unwrap();
+        std::fs::create_dir(&script).unwrap();
+        let edit = json!({"web_config":{"user_agent":"new"}});
+        let response = update_app(State(state.clone()), Path(id.clone()), axum::Json(edit)).await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            state
+                .store
+                .get(&id)
+                .unwrap()
+                .web
+                .unwrap()
+                .user_agent
+                .as_deref(),
+            Some("old")
+        );
+        assert_eq!(std::fs::read(&settings).unwrap(), old);
+    }
+
+    #[tokio::test]
+    async fn web_desktop_preset_defaults_to_webkit_and_keeps_engine_across_edits() {
+        let state = state(None, None);
+        let id = uuid::Uuid::new_v4().to_string();
+        let url = "https://example.org/inbox?x=1&y=2#messages";
+        let draft = json!({
+            "creation_id":id, "name":"Inbox", "app_type":"desktop", "desktop_preset":"web",
+            "url":url, "exec_command":"ignore-me", "proxy_url":"socks5://localhost:1080"
+        });
+        let response = add_app(State(state.clone()), axum::Json(draft)).await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let app = state.store.get(&id).unwrap();
+        let details = app_json(&state, &app, "stopped", None, 0);
+        assert_eq!(details["app_type"], "desktop");
+        assert_eq!(details["desktop_preset"], "web");
+        assert_eq!(details["url"], url);
+        assert_eq!(details["can_clear_data"], true);
+        assert_eq!(details["independent_runtime"], true);
+        let command = app.exec_command.as_deref().unwrap();
+        assert_eq!(details["web_engine"], "webkitgtk");
+        assert!(details["chrome_config"].is_null() && details["clear_categories"].is_null());
+        assert_eq!(details["proxy_url"], "socks5://localhost:1080");
+        assert!(command.contains(&format!("--web-app '{url}'")));
+        assert!(!command.contains("google-chrome") && !command.contains("ignore-me"));
+        let script = state.test_entries.join(&id).join("launch-web.sh");
+        let content = std::fs::read_to_string(&script).unwrap();
+        assert!(
+            content.contains(command)
+                && content.contains("IVNC_WEB_PROXY='socks5://localhost:1080'")
+        );
+
+        let update = |body| update_app(State(state.clone()), Path(id.clone()), axum::Json(body));
+        for invalid in [
+            json!({"url":null}),
+            json!({"url":"file:///tmp/example"}),
+            json!({"web_engine":"unknown"}),
+            json!({"proxy_url":"invalid"}),
+            json!({"chrome_config":{"mode":"manual"}, "exec_command":"ignore-me"}),
+            json!({"desktop_preset":"custom"}),
+        ] {
+            assert_eq!(update(invalid).await.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(state.store.get(&id).unwrap().exec_command, app.exec_command);
+        }
+        assert_eq!(
+            update(json!({"autostart":true})).await.status(),
+            StatusCode::OK
+        );
+        assert_eq!(state.store.get(&id).unwrap().url, app.url);
+        let next = "http://[::1]:8080/new";
+        assert_eq!(update(json!({"url":next})).await.status(), StatusCode::OK);
+        let edited = state.store.get(&id).unwrap();
+        let changed = app_json(&state, &edited, "stopped", None, 0);
+        assert_eq!(changed["url"], next);
+        assert_eq!(changed["web_engine"], "webkitgtk");
+        assert!(std::fs::read_to_string(&script).unwrap().contains(next));
+        let chrome_script = state.test_entries.join(&id).join("launch-chrome.sh");
+        assert_eq!(
+            update(json!({"web_engine":"chrome"})).await.status(),
+            StatusCode::OK
+        );
+        assert!(!script.exists() && chrome_script.exists());
+        assert_eq!(update(json!({"url": url})).await.status(), StatusCode::OK);
+        let chrome_web = state.store.get(&id).unwrap();
+        assert_eq!(chrome_web.desktop_preset(), "web");
+        assert!(chrome_web
+            .exec_command
+            .unwrap()
+            .contains(&format!("--app='{url}'")));
+        assert_eq!(
+            update(json!({"desktop_preset":"chrome"})).await.status(),
+            StatusCode::OK
+        );
+        let browser = state.store.get(&id).unwrap();
+        assert!(browser.url.is_none());
+        assert!(!browser.exec_command.unwrap().contains("--app="));
+        assert_eq!(
+            update(json!({"desktop_preset":"custom","exec_command":"example-app"}))
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert!(state.store.get(&id).unwrap().chrome.is_none());
+        let shortcut = state.test_entries.join(format!("ivnc-{id}.desktop"));
+        let custom = state.test_entries.join(format!("{id}.desktop"));
+        assert!(!chrome_script.exists() && !shortcut.exists() && custom.exists());
+        assert_eq!(
+            update(json!({"exec_command":url})).await.status(),
+            StatusCode::OK
+        );
+        assert_eq!(state.store.get(&id).unwrap().url.as_deref(), Some(url));
+        assert!(script.exists() && shortcut.exists() && !custom.exists());
+        std::fs::write(&shortcut, "modified").unwrap();
+        assert_eq!(
+            update(json!({"desktop_preset":"custom","exec_command":"example-app"}))
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(std::fs::read_to_string(shortcut).unwrap(), "modified");
+        assert!(script.exists());
+    }
+
+    #[tokio::test]
     async fn chrome_preview_is_side_effect_free_and_generated_input_is_not_executed() {
         let state = state(None, None);
         let id = uuid::Uuid::new_v4().to_string();
@@ -2981,6 +3153,7 @@ mod tests {
                 name: "Remote".into(),
                 name_revision: 0,
                 can_rename: true,
+                icon_version: None,
                 kind: "remote",
                 status: "connecting",
                 preview_supported: false,
