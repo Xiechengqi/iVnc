@@ -204,7 +204,7 @@ pub async fn config_put(
     let result = blocking(move || {
         let settings = state.agent_store()?.save(&patch)?;
         if let Ok(service) = state.agent_service() {
-            service.settings_changed(settings.settings.configured());
+            service.settings_changed(&settings);
         }
         Ok(settings)
     })

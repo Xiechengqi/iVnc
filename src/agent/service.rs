@@ -1,6 +1,6 @@
 use super::{
     conversation::{context as conversation_context, Conversation},
-    engine::Engine,
+    engine::{Engine, EngineConfig, LatencyHistory},
     port::{AgentError, AgentEvents, AgentPort},
     run::{spawn_machine, CursorUpdate, TaskHandle},
     store::AgentStore,
@@ -549,6 +549,7 @@ struct ServiceState {
 
 struct ServiceInner {
     store: Arc<AgentStore>,
+    latency: Mutex<Option<(EngineConfig, LatencyHistory)>>,
     targets: Targets,
     state: Mutex<ServiceState>,
     history_change: Mutex<()>,
@@ -611,6 +612,7 @@ impl AgentService {
         Self {
             inner: Arc::new(ServiceInner {
                 store,
+                latency: Mutex::default(),
                 targets: Targets { apps, connector },
                 state: Mutex::new(ServiceState { task }),
                 history_change: Mutex::new(()),
@@ -648,8 +650,17 @@ impl AgentService {
         }
     }
 
-    pub fn settings_changed(&self, configured: bool) {
-        self.inner.configured.send_replace(configured);
+    pub fn settings_changed(&self, stored: &super::store::StoredSettings) {
+        let mut latency = self.inner.latency.lock().unwrap();
+        if latency
+            .as_ref()
+            .is_some_and(|(config, _)| *config != stored.engine_config())
+        {
+            *latency = None;
+        }
+        self.inner
+            .configured
+            .send_replace(stored.settings.configured());
     }
 
     pub(super) fn picture(&self) -> Option<super::task::TaskPicture> {
@@ -666,13 +677,20 @@ impl AgentService {
             ));
         }
         let task_settings = stored.settings.task_settings();
-        let engine = Engine::new(stored.engine_config()).map_err(|error| {
+        let config = stored.engine_config();
+        let mut engine = Engine::new(config.clone()).map_err(|error| {
             ApiError::new(
                 "agent_engine_invalid",
                 "The agent model configuration cannot be used",
             )
             .param("detail", error.message)
         })?;
+        // Keep the samples across tasks, but not the HTTP client or request fallbacks.
+        let mut latency = self.inner.latency.lock().unwrap();
+        match latency.as_ref() {
+            Some((previous, history)) if *previous == config => engine.history = history.clone(),
+            _ => *latency = Some((config, engine.history.clone())),
+        }
         Ok((task_settings, engine))
     }
 
@@ -1467,6 +1485,65 @@ mod tests {
             }
         })
         .await
+    }
+
+    #[tokio::test]
+    async fn backup_history_follows_the_model_across_tasks() {
+        use tokio::sync::oneshot;
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let store = configured_store(&format!("http://{}", listener.local_addr().unwrap()));
+        let (tx, mut requests) = mpsc::unbounded_channel();
+        let router = axum::Router::new().route(
+            "/chat/completions",
+            axum::routing::post(move || async move {
+                let (release, wait) = oneshot::channel();
+                tx.send(release).unwrap();
+                let _ = wait.await;
+                Json(json!({"choices":[{"message":{"content":"done \"OK\"\n"}}]}))
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let factory = Arc::new(PortFactory::new(ScriptControls::default()));
+        let service = service_with_connector(store.clone(), None, factory_connector(&factory));
+        let start = || {
+            service
+                .start("task".into(), Some(&json!({"desktop":true})), None)
+                .unwrap()
+        };
+        for _ in 0..2 {
+            start();
+            soon(requests.recv()).await.unwrap().send(()).unwrap();
+            wait_task(&service, |v| v.state == TaskState::Done).await;
+        }
+
+        start();
+        let primary = soon(requests.recv()).await.unwrap();
+        // Keep real time for task startup and socket I/O. Only skip the stall.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(8)).await;
+        tokio::time::resume();
+        soon(requests.recv()).await.unwrap().send(()).unwrap();
+        wait_task(&service, |v| v.state == TaskState::Done).await;
+        drop(primary);
+
+        let changed = store
+            .save(&parse_patch(&json!({"effort":"high"})).unwrap())
+            .unwrap();
+        service.settings_changed(&changed);
+        start();
+        let primary = soon(requests.recv()).await.unwrap();
+        tokio::time::pause();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(12), requests.recv())
+                .await
+                .is_err()
+        );
+        tokio::time::resume();
+        primary.send(()).unwrap();
+        wait_task(&service, |v| v.state == TaskState::Done).await;
+        server.abort();
     }
 
     #[tokio::test]

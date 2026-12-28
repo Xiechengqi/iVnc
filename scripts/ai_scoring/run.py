@@ -68,7 +68,7 @@ def service_failure(view, statuses=()):
     """Retry only known transport failures, blocks and transient HTTP errors."""
     if view.get('state') != 'paused' or view.get('reason') != 'error':
         return False
-    # The engine can recover within a turn. Only the last attempt can explain
+    # The engine can recover within a turn. Only the final selected attempt can explain
     # the pause, and its HTTP error body may contain arbitrary service text.
     try:
         status = int(statuses[-1]) if statuses else None
@@ -443,7 +443,7 @@ class ChildRuntime:
         hit = task_mod.clicks(task, events, task_mod.SHOW[task][1] if category == 'show' else None)
         expected = True if self.model is None else c.get('variant') == 'solution'
         last = self.evidence.count()
-        statuses = [self.evidence.read(last, 'status')] if last > start else []
+        statuses = [self.evidence.final_status(last)] if last > start else []
         explained = task in ('imagetab', 'figure') and task_mod.picture_pause(view)
         outcome = trial_outcome(view, statuses, all(tests.values()), capped, explained)
         verdict = outcome == 'success'

@@ -103,8 +103,18 @@ class Evidence:
         p = self.spool / f'{n}.{suffix}'
         return p.read_text(errors='replace') if p.is_file() else default
 
+    def final_status(self, last):
+        # A backup is numbered last even when the original supplied the reply
+        # or the error that reached the retry policy.
+        primary = json.loads(self.read(last, 'meta')).get('backup_of')
+        if primary and self.read(primary, 'selected'):
+            return self.read(primary, 'status')
+        return self.read(last, 'status')
+
     def capture(self, dest, label, index):
         record = json.loads(self.read(index, 'meta'))
+        if self.read(index, 'selected'):
+            record['selected'] = True
         body = json.loads(self.read(index, 'body'))
         saved = pictures(body, dest, label)
         wire = self.spool / f'{index}.wire'
@@ -135,6 +145,15 @@ class Evidence:
         self.write(dest / 'messages.json', messages)
         count = self.count() - start
         if self.model:
+            # The mock may have written into the losing socket just before
+            # cancellation. Only the selected reply reaches the text trace.
+            discarded = set()
+            for n in range(start + 1, start + count + 1):
+                primary = json.loads(self.read(n, 'meta')).get('backup_of')
+                if primary and self.read(primary, 'selected'):
+                    discarded.add(n)
+                elif primary and self.read(n, 'selected'):
+                    discarded.add(primary)
             # A limit stop may cancel the last request before the listener
             # receives it or while the reply is still in flight.
             missing = count - len(self.model.records)
@@ -155,7 +174,10 @@ class Evidence:
                             (dest / f).read_bytes() != (self.model.folder / f).read_bytes() for f in images)):
                     raise RuntimeError('scripted evidence mismatch')
                 text = ''.join(p['text'] for p in observed['pieces'])
-                if observed['pieces'] and record['text'].rstrip('\n') != text.rstrip('\n'):
+                if n in discarded:
+                    if record['text'] or record['usage'] is not None:
+                        raise RuntimeError('discarded request produced text or usage')
+                elif observed['pieces'] and record['text'].rstrip('\n') != text.rstrip('\n'):
                     raise RuntimeError('scripted reply mismatch')
                 self.checked += 1
             if tasks:

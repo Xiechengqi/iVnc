@@ -1143,6 +1143,35 @@ class TaskDefinitionTests(unittest.TestCase):
         self.assertIsNone(pair.follow_up('cold', {'app':'locker'}))
         pair.e.api.assert_called_once_with('/api/apps/locker/stop', 'POST', timeout=22)
 
+    def test_backup_counts_as_a_request_but_only_selected_attempt_determines_status(self):
+        with tempfile.TemporaryDirectory() as directory:
+            spool = Path(directory)
+            env = mock.Mock(password='secret', endpoint={'password':'other'}, spool=spool)
+            model = mock.Mock(records=[dict(auth_ok=True, pictures=[], pieces=[dict(text=t)])
+                                       for t in ('answer', 'late')])
+            evidence = run.Evidence(env, 'key', model, spool)
+            for n, status in enumerate(['200', '429'], 1):
+                meta = dict(task=15, turn=1, attempt=n)
+                if n == 2:
+                    meta['backup_of'] = 1
+                (spool / f'{n}.meta').write_text(json.dumps(meta))
+                (spool / f'{n}.body').write_text('{}')
+                (spool / f'{n}.status').write_text(status)
+            (spool / '1.selected').write_text('1')
+            (spool / '1.text').write_text('answer')
+            self.assertEqual(evidence.count(), 2)
+            self.assertEqual(evidence.final_status(2), '200')
+            dest = spool / 'trial'
+            rounds = evidence.archive(dest, 0, [], [15])
+            self.assertEqual([r['attempts'] for r in rounds], [[1, 2]])
+            self.assertTrue(json.loads((dest / 'r0001.json').read_text())['selected'])
+            self.assertEqual(json.loads((dest / 'r0002.json').read_text())['backup_of'], 1)
+            (spool / '1.selected').rename(spool / '2.selected')
+            self.assertEqual(evidence.final_status(2), '429')
+            (spool / '3.meta').write_text('{"task":15,"turn":1}')
+            (spool / '3.status').write_text('503')
+            self.assertEqual(evidence.final_status(3), '503')
+
     def test_evidence_keeps_distinct_turns_for_retries_and_a_blank_follow_up(self):
         with tempfile.TemporaryDirectory() as directory:
             spool = Path(directory)

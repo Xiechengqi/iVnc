@@ -1,6 +1,4 @@
-use super::{
-    error_from_value, protocol, EngineError, Output, Part, Role, StreamStep, TurnRequest, Usage,
-};
+use super::{error_from_value, protocol, EngineError, Part, Role, StreamStep, TurnRequest, Usage};
 use base64::Engine as _;
 use serde_json::{json, Value};
 
@@ -51,6 +49,7 @@ fn message_json(message: &super::Message) -> Value {
 pub(crate) struct ResponsesStream {
     usage: Usage,
     item_truncated: bool,
+    has_text: bool,
     terminal: Option<bool>,
 }
 
@@ -59,28 +58,32 @@ impl Default for ResponsesStream {
         Self {
             usage: Usage::default(),
             item_truncated: false,
+            has_text: false,
             terminal: None,
         }
     }
 }
 
 impl ResponsesStream {
-    pub(crate) fn event(
-        &mut self,
-        data: &str,
-        output: &mut Output,
-    ) -> Result<StreamStep, EngineError> {
+    pub(crate) fn event(&mut self, data: &str) -> Result<StreamStep, EngineError> {
         let value: Value = serde_json::from_str(data)
             .map_err(|_| protocol("malformed JSON in responses stream".to_string()))?;
         if value.get("error").is_some_and(|error| !error.is_null()) {
             return Err(error_from_value(&value, None));
         }
         let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
+        let mut step = StreamStep::default();
         match kind {
             "response.output_text.delta" => {
                 if let Some(text) = value.get("delta").and_then(Value::as_str) {
-                    output.text(text)?;
+                    self.has_text |= !text.is_empty();
+                    step.text = text.to_owned();
                 }
+            }
+            "response.reasoning_text.delta"
+            | "response.reasoning_summary_text.delta"
+            | "response.reasoning.delta" => {
+                step.reasoning = value["delta"].as_str().is_some_and(|s| !s.is_empty());
             }
             "response.output_item.done" => {
                 let item = value.get("item").unwrap_or(&value);
@@ -89,7 +92,7 @@ impl ResponsesStream {
                         Some("incomplete") => self.item_truncated = true,
                         // Another message may follow, but this one ends its last
                         // line, which can run without waiting for the usage.
-                        Some("completed") => output.text("\n")?,
+                        Some("completed") if self.has_text => step.text.push('\n'),
                         _ => {}
                     }
                 }
@@ -101,17 +104,14 @@ impl ResponsesStream {
                 }
                 let truncated = kind == "response.incomplete" || self.item_truncated;
                 self.terminal = Some(truncated);
-                return Ok(StreamStep::Complete {
-                    truncated,
-                    usage: self.usage.clone(),
-                });
+                return Ok(StreamStep::complete(truncated, self.usage.clone()));
             }
             "response.failed" | "error" => {
                 return Err(error_from_value(&value, None));
             }
             _ => {}
         }
-        Ok(StreamStep::Continue)
+        Ok(step)
     }
 
     pub(crate) fn terminal(&self) -> Option<(bool, Usage)> {
@@ -120,7 +120,7 @@ impl ResponsesStream {
     }
 }
 
-pub(crate) fn plain(value: &Value, output: &mut Output) -> Result<(), EngineError> {
+pub(crate) fn plain(value: &Value) -> Result<StreamStep, EngineError> {
     if value.get("error").is_some_and(|error| !error.is_null()) {
         return Err(error_from_value(value, None));
     }
@@ -159,9 +159,6 @@ pub(crate) fn plain(value: &Value, output: &mut Output) -> Result<(), EngineErro
     if text.is_empty() && value.get("output").is_none() && value.get("output_text").is_none() {
         return Err(protocol("responses reply has no output".to_string()));
     }
-    if !text.is_empty() {
-        output.text(&text)?;
-    }
     let truncated = value
         .get("status")
         .and_then(Value::as_str)
@@ -169,8 +166,10 @@ pub(crate) fn plain(value: &Value, output: &mut Output) -> Result<(), EngineErro
         || value
             .get("incomplete_details")
             .is_some_and(|details| !details.is_null());
-    output.succeed(truncated, usage);
-    Ok(())
+    Ok(StreamStep {
+        text,
+        ..StreamStep::complete(truncated, usage)
+    })
 }
 
 fn responses_usage(value: &Value) -> Usage {
