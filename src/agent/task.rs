@@ -1035,6 +1035,7 @@ const INEFFECTIVE_LIMIT: usize = 12;
 const PAINTED_CLICK_WAIT: Duration = Duration::from_millis(2500);
 const SPOT_RADIUS: u32 = 24;
 const MAX_SPOTS: usize = 8;
+const MAX_SPOT_APPS: usize = 4;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Repetition {
@@ -1138,6 +1139,13 @@ impl DeadSpot {
     }
 }
 
+struct AppSpots {
+    id: String,
+    title: String,
+    focus: Option<uuid::Uuid>,
+    spots: VecDeque<DeadSpot>,
+}
+
 #[derive(Default)]
 struct ClickWait {
     // Compare the start with observer timestamps and the result with the running clock.
@@ -1147,12 +1155,45 @@ struct ClickWait {
     // Keep the patch the model clicked. Only a firm notice confirms a dead spot.
     places: VecDeque<DeadSpot>,
     spots: VecDeque<DeadSpot>,
+    // Only confirmed spots travel across switches. The pause count is task-wide.
+    parked: VecDeque<AppSpots>,
     blocked: usize,
     // An input can react before the next command in its batch, or much later.
     watch_reaction_from: Option<Instant>,
 }
 
 impl ClickWait {
+    fn leave_app(&mut self, id: &str, title: Option<String>, focus: Option<uuid::Uuid>) {
+        self.watch_reaction_from = None;
+        let spots = std::mem::take(&mut self.spots);
+        if let Some(title) = title.filter(|_| !spots.is_empty()) {
+            self.parked.push_back(AppSpots {
+                id: id.to_owned(),
+                title,
+                focus,
+                spots,
+            });
+        }
+    }
+
+    fn restore_spots(&mut self, id: &str, scene: &SceneState) {
+        if let Some(index) = self.parked.iter().position(|app| app.id == id) {
+            let app = self.parked.remove(index).unwrap();
+            if Some(app.title) == scene.focused_window_title
+                && app.focus == scene.focused_window_key
+            {
+                self.spots = app.spots;
+            }
+        }
+    }
+
+    fn forget_app(&mut self, id: &str, current: &Target) {
+        self.parked.retain(|app| app.id != id);
+        if id == current.app_id() {
+            self.forget_spots();
+        }
+    }
+
     fn forget_spots(&mut self) {
         self.places.clear();
         self.spots.clear();
@@ -1172,6 +1213,9 @@ impl ClickWait {
 
     fn remember(&mut self, clicks: usize) {
         self.firm_sent = true;
+        if !self.places.is_empty() && self.parked.len() == MAX_SPOT_APPS {
+            self.parked.pop_front();
+        }
         for mut place in self.places.drain(..) {
             place.clicks = clicks;
             self.spots.push_back(place);
@@ -1644,6 +1688,7 @@ impl TaskMachine {
                 }
             }
             Input::AppStarted { id, generation } => {
+                self.click_wait.forget_app(&id, &self.target);
                 self.cleanup.started.insert(id, generation);
                 self.save = true;
             }
@@ -1667,6 +1712,7 @@ impl TaskMachine {
                         self.cleanup.started.remove(&id);
                         self.cleanup.inherited.remove(&id);
                         self.done_check.forget_app(&id);
+                        self.click_wait.forget_app(&id, &self.target);
                         self.tab_strips.remove(&id);
                         CommandOutcome::Ok
                     });
@@ -2053,6 +2099,8 @@ impl TaskMachine {
                 self.pause(PauseReason::Error, error, now, effects);
             }
             AcquireInput::Unavailable(error) => {
+                self.click_wait
+                    .forget_app(self.target.app_id(), &self.target);
                 if let Some(mut preflight) = self.preflight.take() {
                     self.missing = true;
                     self.detail = Some(error);
@@ -2332,19 +2380,18 @@ impl TaskMachine {
                 self.lease_ended(lease, reason, now, effects)
             }
             AgentPortEvent::Cursor { .. } => {}
-            AgentPortEvent::Closed => {
-                if self.state == TaskState::Running {
-                    self.pause(PauseReason::Error, self.closed_message(), now, effects);
-                }
-            }
+            AgentPortEvent::Closed => self.app_closed(now, effects),
         }
     }
 
-    fn closed_message(&self) -> String {
-        match self.target {
+    fn app_closed(&mut self, now: Instant, effects: &mut Vec<Effect>) {
+        self.click_wait
+            .forget_app(self.target.app_id(), &self.target);
+        let message = match self.target {
             Target::Desktop | Target::None => "the application was closed".into(),
             Target::App { .. } => format!("{} was closed", self.target.label()),
-        }
+        };
+        self.pause(PauseReason::Error, message, now, effects);
     }
 
     fn lease_ended(
@@ -2362,9 +2409,7 @@ impl TaskMachine {
         }
         self.lease = None;
         match reason {
-            LeaseEndReason::Closed => {
-                self.pause(PauseReason::Error, self.closed_message(), now, effects)
-            }
+            LeaseEndReason::Closed => self.app_closed(now, effects),
             // Nobody here asked for this release, so it is a loss like the others.
             LeaseEndReason::Released | LeaseEndReason::Expired | LeaseEndReason::Resized => {
                 if self.state != TaskState::Running {
@@ -2810,13 +2855,18 @@ impl TaskMachine {
         before != self.usage_drains.len()
     }
 
+    fn same_window(&self, scene: &SceneState) -> bool {
+        self.latest_title == scene.focused_window_title
+            && self.latest_focus == scene.focused_window_key
+    }
+
     fn observe_scene(&mut self, frame: u64, scene: &SceneState) {
         if frame < self.latest_frame {
             return;
         }
-        if self.latest_title != scene.focused_window_title
-            || self.latest_focus != scene.focused_window_key
-        {
+        if self.latest_frame == 0 {
+            self.click_wait.restore_spots(self.target.app_id(), scene);
+        } else if !self.same_window(scene) {
             self.click_wait.forget_spots();
         }
         self.latest_frame = frame;
@@ -3390,6 +3440,17 @@ impl TaskMachine {
             self.done_check.changed_app |= self.done_check.answer.is_some();
             "Previous pictures belonged to another application."
         };
+        self.check_delayed_reaction();
+        self.end_click_run();
+        if replacement.wait_for_window || replacement.target.app_id() == self.target.app_id() {
+            self.click_wait
+                .forget_app(replacement.target.app_id(), &self.target);
+        }
+        self.click_wait.leave_app(
+            self.target.app_id(),
+            self.latest_title.take(),
+            self.latest_focus.take(),
+        );
         self.target = replacement.target;
         let mut notice = format!("Now operating {}. {reminder}", self.target.label());
         if self.switches > 1 {
@@ -3403,8 +3464,6 @@ impl TaskMachine {
         self.released_leases.clear();
         self.lease_losses = 0;
         self.latest_frame = 0;
-        self.latest_title = None;
-        self.latest_focus = None;
         self.latest_windows = 0;
         self.latest_blank = false;
         self.latest_cursor_shape = None;
@@ -3415,7 +3474,6 @@ impl TaskMachine {
         self.last_non_small_change_at = None;
         self.last_change_share = 0.0;
         self.repetition = Repetition::default();
-        self.click_wait = ClickWait::default();
         self.no_valid_rounds = 0;
         self.engine_failures = 0;
     }
@@ -4023,6 +4081,7 @@ impl TaskMachine {
         if !matches!(command, Command::Click {
             button: MouseButton::Left, count: 1, modifiers, ..
         } if *modifiers == Modifiers::default())
+            || !self.same_window(&picture.scene)
             || !self.allows_painted_notice()
             || matches!(
                 self.latest_cursor_shape.as_deref(),
@@ -4152,11 +4211,7 @@ impl TaskMachine {
                 // A magnifier has its own notice, and zooming is not a delayed reaction.
                 self.click_wait.last = (!magnifying)
                     .then(|| (record.started_at, self.running_elapsed(record.result_at)));
-                if !magnifying
-                    && self.allows_painted_notice()
-                    && picture.scene.focused_window_title == self.latest_title
-                    && picture.scene.focused_window_key == self.latest_focus
-                {
+                if !magnifying && self.allows_painted_notice() && self.same_window(&picture.scene) {
                     if let Some(place) =
                         click_point(&record.command, self.settings.coordinate_space, picture)
                             .and_then(|point| DeadSpot::capture(image.as_ref()?, point))
@@ -7794,21 +7849,27 @@ mod tests {
         assert_firm_notice(&h.start_round(6, 1), 2);
     }
 
+    fn confirm_buttons(h: &mut Harness, turn: u64, first: &str, second: &str) {
+        let id = h.machine.next_command;
+        let clicks = format!("click {first}\nclick {second} \"Export\"\nlook\n");
+        assert_eq!(act_commands(&h.text(turn, &clicks)), [id]);
+        h.result(id, ActionResult::Ok);
+        assert_eq!(act_commands(&h.tick(120)), [id + 1]);
+        h.result(id + 1, ActionResult::Ok);
+        h.tick(2500);
+        assert_firm_notice(
+            &h.round_with_picture(turn + 1, browser_picture(1, "Window"), None),
+            2,
+        );
+    }
+
     fn painted_page() -> Harness {
         let mut h = Harness::apps();
         h.input(Input::Start {
             text: "Export".into(),
         });
         h.round_with_picture(1, browser_picture(1, "Window"), None);
-        h.text(1, "click 0 0\nclick 120 80 \"Export\"\nlook\n");
-        h.result(1, ActionResult::Ok);
-        h.tick(120);
-        h.result(2, ActionResult::Ok);
-        h.tick(2500);
-        assert_firm_notice(
-            &h.round_with_picture(2, browser_picture(1, "Window"), None),
-            2,
-        );
+        confirm_buttons(&mut h, 1, "0 0", "120 80");
         h
     }
 
@@ -8148,7 +8209,7 @@ mod tests {
     }
 
     #[test]
-    fn changed_window_application_or_restart_forgets_the_spots() {
+    fn spots_do_not_apply_to_another_window_application_or_restart() {
         for change in ["title", "focus", "application", "restart"] {
             let mut h = painted_page();
             let mut picture = browser_picture(2, "Window");
@@ -8186,6 +8247,167 @@ mod tests {
             h.round_with_picture(3, picture, None);
             assert_eq!(act_commands(&h.text(3, "click 120 80\n")), [3], "{change}");
         }
+    }
+
+    fn switch_to(h: &mut Harness, turn: u64, name: &str, page: Picture) {
+        h.text(turn, &format!("switch \"{name}\"\n"));
+        h.input(connected(h.machine.run_epoch, name, false));
+        let next = h.round_with_picture(turn + 1, page, None);
+        assert!(has_start_turn(&next, turn + 1));
+    }
+
+    #[test]
+    fn switching_away_and_back_after_each_notice_pauses_without_another_export_click() {
+        let mut h = Harness::apps();
+        h.start_task();
+        switch_to(&mut h, 1, "Scoring Chrome", browser_picture(1, "Window"));
+        confirm_buttons(&mut h, 2, "120 80", "120 80");
+        for turn in [3, 7, 11] {
+            switch_to(&mut h, turn, "Chrome", browser_picture(1, "Other"));
+            h.text(turn + 1, "look\n");
+            h.round_with_picture(turn + 2, browser_picture(1, "Other"), None);
+            switch_to(
+                &mut h,
+                turn + 2,
+                "Scoring Chrome",
+                browser_picture(1, "Window"),
+            );
+            assert!(act_commands(&h.text(turn + 3, EXPORT)).is_empty());
+            if turn < 11 {
+                assert_firm_notice(
+                    &h.round_with_picture(turn + 4, browser_picture(1, "Window"), None),
+                    2,
+                );
+            }
+        }
+        assert_eq!(h.machine.next_command, 3);
+        assert_eq!(h.machine.reason, Some(PauseReason::Stuck));
+        assert_eq!(
+            h.machine.detail.as_deref(),
+            Some("the button is only in a picture")
+        );
+    }
+
+    #[test]
+    fn a_change_or_a_late_reaction_allows_the_click_after_switching_back() {
+        for change in ["patch", "title", "window", "reaction"] {
+            let mut h = painted_page();
+            let mut page = browser_picture(1, "Window");
+            match change {
+                "patch" => page = browser_picture(2, "Window"),
+                "title" => page.scene.focused_window_title = Some("Another".into()),
+                "window" => page.scene.focused_window_key = Some(uuid::Uuid::from_u128(11)),
+                _ => {
+                    h.change(2, h.now, true, 0.001);
+                }
+            }
+            switch_to(&mut h, 2, "Editor", picture(1));
+            switch_to(&mut h, 3, "Mail", page);
+            assert_eq!(act_commands(&h.text(4, "click 0 0\n")), [3], "{change}");
+        }
+    }
+
+    #[test]
+    fn a_newer_window_update_cannot_block_a_click_on_an_older_picture() {
+        let mut h = painted_page();
+        switch_to(&mut h, 2, "Editor", picture(1));
+        h.text(3, "switch Mail\n");
+        h.input(connected(h.machine.run_epoch, "Mail", false));
+        h.change_with_scene(2, h.now, 1.0, scene());
+        h.round_with_picture(4, browser_picture(1, "Another"), None);
+        assert_eq!(act_commands(&h.text(4, EXPORT)), [3]);
+    }
+
+    #[test]
+    fn closing_and_starting_the_application_forgets_its_button() {
+        let mut h = Harness::apps();
+        h.start_task();
+        h.input(Input::AppStarted {
+            id: "editor".into(),
+            generation: "started".into(),
+        });
+        switch_to(&mut h, 1, "Editor", browser_picture(1, "Window"));
+        confirm_buttons(&mut h, 2, "120 80", "120 80");
+        h.text(3, "close Editor\n");
+        h.input(returning_for_close(h.machine.run_epoch));
+        h.input(Input::Closed {
+            epoch: h.machine.run_epoch,
+            result: Ok("editor".into()),
+        });
+        assert!(h.machine.click_wait.parked.is_empty());
+        h.start_round(4, 1);
+        h.text(4, "start Editor\n");
+        h.input(Input::AppStarted {
+            id: "editor".into(),
+            generation: "new".into(),
+        });
+        h.input(connected(h.machine.run_epoch, "Editor", true));
+        h.round_with_picture(5, browser_picture(1, "Window"), None);
+        assert_eq!(act_commands(&h.text(5, EXPORT)), [3]);
+    }
+
+    #[test]
+    fn the_fifth_app_with_confirmed_spots_evicts_the_oldest() {
+        let mut h = Harness::apps();
+        h.start_task();
+        for turn in [1, 3, 5, 7, 9] {
+            switch_to(
+                &mut h,
+                turn,
+                &format!("App {turn}"),
+                browser_picture(1, "Window"),
+            );
+            confirm_buttons(&mut h, turn + 1, "120 80", "120 80");
+        }
+        assert_eq!(h.machine.click_wait.parked.len(), 3);
+        switch_to(&mut h, 11, "App 1", browser_picture(1, "Window"));
+        assert_eq!(act_commands(&h.text(12, EXPORT)), [11]);
+    }
+
+    #[test]
+    fn two_apps_with_identical_pictures_keep_separate_buttons() {
+        let mut h = Harness::apps();
+        h.start_task();
+        switch_to(&mut h, 1, "Chrome", browser_picture(1, "Window"));
+        confirm_buttons(&mut h, 2, "120 80", "120 80");
+        switch_to(&mut h, 3, "Editor", browser_picture(1, "Window"));
+        confirm_buttons(&mut h, 4, "0 0", "0 0");
+        for (turn, app, allowed, blocked) in [
+            (5, "Chrome", "0 0", "120 80"),
+            (7, "Editor", "120 80", "0 0"),
+        ] {
+            switch_to(&mut h, turn, app, browser_picture(1, "Window"));
+            let batch = format!("click {allowed}\nclick {blocked}\nlook\n");
+            let id = h.machine.next_command;
+            assert_eq!(act_commands(&h.text(turn + 1, &batch)), [id]);
+            h.result(id, ActionResult::Ok);
+            assert!(act_commands(&h.tick(120)).is_empty());
+            h.tick(400);
+            assert_eq!(
+                h.machine.steps.last().unwrap().result,
+                StepResult::Rejected("picture_button".into())
+            );
+            h.round_with_picture(turn + 2, browser_picture(1, "Window"), None);
+        }
+    }
+
+    #[test]
+    fn reacting_in_another_app_resets_the_block_count_but_keeps_the_button() {
+        let mut h = painted_page();
+        h.text(2, EXPORT);
+        assert_eq!(h.machine.click_wait.blocked, 1);
+        h.round_with_picture(3, browser_picture(1, "Window"), None);
+        switch_to(&mut h, 3, "Editor", picture(1));
+        assert_eq!(h.machine.click_wait.blocked, 1);
+        h.text(4, "type \"x\"\nlook\n");
+        h.change(2, h.now, false, 0.1);
+        h.result(3, ActionResult::Ok);
+        h.tick(400);
+        h.start_round(5, 2);
+        assert_eq!(h.machine.click_wait.blocked, 0);
+        switch_to(&mut h, 5, "Mail", browser_picture(1, "Window"));
+        assert!(act_commands(&h.text(6, EXPORT)).is_empty());
+        assert_eq!(h.machine.click_wait.blocked, 1);
     }
 
     #[test]
