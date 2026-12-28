@@ -20,6 +20,8 @@ use sse::{SseDecoder, ThinkFilter};
 const TEXT_LIMIT: usize = 256 * 1024;
 const ERROR_BODY_LIMIT: usize = 64 * 1024;
 const PLAIN_BODY_LIMIT: usize = 1024 * 1024;
+const DRAIN_LIMIT: usize = 64 * 1024;
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const MESSAGE_LIMIT_CHARS: usize = 500;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -266,7 +268,7 @@ impl Engine {
         });
         Turn {
             receiver,
-            task,
+            task: Some(task),
             timing,
         }
     }
@@ -274,13 +276,18 @@ impl Engine {
 
 pub struct Turn {
     receiver: mpsc::UnboundedReceiver<EngineEvent>,
-    task: JoinHandle<()>,
+    task: Option<JoinHandle<()>>,
     timing: Arc<Mutex<TurnTiming>>,
 }
 
 impl Turn {
     pub async fn next(&mut self) -> Option<EngineEvent> {
-        self.receiver.recv().await
+        let event = self.receiver.recv().await;
+        if matches!(event, Some(EngineEvent::Ended { .. })) {
+            // Detach only on delivery. Until then dropping the turn cancels the request.
+            self.task = None;
+        }
+        event
     }
 
     pub fn timing(&self) -> TurnTiming {
@@ -290,7 +297,9 @@ impl Turn {
 
 impl Drop for Turn {
     fn drop(&mut self) {
-        self.task.abort();
+        if let Some(task) = &self.task {
+            task.abort();
+        }
     }
 }
 
@@ -643,9 +652,8 @@ async fn process_sse(
         ApiKind::Chat => ReplyParser::Chat(chat::ChatStream::default()),
         ApiKind::Responses => ReplyParser::Responses(responses::ResponsesStream::default()),
     };
-    let mut draining = false;
 
-    loop {
+    'events: loop {
         // Some servers send the headers at once and then load the model or
         // think silently.
         let idle = if output.delivered_text() {
@@ -661,9 +669,6 @@ async fn process_sse(
                 Some(chunk)
             }
             Ok(Some(Err(error))) => {
-                if draining {
-                    return;
-                }
                 if let Some((truncated, usage)) = parser.terminal() {
                     output.succeed(truncated, usage);
                     return;
@@ -679,12 +684,9 @@ async fn process_sse(
             }
             Ok(None) => None,
             Err(_) => {
-                if draining {
-                    return;
-                }
                 if let Some((truncated, usage)) = parser.terminal() {
                     output.succeed(truncated, usage);
-                    return;
+                    break;
                 }
                 output.fail(
                     EngineError::new(EngineErrorKind::Timeout, "response stream idle timeout"),
@@ -711,19 +713,15 @@ async fn process_sse(
             },
         };
         let eof = chunk.is_none();
-        if draining {
-            if eof {
-                return;
-            }
-            continue;
-        }
         for event in events {
             match parser.event(&event, &mut output) {
                 Ok(StreamStep::Continue) => {}
                 Ok(StreamStep::Complete { truncated, usage }) => {
                     output.succeed(truncated, usage);
-                    draining = true;
-                    break;
+                    if eof {
+                        return;
+                    }
+                    break 'events;
                 }
                 Err(error) => {
                     let close_text = output.delivered_text();
@@ -733,9 +731,6 @@ async fn process_sse(
             }
         }
         if eof {
-            if draining {
-                return;
-            }
             if let Some((truncated, usage)) = parser.terminal() {
                 output.succeed(truncated, usage);
             } else {
@@ -746,6 +741,25 @@ async fn process_sse(
             }
             return;
         }
+    }
+
+    // Read to HTTP EOF for connection reuse. Keep this attempt's trace alive,
+    // but never parse or emit events after Ended. The deadline covers the whole drain.
+    let deadline = tokio::time::sleep(timeouts.idle.min(DRAIN_TIMEOUT));
+    tokio::pin!(deadline);
+    let mut remaining = DRAIN_LIMIT;
+    while remaining > 0 {
+        let chunk = tokio::select! {
+            biased;
+            _ = &mut deadline => return,
+            chunk = stream.next() => chunk,
+        };
+        let Some(Ok(chunk)) = chunk else { return };
+        let len = remaining.min(chunk.len());
+        if let Some(trace) = &output.trace {
+            trace.append("wire", &chunk[..len]);
+        }
+        remaining -= len;
     }
 }
 
@@ -2070,5 +2084,191 @@ data: [DONE]
             .unwrap()
             .expect("second request did not arrive on the same connection");
         server.abort();
+    }
+
+    const CHAT_DONE: &str = "data: [DONE]\n\n";
+    const RESPONSES_DONE: &str = "data: {\"type\":\"response.completed\"}\n\n";
+
+    async fn chunked_engine(api: ApiKind) -> (TcpListener, Engine) {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        (listener, test_engine(base, api, None))
+    }
+
+    fn chunked_sse(body: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n",
+            body.len()
+        )
+    }
+
+    async fn accept_request(listener: &TcpListener) -> TcpStream {
+        let (mut stream, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .expect("turn did not open a connection")
+            .unwrap();
+        stream.set_nodelay(true).unwrap();
+        read_request(&mut stream).await.unwrap();
+        stream
+    }
+
+    // Like run::start_turn and probe::collect_turn, stop polling at Ended.
+    async fn receive_ended(turn: &mut Turn) {
+        loop {
+            match turn.next().await {
+                Some(EngineEvent::Ended { .. }) => return,
+                Some(EngineEvent::Text(_) | EngineEvent::TextDone { .. }) => {}
+                other => panic!("expected a successful turn, got {other:?}"),
+            }
+        }
+    }
+
+    async fn count_connections(api: ApiKind, delay: Duration) -> usize {
+        let (listener, engine) = chunked_engine(api).await;
+        let mut reply = chunked_sse(match api {
+            ApiKind::Chat => CHAT_DONE,
+            ApiKind::Responses => RESPONSES_DONE,
+        });
+        if delay.is_zero() {
+            reply.push_str("0\r\n\r\n");
+        }
+        let mut socket = None;
+        let mut connections = 0;
+        for _ in 0..10 {
+            let mut turn = engine.start(turn_request());
+            tokio::select! {
+                Some(_) = async { read_request(socket.as_mut()?).await } => {}
+                stream = accept_request(&listener) => {
+                    socket = Some(stream);
+                    connections += 1;
+                }
+            }
+            let stream = socket.as_mut().unwrap();
+            stream.write_all(reply.as_bytes()).await.unwrap();
+            receive_ended(&mut turn).await;
+            drop(turn);
+            if !delay.is_zero() {
+                // Guarantee the turn was dropped before the final HTTP chunk.
+                tokio::time::sleep(delay).await;
+                let _ = stream.write_all(b"0\r\n\r\n").await;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        connections
+    }
+
+    #[tokio::test]
+    async fn dropping_at_ended_reuses_chunked_connections() {
+        let mut counts = Vec::new();
+        for api in [ApiKind::Chat, ApiKind::Responses] {
+            for ms in [0, 1, 5, 30] {
+                let connections = count_connections(api, Duration::from_millis(ms)).await;
+                counts.push((api, ms, connections));
+            }
+        }
+        assert!(counts.iter().all(|&(_, _, n)| n == 1), "{counts:?}");
+    }
+
+    async fn open_chunked_turn(
+        listener: &TcpListener,
+        engine: &Engine,
+        body: &str,
+    ) -> (TcpStream, Turn) {
+        let turn = engine.start(turn_request());
+        let mut stream = accept_request(listener).await;
+        stream
+            .write_all(chunked_sse(body).as_bytes())
+            .await
+            .unwrap();
+        (stream, turn)
+    }
+
+    async fn expect_disconnect(mut stream: TcpStream) {
+        let result = tokio::time::timeout(Duration::from_secs(1), stream.read(&mut [0]))
+            .await
+            .expect("connection stayed open");
+        assert!(matches!(result, Ok(0) | Err(_)), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn dropping_after_text_done_still_cancels_the_reader() {
+        let (listener, engine) = chunked_engine(ApiKind::Chat).await;
+        let body = "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n";
+        let (stream, mut turn) = open_chunked_turn(&listener, &engine, body).await;
+        assert!(matches!(
+            turn.next().await,
+            Some(EngineEvent::TextDone { .. })
+        ));
+        drop(turn);
+        expect_disconnect(stream).await;
+    }
+
+    #[tokio::test]
+    async fn unfinished_body_times_out_even_after_engine_drop() {
+        let (listener, mut engine) = chunked_engine(ApiKind::Responses).await;
+        let limit = Duration::from_millis(100);
+        Arc::get_mut(&mut engine.inner).unwrap().timeouts.idle = limit;
+        let started = tokio::time::Instant::now();
+        let (stream, mut turn) = open_chunked_turn(&listener, &engine, RESPONSES_DONE).await;
+        receive_ended(&mut turn).await;
+        drop(turn);
+        drop(engine);
+        expect_disconnect(stream).await;
+        assert!(started.elapsed() >= limit);
+    }
+
+    #[tokio::test]
+    async fn drain_stops_at_the_byte_limit_without_http_eof() {
+        let root = trace::test_dir();
+        let (listener, mut engine) = chunked_engine(ApiKind::Chat).await;
+        Arc::get_mut(&mut engine.inner).unwrap().trace = trace::State::open(root.clone());
+        let (mut stream, mut turn) = open_chunked_turn(&listener, &engine, CHAT_DONE).await;
+        receive_ended(&mut turn).await;
+        drop(turn);
+        let tail = "x".repeat(64 * 1024 + 1);
+        let chunk = format!("{:x}\r\n{tail}\r\n", tail.len());
+        stream.write_all(chunk.as_bytes()).await.unwrap();
+        expect_disconnect(stream).await;
+        let wire = std::fs::read(root.join("1.wire")).unwrap();
+        assert_eq!(wire.len(), CHAT_DONE.len() + 64 * 1024);
+        assert!(root.join("1.end").is_file());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn overlapping_drains_keep_their_own_wire_and_end_traces() {
+        let root = trace::test_dir();
+        let (listener, mut engine) = chunked_engine(ApiKind::Chat).await;
+        Arc::get_mut(&mut engine.inner).unwrap().trace = trace::State::open(root.clone());
+        let (mut first, mut turn) = open_chunked_turn(&listener, &engine, CHAT_DONE).await;
+        receive_ended(&mut turn).await;
+        drop(turn);
+
+        let (mut second, mut turn) = open_chunked_turn(&listener, &engine, CHAT_DONE).await;
+        receive_ended(&mut turn).await;
+        // Even invalid SSE after Ended belongs on the wire, with no further events.
+        let tail = b"data: \xff\n\n";
+        second
+            .write_all(b"9\r\ndata: \xff\n\n\r\n0\r\n\r\n")
+            .await
+            .unwrap();
+        assert_eq!(turn.next().await, None);
+        assert!(root.join("2.end").is_file());
+        assert!(!root.join("1.end").exists());
+
+        first.write_all(b"3\r\none\r\n0\r\n\r\n").await.unwrap();
+        drop(engine);
+        expect_disconnect(first).await;
+        for (attempt, suffix) in [(1, b"one".as_slice()), (2, tail.as_slice())] {
+            assert_eq!(
+                std::fs::read(root.join(format!("{attempt}.wire"))).unwrap(),
+                [CHAT_DONE.as_bytes(), suffix].concat()
+            );
+            let end = std::fs::read(root.join(format!("{attempt}.end"))).unwrap();
+            serde_json::from_slice::<f64>(&end).unwrap();
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

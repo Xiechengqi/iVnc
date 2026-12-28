@@ -61,7 +61,7 @@ const server = createServer((req, res) => {
             }
             addEventListener('load',()=>setTimeout(()=>{
                 const state = [location.pathname,navigator.userAgent,document.body.dataset.test,getComputedStyle(document.body).color].join(':');
-                fetch('/report?'+encodeURIComponent(state)).then(()=>{if (opener) window.close()});
+                fetch('/report?'+encodeURIComponent(state));
             },150));
             addEventListener('keydown',e=>{
                 fetch('/key/'+e.key);
@@ -76,12 +76,19 @@ const server = createServer((req, res) => {
                     embedded.src='${other}/frame';
                     document.body.append(embedded);
                 }
-                if(e.key==='d')location.assign('/download');
+                if(e.key==='d' || e.key==='f'){
+                    const link=document.createElement('a');
+                    link.href='/download';link.target='_blank';
+                    if(e.key==='d')link.download='test.txt';
+                    document.body.append(link);link.click();link.remove();
+                }
                 if(['m','v','t'].includes(e.key))navigator.mediaDevices.getUserMedia({audio:e.key!=='v',video:e.key!=='m'}).then(
                     stream=>{stream.getTracks().forEach(t=>t.stop());fetch('/media/'+e.key+'/active')},
                     error=>fetch('/media/'+e.key+'/'+error.name));
             });
-            addEventListener('click',()=>window.open('/popup','popup'));
+            addEventListener('pageshow',()=>fetch('/shown'+location.pathname));
+            addEventListener('resize',()=>{if (location.pathname==='/a') fetch('/height/'+innerHeight)});
+            addEventListener('click',(e)=>{if (e.isTrusted) window.open('/detail','_blank')});
         </script><body><iframe src="/frame"></iframe></body>`.replace(
             req.url === '/a' ? '__none__' : '<iframe src="/frame"></iframe>',
             ''
@@ -186,9 +193,10 @@ try {
     const screen = frame.locator('#overlayInput');
     await wait('video', () => frame.locator('video').evaluate((v) => v.videoWidth && v.readyState >= 2));
     await screen.click();
-    await check('related popup', () => reported('popup'));
-    assert.equal(reported('popup'), '/report?/popup:iVncSmoke/1::rgb(0, 0, 0)');
-    await desktop.waitForTimeout(500);
+    await check('same-origin page', () => reported('detail'));
+    assert.equal(reported('detail'), '/report?/detail:iVncSmoke/1:hit:rgb(3, 4, 5)');
+    await desktop.keyboard.press('Alt+ArrowLeft');
+    await check('back to first page', () => events.filter((v) => v === '/shown/a').length === 2);
     for (const key of ['i', 'x', 'r']) {
         await frame.locator('video').evaluate(() => window.focus());
         await desktop.keyboard.press(key);
@@ -197,7 +205,7 @@ try {
     await check('old document stays active after blocked redirect', () => events.includes('/redirect-cancelled'));
     assert(events.includes('/redirect'));
     assert(!events.some((e) => e.startsWith('outside:')));
-    console.log('PASS UA, CSS, JS, isolated popup and frame, ad filter cache and navigation limits');
+    console.log('PASS UA, CSS, JS, in-place navigation and isolated frame, ad filter cache and navigation limits');
     for (const key of ['m', 'v', 't']) {
         await desktop.keyboard.press(key);
         await check('media permission', () => events.some((e) => e.startsWith('/media/' + key + '/')));
@@ -208,6 +216,11 @@ try {
     assert.equal(uplink.audio.reason, 'webOrigin');
     assert.equal(uplink.video.reason, 'webOrigin');
     console.log('PASS WebKitGTK rejects unattributable media requests without opening a client device');
+    // An explicit download keeps the current document and its blocked
+    // navigation banner. Dismiss it before using the download bar.
+    const restored = events.filter((e) => e === '/height/720').length;
+    await screen.click({ position: { x: 1238, y: 24 } });
+    await check('dismiss blocked navigation', () => events.filter((e) => e === '/height/720').length > restored);
     await desktop.keyboard.press('d');
     await check('download', () => events.includes('/download'));
     await desktop.waitForTimeout(650);
@@ -219,13 +232,13 @@ try {
     await desktop.waitForTimeout(400);
     await screen.click({ position: { x: 1228, y: 24 } });
     await frame.locator('video').evaluate(() => window.focus());
-    await desktop.keyboard.press('d');
+    await desktop.keyboard.press('f');
     await check('second download', () => events.filter((x) => x === '/download').length === 2);
     await desktop.waitForTimeout(400);
     await screen.click({ position: { x: 1228, y: 24 } });
     await desktop.waitForTimeout(400);
     assert(!existsSync(join(downloads, 'test (2).txt')));
-    console.log('PASS confirmed download, cancellation, collision and file contents');
+    console.log('PASS new-tab download, cancellation, collision and file contents');
     await api(base, path + '/sharing', 'PUT', { enabled: true, password });
     const client = await manager('DownloadClient');
     const mapped = await remote(client.base, base, app.id, 'Remote download');

@@ -50,12 +50,14 @@ enum Action {
     Back,
     Forward,
     Reload,
+    OpenHere,
 }
 
 #[derive(Default)]
 struct Load {
     get: Option<String>,
     retry: Option<String>,
+    pending: Option<String>,
     blocked: bool,
 }
 
@@ -64,6 +66,7 @@ struct Navigation {
     bar: Object,
     label: Object,
     retry: Object,
+    open: Object,
     start: String,
     config: Rc<WebConfig>,
     load: RefCell<Load>,
@@ -83,6 +86,8 @@ fn host(url: &str) -> String {
 
 impl Navigation {
     fn notice(&self, message: &str, url: &str, retry: Option<String>) {
+        self.load.borrow_mut().pending = None;
+        self.open.set_property("visible", false);
         self.retry.set_property(
             "label",
             if retry.as_deref() == Some(&self.start) && canonical(url) != canonical(&self.start) {
@@ -96,6 +101,48 @@ impl Navigation {
         self.label
             .set_property("label", format!("{}  {}", message, host(url)));
         self.bar.set_property("visible", true);
+    }
+
+    // Top-level links normally navigate in place. A remaining new-window
+    // request can also come from an iframe. WebKitGTK 4.1 can't identify
+    // the issuing frame, so don't promote it to top-level navigation silently.
+    fn new_window(&self, api: &WebKit, action: *mut c_void) {
+        // Don't swap a destination under a user who is about to confirm.
+        if self.load.borrow().pending.is_some() {
+            return;
+        }
+        // SAFETY: The signal owns the navigation action and its request.
+        // Copy only the URI, never retain pointers or replay a submission.
+        let (url, method) = unsafe {
+            if action.is_null() || (api.webkit_navigation_action_is_user_gesture)(action) == 0 {
+                return;
+            }
+            let request = (api.webkit_navigation_action_get_request)(action);
+            if request.is_null() {
+                return;
+            }
+            (
+                string((api.webkit_uri_request_get_uri)(request)),
+                string((api.webkit_uri_request_get_http_method)(request)),
+            )
+        };
+        if !self.config.allows(&self.start, &url) {
+            self.notice(tr("已拦截未允许的网页", "Navigation blocked"), &url, None);
+        } else if let Some(origin) = web_config::origin(&url).filter(|_| method == "GET") {
+            let prompt = tr("在当前页打开链接？", "Open link in this page?");
+            self.notice(&format!("{prompt}  {origin}"), "", None);
+            self.load.borrow_mut().pending = Some(url);
+            self.open.set_property("visible", true);
+        } else {
+            self.notice(
+                tr(
+                    "无法在当前页打开此请求",
+                    "Cannot open this request in the current page",
+                ),
+                &url,
+                None,
+            );
+        }
     }
 
     fn failure(&self, url: &str, tls: bool) {
@@ -130,6 +177,13 @@ impl Navigation {
                 Action::Forward if (api.webkit_web_view_can_go_forward)(ptr) != 0 => {
                     (api.webkit_web_view_go_forward)(ptr)
                 }
+                Action::OpenHere => {
+                    let pending = self.load.borrow_mut().pending.take();
+                    if let Some(uri) = pending.and_then(|url| CString::new(url).ok()) {
+                        self.bar.set_property("visible", false);
+                        (api.webkit_web_view_load_uri)(ptr, uri.as_ptr());
+                    }
+                }
                 Action::Reload => {
                     let retry = self.load.borrow_mut().retry.take();
                     if let Some(url) = retry {
@@ -153,7 +207,15 @@ impl Navigation {
         let (url, method) = unsafe {
             let d = decision.as_ptr();
             let request = match kind {
-                0 | 1 => {
+                1 => {
+                    self.new_window(
+                        api,
+                        (api.webkit_navigation_policy_decision_get_navigation_action)(d),
+                    );
+                    (api.webkit_policy_decision_ignore)(d);
+                    return true;
+                }
+                0 => {
                     let action = (api.webkit_navigation_policy_decision_get_navigation_action)(d);
                     (api.webkit_navigation_action_get_request)(action)
                 }
@@ -173,13 +235,11 @@ impl Navigation {
             self.notice(tr("已拦截未允许的网页", "Navigation blocked"), &url, None);
             return true;
         }
-        if kind != 1 {
-            self.load.borrow_mut().get = if method == "GET" {
-                canonical(&url)
-            } else {
-                None
-            };
-        }
+        self.load.borrow_mut().get = if method == "GET" {
+            canonical(&url)
+        } else {
+            None
+        };
         false
     }
 }
@@ -232,37 +292,40 @@ impl WebKit {
         view: &Object,
         start: &str,
         config: Rc<WebConfig>,
-        main: bool,
     ) -> Object {
         let content = self.row(true);
         let bar = self.row(false);
         bar.set_property("margin", 8i32);
         let label = self.label();
         let retry = self.button(tr("重试", "Retry"));
+        let open = self.button(tr("在此打开", "Open here"));
         let back = self.button(tr("后退", "Back"));
         let dismiss = self.button("×");
         self.pack(&bar, &label, true);
-        for button in [&back, &retry, &dismiss] {
+        for button in [&back, &retry, &open, &dismiss] {
             self.pack(&bar, button, false);
         }
         unsafe { (self.gtk_widget_show_all)(bar.as_ptr()) };
         bar.set_property("no-show-all", true);
         bar.set_property("visible", false);
         self.pack(&content, &bar, false);
-        if main {
-            self.downloads(&content, view);
-        }
+        self.downloads(&content, view);
         self.pack(&content, view, true);
         let nav = Rc::new(Navigation {
             view: view.downgrade(),
             bar,
             label,
             retry,
+            open,
             start: start.into(),
             config,
             load: Default::default(),
         });
-        for (btn, action) in [(&back, Action::Back), (&nav.retry, Action::Reload)] {
+        for (btn, action) in [
+            (&back, Action::Back),
+            (&nav.retry, Action::Reload),
+            (&nav.open, Action::OpenHere),
+        ] {
             let weak = Rc::downgrade(&nav);
             btn.connect_local("clicked", false, move |_| {
                 if let Some(nav) = weak.upgrade() {
@@ -274,6 +337,7 @@ impl WebKit {
         let weak = Rc::downgrade(&nav);
         dismiss.connect_local("clicked", false, move |_| {
             if let Some(nav) = weak.upgrade() {
+                nav.load.borrow_mut().pending = None;
                 nav.bar.set_property("visible", false);
                 if let Some(view) = nav.view.upgrade() {
                     unsafe {
@@ -281,6 +345,28 @@ impl WebKit {
                     }
                 }
             }
+            None
+        });
+        // Some window.open paths reach create without NEW_WINDOW_ACTION.
+        // A typed null declines creation. Never return the original view,
+        // which WebKit expects to be a fresh, related browsing context.
+        let n = nav.clone();
+        let view_type = view.type_();
+        view.connect_local("create", false, move |args| {
+            let action = unsafe { gobject_ffi::g_value_get_boxed(args[1].to_glib_none().0) };
+            n.new_window(self, action);
+            Some(Value::from_type(view_type))
+        });
+        let n = nav.clone();
+        view.connect_local("close", false, move |_| {
+            n.notice(
+                tr(
+                    "当前应用只有一个页面，可使用后退返回",
+                    "This app has one page. Use Back to return.",
+                ),
+                "",
+                None,
+            );
             None
         });
         let n = nav.clone();
@@ -306,6 +392,7 @@ impl WebKit {
                 n.retry.set_property("sensitive", true);
                 let mut load = n.load.borrow_mut();
                 load.retry = None;
+                load.pending = None;
                 load.blocked = false;
             }
             None

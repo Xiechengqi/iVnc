@@ -1,4 +1,4 @@
-//! Opt-in, origin-scoped customization of the main view. No IPC or native bridge.
+//! Single-window navigation and optional site customization. No native bridge.
 use super::*;
 use glib::translate::{from_glib_full, ToGlibPtr};
 use sha2::{Digest, Sha256};
@@ -9,6 +9,7 @@ type Ready = unsafe extern "C" fn(Obj, Handle, Handle);
 type Finish = unsafe extern "C" fn(Obj, Handle, *mut *mut glib::ffi::GError) -> Handle;
 
 webkit_api! { Scripts,
+    webkit_user_script_new: fn(Str, c_int, c_int, *const Str, *const Str) -> Handle,
     webkit_user_script_new_for_world: fn(Str, c_int, c_int, Str, *const Str, *const Str) -> Handle,
     webkit_user_content_manager_add_script: fn(Obj,Handle),
     webkit_user_script_unref: fn(Handle),
@@ -26,7 +27,10 @@ webkit_api! { Filters,
 
 pub(super) fn install(view: &Object, start: &str, config: &WebConfig) -> bool {
     let manager: Object = view.property("user-content-manager");
-    let mut ok = true;
+    let mut ok = install_navigation(&manager);
+    if !ok {
+        eprintln!("[iVnc] Single-window navigation script unavailable");
+    }
     if (config.js.is_some() || config.css.is_some()) && !install_script(&manager, start, config) {
         eprintln!("[iVnc] WebKit user scripts are unavailable");
         ok = false;
@@ -36,6 +40,25 @@ pub(super) fn install(view: &Object, start: &str, config: &WebConfig) -> bool {
         ok = false;
     }
     ok
+}
+
+fn install_navigation(manager: &Object) -> bool {
+    let Ok(api) = Scripts::load() else {
+        return false;
+    };
+    // Top frame, document start, page world. This fixed script has no site
+    // settings or privileges. Custom code stays in its own world below.
+    let source = concat!(include_str!("single_window.js"), "\0");
+    unsafe {
+        let script =
+            (api.webkit_user_script_new)(source.as_ptr().cast(), 1, 0, ptr::null(), ptr::null());
+        if script.is_null() {
+            return false;
+        }
+        (api.webkit_user_content_manager_add_script)(manager.as_ptr(), script);
+        (api.webkit_user_script_unref)(script);
+    }
+    true
 }
 
 fn install_script(manager: &Object, start: &str, config: &WebConfig) -> bool {

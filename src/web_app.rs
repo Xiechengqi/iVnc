@@ -57,7 +57,6 @@ webkit_api! { WebKit,
     gtk_init_check: fn(*mut c_int, *mut *mut *mut c_char) -> c_int,
     gtk_window_new: fn(c_int) -> Obj,
     gtk_window_maximize: fn(Obj),
-    gtk_window_set_transient_for: fn(Obj, Obj),
     gtk_box_new: fn(c_int, c_int) -> Obj,
     gtk_box_pack_start: fn(Obj, Obj, c_int, c_int, u32),
     gtk_label_new: fn(Str) -> Obj,
@@ -66,7 +65,6 @@ webkit_api! { WebKit,
     gdk_event_get_state: fn(*const c_void, *mut u32) -> c_int,
     gtk_container_add: fn(Obj, Obj),
     gtk_widget_show_all: fn(Obj),
-    gtk_widget_destroy: fn(Obj),
     gtk_widget_grab_focus: fn(Obj),
     webkit_web_context_get_default: fn() -> Obj,
     webkit_web_context_set_sandbox_enabled: fn(Obj, c_int),
@@ -77,7 +75,6 @@ webkit_api! { WebKit,
     webkit_network_proxy_settings_free: fn(*mut c_void),
     webkit_website_data_manager_set_network_proxy_settings: fn(Obj, c_int, *mut c_void),
     webkit_web_view_new: fn() -> Obj,
-    webkit_user_content_manager_new: fn() -> Obj,
     webkit_permission_request_deny: fn(Obj),
     webkit_download_cancel: fn(Obj),
     webkit_download_set_destination: fn(Obj, Str),
@@ -94,6 +91,7 @@ webkit_api! { WebKit,
     webkit_web_view_go_forward: fn(Obj),
     webkit_navigation_policy_decision_get_navigation_action: fn(Obj) -> *mut c_void,
     webkit_navigation_action_get_request: fn(*mut c_void) -> Obj,
+    webkit_navigation_action_is_user_gesture: fn(*mut c_void) -> c_int,
     webkit_response_policy_decision_get_request: fn(Obj) -> Obj,
     webkit_uri_request_get_uri: fn(Obj) -> Str,
     webkit_uri_request_get_http_method: fn(Obj) -> Str,
@@ -239,45 +237,19 @@ impl WebKit {
         });
     }
 
-    // The top-level GTK window owns its child. Popup views must be related to
-    // their opener so a sign-in flow can use window.opener and window.close().
-    fn window(
-        &'static self,
-        start: &str,
-        config: Rc<WebConfig>,
-        parent: Option<(&Object, &Object)>,
-    ) -> (Object, Object) {
-        // SAFETY: Called on the GTK thread. from_glib_none takes a reference
-        // to the GtkWindow and sinks the new view's floating reference.
+    // One toplevel and one browsing context for the application's lifetime.
+    // A transient GtkWindow would be sized as a dialog by the compositor.
+    fn window(&'static self, start: &str, config: Rc<WebConfig>) -> (Object, Object) {
+        // SAFETY: GTK is initialized on this thread. from_glib_none takes
+        // a reference to the window and sinks the view's floating reference.
         let (window, view): (Object, Object) = unsafe {
-            let window = (self.gtk_window_new)(0); // GTK_WINDOW_TOPLEVEL
-            let view = if let Some((owner, opener)) = parent {
-                (self.gtk_window_set_transient_for)(window, owner.as_ptr());
-                // A related view retains the opener's session. Give it its own
-                // content manager so sign-in windows never inherit user code.
-                let manager: Object =
-                    glib::translate::from_glib_full((self.webkit_user_content_manager_new)());
-                Object::builder_with_type(opener.type_())
-                    .property("related-view", opener)
-                    .property("user-content-manager", manager)
-                    .build()
-            } else {
-                from_glib_none((self.webkit_web_view_new)())
-            };
-            (from_glib_none(window), view)
+            (
+                from_glib_none((self.gtk_window_new)(0)), // GTK_WINDOW_TOPLEVEL
+                from_glib_none((self.webkit_web_view_new)()),
+            )
         };
-
-        window.set_property("decorated", parent.is_some());
+        window.set_property("decorated", false);
         view.bind_property("title", &window, "title").build();
-        let weak = window.downgrade();
-        view.connect_local("close", false, move |_| {
-            if let Some(window) = weak.upgrade() {
-                // SAFETY: The weak reference was upgraded on the GTK thread.
-                unsafe { (self.gtk_widget_destroy)(window.as_ptr()) };
-            }
-            None
-        });
-        let start = start.to_owned();
         if let Some(agent) = config.user_agent.as_ref() {
             let agent = CString::new(agent.as_str()).unwrap();
             unsafe {
@@ -288,8 +260,8 @@ impl WebKit {
             }
         }
         self.permissions(&view);
-        let settings_error = parent.is_none() && !content::install(&view, &start, &config);
-        let content = self.navigation(&window, &view, &start, config.clone(), parent.is_none());
+        let settings_error = !content::install(&view, start, &config);
+        let content = self.navigation(&window, &view, start, config);
         if settings_error {
             self.warning(
                 &content,
@@ -298,26 +270,6 @@ impl WebKit {
                     "Some site settings could not be applied. Check the app log.",
                 ),
             );
-        }
-        let weak = window.downgrade();
-        view.connect_local("create", false, move |args| {
-            let owner = weak.upgrade();
-            let opener = args[0].get::<Object>().ok();
-            let popup = owner.zip(opener).map(|(owner, opener)| {
-                self.window(&start, config.clone(), Some((&owner, &opener)))
-                    .1
-            });
-            Some(popup.to_value())
-        });
-        if parent.is_some() {
-            let weak = window.downgrade();
-            view.connect_local("ready-to-show", false, move |_| {
-                if let Some(window) = weak.upgrade() {
-                    // SAFETY: Only a live GtkWindow reaches this callback.
-                    unsafe { (self.gtk_widget_show_all)(window.as_ptr()) };
-                }
-                None
-            });
         }
         // SAFETY: Both objects are live GTK widgets of the expected types.
         unsafe {
@@ -358,7 +310,7 @@ pub fn run(url: &str) -> Result<(), String> {
     }
     webkit.configure(&cookies, proxy.as_deref())?;
     let main_loop = glib::MainLoop::new(None, false);
-    let (window, view) = webkit.window(url.to_str().unwrap(), config, None);
+    let (window, view) = webkit.window(url.to_str().unwrap(), config);
     let handle = main_loop.clone();
     window.connect_local("destroy", false, move |_| {
         handle.quit();
