@@ -7,7 +7,10 @@
 #![allow(dead_code)]
 //! - RTP packetization for WebRTC
 
-use super::{encoder::EncoderSelection, GstError};
+use super::{
+    encoder::{x264_vbv_ms, EncoderSelection},
+    GstError,
+};
 use crate::config::{HardwareEncoder, VideoCodec, WebRTCConfig};
 use crate::webrtc::video_format::required_h264_level;
 use gstreamer as gst;
@@ -101,6 +104,7 @@ pub struct VideoPipeline {
     appsink: gst_app::AppSink,
     config: PipelineConfig,
     bitrate: u32,
+    vbv_ms: u32,
     state: Arc<AtomicBool>,
     frame_count: Arc<AtomicU64>,
     encoder_element: String,
@@ -246,6 +250,7 @@ impl VideoPipeline {
             appsink,
             config,
             bitrate,
+            vbv_ms: x264_vbv_ms(bitrate, false),
             state: Arc::new(AtomicBool::new(false)),
             frame_count: Arc::new(AtomicU64::new(0)),
             encoder_element: encoder_name,
@@ -309,6 +314,10 @@ impl VideoPipeline {
         Ok(())
     }
 
+    pub fn frame_queued(&self) -> bool {
+        self.appsrc.current_level_bytes() != 0
+    }
+
     /// Push a raw frame (XRGB8888 / BGRx) into the pipeline via appsrc
     pub fn push_frame(&self, data: &[u8]) -> Result<(), GstError> {
         let mut buffer = gst::Buffer::with_size(data.len())
@@ -370,9 +379,14 @@ impl VideoPipeline {
         self.appsink.pull_sample().ok()
     }
 
-    /// Pull a sample (non-blocking)
     pub fn try_pull_sample(&self) -> Option<gst::Sample> {
-        let sample = self.appsink.try_pull_sample(gst::ClockTime::ZERO)?;
+        self.try_pull_sample_timeout(0)
+    }
+
+    pub fn try_pull_sample_timeout(&self, timeout_ms: u64) -> Option<gst::Sample> {
+        let sample = self
+            .appsink
+            .try_pull_sample(gst::ClockTime::from_mseconds(timeout_ms))?;
         if !self.reported_caps.swap(true, Ordering::Relaxed) {
             info!(
                 "Encoded video caps ({}): {:?}",
@@ -381,12 +395,6 @@ impl VideoPipeline {
             );
         }
         Some(sample)
-    }
-
-    /// Pull a sample with timeout (blocks up to timeout_ms)
-    pub fn try_pull_sample_timeout(&self, timeout_ms: u64) -> Option<gst::Sample> {
-        self.appsink
-            .try_pull_sample(gst::ClockTime::from_mseconds(timeout_ms))
     }
 
     /// Request a keyframe (IDR)
@@ -412,12 +420,25 @@ impl VideoPipeline {
 
     /// False means the new rate needs a pipeline rebuild.
     pub fn set_bitrate(&mut self, kbps: u32) -> bool {
-        if kbps == self.bitrate {
+        self.set_video_rate(kbps, false)
+    }
+
+    pub fn set_video_rate(&mut self, kbps: u32, fast: bool) -> bool {
+        let vbv_ms = x264_vbv_ms(kbps, fast);
+        let update_vbv = self.encoder_element == "x264enc" && self.vbv_ms != vbv_ms;
+        if kbps == self.bitrate && !update_vbv {
             return true;
         }
         let Some(encoder) = self.pipeline.by_name("encoder") else {
             return false;
         };
+        if update_vbv {
+            encoder.set_property("vbv-buf-capacity", vbv_ms);
+            self.vbv_ms = vbv_ms;
+            if kbps == self.bitrate {
+                return true;
+            }
+        }
         let (name, value) = match self.encoder_element.as_str() {
             "vp8enc" | "vp9enc" => ("target-bitrate", kbps.saturating_mul(1000)),
             "av1enc" | "rav1enc" => ("target-bitrate", kbps),
@@ -526,9 +547,12 @@ mod tests {
         }
         let encoder = pipeline.pipeline.by_name("encoder").unwrap();
         if pipeline.encoder_name() == "x264enc" {
+            assert_eq!(x264_vbv_ms(8000, false), 64);
+            assert!(pipeline.set_video_rate(1000, true));
+            assert_eq!(encoder.property::<u32>("vbv-buf-capacity"), 600);
             assert!(pipeline.set_bitrate(750));
             assert_eq!(encoder.property::<u32>("bitrate"), 750);
-            assert_eq!(encoder.property::<u32>("vbv-buf-capacity"), 250);
+            assert_eq!(encoder.property::<u32>("vbv-buf-capacity"), 160);
             assert_eq!(pipeline.config().bitrate, 1000);
         }
         let caps = encoder.static_pad("sink").unwrap().current_caps().unwrap();

@@ -11,6 +11,15 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use log::{debug, info, warn};
 
+pub(super) fn x264_vbv_ms(kbps: u32, fast: bool) -> u32 {
+    // Keep a cold IDR within one ICE-TCP window, even at the full target.
+    if fast {
+        600
+    } else {
+        (512_000 / kbps.max(1)).clamp(1, 160)
+    }
+}
+
 /// Encoder availability information
 #[derive(Debug, Clone)]
 pub struct EncoderInfo {
@@ -251,7 +260,7 @@ impl EncoderSelection {
                 // Respect the negotiated level's bitrate limit as well as its
                 // dimensions/FPS; unconstrained CQP can exceed that envelope.
                 .property_from_str("pass", "cbr")
-                .property("vbv-buf-capacity", 250u32)
+                .property("vbv-buf-capacity", x264_vbv_ms(bitrate_kbps, false))
                 .property("bitrate", bitrate_kbps)
                 .property("key-int-max", keyframe_interval)
                 .property("threads", 4u32)

@@ -573,13 +573,11 @@ fn run(
     let mut byte_count: u64 = 0;
 
     let mut render_frames: u64 = 0;
-    let mut rtp_packets: u64 = 0;
+    let debug_video = log::log_enabled!(log::Level::Debug);
+    let mut rtp = RtpOutput::default();
     let mut prev_window_count: usize = 0;
     let mut last_recovery = None;
     let mut rate_rebuild_at = Instant::now();
-    let mut rtp_frame_buf: Vec<Vec<u8>> = Vec::new();
-    let mut prev_rtp_ts: Option<u32> = None;
-    let mut last_rtp_sample: Option<Instant> = None;
     let mut last_render = Instant::now();
     let mut prev_button_mask: u32 = 0;
     let (disp_w, disp_h) = shared_state.display_size();
@@ -850,9 +848,10 @@ fn run(
             current.bitrate,
             current.keyframe_interval,
         );
-        let kbps = shared_state.video_plan(bitrate).kbps;
-        let rebuild =
-            format_changed || (Instant::now() >= rate_rebuild_at && !pipeline.set_bitrate(kbps));
+        let plan = shared_state.video_plan(bitrate);
+        let kbps = plan.kbps;
+        let rebuild = format_changed
+            || (Instant::now() >= rate_rebuild_at && !pipeline.set_video_rate(kbps, plan.fast));
         let mut display_changed = false;
         if resize.is_some() || (rebuild && Instant::now() >= video_update_retry_at) {
             video_update_retry_at = Instant::now() + Duration::from_secs(3);
@@ -916,9 +915,7 @@ fn run(
                 comp.needs_redraw = true;
                 comp.taskbar_dirty = true;
                 // Never reuse packets from the previous encoder.
-                rtp_frame_buf.clear();
-                prev_rtp_ts = None;
-                last_rtp_sample = None;
+                rtp.reset();
                 pipeline.request_keyframe();
                 video_update_retry_at = Instant::now();
                 info!(
@@ -962,9 +959,7 @@ fn run(
                 &mut backend,
                 &mut comp,
                 &pipeline,
-                &mut rtp_frame_buf,
-                &mut prev_rtp_ts,
-                &mut last_rtp_sample,
+                &mut rtp,
                 &mut last_frame,
                 &mut last_render,
             );
@@ -985,30 +980,18 @@ fn run(
             observer_wait = None;
             let frame_duration =
                 Duration::from_micros(1_000_000 / u64::from(pipeline.config().framerate.max(1)));
-            // Send frame callbacks BEFORE sleep so clients have the full
-            // frame period to prepare and commit their next buffer.
+            // Clients prepare the next buffer while we deliver the previous frame.
             backend.send_frame_callbacks(&comp);
             comp.display_handle.flush_clients().ok();
 
-            // Frame timing — clients are working in parallel during this sleep
-            let elapsed = last_frame.elapsed();
-            if elapsed < frame_duration {
-                std::thread::sleep(frame_duration - elapsed);
-            }
+            let deadline = last_frame + frame_duration;
+            rtp.pull_until(&pipeline, &shared_state, deadline, debug_video);
             last_frame = Instant::now();
 
-            // Quick dispatch to pick up commits that arrived during sleep
+            // Pick up commits that arrived during the wait.
             event_loop.dispatch(Some(Duration::ZERO), &mut comp)?;
             comp.display_handle.flush_clients().ok();
 
-            pull_and_broadcast_rtp(
-                &pipeline,
-                &shared_state,
-                &mut rtp_packets,
-                &mut rtp_frame_buf,
-                &mut prev_rtp_ts,
-                &mut last_rtp_sample,
-            );
             let plan = shared_state.video_plan(bitrate);
             if plan.recover
                 && last_recovery
@@ -1025,7 +1008,11 @@ fn run(
             if !comp.needs_redraw && last_render.elapsed() >= Duration::from_secs(1) {
                 comp.needs_redraw = true;
             }
-            if comp.needs_redraw && !plan.blocked {
+            if comp.needs_redraw && (plan.blocked || pipeline.frame_queued()) {
+                if debug_video {
+                    shared_state.record_video_skip();
+                }
+            } else if comp.needs_redraw {
                 comp.needs_redraw = false;
                 match backend.render_frame(&mut comp) {
                     Some(pixels) => {
@@ -1048,6 +1035,9 @@ fn run(
                             comp.needs_redraw = true;
                             warn!("Failed to push frame: {}", e);
                             continue;
+                        }
+                        if debug_video {
+                            rtp.record_push(frame_at);
                         }
                         frame_count += 1;
                         byte_count += pixel_len;
@@ -1109,9 +1099,15 @@ fn run(
                 windows,
                 render_frames,
                 frame_count,
-                rtp_packets,
+                rtp.packets,
                 secs
             );
+            if debug_video {
+                log::debug!(
+                    "Video encoder push_to_broadcast_max_ms={:.1}",
+                    std::mem::take(&mut rtp.max_delay).as_secs_f64() * 1000.0
+                );
+            }
             {
                 let mut stats = shared_state.stats.lock().unwrap();
                 stats.fps = frame_count as f64 / secs;
@@ -1141,7 +1137,7 @@ fn run(
             render_frames = 0;
             frame_count = 0;
             byte_count = 0;
-            rtp_packets = 0;
+            rtp.packets = 0;
             last_stats = Instant::now();
         }
     }
@@ -1789,64 +1785,90 @@ fn inject_key_impl(
     );
 }
 
-fn pull_and_broadcast_rtp(
-    pipeline: &gstreamer::VideoPipeline,
-    shared: &Arc<web::SharedState>,
-    rtp_count: &mut u64,
-    frame_buf: &mut Vec<Vec<u8>>,
-    prev_ts: &mut Option<u32>,
-    last_sample: &mut Option<Instant>,
-) {
-    while let Some(sample) = pipeline.try_pull_sample() {
-        if let Some(buffer) = sample.buffer() {
-            let map = buffer.map_readable().unwrap();
-            let data = map.as_slice().to_vec();
-
-            let ts = webrtc::media_track::rtp_util::get_timestamp(&data).unwrap_or(0);
-
-            // When timestamp changes, the previous frame is complete —
-            // set marker bit on its last packet and flush.
-            if let Some(prev) = *prev_ts {
-                if ts != prev && !frame_buf.is_empty() {
-                    flush_frame(frame_buf, shared, rtp_count);
-                }
-            }
-            *prev_ts = Some(ts);
-            frame_buf.push(data);
-            *last_sample = Some(Instant::now());
-            let has_marker = frame_buf
-                .last()
-                .map(|pkt| pkt.len() >= 2 && (pkt[1] & 0x80) != 0)
-                .unwrap_or(false);
-            if has_marker {
-                flush_frame(frame_buf, shared, rtp_count);
-            }
-        }
-    }
-
-    // If no new packets arrived for a short window, flush the buffered frame
-    // to avoid stalling when marker bits are missing.
-    if !frame_buf.is_empty() {
-        if let Some(ts) = last_sample {
-            if ts.elapsed() >= Duration::from_millis(50) {
-                flush_frame(frame_buf, shared, rtp_count);
-            }
-        }
-    }
+#[derive(Default)]
+struct RtpOutput {
+    frame: Vec<Vec<u8>>,
+    timestamp: Option<u32>,
+    last_sample: Option<Instant>,
+    packets: u64,
+    pushed: std::collections::VecDeque<Instant>,
+    max_delay: Duration,
 }
 
-/// Set the marker bit on the last packet in the frame buffer, then broadcast all packets.
-fn flush_frame(frame_buf: &mut Vec<Vec<u8>>, shared: &Arc<web::SharedState>, rtp_count: &mut u64) {
-    // Set marker bit on the last packet of the frame
-    if let Some(last) = frame_buf.last_mut() {
-        if last.len() >= 2 {
-            last[1] |= 0x80;
+impl RtpOutput {
+    fn reset(&mut self) {
+        self.frame.clear();
+        self.timestamp = None;
+        self.last_sample = None;
+        self.pushed.clear();
+    }
+
+    fn record_push(&mut self, at: Instant) {
+        // Bound diagnostic state even if an encoder stops producing packets.
+        if self.pushed.len() == 128 {
+            self.pushed.pop_front();
+        }
+        self.pushed.push_back(at);
+    }
+
+    fn pull_until(
+        &mut self,
+        pipeline: &gstreamer::VideoPipeline,
+        shared: &web::SharedState,
+        deadline: Instant,
+        debug: bool,
+    ) {
+        use webrtc::media_track::rtp_util;
+        // Wait on appsink instead of sleeping through a completed frame. Past
+        // the deadline, drain only the packets already available.
+        while let Some(sample) = pipeline.try_pull_sample_timeout(
+            deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis() as u64,
+        ) {
+            let Some(buffer) = sample.buffer() else {
+                continue;
+            };
+            let map = buffer.map_readable().unwrap();
+            let data = map.as_slice();
+            let ts = rtp_util::get_timestamp(data);
+            if ts != self.timestamp && !self.frame.is_empty() {
+                self.flush(shared, debug);
+            }
+            self.timestamp = ts;
+            self.frame.push(data.to_vec());
+            self.last_sample = Some(Instant::now());
+            if rtp_util::is_marker_set(data) {
+                self.flush(shared, debug);
+            }
+        }
+        // Account for sub-millisecond rounding and an inactive sink.
+        if let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            std::thread::sleep(remaining);
+        }
+        if !self.frame.is_empty()
+            && self
+                .last_sample
+                .is_some_and(|ts| ts.elapsed() >= Duration::from_millis(50))
+        {
+            self.flush(shared, debug);
         }
     }
 
-    *rtp_count += frame_buf.len() as u64;
-    let keyframe = webrtc::media_track::is_keyframe(shared.config.webrtc.video_codec, frame_buf);
-    shared.broadcast_rtp(std::mem::take(frame_buf).into(), keyframe);
+    fn flush(&mut self, shared: &web::SharedState, debug: bool) {
+        if let Some(flags) = self.frame.last_mut().and_then(|packet| packet.get_mut(1)) {
+            *flags |= 0x80;
+        }
+        self.packets += self.frame.len() as u64;
+        let keyframe =
+            webrtc::media_track::is_keyframe(shared.config.webrtc.video_codec, &self.frame);
+        shared.broadcast_rtp(std::mem::take(&mut self.frame).into(), keyframe);
+        if debug {
+            if let Some(at) = self.pushed.pop_front() {
+                self.max_delay = self.max_delay.max(at.elapsed());
+            }
+        }
+    }
 }
 
 fn push_observer_frame(
@@ -1975,9 +1997,7 @@ fn handle_render_state_transition(
     backend: &mut HeadlessBackend,
     comp: &mut Compositor,
     pipeline: &gstreamer::VideoPipeline,
-    rtp_frame_buf: &mut Vec<Vec<u8>>,
-    prev_rtp_ts: &mut Option<u32>,
-    last_rtp_sample: &mut Option<Instant>,
+    rtp: &mut RtpOutput,
     last_frame: &mut Instant,
     last_render: &mut Instant,
 ) {
@@ -1994,9 +2014,7 @@ fn handle_render_state_transition(
             comp.needs_redraw = true;
             comp.taskbar_dirty = true;
             pipeline.request_keyframe();
-            rtp_frame_buf.clear();
-            *prev_rtp_ts = None;
-            *last_rtp_sample = None;
+            rtp.reset();
             *last_frame = Instant::now();
             *last_render = Instant::now() - Duration::from_secs(1);
         }
@@ -2009,9 +2027,7 @@ fn handle_render_state_transition(
             comp.needs_redraw = true;
             comp.taskbar_dirty = true;
             pipeline.request_keyframe();
-            rtp_frame_buf.clear();
-            *prev_rtp_ts = None;
-            *last_rtp_sample = None;
+            rtp.reset();
             *last_frame = Instant::now();
             *last_render = Instant::now() - Duration::from_secs(1);
         }

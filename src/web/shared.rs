@@ -700,14 +700,15 @@ impl SharedState {
         let visible = connections
             .values()
             .filter(|c| c.client_visible)
-            .filter_map(|c| {
-                Some((
-                    c.video.as_ref()?,
-                    c.client_preview,
-                    now.saturating_sub(c.last_client_input_ms) <= 30_000,
-                ))
-            });
-        media_track::video_plan(visible, target)
+            .filter_map(|c| Some((c.video.as_ref()?, c.client_preview, c.last_client_input_ms)));
+        media_track::video_plan(visible, target, now)
+    }
+
+    pub fn record_video_skip(&self) {
+        let mut connections = self.connections.lock().unwrap();
+        for video in connections.values_mut().filter_map(|c| c.video.as_mut()) {
+            video.skipped += 1;
+        }
     }
 
     /// Subscribe to audio packets via mpsc

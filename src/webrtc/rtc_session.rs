@@ -29,9 +29,9 @@ use tokio::sync::mpsc;
 
 use str0m::change::SdpOffer;
 use str0m::channel::{ChannelData, ChannelId};
-use str0m::media::{MediaKind, Mid, Pt};
+use str0m::media::{MediaKind, MediaTime, Mid, Pt};
 use str0m::net::{self, Protocol};
-use str0m::rtp::SeqNo;
+use str0m::rtp::{Extension, ExtensionValues, SeqNo};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 
 /// A single str0m WebRTC session bound to a TCP connection.
@@ -76,6 +76,7 @@ impl RtcSession {
         let mut builder = Rtc::builder()
             .set_ice_lite(true)
             .set_rtp_mode(true)
+            .set_extension(5, Extension::PlayoutDelay)
             .clear_codecs()
             .enable_opus(true);
         // str0m has a shared codec table. Keep the initial PTs distinct
@@ -284,7 +285,12 @@ impl RtcSession {
                 timestamp,
                 Instant::now(),
                 marker,
-                str0m::rtp::ExtensionValues::default(),
+                // str0m writes only the extensions negotiated for this MID.
+                ExtensionValues {
+                    play_delay_min: Some(MediaTime::from_hundredths(0)),
+                    play_delay_max: Some(MediaTime::from_hundredths(0)),
+                    ..Default::default()
+                },
                 true, // nackable
                 payload,
             );
@@ -361,6 +367,35 @@ impl RtcSession {
             .and_then(|id| self.rtc.channel(id))
             .is_some_and(|mut channel| channel.buffered_amount() < 256 * 1024)
     }
+
+    fn log_video(&self, shared: &SharedState, kbps: u32) {
+        let (blocked, skipped, dropped) = {
+            let mut connections = shared.connections.lock().unwrap();
+            let Some(sender) = connections.get_mut(&self.id).and_then(|c| c.video.as_mut()) else {
+                return;
+            };
+            (
+                sender.blocked(),
+                std::mem::take(&mut sender.skipped),
+                std::mem::take(&mut sender.dropped),
+            )
+        };
+        let pacer = self.pacer.as_ref();
+        debug!(
+            "Session {} video flight_bytes={} rtt_ms={} min_rtt_ms={} limit_kbps={:?} kbps={} bandwidth_kbps={} local_bytes={} blocked={} skipped={} dropped={}",
+            self.id,
+            pacer.map_or(0, |p| p.flight(self.output.bytes)),
+            pacer.and_then(Pacer::last_rtt).unwrap_or_default().as_millis(),
+            pacer.map_or(0, |p| p.min_rtt().as_millis()),
+            pacer.and_then(Pacer::limit),
+            kbps,
+            pacer.map_or(0, Pacer::bandwidth),
+            self.output.len(),
+            blocked,
+            skipped,
+            dropped,
+        );
+    }
 }
 
 impl Drop for RtcSession {
@@ -401,6 +436,41 @@ mod video_tests {
 
     fn offer(profile: u32, packetization: bool) -> (String, Mid) {
         offer_at_pt(profile, packetization, 96)
+    }
+
+    #[test]
+    fn video_playout_delay_uses_only_the_offered_extension_id() {
+        const URI: &str = "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay";
+        for id in [None, Some(5), Some(6)] {
+            let (mut sdp, _) = offer(0x42e01f, true);
+            if let Some(id) = id {
+                // The peer can already use our preferred ID for MID.
+                if id != 5 {
+                    sdp = sdp.replace("a=extmap:4 ", "a=extmap:5 ");
+                }
+                let video = sdp.find("a=extmap:").unwrap();
+                sdp.insert_str(video, &format!("a=extmap:{id} {URI}\r\n"));
+            }
+            let mut session = RtcSession::new("playout".into(), VideoCodec::H264, &sdp);
+            let answer = session.accept_offer(&sdp).unwrap();
+            let video = answer
+                .split("m=video ")
+                .nth(1)
+                .unwrap()
+                .split("\nm=")
+                .next()
+                .unwrap();
+            let mut ids = std::collections::HashSet::new();
+            for ext in video.lines().filter(|line| line.starts_with("a=extmap:")) {
+                assert!(ids.insert(ext.split_whitespace().next().unwrap()));
+                assert!(sdp.lines().any(|line| line == ext), "{ext}");
+            }
+            assert!(video.contains("urn:ietf:params:rtp-hdrext:sdes:mid"));
+            assert_eq!(answer.matches(URI).count(), usize::from(id.is_some()));
+            if let Some(id) = id {
+                assert!(video.contains(&format!("a=extmap:{id} {URI}")));
+            }
+        }
     }
 
     #[test]
@@ -752,12 +822,12 @@ pub async fn drive_session(
         if let Some(pacer) = &mut session.pacer {
             pacer.expire(now);
         }
-        let local_full = session.output.len() >= 12 * 1024;
         let pacer = session.pacer.as_ref();
         let status = Feedback {
-            blocked: local_full
+            blocked: session.output.video_blocked(now)
                 || pacer.is_some_and(|p| p.blocked(session.output.bytes, rate.kbps)),
             limit: pacer.and_then(Pacer::limit),
+            fast: pacer.is_some_and(Pacer::fast),
         };
         if status != feedback {
             if let Some(sender) = shared_state
@@ -799,7 +869,9 @@ pub async fn drive_session(
                         break;
                     }
                 }
-                continue;
+                if video.is_none() || session.output.video_full() {
+                    continue;
+                }
             }
 
             result = reader.read(&mut buf) => {
@@ -866,6 +938,9 @@ pub async fn drive_session(
             _ = tokio::time::sleep_until(next_timeout.into()) => {}
 
             _ = report_interval.tick() => {
+                if log::log_enabled!(log::Level::Debug) {
+                    session.log_video(&shared_state, rate.kbps);
+                }
                 if let Some(pacer) = &session.pacer {
                     let delay = pacer.picture_delay(Instant::now()).map(|d| d.as_millis() as u64);
                     let report = serde_json::json!({
@@ -926,31 +1001,29 @@ pub async fn drive_session(
                 }
             }
 
-            frame = rtp_rx.recv(), if video.is_none() && !feedback.blocked => {
+            frame = rtp_rx.recv(), if video.is_none() && !session.output.video_full() && !feedback.blocked => {
                 let Some(frame) = frame else { break };
                 if session.connected {
                     video = Some((frame, 0));
                 }
-                continue;
             }
+        }
 
-            // Finish an admitted frame, yielding between small bursts to control and audio.
-            _ = std::future::ready(()), if video.is_some() && !local_full && audio_rx.is_empty() => {
-                let (frame, index) = video.as_mut().unwrap();
-                let start = session.video_seq;
-                let mut size = 0;
-                while *index < frame.len() && size < 8 * 1024 {
-                    let packet = &frame[*index];
-                    if let Err(e) = session.write_video_rtp(packet) {
+        // Start the frame on receive and refill on write progress. Between
+        // batches the socket, audio and control events all get a turn.
+        if !fatal && !session.output.video_full() {
+            if let Some((frame, index)) = &mut video {
+                let start = session.video_bytes;
+                while *index < frame.len() && session.video_bytes - start < 8 * 1024 {
+                    if let Err(e) = session.write_video_rtp(&frame[*index]) {
                         warn!("Session {} video write error: {}", session_id, e);
                         fatal = true;
                         break;
                     }
-                    size += packet.len();
                     *index += 1;
                 }
                 if *index == frame.len() {
-                    frame_end = session.video_seq != start;
+                    frame_end = session.video_bytes != start;
                     video = None;
                 }
             }
@@ -969,6 +1042,9 @@ pub async fn drive_session(
             }
         }
         let now = Instant::now();
+        if video.is_some() {
+            continue;
+        }
         if let Some(seq) = session
             .pacer
             .as_ref()

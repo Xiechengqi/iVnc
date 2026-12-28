@@ -43,6 +43,18 @@ impl OutputBuffer {
         self.last_progress = (!self.pending.is_empty()).then(Instant::now);
     }
 
+    pub fn video_full(&self) -> bool {
+        self.len() >= 12 * 1024
+    }
+
+    pub fn video_blocked(&self, now: Instant) -> bool {
+        // A single frame routinely crosses the watermark between two writes.
+        self.video_full()
+            && self
+                .last_progress
+                .is_some_and(|t| now - t >= Duration::from_millis(16))
+    }
+
     pub fn stalled(&self, now: Instant) -> bool {
         self.last_progress
             .is_some_and(|t| now - t >= Duration::from_secs(10))
@@ -114,6 +126,19 @@ mod tests {
         let mut out = OutputBuffer::default();
         out.push(packet).unwrap();
         out.pending.into()
+    }
+
+    #[test]
+    fn a_transient_video_burst_stops_dequeue_but_not_encoding() {
+        let mut out = OutputBuffer::default();
+        out.push(&[0; 16 * 1024]).unwrap();
+        let start = out.last_progress.unwrap();
+        assert!(out.video_full());
+        assert!(!out.video_blocked(start + Duration::from_millis(1)));
+        assert!(out.video_blocked(start + Duration::from_millis(20)));
+        out.written(WRITE_CHUNK);
+        assert!(!out.video_full());
+        assert!(!out.video_blocked(start + Duration::from_millis(40)));
     }
 
     #[test]

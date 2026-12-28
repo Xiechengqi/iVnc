@@ -15,6 +15,7 @@ pub type VideoFrame = Arc<[Vec<u8>]>;
 pub struct Feedback {
     pub blocked: bool,
     pub limit: Option<u32>,
+    pub fast: bool,
 }
 
 #[derive(Debug)]
@@ -22,6 +23,8 @@ pub struct VideoSender {
     tx: mpsc::Sender<VideoFrame>,
     pub feedback: Feedback,
     waiting: bool,
+    pub skipped: u64,
+    pub dropped: u64,
 }
 
 impl VideoSender {
@@ -30,6 +33,8 @@ impl VideoSender {
             tx,
             feedback: Feedback::default(),
             waiting: false,
+            skipped: 0,
+            dropped: 0,
         }
     }
 
@@ -38,43 +43,57 @@ impl VideoSender {
     }
 
     pub fn send(&mut self, frame: &VideoFrame, keyframe: bool, others_ready: bool) {
-        if self.waiting && !keyframe {
-            return;
-        }
         // When the entire encoder is gated, keep the last frame already in
         // the pipeline. Skipping before encode preserves the reference chain.
-        self.waiting = (others_ready && self.blocked()) || self.tx.try_send(frame.clone()).is_err();
+        self.waiting = (self.waiting && !keyframe)
+            || (others_ready && self.blocked())
+            || self.tx.try_send(frame.clone()).is_err();
+        if self.waiting && log::log_enabled!(log::Level::Debug) {
+            self.dropped += 1;
+        }
     }
 }
 
 pub struct VideoPlan {
     pub kbps: u32,
+    pub fast: bool,
     pub blocked: bool,
     pub recover: bool,
 }
 
 pub fn video_plan<'a>(
-    visible: impl Iterator<Item = (&'a VideoSender, bool, bool)>,
+    visible: impl Iterator<Item = (&'a VideoSender, bool, u64)> + Clone,
     target: u32,
+    now_ms: u64,
 ) -> VideoPlan {
-    let mut best = None;
+    let newest = visible
+        .clone()
+        .filter(|(_, preview, _)| !preview)
+        .map(|(_, _, input)| input)
+        .max();
+    let active = newest.filter(|&t| t != 0 && now_ms.saturating_sub(t) <= 30_000);
+    let mut kbps = target;
+    let mut fast = true;
+    let mut any_visible = false;
     let mut any_ready = false;
     let mut recover = false;
-    for (viewer, preview, recent_input) in visible {
-        let priority = (
-            preview,
-            !recent_input,
-            viewer.feedback.limit.unwrap_or(target).min(target),
-        );
-        best = Some(best.map_or(priority, |current| priority.min(current)));
+    for (viewer, preview, input) in visible {
+        any_visible = true;
+        if (!preview || newest.is_none())
+            && active.is_none_or(|t| input != 0 && t.saturating_sub(input) <= 3_000)
+        {
+            kbps = kbps.min(viewer.feedback.limit.unwrap_or(target));
+            fast &= viewer.feedback.fast;
+        }
         if !viewer.blocked() {
             any_ready = true;
             recover |= viewer.waiting;
         }
     }
     VideoPlan {
-        kbps: best.map_or(target, |(_, _, kbps)| kbps),
-        blocked: best.is_some() && !any_ready,
+        kbps,
+        fast: any_visible && fast,
+        blocked: any_visible && !any_ready,
         recover,
     }
 }
@@ -229,20 +248,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_single_click_only_counts_while_close_to_the_drivers_input() {
+        let mut guest = VideoSender::new(mpsc::channel(2).0);
+        guest.feedback.limit = Some(1500);
+        let mut driver = VideoSender::new(mpsc::channel(2).0);
+        driver.feedback.fast = true;
+        let start = 50_000;
+        for second in 0..=40 {
+            let now = start + second * 1000;
+            let viewers = [(&guest, false, start), (&driver, false, now)];
+            let plan = video_plan(viewers.into_iter(), 8000, now);
+            assert_eq!(plan.kbps, if second <= 3 { 1500 } else { 8000 });
+            assert_eq!(plan.fast, second > 3);
+            assert_eq!(
+                video_plan(viewers.into_iter(), 8000, now + 30_001).kbps,
+                1500
+            );
+        }
+        let viewers = [(&guest, false, start), (&driver, true, start + 5000)];
+        assert_eq!(
+            video_plan(viewers.into_iter(), 8000, start + 5000).kbps,
+            1500
+        );
+    }
+
+    #[test]
     fn only_slow_viewer_drops_and_waits_for_a_complete_keyframe() {
         let (tx, mut rx) = mpsc::channel(1);
         let mut slow = VideoSender::new(tx);
         slow.feedback = Feedback {
             blocked: true,
             limit: Some(1500),
+            fast: false,
         };
         let (tx, _rx) = mpsc::channel(1);
         let fast = VideoSender::new(tx);
         let frame: VideoFrame = vec![vec![1], vec![2]].into();
-        let plan = |slow: &VideoSender, input, preview| {
+        let plan = |slow: &VideoSender, input: bool, preview| {
             video_plan(
-                [(slow, preview, false), (&fast, false, input)].into_iter(),
+                [(slow, preview, 0), (&fast, false, u64::from(input))].into_iter(),
                 8000,
+                1,
             )
         };
         assert_eq!(plan(&slow, true, false).kbps, 8000);
@@ -265,7 +311,7 @@ mod tests {
         let mut viewer = VideoSender::new(tx);
         let frame: VideoFrame = vec![vec![1], vec![2]].into();
         viewer.feedback.blocked = true;
-        let plan = |v: &VideoSender| video_plan([(v, false, true)].into_iter(), 8000);
+        let plan = |v: &VideoSender| video_plan([(v, false, 1)].into_iter(), 8000, 1);
         assert!(plan(&viewer).blocked);
         viewer.send(&frame, false, false);
         viewer.feedback.blocked = false;
