@@ -1126,6 +1126,7 @@ const NO_COMMAND_NOTICE: &str = "Your reply contained no command, so nothing hap
 const MAGNIFIER_NOTICE: &str = "The mouse pointer over your last click is a magnifying glass: that is a picture, and clicking only zooms it. The buttons and text in it are painted and cannot be used. Do not click in it again. Look for the real control outside the picture; if there is none, write done and tell the user that this is only a picture.";
 const PICTURE_FINISH_NOTICE: &str = "The control you were looking for exists only in the picture. Unless the current picture shows the real control, write done now and tell the user why you cannot use it.";
 const BACK_AND_FORTH_NOTICE: &str = "You are alternating between the same two actions. Earlier pictures are gone: if this picture shows a value the task needs, write it down with note now, before you leave.";
+const BACK_AND_FORTH_NOTES_NOTICE: &str = "You are going back and forth between the same two places, but the values under Remembered notes are already saved. Do not go back to look at them again. Use them here: do the next step of the task in this picture now, for example type a noted value into its field or open the next page you have not read. If this picture shows a needed value that is not in the notes, write it down with note first.";
 const SWITCHING_NOTICE: &str = "You switched again without doing anything else. If this picture shows a value the task needs, write it down with note in this reply, before any switch.";
 const SWITCHING_NOTES_NOTICE: &str = "You switched again without doing anything else. The notes above already hold what you wrote down. Do the next step of the task in this application now, using the notes. Do not go back for something that is already noted.";
 const NOTE_RETURN_REFUSAL: &str = "not switched: nothing was done since the last visit; the notes already hold the value; do the next step here.";
@@ -4978,7 +4979,12 @@ impl TaskMachine {
         }
         if alternating {
             // Remind in every round: the value is only on one of the two pages.
-            notices.push(BACK_AND_FORTH_NOTICE.into());
+            let notice = if self.context.history.notes().is_empty() {
+                BACK_AND_FORTH_NOTICE
+            } else {
+                BACK_AND_FORTH_NOTES_NOTICE
+            };
+            notices.push(notice.into());
         }
         if self.repetition.ineffective >= INEFFECTIVE_WARNING {
             let hint = if self.apps_enabled {
@@ -11053,6 +11059,33 @@ mod tests {
             alternate(&mut h, turn, turn);
         }
         assert_eq!(h.machine.effort_override.as_deref(), Some("medium"));
+        assert_eq!(h.machine.state, TaskState::Paused);
+        assert_eq!(h.machine.reason, Some(PauseReason::Stuck));
+    }
+
+    #[test]
+    fn back_and_forth_reminder_changes_after_the_first_note() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        for turn in 1..=4 {
+            if turn > 1 {
+                h.start_round(turn, turn);
+            }
+            alternate(&mut h, turn, turn);
+        }
+        let before = request_text(&h.start_round(5, 5));
+        assert!(before.contains(BACK_AND_FORTH_NOTICE));
+        assert!(!before.contains(BACK_AND_FORTH_NOTES_NOTICE));
+
+        h.text(5, "note \"order 42\"\n");
+        alternate(&mut h, 5, 5);
+        for turn in 6..=11 {
+            let after = request_text(&h.start_round(turn, turn));
+            assert!(after.contains("Remembered notes:\n- order 42"));
+            assert!(after.contains(BACK_AND_FORTH_NOTES_NOTICE), "{turn}");
+            assert!(!after.contains(BACK_AND_FORTH_NOTICE), "{turn}");
+            alternate(&mut h, turn, turn);
+        }
         assert_eq!(h.machine.state, TaskState::Paused);
         assert_eq!(h.machine.reason, Some(PauseReason::Stuck));
     }
