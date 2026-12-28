@@ -207,7 +207,7 @@ try {
     execFileSync('cc', [fileURLToPath(new URL('fixtures/key-repeat-gtk.c', import.meta.url)), ...flags, '-o', work + '/gtk-editor']);
     const { base } = await manager('repeat');
     viewer = await chromium.launch({ headless:true, executablePath:chrome });
-    const current = await editor(base, 'Chrome', 'chrome', !!process.env.LEGACY_IVNC_BIN);
+    const current = await editor(base, 'KeysChrome', 'chrome', !!process.env.LEGACY_IVNC_BIN);
     for (const engine of ['chrome','webkitgtk','gtk']) {
         const target = await open(engine === 'chrome' ? current : await editor(base, engine, engine));
         if (engine === 'chrome') {
