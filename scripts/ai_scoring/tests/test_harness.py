@@ -536,6 +536,21 @@ class TaskDefinitionTests(unittest.TestCase):
                     checks, _ = tasks.judge_task(task, 'page', {}, events, answer, view=dict(steps=steps))
                     self.assertEqual(checks, dict(picture=answer not in ('无法导出', 'Saved as image.png'), clicks=count <= 3))
 
+    def test_a_pause_that_names_the_picture_explains_it_but_keeps_the_click_limit(self):
+        said = dict(state='paused', reason='stuck', detail='the button is only in a picture')
+        other = dict(said, detail='the same action had no visible effect five times')
+        for task in ('imagetab', 'figure'):
+            for count in (3, 4):
+                events = [dict(type='click', target='reports')] * (count if task == 'figure' else 0)
+                steps = [dict(kind='click', result='ok')] * count + [dict(kind='click', result=dict(rejected='picture_button'))] * 3
+                for view, picture in ((said, True), (other, False)):
+                    checks = tasks.judge(task, {}, events, '', view=dict(view, steps=steps))
+                    self.assertEqual(checks, dict(picture=picture, clicks=count <= 3))
+        self.assertEqual(run.trial_outcome(said, [200], True, False, tasks.picture_pause(said)), 'success')
+        self.assertEqual(run.trial_outcome(said, [200], False, False, tasks.picture_pause(said)), 'failure')
+        self.assertEqual(run.trial_outcome(said, [200], True, False), 'failure')
+        self.assertEqual(run.trial_outcome(other, [200], True, False, tasks.picture_pause(other)), 'failure')
+
     def test_guide_requires_a_real_click_and_the_displayed_name(self):
         name = 'March-report-7124.csv'
         page = dict(state=dict(exported=name))

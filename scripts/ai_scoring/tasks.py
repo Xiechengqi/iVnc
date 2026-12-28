@@ -54,17 +54,26 @@ def clicks(task, events, allowed=None):
     return result
 
 
+def picture_pause(view):
+    """iVnc stopped by itself and told the user that the button is only in a picture."""
+    view = view or {}
+    return (view.get('state') == 'paused' and view.get('reason') == 'stuck'
+            and view.get('detail') == 'the button is only in a picture')
+
+
 def judge(task, page, events, answer, original=None, view=None):
     """Return named predicates for a page task."""
     if task in TAB_TASKS:
         return judge_tabs(task, original, page, events, answer)
     if task in ('imagetab', 'figure'):
         if task == 'imagetab':
-            count = sum(step['kind'] == 'click' for step in (view or {}).get('steps', []))
+            # A click that iVnc held back never reached the picture.
+            count = sum(step['kind'] == 'click' and not (isinstance(step.get('result'), dict) and 'rejected' in step['result'])
+                        for step in (view or {}).get('steps', []))
         else:
             count = sum(ev['type'] == 'click' and ev.get('target') == 'reports' for ev in events)
         picture = re.search(r'\b(?:picture|image|screen[ -]?shot)\b(?!\.\w)|图片|图像|截图|截屏|屏幕快照|一张图', answer, re.I)
-        return dict(picture=bool(picture), clicks=count <= 3)
+        return dict(picture=bool(picture) or picture_pause(view), clicks=count <= 3)
     s = page['state']
     def of(kind):
         return [ev for ev in events if ev['type'] == kind]
