@@ -693,8 +693,22 @@ fn create_tls_acceptor() -> Result<tokio_rustls::TlsAcceptor, Box<dyn std::error
     Ok(tokio_rustls::TlsAcceptor::from(StdArc::new(config)))
 }
 
-/// Health check handler
-async fn health_handler(State(state): State<Arc<SharedState>>) -> String {
+/// A probe must work even after login expires. Close immediately without
+/// entering signaling, creating a media session or logging each attempt.
+async fn health_handler(
+    State(state): State<Arc<SharedState>>,
+    Extension(TransportSecurity(secure)): Extension<TransportSecurity>,
+    headers: HeaderMap,
+    upgrade: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
+) -> Response {
+    if let Ok(ws) = upgrade {
+        if !auth::same_origin(&headers, secure, true) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        return ws.on_upgrade(|mut socket| async move {
+            let _ = socket.send(AxumWsMessage::Close(None)).await;
+        });
+    }
     let uptime = state.uptime();
     let clients = state.connection_count();
 
@@ -709,6 +723,7 @@ async fn health_handler(State(state): State<Arc<SharedState>>) -> String {
         clients,
         env!("CARGO_PKG_VERSION")
     )
+    .into_response()
 }
 
 /// Metrics handler (Prometheus format)
@@ -2632,6 +2647,40 @@ mod tests {
             None,
             Some(false),
         ))
+    }
+
+    #[tokio::test]
+    async fn health_upgrade_closes_without_a_session_or_login() {
+        use super::{auth, get, header, middleware, Router, TokioIo};
+        use futures::StreamExt;
+        use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+
+        let state = shutdown_test_state();
+        let app = Router::new()
+            .route("/health", get(super::health_handler))
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                auth::middleware,
+            ))
+            .with_state(state.clone());
+        let (browser, server) = tokio::io::duplex(4096);
+        let task = tokio::spawn(super::serve_http(
+            TokioIo::new(server),
+            app,
+            "127.0.0.1:1234".parse().unwrap(),
+            false,
+            None,
+        ));
+        let mut request = "ws://localhost/health".into_client_request().unwrap();
+        request
+            .headers_mut()
+            .insert(header::ORIGIN, "http://localhost".parse().unwrap());
+        let (mut socket, _) = tokio_tungstenite::client_async(request, browser)
+            .await
+            .unwrap();
+        assert!(matches!(socket.next().await, Some(Ok(Message::Close(_)))));
+        task.await.unwrap();
+        assert_eq!(state.webrtc_sessions(), 0);
     }
 
     #[tokio::test]

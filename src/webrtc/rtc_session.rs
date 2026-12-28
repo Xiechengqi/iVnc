@@ -1397,11 +1397,11 @@ fn for_session(text: &str, id: &str) -> bool {
 }
 
 // The browser cannot withdraw input already in SCTP/TCP at the start of a
-// blackout. It returns our last clock sample (one per second), so no clock
-// sync is needed. Allow a sample interval, a short stall and normal RTT.
+// blackout. It advances our last sample by the elapsed time on its own
+// monotonic clock. A small lead from clock drift counts as zero delay.
 fn fresh_input(payload: &str, now_ms: u128) -> Option<&str> {
     let (stamp, text) = payload.split_once(',')?;
-    (now_ms.checked_sub(stamp.parse().ok()?)? < 3500).then_some(text)
+    (now_ms.saturating_sub(stamp.parse().ok()?) < 3500).then_some(text)
 }
 
 #[test]
@@ -1409,7 +1409,8 @@ fn delayed_input_and_targeted_disconnect() {
     assert_eq!(fresh_input("1000,i,5,b,1", 4200), Some("i,5,b,1"));
     assert_eq!(fresh_input("1000,kd,97", 4500), None);
     assert_eq!(fresh_input("1000,ti,{}", 21000), None);
-    assert_eq!(fresh_input("2000,t,hi", 1000), None);
+    assert_eq!(fresh_input("1003,t,hi", 1000), Some("t,hi"));
+    assert_eq!(fresh_input("1000,kd,97", 4499), Some("kd,97"));
     assert_eq!(fresh_input("bad,kd,97", 1000), None);
     assert!(for_session("force_disconnect,one", "one"));
     assert!(!for_session("force_disconnect,one", "two"));

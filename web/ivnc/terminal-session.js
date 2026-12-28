@@ -158,7 +158,9 @@ export function createTerminalSession({ term, tt, setStatus, retryButton }) {
         lastSeen = Date.now();
         const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
         const ws = socket = new WebSocket(protocol + '//' + location.host + '/terminal/ws');
-        timer = setTimeout(() => { if (ws.readyState === WebSocket.CONNECTING) disconnected(ws); }, 2100);
+        timer = setTimeout(() => {
+            if (ws.readyState === WebSocket.CONNECTING) disconnected(ws);
+        }, previous == null ? 10000 : recovery.socketTimeout(attempt));
         ws.binaryType = 'arraybuffer';
         status = attempt || id ? 'terminalDisconnected' : 'terminalConnecting';
         render();

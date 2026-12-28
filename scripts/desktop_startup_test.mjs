@@ -50,7 +50,10 @@ async function fixture(t) {
             constructor(url) {
                 super();
                 this.path = new URL(url).pathname;
-                queueMicrotask(() => this.dispatchEvent(new Event('open')));
+                queueMicrotask(() => {
+                    const blocked = this.path === '/health' && !window.healthOnline;
+                    this.dispatchEvent(new Event(blocked ? 'error' : 'open'));
+                });
             }
             send(data) {
                 if (data.startsWith('{') && JSON.parse(data).sdp?.type === 'offer') window.offer = this.path;
@@ -59,6 +62,13 @@ async function fixture(t) {
         };
     });
     return { page, core, requests, origin: `http://127.0.0.1:${server.address().port}` };
+}
+
+async function restoreLink(page) {
+    await page.evaluate(() => {
+        window.healthOnline = true;
+        window.dispatchEvent(new Event('online'));
+    });
 }
 
 test('desktop and embedded views share modules and keep configuration and signaling scoped', async t => {
@@ -281,7 +291,7 @@ test('the terminal keeps its panel and parsed offset but drops offline keystroke
     assert.deepEqual(await page.evaluate(() => ws.inputs), []);
     assert.match(await page.locator('.xterm-rows').textContent(), /saved output/);
     offline = false;
-    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    await restoreLink(page);
     await page.waitForFunction(() => terminals.length === 2 && ws.sent.length);
     assert.equal(attachMessage(await page.evaluate(() => ws.sent[0]), {
         type: 'attach', id: 'session-one', previous: 1, offset: 'saved output'.length,
@@ -415,7 +425,13 @@ test('loss blocks input on the old channel and announces each transition once', 
         new MutationObserver(() => announcements.push(live.textContent)).observe(live, { childList: true });
     });
     await page.keyboard.down('a');
-    assert((await page.evaluate(() => sent)).includes('live,123,kd,97'));
+    const inputs = () => page.evaluate(() => sent.filter(m => m.startsWith('live,')).map(m => {
+        const [, stamp, ...message] = m.split(',');
+        return { stamp: Number(stamp), message: message.join(',') };
+    }));
+    const before = await inputs();
+    assert.deepEqual(before.map(i => i.message), ['kd,97']);
+    assert(before[0].stamp >= 123);
     await page.waitForFunction(() => document.querySelector('#status-display').textContent === 'Connection lost. Reconnecting…');
     assert.equal(await page.locator('#network-quality').textContent(), 'Offline');
     assert.equal(await page.locator('#playButton').isVisible(), false);
@@ -424,14 +440,16 @@ test('loss blocks input on the old channel and announces each transition once', 
     await page.mouse.click(200, 200);
     assert.deepEqual(await page.evaluate(() => Object.keys(__ivncInput._keyDownList)), []);
     assert.equal(await page.evaluate(() => __ivncInput.virtualKeyPress(99)), false);
-    assert.deepEqual(await page.evaluate(() => sent.filter(m => m.startsWith('live,'))), ['live,123,kd,97']);
+    assert.deepEqual(await inputs(), before);
     assert(await page.evaluate(() => sent.includes('kr')));
     offline = false;
-    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    await restoreLink(page);
     await page.waitForFunction(() => document.querySelector('#status-display').textContent === 'Reconnecting…');
     await page.evaluate(() => receive('network,{"input_ms":456}'));
     await page.keyboard.press('d');
-    assert.deepEqual(await page.evaluate(() => sent.filter(m => m.startsWith('live,456,'))), ['live,456,kd,100','live,456,ku,100']);
+    const after = (await inputs()).slice(before.length);
+    assert.deepEqual(after.map(i => i.message), ['kd,100', 'ku,100']);
+    assert(after.every(i => Number.isInteger(i.stamp) && i.stamp >= 456));
     assert.equal(await page.locator('#status-display').isVisible(), false);
     assert.notEqual(await page.locator('#network-quality').textContent(), 'Offline');
     assert.deepEqual(await page.evaluate(() => announcements), ['Connection lost. Reconnecting…', 'Connection restored.']);
@@ -477,7 +495,7 @@ test('active view keeps its frame while offline and renews only on confirmed exp
     assert.equal(opens, 1);
     assert.equal(heads, 0);
     offline = false;
-    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    await restoreLink(page);
     await view.waitForFunction(() => window.offer && !window.receive);
     assert.equal(heads, 1);
     assert.equal(opens, 2);
@@ -488,7 +506,7 @@ test('active view keeps its frame while offline and renews only on confirmed exp
     await page.locator('.taskbar-app-dot.ended').waitFor({ state: 'attached' });
     assert.match(await page.locator('.app-stream-status').textContent(), /withdrawn/);
     assert.equal(await view.locator('#status-display').isVisible(), false);
-    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    await restoreLink(page);
     await page.waitForTimeout(1200);
     assert.equal(opens, 2);
     assert.deepEqual(errors, []);
@@ -515,7 +533,7 @@ test('parent resumes a pending view retry as soon as the shared check succeeds',
     assert.equal(opens, 1);
     offline = false;
     const retry = page.waitForRequest('**/api/apps/a/view', { timeout: 800 });
-    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    await restoreLink(page);
     await retry;
     await page.locator('.app-stream.active iframe').waitFor();
     assert.equal(opens, 2);
@@ -554,6 +572,6 @@ test('only a confirmed authentication failure navigates to login', async t => {
     await page.evaluate(() => window.dispatchEvent(new StorageEvent('storage', { key: 'ivnc-auth:' + location.host })));
     assert.equal(page.url(), origin + '/');
     loggedOut = true;
-    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    await restoreLink(page);
     await page.waitForURL(/\/auth\/login/, { timeout: 5000 });
 });

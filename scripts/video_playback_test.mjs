@@ -208,13 +208,38 @@ test('signaling reports each close once and ignores errors from replaced sockets
 
 });
 
-test('picture probes echo synchronously on the current control channel, even when hidden', () => {
+function controlChannel() {
+    let time = 0;
     const source = readFileSync(new URL('../web/ivnc/lib/webrtc.js', import.meta.url), 'utf8')
         .replace(/^import .*;\s*$/gm, '').replace('export class WebRTCDemo', 'class WebRTCDemo');
-    const prototype = vm.runInNewContext(source + '\nWebRTCDemo.prototype', { document: { hidden: true } });
+    const prototype = vm.runInNewContext(source + '\nWebRTCDemo.prototype', {
+        document: { hidden: true }, performance: { now: () => time },
+    });
     const sent = [], channel = { readyState: 'open', send: m => sent.push(m) };
     const rtc = Object.assign(Object.create(prototype), { _send_channel: channel });
     const receive = (data, target = channel) => rtc._onPeerDataChannelMessage({ data, target });
+    return { rtc, receive, sent, at: ms => { time = ms; } };
+}
+
+test('input stamps advance from arrival on the monotonic clock and follow each new sample', () => {
+    const { rtc, sent, receive, at } = controlChannel();
+    const key = () => rtc.sendDataChannelMessage('kd,97', true);
+    key();
+    at(8000.5);
+    receive('input_capabilities,{"input_ms":500}');
+    at(8900.8);
+    key();
+    at(8999.5);
+    key();
+    receive('network,{"input_ms":1700}');
+    at(9019.5);
+    key();
+    rtc.sendDataChannelMessage('kr');
+    assert.deepEqual(sent, ['kd,97', 'live,1400,kd,97', 'live,1499,kd,97', 'live,1720,kd,97', 'kr']);
+});
+
+test('picture probes echo synchronously on the current control channel, even when hidden', () => {
+    const { rtc, sent, receive } = controlChannel();
     receive('probe,4294967295');
     receive('probe,0');
     receive('probe,1', {});

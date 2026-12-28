@@ -332,9 +332,11 @@ network,{"delay_ms":185,"kbps":1700,"reduced":true,"input_ms":8300}
 
 ### 输入时效检查
 
-支持时效检查的服务端在 `input_capabilities` 和每秒的 `network` 中发送 `input_ms`，表示本进程启动以来的单调毫秒数。浏览器在有序的 `input` 通道上用最近一次采样包装键盘、鼠标、滚动、文本和粘贴提交等输入，例如 `live,8300,kd,97`。第二个逗号后是完整的原始消息。没有采样时沿用原格式，换连接时清除旧采样。释放所有按键的 `kr`、事务取消和文件数据不受此期限限制。
+支持时效检查的服务端在 `input_capabilities` 和每秒的 `network` 中发送 `input_ms`，表示本进程启动以来的单调毫秒数。浏览器收到采样时记录 `arrived = performance.now()`。发送输入时用最近的采样计算 `stamp = input_ms + Math.floor(performance.now() - arrived)`。例如收到 `input_ms=8300` 后经过 900 ms 才按键，发送 `live,9200,kd,97`。
 
-服务端对照自己的时钟，丢弃采样无效、来自未来或已满 3500 ms 的输入，并清除该连接的按键和鼠标按钮状态。期限留出一次采样间隔、短暂停顿和链路往返时间。通过检查的 `krep` 仍须满足按键重复的时限。
+有序的 `input` 通道用 `live,<stamp>,<原消息>` 包装键盘、鼠标、滚动、文本和粘贴提交等输入。没有采样时沿用原格式，换连接时清除旧采样。释放所有按键的 `kr`、事务取消和文件数据不受此期限限制。
+
+服务端按 `max(0, 当前单调毫秒数 - stamp)` 估算下行和上行的总延迟，允许两端时钟略有漂移。时间戳无效或延迟达到 3500 ms 时丢弃输入并清除该连接的按键和鼠标按钮状态。通过检查的 `krep` 仍须满足按键重复的时限。
 
 ### 6.1 鼠标移动 `m`
 
@@ -696,7 +698,8 @@ debug!("Session {} DC parse error: {}", session.id, e);
 
 - 服务端通过 ping/pong 机制检测连接活性（15 秒间隔，45 秒超时）
 - TCP 连接关闭时自动清理会话
-- 主桌面与同源应用视图共用一次 `GET /clients` 检查。控制通道静默时可再发 `_input,1` 请求回复。HTTP 可达而原连接持续静默时重建连接，详见[连接恢复](DESIGN.md#连接恢复)。
+- 主桌面与同源应用视图共用一组可达性检查。正常轮询 `GET /clients` 失败后，用同源 WebSocket 升级 `/health`。此路径无需登录，服务端升级后立即关闭，不收发业务消息，不创建信令或媒体会话。
+- 升级成功只表示链路可用。页面随即在后台请求 `/clients` 验证登录和版本，同时恢复持续静默或已断开的连接。控制通道静默时可再发 `_input,1` 请求回复。超时和重试规则见[连接恢复](DESIGN.md#连接恢复)。
 - WebSocket 关闭码 1000、1001 也可能来自服务重启。主桌面的信令关闭时仍可保留活跃的媒体连接。应用视图的媒体中继随信令结束。管理员断开指定连接时只向该连接发送 `force_disconnect,<id>`，收到后停止自动重试。
 - 主实例明确返回不同的 `version` 时，只有顶层页面刷新一次。登录失效以服务端的认证响应为准，例如附带 `X-IVNC-Auth: required` 的 401。
 
@@ -707,7 +710,7 @@ debug!("Session {} DC parse error: {}", session.id, e);
 | `/` | GET | Web 界面（嵌入式前端资源） |
 | `/webrtc` | GET (WS) | WebRTC 信令 WebSocket |
 | `/terminal/ws` | GET (WS) | Web 终端接入、输入及输出回放 |
-| `/health` | GET | 健康检查（JSON） |
+| `/health` | GET 或 WebSocket 升级 | 普通请求返回健康检查 JSON。同源 WebSocket 用于断线期间的可达性检查 |
 | `/metrics` | GET | Prometheus 指标 |
 | `/clients` | GET | 需要登录时校验会话，返回 WebRTC 会话数 `webrtc_sessions` 和主实例版本 `version` |
 | `/ui-config` | GET | UI 配置 |
@@ -793,7 +796,7 @@ WebKitGTK 的创建和更新请求支持 `web_config`。省略时保留，传 `n
 | `PUT /api/apps/{id}/sharing` | 修改远程访问设置，见下文 |
 | `POST /api/apps/{id}/view` | 为本机独立运行的应用或已启动的远程应用创建视图，返回 `{"url": "/app-view/{token}/", "name": "..."}`；每个页面为每个应用申请自己的令牌，一个令牌只允许一个连接 |
 | `POST /api/remote/test` | 请求体 `{"url", "password"}`，用连接地址和访问密码验证连接，返回 B 的 `info`（名称、`status` 为 `running`/`starting`/`stopped` 等、`ready`），或错误响应 |
-| `HEAD /app-view/{token}/` | 重连前检查视图令牌。200 可用，410 失效，409 本地运行环境代次变化或已不可用。检查不占用媒体连接 |
+| `HEAD /app-view/{token}/` | 检查视图令牌。恢复时若 HTTP 仍阻塞，可直接用原令牌建立信令连接。200 可用，410 失效，409 本地运行环境代次变化或已不可用。检查不占用媒体连接 |
 | `POST /app-view/{token}/close` | 关闭视图及其信令和媒体 |
 
 `/api/apps`、`/api/remote/`、`/remote/v1/` 和应用视图接口的 JSON 错误响应为 `{"error": "...", "code": "...", "params"?: {...}}`。`error` 是原有的英文说明，iVnc CLI 和脚本读取它；`code` 是稳定的 snake_case 错误码，如 `app_name_exists`、`share_password_length`、`remote_url_not_share`、`remote_not_started`，无法归类的内部错误（数据库、文件读写等）为 `internal`；`params` 是说明中的动态部分，如 `name`、`status`，其中 `detail` 是无法翻译的底层说明，如网络错误的完整原因。控制台按 `code` 以界面语言显示，把 `detail` 附在后面；不认识的错误码显示通用文本并附上英文原文。

@@ -275,7 +275,7 @@ test('reconnect clears clipboard chunks and ignores callbacks from old channels 
         createDataChannel(label) { return { label, readyState: 'open', close() { this.readyState = 'closed'; } }; }
         close() { this.connectionState = 'closed'; }
     }
-    const ctx = { RTCPeerConnection: Peer, setTimeout, clearTimeout,
+    const ctx = { RTCPeerConnection: Peer, setTimeout, clearTimeout, performance,
         createVideoPlayback: () => ({reset() {}, connection() {}}),
         base64ToString: text => Buffer.from(text, 'base64').toString() };
     vm.createContext(ctx);
@@ -299,7 +299,7 @@ test('reconnect clears clipboard chunks and ignores callbacks from old channels 
     oldChannel.onmessage({ target: oldChannel, data: 'clipboard_start,{"revision":1}' });
     oldChannel.onmessage({ target: oldChannel, data: 'clipboard_data,T0xE' });
     oldChannel.onmessage({ target: oldChannel, data: 'network,{"input_ms":50}' });
-    assert.equal(rtc.inputStamp, 50);
+    assert.equal(rtc.inputStamp.ms, 50);
     rtc.reset();
     assert.deepEqual(calls, ['connect', 'disconnect', 'connect']);
     assert.equal(rtc.inputStamp, null);

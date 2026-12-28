@@ -553,7 +553,7 @@ export class WebRTCDemo {
 		}
 
 		if ((msg.type === 'network' || msg.type === 'input_capabilities') && Number.isSafeInteger(msg.data?.input_ms)) {
-			this.inputStamp = msg.data.input_ms;
+			this.inputStamp = { ms: msg.data.input_ms, arrived: performance.now() };
 		}
 		if (msg.type !== 'force_disconnect') this.recovery?.alive();
 		if (msg.type === 'probe') {
@@ -748,7 +748,11 @@ export class WebRTCDemo {
 	sendDataChannelMessage(message, input = false) {
 		if (input) {
 			if (this.inputBlocked) return false;
-			if (this.inputStamp != null) message = 'live,' + this.inputStamp + ',' + message;
+			if (this.inputStamp) {
+				const { ms, arrived } = this.inputStamp;
+				const stamp = ms + Math.floor(performance.now() - arrived);
+				message = 'live,' + stamp + ',' + message;
+			}
 		}
 		if (this._send_channel !== null && this._send_channel.readyState === 'open') {
 			try {
