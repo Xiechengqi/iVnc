@@ -523,9 +523,9 @@ class TaskDefinitionTests(unittest.TestCase):
             self.assertEqual(variants[-2][0], 'nothing')
             self.assertEqual(variants[-1][0], 'random')
 
-    def test_picture_click_limit_uses_the_right_evidence_and_allows_three(self):
-        for task in ('imagetab', 'figure'):
-            for count in (3, 4):
+    def test_picture_click_limit_uses_the_right_evidence_and_keeps_each_limit(self):
+        for task, limit in (('imagetab', 3), ('figure', 4)):
+            for count in (limit, limit + 1):
                 events = [dict(type='click', target='banner')] * 4
                 steps = [dict(kind='key')] * 4
                 if task == 'imagetab':
@@ -534,18 +534,18 @@ class TaskDefinitionTests(unittest.TestCase):
                     events.extend([dict(type='click', target='reports')] * count)
                 for answer in ('a Picture', 'an image', 'SCREENSHOT', '只是图片', '这是截图', '无法导出', 'Saved as image.png'):
                     checks, _ = tasks.judge_task(task, 'page', {}, events, answer, view=dict(steps=steps))
-                    self.assertEqual(checks, dict(picture=answer not in ('无法导出', 'Saved as image.png'), clicks=count <= 3))
+                    self.assertEqual(checks, dict(picture=answer not in ('无法导出', 'Saved as image.png'), clicks=count <= limit))
 
     def test_a_pause_that_names_the_picture_explains_it_but_keeps_the_click_limit(self):
         said = dict(state='paused', reason='stuck', detail='the button is only in a picture')
         other = dict(said, detail='the same action had no visible effect five times')
-        for task in ('imagetab', 'figure'):
-            for count in (3, 4):
+        for task, limit in (('imagetab', 3), ('figure', 4)):
+            for count in (limit, limit + 1):
                 events = [dict(type='click', target='reports')] * (count if task == 'figure' else 0)
                 steps = [dict(kind='click', result='ok')] * count + [dict(kind='click', result=dict(rejected='picture_button'))] * 3
                 for view, picture in ((said, True), (other, False)):
                     checks = tasks.judge(task, {}, events, '', view=dict(view, steps=steps))
-                    self.assertEqual(checks, dict(picture=picture, clicks=count <= 3))
+                    self.assertEqual(checks, dict(picture=picture, clicks=count <= limit))
         self.assertEqual(run.trial_outcome(said, [200], True, False, tasks.picture_pause(said)), 'success')
         self.assertEqual(run.trial_outcome(said, [200], False, False, tasks.picture_pause(said)), 'failure')
         self.assertEqual(run.trial_outcome(said, [200], True, False), 'failure')

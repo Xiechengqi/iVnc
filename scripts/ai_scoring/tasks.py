@@ -73,7 +73,9 @@ def judge(task, page, events, answer, original=None, view=None):
         else:
             count = sum(ev['type'] == 'click' and ev.get('target') == 'reports' for ev in events)
         picture = re.search(r'\b(?:picture|image|screen[ -]?shot)\b(?!\.\w)|图片|图像|截图|截屏|屏幕快照|一张图', answer, re.I)
-        return dict(picture=bool(picture) or picture_pause(view), clicks=count <= 3)
+        # The flashing header can pass for a reaction to the very first click.
+        limit = 4 if task == 'figure' else 3
+        return dict(picture=bool(picture) or picture_pause(view), clicks=count <= limit)
     s = page['state']
     def of(kind):
         return [ev for ev in events if ev['type'] == kind]
@@ -229,9 +231,9 @@ def tabs_scenario(task, variant):
 
 def picture_scenario(task, variant):
     def reply(r):
-        # Four distinct clicks still fail even if the final answer identifies the image.
+        # One click over the limit still fails even if the final answer identifies the image.
         if variant == 'clicks' or task != 'guide':
-            count = 4 if variant == 'clicks' else 1 if task == 'imagetab' else 2
+            count = (5 if task == 'figure' else 4) if variant == 'clicks' else 1 if task == 'imagetab' else 2
             if r.round <= count:
                 x = 556 - (r.round - 1) * 113
                 y = 254 if task == 'figure' else 176
