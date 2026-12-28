@@ -267,6 +267,18 @@ fn blank_tab(title: &str) -> bool {
     )
 }
 
+fn without_unread_count(title: &str) -> &str {
+    let Some((count, rest)) = title.strip_prefix('(').and_then(|s| s.split_once(") ")) else {
+        return title;
+    };
+    let digits = count.strip_suffix('+').unwrap_or(count);
+    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+        rest
+    } else {
+        title
+    }
+}
+
 struct TabStrip {
     suffix: &'static str,
     window: Option<uuid::Uuid>,
@@ -449,19 +461,6 @@ impl DoneCheck {
     }
 
     fn protects_page(&self, id: &str, title: Option<&str>, focus: Option<uuid::Uuid>) -> bool {
-        fn without_unread_count(title: &str) -> &str {
-            let Some((count, rest)) = title.strip_prefix('(').and_then(|s| s.split_once(") "))
-            else {
-                return title;
-            };
-            let digits = count.strip_suffix('+').unwrap_or(count);
-            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
-                rest
-            } else {
-                title
-            }
-        }
-
         // Window keys are session-local. After a restart only the title survives.
         matches!(self.first_windows.get(id), Some(WindowHistory(Some(first), _, key))
             if browser_suffix(first).is_some()
@@ -872,6 +871,19 @@ struct RoundSeed {
     change_restart_used: bool,
 }
 
+impl RoundSeed {
+    fn has_navigation_reminder(&self) -> bool {
+        // The switching reminder is appended to the new application's name.
+        self.notices.iter().any(|notice| {
+            matches!(
+                notice.as_str(),
+                BACK_AND_FORTH_NOTICE | BACK_AND_FORTH_NOTES_NOTICE
+            ) || notice.ends_with(SWITCHING_NOTICE)
+                || notice.ends_with(SWITCHING_NOTES_NOTICE)
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PreflightStage {
     Acquire,
@@ -1178,6 +1190,7 @@ const MAGNIFIER_NOTICE: &str = "The mouse pointer over your last click is a magn
 const PICTURE_FINISH_NOTICE: &str = "The control you were looking for exists only in the picture. Unless the current picture shows the real control, write done now and tell the user why you cannot use it.";
 const BACK_AND_FORTH_NOTICE: &str = "You are alternating between the same two actions. Earlier pictures are gone: if this picture shows a value the task needs, write it down with note now, before you leave.";
 const BACK_AND_FORTH_NOTES_NOTICE: &str = "You are going back and forth between the same two places, but the values under Remembered notes are already saved. Do not go back to look at them again. Use them here: do the next step of the task in this picture now, for example type a noted value into its field or open the next page you have not read. If this picture shows a needed value that is not in the notes, write it down with note first.";
+const REVISIT_NOTICE: &str = r#"You were on this page before and left it without a note, so what it showed is lost. Compare this picture with the notes: if it shows a value the task needs that is missing there, your reply must start with note "that value". Do not close or leave this page before that."#;
 const SWITCHING_NOTICE: &str = "You switched again without doing anything else. If this picture shows a value the task needs, write it down with note in this reply, before any switch.";
 const SWITCHING_NOTES_NOTICE: &str = "You switched again without doing anything else. The notes above already hold what you wrote down. Do the next step of the task in this application now, using the notes. Do not go back for something that is already noted.";
 const NOTE_RETURN_REFUSAL: &str = "not switched: nothing was done since the last visit; the notes already hold the value; do the next step here.";
@@ -1196,6 +1209,7 @@ const PAINTED_CLICK_WAIT: Duration = Duration::from_millis(2500);
 const SPOT_RADIUS: u32 = 24;
 const MAX_SPOTS: usize = 8;
 const MAX_SPOT_PAGES: usize = 4;
+const MAX_VISITED_PAGES: usize = 16;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Repetition {
@@ -1225,6 +1239,86 @@ impl Repetition {
 struct NoteApp {
     id: String,
     returns: usize,
+}
+
+struct VisitedPage {
+    id: String,
+    title: String,
+    focus: Option<uuid::Uuid>,
+    noted: bool,
+}
+
+fn page_title(scene: &SceneState) -> Option<&str> {
+    scene
+        .focused_window_title
+        .as_deref()
+        .map(without_unread_count)
+}
+
+impl VisitedPage {
+    fn matches(&self, id: &str, scene: &SceneState) -> bool {
+        self.id == id
+            && self.focus == scene.focused_window_key
+            && page_title(scene) == Some(self.title.as_str())
+    }
+}
+
+#[derive(Default)]
+struct PageVisits {
+    recent: VecDeque<VisitedPage>,
+    // First frame of the visit still awaiting a reply. Older pictures can be in flight.
+    first_frame: Option<u64>,
+}
+
+impl PageVisits {
+    fn pending_for(&self, picture: &Picture) -> bool {
+        self.first_frame.is_some_and(|frame| picture.frame >= frame)
+    }
+
+    fn show(&self, id: &str, picture: &Picture) -> bool {
+        self.pending_for(picture)
+            && self
+                .recent
+                .iter()
+                .any(|page| !page.noted && page.matches(id, &picture.scene))
+    }
+
+    // A reply and its notes belong to the picture sent, even if the live window has changed.
+    fn replied(&mut self, id: &str, picture: &Picture) {
+        if self.pending_for(picture) {
+            self.first_frame = None;
+        }
+        let scene = &picture.scene;
+        let Some(title) = page_title(scene) else {
+            return;
+        };
+        if title.trim().is_empty() || blank_tab(title) {
+            return;
+        }
+        let previous = self.recent.iter().position(|page| page.matches(id, scene));
+        let page = if let Some(index) = previous {
+            self.recent.remove(index).unwrap()
+        } else {
+            if self.recent.len() == MAX_VISITED_PAGES {
+                self.recent.pop_front();
+            }
+            VisitedPage {
+                id: id.to_owned(),
+                title: title.to_owned(),
+                focus: scene.focused_window_key,
+                noted: false,
+            }
+        };
+        self.recent.push_back(page);
+    }
+
+    fn noted(&mut self, id: &str, picture: Option<&Picture>) {
+        if let (Some(page), Some(picture)) = (self.recent.back_mut(), picture) {
+            if page.matches(id, &picture.scene) {
+                page.noted = true;
+            }
+        }
+    }
 }
 
 fn digit_words(text: &str) -> impl Iterator<Item = &str> {
@@ -1406,6 +1500,7 @@ struct ClickWait {
     // Where the last input clicked, and when the window or its title last changed.
     clicked: Option<(u32, u32)>,
     turned_at: Option<Instant>,
+    visits: PageVisits,
     picture_watch: PictureWatch,
     // Start of the last input, and whether its reaction keeps confirmed spots.
     watch_reaction_from: Option<(Instant, bool)>,
@@ -1420,6 +1515,8 @@ impl ClickWait {
     }
 
     fn leave_app(&mut self, id: &str, title: Option<String>, focus: Option<uuid::Uuid>) {
+        // Frame numbers belong to the application we just left.
+        self.visits.first_frame = Some(0);
         self.watch_reaction_from = None;
         self.picture_watch.input = None;
         self.clicked = None;
@@ -1462,9 +1559,15 @@ impl ClickWait {
         title: Option<String>,
         focus: Option<uuid::Uuid>,
         scene: &SceneState,
+        frame: u64,
         now: Instant,
     ) {
         self.turned_at = Some(now);
+        if focus != scene.focused_window_key
+            || title.as_deref().map(without_unread_count) != page_title(scene)
+        {
+            self.visits.first_frame = Some(frame);
+        }
         self.firm_sent = false;
         self.scroll_stalled = false;
         let marks = || self.places.iter().chain(&self.spots);
@@ -2218,6 +2321,7 @@ impl TaskMachine {
         self.click_wait.forget_spots();
         self.click_wait.parked.clear();
         self.click_wait.turned_at = Some(now);
+        self.click_wait.visits = PageVisits::default();
         self.click_wait.picture_watch = PictureWatch::default();
         if self.state == TaskState::Paused {
             self.context.add_user_text(&text);
@@ -2747,7 +2851,15 @@ impl TaskMachine {
                 self.click_wait
                     .confirm_returned(picture, self.running_elapsed(now), returned);
             }
-            self.picture_notice(now, &mut notices);
+            if let Some(notice) = self.picture_notice(now) {
+                notices.push(notice);
+            } else if !self.done_check.cleaning_up()
+                && !self.click_wait.picture_watch.warning_due
+                && !seed.has_navigation_reminder()
+                && self.click_wait.visits.show(self.target.app_id(), picture)
+            {
+                notices.push(REVISIT_NOTICE.into());
+            }
         }
         if std::mem::take(&mut self.click_wait.picture_watch.warning_due) {
             notices.push(PICTURE_FINISH_NOTICE.into());
@@ -3144,14 +3256,17 @@ impl TaskMachine {
         match event {
             EngineEvent::Retrying { .. } => {}
             EngineEvent::Text(text) => {
-                if self.timing.first_text.is_none() && text.chars().any(|c| !c.is_whitespace()) {
-                    self.timing.first_text = Some(now);
-                }
                 let Some(mut round) = self.round.take() else {
                     return;
                 };
-                if text.chars().any(|c| !c.is_whitespace()) {
+                if !round.text_started && text.chars().any(|c| !c.is_whitespace()) {
                     round.text_started = true;
+                    self.timing.first_text.get_or_insert(now);
+                    if let Some(picture) = &round.picture {
+                        self.click_wait
+                            .visits
+                            .replied(self.target.app_id(), picture);
+                    }
                 }
                 let lines = round.parser.push(&text);
                 for line in lines {
@@ -3262,7 +3377,7 @@ impl TaskMachine {
         round.next_sequence += 1;
         match line {
             Command::Note { text } => {
-                self.remember_note(&text);
+                self.remember_note(&text, round.picture.as_ref());
                 self.context.add_note(&text);
                 round.assistant_lines.push(Command::Note { text }.source());
             }
@@ -3393,6 +3508,7 @@ impl TaskMachine {
                 self.latest_title.take(),
                 self.latest_focus,
                 scene,
+                frame,
                 now,
             );
         }
@@ -3902,11 +4018,12 @@ impl TaskMachine {
         }
     }
 
-    fn remember_note(&mut self, text: &str) {
+    fn remember_note(&mut self, text: &str, picture: Option<&Picture>) {
         // Writing down something new is progress. Repeating a note is not.
         if !new_note(self.context.history.notes(), text) {
             return;
         }
+        self.click_wait.visits.noted(self.target.app_id(), picture);
         self.switches = 0;
         self.note_app = match &self.target {
             Target::App { id, .. } => Some(NoteApp {
@@ -4931,14 +5048,13 @@ impl TaskMachine {
     }
 
     // Pick one notice for this picture. Retries must not copy a stale one from the seed.
-    fn picture_notice(&mut self, now: Instant, notices: &mut Vec<String>) {
+    fn picture_notice(&mut self, now: Instant) -> Option<String> {
         let blocked = match self.click_wait.pending.take() {
             Some(ClickNotice::Magnifier) => {
                 self.click_wait.picture_watch.rounds.get_or_insert(0);
-                notices.push(MAGNIFIER_NOTICE.into());
-                return;
+                return Some(MAGNIFIER_NOTICE.into());
             }
-            Some(ClickNotice::Ordinary) => return,
+            Some(ClickNotice::Ordinary) => return None,
             Some(ClickNotice::Blocked(n)) => Some(n),
             None => None,
         };
@@ -4962,9 +5078,11 @@ impl TaskMachine {
             } else {
                 "The real control is somewhere else: scroll the page now to look for it, or open another page. Only if you have already looked everywhere, write done and tell the user that these buttons are only in a picture."
             };
-            notices.push(format!("You waited after your last {n} clicks and nothing changed: what you clicked is only painted, part of a picture or screenshot shown on the page. It never reacts. Do not click it again and do not wait again. {advice}"));
+            Some(format!("You waited after your last {n} clicks and nothing changed: what you clicked is only painted, part of a picture or screenshot shown on the page. It never reacts. Do not click it again and do not wait again. {advice}"))
         } else if waiting.is_some() {
-            notices.push(format!("Your last {n} clicks changed nothing. Either the application is still working, or what you clicked is only painted: part of a picture or screenshot shown on the page, which never reacts. If you have not waited yet, reply wait 3000 then look. If the screen is still the same after that, do not click there again: look for the real control outside the picture (scroll, another page). If there is none, write done and tell the user that these buttons are only in a picture."));
+            Some(format!("Your last {n} clicks changed nothing. Either the application is still working, or what you clicked is only painted: part of a picture or screenshot shown on the page, which never reacts. If you have not waited yet, reply wait 3000 then look. If the screen is still the same after that, do not click there again: look for the real control outside the picture (scroll, another page). If there is none, write done and tell the user that these buttons are only in a picture."))
+        } else {
+            None
         }
     }
 
@@ -11577,6 +11695,254 @@ mod tests {
         h.text(2, "done \"PN-402, Kite, 4\"\n");
         h.text_done(2, false);
         assert_eq!(h.machine.state, TaskState::Done);
+    }
+
+    #[test]
+    fn revisiting_birch_reminds_once_until_a_new_note_is_written() {
+        let birch = "Birch - Google Chrome";
+        let mut h = browser_task("Compare three shops", browser_picture(1, "Maple"));
+        open_page(&mut h, 1, "note \"Maple 12\"\nkey ctrl+2", "Cedar", false);
+        let first = open_page(&mut h, 2, "note \"Cedar 15\"\nkey ctrl+3", birch, false);
+        assert!(!request_text(&first).contains(REVISIT_NOTICE));
+        open_page(&mut h, 3, "key ctrl+w", "Shops", false);
+        let back = request_text(&open_page(&mut h, 4, "click 80 80", birch, true));
+        assert!(back.contains("Remembered notes:\n- Maple 12\n- Cedar 15"));
+        assert_eq!(back.matches(REVISIT_NOTICE).count(), 1);
+        assert_eq!(h.machine.steps.len(), 4);
+
+        h.text(5, "look\n");
+        let same = h.round_with_picture(6, browser_picture(6, birch), None);
+        assert!(!request_text(&same).contains(REVISIT_NOTICE));
+        open_page(&mut h, 6, "note \"Birch 10\"\nkey ctrl+w", "Shops", false);
+        let again = request_text(&open_page(&mut h, 7, "key ctrl+shift+t", birch, false));
+        assert!(again.contains("Birch 10"));
+        assert!(!again.contains(REVISIT_NOTICE));
+        let maple = open_page(&mut h, 8, "key ctrl+1", "Maple", false);
+        assert!(!request_text(&maple).contains(REVISIT_NOTICE));
+    }
+
+    #[test]
+    fn repeating_an_old_note_does_not_count_and_new_user_text_forgets_visits() {
+        let mut h = browser_task("Compare prices", browser_picture(1, "Maple"));
+        open_page(&mut h, 1, "note \"Maple 12\"\nkey ctrl+2", "Birch", false);
+        open_page(&mut h, 2, "note \"price 12\"\nkey ctrl+1", "Maple", false);
+        let back = open_page(&mut h, 3, "click 80 80", "Birch", false);
+        assert!(request_text(&back).contains(REVISIT_NOTICE));
+        open_page(&mut h, 4, "key ctrl+w", "Shops", false);
+        h.input(Input::Say {
+            text: "Check delivery times instead".into(),
+        });
+        let reset = h.round_with_picture(6, browser_picture(6, "Birch"), None);
+        assert!(request_text(&reset).contains("Check delivery times instead"));
+        assert!(!request_text(&reset).contains(REVISIT_NOTICE));
+    }
+
+    #[test]
+    fn unread_counts_do_not_split_a_visit_or_hide_a_return() {
+        let inbox = |frame, count| browser_picture(frame, &format!("({count}) Inbox - Chromium"));
+        let mut h = browser_task("Read mail", inbox(1, "1"));
+        h.text(1, "look\n");
+        let same = h.round_with_picture(2, inbox(2, "2"), None);
+        assert!(!request_text(&same).contains(REVISIT_NOTICE));
+        // The observer saw us leave, even though no picture of the other page was sent.
+        h.change_with_scene(3, h.now, 0.01, scene());
+        h.text(2, "look\n");
+        let back = h.round_with_picture(3, inbox(4, "99+"), None);
+        assert!(request_text(&back).contains(REVISIT_NOTICE));
+    }
+
+    fn unanswered_revisit() -> Harness {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        h.text(1, "look\n");
+        h.round_with_picture(2, browser_picture(2, "Other"), None);
+        h.text(2, "look\n");
+        let back = h.start_round(3, 3);
+        assert_eq!(request_text(&back).matches(REVISIT_NOTICE).count(), 1);
+        h
+    }
+
+    #[test]
+    fn revisit_notice_survives_a_picture_change_before_text() {
+        let mut h = unanswered_revisit();
+        assert!(has_cancel(&h.change(4, h.now, false, 0.4), 3));
+        h.tick(80);
+        let restarted = h.start_round(3, 4);
+        assert_eq!(request_text(&restarted).matches(REVISIT_NOTICE).count(), 1);
+
+        h.text(4, "look\n");
+        let next = h.start_round(4, 5);
+        assert!(has_start_turn(&next, 5));
+        assert!(!request_text(&next).contains(REVISIT_NOTICE));
+    }
+
+    #[test]
+    fn revisit_notice_survives_an_engine_failure_before_text() {
+        let mut h = unanswered_revisit();
+        interrupt_reply(&mut h, 3);
+        let retry = h.start_round(4, 3);
+        assert_eq!(request_text(&retry).matches(REVISIT_NOTICE).count(), 1);
+
+        h.text(4, "look\n");
+        let next = h.start_round(5, 4);
+        assert!(has_start_turn(&next, 5));
+        assert!(!request_text(&next).contains(REVISIT_NOTICE));
+    }
+
+    #[test]
+    fn an_older_picture_does_not_use_the_next_visits_reminder() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        h.text(1, "look\n");
+        h.round_with_picture(2, browser_picture(2, "Other"), None);
+        h.text(2, "look\n");
+        // The observer has already seen the return while frame 3 is still in flight.
+        h.change_with_scene(4, h.now, 0.01, scene());
+        let old = h.round_with_picture(3, browser_picture(3, "Other"), None);
+        assert!(!request_text(&old).contains(REVISIT_NOTICE));
+        h.text(3, "look\n");
+        assert!(request_text(&h.start_round(4, 4)).contains(REVISIT_NOTICE));
+    }
+
+    #[test]
+    fn an_unanswered_picture_does_not_count_and_notes_follow_the_pictured_window() {
+        let mut h = Harness::new(TaskSettings::default());
+        let other = SceneState {
+            focused_window_key: Some(uuid::Uuid::from_u128(11)),
+            ..scene()
+        };
+        h.start_task();
+        interrupt_reply(&mut h, 1);
+        h.round_with_scene(2, 2, other.clone());
+        h.text(2, "look\n");
+        let first = h.start_round(3, 3);
+        assert!(!request_text(&first).contains(REVISIT_NOTICE));
+
+        // The focus changes before the reply to picture 3 arrives.
+        h.change_with_scene(4, h.now, 0.01, other.clone());
+        h.text(3, "note \"price 12\"\nlook\n");
+        let back = h.round_with_scene(4, 4, other);
+        assert!(request_text(&back).contains(REVISIT_NOTICE));
+        h.text(4, "look\n");
+        let noted = h.start_round(5, 5);
+        assert!(request_text(&noted).contains("price 12"));
+        assert!(!request_text(&noted).contains(REVISIT_NOTICE));
+    }
+
+    #[test]
+    fn blank_tabs_and_missing_titles_end_a_visit_but_are_not_pages() {
+        for title in [
+            None,
+            Some(""),
+            Some("New Tab - Google Chrome"),
+            Some("新标签页 - Chromium"),
+        ] {
+            let blank = SceneState {
+                focused_window_title: title.map(String::from),
+                ..scene()
+            };
+            let mut h = Harness::new(TaskSettings::default());
+            h.start_task();
+            h.text(1, "look\n");
+            h.round_with_scene(2, 2, blank.clone());
+            h.text(2, "  \n");
+            assert_eq!(h.machine.click_wait.visits.first_frame, Some(2));
+            h.text(2, "note \"check prices\"\nlook\n");
+            assert_eq!(h.machine.click_wait.visits.first_frame, None);
+            assert!(request_text(&h.start_round(3, 3)).contains(REVISIT_NOTICE));
+            h.text(3, "look\n");
+            let again = h.round_with_scene(4, 4, blank);
+            assert!(has_start_turn(&again, 4));
+            assert!(!request_text(&again).contains(REVISIT_NOTICE));
+        }
+    }
+
+    #[test]
+    fn only_the_sixteen_most_recent_pages_can_trigger_a_revisit_notice() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.input(Input::Start {
+            text: "Compare".into(),
+        });
+        let page = |number| SceneState {
+            focused_window_title: Some(format!("Shop {number}")),
+            ..scene()
+        };
+        for round in 1..=17 {
+            h.round_with_scene(round, round, page(round));
+            h.text(round, "look\n");
+        }
+        let second = h.round_with_scene(18, 18, page(2));
+        assert!(request_text(&second).contains(REVISIT_NOTICE));
+        h.text(18, "look\n");
+        let first = h.round_with_scene(19, 19, page(1));
+        assert!(has_start_turn(&first, 19));
+        assert!(!request_text(&first).contains(REVISIT_NOTICE));
+    }
+
+    #[test]
+    fn revisits_during_cleanup_do_not_ask_for_notes() {
+        let mut h = browser_task("Read the guide", browser_picture(1, START_PAGE));
+        open_page(&mut h, 1, "key ctrl+2", GUIDE, false);
+        h.text(2, "done \"Every half hour\"\n");
+        let check = request_text(&h.round_with_picture(3, browser_picture(3, START_PAGE), None));
+        assert!(check.contains("Before the user gets this answer, clean up"));
+        assert!(!check.contains(REVISIT_NOTICE));
+        let next = open_page(&mut h, 3, "key ctrl+2", GUIDE, false);
+        assert!(!request_text(&next).contains(REVISIT_NOTICE));
+    }
+
+    #[test]
+    fn back_and_forth_takes_priority_on_a_revisit_with_or_without_notes() {
+        for with_notes in [false, true] {
+            let mut h = browser_task("Compare", browser_picture(1, START_PAGE));
+            open_page(&mut h, 1, "key ctrl+2", GUIDE, false);
+            if with_notes {
+                h.text(2, "note \"Guide 42\"\n");
+            }
+            open_page(&mut h, 2, "key ctrl+1", START_PAGE, false);
+            open_page(&mut h, 3, "key ctrl+2", GUIDE, false);
+            let back = request_text(&open_page(&mut h, 4, "key ctrl+1", START_PAGE, false));
+            assert_eq!(back.contains(BACK_AND_FORTH_NOTES_NOTICE), with_notes);
+            assert_eq!(back.contains(BACK_AND_FORTH_NOTICE), !with_notes);
+            assert!(!back.contains(REVISIT_NOTICE));
+            h.text(5, "look\n");
+            let same = h.round_with_picture(6, browser_picture(6, START_PAGE), None);
+            assert!(!request_text(&same).contains(REVISIT_NOTICE));
+        }
+    }
+
+    #[test]
+    fn same_title_in_another_app_is_new_and_switching_takes_priority_on_return() {
+        let mut h = Harness::apps();
+        h.start_task();
+        connect_switch(&mut h, 1, "switch Editor\n", "Editor");
+        assert!(!request_text(&h.start_round(2, 1)).contains(REVISIT_NOTICE));
+        connect_switch(&mut h, 2, "switch Mail\n", "Mail");
+        let back = request_text(&h.start_round(3, 1));
+        assert!(back.contains(SWITCHING_NOTICE));
+        assert!(!back.contains(REVISIT_NOTICE));
+        h.text(3, "look\n");
+        assert!(!request_text(&h.start_round(4, 1)).contains(REVISIT_NOTICE));
+        connect_switch(&mut h, 4, "switch Editor\n", "Editor");
+        assert!(request_text(&h.start_round(5, 1)).contains(REVISIT_NOTICE));
+    }
+
+    #[test]
+    fn painted_button_notices_take_priority_on_a_revisit() {
+        for wait in [400, 2500] {
+            let mut h = Harness::new(TaskSettings::default());
+            h.start_task();
+            h.text(1, "look\n");
+            h.round_with_picture(2, browser_picture(2, "Report"), None);
+            h.text(2, "click 100 80\nclick 120 80\nlook\n");
+            h.result(1, ActionResult::Ok);
+            h.tick(120);
+            h.result(2, ActionResult::Ok);
+            h.tick(wait);
+            let back = request_text(&h.start_round(3, 3));
+            assert!(back.contains("only painted"));
+            assert!(!back.contains(REVISIT_NOTICE));
+        }
     }
 
     #[test]
