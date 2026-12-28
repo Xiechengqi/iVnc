@@ -896,7 +896,7 @@ impl Runner {
                         });
                     }));
                 }
-                Effect::Retarget { epoch, name, start } => {
+                Effect::Retarget { epoch, name } => {
                     let targets = self.targets.clone();
                     let current = self.machine.target.clone();
                     let connected = self.port.is_some();
@@ -905,7 +905,7 @@ impl Runner {
                         let mut port = None;
                         let launched = tx.clone();
                         let result = targets
-                            .retarget(&current, connected, &name, start, move |id, generation| {
+                            .retarget(&current, connected, &name, true, move |id, generation| {
                                 let _ = launched.send(OpMessage::App {
                                     input: Input::AppStarted { id, generation },
                                     port: None,

@@ -876,6 +876,16 @@ class TaskDefinitionTests(unittest.TestCase):
                     self.assertEqual(tasks.REFERENCE_STEPS[task], len(steps))
                 self.assertEqual('type "LK-6381"' in commands, variant != 'wrong-wrong')
 
+    def test_a_click_voided_by_a_settling_window_is_given_again(self):
+        player = tasks.marker_scenario([('left', 'start "B"'), ('right', '@first', 'type "x"'), ('right', 'done "ok"')])
+        def ask(turn, side, stale=False):
+            return ''.join(player(mock.Mock(round=turn, stale=stale, has={side, 'first'}.__contains__,
+                                            click=lambda key: f'click {key}\n')))
+        self.assertEqual(ask(1, 'left'), 'start "B"\n')
+        self.assertEqual(ask(2, 'right'), 'click first\ntype "x"\n')
+        self.assertEqual(ask(3, 'right', True), 'click first\ntype "x"\n')
+        self.assertEqual(ask(4, 'right'), 'done "ok"\n')
+
     def test_cold_requires_just_the_blank_picture_before_switching(self):
         blank = dict(w=640, h=360, targets={}, blank=True)
         app = dict(w=1280, h=720, targets={'left': {}})

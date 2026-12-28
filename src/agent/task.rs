@@ -580,7 +580,6 @@ pub enum Effect {
     Retarget {
         epoch: u64,
         name: String,
-        start: bool,
     },
     ReplacePort {
         epoch: u64,
@@ -2876,10 +2875,10 @@ impl TaskMachine {
                         epoch,
                         name: name.clone(),
                     },
+                    // Models mix up the two. Either one opens the application.
                     Command::Switch { name } | Command::Start { name } => Effect::Retarget {
                         epoch,
                         name: name.clone(),
-                        start: matches!(input.command, Command::Start { .. }),
                     },
                     _ => return,
                 });
@@ -5021,7 +5020,7 @@ mod tests {
         let effects = h.tick(120);
         let epoch = h.machine.run_epoch;
         assert!(
-            matches!(&effects[..], [Effect::Retarget { name, start: false, .. }, Effect::PublishView(_)] if name == "Editor")
+            matches!(&effects[..], [Effect::Retarget { name, .. }, Effect::PublishView(_)] if name == "Editor")
         );
         assert_eq!(h.machine.lease, Some(LEASE));
         assert!(h.text(2, "click 2 3 ").is_empty());
@@ -5091,7 +5090,7 @@ mod tests {
             let effects = h.text(turn, "start \"Editor\"\nclick 0 0\n");
             h.ended(turn, 5, 1);
             let epoch = h.machine.run_epoch;
-            assert!(matches!(effects[0], Effect::Retarget { start: true, .. }));
+            assert!(matches!(effects[0], Effect::Retarget { .. }));
             let effects = match turn {
                 1 => h.input(Input::Retargeted {
                     epoch,

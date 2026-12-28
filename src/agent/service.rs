@@ -316,7 +316,9 @@ impl Targets {
             .started
             .iter()
             .filter_map(|(id, generation)| {
-                if apps.generation(id).as_ref() != Some(generation) {
+                let original =
+                    matches!(&cleanup.original, Target::App { id: first, .. } if first == id);
+                if original || apps.generation(id).as_ref() != Some(generation) {
                     return None;
                 }
                 let app = apps.store().get(id).ok()?;

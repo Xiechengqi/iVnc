@@ -381,6 +381,9 @@ def marker_scenario(plan):
     stage = 0
     def reply(r):
         nonlocal stage
+        # A window that still settles can void a click. Read the page and click again.
+        if stage and r.stale is True and any(c.startswith('@') for c in plan[stage-1][1:]):
+            stage -= 1
         if r.round > len(plan)+7 or stage >= len(plan):
             yield 'ask "Dry fixture mismatch"\n'
             return
