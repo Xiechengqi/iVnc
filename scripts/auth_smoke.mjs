@@ -91,7 +91,7 @@ async function terminal(server, credentials) {
     await new Promise((resolve, reject) => {
         const timer = setTimeout(() => reject(Error('terminal ready timeout')), 10000);
         socket.on('error', reject);
-        socket.once('open', () => socket.send(JSON.stringify({ type: 'attach', offset: 0 })));
+        socket.once('open', () => socket.send(JSON.stringify({ type: 'attach', offset: 0, owner: 'auth-smoke' })));
         socket.on('message', (data, binary) => {
             if (binary) return socket.send(JSON.stringify({ type: 'ack', offset: Number(data.readBigUInt64BE()) }));
             const msg = JSON.parse(data);
