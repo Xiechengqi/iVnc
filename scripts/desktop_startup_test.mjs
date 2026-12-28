@@ -9,6 +9,14 @@ const require = createRequire(new URL('../web/ivnc/package.json', import.meta.ur
 const { chromium } = require('playwright');
 const dist = new URL('../web/ivnc/dist/', import.meta.url);
 
+function attachMessage(message, expected) {
+    const { owner, ...rest } = message;
+    assert.equal(typeof owner, 'string');
+    assert(owner.length >= 16);
+    assert.deepEqual(rest, expected);
+    return owner;
+}
+
 async function fixture(t) {
     const core = [], requests = [];
     const server = createServer((req, res) => {
@@ -186,7 +194,7 @@ async function terminalFixture(t, blockStorage = false) {
 
 test('terminal resumes after writes drain, reloads from zero and answers only live queries', async t => {
     const { page, open } = await terminalFixture(t);
-    assert.deepEqual(await page.evaluate(() => ws.sent), [{ type: 'attach', id: null, offset: 0 }]);
+    const owner = attachMessage(await page.evaluate(() => ws.sent[0]), { type: 'attach', id: null, offset: 0 });
     const query = '\x1b[6n\x1b[?6n\x1b[c\x1b[>c\x1b[?1$p\x1bP$qm\x1b\\\x1b]10;?\x07\x1b]4;1;?\x1b\\\x1b[?1004h';
     assert.equal(await page.evaluate(text => {
         ws.ready(0, new TextEncoder().encode(text).length);
@@ -210,23 +218,67 @@ test('terminal resumes after writes drain, reloads from zero and answers only li
         return terminals[0].end;
     });
     await page.waitForFunction(() => terminals.length === 2 && ws.sent.length);
-    assert.deepEqual(await page.evaluate(() => ws.sent), [{ type: 'attach', id: 'session-one', previous: 1, offset }]);
+    assert.equal(attachMessage(await page.evaluate(() => ws.sent[0]), { type: 'attach', id: 'session-one', previous: 1, offset }), owner);
     assert.equal(await page.evaluate(() => new URL(ws.url).search), '');
     await page.evaluate(() => { ws.ready(terminals[0].end, terminals[0].end); ws.output('文'); });
     await page.waitForFunction(() => document.querySelector('.xterm-rows').textContent.includes('中文'));
     await page.reload();
     await open();
-    assert.deepEqual(await page.evaluate(() => ws.sent), [{ type: 'attach', id: 'session-one', offset: 0 }]);
+    assert.notEqual(attachMessage(await page.evaluate(() => ws.sent[0]), { type: 'attach', id: 'session-one', offset: 0 }), owner);
     await page.evaluate(() => {
         ws.ready(500, 503, '\x1b[?1049h\x1b[?1h\x1b[?25l');
         ws.output('alt');
     });
     await page.waitForFunction(() => ws.ack === 503);
-    assert.match(await page.locator('.web-terminal-status').textContent(), /output was lost/);
+    assert.equal(await page.locator('.web-terminal-status').textContent(), '/bin/sh');
     await page.keyboard.press('ArrowUp');
     assert.deepEqual(await page.evaluate(() => ws.inputs), ['\x1bOA']);
     await page.evaluate(() => ws.output('\x1b[?1049l'));
-    await page.waitForFunction(() => document.querySelector('.xterm-rows').textContent.includes('output was lost'));
+    await page.waitForFunction(() => document.querySelector('.xterm-rows').textContent.includes('output is not shown'));
+});
+
+
+test('hidden terminal acknowledges bounded arrival before parsing without moving the resume offset', async t => {
+    const { page } = await terminalFixture(t);
+    await page.evaluate(() => ws.ready());
+    const small = await page.evaluate(() => {
+        Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+        ws.output('hidden');
+        return { ack: ws.ack, end: ws.end };
+    });
+    assert.equal(small.ack, small.end);
+    const large = await page.evaluate(() => {
+        const before = ws.ack;
+        ws.output('x'.repeat(8 * 1024 * 1024 + 1));
+        return { before, ack: ws.ack, end: ws.end };
+    });
+    assert.equal(large.ack, large.before);
+    assert(large.end > large.before + 8 * 1024 * 1024);
+    // Parsing must never move the acknowledgement backwards or duplicate it.
+    const acks = await page.evaluate(() => ws.sent.filter(m => m.type === 'ack').map(m => m.offset));
+    assert.deepEqual(acks, [...acks].sort((a, b) => a - b));
+    assert.equal(new Set(acks).size, acks.length);
+    await page.evaluate(() => delete document.hidden);
+});
+
+test('same page keeps its owner across a retry after a lost ready message', async t => {
+    const { page } = await terminalFixture(t);
+    await page.evaluate(() => ws.ready());
+    const owner = attachMessage(await page.evaluate(() => ws.sent[0]), { type: 'attach', id: null, offset: 0 });
+    await page.evaluate(() => { ws.close(); window.dispatchEvent(new Event('online')); });
+    await page.waitForFunction(() => terminals.length === 2 && ws.sent.length);
+    const firstRetry = await page.evaluate(() => ws.sent[0]);
+    assert.equal(firstRetry.previous, 1);
+    assert.equal(firstRetry.owner, owner);
+    // The server accepted that attach, but its ready message was lost. The
+    // next automatic retry still uses the old generation and same owner.
+    await page.evaluate(() => { ws.close(); window.dispatchEvent(new Event('online')); });
+    await page.waitForFunction(() => terminals.length === 3 && ws.sent.length);
+    const secondRetry = await page.evaluate(() => ws.sent[0]);
+    assert.equal(secondRetry.previous, 1);
+    assert.equal(secondRetry.owner, owner);
+    await page.evaluate(() => { ws.ready(); ws.output('again'); });
+    await page.waitForFunction(() => ws.ack === 5);
 });
 
 test('terminal keeps an in-memory id, drops offline typing and waits for manual takeover', async t => {
@@ -247,7 +299,7 @@ test('terminal keeps an in-memory id, drops offline typing and waits for manual 
     await page.locator('.xterm-helper-textarea').focus();
     await page.keyboard.press('r');
     await page.waitForFunction(() => terminals.length === 2 && ws.sent.length);
-    assert.deepEqual(await page.evaluate(() => ws.sent), [{ type: 'attach', id: 'session-one', offset: 0 }]);
+    attachMessage(await page.evaluate(() => ws.sent[0]), { type: 'attach', id: 'session-one', offset: 0 });
     await page.evaluate(() => { ws.control('full'); window.dispatchEvent(new Event('online')); });
     assert.match(await retry.textContent(), /8 terminal sessions/);
     await retry.click();

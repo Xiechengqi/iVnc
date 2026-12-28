@@ -14,7 +14,8 @@ const MAX_SESSIONS: usize = 8;
 const IDLE: Duration = Duration::from_secs(3600);
 const WINDOW: u64 = 112 * 1024;
 const CHUNK: usize = 32 * 1024;
-const INPUT_LIMIT: usize = 1024 * 1024;
+const INPUT_LIMIT: usize = 16 * 1024 * 1024;
+const REPLAY_LIMIT: u64 = 256 * 1024;
 
 #[derive(Default)]
 pub struct Registry(Mutex<Pool>);
@@ -39,6 +40,7 @@ impl Registry {
         id: Option<&str>,
         offset: u64,
         previous: Option<u64>,
+        owner: &str,
     ) -> Result<Attachment, AttachError> {
         let mut pool = self.0.lock().unwrap();
         if pool.stopped {
@@ -69,11 +71,13 @@ impl Registry {
             // owner's shell on an automatic retry. Reloads and clicks omit previous.
             if let Some(previous) = previous {
                 let state = session.state.lock().unwrap();
-                if state.window.is_some() && state.generation != previous {
+                if state.window.as_ref().is_some_and(|w| w.owner != owner)
+                    && state.generation != previous
+                {
                     return Err(AttachError::Displaced);
                 }
             }
-            return Ok(session.attach(if id.is_some() { offset } else { 0 }));
+            return Ok(session.attach(if id.is_some() { offset } else { 0 }, owner));
         }
         if sessions.len() == MAX_SESSIONS {
             let oldest = sessions
@@ -103,7 +107,7 @@ impl Registry {
             wake: Notify::new(),
             changed: watch::channel(()).0,
         });
-        let attachment = session.attach(0);
+        let attachment = session.attach(0, owner);
         sessions.push(session.clone());
         tokio::spawn(session.run(io));
         Ok(attachment)
@@ -135,6 +139,7 @@ struct Session {
 struct Window {
     sent: u64,
     acked: u64,
+    owner: String,
 }
 
 struct State {
@@ -169,13 +174,18 @@ impl State {
 }
 
 impl Session {
-    fn attach(self: &Arc<Self>, offset: u64) -> Attachment {
+    fn attach(self: &Arc<Self>, offset: u64, owner: &str) -> Attachment {
         let mut state = self.state.lock().unwrap();
-        let (start, modes) = state.history.resume(offset);
+        let (start, modes) = if offset == 0 {
+            state.history.recent(REPLAY_LIMIT)
+        } else {
+            state.history.resume(offset)
+        };
         state.generation += 1;
         state.window = Some(Window {
             sent: start,
             acked: start,
+            owner: owner.into(),
         });
         state.idle_since = None;
         state.input.clear();
@@ -380,7 +390,7 @@ mod tests {
     }
 
     fn open(registry: &Registry) -> Attachment {
-        registry.attach(&config(), None, 0, None).unwrap()
+        registry.attach(&config(), None, 0, None, "page").unwrap()
     }
 
     async fn output(a: &Attachment) -> Output {
@@ -424,12 +434,18 @@ mod tests {
             .find_map(|l| l.split_once("started:")?.1.parse::<u32>().ok())
             .unwrap();
         let second = registry
-            .attach(&config(), Some(first.id()), end, None)
+            .attach(&config(), Some(first.id()), end, None, "page")
             .unwrap();
         assert_eq!(second.start, end);
         assert!(matches!(first.next(), Some(Output::Displaced)));
         assert!(matches!(
-            registry.attach(&config(), Some(first.id()), end, Some(first.generation)),
+            registry.attach(
+                &config(),
+                Some(first.id()),
+                end,
+                Some(first.generation),
+                "other"
+            ),
             Err(AttachError::Displaced)
         ));
         first.input(b"exit\n");
@@ -440,7 +456,7 @@ mod tests {
         let (_, text) = until(&second, &format!("resumed:{pid}:{pid}:/tmp")).await;
         assert!(!text.contains("started:"));
         let reload = registry
-            .attach(&config(), Some(second.id()), 0, None)
+            .attach(&config(), Some(second.id()), 0, None, "page")
             .unwrap();
         let (_, text) = until(&reload, &format!("resumed:{pid}:{pid}:/tmp")).await;
         assert_eq!(text.matches(&format!("started:{pid}")).count(), 1);
@@ -449,7 +465,7 @@ mod tests {
         assert!(reload.session.state.lock().unwrap().pty.is_none());
         assert_ne!(
             registry
-                .attach(&config(), Some(reload.id()), 0, None)
+                .attach(&config(), Some(reload.id()), 0, None, "page")
                 .unwrap()
                 .id(),
             reload.id()
@@ -554,10 +570,104 @@ mod tests {
         let (end, _) = until(&a, "trapready").await;
         let id = a.id().to_owned();
         drop(a);
-        let a = registry.attach(&config(), Some(&id), end, None).unwrap();
+        let a = registry
+            .attach(&config(), Some(&id), end, None, "page")
+            .unwrap();
         a.resize(90, 40, true);
         a.input(b"\n");
         until(&a, "40 90").await;
+    }
+
+    #[tokio::test]
+    async fn same_page_retry_can_replace_its_own_half_open_attach() {
+        let registry = Registry::default();
+        let first = open(&registry);
+        let second = registry
+            .attach(&config(), Some(first.id()), 0, None, "page")
+            .unwrap();
+        let retry = registry
+            .attach(
+                &config(),
+                Some(first.id()),
+                0,
+                Some(first.generation),
+                "page",
+            )
+            .unwrap();
+        assert_eq!(retry.id(), first.id());
+        assert!(matches!(second.next(), Some(Output::Displaced)));
+        assert!(matches!(
+            registry.attach(
+                &config(),
+                Some(first.id()),
+                0,
+                Some(first.generation),
+                "other"
+            ),
+            Err(AttachError::Displaced)
+        ));
+    }
+
+    #[tokio::test]
+    async fn fresh_replay_is_limited_but_a_live_renderer_resumes_everything() {
+        let registry = Registry::default();
+        let first = open(&registry);
+        let initial = first.session.state.lock().unwrap().history.end;
+        first.input(b"head -c 300000 /dev/zero; printf 'replaydone\\n'\n");
+        let id = first.id().to_owned();
+        let session = first.session.clone();
+        timeout(Duration::from_secs(5), async {
+            while !session.state.lock().unwrap().input.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(first);
+        timeout(Duration::from_secs(10), async {
+            while session.state.lock().unwrap().history.end - initial < 300000 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let fresh = registry
+            .attach(&config(), Some(&id), 0, None, "fresh")
+            .unwrap();
+        assert!(fresh.modes.is_some());
+        assert_eq!(fresh.replay - fresh.start, REPLAY_LIMIT);
+
+        let parsed = 32 * 1024;
+        assert!(parsed < session.state.lock().unwrap().history.end - REPLAY_LIMIT);
+        let live = registry
+            .attach(&config(), Some(&id), parsed, None, "live")
+            .unwrap();
+        assert_eq!(live.start, parsed);
+        assert!(live.modes.is_none());
+    }
+
+    #[tokio::test]
+    async fn large_input_reaches_a_slow_reader_and_stays_bounded() {
+        let registry = Registry::default();
+        let a = open(&registry);
+        assert!(!a.input(&vec![b'x'; INPUT_LIMIT + 1]));
+        let path = std::env::temp_dir().join(format!("ivnc-paste-{}", uuid::Uuid::new_v4()));
+        let command = format!(
+            "stty -echo; sh -c 'echo paste\"\"ready; sleep 1; cat > {}; echo paste\"\"done' sh\n",
+            path.display()
+        );
+        a.input(command.as_bytes());
+        until(&a, "pasteready").await;
+        let line = [vec![b'x'; 1023], vec![b'\n']].concat();
+        let paste = line.repeat(8 * 1024);
+        assert_eq!(paste.len(), 8 * 1024 * 1024);
+        assert!(a.input(&paste));
+        assert!(a.input(b"\x04"));
+        timeout(Duration::from_secs(20), until(&a, "pastedone"))
+            .await
+            .expect("slow reader did not finish");
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), paste.len() as u64);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[tokio::test]
@@ -565,7 +675,7 @@ mod tests {
         let registry = Registry::default();
         let mut owners: Vec<_> = (0..MAX_SESSIONS).map(|_| open(&registry)).collect();
         assert!(matches!(
-            registry.attach(&config(), None, 0, None),
+            registry.attach(&config(), None, 0, None, "page"),
             Err(AttachError::Full)
         ));
         let busy = owners.pop().unwrap();
@@ -574,7 +684,7 @@ mod tests {
         let busy_session = busy.session.clone();
         drop(busy);
         assert!(matches!(
-            registry.attach(&config(), Some("unknown"), 0, None),
+            registry.attach(&config(), Some("unknown"), 0, None, "new"),
             Err(AttachError::Full)
         ));
         let oldest = owners[0].session.clone();
@@ -583,7 +693,7 @@ mod tests {
         let resumed = open(&registry);
         assert_eq!(resumed.id(), newest.id);
         let replacement = registry
-            .attach(&config(), Some("unknown"), 0, None)
+            .attach(&config(), Some("unknown"), 0, None, "new")
             .unwrap();
         assert_ne!(replacement.id(), oldest.id);
         assert!(oldest.state.lock().unwrap().pty.is_none());
@@ -597,6 +707,6 @@ mod tests {
             .unwrap()
             .pty
             .is_none()));
-        assert!(registry.attach(&config(), None, 0, None).is_err());
+        assert!(registry.attach(&config(), None, 0, None, "page").is_err());
     }
 }

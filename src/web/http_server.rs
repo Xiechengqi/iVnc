@@ -1025,7 +1025,7 @@ async fn terminal_ws_handler(
             .unwrap();
     }
 
-    ws.max_message_size(2 * 1024 * 1024)
+    ws.max_message_size(16 * 1024 * 1024)
         .on_upgrade(move |socket| async move {
             auth.run(crate::terminal::ws::handle_terminal_websocket(
                 socket, state,

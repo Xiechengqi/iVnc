@@ -18,6 +18,7 @@ enum ClientMessage {
         id: Option<String>,
         offset: u64,
         previous: Option<u64>,
+        owner: String,
     },
     Ack {
         offset: u64,
@@ -45,29 +46,32 @@ pub async fn handle_terminal_websocket(mut socket: WebSocket, state: Arc<SharedS
         id,
         offset,
         previous,
+        owner,
     }) = serde_json::from_str(&text)
     else {
         return;
     };
-    let attachment =
-        match state
-            .terminals
-            .attach(&state.config.terminal, id.as_deref(), offset, previous)
-        {
-            Ok(attachment) => attachment,
-            Err(err) => {
-                let kind = match err {
-                    AttachError::Full => "full",
-                    AttachError::Displaced => "displaced",
-                    AttachError::Failed(message) => {
-                        warn!("cannot start terminal: {message}");
-                        "error"
-                    }
-                };
-                let _ = socket.send(control(json!({"type": kind}))).await;
-                return;
-            }
-        };
+    let attachment = match state.terminals.attach(
+        &state.config.terminal,
+        id.as_deref(),
+        offset,
+        previous,
+        &owner,
+    ) {
+        Ok(attachment) => attachment,
+        Err(err) => {
+            let kind = match err {
+                AttachError::Full => "full",
+                AttachError::Displaced => "displaced",
+                AttachError::Failed(message) => {
+                    warn!("cannot start terminal: {message}");
+                    "error"
+                }
+            };
+            let _ = socket.send(control(json!({"type": kind}))).await;
+            return;
+        }
+    };
 
     // Both halves borrow the same lease. Cancelling auth.run drops it immediately,
     // including while a socket write is blocked.

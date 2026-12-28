@@ -60,6 +60,35 @@ impl History {
         (self.start(), Some(self.head.modes()))
     }
 
+    // A renderer with no existing text does not need the whole ring. Parse
+    // only the discarded prefix once and resume at a boundary valid there.
+    pub fn recent(&self, limit: u64) -> (u64, Option<String>) {
+        if self.start() == 0 && self.end <= limit {
+            return (0, None);
+        }
+        let mut position = self.end.saturating_sub(limit).max(self.start());
+        let mut parser = self.head.clone();
+        let mut index = (position - self.start()) as usize;
+        let (a, b) = self.bytes.as_slices();
+        if index < a.len() {
+            parser.consume(&a[..index]);
+        } else {
+            parser.consume(a);
+            parser.consume(&b[..index - a.len()]);
+        }
+        index = (position - self.start()) as usize;
+        while index < self.bytes.len() {
+            let byte = self.bytes[index];
+            if parser.ground() && byte & 0xc0 != 0x80 {
+                break;
+            }
+            parser.consume(&[byte]);
+            index += 1;
+        }
+        position = self.start() + index as u64;
+        (position, Some(parser.modes()))
+    }
+
     pub fn frame(&self, offset: u64, len: usize) -> Vec<u8> {
         let from = (offset - self.start()) as usize;
         let mut frame = Vec::with_capacity(8 + len);
@@ -72,7 +101,7 @@ impl History {
     }
 }
 
-#[derive(Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 enum Sequence {
     #[default]
     Ground,
@@ -83,7 +112,7 @@ enum Sequence {
     String,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Parser {
     sequence: Sequence,
     c2: bool,
@@ -260,6 +289,31 @@ mod tests {
         assert!(!h.resume(0).1.unwrap().contains("1049"));
         let mut h = truncated(b"\x1b[?1049;1000h\x1bc\x1b[?1h\x1b[?1l", b"");
         assert_eq!(h.resume(0).1.unwrap(), "");
+    }
+
+    #[test]
+    fn fresh_renderers_resume_near_the_end_with_modes_at_that_boundary() {
+        let mut h = History::default();
+        h.push(b"short");
+        assert_eq!(h.recent(256 * 1024), (0, None));
+
+        let mut h = History::default();
+        h.push(b"\x1b[?1049h\x1b[?25l");
+        h.push(&vec![b'x'; 300 * 1024]);
+        let (start, modes) = h.recent(256 * 1024);
+        assert_eq!(h.end - start, 256 * 1024);
+        assert_eq!(modes.unwrap(), "\x1b[?25l\x1b[?1049h");
+
+        let mut h = History::default();
+        let total = 300 * 1024;
+        let target = total - 256 * 1024;
+        let mut bytes = vec![b'x'; target - 2];
+        bytes.extend_from_slice(b"\x1b[31m");
+        bytes.resize(total, b'x');
+        h.push(&bytes);
+        let (start, _) = h.recent(256 * 1024);
+        assert_eq!(start, (target + 3) as u64);
+        assert_eq!(&h.frame(start, 1)[8..], b"x");
     }
 
     #[test]

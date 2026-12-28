@@ -223,7 +223,7 @@ try {
         window.__duplicateTerminal=()=>{
             const peer=window.__peer=new OriginalWebSocket(__terminalSockets.at(-1).url);
             peer.binaryType='arraybuffer';
-            peer.onopen=()=>peer.send(JSON.stringify({type:'attach',id:__terminalSockets.at(-1).session,offset:0}));
+            peer.onopen=()=>peer.send(JSON.stringify({type:'attach',id:__terminalSockets.at(-1).session,offset:0,owner:'terminal-smoke-peer'}));
             peer.onmessage=({data})=>{
                 if(typeof data!=='string') return;
                 const m=JSON.parse(data);

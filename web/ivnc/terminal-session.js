@@ -27,10 +27,12 @@ function guardReplay(term, replaying) {
 
 export function createTerminalSession({ term, tt, setStatus, retryButton, checkAuthentication }) {
     const key = 'ivnc.terminal.session';
+    const owner = globalThis.crypto?.randomUUID?.() || `terminal-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const hiddenAckLimit = 8 * 1024 * 1024;
     let id = null, previous;
     try { id = sessionStorage.getItem(key); } catch {}
     // Only the renderer that still has the text can resume at a nonzero offset.
-    let offset = 0, replay = 0, replaying = false;
+    let offset = 0, acked = 0, unparsed = 0, replay = 0, replaying = false;
     let socket = null, ready = false, destroyed = false, restarting = false;
     let timer, attempt = 0, lastSeen = 0, lastSize = '', shell = '';
     let status = 'terminalConnecting', paused = false;
@@ -81,11 +83,11 @@ export function createTerminalSession({ term, tt, setStatus, retryButton, checkA
         attempt = 0;
         shell = message.shell;
         lastSize = '';
-        offset = message.start;
+        offset = acked = message.start;
         replay = message.replay;
         replaying = offset < replay;
         const gap = message.modes != null;
-        status = gap ? 'terminalTruncated' : '';
+        status = '';
         render();
         if (gap || expired) {
             // Cancel any partial sequence before resetting the previous parser and modes.
@@ -101,10 +103,23 @@ export function createTerminalSession({ term, tt, setStatus, retryButton, checkA
         lastSeen = Date.now();
         if (data instanceof ArrayBuffer) {
             const end = Number(new DataView(data).getBigUint64(0));
-            term.write(new Uint8Array(data, 8), () => {
+            const bytes = new Uint8Array(data, 8);
+            unparsed += bytes.length;
+            // Hidden xterm timers can be a second apart. Let the server keep
+            // reading while the page backlog is bounded, but keep `offset` at
+            // the parsed position for any later resume.
+            if (document.hidden && unparsed < hiddenAckLimit && end > acked) {
+                acked = end;
+                send({ type: 'ack', offset: end });
+            }
+            term.write(bytes, () => {
+                unparsed = Math.max(0, unparsed - bytes.length);
                 offset = end;
                 if (end >= replay) replaying = false;
-                if (ws === socket) send({ type: 'ack', offset });
+                if (end > acked) {
+                    acked = end;
+                    if (ws === socket) send({ type: 'ack', offset: end });
+                }
             });
             return;
         }
@@ -148,7 +163,7 @@ export function createTerminalSession({ term, tt, setStatus, retryButton, checkA
         // Drain already accepted writes even if the old socket closed before their callbacks.
         ws.onopen = () => term.write('', () => {
             if (socket !== ws || ws.readyState !== WebSocket.OPEN) return;
-            ws.send(JSON.stringify({ type: 'attach', id, previous, offset: restarting ? 0 : offset }));
+            ws.send(JSON.stringify({ type: 'attach', id, previous, owner, offset: restarting ? 0 : offset }));
         });
         ws.onmessage = event => { if (socket === ws) receive(ws, event.data); };
         ws.onclose = () => disconnected(ws);
