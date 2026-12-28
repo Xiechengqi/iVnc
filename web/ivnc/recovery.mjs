@@ -3,6 +3,9 @@
 // On a still desktop the last 1 Hz report can predate a stall by a second.
 const SILENCE_MS = 2950;
 const MAX_CONNECT_MS = 10000;
+const FAST_REFUSAL_MS = 250;
+const HEALTHY_INTERVAL = 9000;
+const FAILURE_WINDOW = 200000;
 
 export function createRecovery(host, uiVersion, now = Date.now, random = Math.random) {
     const peers = new Set(), listeners = new Set(), opening = new Set();
@@ -10,7 +13,9 @@ export function createRecovery(host, uiVersion, now = Date.now, random = Math.ra
     let timer, lastTick = now(), pending, next = 0, offlineSince = null, stopped = false;
     const interval = 110 + Math.floor(random() * 30);
     let sessions = null, connected = false, latency = 0;
-    let probe, viaProbe = false, httpFailures = 0, nextHttp = 0;
+    let probe, probeStarted, viaProbe = false, httpFailures = 0, nextHttp = 0;
+    const misses = [], successes = [];
+    let nextHealthy = now() + HEALTHY_INTERVAL, nextOverride = 0, fetchFirst = false;
     const visible = () => !stopped && !document.hidden && !host.__ivncAuthRedirecting;
 
     // A warm HTTP request can cost only one RTT. A new socket may need
@@ -23,10 +28,27 @@ export function createRecovery(host, uiVersion, now = Date.now, random = Math.ra
     const socketTimeout = (failures = 0) => budget(Math.max(2100, latency * 5), failures);
     const cadence = () => 900 + random() * 100;
 
-    function closeProbe() {
+    // Chrome delays every new socket in the renderer after too many failed
+    // handshakes. Count cancellations too, and age successes out first.
+    function allowance(time) {
+        while (misses[0] <= time - FAILURE_WINDOW) misses.shift();
+        while (successes[0] <= time - 90000) successes.shift();
+        return 10 * (successes.length + 1) - misses.length;
+    }
+
+    function handshake(ok, started = now()) {
+        const time = now();
+        allowance(time);
+        (ok ? successes : misses).push(time);
+        nextHealthy = Math.max(started + HEALTHY_INTERVAL, time + 1000);
+    }
+
+    function closeProbe(ok = false) {
         const socket = probe;
+        if (!socket) return;
         probe = null;
-        socket?.close();
+        handshake(ok, probeStarted);
+        socket.close();
     }
 
     // Browsers serialize WebSocket handshakes to the same address. Signaling
@@ -35,7 +57,7 @@ export function createRecovery(host, uiVersion, now = Date.now, random = Math.ra
         closeProbe();
         const socket = new Socket(url);
         opening.add(socket);
-        const done = () => opening.delete(socket);
+        const done = event => { if (opening.delete(socket)) handshake(event.type === 'open'); };
         for (const event of ['open', 'error', 'close']) socket.addEventListener(event, done, { once: true });
         return socket;
     }
@@ -57,7 +79,8 @@ export function createRecovery(host, uiVersion, now = Date.now, random = Math.ra
 
     function reachable(started, quick = false) {
         const recovered = offlineSince !== null;
-        closeProbe();
+        if (recovered) closeProbe();
+        fetchFirst = false;
         latency = Math.max(now() - started, latency * 0.75);
         viaProbe = quick;
         availability(true);
@@ -65,18 +88,25 @@ export function createRecovery(host, uiVersion, now = Date.now, random = Math.ra
         for (const peer of peers) peer.checked(started, recovered);
     }
 
-    function quickCheck(started) {
+    function healthCheck(started, healthy = false) {
         closeProbe();
         let socket;
         try {
             const protocol = host.location.protocol === 'https:' ? 'wss:' : 'ws:';
             probe = socket = new host.WebSocket(protocol + '//' + host.location.host + '/health');
-        } catch { return; }
-        const failed = () => { if (probe === socket) closeProbe(); };
+        } catch { handshake(false); return; }
+        probeStarted = started;
+        const failed = () => {
+            if (probe !== socket) return;
+            if (!healthy && now() - started < FAST_REFUSAL_MS) fetchFirst = true;
+            closeProbe();
+        };
         socket.addEventListener('error', failed);
         socket.addEventListener('close', failed);
         socket.addEventListener('open', () => {
             if (probe !== socket || !visible()) return;
+            closeProbe(true);
+            if (healthy) return;
             reachable(started, true);
             // Reuse the patient request for login and version, even if it is
             // still queued behind an old HTTP connect job.
@@ -85,23 +115,34 @@ export function createRecovery(host, uiVersion, now = Date.now, random = Math.ra
     }
 
     function search(time, immediate = false) {
-        const longOutage = time - offlineSince >= 60000;
+        const elapsed = time - offlineSince;
+        const longOutage = elapsed >= 60000;
         const patientDue = !pending && time >= nextHttp;
-        // A new path can be much slower than the last good one. Give one
-        // fetch its full deadline independently of the short socket attempts.
-        if (!longOutage && patientDue) clients(true);
+        if (!longOutage && patientDue && !fetchFirst) clients(true);
         if (!immediate && time < next) return;
 
-        // After a minute keep the socket for a full retransmission cycle.
-        // If upgrades are refused, give an occasional slot to HTTP.
-        const gap = longOutage ? 5000 + random() * 300 : Math.min(5000, Math.max(1100, latency * 4));
-        if (longOutage && !immediate && !probe && patientDue) {
-            next = time + gap;
+        // Replacing a pending probe will cost one more failure.
+        const left = allowance(time) - (probe ? 1 : 0);
+        const override = immediate && time >= nextOverride;
+        const canProbe = !opening.size && (left > 0 || override);
+        // Keep an HTTP slot even if a proxy rejects every upgrade.
+        const fallback = longOutage && patientDue && (!canProbe || (!immediate && !probe));
+        if ((fetchFirst && !pending) || fallback) {
+            // If this fetch stalls, let it continue in the patient lane
+            // and give WebSocket a turn as soon as the refusal window ends.
+            fetchFirst = false;
+            next = time + (longOutage ? 5000 + random() * 300 : FAST_REFUSAL_MS);
             clients(true);
-        } else if (!opening.size) {
-            next = time + gap;
-            quickCheck(time);
+            return;
         }
+        if (!canProbe) return; // Let the last attempt keep retransmitting.
+        if (left <= 0) nextOverride = time + FAILURE_WINDOW;
+        // At 60 s only 30 s of pre-loss successes remain. After 20 s let
+        // TCP send a second SYN at 1 s if we can't afford 55 short probes.
+        const conserve = elapsed >= 20000 && successes.filter(t => t > offlineSince - 30000).length < 5;
+        const quickGap = Math.max(conserve ? 2100 : 1100, latency * 4);
+        next = time + (longOutage ? 5000 + random() * 300 : Math.min(5000, quickGap));
+        healthCheck(time);
     }
 
     async function check() {
@@ -149,7 +190,7 @@ export function createRecovery(host, uiVersion, now = Date.now, random = Math.ra
             try {
                 const response = await host.fetch('/clients', { cache: 'no-store', signal: request.signal });
                 if (response.ok) data = await response.json();
-            } catch { /* A failed poll switches the page to WebSocket probes. */ }
+            } catch { /* A failed poll starts shared recovery. */ }
             finally { host.clearTimeout(timeout); }
             if (pending !== request || !visible()) return false;
             pending = null;
@@ -166,12 +207,18 @@ export function createRecovery(host, uiVersion, now = Date.now, random = Math.ra
                 // Keep it out of the latency estimate and the recovery grace.
                 if (patient && offlineSince === null) viaProbe = false;
                 else reachable(started);
-            } else if (!patient) {
-                httpFailures++;
-                availability(false);
-                for (const peer of peers) peer.cancelReplacement();
-                next = started + cadence();
-                nextHttp = next;
+            } else {
+                if (!patient) {
+                    httpFailures++;
+                    closeProbe();
+                    availability(false);
+                    for (const peer of peers) peer.cancelReplacement();
+                    nextHttp = next = started + cadence();
+                }
+                if (offlineSince !== null && now() - started < FAST_REFUSAL_MS) {
+                    fetchFirst = true;
+                    if (patient && now() - offlineSince < 60000) next = started + cadence();
+                }
             }
             return up;
         })();
@@ -263,6 +310,7 @@ export function createRecovery(host, uiVersion, now = Date.now, random = Math.ra
         }
         const peer = {
             start, alive, failed, stop, cancelReplacement,
+            get phase() { return phase; },
             // A full SCTP queue can delay ordered replies while RTP keeps
             // flowing. Count only growth sampled entirely after the last reply.
             traffic(since) {
@@ -343,10 +391,21 @@ export function createRecovery(host, uiVersion, now = Date.now, random = Math.ra
         const time = now();
         if (time - lastTick > 2000 || time < lastTick) { wake(); return; }
         lastTick = time;
-        let poll = false;
-        for (const peer of peers) if (peer.tick(time)) poll = true;
+        if (probe && time - probeStarted >= (offlineSince === null ? MAX_CONNECT_MS : 20000)) closeProbe();
+        let poll = false, active = false, negotiating = false;
+        for (const peer of peers) {
+            if (peer.tick(time)) poll = true;
+            if (peer.phase === 'open') active = true;
+            if (peer.phase === 'connecting') negotiating = true;
+        }
         if (offlineSince !== null) search(time);
-        else if (poll && time >= next && !pending) check();
+        else {
+            if (poll && time >= next && !pending) check();
+            if (active && !negotiating && time >= nextHealthy && host.navigator.onLine !== false
+                && !probe && !opening.size && allowance(time) > 0) {
+                healthCheck(time, true);
+            }
+        }
     }
     function hint() {
         if (!visible()) return;

@@ -698,7 +698,7 @@ debug!("Session {} DC parse error: {}", session.id, e);
 
 - 服务端通过 ping/pong 机制检测连接活性（15 秒间隔，45 秒超时）
 - TCP 连接关闭时自动清理会话
-- 主桌面与同源应用视图共用一组可达性检查。正常轮询失败后，允许一个长超时的 `GET /clients` 与一个短超时的同源 WebSocket 握手并行。探测使用 `/health`，无需登录，服务端升级后立即关闭，不收发业务消息，不创建信令或媒体会话。信令和终端握手期间暂停 WebSocket 探测。
+- 主桌面与同源应用视图共用一组可达性检查。页面可见且已连接时约每 9 秒完成一次同源 `/health` WebSocket 握手，降低 Chrome 延迟后续握手的风险。快速拒绝时只重试 `GET /clients`，请求阻塞时可并行探测一个 WebSocket。信令和终端握手期间暂停探测。`/health` 无需登录，服务端升级后立即关闭，不收发业务消息，不创建信令或媒体会话。
 - 任一检查成功即可恢复持续静默或已断开的连接。升级成功只表示链路可用，登录和页面标识仍由 `/clients` 确认。若已有请求在途，页面继续在后台等待该响应。控制通道静默时可再发 `_input,1` 请求回复。超时和重试规则见[连接恢复](DESIGN.md#连接恢复)。
 - WebSocket 关闭码 1000、1001 也可能来自服务重启。主桌面的信令关闭时仍可保留活跃的媒体连接。应用视图的媒体中继随信令结束。管理员断开指定连接时只向该连接发送 `force_disconnect,<id>`，收到后停止自动重试。
 - 页面只比较主实例的 `ui_version`。若启动时无法取得该值，使用 `/clients` 首次返回的有效值作为基准。应用视图的 `ws-config` 可来自远端，不能用它判断主实例的页面是否更新。标识缺失或相同均不刷新。标识不同且可写入标签页记录时，只有顶层页面自动刷新，同一对标识最多一次。登录失效以服务端的认证响应为准，例如附带 `X-IVNC-Auth: required` 的 401。
@@ -710,7 +710,7 @@ debug!("Session {} DC parse error: {}", session.id, e);
 | `/` | GET | Web 界面（嵌入式前端资源） |
 | `/webrtc` | GET (WS) | WebRTC 信令 WebSocket |
 | `/terminal/ws` | GET (WS) | Web 终端接入、输入及输出回放 |
-| `/health` | GET 或 WebSocket 升级 | 普通请求返回健康检查 JSON。同源 WebSocket 用于断线期间的可达性检查 |
+| `/health` | GET 或 WebSocket 升级 | 普通请求返回健康检查 JSON。同源 WebSocket 用于定期握手和断线期间的可达性检查 |
 | `/metrics` | GET | Prometheus 指标 |
 | `/clients` | GET | 需要登录时校验会话，返回 WebRTC 会话数 `webrtc_sessions` 和嵌入页面标识 `ui_version` |
 | `/ui-config` | GET | UI 配置 |

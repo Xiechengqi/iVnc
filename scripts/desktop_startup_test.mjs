@@ -332,7 +332,8 @@ test('the desktop and terminal reserve the address while their WebSockets open',
         document.querySelector('#terminal-btn').click();
     });
     await page.waitForFunction(() => handshakes[0]?.path === '/terminal/ws');
-    await page.route('**/clients', route => route.abort());
+    // A stalled poll exercises the WebSocket path. Fast refusals use fetch.
+    await page.route('**/clients', () => {});
     await page.evaluate(() => window.dispatchEvent(new Event('offline')));
     await page.waitForFunction(() => __ivncRecovery.offline);
     const result = await page.evaluate(() => {

@@ -5,6 +5,8 @@ import { createRecovery } from '../web/ivnc/recovery.mjs';
 function fixture({ child = false, random = () => 0.5, initialUi = '1', storage = new Map() } = {}) {
     let time = 10000, serial = 0;
     const tasks = new Map(), requests = [], probes = [], heads = [], availability = [], connecting = [];
+    const sockets = [];
+    const count = (event, window) => sockets.filter(socket => socket[event] > time - window).length;
     const host = new EventTarget();
     const schedule = (fn, delay, repeat) => {
         tasks.set(++serial, { fn, at: time + delay, repeat: repeat && delay });
@@ -32,6 +34,15 @@ function fixture({ child = false, random = () => 0.5, initialUi = '1', storage =
                 super();
                 this.url = url;
                 this.created = time;
+                // Use Chrome's shorter retention for successes and longer one
+                // for failures. The scheduler must allow another 10 s of margin.
+                this.failures = count('failed', 200000);
+                this.successes = count('opened', 90000);
+                this.queued = connecting.length;
+                const exponent = this.queued + 1 + this.failures / (count('opened', 100000) + 1);
+                this.delay = Math.floor((1000 + 4000 * random()) * 2 ** Math.min(exponent, 16) / 65536);
+                this.syns = [];
+                sockets.push(this);
                 this.probe = new URL(url).pathname === '/health';
                 if (this.probe) probes.push(this);
                 // All sockets in this fixture go to one address. Only the
@@ -39,15 +50,25 @@ function fixture({ child = false, random = () => 0.5, initialUi = '1', storage =
                 if (connecting.push(this) === 1) this.start();
             }
             start() {
-                this.time = time;
+                const wait = this.created + this.delay - time;
+                if (wait > 0) this.task = schedule(() => this.syn(), wait);
+                else this.syn();
+            }
+            syn() {
+                this.time ??= time;
+                this.syns.push(time);
                 const route = this.probe ? host.probeRoute ?? host.route : host.route;
-                if (route === 'hang') return;
+                if (route === 'hang') {
+                    this.task = schedule(() => this.syn(), 1000 * 2 ** (this.syns.length - 1));
+                    return;
+                }
                 this.task = schedule(() => {
                     this.release();
                     if (route === 'refused' || route === 'proxy') {
                         this.dispatchEvent(new Event('error'));
                         this.close();
                     } else {
+                        this.opened = time;
                         this.dispatchEvent(new Event('open'));
                     }
                 }, host.probeDelay);
@@ -60,6 +81,7 @@ function fixture({ child = false, random = () => 0.5, initialUi = '1', storage =
             close() {
                 if (this.closed) return;
                 this.closed = time;
+                if (!this.opened) this.failed = time;
                 tasks.delete(this.task);
                 this.release();
                 this.dispatchEvent(new Event('close'));
@@ -81,7 +103,9 @@ function fixture({ child = false, random = () => 0.5, initialUi = '1', storage =
                 signal.addEventListener('abort', reject);
             });
             switch (host.route) {
-                case 'refused': throw Error('connection refused');
+                case 'refused':
+                    if (host.httpDelay) await wait(host.httpDelay, signal);
+                    throw Error('connection refused');
                 case 'proxy': return response(200, {});
                 case 'login':
                     host.__ivncAuthRedirecting = true; // the auth-client fetch wrapper
@@ -96,11 +120,11 @@ function fixture({ child = false, random = () => 0.5, initialUi = '1', storage =
     const recovery = createRecovery(host, initialUi, () => time, random);
     host.addEventListener('ivnc-auth-ended', recovery.destroy);
     recovery.onAvailability(up => availability.push(up));
-    function add(view = null) {
+    function add(view = null, onReplace) {
         const log = { ping: 0, abort: 0, expired: 0, changed: [], replaced: [] };
         const peer = recovery.addPeer({
             view, changed: status => log.changed.push(status),
-            replace: () => log.replaced.push(time),
+            replace: () => { log.replaced.push(time); onReplace?.(); },
             expired: reason => { log.expired++; log.reason = reason; },
             abort: () => log.abort++, ping: () => { log.ping++; if (host.reply) peer.alive(); },
         });
@@ -121,7 +145,12 @@ function fixture({ child = false, random = () => 0.5, initialUi = '1', storage =
         time = until;
     }
     return {
-        host, recovery, requests, probes, heads, availability, add, advance, now: () => time,
+        host, recovery, requests, probes, heads, availability, add, advance, count, now: () => time,
+        async healthy(ms = 300000) {
+            host.reply = true;
+            await advance(ms);
+            host.reply = false;
+        },
         sleep: ms => { time += ms; },
         hide(hidden) {
             host.document.hidden = hidden;
@@ -239,9 +268,10 @@ test('a slow authenticated check and view validation both get longer after a tim
 test('a fresh upgrade revives all peers while HTTP is still stuck in SYN back-off', async () => {
     const f = fixture();
     f.host.location.protocol = 'http:';
-    f.host.route = 'hang';
     const peers = [f.add(), f.add('/app-view/a/'), f.add('/app-view/b/')];
     for (const p of peers) p.alive();
+    await f.healthy();
+    f.host.route = 'hang';
     await f.advance(17000);
     const before = f.probes.length;
     const patient = f.requests.at(-1);
@@ -249,7 +279,8 @@ test('a fresh upgrade revives all peers while HTTP is still stuck in SYN back-of
     f.host.probeRoute = 'ok';
     f.host.probeDelay = 60;
     await f.advance(2000);
-    assert.equal(f.probes.length, before + 1);
+    assert(f.probes.length <= before + 1);
+    assert(f.probes.at(-1).opened >= back);
     assert.equal(f.probes.at(-1).url, 'ws://local.test:8008/health');
     assert(f.probes.every(p => p.closed));
     assert.equal(f.requests.at(-1), patient);
@@ -270,8 +301,9 @@ test('a fresh upgrade revives all peers while HTTP is still stuck in SYN back-of
 
 test('a patient HTTP answer wins on a newly slow path, and hiding cancels both checks', async () => {
     const f = fixture();
-    f.host.route = 'hang';
     const p = f.add(); p.alive();
+    await f.healthy();
+    f.host.route = 'hang';
     await f.advance(5000);
     const old = f.probes.slice();
     f.hide(true);
@@ -402,39 +434,138 @@ test('a new failed check during grace keeps the original peer', async () => {
     assert.deepEqual(p.log.replaced, []);
 });
 
-for (const seconds of [5, 20, 60]) test('black hole for ' + seconds + 's shares one fresh SYN at a time and one patient fetch', async () => {
+function withinBudget(probes) {
+    for (const p of probes) {
+        assert.equal(p.queued, 0, 'a probe queued behind another socket');
+        assert((p.failures + 1) / (p.successes + 1) <= 10, 'probe exceeded the rolling budget');
+    }
+}
+
+test('healthy checks are shared, quiet on failure and suspended while hidden, offline or negotiating', async () => {
     const f = fixture();
+    f.host.reply = true;
+    const p = f.add(); p.alive();
+    const view = f.add('/app-view/1/');
+    view.negotiating();
+    await f.advance(15000);
+    assert.equal(f.probes.length, 0);
+    view.alive();
+    await f.advance(90000);
+    assert(f.probes.length >= 8 && f.probes.length <= 10);
+    assert(f.probes.every(probe => probe.opened && probe.closed === probe.opened));
+    f.host.probeRoute = 'refused';
+    await f.advance(10000);
+    assert(f.probes.at(-1).failed);
+    assert.deepEqual(f.availability, []);
+    assert.deepEqual(p.log.replaced, []);
+    assert.deepEqual(view.log.replaced, []);
+    const count = f.probes.length;
+    f.host.navigator.onLine = false;
+    await f.advance(20000);
+    assert.equal(f.probes.length, count);
+    f.host.navigator.onLine = true;
+    f.host.probeRoute = 'hang';
+    await f.advance(500);
+    assert.equal(f.probes.length, count + 1);
+    f.hide(true);
+    assert(f.probes.at(-1).closed);
+    const polls = f.requests.length;
+    await f.advance(360000);
+    assert.equal(f.probes.length, count + 1);
+    assert.equal(f.requests.length, polls);
+});
+
+test('a real handshake blocks a due healthy check and preempts one already in flight', async () => {
+    const f = fixture();
+    f.add().alive();
+    f.host.reply = true;
+    await f.advance(8000);
+    f.host.probeDelay = 3000;
+    const signal = f.recovery.openSocket('wss://local.test:8008/webrtc/signaling/');
+    await f.advance(3500);
+    assert(signal.opened);
+    assert.equal(f.probes.length, 0);
+    await f.advance(9000);
+    assert.equal(f.probes.length, 1);
+    assert(!f.probes[0].closed);
+    const terminal = f.recovery.openSocket('wss://local.test:8008/terminal/ws');
+    assert.equal(f.probes[0].closed, f.now());
+    assert.equal(terminal.queued, 0);
+    assert.deepEqual(f.availability, []);
+});
+
+test('a real open, an error followed by close and a cancellation each count once', async () => {
+    const f = fixture();
+    f.add().alive();
+    const url = 'wss://local.test:8008/terminal/ws';
+    const terminal = f.recovery.openSocket(url);
+    await f.advance(0);
+    terminal.close();
+    f.host.route = 'refused';
+    f.recovery.openSocket(url);
+    await f.advance(0);
     f.host.route = 'hang';
-    const peers = Array.from({ length: 7 }, (_, i) => f.add(i ? '/app-view/' + i + '/' : null));
+    f.recovery.openSocket(url).close();
+    await f.advance(30000);
+    assert.equal(f.probes.length, 18);
+    withinBudget(f.probes);
+});
+
+test('repeated hints get a single extra attempt without holding back real connections', async () => {
+    const f = fixture();
+    const p = f.add(); p.alive();
+    f.host.route = 'hang';
+    await f.advance(15000);
+    assert.equal(f.probes.length, 10);
+    withinBudget(f.probes);
+    f.host.dispatchEvent(new Event('online'));
+    f.host.navigator.connection.dispatchEvent(new Event('change'));
+    p.retry();
+    assert.equal(f.probes.length, 11);
+    assert.equal(f.probes.at(-1).failures, 10);
+    f.host.route = 'ok';
+    const signal = f.recovery.openSocket('wss://local.test:8008/webrtc/signaling/');
+    await f.advance(500);
+    assert(signal.opened);
+    assert.equal(signal.queued, 0);
+});
+
+for (const seconds of [5, 20, 60]) test('an aged page recovers promptly from a ' + seconds + 's black hole', async () => {
+    const f = fixture();
+    let signal;
+    const desktop = f.add(null, () => { signal = f.recovery.openSocket('wss://local.test:8008/webrtc/signaling/'); });
+    const peers = [desktop, ...Array.from({ length: 6 }, (_, i) => f.add('/app-view/' + i + '/'))];
     for (const peer of peers) peer.alive();
+    await f.healthy();
+    assert(f.count('opened', 90000) >= 8);
+    const start = f.now();
+    f.host.route = 'hang';
     await f.advance(3000);
     for (const peer of peers) assert.deepEqual(peer.log.changed, ['offline']);
     await f.advance(seconds * 1000 - 3000);
-    assert(f.requests[0].signal.aborted);
-    assert.equal(f.requests.length, 1 + Math.ceil(seconds / 10));
-    for (const [i, request] of f.requests.slice(1, -1).entries()) {
+    const requests = f.requests.filter(r => r.time > start);
+    const probes = f.probes.filter(p => p.created > start);
+    assert(requests[0].signal.aborted);
+    assert.equal(requests.length, 1 + Math.ceil(seconds / 10));
+    for (const [i, request] of requests.slice(1, -1).entries()) {
         assert.equal(request.aborted - request.time, 10000);
-        assert(f.requests[i + 2].time >= request.aborted);
+        assert(requests[i + 2].time >= request.aborted);
     }
-    assert(!f.requests.at(-1).signal.aborted);
-    assert(f.probes.length > 1);
-    assert(f.probes.every(p => p.url === 'wss://local.test:8008/health'));
-    for (const [i, p] of f.probes.entries()) {
-        assert.equal(p.time, p.created, 'attempts must never queue behind a connecting socket');
-        if (i === 0) continue;
-        const previous = f.probes[i - 1];
-        assert.equal(previous.closed, p.time);
-        assert(p.time - previous.time >= 1100 && p.time - previous.time <= 1250);
-    }
-    assert.equal(f.probes.filter(p => !p.closed).length, 1);
+    assert(!requests.at(-1).signal.aborted);
+    assert(probes.length > 1);
+    assert(probes.every(p => p.url === 'wss://local.test:8008/health'));
+    const syns = probes.flatMap(p => p.syns);
+    assert(syns.slice(1).every((time, i) => time - syns[i] <= 1250));
+    assert.equal(probes.filter(p => !p.closed).length, 1);
     assert.equal(f.heads.length, 0);
     for (const peer of peers) assert.deepEqual(peer.log.replaced, []);
     const back = f.now();
     f.host.route = 'ok';
     f.host.probeDelay = 60;
-    await f.advance(2400);
+    await f.advance(2200);
+    withinBudget(f.probes);
     assert(f.probes.every(p => p.closed));
-    assert(f.probes.at(-1).time >= back && f.probes.at(-1).time - back <= 1250);
+    assert(f.probes.at(-1).opened - back <= 1350);
     assert.equal(f.heads.length, 0);
     for (const peer of peers) {
         assert.equal(peer.log.replaced.length, 1);
@@ -444,6 +575,8 @@ for (const seconds of [5, 20, 60]) test('black hole for ' + seconds + 's shares 
     }
     assert.deepEqual(f.availability, [false, true]);
     assert.equal(f.host.loads, 0);
+    assert(signal.opened - signal.created <= 200);
+    assert(signal.opened - back <= 2500);
 });
 
 test('a new path replaces a silent peer, but a reply during grace keeps the original', async () => {
@@ -514,33 +647,73 @@ test('after the first minute a long outage costs at most one request per five se
     assert.equal(p.log.replaced.length, 1);
 });
 
-test('after a minute the quick socket stays alive for its entire five-second slot', async () => {
+for (const warm of [false, true]) test('ten minutes of loss stay within budget ' + (warm ? 'after five healthy minutes' : 'without earned successes'), async () => {
     const f = fixture();
-    f.host.route = 'hang';
     f.add().alive();
+    if (warm) await f.healthy();
+    f.host.route = 'hang';
     const start = f.now();
-    await f.advance(100000);
-    const late = f.probes.filter(p => p.time - start >= 65000);
-    assert(late.length >= 6);
-    assert(f.requests.every(r => r.time - start < 65000));
-    for (const [i, p] of late.slice(0, -1).entries()) {
-        assert.equal(p.closed, late[i + 1].time);
-        assert(p.closed - p.time >= 5000 && p.closed - p.time < 5500);
-    }
+    await f.advance(600000);
+    withinBudget(f.probes);
+    const outage = f.probes.filter(p => p.created > start);
+    if (!warm) assert.equal(outage.filter(p => p.created - start < 200000).length, 10);
+    assert(outage.some(p => p.syns.length === 5 && p.closed - p.created >= 20000));
+    assert(outage.some(p => p.created - start > 400000));
+    const late = [...outage.map(p => p.created), ...f.requests.map(r => r.time)]
+        .filter(t => t - start >= 65000).sort((a,b) => a - b);
+    assert(late.length > 45);
+    assert(late.slice(1).every((t,i) => t - late[i] >= 5000));
+    assert(outage.filter(p => p.created - start >= 65000 && p.closed)
+        .every(p => p.closed - p.created >= 5000 && p.closed - p.created <= 20200));
 });
 
-test('an HTTP poll can restore service behind a proxy that rejects health upgrades', async () => {
+for (const delay of [0, 120]) test('60s of ' + (delay ? 'server refusals' : 'interface loss') + ' after five healthy minutes use fetch alone', async () => {
     const f = fixture();
-    const p = f.add(); p.alive();
-    f.host.route = f.host.probeRoute = 'refused';
-    await f.advance(4000);
+    let signal;
+    const p = f.add(null, () => { signal = f.recovery.openSocket('wss://local.test:8008/webrtc/signaling/'); });
+    p.alive();
+    await f.healthy();
+    const count = f.probes.length, initial = f.requests.length;
+    f.host.navigator.onLine = delay > 0;
+    f.host.httpDelay = delay;
+    f.host.route = 'refused';
+    await f.advance(60000);
+    assert.equal(f.probes.length, count);
+    assert(f.requests.length - initial >= 50);
+    const back = f.now();
+    f.host.navigator.onLine = true;
+    f.host.httpDelay = 30;
+    f.host.probeDelay = 60;
     f.host.route = 'ok';
-    await f.advance(8500);
-    assert(f.probes.length > 0 && f.probes.every(probe => probe.closed));
-    assert(f.requests[2].time - f.requests[1].time >= 10000);
+    await f.advance(1500);
     assert.deepEqual(f.availability, [false, true]);
-    assert.equal(f.recovery.sessions, 7);
+    assert.equal(f.host.loads, 0);
+    await f.advance(600);
     assert.equal(p.log.replaced.length, 1);
+    assert(signal.opened - signal.created <= 200);
+    assert(signal.opened - back <= 3000);
+});
+
+test('the first stalled fetch after fast refusals stays patient and starts socket checks promptly', async () => {
+    const f = fixture();
+    f.add().alive();
+    f.host.route = 'refused';
+    await f.advance(5000);
+    assert.equal(f.probes.length, 0);
+    f.host.route = 'hang';
+    await f.advance(1500);
+    const patient = f.requests.at(-1);
+    const delay = f.probes[0].created - patient.time;
+    assert(delay >= 250 && delay < 400);
+    f.host.probeRoute = 'refused';
+    await f.advance(2000);
+    assert(f.probes.at(-1).failed);
+    assert.equal(f.requests.at(-1), patient);
+    assert(!patient.signal.aborted);
+    f.host.route = 'ok';
+    patient.resume();
+    await f.advance(0);
+    assert.deepEqual(f.availability, [false, true]);
 });
 
 test('backend changes and a missing UI identity preserve the page and its original comparison', async () => {
