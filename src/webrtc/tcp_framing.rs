@@ -55,6 +55,15 @@ impl OutputBuffer {
                 .is_some_and(|t| now - t >= Duration::from_millis(16))
     }
 
+    pub fn audio_blocked(&self, now: Instant) -> bool {
+        // Don't accumulate encrypted audio behind a stuck write. Once framed
+        // it can no longer expire independently of the rest of the TCP stream.
+        self.len() >= 32 * 1024
+            || self
+                .last_progress
+                .is_some_and(|t| now - t >= crate::audio::AudioPacket::DURATION)
+    }
+
     pub fn stalled(&self, now: Instant) -> bool {
         self.last_progress
             .is_some_and(|t| now - t >= Duration::from_secs(10))
@@ -139,6 +148,20 @@ mod tests {
         out.written(WRITE_CHUNK);
         assert!(!out.video_full());
         assert!(!out.video_blocked(start + Duration::from_millis(40)));
+    }
+
+    #[test]
+    fn a_stalled_write_blocks_audio_even_below_the_video_watermark() {
+        let mut out = OutputBuffer::default();
+        out.push(&[0; 320]).unwrap();
+        let start = out.last_progress.unwrap();
+        assert!(!out.audio_blocked(start));
+        assert!(out.audio_blocked(start + Duration::from_millis(20)));
+        assert!(!out.video_blocked(start + Duration::from_millis(20)));
+        out.written(1);
+        assert!(!out.audio_blocked(out.last_progress.unwrap()));
+        out.push(&[0; 32 * 1024]).unwrap();
+        assert!(out.audio_blocked(out.last_progress.unwrap()));
     }
 
     #[test]

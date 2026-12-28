@@ -539,7 +539,7 @@ fn run(
         );
         let r = running.clone();
         let ac = config.audio.clone();
-        let (audio_tx, mut audio_rx) = mpsc::channel(10);
+        let (audio_tx, mut audio_rx) = mpsc::channel(audio::AudioPacket::QUEUE_CAPACITY);
         let st = shared_state.clone();
         tokio_rt.spawn(async move {
             while let Some(pkt) = audio_rx.recv().await {

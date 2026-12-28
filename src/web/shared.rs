@@ -715,7 +715,7 @@ impl SharedState {
 
     /// Subscribe to audio packets via mpsc
     pub fn subscribe_audio_mpsc(&self) -> mpsc::Receiver<AudioPacket> {
-        let (tx, rx) = mpsc::channel(10);
+        let (tx, rx) = mpsc::channel(AudioPacket::QUEUE_CAPACITY);
         self.audio_subscribers
             .lock()
             .unwrap()
@@ -735,7 +735,10 @@ impl SharedState {
 
     /// Broadcast audio to all subscribers
     pub fn broadcast_audio(&self, packet: AudioPacket) {
-        deliver(&mut self.audio_subscribers.lock().unwrap(), &packet);
+        // After a delayed wakeup, don't fill session queues with expired audio.
+        if packet.is_fresh(std::time::Instant::now()) {
+            deliver(&mut self.audio_subscribers.lock().unwrap(), &packet);
+        }
     }
 
     /// Broadcast text to all subscribers

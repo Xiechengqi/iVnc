@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 const PROBE_INTERVAL: Duration = Duration::from_millis(32);
+const PROBE_RETRY: Duration = Duration::from_millis(250);
 const FEEDBACK_TIMEOUT: Duration = Duration::from_secs(2);
 const BASELINE_WINDOW: Duration = Duration::from_secs(8);
 const RECEIVE_WINDOW: u64 = 64 * 1024;
@@ -102,7 +103,7 @@ impl Pacer {
             if !after_frame && self.pending.is_empty() && !self.starting() {
                 return None;
             }
-            Duration::from_millis(250)
+            PROBE_RETRY
         };
         if last.is_some_and(|p| now - p.sent < interval) {
             return None;
@@ -146,15 +147,25 @@ impl Pacer {
         if self.last_fast.is_some_and(|t| now - t >= FAST_WINDOW) {
             self.last_fast = None;
         }
-        if self.pending.front().is_some_and(|p| {
+        if self.feedback_gap(now) >= FEEDBACK_TIMEOUT {
+            self.timed_out = true;
+        }
+    }
+
+    fn feedback_gap(&self, now: Instant) -> Duration {
+        self.pending.front().map_or(Duration::ZERO, |p| {
             let progress = self
                 .samples
                 .back()
                 .map_or(p.sent, |s| s.received.max(p.sent));
-            now - progress >= FEEDBACK_TIMEOUT
-        }) {
-            self.timed_out = true;
-        }
+            now - progress
+        })
+    }
+
+    pub fn audio_stalled(&self, now: Instant) -> bool {
+        // A full video window is normal on a slow link. Stop feeding audio to
+        // a stalled relay only after a round trip and two retries with no echo.
+        self.timed_out || self.feedback_gap(now) >= self.min_rtt() + 2 * PROBE_RETRY
     }
 
     pub fn recovered(&mut self, bytes: u64) {
@@ -895,6 +906,27 @@ mod tests {
                 assert_eq!(keyframes, 1);
             }
         }
+    }
+
+    #[test]
+    fn audio_survives_a_full_video_window_but_stops_during_an_echo_stall() {
+        let mut link = Link::new();
+        let at = |ms| link.now + Duration::from_millis(ms);
+        link.pacer.sent(at(0), 1000, 900);
+        link.pacer.echo(0, at(100), link.rate(), 1000);
+        assert!(!link.pacer.audio_stalled(at(5000))); // quiet, no outstanding probe
+        link.pacer.sent(at(5000), 65_000, 64_000);
+        assert!(link.pacer.blocked(65_000, 1000));
+        assert!(!link.pacer.audio_stalled(at(5599)));
+        assert!(link.pacer.audio_stalled(at(5600)));
+        link.pacer.sent(at(5700), 65_100, 64_000);
+        assert!(link.pacer.audio_stalled(at(5700))); // retry is not progress
+        link.pacer.echo(1, at(5800), link.rate(), 1000);
+        assert!(!link.pacer.audio_stalled(at(5800)));
+        link.pacer.expire(at(10_800));
+        assert!(link.pacer.audio_stalled(at(10_800)));
+        link.pacer.echo(2, at(10_800), link.rate(), 1000);
+        assert!(!link.pacer.audio_stalled(at(10_800)));
     }
 
     #[test]
