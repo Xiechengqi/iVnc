@@ -555,6 +555,8 @@ export class WebRTCDemo {
 			}
 		} else if (msg.type === 'network') {
 			this.networkReport = msg.data;
+		} else if (msg.type === 'download') {
+			this.ondownloadmessage?.(msg.data);
 		} else if (msg.type === 'upload') {
 			this.onuploadmessage?.(msg.data);
 		} else if (msg.type === 'uplink') {

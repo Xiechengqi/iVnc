@@ -56,7 +56,9 @@ enable_clipboard = true
 enable_binary_clipboard = true
 # Enable command execution from client messages
 enable_commands = false
-# Allowed file transfer directions (use [] or ["download"] to disable uploads)
+# "download" lets desktop viewers fetch files from upload_dir and local apps' Downloads.
+# App viewers (including remote viewers) can fetch that app's Downloads only.
+# Use ["upload"] on the source server to disable downloads, or [] to disable both.
 file_transfers = ["upload", "download"]
 # Directory to store uploaded files (default: $HOME/.ivnc/Desktop)
 upload_dir = "~/.ivnc/Desktop"

@@ -872,6 +872,7 @@ pub async fn drive_session(
         uplink_tx: &uplink_tx,
         input_tx: &input_tx,
         upload_handler,
+        downloads: None,
         clipboard: &clipboard,
         runtime_settings: &runtime_settings,
         shared_state: &shared_state,
@@ -1114,6 +1115,10 @@ pub async fn drive_session(
                 pending_reply = Some(reply);
             }
 
+            reply = crate::web::downloads::notice(&mut ctx.downloads), if pending_reply.is_none() && ctx.downloads.is_some() => {
+                pending_reply = Some(reply);
+            }
+
             // Keepalive ping
             _ = ping_interval.tick() => {
                 if session.connected {
@@ -1274,6 +1279,7 @@ struct EventContext<'a> {
     uplink_tx: &'a mpsc::Sender<String>,
     input_tx: &'a HumanInputSender,
     upload_handler: FileUploadHandler,
+    downloads: Option<crate::web::downloads::Notices>,
     clipboard: &'a Arc<Mutex<ClipboardReceiver>>,
     runtime_settings: &'a Arc<RuntimeSettings>,
     shared_state: &'a Arc<SharedState>,
@@ -1323,6 +1329,7 @@ fn handle_event(session: &mut RtcSession, event: Event, ctx: &mut EventContext) 
             // File upload's auxiliary channel must not steal clipboard replies.
             if label != "data" && session.dc_id.is_none() {
                 session.dc_id = Some(id);
+                ctx.downloads = ctx.shared_state.downloads.subscribe(ctx.shared_state);
                 session.startup = Startup::Opened(Instant::now());
             }
             info!(
@@ -1349,6 +1356,7 @@ fn handle_event(session: &mut RtcSession, event: Event, ctx: &mut EventContext) 
                     .release_connection_input(&session.id, false);
                 session.uplink.cancel();
                 session.dc_id = None;
+                ctx.downloads = None;
                 session.pacer = None;
                 session.startup = Startup::Local;
             }

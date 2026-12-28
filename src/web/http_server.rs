@@ -9,6 +9,7 @@
 #![allow(dead_code)]
 
 use crate::web::auth::{self, AuthContext, TransportSecurity};
+use crate::web::downloads;
 use crate::web::embedded_assets::{get_embedded_file, has_embedded_assets};
 use crate::web::github_update::{self, DownloadEvent, GithubProxy};
 use crate::web::proxy_cookies::MiaoCookieScope;
@@ -158,6 +159,8 @@ pub async fn run_http_server_with_webrtc(
         .route("/api/windows/{key}/preview", get(window_preview_handler))
         .route("/ui-config", get(ui_config_handler))
         .route("/ws-config", get(ws_config_handler))
+        .route("/api/downloads", get(downloads::list))
+        .route("/api/downloads/file", get(downloads::file))
         .route("/api/change-password", post(change_password_handler))
         .route("/api/version", get(get_version_handler))
         .route("/api/restart", post(restart_handler))
@@ -417,7 +420,10 @@ pub async fn run_http_server_with_webrtc(
                     // TLS handshake
                     match acceptor.accept(tcp_stream).await {
                         Ok(tls_stream) => {
-                            serve_http(TokioIo::new(tls_stream), app, peer_addr, true).await;
+                            let socket =
+                                downloads::Connection::new(tls_stream.get_ref().0, peer_addr);
+                            serve_http(TokioIo::new(tls_stream), app, peer_addr, true, socket.ok())
+                                .await;
                         }
                         Err(e) => {
                             debug!("TLS handshake error from {}: {}", peer_addr, e);
@@ -451,7 +457,8 @@ pub async fn run_http_server_with_webrtc(
                     handle_ice_connection(tcp_stream, peer_addr, sm, media_router).await
                 }
                 ConnectionType::Http | ConnectionType::Tls => {
-                    serve_http(TokioIo::new(tcp_stream), app, peer_addr, false).await;
+                    let socket = downloads::Connection::new(&tcp_stream, peer_addr);
+                    serve_http(TokioIo::new(tcp_stream), app, peer_addr, false, socket.ok()).await;
                 }
                 ConnectionType::Unknown => {
                     warn!(
@@ -465,14 +472,23 @@ pub async fn run_http_server_with_webrtc(
 }
 
 /// Serve HTTP over a generic IO stream
-async fn serve_http<I>(io: TokioIo<I>, app: Router<()>, peer_addr: SocketAddr, secure: bool)
-where
+async fn serve_http<I>(
+    io: TokioIo<I>,
+    app: Router<()>,
+    peer_addr: SocketAddr,
+    secure: bool,
+    socket: Option<downloads::Connection>,
+) where
     I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let service = hyper::service::service_fn(move |req| {
         let mut app = app.clone();
+        let socket = socket.clone();
         async move {
             let mut req = req;
+            if let Some(socket) = socket {
+                req.extensions_mut().insert(socket);
+            }
             req.extensions_mut().insert(HttpPeerAddr(peer_addr));
             req.extensions_mut().insert(TransportSecurity(secure));
             app.call(req).await
@@ -516,6 +532,8 @@ fn worker_path_allowed(path: &str) -> bool {
             | "/ui-config"
             | "/ws-config"
             | "/api/render-status"
+            | "/api/downloads"
+            | "/api/downloads/file"
             | "/api/console/display"
             | "/api/console/clipboard-policy"
             | "/internal/agent"
@@ -536,7 +554,7 @@ async fn worker_boundary(req: Request<Body>, next: middleware::Next) -> Response
         return (StatusCode::NOT_FOUND, "Not found").into_response();
     }
     if state_change_needs_same_origin(path)
-        && req.method() != Method::GET
+        && !matches!(*req.method(), Method::GET | Method::HEAD)
         && !crate::remote::gateway::same_origin(req.headers())
     {
         return (StatusCode::FORBIDDEN, "Invalid request origin").into_response();
@@ -953,6 +971,7 @@ async fn ws_config_handler(
         "web_navigation": crate::remote::worker::launch()
             .filter(|l| l.app.webkit_url().is_some()).map(|_| 1),
         "upload_ack": 1,
+        "download": downloads::enabled(&state).then_some(1),
         "uplink": uplink
     });
     Response::builder()
@@ -2989,11 +3008,17 @@ mod tests {
     fn worker_exposes_only_display_and_clipboard_policy_to_its_authenticated_owner() {
         assert!(worker_path_allowed("/api/console/display"));
         assert!(worker_path_allowed("/api/console/clipboard-policy"));
+        assert!(worker_path_allowed("/api/downloads"));
+        assert!(worker_path_allowed("/api/downloads/file"));
         assert!(is_console_management_path("/api/console/display"));
         for path in [
             "/ai",
             "/ai.html",
             "/ai.js",
+            "/api/downloads/",
+            "/api/downloads/file/other",
+            "/api/downloads%2Ffile",
+            "/api/downloads/../apps",
             "/api/agent/picture",
             "/api/console/display/",
             "/api/console/clipboard-policy/",

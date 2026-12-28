@@ -41,6 +41,19 @@ impl FileUploadSettings {
 const MAX_UPLOAD_BYTES: u64 = 512 * 1024 * 1024;
 const ACK_INTERVAL: Duration = Duration::from_millis(5);
 
+// An upload can create the entire destination directory and publish before
+// inotify has a watch on it. Remember those versions for the first scan.
+static RECENT_UPLOADS: std::sync::Mutex<VecDeque<(u64, u64, i64, i64)>> =
+    std::sync::Mutex::new(VecDeque::new());
+
+fn version(meta: &fs::Metadata) -> (u64, u64, i64, i64) {
+    (meta.dev(), meta.ino(), meta.mtime(), meta.mtime_nsec())
+}
+
+pub(crate) fn recently_uploaded(meta: &fs::Metadata) -> bool {
+    RECENT_UPLOADS.lock().unwrap().contains(&version(meta))
+}
+
 struct Upload {
     // Legacy clients don't supply an id and never wait for replies.
     id: Option<u32>,
@@ -255,7 +268,7 @@ impl FileUploadHandler {
     }
 }
 
-fn resolve_upload_dir(raw: &str) -> Option<PathBuf> {
+pub(crate) fn resolve_upload_dir(raw: &str) -> Option<PathBuf> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -367,6 +380,13 @@ impl StagedFile {
             }
         }
         let dir = self.parent.as_raw_fd();
+        {
+            let mut recent = RECENT_UPLOADS.lock().unwrap();
+            if recent.len() == 256 {
+                recent.pop_front();
+            }
+            recent.push_back(version(&file));
+        }
         if unsafe { libc::renameat(dir, self.temporary.as_ptr(), dir, self.target.as_ptr()) } != 0 {
             return Err(io::Error::last_os_error());
         }

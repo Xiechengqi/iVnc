@@ -149,6 +149,7 @@ pub struct TaskbarApps {
 /// Shared state for the application
 #[derive(Clone)]
 pub struct SharedState {
+    pub(crate) downloads: Arc<super::downloads::Watch>,
     pub media_router: Arc<crate::remote::media::MediaRouter>,
     pub app_views: Arc<crate::remote::gateway::Views>,
 
@@ -287,6 +288,7 @@ impl SharedState {
             auth: Arc::new(super::auth::AuthStore::new(&config.http)),
             terminals: Arc::default(),
             media_router: Arc::new(crate::remote::media::MediaRouter::default()),
+            downloads: Arc::default(),
             app_views: Arc::new(crate::remote::gateway::Views::default()),
             taskbar_apps: Arc::new(Mutex::new(TaskbarApps::default())),
             window_pids: Arc::new(Mutex::new(HashSet::new())),

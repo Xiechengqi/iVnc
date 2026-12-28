@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- [Download files to this computer](docs/REMOTE_APPS.md#文件下载) from a ready notification or the toolbar. The browser handles large files and HTTP range requests. Remote viewers can fetch the shared app’s Downloads by default. Set `[input].file_transfers = ["upload"]` on the source to disable downloads.
 - Toolbar hover previews: hovering an inactive application tab with a mouse shows a small live view ([docs/TOOLBAR.md](docs/TOOLBAR.md#悬停预览))
   - Desktop windows, including covered and minimized ones, use `GET /api/windows/{window_key}/preview` (single-window off-screen render, ~5 fps JPEG, 204 when unchanged)
   - Shared apps and remote apps with `preview_supported` reuse or open a muted, read-only view; other remote apps show a status card

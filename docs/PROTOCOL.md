@@ -146,6 +146,17 @@ SDP Answer 中包含 ICE-lite TCP passive candidate，指向同一端口。
 
 **兼容旧版本。** 服务端仍接收 `FILE_UPLOAD_START:<相对路径>:<字节数>`、前缀为 `0x01` 的二进制块、`FILE_UPLOAD_END:<相对路径>` 和 `FILE_UPLOAD_ERROR:<说明>`，兼容旧辅助通道上的数据块。此协议不要求窗口，也没有写入回执。接收端未声明 `upload_ack: 1` 时，新页面使用旧协议，直接在有序的 `input` 通道上发送，提示无法确认保存结果。旧服务端不接受空文件。
 
+### 4.3 文件下载
+
+来源视图的 `ws-config` 返回 `download: 1` 时显示下载按钮。主桌面使用根路径，应用视图使用 `/app-view/{token}/` 前缀，远程中继使用 B 的 `/remote/v1/apps/{id}/data/` 前缀和该应用的 Bearer 令牌。来源服务器的 `[input].file_transfers` 决定是否开放。旧来源或未启用时隐藏入口。
+
+- `GET api/downloads` 返回 `{"files":[{"id":"YS50eHQ","name":"a.txt","size":3,"modified":1760000000000}],"folders":false,"truncated":false}`。大小单位为字节，修改时间为 Unix 毫秒。按修改时间倒序，最多 200 项。`folders` 表示存在子目录，`truncated` 表示还有更早的文件。
+- 主桌面的上传目录项没有 `app` 字段。本机桌面应用的文件另带 `app`（应用 ID）和 `label`（应用名）。应用视图只提供自身 `Downloads` 顶层的文件，不接受 `app` 参数。
+- 文件就绪时通过可靠数据通道发送 `download,{"count":1,"file":{...}}`，`file` 格式同列表项。多文件用 `{"count":3,"file":null}`，点击提示打开列表。提示不重放。只有观看时才用 inotify 监视目录，按重命名事件识别上传，文件至少 700 ms 未变化才提供。忽略隐藏文件、临时后缀、空文件、无效 UTF-8 文件名、软链接、硬链接和非普通文件。
+- `GET` 或 `HEAD api/downloads/file?id=<id>`。仅主桌面下载应用文件时追加 `&app=<app>`。`id` 是单个 UTF-8 文件名的无填充 base64url 编码。服务器固定目录后独立检查文件，不接受路径。附件使用 `application/octet-stream`、`filename*`、`nosniff` 和 `no-store`，不压缩。文件不经过数据通道。
+- 返回 `Content-Length`、强 `ETag` 和 `Accept-Ranges: bytes`。支持单个 `Range: bytes=start-end`、`bytes=start-` 或 `bytes=-count`，成功为 206，非法或越界为 416 和 `Content-Range: bytes */总长度`。`If-Range` 与当前 ETag 不一致时返回 200 和完整新版本。传输中读取失败或版本变化会断开连接。
+- 每一跳按需读取，不限制文件大小或总时间。等待来源响应或下一块数据超过 30 秒会中断。TCP 未确认数据连续 60 秒没有进展时可断开，用 Range 续传。中继只转交范围请求头，校验来源的版本、长度和范围，重新生成附件响应头。列表等 JSON 文档仍有 30 秒总超时和 1 MiB 上限。
+
 ## 5. 服务端消息 (Server → Client via DataChannel)
 
 ### 5.1 光标消息 `cursor`
@@ -667,7 +678,9 @@ debug!("Session {} DC parse error: {}", session.id, e);
 | `/metrics` | GET | Prometheus 指标 |
 | `/clients` | GET | 活跃连接列表 |
 | `/ui-config` | GET | UI 配置 |
-| `/ws-config` | GET | WebSocket 端口、传输配置、媒体上行和文件上传能力 |
+| `/ws-config` | GET | WebSocket 端口、传输配置、媒体上行、文件上传和下载能力 |
+| `/api/downloads` | GET | [当前视图的最近文件](#43-文件下载) |
+| `/api/downloads/file` | GET、HEAD | 下载单个附件，支持断点续传 |
 
 浏览器使用 HttpOnly Cookie 会话；HTTP API 与内部 worker 兼容显式 Basic Auth（可配置）。认证、CSRF、登录与退出接口见 [网页登录与会话](AUTHENTICATION.md)。远程应用接口继续使用独立的应用级认证。
 
@@ -775,10 +788,10 @@ WebKitGTK 的创建和更新请求支持 `web_config`。省略时保留，传 `n
 | `POST /remote/v1/apps/{id}/authenticate` | 请求体 `{"password"}`，换取仅绑定此应用和当前策略版本的短期会话令牌；按来源地址限流 |
 | `GET /remote/v1/apps/{id}/info` | 持 Bearer 令牌读取名称、状态、`ready`/`detail`（是否需重启应用）、节点身份、协议版本与 `preview_supported` |
 | `GET /remote/v1/apps/{id}/socket` | 持 Bearer 令牌建立中继信令 WebSocket |
-| `GET /remote/v1/apps/{id}/data/{path}` | 仅转发 UI 配置和渲染状态；不代理管理 API，也不提供文件下载 |
+| `GET /remote/v1/apps/{id}/data/{path}` | 仅允许 `ui-config`、`ws-config`、`api/render-status`、`api/downloads` 和 `api/downloads/file`。附件也支持 HEAD。仅可[下载共享应用的文件](#43-文件下载) |
 | `DELETE /remote/v1/apps/{id}/session` | 持 Bearer 令牌结束该会话令牌；A 的“测试连接”用完即调用，不占用每个应用的会话名额 |
 
-响应为 `{"protocol", "node_id", "app_id", "name", "token"}`。令牌只保存在 B 的内存中，空闲 12 小时后失效；每个应用的令牌数有上限，超出时只淘汰该应用最旧的令牌。B 关闭共享或修改密码时策略版本递增，已签发的令牌立即失效，使用它们的信令和媒体同时结束；A 收到 401 后用保存的密码重新认证。协议版本不一致时 A 显示 `incompatible`。
+响应为 `{"protocol", "node_id", "app_id", "name", "token"}`。令牌只保存在 B 的内存中，空闲 12 小时后失效；每个应用的令牌数有上限，超出时只淘汰该应用最旧的令牌。B 关闭共享或修改密码时策略版本递增，已签发的令牌立即失效，使用它们的信令、媒体和文件下载同时结束；A 收到 401 后用保存的密码重新认证。协议版本不一致时 A 显示 `incompatible`。
 
 以下旧接口已删除：`/api/desktop/services`、`DELETE /api/apps/{id}/sessions/{session}`、`DELETE /api/apps/{id}/grants/{grant}`、`DELETE /remote/v1/apps/{id}/credential`，以及运行环境的 `/app/files*`。
 
@@ -805,6 +818,7 @@ iframe → 父页面（每条消息另带 `view: <iframe 的 pathname>`，父页
 
 | 消息 | 说明 |
 | --- | --- |
+| `{type: "ivnc-download", data: {count, file}}` | 当前应用的文件已就绪，父页面按该应用的视图地址生成下载链接 |
 | `{type: "ivnc-view-ready"}` | iframe 已安装消息监听；父页面随即重发当前的 `ivnc-view-active`，用户已选中过该标签时再发 `ivnc-unmute`。iframe `load` 时发出的同类消息可能早于监听而丢失 |
 | `{type: "ivnc-view-state", state: "connecting" \| "connected" \| "ended", reason?: string}` | 连接状态；`ended` 的 `reason` 来自 `ivnc_revoked` |
 | `{type: "ivnc-ime-state", active: bool}` | 输入法模式变化 |

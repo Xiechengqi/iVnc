@@ -78,6 +78,29 @@ test('desktop and embedded views share modules and keep configuration and signal
     assert.deepEqual(core, [200, 304]);
 });
 
+test('production download notices and panel use the current view’s capability and prefix', async t => {
+    const { page, origin } = await fixture(t);
+    await page.setViewportSize({ width: 390, height: 810 });
+    const file = { name: 'a.txt', id: 'YS50eHQ', size: 3, modified: Date.now() };
+    await page.route('**/app-view/token/ws-config', route => route.fulfill({ json: { download: 1 } }));
+    await page.route('**/app-view/token/api/downloads', route => route.fulfill({ json: { files: [file] } }));
+    await page.goto(origin);
+    await page.waitForFunction(() => window.offer);
+    assert.equal(await page.locator('#download-btn').count(), 0);
+    await page.goto(origin + '/app-view/token/');
+    await page.waitForFunction(() => window.offer);
+    await page.evaluate(file => window.__ivncWebRTC._onPeerDataChannelMessage({
+        data: 'download,' + JSON.stringify({ count: 1, file }),
+    }), file);
+    const url = '/app-view/token/api/downloads/file?id=YS50eHQ';
+    assert.equal(await page.locator('.download-action').getAttribute('href'), url);
+    await page.locator('#download-btn').click();
+    assert.equal(await page.locator('.download-row').getAttribute('href'), url);
+    await page.keyboard.press('Escape');
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'download-btn');
+    assert.equal(await page.locator('.download-notice,.download-panel').count(), 0);
+});
+
 test('production picker and drop use the receiving view’s upload capability and report results', async t => {
     const { page, origin } = await fixture(t);
     await page.addInitScript(() => {

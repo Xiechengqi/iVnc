@@ -40,6 +40,7 @@ import { createToolbar } from "./toolbar.js";
 import { windowPreviewSource, streamPreviewSource, staticPreviewSource } from "./hover-preview.js";
 import { createGestureNavigation } from "./gesture-navigation.mjs";
 import { createClipboard, writeLocalClipboardText } from "./clipboard.js";
+import { createDownloads } from "./file-download.js";
 import { createFileUploads } from "./file-upload.mjs";
 import { createClipboardUI } from "./clipboard-ui.js";
 import { createViewport, normalizeDisplayMode } from "./viewport.js";
@@ -2030,6 +2031,14 @@ export default function webrtc() {
 	var videoElement = null;
 	var audioElement = null;
 	let appStreams = null;
+	let downloads = null;
+
+	function cleanupDownloads() {
+		if (!downloads) return;
+		unregisterOverlayController(downloads);
+		downloads.destroy();
+		downloads = null;
+	}
 	let mediaCapture = null;
 	let cleanupCapture = () => {};
 	let syncCaptureButtons = () => {};
@@ -3445,6 +3454,16 @@ export default function webrtc() {
 			});
 			toolbarController.addTool(uploadBtn, true);
 
+			function routeDownloads() {
+				const local = window.__IVNC_DOWNLOAD__ ? getBasePath() : null;
+				downloads?.route(appStreams?.coversDesktop() ? appStreams.downloadBase() : local);
+			}
+			if (!window.__IVNC_EMBED__) {
+				cleanupDownloads();
+				downloads = registerOverlayController(createDownloads(toolbarController, formatFileSize));
+				routeDownloads();
+			}
+
 			function captureTarget() {
 				if (document.hidden || window.__IVNC_EMBED__) return null;
 				if (appStreams?.coversDesktop()) return appStreams.captureTarget();
@@ -3654,8 +3673,10 @@ export default function webrtc() {
                     onTextInputState: () => { virtualKeyboard?.refreshContext(); syncVirtualKeyboardCaret(); },
                     onScreenDoubleTap: () => { if (touchUsesVirtualKeyboard() && !virtualKeyboard?.isOpen()) ensureVirtualKeyboard()?.open(); },
 					onCaptureTarget: routeMediaCapture,
+					onDownload: data => downloads?.ready(data),
 					onFrameReady: doc => doc?.documentElement?.classList.toggle('ivnc-gesture-navigation', !!gestureController?.enabled()),
 					onChange: () => {
+						routeDownloads();
 						renderNetworkQualityBadge();
 						agentCursorControl?.sync();
                         const target = appStreams?.webNavigationTarget?.() || null;
@@ -3772,6 +3793,7 @@ export default function webrtc() {
 				agentCursorOverlay?.destroy(); agentCursorOverlay = null;
 				agentPanel?.destroy(); agentPanel = null;
 				appStreams?.destroy(); appStreams = null;
+                cleanupDownloads();
                 cleanupUploads();
                 webrtc?.destroy();
             }, { once: true });
@@ -3779,6 +3801,13 @@ export default function webrtc() {
 			// `view` lets the parent ignore messages from a view it already replaced.
 			const postToParent = (message) => {
 				if (window.__IVNC_EMBED__) window.parent.postMessage({ ...message, view: window.location.pathname }, window.location.origin);
+			};
+			if (window.__IVNC_APP_VIEW__ && !window.__IVNC_EMBED__) {
+				window.addEventListener('ivnc-view-ended', () => downloads?.route(null), { once: true });
+			}
+			webrtc.ondownloadmessage = data => {
+				if (window.__IVNC_EMBED__) postToParent({ type: 'ivnc-download', data });
+				else if (!appStreams?.coversDesktop()) downloads?.ready(data);
 			};
 			webrtc.onplaybackstatechange = ({ state }) => {
 				videoPlaybackState = state;
@@ -4159,6 +4188,7 @@ export default function webrtc() {
 			cleanupCapture();
 			stopPlaybackLanguageUpdates();
 			stopDisplayModeLanguageUpdates();
+			cleanupDownloads();
 			cleanupUploads();
 			webrtc?.destroy();
 			clearTimeout(resizeTimer); resizeTimer = null;
