@@ -111,7 +111,7 @@ pub struct ObserverUpdate {
     pub height: u32,
     pub scene: SceneState,
     pub last_change_at: Option<Instant>,
-    /// Last change outside cells already moving before pointer input, even one cell.
+    /// Last change outside cells already moving before agent input, even one cell.
     pub last_click_reaction_at: Option<Instant>,
     /// Last such change large enough for the repetition and pause limits.
     pub last_click_effect_at: Option<Instant>,
@@ -262,9 +262,9 @@ impl ChangeDetector {
         self.next_frame
     }
 
-    // Freeze the mask before the click. An animation started by the click
+    // Freeze the mask before each action. An animation started by the action
     // itself must still be able to register a response.
-    fn before_pointer_input(&mut self, at: Instant) {
+    fn before_input(&mut self, at: Instant) {
         for cell in &mut self.noise {
             cell.busy_before_input = cell.changes[0]
                 .is_some_and(|oldest| at.saturating_duration_since(oldest) <= BUSY_HISTORY);
@@ -479,7 +479,7 @@ struct FrameSnapshot {
 
 struct Control {
     slot: Option<FrameInput>,
-    pointer_input: Option<Instant>,
+    input_at: Option<Instant>,
     shutdown: bool,
     running: bool,
     taken_generation: u64,
@@ -490,7 +490,7 @@ impl Default for Control {
     fn default() -> Self {
         Self {
             slot: None,
-            pointer_input: None,
+            input_at: None,
             shutdown: true,
             running: false,
             taken_generation: 0,
@@ -660,8 +660,8 @@ impl Observer {
         self.updates.subscribe()
     }
 
-    pub(super) fn before_pointer_input(&self, at: Instant) {
-        self.control.lock().unwrap().pointer_input = Some(at);
+    pub(super) fn before_input(&self, at: Instant) {
+        self.control.lock().unwrap().input_at = Some(at);
     }
 
     pub fn push(&self, pixels: Vec<u8>, width: u32, height: u32, scene: SceneState, at: Instant) {
@@ -964,7 +964,7 @@ impl Observer {
 
     fn stop_inside_control_lock(&self, control: &mut Control) {
         control.slot = None;
-        control.pointer_input = None;
+        control.input_at = None;
         self.latest.write().unwrap().take();
         self.reference_grid.lock().unwrap().take();
         self.fetch_cache.lock().unwrap().clear();
@@ -985,7 +985,7 @@ impl Observer {
     }
 
     #[cfg(test)]
-    fn wait_processed(&self, generation: u64) {
+    pub(super) fn wait_processed(&self, generation: u64) {
         let mut control = self.control.lock().unwrap();
         while control.processed_generation < generation {
             control = self.processed_cv.wait(control).unwrap();
@@ -1023,7 +1023,7 @@ fn worker_main(weak: Weak<Observer>) {
     let first_frame = *observer.next_frame.lock().unwrap();
     let mut detector = ChangeDetector::new(first_frame);
     loop {
-        let (input, pointer_input) = {
+        let (input, input_at) = {
             let mut control = observer.control.lock().unwrap();
             loop {
                 if control.shutdown {
@@ -1033,15 +1033,15 @@ fn worker_main(weak: Weak<Observer>) {
                 if let Some(input) = control.slot.take() {
                     control.taken_generation += 1;
                     observer.frame_cv.notify_all();
-                    let pointer_input = control.pointer_input.take_if(|at| *at <= input.at);
-                    break (input, pointer_input);
+                    let input_at = control.input_at.take_if(|at| *at <= input.at);
+                    break (input, input_at);
                 }
                 control = observer.frame_cv.wait(control).unwrap();
             }
         };
         let started = Instant::now();
-        if let Some(at) = pointer_input {
-            detector.before_pointer_input(at);
+        if let Some(at) = input_at {
+            detector.before_input(at);
         }
         observer.process_input(&mut detector, input);
         if let Some(remaining) = PROCESS_INTERVAL.checked_sub(started.elapsed()) {
@@ -1533,7 +1533,7 @@ mod tests {
         push(2, 200, WHITE, 0);
         push(3, 950, BLACK, 0);
         push(4, 1800, WHITE, 0);
-        observer.before_pointer_input(at(2000));
+        observer.before_input(at(2000));
         let banner = push(5, 2200, BLACK, 0);
         assert_eq!(banner.last_change_at, Some(at(2200)));
         assert!(banner.last_change_share > 0.3);
@@ -1549,7 +1549,7 @@ mod tests {
         assert_eq!(banner.last_click_reaction_at, Some(at(2400)));
         assert_eq!(banner.last_click_effect_at, Some(at(2400)));
 
-        observer.before_pointer_input(at(5600));
+        observer.before_input(at(5600));
         assert_eq!(push(9, 5700, BLACK, 5).last_click_effect_at, Some(at(5700)));
     }
 
@@ -1562,7 +1562,7 @@ mod tests {
         let mut on = off.clone();
         fill_rect(&mut on, 960, 100, 100, 1, 8, BLACK);
         analyze(&mut detector, &off, 960, 600, start, None);
-        detector.before_pointer_input(at(100));
+        detector.before_input(at(100));
         // A 700 ms blink skips a window in the ordinary noise filter.
         for (ms, pixels) in [(700, &on), (1400, &off), (2100, &on)] {
             let change = analyze(&mut detector, pixels, 960, 600, at(ms), None);
@@ -1570,7 +1570,7 @@ mod tests {
             assert_eq!(detector.last_click_reaction_at, Some(at(ms)));
             assert_eq!(detector.last_click_effect_at, Some(start));
         }
-        detector.before_pointer_input(at(2400));
+        detector.before_input(at(2400));
         analyze(&mut detector, &off, 960, 600, at(2800), None);
         assert_eq!(detector.last_change_at, Some(at(2800)));
         assert_eq!(detector.last_click_reaction_at, Some(at(2100)));
@@ -1585,13 +1585,13 @@ mod tests {
             let at = start + Duration::from_millis(i * 100);
             if i == 3 {
                 // Only two prior changes, even though the next few frames keep moving.
-                detector.before_pointer_input(at);
+                detector.before_input(at);
             }
             let pixels = solid_frame(96, 60, if i % 2 == 0 { BLACK } else { WHITE });
             analyze(&mut detector, &pixels, 96, 60, at, None);
             assert_eq!(detector.last_click_effect_at, Some(at));
         }
-        detector.before_pointer_input(start + Duration::from_millis(600));
+        detector.before_input(start + Duration::from_millis(600));
         let resized = start + Duration::from_millis(700);
         analyze(
             &mut detector,
