@@ -52,7 +52,8 @@ export function createDownloads(toolbar, formatSize) {
         button.setAttribute('aria-label', title());
     };
     label();
-    toolbar.addTool(button, true, () => !!base);
+    // On a narrow window the tabs need the room: the button is under More tools.
+    toolbar.addTool(button, false, () => !!base);
     button.onclick = () => panel ? close(true) : open();
 
     function link(file) {
@@ -170,7 +171,8 @@ export function createDownloads(toolbar, formatSize) {
         panel = list = listing = null;
         button.setAttribute('aria-expanded', 'false');
         button.classList.remove('active');
-        if (restore) (button.getClientRects().length ? button : document.querySelector('.toolbar-assist'))?.focus({ preventScroll: true });
+        if (restore) [button, ...document.querySelectorAll('.toolbar-more, .toolbar-assist')]
+            .find(node => node.getClientRects().length)?.focus({ preventScroll: true });
     }
     function open() {
         if (!base || panel) return;

@@ -94,10 +94,13 @@ test('production download notices and panel use the current view’s capability 
     }), file);
     const url = '/app-view/token/api/downloads/file?id=YS50eHQ';
     assert.equal(await page.locator('.download-action').getAttribute('href'), url);
+    // The narrow toolbar keeps its room for the application tabs.
+    assert.equal(await page.locator('.toolbar-more-menu #download-btn').count(), 1);
+    await page.locator('.toolbar-more').click();
     await page.locator('#download-btn').click();
     assert.equal(await page.locator('.download-row').getAttribute('href'), url);
     await page.keyboard.press('Escape');
-    assert.equal(await page.evaluate(() => document.activeElement.id), 'download-btn');
+    assert.equal(await page.evaluate(() => document.activeElement.className), 'toolbar-more');
     assert.equal(await page.locator('.download-notice,.download-panel').count(), 0);
 });
 

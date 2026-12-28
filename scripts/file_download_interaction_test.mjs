@@ -88,9 +88,10 @@ const cases = [
         await page.getByText(/这里会显示上传目录/).waitFor();
         await page.evaluate(() => fixture.setLang('en'));
         await page.keyboard.press('Escape');
-        assert.equal(await page.evaluate(() => document.activeElement.id),'download-btn');
+        assert.equal(await page.evaluate(() => document.activeElement.className),'toolbar-more');
         assert.equal(await button.getAttribute('title'),'Downloads');
         await page.keyboard.press('Enter');
+        await button.click();
         await page.getByText(/Files from the upload folder/).waitFor();
         await page.route('**/api/downloads', route => route.fulfill({json:{files:[file],folders:true,truncated:true}}));
         await ready(page);
