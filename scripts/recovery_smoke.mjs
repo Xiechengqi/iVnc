@@ -1,4 +1,5 @@
 // Test host only. IVNC_BIN=target/release/ivnc node scripts/recovery_smoke.mjs
+// OUTAGE_SECS=75 also counts how often the page asks after the first minute.
 // A small TCP relay between browser and server swallows everything for a while, as a dead network does.
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
@@ -8,6 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { startFixture, cleanupFixture, chrome, chromium, wait, api, manager, desktop, remote, password,
     channels, keys, keyups, firstColors, secondColors } from './app_view_fixture.mjs';
 
+const outage = +(process.env.OUTAGE_SECS || 20);
 let lost = false;
 const pairs = new Set(), waiting = [];
 const relay = target => createServer(socket => {
@@ -82,7 +84,7 @@ try {
     await page.keyboard.press('a');
     await wait('typing works', () => keyups.some(([id, key]) => id === '2' && key === 'a'));
 
-    // 1. Twenty seconds without a network: three applications and an open panel.
+    // 1. No network for a while: three applications and an open panel.
     documents = 0; keys.length = keyups.length = checks.length = sockets.length = 0;
     cut();
     const gone = Date.now();
@@ -90,9 +92,11 @@ try {
     const shown = Date.now() - gone;
     const badge = await page.locator('.taskbar-network, [class*="network-quality"]').first().textContent();
     assert(/Offline|离线/.test(badge), badge);
-    while (Date.now() - gone < 20000) { await page.keyboard.press('b'); await delay(400); }
+    while (Date.now() - gone < outage * 1000) { await page.keyboard.press('b'); await delay(400); }
     ['0', '1', '2'].forEach((id, n) => channels.get(id).write(`data: ${secondColors[n]}\n\n`));
     const attempts = checks.length + sockets.length;
+    const late = [...checks, ...sockets.map(s => s[0])].filter(at => at - gone > 64000).length;
+    assert(late <= Math.max(0, outage - 64) / 5 * 2 + 2, `${late} attempts after the first minute`);
     const last = Date.now() - 200;
     restore();
     const back = Date.now();
@@ -111,7 +115,7 @@ try {
     assert(await page.evaluate(() => window.__kept) && (await frames()).every(f => f.kept), 'page or view was reloaded');
     const again = sockets.filter(([at, p]) => at > last && p.endsWith('/webrtc')).length;
     assert(again <= 6, 'connections after the return: ' + JSON.stringify(sockets));
-    console.log(`PASS 20 s without network: shown after ${shown} ms, ${attempts} attempts, 3 views back after ${recovered} ms, nothing typed late, no reload`);
+    console.log(`PASS ${outage} s without network: shown after ${shown} ms, ${attempts} attempts (${late} after 64 s), 3 views back after ${recovered} ms, nothing typed late, no reload`);
 
     // 2. Access is withdrawn meanwhile.
     await tab(ids[2]).click();
