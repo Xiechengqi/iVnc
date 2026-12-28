@@ -39,6 +39,7 @@ import { createToolbar } from "./toolbar.js";
 import { windowPreviewSource, streamPreviewSource, staticPreviewSource } from "./hover-preview.js";
 import { createGestureNavigation } from "./gesture-navigation.mjs";
 import { createClipboard, writeLocalClipboardText } from "./clipboard.js";
+import { createFileUploads } from "./file-upload.mjs";
 import { createClipboardUI } from "./clipboard-ui.js";
 import { createViewport, normalizeDisplayMode } from "./viewport.js";
 import { createVirtualKeyboard } from "./virtual-keyboard/virtual-keyboard.js";
@@ -151,9 +152,19 @@ const MAIN_I18N = {
 		// upload toast
 		uploadFileTitle: '上传文件',
 		uploadSuccess: '✓ 上传成功',
-		uploadSavedTo: path => `文件已保存到: ${path}`,
+		uploadSaved: '文件已保存到服务器的上传目录。',
+		uploadUnconfirmed: '文件已发送，旧版服务器无法确认是否保存。',
+		uploadReason: reason => ({
+			disabled: '服务器已禁用文件上传。', too_large: '文件大小不能超过 512 MiB。',
+			invalid_name: '文件名或路径无效，请重命名后重试。', invalid_request: '上传请求无效，请刷新页面后重试。',
+			create_failed: '无法创建文件，请检查服务器上传目录及其写入权限。',
+			write_failed: '服务器写入文件失败，请检查可用磁盘空间。', size_mismatch: '收到的文件大小与声明不符。',
+			aborted: '上传已取消。', replaced: '另一个上传已替换此文件的上传。',
+			stalled: '已 30 秒没有上传进展，请检查连接。', disconnected: '连接已断开，请重新连接后上传。',
+			read_failed: '无法读取本地文件或文件夹。', send_failed: '无法发送文件，请重试。',
+			legacy_empty: '旧版服务器无法接收空文件。',
+		})[reason] || '上传失败，请重试。',
 		uploadFailed: '✗ 上传失败',
-		unknownError: '未知错误',
 	},
 	en: {
 		videoConnecting: 'Connecting video…',
@@ -248,9 +259,22 @@ const MAIN_I18N = {
 		durationM: m => `${m}m`,
 		uploadFileTitle: 'Upload File',
 		uploadSuccess: '✓ Upload succeeded',
-		uploadSavedTo: path => `Saved to: ${path}`,
+		uploadSaved: 'Saved in the server’s upload folder.',
+		uploadUnconfirmed: 'File sent. This older server cannot confirm it was saved.',
+		uploadReason: reason => ({
+			disabled: 'The server has disabled uploads.', too_large: 'The file exceeds the 512 MiB limit.',
+			invalid_name: 'Invalid file name or path. Rename the file and try again.',
+			invalid_request: 'Invalid upload request. Reload the page and try again.',
+			create_failed: 'Cannot create the file. Check the server’s upload folder and write permissions.',
+			write_failed: 'The server could not write the file. Check available disk space.',
+			size_mismatch: 'The number of bytes received differs from the file size.',
+			aborted: 'Upload cancelled.', replaced: 'Another upload replaced this one.',
+			stalled: 'No upload progress for 30 seconds. Check your connection.',
+			disconnected: 'Connection lost. Reconnect and upload again.',
+			read_failed: 'Cannot read the local file or folder.', send_failed: 'Could not send the file. Try again.',
+			legacy_empty: 'This older server cannot receive empty files.',
+		})[reason] || 'Upload failed. Try again.',
 		uploadFailed: '✗ Upload failed',
-		unknownError: 'Unknown error',
 	},
 };
 
@@ -2151,7 +2175,6 @@ export default function webrtc() {
 	let networkQualitySamples = [];
 	let networkQualityStartedAt = 0;
 
-	const UPLOAD_CHUNK_SIZE = 64 * 1024  - 1; // 64KiB, excluding a byte for prefix
 
 	// Set storage key based on URL; app views share one key instead of one per view token.
 	const urlForKey = window.__IVNC_APP_VIEW__ ? `${window.location.origin}/app-view/` : window.location.href.split('#')[0];
@@ -2812,296 +2835,95 @@ export default function webrtc() {
 		if (files.length === 0 || embeddedPreview || appStreams?.isPreviewing()) return;
 		// Files picked while a stream tab is active go to that application.
 		if (appStreams && appStreams.upload(files)) return;
-		await uploadFiles(files);
+		await uploads.upload(files);
 	}
 
-	async function uploadFiles(files) {
-		// For every user action 'upload' an auxiliary data is dynamically created.
-		// Currently only one aux channel is allowed to operate at a given time, since the backend
-		// doesn't support simultaneous reception of multiple files, yet.
-		if (!webrtc.createAuxDataChannel()) {
-			console.warn("Simultaneous uploading of files with distinct upload operations is not supported yet");
-			const errorMsg = "Please let the ongoing upload complete";
-			window.postMessage({
-				type: 'fileUpload',
-				payload: {
-				status: 'warning',
-				fileName: '_N/A_',
-				message: errorMsg
-				}
-			}, window.location.origin);
+	const uploads = createFileUploads({
+		channel: () => webrtc?._send_channel,
+		acknowledged: window.__IVNC_UPLOAD_ACK__,
+		notify(payload) {
+			if (payload.reason) payload.message = tt('uploadReason', payload.reason);
+			showUploadStatus(payload);
+			window.postMessage({ type: 'fileUpload', payload }, window.location.origin);
+		},
+	});
+
+	function cleanupUploads() {
+		uploads.disconnect();
+		clearTimeout(uploadToastTimer);
+		currentUploadToast?.remove();
+	}
+
+	// Keep a failed file visible when the next file starts immediately.
+	let currentUploadToast, uploadToastTimer, lastUploadError;
+	function showUploadStatus({ status, fileName, fileSize, progress, message }) {
+		if (status === 'progress') {
+			const bar = currentUploadToast?.querySelector('.upload-toast-progress-bar');
+			if (bar) {
+				bar.style.width = progress + '%';
+				currentUploadToast.querySelector('.upload-toast-percent').textContent = progress + '%';
+			}
 			return;
 		}
-		console.log(`File input changed, processing ${files.length} files sequentially.`);
-		try {
-			await webrtc.waitForAuxChannelOpen();
-			for (let i = 0; i < files.length; i++) {
-				const file = files[i];
-				const pathToSend = file.name;
-				console.log(`Uploading file ${i + 1}/${files.length}: ${pathToSend}`);
-				await uploadFileObject(file, pathToSend);
-			}
-			console.log("Finished processing all files from input.");
-		} catch (error) {
-			const errorMsg = `An error occurred during the file input upload process: ${error.message || error}`;
-			console.error(errorMsg);
-			window.postMessage({
-				type: 'fileUpload',
-				payload: {
-				status: 'error',
-				fileName: 'N/A',
-				message: errorMsg
-				}
-			}, window.location.origin);
-		} finally {
-			webrtc.closeAuxDataChannel();
-		}
-	}
-
-	// Upload progress toast management
-	let currentUploadToast = null;
-	const UPLOAD_DIR = '~/Desktop'; // From config.toml
-
-	function showUploadToast(fileName, fileSize) {
-		// Remove existing toast if any
-		if (currentUploadToast) {
-			currentUploadToast.remove();
-		}
-
+		clearTimeout(uploadToastTimer);
+		currentUploadToast?.remove();
 		const toast = document.createElement('div');
+		currentUploadToast = toast;
 		toast.className = 'upload-toast';
 		toast.innerHTML = `
 			<div class="upload-toast-header">
-				<div class="upload-toast-title">${tt('uploadFileTitle')}</div>
-				<button class="upload-toast-close" onclick="this.parentElement.parentElement.remove()">×</button>
+				<div class="upload-toast-title"></div>
+				<button class="upload-toast-close">×</button>
 			</div>
-			<div class="upload-toast-filename">${fileName}</div>
-			<div class="upload-toast-progress">
-				<div class="upload-toast-progress-bar" style="width: 0%"></div>
-			</div>
-			<div class="upload-toast-info">
-				<span class="upload-toast-percent">0%</span>
-				<span class="upload-toast-size">${formatFileSize(fileSize)}</span>
-			</div>
+			<div class="upload-toast-filename"></div>
 		`;
-		document.body.appendChild(toast);
-		currentUploadToast = toast;
-		return toast;
-	}
-
-	function updateUploadProgress(toast, progress, fileName) {
-		if (!toast) return;
-		const progressBar = toast.querySelector('.upload-toast-progress-bar');
-		const percentText = toast.querySelector('.upload-toast-percent');
-		if (progressBar) progressBar.style.width = progress + '%';
-		if (percentText) percentText.textContent = progress + '%';
-	}
-
-	function showUploadSuccess(toast, fileName) {
-		if (!toast) return;
-		toast.className = 'upload-toast success';
-		const uploadPath = UPLOAD_DIR + '/' + fileName;
-		toast.innerHTML = `
-			<div class="upload-toast-header">
-				<div class="upload-toast-title">${tt('uploadSuccess')}</div>
-				<button class="upload-toast-close" onclick="this.parentElement.parentElement.remove()">×</button>
-			</div>
-			<div class="upload-toast-filename">${fileName}</div>
-			<div class="upload-toast-path">${tt('uploadSavedTo', uploadPath)}</div>
-		`;
-		// Auto-remove after 5 seconds
-		setTimeout(() => {
-			if (toast && toast.parentElement) {
-				toast.remove();
-				if (currentUploadToast === toast) {
-					currentUploadToast = null;
-				}
-			}
-		}, 5000);
-	}
-
-	function showUploadError(toast, fileName, errorMessage) {
-		if (!toast) {
-			toast = document.createElement('div');
-			toast.className = 'upload-toast error';
-			document.body.appendChild(toast);
-		} else {
-			toast.className = 'upload-toast error';
+		toast.querySelector('.upload-toast-close').onclick = () => {
+			toast.remove();
+			lastUploadError = null;
+		};
+		const title = toast.querySelector('.upload-toast-title');
+		title.textContent = tt('uploadFileTitle');
+		toast.querySelector('.upload-toast-filename').textContent = fileName;
+		if (status === 'start') {
+			toast.insertAdjacentHTML('beforeend', `
+				<div class="upload-toast-progress">
+					<div class="upload-toast-progress-bar" style="width: 0%"></div>
+				</div>
+				<div class="upload-toast-info">
+					<span class="upload-toast-percent">${window.__IVNC_UPLOAD_ACK__ ? '0%' : '…'}</span>
+					<span class="upload-toast-size">${formatFileSize(fileSize)}</span>
+				</div>
+			`);
+		} else if (status === 'end') {
+			toast.classList.add('success');
+			title.textContent = tt('uploadSuccess');
+			const saved = document.createElement('div');
+			saved.className = 'upload-toast-path';
+			saved.textContent = tt('uploadSaved');
+			toast.appendChild(saved);
+		} else if (status === 'error') {
+			toast.classList.add('error');
+			title.textContent = tt('uploadFailed');
+			lastUploadError = { text: fileName + ' – ' + message, until: Date.now() + 8000 };
+		} else if (status === 'unconfirmed') {
+			title.textContent = tt('uploadUnconfirmed');
 		}
-		toast.innerHTML = `
-			<div class="upload-toast-header">
-				<div class="upload-toast-title">${tt('uploadFailed')}</div>
-				<button class="upload-toast-close" onclick="this.parentElement.parentElement.remove()">×</button>
-			</div>
-			<div class="upload-toast-filename">${fileName}</div>
-			<div class="upload-toast-error">${errorMessage}</div>
-		`;
-		// Auto-remove after 8 seconds
-		setTimeout(() => {
-			if (toast && toast.parentElement) {
-				toast.remove();
-				if (currentUploadToast === toast) {
-					currentUploadToast = null;
-				}
-			}
-		}, 8000);
+		if (lastUploadError?.until > Date.now()) {
+			const error = document.createElement('div');
+			error.className = 'upload-toast-error';
+			error.textContent = status === 'error' ? message : lastUploadError.text;
+			toast.appendChild(error);
+		}
+		document.body.appendChild(toast);
+		if (status !== 'start') uploadToastTimer = setTimeout(() => toast.remove(), status === 'error' ? 8000 : 5000);
 	}
 
 	function formatFileSize(bytes) {
 		if (bytes === 0) return '0 B';
 		const k = 1024;
 		const sizes = ['B', 'KB', 'MB', 'GB'];
-		const i = Math.floor(Math.log(bytes) / Math.log(k));
+		const i = Math.min(sizes.length - 1, Math.floor(Math.log(bytes) / Math.log(k)));
 		return Math.round(bytes / Math.pow(k, i) * 100) / 100 + ' ' + sizes[i];
-	}
-
-	// Listen for upload events
-	window.addEventListener('message', (event) => {
-		if (event.origin !== window.location.origin) return;
-		if (event.data.type !== 'fileUpload') return;
-
-		const { status, fileName, progress, fileSize, message } = event.data.payload;
-
-		if (status === 'start') {
-			showUploadToast(fileName, fileSize);
-		} else if (status === 'progress') {
-			updateUploadProgress(currentUploadToast, progress, fileName);
-		} else if (status === 'end') {
-			showUploadSuccess(currentUploadToast, fileName);
-		} else if (status === 'error') {
-			showUploadError(currentUploadToast, fileName, message || tt('unknownError'));
-		}
-	});
-
-	function uploadFileObject(file, pathToSend) {
-		return new Promise((resolve, reject) => {
-			// Start a heartbeat to prevent connection timeout during upload
-			const heartbeatInterval = setInterval(() => {
-				try {
-					if (webrtc && webrtc._send_channel && webrtc._send_channel.readyState === 'open') {
-						// Send a lightweight heartbeat message
-						webrtc.sendDataChannelMessage('pong');
-					}
-				} catch (err) {
-					console.warn('Heartbeat failed:', err);
-				}
-			}, 5000); // Send heartbeat every 5 seconds
-
-			const cleanup = () => {
-				clearInterval(heartbeatInterval);
-			};
-
-			window.postMessage({
-				type: 'fileUpload',
-				payload: {
-				status: 'start',
-				fileName: pathToSend,
-				fileSize: file.size
-				}
-			}, window.location.origin);
-			webrtc.sendDataChannelMessage(`FILE_UPLOAD_START:${pathToSend}:${file.size}`)
-
-			let offset = 0;
-			const reader = new FileReader();
-			reader.onload = async function(e) {
-				if (e.target.error) {
-					const readErrorMsg = `File read error for ${pathToSend}: ${e.target.error}`;
-					window.postMessage({ type: 'fileUpload', payload: { status: 'error', fileName: pathToSend, message: readErrorMsg }}, window.location.origin);
-					webrtc.sendDataChannelMessage(`FILE_UPLOAD_ERROR:${pathToSend}:File read error`)
-					reject(e.target.error);
-					return;
-				}
-				try {
-					const prefixedView = new Uint8Array(1 + e.target.result.byteLength);
-					prefixedView[0] = 0x01; // Data prefix for file chunk
-					prefixedView.set(new Uint8Array(e.target.result), 1);
-
-					// Check if auxiliary channel is still open before sending
-					if (!webrtc._aux_channel || webrtc._aux_channel.readyState !== 'open') {
-						throw new Error('Auxiliary data channel closed during upload');
-					}
-
-				// Send data and check if it succeeded
-				const sendSuccess = webrtc.sendAuxChannelData(prefixedView.buffer);
-				if (!sendSuccess) {
-					// If send failed (buffer full), retry after a delay
-					console.warn(`[Upload] Send failed for ${pathToSend}, retrying chunk at offset ${offset}...`);
-					setTimeout(() => reader.readAsArrayBuffer(slice), 100);
-					return;
-				}
-
-				offset += e.target.result.byteLength;
-					const progress = file.size > 0 ? Math.round((offset / file.size) * 100) : 100;
-					window.postMessage({
-						type: 'fileUpload',
-						payload: {
-						status: 'progress',
-						fileName: pathToSend,
-						progress: progress,
-						fileSize: file.size
-							}
-					}, window.location.origin);
-					if (offset < file.size) {
-						if(webrtc.isAuxBufferNearThreshold()) {
-							setTimeout(() => readChunk(offset), 50);
-						} else {
-							readChunk(offset)
-						}
-					} else {
-						// Data channels work asynchronously due to their underlying implementation,
-						// so we need to wait for its buffer to drain before sending the end message.
-						try {
-						console.log(`[Upload] All chunks sent for ${pathToSend}, waiting for buffer to drain...`);
-					console.log(`[Upload] Current buffer amount: ${webrtc._aux_channel ? webrtc._aux_channel.bufferedAmount : 'N/A'} bytes`);
-							await webrtc.awaitForAuxBufferToDrain(30000);
-						console.log(`[Upload] Buffer drained for ${pathToSend}, sending end message...`);
-							// Check if connection is still alive before sending end message
-							if (!webrtc || !webrtc._send_channel || webrtc._send_channel.readyState !== 'open') {
-								throw new Error('Connection lost during upload');
-							}
-							webrtc.sendDataChannelMessage(`FILE_UPLOAD_END:${pathToSend}`);
-						console.log(`[Upload] End message sent for ${pathToSend}, posting success...`);
-							window.postMessage({
-							type: 'fileUpload',
-							payload: {
-								status: 'end',
-								fileName: pathToSend,
-								fileSize: file.size
-							}
-							}, window.location.origin);
-						console.log(`[Upload] Upload completed successfully for ${pathToSend}`);
-				cleanup();
-							resolve();
-						} catch (endError) {
-						console.error(`[Upload] Error completing upload for ${pathToSend}:`, endError);
-							const endErrorMsg = `Failed to complete upload of ${pathToSend}: ${endError.message || endError}`;
-							window.postMessage({ type: 'fileUpload', payload: { status: 'error', fileName: pathToSend, message: endErrorMsg }}, window.location.origin);
-				cleanup();
-							reject(endError);
-						}
-						}
-				} catch (error) {
-					const sendErrorMsg = `error during upload of ${pathToSend}: ${error.message || error}`;
-					window.postMessage({ type: 'fileUpload', payload: { status: 'error', fileName: pathToSend, message: sendErrorMsg }}, window.location.origin);
-					webrtc.sendDataChannelMessage(`FILE_UPLOAD_ERROR:${pathToSend}:send error`);
-			cleanup();
-					reject(error);
-				}
-			};
-			reader.onerror = function(e) {
-				const generalReadError = `General file reader error for ${pathToSend}: ${e.target.error}`;
-				window.postMessage({ type: 'fileUpload', payload: { status: 'error', fileName: pathToSend, message: generalReadError }}, window.location.origin);
-				webrtc.sendDataChannelMessage(`FILE_UPLOAD_ERROR:${pathToSend}:General file reader error`)
-		cleanup();
-				reject(e.target.error);
-			};
-
-			function readChunk(startOffset) {
-				const slice = file.slice(startOffset, Math.min(startOffset + UPLOAD_CHUNK_SIZE, file.size));
-				reader.readAsArrayBuffer(slice);
-			}
-			readChunk(0);
-		});
 	}
 
 	function handleDragOver(ev) {
@@ -3109,100 +2931,18 @@ export default function webrtc() {
 		ev.dataTransfer.dropEffect = 'copy';
 	}
 
-	async function handleDrop(ev) {
+	function handleDrop(ev) {
 		ev.preventDefault();
 		ev.stopPropagation();
-		if (window.__ivncViewActive === false || appStreams?.coversDesktop()) return;
-		const entriesToProcess = [];
-		if (!webrtc.createAuxDataChannel()) {
-			console.warn("Simultaneous uploading of files with distinct upload operations is not supported yet");
-			const errorMsg = "Please let the ongoing upload complete";
-			window.postMessage({
-				type: 'fileUpload',
-				payload: {
-				status: 'warning',
-				fileName: '_N/A_',
-				message: errorMsg
-				}
-			}, window.location.origin);
-			return;
+		if (window.__ivncViewActive === false || appStreams?.coversDesktop() || embeddedPreview) return;
+		// Capture every item before the browser clears the drag data store.
+		const entries = [];
+		for (const item of Array.from(ev.dataTransfer.items || [])) {
+			if (item.kind !== 'file') continue;
+			const entry = item.webkitGetAsEntry?.() || item.getAsEntry?.() || item.getAsFile?.();
+			if (entry) entries.push(entry);
 		}
-		if (ev.dataTransfer.items) {
-			for (let i = 0; i < ev.dataTransfer.items.length; i++) {
-				const item = ev.dataTransfer.items[i];
-			  // Only care about file-kind items
-				if (item.kind !== 'file') continue;
-				let entry = null;
-				if (typeof item.webkitGetAsEntry === 'function') entry = item.webkitGetAsEntry();
-				else if (typeof item.getAsEntry === 'function') entry = item.getAsEntry();
-				if (entry) entriesToProcess.push(entry);
-			}
-		} else if (ev.dataTransfer.files.length > 0) {
-			for (let i = 0; i < ev.dataTransfer.files.length; i++) {
-				await uploadFileObject(ev.dataTransfer.files[i], ev.dataTransfer.files[i].name);
-			}
-			webrtc.closeAuxDataChannel();
-			return;
-		}
-
-		// Process the nested entries
-		try {
-			for (const entry of entriesToProcess) await handleDroppedEntry(entry);
-		} catch (error) {
-			const errorMsg = `Error during sequential upload: ${error.message || error}`;
-			window.postMessage({
-				type: 'fileUpload',
-				payload: {
-				status: 'error',
-				fileName: 'N/A',
-				message: errorMsg
-				}
-			}, window.location.origin);
-			webrtc.sendDataChannelMessage(`FILE_UPLOAD_ERROR:GENERAL:Processing failed`)
-		}
-		webrtc.closeAuxDataChannel();
-	}
-
-	function getFileFromEntry(fileEntry) {
-		return new Promise((resolve, reject) => fileEntry.file(resolve, reject));
-	}
-
-	async function handleDroppedEntry(entry, basePathFallback = "") { // basePathFallback is for non-fullPath scenarios
-		let pathToSend;
-		if (entry.fullPath && typeof entry.fullPath === 'string' && entry.fullPath !== entry.name && (entry.fullPath.includes('/') || entry.fullPath.includes('\\'))) {
-			pathToSend = entry.fullPath;
-			if (pathToSend.startsWith('/')) {
-				pathToSend = pathToSend.substring(1);
-			}
-			console.log(`Using entry.fullPath: "${pathToSend}" for entry.name: "${entry.name}"`);
-		} else {
-			pathToSend = basePathFallback ? `${basePathFallback}/${entry.name}` : entry.name;
-			console.log(`Constructed path: "${pathToSend}" for entry.name: "${entry.name}" (basePathFallback: "${basePathFallback}")`);
-		}
-
-		if (entry.isFile) {
-			try {
-				const file = await getFileFromEntry(entry);
-				await uploadFileObject(file, pathToSend);
-			} catch (err) {
-				console.error(`Error processing file ${pathToSend}: ${err}`);
-				window.postMessage({
-				type: 'fileUpload',
-				payload: { status: 'error', fileName: pathToSend, message: `Error processing file: ${err.message || err}` }
-				}, window.location.origin);
-				webrtc.sendDataChannelMessage(`FILE_UPLOAD_ERROR:${pathToSend}:Client-side file processing error`)
-			}
-		} else if (entry.isDirectory) {
-			console.log(`Processing directory: ${pathToSend}`);
-			const dirReader = entry.createReader();
-			let entries;
-			do {
-				entries = await new Promise((resolve, reject) => dirReader.readEntries(resolve, reject));
-				for (const subEntry of entries) {
-					await handleDroppedEntry(subEntry, pathToSend);
-				}
-			} while (entries.length > 0);
-		}
+		uploads.upload(entries.length ? entries : Array.from(ev.dataTransfer.files));
 	}
 
 	// TODO: How do we want to render rudimentary metrics?
@@ -4107,6 +3847,7 @@ export default function webrtc() {
 			var protocol = (location.protocol == "http:" ? "ws://" : "wss://");
 			var signaling = new WebRTCDemoSignaling(new URL(protocol + window.location.host + pathname + (window.__IVNC_APP_VIEW__ ? "webrtc" : appName + "/signaling/")));
 			webrtc = new WebRTCDemo(signaling, videoElement, 1);
+			webrtc.onuploadmessage = uploads.message;
 			if (embeddedPreview) {
 				webrtc.playback.setActive(false);
 				webrtc.setAudioMuted(true);
@@ -4126,6 +3867,7 @@ export default function webrtc() {
 				agentCursorOverlay?.destroy(); agentCursorOverlay = null;
 				agentPanel?.destroy(); agentPanel = null;
 				appStreams?.destroy(); appStreams = null;
+                cleanupUploads();
                 webrtc?.destroy();
             }, { once: true });
 			// Embedded stream tab: the parent page drives activation, audio, upload and IME.
@@ -4168,7 +3910,7 @@ export default function webrtc() {
 					} else if (message.type === 'ivnc-unmute') {
 						webrtc.unmuteAudio();
 					} else if (message.type === 'ivnc-upload' && Array.isArray(message.files)) {
-						if (open && !embeddedPreview) uploadFiles(message.files);
+						if (open && !embeddedPreview) uploads.upload(message.files);
 					} else if (message.type === 'ivnc-virtual-keyboard-state' && typeof message.active === 'boolean') {
                         input?.setVirtualKeyboardActive(message.active);
                         viewportController?.caret(input?.textInput.remote?.cursor, input?.displayState?.desktop, touchCaretActive());
@@ -4280,6 +4022,7 @@ export default function webrtc() {
 			webrtc.onconnectionstatechange = (state) => {
 				videoConnected = state;
 				if (['failed', 'disconnected', 'closed'].includes(state)) {
+					uploads.disconnect();
 					gestureController?.reset();
 					toolbarController?.resetNavigation();
 				}
@@ -4358,6 +4101,7 @@ export default function webrtc() {
 			}
 
 			webrtc.ondatachannelclose = () => {
+				uploads.disconnect();
 				webrtc.networkReport = null;
 				routeMediaCapture();
 				postToParent({ type: 'ivnc-view-ready' });
@@ -4510,6 +4254,7 @@ export default function webrtc() {
 			cleanupCapture();
 			stopPlaybackLanguageUpdates();
 			stopDisplayModeLanguageUpdates();
+			cleanupUploads();
 			webrtc?.destroy();
 			clearTimeout(resizeTimer); resizeTimer = null;
 			viewportController?.destroy(); viewportController = null;

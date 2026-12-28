@@ -766,7 +766,7 @@ pub async fn drive_session(
     local_addr: SocketAddr,
     shared_state: Arc<SharedState>,
     input_tx: mpsc::UnboundedSender<InputEventData>,
-    upload_handler: Arc<Mutex<FileUploadHandler>>,
+    upload_handler: FileUploadHandler,
     clipboard: Arc<Mutex<ClipboardReceiver>>,
     runtime_settings: Arc<RuntimeSettings>,
     initial_buffer: Vec<u8>,
@@ -820,11 +820,11 @@ pub async fn drive_session(
     ));
     let (uplink_tx, mut uplink_rx) = mpsc::channel(32);
     let (video_tx, mut rtp_rx) = mpsc::channel(2);
-    let ctx = EventContext {
+    let mut ctx = EventContext {
         video_tx: &video_tx,
         uplink_tx: &uplink_tx,
         input_tx: &input_tx,
-        upload_handler: &upload_handler,
+        upload_handler,
         clipboard: &clipboard,
         runtime_settings: &runtime_settings,
         shared_state: &shared_state,
@@ -855,7 +855,7 @@ pub async fn drive_session(
     let mut ping_interval = tokio::time::interval(Duration::from_secs(15));
     let pong_timeout = Duration::from_secs(45);
 
-    let mut next_timeout = match drain_outputs(&mut session, &ctx) {
+    let mut next_timeout = match drain_outputs(&mut session, &mut ctx) {
         Ok(t) => t,
         Err(e) => {
             error!("Session {} initial drain failed: {}", session_id, e);
@@ -910,6 +910,13 @@ pub async fn drive_session(
         let mut fatal = false;
         let mut frame_end = false;
         let mut recovery = false;
+        let mut wake_at = next_timeout;
+        if pending_reply.is_none() {
+            pending_reply = ctx.upload_handler.next_reply(now);
+            if let Some(at) = ctx.upload_handler.progress_at() {
+                wake_at = wake_at.min(at);
+            }
+        }
         let can_send_text = (pending_text.is_some() || pending_reply.is_some())
             && session.output.len() < 64 * 1024
             && session.datachannel_writable();
@@ -972,7 +979,7 @@ pub async fn drive_session(
                                     // A TCP read can contain dozens of DTLS records. Drain
                                     // each one before feeding the next; otherwise str0m's
                                     // bounded DTLS receive queue overflows on clipboard bursts.
-                                    if let Err(e) = drain_outputs(&mut session, &ctx) {
+                                    if let Err(e) = drain_outputs(&mut session, &mut ctx) {
                                         warn!("Session {} input drain error: {}", session_id, e);
                                         fatal = true;
                                         break;
@@ -1002,9 +1009,10 @@ pub async fn drive_session(
                 }
             }
 
-            _ = tokio::time::sleep_until(next_timeout.into()) => {}
+            _ = tokio::time::sleep_until(wake_at.into()) => {}
 
             _ = report_interval.tick() => {
+                ctx.upload_handler.expire(Instant::now());
                 if log::log_enabled!(log::Level::Debug) {
                     session.log_video(&shared_state, rate.kbps);
                 }
@@ -1102,7 +1110,7 @@ pub async fn drive_session(
         }
         // Timestamp queued RTP before polling the NullPacer. The probe must
         // follow the last SRTP packet in the RFC 4571 byte stream.
-        match tick_and_drain(&mut session, &ctx) {
+        match tick_and_drain(&mut session, &mut ctx) {
             Ok(t) => next_timeout = t,
             Err(e) => {
                 warn!("Session {} drain error: {}", session_id, e);
@@ -1129,7 +1137,7 @@ pub async fn drive_session(
                     session.output.bytes,
                     session.video_bytes,
                 );
-                match tick_and_drain(&mut session, &ctx) {
+                match tick_and_drain(&mut session, &mut ctx) {
                     Ok(t) => next_timeout = t,
                     Err(e) => {
                         warn!("Session {} probe drain error: {}", session_id, e);
@@ -1148,7 +1156,7 @@ pub async fn drive_session(
 
 fn tick_and_drain(
     session: &mut RtcSession,
-    ctx: &EventContext<'_>,
+    ctx: &mut EventContext<'_>,
 ) -> Result<Instant, WebRTCError> {
     session
         .rtc
@@ -1163,7 +1171,10 @@ fn tick_and_drain(
 /// We loop: poll_output until Timeout, then re-trigger handle_input(Timeout) to
 /// refresh the pacer's queue state, and poll again.  We stop when a cycle
 /// produces no Transmit outputs (only Timeout).
-fn drain_outputs(session: &mut RtcSession, ctx: &EventContext<'_>) -> Result<Instant, WebRTCError> {
+fn drain_outputs(
+    session: &mut RtcSession,
+    ctx: &mut EventContext<'_>,
+) -> Result<Instant, WebRTCError> {
     let mut next_timeout;
     let mut cycles = 0u32;
     const MAX_DRAIN_CYCLES: u32 = 512;
@@ -1180,6 +1191,11 @@ fn drain_outputs(session: &mut RtcSession, ctx: &EventContext<'_>) -> Result<Ins
                 }
                 Ok(Output::Event(event)) => {
                     handle_event(session, event, ctx);
+                    if ctx.upload_handler.replies_full() {
+                        return Err(WebRTCError::DataChannelError(
+                            "Too many pending upload replies".into(),
+                        ));
+                    }
                 }
                 Ok(Output::Timeout(t)) => {
                     next_timeout = t;
@@ -1212,7 +1228,7 @@ struct EventContext<'a> {
     video_tx: &'a mpsc::Sender<QueuedFrame>,
     uplink_tx: &'a mpsc::Sender<String>,
     input_tx: &'a HumanInputSender,
-    upload_handler: &'a Arc<Mutex<FileUploadHandler>>,
+    upload_handler: FileUploadHandler,
     clipboard: &'a Arc<Mutex<ClipboardReceiver>>,
     runtime_settings: &'a Arc<RuntimeSettings>,
     shared_state: &'a Arc<SharedState>,
@@ -1222,7 +1238,7 @@ struct EventContext<'a> {
 }
 
 /// Handle a str0m event.
-fn handle_event(session: &mut RtcSession, event: Event, ctx: &EventContext) {
+fn handle_event(session: &mut RtcSession, event: Event, ctx: &mut EventContext) {
     match event {
         Event::Connected => {
             session.connected = true;
@@ -1253,6 +1269,7 @@ fn handle_event(session: &mut RtcSession, event: Event, ctx: &EventContext) {
             info!("Session {} ICE state: {:?}", session.id, state);
             if state == IceConnectionState::Disconnected {
                 session.connected = false;
+                ctx.upload_handler.disconnect();
                 session.uplink.cancel();
             }
         }
@@ -1278,6 +1295,7 @@ fn handle_event(session: &mut RtcSession, event: Event, ctx: &EventContext) {
 
         Event::ChannelClose(id) => {
             if session.dc_id == Some(id) {
+                ctx.upload_handler.disconnect();
                 ctx.paste
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -1313,13 +1331,12 @@ fn handle_event(session: &mut RtcSession, event: Event, ctx: &EventContext) {
 }
 
 /// Handle incoming DataChannel data — reuses the existing input parsing logic.
-fn handle_datachannel_data(session: &mut RtcSession, data: ChannelData, ctx: &EventContext) {
+fn handle_datachannel_data(session: &mut RtcSession, data: ChannelData, ctx: &mut EventContext) {
     if data.binary {
-        // Binary data → file upload handler
-        ctx.upload_handler
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .handle_binary(&data.data);
+        // Only legacy chunks may arrive over an auxiliary channel.
+        if session.dc_id == Some(data.id) || data.data.first() == Some(&1) {
+            ctx.upload_handler.handle_binary(&data.data);
+        }
         return;
     }
 
@@ -1390,13 +1407,14 @@ fn handle_datachannel_data(session: &mut RtcSession, data: ChannelData, ctx: &Ev
         return;
     }
 
-    // Try specialized handlers first
-    if ctx
-        .upload_handler
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .handle_control_message(text)
-    {
+    if let Some(payload) = text.strip_prefix("upload,") {
+        if session.dc_id == Some(data.id) {
+            ctx.upload_handler.control(payload);
+        }
+        return;
+    }
+    if text.starts_with("FILE_UPLOAD_") {
+        ctx.upload_handler.legacy_control(text);
         return;
     }
     if ctx

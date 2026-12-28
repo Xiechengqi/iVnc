@@ -344,9 +344,7 @@ impl SessionManager {
         // Spawn the session drive loop
         let shared_state = self.shared_state.clone();
         let input_tx = self.input_tx.clone();
-        let upload_handler = Arc::new(Mutex::new(FileUploadHandler::new(
-            self.upload_settings.clone(),
-        )));
+        let upload_handler = FileUploadHandler::new(self.upload_settings.clone());
         let clipboard = Arc::new(Mutex::new(ClipboardReceiver::new(
             self.shared_state.clone(),
         )));

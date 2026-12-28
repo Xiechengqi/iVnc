@@ -112,6 +112,38 @@ SDP Answer 中包含 ICE-lite TCP passive candidate，指向同一端口。
 
 二进制消息用于文件上传。
 
+### 4.2 文件上传
+
+浏览器检查**接收文件的视图**的 `ws-config`，应用视图使用 `/app-view/{token}/ws-config`。`upload_ack: 1` 表示支持下述协议，是否允许上传由接收端在每次请求时检查。请求、二进制块和回复都走同一条可靠有序的 `input` 通道。回复只发给上传连接。
+
+每个连接一次传一个文件。页面为每个文件分配新的非零 `u32` 编号。以下示例上传 3 字节的文件。
+
+| 方向 | 消息 | 含义 |
+|---|---|---|
+| 页面 → 服务端 | `upload,{"action":"start","id":7,"name":"dir/a.txt","size":3}` | 相对于上传目录的文件路径和字节数，允许 0，最多 512 MiB |
+| 服务端 → 页面 | `upload,{"id":7,"status":"accepted"}` | 已打开文件，可以发送数据 |
+| 页面 → 服务端 | `02 00 00 00 07 61 62 63`（十六进制） | 二进制前缀 `0x02`，4 字节大端编号，随后是文件数据 |
+| 服务端 → 页面 | `upload,{"id":7,"status":"progress","written":3}` | 累计成功写入的文件字节数，不含消息头 |
+| 页面 → 服务端 | `upload,{"action":"end","id":7}` | 所有字节已确认，空文件收到 `accepted` 即可结束 |
+| 服务端 → 页面 | `upload,{"id":7,"status":"done","written":3}` | 大小匹配，写入和刷新成功，文件已关闭 |
+
+进度可以合并，通常每 5 ms 最多一次，写完最后一块可立即回复。只有 `done` 表示成功。页面可发送 `upload,{"action":"abort","id":7}` 取消。服务端失败时回复 `upload,{"id":7,"status":"failed","reason":"write_failed"}`。编号缺失或无效时用 0 报错。已结束文件的迟到数据、结束和取消消息不会影响当前文件。
+
+| `reason` | 含义 |
+|---|---|
+| `disabled` | 配置禁止上传 |
+| `too_large` | 超过 512 MiB |
+| `invalid_name` | 文件名或相对路径无效 |
+| `invalid_request` | 编号、操作或大小无效 |
+| `create_failed` | 上传目录不可用或无法安全创建、打开文件 |
+| `write_failed` | 写入或刷新失败 |
+| `size_mismatch` | 数据超出声明长度，或结束时长度不足 |
+| `aborted` | 客户端取消 |
+| `replaced` | 新的上传请求取代了未完成的文件 |
+| `stalled` | 30 秒没有写入进展 |
+
+**兼容旧版本。** 服务端仍接收 `FILE_UPLOAD_START:<相对路径>:<字节数>`、前缀为 `0x01` 的二进制块、`FILE_UPLOAD_END:<相对路径>` 和 `FILE_UPLOAD_ERROR:<说明>`，兼容旧辅助通道上的数据块。此协议不要求窗口，也没有写入回执。接收端未声明 `upload_ack: 1` 时，新页面使用旧协议，直接在有序的 `input` 通道上发送，提示无法确认保存结果。旧服务端不接受空文件。
+
 ## 5. 服务端消息 (Server → Client via DataChannel)
 
 ### 5.1 光标消息 `cursor`
@@ -632,7 +664,7 @@ debug!("Session {} DC parse error: {}", session.id, e);
 | `/metrics` | GET | Prometheus 指标 |
 | `/clients` | GET | 活跃连接列表 |
 | `/ui-config` | GET | UI 配置 |
-| `/ws-config` | GET | WebSocket 端口配置 |
+| `/ws-config` | GET | WebSocket 端口、传输配置、媒体上行和文件上传能力 |
 
 浏览器使用 HttpOnly Cookie 会话；HTTP API 与内部 worker 兼容显式 Basic Auth（可配置）。认证、CSRF、登录与退出接口见 [网页登录与会话](AUTHENTICATION.md)。远程应用接口继续使用独立的应用级认证。
 

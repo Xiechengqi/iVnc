@@ -44,6 +44,7 @@
       ]);
       if (authenticated === false || window.__ivncAuthRedirecting) return;
       window.__IVNC_WEB_NAVIGATION__ = window.__IVNC_APP_VIEW__ && wsConfig?.web_navigation === 1;
+      window.__IVNC_UPLOAD_ACK__ = wsConfig?.upload_ack === 1;
       window.__IVNC_UPLINK__ = wsConfig?.uplink?.v === 1 ? wsConfig.uplink : null;
       if (wsConfig?.ws_port) window.__IVNC_WS_PORT__ = String(wsConfig.ws_port);
       if (typeof wsConfig?.tcp_only === 'boolean') window.__IVNC_TCP_ONLY__ = wsConfig.tcp_only;

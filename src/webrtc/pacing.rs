@@ -525,6 +525,21 @@ mod tests {
     }
 
     #[test]
+    fn upload_queue_on_the_echo_path_does_not_cut_video() {
+        let mut link = Link::new();
+        link.run(2, 10_000, |_| 60);
+        // 32 KiB in flight at 1.74 Mbit/s payload. Each 8 KiB chunk
+        // replaces one that was acknowledged after a 60 ms round trip.
+        let chunk_us = 8 * 1024 * 8000 / 1740;
+        let delivered = link.run(60, 10_000, |frame| {
+            let phase_us = frame * 16_667 % chunk_us;
+            u64::from((4 * chunk_us - phase_us) / 1000)
+        });
+        assert_eq!(link.rate().kbps, 8000);
+        assert!(delivered >= 7600, "{delivered} kbit/s");
+    }
+
+    #[test]
     fn steady_lan_frames_renew_but_do_not_establish_fast_mode() {
         let mut link = Link::new();
         // One frame per echo, so no individual delta qualifies as a burst.

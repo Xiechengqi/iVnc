@@ -952,6 +952,7 @@ async fn ws_config_handler(
         "tcp_only": state.config.webrtc.tcp_only,
         "web_navigation": crate::remote::worker::launch()
             .filter(|l| l.app.webkit_url().is_some()).map(|_| 1),
+        "upload_ack": 1,
         "uplink": uplink
     });
     Response::builder()
