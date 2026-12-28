@@ -3,15 +3,14 @@
 // On a still desktop the last 1 Hz report can predate a stall by a second.
 const SILENCE_MS = 2950;
 const MAX_CONNECT_MS = 10000;
-const MAX_PROBES = 4;
 
 export function createRecovery(host, version, now = Date.now, random = Math.random) {
-    const peers = new Set(), listeners = new Set(), probes = new Set();
+    const peers = new Set(), listeners = new Set(), opening = new Set();
     const { document } = host;
     let timer, lastTick = now(), pending, next = 0, offlineSince = null, stopped = false;
     const interval = 110 + Math.floor(random() * 30);
     let sessions = null, connected = false, latency = 0;
-    let probeFailures = 0, httpFailures = 0, lastHttp = 0;
+    let probe, viaProbe = false, httpFailures = 0, nextHttp = 0;
     const visible = () => !stopped && !document.hidden && !host.__ivncAuthRedirecting;
 
     // A warm HTTP request can cost only one RTT. A new socket may need
@@ -22,17 +21,31 @@ export function createRecovery(host, version, now = Date.now, random = Math.rand
     }
     const requestTimeout = failures => budget(Math.max(1100, latency * 2.5), failures);
     const socketTimeout = (failures = 0) => budget(Math.max(2100, latency * 5), failures);
-    const cadence = () => offlineSince !== null && now() - offlineSince >= 60000
-        ? 5000 + random() * 300 : 900 + random() * 100;
+    const cadence = () => 900 + random() * 100;
 
-    function closeProbes() {
-        for (const probe of probes) probe.close();
+    function closeProbe() {
+        const socket = probe;
+        probe = null;
+        socket?.close();
+    }
+
+    // Browsers serialize WebSocket handshakes to the same address. Signaling
+    // (including every iframe) and the terminal always get the address first.
+    function openSocket(url, Socket = host.WebSocket) {
+        closeProbe();
+        const socket = new Socket(url);
+        opening.add(socket);
+        const done = () => opening.delete(socket);
+        for (const event of ['open', 'error', 'close']) socket.addEventListener(event, done, { once: true });
+        return socket;
     }
 
     function cancel() {
         pending?.abort();
         pending = null;
-        closeProbes();
+        viaProbe = false;
+        nextHttp = 0;
+        closeProbe();
         for (const peer of peers) peer.cancelReplacement();
     }
 
@@ -42,68 +55,77 @@ export function createRecovery(host, version, now = Date.now, random = Math.rand
         for (const listener of listeners) listener(up);
     }
 
-    function reachable(started) {
+    function reachable(started, quick = false) {
         const recovered = offlineSince !== null;
-        closeProbes();
+        closeProbe();
         latency = Math.max(now() - started, latency * 0.75);
-        probeFailures = 0;
+        viaProbe = quick;
         availability(true);
         next = Math.max((recovered ? now() : started) + cadence(), now() + interval * 2);
         for (const peer of peers) peer.checked(started, recovered);
     }
 
-    // Aborting fetch can leave Chrome's TCP connect job in the HTTP pool.
-    // A closing WebSocket actually frees its attempt. Keep the oldest until
-    // its deadline (long RTT), rotating the others for a fresh SYN each second.
-    function probe() {
-        const started = now();
-        next = started + cadence();
-        if (probes.size >= MAX_PROBES) [...probes][1].close();
+    function quickCheck(started) {
+        closeProbe();
         let socket;
         try {
             const protocol = host.location.protocol === 'https:' ? 'wss:' : 'ws:';
-            socket = new host.WebSocket(protocol + '//' + host.location.host + '/health');
-        } catch { probeFailures++; return; }
-        const attempt = {
-            close() {
-                if (!probes.delete(attempt)) return;
-                host.clearTimeout(timeout);
-                socket.close();
-            },
-        };
-        probes.add(attempt);
-        const failed = () => {
-            if (!probes.has(attempt)) return;
-            probeFailures++;
-            attempt.close();
-        };
-        const timeout = host.setTimeout(failed, socketTimeout(probeFailures));
+            probe = socket = new host.WebSocket(protocol + '//' + host.location.host + '/health');
+        } catch { return; }
+        const failed = () => { if (probe === socket) closeProbe(); };
         socket.addEventListener('error', failed);
         socket.addEventListener('close', failed);
         socket.addEventListener('open', () => {
-            if (!probes.has(attempt) || !visible()) return;
-            reachable(started);
-            // Version and login still need an authenticated reply. The HTTP
-            // pool may be stuck even after the upgrade has succeeded.
+            if (probe !== socket || !visible()) return;
+            reachable(started, true);
+            // Reuse the patient request for login and version, even if it is
+            // still queued behind an old HTTP connect job.
             clients(true);
         });
+    }
+
+    function search(time, immediate = false) {
+        const longOutage = time - offlineSince >= 60000;
+        const patientDue = !pending && time >= nextHttp;
+        // A new path can be much slower than the last good one. Give one
+        // fetch its full deadline independently of the short socket attempts.
+        if (!longOutage && patientDue) clients(true);
+        if (!immediate && time < next) return;
+
+        // After a minute keep the socket for a full retransmission cycle.
+        // If upgrades are refused, give an occasional slot to HTTP.
+        const gap = longOutage ? 5000 + random() * 300 : Math.min(5000, Math.max(1100, latency * 4));
+        if (longOutage && !immediate && !probe && patientDue) {
+            next = time + gap;
+            clients(true);
+        } else if (!opening.size) {
+            next = time + gap;
+            quickCheck(time);
+        }
     }
 
     async function check() {
         if (!visible()) return false;
         if (offlineSince !== null) {
-            probe();
+            search(now(), true);
             return false;
         }
+        // An old socket can close during grace. Its retry must still use the
+        // successful upgrade, even if the patient fetch is about to time out.
+        if (viaProbe && (pending || now() < next)) {
+            for (const peer of peers) peer.checked(now(), false);
+            return true;
+        }
+        viaProbe = false;
         return clients(false);
     }
 
-    async function clients(background) {
+    async function clients(patient) {
         if (pending) return pending.result;
-        const started = lastHttp = now();
+        const started = now();
         const request = pending = new AbortController();
-        request.background = background;
-        const timeout = host.setTimeout(() => request.abort(), requestTimeout(httpFailures));
+        if (patient) nextHttp = started + MAX_CONNECT_MS;
+        const timeout = host.setTimeout(() => request.abort(), patient ? MAX_CONNECT_MS : requestTimeout(httpFailures));
         request.result = (async () => {
             let data;
             try {
@@ -123,14 +145,16 @@ export function createRecovery(host, version, now = Date.now, random = Math.rand
                     return false;
                 }
                 version ||= data.version;
-                reachable(started);
-            } else {
+                // A late answer after a quick win includes the outage itself.
+                // Keep it out of the latency estimate and the recovery grace.
+                if (patient && offlineSince === null) viaProbe = false;
+                else reachable(started);
+            } else if (!patient) {
                 httpFailures++;
-                if (!background) {
-                    availability(false);
-                    for (const peer of peers) peer.cancelReplacement();
-                    next = started + cadence();
-                }
+                availability(false);
+                for (const peer of peers) peer.cancelReplacement();
+                next = started + cadence();
+                nextHttp = next;
             }
             return up;
         })();
@@ -193,7 +217,7 @@ export function createRecovery(host, version, now = Date.now, random = Math.rand
             replaceAt = null;
             // If HTTP is still blocked after a successful upgrade, try the
             // current token directly. Only a confirmed 409/410 can renew it.
-            if (view && !pending?.background) {
+            if (view && !viaProbe) {
                 const request = checking = new AbortController();
                 const timeout = host.setTimeout(() => request.abort(), requestTimeout(failures));
                 let response;
@@ -250,7 +274,7 @@ export function createRecovery(host, version, now = Date.now, random = Math.rand
                 if (replaceAt !== null || checking) return;
                 if (phase === 'retry' || (phase === 'failed' && started >= retryAt)) {
                     replaceAt = now() + random() * 180;
-                } else if (phase === 'open' && started - received >= 1100) {
+                } else if (phase === 'open' && (recovered ? now() : started) - received >= 1100) {
                     replaceAt = Math.max(received + SILENCE_MS, now() + 600) + random() * 120;
                 }
             },
@@ -276,7 +300,7 @@ export function createRecovery(host, version, now = Date.now, random = Math.rand
                     report(offlineSince === null ? 'reconnecting' : 'offline');
                 }
                 // A newer check may have stalled since grace began.
-                if (replaceAt !== null && time >= replaceAt && (pending?.background || (!pending && time < next))) reconnect();
+                if (replaceAt !== null && time >= replaceAt && (viaProbe || (!pending && time < next))) reconnect();
                 return phase !== 'failed' || time >= retryAt;
             },
             destroy() {
@@ -302,21 +326,16 @@ export function createRecovery(host, version, now = Date.now, random = Math.rand
         const time = now();
         if (time - lastTick > 2000 || time < lastTick) { wake(); return; }
         lastTick = time;
-        let poll = offlineSince !== null;
+        let poll = false;
         for (const peer of peers) if (peer.tick(time)) poll = true;
-        if (poll && time >= next && !pending) {
-            // A proxy may refuse upgrades. Occasionally use an empty slot
-            // for HTTP, without filling the pool with stalled connect jobs.
-            if (offlineSince !== null && !probes.size && time - lastHttp >= 15000) clients(false);
-            else check();
-        }
+        if (offlineSince !== null) search(time);
+        else if (poll && time >= next && !pending) check();
     }
     function hint() {
         if (!visible()) return;
         // A late network-change event must not cancel a successful upgrade's
         // grace period in favor of another request on the stalled HTTP pool.
-        if (pending?.background) { probe(); return; }
-        if (!probes.size) cancel();
+        if (offlineSince === null && !viaProbe) cancel();
         check();
     }
     function visibility() {
@@ -344,7 +363,7 @@ export function createRecovery(host, version, now = Date.now, random = Math.rand
     host.addEventListener('offline', hint);
     host.navigator.connection?.addEventListener('change', hint);
     return {
-        addPeer, check, destroy, socketTimeout,
+        addPeer, check, destroy, socketTimeout, openSocket,
         get offline() { return offlineSince !== null; },
         get sessions() { return sessions; },
         onAvailability(listener) { listeners.add(listener); return () => listeners.delete(listener); },

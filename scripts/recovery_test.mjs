@@ -4,7 +4,7 @@ import { createRecovery } from '../web/ivnc/recovery.mjs';
 
 function fixture({ child = false, random = () => 0.5 } = {}) {
     let time = 10000, serial = 0;
-    const tasks = new Map(), requests = [], probes = [], heads = [], availability = [];
+    const tasks = new Map(), requests = [], probes = [], heads = [], availability = [], connecting = [];
     const host = new EventTarget();
     const schedule = (fn, delay, repeat) => {
         tasks.set(++serial, { fn, at: time + delay, repeat: repeat && delay });
@@ -27,22 +27,38 @@ function fixture({ child = false, random = () => 0.5 } = {}) {
             constructor(url) {
                 super();
                 this.url = url;
+                this.created = time;
+                this.probe = new URL(url).pathname === '/health';
+                if (this.probe) probes.push(this);
+                // All sockets in this fixture go to one address. Only the
+                // first CONNECTING socket gets to send a SYN (RFC 6455 §4.1).
+                if (connecting.push(this) === 1) this.start();
+            }
+            start() {
                 this.time = time;
-                probes.push(this);
-                const route = host.probeRoute ?? host.route;
+                const route = this.probe ? host.probeRoute ?? host.route : host.route;
                 if (route === 'hang') return;
                 this.task = schedule(() => {
+                    this.release();
                     if (route === 'refused' || route === 'proxy') {
                         this.dispatchEvent(new Event('error'));
-                        this.dispatchEvent(new Event('close'));
+                        this.close();
                     } else {
                         this.dispatchEvent(new Event('open'));
                     }
                 }, host.probeDelay);
             }
+            release() {
+                const index = connecting.indexOf(this);
+                if (index >= 0) connecting.splice(index, 1);
+                if (index === 0) connecting[0]?.start();
+            }
             close() {
+                if (this.closed) return;
                 this.closed = time;
                 tasks.delete(this.task);
+                this.release();
+                this.dispatchEvent(new Event('close'));
             }
         },
         async fetch(path, { cache, signal, method }) {
@@ -53,9 +69,14 @@ function fixture({ child = false, random = () => 0.5 } = {}) {
                 return response(host.token);
             }
             assert.equal(path, '/clients');
-            requests.push({ time, signal });
+            const request = { time, signal };
+            requests.push(request);
+            signal.addEventListener('abort', () => { request.aborted = time; });
+            if (host.route === 'hang') await new Promise((resolve, reject) => {
+                request.resume = resolve;
+                signal.addEventListener('abort', reject);
+            });
             switch (host.route) {
-                case 'hang': return new Promise((_, reject) => signal.addEventListener('abort', reject));
                 case 'refused': throw Error('connection refused');
                 case 'proxy': return response(200, {});
                 case 'login':
@@ -217,8 +238,9 @@ test('a fresh upgrade revives all peers while HTTP is still stuck in SYN back-of
     f.host.route = 'hang';
     const peers = [f.add(), f.add('/app-view/a/'), f.add('/app-view/b/')];
     for (const p of peers) p.alive();
-    await f.advance(20000);
+    await f.advance(17000);
     const before = f.probes.length;
+    const patient = f.requests.at(-1);
     const back = f.now();
     f.host.probeRoute = 'ok';
     f.host.probeDelay = 60;
@@ -226,8 +248,8 @@ test('a fresh upgrade revives all peers while HTTP is still stuck in SYN back-of
     assert.equal(f.probes.length, before + 1);
     assert.equal(f.probes.at(-1).url, 'ws://local.test:8008/health');
     assert(f.probes.every(p => p.closed));
-    assert.equal(f.requests.length, 2); // one initial poll and one background confirmation
-    assert.equal(f.requests.at(-1).signal.aborted, false);
+    assert.equal(f.requests.at(-1), patient);
+    assert(!patient.signal.aborted);
     assert.equal(f.heads.length, 0);
     for (const p of peers) {
         assert.equal(p.log.replaced.length, 1);
@@ -237,35 +259,91 @@ test('a fresh upgrade revives all peers while HTTP is still stuck in SYN back-of
     }
     f.host.route = 'ok';
     f.host.version = '2';
-    await f.advance(5000);
+    patient.resume();
+    await f.advance(0);
     assert.equal(f.host.loads, 1);
 });
 
-test('rotating probes leave room for a slow handshake, and hiding closes every socket', async () => {
+test('a patient HTTP answer wins on a newly slow path, and hiding cancels both checks', async () => {
     const f = fixture();
     f.host.route = 'hang';
     const p = f.add(); p.alive();
-    await f.advance(20000);
+    await f.advance(5000);
     const old = f.probes.slice();
     f.hide(true);
     assert(old.every(p => p.closed));
+    assert(f.requests.at(-1).signal.aborted);
+    const count = f.requests.length;
     f.host.dispatchEvent(new Event('online'));
     await f.advance(5000);
+    assert.equal(f.requests.length, count);
     assert.equal(f.probes.length, old.length);
     old.at(-1).dispatchEvent(new Event('open'));
     assert(f.recovery.offline);
-    f.host.probeRoute = 'ok';
-    f.host.probeDelay = 8500;
+    f.host.route = 'ok';
+    f.host.httpDelay = f.host.probeDelay = 8500;
     f.hide(false);
     assert.equal(f.probes.at(-1).time, f.now());
-    await f.advance(9000);
+    const patient = f.requests.at(-1);
+    assert.equal(patient.time, f.now());
+    await f.advance(8500);
     assert(f.probes.length >= old.length + 8);
-    assert.equal(f.probes[old.length].closed - f.probes[old.length].time, 8500);
+    assert(!patient.signal.aborted);
+    assert.equal(f.requests.length, count + 1);
+    assert.equal(f.recovery.sessions, 7);
     assert.equal(f.recovery.offline, false);
     assert(f.probes.every(p => p.closed));
     assert.equal(f.recovery.socketTimeout(), 10000);
-    assert.equal(f.requests.length, 2);
+    await f.advance(900);
+    assert.equal(p.log.replaced.length, 1);
+});
+
+test('quick handshakes use the last good latency and never grow with misses', async () => {
+    const f = fixture();
+    const p = f.add(); p.alive();
+    f.host.reply = true;
+    f.host.httpDelay = 800;
+    await f.advance(3500);
+    f.host.route = 'hang';
+    await f.advance(16000);
+    assert(f.probes.length >= 4);
+    for (const probe of f.probes.slice(0, -1)) {
+        const duration = probe.closed - probe.time;
+        assert(duration >= 3 * 800 && duration <= 5 * 800);
+    }
+    f.host.probeRoute = 'ok';
+    f.host.probeDelay = 2500;
+    await f.advance(6500);
+    assert(!f.recovery.offline);
+    assert.deepEqual(p.log.replaced, []);
+});
+
+test('signaling and terminal handshakes preempt probes and block new ones until both finish', async () => {
+    const f = fixture();
+    f.host.route = 'hang';
+    f.add().alive();
+    await f.advance(3000);
+    const count = f.probes.length;
+    const signal = f.recovery.openSocket('wss://local.test:8008/webrtc/signaling/');
+    const terminal = f.recovery.openSocket('wss://local.test:8008/terminal/ws');
+    assert.equal(f.probes.at(-1).closed, f.now());
+    assert.equal(signal.time, signal.created);
+    assert.equal(terminal.time, undefined);
+    await f.advance(2500);
+    f.host.dispatchEvent(new Event('online'));
+    assert.equal(f.probes.length, count);
+    f.host.route = 'ok';
+    f.host.probeDelay = 2000;
+    signal.close();
+    assert.equal(terminal.time, f.now());
+    f.host.navigator.connection.dispatchEvent(new Event('change'));
+    await f.advance(1900);
+    assert.equal(f.probes.length, count);
+    await f.advance(400);
+    assert.equal(f.probes.length, count + 1);
+    assert.equal(f.probes.at(-1).time, f.probes.at(-1).created);
     f.recovery.destroy();
+    assert(f.probes.at(-1).closed);
     assert(f.requests.at(-1).signal.aborted);
 });
 
@@ -282,6 +360,21 @@ test('a late network hint does not put a successful upgrade back behind HTTP', a
     assert.equal(p.log.replaced.length, 1);
     assert.equal(f.requests.length, 2);
     assert(!f.requests[1].signal.aborted);
+});
+
+test('a peer that closes during grace still reconnects ahead of the patient request', async () => {
+    const f = fixture();
+    f.host.route = 'hang';
+    const p = f.add('/app-view/a/'); p.alive();
+    await f.advance(5000);
+    f.host.probeRoute = 'ok';
+    f.host.dispatchEvent(new Event('online'));
+    await f.advance(200);
+    p.socketClosed();
+    await f.advance(800);
+    assert.equal(p.log.replaced.length, 1);
+    assert.equal(f.heads.length, 0);
+    assert(!f.requests.at(-1).signal.aborted);
 });
 
 test('a new failed check during grace keeps the original peer', async () => {
@@ -305,7 +398,7 @@ test('a new failed check during grace keeps the original peer', async () => {
     assert.deepEqual(p.log.replaced, []);
 });
 
-for (const seconds of [5, 20, 60]) test('black hole for ' + seconds + 's shares one bounded probe loop and waits for a usable path', async () => {
+for (const seconds of [5, 20, 60]) test('black hole for ' + seconds + 's shares one fresh SYN at a time and one patient fetch', async () => {
     const f = fixture();
     f.host.route = 'hang';
     const peers = Array.from({ length: 7 }, (_, i) => f.add(i ? '/app-view/' + i + '/' : null));
@@ -313,22 +406,32 @@ for (const seconds of [5, 20, 60]) test('black hole for ' + seconds + 's shares 
     await f.advance(3000);
     for (const peer of peers) assert.deepEqual(peer.log.changed, ['offline']);
     await f.advance(seconds * 1000 - 3000);
-    assert.equal(f.requests.length, 1);
     assert(f.requests[0].signal.aborted);
-    assert(f.probes.length >= seconds - 2 && f.probes.length <= seconds);
-    assert(f.probes.every(p => p.url === 'wss://local.test:8008/health'));
-    for (const p of f.probes) {
-        const active = f.probes.filter(other => other.time <= p.time && (!other.closed || other.closed > p.time));
-        assert(active.length <= 4);
+    assert.equal(f.requests.length, 1 + Math.ceil(seconds / 10));
+    for (const [i, request] of f.requests.slice(1, -1).entries()) {
+        assert.equal(request.aborted - request.time, 10000);
+        assert(f.requests[i + 2].time >= request.aborted);
     }
-    assert(f.probes.filter(p => !p.closed).length >= 2);
+    assert(!f.requests.at(-1).signal.aborted);
+    assert(f.probes.length > 1);
+    assert(f.probes.every(p => p.url === 'wss://local.test:8008/health'));
+    for (const [i, p] of f.probes.entries()) {
+        assert.equal(p.time, p.created, 'attempts must never queue behind a connecting socket');
+        if (i === 0) continue;
+        const previous = f.probes[i - 1];
+        assert.equal(previous.closed, p.time);
+        assert(p.time - previous.time >= 1100 && p.time - previous.time <= 1250);
+    }
+    assert.equal(f.probes.filter(p => !p.closed).length, 1);
     assert.equal(f.heads.length, 0);
     for (const peer of peers) assert.deepEqual(peer.log.replaced, []);
     const back = f.now();
     f.host.route = 'ok';
+    f.host.probeDelay = 60;
     await f.advance(2400);
     assert(f.probes.every(p => p.closed));
-    assert.equal(f.heads.length, 6);
+    assert(f.probes.at(-1).time >= back && f.probes.at(-1).time - back <= 1250);
+    assert.equal(f.heads.length, 0);
     for (const peer of peers) {
         assert.equal(peer.log.replaced.length, 1);
         assert(peer.log.replaced[0] - back < 2200);
@@ -407,15 +510,30 @@ test('after the first minute a long outage costs at most one request per five se
     assert.equal(p.log.replaced.length, 1);
 });
 
+test('after a minute the quick socket stays alive for its entire five-second slot', async () => {
+    const f = fixture();
+    f.host.route = 'hang';
+    f.add().alive();
+    const start = f.now();
+    await f.advance(100000);
+    const late = f.probes.filter(p => p.time - start >= 65000);
+    assert(late.length >= 6);
+    assert(f.requests.every(r => r.time - start < 65000));
+    for (const [i, p] of late.slice(0, -1).entries()) {
+        assert.equal(p.closed, late[i + 1].time);
+        assert(p.closed - p.time >= 5000 && p.closed - p.time < 5500);
+    }
+});
+
 test('an HTTP poll can restore service behind a proxy that rejects health upgrades', async () => {
     const f = fixture();
     const p = f.add(); p.alive();
     f.host.route = f.host.probeRoute = 'refused';
     await f.advance(4000);
     f.host.route = 'ok';
-    await f.advance(14000);
+    await f.advance(8500);
     assert(f.probes.length > 0 && f.probes.every(probe => probe.closed));
-    assert(f.requests[1].time - f.requests[0].time >= 15000);
+    assert(f.requests[2].time - f.requests[1].time >= 10000);
     assert.deepEqual(f.availability, [false, true]);
     assert.equal(f.recovery.sessions, 7);
     assert.equal(p.log.replaced.length, 1);
@@ -436,6 +554,7 @@ test('version and login require an authenticated response, only the top page rel
     const f = fixture();
     const p = f.add(); p.alive(); f.host.route = 'hang';
     await f.advance(5000); f.host.route = 'login';
+    f.requests.at(-1).resume();
     await f.advance(5000);
     assert(f.host.__ivncAuthRedirecting);
     assert.equal(f.host.loads, 0);

@@ -264,8 +264,10 @@ export class WebRTCDemoSignaling {
         this._setStatus("Connecting to server.");
 
         let socket;
-        try { socket = new WebSocket(this._server); }
-        catch { this._onServerClose(); return; }
+        try {
+            // Keep the socket in this view's browsing context.
+            socket = window.__ivncRecovery?.openSocket(this._server, WebSocket) ?? new WebSocket(this._server);
+        } catch { this._onServerClose(); return; }
         this._ws_conn = socket;
 
         // Bind event handlers.

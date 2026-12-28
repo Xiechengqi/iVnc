@@ -299,6 +299,44 @@ test('the terminal keeps its panel and parsed offset but drops offline keystroke
     assert.deepEqual(await page.evaluate(() => ws.inputs), []);
 });
 
+test('the desktop and terminal reserve the address while their WebSockets open', async t => {
+    const { page, origin } = await fixture(t);
+    await page.goto(origin);
+    await openChannel(page);
+    await page.evaluate(() => {
+        // Hold real page handshakes at the transport boundary.
+        window.handshakes = [];
+        window.WebSocket = class extends EventTarget {
+            constructor(url) {
+                super();
+                this.path = new URL(url).pathname;
+                handshakes.push(this);
+            }
+            close() { this.closed = true; }
+        };
+        document.querySelector('#terminal-btn').click();
+    });
+    await page.waitForFunction(() => handshakes[0]?.path === '/terminal/ws');
+    await page.route('**/clients', route => route.abort());
+    await page.evaluate(() => window.dispatchEvent(new Event('offline')));
+    await page.waitForFunction(() => __ivncRecovery.offline);
+    const result = await page.evaluate(() => {
+        const hint = () => window.dispatchEvent(new Event('online'));
+        hint();
+        const duringTerminal = handshakes.length;
+        handshakes[0].dispatchEvent(new Event('open'));
+        hint();
+        const probe = handshakes.at(-1);
+        __ivncWebRTC.signaling.connect();
+        const closed = probe.closed;
+        hint();
+        return { duringTerminal, closed, paths: handshakes.map(socket => socket.path) };
+    });
+    assert.deepEqual(result, {
+        duringTerminal: 1, closed: true, paths: ['/terminal/ws', '/health', '/webrtc/signaling/'],
+    });
+});
+
 test('hidden terminal acknowledges bounded arrival before parsing without moving the resume offset', async t => {
     const { page } = await terminalFixture(t);
     await page.evaluate(() => ws.ready());
