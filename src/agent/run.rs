@@ -1,7 +1,7 @@
 use super::{
     engine::{Engine, EngineError, EngineErrorKind, EngineEvent},
     port::{AcquireOutcome, AgentError, AgentEvents, AgentPort, AgentPortEvent},
-    service::{Targets, TaskConnect},
+    service::{CloseOutcome, Targets, TaskConnect},
     store::AgentStore,
     task::{
         AcquireInput, Annotation, CursorKind, Effect, FetchSuccess, Input, Target, TaskMachine,
@@ -133,6 +133,15 @@ enum OpMessage {
         command: u64,
         result: Result<(), String>,
     },
+}
+
+impl OpMessage {
+    fn closed(epoch: u64, result: Result<String, String>) -> Self {
+        Self::App {
+            input: Input::Closed { epoch, result },
+            port: None,
+        }
+    }
 }
 
 enum LeaseCompletion {
@@ -854,11 +863,21 @@ impl Runner {
                     let cleanup = self.machine.cleanup.clone();
                     let tx = self.op_tx.clone();
                     self.app_task = Some(tokio::spawn(async move {
-                        let result = targets.close(&current, &cleanup, &name).await;
-                        let _ = tx.send(OpMessage::App {
-                            input: Input::Closed { epoch, result },
-                            port: None,
-                        });
+                        let message = match targets.close(&current, &cleanup, &name).await {
+                            Ok(CloseOutcome::Return(app, replacement, port, events)) => {
+                                OpMessage::App {
+                                    input: Input::ReturningForClose {
+                                        epoch,
+                                        replacement,
+                                        app,
+                                    },
+                                    port: Some((port, events)),
+                                }
+                            }
+                            Ok(CloseOutcome::Stopped(id)) => OpMessage::closed(epoch, Ok(id)),
+                            Err(error) => OpMessage::closed(epoch, Err(error)),
+                        };
+                        let _ = tx.send(message);
                     }));
                 }
                 Effect::CheckApps { turn, text } => {
@@ -987,6 +1006,14 @@ impl Runner {
             self.close_port(old.id);
         }
         self.install_port(port, events);
+        // A control or timeout may have cancelled the close while the old lease drained.
+        if let Some((epoch, app)) = self.machine.close_after_switch(now()) {
+            let targets = self.targets.clone();
+            let tx = self.op_tx.clone();
+            self.app_task = Some(tokio::spawn(async move {
+                let _ = tx.send(OpMessage::closed(epoch, targets.stop(app).await));
+            }));
+        }
         if let Some(epoch) = self.pending_acquire.take() {
             self.acquire(epoch);
         }
@@ -2114,6 +2141,91 @@ pub(crate) mod tests {
         handle.stop();
         soon(handle.wait()).await;
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn close_waits_for_port_replacement_and_honors_controls_and_generation_changes() {
+        use super::super::{service::Applications, task::StepResult};
+        for control in [Some(Control::Stop), Some(Control::Pause), None] {
+            let (base, mut requests, server) = mock_server(|_, index| {
+                let reply = if index == 1 {
+                    "close Editor\n"
+                } else {
+                    "done\n"
+                };
+                vec![chat_response(reply, 1, 1)]
+            })
+            .await;
+            let apps = FakeApps::new();
+            apps.add("mail", "Mail", AppStatus::Running);
+            apps.add("edit", "Editor", AppStatus::Running);
+            let editor = Target::App {
+                id: "edit".into(),
+                name: "Editor".into(),
+            };
+            let mail = Target::App {
+                id: "mail".into(),
+                name: "Mail".into(),
+            };
+            let mut machine = TaskMachine::for_target(2, TaskSettings::default(), editor, true, 0);
+            machine.cleanup.original = mail.clone();
+            machine
+                .cleanup
+                .inherited
+                .insert("edit".into(), apps.generation("edit").unwrap());
+            let factory = Arc::new(PortFactory::new(ScriptControls {
+                release: Gate::new(true),
+                ..ScriptControls::default()
+            }));
+            let targets = Targets {
+                apps: Some(apps.clone()),
+                connector: factory_connector(&factory),
+            };
+            let handle = spawn_machine(
+                machine,
+                Input::Start {
+                    text: "close it".into(),
+                },
+                test_engine(base),
+                targets,
+                None,
+                None,
+            );
+            factory.wait_connects(2).await;
+            let old = factory.script(0);
+            old.wait_releases(1).await;
+            assert_eq!(handle.view.borrow().target, mail);
+            assert!(factory.script(1).ops().is_empty());
+            assert_eq!(apps.runtime("edit").0, AppStatus::Running);
+            if let Some(control) = control {
+                handle.control.send(control).unwrap();
+                let view = wait_view(&handle, |view| view.state != TaskState::Running).await;
+                assert_eq!(view.steps[0].result, StepResult::Interrupted);
+                old.controls.release.open();
+                handle.stop();
+            } else {
+                // Another owner restarted Editor after the return was accepted.
+                apps.set("edit", AppStatus::Running, Some(true));
+                old.controls.release.open();
+                let done = wait_view(&handle, |view| view.state == TaskState::Done).await;
+                assert_eq!(done.target, mail);
+                assert_eq!(done.steps.len(), 1);
+                assert!(
+                    matches!(&done.steps[0].result, StepResult::Rejected(e) if e.contains("restarted"))
+                );
+                requests.try_recv().unwrap();
+                let text = requests.try_recv().unwrap().json().to_string();
+                assert!(
+                    text.contains("Now operating")
+                        && text.contains("rejected: Application was stopped or restarted")
+                );
+                assert!(!text.contains("Your answer"));
+            }
+            soon(handle.wait()).await;
+            assert_eq!(apps.runtime("edit").0, AppStatus::Running);
+            assert!(requests.len() <= 1);
+            server.abort();
+        }
     }
 
     #[tokio::test]

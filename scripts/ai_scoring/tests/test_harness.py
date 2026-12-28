@@ -475,10 +475,10 @@ class ScriptedTests(unittest.TestCase):
 
 
 class TaskDefinitionTests(unittest.TestCase):
-    def test_thirty_three_tasks_have_references_and_scenarios(self):
+    def test_all_tasks_have_references_and_scenarios(self):
         ids = tasks.task_ids()
-        self.assertEqual(len(ids), 33)
-        self.assertEqual([sum(tasks.CATEGORIES[t] == c for t in ids) for c in ('page', 'apps', 'show')], [16, 11, 6])
+        self.assertEqual(len(ids), 34)
+        self.assertEqual([sum(tasks.CATEGORIES[t] == c for t in ids) for c in ('page', 'apps', 'show')], [16, 12, 6])
         for task in ids:
             self.assertGreater(tasks.REFERENCE_STEPS[task], 0)
             self.assertGreaterEqual(tasks.REFERENCE_SECONDS[task], 4)
@@ -736,6 +736,73 @@ class TaskDefinitionTests(unittest.TestCase):
             self.assertFalse(passed(dict(tabs=tabs), events))
             tabs[i] = dict(tabs[i], token='reopened')
             self.assertFalse(passed(dict(tabs=tabs), events))
+
+    def test_named_requires_an_app_search_and_an_untouched_browser(self):
+        result = dict(query='上海骑行路线', first='苏州河两岸的桥与风')
+        pair = run.Pair.__new__(run.Pair)
+        pair.e, pair.fixture = mock.Mock(appid='one'), mock.Mock()
+        pair.cold, pair.cold_token, pair.other = True, 'cold', 'two'
+        pair.seq, pair.initial = dict(A=0, B=0), dict(A=dict(token='first'))
+        pair.e.api.return_value = (200, dict(apps=[dict(id='one', status='running'), dict(id='two', status='stopped')]))
+        pair.e.app_cdp.eval.return_value = dict(token='first', side='A', task='named', events=0, viewport=[1280,720])
+        pair.e.fixture.events.return_value = []
+        search = [dict(type='ready'),
+                  dict(type='input', control='routeQuery', trusted=True, value=result['query']),
+                  dict(type='submit', target='routeForm', trusted=True),
+                  dict(type='routes', data=result)]
+        pair.fixture.events.return_value = [dict(ev, token='cold', index=i, wall_ms=i, server_t=i)
+                                            for i, ev in enumerate(search, 1)]
+        page, events = pair.collect('named')
+        def passed(log=events, answer='第一条是《苏州河两岸的桥与风》。', cold=True, pages=page):
+            return all(tasks.judge_apps('named', pages, log, answer, cold).values())
+        self.assertTrue(passed([dict(side='A', type='ready')] + events))
+        for status in ('running', 'crashed', None):
+            self.assertFalse(passed(pages=dict(page, status_B=status)))
+        self.assertFalse(passed(cold=False))
+        self.assertFalse(passed(answer='世纪公园环线攻略'))
+        self.assertFalse(passed(pages=dict(page, B={})))
+        for i in range(len(events)):
+            self.assertFalse(passed(events[:i] + events[i+1:]))
+        self.assertFalse(passed([events[0], events[2], events[1], events[3]]))
+        for change in (dict(trusted=False), dict(value='上海'), dict(side='A')):
+            self.assertFalse(passed([events[0], dict(events[1], **change), *events[2:]]))
+        for kind in ('click', 'input', 'keydown', 'submit'):
+            self.assertFalse(passed([dict(side='A', type=kind)] + events))
+
+    def test_named_players_search_in_different_apps(self):
+        runtime = run.ChildRuntime(None, None)
+        with mock.patch.object(run, 'Pair') as pair:
+            runtime.ensure_pair()
+            self.assertIn('named', pair.call_args.args[1])
+        self.assertEqual(tasks.APPS['named'][1:3], ('浏览器', '骑行笔记'))
+        for variant, player in tasks.check_variants('named'):
+            with self.subTest(variant=variant):
+                side, commands = 'left', []
+                for turn in range(1, 8):
+                    markers = {side, 'first'}
+                    if 'key Enter' in commands and 'close "骑行笔记"' not in commands:
+                        markers.add('readout')
+                    request = mock.Mock(round=turn, has=markers.__contains__,
+                                        click=lambda key: f'click {key}\n', coords=lambda *_: '9 9')
+                    batch = ''.join(player(request)).strip()
+                    commands.extend(batch.splitlines())
+                    if batch == 'start "骑行笔记"':
+                        side = 'right'
+                    if batch == 'close "骑行笔记"':
+                        self.assertEqual(side, 'right')
+                        side = 'left'
+                    if batch.startswith('done') and (side == 'left' or commands.count(batch) == 2):
+                        break
+                if variant in ('nothing', 'random'):
+                    self.assertNotIn('start "骑行笔记"', commands)
+                    continue
+                search = ['click first', 'type "上海骑行路线"', 'key Enter']
+                if variant in ('solution', 'wrong-leaves'):
+                    answer = 'done "苏州河两岸的桥与风"'
+                    close = ['close "骑行笔记"'] if variant == 'solution' else []
+                    self.assertEqual(commands, ['start "骑行笔记"', *search, answer, *close, answer])
+                else:
+                    self.assertEqual(commands, [*search, 'done "世纪公园环线攻略"'])
 
     def test_parcel_tasks_require_a_cold_launch_evidence_and_both_final_statuses(self):
         for task in ('closeapp', 'keepapp'):
