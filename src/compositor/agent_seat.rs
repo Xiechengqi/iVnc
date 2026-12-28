@@ -576,7 +576,11 @@ impl AgentSeat {
                 if action.steps.front().is_some_and(|step| step.at > now) {
                     return;
                 }
-                action.dispatched = true;
+                if !action.dispatched {
+                    // Freeze once, even for a chord, a drag or a long run of text.
+                    self.observer.before_input(now);
+                    action.dispatched = true;
+                }
                 action.steps.pop_front()
             };
             let Some(step) = step else {
@@ -616,7 +620,6 @@ impl AgentSeat {
                 }
             }
             Step::CheckStale { frame, x, y } => {
-                self.observer.before_pointer_input(now);
                 if injector.render_staleness(frame, x, y, now) != Staleness::Same {
                     self.finish_action(injector, now, ActionResult::Stale);
                     return;
@@ -2051,6 +2054,43 @@ mod tests {
                     h.fake.records
                 );
             }
+        }
+    }
+
+    #[test]
+    fn keyboard_input_refreshes_the_observers_busy_cells() {
+        for action in [
+            AgentAction::Key {
+                keysyms: vec![0xff0d],
+            },
+            AgentAction::Type { text: "x".into() },
+        ] {
+            let mut h = Harness::new();
+            let lease = h.acquire(h.base);
+            let observer = h.seat.observer.clone();
+            let updates = observer.subscribe();
+            let start = h.base;
+            let at = |ms| start + Duration::from_millis(ms);
+            let push = |generation, ms, header, field| {
+                let mut pixels = vec![0; 96 * 60 * 4];
+                pixels[..96 * 4].fill(header);
+                pixels[96 * 4..97 * 4].fill(field);
+                observer.push(pixels, 96, 60, Default::default(), at(ms));
+                observer.wait_processed(generation);
+                updates.borrow().clone()
+            };
+            push(1, 0, 0, 0);
+            push(2, 100, 255, 0);
+            push(3, 1500, 0, 0);
+            push(4, 2900, 255, 0);
+            h.act(lease, 1, action);
+            h.seat.service(&mut h.fake, at(3000));
+            let header = push(5, 4300, 0, 0);
+            assert_eq!(header.last_change_at, Some(at(4300)));
+            assert_eq!(header.last_click_reaction_at, Some(at(2900)));
+            let field = push(6, 4400, 0, 255);
+            assert_eq!(field.last_click_reaction_at, Some(at(4400)));
+            assert_eq!(field.last_click_effect_at, Some(at(2900)));
         }
     }
 
