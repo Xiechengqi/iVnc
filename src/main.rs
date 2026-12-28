@@ -703,6 +703,8 @@ fn run(
             comp.cursor_dirty = false;
             let message = comp.cursor_message();
             if message != prev_cursor_message {
+                // A named cursor can change without an application repaint.
+                comp.needs_redraw |= observer_active;
                 shared_state.send_text(message.clone());
                 prev_cursor_message = message;
                 last_visual_activity_at = Instant::now();

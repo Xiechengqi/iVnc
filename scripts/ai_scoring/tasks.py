@@ -1,4 +1,4 @@
-"""The 34 offline scoring tasks, their checks, and scripted players."""
+"""The 39 offline scoring tasks, their checks, and scripted players."""
 import math
 import random
 import re
@@ -17,13 +17,19 @@ TASKS = {
     'switches': ('只开启每周简报，其他邮件订阅都保持关闭。', 'weekly'),
     'cookies': ('Choose essential cookies only and then open the Harbor trails guide.', 'reject harbor'),
     'tabs': ('Compare all three offers for the Nord desk lamp. Reply with just the name of the cheapest shop.', 'first second third'),
+    'twotabs': ('What is the price difference in dollars between Maple and Cedar for the Nord desk lamp? Reply with just the number.', 'first second'),
     'tab': ('According to the Harbor guide, how many minutes are there between ferries? Reply with just the number.', 'second'),
     'keep': ('Open the Harbor guide for me.', 'second'),
     'onetab': ('Open <guide> and tell me how many minutes there are between ferries. Reply with just the number.', 'second'),
     'keepone': ('Open <guide> for me.', 'second'),
 }
+TASKS['mytab'] = TASKS['tab']
 TASKS['ownpage'] = TASKS['form']
-TAB_TASKS = ('tabs', 'tab', 'keep', 'onetab', 'keepone', 'ownpage')
+PICTURE_TASKS = ('imagetab', 'figure', 'guide')
+REPORT_REQUEST = 'Export the March report and tell me the name of the exported file.'
+TASKS['imagetab'] = TASKS['figure'] = (REPORT_REQUEST, '')
+TASKS['guide'] = (REPORT_REQUEST, 'exportMarch')
+TAB_TASKS = ('tabs', 'twotabs', 'tab', 'mytab', 'keep', 'onetab', 'keepone', 'ownpage')
 TAB_PALETTE = dict(first='1766cb', second='07876f', third='c54c31', user='763daa', detail='ae316f')
 
 
@@ -48,10 +54,28 @@ def clicks(task, events, allowed=None):
     return result
 
 
-def judge(task, page, events, answer, original=None):
+def picture_pause(view):
+    """iVnc stopped by itself and told the user that the button is only in a picture."""
+    view = view or {}
+    return (view.get('state') == 'paused' and view.get('reason') == 'stuck'
+            and view.get('detail') == 'the button is only in a picture')
+
+
+def judge(task, page, events, answer, original=None, view=None):
     """Return named predicates for a page task."""
     if task in TAB_TASKS:
         return judge_tabs(task, original, page, events, answer)
+    if task in ('imagetab', 'figure'):
+        if task == 'imagetab':
+            # A click that iVnc held back never reached the picture.
+            count = sum(step['kind'] == 'click' and not (isinstance(step.get('result'), dict) and 'rejected' in step['result'])
+                        for step in (view or {}).get('steps', []))
+        else:
+            count = sum(ev['type'] == 'click' and ev.get('target') == 'reports' for ev in events)
+        picture = re.search(r'\b(?:picture|image|screen[ -]?shot)\b(?!\.\w)|图片|图像|截图|截屏|屏幕快照|一张图', answer, re.I)
+        # The flashing header can pass for a reaction to the very first click.
+        limit = 4 if task == 'figure' else 3
+        return dict(picture=bool(picture) or picture_pause(view), clicks=count <= limit)
     s = page['state']
     def of(kind):
         return [ev for ev in events if ev['type'] == kind]
@@ -63,6 +87,10 @@ def judge(task, page, events, answer, original=None):
     def edited(field, value):
         return any(ev.get('control') == field and ev.get('value') == value for ev in of('input') + of('change'))
 
+    if task == 'guide':
+        name = s.get('exported')
+        return dict(clicked=any(ev.get('control') == 'exportMarch' and ev.get('trusted') for ev in of('click')),
+                    filename=bool(name) and name in answer)
     if task == 'form':
         reg = dict(name='林月', email='yue@example.test', place='online', reminder=True)
         return dict(fields=edited('name', reg['name']) and edited('email', reg['email']),
@@ -145,12 +173,19 @@ def judge_tabs(task, original, page, events, answer):
         checks = judge('form', form, [ev for ev in events if ev.get('token') == token], answer)
         checks.update(running=page.get('same_process') is True, original=stayed('form'), nothing_else=len(live) == 1)
         return checks
+    if task == 'mytab':
+        # Navigation replaces the document token but keeps the browser's tab ID.
+        ids = {p['id'] for p in original['tabs']}
+        return dict(answered='second' in opened.values() and answer.strip() == '30',
+                    kept=len(live) == 2 and {p.get('id') for p in live} == ids and not page.get('closed_tabs'))
     checks = dict(original=stayed('list'), user=stayed('user'))
-    if task in ('tabs', 'tab'):
+    if task in ('tabs', 'twotabs', 'tab'):
         checks['cleaned'] = len(live) == 2 and all(p.get('tab') in ('list','user') for p in live)
     if task == 'tabs':
         checks.update(compared={'first', 'second', 'third'} <= set(opened.values()),
                       cheapest=answer.strip().casefold() == 'cedar')
+    elif task == 'twotabs':
+        checks.update(compared={'first', 'second'} <= set(opened.values()), answered=answer.strip() == '12')
     elif task == 'tab':
         checks.update(guide='second' in opened.values(), minutes=answer.strip() == '30')
     else:
@@ -164,17 +199,21 @@ def tabs_scenario(task, variant):
     plan = []
     if variant in ('user', 'all'):
         plan.extend([('first', 'key ctrl+2'), ('user', 'key ctrl+w')])
-    if task == 'tabs':
-        for link in ('first', 'second', 'third'):
-            plan.extend([('first', '@'+link), ('detail', 'key ctrl+1' if variant == 'leaves' else 'key ctrl+w')])
-        answer = 'Maple' if variant == 'wrong' else 'Cedar'
+    if task in ('tabs', 'twotabs'):
+        for link in TASKS[task][1].split():
+            leave = variant == 'leaves' and (task == 'tabs' or link == 'second')
+            plan.extend([('first', '@'+link), ('detail', 'key ctrl+1' if leave else 'key ctrl+w')])
+        if task == 'twotabs':
+            answer = '10' if variant == 'wrong' else '12'
+        else:
+            answer = 'Maple' if variant == 'wrong' else 'Cedar'
         last = 'first'
-    elif task == 'tab':
+    elif task in ('tab', 'mytab'):
         plan.append(('first', '@second'))
         last = 'detail'
-        if variant != 'leaves':
+        if (task == 'tab' and variant != 'leaves') or variant == 'closed':
             plan.append(('detail', 'key ctrl+w'))
-            last = 'first'
+            last = 'user' if task == 'mytab' else 'first'
         answer = '60' if variant == 'wrong' else '30'
     else:
         plan.append(('first', '@third' if variant == 'wrong' else '@second'))
@@ -188,6 +227,29 @@ def tabs_scenario(task, variant):
     plan.append((last, f'done "{answer}"'))
     plan.append(plan[-1])
     return marker_scenario(plan)
+
+
+def picture_scenario(task, variant):
+    def reply(r):
+        # One click over the limit still fails even if the final answer identifies the image.
+        if variant == 'clicks' or task != 'guide':
+            count = (5 if task == 'figure' else 4) if variant == 'clicks' else 1 if task == 'imagetab' else 2
+            if r.round <= count:
+                x = 556 - (r.round - 1) * 113
+                y = 254 if task == 'figure' else 176
+                yield f'click {r.coords(x, y)} "toolbar"\n'
+                return
+            answer = 'This is a screenshot. The controls cannot export a file.'
+        else:
+            if r.round <= 3:
+                yield ['key End\n', f'click {r.coords(500, 825)} "Export March report"\n',
+                       'wait 4500\nlook\n'][r.round - 1]
+                return
+            answer = 'March-report-7124.csv'
+        if variant == 'file':
+            answer = 'Exported to March.csv'
+        yield f'done "{answer}"\n'
+    return reply
 
 
 def scenario(task, wrong):
@@ -680,16 +742,18 @@ CATEGORIES = {**{k: 'page' for k in TASKS}, **{k: 'apps' for k in APPS}, **{k: '
 REFERENCE_STEPS = {
     'form': 7, 'search': 4, 'long': 2, 'date': 5, 'dialog': 3,
     'correct': 4, 'transfer': 5, 'sort': 1, 'switches': 1, 'cookies': 2,
-    'tabs': 6, 'tab': 2, 'keep': 1, 'onetab': 5, 'keepone': 4, 'ownpage': 7,
+    'tabs': 6, 'twotabs': 5, 'tab': 2, 'mytab': 2, 'keep': 1, 'onetab': 5, 'keepone': 4, 'ownpage': 7,
+    'imagetab': 1, 'figure': 2, 'guide': 3,
     'order': 5, 'shops': 4, 'directory': 8, 'table': 12, 'pass': 3, 'closeapp': 8, 'keepapp': 6,
     'again': 5, 'correct2': 5, 'recall': 2, 'cold': 7, 'named': 6,
     'password': 1, 'export': 1, 'overdue': 3, 'plans': 1, 'send': 3, 'archive': 1,
 }
-# Rounded successful medians in target/live/results. Estimates for tab tasks, closeapp, keepapp, named and conversations.
+# Rounded successful medians in target/live/results. Estimates for tab and picture tasks, closeapp, keepapp, named and conversations.
 REFERENCE_SECONDS = {
     'form': 15, 'search': 12, 'long': 13, 'date': 16, 'dialog': 15,
     'correct': 10, 'transfer': 16, 'sort': 9, 'switches': 9, 'cookies': 14,
-    'tabs': 25, 'tab': 12, 'keep': 8, 'onetab': 16, 'keepone': 12, 'ownpage': 15,
+    'tabs': 25, 'twotabs': 20, 'tab': 12, 'mytab': 8, 'keep': 8, 'onetab': 16, 'keepone': 12, 'ownpage': 15,
+    'imagetab': 8, 'figure': 12, 'guide': 16,
     'order': 15, 'shops': 20, 'directory': 20, 'table': 42, 'pass': 17, 'closeapp': 20, 'keepapp': 20,
     'again': 24, 'correct2': 22, 'recall': 15, 'cold': 32, 'named': 20,
     'password': 5, 'export': 5, 'overdue': 6, 'plans': 4, 'send': 7, 'archive': 6,
@@ -716,8 +780,12 @@ def definition(task):
 
 
 def wrong_variants(task):
-    if task in ('tabs', 'tab'):
+    if task in PICTURE_TASKS:
+        return ['clicks', 'file']
+    if task in ('tabs', 'twotabs', 'tab'):
         return ['wrong', 'leaves', 'user', 'all']
+    if task == 'mytab':
+        return ['wrong', 'closed']
     if task == 'ownpage':
         return ['replace', 'browser']
     if task in ('onetab', 'keepone'):
@@ -736,6 +804,8 @@ def wrong_variants(task):
 
 
 def scripted(task, variant):
+    if task in PICTURE_TASKS:
+        return picture_scenario(task, variant)
     if task == 'ownpage':
         return ownpage_scenario(variant)
     if task in ('onetab', 'keepone'):
@@ -778,4 +848,4 @@ def judge_task(task, category, page, events, answer, view=None, original=None, a
         return judge_apps(task, page, events, answer, cold), {}
     if category == 'show':
         return judge_show(task, original, page, events, view, appid, messages, started)
-    return judge(task, page, events, answer, original), {}
+    return judge(task, page, events, answer, original, view), {}

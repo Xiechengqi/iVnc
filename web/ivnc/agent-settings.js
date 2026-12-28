@@ -1,9 +1,12 @@
 import { getLang, onLangChange } from './lib/i18n.js?v=1';
 import styles from './agent-settings.css?inline';
 
+const RECOMMENDED = { api: 'responses', base_url: 'https://api.deepseek.com/v1', model: 'deepseek-flash', effort: 'none' };
+
 const STRINGS = {
     zh: {
         tab: 'AI 操作', title: '模型', hint: '任务运行时，所操作应用的画面会持续发送给这里填写的服务。没有任务时不发送。',
+        recommendation: `推荐：DeepSeek ${RECOMMENDED.model}，响应快。屏幕画面会发送给 DeepSeek。`, fillRecommended: '填入推荐设置',
         api: '接口格式', apiChat: 'OpenAI Chat Completions', apiResponses: 'OpenAI Responses',
         baseUrl: '接口地址', key: 'Key', keySaved: '已保存', keyEmpty: '没有鉴权的服务可留空', removeKey: '删除 Key',
         insecure: '当前页面不是 HTTPS，填写的 Key 会明文经过网络。',
@@ -30,6 +33,7 @@ const STRINGS = {
     },
     en: {
         tab: 'AI operation', title: 'Model', hint: 'While a task runs, pictures of the application it operates are sent to the service entered here. Nothing is sent without a task.',
+        recommendation: `We recommend ${RECOMMENDED.model} for fast replies. Screenshots are sent to DeepSeek.`, fillRecommended: 'Fill in recommended settings',
         api: 'API format', apiChat: 'OpenAI Chat Completions', apiResponses: 'OpenAI Responses',
         baseUrl: 'Base URL', key: 'Key', keySaved: 'Saved', keyEmpty: 'Leave empty if the service needs none', removeKey: 'Remove key',
         insecure: 'This page is not served over HTTPS. The key you enter crosses the network unencrypted.',
@@ -63,6 +67,10 @@ const unitName = unit => agentText(unit === 'image_pixels' ? 'pixels' : 'normali
 const FIELDS = { api: 'api', base_url: 'base-url', model: 'model', mode: 'mode', proxy: 'proxy', effort: 'effort',
     coordinates: 'coordinates', max_side: 'max-side', instructions: 'instructions', max_steps: 'max-steps', max_minutes: 'max-minutes' };
 const NUMBERS = new Set(['max_side', 'max_steps', 'max_minutes']);
+
+function origin(url) {
+    try { return new URL(url).origin; } catch { return null; }
+}
 
 // One line of the server's test, in words. `detail` may carry text of the
 // model or its server, so the result is only ever shown as plain text.
@@ -117,7 +125,13 @@ export function createAgentSettings(element) {
     const select = (id, key, options) => `<div class="agent-settings-row">${label(id, key)}<select id="agent-${id}">${options.map(([value, name]) => `<option value="${value}" data-text="${name}"></option>`).join('')}</select></div>`;
     element.innerHTML = `<form class="access-card allow-native-input" novalidate>
         <h2 data-text="title"></h2>
-        <p class="access-hint" data-text="hint"></p>
+        <p class="access-hint">
+            <span data-text="hint"></span>
+            <span class="agent-settings-recommendation">
+                <span id="agent-recommendation" data-text="recommendation"></span>
+                <button id="agent-recommend" type="button" data-text="fillRecommended" aria-describedby="agent-recommendation"></button>
+            </span>
+        </p>
         ${select('api', 'api', [['chat', 'apiChat'], ['responses', 'apiResponses']])}
         ${input('base-url', 'baseUrl', 'type="text" inputmode="url" placeholder="https://api.example.com/v1"')}
         <div class="agent-settings-row">${label('key', 'key')}<div class="agent-settings-key"><input id="agent-key" type="password" spellcheck="false" autocapitalize="none" autocomplete="new-password"><button id="agent-key-remove" type="button" data-text="removeKey"></button></div></div>
@@ -138,7 +152,7 @@ export function createAgentSettings(element) {
         <div class="agent-settings-test" hidden><strong data-text="testTitle"></strong><ol></ol><p id="agent-test-status" role="status" aria-live="polite"></p><div class="agent-settings-buttons"><button id="agent-suggestion" type="button" data-text="useSuggestion" hidden></button></div></div>
     </form>`;
     const find = id => element.querySelector(`#agent-${id}`);
-    const form = element.querySelector('form'), more = element.querySelector('details'), key = find('key');
+    const form = element.querySelector('form'), more = element.querySelector('details'), key = find('key'), recommend = find('recommend');
     const message = find('settings-message'), save = find('save'), testButton = find('test'), removeKey = find('key-remove');
     const results = element.querySelector('.agent-settings-test'), list = results.querySelector('ol'), testStatus = find('test-status'), suggestion = find('suggestion');
     const controls = Object.fromEntries(Object.entries(FIELDS).map(([field, id]) => [field, find(id)]));
@@ -166,8 +180,9 @@ export function createAgentSettings(element) {
 
     function render() {
         for (const node of element.querySelectorAll('[data-text]')) node.textContent = agentText(node.dataset.text);
-        const busy = !snapshot || saving;
-        for (const control of [...Object.values(controls), key]) control.disabled = busy;
+        const busy = !snapshot || !!loading || saving;
+        for (const control of [...Object.values(controls), key, recommend]) control.disabled = busy;
+        recommend.hidden = Object.entries(RECOMMENDED).every(([field, setting]) => value(field) === setting);
         key.placeholder = agentText(snapshot?.key_set ? 'keySaved' : 'keyEmpty');
         controls.effort.placeholder = agentText('effortHint');
         removeKey.hidden = !snapshot?.key_set; removeKey.disabled = busy;
@@ -324,6 +339,14 @@ export function createAgentSettings(element) {
         if (save.disabled) return;
         const patch = checked();
         if (patch) store(patch, false);
+    });
+    listen(recommend, 'click', () => {
+        for (const [field, setting] of Object.entries(RECOMMENDED)) controls[field].value = setting;
+        status = null; render();
+        // A saved key can only be reused with the same origin and proxy.
+        const reuseKey = snapshot.key_set && snapshot.proxy === value('proxy')
+            && origin(snapshot.base_url) === origin(RECOMMENDED.base_url);
+        if (reuseKey) controls.api.focus(); else key.focus();
     });
     listen(removeKey, 'click', () => { key.value = ''; store({ key: '' }, true); });
     listen(testButton, 'click', () => { if (testRequest) leave(); else runTest(); });

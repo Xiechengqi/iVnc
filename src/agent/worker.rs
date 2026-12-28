@@ -1027,22 +1027,31 @@ fn handle_server_text(inner: &Arc<ClientInner>, text: &str) -> Result<(), String
             height,
             scene,
             last_change_age_ms,
+            last_click_reaction_age_ms,
+            last_click_effect_age_ms,
             last_change_small,
             last_change_share,
             changed_since_fetch,
         } => {
             let now = std::time::Instant::now();
-            let last_change_at = last_change_age_ms.map(|age| {
+            let instant = |age| {
                 now.checked_sub(std::time::Duration::from_millis(age))
                     .unwrap_or(now)
-            });
+            };
             inner.hub.emit(AgentPortEvent::Changed(
                 crate::compositor::observer::ObserverUpdate {
                     frame,
                     width,
                     height,
                     scene,
-                    last_change_at,
+                    last_change_at: last_change_age_ms.map(instant),
+                    // Older workers only report the ordinary change timestamp.
+                    last_click_reaction_at: last_click_reaction_age_ms
+                        .or(last_change_age_ms)
+                        .map(instant),
+                    last_click_effect_at: last_click_effect_age_ms
+                        .or(last_change_age_ms.filter(|_| !last_change_small))
+                        .map(instant),
                     last_change_small,
                     last_change_share,
                     changed_since_fetch,
@@ -1660,7 +1669,10 @@ mod tests {
             pixels(width, height, seed),
             width as u32,
             height as u32,
-            SceneState::default(),
+            SceneState {
+                cursor_shape: Some("zoom-out".into()),
+                ..SceneState::default()
+            },
             Instant::now(),
         );
         tokio::time::timeout(Duration::from_millis(500), async move {
@@ -1855,7 +1867,14 @@ mod tests {
             AcquireOutcome::Busy => panic!("fresh port is busy"),
         };
         let frame = push_frame(&fixture.shared, 96, 60, 3).await;
+        let AgentPortEvent::Changed(update) = next_event(&mut events).await else {
+            panic!("missing observer update");
+        };
+        assert_eq!(update.scene.cursor_shape.as_deref(), Some("zoom-out"));
+        assert!(update.last_click_reaction_at.is_some());
+        assert!(update.last_click_effect_at.is_some());
         let picture = port.fetch(96, None).await.unwrap();
+        assert_eq!(picture.scene, update.scene);
         assert_eq!(picture.frame, frame);
         assert_eq!((picture.width, picture.height), (96, 60));
         assert_eq!((picture.image_width, picture.image_height), (96, 60));

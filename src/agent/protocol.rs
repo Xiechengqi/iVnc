@@ -65,6 +65,10 @@ pub(crate) enum ServerMessage {
         height: u32,
         scene: SceneState,
         last_change_age_ms: Option<u64>,
+        #[serde(default)]
+        last_click_reaction_age_ms: Option<u64>,
+        #[serde(default)]
+        last_click_effect_age_ms: Option<u64>,
         last_change_small: bool,
         #[serde(default)]
         last_change_share: f32,
@@ -89,14 +93,15 @@ pub(crate) enum ServerMessage {
 
 impl ServerMessage {
     pub(crate) fn changed(update: &ObserverUpdate) -> Self {
+        let age_ms = |at: std::time::Instant| at.elapsed().as_millis().min(u64::MAX as u128) as u64;
         Self::Changed {
             frame: update.frame,
             width: update.width,
             height: update.height,
             scene: update.scene.clone(),
-            last_change_age_ms: update
-                .last_change_at
-                .map(|at| at.elapsed().as_millis().min(u64::MAX as u128) as u64),
+            last_change_age_ms: update.last_change_at.map(age_ms),
+            last_click_reaction_age_ms: update.last_click_reaction_at.map(age_ms),
+            last_click_effect_age_ms: update.last_click_effect_at.map(age_ms),
             last_change_small: update.last_change_small,
             last_change_share: update.last_change_share,
             changed_since_fetch: update.changed_since_fetch,
@@ -166,18 +171,35 @@ mod tests {
     fn changed_message_carries_share_and_defaults_for_older_peers() {
         let update = ObserverUpdate {
             last_change_share: 0.25,
+            last_click_reaction_at: Some(std::time::Instant::now()),
             ..ObserverUpdate::default()
         };
         let text = text(&ServerMessage::changed(&update)).unwrap();
         assert!(text.contains("\"last_change_share\":0.25"));
 
         let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
-        value.as_object_mut().unwrap().remove("last_change_share");
+        assert!(value["last_click_reaction_age_ms"].is_u64());
+        for field in [
+            "last_change_share",
+            "last_click_reaction_age_ms",
+            "last_click_effect_age_ms",
+        ] {
+            value.as_object_mut().unwrap().remove(field);
+        }
         let message: ServerMessage = serde_json::from_value(value).unwrap();
         match message {
             ServerMessage::Changed {
-                last_change_share, ..
-            } => assert_eq!(last_change_share, 0.0),
+                last_change_share,
+                scene,
+                last_click_reaction_age_ms,
+                last_click_effect_age_ms,
+                ..
+            } => {
+                assert_eq!(last_change_share, 0.0);
+                assert_eq!(scene.cursor_shape, None);
+                assert_eq!(last_click_reaction_age_ms, None);
+                assert_eq!(last_click_effect_age_ms, None);
+            }
             _ => panic!("wrong message"),
         }
     }
