@@ -67,6 +67,11 @@ const pinAppearance = () => evaluate(`(() => {
 const isTerminalOpen = () => evaluate(`!!document.querySelector('[data-terminal-background]:not(.minimized)')`);
 const consoleOpen = () => evaluate(`!![...document.querySelectorAll('.web-console-modal')].find(n=>n.querySelector('#web-console-minimize')&&!n.classList.contains('minimized'))`);
 const childOpen = () => con(`!!document.querySelector('.modal-bg.show')`);
+const toolbarPin = `[...document.querySelectorAll('.taskbar-pin')].find(n=>['pinTaskbar','unpinTaskbar'].includes(n._titleKey))`;
+async function clickToolbarPin() {
+    assert(await evaluate(`!!(${toolbarPin})`), 'toolbar pin control missing');
+    await evaluate(`(${toolbarPin}).click()`);
+}
 async function mouse(type, x, y) {
     if (type === 'mousePressed') mouseDown = true;
     if (type === 'mouseReleased') mouseDown = false;
@@ -459,7 +464,7 @@ try {
 
     const toolbarPinned=await evaluate(`document.querySelector('.taskbar').classList.contains('pinned')`);
     for(const pinned of [!toolbarPinned,toolbarPinned]) {
-        await evaluate(`document.querySelector('.taskbar-pin').click()`);
+        await clickToolbarPin();
         await waitFor('toolbar pin change',()=>evaluate(`document.querySelector('.taskbar').classList.contains('pinned')===${pinned}`));
         await delay(250);await click('#web-terminal-restore');await assertDefaultGeometry();
     }

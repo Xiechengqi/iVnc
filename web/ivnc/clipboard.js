@@ -479,7 +479,10 @@ export function createClipboard({ webrtc, overlay, imeTarget, isActive, getTarge
     const focusChanged = event => {
         if (!remoteTarget(event.target)) cancel(true, { preserveOffer: assistTarget(event.target) });
     };
-    const visibilityChanged = () => { if (document.visibilityState === 'hidden') suspend(); };
+    const visibilityChanged = () => {
+        if (document.visibilityState === 'hidden') suspend();
+        else publishCopy();
+    };
 
     function message(type, data) {
         if (type === 'clipboard_status') {

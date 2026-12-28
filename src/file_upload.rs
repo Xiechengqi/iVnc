@@ -328,9 +328,9 @@ fn stat_at(parent: &File, name: &CStr) -> io::Result<libc::stat> {
     Ok(unsafe { stat.assume_init() })
 }
 
-fn check_target(parent: &File, name: &CStr) -> io::Result<()> {
+fn check_target(parent: &File, name: &CStr) -> io::Result<Option<libc::mode_t>> {
     let stat = match stat_at(parent, name) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         result => result?,
     };
     if stat.st_mode & libc::S_IFMT != libc::S_IFREG || stat.st_nlink != 1 {
@@ -341,7 +341,7 @@ fn check_target(parent: &File, name: &CStr) -> io::Result<()> {
     if unsafe { libc::faccessat(parent.as_raw_fd(), name.as_ptr(), libc::W_OK, flags) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(())
+    Ok(Some(stat.st_mode & 0o777))
 }
 
 impl StagedFile {
@@ -361,7 +361,11 @@ impl StagedFile {
         if file.nlink() != 1 || file.len() != size {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        check_target(&self.parent, &self.target)?;
+        if let Some(mode) = check_target(&self.parent, &self.target)? {
+            if unsafe { libc::fchmod(self.file.as_raw_fd(), mode) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
         let dir = self.parent.as_raw_fd();
         if unsafe { libc::renameat(dir, self.temporary.as_ptr(), dir, self.target.as_ptr()) } != 0 {
             return Err(io::Error::last_os_error());
@@ -449,6 +453,7 @@ fn open_upload(root: &std::path::Path, relative: &std::path::Path) -> io::Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     fn fixture() -> (PathBuf, FileUploadHandler) {
         let root = std::env::temp_dir().join(format!("ivnc-upload-{}", uuid::Uuid::new_v4()));
@@ -506,7 +511,9 @@ mod tests {
             json!({"id":2,"status":"done","written":0})
         );
         drop(h);
-        assert_eq!(fs::metadata(root.join("empty")).unwrap().len(), 0);
+        let empty = fs::metadata(root.join("empty")).unwrap();
+        assert_eq!(empty.len(), 0);
+        assert_eq!(empty.permissions().mode() & 0o777, 0o600);
         assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
         fs::remove_dir_all(root).unwrap();
     }
@@ -623,7 +630,11 @@ mod tests {
     fn replacement_discards_even_a_fully_written_file_and_ignores_stale_data() {
         let (root, mut h) = fixture();
         fs::create_dir(&root).unwrap();
-        fs::write(root.join("a"), b"old").unwrap();
+        let target = root.join("a");
+        fs::write(&target, b"old").unwrap();
+        let mut permissions = fs::metadata(&target).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&target, permissions).unwrap();
         h.control(r#"{"action":"start","id":1,"name":"a","size":1}"#);
         h.handle_binary(b"\x02\0\0\0\x01a");
         h.control(r#"{"action":"start","id":2,"name":"a","size":1}"#);
@@ -643,6 +654,10 @@ mod tests {
         assert_eq!(fs::read(root.join("a")).unwrap(), b"old");
         h.control(r#"{"id":2,"action":"end"}"#);
         assert_only_file(&root, "a", b"b");
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
         assert_eq!(reply(&mut h, now)["status"], "done");
         fs::remove_dir_all(root).unwrap();
     }
