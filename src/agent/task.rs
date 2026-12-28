@@ -992,6 +992,7 @@ struct Round {
     assistant_lines: Vec<String>,
     invalid: Vec<ContextInvalidLine>,
     valid_commands: usize,
+    non_note_commands: usize,
     input_lines_seen: usize,
     input_started: usize,
     items: VecDeque<QueuedItem>,
@@ -1100,6 +1101,8 @@ const MAGNIFIER_NOTICE: &str = "The mouse pointer over your last click is a magn
 const PICTURE_FINISH_NOTICE: &str = "The control you were looking for exists only in the picture. Unless the current picture shows the real control, write done now and tell the user why you cannot use it.";
 const BACK_AND_FORTH_NOTICE: &str = "You are alternating between the same two actions. Earlier pictures are gone: if this picture shows a value the task needs, write it down with note now, before you leave.";
 const SWITCHING_NOTICE: &str = "You switched again without doing anything else. If this picture shows a value the task needs, write it down with note in this reply, before any switch.";
+const SWITCHING_NOTES_NOTICE: &str = "You switched again without doing anything else. The notes above already hold what you wrote down. Do the next step of the task in this application now, using the notes. Do not go back for something that is already noted.";
+const NOTE_RETURN_REFUSAL: &str = "not switched: nothing was done since the last visit; the notes already hold the value; do the next step here.";
 const DRAWING_NOTICE: &str =
     "You keep drawing. Only the user sees the marks. Finish with done and explain in words.";
 /// Replies in a row without a command before the task pauses.
@@ -1138,6 +1141,40 @@ impl Repetition {
         self.warned = false;
         self.ineffective = 0;
     }
+}
+
+#[derive(Clone, Debug)]
+struct NoteApp {
+    id: String,
+    name: String,
+    returns: usize,
+}
+
+fn digit_words(text: &str) -> impl Iterator<Item = &str> {
+    text.split_whitespace()
+        .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric()))
+        .filter(|word| word.chars().any(char::is_numeric))
+}
+
+fn compact_note(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn new_note(notes: &[String], text: &str) -> bool {
+    let words: Vec<_> = digit_words(text).collect();
+    if !words.is_empty() {
+        return words.iter().any(|word| {
+            notes
+                .iter()
+                .flat_map(|note| digit_words(note))
+                .all(|old| old != *word)
+        });
+    }
+    let compact = compact_note(text);
+    notes.iter().all(|note| compact_note(note) != compact)
 }
 
 enum ClickNotice {
@@ -1441,6 +1478,7 @@ pub struct TaskMachine {
     missing: bool,
     window_deadline: Option<Instant>,
     switches: usize,
+    note_app: Option<NoteApp>,
     idle_rounds: Option<(IdleRound, usize)>,
     has_marks: bool,
     settings: TaskSettings,
@@ -1538,6 +1576,7 @@ impl TaskMachine {
             missing: false,
             window_deadline: None,
             switches: 0,
+            note_app: None,
             idle_rounds: None,
             has_marks: false,
             settings,
@@ -1912,6 +1951,7 @@ impl TaskMachine {
                         self.done_check.forget_app(&id);
                         self.click_wait.forget_app(&id, &self.target);
                         self.tab_strips.remove(&id);
+                        self.forget_note_app(&id);
                         CommandOutcome::Ok
                     });
                     self.app_result(outcome, None, now, effects);
@@ -1995,6 +2035,7 @@ impl TaskMachine {
         self.done_check.answer = None;
         self.done_check.next_command_at_check = 0;
         self.switches = 0;
+        self.note_app = None;
         self.idle_rounds = None;
         self.click_wait.picture_watch = PictureWatch::default();
         if self.state == TaskState::Paused {
@@ -2096,6 +2137,7 @@ impl TaskMachine {
         }
         self.run_epoch += 1;
         self.switches = 0;
+        self.note_app = None;
         self.idle_rounds = None;
         self.click_wait.picture_watch = PictureWatch::default();
         self.missing = false;
@@ -2581,6 +2623,7 @@ impl TaskMachine {
             assistant_lines: Vec::new(),
             invalid: Vec::new(),
             valid_commands: 0,
+            non_note_commands: 0,
             input_lines_seen: 0,
             input_started: 0,
             items: VecDeque::new(),
@@ -2989,10 +3032,16 @@ impl TaskMachine {
             });
             return;
         }
-        if !matches!(line, Command::Switch { .. } | Command::Start { .. }) {
+        if !matches!(
+            line,
+            Command::Switch { .. } | Command::Start { .. } | Command::Note { .. }
+        ) {
             self.switches = 0;
         }
         round.valid_commands += 1;
+        if !matches!(line, Command::Note { .. }) {
+            round.non_note_commands += 1;
+        }
         if self.timing.first_command_complete.is_none() {
             self.timing.first_command_complete = Some(now);
         }
@@ -3000,6 +3049,7 @@ impl TaskMachine {
         round.next_sequence += 1;
         match line {
             Command::Note { text } => {
+                self.remember_note(&text);
                 self.context.add_note(&text);
                 round.assistant_lines.push(Command::Note { text }.source());
             }
@@ -3487,6 +3537,25 @@ impl TaskMachine {
             }
             QueuedItem::Draw(input) => self.draw(input, now, effects),
             QueuedItem::App(input) => {
+                if self.refuses_note_return(&input.command) {
+                    let command = input.command.clone();
+                    let outcome = CommandOutcome::Rejected(NOTE_RETURN_REFUSAL.into());
+                    if let Some(round) = self.round.as_mut() {
+                        round.assistant_lines.push(command.source());
+                        round.records.push(CommandRecord {
+                            sequence: input.sequence,
+                            command: command.clone(),
+                            outcome: outcome.clone(),
+                            started_at: now,
+                            result_at: now,
+                        });
+                    }
+                    self.timing.first_command_result.get_or_insert(now);
+                    self.count_app_switch(&command, false, true);
+                    self.note_command_step(&command, &outcome, now, effects);
+                    self.pause_if_switching_stuck(now, effects);
+                    return;
+                }
                 let Some(round) = self.round.as_mut() else {
                     return;
                 };
@@ -3620,6 +3689,84 @@ impl TaskMachine {
         }
     }
 
+    fn remember_note(&mut self, text: &str) {
+        // Writing down something new is progress. Repeating a note is not.
+        if !new_note(self.context.history.notes(), text) {
+            return;
+        }
+        self.switches = 0;
+        self.note_app = match &self.target {
+            Target::App { id, name } => Some(NoteApp {
+                id: id.clone(),
+                name: name.clone(),
+                returns: 0,
+            }),
+            Target::Desktop | Target::None => None,
+        };
+    }
+
+    fn note_input_sent(&mut self) {
+        if let Some(note) = &mut self.note_app {
+            note.returns = 0;
+        }
+    }
+
+    fn forget_note_app(&mut self, id: &str) {
+        if self.note_app.as_ref().is_some_and(|note| note.id == id) {
+            self.note_app = None;
+        }
+    }
+
+    fn note_returned_to(&mut self, target: &Target) {
+        let Target::App { id, .. } = target else {
+            return;
+        };
+        if self.target.app_id() == id {
+            return;
+        }
+        if let Some(note) = &mut self.note_app {
+            if note.id == *id {
+                note.returns += 1;
+            }
+        }
+    }
+
+    fn refuses_note_return(&self, command: &Command) -> bool {
+        let Some(note) = &self.note_app else {
+            return false;
+        };
+        if self.context.history.notes().is_empty()
+            || note.returns == 0
+            || self.target.app_id() == note.id
+        {
+            return false;
+        }
+        let name = match command {
+            Command::Switch { name } | Command::Start { name } => name,
+            _ => return false,
+        };
+        note.id == *name || note.name.to_lowercase() == name.to_lowercase()
+    }
+
+    fn count_app_switch(&mut self, command: &Command, stayed: bool, alone: bool) {
+        if matches!(command, Command::Close { .. }) || stayed {
+            self.switches = 0;
+        } else if alone && matches!(command, Command::Switch { .. } | Command::Start { .. }) {
+            self.switches += 1;
+        }
+    }
+
+    fn pause_if_switching_stuck(&mut self, now: Instant, effects: &mut Vec<Effect>) {
+        if self.switches >= BACK_AND_FORTH_LIMIT {
+            self.pause(
+                PauseReason::Stuck,
+                "kept switching applications without doing anything else".into(),
+                now,
+                effects,
+            );
+        }
+    }
+
     pub(super) fn is_first_turn(&self) -> bool {
         self.next_turn == 1
     }
@@ -3659,17 +3806,21 @@ impl TaskMachine {
         };
         self.run_epoch += 1;
         let command = app.command.clone();
-        if matches!(command, Command::Close { .. }) || (result.is_ok() && replacement.is_none()) {
-            self.switches = 0;
-        } else if round.valid_commands == 1 && !matches!(command, Command::Apps) {
-            self.switches += 1;
-        }
+        let stayed = result.is_ok() && replacement.is_none();
         let outcome = result.unwrap_or_else(CommandOutcome::Rejected);
         app.outcome = outcome.clone();
         app.result_at = now;
+        let close_after_switch = round.close_after_switch.is_some();
+        let switch_alone = round.non_note_commands == 1;
         round.records.push(app);
+        self.count_app_switch(&command, stayed, switch_alone);
+        if matches!(command, Command::Switch { .. } | Command::Start { .. }) {
+            if let Some(replacement) = &replacement {
+                self.note_returned_to(&replacement.target);
+            }
+        }
         self.timing.first_command_result.get_or_insert(now);
-        let switched = replacement.is_some() || round.close_after_switch.is_some();
+        let switched = replacement.is_some() || close_after_switch;
         if switched {
             self.close_interrupted_round(now, effects);
         }
@@ -3690,12 +3841,7 @@ impl TaskMachine {
             return;
         }
         if self.switches >= BACK_AND_FORTH_LIMIT {
-            self.pause(
-                PauseReason::Stuck,
-                "kept switching applications without doing anything else".into(),
-                now,
-                effects,
-            );
+            self.pause_if_switching_stuck(now, effects);
         } else if switched && self.state == TaskState::Running {
             let seed = self.fresh_seed(Vec::new());
             self.begin_seed(seed, now, effects);
@@ -3731,7 +3877,11 @@ impl TaskMachine {
         let mut notice = format!("Now operating {}. {reminder}", self.target.label());
         if self.switches > 1 {
             notice.push(' ');
-            notice.push_str(SWITCHING_NOTICE);
+            notice.push_str(if self.context.history.notes().is_empty() {
+                SWITCHING_NOTICE
+            } else {
+                SWITCHING_NOTES_NOTICE
+            });
         }
         self.target_notice = Some(notice);
         self.window_deadline = replacement.wait_for_window.then_some(now + WINDOW_TIMEOUT);
@@ -3784,6 +3934,7 @@ impl TaskMachine {
             Ok(mark) if changed && mark.shape != Shape::Clear => CommandOutcome::Skipped,
             Ok(mark) => {
                 self.annotate(mark, effects);
+                self.note_input_sent();
                 CommandOutcome::Ok
             }
             Err(reason) => {
@@ -3945,6 +4096,7 @@ impl TaskMachine {
                 largest_share: 0.0,
             });
         }
+        self.note_input_sent();
         effects.push(Effect::Act {
             epoch: self.run_epoch,
             turn: self.round.as_ref().map(|round| round.turn).unwrap_or(0),
@@ -5678,6 +5830,52 @@ mod tests {
         }
     }
 
+    fn apps_in(name: &str) -> Harness {
+        let mut machine =
+            TaskMachine::for_target(1, TaskSettings::default(), target(name), true, 0);
+        machine.initial_apps = Some(format!(
+            "Local apps (* current)\n* {name:?} running\n- \"Editor\" stopped"
+        ));
+        Harness {
+            machine,
+            now: Instant::now(),
+        }
+    }
+
+    fn connect_switch(h: &mut Harness, turn: u64, reply: &str, app: &str) {
+        let effects = h.text(turn, reply);
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Retarget { name, .. } if name == app
+            )),
+            "switch to {app} was not sent"
+        );
+        h.input(connected(h.machine.run_epoch, app, false));
+    }
+
+    fn after_first_free_return() -> Harness {
+        let mut h = apps_in("Postroom");
+        h.start_task();
+        connect_switch(
+            &mut h,
+            1,
+            "note \"order FS-294806\"\nswitch Claims\n",
+            "Claims",
+        );
+        h.start_round(2, 2);
+        connect_switch(&mut h, 2, "switch Postroom\n", "Postroom");
+        h.start_round(3, 3);
+        h
+    }
+
+    fn back_in_claims_after_return() -> Harness {
+        let mut h = after_first_free_return();
+        connect_switch(&mut h, 3, "switch Claims\n", "Claims");
+        h.start_round(4, 4);
+        h
+    }
+
     fn returning_for_close(epoch: u64) -> Input {
         Input::ReturningForClose {
             epoch,
@@ -6427,6 +6625,177 @@ mod tests {
         assert!(!request_text(&effects).contains("The picture is blank."));
         h.text(4, "done\n");
         assert_eq!(h.machine.state, TaskState::Done);
+    }
+
+    #[test]
+    fn note_novelty_compares_digit_words_or_compact_text() {
+        let numbered = ["order FS-294806".to_string()];
+        assert!(!new_note(&numbered, "confirmed: \"FS-294806\"."));
+        assert!(new_note(&numbered, "confirmed: FS-294807"));
+
+        let plain = ["Keep This".to_string()];
+        assert!(!new_note(&plain, "keepthis"));
+        assert!(new_note(&plain, "keep that"));
+    }
+
+    #[test]
+    fn second_return_to_a_noted_app_is_refused_and_typing_continues() {
+        let mut h = back_in_claims_after_return();
+        let effects = h.text(4, "switch Postroom\n");
+        assert!(effects
+            .iter()
+            .all(|effect| !matches!(effect, Effect::Retarget { .. })));
+        assert!(effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Fetch { round: 5, .. })));
+        assert_eq!(h.machine.target, target("Claims"));
+
+        let text = request_text(&h.start_round(5, 5));
+        assert!(text.contains(NOTE_RETURN_REFUSAL));
+        let effects = h.text(5, "type \"FS-294806\"\n");
+        assert_eq!(act_commands(&effects).len(), 1);
+    }
+
+    #[test]
+    fn repeating_the_same_note_does_not_allow_another_return() {
+        let mut h = back_in_claims_after_return();
+        let effects = h.text(4, "note \"confirmed: FS-294806\"\nstart Postroom\n");
+        assert!(effects
+            .iter()
+            .all(|effect| !matches!(effect, Effect::Retarget { .. })));
+        assert_eq!(h.machine.target, target("Claims"));
+        let text = request_text(&h.start_round(5, 5));
+        assert!(text.contains(NOTE_RETURN_REFUSAL));
+    }
+
+    #[test]
+    fn a_note_with_a_new_value_allows_the_return() {
+        let mut h = after_first_free_return();
+        h.text(3, "note \"second value AB-1234\"\n");
+        h.text_done(3, false);
+        h.start_round(4, 4);
+        connect_switch(&mut h, 4, "switch Claims\n", "Claims");
+        h.start_round(5, 5);
+        connect_switch(&mut h, 5, "switch Postroom\n", "Postroom");
+        assert_eq!(h.machine.target, target("Postroom"));
+    }
+
+    #[test]
+    fn notes_in_three_applications_do_not_refuse_the_first_round_of_returns() {
+        let mut h = apps_in("Postroom");
+        h.start_task();
+        connect_switch(
+            &mut h,
+            1,
+            "note \"postroom P-1\"\nswitch Claims\n",
+            "Claims",
+        );
+        h.start_round(2, 2);
+        connect_switch(&mut h, 2, "note \"claims C-2\"\nswitch Editor\n", "Editor");
+        h.start_round(3, 3);
+        connect_switch(
+            &mut h,
+            3,
+            "note \"editor E-3\"\nswitch Postroom\n",
+            "Postroom",
+        );
+        h.start_round(4, 4);
+        connect_switch(&mut h, 4, "switch Claims\n", "Claims");
+        h.start_round(5, 5);
+        connect_switch(&mut h, 5, "switch Editor\n", "Editor");
+        assert_eq!(h.machine.target, target("Editor"));
+        assert_eq!(h.machine.state, TaskState::Running);
+    }
+
+    #[test]
+    fn noting_a_new_value_in_each_of_many_applications_is_not_going_back_and_forth() {
+        let mut h = apps_in("Shop 0");
+        h.start_task();
+        for turn in 1..=12 {
+            let next = format!("Shop {turn}");
+            let reply = format!("note \"price {turn}0.50\"\nswitch \"{next}\"\n");
+            connect_switch(&mut h, turn, &reply, &next);
+            assert_eq!(h.machine.state, TaskState::Running, "{turn}");
+            let text = request_text(&h.start_round(turn + 1, turn + 1));
+            assert!(!text.contains(SWITCHING_NOTES_NOTICE));
+        }
+    }
+
+    #[test]
+    fn an_input_between_returns_allows_the_next_return() {
+        let mut h = back_in_claims_after_return();
+        let effects = h.text(4, "click 100 100\n");
+        assert_eq!(act_commands(&effects), [1]);
+        h.text_done(4, false);
+        h.result(1, ActionResult::Ok);
+        let at = h.now;
+        h.change(5, at, false, 0.1);
+        let effects = h.tick(120);
+        assert!(effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Fetch { round: 5, .. })));
+        h.start_round(5, 5);
+        connect_switch(&mut h, 5, "switch Postroom\n", "Postroom");
+        assert_eq!(h.machine.target, target("Postroom"));
+    }
+
+    #[test]
+    fn returns_without_notes_are_not_refused() {
+        let mut h = apps_in("Postroom");
+        h.start_task();
+        for (turn, app) in [
+            (1, "Claims"),
+            (2, "Postroom"),
+            (3, "Claims"),
+            (4, "Postroom"),
+        ] {
+            connect_switch(&mut h, turn, &format!("switch {app}\n"), app);
+            if turn < 4 {
+                h.start_round(turn + 1, turn + 1);
+            }
+        }
+        assert_eq!(h.machine.target, target("Postroom"));
+        assert_eq!(h.machine.state, TaskState::Running);
+    }
+
+    #[test]
+    fn repeated_refused_returns_end_in_the_switching_pause() {
+        let mut h = back_in_claims_after_return();
+        for turn in 4..12 {
+            let effects = h.text(turn, "switch Postroom\n");
+            assert!(effects
+                .iter()
+                .all(|effect| !matches!(effect, Effect::Retarget { .. })));
+            if h.machine.state == TaskState::Paused {
+                break;
+            }
+            h.start_round(turn + 1, turn + 1);
+        }
+        assert_eq!(h.machine.reason, Some(PauseReason::Stuck));
+        assert_eq!(
+            h.machine.detail.as_deref(),
+            Some("kept switching applications without doing anything else")
+        );
+        assert_eq!(h.machine.target, target("Claims"));
+    }
+
+    #[test]
+    fn the_repeated_switch_notice_depends_on_having_notes() {
+        for with_notes in [false, true] {
+            let mut h = apps_in("Postroom");
+            h.start_task();
+            let reply = if with_notes {
+                "note \"order FS-294806\"\nswitch Claims\n"
+            } else {
+                "switch Claims\n"
+            };
+            connect_switch(&mut h, 1, reply, "Claims");
+            h.start_round(2, 2);
+            connect_switch(&mut h, 2, "switch Postroom\n", "Postroom");
+            let text = request_text(&h.start_round(3, 3));
+            assert_eq!(text.contains(SWITCHING_NOTES_NOTICE), with_notes);
+            assert_eq!(text.contains(SWITCHING_NOTICE), !with_notes);
+        }
     }
 
     #[test]
