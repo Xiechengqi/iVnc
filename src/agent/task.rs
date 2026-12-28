@@ -1021,6 +1021,7 @@ struct CommandSignature {
 
 const NO_COMMAND_NOTICE: &str = "Your reply contained no command, so nothing happened and the user did not see it. To give the user an answer, write done \"answer\"; otherwise write a command.";
 const MAGNIFIER_NOTICE: &str = "The mouse pointer over your last click is a magnifying glass: that is a picture, and clicking only zooms it. The buttons and text in it are painted and cannot be used. Do not click in it again. Look for the real control outside the picture; if there is none, write done and tell the user that this is only a picture.";
+const PICTURE_FINISH_NOTICE: &str = "The control you were looking for exists only in the picture. Unless the current picture shows the real control, write done now and tell the user why you cannot use it.";
 const BACK_AND_FORTH_NOTICE: &str = "You are alternating between the same two actions. Earlier pictures are gone: if this picture shows a value the task needs, write it down with note now, before you leave.";
 const SWITCHING_NOTICE: &str = "You switched again without doing anything else. If this picture shows a value the task needs, write it down with note in this reply, before any switch.";
 const DRAWING_NOTICE: &str =
@@ -1032,6 +1033,8 @@ const BACK_AND_FORTH_LIMIT: usize = 8;
 /// Ineffective actions in a row before a warning and before the task pauses.
 const INEFFECTIVE_WARNING: usize = 4;
 const INEFFECTIVE_LIMIT: usize = 12;
+const PICTURE_ROUND_WARNING: usize = 8;
+const PICTURE_ROUND_LIMIT: usize = 14;
 const PAINTED_CLICK_WAIT: Duration = Duration::from_millis(2500);
 const SPOT_RADIUS: u32 = 24;
 const MAX_SPOTS: usize = 8;
@@ -1072,6 +1075,16 @@ struct DeadSpot {
     size: (u32, u32),
     patch: image::RgbImage,
     clicks: usize,
+}
+
+fn plain_left_click(command: &Command) -> bool {
+    matches!(command, Command::Click {
+        button: MouseButton::Left, count: 1 | 2, modifiers, ..
+    } if *modifiers == Modifiers::default())
+}
+
+fn zoom_cursor(shape: Option<&str>) -> bool {
+    matches!(shape, Some("zoom-in" | "zoom-out"))
 }
 
 fn click_point(command: &Command, space: CoordinateSpace, picture: &Picture) -> Option<(u32, u32)> {
@@ -1147,6 +1160,15 @@ struct AppSpots {
 }
 
 #[derive(Default)]
+struct PictureWatch {
+    // Only a firm or magnifier notice starts counting, across applications.
+    rounds: Option<usize>,
+    warning_due: bool,
+    // Start of the last input that can make progress, and whether it can zoom.
+    input: Option<(Instant, bool)>,
+}
+
+#[derive(Default)]
 struct ClickWait {
     // Compare the start with observer timestamps and the result with the running clock.
     last: Option<(Instant, Duration)>,
@@ -1158,13 +1180,29 @@ struct ClickWait {
     // Only confirmed spots travel across switches. The pause count is task-wide.
     parked: VecDeque<AppSpots>,
     blocked: usize,
+    picture_watch: PictureWatch,
     // An input can react before the next command in its batch, or much later.
     watch_reaction_from: Option<Instant>,
 }
 
 impl ClickWait {
+    fn watch_input(&mut self, command: &Command, started_at: Instant) {
+        // Moving and scrolling can change the view without enabling a button.
+        let start = match command {
+            Command::Scroll { .. } | Command::Move { .. } => None,
+            _ => Some(started_at),
+        };
+        self.picture_watch.input = start.map(|at| (at, plain_left_click(command)));
+        if matches!(command, Command::ReplaceTab) {
+            self.forget_spots();
+        } else {
+            self.watch_reaction_from = start;
+        }
+    }
+
     fn leave_app(&mut self, id: &str, title: Option<String>, focus: Option<uuid::Uuid>) {
         self.watch_reaction_from = None;
+        self.picture_watch.input = None;
         let spots = std::mem::take(&mut self.spots);
         if let Some(title) = title.filter(|_| !spots.is_empty()) {
             self.parked.push_back(AppSpots {
@@ -1797,6 +1835,7 @@ impl TaskMachine {
         self.done_check.answer = None;
         self.switches = 0;
         self.idle_rounds = None;
+        self.click_wait.picture_watch = PictureWatch::default();
         if self.state == TaskState::Paused {
             self.context.add_user_text(&text);
             self.touch();
@@ -1898,6 +1937,7 @@ impl TaskMachine {
         self.run_epoch += 1;
         self.switches = 0;
         self.idle_rounds = None;
+        self.click_wait.picture_watch = PictureWatch::default();
         self.missing = false;
         self.state = TaskState::Running;
         self.reason = None;
@@ -2278,8 +2318,12 @@ impl TaskMachine {
         let tab_strip = picture.and_then(|picture| self.tab_strip(&seed, picture));
         let mut notices = seed.notices.clone();
         if picture.is_some() {
+            self.check_picture_reaction();
             self.check_delayed_reaction();
             self.picture_notice(now, &mut notices);
+        }
+        if std::mem::take(&mut self.click_wait.picture_watch.warning_due) {
+            notices.push(PICTURE_FINISH_NOTICE.into());
         }
         if let Some(check) = &seed.done_check {
             notices.push(cleanup_notice(
@@ -2521,14 +2565,7 @@ impl TaskMachine {
             match &outcome {
                 CommandOutcome::Ok => {
                     self.done_check.input_since_check |= !command.closes_window();
-                    match command {
-                        Command::ReplaceTab => self.click_wait.forget_spots(),
-                        // Moving and scrolling can change the view without enabling a button.
-                        Command::Scroll { .. } | Command::Move { .. } => {
-                            self.click_wait.watch_reaction_from = None;
-                        }
-                        _ => self.click_wait.watch_reaction_from = Some(active.started_at),
-                    }
+                    self.click_wait.watch_input(&command, active.started_at);
                     if needs_watch {
                         let watch = WatchState {
                             until: now + WATCH_AFTER_INPUT,
@@ -3414,6 +3451,9 @@ impl TaskMachine {
             return;
         }
         self.note_command_step(&command, &outcome, now, effects);
+        if switched && self.finish_picture_round(now, effects) {
+            return;
+        }
         if self.switches >= BACK_AND_FORTH_LIMIT {
             self.pause(
                 PauseReason::Stuck,
@@ -3440,6 +3480,7 @@ impl TaskMachine {
             self.done_check.changed_app |= self.done_check.answer.is_some();
             "Previous pictures belonged to another application."
         };
+        self.check_picture_reaction();
         self.check_delayed_reaction();
         self.end_click_run();
         if replacement.wait_for_window || replacement.target.app_id() == self.target.app_id() {
@@ -3541,6 +3582,7 @@ impl TaskMachine {
         now: Instant,
         effects: &mut Vec<Effect>,
     ) {
+        self.check_picture_reaction();
         self.check_delayed_reaction();
         let blocked = if command.is_ctrl_w()
             && self
@@ -3852,14 +3894,7 @@ impl TaskMachine {
         }
 
         self.update_repetition(&round, &mut notices);
-        if self.click_wait.blocked >= 3 {
-            self.click_wait.blocked = 0;
-            self.pause(
-                PauseReason::Stuck,
-                "the button is only in a picture".into(),
-                now,
-                effects,
-            );
+        if self.finish_picture_round(now, effects) {
             return;
         }
         if self.repetition.count >= 5 {
@@ -4041,6 +4076,40 @@ impl TaskMachine {
         self.click_wait.places.clear();
     }
 
+    // Check before the next input or switch can change the screen, and after settling.
+    fn check_picture_reaction(&mut self) {
+        let watch = &mut self.click_wait.picture_watch;
+        let Some((start, plain_click)) = watch.input else {
+            return;
+        };
+        if plain_click && zoom_cursor(self.latest_cursor_shape.as_deref()) {
+            watch.input = None;
+        } else if self.last_click_reaction_at.is_some_and(|at| at >= start) {
+            *watch = PictureWatch::default();
+        }
+    }
+
+    // A switch that replaces the port finishes its round outside complete_round.
+    fn finish_picture_round(&mut self, now: Instant, effects: &mut Vec<Effect>) -> bool {
+        self.check_picture_reaction();
+        let watch = &mut self.click_wait.picture_watch;
+        if let Some(rounds) = &mut watch.rounds {
+            *rounds += 1;
+            watch.warning_due = *rounds == PICTURE_ROUND_WARNING;
+        }
+        if self.click_wait.blocked < 3 && watch.rounds.unwrap_or(0) < PICTURE_ROUND_LIMIT {
+            return false;
+        }
+        self.click_wait.blocked = 0;
+        self.pause(
+            PauseReason::Stuck,
+            "the button is only in a picture".into(),
+            now,
+            effects,
+        );
+        true
+    }
+
     // A reaction can arrive after settling, while waiting for a picture or a reply.
     fn check_delayed_reaction(&mut self) {
         let Some(at) = self.last_click_reaction_at else {
@@ -4078,15 +4147,10 @@ impl TaskMachine {
     fn blocked_click(&self, command: &Command, now: Instant) -> Option<CommandOutcome> {
         let round = self.round.as_ref()?;
         let picture = round.picture.as_ref()?;
-        if !matches!(command, Command::Click {
-            button: MouseButton::Left, count: 1, modifiers, ..
-        } if *modifiers == Modifiers::default())
+        if !plain_left_click(command)
             || !self.same_window(&picture.scene)
             || !self.allows_painted_notice()
-            || matches!(
-                self.latest_cursor_shape.as_deref(),
-                Some("zoom-in" | "zoom-out")
-            )
+            || zoom_cursor(self.latest_cursor_shape.as_deref())
             || matches!(
                 picture.scene.cursor_shape.as_deref(),
                 Some("zoom-in" | "zoom-out" | "pointer")
@@ -4105,7 +4169,10 @@ impl TaskMachine {
             return Some(CommandOutcome::Painted(spot.clicks));
         }
 
-        if self.click_wait.places.len() + round.records.len() < 3 {
+        // An unconfirmed spot may need a double click. Only singles wait.
+        if matches!(command, Command::Click { count: 2, .. })
+            || self.click_wait.places.len() + round.records.len() < 3
+        {
             return None;
         }
         let mut last = self.click_wait.last.map(|(_, elapsed)| elapsed);
@@ -4137,6 +4204,7 @@ impl TaskMachine {
         };
         let blocked = match self.click_wait.pending.take() {
             Some(ClickNotice::Magnifier) => {
+                self.click_wait.picture_watch.rounds.get_or_insert(0);
                 notices.push(MAGNIFIER_NOTICE.into());
                 return;
             }
@@ -4150,13 +4218,15 @@ impl TaskMachine {
             .last
             .filter(|_| n >= 2 && self.allows_painted_notice());
         // The deadline can pass while the model is replying to the ordinary notice.
-        if waiting.is_some_and(|(_, result)| {
+        let firm = waiting.is_some_and(|(_, result)| {
             self.click_wait.firm_sent || self.remaining_click_wait(result, now).is_zero()
-        }) {
+        });
+        if firm {
             self.click_wait.remember(n);
+        }
+        if firm || blocked.is_some() {
+            self.click_wait.picture_watch.rounds.get_or_insert(0);
             notices.push(firm_notice(blocked.unwrap_or(n)));
-        } else if let Some(clicks) = blocked {
-            notices.push(firm_notice(clicks));
         } else if waiting.is_some() {
             notices.push(format!("Your last {n} clicks changed nothing. Either the application is still working, or what you clicked is only painted: part of a picture or screenshot shown on the page, which never reacts. If you have not waited yet, reply wait 3000 then look. If the screen is still the same after that, do not click there again: look for the real control outside the picture (scroll, another page). If there is none, write done and tell the user that these buttons are only in a picture."));
         }
@@ -4169,12 +4239,7 @@ impl TaskMachine {
         // Only the last successful input can be associated with the current cursor.
         let last = round.successful_inputs().next_back();
         let magnifier = last.filter(|r| {
-            matches!(
-                self.latest_cursor_shape.as_deref(),
-                Some("zoom-in" | "zoom-out")
-            ) && matches!(r.command, Command::Click {
-                    button: MouseButton::Left, count: 1 | 2, modifiers, ..
-                } if modifiers == Modifiers::default())
+            zoom_cursor(self.latest_cursor_shape.as_deref()) && plain_left_click(&r.command)
         });
         let mut repeated = false;
         let image = std::cell::LazyCell::new(|| decode_picture(picture));
@@ -7635,15 +7700,80 @@ mod tests {
             assert_eq!(h.machine.repetition.ineffective_clicks, turn as usize);
             let data = serde_json::to_string(&h.machine.record(h.now)).unwrap();
             assert!(!data.contains("cursor_shape") && !data.contains(shape));
+            assert!(!data.contains("picture_watch"));
             if turn < 5 {
                 let text = request_text(&h.start_round(turn + 1, turn + 1));
                 assert_eq!(text.matches(MAGNIFIER_NOTICE).count(), 1);
+                assert_eq!(
+                    h.machine.click_wait.picture_watch.rounds,
+                    Some(turn as usize - 1)
+                );
                 assert!(!text.contains("only painted"));
                 assert!(!text.contains("three times") && !text.contains("changed nothing"));
                 assert!(text.contains("later commands in the batch were skipped"));
             }
         }
         assert_eq!(h.machine.reason, Some(PauseReason::Stuck));
+    }
+
+    #[test]
+    fn scrolling_the_image_and_reopening_chrome_warns_once_then_pauses() {
+        let mut h = Harness::apps();
+        h.start_task();
+        h.text(1, EXPORT);
+        h.change_with_scene(2, h.now, 0.9, cursor("zoom-out"));
+        h.result(1, ActionResult::Ok);
+        h.tick(400);
+        let first = request_text(&h.round_with_scene(2, 2, cursor("zoom-out")));
+        assert!(first.contains(MAGNIFIER_NOTICE) && !first.contains(PICTURE_FINISH_NOTICE));
+        for n in 1..=14 {
+            let turn = n + 1;
+            match n {
+                2 | 8 | 14 => {
+                    h.text(turn, "start Chrome\n");
+                    h.input(Input::AppStarted {
+                        id: "chrome".into(),
+                        generation: n.to_string(),
+                    });
+                    h.input(connected(h.machine.run_epoch, "Chrome", true));
+                }
+                3 | 9 => {
+                    h.text(turn, "switch Mail\n");
+                    h.input(connected(h.machine.run_epoch, "Mail", false));
+                }
+                4 | 10 => {
+                    h.text(turn, "close Chrome\n");
+                    h.input(Input::Closed {
+                        epoch: h.machine.run_epoch,
+                        result: Ok("chrome".into()),
+                    });
+                }
+                _ => {
+                    let direction = if n % 2 == 0 { "up" } else { "down" };
+                    let id = h.machine.next_command;
+                    let line = format!("scroll 100 80 {direction} 3\nlook\n");
+                    assert_eq!(act_commands(&h.text(turn, &line)), [id]);
+                    h.change_with_scene(turn + 1, h.now, 0.8, cursor("zoom-out"));
+                    h.result(id, ActionResult::Ok);
+                    h.tick(400);
+                }
+            }
+            if n < 14 {
+                let next = h.start_round(turn + 1, turn + 1);
+                assert!(has_start_turn(&next, turn + 1));
+                assert_eq!(
+                    request_text(&next).matches(PICTURE_FINISH_NOTICE).count(),
+                    usize::from(n == 8),
+                    "after round {n}"
+                );
+            }
+        }
+        assert_eq!(h.machine.state, TaskState::Paused);
+        assert_eq!(h.machine.reason, Some(PauseReason::Stuck));
+        assert_eq!(
+            h.machine.detail.as_deref(),
+            Some("the button is only in a picture")
+        );
     }
 
     #[test]
@@ -7874,6 +8004,115 @@ mod tests {
     }
 
     #[test]
+    fn finding_the_real_button_after_a_long_scroll_ends_the_picture_watch() {
+        for scrolls in [7, 13] {
+            let mut h = painted_page();
+            for n in 1..=scrolls {
+                let turn = n + 1;
+                h.text(turn, "scroll 100 80 down 3\nlook\n");
+                h.change(turn, h.now, false, 0.5);
+                h.result(turn + 1, ActionResult::Ok);
+                h.tick(400);
+                let next = h.round_with_picture(turn + 1, browser_picture(turn, "Window"), None);
+                assert!(has_start_turn(&next, turn + 1));
+                assert_eq!(request_text(&next).contains(PICTURE_FINISH_NOTICE), n == 8);
+            }
+            let turn = scrolls + 2;
+            // Scrolling changed the patch at the first confirmed spot.
+            let effects = h.text(turn, "click 0 0 \"Export\"\nlook\n");
+            assert_eq!(act_commands(&effects), [turn + 1]);
+            h.change(turn, h.now, true, 0.001);
+            h.result(turn + 1, ActionResult::Ok);
+            h.tick(400);
+            let next = h.start_round(turn + 1, turn);
+            assert!(has_start_turn(&next, turn + 1));
+            assert!(!request_text(&next).contains(PICTURE_FINISH_NOTICE));
+            assert_eq!(h.machine.click_wait.picture_watch.rounds, None);
+        }
+    }
+
+    #[test]
+    fn continuing_or_correcting_a_task_starts_the_picture_count_over() {
+        for pause in [true, false] {
+            let mut h = painted_page();
+            for turn in 2..=8 {
+                h.text(turn, "note \"checking\"\nwait 100\nlook\n");
+                h.tick(100);
+                assert_firm_notice(&h.start_round(turn + 1, 1), 2);
+            }
+            assert_eq!(h.machine.click_wait.picture_watch.rounds, Some(7));
+            if pause {
+                h.input(Input::Pause);
+                h.input(Input::Resume);
+            } else {
+                h.input(Input::Say {
+                    text: "Try again".into(),
+                });
+            }
+            assert_firm_notice(&h.start_round(10, 1), 2);
+            h.text(10, "look\n");
+            assert!(!request_text(&h.start_round(11, 1)).contains(PICTURE_FINISH_NOTICE));
+            assert_eq!(h.machine.click_wait.picture_watch.rounds, Some(1));
+        }
+    }
+
+    #[test]
+    fn zoom_and_empty_replies_count_but_a_late_reaction_stops_the_watch() {
+        let mut h = painted_page();
+        h.text(2, "click 60 40 \"Zoom in\"\nlook\n");
+        h.change_with_scene(2, h.now, 0.6, cursor("zoom-out"));
+        h.result(3, ActionResult::Ok);
+        h.tick(400);
+        h.start_round(3, 2);
+        h.text_done(3, false);
+        h.start_round(4, 2);
+        h.text(4, "key enter\nlook\n");
+        h.result(4, ActionResult::Ok);
+        h.tick(400);
+        assert_eq!(h.machine.click_wait.picture_watch.rounds, Some(3));
+        h.start_round(5, 2);
+        h.change(3, h.now, true, 0.001);
+        h.text(5, "look\n");
+        assert_eq!(h.machine.click_wait.picture_watch.rounds, None);
+    }
+
+    #[test]
+    fn only_a_real_reaction_ends_the_picture_watch_even_in_a_batch() {
+        for line in [
+            "click 60 40",
+            "key enter",
+            "type \"x\"",
+            "drag 60 40 90 50",
+            "replacetab",
+        ] {
+            for reacts in [false, true] {
+                let mut h = painted_page();
+                h.text(2, "look\n");
+                h.start_round(3, 1);
+                let batch = format!("{line}\nscroll 100 80 down 1\nlook\n");
+                assert_eq!(act_commands(&h.text(3, &batch)), [3]);
+                if reacts {
+                    h.change(2, h.now, true, 0.001);
+                }
+                let mut effects = h.result(3, ActionResult::Ok);
+                effects.extend(h.tick(120));
+                // Replacing the tab always ends the batch.
+                if line != "replacetab" {
+                    assert_eq!(act_commands(&effects), [4], "{line}");
+                    h.change(3, h.now, false, 0.2);
+                    h.result(4, ActionResult::Ok);
+                }
+                h.tick(400);
+                assert_eq!(
+                    h.machine.click_wait.picture_watch.rounds,
+                    (!reacts).then_some(2),
+                    "{line}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn fast_model_on_a_flashing_report_page_only_sends_two_export_clicks() {
         let mut h = Harness::new(TaskSettings::default());
         h.input(Input::Start {
@@ -8004,6 +8243,48 @@ mod tests {
         assert_eq!(h.machine.repetition.ineffective, 3);
         assert_eq!(h.machine.next_command, 4);
         assert_picture_pause(&mut h, 5, false);
+    }
+
+    #[test]
+    fn double_click_on_export_is_sent_even_after_three_unconfirmed_singles() {
+        let mut h = three_quick_exports();
+        assert_eq!(h.machine.click_wait.picture_watch.rounds, None);
+        let effects = h.text(4, "click 120 80 double \"Export button\"\nlook\n");
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Act {
+                action: AgentAction::Click { count: 2, .. },
+                ..
+            }
+        )));
+        h.change(5, h.now, true, 0.001);
+        h.result(4, ActionResult::Ok);
+        h.tick(400);
+        assert!(!request_text(&report_round(&mut h, 5)).contains("only painted"));
+    }
+
+    #[test]
+    fn double_click_after_two_blocked_exports_is_the_third_block() {
+        let mut h = painted_page();
+        for turn in 2..=3 {
+            assert!(act_commands(&h.text(turn, EXPORT)).is_empty());
+            assert_firm_notice(
+                &h.round_with_picture(turn + 1, browser_picture(1, "Window"), None),
+                2,
+            );
+        }
+        let effects = h.text(4, "click 120 80 double \"Export button\"\nkey enter\n");
+        assert!(act_commands(&effects).is_empty());
+        assert_eq!(h.machine.next_command, 3);
+        assert_eq!(
+            h.machine.steps.last().unwrap().result,
+            StepResult::Rejected("picture_button".into())
+        );
+        assert_eq!(h.machine.reason, Some(PauseReason::Stuck));
+        assert_eq!(
+            h.machine.detail.as_deref(),
+            Some("the button is only in a picture")
+        );
     }
 
     #[test]
@@ -8507,7 +8788,7 @@ mod tests {
     #[test]
     fn only_plain_left_clicks_without_an_interactive_cursor_are_blocked() {
         for line in [
-            "click 120 80 double",
+            "click 120 80 double ctrl",
             "click 120 80 triple",
             "click 120 80 right",
             "click 120 80 middle",
