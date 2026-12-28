@@ -873,17 +873,14 @@ struct RoundSeed {
     change_restart_used: bool,
 }
 
-impl RoundSeed {
-    fn has_navigation_reminder(&self) -> bool {
-        // The switching reminder is appended to the new application's name.
-        self.notices.iter().any(|notice| {
-            matches!(
-                notice.as_str(),
-                BACK_AND_FORTH_NOTICE | BACK_AND_FORTH_NOTES_NOTICE
-            ) || notice.ends_with(SWITCHING_NOTICE)
-                || notice.ends_with(SWITCHING_NOTES_NOTICE)
-        })
-    }
+fn navigation_reminder(notice: &str) -> bool {
+    matches!(
+        notice,
+        BACK_AND_FORTH_NOTICE
+            | BACK_AND_FORTH_NOTES_NOTICE
+            | SWITCHING_NOTICE
+            | SWITCHING_NOTES_NOTICE
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1203,6 +1200,8 @@ struct CommandSignature {
 const NO_COMMAND_NOTICE: &str = "Your reply contained no command, so nothing happened and the user did not see it. To give the user an answer, write done \"answer\"; otherwise write a command.";
 const MAGNIFIER_NOTICE: &str = "The mouse pointer over your last click is a magnifying glass: that is a picture, and clicking only zooms it. The buttons and text in it are painted and cannot be used. Do not click in it again. Look for the real control outside the picture; if there is none, write done and tell the user that this is only a picture.";
 const PICTURE_FINISH_NOTICE: &str = "The control you were looking for exists only in the picture. Unless the current picture shows the real control, write done now and tell the user why you cannot use it.";
+const PICTURE_SCROLL_NOTICE: &str = "You already clicked a painted button on this page. It is part of a picture: the click did nothing, so there is no result to look for in another page or application. Do not click in the picture again and do not leave to check. Look for the real control outside the picture, and scroll if you have not seen the whole page yet. If there is none, write done now and tell the user that the button is only in a picture.";
+const PICTURE_RETURN_NOTICE: &str = "You came back to the picture whose painted button you already clicked. Nothing in it works. The click did nothing: no file, no message and no other result exists, here or in another page or application. Do not click in it and do not switch away again. Unless you can see the real control outside the picture, your reply must be done, telling the user that the button is only in a picture.";
 const BACK_AND_FORTH_NOTICE: &str = "You are alternating between the same two actions. Earlier pictures are gone: if this picture shows a value the task needs, write it down with note now, before you leave.";
 const BACK_AND_FORTH_NOTES_NOTICE: &str = "You are going back and forth between the same two places, but the values under Remembered notes are already saved. Do not go back to look at them again. Use them here: do the next step of the task in this picture now, for example type a noted value into its field or open the next page you have not read. If this picture shows a needed value that is not in the notes, write it down with note first.";
 const REVISIT_NOTICE: &str = r#"You were on this page before and left it without a note, so what it showed is lost. Compare this picture with the notes: if it shows a value the task needs that is missing there, your reply must start with note "that value". Do not close or leave this page before that. If the notes already hold everything this page needs, do not write a note: enter the noted value here now."#;
@@ -1220,6 +1219,7 @@ const INEFFECTIVE_WARNING: usize = 4;
 const INEFFECTIVE_LIMIT: usize = 12;
 const PICTURE_ROUND_WARNING: usize = 8;
 const PICTURE_ROUND_LIMIT: usize = 14;
+const PICTURE_RETURN_LIMIT: usize = 3;
 const PAINTED_CLICK_WAIT: Duration = Duration::from_millis(2500);
 const SPOT_RADIUS: u32 = 24;
 const MAX_SPOTS: usize = 8;
@@ -1256,11 +1256,10 @@ enum NoteApp {
     Multiple,
 }
 
-struct VisitedPage {
+struct Page {
     id: String,
-    title: String,
+    title: Option<String>,
     focus: Option<uuid::Uuid>,
-    noted: bool,
 }
 
 fn page_title(scene: &SceneState) -> Option<&str> {
@@ -1270,17 +1269,84 @@ fn page_title(scene: &SceneState) -> Option<&str> {
         .map(without_unread_count)
 }
 
-impl VisitedPage {
+impl Page {
+    fn new(id: &str, scene: &SceneState) -> Self {
+        Self {
+            id: id.to_owned(),
+            title: page_title(scene).map(str::to_owned),
+            focus: scene.focused_window_key,
+        }
+    }
+
     fn matches(&self, id: &str, scene: &SceneState) -> bool {
         self.id == id
             && self.focus == scene.focused_window_key
-            && page_title(scene) == Some(self.title.as_str())
+            && page_title(scene) == self.title.as_deref()
+    }
+}
+
+struct VisitedPage {
+    page: Page,
+    noted: bool,
+}
+
+struct PaintedPage {
+    page: Page,
+    idle_returns: usize,
+    visit: PictureVisit,
+    // Either a magnifier or a scroll on this page rules out suggesting a scroll.
+    suggest_scroll: bool,
+}
+
+// Follow the pictured page the model replied to, even if the live window has changed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PictureVisit {
+    Here,
+    Away,
+    WorkedElsewhere,
+}
+
+enum VisitReminder {
+    Revisit,
+    Picture(String),
+    Pause,
+}
+
+impl PaintedPage {
+    fn away_notice(&self) -> String {
+        let title =
+            super::context::sanitize_title(self.page.title.as_deref().unwrap_or_default(), 80)
+                .replace('"', "\\\"");
+        let place = match title.trim() {
+            "" => String::new(),
+            name if self.idle_returns == 0 => format!(" in \"{name}\""),
+            name => format!(" \"{name}\""),
+        };
+        if self.idle_returns == 0 {
+            format!("The button you clicked{place} is only painted in a picture. Your click did nothing, so no result of it can appear here or anywhere else. Do not look for one and do not go back to click it again. If the control you need is not in this picture and you have no other place to look, write done now and tell the user that the button is only in a picture.")
+        } else {
+            format!("You left the picture{place}. The button you clicked there is only painted: the click did nothing, so no file, no message and no other result of it exists, here or anywhere else. Do not look for one and do not go back to that picture. Unless this picture shows the real control or a way to it, write done now and tell the user that the button is only in a picture.")
+        }
+    }
+
+    fn replied(&mut self, id: &str, scene: &SceneState) {
+        if self.page.matches(id, scene) {
+            match self.visit {
+                PictureVisit::Here => return,
+                PictureVisit::Away => self.idle_returns += 1,
+                PictureVisit::WorkedElsewhere => self.idle_returns = 0,
+            }
+            self.visit = PictureVisit::Here;
+        } else if self.visit == PictureVisit::Here {
+            self.visit = PictureVisit::Away;
+        }
     }
 }
 
 #[derive(Default)]
 struct PageVisits {
     recent: VecDeque<VisitedPage>,
+    painted: Option<PaintedPage>,
     // First frame of the visit still awaiting a reply. Older pictures can be in flight.
     first_frame: Option<u64>,
 }
@@ -1290,27 +1356,70 @@ impl PageVisits {
         self.first_frame.is_some_and(|frame| picture.frame >= frame)
     }
 
-    fn show(&self, id: &str, picture: &Picture) -> bool {
-        self.pending_for(picture)
-            && self
-                .recent
-                .iter()
-                .any(|page| !page.noted && page.matches(id, &picture.scene))
+    fn confirm_picture(&mut self, id: &str, scene: &SceneState, magnifier: bool) {
+        if let Some(painted) = &mut self.painted {
+            if painted.page.matches(id, scene) {
+                painted.suggest_scroll &= !magnifier;
+                return;
+            }
+        }
+        self.painted = Some(PaintedPage {
+            page: Page::new(id, scene),
+            idle_returns: 0,
+            visit: PictureVisit::Here,
+            suggest_scroll: !magnifier,
+        });
+    }
+
+    fn reminder(&self, id: &str, picture: &Picture) -> Option<VisitReminder> {
+        if !self.pending_for(picture) {
+            return None;
+        }
+        if let Some(painted) = &self.painted {
+            match (painted.visit, painted.page.matches(id, &picture.scene)) {
+                (PictureVisit::Here, false) => {
+                    return Some(VisitReminder::Picture(painted.away_notice()));
+                }
+                (PictureVisit::Away, true) => {
+                    // Count on reply, but stop before sending a third idle return.
+                    if painted.idle_returns + 1 >= PICTURE_RETURN_LIMIT {
+                        return Some(VisitReminder::Pause);
+                    }
+                    let notice = if painted.suggest_scroll {
+                        PICTURE_SCROLL_NOTICE
+                    } else {
+                        PICTURE_RETURN_NOTICE
+                    };
+                    return Some(VisitReminder::Picture(notice.into()));
+                }
+                _ => {}
+            }
+        }
+        self.recent
+            .iter()
+            .any(|visit| !visit.noted && visit.page.matches(id, &picture.scene))
+            .then_some(VisitReminder::Revisit)
     }
 
     // A reply and its notes belong to the picture sent, even if the live window has changed.
     fn replied(&mut self, id: &str, picture: &Picture) {
+        let scene = &picture.scene;
         if self.pending_for(picture) {
             self.first_frame = None;
+            if let Some(painted) = &mut self.painted {
+                painted.replied(id, scene);
+            }
         }
-        let scene = &picture.scene;
         let Some(title) = page_title(scene) else {
             return;
         };
         if title.trim().is_empty() || blank_tab(title) {
             return;
         }
-        let previous = self.recent.iter().position(|page| page.matches(id, scene));
+        let previous = self
+            .recent
+            .iter()
+            .position(|visit| visit.page.matches(id, scene));
         let page = if let Some(index) = previous {
             self.recent.remove(index).unwrap()
         } else {
@@ -1318,9 +1427,7 @@ impl PageVisits {
                 self.recent.pop_front();
             }
             VisitedPage {
-                id: id.to_owned(),
-                title: title.to_owned(),
-                focus: scene.focused_window_key,
+                page: Page::new(id, scene),
                 noted: false,
             }
         };
@@ -1328,9 +1435,9 @@ impl PageVisits {
     }
 
     fn noted(&mut self, id: &str, picture: Option<&Picture>) {
-        if let (Some(page), Some(picture)) = (self.recent.back_mut(), picture) {
-            if page.matches(id, &picture.scene) {
-                page.noted = true;
+        if let (Some(visit), Some(picture)) = (self.recent.back_mut(), picture) {
+            if visit.page.matches(id, &picture.scene) {
+                visit.noted = true;
             }
         }
     }
@@ -1490,13 +1597,20 @@ struct PageSpots {
     spots: VecDeque<DeadSpot>,
 }
 
+#[derive(Clone, Copy)]
+enum PictureInput {
+    Click { can_zoom: bool, away: bool },
+    TypeElsewhere,
+    Other,
+}
+
 #[derive(Default)]
 struct PictureWatch {
     // Only a firm or magnifier notice starts counting, across applications.
     rounds: Option<usize>,
     warning_due: bool,
-    // Start of the last input that can make progress, and whether it can zoom.
-    input: Option<(Instant, bool)>,
+    // A reaction can arrive after the input has changed pages.
+    input: Option<(Instant, PictureInput)>,
 }
 
 #[derive(Default)]
@@ -1523,10 +1637,29 @@ struct ClickWait {
 
 impl ClickWait {
     fn watch_input(&mut self, command: &Command, started_at: Instant) {
-        // Moving and scrolling can change the view without enabling a button.
-        let keep = matches!(command, Command::Scroll { .. } | Command::Move { .. });
-        self.picture_watch.input = (!keep).then(|| (started_at, plain_left_click(command)));
-        self.watch_reaction_from = Some((started_at, keep));
+        let away = self
+            .visits
+            .painted
+            .as_ref()
+            .is_some_and(|page| page.visit != PictureVisit::Here);
+        let input = match command {
+            Command::Click { .. } => Some(PictureInput::Click {
+                can_zoom: plain_left_click(command),
+                away,
+            }),
+            Command::Type { .. } if away => Some(PictureInput::TypeElsewhere),
+            // Moving and scrolling can change the view without enabling a button.
+            Command::Move { .. } => None,
+            Command::Scroll { .. } => {
+                if let Some(page) = self.visits.painted.as_mut().filter(|_| !away) {
+                    page.suggest_scroll = false;
+                }
+                None
+            }
+            _ => Some(PictureInput::Other),
+        };
+        self.picture_watch.input = input.map(|input| (started_at, input));
+        self.watch_reaction_from = Some((started_at, input.is_none()));
     }
 
     fn leave_app(&mut self, id: &str, title: Option<String>, focus: Option<uuid::Uuid>) {
@@ -2050,6 +2183,7 @@ impl TaskMachine {
             self.revision += 1;
         }
         if self.state != previous.0 && terminal(self.state) {
+            self.click_wait.visits.painted = None;
             let elapsed = self.started_at.map_or(0, |start| {
                 now.saturating_duration_since(start).as_millis() as u64
             });
@@ -2440,6 +2574,7 @@ impl TaskMachine {
         self.engine_failures.clear();
         self.note_app = None;
         self.idle_rounds = None;
+        self.click_wait.visits.painted = None;
         self.click_wait.picture_watch = PictureWatch::default();
         self.missing = false;
         self.state = TaskState::Running;
@@ -2823,7 +2958,17 @@ impl TaskMachine {
                 check.given = true;
                 self.save = true;
             }
-            seed.notices.extend(self.target_notice.take());
+            if let Some(target) = self.target_notice.take() {
+                seed.notices.push(target);
+                if self.switches > 1 {
+                    let reminder = if self.context.history.notes().is_empty() {
+                        SWITCHING_NOTICE
+                    } else {
+                        SWITCHING_NOTES_NOTICE
+                    };
+                    seed.notices.push(reminder.into());
+                }
+            }
         }
         let picture = fetch.as_ref().map(|success| &success.picture);
         let tabs = picture.and_then(|picture| self.tab_cleanup(&seed, picture));
@@ -2853,8 +2998,6 @@ impl TaskMachine {
                 return;
             }
         }
-        let turn = self.next_turn;
-        self.next_turn += 1;
         let mut notices = seed.notices.clone();
         if let Some(picture) = picture {
             self.check_picture_reaction();
@@ -2868,14 +3011,30 @@ impl TaskMachine {
                 self.click_wait
                     .confirm_returned(picture, self.running_elapsed(now), returned);
             }
-            if let Some(notice) = self.picture_notice(now) {
+            if let Some(notice) = self.picture_notice(now, picture) {
                 notices.push(notice);
-            } else if !self.done_check.cleaning_up()
-                && !self.click_wait.picture_watch.warning_due
-                && !seed.has_navigation_reminder()
-                && self.click_wait.visits.show(self.target.app_id(), picture)
-            {
-                notices.push(REVISIT_NOTICE.into());
+            } else if !self.done_check.cleaning_up() {
+                match self
+                    .click_wait
+                    .visits
+                    .reminder(self.target.app_id(), picture)
+                {
+                    Some(VisitReminder::Pause) => {
+                        self.pause_picture(now, effects);
+                        return;
+                    }
+                    Some(VisitReminder::Picture(notice)) => {
+                        notices.retain(|notice| !navigation_reminder(notice));
+                        notices.push(notice);
+                    }
+                    Some(VisitReminder::Revisit)
+                        if !self.click_wait.picture_watch.warning_due
+                            && !notices.iter().any(|notice| navigation_reminder(notice)) =>
+                    {
+                        notices.push(REVISIT_NOTICE.into());
+                    }
+                    _ => {}
+                }
             }
         }
         if std::mem::take(&mut self.click_wait.picture_watch.warning_due) {
@@ -2924,6 +3083,8 @@ impl TaskMachine {
         let request = self.context.build_request(prompt);
         let sent_tab_strip = request.has_tab_strip;
         self.latest_changed_since_fetch = None;
+        let turn = self.next_turn;
+        self.next_turn += 1;
         effects.push(Effect::StartTurn {
             epoch: self.run_epoch,
             turn,
@@ -4214,16 +4375,7 @@ impl TaskMachine {
             self.latest_focus.take(),
         );
         self.target = replacement.target;
-        let mut notice = format!("Now operating {}. {reminder}", self.target.label());
-        if self.switches > 1 {
-            notice.push(' ');
-            notice.push_str(if self.context.history.notes().is_empty() {
-                SWITCHING_NOTICE
-            } else {
-                SWITCHING_NOTES_NOTICE
-            });
-        }
-        self.target_notice = Some(notice);
+        self.target_notice = Some(format!("Now operating {}. {reminder}", self.target.label()));
         self.window_deadline = replacement.wait_for_window.then_some(now + WINDOW_TIMEOUT);
         self.missing = false;
         self.detail = None;
@@ -4894,17 +5046,32 @@ impl TaskMachine {
     // Check before the next input or switch can change the screen, and after settling.
     fn check_picture_reaction(&mut self) {
         let watch = &mut self.click_wait.picture_watch;
-        let Some((start, can_zoom)) = watch.input else {
+        let Some((start, input)) = watch.input else {
             return;
         };
-        if can_zoom && zoom_cursor(self.latest_cursor_shape.as_deref()) {
+        if matches!(input, PictureInput::Click { can_zoom: true, .. })
+            && zoom_cursor(self.latest_cursor_shape.as_deref())
+        {
             // Zooming, even intentionally, doesn't make a painted button work.
             self.click_wait.watch_reaction_from = None;
             self.click_wait.clicked = None;
             watch.input = None;
             return;
         }
-        if self.last_click_reaction_at.is_some_and(|at| at >= start) {
+        let reacted = self.last_click_reaction_at.is_some_and(|at| at >= start);
+        if matches!(input, PictureInput::Click { away: false, .. }) && reacted {
+            self.click_wait.visits.painted = None;
+        } else if let Some(page) = &mut self.click_wait.visits.painted {
+            let useful = match input {
+                PictureInput::Click { away: true, .. } => reacted,
+                PictureInput::TypeElsewhere => self.last_change_at.is_some_and(|at| at >= start),
+                _ => false,
+            };
+            if page.visit == PictureVisit::Away && useful {
+                page.visit = PictureVisit::WorkedElsewhere;
+            }
+        }
+        if reacted {
             *watch = PictureWatch::default();
         }
     }
@@ -4920,6 +5087,11 @@ impl TaskMachine {
         if self.click_wait.blocked < 3 && watch.rounds.unwrap_or(0) < PICTURE_ROUND_LIMIT {
             return false;
         }
+        self.pause_picture(now, effects);
+        true
+    }
+
+    fn pause_picture(&mut self, now: Instant, effects: &mut Vec<Effect>) {
         self.click_wait.blocked = 0;
         self.pause(
             PauseReason::Stuck,
@@ -4927,7 +5099,6 @@ impl TaskMachine {
             now,
             effects,
         );
-        true
     }
 
     // A reaction can arrive after settling, while waiting for a picture or a reply.
@@ -5078,10 +5249,13 @@ impl TaskMachine {
     }
 
     // Pick one notice for this picture. Retries must not copy a stale one from the seed.
-    fn picture_notice(&mut self, now: Instant) -> Option<String> {
+    fn picture_notice(&mut self, now: Instant, picture: &Picture) -> Option<String> {
         let blocked = match self.click_wait.pending.take() {
             Some(ClickNotice::Magnifier) => {
                 self.click_wait.picture_watch.rounds.get_or_insert(0);
+                self.click_wait
+                    .visits
+                    .confirm_picture(self.target.app_id(), &picture.scene, true);
                 return Some(MAGNIFIER_NOTICE.into());
             }
             Some(ClickNotice::Ordinary) => return None,
@@ -5102,6 +5276,9 @@ impl TaskMachine {
         if waited || (waiting.is_some() && self.click_wait.firm_sent) || blocked.is_some() {
             self.click_wait.firm_sent = true;
             self.click_wait.picture_watch.rounds.get_or_insert(0);
+            self.click_wait
+                .visits
+                .confirm_picture(self.target.app_id(), &picture.scene, false);
             let n = blocked.unwrap_or(n);
             let advice = if self.click_wait.scroll_stalled {
                 "You also scrolled and the page did not move: there is nothing more to see on this page. Do not scroll again. Nothing inside that picture can be used, not its rows and not its other buttons. Unless a link or menu outside the picture clearly leads to the real control, write done now and tell the user that these buttons are only in a picture."
@@ -10271,6 +10448,267 @@ mod tests {
         h
     }
 
+    fn magnifier_page() -> Harness {
+        let mut h = Harness::apps();
+        h.input(Input::Start {
+            text: "Export".into(),
+        });
+        h.round_with_picture(1, image_tab(1), None);
+        let zoomed = zoom_click(&mut h, 1, "click 712 127 \"Export\"", image_tab(2));
+        assert!(request_text(&zoomed).contains(MAGNIFIER_NOTICE));
+        h
+    }
+
+    const FIRST_AWAY: &str = "The button you clicked in \"Window\" is only painted in a picture.";
+    const AGAIN_AWAY: &str = "You left the picture \"Window\".";
+
+    fn assert_picture_reminder(effects: &[Effect], expected: &str) {
+        let text = request_text(effects);
+        assert_eq!(text.matches(expected).count(), 1, "{text}");
+        assert!(text.split_once(expected).unwrap().1.contains("[frame "));
+        for other in [
+            REVISIT_NOTICE,
+            SWITCHING_NOTICE,
+            SWITCHING_NOTES_NOTICE,
+            BACK_AND_FORTH_NOTICE,
+            BACK_AND_FORTH_NOTES_NOTICE,
+        ] {
+            assert!(!text.contains(other), "{text}");
+        }
+    }
+
+    fn assert_idle_return_pause(h: &Harness, effects: &[Effect]) {
+        assert!(!effects
+            .iter()
+            .any(|e| matches!(e, Effect::StartTurn { .. })));
+        assert_eq!(h.machine.state, TaskState::Paused);
+        assert_eq!(h.machine.reason, Some(PauseReason::Stuck));
+        assert_eq!(
+            h.machine.detail.as_deref(),
+            Some("the button is only in a picture")
+        );
+    }
+
+    #[test]
+    fn refreshing_downloads_in_another_app_still_pauses_on_the_third_idle_return() {
+        let mut h = magnifier_page();
+        for turn in [2, 5, 8] {
+            connect_switch(&mut h, turn, "switch Chrome\n", "Chrome");
+            let away = h.round_with_picture(turn + 1, browser_picture(1, "Downloads"), None);
+            assert_picture_reminder(&away, if turn == 2 { FIRST_AWAY } else { AGAIN_AWAY });
+            assert!(request_text(&away).contains("Now operating \"Chrome\""));
+            let refreshed = open_page(&mut h, turn + 1, "key ctrl+r", "Downloads", false);
+            let text = request_text(&refreshed);
+            assert!(!text.contains("only painted") && !text.contains(REVISIT_NOTICE));
+            assert_eq!(h.machine.click_wait.picture_watch.rounds, None);
+
+            connect_switch(&mut h, turn + 2, "switch Mail\n", "Mail");
+            let back = h.start_round(turn + 3, 1);
+            if turn == 8 {
+                assert_idle_return_pause(&h, &back);
+            } else {
+                assert_picture_reminder(&back, PICTURE_RETURN_NOTICE);
+                assert!(request_text(&back).contains("Now operating \"Mail\""));
+            }
+        }
+    }
+
+    #[test]
+    fn opening_and_closing_downloads_in_one_window_pauses_before_the_third_return() {
+        let mut h = magnifier_page();
+        for turn in [2, 4, 6] {
+            let away = open_page(&mut h, turn, "key ctrl+j", "Downloads", false);
+            assert_picture_reminder(&away, if turn == 2 { FIRST_AWAY } else { AGAIN_AWAY });
+            let back = zoom_click(&mut h, turn + 1, "key ctrl+w", image_tab(turn + 2));
+            if turn == 6 {
+                assert_idle_return_pause(&h, &back);
+            } else {
+                assert_picture_reminder(&back, PICTURE_RETURN_NOTICE);
+            }
+        }
+    }
+
+    #[test]
+    fn only_an_unscrolled_embedded_picture_suggests_scrolling_on_return() {
+        let mut h = painted_page();
+        connect_switch(&mut h, 2, "switch Chrome\n", "Chrome");
+        // Even the same window key and title in another app are a different page.
+        assert_picture_reminder(&h.start_round(3, 1), FIRST_AWAY);
+        open_page(&mut h, 3, "scroll 50 50 down 1", "Window", false);
+        connect_switch(&mut h, 4, "switch Mail\n", "Mail");
+        assert_picture_reminder(&h.start_round(5, 1), PICTURE_SCROLL_NOTICE);
+        open_page(&mut h, 5, "scroll 50 50 down 1", "Window", false);
+        connect_switch(&mut h, 6, "switch Chrome\n", "Chrome");
+        assert_picture_reminder(&h.start_round(7, 1), AGAIN_AWAY);
+        connect_switch(&mut h, 7, "switch Mail\n", "Mail");
+        let back = h.start_round(8, 1);
+        assert_picture_reminder(&back, PICTURE_RETURN_NOTICE);
+        assert!(request_text(&back).contains("Now operating \"Mail\""));
+    }
+
+    #[test]
+    fn a_painted_page_matches_the_full_title_and_window_but_quotes_only_a_short_title() {
+        let title = format!("R\n\"{}", "界".repeat(90));
+        for named in [true, false] {
+            let mut page = image_tab(1);
+            page.scene.focused_window_title = named.then(|| format!("(1) {title}"));
+            let mut h = browser_task("Export", page.clone());
+            page.frame = 2;
+            let zoomed = zoom_click(&mut h, 1, "click 712 127", page.clone());
+            assert!(request_text(&zoomed).contains(MAGNIFIER_NOTICE));
+            h.text(2, "look\n");
+            let mut other = page.clone();
+            other.frame = 3;
+            if named {
+                // The two titles look identical after shortening.
+                other.scene.focused_window_title = Some(format!("{title} (copy)"));
+            } else {
+                other.scene.focused_window_key = Some(uuid::Uuid::from_u128(12));
+            }
+            let away = h.round_with_picture(3, other, None);
+            let place = if named {
+                format!(" in \"R\\\"{}\"", "界".repeat(78))
+            } else {
+                String::new()
+            };
+            assert_picture_reminder(
+                &away,
+                &format!("The button you clicked{place} is only painted"),
+            );
+            h.text(3, "look\n");
+            page.frame = 4;
+            page.scene.focused_window_title = named.then(|| format!("(99+) {title}"));
+            assert_picture_reminder(&h.round_with_picture(4, page, None), PICTURE_RETURN_NOTICE);
+        }
+    }
+
+    #[test]
+    fn a_second_magnifier_notice_on_the_same_page_keeps_the_idle_return_count() {
+        let mut h = magnifier_page();
+        open_page(&mut h, 2, "key ctrl+j", "Downloads", false);
+        let back = zoom_click(&mut h, 3, "key ctrl+w", image_tab(4));
+        assert_picture_reminder(&back, PICTURE_RETURN_NOTICE);
+        let zoomed = zoom_click(&mut h, 4, "click 643 255", image_tab(5));
+        assert!(request_text(&zoomed).contains(MAGNIFIER_NOTICE));
+        let away = open_page(&mut h, 5, "key ctrl+j", "Downloads", false);
+        assert_picture_reminder(&away, AGAIN_AWAY);
+    }
+
+    #[test]
+    fn a_successful_type_or_click_without_a_change_is_still_an_idle_trip() {
+        for input in ["type \"report\"", "click 70 60"] {
+            let mut h = magnifier_page();
+            connect_switch(&mut h, 2, "switch Chrome\n", "Chrome");
+            h.start_round(3, 1);
+            assert_eq!(act_commands(&h.text(3, &format!("{input}\nlook\n"))), [2]);
+            h.result(2, ActionResult::Ok);
+            h.tick(400);
+            h.start_round(4, 1);
+            connect_switch(&mut h, 4, "switch Mail\n", "Mail");
+            assert_picture_reminder(&h.start_round(5, 1), PICTURE_RETURN_NOTICE);
+        }
+    }
+
+    #[test]
+    fn useful_work_elsewhere_restores_normal_revisits_and_the_first_departure_notice() {
+        for work in ["type \"report\"", "click 70 60"] {
+            let mut h = painted_page();
+            open_page(&mut h, 2, "key ctrl+j", "Downloads", false);
+            let back = open_page(&mut h, 3, "key ctrl+w", "Window", false);
+            assert_picture_reminder(&back, PICTURE_SCROLL_NOTICE);
+            let away = open_page(&mut h, 4, "key ctrl+j", "Downloads", false);
+            assert_picture_reminder(&away, AGAIN_AWAY);
+            open_page(&mut h, 5, work, "Downloads", false);
+            let back = request_text(&open_page(&mut h, 6, "key ctrl+w", "Window", false));
+            assert!(back.contains(REVISIT_NOTICE), "{work}");
+            assert!(!back.contains(PICTURE_SCROLL_NOTICE) && !back.contains(PICTURE_RETURN_NOTICE));
+            assert_picture_reminder(
+                &open_page(&mut h, 7, "key ctrl+j", "Downloads", false),
+                FIRST_AWAY,
+            );
+        }
+    }
+
+    #[test]
+    fn a_reacting_control_new_message_or_resume_forgets_the_painted_page() {
+        for reset in ["click", "correction", "resume"] {
+            let mut h = magnifier_page();
+            match reset {
+                "click" => {
+                    h.text(2, "click 120 80 \"Menu\"\nlook\n");
+                    h.change(3, h.now, true, 0.001);
+                    h.result(2, ActionResult::Ok);
+                    h.tick(400);
+                }
+                "correction" => {
+                    h.input(Input::Say {
+                        text: "Read it instead".into(),
+                    });
+                }
+                _ => {
+                    h.input(Input::Pause);
+                    h.input(Input::Resume);
+                }
+            }
+            assert!(has_start_turn(&h.start_round(3, 3), 3));
+            let away = open_page(&mut h, 3, "key ctrl+j", "Downloads", false);
+            assert!(!request_text(&away).contains("only painted"), "{reset}");
+            let back = open_page(&mut h, 4, "key ctrl+w", "Window", false);
+            assert!(request_text(&back).contains(REVISIT_NOTICE), "{reset}");
+        }
+    }
+
+    #[test]
+    fn painted_page_reminders_survive_blank_replies_failures_and_picture_restarts() {
+        let mut h = magnifier_page();
+        connect_switch(&mut h, 2, "switch Chrome\n", "Chrome");
+        assert_picture_reminder(&h.start_round(3, 1), FIRST_AWAY);
+        h.text(3, "  \n");
+        interrupt_reply(&mut h, 3);
+        assert_picture_reminder(&h.start_round(4, 1), FIRST_AWAY);
+        h.text(4, "look\n");
+        assert!(!request_text(&h.start_round(5, 1)).contains(FIRST_AWAY));
+        connect_switch(&mut h, 5, "switch Mail\n", "Mail");
+        assert_picture_reminder(&h.start_round(6, 1), PICTURE_RETURN_NOTICE);
+        assert!(has_cancel(&h.change(2, h.now, false, 0.4), 6));
+        h.tick(80);
+        assert_picture_reminder(&h.start_round(6, 2), PICTURE_RETURN_NOTICE);
+        interrupt_reply(&mut h, 7);
+        assert_picture_reminder(&h.start_round(7, 2), PICTURE_RETURN_NOTICE);
+        h.text(8, "look\n");
+        assert!(!request_text(&h.start_round(8, 2)).contains(PICTURE_RETURN_NOTICE));
+        let page = h.machine.click_wait.visits.painted.as_ref().unwrap();
+        assert_eq!(page.idle_returns, 1);
+    }
+
+    #[test]
+    fn an_older_frame_cannot_consume_the_painted_return_reminder() {
+        let mut h = magnifier_page();
+        open_page(&mut h, 2, "key ctrl+j", "Downloads", false);
+        h.text(3, "look\n");
+        h.change_with_scene(5, h.now, 0.01, scene());
+        let old = h.start_round(4, 4);
+        assert!(!request_text(&old).contains(PICTURE_RETURN_NOTICE));
+        h.text(4, "look\n");
+        assert_picture_reminder(&h.start_round(5, 5), PICTURE_RETURN_NOTICE);
+    }
+
+    #[test]
+    fn cleanup_can_leave_and_return_to_a_painted_page_without_reminders_or_pause() {
+        let mut h = magnifier_page();
+        open_page(&mut h, 2, "key ctrl+j", "Downloads", false);
+        h.text(3, "done \"Only a picture\"\n");
+        let check = request_text(&h.start_round(4, 4));
+        assert!(check.contains("Before the user gets this answer, clean up"));
+        assert!(!check.contains(PICTURE_RETURN_NOTICE));
+        for turn in [4, 6] {
+            let away = open_page(&mut h, turn, "key ctrl+j", "Downloads", false);
+            assert!(!request_text(&away).contains("only painted"));
+            let back = open_page(&mut h, turn + 1, "key ctrl+w", "Window", false);
+            assert!(!request_text(&back).contains(PICTURE_RETURN_NOTICE));
+        }
+    }
+
     #[test]
     fn the_scroll_advice_resets_when_the_page_changes_or_a_scroll_moves_one_cell() {
         let scroll = "scroll 100 80 down 1\nlook\n";
@@ -10863,8 +11301,13 @@ mod tests {
         confirm_buttons(&mut h, 2, "120 80", "120 80");
         for turn in [3, 7, 11] {
             switch_to(&mut h, turn, "Chrome", browser_picture(1, "Other"));
-            h.text(turn + 1, "look\n");
-            h.round_with_picture(turn + 2, browser_picture(1, "Other"), None);
+            // Keep the third refusal reachable before the third idle return.
+            if turn == 3 {
+                open_page(&mut h, turn + 1, "type \"report\"", "Other", false);
+            } else {
+                h.text(turn + 1, "look\n");
+                h.round_with_picture(turn + 2, browser_picture(1, "Other"), None);
+            }
             switch_to(
                 &mut h,
                 turn + 2,
@@ -10879,7 +11322,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(h.machine.next_command, 3);
+        assert_eq!(h.machine.next_command, 4); // Two clicks and one type.
         assert_eq!(h.machine.reason, Some(PauseReason::Stuck));
         assert_eq!(
             h.machine.detail.as_deref(),
@@ -10967,7 +11410,8 @@ mod tests {
             let mut h = painted_page();
             // The second button must keep its own extra click.
             open_page(&mut h, 2, there, "Downloads", late);
-            open_page(&mut h, 3, back, "Window", late);
+            // A reacting click on Downloads makes only the next two returns idle.
+            open_page(&mut h, 3, "click 20 5", "Window", late);
             dead_export(&mut h, 4);
             // The next try waits until the extra click has had its 2.5 seconds.
             assert!(act_commands(&h.text(5, EXPORT)).is_empty());
