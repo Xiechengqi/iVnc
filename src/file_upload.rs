@@ -4,9 +4,11 @@ use crate::config::Config;
 use log::warn;
 use serde_json::json;
 use std::collections::VecDeque;
+use std::ffi::{CStr, CString};
 use std::fs::{self, File};
-use std::io::Write;
-use std::os::fd::AsRawFd;
+use std::io::{self, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -42,9 +44,7 @@ const ACK_INTERVAL: Duration = Duration::from_millis(5);
 struct Upload {
     // Legacy clients don't supply an id and never wait for replies.
     id: Option<u32>,
-    file: File,
-    parent: File,
-    name: std::ffi::CString,
+    output: StagedFile,
     size: u64,
     written: u64,
     reported: u64,
@@ -120,13 +120,6 @@ impl FileUploadHandler {
 
     fn abort(&mut self, reason: &str) {
         if let Some(u) = self.active.take() {
-            // The directory fd pins the validated parent even if the app renames it.
-            if unsafe { libc::unlinkat(u.parent.as_raw_fd(), u.name.as_ptr(), 0) } != 0 {
-                warn!(
-                    "Cannot remove partial upload: {}",
-                    std::io::Error::last_os_error()
-                );
-            }
             self.failed(u.id, reason);
         }
     }
@@ -194,7 +187,7 @@ impl FileUploadHandler {
         }
         let root = self.settings.upload_dir.as_ref().ok_or("create_failed")?;
         let relative = sanitize_relative_path(name).ok_or("invalid_name")?;
-        let (parent, name, file) = open_upload(root, &relative).map_err(|e| {
+        let output = open_upload(root, &relative).map_err(|e| {
             warn!("Cannot create upload: {e}");
             if e.raw_os_error() == Some(libc::ENAMETOOLONG) {
                 "invalid_name"
@@ -205,9 +198,7 @@ impl FileUploadHandler {
         let now = Instant::now();
         Ok(Upload {
             id,
-            file,
-            parent,
-            name,
+            output,
             size,
             written: 0,
             reported: 0,
@@ -234,7 +225,7 @@ impl FileUploadHandler {
         }
         if bytes.len() as u64 > u.size - u.written {
             self.abort("size_mismatch");
-        } else if let Err(err) = u.file.write_all(bytes) {
+        } else if let Err(err) = u.output.file.write_all(bytes) {
             warn!("File write error: {err}");
             self.abort("write_failed");
         } else {
@@ -247,22 +238,19 @@ impl FileUploadHandler {
     }
 
     fn finish(&mut self) {
-        let Some(u) = self.active.as_mut() else {
+        let Some(u) = self.active.take() else {
             return;
         };
         if u.written != u.size {
-            self.abort("size_mismatch");
-        } else if let Err(err) = u.file.flush() {
-            warn!("File flush error: {err}");
-            self.abort("write_failed");
-        } else {
-            if let Some(id) = u.id {
-                self.replies.push_back(format!(
-                    "upload,{}",
-                    json!({"id":id, "status":"done", "written":u.written})
-                ));
-            }
-            self.active = None;
+            self.failed(u.id, "size_mismatch");
+        } else if let Err(err) = u.output.publish(u.size) {
+            warn!("Cannot finish file upload: {err}");
+            self.failed(u.id, "write_failed");
+        } else if let Some(id) = u.id {
+            self.replies.push_back(format!(
+                "upload,{}",
+                json!({"id":id, "status":"done", "written":u.written})
+            ));
         }
     }
 }
@@ -314,20 +302,91 @@ fn sanitize_relative_path(rel_path: &str) -> Option<PathBuf> {
     }
 }
 
-fn open_upload(
-    root: &std::path::Path,
-    relative: &std::path::Path,
-) -> std::io::Result<(File, std::ffi::CString, File)> {
-    use std::{
-        ffi::CString,
-        os::{
-            fd::{AsRawFd, FromRawFd},
-            unix::{
-                ffi::OsStrExt,
-                fs::{MetadataExt, OpenOptionsExt},
-            },
-        },
+// Keep all operations relative to the validated parent, even if it is renamed.
+struct StagedFile {
+    parent: File,
+    target: CString,
+    temporary: CString,
+    file: File,
+    published: bool,
+}
+
+fn stat_at(parent: &File, name: &CStr) -> io::Result<libc::stat> {
+    let mut stat = std::mem::MaybeUninit::uninit();
+    let result = unsafe {
+        libc::fstatat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
     };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fstatat initialized the result on success.
+    Ok(unsafe { stat.assume_init() })
+}
+
+fn check_target(parent: &File, name: &CStr) -> io::Result<()> {
+    let stat = match stat_at(parent, name) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        result => result?,
+    };
+    if stat.st_mode & libc::S_IFMT != libc::S_IFREG || stat.st_nlink != 1 {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    // A writable directory alone would let renameat replace a read-only file.
+    let flags = libc::AT_EACCESS | libc::AT_SYMLINK_NOFOLLOW;
+    if unsafe { libc::faccessat(parent.as_raw_fd(), name.as_ptr(), libc::W_OK, flags) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+impl StagedFile {
+    fn check_temporary(&self) -> io::Result<fs::Metadata> {
+        // Another process may have replaced the temporary directory entry.
+        let entry = stat_at(&self.parent, &self.temporary)?;
+        let file = self.file.metadata()?;
+        if entry.st_dev != file.dev() || entry.st_ino != file.ino() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(file)
+    }
+
+    fn publish(mut self, size: u64) -> io::Result<()> {
+        self.file.flush()?;
+        let file = self.check_temporary()?;
+        if file.nlink() != 1 || file.len() != size {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        check_target(&self.parent, &self.target)?;
+        let dir = self.parent.as_raw_fd();
+        if unsafe { libc::renameat(dir, self.temporary.as_ptr(), dir, self.target.as_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        self.published = true;
+        Ok(())
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        if self.published || self.check_temporary().is_err() {
+            return;
+        }
+        if unsafe { libc::unlinkat(self.parent.as_raw_fd(), self.temporary.as_ptr(), 0) } != 0 {
+            warn!(
+                "Cannot remove partial upload: {}",
+                io::Error::last_os_error()
+            );
+        }
+    }
+}
+
+fn open_upload(root: &std::path::Path, relative: &std::path::Path) -> io::Result<StagedFile> {
+    use std::os::unix::ffi::OsStrExt;
     fs::create_dir_all(root)?;
     let mut parent = fs::OpenOptions::new()
         .read(true)
@@ -340,28 +399,32 @@ fn open_upload(
         };
         let name = CString::new(part.as_bytes()).map_err(|_| std::io::ErrorKind::InvalidInput)?;
         if index + 1 == parts.len() {
+            check_target(&parent, &name)?;
+            // Independent of the target length, including a full NAME_MAX basename.
+            let temporary =
+                CString::new(format!(".ivnc-upload-{}.part", uuid::Uuid::new_v4())).unwrap();
             let fd = unsafe {
                 libc::openat(
                     parent.as_raw_fd(),
-                    name.as_ptr(),
+                    temporary.as_ptr(),
                     libc::O_WRONLY
                         | libc::O_CREAT
+                        | libc::O_EXCL
                         | libc::O_NOFOLLOW
-                        | libc::O_CLOEXEC
-                        | libc::O_NONBLOCK,
+                        | libc::O_CLOEXEC,
                     0o600,
                 )
             };
             if fd < 0 {
                 return Err(std::io::Error::last_os_error());
             }
-            let file = unsafe { File::from_raw_fd(fd) };
-            let meta = file.metadata()?;
-            if !meta.is_file() || meta.nlink() != 1 {
-                return Err(std::io::ErrorKind::PermissionDenied.into());
-            }
-            file.set_len(0)?;
-            return Ok((parent, name, file));
+            return Ok(StagedFile {
+                parent,
+                target: name,
+                temporary,
+                file: unsafe { File::from_raw_fd(fd) },
+                published: false,
+            });
         }
         if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) } != 0
             && std::io::Error::last_os_error().kind() != std::io::ErrorKind::AlreadyExists
@@ -401,6 +464,11 @@ mod tests {
         serde_json::from_str(message.strip_prefix("upload,").unwrap()).unwrap()
     }
 
+    fn assert_only_file(dir: &std::path::Path, name: &str, contents: &[u8]) {
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+        assert_eq!(fs::read(dir.join(name)).unwrap(), contents);
+    }
+
     #[test]
     fn acknowledges_writes_and_finishes_only_on_end() {
         let (root, mut h) = fixture();
@@ -423,7 +491,9 @@ mod tests {
             json!({"id":1,"status":"progress","written":4})
         );
         assert!(h.next_reply(now + Duration::from_secs(1)).is_none());
+        assert!(!root.join("dir/ok").exists());
         h.control(r#"{"id":1,"action":"end"}"#);
+        assert_only_file(&root.join("dir"), "ok", b"abcd");
         assert_eq!(
             reply(&mut h, now),
             json!({"id":1,"status":"done","written":4})
@@ -436,8 +506,8 @@ mod tests {
             json!({"id":2,"status":"done","written":0})
         );
         drop(h);
-        assert_eq!(fs::read(root.join("dir/ok")).unwrap(), b"abcd");
         assert_eq!(fs::metadata(root.join("empty")).unwrap().len(), 0);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -471,9 +541,11 @@ mod tests {
     }
 
     #[test]
-    fn removes_partial_on_size_write_abort_stall_and_disconnect() {
+    fn failed_replacements_leave_only_the_original_file() {
         let (root, mut h) = fixture();
+        fs::create_dir(&root).unwrap();
         let path = root.join("a");
+        fs::write(&path, b"original").unwrap();
         for reason in [
             "short",
             "long",
@@ -486,6 +558,23 @@ mod tests {
             h.control(r#"{"action":"start","id":1,"name":"a","size":2}"#);
             assert_eq!(reply(&mut h, Instant::now())["status"], "accepted");
             h.handle_binary(b"\x02\0\0\0\x01a");
+            assert_eq!(fs::read(&path).unwrap(), b"original");
+            let tmp = root.join(
+                h.active
+                    .as_ref()
+                    .unwrap()
+                    .output
+                    .temporary
+                    .to_str()
+                    .unwrap(),
+            );
+            assert!(tmp
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with(".ivnc-upload-"));
+            assert_eq!(fs::read(&tmp).unwrap(), b"a");
             let code = match reason {
                 "short" => {
                     h.control(r#"{"id":1,"action":"end"}"#);
@@ -496,7 +585,7 @@ mod tests {
                     "size_mismatch"
                 }
                 "write_failed" => {
-                    h.active.as_mut().unwrap().file = File::open(&path).unwrap();
+                    h.active.as_mut().unwrap().output.file = File::open(&tmp).unwrap();
                     h.handle_binary(b"\x02\0\0\0\x01b");
                     reason
                 }
@@ -510,16 +599,17 @@ mod tests {
                 }
                 "disconnect" => {
                     h.disconnect();
-                    assert!(!path.exists() && h.next_reply(Instant::now()).is_none());
+                    assert_only_file(&root, "a", b"original");
+                    assert!(h.next_reply(Instant::now()).is_none());
                     continue;
                 }
                 _ => {
                     drop(h);
-                    assert!(!path.exists());
+                    assert_only_file(&root, "a", b"original");
                     break;
                 }
             };
-            assert!(!path.exists());
+            assert_only_file(&root, "a", b"original");
             assert_eq!(
                 reply(&mut h, Instant::now()),
                 json!({"id":1,"status":"failed","reason":code})
@@ -532,10 +622,12 @@ mod tests {
     #[test]
     fn replacement_discards_even_a_fully_written_file_and_ignores_stale_data() {
         let (root, mut h) = fixture();
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("a"), b"old").unwrap();
         h.control(r#"{"action":"start","id":1,"name":"a","size":1}"#);
         h.handle_binary(b"\x02\0\0\0\x01a");
-        h.control(r#"{"action":"start","id":2,"name":"b","size":1}"#);
-        assert!(!root.join("a").exists());
+        h.control(r#"{"action":"start","id":2,"name":"a","size":1}"#);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
         let now = Instant::now();
         assert_eq!(reply(&mut h, now)["status"], "accepted");
         assert_eq!(
@@ -548,24 +640,109 @@ mod tests {
         h.legacy_control("FILE_UPLOAD_END:a");
         h.control(r#"{"id":1,"action":"abort"}"#);
         h.handle_binary(b"\x02\0\0\0\x02b");
+        assert_eq!(fs::read(root.join("a")).unwrap(), b"old");
         h.control(r#"{"id":2,"action":"end"}"#);
+        assert_only_file(&root, "a", b"b");
         assert_eq!(reply(&mut h, now)["status"], "done");
-        assert_eq!(fs::read(root.join("b")).unwrap(), b"b");
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn legacy_upload_works_without_any_replies() {
         let (root, mut h) = fixture();
-        h.legacy_control("FILE_UPLOAD_START:old:3");
+        let dir = root.join("dir");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("file:1"), b"old").unwrap();
+        h.legacy_control("FILE_UPLOAD_START:dir/file:1:3");
         h.handle_binary(b"\x01a");
-        h.legacy_control("FILE_UPLOAD_ERROR:old");
-        assert!(!root.join("old").exists());
+        h.legacy_control("FILE_UPLOAD_ERROR:dir/file:1");
+        assert_only_file(&dir, "file:1", b"old");
         h.legacy_control("FILE_UPLOAD_START:dir/file:1:3");
         h.handle_binary(b"\x01abc");
+        assert_eq!(fs::read(dir.join("file:1")).unwrap(), b"old");
         h.legacy_control("FILE_UPLOAD_END:dir/file:1");
-        assert_eq!(fs::read(root.join("dir/file:1")).unwrap(), b"abc");
+        assert_only_file(&dir, "file:1", b"abc");
         assert!(h.next_reply(Instant::now()).is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rejects_unsafe_targets_at_start_and_again_before_rename() {
+        for kind in ["symlink", "hardlink", "directory", "fifo"] {
+            let (root, mut h) = fixture();
+            let start = r#"{"action":"start","id":1,"name":"target","size":1}"#;
+            h.control(start);
+            assert_eq!(reply(&mut h, Instant::now())["status"], "accepted");
+            h.handle_binary(b"\x02\0\0\0\x01x");
+            let target = root.join("target");
+            let other = root.join("other");
+            fs::write(&other, b"original").unwrap();
+            match kind {
+                "symlink" => std::os::unix::fs::symlink(&other, &target).unwrap(),
+                "hardlink" => fs::hard_link(&other, &target).unwrap(),
+                "directory" => fs::create_dir(&target).unwrap(),
+                _ => {
+                    let path = CString::new(target.as_os_str().as_encoded_bytes()).unwrap();
+                    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+                }
+            }
+            let inode = fs::symlink_metadata(&target).unwrap().ino();
+            h.control(r#"{"id":1,"action":"end"}"#);
+            assert_eq!(
+                reply(&mut h, Instant::now())["reason"],
+                "write_failed",
+                "{kind}"
+            );
+            assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+            h.control(start);
+            assert_eq!(
+                reply(&mut h, Instant::now())["reason"],
+                "create_failed",
+                "{kind}"
+            );
+            assert_eq!(fs::symlink_metadata(&target).unwrap().ino(), inode);
+            assert_eq!(fs::read(&other).unwrap(), b"original");
+            assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn temporary_name_does_not_reduce_the_filename_limit() {
+        let (root, mut h) = fixture();
+        let name = "界".repeat(85);
+        assert_eq!(name.len(), 255);
+        h.control(&json!({"action":"start","id":1,"name":name,"size":0}).to_string());
+        assert_eq!(reply(&mut h, Instant::now())["status"], "accepted");
+        h.control(r#"{"id":1,"action":"end"}"#);
+        assert_eq!(reply(&mut h, Instant::now())["status"], "done");
+        h.control(&json!({"action":"start","id":2,"name":format!("{name}x"),"size":0}).to_string());
+        assert_eq!(reply(&mut h, Instant::now())["reason"], "invalid_name");
+        assert_only_file(&root, &name, b"");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn never_publishes_or_unlinks_a_replacement_for_the_temporary_file() {
+        let (root, mut h) = fixture();
+        h.control(r#"{"action":"start","id":1,"name":"a","size":1}"#);
+        assert_eq!(reply(&mut h, Instant::now())["status"], "accepted");
+        h.handle_binary(b"\x02\0\0\0\x01x");
+        let tmp = root.join(
+            h.active
+                .as_ref()
+                .unwrap()
+                .output
+                .temporary
+                .to_str()
+                .unwrap(),
+        );
+        fs::remove_file(&tmp).unwrap();
+        fs::write(&tmp, b"unrelated").unwrap();
+        h.control(r#"{"id":1,"action":"end"}"#);
+        assert_eq!(reply(&mut h, Instant::now())["reason"], "write_failed");
+        assert!(!root.join("a").exists());
+        assert_eq!(fs::read(tmp).unwrap(), b"unrelated");
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -579,19 +756,15 @@ mod tests {
         for name in ["out/secret", "link", "../secret"] {
             assert!(open_upload(&root.join("downloads"), std::path::Path::new(name)).is_err());
         }
-        let (_dir, _name, mut file) =
+        let mut staged =
             open_upload(&root.join("downloads"), std::path::Path::new("nested/ok")).unwrap();
         fs::rename(root.join("downloads/nested"), root.join("saved")).unwrap();
         std::os::unix::fs::symlink(&root, root.join("downloads/nested")).unwrap();
-        file.write_all(b"hello").unwrap();
-        assert_eq!(fs::read(root.join("saved/ok")).unwrap(), b"hello");
+        staged.file.write_all(b"hello").unwrap();
+        staged.publish(5).unwrap();
+        assert_only_file(&root.join("saved"), "ok", b"hello");
+        assert!(!root.join("ok").exists());
         assert_eq!(fs::read(root.join("secret")).unwrap(), b"secret");
         fs::remove_dir_all(root).unwrap();
-    }
-}
-
-impl Drop for FileUploadHandler {
-    fn drop(&mut self) {
-        self.disconnect();
     }
 }

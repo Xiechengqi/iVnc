@@ -121,22 +121,24 @@ SDP Answer 中包含 ICE-lite TCP passive candidate，指向同一端口。
 | 方向 | 消息 | 含义 |
 |---|---|---|
 | 页面 → 服务端 | `upload,{"action":"start","id":7,"name":"dir/a.txt","size":3}` | 相对于上传目录的文件路径和字节数，允许 0，最多 512 MiB |
-| 服务端 → 页面 | `upload,{"id":7,"status":"accepted"}` | 已打开文件，可以发送数据 |
+| 服务端 → 页面 | `upload,{"id":7,"status":"accepted"}` | 已检查目标并创建临时文件，可以发送数据 |
 | 页面 → 服务端 | `02 00 00 00 07 61 62 63`（十六进制） | 二进制前缀 `0x02`，4 字节大端编号，随后是文件数据 |
 | 服务端 → 页面 | `upload,{"id":7,"status":"progress","written":3}` | 累计成功写入的文件字节数，不含消息头 |
 | 页面 → 服务端 | `upload,{"action":"end","id":7}` | 所有字节已确认，空文件收到 `accepted` 即可结束 |
-| 服务端 → 页面 | `upload,{"id":7,"status":"done","written":3}` | 大小匹配，写入和刷新成功，文件已关闭 |
+| 服务端 → 页面 | `upload,{"id":7,"status":"done","written":3}` | 大小匹配，临时文件已刷新并原子重命名为目标文件 |
 
-进度可以合并，通常每 5 ms 最多一次，写完最后一块可立即回复。只有 `done` 表示成功。页面可发送 `upload,{"action":"abort","id":7}` 取消。服务端失败时回复 `upload,{"id":7,"status":"failed","reason":"write_failed"}`。编号缺失或无效时用 0 报错。已结束文件的迟到数据、结束和取消消息不会影响当前文件。
+进度可以合并，通常每 5 ms 最多一次，写完最后一块可立即回复。`written` 只统计写入临时文件的字节数，只有 `done` 表示成功。页面可发送 `upload,{"action":"abort","id":7}` 取消。服务端失败时回复 `upload,{"id":7,"status":"failed","reason":"write_failed"}`。编号缺失或无效时用 0 报错。已结束文件的迟到数据、结束和取消消息不会影响当前文件。
+
+新旧协议均在开始和最终重命名前检查目标。目标可以不存在，已有目标必须是可写且只有一个硬链接的普通文件。上传期间原文件保持可用，只有成功时才会被替换。失败、取消、被新上传取代或断开连接时只清理本次上传的临时文件。
 
 | `reason` | 含义 |
 |---|---|
 | `disabled` | 配置禁止上传 |
 | `too_large` | 超过 512 MiB |
-| `invalid_name` | 文件名或相对路径无效 |
+| `invalid_name` | 文件名或相对路径无效，或名称超过文件系统长度限制 |
 | `invalid_request` | 编号、操作或大小无效 |
-| `create_failed` | 上传目录不可用或无法安全创建、打开文件 |
-| `write_failed` | 写入或刷新失败 |
+| `create_failed` | 上传目录不可用、初次目标检查失败或无法创建临时文件 |
+| `write_failed` | 写入、刷新、最终检查或重命名失败 |
 | `size_mismatch` | 数据超出声明长度，或结束时长度不足 |
 | `aborted` | 客户端取消 |
 | `replaced` | 新的上传请求取代了未完成的文件 |

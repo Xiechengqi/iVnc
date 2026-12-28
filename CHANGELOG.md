@@ -36,6 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - File uploads now limit outstanding data to keep typing responsive. Progress reflects bytes written by the receiving server, and success requires its confirmation. Empty files are supported, failed uploads are cleaned up, and older remote servers show an unconfirmed result.
+- Uploads from both current and legacy clients now replace an existing file atomically after the complete upload passes validation. An interrupted upload leaves the original file intact.
 - Slow links now use end-to-end picture delivery feedback to skip frames and adapt video bitrate without changing saved settings. Input stays responsive during blocked writes, and the network badge reports picture delay and reduced quality.
 - WebRTC migrated from webrtc-rs to str0m Sans-I/O library
   - ICE-lite mode with TCP passive candidates
