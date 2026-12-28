@@ -55,9 +55,9 @@ impl Connection {
     }
 
     fn info(&self) -> Option<Sample> {
-        // Linux uapi tcp_info up to tcpi_min_rtt. libc's definition in
+        // Linux uapi tcp_info up to tcpi_delivery_rate. libc's definition in
         // this build stops at tcpi_total_retrans.
-        let mut raw = [0u32; 38];
+        let mut raw = [0u32; 42];
         let mut len = std::mem::size_of_val(&raw) as libc::socklen_t;
         // SAFETY: getsockopt is limited to the size of raw.
         let rc = unsafe {
@@ -81,6 +81,7 @@ impl Connection {
                 rtt => rtt,
             },
             unsent: raw[36],
+            delivered: u64::from(raw[40]) | u64::from(raw[41]) << 32,
         })
     }
 }
@@ -89,6 +90,20 @@ struct Sample {
     rtt: u32,
     min: u32,
     unsent: u32,
+    /// Bytes per second.
+    delivered: u64,
+}
+
+impl Sample {
+    fn queue(&self) -> u32 {
+        self.rtt.saturating_sub(self.min)
+    }
+
+    /// A short round trip doesn't make a link fast: Wi-Fi answers in 2 ms and
+    /// may carry 30 Mbit/s. The rate to continue with once a queue forms.
+    fn congested(&self) -> Option<usize> {
+        (self.queue() > 18_000).then(|| (self.delivered as usize * 2 / 3).max(INITIAL))
+    }
 }
 
 const INITIAL: usize = 180_000;
@@ -98,6 +113,7 @@ const FAST: usize = 128 * 1024;
 struct Rate {
     bytes_per_sec: usize,
     next: Instant,
+    queue: u32,
 }
 
 impl Rate {
@@ -106,7 +122,10 @@ impl Rate {
             return;
         }
         self.next = now + Duration::from_micros(info.rtt.clamp(40_000, 300_000) as u64);
-        let queue = info.rtt.saturating_sub(info.min);
+        let queue = info.queue();
+        // The average still shows a burst of the picture while it drains.
+        let falling = queue < self.queue - self.queue / 20;
+        self.queue = queue;
         let rate = self.bytes_per_sec;
         self.bytes_per_sec = match queue {
             // A slow upstream or a closed receive window cannot tell us
@@ -115,6 +134,7 @@ impl Rate {
             0..=8_000 => rate * 5 / 4,
             8_001..=18_000 => rate * 108 / 100,
             18_001..=36_000 => rate,
+            _ if falling => rate,
             36_001..=65_000 => rate * 84 / 100,
             _ => rate * 2 / 3,
         }
@@ -126,7 +146,9 @@ pub(super) struct Pacer {
     socket: Connection,
     rate: Rate,
     due: Instant,
+    /// Not metered: no queue has formed on a link with a short round trip.
     fast: bool,
+    short: bool,
 }
 
 impl Pacer {
@@ -137,9 +159,11 @@ impl Pacer {
         Self {
             socket,
             fast,
+            short: fast,
             rate: Rate {
                 bytes_per_sec: INITIAL,
                 next: now + Duration::from_millis(100),
+                queue: 0,
             },
             due: now,
         }
@@ -147,7 +171,14 @@ impl Pacer {
 
     pub async fn allowance(&mut self) -> usize {
         if self.fast {
-            return FAST;
+            let sample = (!self.socket.loopback).then(|| self.socket.info());
+            let Some(rate) = sample.flatten().and_then(|s| s.congested()) else {
+                return FAST;
+            };
+            self.fast = false;
+            self.socket.configure(false);
+            self.rate.bytes_per_sec = rate;
+            self.due = Instant::now();
         }
         loop {
             if self.due > Instant::now() {
@@ -156,8 +187,9 @@ impl Pacer {
             let Some(sample) = self.socket.info() else {
                 return FAST;
             };
-            if (1..3000).contains(&sample.min) {
+            if !self.short && (1..3000).contains(&sample.min) {
                 self.fast = true;
+                self.short = true;
                 self.socket.configure(true);
                 return FAST;
             }
@@ -192,11 +224,13 @@ mod tests {
         let mut rate = Rate {
             bytes_per_sec: INITIAL,
             next: now,
+            queue: 0,
         };
         let mut sample = Sample {
             min: 60_000,
             rtt: 150_000,
             unsent: 0,
+            delivered: 0,
         };
         rate.adjust(now, &sample, true);
         let reduced = rate.bytes_per_sec;
@@ -208,5 +242,42 @@ mod tests {
         assert_eq!(rate.bytes_per_sec, reduced);
         rate.adjust(now + Duration::from_millis(215), &sample, true);
         assert!(rate.bytes_per_sec > reduced);
+    }
+
+    #[test]
+    fn holds_while_a_burst_drains() {
+        let now = Instant::now();
+        let mut rate = Rate {
+            bytes_per_sec: INITIAL,
+            next: now,
+            queue: 0,
+        };
+        for (n, (rtt, cut)) in [(200_000, true), (150_000, false), (150_000, true)]
+            .into_iter()
+            .enumerate()
+        {
+            let before = rate.bytes_per_sec;
+            let sample = Sample {
+                min: 60_000,
+                rtt,
+                unsent: 0,
+                delivered: 0,
+            };
+            rate.adjust(now + Duration::from_secs(n as u64), &sample, true);
+            assert_eq!(rate.bytes_per_sec < before, cut);
+        }
+    }
+
+    #[test]
+    fn a_short_round_trip_is_metered_once_a_queue_forms() {
+        let mut wifi = Sample {
+            min: 2_000,
+            rtt: 6_000,
+            unsent: 0,
+            delivered: 3_750_000,
+        };
+        assert_eq!(wifi.congested(), None);
+        wifi.rtt = 40_000;
+        assert_eq!(wifi.congested(), Some(2_500_000));
     }
 }
