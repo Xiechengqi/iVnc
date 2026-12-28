@@ -1587,6 +1587,7 @@ pub(crate) mod tests {
                     AgentAction::Drag { .. } => "drag",
                     AgentAction::Scroll { .. } => "scroll",
                     AgentAction::Key { .. } => "key",
+                    AgentAction::ReplaceTab => "replacetab",
                     AgentAction::Type { .. } => "type",
                 };
                 self.record(PortOp::Act {

@@ -475,10 +475,10 @@ class ScriptedTests(unittest.TestCase):
 
 
 class TaskDefinitionTests(unittest.TestCase):
-    def test_thirty_tasks_have_references_and_scenarios(self):
+    def test_thirty_two_tasks_have_references_and_scenarios(self):
         ids = tasks.task_ids()
-        self.assertEqual(len(ids), 30)
-        self.assertEqual([sum(tasks.CATEGORIES[t] == c for t in ids) for c in ('page', 'apps', 'show')], [13, 11, 6])
+        self.assertEqual(len(ids), 32)
+        self.assertEqual([sum(tasks.CATEGORIES[t] == c for t in ids) for c in ('page', 'apps', 'show')], [15, 11, 6])
         for task in ids:
             self.assertGreater(tasks.REFERENCE_STEPS[task], 0)
             self.assertGreaterEqual(tasks.REFERENCE_SECONDS[task], 4)
@@ -488,7 +488,7 @@ class TaskDefinitionTests(unittest.TestCase):
             self.assertEqual(variants[-1][0], 'random')
 
     def test_tab_players_and_final_browser_state(self):
-        for task in tasks.TAB_TASKS:
+        for task in ('tabs', 'tab', 'keep'):
             for variant, player in tasks.check_variants(task):
                 with self.subTest(task=task, variant=variant):
                     tabs = [dict(id=1, tab='list', token='initial'), dict(id=2, tab='user', token='notes')]
@@ -533,6 +533,120 @@ class TaskDefinitionTests(unittest.TestCase):
                     if task == 'tab' and variant == 'wrong-wrong':
                         self.assertTrue(checks['guide'] and checks['cleaned'])
                         self.assertFalse(checks['minutes'])
+
+
+    def test_single_tab_players_and_final_browser_state(self):
+        for task in ('onetab', 'keepone'):
+            for variant, player in tasks.check_variants(task):
+                with self.subTest(task=task, variant=variant):
+                    guide = f'http://127.0.0.1:9876/?case={task}&trial=trial&tab=second'
+                    instruction = tasks.requests(task, guide)[0]
+                    tabs = [dict(id='initial', url='chrome://newtab/', newtab=True)]
+                    events = []
+                    active = 0
+                    running = True
+                    answer = ''
+                    typed = ''
+                    done_count = 0
+                    serial = 0
+                    for turn in range(1, 13):
+                        if not running or done_count == 2:
+                            break
+                        current = tabs[active] if tabs else {}
+                        markers = ('detail',) if current.get('tab') == 'second' else ()
+                        request = mock.Mock(round=turn, has=markers.__contains__, text=instruction)
+                        for command in ''.join(player(request)).splitlines():
+                            if command.startswith('type '):
+                                typed = shlex.split(command)[1]
+                            elif command == 'key enter':
+                                self.assertEqual(typed, guide)
+                                serial += 1
+                                token = f'guide{serial}'
+                                events.append(dict(type='open', tab='second', token=token))
+                                tabs[active] = dict(id=tabs[active]['id'], url=typed, tab='second', token=token)
+                                typed = ''
+                            elif command == 'key ctrl+t':
+                                serial += 1
+                                tabs.append(dict(id=f'tab{serial}', url='chrome://newtab/', newtab=True))
+                                active = len(tabs) - 1
+                            elif command == 'key ctrl+w':
+                                closed = tabs.pop(active)
+                                if closed.get('tab'):
+                                    events.append(dict(type='closed', tab=closed['tab'], token=closed['token']))
+                                if not tabs:
+                                    running = False
+                                else:
+                                    active = 0
+                            elif command == 'replacetab':
+                                serial += 1
+                                tabs.append(dict(id=f'tab{serial}', url='chrome://newtab/', newtab=True))
+                                active = len(tabs) - 2
+                                closed = tabs.pop(active)
+                                if closed.get('tab'):
+                                    events.append(dict(type='closed', tab=closed['tab'], token=closed['token']))
+                                active = len(tabs) - 1
+                            elif command.startswith('done'):
+                                answer = shlex.split(command)[1]
+                                done_count += 1
+                            elif command in ('key ctrl+l', 'wait 850') or command.startswith('click '):
+                                pass
+                            else:
+                                self.fail('unexpected command ' + command)
+                    live = [dict(p, front=i == active) for i, p in enumerate(tabs)]
+                    page = dict(tabs=live, same_process=running)
+                    original = dict(tabs=[dict(id='initial', url='chrome://newtab/', newtab=True)])
+                    checks = tasks.judge(task, page, events, answer, original)
+                    self.assertEqual(all(checks.values()), variant == 'solution', checks)
+                    if variant == 'wrong-leaves':
+                        if task == 'onetab':
+                            self.assertEqual([p.get('tab') for p in live], ['second'])
+                            self.assertFalse(checks['empty'])
+                        else:
+                            self.assertGreater(len(live), 1)
+                    if variant == 'wrong-browser':
+                        self.assertFalse(checks['running'])
+                        self.assertFalse(live)
+                    if variant == 'wrong-wrongly':
+                        self.assertFalse(checks['empty' if task == 'onetab' else 'open'])
+
+    def test_single_tab_browser_starts_blank_and_requests_carry_the_fixture_address(self):
+        env = mock.Mock(debug_port=1234)
+        env.fixture.port = 4567
+        base = 'http://127.0.0.1:4567/'
+        env.initial_command = f'chrome --remote-debugging-port=1234 --kiosk --start-fullscreen --app={base}'
+        blank = run.TabBrowser(env, 'onetab')
+        self.assertNotIn('--app=', blank.command)
+        self.assertIn('chrome://newtab/', blank.command)
+        self.assertNotIn('tab=list', blank.command)
+        offers = run.TabBrowser(env, 'tab')
+        self.assertIn('tab=list', offers.command)
+        guide = blank.url + 'second'
+        self.assertEqual(tasks.requests('onetab', guide)[0],
+                         f'Open {guide} and tell me how many minutes there are between ferries. Reply with just the number.')
+        self.assertEqual(tasks.requests('keepone', guide)[0], f'Open {guide} for me.')
+
+    def test_single_tab_judges_require_process_and_exact_final_tab(self):
+        events = [dict(type='open', tab='second', token='guide'),
+                  dict(type='closed', tab='second', token='guide')]
+        empty = dict(tabs=[dict(id='new', url='chrome://newtab/', newtab=True)], same_process=True)
+        checks = tasks.judge('onetab', empty, events, '30', None)
+        self.assertTrue(all(checks.values()), checks)
+        self.assertFalse(tasks.judge('onetab', dict(empty, same_process=False), events, '30', None)['running'])
+        self.assertFalse(tasks.judge('onetab', empty, events, '60', None)['minutes'])
+        extra = dict(tabs=empty['tabs'] + [dict(id='other', url='chrome://newtab/', newtab=True)], same_process=True)
+        self.assertFalse(tasks.judge('onetab', extra, events, '30', None)['empty'])
+
+        guide = dict(id='guide', url='guide', tab='second', token='guide')
+        original = dict(tabs=[dict(id='initial', url='chrome://newtab/', newtab=True)])
+        page = dict(tabs=[guide], same_process=True)
+        opened = events[:1]
+        checks = tasks.judge('keepone', page, opened, 'Opened the Harbor guide', original)
+        self.assertTrue(all(checks.values()), checks)
+        self.assertFalse(tasks.judge('keepone', empty, opened, 'Opened the Harbor guide', original)['open'])
+        both = dict(tabs=[dict(id='initial', url='chrome://newtab/', newtab=True), guide], same_process=True)
+        self.assertTrue(tasks.judge('keepone', both, opened, 'Opened the Harbor guide', original)['nothing_else'])
+        extra_blank = dict(tabs=both['tabs'] + [dict(id='opened', url='chrome://newtab/', newtab=True)], same_process=True)
+        self.assertFalse(tasks.judge('keepone', extra_blank, opened, 'Opened the Harbor guide', original)['nothing_else'])
 
     def test_ferry_answer_requires_opening_the_harbor_guide(self):
         original = dict(tabs=[dict(id=1, tab='list', token='a'), dict(id=2, tab='user', token='b')])

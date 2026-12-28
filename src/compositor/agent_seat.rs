@@ -30,7 +30,11 @@ const SCROLL_STEP_PIXELS: i32 = 120;
 const TYPE_STEP_INTERVAL: Duration = Duration::from_millis(12);
 const TYPE_KEY_LIMIT: usize = 200;
 const SHIFT_L: u32 = 0xffe1;
+const CTRL_L: u32 = 0xffe3;
 const ESCAPE: u32 = 0xff1b;
+const KEY_T: u32 = 0x74;
+const KEY_W: u32 = 0x77;
+const PAGE_UP: u32 = 0xff55;
 
 pub trait AgentInjector {
     fn desktop_size(&self) -> (u32, u32);
@@ -83,6 +87,7 @@ pub enum AgentAction {
     Key {
         keysyms: Vec<u32>,
     },
+    ReplaceTab,
     Type {
         text: String,
     },
@@ -1155,6 +1160,38 @@ impl RunningAction {
                     at += KEY_GAP;
                 }
             }
+            AgentAction::ReplaceTab => {
+                steps.push_back(TimedStep {
+                    at: start,
+                    step: Step::CheckFocus,
+                });
+                let combos = [[CTRL_L, KEY_T], [CTRL_L, PAGE_UP], [CTRL_L, KEY_W]];
+                let mut at = start;
+                for keysyms in combos.iter() {
+                    for (index, &keysym) in keysyms.iter().enumerate() {
+                        push_step(
+                            &mut steps,
+                            &mut at,
+                            if index == 0 { Duration::ZERO } else { KEY_GAP },
+                            Step::Key {
+                                keysym,
+                                pressed: true,
+                            },
+                        );
+                    }
+                    at += Duration::from_millis(12);
+                    for &keysym in keysyms.iter().rev() {
+                        steps.push_back(TimedStep {
+                            at,
+                            step: Step::Key {
+                                keysym,
+                                pressed: false,
+                            },
+                        });
+                        at += KEY_GAP;
+                    }
+                }
+            }
             AgentAction::Type { text } => {
                 if text.is_empty() {
                     return Err("empty_text".into());
@@ -1984,6 +2021,7 @@ mod tests {
             AgentAction::Key {
                 keysyms: vec![0xffe3, 0x61],
             },
+            AgentAction::ReplaceTab,
             AgentAction::Type { text: "Ab!".into() },
         ];
         for (action_index, action) in actions.into_iter().enumerate() {
@@ -2013,6 +2051,29 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn replace_tab_sends_each_combination_in_order() {
+        let mut h = Harness::new();
+        let t0 = h.base;
+        let lease = h.acquire(t0);
+        h.act(lease, 30, AgentAction::ReplaceTab);
+        for ms in 0..=250 {
+            h.seat.service(&mut h.fake, t0 + Duration::from_millis(ms));
+        }
+        let keys = h
+            .fake
+            .records
+            .iter()
+            .filter_map(|record| match record {
+                Rec::Key(keysym, pressed) => Some((*keysym, *pressed)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let combo = |key| [(CTRL_L, true), (key, true), (key, false), (CTRL_L, false)];
+        assert_eq!(keys, [combo(KEY_T), combo(PAGE_UP), combo(KEY_W)].concat());
+        assert!(!h.fake.held_input());
     }
 
     #[test]

@@ -346,7 +346,7 @@ fn cleanup_notice(
     if !remaining.is_empty() {
         text.push_str(" too");
     }
-    text.push_str(", one per reply (key ctrl+w closes the current tab). Leave what was open before, what the user asked to have open and anything unsaved. If nothing is left to close, repeat done with the same answer.");
+    text.push_str(", one per reply (key ctrl+w closes the current tab; if a page you opened is in the only tab of a browser that was already open, use replacetab instead). Leave what was open before, what the user asked to have open and anything unsaved. If nothing is left to close, repeat done with the same answer.");
     text
 }
 
@@ -2082,7 +2082,10 @@ impl TaskMachine {
         let sequence = active.sequence;
         let needs_watch = matches!(
             command,
-            Command::Click { .. } | Command::Drag { .. } | Command::Key { .. }
+            Command::Click { .. }
+                | Command::Drag { .. }
+                | Command::Key { .. }
+                | Command::ReplaceTab
         ) && outcome == CommandOutcome::Ok;
         let mut post: Option<(PauseReason, String)> = None;
         if let Some(round) = self.round.as_mut() {
@@ -3087,7 +3090,10 @@ impl TaskMachine {
         };
         let id = self.next_command;
         self.next_command += 1;
-        let focus = if matches!(command, Command::Type { .. } | Command::Key { .. }) {
+        let focus = if matches!(
+            command,
+            Command::Type { .. } | Command::Key { .. } | Command::ReplaceTab
+        ) {
             picture_focus
         } else {
             None
@@ -3493,7 +3499,10 @@ impl TaskMachine {
             if record.outcome != CommandOutcome::Ok {
                 continue;
             }
-            let changed = if matches!(record.command, Command::Type { .. } | Command::Key { .. }) {
+            let changed = if matches!(
+                record.command,
+                Command::Type { .. } | Command::Key { .. } | Command::ReplaceTab
+            ) {
                 self.last_change_at
             } else {
                 self.last_non_small_change_at
@@ -3833,6 +3842,7 @@ fn input_command(command: &Command) -> bool {
             | Command::Scroll { .. }
             | Command::Type { .. }
             | Command::Key { .. }
+            | Command::ReplaceTab
     )
 }
 
@@ -3844,6 +3854,7 @@ fn command_kind(command: &Command) -> &'static str {
         Command::Scroll { .. } => "scroll",
         Command::Type { .. } => "type",
         Command::Key { .. } => "key",
+        Command::ReplaceTab => "replacetab",
         Command::Wait { .. } => "wait",
         Command::Look => "look",
         Command::Apps => "apps",
@@ -5788,6 +5799,29 @@ mod tests {
     }
 
     #[test]
+    fn replace_tab_keeps_the_answer_and_needs_no_further_cleanup_check() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        h.text(1, "click 100 100\ndone \"30\"\n");
+        h.result(1, ActionResult::Ok);
+        h.tick(400);
+        let text = request_text(&h.start_round(2, 2));
+        assert!(text.contains("Before the user gets this answer, clean up."));
+        let effects = h.text(2, "replacetab\n");
+        assert_eq!(act_commands(&effects), [2]);
+        h.result(2, ActionResult::Ok);
+        h.tick(400);
+        let text = request_text(&h.start_round(3, 3));
+        assert!(text.contains("Your answer \"30\" is kept for the user"));
+        assert_eq!(h.machine.steps.len(), 2);
+        assert_eq!(h.machine.steps[1].kind, "replacetab");
+        assert_eq!(h.machine.steps[1].text, "replacetab");
+        h.text(3, "done\n");
+        assert_eq!(h.machine.state, TaskState::Done);
+        assert_eq!(h.machine.summary.as_deref(), Some("30"));
+    }
+
+    #[test]
     fn three_checks_at_most_even_across_application_switches() {
         let mut h = Harness::apps();
         h.start_task();
@@ -5962,9 +5996,9 @@ mod tests {
             h.tick(280);
             let text = request_text(&h.start_round(2, 2));
             let notice = if launched {
-                r#"Before the user gets this answer, clean up. The request was: "fill the form" You started "Editor" (edit); it still runs. If the request says to open or start it, the user wants it open: leave it. Otherwise close it: close "Editor". Close temporary tabs, windows and dialogs you opened too, one per reply (key ctrl+w closes the current tab). Leave what was open before, what the user asked to have open and anything unsaved. If nothing is left to close, repeat done with the same answer."#
+                r#"Before the user gets this answer, clean up. The request was: "fill the form" You started "Editor" (edit); it still runs. If the request says to open or start it, the user wants it open: leave it. Otherwise close it: close "Editor". Close temporary tabs, windows and dialogs you opened too, one per reply (key ctrl+w closes the current tab; if a page you opened is in the only tab of a browser that was already open, use replacetab instead). Leave what was open before, what the user asked to have open and anything unsaved. If nothing is left to close, repeat done with the same answer."#
             } else {
-                "Before the user gets this answer, clean up. Close temporary tabs, windows and dialogs you opened, one per reply (key ctrl+w closes the current tab). Leave what was open before, what the user asked to have open and anything unsaved. If nothing is left to close, repeat done with the same answer."
+                "Before the user gets this answer, clean up. Close temporary tabs, windows and dialogs you opened, one per reply (key ctrl+w closes the current tab; if a page you opened is in the only tab of a browser that was already open, use replacetab instead). Leave what was open before, what the user asked to have open and anything unsaved. If nothing is left to close, repeat done with the same answer."
             };
             assert!(text.contains(&format!(
                 "Check the result in this new picture first. {notice}"
@@ -6026,10 +6060,16 @@ mod tests {
             "F4+option",
             "ctrl+q",
             "control+Q",
+            "replacetab",
         ] {
             let mut h = Harness::new(TaskSettings::default());
             h.start_task();
-            let effects = h.text(1, &format!("key {combo}\nkey ctrl+w\n"));
+            let first = if combo == "replacetab" {
+                combo.into()
+            } else {
+                format!("key {combo}")
+            };
+            let effects = h.text(1, &format!("{first}\nkey ctrl+w\n"));
             assert_eq!(act_commands(&effects), [1], "{combo}");
             h.text(1, "note \"ignored\"\nkey ctrl+w\ndone\n");
             h.result(1, ActionResult::Ok);

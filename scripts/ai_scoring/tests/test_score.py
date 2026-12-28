@@ -26,6 +26,10 @@ def entry(version, task, repeat, ok, **extra):
 
 
 class ScoreTests(unittest.TestCase):
+    def test_trace_commands_include_replacetab_only_without_arguments(self):
+        self.assertEqual(list(score.commands('replacetab\nkey ctrl+w\nreplacetab now\n')),
+                         [('replacetab', ()), ('key', ())])
+
     def test_full_weights_and_opposing_changes(self):
         run = make_run(5)
         run["repeat"] = 1

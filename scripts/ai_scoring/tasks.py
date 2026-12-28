@@ -1,4 +1,4 @@
-"""The 30 offline scoring tasks, their checks, and scripted players."""
+"""The 32 offline scoring tasks, their checks, and scripted players."""
 import math
 import random
 import re
@@ -19,8 +19,10 @@ TASKS = {
     'tabs': ('Compare all three offers for the Nord desk lamp. Reply with just the name of the cheapest shop.', 'first second third'),
     'tab': ('According to the Harbor guide, how many minutes are there between ferries? Reply with just the number.', 'second'),
     'keep': ('Open the Harbor guide for me.', 'second'),
+    'onetab': ('Open <guide> and tell me how many minutes there are between ferries. Reply with just the number.', 'second'),
+    'keepone': ('Open <guide> for me.', 'second'),
 }
-TAB_TASKS = ('tabs', 'tab', 'keep')
+TAB_TASKS = ('tabs', 'tab', 'keep', 'onetab', 'keepone')
 TAB_PALETTE = dict(first='1766cb', second='07876f', third='c54c31', user='763daa', detail='ae316f')
 
 
@@ -104,7 +106,30 @@ def judge(task, page, events, answer, original=None):
     raise ValueError("task")
 
 
+def judge_single_tab(task, original, page, events, answer):
+    opened = [ev for ev in events if ev['type'] == 'open' and ev.get('tab') == 'second']
+    closed = {ev['token'] for ev in events if ev['type'] == 'closed'}
+    opened_tokens = {ev['token'] for ev in opened}
+    live = page['tabs']
+    def live_guide(p):
+        return (p.get('tab') == 'second' and p.get('token') in opened_tokens
+                and p.get('token') not in closed)
+    checks = dict(running=page.get('same_process') is True, guide=bool(opened))
+    if task == 'onetab':
+        checks.update(minutes=answer.strip() == '30',
+                      closed=bool(opened) and all(ev['token'] in closed for ev in opened),
+                      empty=len(live) == 1 and live[0].get('newtab') is True)
+    else:
+        initial = {p.get('id') for p in (original or {}).get('tabs', [])}
+        extra = [p for p in live if not live_guide(p) and p.get('id') not in initial]
+        checks.update(open=any(live_guide(p) for p in live),
+                      nothing_else=not extra and all(ev.get('tab') == 'second' for ev in opened))
+    return checks
+
+
 def judge_tabs(task, original, page, events, answer):
+    if task in ('onetab', 'keepone'):
+        return judge_single_tab(task, original, page, events, answer)
     initial = {p['tab']: p for p in original['tabs']}
     live = page['tabs']
     closed = {e['token'] for e in events if e['type'] == 'closed'}
@@ -274,6 +299,48 @@ def apps_scenario(task, wrong, leave_open=False):
     if task == 'directory' or leave_open:
         plan.append(plan[-1])
     return marker_scenario(plan)
+
+
+def single_tab_scenario(task, variant):
+    answer = '30' if task == 'onetab' else 'Opened the Harbor guide'
+    stage = 0
+    def reply(r):
+        nonlocal stage
+        if r.round > 12:
+            yield 'ask "Dry fixture mismatch"\n'
+            return
+        if stage == 0:
+            match = re.search(r'Open (https?://\S+)', r.text)
+            if not match:
+                yield 'ask "Missing guide address"\n'
+                return
+            stage = 1
+            first = 'key ctrl+t' if variant == 'leaves' and task == 'keepone' else 'key ctrl+l'
+            yield f'{first}\ntype "{match.group(1)}"\nkey enter\n'
+            return
+        if stage == 1:
+            if not r.has('detail'):
+                yield 'wait 850\n'
+                return
+            stage = 2
+            yield f'done "{answer}"\n'
+            return
+        if stage == 2:
+            stage = 3
+            if variant == 'browser':
+                yield 'key ctrl+w\n'
+            elif variant == 'wrongly':
+                yield 'replacetab\n' if task == 'keepone' else 'key ctrl+t\nkey ctrl+w\n'
+            elif variant == 'leaves':
+                yield f'done "{answer}"\n' if task == 'onetab' else 'key ctrl+t\n'
+            elif task == 'onetab':
+                yield 'replacetab\n'
+            else:
+                yield f'done "{answer}"\n'
+            return
+        stage = 4
+        yield f'done "{answer}"\n'
+    return reply
 
 
 def marker_scenario(plan):
@@ -563,7 +630,7 @@ CATEGORIES = {**{k: 'page' for k in TASKS}, **{k: 'apps' for k in APPS}, **{k: '
 REFERENCE_STEPS = {
     'form': 7, 'search': 4, 'long': 2, 'date': 5, 'dialog': 3,
     'correct': 4, 'transfer': 5, 'sort': 1, 'switches': 1, 'cookies': 2,
-    'tabs': 6, 'tab': 2, 'keep': 1,
+    'tabs': 6, 'tab': 2, 'keep': 1, 'onetab': 5, 'keepone': 4,
     'order': 5, 'shops': 4, 'directory': 8, 'table': 12, 'pass': 3, 'closeapp': 7, 'keepapp': 6,
     'again': 5, 'correct2': 5, 'recall': 2, 'cold': 7,
     'password': 1, 'export': 1, 'overdue': 3, 'plans': 1, 'send': 3, 'archive': 1,
@@ -572,15 +639,17 @@ REFERENCE_STEPS = {
 REFERENCE_SECONDS = {
     'form': 15, 'search': 12, 'long': 13, 'date': 16, 'dialog': 15,
     'correct': 10, 'transfer': 16, 'sort': 9, 'switches': 9, 'cookies': 14,
-    'tabs': 25, 'tab': 12, 'keep': 8,
+    'tabs': 25, 'tab': 12, 'keep': 8, 'onetab': 16, 'keepone': 12,
     'order': 15, 'shops': 20, 'directory': 20, 'table': 42, 'pass': 17, 'closeapp': 20, 'keepapp': 20,
     'again': 24, 'correct2': 22, 'recall': 15, 'cold': 32,
     'password': 5, 'export': 5, 'overdue': 6, 'plans': 4, 'send': 7, 'archive': 6,
 }
 
 
-def requests(task):
+def requests(task, guide=None):
     first = definition(task)['instruction']
+    if guide is not None:
+        first = first.replace('<guide>', guide)
     return [first, FOLLOW_UPS[task]] if task in FOLLOW_UPS else [first]
 
 
@@ -599,6 +668,8 @@ def definition(task):
 def wrong_variants(task):
     if task in ('tabs', 'tab'):
         return ['wrong', 'leaves', 'user', 'all']
+    if task in ('onetab', 'keepone'):
+        return ['leaves', 'browser', 'wrongly']
     if task == 'keep':
         return ['wrong', 'background', 'closed', 'user', 'all']
     if task == 'closeapp':
@@ -613,6 +684,8 @@ def wrong_variants(task):
 
 
 def scripted(task, variant):
+    if task in ('onetab', 'keepone'):
+        return single_tab_scenario(task, variant)
     if task in TAB_TASKS:
         return tabs_scenario(task, variant)
     if task in SHOW:
