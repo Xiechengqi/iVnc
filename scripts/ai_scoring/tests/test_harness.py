@@ -510,6 +510,25 @@ class ScriptedTests(unittest.TestCase):
                         self.assertEqual(checks, dict(clicked=True, filename=False))
 
 
+class LeftoverPageTests(unittest.TestCase):
+    def closed(self, *others):
+        cdp = mock.Mock()
+        pages = [dict(targetId='own', type='page'), dict(targetId='worker', type='service_worker')]
+        pages += [dict(targetId=name, type='page') for name in others]
+        cdp.cmd.side_effect = lambda method, params=None: {
+            'Target.getTargetInfo': dict(targetInfo=pages[0]),
+            'Target.getTargets': dict(targetInfos=pages)}.get(method, {})
+        cdp.eval.return_value = [run.W, run.H]
+        run.close_other_pages(cdp)
+        return [call.args for call in cdp.cmd.call_args_list[2:]]
+
+    def test_only_pages_left_by_the_last_trial_are_closed(self):
+        self.assertEqual(self.closed(), [])
+        self.assertEqual(self.closed('a', 'b'), [
+            ('Target.closeTarget', dict(targetId='a')), ('Target.closeTarget', dict(targetId='b')),
+            ('Page.bringToFront',)])
+
+
 class TaskDefinitionTests(unittest.TestCase):
     def test_all_tasks_have_references_and_scenarios(self):
         ids = tasks.task_ids()
