@@ -50,9 +50,11 @@ npm --prefix web/ivnc run build
 cargo build --features tls
 # 单独验证 WebKitGTK 网页应用，管理器和应用的 PATH 中均无 Chrome
 IVNC_BIN=target/debug/ivnc python3 scripts/app_session_smoke.py --web-only
-# 以下两项使用 Playwright Chromium 操作 iVnc 客户端，服务器上的应用使用 WebKitGTK
+# 以下三项使用 Playwright Chromium 操作 iVnc 客户端，服务器上的应用使用 WebKitGTK
 # 需要 openssl、可用的 WebKit 沙箱和独立桌面环境。下载确认需要 WebKitGTK 2.40+
 IVNC_BIN=target/debug/ivnc node scripts/web_app_smoke.mjs
+# 连续跳转、视频画面、表单内容、原生确认、前进与后退
+IVNC_BIN=target/debug/ivnc node scripts/web_app_single_window_smoke.mjs
 IVNC_BIN=target/debug/ivnc node scripts/web_app_settings_smoke.mjs
 # 带控制终端的真实 Chrome、WebKitGTK、后台服务和独立会话回归
 python3 scripts/app_session_smoke.py

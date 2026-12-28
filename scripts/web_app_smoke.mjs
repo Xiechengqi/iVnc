@@ -57,13 +57,12 @@ const site = createServer((r, response) => {
         return;
     }
     response.writeHead(200, { 'Content-Type': 'text/html', 'Cache-Control': 'no-store' });
-    if (r.url === '/popup')
+    if (r.url === '/login')
         return response.end(`<!doctype html><title>Sign In</title>
-        <script>if(opener) setTimeout(()=>{opener.postMessage("OK",location.origin); window.close()},350)</script>`);
+        <script>if (!opener) location.replace('/callback')</script>`);
     response.end(`<!doctype html><title>Web App</title><style>html{background:#269139}</style>
         <script>
         addEventListener('pageshow',()=>fetch('/show'+location.pathname));
-        addEventListener('message',e=>{if(e.data==="OK")fetch('/callback')});
         addEventListener('keydown',e=>{
             fetch('/key/'+e.key);
             if(e.key==='b')location.href='/b';
@@ -78,7 +77,7 @@ const site = createServer((r, response) => {
             if(e.key==='s')location.href='https://127.0.0.1:${tls.address().port}/test?private=example';
             if(e.key==='e')location.href='/error';
         });
-        addEventListener('click',()=>window.open('/popup','login'));
+        addEventListener('click',()=>window.open('/login','login'));
         </script>`);
 });
 let browser, instance, path, otherPath;
@@ -123,12 +122,13 @@ try {
     await check('retry', () => seen('/show/a'));
     assert.equal((await launch()).generation, generation);
     await frame.locator('#overlayInput').click();
-    await check('login callback', () => seen('/callback'));
-    await desktop.waitForTimeout(450);
+    await check('in-place login callback', () => seen('/show/callback'));
+    assert.equal(seen('/login'), 1);
+    assert.equal(seen('/callback'), 1);
     await press('b');
     await check('navigate', () => seen('/show/b'));
     await press('Alt+ArrowLeft');
-    await check('back', () => seen('/show/a') === 2);
+    await check('back', () => seen('/show/callback') === 2);
     await tool('forward');
     await check('forward', () => seen('/show/b') === 2);
     await tool('reload');
@@ -139,7 +139,7 @@ try {
     assert.equal(await connection.evaluate((x) => !!x && x === window.__ivncWebRTC.peerConnection), true);
     assert.equal((await launch()).generation, generation);
     assert.equal(seen('/show/neighbor'), 1);
-    console.log('PASS retry, popup, keyboard and toolbar navigation on the same WebRTC connection');
+    console.log('PASS retry, redirect login, keyboard and toolbar navigation on the same WebRTC connection');
 
     // A superseded request must not replace the new page with a failure prompt.
     await press('q');
@@ -202,6 +202,9 @@ try {
     if (!(await phone.locator('#web-reload').isVisible())) await phone.locator('.toolbar-assist-pager').tap();
     await phone.locator('#web-reload').tap();
     await check('remote toolbar', () => seen('/show/a') === beforeTap + 1);
+    const signedIn = seen('/show/callback');
+    await touchView.locator('#overlayInput').tap();
+    await check('remote touch follows new window link', () => seen('/show/callback') === signedIn + 1);
     assert.equal(await phone.locator('#taskbar [data-app-id="' + mapped + '"] img').count(), 0);
     await api(base, path + '/sharing', 'PUT', { enabled: false });
     await phone.locator('#web-reload').waitFor({ state: 'detached' });

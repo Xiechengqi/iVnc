@@ -1,10 +1,11 @@
 # WebKitGTK 网页应用开发规划
 
-当前 iVnc 已能把 HTTP(S) 网址保存为桌面应用，在独立的 Wayland 窗口运行，保留各自的登录数据，支持代理、关联登录弹窗和进程异常恢复。使用方法与现有接口见[网页应用](WEB_APPS.md)。**P0、P1 的应用设置与下载、P2 已落地。P1.4 已按授权条件判定为关闭。** 以下保留设计和验收目标，实际测试环境、覆盖项及未验证项见[整体审查](WEB_APPS_REVIEW.md)。
+当前 iVnc 已能把 HTTP(S) 网址保存为桌面应用，在独立的 Wayland 窗口运行，保留各自的登录数据，支持代理、当前页登录重定向和进程异常恢复。使用方法与现有接口见[网页应用](WEB_APPS.md)。**P0、P1 的应用设置与下载、P2 已落地。P1.4 已按授权条件判定为关闭。** 以下保留设计和验收目标，实际测试环境、覆盖项及未验证项见[整体审查](WEB_APPS_REVIEW.md)。
 
 | 交付项 | 实现 |
 | --- | --- |
 | 恢复、导航与工具栏 | [原生窗口导航](../src/web_app/navigation.rs)、[运行中的应用视图](../web/ivnc/app-streams.js)、[真实会话测试](../scripts/web_app_smoke.mjs) |
+| 单窗口跳转 | [内置脚本](../src/web_app/single_window.js)、[原生导航策略](../src/web_app/navigation.rs)、[连续跳转与视频回归](../scripts/web_app_single_window_smoke.mjs) |
 | 站点配置、图标与下载 | [校验和启动快照](../src/apps/web_config.rs)、[配置表单](../web/ivnc/web-settings.js)、[下载确认和文件发布](../src/web_app/downloads.rs) |
 | 设备授权 | [WebKitGTK 权限处理](../src/web_app.rs)、[上行策略](../src/uplink/mod.rs)。已验证 4.1 接口无法把设备请求绑定到可信来源，音视频均拒绝 |
 | 站点定制 | [样式、脚本和广告过滤](../src/web_app/content.rs)、[跨来源及文件测试](../scripts/web_app_settings_smoke.mjs) |
@@ -26,7 +27,7 @@
 
 ### P0.1 加载失败时留在当前窗口
 
-在[网页窗口](../src/web_app.rs)的 `WebKit::window` 中为每个视图分别绑定 `load-changed`、`load-failed` 和 `load-failed-with-tls-errors`。用 GTK 在网页上方显示简短原因、站点主机名和可用操作。主窗口与登录弹窗各自处理错误。提示和新增日志省略路径、查询参数、片段、代理凭据及原始错误文本中的敏感内容。
+在[网页窗口](../src/web_app.rs)的 `WebKit::window` 中为唯一的 WebView 绑定 `load-changed`、`load-failed` 和 `load-failed-with-tls-errors`。用 GTK 在网页上方显示简短原因、站点主机名和可用操作。登录跳转沿用当前页面的错误提示。提示和新增日志省略路径、查询参数、片段、代理凭据及原始错误文本中的敏感内容。
 
 | 情况 | 预期行为 |
 | --- | --- |
@@ -42,7 +43,7 @@
 
 ### P0.2 为当前网页提供导航操作
 
-1. 在 GTK 窗口层统一处理刷新、后退和前进。调用 `webkit_web_view_reload`、`webkit_web_view_go_back` 和 `webkit_web_view_go_forward`。先检查 `can_go_back` 或 `can_go_forward`，没有历史时留在当前页。错误提示可见时，刷新沿用上面的安全重试规则。焦点在弹窗时仅操作弹窗。
+1. 在 GTK 窗口层统一处理刷新、后退和前进。调用 `webkit_web_view_reload`、`webkit_web_view_go_back` 和 `webkit_web_view_go_forward`。先检查 `can_go_back` 或 `can_go_forward`，没有历史时留在当前页。错误提示可见时，刷新沿用上面的安全重试规则。链接在当前页打开，键盘焦点留在该视图。
 2. 由[应用工作进程](../src/remote/worker.rs)根据本次启动的应用类型和引擎确定能力。建议在已有 [`ws-config`](../src/web/http_server.rs) 中添加可选的 `web_navigation` 版本标识，由[视图入口](../web/ivnc/index.html)读取。只传是否支持导航，省去网址、历史记录和站点内容。编辑后尚未重启的应用仍以运行中的引擎为准。
 3. 在[工具栏](TOOLBAR.md)增加“网页操作”，提供“后退、前进、刷新网页”，适配窄屏和触屏圆钮。通过 [app-streams.js](../web/ivnc/app-streams.js) 和 [ivnc-wr-core.js](../web/ivnc/ivnc-wr-core.js) 将动作传给活动视图，校验消息来源、窗口和 `view`。只接受三个固定动作，优先复用现有键盘按下与释放通道，避免另开管理接口。
 4. 调整 [input2.js](../web/ivnc/lib/input2.js) 中目前让浏览器处理刷新的分支。仅在已确认能力、可交互且网页画面获得焦点时接管 F5、Ctrl+R 或 Cmd+R，以及 Alt+←、Alt+→。保留输入法组合、终端、本地表单和模态框的按键处理。切换视图或失焦时释放修饰键。客户端保留的快捷键无法拦截时，仍可用工具栏。
@@ -53,9 +54,11 @@
 
 扩展[独立会话测试](../scripts/app_session_smoke.py)，用本地 HTTP、HTTPS 测试站点复现错误。复用[应用视图测试工具](../scripts/app_view_fixture.mjs)的临时实例和清理逻辑，使用 `scripts/web_app_smoke.mjs`，通过真实 WebRTC 画面点击和键盘操作验证以下结果。
 
+- [x] 主文档中的新标签链接、脚本打开、延迟赋值、表单、动态链接和开放的 Shadow DOM 链接在同一视图完成跳转。检查原文档退出、目标页面实际画面、浏览历史、同一个浏览上下文和应用启动代次。
+- [x] 原生层拒绝创建额外窗口。无法确认来源框架的合法 GET 由查看者确认，非 GET 不自动重发。验证内嵌链接、禁止的跨来源请求、附件下载及远程触控。
 - [x] 页面 A → B → 后退到 A → 前进到 B → 刷新 B。站点记录显示只刷新一次，iVnc 外层页面和视图连接未重建，另一个应用不受影响。
 - [x] 断网重试、证书错误、HTTP 错误、快速连续导航及表单提交中断分别符合 P0.1。测试站点能验证提交次数。
-- [x] 登录弹窗能回传结果并关闭，焦点回到主窗口。单独终止测试应用的渲染进程后，进程管理器接管，新的启动代次能再次显示页面。
+- [x] 登录重定向在原视图完成回调。依赖独立窗口和 `window.opener` 的流程不在单窗口兼容范围内。单独终止测试应用的渲染进程后，进程管理器接管，新的启动代次能再次显示页面。
 - [x] 桌面键盘、触屏工具栏、中文输入法回归、应用切换与远程撤权验证通过。合看和预览保持只读。
 - [x] 使用修改前的 `5eb28ca` 作为远程来源，验证未声明网页导航能力时仍可正常播放和输入，不会出现网页按钮。
 
@@ -65,7 +68,7 @@
 
 ### P1.1 为每个应用设置 User-Agent
 
-在[桌面应用弹窗](../web/ivnc/chrome-preset.js)的“浏览器设置”中，仅对 WebKitGTK 显示可选的 User-Agent。留空使用系统默认值。服务端限制长度，拒绝换行、控制字符和无效请求头。首次加载前设置 `WebKitSettings`，关联弹窗使用同一配置。修改标识只能影响网站识别浏览器的方式，无法增加 Chromium 专有能力。
+在[桌面应用弹窗](../web/ivnc/chrome-preset.js)的“浏览器设置”中，仅对 WebKitGTK 显示可选的 User-Agent。留空使用系统默认值。服务端限制长度，拒绝换行、控制字符和无效请求头。首次加载前设置 `WebKitSettings`，后续页面使用同一配置。修改标识只能影响网站识别浏览器的方式，无法增加 Chromium 专有能力。
 
 | 改动位置 | 建议约定 |
 | --- | --- |
@@ -74,7 +77,7 @@
 | [启动计划](../src/apps/compat.rs)、[桌面入口](../src/apps/desktop_entry.rs) | 保证工作进程的 `--web-app` 与 `launch-web.sh` 读取同一版本的设置。由管理器确定应用目录，避免在工作进程中根据已改变的 `IVNC_HOME` 拼路径 |
 | [应用目录](../src/apps/datadir.rs) | 图标、规则和脚本等较大内容使用受控文件和版本引用，原子替换。管理配置与可清理的 HOME、数据目录分开。避免把内容放进命令行、环境变量、日志、启动详情或任务栏消息 |
 
-**验收**覆盖旧数据库升级、仅修改网址、切换引擎、清空配置和两种启动方式。本地站点核对首个请求头、`navigator.userAgent` 与弹窗结果。两个同站应用可以分别设置，清理站点数据后配置保留。
+**验收**覆盖旧数据库升级、仅修改网址、切换引擎、清空配置和两种启动方式。本地站点核对首个请求头、`navigator.userAgent` 与跳转后的结果。两个同站应用可以分别设置，清理站点数据后配置保留。
 
 ### P1.2 应用图标
 
@@ -112,9 +115,9 @@
 
 | 任务 | 实现与边界 | 验收 |
 | --- | --- | --- |
-| P2.1 导航范围 | 用 `decide-policy` 和弹窗创建流程处理跳转。首版允许精确的 HTTP(S) 来源，统一规范协议、主机和端口。验证能否在放行前区分顶层、子框架及重定向。显式配置 OAuth 登录来源，拦截时显示目标主机并允许返回 | 同站跳转、跨站重定向、相似域名、非默认端口、弹窗登录和回调均符合规则。不能可靠执行的模式不开放 |
-| P2.2 自定义 CSS | 使用 `WebKitUserContentManager` 为指定来源的主框架加载样式。管理端限制内容大小，明确适用站点 | 主页面样式生效，未授权来源、第三方框架和登录弹窗保持原样。移除后恢复 |
-| P2.3 自定义 JS | 单独确认脚本可读取及修改站点内容的风险。仅信任的管理端可编辑，限定来源、主框架和注入时机。不向网页开放系统命令、文件接口或原生调用桥 | 脚本仅在批准的文档中按预期执行，跳转、弹窗与同页路由不造成越界或重复执行。共享访问者不能读取管理配置或修改脚本 |
+| P2.1 导航范围 | 用 `decide-policy` 和新窗口请求处理流程处理跳转。首版允许精确的 HTTP(S) 来源，统一规范协议、主机和端口。验证能否在放行前区分顶层、子框架及重定向。显式配置 OAuth 登录来源，拦截时显示目标主机并允许返回 | 同站跳转、跨站重定向、相似域名、非默认端口、整页登录和回调均符合规则。不能可靠执行的模式不开放 |
+| P2.2 自定义 CSS | 使用 `WebKitUserContentManager` 为指定来源的主框架加载样式。管理端限制内容大小，明确适用站点 | 主页面样式生效，未授权来源和子框架保持原样。移除后恢复 |
+| P2.3 自定义 JS | 单独确认脚本可读取及修改站点内容的风险。仅信任的管理端可编辑，限定来源、主框架和注入时机。不向网页开放系统命令、文件接口或原生调用桥 | 脚本仅在批准的文档中按预期执行，跳转、新窗口请求与同页路由不造成越界或重复执行。共享访问者不能读取管理配置或修改脚本 |
 | P2.4 广告与内容过滤 | 从有来源、许可和版本记录的本地规则开始，用 `WebKitUserContentFilterStore` 编译缓存。按应用启停，更新失败保留上一有效版本，首次失败给出提示 | 本地测试页验证阻止和放行的请求。测量首次编译、缓存启动和规则更新耗时。登录或下载受影响时可停用或回退 |
 
 导航范围只约束页面跳转，无法代替网络出口控制。允许跳转到登录站点也不自动授予脚本注入或媒体访问权限。修改启动网址跨来源时应重新确认站点规则，避免把旧站的授权带到新站。
@@ -129,7 +132,7 @@
 | P0 工具栏、键盘和视图 | 运行 `test:toolbar`、`test:hover-preview`、`test:mobile-input`、`test:ime` 和 `test:app-sharing`，补 P0.3 的真实会话测试 |
 | P1 设置、图标与下载 | 运行 `test:chrome-preset`、`test:clear-data`、`test:proxy-url`，补迁移、图标和文件边界用例 |
 | P1 媒体 | 参考 [media_worker_smoke.mjs](../scripts/media_worker_smoke.mjs) 和 [media_uplink_smoke.mjs](../scripts/media_uplink_smoke.mjs) 增加 WebKitGTK 目标。已有 Chrome 用例仅验证原有链路 |
-| P2 站点定制 | 使用不同来源的本地测试站点，覆盖重定向、登录弹窗、iframe、配置停用及规则回退 |
+| P2 站点定制 | 使用不同来源的本地测试站点，覆盖重定向、单页登录、iframe、配置停用及规则回退 |
 
 完成前端依赖和系统运行环境准备后，可从仓库根目录执行现有基础检查。
 
@@ -139,6 +142,7 @@ cargo test --features tls
 cargo build --features tls
 IVNC_BIN=target/debug/ivnc python3 scripts/app_session_smoke.py --web-only
 IVNC_BIN=target/debug/ivnc node scripts/web_app_smoke.mjs
+IVNC_BIN=target/debug/ivnc node scripts/web_app_single_window_smoke.mjs
 IVNC_BIN=target/debug/ivnc node scripts/web_app_settings_smoke.mjs
 ```
 

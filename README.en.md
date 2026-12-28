@@ -48,7 +48,7 @@ Click the four-square icon in the bottom toolbar, select **2–4 running apps**,
 
 | Task | How it works |
 | --- | --- |
-| Open a website as a desktop app | Add a desktop app and paste an HTTP or HTTPS URL into **Launch command or URL**. The form switches to **Web app**. Save and start it to open a standalone WebKitGTK window. Chrome is optional. [Web apps](docs/WEB_APPS.md) |
+| Open a website as a desktop app | Add a desktop app and paste an HTTP or HTTPS URL into **Launch command or URL**. The form switches to **Web app**. Save and start it to open a standalone WebKitGTK window. New-tab links open in the same view. Use Back on the toolbar to return. Chrome is optional. [Web apps](docs/WEB_APPS.md) |
 | Use a web app | Go back, forward or reload from the toolbar. In **Browser settings**, change the icon, proxy or User-Agent, limit navigation, block common ads or add site-specific CSS and JavaScript. Confirmed downloads go to the app’s `Downloads` folder on the server. |
 | Run an Electron app | Add a desktop app and enter its executable name or path. iVnc adds the Wayland launch flags for Electron apps it recognizes. The app must support native Wayland. [Electron support](docs/ELECTRON.md) |
 | Open an app from another server | Enable remote access for the app on its source iVnc instance. Use the connection URL and app password to add it to your instance, then start the connection to open it from the same toolbar. [Remote apps](docs/REMOTE_APPS.md) |
