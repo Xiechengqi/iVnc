@@ -206,7 +206,7 @@ impl Targets {
         }
         .to_owned();
         if initial && entries.iter().any(|(app, ..)| !is_current(app, current)) {
-            header.push_str(". If the request says to do something in one of them, first go there with start or switch, even if this picture shows a website of the same name:");
+            header.push_str(". If the request says to do something in another app of this list, do that part in the app itself (start or switch), not on a website of the same name:");
         }
         let mut lines = vec![header];
         for (app, status, _) in entries.iter().take(30) {
@@ -1666,10 +1666,7 @@ mod tests {
             assert!(content.to_string().contains("image_url"));
             let text = content[0]["text"].as_str().unwrap();
             assert_eq!(text.contains("Local apps ("), turn == 1 || turn == 3);
-            assert_eq!(
-                text.contains("first go there with start or switch"),
-                turn == 1
-            );
+            assert_eq!(text.contains("do that part in the app itself"), turn == 1);
             assert_eq!(
                 text.contains("Before the user gets this answer, clean up."),
                 turn == 5
@@ -1997,7 +1994,7 @@ mod tests {
             .unwrap();
         let first = soon(requests.recv()).await.unwrap().json();
         assert!(first["messages"][2]["content"][0]["text"].as_str().unwrap().contains(
-            "Local apps (no application yet). If the request says to do something in one of them, first go there with start or switch, even if this picture shows a website of the same name:\n- \"Chrome\" stopped\n- \"Railboard\" running, window \"读书会报名 · Northbank\"\n"
+            "Local apps (no application yet). If the request says to do something in another app of this list, do that part in the app itself (start or switch), not on a website of the same name:\n- \"Chrome\" stopped\n- \"Railboard\" running, window \"读书会报名 · Northbank\"\n"
         ));
         let next = soon(requests.recv()).await.unwrap().json();
         assert!(next["messages"][3]["content"].as_str().unwrap().contains(
@@ -2054,7 +2051,7 @@ mod tests {
         );
         let body = request.json();
         let prompt = body["messages"][2]["content"][0]["text"].as_str().unwrap();
-        let mut expected = vec!["Local apps (* current). If the request says to do something in one of them, first go there with start or switch, even if this picture shows a website of the same name:".to_string()];
+        let mut expected = vec!["Local apps (* current). If the request says to do something in another app of this list, do that part in the app itself (start or switch), not on a website of the same name:".to_string()];
         for i in [4, 0, 1, 2, 3, 5] {
             let mark = if i == 4 { "*" } else { "-" };
             expected.push(format!("{mark} \"App {i}\" running, window \"Window {i}\""));
@@ -2141,7 +2138,7 @@ mod tests {
             .list(&Target::Desktop, true)
             .await
             .unwrap();
-        assert_eq!(list.lines().next(), Some("Local apps (operating the shared desktop). If the request says to do something in one of them, first go there with start or switch, even if this picture shows a website of the same name:"));
+        assert_eq!(list.lines().next(), Some("Local apps (operating the shared desktop). If the request says to do something in another app of this list, do that part in the app itself (start or switch), not on a website of the same name:"));
         assert_eq!(*apps.title_requests.lock().unwrap(), ["worker"]);
         assert_eq!(list.lines().count(), 3);
         assert!(list.contains("\"worker\" running") && list.contains("\"starting\" starting"));
@@ -2860,7 +2857,7 @@ mod tests {
             assert_eq!(
                 request
                     .to_string()
-                    .contains("first go there with start or switch"),
+                    .contains("do that part in the app itself"),
                 turn == 1
             );
             assert_eq!(
