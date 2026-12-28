@@ -1,5 +1,5 @@
 #!/bin/bash
-# net.sh up|down|rate <kbit|none> <one-way ms> <queue ms> : two private namespaces joined by a shaped veth pair.
+# net.sh up|down|rate <kbit|none> <one-way ms> <queue ms> [uplink kbit] : two private namespaces joined by a shaped veth pair.
 S=wn-srv; C=wn-cli; F=wn-fast
 shape() { # ns dev kbit delay queue
   ip netns exec $1 tc qdisc del dev $2 root 2>/dev/null
@@ -18,5 +18,5 @@ case $1 in
  delay) ip netns exec $S tc qdisc change dev wns0 root handle 1: netem delay ${2}ms limit 20000;;
  down) ip netns list | grep -q $F && { ip netns pids $F | xargs -r kill -9; ip netns del $F; }
      ip netns pids $S | xargs -r kill -9; ip netns pids $C | xargs -r kill -9; ip netns del $S; ip netns del $C;;
- rate) shape $S wns0 $2 $3 $4; shape $C wnc0 none $3 0;;
+ rate) shape $S wns0 $2 $3 $4; shape $C wnc0 ${5:-none} $3 $4;;
 esac

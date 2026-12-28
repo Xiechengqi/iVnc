@@ -7,8 +7,10 @@ const PROBE_INTERVAL: Duration = Duration::from_millis(32);
 const FEEDBACK_TIMEOUT: Duration = Duration::from_secs(2);
 const BASELINE_WINDOW: Duration = Duration::from_secs(8);
 const RECEIVE_WINDOW: u64 = 64 * 1024;
+const INITIAL_WINDOW: u64 = 48 * 1024;
 const IDLE_GAP: Duration = Duration::from_millis(300);
 const BURST_BYTES: u64 = 24 * 1024;
+const FAST_WINDOW: Duration = Duration::from_millis(400);
 
 fn kbps(bytes: u64, span: Duration) -> u32 {
     (bytes as f64 * 0.008 / span.as_secs_f64()) as u32
@@ -47,15 +49,16 @@ pub(super) struct Pacer {
     seq: u32,
     pending: VecDeque<Probe>,
     acked: u64,
+    recovery_end: u64,
     samples: VecDeque<Sample>,
     minima: VecDeque<(Instant, Duration)>,
     burst: Option<Sample>,
     jitter: Duration,
     bandwidth: u32,
-    fast: bool,
+    last_fast: Option<Instant>,
     limit: Option<u32>,
     last_change: Option<Instant>,
-    fallback: bool,
+    timed_out: bool,
 }
 
 impl Pacer {
@@ -67,9 +70,9 @@ impl Pacer {
 
     pub fn next_probe(&self, now: Instant, after_frame: bool) -> Option<u32> {
         let last = self.last_probe();
-        let interval = if after_frame && !self.fallback {
-            // Don't let the opening probe suppress the first IDR's probe.
-            if last.is_some_and(|p| p.video == 0) {
+        let interval = if after_frame && !self.timed_out {
+            // Measure the first IDR and recovery IDRs even after a recent probe.
+            if last.is_some_and(|p| p.video == 0 || p.bytes < self.recovery_end) {
                 Duration::ZERO
             } else {
                 PROBE_INTERVAL
@@ -77,7 +80,7 @@ impl Pacer {
         } else {
             // Probe at channel open for a baseline, then retry lost echoes
             // even if the desktop is still.
-            if !after_frame && self.pending.is_empty() && (last.is_some() || self.fallback) {
+            if !after_frame && self.pending.is_empty() && last.is_some() {
                 return None;
             }
             Duration::from_millis(250)
@@ -92,7 +95,7 @@ impl Pacer {
         let previous = self.last_probe();
         let delta = video - previous.map_or(0, |p| p.video);
         let acked_video = self.samples.back().map_or(0, |s| s.probe.video);
-        let isolated = !self.fallback && previous.is_none_or(|p| p.video - acked_video <= 4096);
+        let isolated = !self.timed_out && previous.is_none_or(|p| p.video - acked_video <= 4096);
         if self.pending.is_empty()
             && self
                 .samples
@@ -120,6 +123,10 @@ impl Pacer {
     }
 
     pub fn expire(&mut self, now: Instant) {
+        // A quiet page gives no assurance that the next burst can go at LAN speed.
+        if self.last_fast.is_some_and(|t| now - t >= FAST_WINDOW) {
+            self.last_fast = None;
+        }
         if self.pending.front().is_some_and(|p| {
             let progress = self
                 .samples
@@ -127,11 +134,15 @@ impl Pacer {
                 .map_or(p.sent, |s| s.received.max(p.sent));
             now - progress >= FEEDBACK_TIMEOUT
         }) {
-            *self = Self {
-                seq: self.seq,
-                fallback: true,
-                ..Self::default()
-            };
+            self.timed_out = true;
+        }
+    }
+
+    pub fn recovered(&mut self, bytes: u64) {
+        // Allow small dependent frames behind one IDR. A second IDR can't
+        // extend that allowance until the first one has been acknowledged.
+        if self.recovery_end <= self.acked {
+            self.recovery_end = bytes;
         }
     }
 
@@ -140,7 +151,7 @@ impl Pacer {
     }
 
     pub fn fast(&self) -> bool {
-        self.fast && self.limit.is_none()
+        self.last_fast.is_some() && self.limit.is_none()
     }
 
     pub fn bandwidth(&self) -> u32 {
@@ -148,7 +159,7 @@ impl Pacer {
     }
 
     pub fn flight(&self, bytes: u64) -> u64 {
-        if self.fallback {
+        if self.timed_out && self.last_rtt().is_none() {
             0
         } else {
             bytes.saturating_sub(self.acked)
@@ -168,18 +179,31 @@ impl Pacer {
     }
 
     pub fn blocked(&self, bytes: u64, kbps: u32) -> bool {
-        if self.fallback || self.pending.is_empty() {
+        if self.timed_out {
+            // Only a peer that never echoed may fall back to local buffering.
+            return self.last_rtt().is_some();
+        }
+        if self.pending.is_empty() {
             return false;
         }
         let kbps = self.limit.unwrap_or(kbps).min(kbps);
-        let flight = self.flight(bytes);
+        let flight = bytes.saturating_sub(self.acked.max(self.recovery_end));
         if self.fast() {
             // Keep LAN bursts independent of app-limited delivery samples.
             return flight > (u64::from(kbps) * 96 / 8).max(4096);
         }
-        // A large first IDR can dominate the first RTT.
+        // A burst after a quiet period may be the first thing sent on a
+        // different link. Don't spend the old bandwidth estimate on its tail.
         if self.bandwidth == 0 {
-            return flight > (u64::from(kbps) * 120 / 8).clamp(4096, 48 * 1024);
+            return flight > (u64::from(kbps) * 120 / 8).clamp(4096, INITIAL_WINDOW);
+        }
+        if flight > INITIAL_WINDOW
+            && self
+                .pending
+                .iter()
+                .any(|p| p.burst > 0 && p.bytes > self.recovery_end)
+        {
+            return true;
         }
         let bandwidth = self
             .bandwidth
@@ -239,7 +263,7 @@ impl Pacer {
         };
         let probe = self.pending[index];
         self.pending.drain(..=index);
-        self.fallback = false;
+        self.timed_out = false;
         self.acked = probe.bytes;
         let sample = Sample {
             probe,
@@ -262,11 +286,6 @@ impl Pacer {
         }
         self.minima.push_back((now, rtt));
 
-        if probe.burst > 0 && rtt <= Duration::from_millis(20) {
-            self.fast = true;
-        } else if self.min_rtt() >= Duration::from_millis(50) {
-            self.fast = false;
-        }
         let ceiling = self.limit.unwrap_or(rate.target).min(rate.target);
         let floor = minimum.max(1).min(rate.target);
         let since_change = self.last_change.map_or(Duration::MAX, |t| now - t);
@@ -279,6 +298,22 @@ impl Pacer {
         while self.samples.len() > 4 && now - self.samples[1].received >= Duration::from_millis(800)
         {
             self.samples.pop_front();
+        }
+        if probe.burst > 0 && rtt <= Duration::from_millis(20) {
+            self.last_fast = Some(now);
+        } else if self.last_fast.is_some() {
+            // A single Wi-Fi delay can hold several echoes in the same TCP read.
+            let slow = self
+                .samples
+                .iter()
+                .rev()
+                .take_while(|s| s.rtt() >= Duration::from_millis(50));
+            if slow
+                .skip(2)
+                .any(|s| now - s.received >= Duration::from_millis(120))
+            {
+                self.last_fast = None;
+            }
         }
         if let Some(capacity) = self.burst_capacity(sample, ceiling) {
             if can_cut && capacity < ceiling {
@@ -303,6 +338,16 @@ impl Pacer {
         }
         let delivery = kbps(probe.bytes - recent.probe.bytes, now - recent.received);
         let queue = rtt.saturating_sub(self.min_rtt());
+        if self.last_fast.is_some()
+            && queue >= Duration::from_millis(120)
+            && delivery < rate.kbps / 2
+            && kbps(
+                probe.video - recent.probe.video,
+                probe.sent - recent.probe.sent,
+            ) >= rate.kbps - rate.kbps / 4
+        {
+            self.last_fast = None;
+        }
         // Sparse updates can't disprove a higher delivery rate. Decay the
         // peak only under load, and prefer recent delivery with a deep queue.
         if queue > Duration::from_millis(250) {
@@ -396,21 +441,24 @@ mod tests {
             }
         }
 
-        fn step(&mut self, bandwidth: u32, rtt: u64, frame_size: Option<u64>) {
+        fn receive(&mut self, rate: VideoRate) {
             while self.echoes.front().is_some_and(|&(at, _)| at <= self.now) {
                 let (at, seq) = self.echoes.pop_front().unwrap();
-                self.pacer.echo(seq, at, self.rate(), 1000);
+                self.pacer.echo(seq, at, rate, 1000);
             }
             self.pacer.expire(self.now);
-            let rate = self.rate().kbps;
-            let size = frame_size.unwrap_or(rate as u64 * 1000 / 8 / 60);
-            let admitted = size > 0 && !self.pacer.blocked(self.bytes, rate);
-            if admitted {
+        }
+
+        fn send(&mut self, bandwidth: u32, rtt: u64, size: u64, recovery: bool) {
+            if size > 0 {
                 self.bytes += size;
                 self.free =
                     self.free.max(self.now) + Duration::from_micros(size * 8000 / bandwidth as u64);
+                if recovery {
+                    self.pacer.recovered(self.bytes);
+                }
             }
-            if let Some(seq) = self.pacer.next_probe(self.now, admitted) {
+            if let Some(seq) = self.pacer.next_probe(self.now, size > 0) {
                 self.pacer.sent(self.now, self.bytes, self.bytes);
                 let arrival = self.free.max(self.now) + Duration::from_millis(rtt);
                 let ordered = self
@@ -420,6 +468,17 @@ mod tests {
                 self.echoes.push_back((ordered, seq));
             }
             self.now += Duration::from_micros(16667);
+        }
+
+        fn step(&mut self, bandwidth: u32, rtt: u64, frame_size: Option<u64>) {
+            self.receive(self.rate());
+            let rate = self.rate().kbps;
+            let size = if self.pacer.blocked(self.bytes, rate) {
+                0
+            } else {
+                frame_size.unwrap_or(rate as u64 * 1000 / 8 / 60)
+            };
+            self.send(bandwidth, rtt, size, false);
         }
 
         fn run(&mut self, seconds: u32, bandwidth: u32, rtt: impl Fn(u32) -> u64) -> u32 {
@@ -436,6 +495,71 @@ mod tests {
         let mut link = Link::new();
         assert!(link.run(10, 20000, |_| 60) >= 7900);
         assert_eq!(link.rate().kbps, 8000);
+    }
+
+    #[test]
+    fn lan_to_one_mbit_before_the_first_scroll() {
+        for delay in [0, 30, 120] {
+            let mut link = Link::new();
+            link.run(1, 100_000, |_| 3);
+            assert!(link.pacer.fast());
+            // A clock keeps painting while the traffic shaper changes.
+            for i in 0..120 {
+                let (capacity, rtt) = if i + delay >= 120 {
+                    (1000, 100)
+                } else {
+                    (100_000, 3)
+                };
+                link.step(capacity, rtt, Some(if i % 6 == 0 { 1000 } else { 0 }));
+            }
+            assert!(!link.pacer.fast(), "delay {delay}");
+            link.step(1000, 100, Some(64_000));
+            let mut peak = Duration::ZERO;
+            for _ in 0..180 {
+                peak = peak.max(link.free.saturating_duration_since(link.now));
+                link.step(1000, 100, None);
+            }
+            assert!(
+                peak < Duration::from_millis(900),
+                "delay {delay}, peak {peak:?}"
+            );
+            assert_eq!(link.rate().kbps, 1000);
+        }
+    }
+
+    #[test]
+    fn slow_delivery_under_load_revokes_lan_before_the_idle_timeout() {
+        let mut link = Link::new();
+        link.run(1, 100_000, |_| 3);
+        assert!(link.pacer.fast());
+        for _ in 0..12 {
+            link.step(1000, 3, None);
+        }
+        assert!(!link.pacer.fast());
+    }
+
+    #[test]
+    fn recent_rtt_disproves_lan_but_occasional_wifi_spikes_do_not() {
+        let mut link = Link::new();
+        link.run(1, 100_000, |_| 3);
+        for i in 0..600 {
+            let rtt = match i % 60 {
+                0 => 100,
+                30 => 30,
+                _ => 3,
+            };
+            link.step(100_000, rtt, None);
+            assert!(link.pacer.fast(), "frame {i}");
+        }
+        for _ in 0..21 {
+            link.step(100_000, 100, None);
+        }
+        assert!(!link.pacer.fast());
+        assert!(link.pacer.min_rtt() < Duration::from_millis(10));
+        for _ in 0..12 {
+            link.step(100_000, 3, None);
+        }
+        assert!(link.pacer.fast());
     }
 
     #[test]
@@ -529,7 +653,7 @@ mod tests {
             let mut link = Link::new();
             link.step(bandwidth, 100, Some(64 * 1024));
             link.run(3, bandwidth, |_| 100);
-            assert!(!link.pacer.fallback);
+            assert!(!link.pacer.timed_out);
             let used = link.run(10, bandwidth, |_| 100);
             assert!(used >= bandwidth * 6 / 10, "{bandwidth}: {used}");
             assert!(link.free.saturating_duration_since(link.now) < Duration::from_millis(700));
@@ -609,6 +733,137 @@ mod tests {
         assert_eq!(link.rate().kbps, 2000);
         assert!(link.run(2, 5000, |_| 60) >= 1900);
         assert!(link.rate().kbps > 2000);
+    }
+
+    #[test]
+    fn recovery_cannot_exempt_a_second_unacknowledged_keyframe() {
+        let mut link = Link::new();
+        link.send(1000, 100, 64_000, true);
+        assert!(!link.pacer.blocked(link.bytes, 1000));
+        link.send(1000, 100, 64_000, true);
+        assert_eq!(link.pacer.flight(link.bytes), 128_000);
+        assert!(link.pacer.blocked(link.bytes, 1000));
+    }
+
+    #[test]
+    fn spectator_recovers_once_on_a_still_page_and_keeps_up_with_scroll_keyframes() {
+        use crate::webrtc::media_track::{
+            video_plan, Feedback, VideoFrame, VideoSender, RECOVERY_INTERVAL,
+        };
+        use tokio::sync::mpsc;
+
+        for (scrolling, idr_bytes) in [(false, 200_000), (false, 64_000), (true, 64_000)] {
+            let mut link = Link::new();
+            link.pacer.limit = Some(1000);
+            for _ in 0..12 {
+                link.step(1000, 100, Some(0));
+            }
+            let (tx, mut rx) = mpsc::channel(2);
+            let mut spectator = VideoSender::new(tx);
+            let (tx, _driver_rx) = mpsc::channel(2);
+            let mut driver = VideoSender::new(tx);
+            driver.feedback.fast = true;
+            let frame: VideoFrame = vec![vec![1]].into();
+            spectator.feedback.blocked = true;
+            spectator.send(&frame, false, true);
+
+            let rate = VideoRate {
+                target: 8000,
+                kbps: 8000,
+            };
+            let mut next_recovery = link.now;
+            let mut keyframes = 0;
+            let mut arrivals = VecDeque::new();
+            let mut displayed = link.now;
+            let mut ages = Vec::new();
+            for i in 0..600 {
+                link.receive(rate);
+                spectator.feedback = Feedback {
+                    blocked: link.pacer.blocked(link.bytes, rate.kbps),
+                    limit: link.pacer.limit(),
+                    fast: link.pacer.fast(),
+                };
+                let viewers = [(&spectator, false, 1000), (&driver, false, 10_000)];
+                let plan = video_plan(viewers.into_iter(), 8000, 10_000);
+                assert!(!plan.blocked);
+                assert_eq!(plan.kbps, 8000);
+                let now = link.now;
+                let keyframe = plan.recover && now >= next_recovery;
+                if keyframe {
+                    assert!(!plan.fast);
+                    keyframes += 1;
+                    next_recovery = now + RECOVERY_INTERVAL;
+                }
+                if keyframe || scrolling || i % 6 == 0 {
+                    spectator.send(&frame, keyframe, true);
+                    if !scrolling {
+                        assert_eq!(rx.len(), 1, "lost clock update at frame {i}");
+                    }
+                }
+                if let Ok(queued) = rx.try_recv() {
+                    let size = if keyframe {
+                        idr_bytes
+                    } else if scrolling {
+                        16_667
+                    } else {
+                        1000
+                    };
+                    link.send(1000, 100, size, queued.recovery);
+                    arrivals.push_back((link.free + Duration::from_millis(50), now));
+                } else {
+                    link.send(1000, 100, 0, false);
+                }
+                while arrivals.front().is_some_and(|&(at, _)| at <= now) {
+                    displayed = arrivals.pop_front().unwrap().1;
+                }
+                ages.push((now - displayed).as_millis());
+            }
+            ages.sort_unstable();
+            assert!(ages[570] < 2000, "p95 {} ms", ages[570]);
+            if scrolling {
+                assert!((8..=10).contains(&keyframes), "{keyframes} IDRs");
+            } else {
+                assert_eq!(keyframes, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn a_late_echo_keeps_the_limit_delay_and_gate_until_a_cumulative_reply() {
+        let mut link = Link::new();
+        link.run(1, 100_000, |_| 3);
+        link.receive(link.rate());
+        link.pacer.limit = Some(1000);
+        link.pacer.bandwidth = 1000;
+        let now = link.now;
+        let bytes = link.bytes + 60_000;
+        let seq = link.pacer.seq;
+        link.pacer.sent(now, bytes, bytes);
+        let later = now + Duration::from_millis(2500);
+        link.pacer.expire(later);
+        assert!(link.pacer.blocked(bytes, 8000));
+        assert_eq!(link.pacer.limit(), Some(1000));
+        assert_eq!(link.pacer.bandwidth(), 1000);
+        assert!(link.pacer.picture_delay(later).unwrap() > Duration::from_millis(2400));
+        link.pacer.echo(seq, later, link.rate(), 1000);
+        assert_eq!(link.pacer.last_rtt(), Some(Duration::from_millis(2500)));
+        assert_eq!(link.pacer.flight(bytes), 0);
+        assert_eq!(link.pacer.limit(), Some(1000));
+
+        // Lose the next final echo. A retry on a motionless desktop covers it.
+        link.pacer.sent(later, bytes * 2, bytes * 2);
+        let retry_at = later + FEEDBACK_TIMEOUT;
+        link.pacer.expire(retry_at);
+        assert!(link.pacer.blocked(bytes * 2, 8000));
+        let retry = link.pacer.next_probe(retry_at, false).unwrap();
+        link.pacer.sent(retry_at, bytes * 2 + 100, bytes * 2);
+        link.pacer.echo(
+            retry,
+            retry_at + Duration::from_millis(100),
+            link.rate(),
+            1000,
+        );
+        assert!(!link.pacer.blocked(bytes * 2 + 100, 8000));
     }
 
     #[test]

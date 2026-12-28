@@ -7,9 +7,16 @@
 
 use crate::config::VideoCodec;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::mpsc;
 
+pub const RECOVERY_INTERVAL: Duration = Duration::from_secs(1);
 pub type VideoFrame = Arc<[Vec<u8>]>;
+
+pub struct QueuedFrame {
+    pub packets: VideoFrame,
+    pub recovery: bool,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Feedback {
@@ -20,7 +27,7 @@ pub struct Feedback {
 
 #[derive(Debug)]
 pub struct VideoSender {
-    tx: mpsc::Sender<VideoFrame>,
+    tx: mpsc::Sender<QueuedFrame>,
     pub feedback: Feedback,
     waiting: bool,
     pub skipped: u64,
@@ -28,7 +35,7 @@ pub struct VideoSender {
 }
 
 impl VideoSender {
-    pub fn new(tx: mpsc::Sender<VideoFrame>) -> Self {
+    pub fn new(tx: mpsc::Sender<QueuedFrame>) -> Self {
         Self {
             tx,
             feedback: Feedback::default(),
@@ -42,12 +49,22 @@ impl VideoSender {
         self.feedback.blocked || self.tx.capacity() == 0
     }
 
+    fn needs_small_keyframe(&self) -> bool {
+        self.waiting || self.feedback.limit.is_some()
+    }
+
     pub fn send(&mut self, frame: &VideoFrame, keyframe: bool, others_ready: bool) {
         // When the entire encoder is gated, keep the last frame already in
         // the pipeline. Skipping before encode preserves the reference chain.
         self.waiting = (self.waiting && !keyframe)
             || (others_ready && self.blocked())
-            || self.tx.try_send(frame.clone()).is_err();
+            || self
+                .tx
+                .try_send(QueuedFrame {
+                    packets: frame.clone(),
+                    recovery: keyframe && self.needs_small_keyframe(),
+                })
+                .is_err();
         if self.waiting && log::log_enabled!(log::Level::Debug) {
             self.dropped += 1;
         }
@@ -84,6 +101,10 @@ pub fn video_plan<'a>(
         {
             kbps = kbps.min(viewer.feedback.limit.unwrap_or(target));
             fast &= viewer.feedback.fast;
+        }
+        // The bitrate follows the operator, but every viewer gets the same IDR.
+        if !preview && viewer.needs_small_keyframe() {
+            fast = false;
         }
         if !viewer.blocked() {
             any_ready = true;
@@ -259,7 +280,7 @@ mod tests {
             let viewers = [(&guest, false, start), (&driver, false, now)];
             let plan = video_plan(viewers.into_iter(), 8000, now);
             assert_eq!(plan.kbps, if second <= 3 { 1500 } else { 8000 });
-            assert_eq!(plan.fast, second > 3);
+            assert!(!plan.fast);
             assert_eq!(
                 video_plan(viewers.into_iter(), 8000, now + 30_001).kbps,
                 1500
@@ -270,6 +291,17 @@ mod tests {
             video_plan(viewers.into_iter(), 8000, start + 5000).kbps,
             1500
         );
+        guest.feedback.limit = None;
+        guest.waiting = true;
+        let plan = |preview| {
+            video_plan(
+                [(&guest, preview, start), (&driver, false, start + 5000)].into_iter(),
+                8000,
+                start + 5000,
+            )
+        };
+        assert!(!plan(false).fast);
+        assert!(plan(true).fast);
     }
 
     #[test]
@@ -301,7 +333,9 @@ mod tests {
         assert!(rx.try_recv().is_err());
         assert!(plan(&slow, true, false).recover);
         slow.send(&frame, true, true);
-        assert_eq!(rx.try_recv().unwrap(), frame);
+        let resumed = rx.try_recv().unwrap();
+        assert!(resumed.recovery);
+        assert_eq!(resumed.packets, frame);
         assert!(!plan(&slow, true, false).recover);
     }
 
@@ -316,7 +350,9 @@ mod tests {
         viewer.send(&frame, false, false);
         viewer.feedback.blocked = false;
         assert!(plan(&viewer).blocked);
-        assert_eq!(rx.try_recv().unwrap(), frame);
+        let queued = rx.try_recv().unwrap();
+        assert!(!queued.recovery);
+        assert_eq!(queued.packets, frame);
         assert!(!plan(&viewer).blocked);
         assert!(!plan(&viewer).recover);
     }

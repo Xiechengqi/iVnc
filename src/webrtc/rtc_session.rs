@@ -5,7 +5,7 @@
 //! text forwarding through a single event loop.
 
 use super::data_channel::InputDataChannel;
-use super::media_track::{rtp_util, Feedback, VideoFrame, VideoRtpClock, VideoSender};
+use super::media_track::{rtp_util, Feedback, QueuedFrame, VideoRtpClock, VideoSender};
 use super::pacing::Pacer;
 use super::tcp_framing::{OutputBuffer, TcpFrameDecoder};
 use super::video_format::{constrained_baseline, offered_h264_level, rtc_codec};
@@ -774,7 +774,7 @@ pub async fn drive_session(
     let mut buf = vec![0u8; 65535];
 
     // Use mpsc subscribers (reliable cross-thread wakeup, unlike broadcast)
-    let mut video: Option<(VideoFrame, usize)> = None;
+    let mut video: Option<(QueuedFrame, usize)> = None;
     let mut feedback = Feedback::default();
     let mut audio_rx = shared_state.subscribe_audio_mpsc();
     let mut text_rx = shared_state.subscribe_text_mpsc();
@@ -823,9 +823,11 @@ pub async fn drive_session(
             pacer.expire(now);
         }
         let pacer = session.pacer.as_ref();
+        let sending_recovery = video.as_ref().is_some_and(|(frame, _)| frame.recovery);
         let status = Feedback {
             blocked: session.output.video_blocked(now)
-                || pacer.is_some_and(|p| p.blocked(session.output.bytes, rate.kbps)),
+                || (!sending_recovery
+                    && pacer.is_some_and(|p| p.blocked(session.output.bytes, rate.kbps))),
             limit: pacer.and_then(Pacer::limit),
             fast: pacer.is_some_and(Pacer::fast),
         };
@@ -843,6 +845,7 @@ pub async fn drive_session(
         }
         let mut fatal = false;
         let mut frame_end = false;
+        let mut recovery = false;
         let can_send_text = (pending_text.is_some() || pending_reply.is_some())
             && session.output.len() < 64 * 1024
             && session.datachannel_writable();
@@ -1014,16 +1017,17 @@ pub async fn drive_session(
         if !fatal && !session.output.video_full() {
             if let Some((frame, index)) = &mut video {
                 let start = session.video_bytes;
-                while *index < frame.len() && session.video_bytes - start < 8 * 1024 {
-                    if let Err(e) = session.write_video_rtp(&frame[*index]) {
+                while *index < frame.packets.len() && session.video_bytes - start < 8 * 1024 {
+                    if let Err(e) = session.write_video_rtp(&frame.packets[*index]) {
                         warn!("Session {} video write error: {}", session_id, e);
                         fatal = true;
                         break;
                     }
                     *index += 1;
                 }
-                if *index == frame.len() {
+                if *index == frame.packets.len() {
                     frame_end = session.video_bytes != start;
+                    recovery = frame_end && frame.recovery;
                     video = None;
                 }
             }
@@ -1045,11 +1049,13 @@ pub async fn drive_session(
         if video.is_some() {
             continue;
         }
-        if let Some(seq) = session
-            .pacer
-            .as_ref()
-            .and_then(|p| p.next_probe(now, frame_end))
-        {
+        let Some(pacer) = session.pacer.as_mut() else {
+            continue;
+        };
+        if recovery {
+            pacer.recovered(session.output.bytes);
+        }
+        if let Some(seq) = pacer.next_probe(now, frame_end) {
             if matches!(
                 session.send_datachannel_text(&format!("probe,{seq}")),
                 Ok(true)
@@ -1139,7 +1145,7 @@ fn drain_outputs(session: &mut RtcSession, ctx: &EventContext<'_>) -> Result<Ins
 
 /// Context passed to event handlers so they can dispatch DataChannel messages.
 struct EventContext<'a> {
-    video_tx: &'a mpsc::Sender<VideoFrame>,
+    video_tx: &'a mpsc::Sender<QueuedFrame>,
     uplink_tx: &'a mpsc::Sender<String>,
     input_tx: &'a HumanInputSender,
     upload_handler: &'a Arc<Mutex<FileUploadHandler>>,

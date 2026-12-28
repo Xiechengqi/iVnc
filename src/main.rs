@@ -994,9 +994,12 @@ fn run(
 
             let plan = shared_state.video_plan(bitrate);
             if plan.recover
-                && last_recovery
-                    .is_none_or(|last: Instant| last.elapsed() >= Duration::from_secs(2))
+                && last_recovery.is_none_or(|last: Instant| {
+                    last.elapsed() >= webrtc::media_track::RECOVERY_INTERVAL
+                })
             {
+                // A viewer can start waiting while we drain the previous picture.
+                pipeline.set_video_rate(pipeline.bitrate(), plan.fast);
                 pipeline.request_keyframe();
                 comp.needs_redraw = true;
                 last_recovery = Some(Instant::now());

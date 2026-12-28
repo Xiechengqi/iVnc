@@ -29,12 +29,15 @@ if (!process.env.WN_CHILD) {
   for (const v of views) { v.samples = []; v.sent = []; v.kid.on('message', m => { if (m.type === 'samples') v.samples.push(...m.samples); if (m.type === 'sent') v.sent.push(m); }); }
   let code = 0;
   try {
-    await waitMsg(srv, 'up'); const pageReady = waitMsg(srv, 'page'); for (const v of views) v.kid.send({ type: 'open' }); await Promise.all([pageReady, ...views.map(v => waitMsg(v.kid, 'playing'))]);
-    await delay(3000);
-    const shape = r => sh('rate', r.kbit ?? 'none', r.delay ?? 1, r.queue ?? 200);
-    shape(sc.net || {}); await delay(sc.settle ?? 3000);
+    await waitMsg(srv, 'up'); const pageReady = waitMsg(srv, 'page'); const shape = r => sh('rate', r.kbit ?? 'none', r.delay ?? 1, r.queue ?? 200, r.up ?? 'none');
+    // early: load the page and connect on the shaped link instead of shaping an open connection.
+    if (sc.early) { shape(sc.net || {}); } const opened = Date.now();
+    for (const v of views) v.kid.send({ type: 'open' }); await Promise.all([pageReady, ...views.map(v => waitMsg(v.kid, 'playing'))]);
+    console.log('opened in', ((Date.now() - opened) / 1000).toFixed(1), 's');
+    if (!sc.early) { await delay(3000); shape(sc.net || {}); } await delay(sc.settle ?? 3000);
     const marks = []; for (const v of views) v.kid.send({ type: 'start', typing: v.name !== 'slow' });
     for (const [mode, secs, net] of phases) { if (net && !net.wave) shape(net); srv.send({ type: 'mode', mode }); marks.push({ mode, net, at: Date.now() });
+      if (mode === 'upload') views[0].kid.send({ type: 'upload' });
       // wave: the round trip wanders like on a mobile network (one-way ms, a new value every 200 ms).
       const end = Date.now() + secs * 1000; for (let i = 0; Date.now() < end; i++) { if (net?.wave) sh('delay', net.wave[i % net.wave.length]); await delay(Math.min(200, Math.max(0, end - Date.now()))); } }
     marks.push({ mode: 'end', at: Date.now() });
@@ -54,6 +57,7 @@ if (!process.env.WN_CHILD) {
     writeFileSync(path.join(out, 'raw.json'), JSON.stringify({ sc, marks, views: views.map(({ name, samples, sent }) => ({ name, samples, sent })), keysSeen, ends }));
     writeFileSync(path.join(out, 'report.json'), JSON.stringify(report, null, 1));
     console.table(report.map(({ net, ...r }) => ({ net: net ? `${net.kbit ?? '-'}k/${net.wave ? 'wave' : (net.delay ?? 1) * 2 + 'ms'}` : '-', ...r })));
+    if (sc.upload) console.log('upload', JSON.stringify(ends[0].upload), 'sent', ends[0].sha256, 'arrived', execFileSync('bash', ['-c', `find '${out}' -name 'bench-upload*' -exec stat -c '%y %s' {} + -exec sha256sum {} +; date`]).toString().trim() || 'nothing');
     for (const [i, v] of views.entries()) console.log(v.name, 'reconnects', ends[i].reconnects, 'state', ends[i].state, 'badge', ends[i].badge);
   } catch (e) { console.error(e); code = 1; } finally { for (const k of [srv, cli, fast].filter(Boolean)) { try { k.send({ type: 'quit' }); } catch {} } await delay(1500); try { sh('down'); } catch {} process.exit(code); }
 }
@@ -84,13 +88,22 @@ if (process.env.WN_CHILD === 'srv') {
     if (m.type === 'open') {
       spawnLogged('viewer-' + role, 'google-chrome', ['--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', '--no-first-run', '--disable-background-networking', '--autoplay-policy=no-user-gesture-required', `--unsafely-treat-insecure-origin-as-secure=http://${host}:8008`, `--user-data-dir=${path.join(out, 'viewer-' + role)}`, '--remote-debugging-port=9333', '--window-size=1400,900', 'about:blank']);
       const v = globalThis.v = await cdp(9333); await v.call('Page.enable'); await v.call('Runtime.enable');
-      await v.call('Page.navigate', { url: `http://${host}:8008/` });
-      await until('playing', async () => (await v.eval('window.__ivncWebRTC?.playback.state()')) === 'playing');
-      const press = async p => { for (const type of ['mouseMoved', 'mousePressed', 'mouseReleased']) await v.call('Input.dispatchMouseEvent', { type, ...p, button: type === 'mouseMoved' ? 'none' : 'left', buttons: type === 'mousePressed' ? 1 : 0, clickCount: 1 }); };
-      const at = (x, sel) => v.eval(`(()=>{const r=document.querySelector(${JSON.stringify(sel)})?.getBoundingClientRect();return r&&{x:r.left+r.width/2,y:r.top+r.height/2}})()`);
+      const step = {}; let t0;
+      const passed = k => step[k] = +((Date.now() - t0) / 1000).toFixed(1);
+      // On a link shaped from the start, open the page twice: empty cache, then as a returning user.
+      for (let pass = sc.early ? 2 : 1; pass; pass--) {
+      if (t0) { await v.call('Page.navigate', { url: 'about:blank' }); await delay(3000); }
+      t0 = Date.now(); await v.call('Page.navigate', { url: `http://${host}:8008/` });
+      await until('playing', async () => (await v.eval('window.__ivncWebRTC?.playback.state()')) === 'playing'); passed('desktop');
+      var press = async p => { for (const type of ['mouseMoved', 'mousePressed', 'mouseReleased']) await v.call('Input.dispatchMouseEvent', { type, ...p, button: type === 'mouseMoved' ? 'none' : 'left', buttons: type === 'mousePressed' ? 1 : 0, clickCount: 1 }); };
+      var at = (x, sel) => v.eval(`(()=>{const r=document.querySelector(${JSON.stringify(sel)})?.getBoundingClientRect();return r&&{x:r.left+r.width/2,y:r.top+r.height/2}})()`);
       await press(await until('app tab', () => at(0, '[data-key="app:builtin-chrome"]')));
       await v.eval(`window.W=()=>document.querySelector('.app-stream.active iframe')?.contentWindow`);
-      await until('app view', async () => (await v.eval('W()?.__ivncWebRTC?.playback.state()')) === 'playing');
+      await until('app view', async () => (await v.eval('W()?.__ivncWebRTC?.playback.state()')) === 'playing'); passed('app_picture');
+      // Clicks before this are lost: the picture can appear before the control channel opens.
+      await until('app control', () => v.eval(`W()?.__ivncWebRTC?._send_channel?.readyState==='open'&&!!W().__ivncDisplayState`)); passed('app_control');
+      console.log('opening, seconds', JSON.stringify(step), sc.early ? (pass === 2 ? 'first visit' : 'second visit') : '');
+      }
       await v.eval(`(()=>{const c=document.createElement('canvas');c.width=1280;c.height=720;const x=c.getContext('2d',{willReadFrequently:true});
         window.S=[];window.K=0;window.BAD=0;window.RE=0;let frames=0,bytes=0,last,pc;
         let jb={};setInterval(async()=>{const r=W()?.__ivncWebRTC?.peerConnection;if(!r)return;if(pc&&pc!==r)window.RE++;pc=r;for(const s of (await r.getStats()).values())if(s.type==='inbound-rtp'&&s.kind==='video'){const n=s.jitterBufferEmittedCount;if(n>(jb.n??0)){jb={n,d:s.jitterBufferDelay,ms:Math.round((s.jitterBufferDelay-(jb.d??0))/(n-(jb.n??0))*1000)}}frames=s.framesDecoded;bytes=s.bytesReceived}},100);
@@ -106,8 +119,13 @@ if (process.env.WN_CHILD === 'srv') {
     if (m.type === 'start') { let n = (await v.eval('S.at(-1)?.keys||0')); await v.eval('S.length=0');
       if (m.typing) globalThis.typing = setInterval(async () => { n = (n + 1) & 63; process.send({ type: 'sent', n, at: Date.now() }); const k = { key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65 }; await v.call('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...k }); await v.call('Input.dispatchKeyEvent', { type: 'keyUp', ...k }); }, 1000);
       globalThis.pull = setInterval(async () => process.send({ type: 'samples', samples: await v.eval('S.splice(0)') }), 1000); }
+    // Drop random bytes on the app's own file input, as the upload button does.
+    if (m.type === 'upload') await v.eval(`(()=>{const w=W(),b=new Uint8Array(${sc.upload});for(let i=0;i<b.length;i+=65536)crypto.getRandomValues(b.subarray(i,i+65536));
+      window.UP=[];const t0=Date.now();w.addEventListener('message',e=>{if(e.data?.type==='fileUpload'&&(e.data.payload.status!=='progress'||e.data.payload.progress===100))window.UP.push([Date.now()-t0,e.data.payload.status,e.data.payload.message])});
+      const t=new w.DataTransfer();t.items.add(new w.File([b],'bench-upload.bin'));const f=w.document.getElementById('globalFileInput');f.files=t.files;f.dispatchEvent(new w.Event('change'));
+      return crypto.subtle?.digest('SHA-256',b).then(h=>{window.UPHASH=[...new Uint8Array(h)].map(x=>x.toString(16).padStart(2,'0')).join('')})})()`);
     if (m.type === 'stop') { clearInterval(globalThis.typing); await delay(sc.tail ?? 8000); clearInterval(pull); process.send({ type: 'samples', samples: await v.eval('S.splice(0)') });
       const shot = await v.call('Page.captureScreenshot'); writeFileSync(path.join(out, `end-${role}.png`), Buffer.from(shot.data, 'base64'));
-      process.send({ type: 'stopped', ...(await v.eval(`({bad:BAD,reconnects:RE,badge:(b=>b&&b.textContent+' | '+b.title.split(String.fromCharCode(10)).join('; '))(document.querySelector('.taskbar-network-quality')),state:W()?.__ivncWebRTC?.playback.state()})`)) }); }
+      process.send({ type: 'stopped', ...(await v.eval(`({upload:window.UP,sha256:window.UPHASH,bad:BAD,reconnects:RE,badge:(b=>b&&b.textContent+' | '+b.title.split(String.fromCharCode(10)).join('; '))(document.querySelector('.taskbar-network-quality')),state:W()?.__ivncWebRTC?.playback.state()})`)) }); }
   });
 }
