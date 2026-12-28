@@ -1205,7 +1205,7 @@ const MAGNIFIER_NOTICE: &str = "The mouse pointer over your last click is a magn
 const PICTURE_FINISH_NOTICE: &str = "The control you were looking for exists only in the picture. Unless the current picture shows the real control, write done now and tell the user why you cannot use it.";
 const BACK_AND_FORTH_NOTICE: &str = "You are alternating between the same two actions. Earlier pictures are gone: if this picture shows a value the task needs, write it down with note now, before you leave.";
 const BACK_AND_FORTH_NOTES_NOTICE: &str = "You are going back and forth between the same two places, but the values under Remembered notes are already saved. Do not go back to look at them again. Use them here: do the next step of the task in this picture now, for example type a noted value into its field or open the next page you have not read. If this picture shows a needed value that is not in the notes, write it down with note first.";
-const REVISIT_NOTICE: &str = r#"You were on this page before and left it without a note, so what it showed is lost. Compare this picture with the notes: if it shows a value the task needs that is missing there, your reply must start with note "that value". Do not close or leave this page before that."#;
+const REVISIT_NOTICE: &str = r#"You were on this page before and left it without a note, so what it showed is lost. Compare this picture with the notes: if it shows a value the task needs that is missing there, your reply must start with note "that value". Do not close or leave this page before that. If the notes already hold everything this page needs, do not write a note: enter the noted value here now."#;
 const SWITCHING_NOTICE: &str = "You switched again without doing anything else. If this picture shows a value the task needs, write it down with note in this reply, before any switch.";
 const SWITCHING_NOTES_NOTICE: &str = "You switched again without doing anything else. The notes above already hold what you wrote down. Do the next step of the task in this application now, using the notes. Do not go back for something that is already noted.";
 const NOTE_RETURN_REFUSAL: &str = "not switched: nothing was done since the last visit; the notes already hold the value; do the next step here.";
@@ -1251,9 +1251,9 @@ impl Repetition {
 }
 
 #[derive(Clone, Debug)]
-struct NoteApp {
-    id: String,
-    returns: usize,
+enum NoteApp {
+    Single { id: String, returned: bool },
+    Multiple,
 }
 
 struct VisitedPage {
@@ -3885,11 +3885,13 @@ impl TaskMachine {
                         // Resolve the name first. It might be another app's ID,
                         // or the noted app may need to be started again.
                         match &self.note_app {
-                            Some(note) if note.returns > 0 && self.target.app_id() != note.id => {
+                            Some(NoteApp::Single { id, returned: true })
+                                if self.target.app_id() != id =>
+                            {
                                 Effect::CheckNoteReturn {
                                     epoch,
                                     name: name.clone(),
-                                    id: note.id.clone(),
+                                    id: id.clone(),
                                 }
                             }
                             _ => Effect::Retarget {
@@ -4045,18 +4047,28 @@ impl TaskMachine {
         }
         self.click_wait.visits.noted(self.target.app_id(), picture);
         self.switches = 0;
-        self.note_app = match &self.target {
-            Target::App { id, .. } => Some(NoteApp {
-                id: id.clone(),
-                returns: 0,
-            }),
-            Target::Desktop | Target::None => None,
+        let Target::App { id: current, .. } = &self.target else {
+            self.note_app = None;
+            return;
         };
+        match &mut self.note_app {
+            None => {
+                self.note_app = Some(NoteApp::Single {
+                    id: current.clone(),
+                    returned: false,
+                });
+            }
+            Some(NoteApp::Single { id, returned }) if id == current => *returned = false,
+            // A value from either app may need to be entered in the other.
+            Some(_) => self.note_app = Some(NoteApp::Multiple),
+        }
     }
 
     fn note_input_sent(&mut self) {
-        if let Some(note) = &mut self.note_app {
-            note.returns = 0;
+        match &mut self.note_app {
+            // The value may still belong elsewhere, so allow one more look.
+            Some(NoteApp::Single { returned, .. }) => *returned = false,
+            _ => self.note_app = None,
         }
     }
 
@@ -4065,21 +4077,15 @@ impl TaskMachine {
         self.pending_closes.remove(id);
         self.click_wait.forget_app(id, &self.target);
         self.tab_strips.remove(id);
-        if self.note_app.as_ref().is_some_and(|note| note.id == id) {
+        if matches!(&self.note_app, Some(NoteApp::Single { id: noted, .. }) if noted == id) {
             self.note_app = None;
         }
     }
 
     fn note_returned_to(&mut self, target: &Target) {
-        let Target::App { id, .. } = target else {
-            return;
-        };
-        if self.target.app_id() == id {
-            return;
-        }
-        if let Some(note) = &mut self.note_app {
-            if note.id == *id {
-                note.returns += 1;
+        if let Some(NoteApp::Single { id, returned }) = &mut self.note_app {
+            if self.target.app_id() != id && target.app_id() == id {
+                *returned = true;
             }
         }
     }
@@ -6302,7 +6308,7 @@ mod tests {
         h.input(connected(h.machine.run_epoch, app, false));
     }
 
-    fn after_first_free_return() -> Harness {
+    fn in_claims_after_order_note() -> Harness {
         let mut h = apps_in("Postroom");
         h.start_task();
         connect_switch(
@@ -6312,6 +6318,11 @@ mod tests {
             "Claims",
         );
         h.start_round(2, 2);
+        h
+    }
+
+    fn after_first_free_return() -> Harness {
+        let mut h = in_claims_after_order_note();
         connect_switch(&mut h, 2, "switch Postroom\n", "Postroom");
         h.start_round(3, 3);
         h
@@ -6321,6 +6332,17 @@ mod tests {
         let mut h = after_first_free_return();
         connect_switch(&mut h, 3, "switch Claims\n", "Claims");
         h.start_round(4, 4);
+        h
+    }
+
+    fn after_notes_in_both_apps() -> Harness {
+        let mut h = in_claims_after_order_note();
+        connect_switch(
+            &mut h,
+            2,
+            "note \"The form is empty\"\nswitch Postroom\n",
+            "Postroom",
+        );
         h
     }
 
@@ -7177,6 +7199,67 @@ mod tests {
         h.start_round(5, 5);
         connect_switch(&mut h, 5, "switch Postroom\n", "Postroom");
         assert_eq!(h.machine.target, target("Postroom"));
+    }
+
+    #[test]
+    fn notes_in_both_apps_allow_returns_but_still_warn_and_pause_on_the_eighth_switch() {
+        let mut h = after_notes_in_both_apps();
+        // The switch back to Postroom was the first switch since the latest new note.
+        for turn in 3..=9 {
+            let text = request_text(&h.start_round(turn, turn));
+            assert!(!text.contains(NOTE_RETURN_REFUSAL));
+            assert_eq!(text.contains(SWITCHING_NOTES_NOTICE), turn > 3);
+            let next = if turn % 2 == 1 { "Claims" } else { "Postroom" };
+            connect_switch(&mut h, turn, &format!("switch {next}\n"), next);
+        }
+        assert_eq!(h.machine.target, target("Claims"));
+        assert_eq!(h.machine.reason, Some(PauseReason::Stuck));
+        assert_eq!(
+            h.machine.detail.as_deref(),
+            Some("kept switching applications without doing anything else")
+        );
+    }
+
+    #[test]
+    fn input_or_a_user_message_clears_the_apps_of_earlier_notes() {
+        for user_message in [false, true] {
+            let mut h = after_notes_in_both_apps();
+            if user_message {
+                h.start_round(3, 3);
+                h.input(Input::Say {
+                    text: "Use the second order".into(),
+                });
+            } else {
+                click_cycle(&mut h, 3, 3, 1, 3);
+            }
+            h.start_round(4, 4);
+            connect_switch(
+                &mut h,
+                4,
+                "note \"order FS-294807\"\nswitch Claims\n",
+                "Claims",
+            );
+            h.start_round(5, 5);
+            connect_switch(&mut h, 5, "switch Postroom\n", "Postroom");
+            h.start_round(6, 6);
+            connect_switch(&mut h, 6, "switch Claims\n", "Claims");
+            h.start_round(7, 7);
+            h.text(7, "switch Postroom\n");
+            assert!(request_text(&h.start_round(8, 8)).contains(NOTE_RETURN_REFUSAL));
+        }
+    }
+
+    #[test]
+    fn an_input_allows_one_more_return_to_the_noted_application_then_refuses() {
+        let mut h = in_claims_after_order_note();
+        click_cycle(&mut h, 2, 2, 1, 2);
+        h.start_round(3, 3);
+        connect_switch(&mut h, 3, "switch Postroom\n", "Postroom");
+        h.start_round(4, 4);
+        connect_switch(&mut h, 4, "switch Claims\n", "Claims");
+        h.start_round(5, 5);
+        h.text(5, "switch Postroom\n");
+        assert!(request_text(&h.start_round(6, 6)).contains(NOTE_RETURN_REFUSAL));
     }
 
     #[test]
