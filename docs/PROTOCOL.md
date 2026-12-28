@@ -662,6 +662,7 @@ debug!("Session {} DC parse error: {}", session.id, e);
 |------|------|------|
 | `/` | GET | Web 界面（嵌入式前端资源） |
 | `/webrtc` | GET (WS) | WebRTC 信令 WebSocket |
+| `/terminal/ws` | GET (WS) | Web 终端接入、输入及输出回放 |
 | `/health` | GET | 健康检查（JSON） |
 | `/metrics` | GET | Prometheus 指标 |
 | `/clients` | GET | 活跃连接列表 |
@@ -673,6 +674,24 @@ debug!("Session {} DC parse error: {}", session.id, e);
 嵌入的 JS、CSS、HTML、JSON、SVG 和 WASM 按 `Accept-Encoding` 协商 gzip，响应带 `Vary: Accept-Encoding`。可缓存的静态资源使用 `Cache-Control: private, no-cache`，强 ETag 取实际响应字节的 SHA-256，因此原文与 gzip 版本的标记不同。每次取用都要重新验证，访问检查通过且 `If-None-Match` 匹配时返回无正文的 304。HTML、登录、会话、动态接口和认证失败响应仍禁止存储。
 
 桌面和应用视图共用主实例根路径下的脚本。应用的 `ws-config`、`ui-config`、`api/render-status` 和信令仍在 `/app-view/{token}/` 下。运行时文档中继向工作进程和远端实例转发 `Accept-Encoding` 和 `If-None-Match`，保留 `Content-Encoding`、`ETag`、`Vary` 和 304 状态，仍使用 `no-store`。
+
+### 9.1 Web 终端
+
+每次升级 `/terminal/ws` 都经登录和同源检查。会话 ID 不放在 URL 中。控制消息使用 JSON 文本帧，位置按 PTY 原始输出字节累计，从 0 开始，指向下一字节。
+
+| 方向 | 消息 | 含义 |
+|------|------|------|
+| 页面 → 服务端 | `{"type":"attach","id":null,"offset":0}` | 10 秒内发送的首条消息。无 ID 时接回最近断开的会话或新建。已有 ID 时按 ID 接入，未知与过期 ID 均新建。刷新从 0 开始，原页面续接使用已解析的位置。自动重试另带上一次的 `previous` 连接序号，防止抢回已被其他页面接管的会话。 |
+| 服务端 → 页面 | `{"type":"ready","id":"…","generation":2,"shell":"/bin/sh","start":10,"replay":80,"modes":null}` | 从 `start` 开始，至 `replay` 之前为回放。两段分帧发送。`modes` 为 null 时延续当前解析状态。字符串（含空串）表示有缺口，先复位、显示一次本地化提示并写入该模式串。 |
+| 服务端 → 页面 | 二进制帧 | 前 8 字节是该帧结束位置（无符号 64 位大端），其余为最多 32 KiB 原始输出。 |
+| 页面 → 服务端 | `{"type":"ack","offset":80}` | xterm 解析后的累计确认。重复、倒退、超出已发送位置的确认不推进窗口。未确认上限 112 KiB，回放与实时输出共用。 |
+| 页面 → 服务端 | `{"type":"input","data":"ls\r"}` 或二进制帧 | 文本按 UTF-8 写入 PTY。xterm 的二进制鼠标报告直接写入。 |
+| 页面 → 服务端 | `{"type":"resize","cols":100,"rows":30}` | 接入后发送一次，之后随尺寸变化发送。限制为 20–400 列、5–160 行。 |
+| 双向 | `{"type":"ping"}`、`{"type":"pong"}` | 服务端每 15 秒发 ping，页面立即回 pong。40 秒内没有 pong 或 ack 即断开。 |
+| 服务端 → 页面 | `displaced`、`full`、`error` | `type` 分别表示被接管、会话已满、启动失败。页面暂停自动重试，等待用户操作。 |
+| 服务端 → 页面 | `{"type":"exit"}` | shell 已退出，页面重新连接以启动新 shell。 |
+
+注销或撤权会关闭对应的 WebSocket。单用户实例保留已断开的 PTY，下一次登录可以接回。保留及回收规则见 [Web 终端](TERMINAL.md)。
 
 ---
 

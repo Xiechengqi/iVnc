@@ -31,6 +31,7 @@ import { stringToBase64 } from "./lib/util.js?v=1";
 import { Input } from "./lib/input2.js?v=23";
 import { usesTouchKeyboard } from "./lib/text-input.js";
 import { Terminal } from "@xterm/xterm";
+import { createTerminalSession } from "./terminal-session.js";
 import { FitAddon } from "@xterm/addon-fit";
 import terminalStyles from "@xterm/xterm/css/xterm.css?inline";
 import { t, onLangChange, getLang } from "./lib/i18n.js?v=1";
@@ -96,6 +97,14 @@ const MAIN_I18N = {
 		uploadFile: '上传文件到桌面',
 		proxyTooltip: '代理',
 		terminalTooltip: '终端',
+		terminalConnecting: '正在连接…',
+		terminalDisconnected: '已断开，正在重连，输入不会发送',
+		terminalExpired: '会话已结束，已启动新的 shell',
+		terminalExited: '终端已退出，正在启动新的 shell',
+		terminalTruncated: '部分较早的终端输出已丢失',
+		terminalDisplaced: '此终端已在另一页面打开。点击或按任意键接回。',
+		terminalFull: '8 个终端会话均在使用中。请先关闭一个空闲终端的标签页，再点击或按任意键重试。',
+		terminalError: '无法启动终端。点击或按任意键重试。',
 		consoleTooltip: '设置',
 		// floating windows
 		minimize: '最小化',
@@ -207,6 +216,14 @@ const MAIN_I18N = {
 		uploadFile: 'Upload file to desktop',
 		proxyTooltip: 'Proxy',
 		terminalTooltip: 'Terminal',
+		terminalConnecting: 'Connecting…',
+		terminalDisconnected: 'Disconnected. Reconnecting. Input is off.',
+		terminalExpired: 'Session ended. Started a new shell.',
+		terminalExited: 'Terminal exited. Starting a new shell.',
+		terminalTruncated: 'Some earlier terminal output was lost.',
+		terminalDisplaced: 'This terminal is open on another page. Click or press any key to take it back.',
+		terminalFull: 'All 8 terminal sessions are in use. Close an idle terminal tab, then click or press any key to retry.',
+		terminalError: 'Could not start the terminal. Click or press any key to retry.',
 		consoleTooltip: 'Settings',
 		minimize: 'Minimize',
 		terminalBackgroundTranslucent: 'Translucent',
@@ -802,6 +819,18 @@ function InitUI() {
 	.web-terminal-status.error {
 		color: #ff8f8f;
 	}
+	.web-terminal-retry {
+		position: absolute;
+		inset: 40px 0 0;
+		z-index: 2;
+		border: 0;
+		padding: 24px;
+		background: rgba(5, 6, 7, 0.86);
+		color: #e5e7eb;
+		font: 14px/1.6 system-ui, sans-serif;
+		cursor: pointer;
+	}
+	.web-terminal-retry:focus-visible { outline: 2px solid #8bbcff; outline-offset: -4px; }
 	.web-terminal-actions {
 		display: inline-flex;
 		align-items: center;
@@ -1145,23 +1174,18 @@ function createWebTerminalController() {
 	let modal = null;
 	let terminal = null;
 	let fitAddon = null;
-	let socket = null;
+	let session = null;
 	let resizeObserver = null;
 	let resizeTimer = null;
 	let floating = null;
-	let lastResize = null;
 	let terminalBtn = null;
-	let intentionalRestart = false;
 	let destroyed = false;
-	let reconnectTimer = null;
-	let reconnectAttempt = 0;
-	let socketGeneration = 0;
 	let controller = null;
 	const backgroundStorageKey = 'ivnc.terminal.background';
 	let backgroundMode = readBackgroundMode();
 	let selectionCopy = 0;
 	let copyStatusTimer = null;
-	const unsubscribeTerminalLanguage = onLangChange(renderTerminalActions);
+	const unsubscribeTerminalLanguage = onLangChange(() => { renderTerminalActions(); session?.render(); });
 	window.addEventListener('storage', handleBackgroundStorage);
 
 	const terminalSvgSmall = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>`;
@@ -1218,11 +1242,6 @@ function createWebTerminalController() {
 		status.classList.toggle('error', isError);
 	}
 
-	function clearReconnectTimer() {
-		clearTimeout(reconnectTimer);
-		reconnectTimer = null;
-	}
-
 	function ensureModal() {
 		if (destroyed) return;
 		if (modal) return;
@@ -1240,7 +1259,7 @@ function createWebTerminalController() {
 		modal.className = 'web-terminal-modal minimized';
 		modal.innerHTML = `
 			<div class="web-terminal-header">
-				<div class="web-terminal-title">${terminalSvgSmall}<span>Terminal</span><span class="web-terminal-status">connecting</span></div>
+				<div class="web-terminal-title">${terminalSvgSmall}<span>Terminal</span><span class="web-terminal-status" role="status"></span></div>
 				<div class="web-terminal-actions">
 					<button class="web-terminal-action web-terminal-background" id="web-terminal-background" type="button"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true" focusable="false"><path d="M6 4h6v16H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Z" fill="currentColor" stroke="none"/><path class="web-terminal-background-solid" d="M12 4h6a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-6Z" fill="currentColor" stroke="none"/><rect x="4" y="4" width="16" height="16" rx="2"/></svg></button>
 					<button class="web-terminal-action web-terminal-pin" id="web-terminal-pin" type="button"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M9 3h6l-1 6 4 4v2H6v-2l4-4-1-6Z"/><path d="M12 15v7"/></svg></button>
@@ -1249,6 +1268,7 @@ function createWebTerminalController() {
 				</div>
 			</div>
 			<div class="web-terminal-body" id="web-terminal-body"></div>
+			<button type="button" class="web-terminal-retry" hidden></button>
 		`;
 		renderTerminalActions();
 		document.body.appendChild(modal);
@@ -1349,14 +1369,14 @@ function createWebTerminalController() {
 		window.addEventListener('blur', cancelSelectionCopy);
 		body.addEventListener('keydown', handleTerminalShortcut);
 		body.addEventListener('paste', handleTerminalPaste);
-		terminal.onData((data) => {
-			send({ type: 'input', data });
+		session = createTerminalSession({
+			term: terminal, tt, setStatus, checkAuthentication,
+			retryButton: modal.querySelector('.web-terminal-retry'),
 		});
 		terminal.onSelectionChange(copyCompletedSelection);
 
 		resizeObserver = new ResizeObserver(() => queueResize());
 		resizeObserver.observe(body);
-		connect();
 	}
 
 	function installTerminalTouchScroll(term, screen) {
@@ -1432,7 +1452,7 @@ function createWebTerminalController() {
 		try {
 			await writeLocalClipboardText(selection);
 		} catch (err) {
-			if (generation === selectionCopy) {
+			if (generation === selectionCopy && session.ready()) {
 				setStatus(tt('terminalCopyManually'), true);
 				console.warn('Terminal clipboard write:', err?.name);
 			}
@@ -1440,16 +1460,18 @@ function createWebTerminalController() {
 		}
 		if (generation !== selectionCopy) return;
 		if (clearAfterCopy) terminal.clearSelection();
+		if (!session.ready()) return;
 		setStatus(tt('terminalCopied'));
-		copyStatusTimer = setTimeout(() => setStatus(socket?.readyState === WebSocket.OPEN ? 'ready' : 'disconnected', socket?.readyState !== WebSocket.OPEN), 900);
+		copyStatusTimer = setTimeout(session.render, 900);
 	}
 
 	async function pasteClipboardToTerminal() {
+		if (!session.ready()) return;
 		try {
 			const text = await navigator.clipboard.readText();
-			if (text) send({ type: 'input', data: text });
+			if (text) terminal.paste(text);
 		} catch (err) {
-			setStatus('paste failed', true);
+			if (session.ready()) setStatus('paste failed', true);
 			console.warn('Terminal paste failed:', err);
 		}
 	}
@@ -1474,20 +1496,17 @@ function createWebTerminalController() {
 		if (!text) return;
 		event.preventDefault();
 		event.stopPropagation();
-		send({ type: 'input', data: text });
+		terminal.paste(text);
 	}
 
 	function show() {
 		ensureModal();
 		if (!modal) return;
 		minimizeOverlayControllersExcept(controller);
-		if (!intentionalRestart && (!socket || socket.readyState === WebSocket.CLOSED || socket.readyState === WebSocket.CLOSING)) {
-			clearReconnectTimer();
-			connect();
-		}
 		updateOverlayModalScale();
 		modal.classList.remove('minimized');
 		floating?.layout();
+		session.connect();
 		releaseOverlayInput();
 		terminalBtn?.classList.add('active');
 		setTimeout(() => {
@@ -1515,115 +1534,6 @@ function createWebTerminalController() {
 		}
 	}
 
-	function connect() {
-		if (destroyed || window.__ivncAuthRedirecting) return;
-		if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) {
-			return;
-		}
-		clearReconnectTimer();
-		const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-		const generation = ++socketGeneration;
-		lastResize = null;
-		socket = new WebSocket(`${protocol}//${window.location.host}/terminal/ws`);
-		setStatus('connecting');
-
-		socket.onopen = () => {
-			if (generation !== socketGeneration || destroyed) return;
-			clearReconnectTimer();
-			reconnectAttempt = 0;
-			setStatus('connected');
-			fitAndResize();
-		};
-
-		socket.onmessage = (event) => {
-			if (generation !== socketGeneration || destroyed) return;
-			let message;
-			try {
-				message = JSON.parse(event.data);
-			} catch (err) {
-				console.warn('Invalid terminal message:', err);
-				return;
-			}
-			handleServerMessage(message);
-		};
-
-		socket.onerror = () => {
-			if (generation !== socketGeneration || destroyed) return;
-			setStatus('connection error', true);
-		};
-
-		socket.onclose = async () => {
-			if (generation !== socketGeneration || destroyed) return;
-			if (socket && generation === socketGeneration) {
-				socket = null;
-			}
-			if (intentionalRestart) return;
-			setStatus('disconnected', true);
-			if (await checkAuthentication() === false || destroyed || generation !== socketGeneration) return;
-			scheduleReconnect();
-		};
-	}
-
-	function scheduleReconnect() {
-		if (destroyed || !modal || reconnectTimer || window.__ivncAuthRedirecting) return;
-		const delays = [300, 800, 1500, 3000, 5000, 8000];
-		const delay = delays[Math.min(reconnectAttempt, delays.length - 1)];
-		reconnectAttempt += 1;
-		const seconds = Math.max(1, Math.ceil(delay / 1000));
-		setStatus(`reconnecting in ${seconds}s`, true);
-		reconnectTimer = setTimeout(() => {
-			reconnectTimer = null;
-			if (destroyed || !modal) return;
-			connect();
-		}, delay);
-	}
-
-	function handleServerMessage(message) {
-		switch (message.type) {
-			case 'ready':
-				setStatus(message.shell || 'ready');
-				break;
-			case 'output':
-				terminal?.write(Uint8Array.from(atob(message.data || ''), c => c.charCodeAt(0)));
-				break;
-			case 'exit':
-				terminal?.writeln('');
-				terminal?.writeln('[terminal exited, starting a new shell]');
-				restart();
-				break;
-			case 'error':
-				setStatus('error', true);
-				terminal?.writeln(`\r\n[terminal error] ${message.message || 'unknown error'}`);
-				break;
-			case 'pong':
-				break;
-			default:
-				console.warn('Unhandled terminal message:', message);
-		}
-	}
-
-	function restart() {
-		intentionalRestart = true;
-		clearReconnectTimer();
-		try {
-			socket?.close();
-		} catch (_) {}
-		socket = null;
-		socketGeneration += 1;
-		setStatus('restarting');
-		show();
-		setTimeout(() => {
-			if (destroyed) return;
-			intentionalRestart = false;
-			connect();
-		}, 250);
-	}
-
-	function send(message) {
-		if (!socket || socket.readyState !== WebSocket.OPEN) return;
-		socket.send(JSON.stringify(message));
-	}
-
 	function fitAndResize() {
 		resizeTimer = null;
 		if (!terminal || !fitAddon || !modal || modal.classList.contains('minimized')) return;
@@ -1633,10 +1543,7 @@ function createWebTerminalController() {
 				const cols = clampNumber(dims.cols, 20, 400), rows = clampNumber(dims.rows, 5, 160);
 				if (cols === dims.cols && rows === dims.rows) fitAddon.fit();
 				else if (terminal.cols !== cols || terminal.rows !== rows) { terminal.resize(cols, rows); terminal.refresh(0, rows - 1); }
-				const size = `${cols}:${rows}`;
-				if (socket?.readyState === WebSocket.OPEN && lastResize !== size) {
-					send({ type: 'resize', cols, rows }); lastResize = size;
-				}
+				session?.resize();
 			}
 		} catch (err) {
 			console.warn('Terminal fit failed:', err);
@@ -1654,12 +1561,9 @@ function createWebTerminalController() {
 		clearTimeout(copyStatusTimer);
 		window.removeEventListener('blur', cancelSelectionCopy);
 		clearTimeout(resizeTimer);
-		clearReconnectTimer();
+		session?.destroy();
 		resizeObserver?.disconnect();
 		floating?.destroy();
-		try {
-			socket?.close();
-		} catch (_) {}
 		terminal?.dispose();
 		modal?.remove();
 		unsubscribeTerminalLanguage();
@@ -3857,6 +3761,7 @@ export default function webrtc() {
             window.addEventListener('ivnc-overlay-interaction', () => { if (!virtualKeyboard?.pinned?.()) virtualKeyboard?.close('overlay'); });
             document.addEventListener('visibilitychange', () => { if (document.hidden && !virtualKeyboard?.pinned?.()) virtualKeyboard?.close('hidden'); });
             window.addEventListener('ivnc-auth-ended', () => {
+                terminalController.destroy();
                 virtualKeyboardSettingsBridge = null;
                 virtualKeyboard?.destroy(); virtualKeyboard = null;
                 cleanupCapture();

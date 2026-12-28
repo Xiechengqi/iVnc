@@ -1151,6 +1151,7 @@ fn run(
 
     info!("Shutting down...");
     running.store(false, Ordering::SeqCst);
+    shared_state.terminals.shutdown();
     uplink::shutdown();
     shared_state.proxy_panel.begin_shutdown();
     if let Some(apps_state) = shared_state.apps_state().cloned() {

@@ -1025,13 +1025,14 @@ async fn terminal_ws_handler(
             .unwrap();
     }
 
-    ws.on_upgrade(move |socket| async move {
-        auth.run(crate::terminal::ws::handle_terminal_websocket(
-            socket, state,
-        ))
-        .await;
-    })
-    .into_response()
+    ws.max_message_size(2 * 1024 * 1024)
+        .on_upgrade(move |socket| async move {
+            auth.run(crate::terminal::ws::handle_terminal_websocket(
+                socket, state,
+            ))
+            .await;
+        })
+        .into_response()
 }
 
 /// Fetch IPv4 address from ipv4.im

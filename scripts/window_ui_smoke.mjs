@@ -167,7 +167,7 @@ try {
     await call('Emulation.setDeviceMetricsOverride',{width:1280,height:800,deviceScaleFactor:1,mobile:false});
     const capture=`(() => {
         if(window.__terminalSent)return;window.__terminalSent=[];window.__terminalSockets=[];
-        const Original=WebSocket;window.WebSocket=class extends Original{constructor(...args){super(...args);if(String(args[0]).endsWith('/terminal/ws')){window.__terminalSockets.push(this);const send=this.send.bind(this);this.send=d=>{window.__terminalSent.push(JSON.parse(d));return send(d)}}}};
+        const Original=WebSocket;window.WebSocket=class extends Original{constructor(...args){super(...args);if(String(args[0]).endsWith('/terminal/ws')){window.__terminalSockets.push(this);const send=this.send.bind(this);this.send=d=>{if(typeof d==="string"){const m=JSON.parse(d);if(m.type==="input"||m.type==="resize")window.__terminalSent.push(m)}return send(d)}}}};
     })()`;
     await call('Page.addScriptToEvaluateOnNewDocument',{source:capture});await evaluate(capture);
     await waitFor('desktop',()=>evaluate(`!!document.querySelector('#console-btn')&&window.__ivncWebRTC?._send_channel?.readyState==='open'`),60000);

@@ -91,7 +91,13 @@ async function terminal(server, credentials) {
     await new Promise((resolve, reject) => {
         const timer = setTimeout(() => reject(Error('terminal ready timeout')), 10000);
         socket.on('error', reject);
-        socket.on('message', data => { if (JSON.parse(data).type === 'ready') { clearTimeout(timer); resolve(); } });
+        socket.once('open', () => socket.send(JSON.stringify({ type: 'attach', offset: 0 })));
+        socket.on('message', (data, binary) => {
+            if (binary) return socket.send(JSON.stringify({ type: 'ack', offset: Number(data.readBigUInt64BE()) }));
+            const msg = JSON.parse(data);
+            if (msg.type === 'ping') socket.send(JSON.stringify({ type: 'pong' }));
+            if (msg.type === 'ready') { socket.session = msg.id; clearTimeout(timer); resolve(); }
+        });
     });
     return socket;
 }
@@ -173,7 +179,10 @@ try {
         await refusedSocket(server, cookieOnly, 403); await refusedSocket(server, { Origin: server.origin }, 401);
         const socket = await terminal(server, credentials);
         assert.equal((await request(server, '/auth/logout', { method: 'POST', headers: credentials })).status, 200);
-        await waitFor('logout closes terminal shell', () => socket.readyState === WebSocket.CLOSED);
+        await waitFor('logout closes terminal connection', () => socket.readyState === WebSocket.CLOSED);
+        const resumed = await terminal(server, await loginApi(server));
+        assert(resumed.session && resumed.session === socket.session, 'next login resumes the detached shell');
+        resumed.close();
         assert.equal((await request(server, '/api/apps', { headers: cookieOnly })).status, 401);
         assert.equal((await request(server, '/api/upgrade/ws', { headers: cookieOnly })).status, 401);
         pass(`${tag}: Cookie-only APIs, CSRF, socket origins, terminal revocation and upgrade authentication`);

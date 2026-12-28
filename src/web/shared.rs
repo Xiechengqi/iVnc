@@ -223,6 +223,7 @@ pub struct SharedState {
 
     /// Browser sessions, compatible Basic credentials and live revocation.
     pub auth: Arc<super::auth::AuthStore>,
+    pub terminals: Arc<crate::terminal::Registry>,
 
     /// Cached latest taskbar JSON for the window list
     pub last_taskbar_json: Arc<Mutex<Option<String>>>,
@@ -284,6 +285,7 @@ impl SharedState {
 
         Self {
             auth: Arc::new(super::auth::AuthStore::new(&config.http)),
+            terminals: Arc::default(),
             media_router: Arc::new(crate::remote::media::MediaRouter::default()),
             app_views: Arc::new(crate::remote::gateway::Views::default()),
             taskbar_apps: Arc::new(Mutex::new(TaskbarApps::default())),

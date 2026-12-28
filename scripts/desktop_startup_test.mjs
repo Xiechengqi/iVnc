@@ -128,3 +128,151 @@ test('production picker and drop use the receiving view’s upload capability an
     assert.match(await page.locator('.upload-toast-title').textContent(), /旧版服务器无法确认/);
     assert.equal(await page.locator('.upload-toast.success').count(), 0);
 });
+
+async function terminalFixture(t, blockStorage = false) {
+    const { page, origin } = await fixture(t);
+    page.setDefaultTimeout(8000);
+    const errors = [];
+    page.on('pageerror', e => errors.push(e.message));
+    t.after(() => assert.deepEqual(errors, []));
+    await page.addInitScript(block => {
+        localStorage.setItem('ivnc.lang', 'en');
+        if (block) Object.defineProperty(window, 'sessionStorage', { get() { throw Error('denied'); } });
+        const Signaling = WebSocket;
+        window.terminals = [];
+        window.WebSocket = class extends Signaling {
+            static OPEN = 1;
+            constructor(url) {
+                super(url);
+                if (this.path !== '/terminal/ws') return;
+                this.url = url;
+                this.sent = [];
+                this.readyState = 1;
+                terminals.push(this);
+                window.ws = this;
+                queueMicrotask(() => this.onopen());
+            }
+            send(data) {
+                if (!this.sent) return super.send(data);
+                this.sent.push(JSON.parse(data));
+            }
+            close() { this.readyState = 3; this.onclose?.(); }
+            control(type, values = {}) { this.onmessage({ data: JSON.stringify({ type, ...values }) }); }
+            ready(start = 0, replay = 0, modes = null, id = 'session-one') {
+                this.end = start;
+                this.control('ready', { id, generation: terminals.length, shell: '/bin/sh', start, replay, modes });
+            }
+            output(text) {
+                const bytes = new TextEncoder().encode(text);
+                const data = new ArrayBuffer(8 + bytes.length);
+                new DataView(data).setBigUint64(0, BigInt(this.end += bytes.length));
+                new Uint8Array(data, 8).set(bytes);
+                this.onmessage({ data });
+            }
+            get inputs() { return this.sent.filter(m => m.type === 'input').map(m => m.data); }
+            get ack() { return this.sent.filter(m => m.type === 'ack').at(-1)?.offset; }
+        };
+    }, blockStorage);
+    await page.goto(origin);
+    const open = async () => {
+        await page.waitForSelector('#terminal-btn', { state: 'attached' });
+        await page.evaluate(() => document.querySelector('#terminal-btn').click());
+        await page.waitForFunction(() => window.ws?.sent?.length);
+        await page.locator('.xterm-helper-textarea').focus();
+    };
+    await open();
+    return { page, open };
+}
+
+test('terminal resumes after writes drain, reloads from zero and answers only live queries', async t => {
+    const { page, open } = await terminalFixture(t);
+    assert.deepEqual(await page.evaluate(() => ws.sent), [{ type: 'attach', id: null, offset: 0 }]);
+    const query = '\x1b[6n\x1b[?6n\x1b[c\x1b[>c\x1b[?1$p\x1bP$qm\x1b\\\x1b]10;?\x07\x1b]4;1;?\x1b\\\x1b[?1004h';
+    assert.equal(await page.evaluate(text => {
+        ws.ready(0, new TextEncoder().encode(text).length);
+        ws.output(text.slice(0, 2));
+        return ws.ack;
+    }, query), undefined);
+    await page.keyboard.press('x');
+    await page.evaluate(text => {
+        ws.output(text.slice(2));
+        ws.output('\x1b[6n');
+    }, query);
+    await page.waitForFunction(() => ws.ack === ws.end);
+    const inputs = await page.evaluate(() => ws.inputs);
+    assert.equal(inputs.length, 2);
+    assert.equal(inputs[0], 'x');
+    assert.match(inputs[1], /^\x1b\[\d+;\d+R$/);
+    const offset = await page.evaluate(() => {
+        ws.output('中');
+        ws.close();
+        document.dispatchEvent(new Event('visibilitychange'));
+        return terminals[0].end;
+    });
+    await page.waitForFunction(() => terminals.length === 2 && ws.sent.length);
+    assert.deepEqual(await page.evaluate(() => ws.sent), [{ type: 'attach', id: 'session-one', previous: 1, offset }]);
+    assert.equal(await page.evaluate(() => new URL(ws.url).search), '');
+    await page.evaluate(() => { ws.ready(terminals[0].end, terminals[0].end); ws.output('文'); });
+    await page.waitForFunction(() => document.querySelector('.xterm-rows').textContent.includes('中文'));
+    await page.reload();
+    await open();
+    assert.deepEqual(await page.evaluate(() => ws.sent), [{ type: 'attach', id: 'session-one', offset: 0 }]);
+    await page.evaluate(() => {
+        ws.ready(500, 503, '\x1b[?1049h\x1b[?1h\x1b[?25l');
+        ws.output('alt');
+    });
+    await page.waitForFunction(() => ws.ack === 503);
+    assert.match(await page.locator('.web-terminal-status').textContent(), /output was lost/);
+    await page.keyboard.press('ArrowUp');
+    assert.deepEqual(await page.evaluate(() => ws.inputs), ['\x1bOA']);
+    await page.evaluate(() => ws.output('\x1b[?1049l'));
+    await page.waitForFunction(() => document.querySelector('.xterm-rows').textContent.includes('output was lost'));
+});
+
+test('terminal keeps an in-memory id, drops offline typing and waits for manual takeover', async t => {
+    const { page } = await terminalFixture(t, true);
+    await page.evaluate(() => {
+        ws.ready();
+        ws.control('ping');
+        ws.control('displaced');
+        window.dispatchEvent(new Event('online'));
+        document.dispatchEvent(new Event('visibilitychange'));
+        document.querySelector('#web-terminal-minimize').click();
+        document.querySelector('#terminal-btn').click();
+    });
+    const retry = page.locator('.web-terminal-retry');
+    assert.match(await retry.textContent(), /take it back/);
+    assert.equal(await page.evaluate(() => terminals.length), 1);
+    assert.equal(await page.evaluate(() => ws.sent.at(-1).type), 'pong');
+    await page.locator('.xterm-helper-textarea').focus();
+    await page.keyboard.press('r');
+    await page.waitForFunction(() => terminals.length === 2 && ws.sent.length);
+    assert.deepEqual(await page.evaluate(() => ws.sent), [{ type: 'attach', id: 'session-one', offset: 0 }]);
+    await page.evaluate(() => { ws.control('full'); window.dispatchEvent(new Event('online')); });
+    assert.match(await retry.textContent(), /8 terminal sessions/);
+    await retry.click();
+    await page.waitForFunction(() => terminals.length === 3 && ws.sent.length);
+    await page.evaluate(() => {
+        ws.ready();
+        ws.close();
+        document.querySelector('.xterm-helper-textarea').dispatchEvent(new InputEvent('input', {
+            inputType: 'insertText', data: 'lost', bubbles: true
+        }));
+        window.dispatchEvent(new Event('online'));
+    });
+    await page.waitForFunction(() => terminals.length === 4 && ws.sent.length);
+    assert.match(await page.locator('.web-terminal-status').textContent(), /Disconnected/);
+    await page.evaluate(() => {
+        terminals[2].control('displaced');
+        ws.ready(0, 0, null, 'new-session');
+        ws.output('fresh');
+    });
+    await page.waitForFunction(() => ws.ack === 5);
+    assert.deepEqual(await page.evaluate(() => terminals.flatMap(s => s.inputs)), []);
+    await page.waitForFunction(() => document.querySelector('.xterm-rows').textContent.includes('Session ended'));
+    await page.evaluate(() => ws.control('exit'));
+    await page.waitForFunction(() => terminals.length === 5 && ws.sent.length);
+    assert.equal(await page.evaluate(() => ws.sent[0].offset), 0);
+    await page.evaluate(() => window.dispatchEvent(new Event('ivnc-auth-ended')));
+    assert.equal(await page.evaluate(() => ws.readyState), 3);
+});
