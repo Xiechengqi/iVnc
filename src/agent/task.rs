@@ -20,6 +20,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use xkbcommon::xkb::keysyms::KEY_Return;
 
 // Until the lease is held, a person's Escape still goes to the application.
 const ACQUIRE_RETRY: Duration = Duration::from_millis(100);
@@ -31,7 +32,7 @@ const WATCH_AFTER_INPUT: Duration = Duration::from_millis(120);
 const CLOSE_RETRY: Duration = Duration::from_secs(5);
 const LARGE_CHANGE_SHARE: f32 = 0.3;
 const SETTLE_QUIET: Duration = Duration::from_millis(80);
-const TAB_SETTLE_QUIET: Duration = Duration::from_millis(250);
+const EXTENDED_SETTLE_QUIET: Duration = Duration::from_millis(250);
 const SETTLE_NO_CHANGE: Duration = Duration::from_millis(400);
 const SETTLE_MAX: Duration = Duration::from_millis(600);
 const STALE_SETTLE_MAX: Duration = Duration::from_millis(300);
@@ -868,6 +869,7 @@ struct RoundSeed {
     done_check: Option<CleanupCheck>,
     click_y: Option<f64>,
     zoom: Option<NormalizedRect>,
+    after_submit: bool,
     change_restart_used: bool,
 }
 
@@ -1099,7 +1101,6 @@ struct Round {
     say_pending: bool,
     say_texts: Vec<String>,
     next_sequence: u64,
-    largest_share_since_picture: f32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1122,6 +1123,20 @@ impl Round {
     fn successful_inputs(&self) -> impl DoubleEndedIterator<Item = &CommandRecord> {
         self.input_records()
             .filter(|r| r.outcome == CommandOutcome::Ok)
+    }
+
+    fn submitted_after_typing(&self) -> bool {
+        let mut inputs = self.successful_inputs().rev().map(|r| &r.command);
+        let submit = match inputs.next() {
+            Some(Command::Click {
+                button: MouseButton::Left,
+                count: 1,
+                ..
+            }) => true,
+            Some(Command::Key { keysyms }) => keysyms.as_slice() == [KEY_Return],
+            _ => false,
+        };
+        submit && matches!(inputs.next(), Some(Command::Type { .. }))
     }
 
     // Clicks in this batch are only counted once the round settles.
@@ -2487,6 +2502,7 @@ impl TaskMachine {
             done_check: None,
             click_y: None,
             zoom: None,
+            after_submit: false,
             change_restart_used: false,
         }
     }
@@ -2512,6 +2528,7 @@ impl TaskMachine {
             done_check: round.seed.done_check.clone(),
             click_y: round.seed.click_y,
             zoom: round.zoom_next.or(round.seed.zoom),
+            after_submit: round.seed.after_submit,
             change_restart_used: round.change_restart_used,
         }
     }
@@ -2950,7 +2967,6 @@ impl TaskMachine {
             say_pending: false,
             say_texts: Vec::new(),
             next_sequence: 1,
-            largest_share_since_picture: 0.0,
         });
         self.phase = Phase::Round;
         self.touch();
@@ -3589,15 +3605,7 @@ impl TaskMachine {
                     }
                 }
             }
-            if let Some((at, _, share)) = new_change {
-                if round
-                    .picture
-                    .as_ref()
-                    .is_some_and(|picture| update.frame > picture.frame)
-                {
-                    round.largest_share_since_picture =
-                        round.largest_share_since_picture.max(share);
-                }
+            if let Some((at, _, _)) = new_change {
                 if self.timing.next_change.is_none()
                     && self
                         .timing
@@ -3628,11 +3636,23 @@ impl TaskMachine {
         }
 
         let restart = self.round.as_ref().is_some_and(|round| {
+            // A confirmation can be a single line after only 250 ms of quiet.
+            // Ignore motion that was already present before the input.
+            let submit_effect = round.seed.after_submit
+                && update
+                    .last_click_effect_at
+                    .zip(self.timing.picture_ready)
+                    .is_some_and(|(effect, ready)| effect >= ready);
             self.phase == Phase::Round
                 && !round.text_started
-                && round.quiet_at_picture
                 && !round.change_restart_used
-                && round.largest_share_since_picture >= LARGE_CHANGE_SHARE
+                && round
+                    .picture
+                    .as_ref()
+                    .is_some_and(|picture| update.frame > picture.frame)
+                && new_change.is_some_and(|(_, _, share)| {
+                    submit_effect || (round.quiet_at_picture && share >= LARGE_CHANGE_SHARE)
+                })
         });
         if restart {
             self.cancel_current_turn(effects);
@@ -4728,6 +4748,8 @@ impl TaskMachine {
             }
         }
 
+        let after_submit =
+            completion == SettleCompletion::Effective && round.submitted_after_typing();
         if let Some(error) = engine_failure {
             // A reply that already sent input made progress.
             if attempted_input == 0 {
@@ -4745,13 +4767,15 @@ impl TaskMachine {
                     return;
                 }
             }
-            let seed = self.continued_seed(&round, notices, false);
+            let mut seed = self.continued_seed(&round, notices, false);
+            seed.after_submit = after_submit;
             self.begin_seed(seed, now, effects);
             return;
         }
         self.engine_failures.clear();
 
         let mut seed = self.fresh_seed(notices);
+        seed.after_submit = after_submit;
         // A tab-strip click cannot have closed an extra tab if there was none.
         if round.tab_protection.is_none() {
             seed.click_y = self.last_click_y(&round);
@@ -5485,7 +5509,7 @@ impl TaskMachine {
             .last_click_y(round)
             .is_some_and(|y| y < TAB_STRIP_HEIGHT);
         let quiet = if (closing || in_strip) && title.and_then(browser_suffix).is_some() {
-            TAB_SETTLE_QUIET
+            EXTENDED_SETTLE_QUIET
         } else {
             SETTLE_QUIET
         };
@@ -5514,7 +5538,13 @@ impl TaskMachine {
             .last_non_small_change_at
             .is_some_and(|last| last >= effect_start)
         {
-            (quiet, SettleCompletion::Effective)
+            // The first paint after submitting may still be the typed text.
+            let delay = if round.submitted_after_typing() {
+                EXTENDED_SETTLE_QUIET
+            } else {
+                quiet
+            };
+            (delay, SettleCompletion::Effective)
         } else if self.last_change_at.is_some_and(|last| last >= effect_start) {
             (SETTLE_NO_CHANGE, SettleCompletion::SmallOnly)
         } else {
@@ -12595,20 +12625,191 @@ mod tests {
         }
     }
 
-    #[test]
-    fn non_small_change_ends_settle_after_80ms_quiet() {
+    fn start_input_after_typing(command: &str) -> Harness {
         let mut h = Harness::new(TaskSettings::default());
         h.start_task();
-        h.text(1, "click 100 100 \"button\"\n");
+        h.text(1, &format!("type \"FS-294806\"\n{command}\n"));
+        h.text_done(1, false);
+        assert_eq!(act_commands(&h.result(1, ActionResult::Ok)), [2]);
+        h
+    }
+
+    #[test]
+    fn submit_waits_for_the_confirmation_after_a_late_text_paint() {
+        for command in ["click 400 300 \"Save reference\"", "key Enter"] {
+            let mut h = start_input_after_typing(command);
+            h.tick(90);
+            h.change(2, h.now, false, 0.01); // The typed text appears during the submit.
+            h.tick(30);
+            h.result(2, ActionResult::Ok);
+            assert_eq!(
+                h.machine.next_deadline(),
+                Some(h.now + Duration::from_millis(250))
+            );
+            h.tick(170);
+            assert_eq!(h.machine.phase, Phase::Settling, "{command}");
+            h.change(3, h.now, false, 0.01); // Confirmation, 200 ms after the text.
+            assert_eq!(
+                h.machine.next_deadline(),
+                Some(h.now + Duration::from_millis(250))
+            );
+            h.tick(249);
+            assert_eq!(h.machine.phase, Phase::Settling);
+            let effects = h.tick(1);
+            assert_eq!(
+                effects
+                    .iter()
+                    .filter(|e| matches!(e, Effect::Fetch { round: 2, .. }))
+                    .count(),
+                1
+            );
+            assert!(request_text(&h.start_round(2, 3)).contains("[frame 3 "));
+        }
+    }
+
+    #[test]
+    fn submit_uses_the_last_two_successful_inputs_only() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        h.text(
+            1,
+            "type \"FS-294806\"\nwait 50\nnote \"reference\"\ndraw circle 100 100 20\nkey Return\n",
+        );
         h.text_done(1, false);
         h.result(1, ActionResult::Ok);
-        h.tick(100);
-        let at = h.now;
-        h.change(2, at, false, 0.1);
-        let effects = h.tick(80);
-        assert!(effects
+        assert_eq!(act_commands(&h.tick(50)), [2]);
+        h.result(2, ActionResult::Ok);
+        h.change(2, h.now, false, 0.01);
+        assert_eq!(
+            h.machine.next_deadline(),
+            Some(h.now + EXTENDED_SETTLE_QUIET)
+        );
+
+        for command in [
+            "click 400 300 right",
+            "click 400 300 double",
+            "key Shift+Enter",
+        ] {
+            let mut h = start_input_after_typing(command);
+            h.result(2, ActionResult::Ok);
+            h.change(2, h.now, false, 0.01);
+            assert_eq!(
+                h.machine.next_deadline(),
+                Some(h.now + SETTLE_QUIET),
+                "{command}"
+            );
+        }
+
+        let mut h = start_input_after_typing("move 400 300\nclick 400 300");
+        assert_eq!(act_commands(&h.result(2, ActionResult::Ok)), [3]);
+        h.result(3, ActionResult::Ok);
+        h.change(2, h.now, false, 0.01);
+        assert_eq!(h.machine.next_deadline(), Some(h.now + SETTLE_QUIET));
+    }
+
+    #[test]
+    fn submit_extends_only_effective_changes() {
+        let mut h = start_input_after_typing("click 400 300");
+        h.result(2, ActionResult::Ok);
+        assert_eq!(
+            h.machine.settle_deadline(),
+            Some((h.now + SETTLE_NO_CHANGE, SettleCompletion::NoChange))
+        );
+        h.tick(90);
+        h.change(2, h.now, true, 0.001);
+        assert_eq!(
+            h.machine.settle_deadline(),
+            Some((h.now + SETTLE_NO_CHANGE, SettleCompletion::SmallOnly))
+        );
+
+        let mut h = start_input_after_typing("click 400 300\nkey Tab");
+        h.result(2, ActionResult::Ok);
+        assert_eq!(act_commands(&h.tick(120)), [3]);
+        h.result(3, ActionResult::Stale);
+        assert_eq!(
+            h.machine.settle_deadline(),
+            Some((h.now + SETTLE_QUIET, SettleCompletion::Short))
+        );
+    }
+
+    #[test]
+    fn submit_settling_still_stops_at_the_maximum() {
+        let mut h = start_input_after_typing("key Enter");
+        h.result(2, ActionResult::Ok);
+        let limit = h.now + SETTLE_MAX;
+        for frame in 2..=3 {
+            h.change(frame, h.now, false, 0.01);
+            h.tick(200);
+        }
+        h.change(4, h.now, false, 0.01);
+        assert_eq!(h.machine.next_deadline(), Some(limit));
+        h.tick(199);
+        assert_eq!(h.machine.phase, Phase::Settling);
+        assert!(h
+            .tick(1)
             .iter()
-            .any(|effect| matches!(effect, Effect::Fetch { round: 2, .. })));
+            .any(|e| matches!(e, Effect::Fetch { round: 2, .. })));
+    }
+
+    #[test]
+    fn a_late_submit_confirmation_replaces_the_picture_before_text() {
+        let mut h = start_input_after_typing("click 400 300");
+        h.result(2, ActionResult::Ok);
+        h.change(2, h.now, false, 0.01);
+        h.tick(250);
+        assert!(has_start_turn(&h.start_round(2, 2), 2));
+        h.tick(20);
+        assert!(!has_cancel(&h.input(moving_header(3, h.now)), 2));
+        h.tick(20);
+        assert!(!has_cancel(&h.change(4, h.now, true, 0.001), 2));
+        h.tick(20);
+        assert!(has_cancel(&h.change(5, h.now, false, 0.01), 2));
+        assert!(h
+            .tick(80)
+            .iter()
+            .any(|e| matches!(e, Effect::Fetch { round: 2, .. })));
+        let retry = h.start_round(2, 5);
+        assert!(has_start_turn(&retry, 3));
+        assert!(request_text(&retry).contains("[frame 5 "));
+        h.tick(20);
+        assert!(!has_cancel(&h.change(6, h.now, false, 0.4), 3));
+    }
+
+    #[test]
+    fn click_and_type_alone_settle_after_80ms_quiet() {
+        for command in ["click 100 100 \"button\"", "type \"FS-294806\""] {
+            let mut h = Harness::new(TaskSettings::default());
+            h.start_task();
+            h.text(1, &format!("{command}\n"));
+            h.text_done(1, false);
+            h.result(1, ActionResult::Ok);
+            h.tick(100);
+            h.change(2, h.now, false, 0.1);
+            assert_eq!(h.machine.next_deadline(), Some(h.now + SETTLE_QUIET));
+            assert!(h
+                .tick(80)
+                .iter()
+                .any(|e| matches!(e, Effect::Fetch { round: 2, .. })));
+        }
+    }
+
+    #[test]
+    fn typing_in_the_previous_round_does_not_extend_click_settling() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        h.text(1, "click 100 100 \"field\"\ntype \"FS-294806\"\n");
+        h.text_done(1, false);
+        h.result(1, ActionResult::Ok);
+        assert_eq!(act_commands(&h.tick(120)), [2]);
+        h.result(2, ActionResult::Ok);
+        h.change(2, h.now, false, 0.01);
+        h.tick(80);
+        assert!(has_start_turn(&h.start_round(2, 2), 2));
+        h.text(2, "click 400 300 \"Save reference\"\n");
+        h.text_done(2, false);
+        h.result(3, ActionResult::Ok);
+        h.change(3, h.now, false, 0.01);
+        assert_eq!(h.machine.next_deadline(), Some(h.now + SETTLE_QUIET));
     }
 
     fn request_text(effects: &[Effect]) -> String {
