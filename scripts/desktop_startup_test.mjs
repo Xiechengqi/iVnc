@@ -36,8 +36,8 @@ async function fixture(t) {
             return res.end(res.statusCode === 304 ? undefined : readFileSync(new URL(path.slice(1), dist)));
         }
         res.setHeader('Content-Type', 'application/json');
-        if (path === '/clients') return res.end('{"webrtc_sessions":1,"version":"test"}');
-        if (path === '/ws-config') return res.end('{"upload_ack":1,"version":"test"}');
+        if (path === '/clients') return res.end('{"webrtc_sessions":1,"ui_version":"a"}');
+        if (path === '/ws-config') return res.end('{"upload_ack":1,"version":"0.0.0","ui_version":"a"}');
         res.end(path === '/auth/session' ? '{"enabled":false}' : '{}');
     });
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -87,6 +87,21 @@ test('desktop and embedded views share modules and keep configuration and signal
     }
     assert(!requests.some(path => path.startsWith('/app-view/') && path.endsWith('.js')));
     assert.deepEqual(core, [200, 304]);
+});
+
+test('startup reads the UI identity from ws-config and reloads once across alternating servers', async t => {
+    const { page, origin, requests } = await fixture(t);
+    let starts = 0;
+    await page.route('**/ws-config', route => route.fulfill({
+        json: { version: '0.0.0', ui_version: ++starts === 1 ? 'a' : 'b' },
+    }));
+    await page.route('**/clients', route => route.fulfill({
+        json: { webrtc_sessions: starts, ui_version: starts === 1 ? 'b' : 'a' },
+    }));
+    await page.goto(origin);
+    await page.waitForFunction(() => window.__ivncRecovery?.sessions === 2, undefined, { timeout: 5000 });
+    assert(await page.evaluate(() => __ivncRecovery.check()));
+    assert.equal(requests.filter(path => path === '/').length, 2);
 });
 
 test('production download notices and panel use the current view’s capability and prefix', async t => {

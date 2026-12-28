@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRecovery } from '../web/ivnc/recovery.mjs';
 
-function fixture({ child = false, random = () => 0.5 } = {}) {
+function fixture({ child = false, random = () => 0.5, initialUi = '1', storage = new Map() } = {}) {
     let time = 10000, serial = 0;
     const tasks = new Map(), requests = [], probes = [], heads = [], availability = [], connecting = [];
     const host = new EventTarget();
@@ -19,10 +19,14 @@ function fixture({ child = false, random = () => 0.5 } = {}) {
         document: Object.assign(new EventTarget(), { hidden: false }),
         navigator: { connection: new EventTarget() },
         location: { protocol: 'https:', host: 'local.test:8008', reload() { host.loads++; } }, top: child ? {} : host,
+        sessionStorage: {
+            getItem: key => storage.get(key) ?? null,
+            setItem: (key, value) => storage.set(key, value),
+        },
         setInterval: (fn, delay) => schedule(fn, delay, true),
         setTimeout: (fn, delay) => schedule(fn, delay, false),
         clearInterval: id => tasks.delete(id), clearTimeout: id => tasks.delete(id),
-        loads: 0, version: '1', route: 'ok', token: 200, httpDelay: 0, probeDelay: 0,
+        loads: 0, uiVersion: '1', route: 'ok', token: 200, httpDelay: 0, probeDelay: 0,
         WebSocket: class extends EventTarget {
             constructor(url) {
                 super();
@@ -85,11 +89,11 @@ function fixture({ child = false, random = () => 0.5 } = {}) {
                     return response(401);
                 default:
                     if (host.httpDelay) await wait(host.httpDelay, signal);
-                    return response(200, { webrtc_sessions: 7, version: host.version });
+                    return response(200, { webrtc_sessions: 7, ui_version: host.uiVersion, version: host.version });
             }
         },
     });
-    const recovery = createRecovery(host, '1', () => time, random);
+    const recovery = createRecovery(host, initialUi, () => time, random);
     host.addEventListener('ivnc-auth-ended', recovery.destroy);
     recovery.onAvailability(up => availability.push(up));
     function add(view = null) {
@@ -258,7 +262,7 @@ test('a fresh upgrade revives all peers while HTTP is still stuck in SYN back-of
         p.alive();
     }
     f.host.route = 'ok';
-    f.host.version = '2';
+    f.host.uiVersion = '2';
     patient.resume();
     await f.advance(0);
     assert.equal(f.host.loads, 1);
@@ -539,10 +543,70 @@ test('an HTTP poll can restore service behind a proxy that rejects health upgrad
     assert.equal(p.log.replaced.length, 1);
 });
 
-test('version and login require an authenticated response, only the top page reloads once', async () => {
+test('backend changes and a missing UI identity preserve the page and its original comparison', async () => {
+    const f = fixture();
+    f.host.version = 'different-backend';
+    for (const value of ['1', undefined, null, '', '1']) {
+        f.host.uiVersion = value;
+        assert(await f.recovery.check());
+    }
+    assert.equal(f.host.loads, 0);
+    assert.equal(f.recovery.sessions, 7);
+    f.host.uiVersion = '2';
+    await f.recovery.check();
+    assert.equal(f.host.loads, 1);
+});
+
+test('without startup config the first known UI identity becomes the baseline', async () => {
+    const f = fixture({ initialUi: null });
+    f.host.uiVersion = undefined;
+    f.host.version = '0.0.0';
+    assert(await f.recovery.check());
+    f.host.uiVersion = 'a';
+    assert(await f.recovery.check());
+    assert.equal(f.host.loads, 0);
+    f.host.uiVersion = 'b';
+    await f.recovery.check();
+    assert.equal(f.host.loads, 1);
+});
+
+test('alternating servers get one reload per UI pair across page loads in a tab', async () => {
+    const storage = new Map();
+    const first = fixture({ initialUi: 'a', storage });
+    first.host.uiVersion = 'b';
+    await first.recovery.check();
+    assert.equal(first.host.loads, 1);
+    // The reload can land on either server. Even matching replies between
+    // mismatches must leave the guard in place.
+    for (const initialUi of ['b', 'a']) {
+        const f = fixture({ initialUi, storage });
+        for (const value of ['a', 'b', 'a', 'b']) {
+            f.host.uiVersion = value;
+            assert(await f.recovery.check());
+        }
+        assert.equal(f.host.loads, 0);
+    }
+    const upgrade = fixture({ initialUi: 'b', storage });
+    upgrade.host.uiVersion = 'c';
+    await upgrade.recovery.check();
+    assert.equal(upgrade.host.loads, 1);
+});
+
+test('blocked tab storage cannot cause a reload loop or interrupt recovery', async () => {
+    const f = fixture();
+    f.host.sessionStorage.setItem = () => { throw Error('quota'); };
+    f.host.uiVersion = '2';
+    assert(await f.recovery.check());
+    Object.defineProperty(f.host, 'sessionStorage', { get() { throw Error('denied'); } });
+    assert(await f.recovery.check());
+    assert.equal(f.host.loads, 0);
+    assert.equal(f.recovery.sessions, 7);
+});
+
+test('UI changes and login require an authenticated response, only the top page reloads once', async () => {
     for (const child of [true, false]) {
         const f = fixture({ child });
-        f.add().alive(); f.host.version = '2'; f.host.route = 'proxy';
+        f.add().alive(); f.host.uiVersion = '2'; f.host.route = 'proxy';
         await f.advance(4000);
         assert.equal(f.host.loads, 0);
         f.host.route = 'ok';

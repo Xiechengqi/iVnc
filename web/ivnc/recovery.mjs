@@ -4,7 +4,7 @@
 const SILENCE_MS = 2950;
 const MAX_CONNECT_MS = 10000;
 
-export function createRecovery(host, version, now = Date.now, random = Math.random) {
+export function createRecovery(host, uiVersion, now = Date.now, random = Math.random) {
     const peers = new Set(), listeners = new Set(), opening = new Set();
     const { document } = host;
     let timer, lastTick = now(), pending, next = 0, offlineSince = null, stopped = false;
@@ -120,6 +120,24 @@ export function createRecovery(host, version, now = Date.now, random = Math.rand
         return clients(false);
     }
 
+    function shouldReloadUi(reported) {
+        if (host !== host.top || typeof reported !== 'string' || !reported) return false;
+        uiVersion ||= reported;
+        if (reported === uiVersion) return false;
+
+        // A proxy can alternate between A and B even across a reload. Remember
+        // the unordered pair for this tab before navigating in either direction.
+        const key = 'ivnc.ui.reload.' + [uiVersion, reported].sort().join('.');
+        try {
+            if (host.sessionStorage.getItem(key)) return false;
+            host.sessionStorage.setItem(key, '1');
+            return true;
+        } catch {
+            // Without a persistent guard another reload could loop forever.
+            return false;
+        }
+    }
+
     async function clients(patient) {
         if (pending) return pending.result;
         const started = now();
@@ -139,12 +157,11 @@ export function createRecovery(host, version, now = Date.now, random = Math.rand
             if (up) {
                 httpFailures = 0;
                 sessions = data.webrtc_sessions;
-                if (data.version && version && data.version !== version && host === host.top) {
+                if (shouldReloadUi(data.ui_version)) {
                     destroy();
                     host.location.reload();
                     return false;
                 }
-                version ||= data.version;
                 // A late answer after a quick win includes the outage itself.
                 // Keep it out of the latency estimate and the recovery grace.
                 if (patient && offlineSince === null) viaProbe = false;

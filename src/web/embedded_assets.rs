@@ -29,6 +29,24 @@ pub fn has_embedded_assets() -> bool {
     WebAssets::get("index.html").is_some()
 }
 
+/// Identify the UI independently of the backend build and HTTP encoding.
+pub(super) fn ui_version() -> &'static str {
+    static VERSION: LazyLock<String> = LazyLock::new(|| {
+        let mut paths: Vec<_> = WebAssets::iter().collect();
+        paths.sort_unstable();
+        let mut digest = Sha256::new();
+        for path in paths {
+            if let Some(file) = WebAssets::get(&path) {
+                digest.update(path.as_bytes());
+                digest.update([0]);
+                digest.update(file.metadata.sha256_hash());
+            }
+        }
+        format!("{:x}", digest.finalize())[..16].to_owned()
+    });
+    &VERSION
+}
+
 #[derive(Clone)]
 struct Representation {
     bytes: Bytes,

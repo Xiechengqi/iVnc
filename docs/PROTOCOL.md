@@ -41,7 +41,7 @@ Client                                          Server
    │                                               │
 ```
 
-1. 浏览器并行请求 `/auth/session`、当前视图的 `ui-config` 和 `ws-config`。主桌面记下 `ws-config` 的主实例版本 `version`。各视图通过自己的 `ws-config` 获取可选的 `uplink` 对象。只有 `v=1` 才启用协商。对象中的 `audio` 和 `video` 各含 `codecs` 数组和 `reason`，并提供 `remote`、`camera` 模式和可选的 `application` 显示名。
+1. 浏览器并行请求 `/auth/session`、当前视图的 `ui-config` 和 `ws-config`。主桌面记下 `ws-config` 的页面标识 `ui_version`。各视图通过自己的 `ws-config` 获取可选的 `uplink` 对象。只有 `v=1` 才启用协商。对象中的 `audio` 和 `video` 各含 `codecs` 数组和 `reason`，并提供 `remote`、`camera` 模式和可选的 `application` 显示名。
 2. WebSocket 打开后，浏览器依次发送兼容消息 `HELLO <peer_id>` 和 `SESSION 0`，随即创建并发送 SDP offer。服务端按顺序处理，`HELLO` 和 `SESSION_OK` 回应无需等待，也不会触发第二次协商。保留两段 recvonly 下行，按双方能力交集分别增加无轨道的 sendonly 麦克风、摄像头。缺少能力或版本未知时只保留下行。可选协商失败时最多重试一次纯下行。屏幕格式不兼容时保留显式错误。
 3. 服务端返回包含 ICE-lite TCP passive candidate 的 SDP answer。按每段的 MID、方向和已接受 PT 独立确定收发能力。浏览器在同端口完成 ICE-TCP、DTLS/SRTP 和有序 input DataChannel 握手。
 4. 开启采集时通过当前连接的 input 通道请求目标设备。网关只转发媒体，由来源端验证策略、授予独占写权限并单播响应。麦克风与摄像头独立仲裁。隔离模式下，`ws-config` 中的视频能力表示可协商的格式，节点在处理 `start` 时才分配。池中节点均被占用时返回 `busy`，释放后可用新 id 重试。
@@ -699,9 +699,9 @@ debug!("Session {} DC parse error: {}", session.id, e);
 - 服务端通过 ping/pong 机制检测连接活性（15 秒间隔，45 秒超时）
 - TCP 连接关闭时自动清理会话
 - 主桌面与同源应用视图共用一组可达性检查。正常轮询失败后，允许一个长超时的 `GET /clients` 与一个短超时的同源 WebSocket 握手并行。探测使用 `/health`，无需登录，服务端升级后立即关闭，不收发业务消息，不创建信令或媒体会话。信令和终端握手期间暂停 WebSocket 探测。
-- 任一检查成功即可恢复持续静默或已断开的连接。升级成功只表示链路可用，登录和版本仍由 `/clients` 确认。若已有请求在途，页面继续在后台等待该响应。控制通道静默时可再发 `_input,1` 请求回复。超时和重试规则见[连接恢复](DESIGN.md#连接恢复)。
+- 任一检查成功即可恢复持续静默或已断开的连接。升级成功只表示链路可用，登录和页面标识仍由 `/clients` 确认。若已有请求在途，页面继续在后台等待该响应。控制通道静默时可再发 `_input,1` 请求回复。超时和重试规则见[连接恢复](DESIGN.md#连接恢复)。
 - WebSocket 关闭码 1000、1001 也可能来自服务重启。主桌面的信令关闭时仍可保留活跃的媒体连接。应用视图的媒体中继随信令结束。管理员断开指定连接时只向该连接发送 `force_disconnect,<id>`，收到后停止自动重试。
-- 主实例明确返回不同的 `version` 时，只有顶层页面刷新一次。登录失效以服务端的认证响应为准，例如附带 `X-IVNC-Auth: required` 的 401。
+- 页面只比较主实例的 `ui_version`。若启动时无法取得该值，使用 `/clients` 首次返回的有效值作为基准。应用视图的 `ws-config` 可来自远端，不能用它判断主实例的页面是否更新。标识缺失或相同均不刷新。标识不同且可写入标签页记录时，只有顶层页面自动刷新，同一对标识最多一次。登录失效以服务端的认证响应为准，例如附带 `X-IVNC-Auth: required` 的 401。
 
 ## 9. HTTP 端点
 
@@ -712,9 +712,9 @@ debug!("Session {} DC parse error: {}", session.id, e);
 | `/terminal/ws` | GET (WS) | Web 终端接入、输入及输出回放 |
 | `/health` | GET 或 WebSocket 升级 | 普通请求返回健康检查 JSON。同源 WebSocket 用于断线期间的可达性检查 |
 | `/metrics` | GET | Prometheus 指标 |
-| `/clients` | GET | 需要登录时校验会话，返回 WebRTC 会话数 `webrtc_sessions` 和主实例版本 `version` |
+| `/clients` | GET | 需要登录时校验会话，返回 WebRTC 会话数 `webrtc_sessions` 和嵌入页面标识 `ui_version` |
 | `/ui-config` | GET | UI 配置 |
-| `/ws-config` | GET | 服务版本 `version`、WebSocket 端口、传输配置、媒体上行、文件上传和下载能力 |
+| `/ws-config` | GET | 服务版本 `version`、嵌入页面标识 `ui_version`、WebSocket 端口、传输配置、媒体上行、文件上传和下载能力 |
 | `/api/downloads` | GET | [当前视图的最近文件](#43-文件下载) |
 | `/api/downloads/file` | GET、HEAD | 下载单个附件，支持断点续传 |
 

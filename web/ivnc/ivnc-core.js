@@ -99,12 +99,12 @@ async function updateBrowserStatus() {
 	}
 }
 
-export function startDesktop(version) {
+export function startDesktop(uiVersion) {
 	if (window.__IVNC_EMBED__) {
 		try { window.__ivncRecovery = window.parent.__ivncRecovery; } catch { /* cross-origin frame */ }
 	}
 	if (!window.__ivncRecovery) {
-		const recovery = window.__ivncRecovery = createRecovery(window, version);
+		const recovery = window.__ivncRecovery = createRecovery(window, uiVersion);
 		window.addEventListener('ivnc-auth-ended', recovery.destroy, { once: true });
 		window.setInterval(updateBrowserStatus, STATUS_UPDATE_INTERVAL_MS);
 	}

@@ -10,7 +10,7 @@
 
 use crate::web::auth::{self, AuthContext, TransportSecurity};
 use crate::web::downloads;
-use crate::web::embedded_assets::{get_embedded_file, has_embedded_assets};
+use crate::web::embedded_assets::{get_embedded_file, has_embedded_assets, ui_version};
 use crate::web::github_update::{self, DownloadEvent, GithubProxy};
 use crate::web::proxy_cookies::MiaoCookieScope;
 use crate::web::shared::SharedState;
@@ -941,7 +941,7 @@ fn host_header_is_loopback(host: &str) -> bool {
 async fn clients_handler(State(state): State<Arc<SharedState>>) -> axum::Json<serde_json::Value> {
     axum::Json(json!({
         "webrtc_sessions": state.webrtc_sessions(),
-        "version": env!("CARGO_PKG_VERSION"),
+        "ui_version": ui_version(),
     }))
 }
 
@@ -978,6 +978,7 @@ async fn ws_config_handler(
     };
     let payload = json!({
         "version": env!("CARGO_PKG_VERSION"),
+        "ui_version": ui_version(),
         "ws_port": state.config.http.port,
         "tcp_only": state.config.webrtc.tcp_only,
         "web_navigation": crate::remote::worker::launch()
@@ -2647,6 +2648,26 @@ mod tests {
             None,
             Some(false),
         ))
+    }
+
+    #[tokio::test]
+    async fn clients_and_ws_config_share_the_embedded_ui_version() {
+        let version = super::ui_version();
+        assert_eq!(version.len(), 16);
+        assert!(version.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(version, super::ui_version());
+
+        let state = shutdown_test_state();
+        let clients = super::clients_handler(State(state.clone())).await.0;
+        let config = super::ws_config_handler(State(state), super::HeaderMap::new()).await;
+        let body = super::to_bytes(config.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let config: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(clients["ui_version"], version);
+        assert_eq!(config["ui_version"], version);
+        assert!(clients.get("version").is_none());
+        assert_eq!(config["version"], env!("CARGO_PKG_VERSION"));
     }
 
     #[tokio::test]
