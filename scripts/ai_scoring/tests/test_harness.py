@@ -475,10 +475,10 @@ class ScriptedTests(unittest.TestCase):
 
 
 class TaskDefinitionTests(unittest.TestCase):
-    def test_thirty_two_tasks_have_references_and_scenarios(self):
+    def test_thirty_three_tasks_have_references_and_scenarios(self):
         ids = tasks.task_ids()
-        self.assertEqual(len(ids), 32)
-        self.assertEqual([sum(tasks.CATEGORIES[t] == c for t in ids) for c in ('page', 'apps', 'show')], [15, 11, 6])
+        self.assertEqual(len(ids), 33)
+        self.assertEqual([sum(tasks.CATEGORIES[t] == c for t in ids) for c in ('page', 'apps', 'show')], [16, 11, 6])
         for task in ids:
             self.assertGreater(tasks.REFERENCE_STEPS[task], 0)
             self.assertGreaterEqual(tasks.REFERENCE_SECONDS[task], 4)
@@ -647,6 +647,69 @@ class TaskDefinitionTests(unittest.TestCase):
         self.assertTrue(tasks.judge('keepone', both, opened, 'Opened the Harbor guide', original)['nothing_else'])
         extra_blank = dict(tabs=both['tabs'] + [dict(id='opened', url='chrome://newtab/', newtab=True)], same_process=True)
         self.assertFalse(tasks.judge('keepone', extra_blank, opened, 'Opened the Harbor guide', original)['nothing_else'])
+
+    def test_ownpage_starts_with_only_the_users_form(self):
+        self.assertIn('ownpage', tasks.TAB_TASKS)
+        self.assertEqual(tasks.requests('ownpage'), tasks.requests('form'))
+        env = mock.Mock(debug_port=1234, root=Path('trial'))
+        env.fixture.port = 4567
+        env.initial_command = 'chrome --remote-debugging-port=1234 --kiosk --start-fullscreen --app=http://127.0.0.1:4567/'
+        env.api.return_value = (200, dict(app=dict(id='browser')))
+        browser = run.TabBrowser(env, 'ownpage')
+        self.assertNotIn('--app=', browser.command)
+        self.assertEqual(shlex.split(browser.command)[-1], f'http://127.0.0.1:4567/?case=form&trial={browser.trial}&tab=form')
+        form = dict(id='initial', task='form', tab='form', token='signup', front=True)
+        blank = dict(id='other', newtab=True)
+        browser.snapshot = mock.Mock(side_effect=[dict(tabs=[blank]), dict(tabs=[form, blank]), dict(tabs=[form])])
+        browser.chrome_process = mock.Mock(return_value=dict(pid=42, start=9))
+        with (mock.patch('instance.cdp_connect_port') as connect, mock.patch('instance.time.sleep'),
+              mock.patch.object(Path, 'read_text', return_value='{}')):
+            self.assertEqual(browser.prepare()['tabs'], [form])
+        connect.return_value.cmd.assert_not_called()
+
+    def test_ownpage_players_submit_before_closing(self):
+        players = dict(tasks.check_variants('ownpage'))
+        endings = {'solution': [], 'wrong-replace': ['replacetab'], 'wrong-browser': ['key ctrl+w']}
+        self.assertCountEqual(players, [*endings, 'nothing', 'random'])
+        for variant, ending in endings.items():
+            with self.subTest(variant=variant):
+                batches = []
+                for turn in range(1, 8):
+                    batch = ''.join(players[variant](mock.Mock(round=turn))).strip()
+                    if batch.startswith('done '):
+                        break
+                    batches.append(batch)
+                else:
+                    self.fail('player did not finish')
+                if ending:
+                    self.assertEqual([batches.pop()], ending)
+                self.assertEqual('\n'.join(batches).splitlines(), [
+                    'key tab', 'type "林月"', 'key tab', 'type "yue@example.test"',
+                    'key tab', 'key right', 'key tab', 'key space', 'key tab', 'key enter'])
+
+    def test_ownpage_requires_the_original_form_and_its_own_submission(self):
+        tab = dict(id='initial', tab='form', token='signup', state={})
+        original = dict(tabs=[tab])
+        reg = dict(name='林月', email='yue@example.test', place='online', reminder=True)
+        form = dict(tab, state=dict(registration=reg))
+        events = [dict(type='input', control='name', value=reg['name'], token='signup'),
+                  dict(type='input', control='email', value=reg['email'], token='signup'),
+                  dict(type='change', token='signup'), dict(type='submit', token='signup'),
+                  dict(type='registration', token='signup', data=reg)]
+        def check(tabs, log=events, running=True):
+            return tasks.judge('ownpage', dict(tabs=tabs, same_process=running), log, '', original)
+        checks = check([form])
+        self.assertTrue(all(checks.values()), checks)
+        self.assertFalse(check([form], running=False)['running'])
+        blank = dict(id='other', newtab=True)
+        self.assertFalse(check([form, blank])['nothing_else'])
+        for tabs in ([], [blank], [dict(form, id='other')], [dict(form, token='reloaded')]):
+            self.assertFalse(check(tabs)['original'])
+        self.assertFalse(check([form], events + [dict(type='closed', token='signup')])['original'])
+        self.assertFalse(check([tab])['registered'])
+        self.assertFalse(check([form], events[:-1])['registered'])
+        self.assertFalse(check([form], events[::-1])['submitted'])
+        self.assertFalse(check([form], [dict(events[0], token='other'), *events[1:]])['fields'])
 
     def test_ferry_answer_requires_opening_the_harbor_guide(self):
         original = dict(tabs=[dict(id=1, tab='list', token='a'), dict(id=2, tab='user', token='b')])

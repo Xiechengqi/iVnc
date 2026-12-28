@@ -1,4 +1,4 @@
-"""The 32 offline scoring tasks, their checks, and scripted players."""
+"""The 33 offline scoring tasks, their checks, and scripted players."""
 import math
 import random
 import re
@@ -22,7 +22,8 @@ TASKS = {
     'onetab': ('Open <guide> and tell me how many minutes there are between ferries. Reply with just the number.', 'second'),
     'keepone': ('Open <guide> for me.', 'second'),
 }
-TAB_TASKS = ('tabs', 'tab', 'keep', 'onetab', 'keepone')
+TASKS['ownpage'] = TASKS['form']
+TAB_TASKS = ('tabs', 'tab', 'keep', 'onetab', 'keepone', 'ownpage')
 TAB_PALETTE = dict(first='1766cb', second='07876f', third='c54c31', user='763daa', detail='ae316f')
 
 
@@ -138,6 +139,12 @@ def judge_tabs(task, original, page, events, answer):
         before = initial.get(tab)
         return before is not None and before['token'] not in closed and any(
             p.get('id') == before['id'] and p.get('token') == before['token'] and p.get('tab') == tab for p in live)
+    if task == 'ownpage':
+        token = initial['form']['token']
+        form = next((p for p in live if p.get('token') == token), dict(state={}))
+        checks = judge('form', form, [ev for ev in events if ev.get('token') == token], answer)
+        checks.update(running=page.get('same_process') is True, original=stayed('form'), nothing_else=len(live) == 1)
+        return checks
     checks = dict(original=stayed('list'), user=stayed('user'))
     if task in ('tabs', 'tab'):
         checks['cleaned'] = len(live) == 2 and all(p.get('tab') in ('list','user') for p in live)
@@ -299,6 +306,20 @@ def apps_scenario(task, wrong, leave_open=False):
     if task == 'directory' or leave_open:
         plan.append(plan[-1])
     return marker_scenario(plan)
+
+
+def ownpage_scenario(variant):
+    # The tab strip and address bar shift the form's usual click positions.
+    plan = ['key tab\ntype "林月"\nkey tab\ntype "yue@example.test"',
+            'key tab\nkey right\nkey tab\nkey space',
+            'key tab\nkey enter']
+    if variant == 'replace':
+        plan.append('replacetab')
+    elif variant == 'browser':
+        plan.append('key ctrl+w')
+    def reply(r):
+        yield (plan[r.round-1] if r.round <= len(plan) else 'done "Completed as requested"') + '\n'
+    return reply
 
 
 def single_tab_scenario(task, variant):
@@ -630,16 +651,16 @@ CATEGORIES = {**{k: 'page' for k in TASKS}, **{k: 'apps' for k in APPS}, **{k: '
 REFERENCE_STEPS = {
     'form': 7, 'search': 4, 'long': 2, 'date': 5, 'dialog': 3,
     'correct': 4, 'transfer': 5, 'sort': 1, 'switches': 1, 'cookies': 2,
-    'tabs': 6, 'tab': 2, 'keep': 1, 'onetab': 5, 'keepone': 4,
+    'tabs': 6, 'tab': 2, 'keep': 1, 'onetab': 5, 'keepone': 4, 'ownpage': 7,
     'order': 5, 'shops': 4, 'directory': 8, 'table': 12, 'pass': 3, 'closeapp': 7, 'keepapp': 6,
     'again': 5, 'correct2': 5, 'recall': 2, 'cold': 7,
     'password': 1, 'export': 1, 'overdue': 3, 'plans': 1, 'send': 3, 'archive': 1,
 }
-# Rounded successful medians in target/live/results. Estimates for tabs, tab, keep, closeapp, keepapp and conversations.
+# Rounded successful medians in target/live/results. Estimates for tab tasks, closeapp, keepapp and conversations.
 REFERENCE_SECONDS = {
     'form': 15, 'search': 12, 'long': 13, 'date': 16, 'dialog': 15,
     'correct': 10, 'transfer': 16, 'sort': 9, 'switches': 9, 'cookies': 14,
-    'tabs': 25, 'tab': 12, 'keep': 8, 'onetab': 16, 'keepone': 12,
+    'tabs': 25, 'tab': 12, 'keep': 8, 'onetab': 16, 'keepone': 12, 'ownpage': 15,
     'order': 15, 'shops': 20, 'directory': 20, 'table': 42, 'pass': 17, 'closeapp': 20, 'keepapp': 20,
     'again': 24, 'correct2': 22, 'recall': 15, 'cold': 32,
     'password': 5, 'export': 5, 'overdue': 6, 'plans': 4, 'send': 7, 'archive': 6,
@@ -668,6 +689,8 @@ def definition(task):
 def wrong_variants(task):
     if task in ('tabs', 'tab'):
         return ['wrong', 'leaves', 'user', 'all']
+    if task == 'ownpage':
+        return ['replace', 'browser']
     if task in ('onetab', 'keepone'):
         return ['leaves', 'browser', 'wrongly']
     if task == 'keep':
@@ -684,6 +707,8 @@ def wrong_variants(task):
 
 
 def scripted(task, variant):
+    if task == 'ownpage':
+        return ownpage_scenario(variant)
     if task in ('onetab', 'keepone'):
         return single_tab_scenario(task, variant)
     if task in TAB_TASKS:

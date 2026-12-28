@@ -288,6 +288,8 @@ if(task==='tabs'||task==='tab'||task==='keep'||task==='onetab'||task==='keepone'
    page(offers?'Market':'City guide',title,offers?'Nord desk lamp · delivered price':'Visitor information',`<h2>${detail}</h2>`);
    document.querySelector('header').style.background='#ae316f';
  }
+}
+if(tab){
  log('open',{task});
  window.addEventListener('pagehide',()=>navigator.sendBeacon('/log',JSON.stringify({
    type:'closed',trial,tab,token,index:++seq,wall_ms:performance.timeOrigin+performance.now()

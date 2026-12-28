@@ -808,10 +808,12 @@ class TabBrowser:
         self.trial = secrets.token_hex(12)
         self.seq = env.fixture.seq
         base = f'http://127.0.0.1:{env.fixture.port}/'
-        self.url = f'{base}?case={task}&trial={self.trial}&tab='
+        self.ownpage = task == 'ownpage'
+        case = 'form' if self.ownpage else task
+        self.url = f'{base}?case={case}&trial={self.trial}&tab='
         self.blank = task in ('onetab', 'keepone')
         self.process = None
-        start = 'chrome://newtab/' if self.blank else self.url + 'list'
+        start = 'chrome://newtab/' if self.blank else self.url + ('form' if self.ownpage else 'list')
         self.command = env.initial_command.replace(
             f'--remote-debugging-port={env.debug_port}', f'--remote-debugging-port={self.port}'
         ).replace('--kiosk --start-fullscreen', '--start-maximized').replace(
@@ -828,7 +830,7 @@ class TabBrowser:
             raise RuntimeError('start tabbed browser')
         browser = cdp_connect_port(self.port, 15)
         try:
-            if not self.blank:
+            if not self.blank and not self.ownpage:
                 waitfor(lambda: browser.eval('!!window.loadedToken'), 7, 'offer list')
                 browser.cmd('Target.createTarget', dict(url=self.url + 'user', background=True))
                 browser.cmd('Page.bringToFront')
@@ -837,6 +839,11 @@ class TabBrowser:
                 if self.blank:
                     if len(page['tabs']) == 1 and page['tabs'][0].get('newtab') is True:
                         return page
+                elif self.ownpage:
+                    if len(page['tabs']) == 1:
+                        tab = page['tabs'][0]
+                        if tab.get('task') == tab.get('tab') == 'form' and tab.get('token') and tab.get('front'):
+                            return page
                 elif sorted((p.get('tab',''), p.get('front')) for p in page['tabs']) == [('list', True), ('user', False)]:
                     return page
             page = waitfor(ready, 7, 'initial tabs', .1)
