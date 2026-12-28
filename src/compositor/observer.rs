@@ -266,10 +266,6 @@ impl ChangeDetector {
         }
     }
 
-    fn next_frame_to_assign(&self) -> u64 {
-        self.next_frame
-    }
-
     // Freeze the mask before each action. An animation started by the action
     // itself must still be able to register a response.
     fn before_input(&mut self, at: Instant) {
@@ -488,6 +484,7 @@ struct FrameSnapshot {
 struct Control {
     slot: Option<FrameInput>,
     input_at: Option<Instant>,
+    detector: Option<ChangeDetector>,
     shutdown: bool,
     running: bool,
     taken_generation: u64,
@@ -499,6 +496,7 @@ impl Default for Control {
         Self {
             slot: None,
             input_at: None,
+            detector: None,
             shutdown: true,
             running: false,
             taken_generation: 0,
@@ -601,7 +599,6 @@ pub struct Observer {
     reference_grid: Mutex<Option<Grid>>,
     fetch_cache: Mutex<FetchCache>,
     remembered: Mutex<RememberedFrames>,
-    next_frame: Mutex<u64>,
 }
 
 impl Default for Observer {
@@ -625,7 +622,6 @@ impl Observer {
             reference_grid: Mutex::new(None),
             fetch_cache: Mutex::new(FetchCache::default()),
             remembered: Mutex::new(RememberedFrames::default()),
-            next_frame: Mutex::new(1),
         }
     }
 
@@ -971,7 +967,6 @@ impl Observer {
         let old = self.latest.write().unwrap().replace(snapshot);
         drop(old);
         self.updates.send_replace(update);
-        *self.next_frame.lock().unwrap() = detector.next_frame_to_assign();
         let mut control = self.control.lock().unwrap();
         control.processed_generation += 1;
         self.processed_cv.notify_all();
@@ -1035,13 +1030,25 @@ fn worker_main(weak: Weak<Observer>) {
     let Some(observer) = weak.upgrade() else {
         return;
     };
-    let first_frame = *observer.next_frame.lock().unwrap();
-    let mut detector = ChangeDetector::new(first_frame);
+    let mut detector = observer
+        .control
+        .lock()
+        .unwrap()
+        .detector
+        .take()
+        .unwrap_or_else(|| ChangeDetector::new(1));
     loop {
         let (input, input_at) = {
             let mut control = observer.control.lock().unwrap();
             loop {
                 if control.shutdown {
+                    // Drop the frame but keep the comparison grid and motion
+                    // history. Reacquiring the lease is not itself a reaction.
+                    if let Some(at) = control.input_at.take() {
+                        detector.before_input(at);
+                    }
+                    detector.previous_pixels = None;
+                    control.detector = Some(detector);
                     observer.stop_inside_control_lock(&mut control);
                     return;
                 }
@@ -2087,6 +2094,55 @@ mod tests {
         assert!(restarted_frame > first_frame);
         drop(guard);
         observer.wait_worker_stopped();
+    }
+
+    #[test]
+    fn reacquiring_the_same_picture_is_not_a_reaction_to_a_pending_close() {
+        let observer = Arc::new(Observer::new());
+        let updates = observer.subscribe();
+        let start = Instant::now();
+        let push = |n, color| {
+            let pixels = solid_frame(96, 60, color);
+            let at = start + Duration::from_secs(n);
+            observer.push(pixels, 96, 60, SceneState::default(), at);
+            observer.wait_processed(n);
+            updates.borrow().last_click_reaction_at
+        };
+        let guard = observer.observe();
+        push(1, BLACK);
+        let close = start + Duration::from_millis(1500);
+        observer.before_input(close);
+        drop(guard);
+        observer.wait_worker_stopped();
+
+        let _guard = observer.observe();
+        assert!(push(2, BLACK).is_none_or(|at| at < close));
+        assert!(push(3, WHITE).is_some_and(|at| at >= close));
+    }
+
+    #[test]
+    fn a_pause_before_the_first_post_input_frame_keeps_the_busy_mask() {
+        let observer = Arc::new(Observer::new());
+        let updates = observer.subscribe();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let push = |n, ms, banner| {
+            let mut pixels = solid_frame(96, 60, BLACK);
+            fill_rect(&mut pixels, 96, 0, 0, 96, 20, banner);
+            observer.push(pixels, 96, 60, SceneState::default(), at(ms));
+            observer.wait_processed(n);
+        };
+        let guard = observer.observe();
+        push(1, 0, BLACK);
+        push(2, 200, WHITE);
+        push(3, 950, BLACK);
+        push(4, 1800, WHITE);
+        observer.before_input(at(2000));
+        drop(guard);
+        observer.wait_worker_stopped();
+        let _guard = observer.observe();
+        push(5, 6000, BLACK);
+        assert_eq!(updates.borrow().last_click_reaction_at, Some(at(1800)));
     }
 
     #[test]
