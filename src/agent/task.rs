@@ -258,6 +258,15 @@ fn browser_suffix(title: &str) -> Option<&'static str> {
         .find(|suffix| title.ends_with(suffix))
 }
 
+fn blank_tab(title: &str) -> bool {
+    browser_suffix(title).is_some_and(|suffix| {
+        matches!(
+            title.trim_end_matches(suffix),
+            "New Tab" | "新标签页" | "新分頁"
+        )
+    })
+}
+
 struct TabStrip {
     suffix: &'static str,
     width: u32,
@@ -400,6 +409,12 @@ impl DoneCheck {
         self.answer.is_some()
             && matches!(self.first_windows.get(id), Some(WindowHistory(Some(first), _))
                 if title == Some(first.as_str()) && browser_suffix(first).is_some())
+    }
+
+    /// The task began on an empty tab that now shows a page.
+    fn filled_blank_tab(&self, id: &str, title: Option<&str>) -> bool {
+        matches!(self.first_windows.get(id), Some(WindowHistory(Some(first), _))
+            if blank_tab(first) && title != Some(first.as_str()))
     }
 
     /// A stopped application leaves no windows to clean up.
@@ -2403,10 +2418,18 @@ impl TaskMachine {
         self.start_round(preflight.seed, Some(success), running_apps, now, effects);
     }
 
+    // The page in what was an empty tab is not the user's: it has to be replaced.
+    fn filled_blank_tab(&self, picture: &Picture) -> bool {
+        self.done_check.filled_blank_tab(
+            self.target.app_id(),
+            picture.scene.focused_window_title.as_deref(),
+        )
+    }
+
     fn tab_cleanup(&self, seed: &RoundSeed, picture: &Picture) -> Option<TabCleanup> {
         let strip = self.tab_strips.get(self.target.app_id())?;
         if self.done_check.cleaning_up() && strip.no_extra_tabs(picture) {
-            return Some(TabCleanup::NoExtra);
+            return (!self.filled_blank_tab(picture)).then_some(TabCleanup::NoExtra);
         }
         if seed.done_check.is_none() {
             self.done_check.answer.as_ref()?;
@@ -3559,23 +3582,28 @@ impl TaskMachine {
         now: Instant,
         effects: &mut Vec<Effect>,
     ) {
-        let Some(round) = self.round.as_mut() else {
+        let Some(round) = self.round.as_ref() else {
             return;
         };
-        round.checking_apps = false;
         let text = text.filter(|answer| !answer.trim().is_empty());
         // The reply's picture already shows the result unless this batch sent input.
         let id = self.target.app_id();
-        if round.input_started == 0
+        let tabs_unchanged = round.input_started == 0
             && self.done_check.changed_windows.contains(id)
             && self
                 .tab_strips
                 .get(id)
                 .zip(round.picture.as_ref())
-                .is_some_and(|(strip, picture)| strip.no_extra_tabs(picture))
-        {
+                .is_some_and(|(strip, picture)| {
+                    strip.no_extra_tabs(picture) && !self.filled_blank_tab(picture)
+                });
+        if tabs_unchanged {
             self.done_check.changed_windows.remove(id);
         }
+        let Some(round) = self.round.as_mut() else {
+            return;
+        };
+        round.checking_apps = false;
         let cleanup = !remaining.is_empty()
             || (self.next_command > 1 && !self.done_check.changed_windows.is_empty());
         if (cleanup && self.done_check.can_check_cleanup())
@@ -7125,6 +7153,29 @@ mod tests {
             assert!(!effects
                 .iter()
                 .any(|e| matches!(e, Effect::Fetch { .. } | Effect::StartTurn { .. })));
+        }
+    }
+
+    #[test]
+    fn a_page_opened_in_the_only_empty_tab_is_replaced_before_finishing() {
+        for blank in ["New Tab - Google Chrome", "新标签页 - Google Chrome"] {
+            let mut h = browser_task("How long?", tab_picture(1, blank, 292, 1, false));
+            click_cycle(&mut h, 1, 1, 1, 1);
+            h.round_with_picture(2, tab_picture(2, GUIDE, 292, 1, false), None);
+            h.text(2, "done \"30\"\n");
+            assert_eq!(h.machine.state, TaskState::Running);
+            let effects = h.round_with_picture(3, tab_picture(3, GUIDE, 292, 1, false), None);
+            assert_eq!(request_images(&effects).len(), 1);
+            let text = request_text(&effects);
+            assert!(text.contains("use replacetab instead") && !text.contains(NO_EXTRA_TABS));
+            assert_eq!(act_commands(&h.text(3, "replacetab\n")), [2]);
+            h.result(2, ActionResult::Ok);
+            h.tick(400);
+            // The model gets no further turn in which it could open the page again.
+            let effects = h.round_with_picture(4, tab_picture(4, blank, 292, 1, false), None);
+            assert!(!has_start_turn(&effects, 4));
+            assert_eq!(h.machine.state, TaskState::Done);
+            assert_eq!(h.machine.summary.as_deref(), Some("30"));
         }
     }
 
