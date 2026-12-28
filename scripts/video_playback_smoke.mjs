@@ -127,11 +127,6 @@ try {
     const s = await playing(high, 1920, 1080);
     assert.equal(s.codec, 'H264'); assert.match(s.params, /profile-level-id=42[ce]034/i);
     assert(s.statusHidden && !s.button);
-    const litPixels = await high.evaluate(`(() => {const c=document.createElement('canvas');c.width=160;c.height=90;
-        const x=c.getContext('2d');x.drawImage(document.getElementById('stream'),0,0,160,90);
-        const p=x.getImageData(0,0,160,90).data;let lit=0;
-        for(let i=0;i<p.length;i+=4)if(p[i]+p[i+1]+p[i+2]>150)lit++;return lit;})()`);
-    assert(litPixels > 1000, 'decoded video must contain the application image, rather than all-black pixels');
     const answer = await high.evaluate('window.__ivncWebRTC.peerConnection.remoteDescription.sdp');
     assert(answer.includes(`a=rtpmap:${s.pt} H264/90000`));
     pass('default autoplay displays real H.264 frames; payload and constrained-baseline receive level match SDP');
@@ -175,6 +170,21 @@ try {
     await waitFor('explicit codec rejection', async () => (await unsupported.evaluate('window.__ivncWebRTC?.playback.state()')) === 'unsupported');
     assert.match(await unsupported.evaluate('document.getElementById("status-display").textContent'), /视频格式|video format/);
     pass('an incompatible offer shows a format error instead of a successful black connection');
+
+    await waitFor('Chrome worker tab', () => high.evaluate(`!!document.querySelector('[data-app-id="builtin-chrome"]')`));
+    await click(high, '[data-app-id="builtin-chrome"]');
+    await waitFor('worker video and picture delivery report', () => high.evaluate(`(() => {
+        const app = document.querySelector('.app-stream.active iframe')?.contentWindow;
+        const report = app?.__ivncWebRTC?.networkReport;
+        return app?.__ivncWebRTC?.playback.state() === 'playing' && report?.kbps > 0 &&
+            Number.isFinite(report?.delay_ms) && /Picture delay|画面延迟/.test(document.querySelector('#network-quality')?.title);
+    })()`));
+    const litPixels = await high.evaluate(`(() => {const c=document.createElement('canvas');c.width=160;c.height=90;
+        const x=c.getContext('2d');x.drawImage(document.querySelector('.app-stream.active iframe').contentDocument.getElementById('stream'),0,0,160,90);
+        const p=x.getImageData(0,0,160,90).data;let lit=0;
+        for(let i=0;i<p.length;i+=4)if(p[i]+p[i+1]+p[i+2]>150)lit++;return lit;})()`);
+    assert(litPixels > 1000, 'decoded video must contain the application image, rather than all-black pixels');
+    pass('worker video is visible and the toolbar reports end-to-end picture delay');
 
     const app = (await api('/api/apps', 'POST', { name: 'Video shared GTK', app_type: 'desktop', exec_command: 'gtk3-demo' })).app;
     await api(`/api/apps/${app.id}/sharing`, 'PUT', { enabled: true, password: 'isolated-video-smoke' });

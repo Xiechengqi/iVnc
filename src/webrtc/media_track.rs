@@ -5,6 +5,110 @@
 
 #![allow(dead_code)]
 
+use crate::config::VideoCodec;
+use std::sync::Arc;
+use tokio::sync::mpsc;
+
+pub type VideoFrame = Arc<[Vec<u8>]>;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Feedback {
+    pub blocked: bool,
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug)]
+pub struct VideoSender {
+    tx: mpsc::Sender<VideoFrame>,
+    pub feedback: Feedback,
+    waiting: bool,
+}
+
+impl VideoSender {
+    pub fn new(tx: mpsc::Sender<VideoFrame>) -> Self {
+        Self {
+            tx,
+            feedback: Feedback::default(),
+            waiting: false,
+        }
+    }
+
+    pub fn blocked(&self) -> bool {
+        self.feedback.blocked || self.tx.capacity() == 0
+    }
+
+    pub fn send(&mut self, frame: &VideoFrame, keyframe: bool, others_ready: bool) {
+        if self.waiting && !keyframe {
+            return;
+        }
+        // When the entire encoder is gated, keep the last frame already in
+        // the pipeline. Skipping before encode preserves the reference chain.
+        self.waiting = (others_ready && self.blocked()) || self.tx.try_send(frame.clone()).is_err();
+    }
+}
+
+pub struct VideoPlan {
+    pub kbps: u32,
+    pub blocked: bool,
+    pub recover: bool,
+}
+
+pub fn video_plan<'a>(
+    visible: impl Iterator<Item = (&'a VideoSender, bool, bool)>,
+    target: u32,
+) -> VideoPlan {
+    let mut best = None;
+    let mut any_ready = false;
+    let mut recover = false;
+    for (viewer, preview, recent_input) in visible {
+        let priority = (
+            preview,
+            !recent_input,
+            viewer.feedback.limit.unwrap_or(target).min(target),
+        );
+        best = Some(best.map_or(priority, |current| priority.min(current)));
+        if !viewer.blocked() {
+            any_ready = true;
+            recover |= viewer.waiting;
+        }
+    }
+    VideoPlan {
+        kbps: best.map_or(target, |(_, _, kbps)| kbps),
+        blocked: best.is_some() && !any_ready,
+        recover,
+    }
+}
+
+pub fn is_keyframe(codec: VideoCodec, packets: &[Vec<u8>]) -> bool {
+    let mut payloads = packets.iter().filter_map(|pkt| rtp_util::get_payload(pkt));
+    if codec == VideoCodec::H264 {
+        // rtph264pay uses aggregate-mode=none. An IDR may be fragmented.
+        return payloads
+            .any(|p| p[0] & 31 == 5 || (p[0] & 31 == 28 && p.get(1).is_some_and(|b| b & 31 == 5)));
+    }
+    let Some(p) = payloads.next() else {
+        return false;
+    };
+    match codec {
+        VideoCodec::VP8 => {
+            // Skip the optional VP8 payload descriptor extensions.
+            let mut offset = 1;
+            if p[0] & 0x80 != 0 {
+                let Some(ext) = p.get(1) else { return false };
+                offset += 1;
+                if ext & 0x80 != 0 {
+                    offset += 1 + usize::from(p.get(2).is_some_and(|id| id & 0x80 != 0));
+                }
+                offset += usize::from(ext & 0x40 != 0) + usize::from(ext & 0x30 != 0);
+            }
+            p[0] & 0x1f == 0x10 && p.get(offset).is_some_and(|b| b & 1 == 0)
+        }
+        VideoCodec::VP9 => p[0] & 0x48 == 0x08, // B without P
+        VideoCodec::AV1 => p[0] & 0x08 != 0,    // new coded video sequence
+        VideoCodec::H264 => unreachable!(),
+    }
+}
+
 /// GStreamer chooses a new SSRC and timestamp origin on pipeline rebuilds,
 /// whereas str0m keeps the negotiated outbound SSRC. Preserve that outbound
 /// timeline across resolution/FPS changes (and cached keyframe replay).
@@ -122,6 +226,68 @@ pub mod rtp_util {
 #[cfg(test)]
 mod tests {
     use super::rtp_util::*;
+    use super::*;
+
+    #[test]
+    fn only_slow_viewer_drops_and_waits_for_a_complete_keyframe() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut slow = VideoSender::new(tx);
+        slow.feedback = Feedback {
+            blocked: true,
+            limit: Some(1500),
+        };
+        let (tx, _rx) = mpsc::channel(1);
+        let fast = VideoSender::new(tx);
+        let frame: VideoFrame = vec![vec![1], vec![2]].into();
+        let plan = |slow: &VideoSender, input, preview| {
+            video_plan(
+                [(slow, preview, false), (&fast, false, input)].into_iter(),
+                8000,
+            )
+        };
+        assert_eq!(plan(&slow, true, false).kbps, 8000);
+        assert_eq!(plan(&slow, false, true).kbps, 8000);
+        assert_eq!(plan(&slow, false, false).kbps, 1500);
+        assert!(!plan(&slow, false, false).blocked);
+        slow.send(&frame, false, true);
+        slow.feedback.blocked = false;
+        slow.send(&frame, false, true);
+        assert!(rx.try_recv().is_err());
+        assert!(plan(&slow, true, false).recover);
+        slow.send(&frame, true, true);
+        assert_eq!(rx.try_recv().unwrap(), frame);
+        assert!(!plan(&slow, true, false).recover);
+    }
+
+    #[test]
+    fn gating_before_encode_preserves_the_last_in_progress_frame() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut viewer = VideoSender::new(tx);
+        let frame: VideoFrame = vec![vec![1], vec![2]].into();
+        viewer.feedback.blocked = true;
+        let plan = |v: &VideoSender| video_plan([(v, false, true)].into_iter(), 8000);
+        assert!(plan(&viewer).blocked);
+        viewer.send(&frame, false, false);
+        viewer.feedback.blocked = false;
+        assert!(plan(&viewer).blocked);
+        assert_eq!(rx.try_recv().unwrap(), frame);
+        assert!(!plan(&viewer).blocked);
+        assert!(!plan(&viewer).recover);
+    }
+
+    #[test]
+    fn frame_boundaries_recognize_each_payload_format() {
+        let key =
+            |codec, payload: &[u8]| is_keyframe(codec, &[[vec![0; 12], payload.to_vec()].concat()]);
+        assert!(key(VideoCodec::H264, &[0x7c, 0x85]));
+        assert!(!key(VideoCodec::H264, &[0x61]));
+        assert!(key(VideoCodec::VP8, &[0x90, 0x80, 0x80, 1, 0]));
+        assert!(!key(VideoCodec::VP8, &[0x10, 1]));
+        assert!(key(VideoCodec::VP9, &[0x08]));
+        assert!(!key(VideoCodec::VP9, &[0x48]));
+        assert!(key(VideoCodec::AV1, &[0x08]));
+        assert!(!key(VideoCodec::AV1, &[0x10]));
+    }
 
     #[test]
     fn video_timeline_survives_rebuild_replay_and_timestamp_wrap() {

@@ -31,12 +31,14 @@ impl AudioConfig {
 #[allow(dead_code)]
 pub struct AudioPacket {
     pub data: Vec<u8>,
+    pub captured: std::time::Instant,
+    pub timestamp: u32,
 }
 
 #[cfg(all(not(feature = "audio"), not(feature = "pulseaudio")))]
 pub fn run_audio_capture(
     config: AudioConfig,
-    _sender: mpsc::UnboundedSender<AudioPacket>,
+    _sender: mpsc::Sender<AudioPacket>,
     running: Arc<AtomicBool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let _ = (config.sample_rate, config.channels, config.bitrate);
@@ -49,7 +51,7 @@ pub fn run_audio_capture(
 #[cfg(all(feature = "audio", not(feature = "pulseaudio")))]
 pub fn run_audio_capture(
     config: AudioConfig,
-    sender: mpsc::UnboundedSender<AudioPacket>,
+    sender: mpsc::Sender<AudioPacket>,
     running: Arc<AtomicBool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -96,6 +98,7 @@ pub fn run_audio_capture(
     let samples_per_frame = frame_size * channel_count as usize;
     let buffer = Arc::new(std::sync::Mutex::new(VecDeque::<i16>::new()));
 
+    let mut timestamp = 0;
     let stream = match supported_config.sample_format() {
         cpal::SampleFormat::F32 => {
             let buffer_clone = buffer.clone();
@@ -114,7 +117,13 @@ pub fn run_audio_capture(
                         buf.push_back(s);
                     }
                     let mut enc = encoder_clone.lock().unwrap();
-                    encode_ready_frames(&mut enc, &mut buf, samples_per_frame, &sender_clone);
+                    encode_ready_frames(
+                        &mut enc,
+                        &mut buf,
+                        samples_per_frame,
+                        &sender_clone,
+                        &mut timestamp,
+                    );
                 },
                 |err| eprintln!("Audio stream error: {:?}", err),
                 None,
@@ -136,7 +145,13 @@ pub fn run_audio_capture(
                         buf.push_back(*sample);
                     }
                     let mut enc = encoder_clone.lock().unwrap();
-                    encode_ready_frames(&mut enc, &mut buf, samples_per_frame, &sender_clone);
+                    encode_ready_frames(
+                        &mut enc,
+                        &mut buf,
+                        samples_per_frame,
+                        &sender_clone,
+                        &mut timestamp,
+                    );
                 },
                 |err| eprintln!("Audio stream error: {:?}", err),
                 None,
@@ -159,7 +174,13 @@ pub fn run_audio_capture(
                         buf.push_back(s);
                     }
                     let mut enc = encoder_clone.lock().unwrap();
-                    encode_ready_frames(&mut enc, &mut buf, samples_per_frame, &sender_clone);
+                    encode_ready_frames(
+                        &mut enc,
+                        &mut buf,
+                        samples_per_frame,
+                        &sender_clone,
+                        &mut timestamp,
+                    );
                 },
                 |err| eprintln!("Audio stream error: {:?}", err),
                 None,
@@ -231,7 +252,7 @@ fn detect_pulse_monitor_source() -> Option<String> {
 #[cfg(feature = "pulseaudio")]
 pub fn run_audio_capture(
     config: AudioConfig,
-    sender: mpsc::UnboundedSender<AudioPacket>,
+    sender: mpsc::Sender<AudioPacket>,
     running: Arc<AtomicBool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use libpulse_binding::sample::{Format, Spec};
@@ -258,6 +279,7 @@ pub fn run_audio_capture(
     let frame_size = (config.sample_rate / 50) as usize; // 20ms
     let samples_per_frame = frame_size * config.channels as usize;
     let mut buffer = VecDeque::<i16>::new();
+    let mut timestamp = 0;
     let mut read_buf = vec![0u8; samples_per_frame * 2];
 
     // Outer loop: reconnect to PulseAudio on errors (timeout, disconnect, etc.)
@@ -301,7 +323,13 @@ pub fn run_audio_capture(
                     for chunk in read_buf.chunks_exact(2) {
                         buffer.push_back(i16::from_le_bytes([chunk[0], chunk[1]]));
                     }
-                    encode_ready_frames(&mut encoder, &mut buffer, samples_per_frame, &sender);
+                    encode_ready_frames(
+                        &mut encoder,
+                        &mut buffer,
+                        samples_per_frame,
+                        &sender,
+                        &mut timestamp,
+                    );
                 }
                 Err(e) => {
                     log::warn!("PulseAudio read error (reconnecting): {}", e);
@@ -320,14 +348,37 @@ fn encode_ready_frames(
     encoder: &mut opus::Encoder,
     buffer: &mut std::collections::VecDeque<i16>,
     samples_per_frame: usize,
-    sender: &mpsc::UnboundedSender<AudioPacket>,
+    sender: &mpsc::Sender<AudioPacket>,
+    timestamp: &mut u32,
 ) {
     while buffer.len() >= samples_per_frame {
         let frame: Vec<i16> = buffer.drain(..samples_per_frame).collect();
         let mut out = vec![0u8; 4000];
         if let Ok(len) = encoder.encode(&frame, &mut out) {
             out.truncate(len);
-            let _ = sender.send(AudioPacket { data: out });
+            let _ = sender.try_send(AudioPacket {
+                data: out,
+                captured: std::time::Instant::now(),
+                timestamp: *timestamp,
+            });
         }
+        // Opus uses the 48 kHz RTP clock even when a 20 ms packet is dropped.
+        *timestamp = timestamp.wrapping_add(960);
     }
+}
+
+#[cfg(all(test, any(feature = "audio", feature = "pulseaudio")))]
+#[test]
+fn dropped_audio_advances_the_rtp_clock() {
+    let mut encoder =
+        opus::Encoder::new(48000, opus::Channels::Mono, opus::Application::Audio).unwrap();
+    let (tx, mut rx) = mpsc::channel(1);
+    let mut timestamp = 0;
+    let mut capture = |frames: usize| {
+        let mut samples = vec![0; frames * 960].into();
+        encode_ready_frames(&mut encoder, &mut samples, 960, &tx, &mut timestamp);
+        rx.try_recv().unwrap().timestamp
+    };
+    assert_eq!(capture(2), 0);
+    assert_eq!(capture(1), 1920);
 }

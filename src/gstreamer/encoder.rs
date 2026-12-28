@@ -251,6 +251,7 @@ impl EncoderSelection {
                 // Respect the negotiated level's bitrate limit as well as its
                 // dimensions/FPS; unconstrained CQP can exceed that envelope.
                 .property_from_str("pass", "cbr")
+                .property("vbv-buf-capacity", 250u32)
                 .property("bitrate", bitrate_kbps)
                 .property("key-int-max", keyframe_interval)
                 .property("threads", 4u32)

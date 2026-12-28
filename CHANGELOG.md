@@ -35,10 +35,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `GET /api/apps` reports `starting`, desktop `sharing {enabled, restart_required}` and remote `started` / `remote_state` (including `starting` while B's runtime starts) / `remote_detail`
 
 ### Changed
+- Slow links now use end-to-end picture delivery feedback to skip frames and adapt video bitrate without changing saved settings. Input stays responsive during blocked writes, and the network badge reports picture delay and reduced quality.
 - WebRTC migrated from webrtc-rs to str0m Sans-I/O library
   - ICE-lite mode with TCP passive candidates
   - RTP mode with NullPacer (no BWE)
-  - Per-packet interleaved `write_rtp()` + `drain_outputs_fast()` for timely delivery
+  - Bounded per-session output with nonblocking, chunked TCP writes
   - RFC 4571 TCP framing for all WebRTC traffic
 - HTTP/WebSocket signaling/ICE-TCP share single port (default 8008)
   - First-byte classification to distinguish HTTP from ICE-TCP

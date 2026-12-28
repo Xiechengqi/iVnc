@@ -202,17 +202,15 @@ impl PasteReceiver {
         self
     }
 
-    pub fn handle(&mut self, message: &str) -> bool {
-        let Some(payload) = message.strip_prefix("paste,") else {
-            return false;
-        };
+    /// True only when a new paste starts. Capability checks also use this channel.
+    pub fn handle_payload(&mut self, payload: &str) -> bool {
         // Bound JSON allocation too, before decoding the chunk.
         if payload.len() > CHUNK_BYTES * 2 {
-            return true;
+            return false;
         }
         let Ok(request) = serde_json::from_str::<Request>(payload) else {
             respond(&self.reply, 0, "invalid_request", None);
-            return true;
+            return false;
         };
         self.queued.retain(|_, valid| valid.strong_count() > 0);
         if self
@@ -237,12 +235,12 @@ impl PasteReceiver {
             } => {
                 if id == 0 || id <= self.highest_id {
                     respond(&self.reply, id, "duplicate", None);
-                    return true;
+                    return false;
                 }
                 self.highest_id = id; // Never replay an ID, including failed transfers.
                 if !valid_formats(&formats, size, self.binary_enabled) {
                     respond(&self.reply, id, "invalid_formats", None);
-                    return true;
+                    return false;
                 }
                 if !self.enabled || size > MAX_CLIPBOARD_BYTES || self.queued.len() >= 32 {
                     respond(
@@ -251,7 +249,7 @@ impl PasteReceiver {
                         if !self.enabled { "disabled" } else { "limit" },
                         None,
                     );
-                    return true;
+                    return false;
                 }
                 self.abort("superseded");
                 self.transfer = Some(Transfer {
@@ -281,7 +279,9 @@ impl PasteReceiver {
                     .is_err()
                 {
                     self.abort("unavailable");
+                    return false;
                 }
+                return true;
             }
             Request::Chunk { id, data } => {
                 if let Some(t) = self.transfer.as_mut().filter(|t| t.command.id == id) {
@@ -332,7 +332,7 @@ impl PasteReceiver {
                 }
             }
         }
-        true
+        false
     }
 
     fn abort(&mut self, status: &str) {
@@ -461,7 +461,7 @@ mod tests {
         None
     }
     fn send(r: &mut PasteReceiver, value: serde_json::Value) {
-        assert!(r.handle(&format!("paste,{value}")));
+        r.handle_payload(&value.to_string());
     }
     fn start(r: &mut PasteReceiver, id: u64, size: usize) {
         send(
@@ -476,6 +476,15 @@ mod tests {
             json!({"type":"chunk","id":id,"data":STANDARD.encode(text)}),
         );
         send(r, json!({"type":"commit","id":id}));
+    }
+
+    #[test]
+    fn capability_check_does_not_count_as_input() {
+        let (mut r, _rx, _replies) = receiver(true);
+        assert!(!r.handle_payload(r#"{"type":"hello"}"#));
+        let start = r#"{"type":"start","id":1,"size":1,"shortcut":"ctrl-v"}"#;
+        assert!(r.handle_payload(start));
+        assert!(!r.handle_payload(start));
     }
 
     #[test]

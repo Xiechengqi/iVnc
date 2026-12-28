@@ -8,6 +8,7 @@
 
 pub mod data_channel;
 pub mod media_track;
+pub mod pacing;
 pub mod rtc_session;
 pub mod session;
 pub mod signaling;

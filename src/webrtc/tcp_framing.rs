@@ -2,21 +2,51 @@
 //!
 //! Each packet is prefixed with a 2-byte big-endian length header.
 
-/// Encode a packet with RFC 4571 framing (2-byte length prefix).
-///
-/// Panics if `data` exceeds 65535 bytes (u16 max). WebRTC packets
-/// are well under this limit in practice (MTU ~1200-1400 bytes).
-pub fn frame_packet(data: &[u8]) -> Vec<u8> {
-    assert!(
-        data.len() <= u16::MAX as usize,
-        "RFC 4571 frame too large: {} bytes",
-        data.len()
-    );
-    let len = data.len() as u16;
-    let mut framed = Vec::with_capacity(2 + data.len());
-    framed.extend_from_slice(&len.to_be_bytes());
-    framed.extend_from_slice(data);
-    framed
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+const WRITE_CHUNK: usize = 8 * 1024;
+const MAX_BUFFER: usize = 512 * 1024;
+
+#[derive(Default)]
+pub(super) struct OutputBuffer {
+    pending: VecDeque<u8>,
+    last_progress: Option<Instant>,
+    pub bytes: u64,
+}
+
+impl OutputBuffer {
+    pub fn push(&mut self, packet: &[u8]) -> Result<(), super::WebRTCError> {
+        if self.pending.len() + 2 + packet.len() > MAX_BUFFER || packet.len() > MAX_RFC4571_FRAME {
+            return Err(super::WebRTCError::ConnectionFailed(
+                "TCP output buffer full".into(),
+            ));
+        }
+        self.last_progress.get_or_insert_with(Instant::now);
+        self.bytes += 2 + packet.len() as u64;
+        self.pending.extend((packet.len() as u16).to_be_bytes());
+        self.pending.extend(packet);
+        Ok(())
+    }
+
+    pub fn len(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub fn chunk(&self) -> &[u8] {
+        let data = self.pending.as_slices().0;
+        &data[..data.len().min(WRITE_CHUNK)]
+    }
+
+    pub fn written(&mut self, len: usize) {
+        self.pending.drain(..len);
+        self.last_progress = (!self.pending.is_empty()).then(Instant::now);
+    }
+
+    pub fn stalled(&self, now: Instant) -> bool {
+        self.last_progress
+            .is_some_and(|t| now - t >= Duration::from_secs(10))
+    }
 }
 
 /// Maximum allowed RFC 4571 frame size (bytes).
@@ -79,6 +109,31 @@ impl TcpFrameDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn frame_packet(packet: &[u8]) -> Vec<u8> {
+        let mut out = OutputBuffer::default();
+        out.push(packet).unwrap();
+        out.pending.into()
+    }
+
+    #[test]
+    fn partial_writes_are_bounded_and_only_pending_bytes_time_out() {
+        let mut out = OutputBuffer::default();
+        let packet = vec![3; 1200];
+        while out.push(&packet).is_ok() {}
+        assert!(out.len() <= MAX_BUFFER);
+        assert_eq!(out.chunk().len(), WRITE_CHUNK);
+        let total = out.bytes;
+        assert!(out.stalled(Instant::now() + Duration::from_secs(10)));
+        out.written(1);
+        assert!(!out.stalled(Instant::now()));
+        assert_eq!(out.chunk()[0], 1200u16 as u8);
+        while out.len() > 0 {
+            out.written(out.chunk().len());
+        }
+        assert!(!out.stalled(Instant::now() + Duration::from_secs(60)));
+        assert_eq!(out.bytes, total);
+    }
 
     #[test]
     fn test_frame_roundtrip() {

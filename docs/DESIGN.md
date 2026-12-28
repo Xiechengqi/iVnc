@@ -95,14 +95,14 @@ Smithay Compositor (headless framebuffer)
        │
        ▼ try_pull_sample() → RTP 包
 ┌─────────────┐
-│ Main Loop   │ 设置 marker bit，缓存 keyframe
+│ Main Loop   │ 设置 marker bit，识别关键帧
 │ RTP 广播    │
 └──────┬──────┘
        │
-       ▼ broadcast_rtp() → tokio broadcast channel
+       ▼ broadcast_rtp() → 每个会话独立的有界 mpsc
 ┌─────────────┐
 │ RtcSession  │ write_video_rtp() → str0m write_rtp()
-│ Drive Loop  │ → SRTP 加密 → RFC 4571 TCP 帧 → TCP write
+│ Drive Loop  │ → SRTP 加密 → RFC 4571 帧 → 有界缓冲 → TCP write
 └──────┬──────┘
        │
        ▼
@@ -214,11 +214,12 @@ Wayland client copies → new_selection() → clipboard_pending_mime (延迟)
 │  │                                                         │   │
 │  │  tokio::select! {                                       │   │
 │  │    TCP read → RFC 4571 decode → str0m handle_input      │   │
+│  │    TCP writable → write up to 8 KiB                     │   │
 │  │    RTP broadcast → write_video_rtp → drain_outputs      │   │
 │  │    Audio broadcast → write_audio_rtp → drain_outputs    │   │
 │  │    Text broadcast → DataChannel write                   │   │
 │  │    Timeout → str0m handle_input(Timeout)                │   │
-│  │    Ping interval → keepalive                            │   │
+│  │    Ping / network report / shutdown / auth cancellation │   │
 │  │  }                                                      │   │
 │  └─────────────────────────────────────────────────────────┘   │
 │                                                                 │
@@ -227,7 +228,7 @@ Wayland client copies → new_selection() → clipboard_pending_mime (延迟)
 ┌─────────────────────────────────────────────────────────────────┐
 │                   Audio Capture Thread                           │
 │                                                                 │
-│  PulseAudio → Opus 编码 → audio_sender broadcast               │
+│  PulseAudio → Opus 编码 → 有界 mpsc → 会话分发               │
 │                                                                 │
 └─────────────────────────────────────────────────────────────────┘
 ```
@@ -236,9 +237,9 @@ Wayland client copies → new_selection() → clipboard_pending_mime (延迟)
 
 | 通道 | 类型 | 方向 | 用途 |
 |------|------|------|------|
-| `rtp_sender` | tokio broadcast | Main → RtcSession | 视频 RTP 包广播 |
-| `audio_sender` | tokio broadcast | Audio Thread → RtcSession | 音频 Opus 包广播 |
-| `text_sender` | tokio broadcast | Main → RtcSession | 光标/剪贴板/统计/任务栏消息 |
+| `rtp_rx` | mpsc，每会话 2 帧 | Main → RtcSession | 共享整帧 RTP 包 |
+| `audio_rx` | mpsc，每会话 10 包 | Audio Thread → RtcSession | 带采集时间和 RTP 时间戳的 Opus 包 |
+| `text_rx` | mpsc，按批次和字节限量 | Main → RtcSession | 光标/剪贴板/统计/任务栏消息 |
 | `input_tx` | mpsc unbounded | RtcSession → Main | 输入事件（键盘/鼠标/窗口操作） |
 | `input_rx` 内剪贴板命令 | mpsc | RtcSession → Main | selection 更新与粘贴事务，与输入保持顺序 |
 
@@ -285,7 +286,8 @@ iVnc/
 │   │   ├── rtc_session.rs     # RtcSession + drive_session 事件循环
 │   │   ├── session.rs         # 会话管理、ICE-TCP 连接匹配
 │   │   ├── tcp_framing.rs     # RFC 4571 TCP 帧编解码
-│   │   ├── media_track.rs     # RTP 工具函数
+│   │   ├── media_track.rs     # 整帧分发、关键帧识别和 RTP 时钟
+│   │   ├── pacing.rs          # 端到端送达计量和码率控制
 │   │   ├── data_channel.rs    # DataChannel 输入解析
 │   │   └── signaling.rs       # WebRTC 信令协议
 │   │
@@ -366,9 +368,9 @@ appsrc (RGBA) → videoconvert → capsfilter → encoder → rtph264pay → app
 - DataChannel 用于输入事件和控制消息
 
 `drive_session()`：
-- 每个 WebRTC 连接一个 tokio task
-- `tokio::select!` 多路复用 TCP I/O、RTP/Audio/Text 广播、超时
-- 每个 RTP 包写入后立即 `handle_timeout()` + `drain_outputs_fast()` 确保及时发送
+- 每个连接一个 Tokio 任务。`tokio::select!` 同时处理读写、音视频、控制消息、超时、撤权和关闭。每次向 str0m 提交输入后都将输出取到 `Timeout`，包括一次 TCP 读取中的每一条 DTLS 记录。写入 RTP 后通过 `Input::Timeout` 驱动 NullPacer。
+- `drain_outputs` 只把 RFC 4571 帧放进本连接的发送缓冲。TCP 可写时每次最多写 8 KiB，Linux 上设置 32 KiB 的 `TCP_NOTSENT_LOWAT`。有数据待写且连续 10 秒无写入进展时关闭连接。发送缓冲的硬上限为 512 KiB。
+- 待写数据达到 12 KiB 就暂停送入视频，已开始的帧分小批继续。每批之间可处理输入、控制通道和音频。超过 200 ms 的音频直接跳过，Opus 的 48 kHz 时间戳在采集端每 20 ms 推进 960，丢包也照常推进。
 
 `SessionManager`：
 - 管理 ICE-TCP 连接匹配（通过 ufrag 关联信令和 TCP 连接）
@@ -380,8 +382,8 @@ Axum HTTP 服务器，同端口复用 HTTP/WebSocket/ICE-TCP。
 
 `SharedState`：
 - 跨线程共享状态（Arc 包装）
-- broadcast channel 用于 RTP/Audio/Text 广播
-- 统计信息、显示尺寸、keyframe 缓存
+- 每连接独立的音视频和文本队列
+- 统计信息、显示尺寸、会话反馈和当前编码码率
 - `datachannel_open_count` 用于触发任务栏重发
 
 同端口复用原理：
@@ -431,14 +433,14 @@ Wayland offer 保存独立内容快照，管道写入在有限并发的异步执
 6. 视图断开时按指数退避重连，令牌过期或运行代次变化时重新申请；页面关闭时只关闭自己申请的视图
 7. 应用标签被选中期间，桌面页面在 `_client_activity` 中报告主桌面不可见，主合成器可以空闲；主桌面的输入和声音不受影响
 
-### 4.3 RTP 广播与 Keyframe 缓存
+### 4.3 画面送达、编码调度与 RTP 分发
 
-1. GStreamer appsink 产出 RTP 包
-2. 主循环 `pull_and_broadcast_rtp()` 拉取所有可用包
-3. 按 RTP timestamp 分组为帧，最后一个包设置 marker bit
-4. 检测 H.264 keyframe NAL（IDR/SPS/PPS），缓存完整 keyframe
-5. 通过 `broadcast_rtp()` 发送到 tokio broadcast channel
-6. 新连接建立后可立即发送缓存的 keyframe，加速首帧显示
+应用运行环境与浏览器之间可能有多级 TCP 中继。服务端在帧末包入队后发送[画面探测](PROTOCOL.md#57-画面送达探测与网络状态)，保存单调时间、累计封包字节数和视频字节数。回执覆盖的字节从在途量中扣除。连续 2 秒没有回执进展时取消端到端限制，等待新的有效回执。旧客户端只受本地缓冲限制。
+
+- **跳帧。** 在途预算按近期送达速率和过去 8 秒的最小 RTT 计算，另加 120 ms 起、随 RTT 抖动放宽的容差。为避免长期积压抬高最小 RTT，基础在途量以实测 Chrome ICE-TCP 接收窗口（约 64 KiB）为上限。远距离连接即使带宽充足，也可能因接收窗口受限而降速。首次测量期间限制初始在途量，避免首个大关键帧把预算撑大。所有可见接收者都拥塞时，合成器保留 `needs_redraw`，按原节奏发送 Wayland 帧回调，跳过本次渲染和编码。一旦有接收者空闲，就渲染最新画面。
+- **调速。** 对同一段字节分别按发送时间和回执时间计算速率。仅当队列持续增长且送达明显慢于发送时，按近期送达速率的约 85% 下调，排除单次 RTT 跳变的影响。队列消退且视频实际用到当前码率时逐步回升。下限为 `video_bitrate_min`，上限取用户目标、`video_bitrate_max` 和协商级别限制的最小值，上限优先。自适应不修改用户设置。H.264 的 caps 取目标值，支持运行中改码率的编码器直接更新，x264 的 VBV 为 250 ms。仅因自适应而重建管线时至少间隔 3 秒。
+- **共享编码器。** 优先取最近 30 秒有输入的可见普通视图中最低的建议码率。无人操作时取所有可见普通视图中的最低值，只有预览可见时才参考预览。隐藏视图不参与。各连接的在途预算独立。
+- **分发与恢复。** 主循环从 appsink 取出 RTP 包，按时间戳与 marker 组成整帧，按编码格式识别关键帧。新连接请求关键帧。其他接收者继续播放时，拥塞连接从帧边界开始丢弃，恢复后等到关键帧再发。此类补帧请求在整个进程内至少间隔 2 秒。编码前跳过的画面不会破坏参考链。
 
 ### 4.4 同端口复用
 

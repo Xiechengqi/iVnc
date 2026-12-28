@@ -5,8 +5,9 @@
 //! text forwarding through a single event loop.
 
 use super::data_channel::InputDataChannel;
-use super::media_track::{rtp_util, VideoRtpClock};
-use super::tcp_framing::{frame_packet, TcpFrameDecoder};
+use super::media_track::{rtp_util, Feedback, VideoFrame, VideoRtpClock, VideoSender};
+use super::pacing::Pacer;
+use super::tcp_framing::{OutputBuffer, TcpFrameDecoder};
 use super::video_format::{constrained_baseline, offered_h264_level, rtc_codec};
 use super::WebRTCError;
 use crate::clipboard::ClipboardReceiver;
@@ -57,6 +58,9 @@ pub struct RtcSession {
     pub connected: bool,
     /// RTP sequence counter for video (str0m RTP mode needs us to supply seq)
     video_seq: u64,
+    video_bytes: u64,
+    pub(super) output: OutputBuffer,
+    pacer: Option<Pacer>,
     video_clock: VideoRtpClock,
     /// RTP sequence counter for audio
     audio_seq: u64,
@@ -102,6 +106,9 @@ impl RtcSession {
             video_limit_owner: None,
             connected: false,
             video_seq: 0,
+            video_bytes: 0,
+            output: OutputBuffer::default(),
+            pacer: None,
             video_clock: VideoRtpClock::default(),
             audio_seq: 0,
             uplink: crate::uplink::UplinkSession::default(),
@@ -268,6 +275,7 @@ impl RtcSession {
             .map(source, source_timestamp, Instant::now());
         let seq = SeqNo::from(self.video_seq);
         self.video_seq += 1;
+        self.video_bytes += rtp_data.len() as u64;
 
         if let Some(stream_tx) = self.rtc.direct_api().stream_tx_by_mid(mid, None) {
             let result = stream_tx.write_rtp(
@@ -530,6 +538,44 @@ mod video_tests {
     }
 
     #[test]
+    fn active_viewer_has_priority_until_input_expires() {
+        use crate::config::{ui::UiConfig, Config};
+        let config = Config::default();
+        let state = SharedState::new(
+            config.clone(),
+            UiConfig::from_env(&config),
+            mpsc::unbounded_channel().0,
+            Arc::new(RuntimeSettings::new(&config)),
+            None,
+            None,
+        );
+        for (id, limit) in [("driver", None), ("guest", Some(1500))] {
+            state.add_connection(
+                id.into(),
+                "127.0.0.1".into(),
+                tokio::sync::oneshot::channel().0,
+            );
+            let mut video = VideoSender::new(mpsc::channel(2).0);
+            video.feedback.limit = limit;
+            state.connections.lock().unwrap().get_mut(id).unwrap().video = Some(video);
+        }
+        state.record_connection_input_activity("driver", true);
+        assert_eq!(state.video_plan(8000).kbps, 8000);
+        state
+            .connections
+            .lock()
+            .unwrap()
+            .get_mut("driver")
+            .unwrap()
+            .last_client_input_ms = now_millis() - 30_001;
+        assert_eq!(state.video_plan(8000).kbps, 1500);
+        state.update_connection_client_activity("guest", r#"{"visible":false}"#);
+        assert_eq!(state.video_plan(8000).kbps, 8000);
+        state.update_connection_client_activity("guest", r#"{"visible":true,"preview":true}"#);
+        assert_eq!(state.video_plan(8000).kbps, 8000);
+    }
+
+    #[test]
     fn common_output_restores_requested_size_when_a_limited_session_drops() {
         use crate::config::{ui::UiConfig, Config};
         let mut config = Config::default();
@@ -602,6 +648,28 @@ pub async fn drive_session(
         warn!("Session {} failed to set TCP_NODELAY: {}", session_id, e);
     }
 
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let low_water: u32 = 32 * 1024;
+        // SAFETY: the socket and the u32 option value live through setsockopt.
+        if unsafe {
+            libc::setsockopt(
+                tcp_stream.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_NOTSENT_LOWAT,
+                (&low_water as *const u32).cast(),
+                std::mem::size_of_val(&low_water) as libc::socklen_t,
+            )
+        } != 0
+        {
+            debug!(
+                "TCP_NOTSENT_LOWAT unavailable: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+    }
+    let (mut reader, mut writer) = tcp_stream.split();
     let input_tx = HumanInputSender::new(input_tx, shared_state.human_input.clone());
     let last_pong = Arc::new(AtomicU64::new(now_millis()));
     let (paste_reply_tx, mut paste_reply_rx) = mpsc::unbounded_channel();
@@ -615,7 +683,9 @@ pub async fn drive_session(
         paste_reply_tx,
     ));
     let (uplink_tx, mut uplink_rx) = mpsc::channel(32);
+    let (video_tx, mut rtp_rx) = mpsc::channel(2);
     let ctx = EventContext {
+        video_tx: &video_tx,
         uplink_tx: &uplink_tx,
         input_tx: &input_tx,
         upload_handler: &upload_handler,
@@ -634,32 +704,30 @@ pub async fn drive_session(
     let mut buf = vec![0u8; 65535];
 
     // Use mpsc subscribers (reliable cross-thread wakeup, unlike broadcast)
-    let mut rtp_rx = shared_state.subscribe_rtp_mpsc();
+    let mut video: Option<(VideoFrame, usize)> = None;
+    let mut feedback = Feedback::default();
     let mut audio_rx = shared_state.subscribe_audio_mpsc();
     let mut text_rx = shared_state.subscribe_text_mpsc();
     let mut pending_text: Option<(crate::web::shared::TextDelivery, usize)> = None;
     let mut pending_reply: Option<String> = None;
     let mut text_retry_at = Instant::now();
 
-    // Audio RTP state
-    let mut audio_timestamp: u32 = 0;
-    let samples_per_frame: u32 = 960; // Opus 20ms @ 48kHz
+    let mut report_interval = tokio::time::interval(Duration::from_secs(1));
+    report_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     // Keepalive settings
     let mut ping_interval = tokio::time::interval(Duration::from_secs(15));
     let pong_timeout = Duration::from_secs(45);
 
-    // Initial timeout — will be set by drain_outputs
-    let mut next_timeout;
-
-    // Drain initial poll_output to get the first timeout
-    match drain_outputs(&mut session, &mut tcp_stream, &ctx).await {
-        Ok(t) => next_timeout = t,
+    let mut next_timeout = match drain_outputs(&mut session, &ctx) {
+        Ok(t) => t,
         Err(e) => {
             error!("Session {} initial drain failed: {}", session_id, e);
+            shared_state.remove_connection(&session_id);
+            shared_state.decrement_webrtc_sessions();
             return;
         }
-    }
+    };
 
     let auth_cancelled = auth.cancelled();
     tokio::pin!(auth_cancelled);
@@ -668,11 +736,48 @@ pub async fn drive_session(
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .expire();
-        let delay = next_timeout.saturating_duration_since(Instant::now());
+        let now = Instant::now();
+        if session.output.stalled(now) {
+            warn!("Session {} no TCP write progress for 10 s", session_id);
+            break;
+        }
+        if session.connected
+            && now_millis().saturating_sub(last_pong.load(Ordering::Relaxed))
+                > pong_timeout.as_millis() as u64
+        {
+            warn!("Session {} pong timeout; closing connection", session_id);
+            break;
+        }
+        let rate = *shared_state.video_rate.lock().unwrap();
+        if let Some(pacer) = &mut session.pacer {
+            pacer.expire(now);
+        }
+        let local_full = session.output.len() >= 12 * 1024;
+        let pacer = session.pacer.as_ref();
+        let status = Feedback {
+            blocked: local_full
+                || pacer.is_some_and(|p| p.blocked(session.output.bytes, rate.kbps)),
+            limit: pacer.and_then(Pacer::limit),
+        };
+        if status != feedback {
+            if let Some(sender) = shared_state
+                .connections
+                .lock()
+                .unwrap()
+                .get_mut(&session_id)
+                .and_then(|c| c.video.as_mut())
+            {
+                sender.feedback = status;
+            }
+            feedback = status;
+        }
         let mut fatal = false;
+        let mut frame_end = false;
+        let can_send_text = (pending_text.is_some() || pending_reply.is_some())
+            && session.output.len() < 64 * 1024
+            && session.datachannel_writable();
 
         tokio::select! {
-            biased;
 
             _ = &mut auth_cancelled => {
                 info!("Session {} authentication ended", session_id);
@@ -685,10 +790,19 @@ pub async fn drive_session(
                 break;
             }
 
-            // TCP data from browser (highest priority — STUN consent checks,
-            // DTLS, SCTP/DataChannel messages MUST be processed promptly or
-            // the browser will declare the connection dead)
-            result = tcp_stream.read(&mut buf) => {
+            result = writer.write(session.output.chunk()), if session.output.len() > 0 => {
+                match result {
+                    Ok(0) => break,
+                    Ok(n) => session.output.written(n),
+                    Err(e) => {
+                        warn!("Session {} TCP write error: {}", session_id, e);
+                        break;
+                    }
+                }
+                continue;
+            }
+
+            result = reader.read(&mut buf) => {
                 match result {
                     Ok(0) => {
                         info!("Session {} TCP connection closed", session_id);
@@ -719,7 +833,7 @@ pub async fn drive_session(
                                     // A TCP read can contain dozens of DTLS records. Drain
                                     // each one before feeding the next; otherwise str0m's
                                     // bounded DTLS receive queue overflows on clipboard bursts.
-                                    if let Err(e) = drain_outputs(&mut session, &mut tcp_stream, &ctx).await {
+                                    if let Err(e) = drain_outputs(&mut session, &ctx) {
                                         warn!("Session {} input drain error: {}", session_id, e);
                                         fatal = true;
                                         break;
@@ -741,43 +855,23 @@ pub async fn drive_session(
                 }
             }
 
-            // Video RTP from GStreamer → str0m
-            result = rtp_rx.recv() => {
-                match result {
-                    Some(pkt) if session.connected => {
-                        let _ = session.write_video_rtp(&pkt);
-                        // Drain all pending RTP packets in one go
-                        while let Ok(pkt) = rtp_rx.try_recv() {
-                            let _ = session.write_video_rtp(&pkt);
-                        }
-                    }
-                    Some(_) => {}
-                    None => break,
-                }
-            }
-
-            // Audio RTP → str0m
             result = audio_rx.recv() => {
-                match result {
-                    Some(pkt) if session.connected => {
-                        let _ = session.write_audio_rtp(&pkt.data, audio_timestamp);
-                        audio_timestamp = audio_timestamp.wrapping_add(samples_per_frame);
-                        // Drain all pending audio packets in one go
-                        while let Ok(pkt) = audio_rx.try_recv() {
-                            let _ = session.write_audio_rtp(&pkt.data, audio_timestamp);
-                            audio_timestamp = audio_timestamp.wrapping_add(samples_per_frame);
-                        }
-                    }
-                    Some(_) => {}
-                    None => break,
+                let Some(pkt) = result else { break };
+                if session.connected && pkt.captured.elapsed() <= Duration::from_millis(200)
+                    && session.output.len() < 32 * 1024 {
+                    let _ = session.write_audio_rtp(&pkt.data, pkt.timestamp);
                 }
             }
 
-            // Timeout — str0m needs periodic timeout handling
-            _ = tokio::time::sleep(delay) => {
-                if let Err(e) = session.rtc.handle_input(Input::Timeout(Instant::now())) {
-                    warn!("Session {} timeout error: {}", session_id, e);
-                    break;
+            _ = tokio::time::sleep_until(next_timeout.into()) => {}
+
+            _ = report_interval.tick() => {
+                if let Some(pacer) = &session.pacer {
+                    let delay = pacer.picture_delay(Instant::now()).map(|d| d.as_millis() as u64);
+                    let report = serde_json::json!({
+                        "delay_ms": delay, "kbps": rate.kbps, "reduced": rate.kbps < rate.target
+                    });
+                    let _ = session.send_datachannel_text(&format!("network,{report}"));
                 }
             }
 
@@ -800,7 +894,7 @@ pub async fn drive_session(
             }
 
             _ = tokio::time::sleep_until(text_retry_at.into()),
-                if (pending_text.is_some() || pending_reply.is_some()) && session.datachannel_writable() => {
+                if can_send_text => {
                 let message = pending_reply.as_deref().or_else(|| {
                     pending_text.as_ref().map(|(batch, index)| batch.messages[*index].as_str())
                 }).unwrap();
@@ -831,30 +925,71 @@ pub async fn drive_session(
                     let _ = session.send_datachannel_text("ping");
                 }
             }
+
+            frame = rtp_rx.recv(), if video.is_none() && !feedback.blocked => {
+                let Some(frame) = frame else { break };
+                if session.connected {
+                    video = Some((frame, 0));
+                }
+                continue;
+            }
+
+            // Finish an admitted frame, yielding between small bursts to control and audio.
+            _ = std::future::ready(()), if video.is_some() && !local_full && audio_rx.is_empty() => {
+                let (frame, index) = video.as_mut().unwrap();
+                let start = session.video_seq;
+                let mut size = 0;
+                while *index < frame.len() && size < 8 * 1024 {
+                    let packet = &frame[*index];
+                    if let Err(e) = session.write_video_rtp(packet) {
+                        warn!("Session {} video write error: {}", session_id, e);
+                        fatal = true;
+                        break;
+                    }
+                    size += packet.len();
+                    *index += 1;
+                }
+                if *index == frame.len() {
+                    frame_end = session.video_seq != start;
+                    video = None;
+                }
+            }
         }
 
-        // After any event, drain str0m outputs
         if fatal {
             break;
         }
-        if session.connected {
-            let last = last_pong.load(Ordering::Relaxed);
-            let now = now_millis();
-            if now.saturating_sub(last) > pong_timeout.as_millis() as u64 {
-                warn!("Session {} pong timeout; closing connection", session_id);
-                break;
-            }
-        }
-        // str0m Sans-I/O requires a Timeout input to timestamp queued RTP
-        // packets so the pacer can emit them.  Without this, write_rtp()
-        // packets sit in the send queue with a sentinel timestamp and are
-        // never transmitted.
-        let _ = session.rtc.handle_input(Input::Timeout(Instant::now()));
-        match drain_outputs(&mut session, &mut tcp_stream, &ctx).await {
+        // Timestamp queued RTP before polling the NullPacer. The probe must
+        // follow the last SRTP packet in the RFC 4571 byte stream.
+        match tick_and_drain(&mut session, &ctx) {
             Ok(t) => next_timeout = t,
             Err(e) => {
                 warn!("Session {} drain error: {}", session_id, e);
                 break;
+            }
+        }
+        let now = Instant::now();
+        if let Some(seq) = session
+            .pacer
+            .as_ref()
+            .and_then(|p| p.next_probe(now, frame_end))
+        {
+            if matches!(
+                session.send_datachannel_text(&format!("probe,{seq}")),
+                Ok(true)
+            ) {
+                session.pacer.as_mut().unwrap().sent(
+                    now,
+                    session.output.bytes,
+                    session.video_bytes,
+                );
+                match tick_and_drain(&mut session, &ctx) {
+                    Ok(t) => next_timeout = t,
+                    Err(e) => {
+                        warn!("Session {} probe drain error: {}", session_id, e);
+                        break;
+                    }
+                }
             }
         }
     }
@@ -865,17 +1000,24 @@ pub async fn drive_session(
     shared_state.decrement_webrtc_sessions();
 }
 
+fn tick_and_drain(
+    session: &mut RtcSession,
+    ctx: &EventContext<'_>,
+) -> Result<Instant, WebRTCError> {
+    session
+        .rtc
+        .handle_input(Input::Timeout(Instant::now()))
+        .map_err(|e| WebRTCError::ConnectionFailed(format!("timeout: {e}")))?;
+    drain_outputs(session, ctx)
+}
+
 /// Drain all pending str0m outputs: transmit packets, handle events, get next timeout.
 ///
 /// str0m's NullPacer emits one RTP packet per handle_timeout→poll_output cycle.
 /// We loop: poll_output until Timeout, then re-trigger handle_input(Timeout) to
 /// refresh the pacer's queue state, and poll again.  We stop when a cycle
 /// produces no Transmit outputs (only Timeout).
-async fn drain_outputs(
-    session: &mut RtcSession,
-    tcp_stream: &mut TcpStream,
-    ctx: &EventContext<'_>,
-) -> Result<Instant, WebRTCError> {
+fn drain_outputs(session: &mut RtcSession, ctx: &EventContext<'_>) -> Result<Instant, WebRTCError> {
     let mut next_timeout;
     let mut cycles = 0u32;
     const MAX_DRAIN_CYCLES: u32 = 512;
@@ -888,20 +1030,7 @@ async fn drain_outputs(
             match session.rtc.poll_output() {
                 Ok(Output::Transmit(t)) => {
                     had_transmit = true;
-                    let framed = frame_packet(&t.contents);
-                    if let Err(e) =
-                        tokio::time::timeout(Duration::from_secs(10), tcp_stream.write_all(&framed))
-                            .await
-                            .map_err(|_| {
-                                std::io::Error::new(
-                                    std::io::ErrorKind::TimedOut,
-                                    "slow media client",
-                                )
-                            })
-                            .and_then(|v| v)
-                    {
-                        return Err(WebRTCError::ConnectionFailed(format!("TCP write: {}", e)));
-                    }
+                    session.output.push(&t.contents)?;
                 }
                 Ok(Output::Event(event)) => {
                     handle_event(session, event, ctx);
@@ -934,6 +1063,7 @@ async fn drain_outputs(
 
 /// Context passed to event handlers so they can dispatch DataChannel messages.
 struct EventContext<'a> {
+    video_tx: &'a mpsc::Sender<VideoFrame>,
     uplink_tx: &'a mpsc::Sender<String>,
     input_tx: &'a HumanInputSender,
     upload_handler: &'a Arc<Mutex<FileUploadHandler>>,
@@ -950,6 +1080,16 @@ fn handle_event(session: &mut RtcSession, event: Event, ctx: &EventContext) {
     match event {
         Event::Connected => {
             session.connected = true;
+            if let Some(c) = ctx
+                .shared_state
+                .connections
+                .lock()
+                .unwrap()
+                .get_mut(&session.id)
+            {
+                c.video = Some(VideoSender::new(ctx.video_tx.clone()));
+            }
+            ctx.shared_state.request_keyframe();
             info!("Session {} WebRTC connected", session.id);
         }
 
@@ -992,6 +1132,7 @@ fn handle_event(session: &mut RtcSession, event: Event, ctx: &EventContext) {
                     .release_connection_input(&session.id, false);
                 session.uplink.cancel();
                 session.dc_id = None;
+                session.pacer = None;
             }
             info!("Session {} DataChannel closed (id={:?})", session.id, id);
         }
@@ -1035,6 +1176,27 @@ fn handle_datachannel_data(session: &mut RtcSession, data: ChannelData, ctx: &Ev
         }
     };
 
+    if text == "_probe,1" {
+        if session.dc_id == Some(data.id) {
+            session.pacer.get_or_insert_with(Pacer::default);
+        }
+        return;
+    }
+    if let Some(seq) = text.strip_prefix("_echo,") {
+        if session.dc_id == Some(data.id) {
+            if let (Some(pacer), Ok(seq)) = (&mut session.pacer, seq.parse::<u32>()) {
+                let rate = *ctx.shared_state.video_rate.lock().unwrap();
+                pacer.echo(
+                    seq,
+                    Instant::now(),
+                    rate,
+                    ctx.shared_state.config.webrtc.video_bitrate_min,
+                );
+            }
+        }
+        return;
+    }
+
     if let Some(payload) = text.strip_prefix("uplink,") {
         if session.connected && session.dc_id == Some(data.id) {
             session.uplink.control(payload, ctx.uplink_tx);
@@ -1047,18 +1209,18 @@ fn handle_datachannel_data(session: &mut RtcSession, data: ChannelData, ctx: &Ev
         return;
     }
 
-    if text.starts_with("paste,") && session.dc_id != Some(data.id) {
-        return;
-    }
-    if ctx
-        .paste
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .allow_binary(ctx.shared_state.runtime_settings.binary_clipboard_enabled())
-        .handle(text)
-    {
-        ctx.shared_state
-            .record_connection_input_activity(&session.id, false);
+    if let Some(payload) = text.strip_prefix("paste,") {
+        if session.dc_id == Some(data.id)
+            && ctx
+                .paste
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .allow_binary(ctx.shared_state.runtime_settings.binary_clipboard_enabled())
+                .handle_payload(payload)
+        {
+            ctx.shared_state
+                .record_connection_input_activity(&session.id, false);
+        }
         return;
     }
 
@@ -1204,8 +1366,10 @@ fn handle_datachannel_data(session: &mut RtcSession, data: ChannelData, ctx: &Ev
                 event.event_type,
                 InputEvent::Keyboard | InputEvent::MouseMove | InputEvent::MouseButton
             );
-            ctx.shared_state
-                .record_connection_input_activity(&session.id, affects_seat);
+            if event.event_type != InputEvent::Ping {
+                ctx.shared_state
+                    .record_connection_input_activity(&session.id, affects_seat);
+            }
             let _ = ctx.input_tx.send(event);
         }
         Err(e) => {

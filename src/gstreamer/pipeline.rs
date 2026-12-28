@@ -100,6 +100,7 @@ pub struct VideoPipeline {
     appsrc: gst_app::AppSrc,
     appsink: gst_app::AppSink,
     config: PipelineConfig,
+    bitrate: u32,
     state: Arc<AtomicBool>,
     frame_count: Arc<AtomicU64>,
     encoder_element: String,
@@ -109,6 +110,12 @@ pub struct VideoPipeline {
 impl VideoPipeline {
     /// Create a new video pipeline with appsrc for compositor frame input
     pub fn new(config: PipelineConfig) -> Result<Self, GstError> {
+        let bitrate = config.bitrate;
+        Self::with_bitrate(config, bitrate)
+    }
+
+    /// Keep the H.264 envelope at the user's target across live rate changes.
+    pub fn with_bitrate(config: PipelineConfig, bitrate: u32) -> Result<Self, GstError> {
         gst::init().map_err(|e| GstError::InitFailed(e.to_string()))?;
 
         let pipeline = gst::Pipeline::new();
@@ -143,7 +150,7 @@ impl VideoPipeline {
             .map_err(|e| GstError::PipelineFailed(format!("Failed to create videoscale: {e}")))?;
         let encoder_selection = EncoderSelection::select(config.codec, config.hardware_encoder);
         let (mut encoder, mut encoder_name) =
-            encoder_selection.create_encoder(config.bitrate, config.keyframe_interval)?;
+            encoder_selection.create_encoder(bitrate, config.keyframe_interval)?;
         let h264_caps = if config.codec == VideoCodec::H264 {
             let level = required_h264_level(
                 config.width,
@@ -170,7 +177,7 @@ impl VideoPipeline {
                 );
                 (encoder, encoder_name) =
                     EncoderSelection::select(VideoCodec::H264, HardwareEncoder::Software)
-                        .create_encoder(config.bitrate, config.keyframe_interval)?;
+                        .create_encoder(bitrate, config.keyframe_interval)?;
             }
             Some(caps)
         } else {
@@ -238,6 +245,7 @@ impl VideoPipeline {
             appsrc,
             appsink,
             config,
+            bitrate,
             state: Arc::new(AtomicBool::new(false)),
             frame_count: Arc::new(AtomicU64::new(0)),
             encoder_element: encoder_name,
@@ -398,44 +406,40 @@ impl VideoPipeline {
         }
     }
 
-    /// Update bitrate dynamically
-    pub fn set_bitrate(&self, bitrate_kbps: u32) {
-        if let Some(encoder) = self.pipeline.by_name("encoder") {
-            // Try setting bitrate property (different encoders use different properties)
-            if encoder.has_property("bitrate", None) {
-                // x264enc uses kbps
-                let _ = encoder.set_property("bitrate", bitrate_kbps);
-                debug!("Updated encoder bitrate to {} kbps", bitrate_kbps);
-            } else if encoder.has_property("target-bitrate", None) {
-                // vp8enc/vp9enc expect signed bps, av1enc expects unsigned kbps.
-                if encoder.has_property("target-bitrate", Some(i32::static_type())) {
-                    encoder.set_property(
-                        "target-bitrate",
-                        bitrate_kbps.saturating_mul(1000).min(i32::MAX as u32) as i32,
-                    );
-                } else if encoder.has_property("target-bitrate", Some(u32::static_type())) {
-                    encoder.set_property("target-bitrate", bitrate_kbps);
-                }
-            }
-        }
+    pub fn bitrate(&self) -> u32 {
+        self.bitrate
     }
 
-    /// Update keyframe interval dynamically (best-effort)
-    pub fn set_keyframe_interval(&self, interval: u32) {
-        if let Some(encoder) = self.pipeline.by_name("encoder") {
-            if encoder.has_property("key-int-max", None) {
-                let _ = encoder.set_property("key-int-max", interval as i32);
-            } else if encoder.has_property("gop-size", None) {
-                let _ = encoder.set_property("gop-size", interval);
-            } else if encoder.has_property("keyframe-max-dist", None) {
-                let _ = encoder.set_property("keyframe-max-dist", interval as i32);
-            } else if encoder.has_property("keyframe-period", None) {
-                let _ = encoder.set_property("keyframe-period", interval as i32);
-            } else if encoder.has_property("iframeinterval", None) {
-                let _ = encoder.set_property("iframeinterval", interval as i32);
-            }
-            debug!("Updated encoder keyframe interval to {} frames", interval);
+    /// False means the new rate needs a pipeline rebuild.
+    pub fn set_bitrate(&mut self, kbps: u32) -> bool {
+        if kbps == self.bitrate {
+            return true;
         }
+        let Some(encoder) = self.pipeline.by_name("encoder") else {
+            return false;
+        };
+        let (name, value) = match self.encoder_element.as_str() {
+            "vp8enc" | "vp9enc" => ("target-bitrate", kbps.saturating_mul(1000)),
+            "av1enc" | "rav1enc" => ("target-bitrate", kbps),
+            "openh264enc" | "nvv4l2h264enc" => ("bitrate", kbps.saturating_mul(1000)),
+            _ => ("bitrate", kbps),
+        };
+        let Some(property) = encoder.find_property(name) else {
+            return false;
+        };
+        if !property.flags().contains(gst::PARAM_FLAG_MUTABLE_PLAYING) {
+            return false;
+        }
+        if property.value_type() == i32::static_type() {
+            encoder.set_property(name, value.min(i32::MAX as u32) as i32);
+        } else if property.value_type() == u32::static_type() {
+            encoder.set_property(name, value);
+        } else {
+            return false;
+        }
+        self.bitrate = kbps;
+        debug!("Updated encoder bitrate to {} kbps", kbps);
+        true
     }
 
     /// Get frame count
@@ -479,7 +483,7 @@ mod tests {
             eprintln!("x264enc unavailable; skipping encoder integration check");
             return;
         }
-        let pipeline = VideoPipeline::new(PipelineConfig {
+        let mut pipeline = VideoPipeline::new(PipelineConfig {
             source_width: 640,
             source_height: 480,
             width: 320,
@@ -521,6 +525,12 @@ mod tests {
             assert!(sps && pps && idr, "every IDR frame must carry SPS/PPS");
         }
         let encoder = pipeline.pipeline.by_name("encoder").unwrap();
+        if pipeline.encoder_name() == "x264enc" {
+            assert!(pipeline.set_bitrate(750));
+            assert_eq!(encoder.property::<u32>("bitrate"), 750);
+            assert_eq!(encoder.property::<u32>("vbv-buf-capacity"), 250);
+            assert_eq!(pipeline.config().bitrate, 1000);
+        }
         let caps = encoder.static_pad("sink").unwrap().current_caps().unwrap();
         assert_eq!(caps.structure(0).unwrap().get::<i32>("width").unwrap(), 320);
         assert_eq!(

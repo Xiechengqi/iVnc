@@ -1,0 +1,488 @@
+//! End-to-end feedback for ICE-TCP, including any intervening relays.
+
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+const PROBE_INTERVAL: Duration = Duration::from_millis(32);
+const FEEDBACK_TIMEOUT: Duration = Duration::from_secs(2);
+const BASELINE_WINDOW: Duration = Duration::from_secs(8);
+const RECEIVE_WINDOW: u64 = 64 * 1024;
+const IDLE_GAP: Duration = Duration::from_millis(300);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VideoRate {
+    /// User target after configuration and negotiated level limits.
+    pub target: u32,
+    pub kbps: u32,
+}
+
+#[derive(Clone, Copy)]
+struct Probe {
+    seq: u32,
+    sent: Instant,
+    bytes: u64,
+    video: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Sample {
+    probe: Probe,
+    received: Instant,
+}
+
+impl Sample {
+    fn rtt(self) -> Duration {
+        self.received - self.probe.sent
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Pacer {
+    seq: u32,
+    pending: VecDeque<Probe>,
+    acked: u64,
+    samples: VecDeque<Sample>,
+    minima: VecDeque<(Instant, Duration)>,
+    jitter: Duration,
+    bandwidth: u32,
+    limit: Option<u32>,
+    last_change: Option<Instant>,
+    fallback: bool,
+}
+
+impl Pacer {
+    pub fn next_probe(&self, now: Instant, after_frame: bool) -> Option<u32> {
+        let last = self
+            .pending
+            .back()
+            .or_else(|| self.samples.back().map(|s| &s.probe));
+        let interval = if after_frame && !self.fallback {
+            PROBE_INTERVAL
+        } else {
+            // A lost final echo must not hold the gate closed on a still desktop.
+            if !after_frame && self.pending.is_empty() {
+                return None;
+            }
+            Duration::from_millis(250)
+        };
+        if last.is_some_and(|p| now - p.sent < interval) {
+            return None;
+        }
+        Some(self.seq)
+    }
+
+    pub fn sent(&mut self, now: Instant, bytes: u64, video: u64) {
+        if self.pending.is_empty()
+            && self
+                .samples
+                .back()
+                .is_some_and(|s| now - s.probe.sent >= IDLE_GAP)
+        {
+            self.samples.clear();
+            self.bandwidth = 0;
+            self.jitter = Duration::ZERO;
+        }
+        if self.pending.len() == 128 {
+            self.pending.pop_front();
+        }
+        self.pending.push_back(Probe {
+            seq: self.seq,
+            sent: now,
+            bytes,
+            video,
+        });
+        self.seq = self.seq.wrapping_add(1);
+    }
+
+    pub fn expire(&mut self, now: Instant) {
+        if self.pending.front().is_some_and(|p| {
+            let progress = self
+                .samples
+                .back()
+                .map_or(p.sent, |s| s.received.max(p.sent));
+            now - progress >= FEEDBACK_TIMEOUT
+        }) {
+            *self = Self {
+                seq: self.seq,
+                fallback: true,
+                ..Self::default()
+            };
+        }
+    }
+
+    pub fn limit(&self) -> Option<u32> {
+        self.limit
+    }
+
+    fn min_rtt(&self) -> Duration {
+        self.minima.front().map_or(Duration::ZERO, |&(_, rtt)| rtt)
+    }
+
+    fn tolerance(&self) -> Duration {
+        Duration::from_millis(120) + (self.jitter * 6).min(Duration::from_millis(240))
+    }
+
+    pub fn blocked(&self, bytes: u64, kbps: u32) -> bool {
+        if self.fallback || self.pending.is_empty() {
+            return false;
+        }
+        let kbps = self.limit.unwrap_or(kbps).min(kbps);
+        let flight = bytes.saturating_sub(self.acked);
+        // A large first IDR can dominate the first RTT. Wait for a pair of
+        // echoes before expanding the initial window.
+        if self.samples.len() < 2 {
+            return flight > (u64::from(kbps) * 120 / 8).clamp(4096, RECEIVE_WINDOW);
+        }
+        let bandwidth = self
+            .bandwidth
+            .clamp(kbps.min(1000), kbps.saturating_add(kbps / 4));
+        // A standing queue can outlive the minimum RTT window. Limit the
+        // propagation allowance to Chrome's observed ICE-TCP receive window.
+        let bytes_for = |d: Duration| d.as_millis() as u64 * u64::from(bandwidth) / 8;
+        let budget = bytes_for(self.min_rtt()).min(RECEIVE_WINDOW) + bytes_for(self.tolerance());
+        flight > budget.max(4096)
+    }
+
+    pub fn picture_delay(&self, now: Instant) -> Option<Duration> {
+        // The newest RTT survives an idle reset of the delivery samples.
+        let &(_, last_rtt) = self.minima.back()?;
+        // Subtract the estimated return leg. A still outstanding probe also
+        // gives a lower bound during a sudden stall.
+        let age = self
+            .pending
+            .front()
+            .map_or(Duration::ZERO, |p| now - p.sent);
+        Some(age.max(last_rtt).saturating_sub(self.min_rtt() / 2))
+    }
+
+    pub fn echo(&mut self, seq: u32, now: Instant, rate: VideoRate, minimum: u32) {
+        self.expire(now);
+        // Only our outstanding records carry times and byte counts. Sequence
+        // numbers themselves have no ordering, including across wrap.
+        let Some(index) = self.pending.iter().position(|p| p.seq == seq) else {
+            return;
+        };
+        let probe = self.pending[index];
+        self.pending.drain(..=index);
+        self.fallback = false;
+        self.acked = probe.bytes;
+        let sample = Sample {
+            probe,
+            received: now,
+        };
+        let rtt = sample.rtt();
+        while self
+            .minima
+            .front()
+            .is_some_and(|&(at, _)| now - at > BASELINE_WINDOW)
+        {
+            self.minima.pop_front();
+        }
+        while self
+            .minima
+            .back()
+            .is_some_and(|&(_, previous)| previous >= rtt)
+        {
+            self.minima.pop_back();
+        }
+        self.minima.push_back((now, rtt));
+
+        if let Some(last) = self.samples.back() {
+            self.jitter = (self.jitter * 7 + rtt.abs_diff(last.rtt())) / 8;
+        }
+        self.samples.push_back(sample);
+        while self.samples.len() > 4 && now - self.samples[1].received >= Duration::from_millis(800)
+        {
+            self.samples.pop_front();
+        }
+
+        let first = self.samples[0];
+        let elapsed = now - first.received;
+        let sending = probe.sent - first.probe.sent;
+        let kbps = |bytes: u64, span: Duration| (bytes as f64 * 0.008 / span.as_secs_f64()) as u32;
+        let recent = self
+            .samples
+            .iter()
+            .rev()
+            .find(|s| now - s.received >= Duration::from_millis(200))
+            .unwrap_or(&first);
+        if now - recent.received < PROBE_INTERVAL {
+            return;
+        }
+        let delivery = kbps(probe.bytes - recent.probe.bytes, now - recent.received);
+        let queue = rtt.saturating_sub(self.min_rtt());
+        // Keep a decaying peak across ACK compression. Once the path is
+        // deeply queued the most recent delivery estimate is safer.
+        self.bandwidth = if queue > Duration::from_millis(250) {
+            delivery
+        } else {
+            (self.bandwidth - self.bandwidth / 16).max(delivery.min(rate.kbps.saturating_mul(2)))
+        };
+        if self.samples.len() < 4 || elapsed < Duration::from_millis(100) {
+            return;
+        }
+        let delivered = kbps(probe.bytes - first.probe.bytes, elapsed);
+        let sent = kbps(probe.bytes - first.probe.bytes, sending);
+        let video = kbps(probe.video - first.probe.video, sending);
+        let since_change = self.last_change.map_or(Duration::MAX, |t| now - t);
+        let ceiling = self.limit.unwrap_or(rate.target).min(rate.target);
+        let floor = minimum.max(1).min(rate.target);
+        if queue >= self.tolerance() / 2
+            && delivered < sent - sent / 10
+            && delivery < sent
+            && since_change >= rtt.clamp(Duration::from_millis(200), Duration::from_millis(500))
+        {
+            // A step in propagation delay can stretch one ACK interval on an
+            // otherwise fast path. Require queue growth even without that step.
+            let jump = self
+                .samples
+                .iter()
+                .zip(self.samples.iter().skip(1))
+                .map(|(a, b)| b.rtt().saturating_sub(a.rtt()))
+                .max()
+                .unwrap_or_default();
+            let sustained = sending >= Duration::from_millis(600)
+                && self
+                    .samples
+                    .iter()
+                    .rev()
+                    .take_while(|s| probe.sent - s.probe.sent < Duration::from_millis(600))
+                    .all(|s| {
+                        s.rtt() > self.min_rtt() + self.tolerance() / 2
+                            && s.rtt() <= rtt + Duration::from_millis(20)
+                    });
+            if (queue > Duration::from_millis(250) || sustained)
+                && elapsed.saturating_sub(sending + jump) > Duration::from_millis(50)
+            {
+                let cut = ((u64::from(delivery) * 85 / 100) as u32).max(floor);
+                if cut < ceiling {
+                    self.limit = Some(cut);
+                    self.last_change = Some(now);
+                }
+            }
+        } else if ceiling < rate.target
+            && queue < self.tolerance() / 3
+            && since_change >= Duration::from_millis(800)
+            && sending >= Duration::from_millis(200)
+            && u64::from(video.min(delivered)) * 10 >= u64::from(ceiling) * 7
+        {
+            let raised = ceiling.saturating_add((ceiling / 7).max(1));
+            self.limit = (raised < rate.target).then_some(raised);
+            self.last_change = Some(now);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A work-conserving FIFO path. The encoder uses the caps' frame rate even
+    // when backpressure skips frames, as x264 does.
+    struct Link {
+        now: Instant,
+        free: Instant,
+        echoes: VecDeque<(Instant, u32)>,
+        bytes: u64,
+        pacer: Pacer,
+    }
+
+    impl Link {
+        fn new() -> Self {
+            let now = Instant::now();
+            Self {
+                now,
+                free: now,
+                echoes: VecDeque::new(),
+                bytes: 0,
+                pacer: Pacer::default(),
+            }
+        }
+
+        fn rate(&self) -> VideoRate {
+            VideoRate {
+                target: 8000,
+                kbps: self.pacer.limit().unwrap_or(8000),
+            }
+        }
+
+        fn run(&mut self, seconds: u32, bandwidth: u32, rtt: impl Fn(u32) -> u64) -> u32 {
+            let start = self.bytes;
+            for frame in 0..seconds * 60 {
+                while self.echoes.front().is_some_and(|&(at, _)| at <= self.now) {
+                    let (at, seq) = self.echoes.pop_front().unwrap();
+                    self.pacer.echo(seq, at, self.rate(), 1000);
+                }
+                self.pacer.expire(self.now);
+                let rate = self.rate().kbps;
+                let admitted = !self.pacer.blocked(self.bytes, rate);
+                if admitted {
+                    let size = rate as u64 * 1000 / 8 / 60;
+                    self.bytes += size;
+                    self.free = self.free.max(self.now)
+                        + Duration::from_micros(size * 8000 / bandwidth as u64);
+                }
+                if let Some(seq) = self.pacer.next_probe(self.now, admitted) {
+                    self.pacer.sent(self.now, self.bytes, self.bytes);
+                    let arrival = self.free.max(self.now) + Duration::from_millis(rtt(frame));
+                    let ordered = self
+                        .echoes
+                        .back()
+                        .map_or(arrival, |&(last, _)| arrival.max(last));
+                    self.echoes.push_back((ordered, seq));
+                }
+                self.now += Duration::from_micros(16667);
+            }
+            ((self.bytes - start) * 8 / 1000 / seconds as u64) as u32
+        }
+    }
+
+    #[test]
+    fn steady_fast_path() {
+        let mut link = Link::new();
+        assert!(link.run(10, 20000, |_| 60) >= 7900);
+        assert_eq!(link.rate().kbps, 8000);
+    }
+
+    #[test]
+    fn cold_start_with_a_large_keyframe_keeps_making_progress() {
+        for bandwidth in [1000, 2000, 5000] {
+            let mut link = Link::new();
+            link.bytes = 64 * 1024;
+            link.free += Duration::from_micros(link.bytes * 8000 / bandwidth as u64);
+            link.pacer.sent(link.now, link.bytes, link.bytes);
+            link.echoes
+                .push_back((link.free + Duration::from_millis(100), 0));
+            link.run(3, bandwidth, |_| 100);
+            assert!(!link.pacer.fallback);
+            let used = link.run(10, bandwidth, |_| 100);
+            assert!(used >= bandwidth * 6 / 10, "{bandwidth}: {used}");
+            assert!(link.free.saturating_duration_since(link.now) < Duration::from_millis(700));
+        }
+    }
+
+    #[test]
+    fn distant_viewer_limited_by_ice_tcp_receive_window() {
+        let bandwidth = (RECEIVE_WINDOW * 8 / 200) as u32;
+        for after_idle in [false, true] {
+            let mut link = Link::new();
+            if after_idle {
+                link.run(2, 20000, |_| 60);
+                link.now += Duration::from_secs(10);
+            }
+            let used = link.run(15, bandwidth, |_| 200);
+            assert!(used >= bandwidth * 6 / 10, "{used}");
+            assert!(link.rate().kbps < 4000, "{:?}", link.rate());
+            assert!(link.free.saturating_duration_since(link.now) < Duration::from_millis(400));
+        }
+    }
+
+    #[test]
+    fn bandwidth_drop_and_recovery() {
+        for bandwidth in [1000, 2000, 5000] {
+            let mut link = Link::new();
+            link.run(3, 20000, |_| 60);
+            link.run(3, bandwidth, |_| 60);
+            assert!(link.free.saturating_duration_since(link.now) < Duration::from_millis(400));
+            assert!(
+                (1000..=bandwidth * 12 / 10).contains(&link.rate().kbps),
+                "{bandwidth}: {:?}",
+                link.rate()
+            );
+            let used = link.run(10, bandwidth, |_| 60);
+            assert!(used >= bandwidth * 6 / 10, "{bandwidth}: {used}");
+            link.run(15, 20000, |_| 60);
+            assert!(link.rate().kbps >= 6000, "{bandwidth}: {:?}", link.rate());
+        }
+    }
+
+    #[test]
+    fn fluctuating_rtt_is_not_a_bandwidth_drop() {
+        let rtts: [fn(u32) -> u64; 5] = [
+            |i| if i % 60 < 30 { 60 } else { 300 },
+            |i| 60 + u64::from((i * 173) % 241),
+            |i| 60 + ((i as f64 / 12.).sin() * 120. + 120.) as u64,
+            |i| 60 + u64::from(i % 15 * 16),
+            |i| 60 + u64::from((i / 6) % 3 * 120),
+        ];
+        for (index, rtt) in rtts.into_iter().enumerate() {
+            let mut link = Link::new();
+            let used = link.run(20, 20000, rtt);
+            assert!(link.pacer.last_change.is_none(), "{index}");
+            assert!(used >= 5600, "{index} {used}");
+        }
+    }
+
+    #[test]
+    fn idle_does_not_raise_or_poison_the_rate() {
+        let mut link = Link::new();
+        link.pacer.limit = Some(2000);
+        for i in 0..40 {
+            link.bytes += 1000;
+            let seq = link.pacer.next_probe(link.now, true).unwrap();
+            link.pacer.sent(link.now, link.bytes, link.bytes);
+            if i > 0 {
+                assert_eq!(
+                    link.pacer.picture_delay(link.now),
+                    Some(Duration::from_millis(30))
+                );
+            }
+            link.pacer
+                .echo(seq, link.now + Duration::from_millis(60), link.rate(), 1000);
+            link.now += Duration::from_secs(1);
+        }
+        assert_eq!(link.rate().kbps, 2000);
+        assert!(link.run(2, 5000, |_| 60) >= 1900);
+        assert!(link.rate().kbps > 2000);
+    }
+
+    #[test]
+    fn missing_feedback_releases_the_gate_and_recovers() {
+        let mut pacer = Pacer::default();
+        let now = Instant::now();
+        assert!(!pacer.blocked(1_000_000, 2000));
+        pacer.sent(now, 50000, 50000);
+        assert!(pacer.blocked(50000, 2000));
+        let retry = now + Duration::from_millis(250);
+        assert_eq!(pacer.next_probe(retry, false), Some(1));
+        pacer.sent(retry, 50000, 50000);
+        pacer.expire(now + FEEDBACK_TIMEOUT);
+        assert!(!pacer.blocked(50000, 2000));
+        let later = now + Duration::from_secs(3);
+        pacer.sent(later, 90000, 90000);
+        pacer.echo(
+            2,
+            later + Duration::from_millis(100),
+            VideoRate::default(),
+            1000,
+        );
+        assert_eq!(pacer.acked, 90000);
+        assert_eq!(
+            pacer.picture_delay(later + Duration::from_millis(100)),
+            Some(Duration::from_millis(50))
+        );
+    }
+
+    #[test]
+    fn echo_must_match_an_outstanding_probe_even_at_wrap() {
+        let mut pacer = Pacer {
+            seq: u32::MAX,
+            ..Pacer::default()
+        };
+        let now = Instant::now();
+        pacer.sent(now, 123, 100);
+        pacer.sent(now + PROBE_INTERVAL, 456, 400);
+        let later = now + Duration::from_millis(100);
+        let rate = VideoRate {
+            target: 8000,
+            kbps: 8000,
+        };
+        pacer.echo(1, later, rate, 1000);
+        assert_eq!(pacer.acked, 0);
+        pacer.echo(0, later, rate, 1000);
+        pacer.echo(u32::MAX, later, rate, 1000);
+        pacer.echo(0, later, rate, 1000);
+        assert_eq!(pacer.acked, 456);
+        assert_eq!(pacer.samples.len(), 1);
+    }
+}

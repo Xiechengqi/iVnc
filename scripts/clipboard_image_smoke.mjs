@@ -140,9 +140,9 @@ async function pasteImage(large = false) {
     assert.deepEqual(await local.evaluate('pastedImage'),{width:large?1024:7,height:large?768:5,pixel:expectedPixel,lastPixel:expectedPixel});
     await local.evaluate(`document.getElementById('external-paste').remove();document.getElementById('overlayInput').focus()`);
 }
-async function workerView() {
+async function workerView(origin=base) {
     const view=await api('/api/apps/builtin-chrome/view','POST');
-    await visit(base+view.url);
+    await visit(origin+view.url);
     assert([404,405].includes((await fetch(base+view.url+'api/console/clipboard-policy',{method:'PUT',headers:{'Content-Type':'application/json'},body:'{"enabled":true}'})).status));
 }
 try {
@@ -154,7 +154,7 @@ try {
     launch(process.env.CHROME_BIN||'google-chrome',['--headless=new','--no-sandbox','--disable-gpu','--disable-dev-shm-usage',
         '--no-first-run','--no-default-browser-check','--disable-background-networking','--password-store=basic','--autoplay-policy=no-user-gesture-required',
         '--no-proxy-server',`--user-data-dir=${path.join(work,'viewer')}`,`--remote-debugging-port=${browserPort}`,'--window-size=1280,800',base],'viewer');
-    local=await cdp(browserPort);await visit(base);
+    local=await cdp(browserPort);await workerView();
     assert((await local.evaluate('caps.mime_types')).includes('image/png'));
     await copied();await waitFor('automatic image write finishes',()=>local.evaluate('!document.querySelector(".clipboard-assist")||document.querySelector(".clipboard-assist").hidden'));
     await pasteImage();pass('default settings copy a real Wayland Chrome PNG to a separate local native paste target');
@@ -166,12 +166,12 @@ try {
     assert.deepEqual(await remote.evaluate('pastedImage'),{width:1024,height:768,pixel:expectedPixel,lastPixel:expectedPixel});
     pass('multi-megabyte PNG copies and pastes in both directions without truncated chunks or DTLS queue overflow');
 
-    await visit(httpBase);assert.equal(await local.evaluate('isSecureContext'),false);
+    await workerView(httpBase);assert.equal(await local.evaluate('isSecureContext'),false);
     await copied();await waitFor('HTTP original image preview',()=>local.evaluate('document.querySelector(".clipboard-image")?.naturalWidth===7'));
     assert.equal(await local.evaluate('document.querySelector(".clipboard-image").naturalHeight'),5);
     pass('ordinary HTTP exposes the real application image at its original dimensions');
 
-    await visit(base);
+    await workerView();
     await local.evaluate(`(()=>{window.imageWrites=0;const write=navigator.clipboard.write.bind(navigator.clipboard);navigator.clipboard.write=(...args)=>{imageWrites++;return write(...args)};
         const rtc=window.__ivncWebRTC,receive=rtc.onclipboardformats;rtc.onclipboardformats=(records,metadata)=>{window.delayedImage=()=>receive(records,metadata)};})()`);
     await copyFromApp();await waitFor('delayed image payload',()=>local.evaluate('!!window.delayedImage'));

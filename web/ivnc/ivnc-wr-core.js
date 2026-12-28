@@ -133,6 +133,8 @@ const MAIN_I18N = {
 		clientFeatureOnline: '在线',
 		clientFeatureWebgl: 'WebGL',
 		clientFeatureUnknown: '未知',
+		networkPictureDelay: delay => `画面延迟: ${delay}`,
+		networkReduced: '网速较慢，已自动降低画质',
 		networkQualityGood: '网络：优',
 		networkQualityFair: '网络：良',
 		networkQualityPoor: '网络：差',
@@ -229,6 +231,8 @@ const MAIN_I18N = {
 		clientFeatureOnline: 'Online',
 		clientFeatureWebgl: 'WebGL',
 		clientFeatureUnknown: 'Unknown',
+		networkPictureDelay: delay => `Picture delay: ${delay}`,
+		networkReduced: 'Slow network: picture quality reduced',
 		networkQualityGood: 'Network: Good',
 		networkQualityFair: 'Network: Fair',
 		networkQualityPoor: 'Network: Poor',
@@ -2207,16 +2211,23 @@ export default function webrtc() {
 
 	function renderNetworkQualityBadge() {
 		if (!networkQualityBadge) return;
+		if (window.__IVNC_EMBED__ && webrtc) {
+			webrtc.networkQuality = networkQualityMetrics?.network
+				? { level: networkQualityLevel, metrics: networkQualityMetrics } : null;
+			return;
+		}
+		const active = appStreams?.activeNetwork();
+		const level = active?.level ?? networkQualityLevel;
+		const metrics = active?.metrics ?? networkQualityMetrics;
 		const key = {
 			good: 'networkQualityGood',
 			fair: 'networkQualityFair',
 			poor: 'networkQualityPoor',
 			offline: 'networkQualityOffline',
 			unknown: 'networkQualityUnknown'
-		}[networkQualityLevel] || 'networkQualityUnknown';
-		networkQualityBadge.className = `taskbar-network-quality ${networkQualityLevel}`;
+		}[level] || 'networkQualityUnknown';
+		networkQualityBadge.className = `taskbar-network-quality ${level}`;
 		networkQualityBadge.textContent = tt(key);
-		const metrics = networkQualityMetrics;
 		if (metrics) {
 			networkQualityBadge.title = tt(
 				'networkQualityTooltip',
@@ -2227,6 +2238,10 @@ export default function webrtc() {
 				formatNetworkMetric(metrics.jitterMs, 'ms'),
 				metrics.connectionType || 'NA'
 			);
+			if (Number.isFinite(metrics.network?.delay_ms)) {
+				networkQualityBadge.title += '\n' + tt('networkPictureDelay', formatNetworkMetric(metrics.network.delay_ms, 'ms'));
+			}
+			if (metrics.network?.reduced) networkQualityBadge.title += '\n' + tt('networkReduced');
 		} else {
 			networkQualityBadge.title = tt(key);
 		}
@@ -2249,7 +2264,7 @@ export default function webrtc() {
 	}
 
 	function classifyNetworkSample(metrics) {
-		const rttMs = Number(metrics.rttMs) || 0;
+		const rttMs = Math.max(Number(metrics.rttMs) || 0, Number(metrics.network?.delay_ms) || 0);
 		const lossRatePct = Number(metrics.lossRatePct) || 0;
 		const jitterMs = Number(metrics.jitterMs) || 0;
 		if (rttMs >= 300 || lossRatePct >= 5 || (rttMs >= 200 && lossRatePct >= 3)) return 'poor';
@@ -3290,6 +3305,7 @@ export default function webrtc() {
 				const deltaVideoBytes = previousNetworkVideoBytesReceived === null ? 0 : Math.max(stats.video.bytesReceived - previousNetworkVideoBytesReceived, 0);
 				const bitrateMbps = deltaVideoBytes * 8 / intervalSeconds / 1e+6;
 				applyNetworkQualitySample({
+					network: webrtc.networkReport,
 					rttMs: rtt,
 					lossRatePct,
 					deltaPacketsReceived,
@@ -3996,6 +4012,7 @@ export default function webrtc() {
 					onCaptureTarget: routeMediaCapture,
 					onFrameReady: doc => doc?.documentElement?.classList.toggle('ivnc-gesture-navigation', !!gestureController?.enabled()),
 					onChange: () => {
+						renderNetworkQualityBadge();
 						agentCursorControl?.sync();
                         const target = appStreams?.webNavigationTarget?.() || null;
                         if (navigationTarget !== target) {
@@ -4307,6 +4324,7 @@ export default function webrtc() {
 				input.attach();
 				clipboardController?.connected();
 				input.setDisplayState(null);
+				webrtc.sendDataChannelMessage("_probe,1");
 				webrtc.sendDataChannelMessage("_display,1");
 				webrtc.sendDataChannelMessage("_input,1");
 				loadLastSessionSettings();
@@ -4340,6 +4358,7 @@ export default function webrtc() {
 			}
 
 			webrtc.ondatachannelclose = () => {
+				webrtc.networkReport = null;
 				routeMediaCapture();
 				postToParent({ type: 'ivnc-view-ready' });
 				gestureController?.reset();

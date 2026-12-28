@@ -724,6 +724,14 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
             } catch (_) {}
             return null;
         },
+		activeNetwork() {
+			const s = active();
+			if (!s || s.state === 'ended' || previews.length) return null;
+			try {
+				const view = s.frame?.contentWindow;
+				return view?.location.pathname === s.url ? view.__ivncWebRTC?.networkQuality : null;
+			} catch (_) { return null; }
+		},
 		activeInput() {
 			try { return active()?.frame?.contentWindow?.__ivncInput || null; } catch (_) { return null; }
 		},

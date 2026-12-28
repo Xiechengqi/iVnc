@@ -472,7 +472,7 @@ fn run(
         codec: config.webrtc.video_codec,
         bitrate: initial_bitrate,
         hardware_encoder: config.webrtc.hardware_encoder,
-        keyframe_interval: config.webrtc.keyframe_interval,
+        keyframe_interval: runtime_settings.keyframe_interval(),
         latency_ms: config.webrtc.pipeline_latency_ms,
     };
     let mut pipeline = gstreamer::VideoPipeline::new(pipeline_config)?;
@@ -539,7 +539,7 @@ fn run(
         );
         let r = running.clone();
         let ac = config.audio.clone();
-        let (audio_tx, mut audio_rx) = mpsc::unbounded_channel();
+        let (audio_tx, mut audio_rx) = mpsc::channel(10);
         let st = shared_state.clone();
         tokio_rt.spawn(async move {
             while let Some(pkt) = audio_rx.recv().await {
@@ -575,8 +575,8 @@ fn run(
     let mut render_frames: u64 = 0;
     let mut rtp_packets: u64 = 0;
     let mut prev_window_count: usize = 0;
-    let mut keyframe_buf: Vec<Vec<u8>> = Vec::new();
-    let mut in_keyframe = false;
+    let mut last_recovery = None;
+    let mut rate_rebuild_at = Instant::now();
     let mut rtp_frame_buf: Vec<Vec<u8>> = Vec::new();
     let mut prev_rtp_ts: Option<u32> = None;
     let mut last_rtp_sample: Option<Instant> = None;
@@ -833,15 +833,26 @@ fn run(
         let target = resize.as_ref().map(|r| r.size).unwrap_or(old_desktop);
         let (w, h, fps, bitrate) = shared_state.video_parameters(target.width, target.height);
         let current = pipeline.config();
-        let rebuild = (target.width, target.height, w, h, fps, bitrate)
-            != (
-                current.source_width,
-                current.source_height,
-                current.width,
-                current.height,
-                current.framerate,
-                current.bitrate,
-            );
+        let format_changed = (
+            target.width,
+            target.height,
+            w,
+            h,
+            fps,
+            bitrate,
+            runtime_settings.keyframe_interval(),
+        ) != (
+            current.source_width,
+            current.source_height,
+            current.width,
+            current.height,
+            current.framerate,
+            current.bitrate,
+            current.keyframe_interval,
+        );
+        let kbps = shared_state.video_plan(bitrate).kbps;
+        let rebuild =
+            format_changed || (Instant::now() >= rate_rebuild_at && !pipeline.set_bitrate(kbps));
         let mut display_changed = false;
         if resize.is_some() || (rebuild && Instant::now() >= video_update_retry_at) {
             video_update_retry_at = Instant::now() + Duration::from_secs(3);
@@ -854,18 +865,21 @@ fn run(
                 } else {
                     None
                 };
-                let new_pipeline = gstreamer::VideoPipeline::new(PipelineConfig {
-                    source_width: target.width,
-                    source_height: target.height,
-                    width: w,
-                    height: h,
-                    framerate: fps,
-                    bitrate,
-                    codec: config.webrtc.video_codec,
-                    hardware_encoder: config.webrtc.hardware_encoder,
-                    keyframe_interval: runtime_settings.keyframe_interval(),
-                    latency_ms: config.webrtc.pipeline_latency_ms,
-                })
+                let new_pipeline = gstreamer::VideoPipeline::with_bitrate(
+                    PipelineConfig {
+                        source_width: target.width,
+                        source_height: target.height,
+                        width: w,
+                        height: h,
+                        framerate: fps,
+                        bitrate,
+                        codec: config.webrtc.video_codec,
+                        hardware_encoder: config.webrtc.hardware_encoder,
+                        keyframe_interval: runtime_settings.keyframe_interval(),
+                        latency_ms: config.webrtc.pipeline_latency_ms,
+                    },
+                    kbps,
+                )
                 .map_err(|e| e.to_string())?;
                 let _ = pipeline.stop();
                 if let Err(e) = new_pipeline.start() {
@@ -885,6 +899,9 @@ fn run(
                     }
                 }
                 pipeline = new_pipeline;
+                if !format_changed {
+                    rate_rebuild_at = Instant::now() + Duration::from_secs(3);
+                }
                 if target != old_desktop {
                     comp.resize_windows(target.width, target.height);
                     last_render = Instant::now() - Duration::from_secs(1);
@@ -898,18 +915,15 @@ fn run(
                 }
                 comp.needs_redraw = true;
                 comp.taskbar_dirty = true;
-                // Never reuse packets or cached frames from the previous encoder.
+                // Never reuse packets from the previous encoder.
                 rtp_frame_buf.clear();
-                keyframe_buf.clear();
                 prev_rtp_ts = None;
                 last_rtp_sample = None;
-                in_keyframe = false;
-                shared_state.set_keyframe_cache(Vec::new());
                 pipeline.request_keyframe();
                 video_update_retry_at = Instant::now();
                 info!(
                     "Desktop {}x{}, video {}x{} at {} fps, {} kbps",
-                    target.width, target.height, w, h, fps, bitrate
+                    target.width, target.height, w, h, fps, kbps
                 );
                 Ok(())
             })();
@@ -928,10 +942,17 @@ fn run(
             shared_state.send_text(shared_state.display_message());
         }
 
+        *shared_state.video_rate.lock().unwrap() = webrtc::pacing::VideoRate {
+            target: pipeline.config().bitrate,
+            kbps: pipeline.bitrate(),
+        };
+        if shared_state.take_keyframe_request() | runtime_settings.take_keyframe_request() {
+            pipeline.request_keyframe();
+            comp.needs_redraw = true;
+        }
         if comp.needs_redraw {
             last_visual_activity_at = Instant::now();
         }
-        apply_runtime_settings(&runtime_settings, &pipeline);
 
         let next_render_state = desired_render_state(&shared_state, last_visual_activity_at);
         if next_render_state != render_state {
@@ -944,8 +965,6 @@ fn run(
                 &mut rtp_frame_buf,
                 &mut prev_rtp_ts,
                 &mut last_rtp_sample,
-                &mut in_keyframe,
-                &mut keyframe_buf,
                 &mut last_frame,
                 &mut last_render,
             );
@@ -982,13 +1001,31 @@ fn run(
             event_loop.dispatch(Some(Duration::ZERO), &mut comp)?;
             comp.display_handle.flush_clients().ok();
 
+            pull_and_broadcast_rtp(
+                &pipeline,
+                &shared_state,
+                &mut rtp_packets,
+                &mut rtp_frame_buf,
+                &mut prev_rtp_ts,
+                &mut last_rtp_sample,
+            );
+            let plan = shared_state.video_plan(bitrate);
+            if plan.recover
+                && last_recovery
+                    .is_none_or(|last: Instant| last.elapsed() >= Duration::from_secs(2))
+            {
+                pipeline.request_keyframe();
+                comp.needs_redraw = true;
+                last_recovery = Some(Instant::now());
+            }
+
             // Render + encode if any client committed new content.
             // Also force periodic renders when sessions are active to ensure
             // the browser always has decodable video frames.
             if !comp.needs_redraw && last_render.elapsed() >= Duration::from_secs(1) {
                 comp.needs_redraw = true;
             }
-            if comp.needs_redraw {
+            if comp.needs_redraw && !plan.blocked {
                 comp.needs_redraw = false;
                 match backend.render_frame(&mut comp) {
                     Some(pixels) => {
@@ -1008,6 +1045,7 @@ fn run(
                             );
                         }
                         if let Err(e) = push_result {
+                            comp.needs_redraw = true;
                             warn!("Failed to push frame: {}", e);
                             continue;
                         }
@@ -1056,23 +1094,6 @@ fn run(
             backend.send_frame_callbacks(&comp);
             comp.display_handle.flush_clients().ok();
             last_observer_frame = Instant::now();
-        }
-
-        if render_state == RenderState::Active {
-            pull_and_broadcast_rtp(
-                &pipeline,
-                &shared_state,
-                &mut rtp_packets,
-                &mut keyframe_buf,
-                &mut in_keyframe,
-                &mut rtp_frame_buf,
-                &mut prev_rtp_ts,
-                &mut last_rtp_sample,
-            );
-        }
-
-        if shared_state.take_keyframe_request() {
-            pipeline.request_keyframe();
         }
 
         if last_stats.elapsed() >= Duration::from_secs(1) {
@@ -1768,27 +1789,10 @@ fn inject_key_impl(
     );
 }
 
-/// Check if an RTP packet contains an H.264 keyframe NAL unit.
-fn is_h264_keyframe_packet(data: &[u8]) -> bool {
-    let hdr_len = webrtc::media_track::rtp_util::header_length(data).unwrap_or(12);
-    if data.len() <= hdr_len {
-        return false;
-    }
-    let nal_type = data[hdr_len] & 0x1F;
-    match nal_type {
-        5 | 7 | 8 => true,
-        24 => true,
-        28 if data.len() > hdr_len + 1 => (data[hdr_len + 1] & 0x1F) == 5,
-        _ => false,
-    }
-}
-
 fn pull_and_broadcast_rtp(
     pipeline: &gstreamer::VideoPipeline,
     shared: &Arc<web::SharedState>,
     rtp_count: &mut u64,
-    keyframe_buf: &mut Vec<Vec<u8>>,
-    in_keyframe: &mut bool,
     frame_buf: &mut Vec<Vec<u8>>,
     prev_ts: &mut Option<u32>,
     last_sample: &mut Option<Instant>,
@@ -1804,7 +1808,7 @@ fn pull_and_broadcast_rtp(
             // set marker bit on its last packet and flush.
             if let Some(prev) = *prev_ts {
                 if ts != prev && !frame_buf.is_empty() {
-                    flush_frame(frame_buf, shared, rtp_count, keyframe_buf, in_keyframe);
+                    flush_frame(frame_buf, shared, rtp_count);
                 }
             }
             *prev_ts = Some(ts);
@@ -1815,7 +1819,7 @@ fn pull_and_broadcast_rtp(
                 .map(|pkt| pkt.len() >= 2 && (pkt[1] & 0x80) != 0)
                 .unwrap_or(false);
             if has_marker {
-                flush_frame(frame_buf, shared, rtp_count, keyframe_buf, in_keyframe);
+                flush_frame(frame_buf, shared, rtp_count);
             }
         }
     }
@@ -1825,20 +1829,14 @@ fn pull_and_broadcast_rtp(
     if !frame_buf.is_empty() {
         if let Some(ts) = last_sample {
             if ts.elapsed() >= Duration::from_millis(50) {
-                flush_frame(frame_buf, shared, rtp_count, keyframe_buf, in_keyframe);
+                flush_frame(frame_buf, shared, rtp_count);
             }
         }
     }
 }
 
 /// Set the marker bit on the last packet in the frame buffer, then broadcast all packets.
-fn flush_frame(
-    frame_buf: &mut Vec<Vec<u8>>,
-    shared: &Arc<web::SharedState>,
-    rtp_count: &mut u64,
-    keyframe_buf: &mut Vec<Vec<u8>>,
-    in_keyframe: &mut bool,
-) {
+fn flush_frame(frame_buf: &mut Vec<Vec<u8>>, shared: &Arc<web::SharedState>, rtp_count: &mut u64) {
     // Set marker bit on the last packet of the frame
     if let Some(last) = frame_buf.last_mut() {
         if last.len() >= 2 {
@@ -1846,51 +1844,9 @@ fn flush_frame(
         }
     }
 
-    for data in frame_buf.drain(..) {
-        let is_kf = is_h264_keyframe_packet(&data);
-        if is_kf && !*in_keyframe {
-            keyframe_buf.clear();
-            *in_keyframe = true;
-        }
-        if *in_keyframe {
-            keyframe_buf.push(data.clone());
-            let marker = data.len() >= 2 && (data[1] & 0x80) != 0;
-            if marker {
-                shared.set_keyframe_cache(keyframe_buf.clone());
-                log::info!(
-                    "Cached keyframe: {} pkts, {} bytes",
-                    keyframe_buf.len(),
-                    keyframe_buf.iter().map(|p| p.len()).sum::<usize>()
-                );
-                *in_keyframe = false;
-            }
-        }
-
-        *rtp_count += 1;
-        if *rtp_count <= 3 || *rtp_count % 500 == 0 {
-            log::info!(
-                "broadcast_rtp #{} receivers={}",
-                *rtp_count,
-                shared.rtp_receiver_count()
-            );
-        }
-        shared.broadcast_rtp(data);
-    }
-}
-
-fn apply_runtime_settings(
-    rs: &Arc<runtime_settings::RuntimeSettings>,
-    pipeline: &gstreamer::VideoPipeline,
-) {
-    if rs.take_keyframe_request() {
-        pipeline.request_keyframe();
-    }
-    // Bitrate/FPS changes rebuild the pipeline above so its H.264 level and
-    // negotiated receive envelope stay consistent with the actual stream.
-    let new_ki = rs.keyframe_interval();
-    if new_ki != pipeline.config().keyframe_interval {
-        pipeline.set_keyframe_interval(new_ki);
-    }
+    *rtp_count += frame_buf.len() as u64;
+    let keyframe = webrtc::media_track::is_keyframe(shared.config.webrtc.video_codec, frame_buf);
+    shared.broadcast_rtp(std::mem::take(frame_buf).into(), keyframe);
 }
 
 fn push_observer_frame(
@@ -2022,8 +1978,6 @@ fn handle_render_state_transition(
     rtp_frame_buf: &mut Vec<Vec<u8>>,
     prev_rtp_ts: &mut Option<u32>,
     last_rtp_sample: &mut Option<Instant>,
-    in_keyframe: &mut bool,
-    keyframe_buf: &mut Vec<Vec<u8>>,
     last_frame: &mut Instant,
     last_render: &mut Instant,
 ) {
@@ -2043,8 +1997,6 @@ fn handle_render_state_transition(
             rtp_frame_buf.clear();
             *prev_rtp_ts = None;
             *last_rtp_sample = None;
-            *in_keyframe = false;
-            keyframe_buf.clear();
             *last_frame = Instant::now();
             *last_render = Instant::now() - Duration::from_secs(1);
         }
@@ -2060,8 +2012,6 @@ fn handle_render_state_transition(
             rtp_frame_buf.clear();
             *prev_rtp_ts = None;
             *last_rtp_sample = None;
-            *in_keyframe = false;
-            keyframe_buf.clear();
             *last_frame = Instant::now();
             *last_render = Instant::now() - Duration::from_secs(1);
         }

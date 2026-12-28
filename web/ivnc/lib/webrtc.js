@@ -181,6 +181,7 @@ export class WebRTCDemo {
 		 * @type {RTCDataChannel}
 		 */
 		this._send_channel = null;
+		this.networkReport = null;
 
 		/**
 		 * @type {RTCDataChannel}
@@ -548,7 +549,13 @@ export class WebRTCDemo {
 			}
 		}
 
-		if (msg.type === 'uplink') {
+		if (msg.type === 'probe') {
+			if (Number.isInteger(msg.data) && msg.data >= 0 && msg.data <= 0xffffffff) {
+				this.sendDataChannelMessage(`_echo,${msg.data}`);
+			}
+		} else if (msg.type === 'network') {
+			this.networkReport = msg.data;
+		} else if (msg.type === 'uplink') {
 			this.uplink?.message(msg.data);
 		} else if (msg.type === 'clipboard_caps' || msg.type === 'paste_ack' || msg.type === 'clipboard_status') {
 			this.onclipboardmessage?.(msg.type, msg.data);
@@ -1236,6 +1243,7 @@ export class WebRTCDemo {
 		const channel = this._send_channel;
 		this.ondatachannelclose?.();
 		this._send_channel = null;
+		this.networkReport = null;
 		this.clipboardcontent.length = 0;
 		this._clipboardEncodedLength = 0;
 		this._clipboardMetadata = null;
