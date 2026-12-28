@@ -409,6 +409,8 @@ mod tests {
             height: 10,
             scene: SceneState::default(),
             last_change_at: Some(Instant::now()),
+            last_click_reaction_at: None,
+            last_click_effect_at: None,
             last_change_small: false,
             last_change_share: 0.5,
             changed_since_fetch: None,

@@ -162,10 +162,10 @@ async function noRemoteInput(page){
  assert.deepEqual([...remote,...frameRemote].filter(m=>m!=='kr'),[]);
  assert(!capture.includes(true));
 }
-async function shot(page,name,clip){
+async function shot(page,name,options){
  if(page.context().browser().browserType().name()!=='chromium')return;
  mkdirSync(shots,{recursive:true});
- await page.screenshot({path:path.join(shots,name+'.png'),scale:'css',clip});
+ await page.screenshot({path:path.join(shots,name+'.png'),scale:'css',...options});
 }
 function record(id,request,over={}){
  const steps=[
@@ -308,6 +308,7 @@ async function expenseForm(page){
  #expense b{grid-column:2;background:#0973c7;color:white;text-align:center;width:140px;border-radius:8px}
  @media(max-width:500px){#expense{font-size:16px;inset:4% 3% auto;padding-bottom:6%} #expense main{width:92%;gap:16px 0;grid-template-columns:30% 70%}}`});
 }
+const recommended={api:'responses',base_url:'https://api.deepseek.com/v1',model:'deepseek-flash',effort:'none'};
 const cases=[
 ...['desktop','application'].flatMap(view=>[true,false].map(pinned=>[
  view+' picture, clicks and a single resize with the '+(pinned?'pinned':'self-hiding')+' toolbar',async page=>{
@@ -484,7 +485,7 @@ const cases=[
  await keyboard(page,480,22);
  await check(480,22);
  await page.locator('.chat-input').fill('把刚才那趟填到报销单里');
- await shot(page,'narrow-keyboard',{x:0,y:22,width:390,height:480});
+ await shot(page,'narrow-keyboard',{clip:{x:0,y:22,width:390,height:480}});
  api.firstView=true;
  await page.evaluate(()=>fixture.remote.length=0);
  await page.keyboard.down('Enter');
@@ -1389,6 +1390,97 @@ const cases=[
  await page.locator('#agent-key-remove').click();
  await page.locator('#agent-key-remove').waitFor({state:'hidden'});
  assert.deepEqual(api.puts[1],{key:''}); assert.equal(await page.locator('#agent-effort').inputValue(),'draft');
+}],
+['settings recommendation fills only the model fields by keyboard without sending a request',async page=>{
+ Object.assign(api.config,{base_url:'',model:'',key_set:false,configured:false,coordinates:'image_pixels'});
+ await page.route('**/api/console/overview',route=>route.fulfill({json:{}}));
+ await page.goto(new URL('/console.html#agent',page.url()).href);
+ await page.locator('#section-agent.active #agent-recommend:enabled').waitFor();
+ const button=page.getByRole('button',{name:'填入推荐设置'});
+ await assertText(page,'#agent-recommendation','推荐：DeepSeek deepseek-flash，响应快。屏幕画面会发送给 DeepSeek。');
+ assert.equal(await page.locator('#agent-base-url').inputValue(),'');
+ assert.equal(await page.locator('#agent-model').inputValue(),'');
+ assert(await page.locator('#agent-save').isDisabled());
+ await shot(page,'settings-recommended-desktop');
+ const requests=[];
+ page.on('request',request=>requests.push(request.url()));
+ await button.press('Enter');
+ await assertText(page,'#agent-settings-message','有未保存的改动');
+ assert.equal(await page.evaluate(()=>document.activeElement.id),'agent-key');
+ assert(await button.isHidden());
+ assert(await page.locator('#agent-recommendation').isVisible());
+ for(const [field,expected] of Object.entries(recommended)){
+  assert.equal(await page.locator('#agent-'+field.replace('_','-')).inputValue(),expected);
+ }
+ assert.deepEqual(requests,[]);
+ await page.locator('#agent-save').click();
+ await assertText(page,'#agent-settings-message','已保存。');
+ assert.deepEqual(api.puts,[recommended]);
+}],
+['settings recommendation keeps the key check, a typed key and other edits',async page=>{
+ Object.assign(api.config,{api:'responses',effort:'low',mode:'careful',max_side:960,max_steps:23,max_minutes:8,proxy:'http://proxy.example:8080'});
+ await openSettings(page);
+ const button=page.locator('#agent-recommend'),key=page.locator('#agent-key');
+ await page.locator('#agent-base-url').fill(recommended.base_url);
+ await button.click();
+ assert.equal(await page.evaluate(()=>document.activeElement.id),'agent-key');
+ assert.equal(await key.inputValue(),'');
+ assert.deepEqual(api.puts,[]);
+ api.refuse={code:'key_required'};
+ await page.locator('#agent-save').click();
+ await assertText(page,'#agent-settings-message','请重新填写 Key');
+ const patch={base_url:recommended.base_url,model:recommended.model,effort:'none'};
+ assert.deepEqual(api.puts,[patch]);
+ await page.locator('.agent-settings-more summary').click();
+ await page.locator('#agent-instructions').fill('保留这段说明');
+ await page.locator('#agent-effort').fill('high');
+ await key.fill('sk-typed');
+ await button.click();
+ assert.equal(await key.inputValue(),'sk-typed');
+ assert.equal(await page.locator('#agent-instructions').inputValue(),'保留这段说明');
+ assert(await button.isHidden());
+ await page.locator('#agent-save').click();
+ await assertText(page,'#agent-settings-message','已保存。');
+ assert.deepEqual(api.puts,[patch,{...patch,key:'sk-typed',instructions:'保留这段说明'}]);
+}],
+['390 px settings translate the recommendation and hide the button when all four values match',async page=>{
+ Object.assign(api.config,recommended);
+ await page.emulateMedia({colorScheme:'dark'});
+ await openSettings(page);
+ const button=page.locator('#agent-recommend');
+ assert(await button.isHidden());
+ assert(await page.locator('#agent-recommendation').isVisible());
+ await page.locator('#agent-api').selectOption('chat');
+ await shot(page,'settings-recommended-390',{fullPage:true});
+ await page.locator('#lang-toggle').click();
+ await assertText(page,'#agent-recommendation','We recommend deepseek-flash for fast replies. Screenshots are sent to DeepSeek.');
+ await assertText(page,'#agent-recommend','Fill in recommended settings');
+ assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+ assert((await button.boundingBox()).height>=44);
+ await button.tap();
+ assert(await button.isHidden());
+ assert.notEqual(await page.evaluate(()=>document.activeElement.id),'agent-key');
+ assert(await page.locator('#agent-save').isDisabled());
+}],
+['settings recommendation is disabled while refreshing and saving',async page=>{
+ await openSettings(page);
+ for(const action of ['refresh','save']){
+  let release;
+  const pending=new Promise(resolve=>{release=resolve});
+  await page.route('**/api/agent/config',async route=>{await pending;await route.continue()},{times:1});
+  if(action==='refresh'){
+   await page.locator('#nav-general').click();
+   await page.locator('#nav-agent').click();
+   await assertText(page,'#agent-settings-message','正在加载');
+  }else{
+   await page.locator('#agent-model').fill('another-model');
+   await page.locator('#agent-save').click();
+   await assertText(page,'#agent-save','正在保存');
+  }
+  assert(await page.locator('#agent-recommend').isDisabled());
+  release();
+  await page.locator('#agent-recommend:enabled').waitFor();
+ }
 }],
 ['settings explain refused values and keep the edits',async page=>{
  await openSettings(page);

@@ -87,6 +87,10 @@ pub enum Command {
 }
 
 impl Command {
+    pub(super) fn is_ctrl_w(&self) -> bool {
+        matches!(self, Self::Key { keysyms } if keysyms.as_slice() == [CTRL_L, 'w' as u32])
+    }
+
     pub(super) fn closes_window(&self) -> bool {
         if matches!(self, Self::ReplaceTab) {
             return true;

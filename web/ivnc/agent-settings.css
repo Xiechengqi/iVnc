@@ -1,4 +1,7 @@
 .agent-settings { font-size: 14px; }
+.agent-settings-recommendation { display: flex; flex-wrap: wrap; align-items: center; column-gap: 8px; min-height: 44px; margin-top: 4px; }
+#agent-recommend { padding: 0; border: 0; background: transparent; color: #075fa8; text-decoration: underline; text-underline-offset: 3px; }
+#agent-recommend:hover:enabled { text-decoration-thickness: 2px; }
 .agent-settings-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; min-height: 44px; }
 .agent-settings-row > label { flex: 0 1 200px; }
 .agent-settings-row > input, .agent-settings-row > select, .agent-settings-key { flex: 1 1 280px; min-width: 0; }

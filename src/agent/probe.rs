@@ -712,6 +712,7 @@ impl ClickPage {
             prompt.push_str(&button.label);
         }
         TurnRequest {
+            has_tab_strip: false,
             instructions: context::instructions(space, targets.len(), None),
             messages: vec![Message {
                 role: Role::User,
@@ -847,6 +848,7 @@ fn test_timeout() -> EngineError {
 
 fn text_request(instructions: &str, text: &str, effort: Option<String>) -> TurnRequest {
     TurnRequest {
+        has_tab_strip: false,
         instructions: instructions.into(),
         messages: vec![Message {
             role: Role::User,
@@ -863,6 +865,7 @@ fn picture_request(
     effort: Option<String>,
 ) -> TurnRequest {
     TurnRequest {
+        has_tab_strip: false,
         instructions: instructions.into(),
         messages: vec![Message {
             role: Role::User,

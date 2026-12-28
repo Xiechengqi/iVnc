@@ -290,6 +290,7 @@ class Fixture:
         self.lock = threading.Lock()
         self.port = free_port()
         self.page = page_html.encode()
+        self.report_png = None
         self.cold_url = '/'
         outer = self
 
@@ -314,6 +315,8 @@ class Fixture:
                     return
                 if self.path.split('?', 1)[0] == '/':
                     self.send_page(200, outer.page, 'text/html; charset=utf-8')
+                elif self.path.split('?', 1)[0] == '/reports.png' and outer.report_png:
+                    self.send_page(200, outer.report_png, 'image/png')
                 else:
                     self.send_page(404, b'not found')
 
@@ -808,6 +811,8 @@ class TabBrowser:
         self.trial = secrets.token_hex(12)
         self.seq = env.fixture.seq
         base = f'http://127.0.0.1:{env.fixture.port}/'
+        self.task = task
+        self.monitor = None
         self.ownpage = task == 'ownpage'
         case = 'form' if self.ownpage else task
         self.url = f'{base}?case={case}&trial={self.trial}&tab='
@@ -850,6 +855,10 @@ class TabBrowser:
             self.process = self.chrome_process()
             if self.process is None:
                 raise RuntimeError('tabbed browser process not found')
+            if self.task == 'mytab':
+                # pagehide also fires for navigation. Watch actual tab closures, including temporary tabs.
+                self.monitor = self.browser_cdp()
+                self.monitor.cmd('Target.setDiscoverTargets', dict(discover=True, filter=[dict(type='page')]))
             endpoint = e.root / 'home/runtimes' / self.appid / 'endpoint.json'
             # Without an observer the page gets no animation frames.
             agent = e.connect_agent(json.loads(endpoint.read_text()))
@@ -868,11 +877,14 @@ class TabBrowser:
         with DIRECT_HTTP.open(f'http://127.0.0.1:{self.port}/json/list', timeout=2) as response:
             return {p['id']: p for p in json.load(response) if p['type'] == 'page'}
 
+    def browser_cdp(self):
+        with DIRECT_HTTP.open(f'http://127.0.0.1:{self.port}/json/version', timeout=2) as response:
+            return CDP(json.load(response)['webSocketDebuggerUrl'])
+
     def chrome_process(self):
         pid = None
         try:
-            with DIRECT_HTTP.open(f'http://127.0.0.1:{self.port}/json/version', timeout=2) as response:
-                browser = CDP(json.load(response)['webSocketDebuggerUrl'])
+            browser = self.browser_cdp()
             try:
                 processes = browser.cmd('SystemInfo.getProcessInfo', timeout=2).get('processInfo', [])
                 pid = next((p.get('id') for p in processes if p.get('type') == 'browser'), None)
@@ -923,6 +935,14 @@ class TabBrowser:
         page = self.snapshot() if status == 'running' else dict(tabs=[])
         process = self.chrome_process() if status == 'running' else None
         page['same_process'] = bool(process) and process == self.process
+        if self.monitor:
+            if page['same_process']:
+                self.monitor.cmd('Target.getTargets')
+            page['closed_tabs'] = []
+            while not self.monitor.events.empty():
+                event = self.monitor.events.get_nowait()
+                if event['method'] == 'Target.targetDestroyed':
+                    page['closed_tabs'].append(event['params']['targetId'])
         events = [ev for ev in self.e.fixture.events(self.seq) if ev.get('trial') == self.trial]
         events.sort(key=lambda v: (v['wall_ms'], v['server_t']))
         for index, ev in enumerate(events, 1):
@@ -930,6 +950,9 @@ class TabBrowser:
         return page, events
 
     def close(self):
+        if self.monitor:
+            self.monitor.close()
+            self.monitor = None
         if self.appid:
             if self.e.api('/api/apps/' + self.appid, 'DELETE', timeout=25)[0] >= 300:
                 raise RuntimeError('remove trial browser')
