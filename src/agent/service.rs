@@ -187,7 +187,7 @@ fn display_name(app: &ManagedApp, entries: &TargetEntries) -> String {
 }
 
 impl Targets {
-    pub async fn list(&self, current: &Target) -> Result<String, String> {
+    pub async fn list(&self, current: &Target, initial: bool) -> Result<String, String> {
         let deadline = tokio::time::Instant::now() + TITLE_TIMEOUT;
         let apps = self
             .apps
@@ -199,11 +199,16 @@ impl Targets {
             tokio::task::spawn_blocking(move || target_entries(source.as_ref(), &current_entries))
                 .await
                 .map_err(|error| error.to_string())??;
-        let mut lines = vec![match current {
-            Target::Desktop => "Local apps (operating the shared desktop)".into(),
-            Target::None => "Local apps (no application yet)".into(),
-            Target::App { .. } => "Local apps (* current)".into(),
-        }];
+        let mut header = match current {
+            Target::Desktop => "Local apps (operating the shared desktop)",
+            Target::None => "Local apps (no application yet)",
+            Target::App { .. } => "Local apps (* current)",
+        }
+        .to_owned();
+        if initial && entries.iter().any(|(app, ..)| !is_current(app, current)) {
+            header.push_str(". If the request says to do something in one of them, first go there with start or switch, even if this picture shows a website of the same name:");
+        }
+        let mut lines = vec![header];
         for (app, status, _) in entries.iter().take(30) {
             let mark = if is_current(app, current) { "*" } else { "-" };
             let state = match status {
@@ -1651,24 +1656,23 @@ mod tests {
         assert_eq!(done.target.json()["app"], "mail");
         assert_eq!(service.snapshot().target.unwrap()["app"], "mail");
         assert_eq!(factory.connect_count(), 4);
-        assert_eq!(requests.len(), 6);
-        for turn in 1..=6 {
+        assert_eq!(done.steps.last(), Some(closes[1]));
+        assert_eq!(requests.len(), 5);
+        for turn in 1..=5 {
             let request = requests.try_recv().unwrap().json();
             let content = &request["messages"].as_array().unwrap().last().unwrap()["content"];
             assert!(content.to_string().contains("image_url"));
             let text = content[0]["text"].as_str().unwrap();
+            assert_eq!(text.contains("Local apps ("), turn == 1 || turn == 3);
+            assert_eq!(
+                text.contains("first go there with start or switch"),
+                turn == 1
+            );
             assert_eq!(
                 text.contains("Before the user gets this answer, clean up."),
                 turn == 5
             );
-            assert_eq!(
-                text.contains(r#"Your answer "finished" is kept for the user"#),
-                turn == 6
-            );
-            if turn == 6 {
-                assert!(text.contains(r#"Now operating "Mail" (mail)"#));
-                assert!(!text.contains("You switched again"));
-            }
+            assert!(!text.contains(r#"Your answer "finished" is kept for the user"#));
         }
         assert_eq!(apps.runtime("mail").0, AppStatus::Running);
         assert_eq!(apps.runtime("edit").0, AppStatus::Stopped);
@@ -1933,6 +1937,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn initial_list_needs_another_app_to_suggest_switching() {
+        let apps = FakeApps::new();
+        let targets = Targets {
+            apps: Some(apps.clone()),
+            connector: unused_connector(),
+        };
+        assert_eq!(
+            targets.list(&Target::None, true).await.unwrap(),
+            "Local apps (no application yet)"
+        );
+        apps.add("mail", "Mail", AppStatus::Running);
+        let current = Target::App {
+            id: "mail".into(),
+            name: "Mail".into(),
+        };
+        assert_eq!(
+            targets.list(&current, true).await.unwrap(),
+            "Local apps (* current)\n* \"Mail\" running"
+        );
+    }
+
+    #[tokio::test]
     async fn first_prompt_and_apps_read_fresh_titles_without_switching() {
         let apps = FakeApps::new();
         apps.add("chrome", "Chrome", AppStatus::Stopped);
@@ -1969,7 +1995,7 @@ mod tests {
             .unwrap();
         let first = soon(requests.recv()).await.unwrap().json();
         assert!(first["messages"][2]["content"][0]["text"].as_str().unwrap().contains(
-            "Local apps (no application yet)\n- \"Chrome\" stopped\n- \"Railboard\" running, window \"读书会报名 · Northbank\"\n"
+            "Local apps (no application yet). If the request says to do something in one of them, first go there with start or switch, even if this picture shows a website of the same name:\n- \"Chrome\" stopped\n- \"Railboard\" running, window \"读书会报名 · Northbank\"\n"
         ));
         let next = soon(requests.recv()).await.unwrap().json();
         assert!(next["messages"][3]["content"].as_str().unwrap().contains(
@@ -2026,7 +2052,7 @@ mod tests {
         );
         let body = request.json();
         let prompt = body["messages"][2]["content"][0]["text"].as_str().unwrap();
-        let mut expected = vec!["Local apps (* current)".to_string()];
+        let mut expected = vec!["Local apps (* current). If the request says to do something in one of them, first go there with start or switch, even if this picture shows a website of the same name:".to_string()];
         for i in [4, 0, 1, 2, 3, 5] {
             let mark = if i == 4 { "*" } else { "-" };
             expected.push(format!("{mark} \"App {i}\" running, window \"Window {i}\""));
@@ -2069,7 +2095,7 @@ mod tests {
             connector: unused_connector(),
         };
         let start = std::time::Instant::now();
-        let list = soon(targets.list(&Target::None)).await.unwrap();
+        let list = soon(targets.list(&Target::None, false)).await.unwrap();
         eprintln!(
             "Application list with a stalled worker took {:?}",
             start.elapsed()
@@ -2107,7 +2133,13 @@ mod tests {
             Some(apps.clone()),
             unused_connector(),
         );
-        let list = service.inner.targets.list(&Target::Desktop).await.unwrap();
+        let list = service
+            .inner
+            .targets
+            .list(&Target::Desktop, true)
+            .await
+            .unwrap();
+        assert_eq!(list.lines().next(), Some("Local apps (operating the shared desktop). If the request says to do something in one of them, first go there with start or switch, even if this picture shows a website of the same name:"));
         assert_eq!(*apps.title_requests.lock().unwrap(), ["worker"]);
         assert_eq!(list.lines().count(), 3);
         assert!(list.contains("\"worker\" running") && list.contains("\"starting\" starting"));
@@ -2184,7 +2216,7 @@ mod tests {
             id: "id-32".into(),
             name: "App 32".into(),
         };
-        let list = targets.list(&current).await.unwrap();
+        let list = targets.list(&current, false).await.unwrap();
         assert_eq!(list.lines().count(), 31);
         assert_eq!(list.lines().nth(1), Some("* \"App 32\" running"));
         assert_eq!(list.lines().last(), Some("- \"App 25\" running"));
@@ -2820,9 +2852,15 @@ mod tests {
             .unwrap()
             .contains("book a train"));
         wait_task(&service, |view| view.state == TaskState::Done).await;
-        for _ in 0..2 {
+        for turn in 1..=2 {
             let request = soon(requests.recv()).await.unwrap().json();
             assert_eq!(request["model"], "new-model");
+            assert_eq!(
+                request
+                    .to_string()
+                    .contains("first go there with start or switch"),
+                turn == 1
+            );
             assert_eq!(
                 request["messages"][1]["content"],
                 concat!(

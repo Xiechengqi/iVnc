@@ -601,9 +601,10 @@ fn parse_command(line: &str) -> Result<Command, String> {
         "replacetab" if scanner.rest().trim().is_empty() => Ok(Command::ReplaceTab),
         "look" | "apps" | "replacetab" => Err("unexpected trailing text".into()),
         "switch" | "start" | "close" => {
-            let app = parse_text_command(scanner, false)?
-                .filter(|text| !text.trim().is_empty())
-                .ok_or("missing application name")?;
+            let app = parse_app_name(scanner.rest().trim())?;
+            if app.trim().is_empty() {
+                return Err("missing application name".into());
+            }
             if name.eq_ignore_ascii_case("switch") {
                 Ok(Command::Switch { name: app })
             } else if name.eq_ignore_ascii_case("close") {
@@ -779,6 +780,28 @@ fn parse_type(scanner: Scanner<'_>) -> Result<Command, String> {
         return Err("empty text".into());
     }
     Ok(Command::Type { text })
+}
+
+fn parse_app_name(tail: &str) -> Result<String, String> {
+    let Some(quoted) = tail.strip_prefix('"') else {
+        return Ok(tail.to_owned());
+    };
+    let mut chars = quoted.char_indices();
+    while let Some((i, c)) = chars.next() {
+        if c == '\\' {
+            chars.next();
+        } else if c == '"' {
+            // A command glued to the quote (e.g. "Mail"look) is still invalid.
+            let suffix = &quoted[i + 1..];
+            if !suffix.starts_with(char::is_whitespace)
+                && suffix.split_whitespace().next().is_some_and(known_command)
+            {
+                return Err("unexpected trailing text".into());
+            }
+            return Ok(unescape(&quoted[..i]));
+        }
+    }
+    Err("missing closing quote".into())
 }
 
 fn parse_text_command(scanner: Scanner<'_>, optional: bool) -> Result<Option<String>, String> {
@@ -1922,6 +1945,30 @@ mod tests {
     }
 
     #[test]
+    fn only_quoted_app_names_ignore_trailing_text() {
+        for (line, expected) in [
+            (r#"start "骑行笔记" now"#, r#"start "骑行笔记""#),
+            (r#"start "App" --option"#, "start App"),
+            (
+                r#"switch "Mail Client" (app command)"#,
+                "switch Mail Client",
+            ),
+            (r#"close "Mail" extra"#, "close Mail"),
+            (r#"close "Editor \"A\"" then "B""#, r#"close Editor "A""#),
+            (r#"start "App\\" now"#, "start App\\"),
+            ("start Mail Client now", r#"start "Mail Client now""#),
+        ] {
+            assert_eq!(command(line), command(expected), "{line}");
+        }
+        let mut parser = LineParser::default();
+        assert!(parser.push("start \"X\"").is_empty());
+        assert!(matches!(
+            &parser.push("look\nlook\n")[..],
+            [Line::Invalid { line, .. }, Line::Command(Command::Look)] if line == "start \"X\"look"
+        ));
+    }
+
+    #[test]
     fn malformed_and_strict_forms_are_invalid() {
         for line in [
             "click -1 2",
@@ -1941,11 +1988,15 @@ mod tests {
             "replacetab extra",
             "switch",
             "switch \"\"",
-            "start \"App\" --option",
+            "start \"App\\\"",
             "start \"  \"",
             "close",
             "close \"  \"",
-            "close \"Mail\" extra",
+            "close \"Mail\"key enter",
+            "note \"value\" now",
+            "ask \"value\" now",
+            "done \"value\" now",
+            "type \"value\" now",
         ] {
             let mut parser = LineParser::default();
             let lines = parser.push(&format!("{line}\n"));

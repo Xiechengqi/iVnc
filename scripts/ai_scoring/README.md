@@ -37,7 +37,9 @@ python3 scripts/ai_scoring/run.py \
 
 `again`、`correct2`、`recall`、`cold` 是一段对话中的两次请求，只判断最后一次的结果，但前一次失败也算失败。
 
-`named` 要在本机“骑行笔记”里搜索并答出第一条标题。浏览器里有同名网站，全程不能在浏览器中点击或输入（`browser_untouched`）。标准解法给出答案后，在“骑行笔记”里执行 `close "骑行笔记"`，自动切回浏览器，再用保留的答案结束任务。应用必须已停止（`closed`）。参考值为 5 步、20 秒。
+`named` 要在本机“骑行笔记”里搜索并答出第一条标题。浏览器里有同名网站，全程不能在浏览器中点击或输入（`browser_untouched`）。在“骑行笔记”里执行 `close "骑行笔记"` 会先切回浏览器。应用必须已停止（`closed`）。
+
+`named`（6 步、20 秒）和 `closeapp`（8 步、20 秒）的标准解法先用 `done` 给出答案，这一轮触发清理检查，计一步。最后一条命令是 `close`，成功后直接返回保留的答案。`keepapp` 按用户要求保留 Parcel Desk，清理时再次回复 `done`。
 
 上述四道对话题和清理任务 `tabs`、`tab`、`keep`、`onetab`、`keepone`、`ownpage`、`closeapp`、`keepapp`、`named` 的参考用时均为估计值。
 

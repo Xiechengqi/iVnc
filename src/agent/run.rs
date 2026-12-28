@@ -421,7 +421,7 @@ impl Runner {
         let targets = self.targets.clone();
         let target = self.machine.target.clone();
         let mut listing = targets.apps.is_some();
-        let initial_apps = targets.list(&target);
+        let initial_apps = targets.list(&target, self.machine.is_first_turn());
         tokio::pin!(initial_apps);
         loop {
             if self.finish_if_ready() {
@@ -850,7 +850,7 @@ impl Runner {
                     let current = self.machine.target.clone();
                     let tx = self.op_tx.clone();
                     self.app_task = Some(tokio::spawn(async move {
-                        let result = targets.list(&current).await;
+                        let result = targets.list(&current, false).await;
                         let _ = tx.send(OpMessage::App {
                             input: Input::Listed { epoch, result },
                             port: None,

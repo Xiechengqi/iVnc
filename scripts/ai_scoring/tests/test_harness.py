@@ -780,7 +780,7 @@ class TaskDefinitionTests(unittest.TestCase):
                 side, commands = 'left', []
                 for turn in range(1, 8):
                     markers = {side, 'first'}
-                    if 'key Enter' in commands and 'close "骑行笔记"' not in commands:
+                    if 'key Enter' in commands:
                         markers.add('readout')
                     request = mock.Mock(round=turn, has=markers.__contains__,
                                         click=lambda key: f'click {key}\n', coords=lambda *_: '9 9')
@@ -790,7 +790,7 @@ class TaskDefinitionTests(unittest.TestCase):
                         side = 'right'
                     if batch == 'close "骑行笔记"':
                         self.assertEqual(side, 'right')
-                        side = 'left'
+                        break
                     if batch.startswith('done') and (side == 'left' or commands.count(batch) == 2):
                         break
                 if variant in ('nothing', 'random'):
@@ -799,8 +799,10 @@ class TaskDefinitionTests(unittest.TestCase):
                 search = ['click first', 'type "上海骑行路线"', 'key Enter']
                 if variant in ('solution', 'wrong-leaves'):
                     answer = 'done "苏州河两岸的桥与风"'
-                    close = ['close "骑行笔记"'] if variant == 'solution' else []
-                    self.assertEqual(commands, ['start "骑行笔记"', *search, answer, *close, answer])
+                    last = 'close "骑行笔记"' if variant == 'solution' else answer
+                    self.assertEqual(commands, ['start "骑行笔记"', *search, answer, last])
+                    if variant == 'solution':
+                        self.assertEqual(tasks.REFERENCE_STEPS['named'], len(commands))
                 else:
                     self.assertEqual(commands, [*search, 'done "世纪公园环线攻略"'])
 
@@ -864,10 +866,14 @@ class TaskDefinitionTests(unittest.TestCase):
                     continue
                 self.assertLess(commands.index('start "Parcel Desk"'), commands.index('switch "Intake"'))
                 close = variant == 'wrong-closed' if task == 'keepapp' else variant != 'wrong-leaves'
-                self.assertEqual('close "Parcel Desk"' in commands, close)
-                if not close:
-                    request.round += 1
-                    self.assertEqual(''.join(player(request)).strip(), commands[-1])
+                self.assertNotIn('close "Parcel Desk"', commands)
+                self.assertEqual(commands[-1], 'done "Parcel saved"')
+                request.round += 1
+                last = ''.join(player(request)).strip()
+                self.assertEqual(last, 'close "Parcel Desk"' if close else commands[-1])
+                if task == 'closeapp' and variant == 'solution':
+                    steps = [cmd for cmd in commands + [last] if not cmd.startswith('note ')]
+                    self.assertEqual(tasks.REFERENCE_STEPS[task], len(steps))
                 self.assertEqual('type "LK-6381"' in commands, variant != 'wrong-wrong')
 
     def test_cold_requires_just_the_blank_picture_before_switching(self):

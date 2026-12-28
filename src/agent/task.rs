@@ -10,7 +10,7 @@ use crate::compositor::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
@@ -256,27 +256,28 @@ struct DoneCheck {
     used: bool,
     rechecks: u8,
     input_since_check: bool,
+    next_command_at_check: u64,
     answer: Option<String>,
     closed_window: bool,
     changed_app: bool,
     first_windows: BTreeMap<String, (Option<String>, usize)>,
-    windows_changed: bool,
+    /// Applications whose windows no longer look as at first.
+    changed_windows: BTreeSet<String>,
 }
 
 impl DoneCheck {
     fn observe(&mut self, target: &Target, picture: &Picture) -> bool {
-        if self.windows_changed {
-            return false;
-        }
         let id = match target {
             Target::Desktop | Target::None => "",
             Target::App { id, .. } => id,
         };
+        if self.changed_windows.contains(id) {
+            return false;
+        }
         let scene = &picture.scene;
         if let Some((title, count)) = self.first_windows.get(id) {
-            self.windows_changed =
-                title != &scene.focused_window_title || *count != scene.window_count;
-            self.windows_changed
+            (title != &scene.focused_window_title || *count != scene.window_count)
+                && self.changed_windows.insert(id.to_owned())
         } else {
             self.first_windows.insert(
                 id.to_owned(),
@@ -286,18 +287,33 @@ impl DoneCheck {
         }
     }
 
+    /// A stopped application leaves no windows to clean up.
+    fn forget_app(&mut self, id: &str) {
+        self.first_windows.remove(id);
+        self.changed_windows.remove(id);
+    }
+
     fn can_check_cleanup(&self) -> bool {
         !self.used || (self.input_since_check && self.rechecks < 2)
     }
 
-    fn given(&mut self, answer: Option<String>) {
+    fn given(&mut self, answer: Option<String>, next_command: u64) {
         if self.used {
             self.rechecks += 1;
         }
         self.used = true;
         self.input_since_check = false;
+        self.next_command_at_check = next_command;
         self.changed_app = false;
         self.answer = answer;
+    }
+
+    fn can_finish_after_close(&self, next_command: u64) -> bool {
+        // Closing shortcuts and stale input also advance the command number.
+        self.used
+            && self.answer.is_some()
+            && self.next_command_at_check == next_command
+            && self.changed_windows.is_empty()
     }
 
     fn answer_notice(&self) -> Option<String> {
@@ -318,6 +334,28 @@ struct PendingDoneCheck {
     answer: Option<String>,
 }
 
+fn may_want_app_open(request: &str) -> bool {
+    let english = [
+        "open", "opened", "start", "launch", "run", "running", "keep", "leave",
+    ];
+    let chinese = [
+        "打开",
+        "开着",
+        "启动",
+        "运行",
+        "开启",
+        "保留",
+        "留着",
+        "别关",
+        "不要关",
+        "不关",
+    ];
+    request
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .any(|word| english.iter().any(|w| word.eq_ignore_ascii_case(w)))
+        || chinese.iter().any(|word| request.contains(word))
+}
+
 fn cleanup_notice(
     request: &str,
     history: &History,
@@ -335,13 +373,21 @@ fn cleanup_notice(
             .chain(history.user_texts().skip(1))
             .collect::<Vec<_>>()
             .join("\n");
+        let may_want_open = may_want_app_open(&request);
         let request: String = request.chars().take(600).collect();
         text.push_str(&format!(" The request was: {request:?}"));
         for app in remaining {
-            text.push_str(&format!(
-                " You started {}; it still runs. If the request says to open or start it, the user wants it open: leave it. Otherwise close it: close {:?}.",
-                app.label, app.close_by
-            ));
+            if may_want_open {
+                text.push_str(&format!(
+                    " You started {}; it still runs. If the request says to open or start it, the user wants it open: leave it. Otherwise close it: close {:?}.",
+                    app.label, app.close_by
+                ));
+            } else {
+                text.push_str(&format!(
+                    " You started {} for this task and it still runs. Reply close {:?} now, unless the request itself says to open it or leave it open.",
+                    app.label, app.close_by
+                ));
+            }
         }
     }
     text.push_str(" Close temporary tabs, windows and dialogs you opened");
@@ -1359,6 +1405,7 @@ impl TaskMachine {
                     let outcome = result.map(|id| {
                         self.cleanup.started.remove(&id);
                         self.cleanup.inherited.remove(&id);
+                        self.done_check.forget_app(&id);
                         CommandOutcome::Ok
                     });
                     self.app_result(outcome, None, now, effects);
@@ -1889,7 +1936,7 @@ impl TaskMachine {
             });
             self.save |= self.done_check.observe(&self.target, &success.picture);
             if let Some(check) = seed.done_check.take() {
-                self.done_check.given(check.answer);
+                self.done_check.given(check.answer, self.next_command);
                 self.save = true;
                 seed.notices.push(cleanup_notice(
                     &self.request_text,
@@ -2909,8 +2956,8 @@ impl TaskMachine {
         };
         round.checking_apps = false;
         let text = text.filter(|answer| !answer.trim().is_empty());
-        let cleanup =
-            !remaining.is_empty() || (self.next_command > 1 && self.done_check.windows_changed);
+        let cleanup = !remaining.is_empty()
+            || (self.next_command > 1 && !self.done_check.changed_windows.is_empty());
         if (cleanup && self.done_check.can_check_cleanup())
             || (round.input_started > 0 && !self.done_check.used)
         {
@@ -2922,6 +2969,10 @@ impl TaskMachine {
         } else {
             self.finish_done(text, now, effects);
         }
+    }
+
+    pub(super) fn is_first_turn(&self) -> bool {
+        self.next_turn == 1
     }
 
     pub(super) fn waiting_for_app(&self) -> bool {
@@ -2975,6 +3026,15 @@ impl TaskMachine {
         }
         if let Some(replacement) = replacement {
             self.replace_target(replacement, now, effects);
+        }
+        if matches!(command, Command::Close { .. })
+            && outcome == CommandOutcome::Ok
+            && self.cleanup.started.is_empty()
+            && self.done_check.can_finish_after_close(self.next_command)
+        {
+            self.record_command_step(&command, &outcome, now);
+            self.finish_done(None, now, effects);
+            return;
         }
         self.note_command_step(&command, &outcome, now, effects);
         if self.switches >= BACK_AND_FORTH_LIMIT {
@@ -4916,10 +4976,8 @@ mod tests {
         let instructions = &request(&first).instructions;
         assert!(instructions.contains("apps lists"));
         assert!(instructions.contains("close \"name or id\""));
-        assert!(instructions.contains("use that app, not its website."));
-        assert!(instructions.contains(
-            "A word that only describes the task or a control on the screen does not name an app."
-        ));
+        assert!(!instructions.contains("If the request says to do something in"));
+        assert!(!instructions.contains("does not name an app."));
         assert!(!instructions.contains("Switch away"));
         assert!(!instructions.contains("Mail"));
         let effects = h.text(1, "click 100 200\napps\nstart Editor\nnote \"later\"\n");
@@ -5993,7 +6051,7 @@ mod tests {
     }
 
     #[test]
-    fn more_work_rechecks_a_running_app_but_closing_it_needs_no_answer_notice() {
+    fn more_work_rechecks_a_running_app_and_closing_it_finishes_with_the_latest_answer() {
         let mut h = Harness::apps();
         h.start_task();
         h.input(Input::AppStarted {
@@ -6012,7 +6070,9 @@ mod tests {
                 }],
             });
             let text = request_text(&h.start_round(turn + 1, turn + 1));
-            assert!(text.contains(r#"You started "Editor" (edit); it still runs."#));
+            assert!(
+                text.contains(r#"You started "Editor" (edit) for this task and it still runs."#)
+            );
             if turn == 1 {
                 h.text(2, "key enter\nlook\n");
                 h.result(1, ActionResult::Ok);
@@ -6021,14 +6081,170 @@ mod tests {
             }
         }
         h.text(4, "close Editor\n");
-        h.input(Input::Closed {
+        let effects = h.input(Input::Closed {
             epoch: h.machine.run_epoch,
             result: Ok("edit".into()),
         });
-        assert!(!request_text(&h.start_round(5, 5)).contains("Your answer"));
-        h.text(5, "done\n");
+        assert!(effects
+            .iter()
+            .any(|e| matches!(e, Effect::Release { lease: LEASE })));
+        assert!(!effects
+            .iter()
+            .any(|e| matches!(e, Effect::Fetch { .. } | Effect::StartTurn { .. })));
         assert_eq!(h.machine.state, TaskState::Done);
         assert_eq!(h.machine.summary.as_deref(), Some("saved"));
+        let last = h.machine.steps.last().unwrap();
+        assert_eq!(last.kind, "close");
+        assert_eq!(last.result, StepResult::Ok);
+    }
+
+    #[test]
+    fn failed_stop_after_switching_back_keeps_the_answer_for_the_next_turn() {
+        let mut h = app_cleanup_round(&["editor"], "done \"saved\"\n", scene());
+        h.text(2, "switch Editor\n");
+        h.input(connected(h.machine.run_epoch, "Editor", false));
+        h.start_round(3, 1);
+        h.text(3, "close Editor\n");
+        let effects = h.input(returning_for_close(h.machine.run_epoch));
+        assert!(effects
+            .iter()
+            .any(|e| matches!(e, Effect::Release { lease: LEASE })));
+        assert!(effects
+            .iter()
+            .any(|e| matches!(e, Effect::ReplacePort { .. })));
+        assert_eq!(h.machine.state, TaskState::Running);
+        assert_eq!(h.machine.target, target("Mail"));
+        let (epoch, _) = h.machine.close_after_switch(h.now).unwrap();
+        h.input(Input::Closed {
+            epoch,
+            result: Err("stop failed".into()),
+        });
+        let last = h.machine.steps.last().unwrap();
+        assert_eq!(last.kind, "close");
+        assert_eq!(last.result, StepResult::Rejected("stop failed".into()));
+        let text = request_text(&h.start_round(4, 3));
+        assert!(text.contains("rejected: stop failed"));
+        assert!(text.contains(r#"Now operating "Mail" (mail)"#));
+        assert!(!text.contains(SWITCHING_NOTICE));
+        assert!(text.contains(r#"Your answer "saved" is kept for the user"#));
+    }
+
+    fn app_cleanup_round(ids: &[&str], reply: &str, next: SceneState) -> Harness {
+        let mut h = Harness::apps();
+        h.start_task();
+        let mut remaining = Vec::new();
+        for &id in ids {
+            h.input(Input::AppStarted {
+                id: id.into(),
+                generation: "started".into(),
+            });
+            remaining.push(RemainingApp {
+                label: format!("{id:?}"),
+                close_by: id.into(),
+            });
+        }
+        let effects = h.text(1, reply);
+        let Effect::CheckApps { turn, text } = &effects[0] else {
+            panic!("missing application check");
+        };
+        h.input(Input::AppsChecked {
+            turn: *turn,
+            text: text.clone(),
+            remaining,
+        });
+        let notice = request_text(&h.round_with_scene(2, 2, next));
+        assert!(notice.contains("Before the user gets this answer, clean up."));
+        h
+    }
+
+    fn close_other_app(h: &mut Harness, turn: u64, id: &str) {
+        let effects = h.text(turn, &format!("close {id}\n"));
+        let Effect::Close { epoch, .. } = effects[0] else {
+            panic!("missing close");
+        };
+        h.input(Input::Closed {
+            epoch,
+            result: Ok(id.into()),
+        });
+        let last = h.machine.steps.last().unwrap();
+        assert_eq!(last.kind, "close");
+        assert_eq!(last.result, StepResult::Ok);
+    }
+
+    #[test]
+    fn closing_two_apps_finishes_only_after_the_second_stop() {
+        let mut h = app_cleanup_round(&["Editor", "Maps"], "done \"saved\"\n", scene());
+        close_other_app(&mut h, 2, "Editor");
+        assert_eq!(h.machine.state, TaskState::Running);
+        assert_eq!(h.machine.lease, Some(LEASE));
+        h.start_round(3, 3);
+        close_other_app(&mut h, 3, "Maps");
+        assert_eq!(h.machine.state, TaskState::Done);
+        assert_eq!(h.machine.summary.as_deref(), Some("saved"));
+        assert_eq!(h.machine.lease, None);
+    }
+
+    #[test]
+    fn window_changes_inside_the_closed_app_do_not_need_another_turn() {
+        for change_in_first_app in [false, true] {
+            let mut changed = scene();
+            changed.focused_window_title = Some("Search results".into());
+            let first = if change_in_first_app {
+                changed.clone()
+            } else {
+                scene()
+            };
+            let mut h = app_cleanup_round(&["editor"], "done \"saved\"\n", first);
+            h.text(2, "switch Editor\n");
+            h.input(connected(h.machine.run_epoch, "Editor", false));
+            h.start_round(3, 1);
+            h.text(3, "look\n");
+            h.tick(400);
+            h.round_with_scene(4, 2, changed);
+            h.text(4, "close Editor\n");
+            h.input(returning_for_close(h.machine.run_epoch));
+            let (epoch, _) = h.machine.close_after_switch(h.now).unwrap();
+            h.input(Input::Closed {
+                epoch,
+                result: Ok("editor".into()),
+            });
+            assert_eq!(h.machine.state == TaskState::Done, !change_in_first_app);
+        }
+    }
+
+    #[test]
+    fn closing_the_last_app_continues_when_cleanup_or_the_answer_needs_review() {
+        fn expect_next_turn(mut h: Harness, turn: u64) {
+            close_other_app(&mut h, turn, "Editor");
+            assert_eq!(h.machine.state, TaskState::Running);
+            assert!(has_start_turn(&h.start_round(turn + 1, 4), turn + 1));
+        }
+
+        let done = "done \"saved\"\n";
+        let mut changed = scene();
+        changed.window_count += 1;
+        expect_next_turn(app_cleanup_round(&["Editor"], done, changed), 2);
+        expect_next_turn(app_cleanup_round(&["Editor"], "done\n", scene()), 2);
+
+        let mut h = app_cleanup_round(&["Editor"], done, scene());
+        h.input(Input::Say {
+            text: "Check again".into(),
+        });
+        h.start_round(3, 3);
+        expect_next_turn(h, 3);
+
+        for (key, result) in [
+            ("enter", ActionResult::Ok),
+            ("ctrl+w", ActionResult::Ok),
+            ("enter", ActionResult::Stale),
+        ] {
+            let mut h = app_cleanup_round(&["Editor"], done, scene());
+            h.text(2, &format!("key {key}\nlook\n"));
+            h.result(1, result);
+            h.tick(400);
+            h.start_round(3, 3);
+            expect_next_turn(h, 3);
+        }
     }
 
     #[test]
@@ -6144,7 +6360,7 @@ mod tests {
             h.tick(280);
             let text = request_text(&h.start_round(2, 2));
             let notice = if launched {
-                r#"Before the user gets this answer, clean up. The request was: "fill the form" You started "Editor" (edit); it still runs. If the request says to open or start it, the user wants it open: leave it. Otherwise close it: close "Editor". Close temporary tabs, windows and dialogs you opened too, one per reply (key ctrl+w closes the current tab; if a page you opened is in the only tab of a browser that was already open, use replacetab instead). Leave what was open before, what the user asked to have open and anything unsaved. If nothing is left to close, repeat done with the same answer."#
+                r#"Before the user gets this answer, clean up. The request was: "fill the form" You started "Editor" (edit) for this task and it still runs. Reply close "Editor" now, unless the request itself says to open it or leave it open. Close temporary tabs, windows and dialogs you opened too, one per reply (key ctrl+w closes the current tab; if a page you opened is in the only tab of a browser that was already open, use replacetab instead). Leave what was open before, what the user asked to have open and anything unsaved. If nothing is left to close, repeat done with the same answer."#
             } else {
                 "Before the user gets this answer, clean up. Close temporary tabs, windows and dialogs you opened, one per reply (key ctrl+w closes the current tab; if a page you opened is in the only tab of a browser that was already open, use replacetab instead). Leave what was open before, what the user asked to have open and anything unsaved. If nothing is left to close, repeat done with the same answer."
             };
@@ -6155,6 +6371,61 @@ mod tests {
             assert_eq!(h.machine.state, TaskState::Done);
             assert_eq!(h.machine.next_turn - 1, 2);
         }
+    }
+
+    #[test]
+    fn cleanup_recognizes_open_words() {
+        for (request, expected) in [
+            ("Open Mail", true),
+            ("Already OPENED.", true),
+            ("Please (start) it", true),
+            ("Launch!", true),
+            ("Run\nit", true),
+            ("Is it ruNNing?", true),
+            ("keep", true),
+            ("Please leave", true),
+            ("请打开应用", true),
+            ("让它开着", true),
+            ("请启动应用", true),
+            ("继续运行吧", true),
+            ("开启它", true),
+            ("请保留它", true),
+            ("留着吧", true),
+            ("先别关掉", true),
+            ("不要关闭它", true),
+            ("能不关吗", true),
+            (
+                "reopen unopened restart launcher runtime rerunning keeper leaves",
+                false,
+            ),
+            ("open2 pre_open running_log 1run", false),
+            ("从骑行笔记里搜索上海骑行路线，告诉我第一条的标题。", false),
+            ("", false),
+        ] {
+            assert_eq!(may_want_app_open(request), expected, "{request}");
+        }
+    }
+
+    #[test]
+    fn cleanup_uses_all_current_user_text_even_beyond_the_quoted_excerpt() {
+        let mut history = History::default();
+        history.add_user_text("Earlier tasks: open Mail\n\nCurrent request:\nread it");
+        let apps = ["a", "b"].map(|id| RemainingApp {
+            label: format!(r#""Mail" ({id})"#),
+            close_by: id.into(),
+        });
+        let request = "read it".repeat(100);
+        let text = cleanup_notice(&request, &history, &apps, false);
+        assert!(text.contains(r#"Reply close "a" now"#));
+        assert!(text.contains(r#"Reply close "b" now"#));
+        history.add_user_text("Keep it there");
+        let text = cleanup_notice(&request, &history, &apps, false);
+        assert!(!text.contains("Keep it there"));
+        assert_eq!(
+            text.matches("If the request says to open or start it")
+                .count(),
+            2
+        );
     }
 
     #[test]

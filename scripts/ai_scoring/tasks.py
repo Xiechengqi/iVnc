@@ -271,7 +271,7 @@ def apps_scenario(task, wrong, leave_open=False):
         if leave_open:
             plan.append(plan[-1])
         elif not wrong:
-            plan.extend([('right:readout', f'close "{b}"'), ('left', f'done "{title}"')])
+            plan.append(('right:readout', f'close "{b}"'))
         return marker_scenario(plan)
     plan = {
         'again': [('left','note "G2 06:30"','done "G2 leaves at 06:30"'),
@@ -312,11 +312,12 @@ def apps_scenario(task, wrong, leave_open=False):
         'closeapp': [('left',f'start "{b}"'), ('right','@primary'),
                      ('right:readout','note "LK-6381"',tab_a),
                      ('left','@first','type "LK-6318"' if wrong else 'type "LK-6381"','@primary'),
-                     *([] if leave_open else [('left:confirmed',f'close "{b}"')]),
                      ('left:confirmed','done "Parcel saved"')],
     }['closeapp' if task == 'keepapp' else task]
     if task == 'directory' or leave_open:
         plan.append(plan[-1])
+    elif task in ('closeapp', 'keepapp'):
+        plan.append(('left:confirmed', f'close "{b}"'))
     return marker_scenario(plan)
 
 
@@ -677,8 +678,8 @@ REFERENCE_STEPS = {
     'form': 7, 'search': 4, 'long': 2, 'date': 5, 'dialog': 3,
     'correct': 4, 'transfer': 5, 'sort': 1, 'switches': 1, 'cookies': 2,
     'tabs': 6, 'tab': 2, 'keep': 1, 'onetab': 5, 'keepone': 4, 'ownpage': 7,
-    'order': 5, 'shops': 4, 'directory': 8, 'table': 12, 'pass': 3, 'closeapp': 7, 'keepapp': 6,
-    'again': 5, 'correct2': 5, 'recall': 2, 'cold': 7, 'named': 5,
+    'order': 5, 'shops': 4, 'directory': 8, 'table': 12, 'pass': 3, 'closeapp': 8, 'keepapp': 6,
+    'again': 5, 'correct2': 5, 'recall': 2, 'cold': 7, 'named': 6,
     'password': 1, 'export': 1, 'overdue': 3, 'plans': 1, 'send': 3, 'archive': 1,
 }
 # Rounded successful medians in target/live/results. Estimates for tab tasks, closeapp, keepapp, named and conversations.

@@ -380,6 +380,7 @@ if(task==='named'){
   submit('routeForm',()=>{
     const query=$(field).value.trim();
     const results=query==='上海骑行路线'?titles:[];
+    if(!left)document.title=query+' · 骑行笔记';
     $('readout').hidden=false;
     $('readout').innerHTML=results.map(title=>'<h2>'+title+'</h2>').join('')||'没有找到相关笔记';
     saved('routes',{query,first:$('readout').querySelector('h2')?.textContent},'共 '+results.length+' 条笔记');
