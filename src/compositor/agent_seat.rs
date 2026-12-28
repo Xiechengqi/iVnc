@@ -616,6 +616,7 @@ impl AgentSeat {
                 }
             }
             Step::CheckStale { frame, x, y } => {
+                self.observer.before_pointer_input(now);
                 if injector.render_staleness(frame, x, y, now) != Staleness::Same {
                     self.finish_action(injector, now, ActionResult::Stale);
                     return;

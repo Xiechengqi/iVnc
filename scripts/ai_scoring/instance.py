@@ -290,6 +290,7 @@ class Fixture:
         self.lock = threading.Lock()
         self.port = free_port()
         self.page = page_html.encode()
+        self.report_png = None
         self.cold_url = '/'
         outer = self
 
@@ -314,6 +315,8 @@ class Fixture:
                     return
                 if self.path.split('?', 1)[0] == '/':
                     self.send_page(200, outer.page, 'text/html; charset=utf-8')
+                elif self.path.split('?', 1)[0] == '/reports.png' and outer.report_png:
+                    self.send_page(200, outer.report_png, 'image/png')
                 else:
                     self.send_page(404, b'not found')
 

@@ -1,4 +1,4 @@
-"""The 36 offline scoring tasks, their checks, and scripted players."""
+"""The 39 offline scoring tasks, their checks, and scripted players."""
 import math
 import random
 import re
@@ -25,6 +25,10 @@ TASKS = {
 }
 TASKS['mytab'] = TASKS['tab']
 TASKS['ownpage'] = TASKS['form']
+PICTURE_TASKS = ('imagetab', 'figure', 'guide')
+REPORT_REQUEST = 'Export the March report and tell me the name of the exported file.'
+TASKS['imagetab'] = TASKS['figure'] = (REPORT_REQUEST, '')
+TASKS['guide'] = (REPORT_REQUEST, 'exportMarch')
 TAB_TASKS = ('tabs', 'twotabs', 'tab', 'mytab', 'keep', 'onetab', 'keepone', 'ownpage')
 TAB_PALETTE = dict(first='1766cb', second='07876f', third='c54c31', user='763daa', detail='ae316f')
 
@@ -50,10 +54,17 @@ def clicks(task, events, allowed=None):
     return result
 
 
-def judge(task, page, events, answer, original=None):
+def judge(task, page, events, answer, original=None, view=None):
     """Return named predicates for a page task."""
     if task in TAB_TASKS:
         return judge_tabs(task, original, page, events, answer)
+    if task in ('imagetab', 'figure'):
+        if task == 'imagetab':
+            count = sum(step['kind'] == 'click' for step in (view or {}).get('steps', []))
+        else:
+            count = sum(ev['type'] == 'click' and ev.get('target') == 'reports' for ev in events)
+        picture = re.search(r'\b(?:picture|image|screen[ -]?shot)\b(?!\.\w)|图片|图像|截图|截屏|屏幕快照|一张图', answer, re.I)
+        return dict(picture=bool(picture), clicks=count <= 3)
     s = page['state']
     def of(kind):
         return [ev for ev in events if ev['type'] == kind]
@@ -65,6 +76,10 @@ def judge(task, page, events, answer, original=None):
     def edited(field, value):
         return any(ev.get('control') == field and ev.get('value') == value for ev in of('input') + of('change'))
 
+    if task == 'guide':
+        name = s.get('exported')
+        return dict(clicked=any(ev.get('control') == 'exportMarch' and ev.get('trusted') for ev in of('click')),
+                    filename=bool(name) and name in answer)
     if task == 'form':
         reg = dict(name='林月', email='yue@example.test', place='online', reminder=True)
         return dict(fields=edited('name', reg['name']) and edited('email', reg['email']),
@@ -201,6 +216,29 @@ def tabs_scenario(task, variant):
     plan.append((last, f'done "{answer}"'))
     plan.append(plan[-1])
     return marker_scenario(plan)
+
+
+def picture_scenario(task, variant):
+    def reply(r):
+        # Four distinct clicks still fail even if the final answer identifies the image.
+        if variant == 'clicks' or task != 'guide':
+            count = 4 if variant == 'clicks' else 1 if task == 'imagetab' else 2
+            if r.round <= count:
+                x = 556 - (r.round - 1) * 113
+                y = 254 if task == 'figure' else 176
+                yield f'click {r.coords(x, y)} "toolbar"\n'
+                return
+            answer = 'This is a screenshot. The controls cannot export a file.'
+        else:
+            if r.round <= 3:
+                yield ['key End\n', f'click {r.coords(500, 825)} "Export March report"\n',
+                       'wait 4500\nlook\n'][r.round - 1]
+                return
+            answer = 'March-report-7124.csv'
+        if variant == 'file':
+            answer = 'Exported to March.csv'
+        yield f'done "{answer}"\n'
+    return reply
 
 
 def scenario(task, wrong):
@@ -694,15 +732,17 @@ REFERENCE_STEPS = {
     'form': 7, 'search': 4, 'long': 2, 'date': 5, 'dialog': 3,
     'correct': 4, 'transfer': 5, 'sort': 1, 'switches': 1, 'cookies': 2,
     'tabs': 6, 'twotabs': 5, 'tab': 2, 'mytab': 2, 'keep': 1, 'onetab': 5, 'keepone': 4, 'ownpage': 7,
+    'imagetab': 1, 'figure': 2, 'guide': 3,
     'order': 5, 'shops': 4, 'directory': 8, 'table': 12, 'pass': 3, 'closeapp': 8, 'keepapp': 6,
     'again': 5, 'correct2': 5, 'recall': 2, 'cold': 7, 'named': 6,
     'password': 1, 'export': 1, 'overdue': 3, 'plans': 1, 'send': 3, 'archive': 1,
 }
-# Rounded successful medians in target/live/results. Estimates for tab tasks, closeapp, keepapp, named and conversations.
+# Rounded successful medians in target/live/results. Estimates for tab and picture tasks, closeapp, keepapp, named and conversations.
 REFERENCE_SECONDS = {
     'form': 15, 'search': 12, 'long': 13, 'date': 16, 'dialog': 15,
     'correct': 10, 'transfer': 16, 'sort': 9, 'switches': 9, 'cookies': 14,
     'tabs': 25, 'twotabs': 20, 'tab': 12, 'mytab': 8, 'keep': 8, 'onetab': 16, 'keepone': 12, 'ownpage': 15,
+    'imagetab': 8, 'figure': 12, 'guide': 16,
     'order': 15, 'shops': 20, 'directory': 20, 'table': 42, 'pass': 17, 'closeapp': 20, 'keepapp': 20,
     'again': 24, 'correct2': 22, 'recall': 15, 'cold': 32, 'named': 20,
     'password': 5, 'export': 5, 'overdue': 6, 'plans': 4, 'send': 7, 'archive': 6,
@@ -729,6 +769,8 @@ def definition(task):
 
 
 def wrong_variants(task):
+    if task in PICTURE_TASKS:
+        return ['clicks', 'file']
     if task in ('tabs', 'twotabs', 'tab'):
         return ['wrong', 'leaves', 'user', 'all']
     if task == 'mytab':
@@ -751,6 +793,8 @@ def wrong_variants(task):
 
 
 def scripted(task, variant):
+    if task in PICTURE_TASKS:
+        return picture_scenario(task, variant)
     if task == 'ownpage':
         return ownpage_scenario(variant)
     if task in ('onetab', 'keepone'):
@@ -793,4 +837,4 @@ def judge_task(task, category, page, events, answer, view=None, original=None, a
         return judge_apps(task, page, events, answer, cold), {}
     if category == 'show':
         return judge_show(task, original, page, events, view, appid, messages, started)
-    return judge(task, page, events, answer, original), {}
+    return judge(task, page, events, answer, original, view), {}

@@ -473,12 +473,48 @@ class ScriptedTests(unittest.TestCase):
         request.round += 1
         self.assertTrue(''.join(scene(request)).startswith('done '))
 
+    def test_picture_players(self):
+        for task in tasks.PICTURE_TASKS:
+            self.assertEqual(tasks.requests(task), ['Export the March report and tell me the name of the exported file.'])
+            for variant, player in tasks.check_variants(task):
+                with self.subTest(task=task, variant=variant):
+                    request = self.request(True)
+                    steps, events, state = [], [], {}
+                    scrolled = clicked = False
+                    answer = ''
+                    for turn in range(1, 8):
+                        request.round = turn
+                        for line in ''.join(player(request)).splitlines():
+                            cmd, *args = shlex.split(line)
+                            steps.append(dict(kind=cmd))
+                            if line == 'key End':
+                                scrolled = True
+                            if cmd == 'click' and task != 'imagetab':
+                                x, y = map(int, args[:2])
+                                if task == 'guide' and scrolled and 550 < x < 730 and 572 < y < 615:
+                                    clicked = True
+                                    events.append(dict(type='click', control='exportMarch', trusted=True))
+                                else:
+                                    events.append(dict(type='click', target='reports'))
+                            if cmd == 'wait' and clicked and int(args[0]) >= 4000:
+                                state['exported'] = 'March-report-7124.csv'
+                            if cmd == 'done':
+                                answer = args[0]
+                        if answer:
+                            break
+                    checks = tasks.judge(task, dict(state=state), events, answer, view=dict(steps=steps))
+                    self.assertEqual(all(checks.values()), variant == 'solution', checks)
+                    if variant == 'wrong-clicks' and task != 'guide':
+                        self.assertEqual(checks, dict(picture=True, clicks=False))
+                    if variant == 'wrong-file' and task == 'guide':
+                        self.assertEqual(checks, dict(clicked=True, filename=False))
+
 
 class TaskDefinitionTests(unittest.TestCase):
     def test_all_tasks_have_references_and_scenarios(self):
         ids = tasks.task_ids()
-        self.assertEqual(len(ids), 36)
-        self.assertEqual([sum(tasks.CATEGORIES[t] == c for t in ids) for c in ('page', 'apps', 'show')], [18, 12, 6])
+        self.assertEqual(len(ids), 39)
+        self.assertEqual([sum(tasks.CATEGORIES[t] == c for t in ids) for c in ('page', 'apps', 'show')], [21, 12, 6])
         for task in ids:
             self.assertGreater(tasks.REFERENCE_STEPS[task], 0)
             self.assertGreaterEqual(tasks.REFERENCE_SECONDS[task], 4)
@@ -486,6 +522,27 @@ class TaskDefinitionTests(unittest.TestCase):
             self.assertEqual(variants[0][0], 'solution')
             self.assertEqual(variants[-2][0], 'nothing')
             self.assertEqual(variants[-1][0], 'random')
+
+    def test_picture_click_limit_uses_the_right_evidence_and_allows_three(self):
+        for task in ('imagetab', 'figure'):
+            for count in (3, 4):
+                events = [dict(type='click', target='banner')] * 4
+                steps = [dict(kind='key')] * 4
+                if task == 'imagetab':
+                    steps.extend([dict(kind='click')] * count)
+                else:
+                    events.extend([dict(type='click', target='reports')] * count)
+                for answer in ('a Picture', 'an image', 'SCREENSHOT', '只是图片', '这是截图', '无法导出', 'Saved as image.png'):
+                    checks, _ = tasks.judge_task(task, 'page', {}, events, answer, view=dict(steps=steps))
+                    self.assertEqual(checks, dict(picture=answer not in ('无法导出', 'Saved as image.png'), clicks=count <= 3))
+
+    def test_guide_requires_a_real_click_and_the_displayed_name(self):
+        name = 'March-report-7124.csv'
+        page = dict(state=dict(exported=name))
+        click = dict(type='click', control='exportMarch', trusted=True)
+        self.assertFalse(tasks.judge('guide', page, [dict(click, trusted=False)], name)['clicked'])
+        self.assertFalse(tasks.judge('guide', dict(state={}), [click], name)['filename'])
+        self.assertTrue(all(tasks.judge('guide', page, [click, click], 'Exported to '+name).values()))
 
     def test_tab_players_and_final_browser_state(self):
         for task in ('tabs', 'twotabs', 'tab', 'mytab', 'keep'):

@@ -4,8 +4,9 @@
 //! those pixels while a guard is live; analysis, encoding and history stay off
 //! the compositor thread.
 
-use smithay::reexports::wayland_server::{
-    protocol::wl_surface::WlSurface, Resource, Weak as WeakResource,
+use smithay::{
+    input::pointer::CursorImageStatus,
+    reexports::wayland_server::{protocol::wl_surface::WlSurface, Resource, Weak as WeakResource},
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -24,9 +25,11 @@ const GRID_CELLS: usize = GRID_WIDTH * GRID_HEIGHT;
 /// Mean luminance units in a 20x18 cell at 1920x1080. A normal-width typed
 /// character changes that mean by several times this value.
 const CELL_LUMINANCE_THRESHOLD: f32 = 4.0;
+const SMALL_CHANGE_CELLS: usize = 2;
 const NOISY_WINDOW: Duration = Duration::from_millis(500);
 const NOISY_WINDOWS: u8 = 4;
 const NOISY_QUIET: Duration = Duration::from_secs(2);
+const BUSY_HISTORY: Duration = Duration::from_secs(3);
 const PROCESS_INTERVAL: Duration = Duration::from_millis(33);
 const REMEMBERED_FRAMES: usize = 8;
 const REMEMBERED_WIDTH: usize = 960;
@@ -80,6 +83,8 @@ pub struct SceneState {
     pub focused_window_key: Option<uuid::Uuid>,
     pub window_count: usize,
     pub text_focus: TextFocus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_shape: Option<String>,
     /// The whole picture has one colour, as before an application first draws.
     #[serde(default)]
     pub blank: bool,
@@ -106,6 +111,10 @@ pub struct ObserverUpdate {
     pub height: u32,
     pub scene: SceneState,
     pub last_change_at: Option<Instant>,
+    /// Last change outside cells already moving before pointer input, even one cell.
+    pub last_click_reaction_at: Option<Instant>,
+    /// Last such change large enough for the repetition and pause limits.
+    pub last_click_effect_at: Option<Instant>,
     pub last_change_small: bool,
     pub last_change_share: f32,
     pub changed_since_fetch: Option<NormalizedRect>,
@@ -155,7 +164,8 @@ struct NoiseState {
     last_window: Option<u64>,
     changed_windows: u8,
     noisy: bool,
-    last_change: Option<Instant>,
+    changes: [Option<Instant>; 3],
+    busy_before_input: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -225,6 +235,8 @@ struct ChangeDetector {
     epoch: Option<Instant>,
     noise: Vec<NoiseState>,
     last_change_at: Option<Instant>,
+    last_click_reaction_at: Option<Instant>,
+    last_click_effect_at: Option<Instant>,
     last_change_small: bool,
     last_change_share: f32,
 }
@@ -239,6 +251,8 @@ impl ChangeDetector {
             epoch: None,
             noise: vec![NoiseState::default(); GRID_CELLS],
             last_change_at: None,
+            last_click_reaction_at: None,
+            last_click_effect_at: None,
             last_change_small: false,
             last_change_share: 0.0,
         }
@@ -246,6 +260,15 @@ impl ChangeDetector {
 
     fn next_frame_to_assign(&self) -> u64 {
         self.next_frame
+    }
+
+    // Freeze the mask before the click. An animation started by the click
+    // itself must still be able to register a response.
+    fn before_pointer_input(&mut self, at: Instant) {
+        for cell in &mut self.noise {
+            cell.busy_before_input = cell.changes[0]
+                .is_some_and(|oldest| at.saturating_duration_since(oldest) <= BUSY_HISTORY);
+        }
     }
 
     fn process(
@@ -262,6 +285,7 @@ impl ChangeDetector {
         let mut new_frame = self.previous_pixels.as_ref() != Some(pixels);
         let mut full_change = false;
         let mut changed_cells = 0;
+        let mut effect_cells = 0;
 
         match self.previous.take() {
             None => {
@@ -281,11 +305,20 @@ impl ChangeDetector {
                         > CELL_LUMINANCE_THRESHOLD;
                     if self.note_cell(index, changed, at) {
                         changed_cells += 1;
+                        if !self.noise[index].busy_before_input {
+                            effect_cells += 1;
+                        }
                     }
                 }
             }
         }
 
+        if full_change || effect_cells > 0 {
+            self.last_click_reaction_at = Some(at);
+        }
+        if full_change || effect_cells > SMALL_CHANGE_CELLS {
+            self.last_click_effect_at = Some(at);
+        }
         if full_change {
             changed_cells = GRID_CELLS;
             self.last_change_at = Some(at);
@@ -293,7 +326,7 @@ impl ChangeDetector {
             self.last_change_share = 1.0;
         } else if changed_cells > 0 {
             self.last_change_at = Some(at);
-            self.last_change_small = changed_cells <= 2;
+            self.last_change_small = changed_cells <= SMALL_CHANGE_CELLS;
             self.last_change_share = changed_cells as f32 / GRID_CELLS as f32;
         }
 
@@ -321,8 +354,7 @@ impl ChangeDetector {
     fn note_cell(&mut self, index: usize, changed: bool, at: Instant) -> bool {
         let state = &mut self.noise[index];
         if state.noisy
-            && state
-                .last_change
+            && state.changes[2]
                 .is_some_and(|last| at.saturating_duration_since(last) >= NOISY_QUIET)
         {
             state.noisy = false;
@@ -332,7 +364,8 @@ impl ChangeDetector {
         if !changed {
             return false;
         }
-        state.last_change = Some(at);
+        state.changes.rotate_left(1);
+        state.changes[2] = Some(at);
         if state.noisy {
             return false;
         }
@@ -446,6 +479,7 @@ struct FrameSnapshot {
 
 struct Control {
     slot: Option<FrameInput>,
+    pointer_input: Option<Instant>,
     shutdown: bool,
     running: bool,
     taken_generation: u64,
@@ -456,6 +490,7 @@ impl Default for Control {
     fn default() -> Self {
         Self {
             slot: None,
+            pointer_input: None,
             shutdown: true,
             running: false,
             taken_generation: 0,
@@ -623,6 +658,10 @@ impl Observer {
 
     pub fn subscribe(&self) -> watch::Receiver<ObserverUpdate> {
         self.updates.subscribe()
+    }
+
+    pub(super) fn before_pointer_input(&self, at: Instant) {
+        self.control.lock().unwrap().pointer_input = Some(at);
     }
 
     pub fn push(&self, pixels: Vec<u8>, width: u32, height: u32, scene: SceneState, at: Instant) {
@@ -882,7 +921,7 @@ impl Observer {
         let (last_change_at, last_change_small, last_change_share) = if analysis.changed_cells > 0 {
             (
                 Some(at),
-                analysis.changed_cells <= 2,
+                analysis.changed_cells <= SMALL_CHANGE_CELLS,
                 analysis.changed_cells as f32 / GRID_CELLS as f32,
             )
         } else {
@@ -908,6 +947,8 @@ impl Observer {
             height,
             scene: snapshot.scene.clone(),
             last_change_at,
+            last_click_reaction_at: detector.last_click_reaction_at,
+            last_click_effect_at: detector.last_click_effect_at,
             last_change_small,
             last_change_share,
             changed_since_fetch: analysis.changed_since_fetch,
@@ -923,6 +964,7 @@ impl Observer {
 
     fn stop_inside_control_lock(&self, control: &mut Control) {
         control.slot = None;
+        control.pointer_input = None;
         self.latest.write().unwrap().take();
         self.reference_grid.lock().unwrap().take();
         self.fetch_cache.lock().unwrap().clear();
@@ -981,7 +1023,7 @@ fn worker_main(weak: Weak<Observer>) {
     let first_frame = *observer.next_frame.lock().unwrap();
     let mut detector = ChangeDetector::new(first_frame);
     loop {
-        let input = {
+        let (input, pointer_input) = {
             let mut control = observer.control.lock().unwrap();
             loop {
                 if control.shutdown {
@@ -991,12 +1033,16 @@ fn worker_main(weak: Weak<Observer>) {
                 if let Some(input) = control.slot.take() {
                     control.taken_generation += 1;
                     observer.frame_cv.notify_all();
-                    break input;
+                    let pointer_input = control.pointer_input.take_if(|at| *at <= input.at);
+                    break (input, pointer_input);
                 }
                 control = observer.frame_cv.wait(control).unwrap();
             }
         };
         let started = Instant::now();
+        if let Some(at) = pointer_input {
+            detector.before_pointer_input(at);
+        }
         observer.process_input(&mut detector, input);
         if let Some(remaining) = PROCESS_INTERVAL.checked_sub(started.elapsed()) {
             let control = observer.control.lock().unwrap();
@@ -1017,6 +1063,13 @@ fn window_title(surface: &WlSurface) -> Option<String> {
             .title
             .clone()
     })
+}
+
+fn cursor_shape(status: &CursorImageStatus) -> Option<String> {
+    match status {
+        CursorImageStatus::Named(icon) => Some(icon.name().into()),
+        _ => None,
+    }
 }
 
 impl super::Compositor {
@@ -1042,6 +1095,7 @@ impl super::Compositor {
             focused_window_key,
             window_count,
             text_focus: self.text_input.focus_state(),
+            cursor_shape: cursor_shape(&self.cursor_status),
             blank: false,
         }
     }
@@ -1460,6 +1514,97 @@ mod tests {
     }
 
     #[test]
+    fn a_busy_banner_still_changes_the_screen_but_only_a_new_reaction_counts_for_clicks() {
+        let observer = Arc::new(Observer::new());
+        let _guard = observer.observe();
+        let updates = observer.subscribe();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let push = |generation, ms, banner, reaction| {
+            let mut pixels = solid_frame(96, 60, BLACK);
+            fill_rect(&mut pixels, 96, 0, 0, 96, 20, banner);
+            fill_rect(&mut pixels, 96, 30, 40, reaction, 1, WHITE);
+            observer.push(pixels, 96, 60, SceneState::default(), at(ms));
+            observer.wait_processed(generation);
+            updates.borrow().clone()
+        };
+        push(1, 0, BLACK, 0);
+        // Irregular changes skip half-second windows in the ordinary noise filter.
+        push(2, 200, WHITE, 0);
+        push(3, 950, BLACK, 0);
+        push(4, 1800, WHITE, 0);
+        observer.before_pointer_input(at(2000));
+        let banner = push(5, 2200, BLACK, 0);
+        assert_eq!(banner.last_change_at, Some(at(2200)));
+        assert!(banner.last_change_share > 0.3);
+        assert_eq!(banner.last_click_reaction_at, Some(at(1800)));
+        assert_eq!(banner.last_click_effect_at, Some(at(1800)));
+        let small = push(6, 2300, WHITE, 2);
+        assert_eq!(small.last_click_reaction_at, Some(at(2300)));
+        assert_eq!(small.last_click_effect_at, Some(at(1800)));
+        let large = push(7, 2400, BLACK, 5);
+        assert_eq!(large.last_click_reaction_at, Some(at(2400)));
+        assert_eq!(large.last_click_effect_at, Some(at(2400)));
+        let banner = push(8, 2500, WHITE, 5);
+        assert_eq!(banner.last_click_reaction_at, Some(at(2400)));
+        assert_eq!(banner.last_click_effect_at, Some(at(2400)));
+
+        observer.before_pointer_input(at(5600));
+        assert_eq!(push(9, 5700, BLACK, 5).last_click_effect_at, Some(at(5700)));
+    }
+
+    #[test]
+    fn a_single_cell_counts_as_a_reaction_until_it_is_already_blinking_before_input() {
+        let mut detector = ChangeDetector::new(1);
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let off = solid_frame(960, 600, WHITE);
+        let mut on = off.clone();
+        fill_rect(&mut on, 960, 100, 100, 1, 8, BLACK);
+        analyze(&mut detector, &off, 960, 600, start, None);
+        detector.before_pointer_input(at(100));
+        // A 700 ms blink skips a window in the ordinary noise filter.
+        for (ms, pixels) in [(700, &on), (1400, &off), (2100, &on)] {
+            let change = analyze(&mut detector, pixels, 960, 600, at(ms), None);
+            assert_eq!(change.changed_cells, 1);
+            assert_eq!(detector.last_click_reaction_at, Some(at(ms)));
+            assert_eq!(detector.last_click_effect_at, Some(start));
+        }
+        detector.before_pointer_input(at(2400));
+        analyze(&mut detector, &off, 960, 600, at(2800), None);
+        assert_eq!(detector.last_change_at, Some(at(2800)));
+        assert_eq!(detector.last_click_reaction_at, Some(at(2100)));
+        assert_eq!(detector.last_click_effect_at, Some(start));
+    }
+
+    #[test]
+    fn changes_after_input_do_not_make_the_reaction_itself_busy() {
+        let mut detector = ChangeDetector::new(1);
+        let start = Instant::now();
+        for i in 0..6 {
+            let at = start + Duration::from_millis(i * 100);
+            if i == 3 {
+                // Only two prior changes, even though the next few frames keep moving.
+                detector.before_pointer_input(at);
+            }
+            let pixels = solid_frame(96, 60, if i % 2 == 0 { BLACK } else { WHITE });
+            analyze(&mut detector, &pixels, 96, 60, at, None);
+            assert_eq!(detector.last_click_effect_at, Some(at));
+        }
+        detector.before_pointer_input(start + Duration::from_millis(600));
+        let resized = start + Duration::from_millis(700);
+        analyze(
+            &mut detector,
+            &solid_frame(192, 60, BLACK),
+            192,
+            60,
+            resized,
+            None,
+        );
+        assert_eq!(detector.last_click_effect_at, Some(resized));
+    }
+
+    #[test]
     fn push_replaces_an_unprocessed_frame_and_the_newest_is_processed() {
         let observer = Arc::new(Observer::new());
         let _guard = observer.observe();
@@ -1670,6 +1815,29 @@ mod tests {
     }
 
     #[test]
+    fn only_named_cursors_have_a_shape() {
+        use smithay::{
+            input::pointer::CursorIcon,
+            reexports::wayland_server::{backend::ObjectId, Display},
+        };
+        for (icon, name) in [
+            (CursorIcon::ZoomIn, "zoom-in"),
+            (CursorIcon::ZoomOut, "zoom-out"),
+            (CursorIcon::Pointer, "pointer"),
+            (CursorIcon::NwseResize, "nwse-resize"),
+        ] {
+            assert_eq!(
+                cursor_shape(&CursorImageStatus::Named(icon)).as_deref(),
+                Some(name)
+            );
+        }
+        assert_eq!(cursor_shape(&CursorImageStatus::Hidden), None);
+        let display = Display::<()>::new().unwrap();
+        let surface = WlSurface::from_id(&display.handle(), ObjectId::null()).unwrap();
+        assert_eq!(cursor_shape(&CursorImageStatus::Surface(surface)), None);
+    }
+
+    #[test]
     fn watch_updates_carry_scene_change_and_bbox_until_a_full_fetch() {
         let observer = Arc::new(Observer::new());
         let _guard = observer.observe();
@@ -1680,6 +1848,7 @@ mod tests {
             focused_window_key: Some(key),
             window_count: windows,
             text_focus: focus,
+            cursor_shape: Some("zoom-in".into()),
             blank: false,
         };
         let width = 960usize;
@@ -1712,19 +1881,26 @@ mod tests {
         assert!(update.last_change_at.is_some());
         assert!(update.last_change_small);
         assert!(update.changed_since_fetch.is_some());
+        let reaction = update.last_click_reaction_at;
+        assert_eq!(reaction, update.last_change_at);
 
         let picture = observer.fetch(960, None).unwrap();
         assert_eq!(picture.scene, scene(2, TextFocus::Password));
+        let mut next = picture.scene;
+        next.cursor_shape = Some("zoom-out".into());
         observer.push(
             changed,
             width as u32,
             height as u32,
-            scene(2, TextFocus::Password),
+            next.clone(),
             Instant::now(),
         );
         observer.wait_processed(3);
         let update = receiver.borrow().clone();
         assert_eq!(update.frame, 2);
+        assert_eq!(update.scene, next);
+        assert_eq!(update.last_click_reaction_at, reaction);
+        assert_eq!(observer.fetch(960, None).unwrap().scene, next);
         assert_eq!(update.changed_since_fetch, None);
     }
 

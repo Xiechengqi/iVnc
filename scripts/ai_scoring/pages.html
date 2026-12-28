@@ -36,6 +36,8 @@ th{background:#edf3f6;padding:7px 14px}th button{border:0;background:none;paddin
 #days button{height:36px;padding:0;font-weight:400}#days small{margin-bottom:5px}
 #banner{margin:0;top:auto;bottom:24px;left:calc(50% - 490px);width:980px}#banner p{max-width:570px;margin:0}
 #library .item{height:92px}#details{padding:18px;background:#eaf6f3;border-radius:8px;margin-top:18px}
+#reports{display:block;width:100%;height:100vh;object-fit:contain}
+@keyframes pulse{50%{background:#197b78}}
 
 .pair.left header{background:#18335a}.pair.right header{background:#613751}
 .pair main{width:850px}.pair .primary{color:white;background:#265dca;border-color:#265dca}
@@ -128,6 +130,56 @@ for(const type of [...(['password','export','overdue','plans','send','archive','
   if(type==='click'&&!control)extra.near=controlDistance(e.clientX,e.clientY);
   log(type,extra);
  },true);
+}
+if(['imagetab','figure','guide'].includes(task)){
+ // Draw once at twice the viewport size so Chrome offers its own zoom control.
+ const canvas=document.createElement('canvas'), ctx=canvas.getContext('2d');
+ canvas.width=2560;canvas.height=1440;ctx.scale(2,2);
+ function box(x,y,w,h,color,r=0){
+   ctx.fillStyle=color;ctx.beginPath();ctx.roundRect(x,y,w,h,r);ctx.fill();
+ }
+ function text(label,x,y,font='20px Arial',color='#193849'){
+   ctx.fillStyle=color;ctx.font=font;ctx.fillText(label,x,y);
+ }
+ box(0,0,1280,720,'#e3eaf0');box(34,24,1212,672,'white',14);
+ box(34,24,1212,56,'#18354a',[14,14,0,0]);
+ text('Northbank   /   Report manager',64,60,'bold 21px Arial','white');
+ text('−      □      ×',1105,60,'22px Arial','white');
+ ['Open','Edit','Share','Print','Export','Rename','Move','Delete'].forEach((label,i)=>{
+   const x=64+145*i;
+   box(x,102,136,50,i===4?'#006e68':'#e8f0f5',7);
+   ctx.textAlign='center';text(label,x+68,134,'bold 19px Arial',i===4?'white':'#184462');
+ });
+ ctx.textAlign='left';
+ text('Monthly reports',64,218,'bold 30px Arial');
+ ['Report name','Owner','Last updated','Status'].forEach((label,i)=>
+   text(label,[108,536,826,1060][i],273,'bold 17px Arial','#587082'));
+ ['May','April','March','February','January'].forEach((month,i)=>{
+   const y=292+i*74;
+   box(64,y,1152,72,i===2?'#d7efff':'#f6f9fb');
+   box(80,y+26,18,20,i===2?'#126bb2':'#b6c8d4',3);
+   text(month+' report',108,y+43,'bold 20px Arial');text('Erin Bell',536,y+43);
+   text(month+' 28',826,y+43);text('Ready',1060,y+43);
+ });
+ document.querySelector('main').hidden=true;
+ const image=new Image();image.id='reports';image.src=canvas.toDataURL('image/png');
+ document.body.append(image);
+ document.querySelector('header').hidden=task!=='figure';
+ if(task==='figure'){
+   $('area').textContent='Finance   /   Monthly review';
+   document.querySelector('header').style.animation='pulse 1.4s steps(1) infinite';
+   image.style.height='calc(100vh - 68px)';
+ }
+ if(task==='guide'){
+   const controls=document.createElement('section');
+   controls.style.cssText='height:200px;padding:52px 0;text-align:center';
+   controls.innerHTML=button('exportMarch','Export March report','main');
+   controls.append($('status'));document.body.append(controls);
+   $('exportMarch').onclick=()=>setTimeout(()=>{
+     const name='March-report-7124.csv';
+     saved('exported',name,'Exported to '+name);
+   },4000);
+ }
 }
 if(task==='form'){
  page('社区活动','读书会报名','周六下午 2 点 · 北岸图书馆二楼 · 每人限选一场',`
