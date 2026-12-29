@@ -766,8 +766,8 @@ impl Observer {
         x: u32,
         y: u32,
         current: &[u8],
-        width: u32,
-        height: u32,
+        (width, height): (u32, u32),
+        allow_line_change: bool,
     ) -> Staleness {
         let Some(remembered) = self.remembered.lock().unwrap().get(frame) else {
             return Staleness::Unknown;
@@ -823,12 +823,15 @@ impl Observer {
             );
             (before, now)
         };
+        let differs = |cx, cy| {
+            let (before, now) = sample(cx, cy);
+            before.abs_diff(now) > STALENESS_PIXEL_DIFF
+        };
         let mut changed = 0u32;
         let (mut first_x, mut last_x) = (usize::MAX, 0);
         for cy in y1..y2 {
             for cx in x1..x2 {
-                let (before, now) = sample(cx, cy);
-                if before.abs_diff(now) > STALENESS_PIXEL_DIFF {
+                if differs(cx, cy) {
                     changed += 1;
                     first_x = first_x.min(cx);
                     last_x = last_x.max(cx);
@@ -844,13 +847,14 @@ impl Observer {
         let strip = (last_x - first_x + 1) as f32 * sample_width;
         // Unaligned, a strip touches up to one extra sample on each side.
         let caret_strip = STALENESS_CARET_WIDTH * scale + 2.0 * sample_width;
-        if area >= STALENESS_MIN_AREA * scale * scale
-            && strip > caret_strip
-            && !is_hover_fade(x1..x2, y1..y2, sample)
+        if area < STALENESS_MIN_AREA * scale * scale
+            || strip <= caret_strip
+            || is_hover_fade(x1..x2, y1..y2, sample)
+            || (allow_line_change && stable_surroundings(&remembered, x, y, differs))
         {
-            Staleness::Changed
-        } else {
             Staleness::Same
+        } else {
+            Staleness::Changed
         }
     }
 
@@ -1302,6 +1306,38 @@ fn copy_axis_start(source_start: usize, source: usize, copy: usize) -> usize {
 
 fn copy_axis_end(source_end: usize, source: usize, copy: usize) -> usize {
     (source_end * copy).div_ceil(source).min(copy)
+}
+
+fn stable_surroundings(
+    frame: &RememberedFrame,
+    x: u32,
+    y: u32,
+    differs: impl Fn(usize, usize) -> bool,
+) -> bool {
+    // Clip both bands at the picture edge without shifting the excluded line.
+    let span = |center: u32, radius: f32, size: u32, copy: usize| {
+        let radius = (radius * frame.scale as f32).round() as u32;
+        let start = center.saturating_sub(radius);
+        let end = center.saturating_add(radius).min(size);
+        copy_axis_start(start as usize, size as usize, copy)
+            ..copy_axis_end(end as usize, size as usize, copy)
+    };
+    let xs = span(x, 160.0, frame.width, frame.copy_width);
+    let ys = span(y, 80.0, frame.height, frame.copy_height);
+    let line = span(y, STALENESS_RADIUS, frame.height, frame.copy_height);
+    let cells = xs.len() * (ys.len() - line.len());
+    let mut changed = 0;
+    for cy in (ys.start..line.start).chain(line.end..ys.end) {
+        for cx in xs.clone() {
+            if differs(cx, cy) {
+                changed += 1;
+                if changed * 100 > cells * 2 {
+                    return false;
+                }
+            }
+        }
+    }
+    cells > 0
 }
 
 fn is_hover_fade(
@@ -1779,7 +1815,7 @@ mod tests {
                 (width as u32 / 2, height as u32 / 2),
             ] {
                 assert_eq!(
-                    observer.changed_near(3, x, y, &current, width as u32, height as u32,),
+                    observer.changed_near(3, x, y, &current, (width as u32, height as u32), false),
                     Staleness::Same,
                     "{width}x{height} at {x},{y}"
                 );
@@ -1799,15 +1835,88 @@ mod tests {
         let mut button = base.clone();
         fill_rect(&mut button, width, 100, 100, 40, 20, WHITE);
         assert_eq!(
-            observer.changed_near(4, 120, 110, &button, width as u32, height as u32),
+            observer.changed_near(4, 120, 110, &button, (width as u32, height as u32), false),
             Staleness::Changed
         );
 
         let mut caret = base;
         fill_rect(&mut caret, width, 100, 100, 2, 16, WHITE);
+        for retry in [false, true] {
+            assert_eq!(
+                observer.changed_near(4, 101, 108, &caret, (width as u32, height as u32), retry),
+                Staleness::Same
+            );
+        }
+    }
+
+    #[test]
+    fn a_retry_allows_a_new_hint_but_not_a_popup_or_a_dimmed_page() {
+        let observer = Observer::new();
+        let before = hover_box(false, &LABEL_HI, 0);
+        observer.remember_full_frame(&snapshot(before, 1920, 120, 1));
+        let check =
+            |pixels: &[u8], retry| observer.changed_near(1, 100, 60, pixels, (1920, 120), retry);
+        let label_go = ["###.###", "#...#.#", "#.#.#.#", "#.#.#.#", "###.###"];
+        let mut hint = hover_box(false, &label_go, 0);
+        assert_eq!(check(&hint, false), Staleness::Changed);
+        assert_eq!(check(&hint, true), Staleness::Same);
+        fill_rect(&mut hint, 1920, 190, 8, 40, 20, BLACK);
+        assert_eq!(check(&hint, true), Staleness::Changed);
+        let dimmed = solid_frame(1920, 120, [140, 140, 140, 255]);
+        assert_eq!(check(&dimmed, true), Staleness::Changed);
+    }
+
+    #[test]
+    fn a_retry_scales_both_the_excluded_line_and_the_surroundings() {
+        let observer = Observer::new();
+        for (frame, scale) in [(1, 1.5), (2, 2.0)] {
+            let mut pixels = solid_frame(1920, 400, WHITE);
+            let mut snap = snapshot(pixels.clone(), 1920, 400, frame);
+            snap.scale = scale;
+            observer.remember_full_frame(&snap);
+            let check =
+                |pixels: &[u8]| observer.changed_near(frame, 960, 200, pixels, (1920, 400), true);
+            let px = |n: f64| (n * scale) as usize;
+            fill_rect(&mut pixels, 1920, 640, 200 - px(24.0), 640, px(48.0), BLACK);
+            fill_rect(&mut pixels, 1920, 960 + px(160.0), 0, 64, 400, BLACK);
+            fill_rect(&mut pixels, 1920, 640, 200 + px(80.0), 640, 32, BLACK);
+            assert_eq!(check(&pixels), Staleness::Same);
+            // This change is inside the scaled area but beyond the unscaled one.
+            fill_rect(
+                &mut pixels,
+                1920,
+                960 + px(120.0),
+                200 - px(76.0),
+                px(32.0),
+                px(32.0),
+                BLACK,
+            );
+            assert_eq!(check(&pixels), Staleness::Changed);
+        }
+    }
+
+    #[test]
+    fn a_corner_retry_allows_exactly_two_percent_of_the_visible_surroundings() {
+        let observer = Observer::new();
+        observer.remember_full_frame(&snapshot(solid_frame(960, 74, WHITE), 960, 74, 1));
+        let check = |pixels: &[u8]| observer.changed_near(1, 0, 0, pixels, (960, 74), true);
+        let mut now = solid_frame(960, 74, [239, 239, 239, 255]);
+        fill_rect(&mut now, 960, 0, 0, 20, 20, BLACK);
+        // 160 x 50 cells remain. A difference of 16 doesn't count, 17 does.
+        fill_rect(&mut now, 960, 0, 24, 160, 1, [238, 238, 238, 255]);
+        assert_eq!(check(&now), Staleness::Same);
+        fill_rect(&mut now, 960, 0, 25, 1, 1, BLACK);
+        assert_eq!(check(&now), Staleness::Changed);
+    }
+
+    #[test]
+    fn a_retry_needs_some_surroundings_to_compare() {
+        let observer = Observer::new();
+        observer.remember_full_frame(&snapshot(solid_frame(960, 48, WHITE), 960, 48, 1));
+        let now = solid_frame(960, 48, BLACK);
         assert_eq!(
-            observer.changed_near(4, 101, 108, &caret, width as u32, height as u32),
-            Staleness::Same
+            observer.changed_near(1, 480, 24, &now, (960, 48), true),
+            Staleness::Changed
         );
     }
 
@@ -1833,8 +1942,9 @@ mod tests {
         for (generation, scale) in [(4, 1.5), (5, 2.0)] {
             let picture = fetch(generation, scale);
             assert_eq!(picture.scale, scale);
-            let near =
-                |pixels: &[u8]| observer.changed_near(picture.frame, 300, 72, pixels, 960, 144);
+            let near = |pixels: &[u8]| {
+                observer.changed_near(picture.frame, 300, 72, pixels, (960, 144), false)
+            };
             assert_eq!(near(&small), Staleness::Same);
 
             let px = |n: f64| (n * scale).round() as usize;
@@ -1859,7 +1969,7 @@ mod tests {
             assert_eq!(near(&checkbox), Staleness::Changed);
         }
         assert_eq!(
-            observer.changed_near(first.frame, 300, 72, &small, 960, 144),
+            observer.changed_near(first.frame, 300, 72, &small, (960, 144), false),
             Staleness::Changed
         );
     }
@@ -1880,7 +1990,7 @@ mod tests {
             let base = outline(300, 300);
             observer.remember_full_frame(&snapshot(base, width as u32, height as u32, 1));
             let near = |current: &[u8]| {
-                observer.changed_near(1, 308, 308, current, width as u32, height as u32)
+                observer.changed_near(1, 308, 308, current, (width as u32, height as u32), false)
             };
             assert_eq!(near(&outline(300, 300)), Staleness::Same);
             assert_eq!(near(&outline(300, 325)), Staleness::Changed, "{width}");
@@ -1926,7 +2036,7 @@ mod tests {
     fn hover_staleness(before: Vec<u8>, now: &[u8]) -> Staleness {
         let observer = Observer::new();
         observer.remember_full_frame(&snapshot(before, 1920, 120, 1));
-        observer.changed_near(1, 100, 60, now, 1920, 120)
+        observer.changed_near(1, 100, 60, now, (1920, 120), false)
     }
 
     #[test]
@@ -2050,15 +2160,15 @@ mod tests {
             observer.remember_full_frame(&snapshot(pixels.clone(), width, height, frame));
         }
         assert_eq!(
-            observer.changed_near(1, 10, 10, &pixels, width, height),
+            observer.changed_near(1, 10, 10, &pixels, (width, height), true),
             Staleness::Unknown
         );
         assert_eq!(
-            observer.changed_near(9, 10, 10, &pixels, width + 2, height),
+            observer.changed_near(9, 10, 10, &pixels, (width + 2, height), true),
             Staleness::Unknown
         );
         assert_eq!(
-            observer.changed_near(9, 10, 10, &pixels, width, height),
+            observer.changed_near(9, 10, 10, &pixels, (width, height), true),
             Staleness::Same
         );
     }

@@ -15,6 +15,7 @@ const strings = {
         otherQuestion: '另一个对话在等你回答。',
         working: name => name ? `正在操作 ${name}` : '正在操作', ask: '需要你回答',
         details: '详情', picture: '放大画面', screen: '模型上次看到的画面', user: '你',
+        answerScreen: '给出答案时的画面', enlargeAnswer: label => label + '，放大画面',
         failed: '无法加载对话。', elapsed: time => '已用 ' + time,
     },
     en: {
@@ -26,6 +27,7 @@ const strings = {
         otherQuestion: 'Another conversation is waiting for your answer.',
         working: name => name ? `Working in ${name}` : 'Working', ask: 'Your answer is needed',
         details: 'Details', picture: 'Enlarge picture', screen: 'Last picture seen by the model', user: 'You',
+        answerScreen: 'Screen when the answer was given', enlargeAnswer: label => label + ', enlarge picture',
         failed: 'Could not load conversation.', elapsed: time => time + ' elapsed',
     },
 };
@@ -98,8 +100,12 @@ function createPicture(root) {
     const dialog = node('dialog', 'chat-zoom');
     const full = node('img', ''), thumbnail = node('img', '');
     const close = button('chat-close', '×', () => dialog.close());
-    const shot = button('chat-shot', '', () => dialog.showModal());
-    shot.append(thumbnail);
+    const shot = button('chat-shot', '', () => {
+        shot.focus({ preventScroll: true });
+        dialog.showModal();
+    });
+    const caption = node('span', 'chat-caption');
+    shot.append(thumbnail, caption);
     shot.hidden = true;
     dialog.append(close, full);
     dialog.onclick = event => { if (event.target === dialog) dialog.close(); };
@@ -110,7 +116,7 @@ function createPicture(root) {
     function clear() {
         clearTimeout(timer);
         timer = null;
-        request?.abort();
+        request?.controller.abort();
         request = null;
         dialog.close();
         shot.hidden = true;
@@ -128,9 +134,12 @@ function createPicture(root) {
 
     async function load() {
         timer = null;
+        if (!shot.isConnected || loaded === wanted) return;
         last = performance.now();
         const number = wanted;
-        const { signal } = request = new AbortController();
+        const controller = new AbortController();
+        const { signal } = controller;
+        request = { number, controller };
         try {
             const response = await fetch('/api/agent/picture', { cache: 'no-store', signal });
             if (!response.ok) return;
@@ -139,21 +148,26 @@ function createPicture(root) {
             if (url) URL.revokeObjectURL(url);
             url = URL.createObjectURL(blob);
             thumbnail.src = full.src = url;
+            await Promise.all([thumbnail.decode(), full.decode()]);
+            if (signal.aborted) return;
+            loaded = number;
             shot.hidden = false;
         } catch {
             // A lost connection will be reconciled by the next snapshot.
         } finally {
             if (!signal.aborted) {
                 request = null;
-                loaded = number;
-                schedule();
+                if (wanted !== number) schedule();
             }
         }
     }
 
     return {
         show(task, card) {
-            if (task?.id !== id || !task?.picture) {
+            const done = task?.state === 'done';
+            // The answer can precede both the displayed and the in-flight cleanup picture.
+            const stale = done && [loaded, request?.number].some(n => n && n !== task.picture);
+            if (task?.id !== id || !task?.picture || stale) {
                 clear();
                 id = task?.id;
             }
@@ -162,11 +176,14 @@ function createPicture(root) {
                 shot.remove();
                 return;
             }
-            shot.setAttribute('aria-label', t().picture);
-            dialog.setAttribute('aria-label', t().screen);
+            const label = done ? t().answerScreen : t().screen;
+            caption.hidden = !done;
+            caption.textContent = done ? label : '';
+            shot.setAttribute('aria-label', done ? t().enlargeAnswer(label) : t().picture);
+            dialog.setAttribute('aria-label', label);
             close.setAttribute('aria-label', tr('close'));
             close.title = tr('close');
-            thumbnail.alt = full.alt = t().screen;
+            thumbnail.alt = full.alt = label;
             if (shot.parentElement !== card) card.append(shot);
             wanted = task.picture;
             schedule();
@@ -534,12 +551,13 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
         if (!desktop) return picture.show(current, card?.body);
         const info = desktop.getTarget();
         targetLine.textContent = tr('startIn')(info.target && info.name);
-        const elsewhere = card && !host.hidden && desktop.canView(current.target, info);
+        const visible = card && !host.hidden;
+        const elsewhere = visible && desktop.canView(current.target, info);
         if (elsewhere) {
             showApp.textContent = tr('view');
             if (showApp.parentElement !== card.actions) card.actions.append(showApp);
         } else showApp.remove();
-        picture.show(elsewhere ? current : null, card?.body);
+        picture.show(visible && (current.state === 'done' || elsewhere) ? current : null, card?.body);
     }
 
     async function load() {
