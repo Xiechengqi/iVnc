@@ -297,7 +297,8 @@ fn without_unread_count(title: &str) -> &str {
 // Return the name and the full descriptor without Firefox's variable zoom scale.
 fn image_file(title: &str) -> Option<(&str, &str)> {
     let title = without_unread_count(title);
-    let suffix = browser_suffix(title)?;
+    // Chrome leaves its own name out of the title in application windows.
+    let suffix = browser_suffix(title).unwrap_or_default();
     let firefox = suffix == " — Mozilla Firefox";
     let mut descriptor = title.strip_suffix(suffix)?;
     let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
@@ -11352,6 +11353,7 @@ mod tests {
                 "a.svg (SVG Image, 10 x 15 pixels) — Scaled (50%) — Mozilla Firefox",
                 "a.svg",
             ),
+            ("reports.png (2560×1440)", "reports.png"),
         ] {
             assert_eq!(image_file(title).unwrap().0, name);
         }
@@ -11364,7 +11366,9 @@ mod tests {
             "Wallpaper (1920×1080) - Google Chrome",
             "page.html (5x7) - Chromium",
             "photo.png - Google Chrome",
-            "photo.png (1x2)",
+            "photo.png",
+            "Wallpaper (1920×1080)",
+            "a.png (PNG Image, 2 × 3 pixels)",
             "a.png (3x4x5) - Chromium",
             "a.png (x) - Chromium",
             "a.png (2x3) — Mozilla Firefox",
@@ -11427,6 +11431,19 @@ mod tests {
             let text = request_text(&h.round_with_picture(3, file_tab(2, REPORT), None));
             assert!(text.contains(STILL_IMAGE) && !text.contains("Other applications here:"));
         }
+    }
+
+    #[test]
+    fn an_image_in_an_application_window_gets_the_same_notes() {
+        const TITLE: &str = "reports.png (2560×1440)";
+        let mut h = browser_task("Export", file_tab(1, TITLE));
+        let next = zoom_click(&mut h, 1, "click 712 127", file_tab(2, TITLE));
+        let text = request_text(&next);
+        assert!(text.contains("This tab shows only an image file (reports.png)"));
+        assert!(!text.contains(MAGNIFIER_NOTICE));
+        h.text(2, "look\n");
+        let text = request_text(&h.round_with_picture(3, file_tab(2, TITLE), None));
+        assert!(text.contains(STILL_IMAGE));
     }
 
     #[test]
