@@ -527,7 +527,7 @@ export function createClipboard({ webrtc, overlay, imeTarget, isActive, getTarge
                 }
             }
         } else if (type === 'paste_ack' && current?.id === data?.id) {
-            if (data.status === 'applied') {
+            if (data.status === 'applied' || data.status === 'unread') {
                 remoteRevision = Math.max(remoteRevision, data.revision || 0);
                 current.resolve();
             } else current.reject(Error(data.status));

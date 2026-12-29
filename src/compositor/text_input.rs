@@ -102,13 +102,20 @@ impl TextInputState {
     /// False means the focused editor did not enable this protocol. Never infer
     /// support just from a client having bound the manager.
     pub fn commit_text(&self, text: &str) -> bool {
-        let Some(focus) = self.focus.as_ref().filter(|s| s.is_alive()) else {
-            return false;
-        };
         // Keep every event below Wayland's maximum message size.
         if text.len() > 48 * 1024 || text.contains('\0') {
             return false;
         }
+        let Some((instance, serial)) = self.enabled_instance() else {
+            return false;
+        };
+        instance.commit_string(Some(text.to_owned()));
+        instance.done(serial);
+        true
+    }
+
+    fn enabled_instance(&self) -> Option<(&ZwpTextInputV3, u32)> {
+        let focus = self.focus.as_ref().filter(|s| s.is_alive())?;
         for instance in self
             .instances
             .iter()
@@ -121,12 +128,10 @@ impl TextInputState {
                 .lock()
                 .unwrap();
             if state.enabled {
-                instance.commit_string(Some(text.to_owned()));
-                instance.done(state.serial);
-                return true;
+                return Some((instance, state.serial));
             }
         }
-        false
+        None
     }
 
     fn focused_client(&self, object: &ObjectId) -> bool {
@@ -309,6 +314,19 @@ impl Dispatch<ZwpTextInputV3, Mutex<InputState>> for Compositor {
                 // Acknowledge the surrounding-text/cursor updates too: Chromium
                 // holds subsequent state changes until this exact serial arrives.
                 input.done(data.serial);
+                drop(data);
+                if state.clipboard_paste.busy()
+                    && state
+                        .text_input
+                        .enabled_instance()
+                        .is_some_and(|(active, _)| active == input)
+                {
+                    if let Some(focus) = &state.text_input.focus {
+                        state
+                            .clipboard_paste
+                            .text_commit(focus, std::time::Instant::now());
+                    }
+                }
             }
             _ => {}
         }

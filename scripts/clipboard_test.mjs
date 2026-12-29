@@ -79,6 +79,33 @@ test('rapid identical pastes and A/B pastes retain distinct operations and order
     } finally { t.controller.destroy(); }
 });
 
+test('unread paste releases keys and a click once in order and allows the next paste', async () => {
+    const t = setup();
+    try {
+        t.controller.beginPaste(t.event(), 'ctrl-v'); t.paste('IGNORED');
+        const id = t.requests('commit')[0].id, before = t.sent.length;
+        const input = ['ku,65507', 'kd,97', 'ku,97', 'm2,0,0,1,0', 'm2,0,0,0,0'];
+        const queued = input.map(message => t.controller.sendInput(message));
+        assert.equal(t.sent.length, before);
+        t.controller.message('paste_ack', { id, status: 'unread', revision: 7 });
+        await tick();
+        assert.deepEqual(t.sent.slice(before), input);
+        assert.deepEqual(await Promise.all(queued), input.map(() => true));
+        t.controller.receive('STALE', { revision: 7, origin: 'remote' });
+        await tick();
+        assert.deepEqual(t.writes, []);
+
+        t.controller.beginPaste(t.event(), 'ctrl-v'); t.paste('NEXT');
+        assert.deepEqual(t.requests('commit').map(m => m.id), [id, id + 1]);
+        assert.equal(Buffer.from(t.requests('chunk').at(-1).data, 'base64').toString(), 'NEXT');
+        t.controller.message('paste_ack', { id: id + 1, status: 'applied', revision: 8 });
+        await tick();
+        assert.deepEqual(t.sent.slice(before).filter(m => !m.startsWith('paste,')), input);
+        assert.deepEqual(t.requests('cancel'), []);
+        assert.deepEqual(t.errors, []);
+    } finally { t.controller.destroy(); }
+});
+
 test('repeats cannot fill the paste queue or displace real presses and releases', async () => {
     const t = setup();
     try {

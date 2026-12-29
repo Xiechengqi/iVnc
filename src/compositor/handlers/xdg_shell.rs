@@ -263,6 +263,15 @@ impl XdgShellHandler for Compositor {
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         let id = surface.wl_surface().id();
+        // Keyboard focus may still point at a popup or subsurface of this window.
+        if self
+            .clipboard_paste
+            .focus()
+            .is_some_and(|focus| self.toplevel_surface(focus).id() == id)
+        {
+            self.clipboard_paste
+                .interrupt("focus_changed", std::time::Instant::now());
+        }
         // Direct xdg parents are stored as wl_surface references by Smithay.
         // Destroying a toplevel does not clear those references automatically.
         // Per xdg-shell, surviving children inherit the destroyed parent's

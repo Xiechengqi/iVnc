@@ -1,49 +1,34 @@
 //! Selection snapshots and ordered paste injection on the compositor thread.
 use super::Compositor;
-use crate::clipboard::paste::{FormatSpec, PasteCommand, Shortcut};
+use crate::{
+    clipboard::paste::{FormatSpec, PasteCommand, Shortcut, TRANSFER_TIMEOUT},
+    input::text_commit::{TextCommit, TIMEOUT as IME_TIMEOUT},
+};
 use smithay::{
     backend::input::KeyState,
     input::keyboard::{FilterResult, Keycode},
-    reexports::wayland_server::Resource,
+    reexports::wayland_server::{protocol::wl_surface::WlSurface, Resource},
     utils::SERIAL_COUNTER,
     wayland::selection::data_device::set_data_device_selection,
 };
 use std::{
     io::{Read, Write},
     os::fd::{AsRawFd, OwnedFd},
-    sync::{Arc, Mutex, OnceLock, Weak},
-    time::Duration,
+    sync::{Arc, Mutex, OnceLock},
+    time::{Duration, Instant},
 };
 
-/// A seat has one selection, even when several WebRTC clients control it.
-/// Refuse overlapping transactions until the previous offer was delivered.
-#[derive(Default)]
-pub struct PasteGate {
-    receipt: Weak<Mutex<Option<PasteCommand>>>,
-}
+mod gate;
+pub use gate::PasteGate;
+pub(super) use gate::PasteHistory;
 
-impl PasteGate {
-    pub fn busy(&self) -> bool {
-        self.receipt.upgrade().is_some_and(|receipt| {
-            receipt
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-                .is_some_and(PasteCommand::is_valid)
-        })
-    }
-
-    fn track(&mut self, receipt: &Arc<Mutex<Option<PasteCommand>>>) {
-        self.receipt = Arc::downgrade(receipt);
-    }
-}
+type ClipboardContents = Vec<(String, Vec<u8>)>;
 
 #[derive(Clone, Debug)]
 pub struct Snapshot {
     pub bytes: Arc<[u8]>,
     pub revision: u64,
     formats: Arc<std::collections::BTreeMap<String, Arc<[u8]>>>,
-    receipt: Arc<Mutex<Option<PasteCommand>>>,
 }
 
 impl Snapshot {
@@ -54,47 +39,66 @@ impl Snapshot {
             ..self.clone()
         })
     }
+}
 
-    fn complete(&self, delivered: bool) {
-        if let Some(command) = self
-            .receipt
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
-            log::debug!(
-                "Clipboard revision {} delivered={} request={}",
-                self.revision,
-                delivered,
-                command.id
-            );
-            command.respond(
-                if delivered {
-                    "applied"
-                } else {
-                    "delivery_failed"
-                },
-                Some(self.revision),
-            );
-        }
+/// A deferred IME commit keeps the same target and two-second lifetime,
+/// whether it ultimately uses text-input or a clipboard shortcut.
+fn ime_paste(
+    text: &str,
+    commit: Option<&TextCommit>,
+    focus: Option<WlSurface>,
+    now: Instant,
+) -> PasteCommand {
+    let (reply, _) = tokio::sync::mpsc::unbounded_channel();
+    PasteCommand {
+        id: commit.map_or(0, |c| c.id),
+        text: Arc::from(text.as_bytes()),
+        formats: Vec::new(),
+        shortcut: Shortcut::CtrlV,
+        target: None,
+        focus: Arc::new(Mutex::new(focus)),
+        valid: commit
+            .map(|c| c.valid.clone())
+            .unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicBool::new(true))),
+        started: commit.map_or(now, |c| c.started) - (TRANSFER_TIMEOUT - IME_TIMEOUT),
+        reply,
+        text_commit: commit.cloned(),
     }
 }
 
 impl Compositor {
+    /// A command at the front can expire before the paste it is waiting for.
+    /// Once unblocked, service the queue without waiting another frame.
+    pub fn next_input_wakeup(&mut self, now: Instant) -> Option<Instant> {
+        let deadline = self.clipboard_paste.poll(now);
+        if self.ime_paste_pending {
+            return Some(deadline.unwrap_or(now));
+        }
+        let Some(event) = self.deferred_input.front() else {
+            return deadline;
+        };
+        let until = deadline.unwrap_or(now);
+        Some(match &event.paste {
+            Some(command) if !command.is_valid_at(now) => now,
+            Some(command) => until.min(command.started + TRANSFER_TIMEOUT),
+            None => until,
+        })
+    }
+
     /// Prefer the enabled editor protocol. Older clients use the same fenced,
-    /// immutable offer as browser pastes, and subsequent input waits for EOF.
+    /// immutable offer as browser pastes, and subsequent input waits for it to settle.
     pub fn inject_committed_text(
         &mut self,
         text: &str,
-        pending: &mut Option<PasteCommand>,
-        commit: Option<&crate::input::text_commit::TextCommit>,
-    ) -> bool {
+        pending: Option<PasteCommand>,
+        commit: Option<&TextCommit>,
+    ) {
+        let focus = self.seat.get_keyboard().and_then(|kb| kb.current_focus());
         if let Some(commit) = commit {
             if !commit.is_valid() {
                 commit.respond("timeout");
-                return true;
+                return;
             }
-            let focus = self.seat.get_keyboard().and_then(|kb| kb.current_focus());
             let key = focus
                 .as_ref()
                 .and_then(|s| self.window_keys.get(&self.toplevel_surface(s).id()));
@@ -104,54 +108,34 @@ impl Compositor {
                 } else {
                     "focus_changed"
                 });
-                return true;
+                return;
             }
         }
-        if pending.is_none() && self.text_input.commit_text(text) {
+        if let Some(command) = &pending {
+            if let Err(reason) = self.paste_focus(command) {
+                command.respond(reason, None);
+                return;
+            }
+        }
+        if self.text_input.commit_text(text) {
             if let Some(commit) = commit {
                 commit.respond("dispatched");
             }
-            return true;
+            return;
         }
-        if pending.is_none() {
-            let (reply, _) = tokio::sync::mpsc::unbounded_channel();
-            let command = PasteCommand {
-                id: commit.map_or(0, |c| c.id),
-                text: Arc::from(text.as_bytes()),
-                formats: Vec::new(),
-                shortcut: Shortcut::CtrlV,
-                target: None,
-                focus: Arc::new(Mutex::new(None)),
-                valid: commit
-                    .map(|c| c.valid.clone())
-                    .unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicBool::new(true))),
-                // An editor that does not accept paste must not hold input for the
-                // full browser upload timeout. There is no upload for IME commits.
-                started: commit.map_or_else(std::time::Instant::now, |c| c.started)
-                    - (crate::clipboard::paste::TRANSFER_TIMEOUT - Duration::from_secs(2)),
-                reply,
-                text_commit: commit.cloned(),
-            };
-            self.reserve_paste(&command);
-            *pending = Some(command);
-        }
-        match self.paste(pending.as_ref().unwrap()) {
-            Ok(_) => {
-                self.ime_paste_pending = true;
-                true
-            }
-            Err("busy") => false,
+        let command = pending.unwrap_or_else(|| ime_paste(text, commit, focus, Instant::now()));
+        match self.paste(&command) {
+            Ok(_) => self.ime_paste_pending = true,
             Err(reason) => {
-                pending.as_ref().unwrap().respond(reason, None);
+                command.respond(reason, None);
                 log::debug!("IME paste cancelled: {reason}");
-                true
             }
         }
     }
 
     /// Read all supported MIME representations from the same source revision.
     /// Every pipe is nonblocking; stale/oversized/incomplete reads are discarded.
-    pub fn read_clipboard(&mut self) -> Option<(u64, Vec<(String, Vec<u8>)>)> {
+    pub fn read_clipboard(&mut self) -> Option<(u64, ClipboardContents)> {
         if !self.clipboard_pending_mimes.is_empty() {
             use smithay::wayland::selection::data_device::request_data_device_client_selection;
             use std::os::fd::FromRawFd;
@@ -259,10 +243,8 @@ impl Compositor {
         if readback.pipes.iter().all(|p| p.file.is_none()) {
             let pipes = std::mem::take(&mut readback.pipes);
             let has_image = pipes.iter().any(|p| p.mime.starts_with("image/"));
-            let contents = pipes
-                .into_iter()
-                .map(|p| (p.mime, p.bytes))
-                .collect::<Vec<_>>();
+            let contents: ClipboardContents =
+                pipes.into_iter().map(|p| (p.mime, p.bytes)).collect();
             if !has_image {
                 if contents
                     .iter()
@@ -306,16 +288,7 @@ impl Compositor {
         *command.focus.lock().unwrap_or_else(|e| e.into_inner()) = focus;
     }
 
-    pub fn install_clipboard(&mut self, bytes: Arc<[u8]>, receipt: Option<PasteCommand>) -> u64 {
-        self.install_clipboard_formats(bytes, &[], receipt)
-    }
-
-    pub fn install_clipboard_formats(
-        &mut self,
-        bytes: Arc<[u8]>,
-        formats: &[FormatSpec],
-        receipt: Option<PasteCommand>,
-    ) -> u64 {
+    pub fn install_clipboard_formats(&mut self, bytes: Arc<[u8]>, formats: &[FormatSpec]) -> u64 {
         let mut contents: std::collections::BTreeMap<String, Arc<[u8]>> = Default::default();
         if formats.is_empty() {
             contents.insert("text/plain".into(), bytes.clone());
@@ -340,11 +313,6 @@ impl Compositor {
         self.clipboard_revision += 1;
         self.clipboard_pending_mimes.clear();
         self.clipboard_readback = None;
-        let is_paste = receipt.is_some();
-        let receipt = Arc::new(Mutex::new(receipt));
-        if is_paste {
-            self.clipboard_paste.track(&receipt);
-        }
         set_data_device_selection(
             &self.display_handle,
             &self.seat,
@@ -353,15 +321,12 @@ impl Compositor {
                 bytes,
                 formats: Arc::new(contents),
                 revision: self.clipboard_revision,
-                receipt,
             },
         );
         self.clipboard_revision
     }
 
-    /// Returns the installed revision. The delivery acknowledgement is sent by
-    /// send_snapshot after EOF, not by this keyboard dispatch method.
-    pub fn paste(&mut self, command: &PasteCommand) -> Result<u64, &'static str> {
+    fn paste_focus(&self, command: &PasteCommand) -> Result<WlSurface, &'static str> {
         if !command.is_valid() {
             return Err("cancelled");
         }
@@ -376,20 +341,24 @@ impl Compositor {
         {
             return Err("focus_changed");
         }
+        Ok(focus)
+    }
+
+    /// Dispatch immediately. Only the gate can acknowledge this revision.
+    pub fn paste(&mut self, command: &PasteCommand) -> Result<u64, &'static str> {
+        let focus = self.paste_focus(command)?;
         if self.clipboard_paste.busy() {
             return Err("busy");
         }
-        let revision = self.install_clipboard_formats(
-            command.text.clone(),
-            &command.formats,
-            Some(command.clone()),
-        );
+        let revision = self.install_clipboard_formats(command.text.clone(), &command.formats);
         log::debug!(
             "Dispatching paste request={} revision={}",
             command.id,
             revision
         );
         self.display_handle.flush_clients().ok();
+        self.clipboard_paste
+            .begin(command.clone(), revision, focus, Instant::now());
         self.paste_shortcut(command.shortcut);
         self.display_handle.flush_clients().ok();
         Ok(revision)
@@ -446,7 +415,12 @@ impl Compositor {
 
 /// Wayland clients may read old offers after a new selection is installed. The
 /// bytes belong to the offer, never to a mutable global "pending paste".
-pub fn send_snapshot(fd: OwnedFd, snapshot: Snapshot) {
+pub(super) fn send_snapshot(fd: OwnedFd, snapshot: Snapshot, read: Option<gate::PasteRead>) {
+    let complete = move |delivered| {
+        if let Some(read) = read {
+            read.finish(delivered, Instant::now());
+        }
+    };
     log::debug!(
         "Serving clipboard revision={} bytes={}",
         snapshot.revision,
@@ -458,14 +432,14 @@ pub fn send_snapshot(fd: OwnedFd, snapshot: Snapshot) {
         .clone()
         .try_acquire_owned()
     else {
-        snapshot.complete(false);
+        complete(false);
         return;
     };
     let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
     if flags < 0
         || unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
     {
-        snapshot.complete(false);
+        complete(false);
         return;
     }
     // The compositor runs on a synchronous thread, outside the web server's
@@ -479,13 +453,13 @@ pub fn send_snapshot(fd: OwnedFd, snapshot: Snapshot) {
             .build()
             .ok()
     }) else {
-        snapshot.complete(false);
+        complete(false);
         return;
     };
     runtime.spawn(async move {
         let _permit = permit;
         let Ok(file) = tokio::io::unix::AsyncFd::new(std::fs::File::from(fd)) else {
-            snapshot.complete(false);
+            complete(false);
             return;
         };
         let write = async {
@@ -505,119 +479,14 @@ pub fn send_snapshot(fd: OwnedFd, snapshot: Snapshot) {
             tokio::time::timeout(Duration::from_secs(10), write).await,
             Ok(Ok(()))
         );
-        // Publish EOF before acknowledging: Chromium can coalesce clipboard reads
-        // while a previous paste is still waiting for its pipe to close.
+        // Publish EOF before reporting this read to the compositor.
         drop(file);
-        snapshot.complete(delivered);
+        complete(delivered);
     });
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::os::fd::FromRawFd;
-    use tokio::io::AsyncReadExt;
-
-    #[test]
-    fn shared_seat_stays_busy_until_delivery_cancellation_or_expiry() {
-        let (reply, _) = tokio::sync::mpsc::unbounded_channel();
-        let command = PasteCommand {
-            id: 1,
-            text: Arc::from(&b"A"[..]),
-            formats: Vec::new(),
-            shortcut: Shortcut::CtrlV,
-            target: None,
-            focus: Arc::new(Mutex::new(None)),
-            valid: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            started: std::time::Instant::now(),
-            reply,
-            text_commit: None,
-        };
-        let snapshot = Snapshot {
-            bytes: command.text.clone(),
-            revision: 1,
-            formats: Default::default(),
-            receipt: Arc::new(Mutex::new(Some(command.clone()))),
-        };
-        let mut gate = PasteGate::default();
-        gate.track(&snapshot.receipt);
-        assert!(gate.busy());
-        snapshot.complete(true);
-        assert!(!gate.busy());
-
-        *snapshot.receipt.lock().unwrap() = Some(command.clone());
-        assert!(gate.busy());
-        command
-            .valid
-            .store(false, std::sync::atomic::Ordering::Release);
-        assert!(!gate.busy());
-        command
-            .valid
-            .store(true, std::sync::atomic::Ordering::Release);
-        snapshot.receipt.lock().unwrap().as_mut().unwrap().started -=
-            crate::clipboard::paste::TRANSFER_TIMEOUT;
-        assert!(!gate.busy());
-        drop(snapshot);
-        assert!(!gate.busy());
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn old_offers_keep_their_bytes_and_large_writes_do_not_block() {
-        let mut fds = [-1; 2];
-        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-        let read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-        let write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-        let old: Arc<[u8]> = vec![b'A'; 512 * 1024].into();
-        let mut current = old.clone();
-        let (reply, mut replies) = tokio::sync::mpsc::unbounded_channel();
-        let command = PasteCommand {
-            id: 1,
-            text: old.clone(),
-            formats: Vec::new(),
-            shortcut: Shortcut::CtrlV,
-            target: None,
-            focus: Arc::new(Mutex::new(None)),
-            valid: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            started: std::time::Instant::now(),
-            reply,
-            text_commit: None,
-        };
-        let snapshot = Snapshot {
-            bytes: current.clone(),
-            revision: 1,
-            formats: Default::default(),
-            receipt: Arc::new(Mutex::new(Some(command))),
-        };
-        let (returned, result) = std::sync::mpsc::channel();
-        let thread = std::thread::spawn(move || {
-            send_snapshot(write, snapshot);
-            returned.send(()).unwrap();
-        });
-        result.recv_timeout(Duration::from_secs(2)).unwrap();
-        thread.join().unwrap();
-        assert!(
-            replies.try_recv().is_err(),
-            "ack must wait for data delivery"
-        );
-        current = Arc::from(&b"B"[..]);
-        assert_eq!(&*current, b"B");
-        // A pipe has far less capacity than this payload; a synchronous writer
-        // would prevent us from ever reaching the read below.
-        let mut reader = tokio::fs::File::from_std(std::fs::File::from(read));
-        let mut output = Vec::new();
-        tokio::time::timeout(Duration::from_secs(3), reader.read_to_end(&mut output))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(output.as_slice(), old.as_ref());
-        let reply = tokio::time::timeout(Duration::from_secs(2), replies.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(reply.contains("applied"));
-        assert!(replies.try_recv().is_err());
-    }
-}
+mod tests;
 
 /// Only the compositor thread owns selection readback state.
 pub struct Readback {

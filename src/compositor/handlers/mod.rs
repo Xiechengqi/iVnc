@@ -44,6 +44,8 @@ impl SeatHandler for Compositor {
     }
 
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
+        self.clipboard_paste
+            .focus_changed(focused, std::time::Instant::now());
         if let Some(pointer_surface) = self.seat.get_pointer().and_then(|p| p.current_focus()) {
             if focused.is_none_or(|f| {
                 self.root_window_surface(f) != self.root_window_surface(&pointer_surface)
@@ -102,6 +104,8 @@ impl SelectionHandler for Compositor {
         if ty != SelectionTarget::Clipboard {
             return;
         }
+        self.clipboard_paste
+            .interrupt("delivery_failed", std::time::Instant::now());
         self.clipboard_revision += 1;
         self.clipboard_pending_mimes.clear();
         self.clipboard_readback = None;
@@ -157,11 +161,18 @@ impl SelectionHandler for Compositor {
         _ty: SelectionTarget,
         mime_type: String,
         fd: OwnedFd,
-        _seat: Seat<Self>,
+        seat: Seat<Self>,
         user_data: &Self::SelectionUserData,
     ) {
         if let Some(snapshot) = user_data.for_mime(&mime_type) {
-            crate::compositor::clipboard::send_snapshot(fd, snapshot);
+            let focus = seat.get_keyboard().and_then(|kb| kb.current_focus());
+            let read = self.clipboard_paste.read(
+                snapshot.revision,
+                focus.as_ref(),
+                &self.loop_signal,
+                std::time::Instant::now(),
+            );
+            crate::compositor::clipboard::send_snapshot(fd, snapshot, read);
         }
     }
 }

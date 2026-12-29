@@ -68,7 +68,7 @@ pub struct Compositor {
     /// Generation of the current selection; also fences asynchronous pipe reads.
     pub clipboard_revision: u64,
 
-    /// Prevent concurrent paste transactions from replacing an unread offer.
+    /// Keep each paste's selection stable while its recipient uses it.
     pub clipboard_paste: super::clipboard::PasteGate,
     pub ime_paste_pending: bool,
     pub deferred_input: std::collections::VecDeque<crate::input::InputEventData>,
@@ -242,6 +242,7 @@ impl Compositor {
 #[derive(Default)]
 pub struct ClientState {
     pub compositor_state: CompositorClientState,
+    pub(super) paste_reads: std::sync::Mutex<super::clipboard::PasteHistory>,
 }
 
 impl ClientData for ClientState {
