@@ -167,11 +167,15 @@ const MAIN_I18N = {
 		durationM: m => `${m}分钟`,
 		// upload toast
 		uploadFileTitle: '上传文件',
+		uploadPaused: '连接已断开，恢复后将自动继续上传。',
+		uploadCancel: '取消上传',
+		uploadClose: '关闭',
 		uploadSuccess: '✓ 上传成功',
 		uploadSaved: '文件已保存到服务器的上传目录。',
 		uploadUnconfirmed: '文件已发送，旧版服务器无法确认是否保存。',
 		uploadReason: reason => ({
 			disabled: '服务器已禁用文件上传。', too_large: '文件大小不能超过 512 MiB。',
+			no_space: '服务器磁盘空间不足。上传超过 512 MiB 的文件后需至少剩余 1 GiB。',
 			invalid_name: '文件名或路径无效，请重命名后重试。', invalid_request: '上传请求无效，请刷新页面后重试。',
 			create_failed: '无法创建文件，请检查服务器上传目录及其写入权限。',
 			write_failed: '服务器写入文件失败，请检查可用磁盘空间。', size_mismatch: '收到的文件大小与声明不符。',
@@ -287,11 +291,15 @@ const MAIN_I18N = {
 		durationHM: (h, m) => `${h}h ${m}m`,
 		durationM: m => `${m}m`,
 		uploadFileTitle: 'Upload File',
+		uploadPaused: 'Connection lost. Upload will resume automatically when reconnected.',
+		uploadCancel: 'Cancel upload',
+		uploadClose: 'Close',
 		uploadSuccess: '✓ Upload succeeded',
 		uploadSaved: 'Saved in the server’s upload folder.',
 		uploadUnconfirmed: 'File sent. This older server cannot confirm it was saved.',
 		uploadReason: reason => ({
 			disabled: 'The server has disabled uploads.', too_large: 'The file exceeds the 512 MiB limit.',
+			no_space: 'Not enough space on the server. Uploads over 512 MiB must leave at least 1 GiB free.',
 			invalid_name: 'Invalid file name or path. Rename the file and try again.',
 			invalid_request: 'Invalid upload request. Reload the page and try again.',
 			create_failed: 'Cannot create the file. Check the server’s upload folder and write permissions.',
@@ -2810,6 +2818,7 @@ export default function webrtc() {
 	const uploads = createFileUploads({
 		channel: () => webrtc?._send_channel,
 		acknowledged: window.__IVNC_UPLOAD_ACK__,
+		stalled: () => webrtc.recovery.retry(),
 		notify(payload) {
 			if (payload.reason) payload.message = tt('uploadReason', payload.reason);
 			showUploadStatus(payload);
@@ -2818,7 +2827,7 @@ export default function webrtc() {
 	});
 
 	function cleanupUploads() {
-		uploads.disconnect();
+		uploads.destroy();
 		clearTimeout(uploadToastTimer);
 		currentUploadToast?.remove();
 	}
@@ -2826,6 +2835,11 @@ export default function webrtc() {
 	// Keep a failed file visible when the next file starts immediately.
 	let currentUploadToast, uploadToastTimer, lastUploadError;
 	function showUploadStatus({ status, fileName, fileSize, progress, message }) {
+		if (status === 'paused' || status === 'resumed') {
+			const title = currentUploadToast?.querySelector('.upload-toast-title');
+			if (title) title.textContent = tt(status === 'paused' ? 'uploadPaused' : 'uploadFileTitle');
+			return;
+		}
 		if (status === 'progress') {
 			const bar = currentUploadToast?.querySelector('.upload-toast-progress-bar');
 			if (bar) {
@@ -2836,6 +2850,7 @@ export default function webrtc() {
 		}
 		clearTimeout(uploadToastTimer);
 		currentUploadToast?.remove();
+		if (status === 'cancelled') return;
 		const toast = document.createElement('div');
 		currentUploadToast = toast;
 		toast.className = 'upload-toast';
@@ -2846,7 +2861,10 @@ export default function webrtc() {
 			</div>
 			<div class="upload-toast-filename"></div>
 		`;
-		toast.querySelector('.upload-toast-close').onclick = () => {
+		const close = toast.querySelector('.upload-toast-close');
+		close.setAttribute('aria-label', tt(status === 'start' ? 'uploadCancel' : 'uploadClose'));
+		close.onclick = () => {
+			if (status === 'start' && toast === currentUploadToast) uploads.cancel();
 			toast.remove();
 			lastUploadError = null;
 		};
@@ -3876,6 +3894,7 @@ export default function webrtc() {
 				ended = reason === 'administrator' ? 'administrator' : 'accessEnded';
 				recoveryState = null;
 				webrtc.inputBlocked = true;
+				cleanupUploads();
 				webrtc.ondatachannelclose();
 				webrtc.destroy();
 				updateStatusDisplay();
@@ -3895,6 +3914,8 @@ export default function webrtc() {
 					const wasBlocked = webrtc.inputBlocked;
 					recoveryState = value;
 					webrtc.inputBlocked = !!value;
+					if (value) uploads.suspend();
+					else uploads.reconnect();
 					if (value && !wasBlocked) {
 						startupInput.cancel();
 						clipboardController?.cancel(false);
@@ -3915,7 +3936,9 @@ export default function webrtc() {
 				},
 			});
 			window.addEventListener('pagehide', event => {
-				if (!event.persisted) webrtc?.recovery.destroy();
+				if (event.persisted) return;
+				cleanupUploads();
+				webrtc?.recovery.destroy();
 			});
 			webrtc.onplaybackstatechange = ({ state }) => {
 				videoPlaybackState = state;
@@ -4092,6 +4115,7 @@ export default function webrtc() {
 			};
 			webrtc.ondatachannelopen = () => {
 				webrtc.recovery.alive();
+				uploads.reconnect();
 				startupInput.update();
 				lastSentResolution = null;
 				console.log("Data channel opened");

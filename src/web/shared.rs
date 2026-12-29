@@ -225,6 +225,7 @@ pub struct SharedState {
     /// Browser sessions, compatible Basic credentials and live revocation.
     pub auth: Arc<super::auth::AuthStore>,
     pub terminals: Arc<crate::terminal::Registry>,
+    pub uploads: Arc<Mutex<crate::file_upload::UploadRegistry>>,
 
     /// Cached latest taskbar JSON for the window list
     pub last_taskbar_json: Arc<Mutex<Option<String>>>,
@@ -289,6 +290,7 @@ impl SharedState {
         Self {
             auth: Arc::new(super::auth::AuthStore::new(&config.http)),
             terminals: Arc::default(),
+            uploads: Arc::default(),
             media_router: Arc::new(crate::remote::media::MediaRouter::default()),
             downloads: Arc::default(),
             app_views: Arc::new(crate::remote::gateway::Views::default()),
@@ -433,6 +435,7 @@ impl SharedState {
             if let Some(apps) = self.apps_state() {
                 apps.begin_shutdown();
             }
+            self.uploads.lock().unwrap().shutdown();
             running.store(false, Ordering::SeqCst);
             true
         } else {
