@@ -57,6 +57,7 @@ pub enum Command {
         keysyms: Vec<u32>,
     },
     ReplaceTab,
+    CloseTabs,
     Wait {
         ms: u64,
     },
@@ -209,6 +210,7 @@ impl Command {
             Self::Type { text } => format!("type {} characters", text.chars().count()),
             Self::Key { keysyms } => format!("key {}", describe_keysyms(keysyms)),
             Self::ReplaceTab => "replacetab".into(),
+            Self::CloseTabs => "closetabs".into(),
             Self::Wait { ms } => format!("wait {ms}"),
             Self::Look => "look".into(),
             Self::Apps
@@ -308,6 +310,7 @@ impl Command {
             Self::Type { text } => format!("type \"{}\"", escape_quoted(text)),
             Self::Key { keysyms } => format!("key {}", describe_keysyms(keysyms)),
             Self::ReplaceTab => "replacetab".into(),
+            Self::CloseTabs => "closetabs".into(),
             Self::Wait { ms } => format!("wait {ms}"),
             Self::Look => "look".into(),
             Self::Apps => "apps".into(),
@@ -619,7 +622,8 @@ fn parse_command(line: &str) -> Result<Command, String> {
         "look" if scanner.rest().trim().is_empty() => Ok(Command::Look),
         "apps" if scanner.rest().trim().is_empty() => Ok(Command::Apps),
         "replacetab" if scanner.rest().trim().is_empty() => Ok(Command::ReplaceTab),
-        "look" | "apps" | "replacetab" => Err("unexpected trailing text".into()),
+        "closetabs" if scanner.rest().trim().is_empty() => Ok(Command::CloseTabs),
+        "look" | "apps" | "replacetab" | "closetabs" => Err("unexpected trailing text".into()),
         "switch" | "start" | "close" => {
             let app = parse_app_name(scanner.rest().trim())?;
             if app.trim().is_empty() {
@@ -672,6 +676,7 @@ fn known_command(name: &str) -> bool {
             | "type"
             | "key"
             | "replacetab"
+            | "closetabs"
             | "wait"
             | "look"
             | "apps"
@@ -1372,7 +1377,8 @@ pub fn to_agent_action(
         },
         Command::ReplaceTab => AgentAction::ReplaceTab,
         Command::Type { text } => AgentAction::Type { text: text.clone() },
-        Command::Wait { .. }
+        Command::CloseTabs
+        | Command::Wait { .. }
         | Command::Look
         | Command::Apps
         | Command::Switch { .. }
@@ -2059,6 +2065,7 @@ mod tests {
             "look extra",
             "apps extra",
             "replacetab extra",
+            "closetabs extra",
             "switch",
             "switch \"\"",
             "start \"App\\\"",
@@ -2100,6 +2107,7 @@ mod tests {
             "type \"line1\\nline2\\t\\\"q\\\" back\\\\slash\"\n",
             "key ctrl+l\n",
             "replacetab\n",
+            "closetabs\n",
             "wait 250\n",
             "look\n",
             "apps\n",
@@ -2111,7 +2119,7 @@ mod tests {
             "ask \"what now?\"\n",
             "done \"finished\\nwell\"\n",
         ));
-        assert_eq!(cases.len(), 17);
+        assert_eq!(cases.len(), 18);
         for parsed in cases {
             assert_eq!(command(&parsed.source()), parsed, "{}", parsed.source());
         }

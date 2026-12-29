@@ -52,6 +52,56 @@ fn close_buttons(strip: &[u32]) -> impl Iterator<Item = usize> + '_ {
     })
 }
 
+pub(super) fn count(strip: &[u32]) -> Option<usize> {
+    // The first × is one tab width from x=17, even when Chrome shrinks the tabs.
+    let mut last = 17;
+    let mut widths = Vec::new();
+    for x in close_buttons(strip) {
+        widths.push(x - last);
+        last = x;
+    }
+    widths.sort_unstable();
+    let widest = *widths.last()?;
+    // One tab can still be growing. A tab without an × would leave a wider gap.
+    if !(60..=242).contains(&widest) || widths.get(1).is_some_and(|w| widest - w > 4) {
+        return None;
+    }
+
+    // Only the + should remain between the last × and the window controls.
+    let tail = strip.get(last + 12..strip.len().checked_sub(42)?)?;
+    let left = tail.iter().position(|&c| c != 0)?;
+    let right = tail.iter().rposition(|&c| c != 0)?;
+    let center = 12.0 + (left + right) as f64 / 2.0;
+    (right - left < 22 && (center - 36.0).abs() <= 4.0 && !tail[left..=right].contains(&0))
+        .then_some(widths.len())
+}
+
+// Both strips must already have a count confirmed by the + button.
+pub(super) fn rightmost_extra(start: &[u32], now: &[u32]) -> Option<usize> {
+    let mut original = close_buttons(start);
+    let mut left = 0;
+    let mut extra = None;
+    for x in close_buttons(now) {
+        let (position, score) = best_match(start, now, x, false)?;
+        if score >= 0.70 {
+            // Each match must fall in the next original tab, even if a title shifted.
+            let right = original.next()?;
+            if !(left..right).contains(&position) {
+                return None;
+            }
+            left = right;
+        } else if score < 0.66 {
+            extra = Some(x);
+        } else {
+            return None;
+        }
+    }
+    if original.next().is_some() {
+        return None;
+    }
+    extra
+}
+
 fn clicked_title(strip: &[u32], x: usize, middle: bool) -> Option<&[u32]> {
     let mut left = 66;
     for close in close_buttons(strip) {
