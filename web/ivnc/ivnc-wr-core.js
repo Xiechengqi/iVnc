@@ -889,7 +889,9 @@ function InitUI() {
 	.window-notice button:first-child { background: #e0f2fe; color: #0c4a6e; }
 	.window-notice button:focus-visible { outline: 2px solid #7dd3fc; outline-offset: 2px; }
 	.app-stream.preview .window-notice.shown { top: calc(50% + 14px); padding: 3px 5px; font-size: 12px; max-width: 100%; }
-	body:has(.display-notice, .web-terminal-modal:not(.minimized), dialog[open], .download-panel, .upload-toast,
+	/* Without a window there is nothing to fit; the advice returns with it. */
+	body:has(.window-notice.shown) .display-notice { display: none; }
+	body:has(.web-terminal-modal:not(.minimized), dialog[open], .download-panel, .upload-toast,
 		:is(.toolbar-app-menu, .toolbar-rename, .toolbar-notice, .toolbar-info, .toolbar-more-menu,
 			.toolbar-hover-preview, .clipboard-assist, #capture-notice):not([hidden]),
 		.pwd-overlay, .update-overlay, .force-update-modal) .window-notice { display: none; }
@@ -3735,6 +3737,7 @@ export default function webrtc() {
 				if (window.__IVNC_EMBED__) window.parent.postMessage({ ...message, view: window.location.pathname }, window.location.origin);
 			};
 			if (window.__IVNC_APP_VIEW__) {
+				window.__ivncHasWindows = false;
 				const standalone = !window.__IVNC_EMBED__ && createWindowNotice(videoContainer);
 				appWindows = watchWindows(() => playing() && !showStart, state => {
 					if (standalone) standalone.paint(state);
@@ -4262,6 +4265,10 @@ export default function webrtc() {
 			webrtc.ontaskbarupdate = (data) => {
 				lastTaskbarData = data || {};
 				appWindows?.taskbar(data);
+				if (window.__IVNC_APP_VIEW__ && window.__ivncHasWindows !== !!data?.windows?.length) {
+					window.__ivncHasWindows = !window.__ivncHasWindows;
+					postToParent({ type: 'ivnc-view-display' });
+				}
 				desktopLauncher?.taskbar(data);
 				if (appStreams) appStreams.update(lastTaskbarData.apps || []);
 				fitNotice?.update();

@@ -1143,6 +1143,16 @@ test('desktop fit notice targets only an active local worker, reports conflicts 
         if (kind === 'remote') {
             assert.equal(await box.count(), 0);
         } else {
+            assert.equal(await box.count(), 0, 'nothing to fit before the first window');
+            assert.equal(await page.evaluate(() => localStorage.getItem('ivnc.display-fit.v1:app:shared')), null);
+            await mainWindows(frame);
+            await box.getByRole('button', {name:'适配此屏幕'}).waitFor();
+            await frame.evaluate(() => parent.postMessage({type:'ivnc-view-state',view:location.pathname,state:'connected',playback:'playing'},location.origin));
+            const windowNotice = state => frame.evaluate(state => parent.postMessage({type:'ivnc-view-window',view:location.pathname,state},location.origin), state);
+            await windowNotice('closed');
+            await page.locator('.window-notice.shown').waitFor();
+            assert(await box.isHidden(), 'one notice at a time');
+            await windowNotice(null);
             await box.getByRole('button', {name:'适配此屏幕'}).click();
             await box.getByText(/桌面已变更/).waitFor();
             assert.deepEqual(writes, ['?app_id=shared']);
