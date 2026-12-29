@@ -3,7 +3,7 @@ import { createAgentChat } from './agent-chat.js';
 import { createAgentNotice } from './agent-notice.js';
 import { createConversationList } from './agent-list.js';
 import { onLangChange } from './lib/i18n.js?v=1';
-import { tr, ended, live, asking, createActivity, pauseText, errorText } from './agent-text.js';
+import { tr, ended, live, asking, createActivity, pauseText, errorText, taskError, showSettings } from './agent-text.js';
 import { releaseOverlayInput } from './overlay-manager.js';
 
 // Task ids persist across restarts, so a dismissed result stays closed on reload.
@@ -79,16 +79,18 @@ export function createAgentPanel({
     const screenButton = document.createElement('button');
     const viewButton = document.createElement('button');
     const pauseButton = document.createElement('button');
+    const settingsButton = document.createElement('button');
     const stopButton = document.createElement('button');
     const closeButton = document.createElement('button');
-    for (const control of [answerButton, screenButton, viewButton, pauseButton, stopButton, closeButton]) {
+    for (const control of [answerButton, screenButton, viewButton, pauseButton, settingsButton, stopButton, closeButton]) {
         control.type = 'button';
         control.className = 'agent-capsule-action';
     }
     answerButton.classList.add('agent-respond');
     screenButton.classList.add('agent-screen-done');
+    settingsButton.classList.add('agent-open-settings');
     closeButton.classList.add('agent-close');
-    capsule.append(capsuleMain, answerButton, screenButton, viewButton, pauseButton, stopButton, closeButton);
+    capsule.append(capsuleMain, answerButton, screenButton, viewButton, pauseButton, settingsButton, stopButton, closeButton);
 
     const liveRegion = document.createElement('div');
     liveRegion.className = 'agent-live';
@@ -192,7 +194,7 @@ export function createAgentPanel({
                 notice.textContent = tr('missing');
             },
             desktop: {
-                getTarget: targetInfo, activateTarget, instructed, taskName, progress,
+                getTarget: targetInfo, activateTarget, instructed, taskName, progress, openSettings,
                 setScreenDisabled(disabled) { screenButton.disabled = disabled; },
                 answerFailed(error) {
                     setExpanded(true);
@@ -272,7 +274,7 @@ export function createAgentPanel({
         } catch (error) {
             if (error?.code === 'task_ended') return;
             setExpanded(true);
-            notice.textContent = errorText(error);
+            chat?.showError(error);
         }
     }
 
@@ -303,6 +305,7 @@ export function createAgentPanel({
         if (!show) return;
         const question = asking(task);
         capsule.classList.toggle('asking', question);
+        capsule.classList.toggle('has-error', !!taskError(task));
         capName.textContent = taskName();
         refreshCapsuleText();
         capsuleMain.title = question ? capActivity.textContent : '';
@@ -315,6 +318,8 @@ export function createAgentPanel({
         screenButton.textContent = question ? tr('screenDone') : '';
         viewButton.hidden = !taskKey() || taskMatchesView(info);
         pauseButton.hidden = question || !live(task);
+        settingsButton.hidden = !showSettings(task);
+        settingsButton.textContent = tr('openSettings');
         stopButton.hidden = !live(task);
         closeButton.hidden = !ended(task);
         pauseButton.textContent = question ? '' : tr(task.state === 'paused' ? 'resume' : 'pause');
@@ -336,7 +341,7 @@ export function createAgentPanel({
 
     function announce() {
         if (!task) return;
-        const fingerprint = `${task.id}:${task.state}:${task.reason || ''}:${task.question || ''}`;
+        const fingerprint = [task.id, task.state, task.reason, taskError(task), task.question].join('/');
         if (fingerprint === announced) return;
         announced = fingerprint;
         const state = task.state === 'running' ? tr('taskRunning')
@@ -411,6 +416,10 @@ export function createAgentPanel({
         event.stopPropagation();
         control(task?.state === 'paused' ? 'resume' : 'pause');
     });
+    settingsButton.onclick = event => {
+        event.stopPropagation();
+        openSettings();
+    };
     stopButton.addEventListener('click', event => {
         event.stopPropagation();
         control('stop');
@@ -486,6 +495,8 @@ export function createAgentPanel({
             control.setAttribute('aria-label', control.title);
         }
         render();
+        announced = '';
+        announce();
     }
     const untranslate = onLangChange(translate);
     translate();

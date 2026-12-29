@@ -89,7 +89,8 @@ pub struct Usage {
     pub output: Option<u64>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 pub enum EngineErrorKind {
     Config,
     Connect,
@@ -226,6 +227,7 @@ struct EngineInner {
     endpoint: reqwest::Url,
     key: Option<String>,
     model: String,
+    proxy: Option<String>,
     effort: Option<String>,
     client: reqwest::Client,
     timeouts: EngineTimeouts,
@@ -272,6 +274,7 @@ impl Engine {
                 endpoint,
                 key: config.key.filter(|key| !key.is_empty()),
                 model: config.model,
+                proxy: config.proxy,
                 effort: config.effort,
                 client,
                 timeouts,
@@ -279,6 +282,19 @@ impl Engine {
                 trace: trace::current(),
             }),
         })
+    }
+
+    // Task effort is supplied per turn, including when the user clears it.
+    pub(super) fn matches(&self, config: &EngineConfig) -> bool {
+        self.inner.api == config.api
+            && self.inner.model == config.model
+            && self.inner.key == config.key
+            && self.inner.proxy == config.proxy
+            && endpoint_url(&config.base_url, config.api).as_ref() == Ok(&self.inner.endpoint)
+    }
+
+    pub(super) fn same_client(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
     }
 
     pub fn start(&self, request: TurnRequest) -> Turn {
