@@ -26,6 +26,7 @@ use xkbcommon::xkb::keysyms::{
     KEY_t as LOWER_T, KEY_F6,
 };
 
+mod page_loading;
 mod screen_returns;
 mod tab_title;
 
@@ -432,7 +433,7 @@ fn same_image(a: Option<&str>, b: Option<&str>) -> bool {
             .is_some_and(|((_, a), (_, b))| a == b)
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct TabStrip {
     suffix: &'static str,
     window: Option<uuid::Uuid>,
@@ -468,6 +469,18 @@ const FILLED_BLANK: &str = "This browser started with one empty tab, and you ope
 
 fn decode_picture(picture: &Picture) -> Option<image::DynamicImage> {
     image::load_from_memory_with_format(&picture.jpeg, image::ImageFormat::Jpeg).ok()
+}
+
+fn decode_chrome(picture: &Picture) -> Option<image::DynamicImage> {
+    let title = picture.scene.focused_window_title.as_deref()?;
+    if !matches!(
+        browser_suffix(title),
+        Some(" - Google Chrome" | " - Chromium")
+    ) || picture.height == 0
+    {
+        return None;
+    }
+    decode_picture(picture).filter(|image| image.width() == picture.image_width)
 }
 
 fn image_pixels_per_logical_pixel(image: &image::DynamicImage, picture: &Picture) -> f64 {
@@ -525,17 +538,7 @@ struct TabMeasurement {
 
 impl TabMeasurement {
     fn read(picture: &Picture) -> Self {
-        let suffix = picture
-            .scene
-            .focused_window_title
-            .as_deref()
-            .and_then(browser_suffix);
-        if !matches!(suffix, Some(" - Google Chrome" | " - Chromium")) || picture.height == 0 {
-            return Self::default();
-        }
-        let Some(image) =
-            decode_picture(picture).filter(|image| image.width() == picture.image_width)
-        else {
+        let Some(image) = decode_chrome(picture) else {
             return Self::default();
         };
         let scale = image_pixels_per_logical_pixel(&image, picture);
@@ -578,12 +581,18 @@ impl TabStrip {
 
     fn capture(picture: &Picture) -> Option<Self> {
         let title = picture.scene.focused_window_title.as_deref()?;
-        let suffix = browser_suffix(title)?;
+        browser_suffix(title)?;
         if picture.scene.window_count != 1 || picture.height == 0 {
             return None;
         }
         let image = decode_picture(picture)?;
         let scale = image_pixels_per_logical_pixel(&image, picture);
+        Self::from_image(picture, &image, scale)
+    }
+
+    fn from_image(picture: &Picture, image: &image::DynamicImage, scale: f64) -> Option<Self> {
+        let title = picture.scene.focused_window_title.as_deref()?;
+        let suffix = browser_suffix(title)?;
         let height = ((TAB_STRIP_HEIGHT * scale).round() as u32).clamp(1, image.height());
         let strip = image.crop_imm(0, 0, image.width(), height);
         let tabs = match suffix {
@@ -1494,10 +1503,17 @@ enum PreflightStage {
     RunningApps,
 }
 
+#[derive(Debug, Default)]
+struct PreparedPicture {
+    strip: Option<TabStrip>,
+    tabs: Option<TabMeasurement>,
+    page: Option<page_loading::Page>,
+}
+
 #[derive(Clone, Debug)]
 struct Preflight {
     seed: RoundSeed,
-    tabs: Option<Arc<OnceLock<TabMeasurement>>>,
+    prepared: Option<Arc<OnceLock<PreparedPicture>>>,
     stage: PreflightStage,
     acquire_started: Instant,
     next_acquire: Instant,
@@ -1737,7 +1753,12 @@ impl WaitMotion {
 struct LoadingWait {
     until: Instant,
     motion: WaitMotion,
-    notices: Vec<String>,
+    next: LoadingNext,
+}
+
+enum LoadingNext {
+    AfterWait(Vec<String>),
+    Recheck(RoundSeed),
 }
 
 impl LoadingWait {
@@ -1759,6 +1780,7 @@ struct Round {
     turn: u64,
     epoch: u64,
     picture: Option<Picture>,
+    page: Option<page_loading::Page>,
     tab_measurement: OnceCell<TabMeasurement>,
     sent_tab_strip: bool,
     tab_protection: Option<&'static str>,
@@ -2737,6 +2759,9 @@ pub struct TaskMachine {
     idle_rounds: Option<(IdleRound, usize)>,
     wait_run: Option<WaitRun>,
     loading: Option<LoadingWait>,
+    // Page changes wake the wait, but the next picture can still be blank.
+    loading_since: Option<Instant>,
+    input_pages: BTreeMap<String, Option<page_loading::Page>>,
     has_marks: bool,
     settings: TaskSettings,
     context: TaskContext,
@@ -2843,6 +2868,8 @@ impl TaskMachine {
             idle_rounds: None,
             wait_run: None,
             loading: None,
+            loading_since: None,
+            input_pages: BTreeMap::new(),
             has_marks: false,
             settings,
             context,
@@ -3366,6 +3393,8 @@ impl TaskMachine {
         if mentions_closing(&text) {
             self.done_check.kept_apps.clear();
         }
+        self.input_pages.clear();
+        self.loading_since = None;
         self.wait_run = None;
         self.engine_failures.clear();
         self.switches = 0;
@@ -3612,7 +3641,7 @@ impl TaskMachine {
                 let round = seed.logical;
                 self.preflight = Some(Preflight {
                     seed,
-                    tabs: None,
+                    prepared: None,
                     stage: PreflightStage::RunningApps,
                     acquire_started: now,
                     next_acquire: now,
@@ -3624,7 +3653,7 @@ impl TaskMachine {
                 });
                 self.touch();
             } else {
-                self.start_round(seed, None, None, OnceCell::new(), now, effects);
+                self.start_round(seed, None, None, PreparedPicture::default(), now, effects);
             }
             return;
         }
@@ -3638,7 +3667,7 @@ impl TaskMachine {
         };
         self.preflight = Some(Preflight {
             seed,
-            tabs: None,
+            prepared: None,
             stage,
             acquire_started: now,
             next_acquire: now,
@@ -3734,7 +3763,14 @@ impl TaskMachine {
                             round,
                         });
                     } else {
-                        self.start_round(preflight.seed, None, None, OnceCell::new(), now, effects);
+                        self.start_round(
+                            preflight.seed,
+                            None,
+                            None,
+                            PreparedPicture::default(),
+                            now,
+                            effects,
+                        );
                     }
                 }
             }
@@ -3789,7 +3825,7 @@ impl TaskMachine {
             preflight.seed,
             None,
             running_apps,
-            OnceCell::new(),
+            PreparedPicture::default(),
             now,
             effects,
         );
@@ -3827,7 +3863,7 @@ impl TaskMachine {
         if (success.picture.scene.window_count == 0 || success.picture.scene.blank)
             && self.window_deadline.is_some_and(|deadline| now < deadline)
         {
-            preflight.tabs = None;
+            preflight.prepared = None;
             preflight.stage = PreflightStage::WindowWait;
             self.preflight = Some(preflight);
             self.phase = Phase::Preflight;
@@ -3840,20 +3876,62 @@ impl TaskMachine {
                 .notices
                 .push("The application is running but has not opened a window yet.".into());
         }
-        let measurement = preflight
-            .tabs
+        let prepared = preflight
+            .prepared
             .and_then(Arc::into_inner)
             .and_then(OnceLock::into_inner)
-            .map(OnceCell::from)
             .unwrap_or_default();
+        if let Some(until) = self.page_wait_deadline(prepared.page.as_ref(), now) {
+            let mut motion = WaitMotion::default();
+            motion.observe(self.latest_frame, now);
+            self.loading = Some(LoadingWait {
+                until,
+                motion,
+                next: LoadingNext::Recheck(preflight.seed),
+            });
+            self.phase = Phase::Loading;
+            self.touch();
+            return;
+        }
         self.start_round(
             preflight.seed,
             Some(success),
             running_apps,
-            measurement,
+            prepared,
             now,
             effects,
         );
+    }
+
+    fn page_wait_deadline(
+        &mut self,
+        page: Option<&page_loading::Page>,
+        now: Instant,
+    ) -> Option<Instant> {
+        let before = self.input_pages.get(self.target.app_id());
+        if !page
+            .zip(before)
+            .is_some_and(|(page, before)| page.still_loading(before.as_ref()))
+        {
+            if self.loading_since.take().is_some() {
+                self.wait_run = None;
+            }
+            return None;
+        }
+        // Frames can pause while the cross stays. Idle frames only call for a
+        // fresh picture, at most once a second.
+        if self.loading_since.is_none() {
+            self.wait_run = None;
+        }
+        let since = *self.loading_since.get_or_insert(now);
+        let until = since + LOADING_WAIT;
+        let run = self.wait_run.get_or_insert(WaitRun {
+            since,
+            rounds: 0,
+            slow_page: false,
+        });
+        run.slow_page |= now >= until;
+        (now < until).then_some(until)
     }
 
     fn finish_strip(&self, seed: &RoundSeed) -> Option<&TabStrip> {
@@ -3871,23 +3949,41 @@ impl TaskMachine {
         Some(strip)
     }
 
-    // The runner can decode and compare the new picture while the fetch is
-    // still in flight. The task decides whether to show the notice afterwards.
-    pub(super) fn prepare_finish_tabs(&mut self) -> Option<impl FnOnce(Picture) + 'static> {
-        let strip = self.finish_strip(&self.preflight.as_ref()?.seed)?.clone();
+    // Share one decode on the fetch worker, including the initial tab strip.
+    pub(super) fn prepare_picture(&mut self) -> Option<impl FnOnce(Picture) + 'static> {
+        let seed = &self.preflight.as_ref()?.seed;
+        if seed.done_check.is_some() || seed.closing_tabs.is_some() || self.done_check.cleaning_up()
+        {
+            return None;
+        }
+        let strip = self.finish_strip(seed).cloned();
         let id = self.target.app_id();
         let changed = self.done_check.changed_windows.contains(id);
-        let first = self.done_check.first_windows.get(id)?.0.clone();
-        let tabs = Arc::new(OnceLock::new());
-        self.preflight.as_mut()?.tabs = Some(Arc::clone(&tabs));
+        let first = self.done_check.first_windows.get(id);
+        let capture = first.is_none();
+        let title = first.and_then(|w| w.0.clone());
+        let prepared = Arc::new(OnceLock::new());
+        self.preflight.as_mut()?.prepared = Some(Arc::clone(&prepared));
         Some(move |picture: Picture| {
-            if (changed || strip.started_empty() || first != picture.scene.focused_window_title)
-                && strip.matches(&picture)
-            {
-                let measurement = TabMeasurement::read(&picture);
-                strip.can_close_extra(&measurement);
-                let _ = tabs.set(measurement);
+            let Some(image) = decode_chrome(&picture) else {
+                return;
+            };
+            let scale = image_pixels_per_logical_pixel(&image, &picture);
+            let mut result = PreparedPicture {
+                page: Some(page_loading::Page::read(&image, scale)),
+                ..Default::default()
+            };
+            if capture && picture.scene.window_count == 1 {
+                result.strip = TabStrip::from_image(&picture, &image, scale);
+            } else if let Some(strip) = strip.filter(|strip| {
+                (changed || strip.started_empty() || title != picture.scene.focused_window_title)
+                    && strip.matches(&picture)
+            }) {
+                let tabs = TabMeasurement::measure(&image, &picture, scale);
+                strip.can_close_extra(&tabs);
+                result.tabs = Some(tabs);
             }
+            let _ = prepared.set(result);
         })
     }
 
@@ -3998,10 +4094,11 @@ impl TaskMachine {
         mut seed: RoundSeed,
         fetch: Option<FetchSuccess>,
         running_apps: Option<Vec<String>>,
-        measurement: OnceCell<TabMeasurement>,
+        prepared: PreparedPicture,
         now: Instant,
         effects: &mut Vec<Effect>,
     ) {
+        let measurement = prepared.tabs.map(OnceCell::from).unwrap_or_default();
         self.timing = TimingInstants {
             picture_ready: fetch.as_ref().map(|_| now),
             ..TimingInstants::default()
@@ -4016,7 +4113,10 @@ impl TaskMachine {
             });
             let id = self.target.app_id();
             if !self.done_check.first_windows.contains_key(id) {
-                if let Some(strip) = TabStrip::capture(&success.picture) {
+                if let Some(strip) = prepared
+                    .strip
+                    .or_else(|| TabStrip::capture(&success.picture))
+                {
                     let _ = measurement.set(TabMeasurement {
                         layout: strip.layout,
                         marks: strip.title_marks.clone(),
@@ -4197,7 +4297,8 @@ impl TaskMachine {
             }
         }
         let mut notices = seed.notices.clone();
-        let unchanged = picture.is_some() && self.latest_changed_since_fetch.is_none();
+        let unchanged = picture.is_some()
+            && (self.latest_changed_since_fetch.is_none() || self.loading_since.is_some());
         if !unchanged {
             self.wait_run = None;
         } else if let Some(run) = &self.wait_run {
@@ -4334,6 +4435,7 @@ impl TaskMachine {
         });
         self.prepare_round(seed, fetch.map(|success| success.picture), measurement, now);
         if let Some(round) = self.round.as_mut() {
+            round.page = prepared.page;
             round.sent_tab_strip = sent_tab_strip;
             round.tab_protection = tab_protection;
         }
@@ -4349,7 +4451,8 @@ impl TaskMachine {
         let quiet_at_picture = self
             .last_change_at
             .is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_millis(300));
-        let unchanged = picture.is_some() && self.latest_changed_since_fetch.is_none();
+        let unchanged = picture.is_some()
+            && (self.latest_changed_since_fetch.is_none() || self.loading_since.is_some());
         self.latest_changed_since_fetch = None;
         let automatic = seed.closing_tabs.is_some();
         self.round = Some(Round {
@@ -4357,6 +4460,7 @@ impl TaskMachine {
             turn: self.next_turn - 1,
             epoch: self.run_epoch,
             picture,
+            page: None,
             tab_measurement: measurement,
             sent_tab_strip: false,
             tab_protection: None,
@@ -4607,6 +4711,17 @@ impl TaskMachine {
             }
             match &outcome {
                 CommandOutcome::Ok => {
+                    if round.input_started == 1
+                        && !round.say_pending
+                        && !round.automatic_tab_close()
+                    {
+                        self.input_pages.insert(id.to_owned(), round.page.take());
+                    }
+                    // A new address gets its own time to load.
+                    if matches!(&command, Command::Key { keysyms } if keysyms.as_slice() == [KEY_Return])
+                    {
+                        self.loading_since = None;
+                    }
                     self.done_check.input_since_check |= !closing;
                     self.click_wait.watch_input(&command, active.started_at);
                     if matches!(command, Command::Scroll { .. }) {
@@ -5512,7 +5627,10 @@ impl TaskMachine {
         }) else {
             return;
         };
-        let seed = self.fresh_seed(loading.notices);
+        let seed = match loading.next {
+            LoadingNext::AfterWait(notices) => self.fresh_seed(notices),
+            LoadingNext::Recheck(seed) => seed,
+        };
         if let Some(run) = &mut self.wait_run {
             run.slow_page |= loading.until <= loading.motion.idle_at();
             self.begin_seed(seed, now, effects);
@@ -5939,6 +6057,7 @@ impl TaskMachine {
         self.pending_closes.remove(id);
         self.click_wait.forget_app(id, &self.target);
         self.tab_strips.remove(id);
+        self.input_pages.remove(id);
         if self.note_app.as_ref().is_some_and(|app| app.id == id) {
             self.note_app = None;
         }
@@ -6074,6 +6193,7 @@ impl TaskMachine {
     }
 
     fn replace_target(&mut self, replacement: Retarget, now: Instant, effects: &mut Vec<Effect>) {
+        self.loading_since = None;
         self.address_bar_possible = false;
         self.stale_clicks = [None; 2];
         self.idle_rounds = None;
@@ -6093,6 +6213,7 @@ impl TaskMachine {
         self.check_delayed_reaction();
         self.end_click_run();
         if replacement.wait_for_window || replacement.target.app_id() == self.target.app_id() {
+            self.input_pages.remove(replacement.target.app_id());
             self.click_wait
                 .forget_app(replacement.target.app_id(), &self.target);
         }
@@ -6694,6 +6815,10 @@ impl TaskMachine {
         self.preflight = None;
         self.change_seed = None;
         self.loading = None;
+        self.input_pages.clear();
+        if self.loading_since.take().is_some() {
+            self.wait_run = None;
+        }
         if self.round.is_some() {
             self.close_interrupted_round(now, effects);
         }
@@ -6952,7 +7077,7 @@ impl TaskMachine {
             self.loading = Some(LoadingWait {
                 until,
                 motion: round.wait_motion,
-                notices,
+                next: LoadingNext::AfterWait(notices),
             });
             self.phase = Phase::Loading;
             self.touch();
@@ -7784,7 +7909,13 @@ impl TaskMachine {
             .last_change_at
             .filter(|last| *last >= since)
             .unwrap_or(since);
-        let deadline = (quiet_start + CHANGE_RESTART_QUIET).min(since + CHANGE_RESTART_MAX);
+        let mut deadline = (quiet_start + CHANGE_RESTART_QUIET).min(since + CHANGE_RESTART_MAX);
+        if let Some(start) = self.loading_since {
+            // Settling a loading picture counts towards its 20 seconds.
+            if since <= start + LOADING_WAIT {
+                deadline = deadline.min(start + LOADING_WAIT);
+            }
+        }
         Some(
             self.change_seed
                 .as_ref()?
@@ -8225,7 +8356,10 @@ mod tests {
             self.now += Duration::from_millis(ms);
             self.input(Input::Port(AgentPortEvent::Changed(ObserverUpdate {
                 frame: self.machine.latest_frame + count,
-                scene: scene(),
+                scene: SceneState {
+                    focused_window_title: self.machine.latest_title.clone(),
+                    ..scene()
+                },
                 ..ObserverUpdate::default()
             })))
         }
@@ -8322,6 +8456,16 @@ mod tests {
                     epoch,
                     result: AcquireInput::Acquired { lease: LEASE },
                 });
+            }
+            if self
+                .machine
+                .preflight
+                .as_ref()
+                .is_some_and(|p| p.prepared.is_none())
+            {
+                if let Some(prepare) = self.machine.prepare_picture() {
+                    prepare(picture.clone());
+                }
             }
             let epoch = self.machine.run_epoch;
             self.input(Input::Fetch {
@@ -11673,7 +11817,7 @@ mod tests {
         let mut h = browser_task("Read", first);
         click_cycle(&mut h, 1, 1, 1, 1);
         for turn in 2..=3 {
-            let prepare = h.machine.prepare_finish_tabs().unwrap();
+            let prepare = h.machine.prepare_picture().unwrap();
             prepare(extra.clone());
             let prompt = h.round_with_picture(turn, extra.clone(), None);
             assert_finish_notice(&prompt, Some(FINISH_CLOSE_TABS));
@@ -11732,7 +11876,7 @@ mod tests {
                 _ => {}
             }
             click_cycle(&mut h, 1, 1, 1, 1);
-            if let Some(prepare) = h.machine.prepare_finish_tabs() {
+            if let Some(prepare) = h.machine.prepare_picture() {
                 prepare(current.clone());
             }
             if case == "newer title" {
@@ -11771,7 +11915,7 @@ mod tests {
     fn a_keep_request_during_fetch_overrides_the_prepared_notice() {
         let mut h = browser_task("Read", strip_picture(1, START_PAGE, &[6], 1.0));
         click_cycle(&mut h, 1, 1, 1, 1);
-        let prepare = h.machine.prepare_finish_tabs().unwrap();
+        let prepare = h.machine.prepare_picture().unwrap();
         let extra = strip_picture(2, GUIDE, &[6, 10], 1.0);
         h.input(Input::Say {
             text: "Keep the guide".into(),
@@ -11947,7 +12091,6 @@ mod tests {
                 for (start, current) in [(&first, &extra), (&blank, &filled)] {
                     let mut h = browser_task(request, start.clone());
                     click_cycle(&mut h, 1, 1, 1, 1);
-                    assert!(h.machine.prepare_finish_tabs().is_none());
                     let prompt = h.round_with_picture(2, current.clone(), None);
                     assert_finish_notice(&prompt, None);
                     let round = h.machine.round.as_ref().unwrap();
@@ -19928,6 +20071,330 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    fn chrome_page(frame: u64, loading: bool, ink: u8) -> Picture {
+        let mut image = image::RgbImage::from_fn(320, 244, |x, y| {
+            let line = y >= 84 && y % 16 < 5 && x % 32 < 24;
+            image::Rgb([if line { ink } else { 255 }; 3])
+        });
+        let icon: &[u8] = if loading {
+            include_bytes!("task/fixtures/loading.png")
+        } else {
+            include_bytes!("task/fixtures/ready.png")
+        };
+        image::imageops::replace(
+            &mut image,
+            &image::load_from_memory(icon).unwrap().to_rgb8(),
+            82,
+            50,
+        );
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 80)
+            .encode_image(&image)
+            .unwrap();
+        Picture {
+            jpeg: jpeg.into(),
+            frame,
+            width: image.width(),
+            height: image.height(),
+            scale: 1.0,
+            image_width: image.width(),
+            image_height: image.height(),
+            scene: SceneState {
+                focused_window_title: Some(NEW_TAB.into()),
+                ..scene()
+            },
+        }
+    }
+
+    fn entered_address() -> Harness {
+        let mut h = browser_task("Read", chrome_page(1, false, 20));
+        h.reply(1, r#"type "https://example.org\n""#);
+        h.ended(1, 10, 2);
+        assert_return(&h.result(1, ActionResult::Ok));
+        h.result(2, ActionResult::Ok);
+        assert_eq!(fetches(&h.tick(400)), [2]);
+        h
+    }
+
+    fn chrome_loading() -> Harness {
+        let mut h = entered_address();
+        let waiting = h.round_with_picture(2, chrome_page(2, true, 20), None);
+        assert_eq!(
+            view(&waiting).unwrap().activity.as_ref().unwrap().kind,
+            ActivityKind::Wait
+        );
+        assert!(!has_start_turn(&waiting, 2));
+        assert_eq!(h.machine.phase, Phase::Loading);
+        h
+    }
+
+    fn changed_page(h: &mut Harness, picture: Picture) -> Vec<Effect> {
+        let effects = h.change_with_scene(picture.frame, h.now, 0.6, picture.scene.clone());
+        assert!(fetches(&effects).is_empty());
+        assert_eq!(h.machine.phase, Phase::ChangeSettling);
+        assert_eq!(fetches(&h.tick(80)), [2]);
+        h.round_with_picture(2, picture, None)
+    }
+
+    #[test]
+    fn chrome_loading_rechecks_the_old_and_blank_pages_before_one_request() {
+        let mut h = chrome_loading();
+        let mut white = chrome_page(3, true, 255);
+        white.scene.focused_window_title = Some("Untitled - Google Chrome".into());
+        assert!(!has_start_turn(&changed_page(&mut h, white), 2));
+        assert_eq!(h.machine.phase, Phase::Loading);
+        let content = chrome_page(4, false, 110);
+        let request = changed_page(&mut h, content.clone());
+        assert!(has_start_turn(&request, 2));
+        assert_eq!(request_images(&request), [&*content.jpeg]);
+        assert_eq!(h.machine.next_turn, 3);
+        assert_eq!(h.machine.next_round, 3);
+        assert_eq!(h.machine.steps_in_quota, 2);
+        assert_eq!(h.machine.steps.len(), 2);
+        assert!(h.machine.wait_run.is_none());
+        assert!(h.tick(20_000).is_empty());
+    }
+
+    #[test]
+    fn chrome_loading_requires_input_a_cross_and_no_new_content() {
+        let first = browser_task("Read", chrome_page(1, true, 255));
+        assert_eq!(first.machine.phase, Phase::Round);
+        let mut h = entered_address();
+        let mut page = chrome_page(2, true, 110);
+        page.scene.focused_window_title = Some("Guide - Chromium".into());
+        let content = h.round_with_picture(2, page.clone(), None);
+        assert!(has_start_turn(&content, 2));
+        // Looking again does not make this new page the input's baseline.
+        h.text(2, "look\n");
+        assert!(has_start_turn(&h.round_with_picture(3, page, None), 3));
+
+        let mut h = chrome_loading();
+        assert!(has_start_turn(
+            &changed_page(&mut h, chrome_page(3, false, 20)),
+            2
+        ));
+
+        let mut h = browser_task("Read", chrome_page(1, false, 20));
+        click_cycle(&mut h, 1, 1, 1, 1);
+        let click = h.round_with_picture(2, chrome_page(1, false, 20), None);
+        assert!(has_start_turn(&click, 2));
+        assert!(request_text(&click).contains("No change was visible"));
+    }
+
+    #[test]
+    fn chrome_loading_skips_other_windows_apps_and_cleanup() {
+        for title in ["Guide — Mozilla Firefox", "Editor"] {
+            let mut h = entered_address();
+            let mut page = chrome_page(2, true, 255);
+            page.scene.focused_window_title = Some(title.into());
+            assert!(has_start_turn(&h.round_with_picture(2, page, None), 2));
+            assert!(h.machine.round.as_ref().unwrap().page.is_none());
+        }
+        let mut h = entered_address();
+        h.machine.target = target("Other");
+        assert!(has_start_turn(
+            &h.round_with_picture(2, chrome_page(2, true, 255), None),
+            2
+        ));
+
+        let mut h = browser_task("Read", chrome_page(1, false, 20));
+        request_cleanup(&mut h);
+        let cleanup = h.round_with_picture(2, chrome_page(2, true, 255), None);
+        assert!(has_start_turn(&cleanup, 2));
+        assert!(h.machine.done_check.cleaning_up());
+        h.text(2, "look\n");
+        assert!(has_start_turn(
+            &h.round_with_picture(3, chrome_page(3, true, 255), None),
+            3
+        ));
+    }
+
+    #[test]
+    fn chrome_loading_keeps_waiting_when_frames_pause_beside_the_cross() {
+        let mut h = chrome_loading();
+        let until = h.now + LOADING_WAIT;
+        for _ in 0..3 {
+            assert!(fetches(&h.tick(999)).is_empty());
+            assert_eq!(fetches(&h.tick(1)), [2]);
+            let still = h.round_with_picture(2, chrome_page(2, true, 20), None);
+            assert!(!has_start_turn(&still, 2));
+            assert!(fetches(&still).is_empty());
+            assert_eq!(h.machine.loading.as_ref().unwrap().until, until);
+        }
+        assert_eq!(fetches(&h.tick(1_000)), [2]);
+        let ready = h.round_with_picture(2, chrome_page(2, false, 20), None);
+        assert!(has_start_turn(&ready, 2));
+        assert!(!request_text(&ready).contains("The page has been loading"));
+        h.tick(20_000);
+        h.text(2, "look\n");
+        h.round_with_picture(3, chrome_page(3, true, 20), None);
+        assert_eq!(h.machine.phase, Phase::Loading);
+        assert_eq!(
+            h.machine.loading.as_ref().unwrap().until,
+            h.now + LOADING_WAIT
+        );
+    }
+
+    #[test]
+    fn chrome_loading_gives_a_new_address_its_own_time() {
+        let mut h = chrome_loading();
+        assert_eq!(fetches(&h.loading_for(20)), [2]);
+        let page = chrome_page(h.machine.latest_frame, true, 20);
+        let slow = h.round_with_picture(2, page.clone(), None);
+        assert!(request_text(&slow).contains("The page has been loading for 20 seconds"));
+        h.reply(2, r#"type "https://example.com\n""#);
+        h.ended(2, 10, 2);
+        assert_return(&h.result(3, ActionResult::Ok));
+        h.result(4, ActionResult::Ok);
+        assert_eq!(fetches(&h.tick(400)), [3]);
+        assert!(!has_start_turn(&h.round_with_picture(3, page, None), 3));
+        assert_eq!(h.machine.phase, Phase::Loading);
+        assert_eq!(
+            h.machine.loading.as_ref().unwrap().until,
+            h.now + LOADING_WAIT
+        );
+    }
+
+    #[test]
+    fn chrome_loading_also_checks_the_picture_for_a_restarted_request() {
+        let mut h = entered_address();
+        let early = h.round_with_picture(2, chrome_page(2, false, 20), None);
+        assert!(has_start_turn(&early, 2));
+        let white = chrome_page(3, true, 255);
+        let changed = h.change_with_scene(3, h.now, 0.7, white.scene.clone());
+        assert!(has_cancel(&changed, 2));
+        assert_eq!(fetches(&h.tick(80)), [2]);
+        let wait = h.round_with_picture(2, white, None);
+        assert!(!has_start_turn(&wait, 3));
+        assert_eq!(h.machine.phase, Phase::Loading);
+        let next = changed_page(&mut h, chrome_page(4, true, 110));
+        assert!(has_start_turn(&next, 3));
+        assert!(h.machine.round.as_ref().unwrap().change_restart_used);
+        assert_eq!(h.machine.next_round, 3);
+    }
+
+    #[test]
+    fn chrome_loading_keeps_the_deadline_during_settling() {
+        let mut h = chrome_loading();
+        h.loading_for(19);
+        h.frames(980, 20);
+        let page = chrome_page(h.machine.latest_frame + 1, true, 255);
+        h.change_with_scene(page.frame, h.now, 0.7, page.scene.clone());
+        assert_eq!(h.machine.phase, Phase::ChangeSettling);
+        assert_eq!(fetches(&h.tick(20)), [2]);
+        let prompt = h.round_with_picture(2, page, None);
+        assert!(request_text(&prompt).contains("The page has been loading for 20 seconds"));
+    }
+
+    #[test]
+    fn chrome_loading_counts_across_pictures_then_uses_the_slow_page_limits() {
+        let mut h = chrome_loading();
+        let start = h.now;
+        for ink in [255, 20, 255] {
+            assert!(fetches(&h.loading_for(5)).is_empty());
+            let page = chrome_page(h.machine.latest_frame + 1, true, ink);
+            assert!(!has_start_turn(&changed_page(&mut h, page), 2));
+            assert_eq!(
+                h.machine.loading.as_ref().unwrap().until,
+                start + LOADING_WAIT
+            );
+        }
+        h.loading_for(4);
+        h.frames(759, 15);
+        assert_eq!(h.machine.next_deadline(), Some(start + LOADING_WAIT));
+        assert_eq!(fetches(&h.tick(1)), [2]);
+        for (turn, seconds) in [(2, 20), (3, 50), (4, 80), (5, 110)] {
+            let prompt =
+                h.round_with_picture(turn, chrome_page(h.machine.latest_frame, true, 255), None);
+            assert!(has_start_turn(&prompt, turn));
+            assert!(request_text(&prompt)
+                .contains(&format!("The page has been loading for {seconds} seconds")));
+            assert_eq!(
+                h.machine.wait_run.as_ref().unwrap().rounds,
+                turn as usize - 2
+            );
+            h.reply(turn, "wait 10000\nlook\n");
+            h.ended(turn, 10, 2);
+            if turn < 5 {
+                assert_eq!(fetches(&h.loading_for(30)), [turn + 1]);
+            }
+        }
+        assert!(fetches(&h.loading_for(10)).is_empty());
+        assert_eq!(h.machine.reason, Some(PauseReason::Stuck));
+        assert_eq!(h.now - start, SLOW_PAGE_LIMIT);
+    }
+
+    #[test]
+    fn chrome_loading_yields_to_interruptions_even_if_the_next_picture_is_blank() {
+        for (input, reason) in [
+            (Input::Stop, None),
+            (Input::Pause, Some(PauseReason::User)),
+            (
+                Input::Port(AgentPortEvent::Preempted {
+                    lease: LEASE,
+                    command: None,
+                    escape: false,
+                }),
+                Some(PauseReason::Takeover),
+            ),
+            (
+                Input::Port(AgentPortEvent::Closed),
+                Some(PauseReason::Error),
+            ),
+        ] {
+            let mut h = chrome_loading();
+            let effects = h.input(input);
+            assert!(effects
+                .iter()
+                .any(|e| matches!(e, Effect::Release { lease: LEASE })));
+            assert_eq!(h.machine.reason, reason);
+            assert_eq!(
+                h.machine.state,
+                if reason.is_some() {
+                    TaskState::Paused
+                } else {
+                    TaskState::Stopped
+                }
+            );
+            assert!(h.machine.next_deadline().is_none());
+            assert!(h.tick(120_000).is_empty());
+            if reason == Some(PauseReason::User) {
+                h.input(Input::Resume);
+                let next =
+                    h.round_with_picture(h.machine.next_round - 1, chrome_page(3, true, 255), None);
+                assert!(has_start_turn(&next, 2));
+                assert!(!request_text(&next).contains("The page has been loading"));
+            }
+        }
+        let lost = |reason| {
+            Input::Port(AgentPortEvent::LeaseEnded {
+                lease: LEASE,
+                reason,
+            })
+        };
+        for (input, notice) in [
+            (
+                Input::Say {
+                    text: "new plan".into(),
+                },
+                "new plan",
+            ),
+            (lost(LeaseEndReason::Expired), "The input lease ended"),
+            (lost(LeaseEndReason::Resized), "The desktop size changed"),
+        ] {
+            let mut h = chrome_loading();
+            let effects = h.input(input);
+            assert!(effects
+                .iter()
+                .any(|e| matches!(e, Effect::Fetch { .. } | Effect::Acquire { .. })));
+            let next =
+                h.round_with_picture(h.machine.next_round - 1, chrome_page(3, true, 255), None);
+            assert!(has_start_turn(&next, 2));
+            assert!(request_text(&next).contains(notice));
+            assert!(h.tick(20_000).is_empty());
+        }
     }
 
     fn loading_page() -> Harness {
