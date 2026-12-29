@@ -51,6 +51,6 @@ terminal = false  # Web Terminal 不加载 rc
 - rc 中若执行 `exit` / `exec`、长时间等待或交互命令，可能导致应用启动中断或阻塞。请保持 rc 文件非交互且快速返回。
 - rc 中重设 `DISPLAY` / `XDG_SESSION_TYPE` 不会生效，见上文隔离红线。
 - worker 与 A 在同一主机、以同一用户运行；若两者 HOME 内容不同，则加载结果不同。
-- 无 TTY 的交互式 bash 会在 `app.log` 留下两行无害的 job control 警告（`cannot set terminal process group` / `no job control`）。
+- 无 TTY 的交互式 bash 会在 `app.log` 留下两行无害的 job control 警告（`cannot set terminal process group` / `no job control`），日志窗口不显示它们。
 
 实现与验证见 [实现与 Review](SHELL_PROFILE_REVIEW.md)，控制终端暂停修复及本地回归见 [应用启动会话 Review](APP_SESSION_REVIEW.md)。
