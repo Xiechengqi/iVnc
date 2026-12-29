@@ -459,7 +459,7 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 		const intent = pendingSelect;
 		if (!intent || intent.phase === 'restarting') return;
 		const following = !!intent.stillViewing;
-		if (Date.now() > intent.until || (following && (document.hidden || !intent.stillViewing()))) {
+		if (Date.now() > intent.until || (intent.wanted && !intent.wanted()) || (following && (document.hidden || !intent.stillViewing()))) {
 			pendingSelect = null;
 			return;
 		}
@@ -468,6 +468,14 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 		if (intent.phase !== 'reconnecting' || s.state === 'connected') pendingSelect = null;
 		if (following && (s.app.kind !== 'shared' || s.withdrawn)) return;
 		if (s.id !== activeId) activate(s.id, { keepPending: true, following });
+	}
+
+	// The start response and the taskbar announcement can arrive in either order.
+	function selectStarted(id, wanted) {
+		if (disposed || previews.length) return;
+		restoreSelect = null;
+		if (streams.has(id)) activate(id);
+		else pendingSelect = { id, wanted, until: Date.now() + STARTED_SELECT_MS };
 	}
 
 	function follow(id, stillViewing) {
@@ -574,9 +582,7 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 		const message = event.data || {};
 		if (message.type === 'ivnc-app-started') {
 			if (typeof message.id !== 'string' || !fromConsole(event.source)) return;
-			if (previews.length) return;
-			if (streams.has(message.id)) activate(message.id);
-			else pendingSelect = { id: message.id, until: Date.now() + STARTED_SELECT_MS };
+			selectStarted(message.id);
 			return;
 		}
 		const s = Array.from(streams.values()).find((v) => v.frame && v.frame.contentWindow === event.source);
@@ -721,6 +727,8 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 		multiAppButton: multiApp.button,
 		update,
 		tabs,
+		selectStarted,
+		restoreId: () => restoreSelect?.id,
 		activate: id => activate(id, { explicit: true }),
 		follow,
 		layout,
