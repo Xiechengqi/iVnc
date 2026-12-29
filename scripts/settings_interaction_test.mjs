@@ -105,6 +105,20 @@ const cases = [
             await ready(expected);
         }
     }],
+    ['a stationary pointer keeps the keyboard choice in the scale list', async ({page,frame}) => {
+        const desktop = {width:1280,height:720};
+        await page.route('**/api/console/display',route=>route.fulfill({json:{desktop,encoded:desktop,scale:1}}));
+        await frame.locator('#nav-settings').click();
+        const scale = frame.locator('#display-scale + button:enabled');
+        const third = frame.locator('#display-scale-listbox-2');
+        await scale.press('Home');
+        await third.hover();
+        assert.equal(await scale.getAttribute('aria-activedescendant'),'display-scale-listbox-2');
+        await scale.press('ArrowUp');
+        await third.hover(); // Replay WebKit's pointermove at the same coordinates.
+        await scale.press('Enter');
+        assert.equal(await frame.locator('#display-scale').inputValue(),'1.25');
+    }],
     ['desktop resolution uses the viewer, honors locks and reloads concurrent changes without retry', async ({page,frame,calls}) => {
         const writes = [];
         const main = {desktop:{width:1920,height:1080},scale:1,revision:7,locked:true};
