@@ -34,6 +34,12 @@ document.getElementById('underlay').onclick=()=>fixture.clicks++;
 const wait = (frame, fn) => frame.waitForFunction(fn);
 const openPassword = async frame => { await frame.locator('#settings-password').click(); await frame.locator('#pwd-new').waitFor(); };
 const openUpdate = async frame => { await frame.locator('#settings-update').click(); await frame.locator('#update-ok').waitFor(); };
+const newVersion = {
+    current:'aaaaaaa', current_date:'2026-12-29T23:41:00+08:00',
+    latest:'bbbbbbb', latest_date:'2026-12-29T16:29:00Z', has_update:true,
+    changes_url:`https://github.com/Xiechengqi/iVnc/compare/${'a'.repeat(40)}...${'b'.repeat(40)}`,
+};
+const sameVersion = {...newVersion, latest:newVersion.current, has_update:false, changes_url:null};
 const openShutdown = async frame => { await frame.locator('#settings-shutdown').click(); await frame.locator('#shutdown-ok').waitFor(); };
 const closed = frame => wait(frame, () => !document.querySelector('.settings-dialog-bg'));
 const locked = frame => wait(frame, () => window.__ivncConsoleDialogState.locked);
@@ -616,6 +622,98 @@ const cases = [
             await frame.locator('#pwd-cancel').click(); await closed(frame);
         } finally { release(); }
     }],
+    ['each open checks the version and shows local times and safe links at 320px in both languages', async ({page,frame,calls}) => {
+        await page.setViewportSize({width:320,height:720});
+        const checks = () => calls.filter(c=>c.url==='/api/version').length;
+        assert.equal(checks(),0);
+        let reply;
+        await page.route('**/api/version', route=>route.fulfill(reply));
+        const line = frame.locator('#upgrade-version[role=status]');
+        let count = 0;
+        for (const zh of [true,false]) {
+            if (!zh) await frame.locator('#lang-toggle').click();
+            for (const [response,expected] of [
+                [{json:newVersion}, zh ? '有新版本：12月30日 00:29。当前版本：12月29日 23:41。' : /New version.*Dec 30.*00:29.*Current version.*Dec 29.*23:41/],
+                [{json:sameVersion}, zh ? '已是最新版本（12月29日 23:41）。' : /up to date.*Dec 29.*23:41/],
+                [{json:{...newVersion,current:null,current_date:null,has_update:null,changes_url:null}}, zh ? '最新版本：12月30日 00:29。无法确定当前版本是否更旧。' : /Latest version.*00:29.*older/],
+                [{json:{...newVersion,latest:null,latest_date:null,has_update:null,changes_url:null}}, zh ? '暂时无法检查新版本，仍可升级。' : /Unable to check.*still upgrade/],
+                [{status:503,json:sameVersion}, zh ? '暂时无法检查' : 'Unable to check'],
+                [{json:{...newVersion,changes_url:newVersion.changes_url+'"><script>'}}, zh ? '有新版本' : 'New version'],
+            ]) {
+                reply = response;
+                await openUpdate(frame);
+                await line.filter({hasText:expected}).waitFor();
+                assert.equal(checks(),++count);
+                assert.equal(await frame.locator('#upgrade-latest').isDisabled(),response.json===sameVersion && !response.status);
+                const link = line.locator('a');
+                if (response.json===newVersion) {
+                    assert.equal(await link.textContent(),zh?'查看改动':'View changes');
+                    assert.equal(await link.getAttribute('href'),newVersion.changes_url);
+                    assert.equal(await link.getAttribute('target'),'_blank');
+                    assert.equal(await link.getAttribute('rel'),'noopener noreferrer');
+                } else assert.equal(await link.count(),0);
+                assert(await frame.locator('.update-dialog').evaluate(el=>el.scrollWidth<=el.clientWidth));
+                await frame.locator('#update-cancel').click(); await closed(frame);
+            }
+        }
+        assert(!calls.some(c=>c.method==='POST'||c.method==='WS'));
+    }],
+    ['a late up-to-date result clears upgrade and proxy controls and leaves restart working', async ({page,frame,calls}) => {
+        let reply;
+        await page.route('**/api/version',route=>{reply=()=>route.fulfill({json:sameVersion});});
+        await page.route('**/api/restart',route=>route.fulfill({json:{ok:true}}));
+        await openUpdate(frame);
+        assert.equal(await frame.locator('#upgrade-version').textContent(),'正在检查新版本…');
+        await frame.locator('#upgrade-latest').check();
+        await frame.locator('#upgrade-use-proxy').check();
+        await frame.locator('#upgrade-proxy').selectOption('custom');
+        const ok = frame.locator('#update-ok');
+        assert.equal(await ok.textContent(),'升级并重启');
+        await ok.hover(); await page.mouse.down();
+        await reply();
+        await frame.locator('#upgrade-latest:disabled').waitFor();
+        await ok.hover(); await page.mouse.up();
+        assert(await ok.isEnabled(), 'releasing the old upgrade button must not submit a restart');
+        assert(!await frame.locator('#upgrade-latest').isChecked());
+        assert(await frame.locator('#upgrade-proxy-options').isHidden());
+        assert(await frame.locator('#upgrade-custom-proxy').isDisabled());
+        assert.equal(await ok.textContent(),'重启服务');
+        await ok.click();
+        await frame.locator('#update-logs').filter({hasText:'重启请求已发送'}).waitFor();
+        assert.equal(calls.filter(c=>c.url==='/api/restart').length,1);
+        assert(!calls.some(c=>c.method==='WS'));
+    }],
+    ['slow version checks abort on close, never block restart and cannot change a submitted upgrade', async ({page,frame,handleUpgrade}) => {
+        await frame.locator('#lang-toggle').click();
+        await page.clock.install();
+        await frame.evaluate(()=>{
+            const original = window.fetch;
+            window.fetch = (url,options) => {
+                if (url!=='/api/version') return original(url,options);
+                window.versionSignal = options.signal;
+                return new Promise((resolve,reject)=>{
+                    options.signal.addEventListener('abort',()=>reject(options.signal.reason));
+                    window.replyVersion = data=>resolve(new Response(JSON.stringify(data)));
+                });
+            };
+        });
+        await openUpdate(frame);
+        await page.clock.runFor(11000);
+        assert.equal(await frame.locator('#upgrade-version').textContent(),'Checking for updates…');
+        await frame.locator('#update-cancel').click(); await closed(frame);
+        assert(await frame.evaluate(()=>window.versionSignal.aborted));
+        await page.route('**/api/restart',route=>route.fulfill({status:500,json:{error:'restart-only'}}));
+        await openUpdate(frame); await frame.locator('#update-ok').click();
+        await frame.locator('#update-logs').filter({hasText:'restart-only'}).waitFor();
+        await frame.locator('#update-cancel').click(); await closed(frame);
+        handleUpgrade(()=>{});
+        await openUpdate(frame); await frame.locator('#upgrade-latest').check();
+        await frame.locator('#update-ok').click(); await locked(frame);
+        await frame.evaluate(data=>window.replyVersion(data),sameVersion);
+        await page.clock.runFor(100);
+        assert(await frame.locator('#upgrade-latest').isChecked());
+        assert.equal(await frame.locator('#update-ok').textContent(),'Upgrade and restart');
+    }],
     ['restart defaults to no upgrade and HTTP failure unlocks the dialog', async ({ page, frame, calls }) => {
         await page.route('**/api/restart',route=>route.fulfill({status:500,json:{error:'restart refused'}}));
         await openUpdate(frame);
@@ -1038,7 +1136,7 @@ await test('settings actions',async t=>{
         for(const name of (process.env.BROWSERS||'chromium,webkit').split(',')) await t.test(name,async t=>{
             const browser=await engines[name].launch({headless:true,...(name==='chromium'&&process.env.CHROME_BIN?{executablePath:process.env.CHROME_BIN}:{})});
             try { for(const [title,run] of cases) await t.test(title,async()=>{
-                const context=await browser.newContext({viewport:{width:1280,height:800},locale:'zh-CN'});
+                const context=await browser.newContext({viewport:{width:1280,height:800},locale:'zh-CN',timezoneId:'Asia/Shanghai'});
                 const page=await context.newPage(),errors=[],calls=[],state={enabled:true};
                 context.setDefaultTimeout(7000);
                 page.on('pageerror',error=>errors.push(error.message));

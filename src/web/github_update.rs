@@ -3,6 +3,7 @@
 use reqwest::{Client, Response, StatusCode};
 use serde::Deserialize;
 use std::{future::Future, path::Path, time::Duration};
+use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use tokio::{io::AsyncWriteExt, time::Instant};
 
 const RELEASE_API: &str = "https://api.github.com/repos/Xiechengqi/iVnc/releases/latest";
@@ -145,33 +146,85 @@ async fn get(client: &Client, source: &Source, timeouts: Timeouts) -> Result<Res
     Ok(response)
 }
 
-pub(super) async fn latest_version(client: &Client) -> Result<String, String> {
-    latest_version_from(client, &sources(RELEASE_API), TIMEOUTS).await
+#[derive(Debug)]
+struct Release {
+    commit: String,
+    published_at: String,
+}
+
+fn valid_commit(value: &str) -> Option<&str> {
+    (value.len() == 40 && value.bytes().all(|b| b.is_ascii_hexdigit())).then_some(value)
+}
+
+fn valid_date(value: &str) -> bool {
+    OffsetDateTime::parse(value, &Rfc3339).is_ok()
+}
+
+fn version_info(commit: &str, date: &str, release: Option<&Release>) -> serde_json::Value {
+    let current = valid_commit(commit);
+    let latest = release.map(|r| r.commit.as_str());
+    let pair = current.zip(latest);
+    let changes_url = pair
+        .filter(|(from, to)| !from.eq_ignore_ascii_case(to))
+        .map(|(from, to)| format!("https://github.com/Xiechengqi/iVnc/compare/{from}...{to}"));
+    serde_json::json!({
+        "current": current.map(|id| &id[..7]),
+        "current_date": (current.is_some() && valid_date(date)).then_some(date),
+        "latest": latest.map(|id| &id[..7]),
+        "latest_date": release.map(|r| &r.published_at),
+        "has_update": pair.map(|_| changes_url.is_some()),
+        "changes_url": changes_url,
+    })
+}
+
+pub(super) async fn check_version() -> serde_json::Value {
+    let release = match client() {
+        Ok(client) => latest_version_from(&client, &sources(RELEASE_API), TIMEOUTS)
+            .await
+            .ok(),
+        Err(error) => {
+            log::warn!("Cannot create release client: {error}");
+            None
+        }
+    };
+    version_info(
+        env!("IVNC_BUILD_GIT_COMMIT"),
+        env!("IVNC_BUILD_GIT_DATE"),
+        release.as_ref(),
+    )
 }
 
 async fn latest_version_from(
     client: &Client,
     sources: &[Source],
     timeouts: Timeouts,
-) -> Result<String, String> {
+) -> Result<Release, String> {
     #[derive(Deserialize)]
-    struct Release {
-        tag_name: String,
+    struct Metadata {
+        body: String,
+        published_at: String,
     }
 
     let mut failures = Vec::new();
     for source in sources {
         let result = tokio::time::timeout(timeouts.json, async {
-            let release = get(client, source, timeouts)
+            let metadata = get(client, source, timeouts)
                 .await?
-                .json::<Release>()
+                .json::<Metadata>()
                 .await
                 .map_err(|e| e.to_string())?;
-            let version = release.tag_name.trim().trim_start_matches('v').to_string();
-            if version.is_empty() {
-                return Err("版本信息缺少有效 tag_name".to_string());
+            let commit = metadata
+                .body
+                .lines()
+                .find_map(|line| valid_commit(line.strip_prefix("**提交**:")?.trim()))
+                .ok_or("版本信息缺少有效提交号")?;
+            if !valid_date(&metadata.published_at) {
+                return Err("版本信息缺少有效发布时间".to_string());
             }
-            Ok(version)
+            Ok(Release {
+                commit: commit.to_string(),
+                published_at: metadata.published_at,
+            })
         })
         .await
         .unwrap_or_else(|_| Err("读取版本信息超时".to_string()));
@@ -372,7 +425,12 @@ mod tests {
         Router,
     };
     use futures::{stream, StreamExt};
+    use serde_json::json;
     use std::sync::{Arc, Mutex};
+
+    const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+    const DATE: &str = "2026-12-29T23:41:00+08:00";
+    const PUBLISHED: &str = "2026-12-29T16:29:00Z";
 
     #[derive(Clone)]
     struct Reply {
@@ -422,6 +480,9 @@ mod tests {
         }
         fn calls(&self) -> Vec<String> {
             self.calls.lock().unwrap().clone()
+        }
+        async fn latest(&self) -> Result<Release, String> {
+            latest_version_from(&test_client(), &self.sources(), timeouts()).await
         }
     }
 
@@ -506,8 +567,18 @@ mod tests {
     fn unavailable() -> Reply {
         Reply::status(StatusCode::SERVICE_UNAVAILABLE)
     }
+    fn metadata(commit: &str, published_at: &str) -> Reply {
+        Reply::body(
+            json!({
+                "tag_name": "latest",
+                "body": format!("**版本**: v0.0.0\r\n**提交**: {commit}\r\n**分支**: main"),
+                "published_at": published_at,
+            })
+            .to_string(),
+        )
+    }
     fn release() -> Reply {
-        Reply::body(br#"{"tag_name":"v1.2.3"}"#.to_vec())
+        metadata(COMMIT, PUBLISHED)
     }
     fn binary(fill: u8) -> Vec<u8> {
         let mut body = vec![fill; MIN_BINARY_SIZE as usize + 4096];
@@ -678,13 +749,45 @@ mod tests {
     #[tokio::test]
     async fn successful_direct_release_check_never_contacts_proxies() {
         let server = fixture([release(), unavailable(), unavailable()]).await;
-        assert_eq!(
-            latest_version_from(&test_client(), &server.sources(), timeouts())
-                .await
-                .unwrap(),
-            "1.2.3"
-        );
+        let latest = server.latest().await.unwrap();
         assert_eq!(server.calls(), ["GitHub"]);
+        assert_eq!(
+            version_info(COMMIT, DATE, Some(&latest)),
+            json!({
+                "current": "0123456", "current_date": DATE,
+                "latest": "0123456", "latest_date": PUBLISHED,
+                "has_update": false, "changes_url": null,
+            })
+        );
+    }
+
+    #[test]
+    fn compare_uses_full_commits_even_with_matching_short_ids() {
+        let latest = Release {
+            commit: COMMIT.into(),
+            published_at: PUBLISHED.into(),
+        };
+        let current = "0123456789abcdef0123456789abcdef01234568";
+        let info = version_info(current, DATE, Some(&latest));
+        assert_eq!(info["has_update"], true);
+        assert_eq!(
+            info["changes_url"],
+            format!("https://github.com/Xiechengqi/iVnc/compare/{current}...{COMMIT}")
+        );
+        assert_eq!(
+            version_info(&COMMIT.to_uppercase(), DATE, Some(&latest))["has_update"],
+            false
+        );
+        for invalid in ["unknown", "0123456", &format!("{COMMIT}/bad")] {
+            assert_eq!(
+                version_info(invalid, "unknown", Some(&latest)),
+                json!({
+                    "current": null, "current_date": null,
+                    "latest": "0123456", "latest_date": PUBLISHED,
+                    "has_update": null, "changes_url": null,
+                })
+            );
+        }
     }
 
     #[tokio::test]
@@ -697,12 +800,7 @@ mod tests {
             ];
             replies[index] = release();
             let server = fixture(replies).await;
-            assert_eq!(
-                latest_version_from(&test_client(), &server.sources(), timeouts())
-                    .await
-                    .unwrap(),
-                "1.2.3"
-            );
+            assert_eq!(server.latest().await.unwrap().commit, COMMIT);
             assert_eq!(
                 server.calls(),
                 ["GitHub", "sina.dev", "httptunnel.top/gh"][..=index]
@@ -711,19 +809,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invalid_release_json_and_empty_version_are_source_failures() {
+    async fn invalid_release_metadata_falls_back_without_using_untrusted_commits() {
         for invalid in [
-            "<html>proxy error</html>",
-            r#"{"message":"rate limited"}"#,
-            r#"{"tag_name":"v"}"#,
+            Reply {
+                broken: true,
+                ..release()
+            },
+            Reply::body("<html>proxy error</html>"),
+            Reply::body(json!({"body": COMMIT, "published_at": PUBLISHED}).to_string()),
+            metadata(&COMMIT[..39], PUBLISHED),
+            metadata(&format!("g{}", &COMMIT[1..]), PUBLISHED),
+            metadata(&format!("{COMMIT}\"><script>"), PUBLISHED),
+            metadata(&format!("{COMMIT}/bad"), PUBLISHED),
+            metadata(&COMMIT.repeat(100), PUBLISHED),
+            metadata(COMMIT, "2026-12-30T00:29:00"),
         ] {
-            let server = fixture([Reply::body(invalid), Reply::body("{}"), release()]).await;
-            assert_eq!(
-                latest_version_from(&test_client(), &server.sources(), timeouts())
-                    .await
-                    .unwrap(),
-                "1.2.3"
-            );
+            let server = fixture([invalid, Reply::body("{}"), release()]).await;
+            assert_eq!(server.latest().await.unwrap().commit, COMMIT);
             assert_eq!(server.calls(), ["GitHub", "sina.dev", "httptunnel.top/gh"]);
         }
     }
@@ -735,21 +837,22 @@ mod tests {
         let mut body = release();
         body.body_delay = Duration::from_millis(400);
         let server = fixture([headers, body, release()]).await;
-        assert_eq!(
-            latest_version_from(&test_client(), &server.sources(), timeouts())
-                .await
-                .unwrap(),
-            "1.2.3"
-        );
+        assert_eq!(server.latest().await.unwrap().commit, COMMIT);
         assert_eq!(server.calls(), ["GitHub", "sina.dev", "httptunnel.top/gh"]);
     }
 
     #[tokio::test]
     async fn release_check_reports_all_three_failures() {
         let server = fixture([unavailable(), unavailable(), unavailable()]).await;
-        let error = latest_version_from(&test_client(), &server.sources(), timeouts())
-            .await
-            .unwrap_err();
+        let result = server.latest().await;
+        assert_eq!(
+            version_info(COMMIT, DATE, result.as_ref().ok()),
+            json!({
+                "current": "0123456", "current_date": DATE,
+                "latest": null, "latest_date": null, "has_update": null, "changes_url": null,
+            })
+        );
+        let error = result.unwrap_err();
         for source in ["GitHub:", "sina.dev:", "httptunnel.top/gh:"] {
             assert!(error.contains(source), "{error}");
         }
