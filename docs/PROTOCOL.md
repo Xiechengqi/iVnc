@@ -278,7 +278,7 @@ taskbar,{json_data}
 | `name` | 显示名称 |
 | `name_revision` | 本实例为此应用保存的名称版本，与排序版本独立 |
 | `can_rename` | 应用本身是否允许改名，客户端还须检查控制台及内嵌视图权限 |
-| `kind` | `shared` 为本实例在独立运行环境中运行的桌面应用。`remote` 为本实例已启动的远程应用 |
+| `kind` | `shared` 为本实例在独立运行环境中运行的桌面应用，包括未开启共享的应用。`remote` 为本实例已启动的远程应用 |
 | `status` | `shared` 为 `starting` 或 `running`；`remote` 为 `/api/apps` 的 `remote_state`（`connecting`、`connected`、`starting`、`stopped`、`not_ready`、`auth_required`、`incompatible`、`unreachable`） |
 | `preview_supported` | 来源支持多应用预览。对远程应用取自已鉴权的 `/remote/v1/apps/{id}/info`，省略字段的旧来源继续使用单窗口 |
 
@@ -548,7 +548,7 @@ display,{"protocol":1,"revision":4,"desktop":{"width":1600,"height":1000},"scale
 
 客户端发送 `_viewport,{"width":1280,"height":764,"dpr":2,"mode":"fit"}` 仅报告本地工作区。客户端独立选择 `fit`（完整等比居中）或 `fill`（完整画面横纵分别拉伸），两者均在 toolbar 上方显示，无需查看区域滚动。历史 `native` 偏好与模式控制消息迁移为 `fill`；旧 `r,1920x1080` 等消息被忽略，不再改变共享桌面。
 
-桌面尺寸和缩放通过现有控制台认证及访问策略保护的 `GET/PUT /api/console/display` 管理。PUT 提交 `{width,height,revision,scale?}`，省略缩放保留当前值。缩放范围 1–3，四舍五入至 1/120，逻辑尺寸至少 320×200。版本冲突或请求待处理返回 409，锁定返回 423，范围错误返回 400。附加 `?app_id=<id>` 可选择本机正在运行的独立共享应用。远程应用及共享视图无此权限。完整参数、管理范围、启动优先级、事务及兼容行为见 [显示适配](DISPLAY_ADAPTATION.md)。
+桌面尺寸和缩放通过现有控制台认证及访问策略保护的 `GET/PUT /api/console/display` 管理。PUT 提交 `{width,height,revision,scale?}`，省略缩放保留当前值。缩放范围 1–3，四舍五入至 1/120，逻辑尺寸至少 320×200。版本冲突或请求待处理返回 409，锁定返回 423，范围错误返回 400。附加 `?app_id=<id>` 可选择本机正在运行的任一桌面应用，无需开启共享。管理器只向当前应用进程发布的端点转发请求，未运行或端点未就绪时返回 409。远程应用、后台应用和未知 ID 返回 400。应用视图和共享页面无此管理权限。完整参数、管理范围、启动优先级、事务及兼容行为见 [显示适配](DISPLAY_ADAPTATION.md)。
 
 ### 6.8 键盘重置 `kr`
 

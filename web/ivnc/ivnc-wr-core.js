@@ -1689,9 +1689,12 @@ function createConsoleModalController(consoleEnabled) {
 			if (childBridge.childState()?.locked) { childBridge.childState().focus(); return; }
 			minimize();
 		}
-		if (frame.hasAttribute('data-app-dialog')) {
+		const fromDialog = frame.hasAttribute('data-app-dialog');
+		if (fromDialog) {
 			frame.removeAttribute('data-app-dialog');
 			frame.contentDocument?.body?.classList.remove('app-dialog-only');
+		}
+		if (fromDialog || (modal.classList.contains('minimized') && frame.contentDocument?.body?.dataset.section === 'settings')) {
 			frame.contentDocument?.defaultView?.dispatchEvent(new Event('ivnc-console-show'));
 		}
 		minimizeOverlayControllersExcept(controller);
@@ -3766,7 +3769,8 @@ export default function webrtc() {
 					},
 				});
 				toolbarController.addAppControl(appStreams.multiAppButton);
-				fitNotice = createFitNotice(appStreams);
+				window.__ivncLocalDisplayId = () => appStreams?.localDisplay()?.id || '';
+				fitNotice = createFitNotice(appStreams, () => !!lastTaskbarData.windows?.length);
 			}
 
 			videoContainer.appendChild(statusDisplayElement);
@@ -4217,6 +4221,7 @@ export default function webrtc() {
 			webrtc.ontaskbarupdate = (data) => {
 				lastTaskbarData = data || {};
 				if (appStreams) appStreams.update(lastTaskbarData.apps || []);
+				fitNotice?.update();
 				renderTaskbar(true);
 			}
 

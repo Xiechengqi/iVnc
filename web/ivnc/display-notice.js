@@ -30,7 +30,7 @@ function firstVisit(key) {
 
 // Only the managing page chooses the scope. Child pages can signal a layout
 // change, but never supply an application id, a revision or an action.
-export function createFitNotice(streams) {
+export function createFitNotice(streams, mainHasWindows) {
     if (window !== window.top || window.__IVNC_APP_VIEW__ || window.__IVNC_EMBED__
         || !['/', '/index.html'].includes(location.pathname)
         || window.__IVNC_UI_CONFIG__?.features?.console !== true) return null;
@@ -42,11 +42,11 @@ export function createFitNotice(streams) {
         <button type="button" class="display-notice-close">×</button>
         <small id="display-notice-hint"></small>`;
     const [message, action, close, hint] = box.children;
-    let notice = null;
+    let notice = null, dismissTimer, pointerOver = false;
 
     function target() {
         const owner = streams.coversDesktop() ? streams.localDisplay() : { id: '', view: window };
-        if (!owner) return null;
+        if (!owner || (!owner.id && !mainHasWindows())) return null;
         const { id, view } = owner;
         const state = view.__ivncDisplayState;
         if (!state?.desktop || state.locked !== false || !state.scale) return null;
@@ -54,8 +54,16 @@ export function createFitNotice(streams) {
     }
 
     function dismiss() {
+        clearTimeout(dismissTimer);
+        pointerOver = false;
         notice = null;
         box.remove();
+    }
+
+    function scheduleDismiss() {
+        clearTimeout(dismissTimer);
+        if (notice?.status !== 'applied' || pointerOver || box.contains(document.activeElement)) return;
+        dismissTimer = setTimeout(dismiss, 15_000);
     }
 
     function paint() {
@@ -95,6 +103,7 @@ export function createFitNotice(streams) {
         if (!current || current.status === 'busy' || !active || active.state.pending || active.id !== current.id) return;
         const undo = current.previous;
         const previous = desktopSelection(active.state);
+        clearTimeout(dismissTimer);
         current.status = 'busy';
         paint();
         try {
@@ -110,8 +119,16 @@ export function createFitNotice(streams) {
         }
         paint();
         update();
+        scheduleDismiss();
     };
     close.onclick = dismiss;
+    // A click needn't leave focus on Undo after the pointer moves away.
+    // Keyboard users keep focus on the same button and can undo immediately.
+    action.addEventListener('mousedown', event => event.preventDefault());
+    box.addEventListener('pointerenter', () => { pointerOver = true; clearTimeout(dismissTimer); });
+    box.addEventListener('pointerleave', () => { pointerOver = false; scheduleDismiss(); });
+    box.addEventListener('focusin', () => clearTimeout(dismissTimer));
+    box.addEventListener('focusout', scheduleDismiss);
     box.addEventListener('keydown', event => { if (event.key === 'Escape') dismiss(); });
     const unsubscribe = onLangChange(paint);
     document.addEventListener('visibilitychange', update);

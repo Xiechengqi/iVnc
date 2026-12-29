@@ -1396,20 +1396,21 @@ async fn worker_display_request(
             )
         }
     };
-    if !apps
-        .remote
-        .policy(&app.id)
-        .map(|p| p.enabled)
-        .unwrap_or(false)
-    {
-        return json_response(
-            StatusCode::BAD_REQUEST,
-            json!({"error":"This application uses the main desktop"}),
-        );
+    match crate::apps::native::runs_in_worker(&app, &apps.remote) {
+        Ok(true) => {}
+        Ok(false) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                json!({"error":"This application uses the main desktop"}),
+            )
+        }
+        Err(e) => return json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({"error":e})),
     }
-    let endpoint = match crate::remote::worker::endpoint(id) {
-        Ok(e) => e,
-        Err(e) => return json_response(StatusCode::CONFLICT, json!({"error":e})),
+    let Some(endpoint) = apps.process.worker_endpoint(&app.id) else {
+        return json_response(
+            StatusCode::CONFLICT,
+            json!({"error":"Application runtime is not running or not ready"}),
+        );
     };
     let client = match reqwest::Client::builder()
         .no_proxy()
@@ -3175,6 +3176,77 @@ mod tests {
             total: None,
         });
         assert_eq!(progress, None);
+    }
+
+    #[tokio::test]
+    async fn display_uses_the_running_local_worker_even_without_sharing() {
+        use super::worker_display_request;
+        use crate::apps::app::{AppType, ManagedApp};
+        use axum::{routing::get, Json, Router};
+        use serde_json::json;
+
+        let state = shutdown_test_state();
+        let apps = super::AppsState::for_test(None, None);
+        state.set_apps_state(apps.clone());
+        for (id, kind) in [
+            ("local", AppType::DesktopApp),
+            ("remote", AppType::RemoteApp),
+            ("background", AppType::BackgroundApp),
+        ] {
+            let mut app = ManagedApp::for_test(id, kind);
+            app.name = id.into();
+            apps.store.add(&app).unwrap();
+        }
+        for id in ["remote", "background", "unknown"] {
+            let response = worker_display_request(&state, id, None).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{id}");
+        }
+
+        let listener = super::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let worker = Router::new().route(
+            "/api/console/display",
+            get(|| async { Json(json!({"revision":7})) }).put(
+                |headers: super::HeaderMap, Json(body): Json<crate::display::Resize>| async move {
+                    assert_eq!(headers["authorization"], "Basic d29ya2VyOnRlc3Q=");
+                    assert_eq!((body.revision, body.scale), (7, Some(1.25)));
+                    Json(json!({"revision":8}))
+                },
+            ),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, worker).await.unwrap() });
+        assert!(!apps.remote.policy("local").unwrap().enabled);
+        let dir = apps.process.runtime_dir("local");
+        std::fs::create_dir_all(&dir).unwrap();
+        let publish = |supervisor: u32| {
+            std::fs::write(
+                dir.join("endpoint.json"),
+                json!({"port":port,"password":"test","generation":"current","supervisor":supervisor}).to_string(),
+            ).unwrap();
+        };
+        // An endpoint with a live but unrelated supervisor must never be used.
+        publish(std::process::id());
+        apps.process.testing_insert("local", true);
+        let stale = worker_display_request(&state, "local", None).await;
+        assert_eq!(stale.status(), StatusCode::CONFLICT);
+        publish(apps.process.pid("local").unwrap());
+        let resize = crate::display::Resize {
+            width: 1600,
+            height: 1000,
+            revision: 7,
+            scale: Some(1.25),
+        };
+        for (body, revision) in [(None, 7), (Some(&resize), 8)] {
+            let response = worker_display_request(&state, "local", body).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = super::to_bytes(response.into_body(), 1024).await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                json!({"revision": revision})
+            );
+        }
+        server.abort();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

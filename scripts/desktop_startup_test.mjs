@@ -952,6 +952,12 @@ async function showDesktop(frame, overrides = {}) {
     }, overrides);
 }
 
+async function mainWindows(page, visible = true) {
+    await page.evaluate(visible => __ivncWebRTC.ontaskbarupdate({
+        windows: visible ? [{id:0, title:'Editor', focused:true}] : [], apps:[],
+    }), visible);
+}
+
 test('desktop fit notice respects logical size and lock, applies only on click, undoes once and stays dismissed', async t => {
     const { page, origin } = await fixture(t);
     page.setDefaultTimeout(6000);
@@ -970,6 +976,7 @@ test('desktop fit notice respects logical size and lock, applies only on click, 
     await page.setViewportSize({width:640,height:740});
     await page.goto(origin);
     await openChannel(page);
+    await mainWindows(page);
     const box = page.locator('.display-notice');
     await showDesktop(page);
     assert.equal(await box.count(), 0, 'exactly half size');
@@ -994,9 +1001,45 @@ test('desktop fit notice respects logical size and lock, applies only on click, 
     assert.deepEqual(writes[1], {width:1920,height:1080,scale:1.5,revision:5});
     await page.reload();
     await openChannel(page);
+    await mainWindows(page);
     await showDesktop(page);
     assert.equal(await box.count(), 0);
     assert.equal(writes.length, 2);
+});
+
+test('desktop fit notice waits for a window and only times out Undo while idle', async t => {
+    const { page, origin } = await fixture(t);
+    page.setDefaultTimeout(6000);
+    await page.route('**/ui-config', route => route.fulfill({json:{features:{console:true}}}));
+    await page.route('**/api/console/display', route => route.fulfill({json:{revision:5}}));
+    await page.setViewportSize({width:390,height:760});
+    await page.goto(origin);
+    await openChannel(page);
+    await mainWindows(page, false);
+    await showDesktop(page);
+    const box = page.locator('.display-notice');
+    assert.equal(await box.count(), 0);
+    assert.equal(await page.evaluate(() => localStorage.getItem('ivnc.display-fit.v1:main')), null);
+    await mainWindows(page);
+    await box.waitFor();
+    await page.clock.install();
+    await page.clock.fastForward(16_000);
+    await box.getByRole('button', {name:'Fit to this screen'}).click();
+    const undo = box.getByRole('button', {name:'Undo'});
+    await undo.waitFor();
+    await undo.hover();
+    await page.clock.fastForward(16_000);
+    assert(await undo.isVisible(), 'pointer over the notice keeps Undo available');
+    await page.mouse.move(1, 500);
+    assert(await undo.evaluate(el => el !== document.activeElement), 'a mouse click does not pin Undo');
+    await undo.focus();
+    await page.clock.fastForward(16_000);
+    assert(await undo.isVisible(), 'keyboard focus keeps Undo available');
+    await undo.blur();
+    await page.clock.fastForward(14_000);
+    assert(await undo.isVisible());
+    await page.clock.fastForward(1_000);
+    assert.equal(await box.count(), 0);
 });
 
 test('desktop fit notice targets only an active local worker, reports conflicts and never manages app views', async t => {
@@ -1023,6 +1066,7 @@ test('desktop fit notice targets only an active local worker, reports conflicts 
         await showDesktop(frame);
         await frame.evaluate(() => parent.postMessage({type:'ivnc-view-state',view:location.pathname,state:'connected'},location.origin));
         await page.locator('.taskbar-app-dot.connected').waitFor({state:'attached'});
+        assert.equal(await page.evaluate(() => window.__ivncLocalDisplayId()), kind === 'shared' ? kind : '');
         assert.equal(await frame.locator('.display-notice').count(), 0);
         if (kind === 'remote') {
             assert.equal(await box.count(), 0);
@@ -1035,6 +1079,7 @@ test('desktop fit notice targets only an active local worker, reports conflicts 
     }
     await page.goto(origin + '/app-view/token/');
     await openChannel(page);
+    await mainWindows(page);
     await showDesktop(page);
     assert.equal(await box.count(), 0);
     assert.equal(writes.length, 1);
@@ -1050,6 +1095,7 @@ test('desktop fit notice tolerates blocked storage and disabled management', asy
         await openChannel(page);
         await page.setViewportSize({width:390,height:760});
         await page.evaluate(() => Object.defineProperty(window,'localStorage',{get(){throw new Error('denied')}}));
+        await mainWindows(page);
         await showDesktop(page);
         const box = page.locator('.display-notice');
         if (enabled) {

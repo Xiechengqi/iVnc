@@ -43,6 +43,7 @@ window.addEventListener('pagehide', () => orderNotifications.destroy(), { once: 
 let currentLang = getLang();
 let activeSection = 'overview';
 let displaySnapshot = null, displayScopeControl = null, displayLoading = 0;
+let displayScopeChoice = null; // An explicit main desktop choice is the empty string.
 let displayPollTimer = null, displayScaleControl = null, displayUndo = null;
 const scaleLabel = scale => Number((scale * 100).toFixed(2)) + '%';
 let overviewCache = null;
@@ -50,7 +51,7 @@ let lastOverviewAt = 0;
 
 const I18N = {
     en: {
-        displayTitle: 'Desktop resolution', displayHint: 'Changes affect every connection to the selected desktop. Fit window and fill screen affect only this browser.',
+        displayTitle: 'Desktop resolution', displayHint: 'Choose the main desktop or any running local desktop app. Changes affect every connection to that desktop. Fit window and fill screen affect only this browser.',
         displayScale: 'Interface scale', displayFit: 'Fit to this screen', displayReset: 'Restore default', displayUndo: 'Undo',
         displayConflict: 'Another viewer changed this desktop. Review the current settings and try again.',
         displayInvalid: 'Use even dimensions and at least 320 × 200 logical pixels at the selected scale.',
@@ -291,7 +292,7 @@ const I18N = {
         // runs
     },
     zh: {
-        displayTitle: '桌面分辨率', displayHint: '修改会影响所选桌面的所有连接。适应窗口和铺满屏幕仅影响当前浏览器。',
+        displayTitle: '桌面分辨率', displayHint: '可选择主桌面或本机正在运行的任一桌面应用。修改会影响所选桌面的所有连接。适应窗口和铺满屏幕仅影响当前浏览器。',
         displayScale: '界面缩放', displayFit: '适配此屏幕', displayReset: '恢复默认', displayUndo: '撤销',
         displayConflict: '其他连接正在修改或已修改此桌面。请核对当前设置后重试。',
         displayInvalid: '请使用偶数宽高，并确保缩放后的逻辑尺寸至少为 320 × 200。',
@@ -1158,7 +1159,6 @@ function formatOffset(ms) {
 
 async function loadSettings() {
     await loadDisplayScopes();
-    await loadDisplay();
     try {
         const d = await fetchJson(`${CONSOLE_API}/settings`);
         const current = d.saved || d.current || {};
@@ -1175,17 +1175,30 @@ async function loadSettings() {
 }
 
 async function loadDisplayScopes() {
+    clearTimeout(displayPollTimer);
+    const generation = ++displayLoading;
+    displaySnapshot = displayUndo = null;
+    disableDisplay(true);
     try {
         const d = await fetchJson(API);
-        const select = document.getElementById('display-scope'), previous = select.value;
+        if (generation !== displayLoading) return;
+        const select = document.getElementById('display-scope');
         const options = [new Option(t('displayMain'), '')];
         for (const app of d.apps || []) {
-            if (app.app_type === 'desktop' && app.sharing?.enabled && app.status === 'running') options.push(new Option(app.name, app.id));
+            if (app.app_type === 'desktop' && app.status === 'running') options.push(new Option(app.name, app.id));
+        }
+        let preferred = displayScopeChoice;
+        if (preferred === null) {
+            // The managing page owns the selection. Only read it from a same-origin viewer.
+            try { preferred = window.parent.__ivncLocalDisplayId?.(); } catch (_) {}
         }
         select.replaceChildren(...options);
-        if (options.some(o => o.value === previous)) select.value = previous;
+        select.value = options.some(o => o.value === preferred) ? preferred : '';
         displayScopeControl?.sync();
-    } catch (e) { toast(t('fetchFailed') + e, 'err'); }
+        await loadDisplay();
+    } catch (e) {
+        if (generation === displayLoading) setTextById('display-status', t('fetchFailed') + e);
+    }
 }
 
 function fillDisplay({ width, height, scale }) {
@@ -2436,7 +2449,10 @@ function updateTypePlaceholders() {
 document.addEventListener('DOMContentLoaded', () => {
     document.body.dataset.section = activeSection;
     displayScopeControl = enhanceSelect(document.getElementById('display-scope'), document.getElementById('display-scope-label'));
-    document.getElementById('display-scope').addEventListener('change', () => loadDisplay());
+    document.getElementById('display-scope').addEventListener('change', event => {
+        displayScopeChoice = event.target.value;
+        loadDisplay();
+    });
     displayScaleControl = enhanceSelect(document.getElementById('display-scale'), document.getElementById('display-scale-label'));
     for (const action of ['apply', 'fit', 'reset', 'undo']) {
         document.getElementById('display-' + action).addEventListener('click', () => saveDisplay(action));
@@ -2527,7 +2543,8 @@ document.addEventListener('DOMContentLoaded', () => {
         document.getElementById('nav-ai').hidden = !available;
         if (available && location.hash === '#agent') switchSection('agent');
     });
-    window.addEventListener('ivnc-console-show', () => loadSection());
+    window.addEventListener('ivnc-console-hide', () => { displayScopeChoice = null; });
+    window.addEventListener('ivnc-console-show', () => activeSection === 'settings' ? loadDisplayScopes() : loadSection());
     loadSection();
     setInterval(() => {
         if (document.hidden || window.frameElement?.hasAttribute('data-app-dialog') || window.frameElement?.ownerDocument.defaultView.__ivncRecovery?.offline) return;

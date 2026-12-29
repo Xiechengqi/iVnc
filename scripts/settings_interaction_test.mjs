@@ -56,13 +56,56 @@ function testResult(step, effort='') {
 }
 
 const cases = [
+    ['desktop scope follows the active local app on open and keeps an explicit choice until closed', async ({page,frame}) => {
+        const apps = [
+            {id:'private',name:'Private',app_type:'desktop',sharing:{enabled:false},status:'running'},
+            {id:'shared',name:'Shared',app_type:'desktop',sharing:{enabled:true},status:'running'},
+            {id:'remote',name:'Remote',app_type:'remote',status:'running'},
+            {id:'service',name:'Service',app_type:'background',status:'running'},
+            {id:'stopped',name:'Stopped',app_type:'desktop',status:'stopped'},
+            {id:'starting',name:'Starting',app_type:'desktop',status:'starting'},
+        ];
+        await page.route('**/api/apps',route=>route.fulfill({json:{apps}}));
+        const reads = [];
+        await page.route('**/api/console/display**',route=>{
+            const id = new URL(route.request().url()).searchParams.get('app_id') || '';
+            reads.push(id);
+            const desktop = {width:id ? 1280 : 1920,height:720};
+            return route.fulfill({json:{desktop,encoded:desktop,revision:1,scale:1,locked:false}});
+        });
+        await page.evaluate(()=>{ window.__ivncLocalDisplayId = () => 'private'; });
+        const scope = frame.locator('#display-scope');
+        const ready = async id => {
+            await frame.waitForFunction(id => document.querySelector('#display-scope').value === id
+                && !document.querySelector('#display-fit').disabled, id);
+            assert.equal(reads.at(-1), id);
+        };
+        await frame.locator('#nav-settings').click();
+        await ready('private');
+        assert.deepEqual(await scope.locator('option').evaluateAll(opts=>opts.map(o=>o.value)), ['', 'private', 'shared']);
+        await frame.locator('#display-scope + button').press('Home');
+        await frame.locator('#display-scope + button').press('Enter');
+        await ready('');
+        const refreshed = page.waitForResponse(response=>response.url().includes('/api/console/display'));
+        await frame.locator('#lang-toggle').click();
+        await refreshed;
+        await ready('');
+        for (const [active, expected] of [['shared','shared'], ['remote',''], ['private','private'], ['','']]) {
+            await page.evaluate(id=>{
+                fixture.controller.minimize();
+                window.__ivncLocalDisplayId = () => id;
+                fixture.controller.show();
+            },active);
+            await ready(expected);
+        }
+    }],
     ['desktop resolution uses the viewer, honors locks and reloads concurrent changes without retry', async ({page,frame,calls}) => {
         const writes = [];
         const main = {desktop:{width:1920,height:1080},scale:1,revision:7,locked:true};
         let worker = {desktop:{width:1600,height:1000},scale:163/120,revision:2,locked:false};
         let conflict = false;
         await page.route('**/api/apps',route=>route.fulfill({json:{apps:[
-            {id:'local',name:'Local',app_type:'desktop',sharing:{enabled:true},status:'running'},
+            {id:'local',name:'Local',app_type:'desktop',sharing:{enabled:false},status:'running'},
             {id:'remote',name:'Remote',app_type:'remote',sharing:{enabled:true},status:'running'},
         ]}}));
         await page.route('**/api/console/overview',route=>route.fulfill({json:{display:{

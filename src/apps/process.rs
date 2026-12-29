@@ -395,16 +395,23 @@ impl ProcessManager {
         procs.get(app_id).map(|r| r.pid)
     }
 
-    pub(crate) fn worker_generation(&self, id: &str, launched: Option<u32>) -> Option<String> {
+    /// Use the same endpoint we validated against the live supervisor. A
+    /// previous runtime's endpoint file may still exist during a restart.
+    pub(crate) fn worker_endpoint(&self, id: &str) -> Option<crate::remote::worker::Endpoint> {
         let endpoint = crate::remote::worker::endpoint_in(&self.runtimes, id).ok()?;
         let mut processes = self.processes.lock().unwrap();
         let running = processes.get_mut(id)?;
         (running.worker
             && running.pid == endpoint.supervisor
-            && launched.is_none_or(|pid| pid == running.pid)
             && !endpoint.generation.is_empty()
             && matches!(running.child.try_wait(), Ok(None)))
-        .then_some(endpoint.generation)
+        .then_some(endpoint)
+    }
+
+    pub(crate) fn worker_generation(&self, id: &str, launched: Option<u32>) -> Option<String> {
+        self.worker_endpoint(id)
+            .filter(|e| launched.is_none_or(|pid| pid == e.supervisor))
+            .map(|e| e.generation)
     }
 
     pub fn failure(&self, app_id: &str) -> Option<ApiError> {

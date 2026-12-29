@@ -22,7 +22,7 @@ const port = await freePort(), browserPort = await freePort(), remotePort = awai
 const base = `http://127.0.0.1:${port}`;
 const env = { ...process.env, IVNC_HOME: path.join(work, 'ivnc'),
     XDG_CONFIG_HOME: path.join(work, 'config'), XDG_CACHE_HOME: path.join(work, 'cache'), XDG_DATA_HOME: path.join(work, 'data'),
-    XDG_RUNTIME_DIR: path.join(work, 'run'), IVNC_CHROME_DEBUG_PORT: String(remotePort), RUST_LOG:'info,ivnc::compositor::clipboard=debug' };
+    XDG_RUNTIME_DIR: path.join(work, 'run'), RUST_LOG:'info,ivnc::compositor::clipboard=debug' };
 for (const dir of [env.IVNC_HOME, env.XDG_CONFIG_HOME, env.XDG_CACHE_HOME, env.XDG_DATA_HOME, env.XDG_RUNTIME_DIR]) mkdirSync(dir, {mode:0o700});
 const children = [], connections = [];
 function launch(command, args, name, extra = {}) {
@@ -154,7 +154,17 @@ try {
     const args = ['--http-port',String(port),'--basic-auth-enabled','false','--proxy-enabled','false','--proxy-autostart','false','--width','1920','--height','1080'];
     server=launch(binary,args,'server',{env,cwd:root});
     await waitFor('server',()=>api('/api/apps'));
-    await api('/api/apps/builtin-chrome/start','POST');
+    // Managed desktop apps always use a worker. Connect this native test
+    // window directly to the isolated main desktop used by the checks below.
+    const displayName=await waitFor('main Wayland socket',()=>readFileSync(
+        path.join(env.XDG_RUNTIME_DIR,'ivnc','env'),'utf8').match(/^WAYLAND_DISPLAY=(.+)$/m)?.[1]);
+    const chromeEnv={...env,WAYLAND_DISPLAY:displayName,XDG_SESSION_TYPE:'wayland'};
+    delete chromeEnv.WAYLAND_SOCKET;
+    const nativeChrome=launch(process.env.CHROME_BIN || 'google-chrome',[
+        '--ozone-platform=wayland','--test-type','--no-first-run','--no-default-browser-check',
+        '--disable-dev-shm-usage','--disable-background-networking',...(process.getuid()===0?['--no-sandbox']:[]),
+        '--user-data-dir='+path.join(work,'native'),'--remote-debugging-port='+remotePort,'about:blank',
+    ],'native',{env:chromeEnv});
     remote = await cdp(remotePort);
     const html='<html><body style="margin:0;background:#eef"><div>Independent viewport regression</div><button id="bottom" style="position:fixed;bottom:4px;left:calc(50% - 60px);width:120px;height:24px" onclick="window.clicks++">Bottom button</button><script>window.clicks=0;window.moves=[];addEventListener("mousemove",e=>window.moves.push([e.clientX,e.clientY]));window.ups=0;addEventListener("mouseup",()=>window.ups++);window.wheels=0;addEventListener("wheel",()=>window.wheels++)</script></body></html>';
     await remote.call('Page.navigate',{url:'data:text/html,'+encodeURIComponent(html)});
@@ -349,9 +359,44 @@ try {
     await waitFor('restore 2x output',()=>remote.evaluate('screen.width===800 && screen.height===500'));
     await automatic();
     pass('narrow portrait content remains reachable at the right edge');
-    const app=(await api('/api/apps','POST',{name:'Viewport shared GTK',app_type:'desktop',exec_command:'gtk3-demo'})).app;
-    await api(`/api/apps/${app.id}/sharing`,'PUT',{enabled:true,password:'viewport-smoke-password'});await api(`/api/apps/${app.id}/start`,'POST');
-    await waitFor('shared app tab',()=>local.evaluate(`!!document.querySelector('[data-key="app:${app.id}"]')`));
+    await workerSmoke(changed,false);
+    await workerSmoke(changed,true);
+    nativeChrome.kill('SIGTERM');
+    server.kill('SIGTERM');await waitFor('server stops',()=>server.exitCode!==null || !!server.signalCode);
+    server=launch(binary,args,'server-restarted',{env,cwd:root});await waitFor('restarted server',()=>display());
+    assert.deepEqual((await display()).desktop,changed.desktop);
+    assert.equal((await display()).scale,2);
+    pass('main and per-worker administrator selections survive service/worker restart');
+    server.kill('SIGTERM');await waitFor('server stops before locked startup',()=>server.exitCode!==null || !!server.signalCode);
+    const lockedConfig=path.join(work,'locked.toml');writeFileSync(lockedConfig,'[display]\nlocked = true\n');
+    server=launch(binary,['-c',lockedConfig,...args],'server-locked',{env,cwd:root});await waitFor('locked server',()=>display());
+    const locked=await display();assert(locked.locked);assert.equal(locked.scale,1);assert.deepEqual(locked.desktop,initial);
+    const lockedWrite=await fetch(base+'/api/console/display',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({width:1280,height:720,revision:locked.revision})});assert.equal(lockedWrite.status,423);
+    pass('locked server configuration overrides saved dimensions and rejects runtime changes');
+    console.log(`Viewport smoke: ${passed} passed`);
+} catch(error) {
+    console.error(error);console.error(`Artifacts: ${work}`);process.exitCode=1;
+    for (const [name,peer] of [['local',local],['remote',remote]]) {
+        if(!peer)continue;
+        try {console.error(name,await peer.evaluate(name==='local'?bounds:'({width:innerWidth,height:innerHeight,outer:[outerWidth,outerHeight],screen:[screen.width,screen.height],clicks:window.clicks})'));const screenshot=await peer.call('Page.captureScreenshot');writeFileSync(path.join(work,name+'.png'),Buffer.from(screenshot.data,'base64'));}catch(_){}
+    }
+} finally {
+    for(const socket of connections)socket.close();
+    for(const child of children.reverse()) {
+        if(child.exitCode!==null || child.signalCode)continue;
+        child.kill('SIGTERM');for(let i=0;i<50 && child.exitCode===null && !child.signalCode;i++)await delay(100);
+        if(child.exitCode===null && !child.signalCode)child.kill('SIGKILL');
+    }
+    if(!process.env.KEEP_TMP && !process.exitCode)rmSync(work,{recursive:true,force:true});
+}
+
+async function workerSmoke(changed,shared) {
+    const app=(await api('/api/apps','POST',{name:'Viewport GTK '+(shared?'shared':'private'),app_type:'desktop',exec_command:'gtk3-demo'})).app;
+    const sharingUrl=`/api/apps/${app.id}/sharing`;
+    if(shared) await api(sharingUrl,'PUT',{enabled:true,password:'viewport-smoke-password'});
+    assert.equal((await api(sharingUrl)).enabled,shared);
+    await api(`/api/apps/${app.id}/start`,'POST');
+    await waitFor('local app tab',()=>local.evaluate(`!!document.querySelector('[data-key="app:${app.id}"]')`));
     await message({type:'setDisplayMode',value:'fill'});
     await local.evaluate(`document.querySelector('[data-key="app:${app.id}"]').click()`);
     await waitFor('embedded app connection',()=>local.evaluate(`document.querySelector('.app-stream.active iframe')?.contentWindow?.__ivncWebRTC?._send_channel?.readyState==='open'`),60000);
@@ -394,7 +439,13 @@ try {
     await waitFor('embedded zoom reset',embeddedFits);
     const workerUrl=`/api/console/display?app_id=${app.id}`, workerState=await api(workerUrl);
     assert.equal(workerState.scale,1,'new worker ignores the main desktop selection');
-    await api(workerUrl,'PUT',{width:1280,height:720,scale:2,revision:workerState.revision});
+    const resized=await api(workerUrl,'PUT',{width:1600,height:1000,scale:1,revision:workerState.revision});
+    const scaled=await api(workerUrl,'PUT',{...resized.desktop,scale:1.25,revision:resized.revision});
+    await waitFor('GTK worker at fractional scale',()=>local.evaluate(`(() => {
+        const view=window.__savedFrame.contentWindow;
+        return view.__ivncDisplayState?.revision===${scaled.revision} && view.__ivncDisplayState.scale===1.25 && view.__ivncInput._geometryReady();
+    })()`));
+    await api(workerUrl,'PUT',{width:1280,height:720,scale:2,revision:scaled.revision});
     await waitFor('worker resized',()=>local.evaluate(`(() => {
         const view=document.querySelector('.app-stream.active iframe').contentWindow;
         return view.__ivncDisplayState?.desktop.width===1280 && view.__ivncDisplayState.scale===2 && view.__ivncInput._geometryReady();
@@ -404,7 +455,7 @@ try {
     const view=await api(`/api/apps/${app.id}/view`,'POST');
     const denied=await fetch(base+view.url+'api/console/display');assert.equal(denied.status,404);
     await api(`${view.url}close`,'POST');
-    pass('shared worker has independent managed geometry; iframe/channel survive local resize; viewers cannot access management');
+    pass(`local worker with sharing ${shared?'on':'off'} has independent geometry and keeps the same channel. Viewers cannot manage it`);
     const consoleTarget=await local.call('Target.createTarget',{url:base+'/console'}), consolePage=await cdp(browserPort,consoleTarget.targetId);
     await waitFor('console initialized',()=>consolePage.evaluate(`!!document.getElementById('display-scope') && document.querySelector('#display-scope + .console-select')`));
     // Opening during another administrator's resize must recover when it ends.
@@ -423,36 +474,10 @@ try {
     assert.deepEqual((await display()).desktop,changed.desktop);
     await local.call('Target.closeTarget',{targetId:consoleTarget.targetId});
     pass('console styled desktop selector loads main/worker dimensions and applies an explicit scoped change');
-    // Stop/restart confirms per-worker persistent size and process-level main restoration.
+    // A fresh process must load this worker's saved selection.
     await api(`/api/apps/${app.id}/stop`,'POST');await api(`/api/apps/${app.id}/start`,'POST');
     assert.deepEqual((await api(workerUrl)).desktop,{width:1366,height:768});
     assert.equal((await api(workerUrl)).scale,2);
-    await api(`/api/apps/${app.id}/stop`,'POST');await api('/api/apps/builtin-chrome/stop','POST');
-    server.kill('SIGTERM');await waitFor('server stops',()=>server.exitCode!==null || !!server.signalCode);
-    server=launch(binary,args,'server-restarted',{env,cwd:root});await waitFor('restarted server',()=>display());
-    assert.deepEqual((await display()).desktop,changed.desktop);
-    assert.equal((await display()).scale,2);
-    pass('main and per-worker administrator selections survive service/worker restart');
-    server.kill('SIGTERM');await waitFor('server stops before locked startup',()=>server.exitCode!==null || !!server.signalCode);
-    const lockedConfig=path.join(work,'locked.toml');writeFileSync(lockedConfig,'[display]\nlocked = true\n');
-    server=launch(binary,['-c',lockedConfig,...args],'server-locked',{env,cwd:root});await waitFor('locked server',()=>display());
-    const locked=await display();assert(locked.locked);assert.equal(locked.scale,1);assert.deepEqual(locked.desktop,initial);
-    const lockedWrite=await fetch(base+'/api/console/display',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({width:1280,height:720,revision:locked.revision})});assert.equal(lockedWrite.status,423);
-    pass('locked server configuration overrides saved dimensions and rejects runtime changes');
-    console.log(`Viewport smoke: ${passed} passed`);
-} catch(error) {
-    console.error(error);console.error(`Artifacts: ${work}`);process.exitCode=1;
-    for (const [name,peer] of [['local',local],['remote',remote]]) {
-        if(!peer)continue;
-        try {console.error(name,await peer.evaluate(name==='local'?bounds:'({width:innerWidth,height:innerHeight,outer:[outerWidth,outerHeight],screen:[screen.width,screen.height],clicks:window.clicks})'));const screenshot=await peer.call('Page.captureScreenshot');writeFileSync(path.join(work,name+'.png'),Buffer.from(screenshot.data,'base64'));}catch(_){}
-    }
-} finally {
-    for(const socket of connections)socket.close();
-    try{await api('/api/apps/builtin-chrome/stop','POST');}catch(_){}
-    for(const child of children.reverse()) {
-        if(child.exitCode!==null || child.signalCode)continue;
-        child.kill('SIGTERM');for(let i=0;i<50 && child.exitCode===null && !child.signalCode;i++)await delay(100);
-        if(child.exitCode===null && !child.signalCode)child.kill('SIGKILL');
-    }
-    if(!process.env.KEEP_TMP && !process.exitCode)rmSync(work,{recursive:true,force:true});
+    await api(`/api/apps/${app.id}/stop`,'POST');
+    await waitFor('stopped worker removed',()=>local.evaluate(`!document.querySelector('[data-key="app:${app.id}"]')`));
 }
