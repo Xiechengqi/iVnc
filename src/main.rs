@@ -1730,7 +1730,14 @@ impl AgentInjector for MainAgentInjector<'_> {
         })
     }
 
-    fn render_staleness(&mut self, frame: u64, x: u32, y: u32, now: Instant) -> Staleness {
+    fn render_staleness(
+        &mut self,
+        frame: u64,
+        x: u32,
+        y: u32,
+        allow_line_change: bool,
+        now: Instant,
+    ) -> Staleness {
         let Some(pixels) = self.backend.render_frame(self.state) else {
             return Staleness::Unknown;
         };
@@ -1739,8 +1746,8 @@ impl AgentInjector for MainAgentInjector<'_> {
             x,
             y,
             &pixels,
-            self.source_width,
-            self.source_height,
+            (self.source_width, self.source_height),
+            allow_line_change,
         );
         push_observer_frame(
             self.shared,

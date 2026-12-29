@@ -197,7 +197,7 @@ async function choose(page, index) {
 async function fit(page) {
     const errors = await page.evaluate(() => {
         const problems = [];
-        for (const element of document.querySelectorAll('html, body, main, .chat-scroll, .chat-flow, .chat-task, .chat-card, .chat-info, .chat-recent, #talks')) {
+        for (const element of document.querySelectorAll('html, body, main, .chat-scroll, .chat-flow, .chat-task, .chat-card, .chat-info, .chat-recent, .chat-shot, .chat-caption, #talks')) {
             if (element.scrollWidth > element.clientWidth + 1) problems.push(element.className || element.tagName);
         }
         for (const element of document.querySelectorAll('button, summary, #desktop, .chat-settings')) {
@@ -265,6 +265,8 @@ async function conversation(page, api, base, label) {
     api.update({ state: 'done', summary, ended_at: time(4) + 31000, elapsed_running: 31 });
     await hasText(page, '.chat-answer', summary);
     assert.equal(await page.locator('.chat-recent, .chat-activity:visible').count(), 0);
+    await visible(page, '.chat-caption');
+    assert.equal(await page.locator('.chat-caption').textContent(), '给出答案时的画面');
     await shot('ended');
     assert.equal(api.count(), 1);
     await page.locator('.chat-details summary').last().click();
@@ -324,7 +326,7 @@ test('AI conversation page', async t => {
                 async function run(label, viewport, colorScheme, scenario, locale = 'zh-CN') {
                     await t.test(label, async () => {
                         api = agent(jpeg);
-                        const context = await browser.newContext({ viewport, hasTouch: viewport === phone, isMobile: viewport === phone,
+                        const context = await browser.newContext({ viewport, hasTouch: viewport.width <= 390, isMobile: viewport.width <= 390,
                             locale, colorScheme, reducedMotion: 'reduce', timezoneId: 'Asia/Shanghai' });
                         const errors = [], requests = new Set();
                         context.on('page', page => {
@@ -374,6 +376,11 @@ test('AI conversation page', async t => {
                 await run('answer or confirm an action in English', desktop, 'dark', questionReplies, 'en-US');
                 await run('model errors in Chinese', phone, 'light', modelErrors);
                 await run('model errors in English', desktop, 'dark', modelErrors, 'en-US');
+                for (const viewport of [desktop, phone, { width: 320, height: 640 }]) {
+                    for (const locale of ['zh-CN', 'en-US']) {
+                        await run(`answer picture ${viewport.width} ${locale}`, viewport, 'light', answerPicture, locale);
+                    }
+                }
             } finally { await browser.close(); }
         });
     } finally {
@@ -728,6 +735,81 @@ async function historyAndConnections(page, api, base) {
     await fit(page);
 }
 
+async function answerPicture(page, api, base) {
+    const url = '**/api/agent/picture';
+    const thumbnail = page.locator('.chat-shot'), caption = page.locator('.chat-caption');
+    const zoom = page.locator('.chat-zoom');
+    await page.addInitScript(() => {
+        Object.defineProperty(navigator, 'clipboard', { value: { writeText: async text => { window.copied = text; } } });
+    });
+    await page.goto(base + '/ai');
+    await ready(page);
+    const en = await page.evaluate(() => document.documentElement.lang === 'en');
+    const label = en ? 'Screen when the answer was given' : '给出答案时的画面';
+    const enlarge = page.getByRole('button', {
+        name: en ? 'Screen when the answer was given, enlarge picture' : '给出答案时的画面，放大画面', exact: true,
+    });
+    const request = en ? 'Check the train number and departure time.' : '帮我核对一下报销单上的车次和出发时间';
+    const answer = en ? 'Train G102 departs at 06:26.' : '报销单上的车次是 G102，出发时间为 06:26。';
+    await page.locator('.chat-input').fill(request);
+    await page.keyboard.press('Enter');
+    await visible(page, '[data-state=running]');
+    await page.route(url, route => route.fulfill({ contentType: 'image/svg+xml',
+        body: '<svg xmlns="http://www.w3.org/2000/svg" width="360" height="200"/>' }), { times: 1 });
+    api.update({ picture: 9 });
+    await thumbnail.waitFor();
+    assert.equal(await thumbnail.locator('img').evaluate(img => img.naturalWidth), 360);
+    assert(await caption.isHidden());
+    await page.getByRole('button', { name: en ? 'Enlarge picture' : '放大画面', exact: true }).click();
+    await zoom.waitFor();
+
+    // Keep the answer response pending while the cleanup screen is still in the browser.
+    let release;
+    const delayed = new Promise(resolve => { release = resolve; });
+    await page.route(url, async route => { await delayed; await route.continue(); }, { times: 1 });
+    const pending = page.waitForRequest(url);
+    api.update({ state: 'done', summary: answer, picture: 4, ended_at: time(4) + 38000 });
+    await hasText(page, '.chat-answer', answer);
+    try {
+        assert(await thumbnail.isHidden() && await zoom.isHidden());
+        await pending;
+        assert(await caption.isHidden() && await thumbnail.isHidden());
+        assert.equal(await page.locator('.chat-shot img[src], .chat-zoom img[src]').count(), 0);
+    } finally { release(); }
+    await caption.waitFor();
+    assert.equal(api.count(), 1);
+    assert.equal(await caption.innerText(), label);
+    assert.equal(await thumbnail.locator('img').getAttribute('alt'), label);
+    assert.equal(await thumbnail.locator('img').evaluate(img => img.naturalWidth), 800);
+    const text = await page.locator('.chat-answer').boundingBox();
+    assert(text.y + text.height <= (await thumbnail.boundingBox()).y);
+    await fit(page);
+    const width = page.viewportSize().width;
+    if (!en && width !== 320 && page.context().browser().browserType().name() === 'chromium') {
+        await page.screenshot({ path: path.join(shots, 'answer-' + width + '.png'), scale: 'css' });
+    }
+    for (const action of ['click', 'Enter']) {
+        if (action === 'click') await enlarge.click();
+        else await enlarge.press(action);
+        await page.getByRole('dialog', { name: label, exact: true }).waitFor();
+        assert.equal(await zoom.locator('img').getAttribute('alt'), label);
+        await page.keyboard.press('Escape');
+        await zoom.waitFor({ state: 'hidden' });
+        assert(await thumbnail.evaluate(el => el === document.activeElement));
+    }
+    await page.locator('.chat-copy').click();
+    assert.equal(await page.evaluate(() => window.copied), answer);
+    await page.locator('.chat-again').click();
+    assert.equal(await page.locator('.chat-input').inputValue(), request);
+    await thumbnail.press('Space');
+    await zoom.waitFor();
+    api.update({ picture: undefined });
+    await thumbnail.waitFor({ state: 'detached' });
+    assert(await zoom.isHidden() && await caption.isHidden());
+    assert.equal(await page.locator('.chat-answer').innerText(), answer);
+    assert.equal(api.count(), 1);
+}
+
 async function pictureAndViewport(page, api, base) {
     await page.clock.install({ time: new Date('2026-12-27T00:00:00Z') });
     await page.clock.pauseAt(new Date('2026-12-27T00:01:00Z'));
@@ -775,6 +857,7 @@ async function pictureAndViewport(page, api, base) {
     await visible(page, '.chat-shortcuts');
     await page.locator('.chat-shortcuts .chat-stop').evaluate(el => el.click());
     await visible(page, '[data-state=stopped]');
+    assert(await page.locator('.chat-caption').isHidden());
     await page.locator('.chat-input').fill('再来一次');
     await page.locator('.chat-input').press('Enter');
     await visible(page, '[data-state=running]');
