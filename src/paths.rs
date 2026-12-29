@@ -9,6 +9,62 @@ use std::path::{Path, PathBuf};
 
 const BUILTIN_CHROME_ID: &str = "builtin-chrome";
 
+pub(crate) fn private_temp_dir(parent: &Path) -> std::io::Result<tempfile::TempDir> {
+    use std::os::unix::fs::PermissionsExt;
+    tempfile::Builder::new()
+        .prefix(".ivnc-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(parent)
+}
+
+/// Isolate both candidate invocations before exec. A standalone self-test does
+/// this itself as well, nesting under the updater's TMPDIR for cleanup on SIGKILL.
+pub(crate) fn self_test_environment(
+    mut set: impl FnMut(&str, Option<&Path>),
+) -> std::io::Result<tempfile::TempDir> {
+    use std::os::unix::fs::DirBuilderExt;
+    let original = std::path::absolute(ivnc_home())?;
+    let tls_files = ["IVNC_TLS_CERT_FILE", "IVNC_TLS_KEY_FILE"];
+    if tls_files
+        .iter()
+        .filter_map(env::var_os)
+        .any(|p| std::path::absolute(p).is_ok_and(|p| p.starts_with(&original)))
+    {
+        for key in tls_files {
+            set(key, None);
+        }
+    }
+    let tmp = env::temp_dir();
+    let root = private_temp_dir(
+        if !tmp.is_absolute() || tmp.to_str().is_none() || tmp.starts_with(&original) {
+            Path::new("/tmp")
+        } else {
+            &tmp
+        },
+    )?;
+    let home = root.path().join("home");
+    std::fs::DirBuilder::new().mode(0o700).create(&home)?;
+    for key in ["IVNC_HOME", "HOME"] {
+        set(key, Some(&home));
+    }
+    for key in ["XDG_RUNTIME_DIR", "TMPDIR", "XDG_CACHE_HOME"] {
+        set(key, Some(root.path()));
+    }
+    for key in [
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "GST_REGISTRY",
+        "GST_REGISTRY_1_0",
+        "IVNC_AGENT_TRACE",
+        "IVNC_WEB_ROOT",
+        "WAYLAND_DISPLAY",
+        "WAYLAND_SOCKET",
+    ] {
+        set(key, None);
+    }
+    Ok(root)
+}
+
 /// Resolve the iVnc data home: `$IVNC_HOME` or `$HOME/.ivnc`.
 pub fn ivnc_home() -> PathBuf {
     if let Ok(override_home) = env::var("IVNC_HOME") {
