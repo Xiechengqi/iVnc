@@ -5,8 +5,8 @@ use super::{
     run::{spawn_machine, CursorUpdate, TaskHandle},
     store::AgentStore,
     task::{
-        Annotation, AppCleanup, CloseApp, Input, RemainingApp, Retarget, Target, TaskMachine,
-        TaskRecord, TaskSettings, TaskState, TaskView,
+        Annotation, AppCleanup, CloseApp, Input, ListedApp, RemainingApp, Retarget, Target,
+        TaskMachine, TaskRecord, TaskSettings, TaskState, TaskView,
     },
 };
 use crate::apps::{
@@ -188,6 +188,16 @@ fn display_name(app: &ManagedApp, entries: &TargetEntries) -> String {
 
 impl Targets {
     pub async fn list(&self, current: &Target, initial: bool) -> Result<String, String> {
+        self.list_with_apps(current, initial)
+            .await
+            .map(|(text, _)| text)
+    }
+
+    pub async fn list_with_apps(
+        &self,
+        current: &Target,
+        initial: bool,
+    ) -> Result<(String, Vec<ListedApp>), String> {
         let deadline = tokio::time::Instant::now() + TITLE_TIMEOUT;
         let apps = self
             .apps
@@ -209,6 +219,7 @@ impl Targets {
             header.push_str(". If the request says to do something in another app of this list, do that part in the app itself (start or switch), not on a website of the same name:");
         }
         let mut lines = vec![header];
+        let mut listed = Vec::new();
         for (app, status, _) in entries.iter().take(30) {
             let mark = if is_current(app, current) { "*" } else { "-" };
             let state = match status {
@@ -216,7 +227,13 @@ impl Targets {
                 AppStatus::Starting => "starting",
                 AppStatus::Stopped | AppStatus::Crashed => "stopped",
             };
-            lines.push(format!("{mark} {} {state}", display_name(app, &entries)));
+            let label = display_name(app, &entries);
+            lines.push(format!("{mark} {label} {state}"));
+            listed.push(ListedApp {
+                id: app.id.clone(),
+                label,
+                state,
+            });
         }
         // Update each line in place so a timeout keeps all completed replies.
         let titles =
@@ -235,7 +252,7 @@ impl Targets {
                     })
                 });
         let _ = tokio::time::timeout_at(deadline, futures::future::join_all(titles)).await;
-        Ok(lines.join("\n"))
+        Ok((lines.join("\n"), listed))
     }
 
     pub fn running_apps(&self, current: &Target) -> Result<Vec<String>, String> {
@@ -2315,8 +2332,14 @@ mod tests {
             id: "id-32".into(),
             name: "App 32".into(),
         };
-        let list = targets.list(&current, false).await.unwrap();
+        let (list, labels) = targets.list_with_apps(&current, false).await.unwrap();
         assert_eq!(list.lines().count(), 31);
+        assert_eq!(labels.len(), 30);
+        assert_eq!(labels[0].id, "id-32");
+        for app in labels {
+            assert!(!app.label.contains(['\n', '\t']));
+            assert!(list.contains(&format!("{} {}", app.label, app.state)));
+        }
         assert_eq!(list.lines().nth(1), Some("* \"App 32\" running"));
         assert_eq!(list.lines().last(), Some("- \"App 25\" running"));
         let mut queried = apps.title_requests.lock().unwrap().clone();

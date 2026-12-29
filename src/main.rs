@@ -1535,12 +1535,10 @@ impl AgentInjector for MainAgentInjector<'_> {
         let Some(scroll) = crate::input::scroll::ScrollDelta::from_pixels(dx, dy) else {
             return;
         };
-        let ev = InputEventData {
-            event_type: InputEvent::MouseWheel,
-            scroll: Some(scroll),
-            ..Default::default()
-        };
-        inject_scroll(self.state, &ev, self.time_ms(now));
+        let frame = scroll.agent_axis_frame(self.time_ms(now));
+        let ptr = self.state.seat.get_pointer().unwrap();
+        ptr.axis(self.state, frame);
+        ptr.frame(self.state);
     }
 
     fn key(&mut self, keysym: u32, pressed: bool, now: Instant) {
