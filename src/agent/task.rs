@@ -22,6 +22,8 @@ use std::{
 };
 use xkbcommon::xkb::keysyms::KEY_Return;
 
+mod tab_title;
+
 // Until the lease is held, a person's Escape still goes to the application.
 const ACQUIRE_RETRY: Duration = Duration::from_millis(100);
 const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -353,9 +355,13 @@ struct TabStrip {
     suffix: &'static str,
     window: Option<uuid::Uuid>,
     width: u32,
+    scale: f64,
     plus_x: Option<f64>,
     single_blank: bool,
     jpeg: Arc<[u8]>,
+    title_marks: Vec<u32>,
+    kept_tabs: Vec<usize>,
+    kept_clicks: Vec<usize>,
 }
 
 enum TabCleanup {
@@ -374,9 +380,33 @@ fn decode_picture(picture: &Picture) -> Option<image::DynamicImage> {
     image::load_from_memory_with_format(&picture.jpeg, image::ImageFormat::Jpeg).ok()
 }
 
+fn image_pixels_per_logical_pixel(image: &image::DynamicImage, picture: &Picture) -> f64 {
+    image.height() as f64 / picture.height as f64 * picture.scale
+}
+
+fn logical_click_point(
+    x: f64,
+    y: f64,
+    space: CoordinateSpace,
+    picture: &Picture,
+) -> Option<(u32, u32)> {
+    let (x, y) = point_to_desktop(
+        x,
+        y,
+        space,
+        (picture.image_width, picture.image_height),
+        (picture.width, picture.height),
+    )
+    .ok()?;
+    Some((
+        (x as f64 / picture.scale) as u32,
+        (y as f64 / picture.scale) as u32,
+    ))
+}
+
 impl TabStrip {
     // In Chrome and Chromium the last mark before the window controls is the
-    // new-tab button. Return desktop pixels, independent of screenshot scale.
+    // new-tab button. Return logical pixels, independent of screenshot scale.
     fn plus_x(image: &image::DynamicImage, scale: f64) -> Option<f64> {
         use image::{GenericImageView, Pixel};
 
@@ -402,12 +432,15 @@ impl TabStrip {
             return None;
         }
         let image = decode_picture(picture)?;
-        let scale = image.height() as f64 / picture.height as f64;
+        let scale = image_pixels_per_logical_pixel(&image, picture);
         let height = ((TAB_STRIP_HEIGHT * scale).round() as u32).clamp(1, image.height());
         let strip = image.crop_imm(0, 0, image.width(), height);
-        let plus_x = match suffix {
-            " - Google Chrome" | " - Chromium" => Self::plus_x(&strip, scale),
-            _ => None,
+        let (plus_x, title_marks) = match suffix {
+            " - Google Chrome" | " - Chromium" => (
+                Self::plus_x(&strip, scale),
+                tab_title::marks(&strip, picture, scale),
+            ),
+            _ => (None, Vec::new()),
         };
         let mut jpeg = Vec::new();
         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 80)
@@ -417,16 +450,21 @@ impl TabStrip {
             suffix,
             window: picture.scene.focused_window_key,
             width: image.width(),
+            scale: picture.scale,
             plus_x,
             // Chrome's first full-width tab puts the + near 292, the second near 530.
             single_blank: blank_tab(title)
                 && plus_x.is_some_and(|x| (x - 292.0).abs() <= TAB_TOLERANCE),
             jpeg: jpeg.into(),
+            title_marks,
+            kept_tabs: Vec::new(),
+            kept_clicks: Vec::new(),
         })
     }
 
     fn matches(&self, picture: &Picture) -> bool {
         picture.image_width == self.width
+            && picture.scale == self.scale
             && picture.scene.window_count == 1
             && self
                 .window
@@ -448,7 +486,7 @@ impl TabStrip {
         if image.width() != picture.image_width {
             return None;
         }
-        let scale = image.height() as f64 / picture.height as f64;
+        let scale = image_pixels_per_logical_pixel(&image, picture);
         Self::plus_x(&image, scale)
     }
 
@@ -496,7 +534,7 @@ impl WindowHistory {
 enum CloseWatch {
     AnyChangeSince(Instant),
     // A hover on the x can repaint the strip before the tab actually closes.
-    Tab { plus_x: Option<f64> },
+    Tab { plus_x: Option<f64>, scale: f64 },
 }
 
 struct PendingClose {
@@ -577,10 +615,12 @@ impl CleanupProgress {
 
     fn count(&mut self, round: &Round) {
         if round.input_started == 0
-            && round
-                .records
-                .iter()
-                .any(|r| r.outcome == CommandOutcome::KeptOpen)
+            && round.records.iter().any(|r| {
+                matches!(
+                    r.outcome,
+                    CommandOutcome::KeptOpen | CommandOutcome::KeptTab
+                )
+            })
         {
             return;
         }
@@ -1149,6 +1189,7 @@ enum CommandOutcome {
     Rejected(String),
     ProtectedClose(&'static str),
     KeptOpen,
+    KeptTab,
     WaitingForTabClose,
     Painted(usize),
     WaitedForClicks(Duration),
@@ -1164,6 +1205,7 @@ impl CommandOutcome {
         matches!(
             self,
             Self::ProtectedClose(_)
+                | Self::KeptTab
                 | Self::WaitingForTabClose
                 | Self::Painted(_)
                 | Self::WaitedForClicks(_)
@@ -1187,6 +1229,7 @@ impl CommandOutcome {
             Self::Rejected(reason) => format!("rejected: {reason}"),
             Self::ProtectedClose(reason) => format!("not done: {reason}"),
             Self::KeptOpen => "not closed: the user asked to open it, so leave it open. Go on with the task or write done. Only if the user also asked to close it, repeat the close.".into(),
+            Self::KeptTab => "not clicked: this tab was open before the task, so leave it open. Close only tabs you opened. Only if the user asked to close this one, repeat the click.".into(),
             Self::WaitingForTabClose => "not pressed: the screen does not yet show that the last tab was closed. Reply wait 2000 then look.".into(),
             Self::Painted(_) => "not clicked: this spot did not react before and still looks the same, so scroll past the picture, open another page, or write done.".into(),
             Self::WaitedForClicks(_) => "not clicked: waited instead, an earlier click may still be working".into(),
@@ -1210,6 +1253,7 @@ impl CommandOutcome {
             Self::Rejected(reason) => StepResult::Rejected(reason.clone()),
             Self::ProtectedClose(_)
             | Self::KeptOpen
+            | Self::KeptTab
             | Self::WaitingForTabClose
             | Self::WaitedForClicks(_) => StepResult::Rejected(self.text()),
             Self::Painted(_) => StepResult::Rejected("picture_button".into()),
@@ -2818,6 +2862,10 @@ impl TaskMachine {
         self.done_check.answer = None;
         self.done_check.next_command_at_check = 0;
         self.done_check.progress = CleanupProgress::default();
+        for strip in self.tab_strips.values_mut() {
+            strip.kept_tabs.clear();
+            strip.kept_clicks.clear();
+        }
         if mentions_closing(&text) {
             self.done_check.kept_apps.clear();
         }
@@ -3270,8 +3318,8 @@ impl TaskMachine {
         // Compare this picture with both the last close and the start of the task.
         let plus_x = std::cell::LazyCell::new(|| TabStrip::picture_plus_x(picture));
         if self.pending_closes.get(id).is_some_and(|close| {
-            matches!(close.watch, CloseWatch::Tab { plus_x: Some(start) }
-                if plus_x.is_some_and(|x| x + TAB_TOLERANCE < start))
+            matches!(close.watch, CloseWatch::Tab { plus_x: Some(start), scale }
+                if scale == picture.scale && plus_x.is_some_and(|x| x + TAB_TOLERANCE < start))
         }) {
             self.pending_closes.remove(id);
         }
@@ -3811,6 +3859,7 @@ impl TaskMachine {
                 CommandOutcome::Skipped
                 | CommandOutcome::ProtectedClose(_)
                 | CommandOutcome::KeptOpen
+                | CommandOutcome::KeptTab
                 | CommandOutcome::WaitingForTabClose
                 | CommandOutcome::Painted(_)
                 | CommandOutcome::WaitedForClicks(_)
@@ -5115,10 +5164,21 @@ impl TaskMachine {
         self.note_command_step(&input.command, &outcome, now, effects);
     }
 
-    fn blocked_close(&self, command: &Command, now: Instant) -> Option<CommandOutcome> {
+    fn protect_user_window(&self) -> bool {
+        !self.cleanup.owns_windows(self.target.app_id())
+            && !current_requests(&self.request_text, &self.context.history).any(mentions_closing)
+    }
+
+    fn blocked_close(
+        &self,
+        command: &Command,
+        now: Instant,
+        plus_x: impl FnOnce(&Picture) -> Option<f64>,
+    ) -> Option<CommandOutcome> {
         let round = self.round.as_ref()?;
         let id = self.target.app_id();
-        let scene = &round.picture.as_ref()?.scene;
+        let picture = round.picture.as_ref()?;
+        let scene = &picture.scene;
         let key = command.close_key();
         if key == Some(CloseKey::Tab) {
             if let Some(reason) = round.tab_protection {
@@ -5143,9 +5203,20 @@ impl TaskMachine {
                     },
                 ));
             }
+            // Earlier input in this reply could already have opened another tab.
+            if !self.done_check.cleaning_up()
+                && round.successful_inputs().next().is_none()
+                && self.protect_user_window()
+                && self.tab_strips.get(id).is_some_and(|strip| {
+                    strip.extra_tabs(picture, || plus_x(picture)) == Some(false)
+                })
+            {
+                return Some(CommandOutcome::ProtectedClose(
+                    "no tab was added since the task began, so this would close the user's tab. To go back use key alt+left. If you have what you need, write done.",
+                ));
+            }
         } else if matches!(key, Some(CloseKey::Window | CloseKey::Quit))
-            && !self.cleanup.owns_windows(id)
-            && !current_requests(&self.request_text, &self.context.history).any(mentions_closing)
+            && self.protect_user_window()
         {
             // Quit can take the user's window with it even from a temporary dialog.
             if key == Some(CloseKey::Quit)
@@ -5171,6 +5242,51 @@ impl TaskMachine {
         })
     }
 
+    fn blocked_tab_click(&mut self, command: &Command) -> Option<CommandOutcome> {
+        let Command::Click { x, y, button, .. } = *command else {
+            return None;
+        };
+        let round = self.round.as_ref()?;
+        let picture = round.picture.as_ref()?;
+        let (x, y) = logical_click_point(x, y, self.settings.coordinate_space, picture)?;
+        let middle = button == MouseButton::Middle;
+        if button == MouseButton::Right
+            || !(4..36).contains(&y)
+            || (!middle && y.abs_diff(20) > 8)
+            || !self.protect_user_window()
+        {
+            return None;
+        }
+        let strip = self.tab_strips.get_mut(self.target.app_id())?;
+        if strip.title_marks.is_empty() || !strip.matches(picture) {
+            return None;
+        }
+        let image = decode_picture(picture)?;
+        if image.width() != picture.image_width {
+            return None;
+        }
+        let scale = image_pixels_per_logical_pixel(&image, picture);
+        let now = tab_title::marks(&image, picture, scale);
+        let (start, score) = tab_title::best_match(&strip.title_marks, &now, x as usize, middle)?;
+        let (kept, position) = if score >= 0.70 {
+            (&mut strip.kept_tabs, start)
+        } else if !self.done_check.cleaning_up()
+            && round.successful_inputs().next().is_none()
+            && strip.extra_tabs(picture, || TabStrip::plus_x(&image, scale)) == Some(false)
+        {
+            // Unrelated titles can have the same weak match on the starting strip.
+            (&mut strip.kept_clicks, x as usize)
+        } else {
+            return None;
+        };
+        // Narrowing a tab can shift the left edge of the matched part of its title.
+        if kept.iter().any(|&old| old.abs_diff(position) <= 24) {
+            return None;
+        }
+        kept.push(position);
+        Some(CommandOutcome::KeptTab)
+    }
+
     fn start_input(
         &mut self,
         sequence: u64,
@@ -5182,10 +5298,14 @@ impl TaskMachine {
         self.check_delayed_reaction();
         self.capture_pending_click();
         let closes_window = command.closes_window();
+        let measured = std::cell::OnceCell::new();
+        let plus_x =
+            |picture: &Picture| *measured.get_or_init(|| TabStrip::picture_plus_x(picture));
         let blocked = if closes_window {
-            self.blocked_close(&command, now)
+            self.blocked_close(&command, now, plus_x)
         } else {
-            self.blocked_click(&command, now)
+            self.blocked_tab_click(&command)
+                .or_else(|| self.blocked_click(&command, now))
         };
         if let Some(outcome) = blocked {
             if let Some(round) = self.round.as_mut() {
@@ -5197,7 +5317,7 @@ impl TaskMachine {
                     started_at: now,
                     result_at: now,
                 };
-                if closes_window {
+                if closes_window || outcome == CommandOutcome::KeptTab {
                     round.ignore_rest = true;
                     round.text_done = true;
                     skip_queued(round, now);
@@ -5272,7 +5392,8 @@ impl TaskMachine {
             {
                 (
                     CloseWatch::Tab {
-                        plus_x: TabStrip::picture_plus_x(picture),
+                        plus_x: plus_x(picture),
+                        scale: picture.scale,
                     },
                     WindowHistory::from(&picture.scene),
                 )
@@ -5387,7 +5508,7 @@ impl TaskMachine {
         };
         let picture = round.picture.as_ref()?;
         let (_, y) = self.normalized_point((x, y), picture)?;
-        Some(y * picture.height as f64)
+        Some(y * picture.height as f64 / picture.scale)
     }
 
     fn close_round_ready(&mut self, now: Instant, effects: &mut Vec<Effect>) {
@@ -5693,7 +5814,10 @@ impl TaskMachine {
         self.done_check.cleanup_failed = self.done_check.cleaning_up()
             && round.records.iter().any(|record| {
                 (input_command(&record.command) || matches!(record.command, Command::Close { .. }))
-                    && record.outcome != CommandOutcome::WaitingForTabClose
+                    && !matches!(
+                        record.outcome,
+                        CommandOutcome::WaitingForTabClose | CommandOutcome::KeptTab
+                    )
                     && (record.outcome.withheld()
                         || matches!(
                             record.outcome,
@@ -6804,6 +6928,7 @@ mod tests {
             frame,
             width: 1000,
             height: 1000,
+            scale: 1.0,
             image_width: 1000,
             image_height: 1000,
             scene: scene(),
@@ -9237,6 +9362,7 @@ mod tests {
             frame,
             width: 320,
             height: 240,
+            scale: 1.0,
             image_width: 160,
             image_height: 120,
             scene: SceneState {
@@ -9276,7 +9402,30 @@ mod tests {
     }
 
     fn tab_picture(frame: u64, title: &str, plus: u32, downscale: u32, dark: bool) -> Picture {
-        let image = image::RgbImage::from_fn(1280 / downscale, 240 / downscale, |x, y| {
+        drawn_tabs(frame, title, plus, downscale, dark, &[])
+    }
+
+    fn drawn_tabs(
+        frame: u64,
+        title: &str,
+        plus: u32,
+        downscale: u32,
+        dark: bool,
+        tabs: &[(u32, u32)],
+    ) -> Picture {
+        scaled_tabs(frame, title, plus, downscale, dark, tabs, 1.0)
+    }
+
+    fn scaled_tabs(
+        frame: u64,
+        title: &str,
+        plus: u32,
+        downscale: u32,
+        dark: bool,
+        tabs: &[(u32, u32)],
+        scale: f64,
+    ) -> Picture {
+        let mut image = image::RgbImage::from_fn(1280 / downscale, 240 / downscale, |x, y| {
             let (x, y) = (x * downscale, y * downscale);
             let (dx, dy) = (x.abs_diff(plus), y.abs_diff(20));
             let mark = (dx <= 6 && dy <= 1) || (dx <= 1 && dy <= 6)
@@ -9284,6 +9433,48 @@ mod tests {
                 || y > 36;
             image::Rgb([if mark == dark { 230 } else { 40 }; 3])
         });
+        let mut mark = |x: u32, y: u32| {
+            image.put_pixel(
+                x / downscale,
+                y / downscale,
+                image::Rgb([if dark { 230 } else { 40 }; 3]),
+            );
+        };
+        let mut left = 72;
+        for &(close, spacing) in tabs {
+            // Distinct stroke spacings stand in for different titles.
+            if spacing > 0 {
+                for x in left..(left + 96).min(close - 16) {
+                    if (x - left) % spacing < 2 {
+                        for y in 14..26 {
+                            mark(x, y);
+                        }
+                    }
+                }
+                // A final isolated N must not be mistaken for a second close button.
+                if left + 120 < close - 16 {
+                    for i in 0..12 {
+                        mark(left + 110, 14 + i);
+                        mark(left + 110 + i * 7 / 11, 14 + i);
+                        mark(left + 117, 14 + i);
+                    }
+                }
+            }
+            for i in 0..8 {
+                mark(close - 4 + i, 16 + i);
+                mark(close - 4 + i, 23 - i);
+            }
+            left = close + 54;
+        }
+        let px = |n: u32| (n as f64 * scale).round() as u32;
+        if scale != 1.0 {
+            image = image::imageops::resize(
+                &image,
+                px(image.width()),
+                px(image.height()),
+                image::imageops::FilterType::Nearest,
+            );
+        }
         let mut jpeg = Vec::new();
         image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
             .encode_image(&image)
@@ -9291,8 +9482,9 @@ mod tests {
         Picture {
             jpeg: jpeg.into(),
             frame,
-            width: 1280,
-            height: 240,
+            width: px(1280),
+            height: px(240),
+            scale,
             image_width: image.width(),
             image_height: image.height(),
             scene: SceneState {
@@ -9300,6 +9492,194 @@ mod tests {
                 ..scene()
             },
         }
+    }
+
+    #[test]
+    fn scaled_tab_cleanup_uses_logical_plus_positions_and_click_rows() {
+        for scale in [1.25, 1.5, 2.0] {
+            let page = |frame, title, plus| scaled_tabs(frame, title, plus, 2, false, &[], scale);
+            let blank = "New Tab - Google Chrome";
+            let mut h = browser_task("Read it", page(1, blank, 292));
+            let strip = &h.machine.tab_strips[""];
+            assert!(strip.single_blank);
+            assert!((strip.plus_x.unwrap() - 298.0).abs() <= 2.0);
+            request_cleanup(&mut h);
+            let check = h.round_with_picture(2, page(2, GUIDE, 530), None);
+            let images = request_images(&check);
+            assert_eq!(images.len(), 2);
+            let strip = image::load_from_memory(images[0]).unwrap();
+            assert_eq!(strip.height(), (22.0 * scale).round() as u32);
+
+            // Middle-click at logical row 32 in the half-size picture.
+            let close = format!("click {} {} middle\nlook\n", 200.0 * scale, 16.0 * scale);
+            assert_eq!(act_commands(&h.reply(2, &close)), [2]);
+            h.result(2, ActionResult::Ok);
+            h.tick(400);
+            let next = h.round_with_picture(3, page(3, blank, 324), None);
+            assert!(!has_start_turn(&next, 3));
+            assert_eq!(h.machine.state, TaskState::Done);
+            assert_eq!(h.machine.summary.as_deref(), Some("30"));
+        }
+    }
+
+    #[test]
+    fn scaled_tab_click_refuses_only_the_users_close_button() {
+        for scale in [1.25, 1.5, 2.0] {
+            let first = scaled_tabs(1, START_PAGE, 292, 1, false, &[(256, 6)], scale);
+            let now = scaled_tabs(2, GUIDE, 530, 1, false, &[(256, 6), (494, 10)], scale);
+            let mut h = browser_task("Read it", first);
+            h.text(1, "look\n");
+            h.round_with_picture(2, now.clone(), None);
+            let click = |x: f64| format!("click {} {}\n", x * scale, 20.0 * scale);
+            assert!(act_commands(&h.text(2, &click(256.0))).is_empty());
+            let next = h.round_with_picture(3, now, None);
+            assert!(request_text(&next).contains("not clicked: this tab was open"));
+            assert_eq!(act_commands(&h.text(3, &click(494.0))), [1]);
+        }
+    }
+
+    #[test]
+    fn a_scale_change_prevents_comparing_strips_of_the_same_width() {
+        let first = scaled_tabs(1, START_PAGE, 292, 2, false, &[], 1.5);
+        let mut h = browser_task("Read it", first);
+        request_cleanup(&mut h);
+        let mut now = scaled_tabs(2, GUIDE, 530, 2, false, &[], 1.5);
+        now.scale = 2.0;
+        let check = h.round_with_picture(2, now, None);
+        assert_eq!(request_images(&check).len(), 1);
+        assert!(request_text(&check).contains(PLAIN_CLEANUP));
+    }
+
+    #[test]
+    fn tab_click_protects_each_starting_title_once_even_after_moving_and_narrowing() {
+        let first = drawn_tabs(1, START_PAGE, 530, 1, false, &[(256, 6), (494, 10)]);
+        let mut h = browser_task("Compare them", first.clone());
+        h.text(1, "look\n");
+        let moved = drawn_tabs(2, GUIDE, 768, 1, false, &[(256, 6), (494, 14), (732, 10)]);
+        h.round_with_picture(2, moved, None);
+        let effects = h.text(2, "click 726 18 \"Maple\"\nkey enter\ndone\n");
+        assert!(act_commands(&effects).is_empty());
+        assert!(h.machine.pending_closes.is_empty());
+        assert_eq!(h.machine.repetition.ineffective, 0);
+        let narrow = drawn_tabs(3, GUIDE, 636, 1, true, &[(216, 6), (408, 14), (600, 10)]);
+        let next = h.round_with_picture(3, narrow.clone(), None);
+        let text = request_text(&next);
+        assert!(text.contains("not clicked: this tab was open before the task, so leave it open. Close only tabs you opened. Only if the user asked to close this one, repeat the click."));
+        assert!(text.contains("key enter -> skipped"));
+        assert!(act_commands(&h.text(3, "click 216 20 double\n")).is_empty());
+        h.round_with_picture(4, narrow, None);
+        assert_eq!(act_commands(&h.reply(4, "click 600 20\n")), [1]);
+        h.result(1, ActionResult::Ok);
+        h.tick(400);
+        h.round_with_picture(5, first, None);
+        assert_eq!(act_commands(&h.text(5, "click 256 20\n")), [2]);
+    }
+
+    #[test]
+    fn tab_click_allows_new_tabs_titles_plus_and_window_controls() {
+        let first = drawn_tabs(1, START_PAGE, 292, 1, false, &[(256, 6)]);
+        let now = drawn_tabs(2, GUIDE, 530, 1, false, &[(256, 6), (494, 10)]);
+        for click in [
+            "494 20 \"close the old tab\"",
+            "380 20 middle",
+            "100 20 \"close tab\"",
+            "186 20",
+            "256 20 right",
+            "256 40",
+            "530 20",
+            "1256 20",
+        ] {
+            let mut h = browser_task("Read it", first.clone());
+            h.text(1, "look\n");
+            h.round_with_picture(2, now.clone(), None);
+            assert_eq!(
+                act_commands(&h.text(2, &format!("click {click}\n"))),
+                [1],
+                "{click}"
+            );
+        }
+    }
+
+    #[test]
+    fn tab_click_uses_desktop_pixels_and_resets_on_new_user_text() {
+        let page = drawn_tabs(1, "Mail - Chromium", 530, 2, false, &[(256, 6), (494, 10)]);
+        let mut h = browser_task("Don't close Mail", page.clone());
+        assert!(act_commands(&h.text(1, "click 247 10 middle\n")).is_empty());
+        h.input(Input::Say {
+            text: "Read the subject as well".into(),
+        });
+        h.round_with_picture(2, page.clone(), None);
+        assert!(act_commands(&h.text(2, "click 180 10 middle\n")).is_empty());
+        h.round_with_picture(3, page.clone(), None);
+        assert_eq!(act_commands(&h.text(3, "click 247 10\n")), [1]);
+        let mut h = browser_task("Read Mail", page);
+        h.machine.settings.coordinate_space = CoordinateSpace::Normalized;
+        assert!(act_commands(&h.text(1, "click 200 83 double\n")).is_empty());
+    }
+
+    #[test]
+    fn tab_click_allows_user_requested_closes_and_task_owned_windows() {
+        let page = drawn_tabs(1, START_PAGE, 292, 1, false, &[(256, 6)]);
+        for request in ["Close the tab", "请关闭这个标签页"] {
+            let mut h = browser_task(request, page.clone());
+            assert_eq!(act_commands(&h.text(1, "click 256 20\n")), [1]);
+        }
+        let mut h = Harness::apps();
+        h.start_task();
+        h.text(1, "start Browser\n");
+        h.input(Input::AppStarted {
+            id: "browser".into(),
+            generation: "current".into(),
+        });
+        h.input(connected(h.machine.run_epoch, "Browser", false));
+        h.round_with_picture(2, page, None);
+        assert_eq!(act_commands(&h.text(2, "click 256 20\n")), [1]);
+    }
+
+    #[test]
+    fn tab_click_needs_a_comparable_strip_and_a_clear_title() {
+        let first = drawn_tabs(1, START_PAGE, 292, 1, false, &[(256, 6)]);
+        let mut other = first.clone();
+        other.scene.focused_window_key = Some(uuid::Uuid::from_u128(11));
+        let half = drawn_tabs(2, START_PAGE, 292, 2, false, &[(256, 6)]);
+        for (now, click) in [(other, "256 20"), (half, "128 10")] {
+            let mut h = browser_task("Read it", first.clone());
+            h.text(1, "look\n");
+            h.round_with_picture(2, now, None);
+            assert_eq!(act_commands(&h.text(2, &format!("click {click}\n"))), [1]);
+        }
+        for (title, close, spacing) in [
+            ("Mail — Mozilla Firefox", 256, 6),
+            (START_PAGE, 256, 0),
+            (START_PAGE, 104, 6),
+        ] {
+            let page = drawn_tabs(1, title, close + 36, 1, false, &[(close, spacing)]);
+            let mut h = browser_task("Read it", page);
+            assert_eq!(
+                act_commands(&h.text(1, &format!("click {close} 20\n"))),
+                [1]
+            );
+        }
+    }
+
+    #[test]
+    fn refusing_a_tab_click_after_done_spends_no_cleanup_round_or_retry() {
+        let mut h = browser_task(
+            "Read it",
+            drawn_tabs(1, START_PAGE, 292, 1, false, &[(256, 6)]),
+        );
+        request_cleanup(&mut h);
+        let now = drawn_tabs(2, GUIDE, 530, 1, false, &[(256, 6), (494, 10)]);
+        h.round_with_picture(2, now.clone(), None);
+        assert!(act_commands(&h.text(2, "click 256 20\ndone\n")).is_empty());
+        assert_eq!(h.machine.done_check.progress.rounds, 0);
+        assert_eq!(h.machine.done_check.progress.stalled, 0);
+        assert!(!h.machine.done_check.cleanup_failed);
+        let next = h.round_with_picture(3, now, None);
+        assert_eq!(request_images(&next).len(), 1);
+        assert!(request_text(&next).contains("not clicked: this tab was open"));
+        h.text(3, "done\n");
+        assert_eq!(h.machine.summary.as_deref(), Some("30"));
     }
 
     #[test]
@@ -9315,6 +9695,126 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, Effect::Fetch { .. } | Effect::StartTurn { .. })));
         }
+    }
+
+    #[test]
+    fn same_tab_navigation_refuses_a_close_before_done_and_keeps_the_answer() {
+        for (key, plus, scale) in [("ctrl+w", 530, 1.0), ("ctrl+f4", 292, 1.5)] {
+            let page = |frame, title| scaled_tabs(frame, title, plus, 2, false, &[], scale);
+            let mut h = browser_task(
+                "Find the ferry interval in the harbor guide",
+                page(1, START_PAGE),
+            );
+            assert_eq!(
+                act_commands(&h.reply(1, "click 100 100 \"Open page\"\n")),
+                [1]
+            );
+            h.result(1, ActionResult::Ok);
+            h.tick(400);
+            h.round_with_picture(2, page(2, GUIDE), None);
+            assert!(act_commands(&h.text(2, &format!("key {key}\n"))).is_empty());
+            assert!(h.machine.pending_closes.is_empty());
+            let next = h.round_with_picture(3, page(2, GUIDE), None);
+            assert!(request_text(&next).contains("not done: no tab was added since the task began, so this would close the user's tab. To go back use key alt+left. If you have what you need, write done."));
+            assert!(act_commands(&h.text(3, "done \"Every 30 minutes\"\n")).is_empty());
+            assert_eq!(h.machine.next_command, 2);
+            assert_eq!(h.machine.state, TaskState::Done);
+            assert_eq!(h.machine.summary.as_deref(), Some("Every 30 minutes"));
+        }
+    }
+
+    #[test]
+    fn an_extra_tab_or_an_inconclusive_count_allows_a_close_before_done() {
+        let first = tab_picture(1, START_PAGE, 530, 2, false);
+        let mut other = tab_picture(2, GUIDE, 530, 2, false);
+        other.scene.focused_window_key = Some(uuid::Uuid::from_u128(11));
+        let mut rescaled = tab_picture(2, GUIDE, 530, 2, false);
+        rescaled.scale = 1.5;
+        for now in [
+            tab_picture(2, GUIDE, 758, 2, false),
+            tab_picture(2, GUIDE, 1212, 2, false),
+            tab_picture(2, GUIDE, 1256, 2, false),
+            tab_picture(2, GUIDE, 530, 1, false),
+            other,
+            rescaled,
+        ] {
+            let mut h = browser_task("Read it", first.clone());
+            h.text(1, "look\n");
+            h.round_with_picture(2, now, None);
+            assert_eq!(act_commands(&h.text(2, "key ctrl+w\n")), [1]);
+        }
+        let firefox =
+            |frame, title| tab_picture(frame, &format!("{title} — Mozilla Firefox"), 530, 2, false);
+        let mut h = browser_task("Read it", firefox(1, "Start"));
+        assert!(act_commands(&h.text(1, "key ctrl+w\n")).is_empty());
+        h.round_with_picture(2, firefox(2, "Guide"), None);
+        assert_eq!(act_commands(&h.text(2, "key ctrl+w\n")), [1]);
+    }
+
+    #[test]
+    fn requested_closes_and_task_owned_windows_still_protect_the_start_title() {
+        let first = tab_picture(1, START_PAGE, 530, 2, false);
+        let guide = tab_picture(2, GUIDE, 530, 2, false);
+        for request in ["Close the guide", "请关闭指南"] {
+            let mut h = browser_task(request, first.clone());
+            assert!(act_commands(&h.text(1, "key ctrl+w\n")).is_empty());
+            h.round_with_picture(2, guide.clone(), None);
+            assert_eq!(act_commands(&h.text(2, "key ctrl+w\n")), [1]);
+        }
+        let mut h = Harness::apps();
+        h.start_task();
+        h.text(1, "start Browser\n");
+        h.input(Input::AppStarted {
+            id: "browser".into(),
+            generation: "current".into(),
+        });
+        h.input(connected(h.machine.run_epoch, "Browser", false));
+        h.round_with_picture(2, first, None);
+        assert!(act_commands(&h.text(2, "key ctrl+f4\n")).is_empty());
+        h.round_with_picture(3, guide, None);
+        assert_eq!(act_commands(&h.text(3, "key ctrl+f4\n")), [1]);
+    }
+
+    #[test]
+    fn a_click_in_the_same_reply_invalidates_the_tab_count_but_not_known_titles() {
+        let first = drawn_tabs(1, START_PAGE, 292, 1, false, &[(256, 6)]);
+        let guide = drawn_tabs(2, GUIDE, 292, 1, false, &[(256, 14)]);
+        for (page, allowed) in [(&guide, true), (&first, false)] {
+            for close in ["key ctrl+w", "click 256 20"] {
+                let mut h = browser_task("Read it", first.clone());
+                h.text(1, "look\n");
+                h.round_with_picture(2, page.clone(), None);
+                let actions = h.reply(2, &format!("click 100 100 middle\n{close}\n"));
+                assert_eq!(act_commands(&actions), [1]);
+                h.result(1, ActionResult::Ok);
+                assert_eq!(act_commands(&h.tick(120)) == [2], allowed, "{close}");
+            }
+        }
+    }
+
+    #[test]
+    fn changed_tab_titles_get_separate_click_refusals_until_the_next_user_message() {
+        let first = drawn_tabs(1, START_PAGE, 530, 1, false, &[(256, 6), (494, 10)]);
+        let now = drawn_tabs(2, GUIDE, 530, 1, false, &[(256, 14), (494, 14)]);
+        let mut h = browser_task("Read it", first);
+        h.text(1, "look\n");
+        h.round_with_picture(2, now.clone(), None);
+        assert!(act_commands(&h.text(2, "click 256 20\n")).is_empty());
+        let next = h.round_with_picture(3, now.clone(), None);
+        assert!(request_text(&next).contains("not clicked: this tab was open"));
+        assert!(act_commands(&h.text(3, "click 380 20 middle\n")).is_empty());
+        let next = h.round_with_picture(4, now.clone(), None);
+        assert!(request_text(&next).contains("not clicked: this tab was open"));
+        assert_eq!(act_commands(&h.reply(4, "click 254 20\n")), [1]);
+        h.result(1, ActionResult::Ok);
+        h.tick(400);
+        h.input(Input::Say {
+            text: "Check the evening schedule too".into(),
+        });
+        h.round_with_picture(5, now.clone(), None);
+        assert!(act_commands(&h.text(5, "click 380 20 middle\n")).is_empty());
+        h.round_with_picture(6, now, None);
+        assert_eq!(act_commands(&h.text(6, "click 380 20 middle\n")), [2]);
     }
 
     const UNTITLED: &str = "Untitled - Google Chrome";
@@ -10827,7 +11327,7 @@ mod tests {
         for (command, plus) in [
             ("key ctrl+w", 1212),
             ("key ctrl+f4", 758),
-            ("replacetab", 292),
+            ("replacetab", 530),
         ] {
             let mut h = browser_task(
                 "Read the tabs",
@@ -12068,6 +12568,7 @@ mod tests {
             frame,
             width: image.width(),
             height: image.height(),
+            scale: 1.0,
             image_width: image.width(),
             image_height: image.height(),
             scene: cursor(shape),

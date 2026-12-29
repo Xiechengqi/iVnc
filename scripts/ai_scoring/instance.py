@@ -801,6 +801,38 @@ def alignment():
     return time.time() - mono
 
 
+def first_token(item):
+    return item.get('first_token', item.get('token'))
+
+
+def check_documents(first, events, page):
+    documents = {first: []}
+    for ev in events:
+        documents.setdefault(ev['token'], []).append(ev)
+    # Each reload reports the token and final index of the document it replaced.
+    previous = None
+    for token, items in documents.items():
+        links = [ev['reload'] for ev in items if 'reload' in ev]
+        if (links != ([] if previous is None else [previous])
+                or (not items and len(documents) > 1)
+                or [ev['index'] for ev in items] != list(range(1, len(items) + 1))):
+            raise RuntimeError('page changed or incomplete log')
+        previous = dict(token=token, events=len(items))
+    if page is not None and previous != dict(token=page['token'], events=page['events']):
+        raise RuntimeError('page changed or incomplete log')
+
+
+def fixture_events(log, initial, page, task, side='A'):
+    first = initial['token']
+    if (first_token(page) != first or page['task'] != task or page['side'] != side
+            or page['viewport'] != [W, H]
+            or any(page.get(k) != initial.get(k) for k in ('tab', 'trial'))):
+        raise RuntimeError('page changed or incomplete log')
+    events = [ev for ev in log if first_token(ev) == first]
+    check_documents(first, events, page)
+    return events
+
+
 class TabBrowser:
     """A fresh tabbed window. Closing every tab must not take down the script's JPEG decoder."""
 
@@ -950,6 +982,11 @@ class TabBrowser:
                     page['closed_tabs'].append(event['params']['targetId'])
         events = [ev for ev in self.e.fixture.events(self.seq) if ev.get('trial') == self.trial]
         events.sort(key=lambda v: (v['wall_ms'], v['server_t']))
+        reloaded = {first_token(ev) for ev in events if 'reload' in ev or 'first_token' in ev}
+        reloaded.update(p['first_token'] for p in page['tabs'] if 'first_token' in p)
+        for first in reloaded:
+            live = next((p for p in page['tabs'] if first_token(p) == first), None)
+            check_documents(first, [ev for ev in events if first_token(ev) == first], live)
         for index, ev in enumerate(events, 1):
             ev.update(local_index=ev['index'], index=index)
         return page, events
@@ -1112,7 +1149,7 @@ class Pair:
             # comes from its event log even if the model tries to reopen it.
             if side == 'B' and (task == 'cold' or self.running() not in ('running', 'starting')):
                 if self.cold:
-                    items = [v for v in fixture.events(self.seq[side]) if v.get('token') == self.cold_token]
+                    items = [v for v in fixture.events(self.seq[side]) if first_token(v) == self.cold_token]
                     for ev in items:
                         ev.update(side=side, local_index=ev['index'])
                     events.extend(items)
@@ -1120,12 +1157,8 @@ class Pair:
                 continue
             browser = self.e.app_cdp if side == 'A' else self.attach()
             page = results[side] = browser.eval('report()', True)
-            token = self.initial.get(side, {}).get('token', page['token'])
-            items = [v for v in fixture.events(self.seq[side]) if v.get('token') == token]
-            if (page['token'] != token or page['side'] != side or page['task'] != task
-                    or page['viewport'] != [W, H]
-                    or [v['index'] for v in items] != list(range(1, page['events'] + 1))):
-                raise RuntimeError('page changed or incomplete log')
+            initial = self.initial.get(side) or dict(token=self.cold_token)
+            items = fixture_events(fixture.events(self.seq[side]), initial, page, task, side)
             for ev in items:
                 ev.update(side=side, local_index=ev['index'])
             events.extend(items)
