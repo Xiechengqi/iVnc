@@ -352,7 +352,7 @@ pub fn router(apps: Arc<AppsState>, shared: Arc<SharedState>) -> Router {
         .route("/remote/v1/apps/{id}/info", get(remote_info))
         .route("/remote/v1/apps/{id}/socket", get(remote_socket))
         .route("/remote/v1/apps/{id}/data/{*path}", get(remote_data))
-        .route("/app-view/{id}/", get(view_index))
+        .route("/app-view/{id}/", get(view_index).head(view_status))
         .route("/app-view/{id}/webrtc", get(view_socket))
         .route("/app-view/{id}/close", post(close_view))
         .route("/app-view/{id}/{*path}", get(view_data))
@@ -1142,6 +1142,13 @@ async fn view_index(
     }
     crate::web::embedded_assets::get_embedded_file("index.html", &headers).await
 }
+// A browser cannot read the HTTP status of a failed WebSocket upgrade.
+async fn view_status(State(g): State<Arc<Gateway>>, Path(id): Path<String>) -> Response {
+    match socket_view(&g, &id) {
+        Ok(_) => StatusCode::OK.into_response(),
+        Err(e) => e,
+    }
+}
 async fn close_view(State(g): State<Arc<Gateway>>, Path(id): Path<String>) -> Response {
     let removed = g.shared.app_views.entries.lock().unwrap().remove(&id);
     if let Some(v) = removed {
@@ -1495,6 +1502,18 @@ async fn remote_data(
         fetch_data(guard, local_data(&endpoint, &path, true, &headers)).await,
     )
 }
+fn socket_view(g: &Gateway, id: &str) -> Result<View, Response> {
+    let v = view(g, id)?;
+    if let Source::Local(e) = &v.target {
+        if !runtime(g, &v.app, false).is_ok_and(|now| now.generation == e.generation) {
+            return Err(error(
+                StatusCode::CONFLICT,
+                ApiError::new("view_restarted", "Application restarted; open a new view"),
+            ));
+        }
+    }
+    Ok(v)
+}
 async fn view_socket(
     State(g): State<Arc<Gateway>>,
     Path(id): Path<String>,
@@ -1508,21 +1527,10 @@ async fn view_socket(
             ApiError::new("origin_invalid", "Invalid WebSocket origin"),
         );
     }
-    let v = match view(&g, &id) {
+    let v = match socket_view(&g, &id) {
         Ok(v) => v,
         Err(e) => return e,
     };
-    if let Source::Local(e) = &v.target {
-        match runtime(&g, &v.app, false) {
-            Ok(now) if now.generation == e.generation => {}
-            _ => {
-                return error(
-                    StatusCode::CONFLICT,
-                    ApiError::new("view_restarted", "Application restarted; open a new view"),
-                )
-            }
-        }
-    }
     let lease = Lease::new(v.app.clone(), matches!(v.target, Source::Remote(..)));
     if let Err(e) = g.shared.media_router.track(&lease) {
         lease.stop();
@@ -1541,7 +1549,7 @@ async fn view_socket(
             );
         };
         if let Some(old) = entry.lease.replace(lease.clone()) {
-            old.stop();
+            old.stop_with(StopReason::Replaced);
         }
     }
     // If the upgrade never completes, the callback is dropped and so is the guard.
@@ -2418,6 +2426,36 @@ mod tests {
         let body: Value = serde_json::from_slice(&body).unwrap();
         assert!(body["error"].as_str().is_some_and(|e| !e.is_empty()));
         (status, body["code"].as_str().unwrap_or_default().to_owned())
+    }
+
+    #[tokio::test]
+    async fn view_status_distinguishes_a_new_worker_from_a_gone_view() {
+        let g = gateway(AppsState::for_test(None, None));
+        let status = || view_status(State(g.clone()), Path("test-view".into()));
+        assert_eq!(status().await.status(), StatusCode::GONE);
+        let old = Lease::new("app".into(), false);
+        old.stop_with(StopReason::Replaced);
+        old.stop();
+        assert_eq!(old.stop_reason().unwrap().as_str(), "replaced");
+        let view = View {
+            app: "app".into(),
+            target: Source::Local(worker::Endpoint {
+                port: 0,
+                password: String::new(),
+                generation: "old".into(),
+                supervisor: 0,
+            }),
+            touched: Arc::new(Mutex::new(Instant::now())),
+            lifetime: Lease::new("app".into(), false),
+            lease: Some(old),
+        };
+        g.shared
+            .app_views
+            .entries
+            .lock()
+            .unwrap()
+            .insert("test-view".into(), view);
+        assert_eq!(status().await.status(), StatusCode::CONFLICT);
     }
 
     #[tokio::test]

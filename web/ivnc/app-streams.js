@@ -35,6 +35,7 @@ const fromConsole = (source) => Array.from(document.querySelectorAll('iframe.web
 
 export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady = () => {}, displayMode = () => 'fit', imeMode = () => null, onImePreference = () => {}, onImeError = () => {}, onTextInputState = () => {}, onScreenDoubleTap = () => {}, onCaptureTarget = () => {}, onDownload = () => {}, onAgentDismiss = () => {} }) {
 	const streams = new Map();
+	const recovery = window.__ivncRecovery;
 	const activeStorageKey = `ivnc.app-stream.active.v1:${location.pathname}`;
 	let order = [];
 	let activeId = null;
@@ -127,7 +128,7 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 		parts.button.onclick = () => activate(app.id);
 		// state: null (never opened) | 'connecting' | 'connected' | 'ended'
 		// error: the server's answer when a view could not be opened.
-		return { id: app.id, app, ...parts, frame: null, url: null, state: null, error: null, withdrawn: false,
+		return { id: app.id, app, ...parts, frame: null, url: null, state: null, error: null, withdrawn: false, renewing: false,
 			request: null, timer: null, releaseTimer: null, delay: 0, unlocked: false, ime: false, peeking: 0 };
 	}
 
@@ -135,16 +136,22 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 	async function open(s) {
 		clearTimeout(s.timer);
 		s.timer = null;
-		if (disposed || s.request || !ready(s) || !wantsView(s)) return;
-		const request = s.request = {};
+		if (disposed || s.request || !ready(s) || !wantsView(s) || s.withdrawn) return;
+		if (document.hidden || recovery?.offline) {
+			s.state = 'ended';
+			return;
+		}
+		const request = s.request = new AbortController();
+		const timeout = setTimeout(() => request.abort(), 10000);
+		s.renewing = s.state === 'ended';
 		s.state = 'connecting';
 		s.error = null;
 		s.playback = null;
 		refresh();
 		try {
-			const response = await fetch(`/api/apps/${encodeURIComponent(s.id)}/view`, { method: 'POST' });
+			const response = await fetch(`/api/apps/${encodeURIComponent(s.id)}/view`, { method: 'POST', signal: request.signal });
 			const body = await response.json().catch(() => ({}));
-			if (!response.ok || !body.url) throw Object.assign(new Error(body.error || response.statusText), { body });
+			if (!response.ok || !body.url) throw Object.assign(new Error(body.error || response.statusText), { body, status: response.status });
 			if (s.request !== request) {
 				closeView(body.url);
 				return;
@@ -174,9 +181,13 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 		} catch (error) {
 			if (s.request === request) {
 				s.request = null;
-				end(s, 'error', error.body?.error ? error.body : { error: error.message });
+				const refused = [401, 403, 429].includes(error.status) ||
+					['remote_auth_failed', 'remote_access_revoked', 'remote_rate_limited'].includes(error.body?.code);
+				end(s, refused ? 'refused' : 'error', error.body?.error ? error.body : null);
+				if (!error.status && !recovery?.offline) recovery?.check();
 			}
 		} finally {
+			clearTimeout(timeout);
 			if (s.request === request) s.request = null;
 		}
 	}
@@ -280,11 +291,16 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 	function end(s, reason, error = null) {
 		if (disposed || streams.get(s.id) !== s) return;
 		s.state = 'ended';
+		s.renewing = false;
 		s.error = error;
 		s.playback = null;
 		// Withdrawn access is not retried until the user clicks the tab or the app recovers.
-		if (reason === 'revoked') s.withdrawn = true;
-		if (!s.withdrawn && !s.timer && !s.request && ready(s) && wantsView(s)) {
+		if (['revoked', 'replaced', 'administrator', 'refused'].includes(reason)) {
+			s.withdrawn = true;
+			clearTimeout(s.timer);
+			s.timer = null;
+		}
+		if (!s.withdrawn && !s.timer && !s.request && ready(s) && wantsView(s) && !recovery?.offline && !document.hidden) {
 			s.delay = Math.min(Math.max(s.delay * 2, RETRY_MIN_MS), RETRY_MAX_MS);
 			s.timer = setTimeout(() => open(s), s.delay);
 		}
@@ -296,7 +312,9 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 		clearTimeout(s.timer);
 		clearTimeout(s.releaseTimer);
 		s.timer = s.releaseTimer = null;
+		s.request?.abort();
 		s.request = null;
+		s.renewing = false;
 		s.frame?.remove();
 		if (s.url) closeView(s.url);
 		s.frame = s.url = s.presentation = null;
@@ -313,7 +331,9 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 	function describe(s) {
 		const { kind, status } = s.app;
 		const statusText = kind === 'remote' ? remoteStateText(status) : appText(status);
-		if (s.state === 'ended' && s.withdrawn) return { dot: 'ended', text: appText('streamRevoked') };
+		if (s.state === 'ended' && s.withdrawn) return { dot: 'ended', text: serverErrorText(s.error) || appText('streamRevoked') };
+		if (s.playback === 'offline' || ((s.state === 'ended' || s.renewing) && recovery?.offline)) return { dot: 'connecting', text: appText('streamOffline') };
+		if (s.playback === 'reconnecting' || s.renewing) return { dot: 'connecting', text: appText('streamReconnecting') };
 		if (!ready(s)) return { dot: status === 'starting' || status === 'connecting' ? 'connecting' : 'ended', text: statusText };
 		if (s.state === 'connected') return { dot: 'connected', text: remoteStateText('connected') };
 		if (s.state === 'ended') return { dot: 'ended', text: serverErrorText(s.error) || appText('streamReconnecting') };
@@ -378,7 +398,7 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 			} else if (!s.releaseTimer && (s.url || s.request)) {
 				s.releaseTimer = setTimeout(() => {
 					s.releaseTimer = null;
-					if (!wantsView(s)) { release(s); refresh(); }
+					if (!wantsView(s) && !recovery?.offline) { release(s); refresh(); }
 				}, PREVIEW_RELEASE_MS);
 			}
 		}
@@ -499,6 +519,10 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 			}
 			s.app = app;
 			if (s.frame) s.frame.title = app.name;
+			if (app.status === 'auth_required' && !s.withdrawn) {
+				release(s);
+				end(s, 'revoked');
+			}
 			if (!ready(s) && !s.unlocked && (s.url || s.request)) release(s);
 			// The app came back (remote reachable again, worker restarted).
 			if (!wasReady && ready(s) && wantsView(s) && (s.state === 'ended' || s.state === null)) {
@@ -573,6 +597,7 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 			case 'ivnc-view-state':
 				if (s.state === 'ended') break;
 				s.playback = message.playback || null;
+				if (!['connecting', 'waiting', 'offline', 'reconnecting'].includes(s.playback)) s.renewing = false;
 				if (message.state === 'ended') {
 					end(s, String(message.reason || 'closed'));
 				} else if (message.state === 'connected') {
@@ -587,7 +612,10 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 				}
 				break;
 			case 'ivnc-reopen':
-				end(s, 'expired');
+				if (s.withdrawn || message.view !== s.url) break;
+				s.state = 'ended';
+				open(s);
+				refresh();
 				break;
 			case 'ivnc-ime-state':
 				if (message.view !== s.url) break;
@@ -612,8 +640,28 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 		}
 	};
 	window.addEventListener('message', receiveMessage);
+	function resumeViews() {
+		if (document.hidden || recovery?.offline) return;
+		for (const s of streams.values()) {
+			if (s.state === 'ended' && !s.withdrawn) open(s);
+		}
+	}
+	const unsubscribe = recovery?.onAvailability(up => {
+		if (up) { resumeViews(); updatePresentation(); }
+		else for (const s of streams.values()) {
+			clearTimeout(s.timer);
+			s.timer = null;
+			if (s.request) {
+				s.request.abort();
+				s.request = null;
+				s.state = 'ended';
+			}
+		}
+		refresh();
+	});
 	const visibilityChanged = () => {
 		if (document.hidden && pendingSelect?.stillViewing) pendingSelect = null;
+		if (!document.hidden) resumeViews();
 		updatePresentation();
 	};
 	document.addEventListener('visibilitychange', visibilityChanged);
@@ -656,6 +704,7 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 	return {
 		destroy() {
 			disposed = true;
+			unsubscribe?.();
 			window.removeEventListener('resize', layout);
 			window.removeEventListener('message', receiveMessage);
 			window.removeEventListener('pagehide', closePage);
@@ -729,7 +778,9 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
         },
 		activeNetwork() {
 			const s = active();
-			if (!s || s.state === 'ended' || previews.length) return null;
+			if (!s || previews.length) return null;
+			if (s.state === 'ended' || s.renewing) return { level: 'offline', recovery: s.withdrawn ? null : recovery?.offline ? 'offline' : 'reconnecting' };
+			if (['offline', 'reconnecting'].includes(s.playback)) return { level: 'offline', recovery: s.playback };
 			try {
 				const view = s.frame?.contentWindow;
 				return view?.location.pathname === s.url ? view.__ivncWebRTC?.networkQuality : null;

@@ -728,16 +728,18 @@ const cases = [
         assert.equal(await page.locator('#web-console-minimize').isDisabled(),false);
         await frame.locator('#update-cancel').click(); await closed(frame);
     }],
-    ['successful upgrade tolerates a recovered warning and reloads the main page', async ({ page, frame, calls, handleUpgrade }) => {
+    ['successful upgrade tolerates a recovered warning and leaves navigation to the desktop', async ({ page, frame, calls, handleUpgrade }) => {
         handleUpgrade(ws=>{
             for(const entry of [{step:0,level:'error',message:'state save warning'},{step:1,level:'success',message:'continuing'},
                 {step:10,level:'info',message:'restarting'},{step:10,level:'success',message:'restart triggered'}]) ws.send(JSON.stringify({...entry,total_steps:10}));
             ws.close(1000);
         });
         await openUpdate(frame); await frame.locator('#upgrade-latest').check();
-        const navigation=page.waitForEvent('framenavigated',{predicate:f=>f===page.mainFrame()});
-        await frame.locator('#update-ok').click(); await navigation;
-        await page.frameLocator('#settings-frame').locator('#settings-update').waitFor();
+        await frame.locator('#update-ok').click();
+        await wait(frame,()=>document.querySelector('#update-logs').textContent.includes('服务已恢复。'));
+        assert(await frame.locator('#update-cancel').isEnabled());
+        await frame.locator('#update-cancel').click();
+        assert.equal(await frame.locator('.update-dialog').count(),0);
         assert(calls.some(c=>c.url==='/health'));
     }],
     ['software keyboard and pinch keep settings within the visible work area', async ({ page, frame }) => {

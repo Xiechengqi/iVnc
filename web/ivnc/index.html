@@ -50,7 +50,8 @@
       if (wsConfig?.ws_port) window.__IVNC_WS_PORT__ = String(wsConfig.ws_port);
       if (typeof wsConfig?.tcp_only === 'boolean') window.__IVNC_TCP_ONLY__ = wsConfig.tcp_only;
       if (uiConfig) window.__IVNC_UI_CONFIG__ = uiConfig;
-      startDesktop();
+      // An app's ws-config can come from a remote worker. Its scripts come from the gateway.
+      startDesktop(window.__IVNC_APP_VIEW__ ? null : wsConfig?.ui_version);
     })();
   </script>
 </body>

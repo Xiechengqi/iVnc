@@ -17,7 +17,7 @@ function attachMessage(message, expected) {
     return owner;
 }
 
-async function fixture(t) {
+async function fixture(t, { nativeView = false } = {}) {
     const core = [], requests = [];
     const server = createServer((req, res) => {
         const path = new URL(req.url, 'http://localhost').pathname;
@@ -36,28 +36,45 @@ async function fixture(t) {
             return res.end(res.statusCode === 304 ? undefined : readFileSync(new URL(path.slice(1), dist)));
         }
         res.setHeader('Content-Type', 'application/json');
-        if (path === '/ws-config') return res.end('{"upload_ack":1}');
+        if (path === '/clients') return res.end('{"webrtc_sessions":1,"ui_version":"a"}');
+        if (path === '/ws-config') return res.end('{"upload_ack":1,"version":"0.0.0","ui_version":"a"}');
         res.end(path === '/auth/session' ? '{"enabled":false}' : '{}');
     });
+    // Leave the native view handshake unanswered until its frame goes away.
+    if (nativeView) server.on('upgrade', (_, socket) => t.after(() => socket.destroy()));
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
     t.after(() => server.close());
     const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN });
     t.after(() => browser.close());
     const page = await browser.newPage({ serviceWorkers: 'block' });
-    await page.addInitScript(() => {
+    await page.addInitScript(nativeView => {
+        if (nativeView && window !== top) return;
         window.WebSocket = class extends EventTarget {
+            static CONNECTING = 0;
+            readyState = 0;
             constructor(url) {
                 super();
                 this.path = new URL(url).pathname;
-                queueMicrotask(() => this.dispatchEvent(new Event('open')));
+                queueMicrotask(() => {
+                    const blocked = this.path === '/health' && !window.healthOnline;
+                    this.readyState = blocked ? 3 : 1;
+                    this.dispatchEvent(new Event(blocked ? 'error' : 'open'));
+                });
             }
             send(data) {
                 if (data.startsWith('{') && JSON.parse(data).sdp?.type === 'offer') window.offer = this.path;
             }
             close() {}
         };
-    });
+    }, nativeView);
     return { page, core, requests, origin: `http://127.0.0.1:${server.address().port}` };
+}
+
+async function restoreLink(page) {
+    await page.evaluate(() => {
+        window.healthOnline = true;
+        window.dispatchEvent(new Event('online'));
+    });
 }
 
 test('desktop and embedded views share modules and keep configuration and signaling scoped', async t => {
@@ -76,6 +93,21 @@ test('desktop and embedded views share modules and keep configuration and signal
     }
     assert(!requests.some(path => path.startsWith('/app-view/') && path.endsWith('.js')));
     assert.deepEqual(core, [200, 304]);
+});
+
+test('startup reads the UI identity from ws-config and reloads once across alternating servers', async t => {
+    const { page, origin, requests } = await fixture(t);
+    let starts = 0;
+    await page.route('**/ws-config', route => route.fulfill({
+        json: { version: '0.0.0', ui_version: ++starts === 1 ? 'a' : 'b' },
+    }));
+    await page.route('**/clients', route => route.fulfill({
+        json: { webrtc_sessions: starts, ui_version: starts === 1 ? 'b' : 'a' },
+    }));
+    await page.goto(origin);
+    await page.waitForFunction(() => window.__ivncRecovery?.sessions === 2, undefined, { timeout: 5000 });
+    assert(await page.evaluate(() => __ivncRecovery.check()));
+    assert.equal(requests.filter(path => path === '/').length, 2);
 });
 
 test('production download notices and panel use the current view’s capability and prefix', async t => {
@@ -264,6 +296,104 @@ test('terminal resumes after writes drain, reloads from zero and answers only li
 });
 
 
+test('the terminal keeps its panel and parsed offset but drops offline keystrokes', async t => {
+    const { page } = await terminalFixture(t);
+    let offline = true;
+    await page.route('**/clients', route => offline ? route.abort() : route.continue());
+    const owner = await page.evaluate(() => {
+        ws.ready();
+        ws.output('saved output');
+        return ws.sent[0].owner;
+    });
+    await page.waitForFunction(() => ws.ack === ws.end);
+    await page.evaluate(() => __ivncRecovery.check());
+    await page.keyboard.press('x');
+    await page.waitForFunction(() => ws.readyState === 3);
+    assert.deepEqual(await page.evaluate(() => ws.inputs), []);
+    assert.match(await page.locator('.xterm-rows').textContent(), /saved output/);
+    offline = false;
+    await restoreLink(page);
+    await page.waitForFunction(() => terminals.length === 2 && ws.sent.length);
+    assert.equal(attachMessage(await page.evaluate(() => ws.sent[0]), {
+        type: 'attach', id: 'session-one', previous: 1, offset: 'saved output'.length,
+    }), owner);
+    assert.deepEqual(await page.evaluate(() => ws.inputs), []);
+});
+
+test('the desktop and terminal reserve the address while their WebSockets open', async t => {
+    const { page, origin } = await fixture(t);
+    await page.goto(origin);
+    await openChannel(page);
+    await page.evaluate(() => {
+        // Hold real page handshakes at the transport boundary.
+        window.handshakes = [];
+        window.WebSocket = class extends EventTarget {
+            static CONNECTING = 0;
+            readyState = 0;
+            constructor(url) {
+                super();
+                this.path = new URL(url).pathname;
+                handshakes.push(this);
+            }
+            close() { this.closed = true; }
+        };
+        document.querySelector('#terminal-btn').click();
+    });
+    await page.waitForFunction(() => handshakes[0]?.path === '/terminal/ws');
+    // A stalled poll exercises the WebSocket path. Fast refusals use fetch.
+    await page.route('**/clients', () => {});
+    await page.evaluate(() => window.dispatchEvent(new Event('offline')));
+    await page.waitForFunction(() => __ivncRecovery.offline);
+    const result = await page.evaluate(() => {
+        const hint = () => window.dispatchEvent(new Event('online'));
+        hint();
+        const duringTerminal = handshakes.length;
+        handshakes[0].dispatchEvent(new Event('open'));
+        hint();
+        const probe = handshakes.at(-1);
+        __ivncWebRTC.signaling.connect();
+        const closed = probe.closed;
+        hint();
+        return { duringTerminal, closed, paths: handshakes.map(socket => socket.path) };
+    });
+    assert.deepEqual(result, {
+        duringTerminal: 1, closed: true, paths: ['/terminal/ws', '/health', '/webrtc/signaling/'],
+    });
+});
+
+test('removing a connecting app iframe costs one handshake and leaves outage probes available', async t => {
+    const { page, origin } = await fixture(t, { nativeView: true });
+    await page.clock.install();
+    await page.goto(origin);
+    await openChannel(page);
+    await page.evaluate(() => {
+        window.view = document.createElement('iframe');
+        view.src = '/app-view/token/?embed=1';
+        document.body.appendChild(view);
+    });
+    await page.waitForFunction(() => view.contentWindow.__ivncWebRTC?.signaling._ws_conn?.readyState === 0);
+    await page.evaluate(() => {
+        window.socket = view.contentWindow.__ivncWebRTC.signaling._ws_conn;
+        window.events = [];
+        for (const type of ['open', 'error', 'close']) socket.addEventListener(type, () => events.push(type));
+        view.remove();
+        window.probes = 0;
+        window.WebSocket = class extends WebSocket {
+            constructor(url) {
+                super(url);
+                if (this.path === '/health') window.probes++;
+            }
+        };
+    });
+    await page.waitForFunction(() => socket.readyState === 3);
+    await page.route('**/clients', () => {});
+    await page.evaluate(() => window.dispatchEvent(new Event('offline')));
+    await page.waitForFunction(() => __ivncRecovery.offline);
+    await page.clock.runFor(35000);
+    // One desktop success allows 20 failures, including the abandoned socket.
+    assert.deepEqual(await page.evaluate(() => ({ events, probes })), { events: [], probes: 19 });
+});
+
 test('hidden terminal acknowledges bounded arrival before parsing without moving the resume offset', async t => {
     const { page } = await terminalFixture(t);
     await page.evaluate(() => ws.ready());
@@ -285,6 +415,28 @@ test('hidden terminal acknowledges bounded arrival before parsing without moving
     assert.deepEqual(acks, [...acks].sort((a, b) => a - b));
     assert.equal(new Set(acks).size, acks.length);
     await page.evaluate(() => delete document.hidden);
+});
+
+test('the terminal retries when a network change cancels its check without an outage', async t => {
+    const { page } = await terminalFixture(t);
+    const owner = await page.evaluate(() => {
+        ws.ready();
+        window.changes = [];
+        __ivncRecovery.onAvailability(up => changes.push(up));
+        return ws.sent[0].owner;
+    });
+    const checks = await page.evaluate(() => {
+        ws.close();
+        const pending = __ivncRecovery.check(); // Join the terminal's pending /clients request.
+        navigator.connection.dispatchEvent(new Event('change'));
+        return Promise.all([pending, __ivncRecovery.check()]);
+    });
+    assert.deepEqual(checks, [false, true]);
+    await page.waitForFunction(() => terminals.length === 2 && ws.sent.length, undefined, { timeout: 2000 });
+    assert.deepEqual(await page.evaluate(() => changes), []);
+    assert.equal(attachMessage(await page.evaluate(() => ws.sent[0]), {
+        type: 'attach', id: 'session-one', previous: 1, offset: 0,
+    }), owner);
 });
 
 test('same page keeps its owner across a retry after a lost ready message', async t => {
@@ -353,4 +505,192 @@ test('terminal keeps an in-memory id, drops offline typing and waits for manual 
     assert.equal(await page.evaluate(() => ws.sent[0].offset), 0);
     await page.evaluate(() => window.dispatchEvent(new Event('ivnc-auth-ended')));
     assert.equal(await page.evaluate(() => ws.readyState), 3);
+});
+
+// Supply only the transport. Input, recovery, playback status and toolbar
+// routing are the production bundle in the loaded desktop and its iframe.
+async function openChannel(frame) {
+    await frame.waitForFunction(() => window.offer);
+    await frame.evaluate(() => {
+        const rtc = window.__ivncWebRTC;
+        window.sent = [];
+        const channel = rtc._send_channel = {
+            readyState: 'open', bufferedAmount: 0,
+            send(message) { sent.push(message); },
+            close() { this.readyState = 'closed'; },
+        };
+        window.receive = data => rtc._onPeerDataChannelMessage({ target: channel, data });
+        rtc.ondatachannelopen();
+        receive('input_capabilities,{"key_repeat":1,"input_ms":123}');
+        rtc.onplaybackstatechange({ state: 'playing' });
+        document.querySelector('#overlayInput').focus();
+    });
+}
+
+test('loss blocks input on the old channel and announces each transition once', async t => {
+    const { page, origin, requests } = await fixture(t);
+    page.setDefaultTimeout(7000);
+    const errors = [];
+    page.on('pageerror', e => errors.push(e.message));
+    let offline = true;
+    await page.route('**/clients', route => offline ? route.abort() : route.continue());
+    await page.goto(origin);
+    await openChannel(page);
+    await page.evaluate(() => {
+        const live = document.querySelector('.video-container [aria-live=polite]');
+        window.announcements = [];
+        new MutationObserver(() => announcements.push(live.textContent)).observe(live, { childList: true });
+    });
+    await page.keyboard.down('a');
+    const inputs = () => page.evaluate(() => sent.filter(m => m.startsWith('live,')).map(m => {
+        const [, stamp, ...message] = m.split(',');
+        return { stamp: Number(stamp), message: message.join(',') };
+    }));
+    const before = await inputs();
+    assert.deepEqual(before.map(i => i.message), ['kd,97']);
+    assert(before[0].stamp >= 123);
+    await page.waitForFunction(() => document.querySelector('#status-display').textContent === 'Connection lost. Reconnecting…');
+    assert.equal(await page.locator('#network-quality').textContent(), 'Offline');
+    assert.equal(await page.locator('#playButton').isVisible(), false);
+    await page.keyboard.up('a');
+    await page.keyboard.press('b');
+    await page.mouse.click(200, 200);
+    assert.deepEqual(await page.evaluate(() => Object.keys(__ivncInput._keyDownList)), []);
+    assert.equal(await page.evaluate(() => __ivncInput.virtualKeyPress(99)), false);
+    assert.deepEqual(await inputs(), before);
+    assert(await page.evaluate(() => sent.includes('kr')));
+    offline = false;
+    await restoreLink(page);
+    await page.waitForFunction(() => document.querySelector('#status-display').textContent === 'Reconnecting…');
+    await page.evaluate(() => receive('network,{"input_ms":456}'));
+    await page.keyboard.press('d');
+    const after = (await inputs()).slice(before.length);
+    assert.deepEqual(after.map(i => i.message), ['kd,100', 'ku,100']);
+    assert(after.every(i => Number.isInteger(i.stamp) && i.stamp >= 456));
+    assert.equal(await page.locator('#status-display').isVisible(), false);
+    assert.notEqual(await page.locator('#network-quality').textContent(), 'Offline');
+    assert.deepEqual(await page.evaluate(() => announcements), ['Connection lost. Reconnecting…', 'Connection restored.']);
+    assert.equal(requests.filter(path => path === '/').length, 1);
+    await page.evaluate(() => receive('force_disconnect,one'));
+    assert.match(await page.locator('#status-display').textContent(), /administrator/);
+    assert.equal(await page.evaluate(() => __ivncWebRTC.peerConnection), null);
+    assert.deepEqual(errors, []);
+});
+
+test('active view keeps its frame while offline and renews only on confirmed expiry', async t => {
+    const { page, origin } = await fixture(t);
+    page.setDefaultTimeout(7000);
+    let offline = false, opens = 0, heads = 0;
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    await page.route('**/api/apps/a/view', route => {
+        opens++;
+        return route.fulfill({ json: { url: '/app-view/token/' } });
+    });
+    await page.route('**/app-view/token/', route => {
+        if (route.request().method() !== 'HEAD') return route.continue();
+        heads++;
+        return route.fulfill({ status: 410 });
+    });
+    await page.route('**/clients', route => offline ? route.abort() : route.continue());
+    await page.goto(origin + '/?app=a');
+    await openChannel(page);
+    await page.evaluate(() => {
+        setInterval(() => receive('probe,8'), 500);
+        __ivncWebRTC.ontaskbarupdate({ windows: [], apps: [{ id: 'a', name: 'Shared', kind: 'shared', status: 'running' }] });
+    });
+    const frame = page.locator('.app-stream.active iframe');
+    await frame.waitFor();
+    const view = await (await frame.elementHandle()).contentFrame();
+    await openChannel(view);
+    offline = true;
+    assert(await view.evaluate(() => __ivncRecovery === window.parent.__ivncRecovery));
+    await view.waitForFunction(() => document.querySelector('#status-display').textContent === 'Connection lost. Reconnecting…');
+    await page.waitForFunction(() => document.querySelector('#network-quality').textContent === 'Offline');
+    assert.equal(await page.locator('.taskbar-app-dot.connecting').count(), 1);
+    assert.equal(await page.locator('.app-stream-status').isVisible(), false);
+    assert.equal(opens, 1);
+    assert.equal(heads, 0);
+    offline = false;
+    await restoreLink(page);
+    await view.waitForFunction(() => window.offer && !window.receive);
+    assert.equal(heads, 1);
+    assert.equal(opens, 2);
+    assert.equal(await page.locator('#network-quality').textContent(), 'Offline');
+    await view.evaluate(() => __ivncWebRTC.signaling._ws_conn.dispatchEvent(new MessageEvent('message', {
+        data: JSON.stringify({ ivnc_revoked: true, reason: 'revoked' }),
+    })));
+    await page.locator('.taskbar-app-dot.ended').waitFor({ state: 'attached' });
+    assert.match(await page.locator('.app-stream-status').textContent(), /withdrawn/);
+    assert.equal(await view.locator('#status-display').isVisible(), false);
+    await restoreLink(page);
+    await page.waitForTimeout(1200);
+    assert.equal(opens, 2);
+    assert.deepEqual(errors, []);
+});
+
+test('parent resumes a pending view retry as soon as the shared check succeeds', async t => {
+    const { page, origin } = await fixture(t);
+    let offline = false, opens = 0;
+    await page.route('**/clients', route => offline ? route.abort() : route.continue());
+    await page.route('**/api/apps/a/view', route => {
+        if (++opens === 1) return route.fulfill({ status: 503, json: {} });
+        return route.fulfill({ json: { url: '/app-view/token/' } });
+    });
+    await page.goto(origin + '/?app=a');
+    await openChannel(page);
+    await page.evaluate(() => {
+        setInterval(() => receive('probe,1'), 500);
+        __ivncWebRTC.ontaskbarupdate({ windows: [], apps: [{ id: 'a', name: 'Shared', kind: 'shared', status: 'running' }] });
+    });
+    await page.locator('.taskbar-app-dot.ended').waitFor({ state: 'attached' });
+    offline = true;
+    // Cancel any /clients request that already reached the online route.
+    await page.evaluate(() => window.dispatchEvent(new Event('offline')));
+    await page.waitForFunction(() => __ivncRecovery.offline);
+    await page.waitForTimeout(1200);
+    assert.equal(opens, 1);
+    offline = false;
+    const retry = page.waitForRequest('**/api/apps/a/view', { timeout: 800 });
+    await restoreLink(page);
+    await retry;
+    await page.locator('.app-stream.active iframe').waitFor();
+    assert.equal(opens, 2);
+});
+
+test('a clean close during an offer retries promptly, explicit refusal needs the button', async t => {
+    const { page, origin } = await fixture(t);
+    await page.goto(origin);
+    await page.waitForFunction(() => window.offer);
+    await page.evaluate(() => {
+        const rtc = window.__ivncWebRTC;
+        window.offer = null;
+        rtc.signaling._ws_conn.dispatchEvent(new CloseEvent('close', { code: 1001 }));
+    });
+    await page.waitForFunction(() => window.offer, undefined, { timeout: 2000 });
+    await page.evaluate(() => {
+        const socket = window.__ivncWebRTC.signaling._ws_conn;
+        window.offer = null;
+        socket.dispatchEvent(new MessageEvent('message', { data: 'ERROR SESSION_ERROR: IVNC_VIDEO_UNSUPPORTED' }));
+        socket.dispatchEvent(new CloseEvent('close', { code: 1000 }));
+    });
+    await page.waitForTimeout(1200);
+    assert.equal(await page.evaluate(() => window.offer), null);
+    await page.locator('#playButton').click({ timeout: 2000 });
+    await page.waitForFunction(() => window.offer, undefined, { timeout: 2000 });
+});
+
+test('only a confirmed authentication failure navigates to login', async t => {
+    const { page, origin } = await fixture(t);
+    let loggedOut = false;
+    await page.route('**/clients', route => loggedOut
+        ? route.fulfill({ status: 401, headers: { 'x-ivnc-auth': 'required' } }) : route.abort());
+    await page.goto(origin);
+    await page.waitForFunction(() => window.__ivncRecovery);
+    await page.evaluate(() => __ivncRecovery.check());
+    await page.evaluate(() => window.dispatchEvent(new StorageEvent('storage', { key: 'ivnc-auth:' + location.host })));
+    assert.equal(page.url(), origin + '/');
+    loggedOut = true;
+    await restoreLink(page);
+    await page.waitForURL(/\/auth\/login/, { timeout: 5000 });
 });

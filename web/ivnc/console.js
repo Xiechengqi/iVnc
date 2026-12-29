@@ -2493,7 +2493,7 @@ document.addEventListener('DOMContentLoaded', () => {
     window.addEventListener('ivnc-console-show', () => loadSection());
     loadSection();
     setInterval(() => {
-        if (window.frameElement?.hasAttribute('data-app-dialog')) return;
+        if (document.hidden || window.frameElement?.hasAttribute('data-app-dialog') || window.frameElement?.ownerDocument.defaultView.__ivncRecovery?.offline) return;
         if (activeSection === 'apps') load();
         if (activeSection === 'overview') loadOverview();
     }, 5000);

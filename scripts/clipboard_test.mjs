@@ -270,18 +270,19 @@ test('reconnect clears clipboard chunks and ignores callbacks from old channels 
     const rtcSource = readFileSync(new URL('../web/ivnc/lib/webrtc.js', import.meta.url), 'utf8')
         .replace(/^import .*;\s*$/gm, '').replace('export class WebRTCDemo', 'class WebRTCDemo');
     class Peer {
-        signalingState = 'stable';
+        signalingState = 'have-local-offer';
         addTransceiver() {}
         createDataChannel(label) { return { label, readyState: 'open', close() { this.readyState = 'closed'; } }; }
         close() { this.connectionState = 'closed'; }
     }
-    const ctx = { RTCPeerConnection: Peer, setTimeout, clearTimeout,
+    const ctx = { RTCPeerConnection: Peer, setTimeout, clearTimeout, performance,
         createVideoPlayback: () => ({reset() {}, connection() {}}),
         base64ToString: text => Buffer.from(text, 'base64').toString() };
     vm.createContext(ctx);
     vm.runInContext(uplinkSource, ctx);
     vm.runInContext(rtcSource + '\nglobalThis.RtcClass = WebRTCDemo;', ctx);
-    const rtc = new ctx.RtcClass({ connect() {} }, {}, 1);
+    const calls = [];
+    const rtc = new ctx.RtcClass({ connect() { calls.push('connect'); }, disconnect() { calls.push('disconnect'); } }, {}, 1);
     let opens = 0, closes = 0;
     const errors = [], messages = [], contents = [], states = [];
     rtc.ondatachannelopen = () => opens++;
@@ -297,12 +298,20 @@ test('reconnect clears clipboard chunks and ignores callbacks from old channels 
     const oldAux = rtc._aux_channel;
     oldChannel.onmessage({ target: oldChannel, data: 'clipboard_start,{"revision":1}' });
     oldChannel.onmessage({ target: oldChannel, data: 'clipboard_data,T0xE' });
+    oldChannel.onmessage({ target: oldChannel, data: 'network,{"input_ms":50}' });
+    assert.equal(rtc.inputStamp.offset, 50 - rtc.inputStamp.arrived);
     rtc.reset();
+    assert.deepEqual(calls, ['connect', 'disconnect', 'connect']);
+    assert.equal(rtc.inputStamp, null);
     assert.equal(closes, 1);
     assert.equal(rtc.clipboardcontent.length, 0);
     assert.equal(rtc._clipboardMetadata, null);
     const channel = rtc._send_channel;
     channel.onopen();
+    oldChannel.onmessage({ target: oldChannel, data: 'network,{"input_ms":5000}' });
+    assert.equal(rtc.inputStamp, null);
+    channel.onmessage({ target: channel, data: 'input_capabilities,{"input_ms":1}' });
+    assert.equal(rtc.inputStamp.offset, 1 - rtc.inputStamp.arrived);
     rtc.createAuxDataChannel();
     const auxiliary = rtc._aux_channel;
     oldChannel.onclose(); oldChannel.onerror(); oldChannel.onopen();

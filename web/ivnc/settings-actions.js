@@ -19,7 +19,7 @@ const STRINGS = {
         proxyInvalid: '请输入有效的 HTTP(S) 代理地址前缀，不含账号、密码、查询参数或片段。',
         restart: '重启服务', upgradeRestart: '升级并重启', preparing: '正在处理…',
         restartSent: '重启请求已发送，等待服务恢复…', upgradeDone: '升级完成，等待服务恢复…',
-        recovered: '服务已恢复，即将刷新页面…', notRecovered: '服务尚未恢复，请稍后刷新页面。',
+        recovered: '服务已恢复。', notRecovered: '服务尚未恢复，请稍后刷新页面。',
         networkError: '请求失败，请检查网络后重试。', upgradeFailed: '升级连接中断，无法确认升级结果，请检查服务状态。',
         failed: '操作失败', minimalHint: '账户与服务操作',
         shutdownNotice: '确认关闭 iVnc？系统将保存应用运行状态、关闭当前连接并退出 iVnc。再次使用时需要手动启动服务。',
@@ -43,7 +43,7 @@ const STRINGS = {
         proxyInvalid: 'Enter a valid HTTP(S) proxy URL prefix without credentials, query parameters or fragments.',
         restart: 'Restart service', upgradeRestart: 'Upgrade and restart', preparing: 'Working…',
         restartSent: 'Restart requested. Waiting for the service…', upgradeDone: 'Upgrade complete. Waiting for the service…',
-        recovered: 'Service recovered. Reloading…', notRecovered: 'The service has not recovered. Refresh the page later.',
+        recovered: 'Service recovered.', notRecovered: 'The service has not recovered. Refresh the page later.',
         networkError: 'Request failed. Check your network and retry.', upgradeFailed: 'Upgrade connection closed unexpectedly. Check the service status before retrying.',
         failed: 'Operation failed', minimalHint: 'Account and service actions',
         shutdownNotice: 'Shut down iVnc? Running application state will be saved, connections will close, and iVnc will exit. Start the service manually to use it again.',
@@ -209,7 +209,7 @@ function openPassword(dialogs) {
 }
 
 function openUpdate(dialogs) {
-    let socket, pollTimer, reloadTimer, activityTimer;
+    let socket, pollTimer, activityTimer;
     let running = false, waiting = false, sawRestart = false, failed = false, lastLevel, lastMessage;
     const view = openDialog(dialogs, 'update', `
         <div id="update-info"><p class="settings-hint">${settingsText('updateNotice')}</p>
@@ -237,7 +237,7 @@ function openUpdate(dialogs) {
         <div id="update-logs" class="settings-logs" role="log" aria-label="${settingsText('update')}" hidden></div>
         <div class="settings-dialog-buttons"><button id="update-cancel" type="button">${settingsText('cancel')}</button><button id="update-ok" class="settings-primary" type="submit">${settingsText('restart')}</button></div>`,
     () => {
-        clearTimeout(pollTimer); clearTimeout(reloadTimer); clearTimeout(activityTimer);
+        clearTimeout(pollTimer); clearTimeout(activityTimer);
         if (socket) { socket.onclose = socket.onerror = socket.onmessage = null; socket.close(); }
     });
     if (!view) return;
@@ -277,18 +277,15 @@ function openUpdate(dialogs) {
         async function poll() {
             if (!session.isCurrent() || failed) return;
             try {
-                const response = await request('/health', {}, session, 2000);
+                const recovery = window.frameElement?.ownerDocument.defaultView.__ivncRecovery;
+                const up = !document.hidden && (recovery ? !recovery.offline && await recovery.check()
+                    : (await request('/health', {}, session, 2000)).ok);
                 if (!session.isCurrent() || failed) return;
-                if (response.ok) {
+                if (up) {
                     progress.value = 100; status.textContent = settingsText('recovered');
                     log(settingsText('recovered'), 'success');
-                    reloadTimer = setTimeout(() => {
-                        // The settings page is usually embedded; reload the main
-                        // desktop so expired sessions go through normal login.
-                        let target = window;
-                        try { if (window.top.location.origin === location.origin) target = window.top; } catch (_) {}
-                        target.location.reload();
-                    }, 1000);
+                    cancel.disabled = false; cancel.textContent = settingsText('close');
+                    session.setLocked(false);
                     return;
                 }
             } catch { /* a restarting process is temporarily unreachable */ }
