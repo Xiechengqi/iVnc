@@ -387,6 +387,7 @@ test('AI conversation page', async t => {
                     for (const locale of ['zh-CN', 'en-US']) {
                         await run(`tidying ${viewport.width} ${locale}`, viewport, 'light', tidying, locale);
                         await run(`answer picture ${viewport.width} ${locale}`, viewport, 'light', answerPicture, locale);
+                        await run(`pages viewed ${viewport.width} ${locale}`, viewport, 'light', webPages, locale);
                     }
                 }
             } finally { await browser.close(); }
@@ -397,6 +398,113 @@ test('AI conversation page', async t => {
         rmSync(work, { recursive: true, force: true });
     }
 });
+
+async function webPages(page, api, base) {
+    await page.addInitScript(() => {
+        Object.defineProperty(navigator, 'clipboard', { value: { writeText: text => { window.copied = text; } } });
+    });
+    await page.goto(base + '/ai');
+    await ready(page);
+    const en = await page.evaluate(() => document.documentElement.lang === 'en');
+    const input = page.locator('.chat-input'), heading = page.locator('.chat-state');
+    const shot = async state => {
+        await fit(page);
+        if (page.viewportSize().width === 390 && page.context().browser().browserType().name() === 'chromium') {
+            await page.mouse.move(0, 0);
+            await page.screenshot({ path: path.join(shots, `pages-390-${state}-${en ? 'en' : 'zh'}.png`), scale: 'css' });
+        }
+    };
+    await input.fill(en ? 'Which city is warmest today?' : '上海、北京和杭州，今天哪里最暖和？');
+    await input.press('Enter');
+    await page.waitForURL('**/ai#4');
+    const actions = ['key ctrl+t', 'key ctrl+l', 'type 19 characters', 'key enter', 'scroll 40 100 down 1']
+        .map((text, i) => ({ number: i + 1, kind: text.split(' ')[0], text, result: 'ok', site: i === 2 ? 'weather.com.cn' : undefined }));
+    api.update({ steps: actions, activity: { kind: 'model' }, target: { app: 'browser', name: 'Chrome' } });
+    const prefix = en ? 'Working in Chrome' : '正在操作 Chrome';
+    await hasText(page, '.chat-state', prefix);
+    assert.equal(await heading.textContent(), prefix);
+    assert.equal(await heading.evaluate(el => getComputedStyle(el).whiteSpace), 'normal');
+    const position = () => page.locator('.chat-actions button:visible').evaluateAll(buttons =>
+        buttons.map(b => [b.getBoundingClientRect().x, b.getBoundingClientRect().y]));
+    const baseline = await position();
+    const hostile = '\u202e<img src=x onerror="window.injected=1"> https://bad.example/';
+    const long = (en ? 'Hangzhou weather · ' : '') +
+        '杭州天气预报 · 今日最高气温、最低气温及降水概率查询 · 未来七天逐小时天气预报、空气质量指数及出行建议 · 中国天气网';
+    api.update({ page: hostile });
+    await hasText(page, '.chat-state bdi', hostile);
+    assert.equal(await heading.locator('img,a').count(), 0);
+    api.update({ page: long });
+    await hasText(page, '.chat-state bdi', long);
+    assert.equal(await heading.getAttribute('title'), prefix + ' · ' + long);
+    assert(await heading.evaluate(el => el.scrollWidth > el.clientWidth && el.clientHeight <= parseFloat(getComputedStyle(el).lineHeight) + 1
+        && getComputedStyle(el).textOverflow === 'ellipsis'));
+    assert.deepEqual(await position(), baseline);
+    const rows = page.locator('.chat-recent li');
+    assert.deepEqual(await rows.evaluateAll(items => items.map(item => item.title)), en
+        ? ['Press Ctrl+T', 'Open weather.com.cn', 'Scroll down'] : ['按 Ctrl+T', '打开 weather.com.cn', '向下滚动']);
+    await shot('running');
+
+    const original = await heading.evaluateHandle(el => [el, el.firstChild, el.querySelector('bdi')]);
+    api.update({ activity: { kind: 'wait' } });
+    await hasText(page, '.chat-activity', en ? 'Waiting for the screen to change' : '正在等画面变化');
+    assert(await heading.evaluate((el, [h, label, title]) =>
+        el === h && el.firstChild === label && el.querySelector('bdi') === title, original));
+    if (page.viewportSize().width === 320) {
+        const reason = en ? 'The application stopped responding. Check the window and resume when it is ready.'
+            : '应用暂时没有响应。请检查当前窗口，等应用恢复正常后再点继续。';
+        api.update({ state: 'paused', reason: 'error', detail: reason, page: undefined });
+        await hasText(page, '.chat-activity', reason);
+        assert.equal(await heading.evaluate(el => getComputedStyle(el).whiteSpace), 'normal');
+        assert(await page.locator('.chat-activity').evaluate(el =>
+            el.clientHeight > parseFloat(getComputedStyle(el).lineHeight) * 1.5
+            && el.scrollHeight <= el.clientHeight + 1 && el.scrollWidth <= el.clientWidth + 1));
+        await fit(page);
+        api.update({ state: 'running', reason: null, detail: null, page: long });
+        await hasText(page, '.chat-state bdi', long);
+    }
+
+    const summary = en ? 'Hangzhou is warmest at 24°C, followed by Shanghai at 21°C and Beijing at 18°C.'
+        : '杭州最暖和，最高气温 24°C。上海 21°C，北京 18°C。';
+    const titles = en ? ['Weather', 'Forecast', 'Today', 'China Weather', 'Shanghai weather', 'Beijing weather', long]
+        : ['天气', '天气预报', '今日气温', '中国天气网', '上海天气', '北京天气', long];
+    api.update({ tidying: true, summary, page: undefined });
+    await hasText(page, '.chat-text', summary);
+    assert.equal(await page.locator('.chat-pages').count(), 0);
+    const items = page.locator('.chat-pages li');
+    for (const pages of [[hostile], titles.slice(0, 4), titles]) {
+        api.update({ pages });
+        await hasText(page, '.chat-pages li', pages.at(-1));
+        assert.equal(await page.locator('.chat-pages strong').textContent(),
+            (en ? 'Pages viewed' : '看过的网页') + (pages.length > 4 ? (en ? ' · 3 more' : ' · 另有 3 个') : ''));
+        assert.deepEqual(await items.allTextContents(), pages.slice(-4));
+        assert(await items.evaluateAll(rows => rows.every(r => r.title === r.textContent && r.dir === 'auto'
+            && getComputedStyle(r).textOverflow === 'ellipsis' && !r.closest('[aria-live]'))));
+        assert.equal(await page.locator('.chat-pages img,.chat-pages a').count(), 0);
+        assert(!await page.evaluate(() => window.injected));
+        await fit(page);
+    }
+    assert(await items.last().evaluate(el => el.scrollWidth > el.clientWidth));
+    assert.equal(await page.locator('.chat-live').textContent(), (en ? 'Tidying up' : '正在收尾') + ' · ' + summary);
+    const before = await items.last().boundingBox();
+    const last = await items.last().elementHandle();
+    api.update(finish);
+    await visible(page, '[data-state=done]');
+    assert(await last.evaluate(el => el.isConnected));
+    assert(Math.abs(before.y - (await items.last().boundingBox()).y) <= 8);
+    await shot('answer');
+    await page.locator('.chat-copy').click();
+    assert.equal(await page.evaluate(() => window.copied), summary);
+
+    await input.fill('Continue');
+    await input.press('Enter');
+    await visible(page, '[data-state=running]');
+    api.update({ state: 'stopped', pages: titles, summary: null });
+    await visible(page, '[data-state=stopped]');
+    await page.reload();
+    await visible(page, '[data-state=done] .chat-pages');
+    assert.deepEqual(await items.allTextContents(), titles.slice(-4));
+    assert.equal(await page.locator('[data-state=stopped] .chat-pages').count(), 0);
+}
 
 async function modelErrors(page, api, base) {
     await page.goto(base + '/ai');

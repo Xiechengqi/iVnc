@@ -5,6 +5,7 @@ use xkbcommon::xkb::keysyms::{
 };
 
 const MAX_LINE_BYTES: usize = 16 * 1024;
+const MAX_TEXT_BYTES: usize = 64 * 1024;
 const INVALID_LINE_CHARS: usize = 200;
 const LABEL_CHARS: usize = 120;
 const DRAW_LABEL_CHARS: usize = 80;
@@ -227,6 +228,11 @@ impl Command {
                 number_text(*x2),
                 number_text(*y2)
             ),
+            Self::Note { text } | Self::Ask { text } | Self::Done { text: Some(text) }
+                if text.contains('\n') =>
+            {
+                self.source()
+            }
             Self::Note { text } => format!("note \"{text}\""),
             Self::Ask { text } => format!("ask \"{text}\""),
             Self::Done { text } => text
@@ -536,36 +542,145 @@ impl Shape {
     }
 }
 
+// Keep the original command so quoted escapes are decoded just once, and so an
+// unterminated done can still be read line by line if it contains commands.
+struct OpenText {
+    raw: String,
+    limit: usize,
+    done: bool,
+    last_close: Option<usize>,
+    rejected: bool,
+}
+
+impl OpenText {
+    fn start(raw: &str) -> Option<Self> {
+        let mut scanner = Scanner::new(strip_known_bullet(raw.trim_start()));
+        let name = scanner.token()?;
+        let done = name.eq_ignore_ascii_case("done");
+        if !done && !name.eq_ignore_ascii_case("note") && !name.eq_ignore_ascii_case("ask") {
+            return None;
+        }
+        let body = scanner.rest().trim_start().strip_prefix('"')?;
+        // Quotes in pairs belong to the text, as in `done "About "May Day":`.
+        // An odd one closes it, even if other text follows on the line.
+        let quotes = body
+            .match_indices('"')
+            .filter(|(i, _)| !escaped(&body[..*i]));
+        if quotes.count() % 2 == 1 {
+            return None;
+        }
+        Some(Self {
+            raw: raw.into(),
+            limit: raw.len() - body.len() + MAX_TEXT_BYTES,
+            done,
+            last_close: None,
+            rejected: false,
+        })
+    }
+
+    fn reject(&mut self, reason: &str, lines: &mut Vec<Line>) {
+        if !self.rejected {
+            lines.push(length_error(&self.raw, reason));
+            self.rejected = true;
+        }
+        self.raw.clear();
+        self.last_close = None;
+    }
+
+    fn append(&mut self, raw: &str, lines: &mut Vec<Line>) {
+        let closing = if raw.len() > MAX_LINE_BYTES {
+            if self.last_close.is_none() {
+                self.reject("line too long", lines);
+                return;
+            }
+            // Keep the bounded prefix as an overlong line in the suffix. Its
+            // actual ending is still being read, so the prefix cannot close done.
+            None
+        } else {
+            before_closing_quote(raw)
+        };
+        // Lines after a possible closing quote are a separate, bounded suffix
+        // until a later quote makes them part of the answer.
+        let limit = match (closing, self.last_close) {
+            (None, Some(end)) => end + MAX_TEXT_BYTES,
+            _ => self.limit,
+        };
+        if self.raw.len() + 1 + closing.unwrap_or(raw).len() > limit {
+            self.reject("text too long", lines);
+        }
+        if self.rejected && closing.is_some() {
+            self.raw.clear();
+        } else if !self.rejected || self.last_close.is_some() {
+            self.raw.push('\n');
+            self.raw.push_str(raw);
+        }
+        if closing.is_some() {
+            self.last_close = Some(self.raw.len());
+        }
+    }
+
+    fn close(mut self, lines: &mut Vec<Line>) {
+        if !self.rejected {
+            if self.last_close.is_none() {
+                self.raw.push('"');
+            }
+            lines.extend(parse_complete_line(&self.raw));
+        }
+    }
+}
+
+fn escaped(before: &str) -> bool {
+    before.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
+}
+
+fn before_closing_quote(raw: &str) -> Option<&str> {
+    raw.trim_end().strip_suffix('"').filter(|s| !escaped(s))
+}
+
+fn length_error(raw: &str, reason: &str) -> Line {
+    Line::Invalid {
+        line: first_chars(raw.lines().next().unwrap_or_default(), INVALID_LINE_CHARS),
+        reason: reason.into(),
+    }
+}
+
+// Even a discarded line can contain the closing quote. Track just its ending.
+struct OverlongLine {
+    escape: bool,
+    closing: bool,
+}
+
 #[derive(Default)]
 pub struct LineParser {
     line: String,
     open_type: Option<String>,
-    skipping_overlong: bool,
+    open_text: Option<OpenText>,
+    overlong: Option<OverlongLine>,
 }
 
 impl LineParser {
     pub fn push(&mut self, chunk: &str) -> Vec<Line> {
         let mut lines = Vec::new();
         for c in chunk.chars() {
-            if self.skipping_overlong {
-                if c == '\n' {
-                    self.skipping_overlong = false;
-                }
-                continue;
-            }
             if c == '\n' {
                 self.complete_line(&mut lines);
                 continue;
             }
+            if let Some(end) = &mut self.overlong {
+                if !c.is_whitespace() {
+                    end.closing = c == '"' && !end.escape;
+                }
+                end.escape = c == '\\' && !end.escape;
+                continue;
+            }
             self.line.push(c);
             if self.line.len() > MAX_LINE_BYTES {
-                self.flush_type("", &mut lines);
-                lines.push(Line::Invalid {
-                    line: first_chars(&self.line, INVALID_LINE_CHARS),
-                    reason: "line too long".into(),
+                let raw = std::mem::take(&mut self.line);
+                self.overlong = Some(OverlongLine {
+                    escape: escaped(&raw),
+                    closing: before_closing_quote(&raw).is_some(),
                 });
-                self.line.clear();
-                self.skipping_overlong = true;
+                self.accept_line(&raw, &mut lines);
             }
         }
         lines
@@ -573,22 +688,87 @@ impl LineParser {
 
     pub fn finish(&mut self, truncated: bool) -> Vec<Line> {
         let mut lines = Vec::new();
-        self.skipping_overlong = false;
         if truncated {
-            self.line.clear();
-            self.open_type = None;
-        } else {
-            self.complete_line(&mut lines);
-            self.flush_type("\"", &mut lines);
+            *self = Self::default();
+            return lines;
         }
+        if !self.line.is_empty() || self.overlong.is_some() {
+            self.complete_line(&mut lines);
+        }
+        while let Some(open) = self.open_text.take() {
+            if let Some(end) = open.last_close {
+                // A quote at the end of a list item can be part of the answer.
+                // Only the last such line closes done. Replay its suffix normally.
+                let (command, suffix) = open.raw.split_at(end);
+                if command.split('\n').any(|line| line.len() > MAX_LINE_BYTES) {
+                    lines.push(length_error(command, "line too long"));
+                } else {
+                    lines.extend(parse_complete_line(command));
+                }
+                for raw in suffix.split('\n').skip(1) {
+                    self.accept_line(raw, &mut lines);
+                }
+            } else if open.done && open.raw.split('\n').skip(1).any(is_command) {
+                for raw in open.raw.split('\n') {
+                    self.single_line(raw, &mut lines);
+                }
+            } else {
+                open.close(&mut lines);
+            }
+        }
+        self.flush_type("\"", &mut lines);
         lines
     }
 
     fn complete_line(&mut self, lines: &mut Vec<Line>) {
+        if let Some(end) = self.overlong.take() {
+            if end.closing && self.open_text.is_some() {
+                self.accept_line("\"", lines);
+            }
+            return;
+        }
         let mut raw = std::mem::take(&mut self.line);
         if raw.ends_with('\r') {
             raw.pop();
         }
+        self.accept_line(&raw, lines);
+    }
+
+    fn accept_line(&mut self, raw: &str, lines: &mut Vec<Line>) {
+        if raw.len() > MAX_LINE_BYTES {
+            self.flush_type("", lines);
+            if self.open_text.is_none() {
+                self.open_text = OpenText::start(raw);
+            }
+            if let Some(open) = &mut self.open_text {
+                open.append(raw, lines);
+            } else {
+                lines.push(length_error(raw, "line too long"));
+            }
+            return;
+        }
+        if let Some(mut open) = self.open_text.take() {
+            if !open.done && is_command(raw) {
+                open.close(lines);
+            } else {
+                open.append(raw, lines);
+                if !open.done && open.last_close.is_some() {
+                    open.close(lines);
+                } else {
+                    self.open_text = Some(open);
+                }
+                return;
+            }
+        }
+        if let Some(open) = OpenText::start(raw) {
+            self.flush_type("", lines);
+            self.open_text = Some(open);
+            return;
+        }
+        self.single_line(raw, lines);
+    }
+
+    fn single_line(&mut self, raw: &str, lines: &mut Vec<Line>) {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return;
@@ -597,7 +777,7 @@ impl LineParser {
             self.flush_type("\n\"", lines);
             return;
         }
-        let line = parse_complete_line(&raw);
+        let line = parse_complete_line(raw);
         if matches!(line, Some(Line::Command(_))) {
             self.flush_type("\"", lines);
         } else {
@@ -613,7 +793,7 @@ impl LineParser {
                     .strip_prefix('"')
                     .is_some_and(|s| !s.contains('"'))
             {
-                self.open_type = Some(raw);
+                self.open_type = Some(raw.into());
                 return;
             }
         }
@@ -628,11 +808,15 @@ impl LineParser {
     }
 
     pub fn preview(&self) -> Option<(f64, f64)> {
-        if self.skipping_overlong {
+        if self.overlong.is_some() || self.open_text.is_some() {
             return None;
         }
         preview_point(&self.line)
     }
+}
+
+fn is_command(raw: &str) -> bool {
+    matches!(parse_complete_line(raw), Some(Line::Command(_)))
 }
 
 fn first_chars(text: &str, count: usize) -> String {
@@ -1623,8 +1807,8 @@ mod tests {
     }
 
     #[test]
-    fn only_type_recovers_and_never_types_the_first_line_of_prose() {
-        for line in ["note \"a", "ask \"a", "done \"a", "click 1 2 \"a"] {
+    fn labels_stay_single_line_and_type_never_types_the_first_line_of_prose() {
+        for line in ["click 1 2 \"a", "move 1 2 \"a"] {
             assert!(matches!(
                 &LineParser::default().push(&format!("{line}\n"))[..],
                 [Line::Invalid { reason, .. }] if reason == "missing closing quote"
@@ -1640,6 +1824,235 @@ mod tests {
             expected.extend(LineParser::default().push(&rest));
             assert!(parser.push("type \"a\n").is_empty());
             assert_eq!(parser.push(&rest), expected, "{next}");
+        }
+    }
+
+    fn reply(text: &str) -> Vec<Line> {
+        let mut parser = LineParser::default();
+        let mut lines = parser.push(text);
+        lines.extend(parser.finish(false));
+        lines
+    }
+
+    fn answer(text: &str) -> Line {
+        Line::Command(Command::Done {
+            text: Some(text.into()),
+        })
+    }
+
+    #[test]
+    fn a_table_after_replacetab_survives_every_byte_split() {
+        let table = concat!(
+            "豆瓣电影 Top250 前 10 名：\n\n",
+            "| 排名 | 片名 | 上映年份 | 评分 |\n",
+            "| --- | --- | --- | --- |\n",
+            "| 1 | 肖申克的救赎 | 1994 | 9.7 |\n",
+            "…\n数据来自豆瓣电影 Top250 页面。",
+        );
+        let text = format!("replacetab\ndone \"{table}\"");
+        let expected = [Line::Command(Command::ReplaceTab), answer(table)];
+        assert_eq!(reply(&text), expected);
+        for split in 0..=text.len() {
+            let (first, second) = text.as_bytes().split_at(split);
+            let mut parser = LineParser::default();
+            // Engine events carry UTF-8. Keep any partial character for the next chunk.
+            let mut pending = Vec::new();
+            let mut lines = Vec::new();
+            for chunk in [first, second] {
+                pending.extend_from_slice(chunk);
+                let valid = pending
+                    .utf8_chunks()
+                    .next()
+                    .map_or("", |chunk| chunk.valid());
+                lines.extend(parser.push(valid));
+                pending.drain(..valid.len());
+            }
+            assert!(pending.is_empty());
+            assert_eq!(lines, [Line::Command(Command::ReplaceTab)], "split {split}");
+            lines.extend(parser.finish(false));
+            assert_eq!(lines, expected, "split {split}");
+        }
+    }
+
+    #[test]
+    fn done_keeps_markdown_and_inner_quotes_without_previewing_commands() {
+        let mut parser = LineParser::default();
+        assert!(parser
+            .push("1. DONE \"  标题  \r\n\r\n# 小节\r\n2. 他说\"好\"  \r\n")
+            .is_empty());
+        assert!(parser.push("- look\r\n```text\r\nclick 1 2 ").is_empty());
+        assert_eq!(parser.preview(), None);
+        assert!(parser
+            .push("\r\n```\r\n  end  \" \t\r\nreplacetab\n")
+            .is_empty());
+        assert_eq!(parser.finish(false), [
+            answer("  标题  \n\n# 小节\n2. 他说\"好\"  \n- look\n```text\nclick 1 2 \n```\n  end  "),
+            Line::Command(Command::ReplaceTab),
+        ]);
+        assert_eq!(
+            reply("done \"a\nb\"\nreplacetab"),
+            [answer("a\nb"), Line::Command(Command::ReplaceTab),]
+        );
+    }
+
+    #[test]
+    fn quotes_inside_the_first_line_do_not_end_the_text() {
+        assert_eq!(
+            reply("done \"关于\"五一\"的安排：\n\n| 日期 | 说明 |\n| 5月1日 | 放假 |\"\n"),
+            [answer(
+                "关于\"五一\"的安排：\n\n| 日期 | 说明 |\n| 5月1日 | 放假 |"
+            )]
+        );
+        assert_eq!(
+            reply("note \"见\"公告\"页\n第二行\"\nlook\n"),
+            [
+                Line::Command(Command::Note {
+                    text: "见\"公告\"页\n第二行".into()
+                }),
+                Line::Command(Command::Look),
+            ]
+        );
+        for line in ["done \"a\" b", "note \"a\" b"] {
+            assert!(matches!(
+                &reply(line)[..],
+                [Line::Invalid { reason, .. }] if reason == "unexpected trailing text"
+            ));
+        }
+        assert!(matches!(
+            &reply("note \"a\" b\nlook\n")[..],
+            [Line::Invalid { .. }, Line::Command(Command::Look)]
+        ));
+    }
+
+    #[test]
+    fn note_and_ask_close_before_the_next_command() {
+        for name in ["note", "ask"] {
+            let expected = command(&format!(r#"{name} "first\nsecond""#));
+            let mut parser = LineParser::default();
+            assert!(parser.push(&format!("{name} \"first\nsecond")).is_empty());
+            assert_eq!(parser.push("\"  \n"), [Line::Command(expected.clone())]);
+            assert_eq!(parser.push("look\n"), [Line::Command(Command::Look)]);
+            for next in ["key enter", "type \"next\""] {
+                assert_eq!(
+                    reply(&format!("{name} \"first\nsecond\n{next}\n")),
+                    [
+                        Line::Command(expected.clone()),
+                        Line::Command(command(next)),
+                    ]
+                );
+            }
+            assert_eq!(
+                reply(&format!("{name} \"first\nsecond\n")),
+                [Line::Command(expected)]
+            );
+        }
+    }
+
+    #[test]
+    fn escaped_quotes_do_not_close_text_and_command_lines_round_trip() {
+        for name in ["note", "ask", "done"] {
+            let mut parser = LineParser::default();
+            assert!(parser
+                .push(&format!("{name} \"first \\\"\nsecond\\\"  \n"))
+                .is_empty());
+            let mut lines = parser.push("last\\\\\" \n");
+            lines.extend(parser.finish(false));
+            let [Line::Command(parsed)] = &lines[..] else {
+                panic!("{lines:?}")
+            };
+            let expected = format!(r#"{name} "first \"\nsecond\"  \nlast\\""#);
+            assert_eq!(parsed.source(), expected);
+            assert_eq!(command(&parsed.source()), *parsed);
+            assert_eq!(parsed.describe(), expected);
+        }
+    }
+
+    #[test]
+    fn missing_done_quote_recovers_prose_but_replays_commands_line_by_line() {
+        assert_eq!(reply("done \"one"), [answer("one")]);
+        assert_eq!(
+            reply("done \"one\n\n# two\n| three |  \n"),
+            [answer("one\n\n# two\n| three |  ")]
+        );
+        assert_eq!(
+            reply("done \"one\n# two\nbad\ntype \"text\nkey enter"),
+            [
+                Line::Invalid {
+                    line: "done \"one".into(),
+                    reason: "missing closing quote".into()
+                },
+                Line::Invalid {
+                    line: "bad".into(),
+                    reason: "unknown command".into()
+                },
+                Line::Command(command("type \"text\"")),
+                Line::Command(command("key enter")),
+            ]
+        );
+    }
+
+    #[test]
+    fn truncated_text_is_discarded_and_does_not_leak_into_the_next_reply() {
+        for name in ["note", "ask", "done"] {
+            let mut parser = LineParser::default();
+            assert!(parser
+                .push(&format!("{name} \"one\n\ntwo\nthree"))
+                .is_empty());
+            assert!(parser.finish(true).is_empty());
+            assert_eq!(parser.push("look\n"), [Line::Command(Command::Look)]);
+        }
+    }
+
+    #[test]
+    fn multiline_limits_report_one_error_for_the_whole_text() {
+        let full = format!("{}\n", "界".repeat(1365)).repeat(16);
+        assert_eq!(full.len(), MAX_TEXT_BYTES);
+        assert_eq!(
+            reply(&format!("done \"{full}\"  \nreplacetab")),
+            [answer(&full), Line::Command(Command::ReplaceTab)]
+        );
+        for name in ["done", "ask", "note"] {
+            let long = "x".repeat(MAX_LINE_BYTES + 1);
+            for body in [
+                format!("{full}x\nmore\nmore\nlast"),
+                format!("\n{long}\nmore\nmore\nlast"),
+                format!("first\n{long}"),
+                long,
+            ] {
+                let lines = reply(&format!("{name} \"{body}\"  \r\nlook\n"));
+                let [Line::Invalid { line, reason }, Line::Command(Command::Look)] = &lines[..]
+                else {
+                    panic!("{name}: {lines:?}");
+                };
+                assert!(!line.contains('\n'));
+                assert!(line.chars().count() <= INVALID_LINE_CHARS);
+                assert!(reason.contains("too long"));
+            }
+        }
+        let text = format!("done \"{full}x\ninner\"\nkey enter\nmore\nlast\"\nlook");
+        assert!(matches!(
+            &reply(&text)[..],
+            [Line::Invalid { .. }, Line::Command(Command::Look)]
+        ));
+    }
+
+    #[test]
+    fn only_overlong_lines_inside_the_answer_invalidate_it() {
+        let long = "x".repeat(MAX_LINE_BYTES + 1);
+        let prefix = format!("done \"first\nsecond\"\n{long}");
+        assert_eq!(
+            reply(&format!("{prefix}\nlook")),
+            [
+                answer("first\nsecond"),
+                length_error(&long, "line too long"),
+                Line::Command(Command::Look),
+            ]
+        );
+        for tail in ["\"", "\nlast\"\n"] {
+            assert_eq!(
+                reply(&format!("{prefix}{tail}")),
+                [length_error("done \"first", "line too long")]
+            );
         }
     }
 

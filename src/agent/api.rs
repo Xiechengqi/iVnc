@@ -43,6 +43,9 @@ fn task_json(view: TaskView, detail: bool) -> Value {
         value["error"] = serde_json::json!(error);
     }
     if detail {
+        if !view.pages.is_empty() {
+            value["pages"] = view.pages.into();
+        }
         value["steps"] = serde_json::json!(view.steps);
         value["last_round"] = serde_json::json!(view.last_round);
         value["activity"] = serde_json::json!(view.activity);
