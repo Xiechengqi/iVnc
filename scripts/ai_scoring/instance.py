@@ -877,6 +877,11 @@ class TabBrowser:
         with DIRECT_HTTP.open(f'http://127.0.0.1:{self.port}/json/list', timeout=2) as response:
             return {p['id']: p for p in json.load(response) if p['type'] == 'page'}
 
+    def alive(self):
+        # Tab trials run in a different browser from the permanent CDP connection.
+        stat = process_stat(self.process['pid'])
+        return bool(stat and stat['state'] != 'Z' and stat['start'] == self.process['start'])
+
     def browser_cdp(self):
         with DIRECT_HTTP.open(f'http://127.0.0.1:{self.port}/json/version', timeout=2) as response:
             return CDP(json.load(response)['webSocketDebuggerUrl'])

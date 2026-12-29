@@ -32,6 +32,19 @@ impl ScrollDelta {
             .value(Axis::Horizontal, self.x / PIXELS_PER_AXIS_UNIT)
             .value(Axis::Vertical, self.y / PIXELS_PER_AXIS_UNIT)
     }
+
+    pub fn agent_axis_frame(self, time: u32) -> AxisFrame {
+        if self.x == 0.0 || self.y != 0.0 {
+            return self.axis_frame(time);
+        }
+        // Chromium can interpret a continuous horizontal scroll as a history
+        // swipe. One wheel notch is 120 pixels, so one pixel is one v120 unit.
+        let units = self.x.signum() * self.x.abs().round().max(1.0);
+        AxisFrame::new(time)
+            .source(AxisSource::Wheel)
+            .value(Axis::Horizontal, self.x / PIXELS_PER_AXIS_UNIT)
+            .v120(Axis::Horizontal, units as i32)
+    }
 }
 
 #[cfg(test)]
@@ -48,6 +61,25 @@ mod tests {
         assert_eq!(frame.axis.1, -10.0);
         assert_eq!(frame.v120, None);
         assert_eq!(frame.time, 42);
+    }
+
+    #[test]
+    fn only_agent_horizontal_scroll_is_a_wheel() {
+        for (x, units) in [(-120.0, -120), (120.0, 120), (25.0, 25), (-0.25, -1)] {
+            let delta = ScrollDelta::from_pixels(x, 0.0).unwrap();
+            let frame = delta.agent_axis_frame(42);
+            assert_eq!(frame.source, Some(AxisSource::Wheel));
+            assert_eq!(frame.axis, (x / 12.0, 0.0));
+            assert_eq!(frame.v120, Some((units, 0)));
+            assert_eq!(frame.time, 42);
+            assert_eq!(delta.axis_frame(42).source, Some(AxisSource::Continuous));
+            assert_eq!(delta.axis_frame(42).v120, None);
+        }
+        let delta = ScrollDelta::from_pixels(0.0, -100.25).unwrap();
+        let vertical = delta.agent_axis_frame(43);
+        assert_eq!(vertical.source, Some(AxisSource::Continuous));
+        assert_eq!(vertical.axis, (0.0, -100.25 / 12.0));
+        assert_eq!(vertical.v120, None);
     }
 
     #[test]

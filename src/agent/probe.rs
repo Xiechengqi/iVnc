@@ -766,7 +766,7 @@ impl Collected {
 
 async fn collect_turn(engine: &Engine, request: TurnRequest) -> Result<Collected, EngineError> {
     let started = Instant::now();
-    let mut turn = engine.start(request);
+    let mut turn = engine.start_probe(request);
     let mut parser = LineParser::default();
     let mut collected = Collected::new();
     let mut parser_finished = false;

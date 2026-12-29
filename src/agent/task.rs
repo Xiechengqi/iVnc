@@ -1,7 +1,7 @@
 use super::{
     command::{
-        point_to_desktop, to_agent_action, Command, CoordinateSpace, Drawing, Line, LineParser,
-        Modifiers, MouseButton, Shape,
+        point_to_desktop, to_agent_action, CloseKey, Command, CoordinateSpace, Drawing, Line,
+        LineParser, Modifiers, MouseButton, Shape,
     },
     context::{History, InvalidLine as ContextInvalidLine, RoundRecord, RoundResult, TaskContext},
     engine::{EngineError, EngineErrorKind, EngineEvent, TurnTiming, Usage},
@@ -20,6 +20,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use xkbcommon::xkb::keysyms::KEY_Return;
 
 // Until the lease is held, a person's Escape still goes to the application.
 const ACQUIRE_RETRY: Duration = Duration::from_millis(100);
@@ -29,9 +30,10 @@ const WINDOW_TIMEOUT: Duration = Duration::from_secs(15);
 const FIRST_DRAWING_TIMEOUT: Duration = Duration::from_secs(5);
 const WATCH_AFTER_INPUT: Duration = Duration::from_millis(120);
 const CLOSE_RETRY: Duration = Duration::from_secs(5);
+const TAB_CLOSE_RETRY: Duration = Duration::from_secs(10);
 const LARGE_CHANGE_SHARE: f32 = 0.3;
 const SETTLE_QUIET: Duration = Duration::from_millis(80);
-const TAB_SETTLE_QUIET: Duration = Duration::from_millis(250);
+const EXTENDED_SETTLE_QUIET: Duration = Duration::from_millis(250);
 const SETTLE_NO_CHANGE: Duration = Duration::from_millis(400);
 const SETTLE_MAX: Duration = Duration::from_millis(600);
 const STALE_SETTLE_MAX: Duration = Duration::from_millis(300);
@@ -248,10 +250,23 @@ pub(super) struct AppCleanup {
     pub inherited: BTreeMap<String, String>,
 }
 
+impl AppCleanup {
+    fn owns_windows(&self, id: &str) -> bool {
+        self.started.contains_key(id)
+            || (self.original.app_id() != id && self.inherited.contains_key(id))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct RemainingApp {
     pub label: String,
     pub close_by: String,
+}
+
+pub(super) struct ListedApp {
+    pub id: String,
+    pub label: String,
+    pub state: &'static str,
 }
 
 fn browser_suffix(title: &str) -> Option<&'static str> {
@@ -267,6 +282,73 @@ fn blank_tab(title: &str) -> bool {
     )
 }
 
+fn without_unread_count(title: &str) -> &str {
+    let Some((count, rest)) = title.strip_prefix('(').and_then(|s| s.split_once(") ")) else {
+        return title;
+    };
+    let digits = count.strip_suffix('+').unwrap_or(count);
+    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+        rest
+    } else {
+        title
+    }
+}
+
+// Return the name and the full descriptor without Firefox's variable zoom scale.
+fn image_file(title: &str) -> Option<(&str, &str)> {
+    let title = without_unread_count(title);
+    // Chrome leaves its own name out of the title in application windows.
+    let suffix = browser_suffix(title).unwrap_or_default();
+    let firefox = suffix == " — Mozilla Firefox";
+    let mut descriptor = title.strip_suffix(suffix)?;
+    let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if firefox {
+        if let Some((base, scale)) = descriptor
+            .strip_suffix("%)")
+            .and_then(|s| s.rsplit_once(" — Scaled ("))
+        {
+            if !number(scale) {
+                return None;
+            }
+            descriptor = base;
+        }
+    }
+    let (name, details) = descriptor.strip_suffix(')')?.rsplit_once(" (")?;
+    if name.trim().is_empty() {
+        return None;
+    }
+    let dimensions = if firefox {
+        let (kind, size) = details.split_once(" Image, ")?;
+        if kind.trim().is_empty() {
+            return None;
+        }
+        size.strip_suffix(" pixels")?
+    } else {
+        let (stem, extension) = name.rsplit_once('.')?;
+        if stem.is_empty()
+            || !matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "avif" | "ico"
+            )
+        {
+            return None;
+        }
+        details
+    };
+    let (width, height) = dimensions.split_once(['×', 'x'])?;
+    (number(width.trim()) && number(height.trim())).then_some((name, descriptor))
+}
+
+fn same_image(a: Option<&str>, b: Option<&str>) -> bool {
+    let Some((a, b)) = a.zip(b) else {
+        return false;
+    };
+    browser_suffix(a) == browser_suffix(b)
+        && image_file(a)
+            .zip(image_file(b))
+            .is_some_and(|((_, a), (_, b))| a == b)
+}
+
 struct TabStrip {
     suffix: &'static str,
     window: Option<uuid::Uuid>,
@@ -280,6 +362,7 @@ enum TabCleanup {
     NoExtra,
     FilledBlank,
     Compare(Arc<[u8]>),
+    ExtraBehind(Arc<[u8]>),
 }
 
 const TAB_STRIP_HEIGHT: f64 = 44.0;
@@ -356,17 +439,25 @@ impl TabStrip {
                 .is_some_and(|title| title.ends_with(self.suffix))
     }
 
-    fn extra_tabs(&self, picture: &Picture) -> Option<bool> {
-        let start = self.plus_x?;
-        if !self.matches(picture) || picture.height == 0 {
+    fn picture_plus_x(picture: &Picture) -> Option<f64> {
+        let suffix = browser_suffix(picture.scene.focused_window_title.as_deref()?)?;
+        if !matches!(suffix, " - Google Chrome" | " - Chromium") || picture.height == 0 {
             return None;
         }
         let image = decode_picture(picture)?;
-        if image.width() != self.width {
+        if image.width() != picture.image_width {
             return None;
         }
         let scale = image.height() as f64 / picture.height as f64;
-        Some(Self::plus_x(&image, scale)? > start + TAB_TOLERANCE)
+        Self::plus_x(&image, scale)
+    }
+
+    fn extra_tabs(&self, picture: &Picture, plus_x: impl FnOnce() -> Option<f64>) -> Option<bool> {
+        let start = self.plus_x?;
+        if !self.matches(picture) {
+            return None;
+        }
+        Some(plus_x()? > start + TAB_TOLERANCE)
     }
 
     fn filled_blank_tab(&self, picture: &Picture) -> bool {
@@ -382,17 +473,63 @@ impl TabStrip {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct WindowHistory(Option<String>, usize, #[serde(skip)] Option<uuid::Uuid>);
 
+impl From<&SceneState> for WindowHistory {
+    fn from(scene: &SceneState) -> Self {
+        Self(
+            scene.focused_window_title.clone(),
+            scene.window_count,
+            scene.focused_window_key,
+        )
+    }
+}
+
+impl WindowHistory {
+    fn protects_window(&self, focus: Option<uuid::Uuid>, count: usize) -> bool {
+        let Self(_, first_count, first_key) = self;
+        // Window keys do not survive a restart. Only an extra window can then be closed.
+        first_key
+            .zip(focus)
+            .map_or(count <= *first_count, |(a, b)| a == b)
+    }
+}
+
+enum CloseWatch {
+    AnyChangeSince(Instant),
+    // A hover on the x can repaint the strip before the tab actually closes.
+    Tab { plus_x: Option<f64> },
+}
+
 struct PendingClose {
     command: u64,
-    started: Instant,
+    watch: CloseWatch,
     returned: Option<Duration>,
     window: WindowHistory,
 }
 
 impl PendingClose {
-    fn waiting(&self, elapsed: Duration) -> bool {
+    fn expired(&self, elapsed: Duration) -> bool {
+        let retry = match self.watch {
+            CloseWatch::AnyChangeSince(_) => CLOSE_RETRY,
+            CloseWatch::Tab { .. } => TAB_CLOSE_RETRY,
+        };
         self.returned
-            .is_some_and(|at| elapsed.saturating_sub(at) < CLOSE_RETRY)
+            .is_some_and(|at| elapsed.saturating_sub(at) >= retry)
+    }
+
+    fn waiting(&self, elapsed: Duration) -> bool {
+        self.returned.is_some() && !self.expired(elapsed)
+    }
+
+    fn window_changed(&self, scene: &SceneState) -> bool {
+        let WindowHistory(title, count, key) = &self.window;
+        *key != scene.focused_window_key
+            || *count != scene.window_count
+            || match self.watch {
+                CloseWatch::Tab { .. } => {
+                    title.as_deref().map(without_unread_count) != page_title(scene)
+                }
+                CloseWatch::AnyChangeSince(_) => *title != scene.focused_window_title,
+            }
     }
 }
 
@@ -409,12 +546,55 @@ struct DoneCheck {
     input_since_check: bool,
     next_command_at_check: u64,
     answer: Option<String>,
+    progress: CleanupProgress,
     closed_window: bool,
     changed_app: bool,
     strips_rejected: bool,
     first_windows: BTreeMap<String, WindowHistory>,
     /// Applications whose windows no longer look as at first.
     changed_windows: BTreeSet<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct CleanupProgress {
+    rounds: usize,
+    stalled: usize,
+    blocked: usize,
+    #[serde(skip)]
+    previous: Option<(usize, Option<f64>)>,
+}
+
+impl CleanupProgress {
+    fn observe(&mut self, count: usize, plus: Option<f64>) {
+        if let Some((previous, x)) = self.previous.replace((count, plus)) {
+            if count < previous || x.zip(plus).is_some_and(|(a, b)| b + TAB_TOLERANCE < a) {
+                self.stalled = 0;
+            }
+        }
+    }
+
+    fn count(&mut self, round: &Round) {
+        self.rounds += 1;
+        if round
+            .records
+            .iter()
+            .any(|r| matches!(r.outcome, CommandOutcome::Painted(_)))
+        {
+            self.blocked += 1;
+        }
+        if round.records.iter().any(|r| {
+            r.outcome == CommandOutcome::Ok
+                && matches!(r.command, Command::ReplaceTab | Command::Close { .. })
+        }) {
+            self.stalled = 0;
+        } else if !round.waiting_for_tab_close() && !(round.pending_tab && round.wait_only()) {
+            self.stalled += 1;
+        }
+    }
+
+    fn exhausted(&self, awaiting_picture: bool) -> bool {
+        self.rounds >= 20 || self.blocked >= 3 || (!awaiting_picture && self.stalled >= 8)
+    }
 }
 
 impl Target {
@@ -436,32 +616,12 @@ impl DoneCheck {
             (title != &scene.focused_window_title || *count != scene.window_count)
                 && self.changed_windows.insert(id.to_owned())
         } else {
-            self.first_windows.insert(
-                id.to_owned(),
-                WindowHistory(
-                    scene.focused_window_title.clone(),
-                    scene.window_count,
-                    scene.focused_window_key,
-                ),
-            );
+            self.first_windows.insert(id.to_owned(), scene.into());
             true
         }
     }
 
     fn protects_page(&self, id: &str, title: Option<&str>, focus: Option<uuid::Uuid>) -> bool {
-        fn without_unread_count(title: &str) -> &str {
-            let Some((count, rest)) = title.strip_prefix('(').and_then(|s| s.split_once(") "))
-            else {
-                return title;
-            };
-            let digits = count.strip_suffix('+').unwrap_or(count);
-            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
-                rest
-            } else {
-                title
-            }
-        }
-
         // Window keys are session-local. After a restart only the title survives.
         matches!(self.first_windows.get(id), Some(WindowHistory(Some(first), _, key))
             if browser_suffix(first).is_some()
@@ -479,9 +639,18 @@ impl DoneCheck {
         !self.used || (self.input_since_check && self.rechecks < 2)
     }
 
+    fn needs_cleanup(&self, remaining: &[RemainingApp], next_command: u64) -> bool {
+        self.can_check_cleanup()
+            && (!remaining.is_empty() || (next_command > 1 && !self.changed_windows.is_empty()))
+    }
+
     fn cleaning_up(&self) -> bool {
         // Command numbers start at one. Even a bare `done` can start cleanup.
         self.next_command_at_check != 0
+    }
+
+    fn has_kept_answer(&self) -> bool {
+        self.cleaning_up() && self.answer.is_some()
     }
 
     fn can_retry_cleanup(&self, round: &Round) -> bool {
@@ -490,7 +659,7 @@ impl DoneCheck {
             && (!round.invalid.is_empty() || (self.cleanup_failed && round.input_started == 0))
     }
 
-    fn given(&mut self, answer: Option<String>, next_command: u64) {
+    fn given(&mut self, next_command: u64) {
         if self.used {
             self.rechecks += 1;
         }
@@ -500,9 +669,6 @@ impl DoneCheck {
         self.input_since_check = false;
         self.next_command_at_check = next_command;
         self.changed_app = false;
-        if answer.is_some() {
-            self.answer = answer;
-        }
     }
 
     fn can_finish_after_close(&self, next_command: u64) -> bool {
@@ -517,11 +683,17 @@ impl DoneCheck {
         self.closed_window || self.changed_app
     }
 
-    fn answer_notice(&self, with_strip: bool) -> Option<String> {
+    fn answer_notice(&self, tabs: Option<&TabCleanup>) -> Option<String> {
+        let answer: String = self.answer.as_ref()?.chars().take(600).collect();
+        if matches!(tabs, Some(TabCleanup::ExtraBehind(_))) {
+            return Some(format!(
+                "Your answer {answer:?} is kept for the user. It is final: do not check or compare anything again and do not open any page. The page shown was open before the task and stays. The tab strip still has extra tabs that you opened; the narrow extra picture shows the strip when the task began. Reply with one click on the x of an extra tab."
+            ));
+        }
+        let with_strip = matches!(tabs, Some(TabCleanup::Compare(_)));
         if !with_strip && !self.reminds_answer() {
             return None;
         }
-        let answer: String = self.answer.as_ref()?.chars().take(600).collect();
         if with_strip {
             return Some(format!(
                 "Your answer {answer:?} is kept for the user. The narrow extra picture shows the tab strip of this window when the task began; the other picture shows it now. If there are more tabs now than then, close an extra one: key ctrl+w if it is the tab shown, otherwise click the x on it. If there are as many tabs as then, everything you opened is closed: write done with this answer and do not open a page again to check it. Go on with the task only if this answer does not yet give what the user asked for."
@@ -537,8 +709,15 @@ impl DoneCheck {
 struct CleanupCheck {
     remaining: Vec<RemainingApp>,
     had_input: bool,
-    answer: Option<String>,
+    after_close: bool,
     given: bool,
+}
+
+fn mentions(request: &str, english: &[&str], chinese: &[&str]) -> bool {
+    request
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .any(|word| english.iter().any(|w| word.eq_ignore_ascii_case(w)))
+        || chinese.iter().any(|word| request.contains(word))
 }
 
 fn may_want_app_open(request: &str) -> bool {
@@ -557,10 +736,42 @@ fn may_want_app_open(request: &str) -> bool {
         "不要关",
         "不关",
     ];
-    request
-        .split(|c: char| !c.is_alphanumeric() && c != '_')
-        .any(|word| english.iter().any(|w| word.eq_ignore_ascii_case(w)))
-        || chinese.iter().any(|word| request.contains(word))
+    mentions(request, &english, &chinese)
+}
+
+fn mentions_closing(request: &str) -> bool {
+    let request = request.to_ascii_lowercase();
+    let word_char = |c: char| c.is_alphanumeric() || c == '_';
+    let english = [
+        "close", "closed", "closing", "quit", "quitting", "exit", "exiting",
+    ];
+    english.iter().any(|word| {
+        request.match_indices(word).any(|(i, _)| {
+            let before = &request[..i];
+            let previous = before
+                .trim_end()
+                .rsplit(|c| !word_char(c) && c != '\'' && c != '’')
+                .next()
+                .unwrap_or_default();
+            !before.ends_with(word_char)
+                && !request[i + word.len()..].starts_with(word_char)
+                && !previous.ends_with("n't")
+                && !previous.ends_with("n’t")
+                && !matches!(
+                    previous,
+                    "not" | "dont" | "never" | "without" | "no" | "avoid"
+                )
+        })
+    }) || ["关闭", "关掉", "关上", "退出"].iter().any(|word| {
+        request.match_indices(word).any(|(i, _)| {
+            let before = request[..i].trim_end();
+            ![
+                "不", "不要", "别", "勿", "不用", "无需", "禁止", "不得", "不能", "不可", "避免",
+            ]
+            .iter()
+            .any(|negation| before.ends_with(negation))
+        })
+    })
 }
 
 fn current_requests<'a>(request: &'a str, history: &'a History) -> impl Iterator<Item = &'a str> {
@@ -869,7 +1080,18 @@ struct RoundSeed {
     done_check: Option<CleanupCheck>,
     click_y: Option<f64>,
     zoom: Option<NormalizedRect>,
+    after_submit: bool,
     change_restart_used: bool,
+}
+
+fn navigation_reminder(notice: &str) -> bool {
+    matches!(
+        notice,
+        BACK_AND_FORTH_NOTICE
+            | BACK_AND_FORTH_NOTES_NOTICE
+            | SWITCHING_NOTICE
+            | SWITCHING_NOTES_NOTICE
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -903,7 +1125,8 @@ enum CommandOutcome {
     Ok,
     Listed(String),
     Rejected(String),
-    ProtectedTab(&'static str),
+    ProtectedClose(&'static str),
+    WaitingForTabClose,
     Painted(usize),
     WaitedForClicks(Duration),
     Stale,
@@ -917,7 +1140,10 @@ impl CommandOutcome {
     fn withheld(&self) -> bool {
         matches!(
             self,
-            Self::ProtectedTab(_) | Self::Painted(_) | Self::WaitedForClicks(_)
+            Self::ProtectedClose(_)
+                | Self::WaitingForTabClose
+                | Self::Painted(_)
+                | Self::WaitedForClicks(_)
         )
     }
 
@@ -936,7 +1162,8 @@ impl CommandOutcome {
             Self::Ok => "ok".into(),
             Self::Listed(list) => list.clone(),
             Self::Rejected(reason) => format!("rejected: {reason}"),
-            Self::ProtectedTab(reason) => format!("not done: {reason}"),
+            Self::ProtectedClose(reason) => format!("not done: {reason}"),
+            Self::WaitingForTabClose => "not pressed: the screen does not yet show that the last tab was closed. Reply wait 2000 then look.".into(),
             Self::Painted(_) => "not clicked: this spot did not react before and still looks the same, so scroll past the picture, open another page, or write done.".into(),
             Self::WaitedForClicks(_) => "not clicked: waited instead, an earlier click may still be working".into(),
             Self::Stale => "stale".into(),
@@ -957,7 +1184,9 @@ impl CommandOutcome {
         match self {
             Self::Ok | Self::Listed(_) => StepResult::Ok,
             Self::Rejected(reason) => StepResult::Rejected(reason.clone()),
-            Self::ProtectedTab(_) | Self::WaitedForClicks(_) => StepResult::Rejected(self.text()),
+            Self::ProtectedClose(_) | Self::WaitingForTabClose | Self::WaitedForClicks(_) => {
+                StepResult::Rejected(self.text())
+            }
             Self::Painted(_) => StepResult::Rejected("picture_button".into()),
             Self::Stale => StepResult::Stale,
             Self::Preempted { partial } => StepResult::Preempted { partial: *partial },
@@ -1005,6 +1234,11 @@ enum QueuedItem {
     },
 }
 
+enum CloseTail {
+    Waiting,
+    Done(Option<String>),
+}
+
 #[derive(Clone, Debug)]
 struct ActiveCommand {
     sequence: u64,
@@ -1042,6 +1276,11 @@ struct WaitState {
     quiet_since: Option<Instant>,
 }
 
+struct WaitRun {
+    since: Instant,
+    rounds: usize,
+}
+
 impl WaitState {
     fn ends_at(&self) -> Instant {
         self.quiet_since
@@ -1068,6 +1307,9 @@ struct Round {
     assistant_lines: Vec<String>,
     invalid: Vec<ContextInvalidLine>,
     valid_commands: usize,
+    only_wait: bool,
+    unchanged: bool,
+    pending_tab: bool,
     non_note_commands: usize,
     input_lines_seen: usize,
     input_started: usize,
@@ -1079,6 +1321,7 @@ struct Round {
     close_after_switch: Option<CloseApp>,
     watch: Option<WatchState>,
     wait: Option<WaitState>,
+    after_close: Option<CloseTail>,
     ignore_rest: bool,
     batch_notice: Option<String>,
     zoom_next: Option<NormalizedRect>,
@@ -1087,7 +1330,6 @@ struct Round {
     say_pending: bool,
     say_texts: Vec<String>,
     next_sequence: u64,
-    largest_share_since_picture: f32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1112,6 +1354,20 @@ impl Round {
             .filter(|r| r.outcome == CommandOutcome::Ok)
     }
 
+    fn submitted_after_typing(&self) -> bool {
+        let mut inputs = self.successful_inputs().rev().map(|r| &r.command);
+        let submit = match inputs.next() {
+            Some(Command::Click {
+                button: MouseButton::Left,
+                count: 1,
+                ..
+            }) => true,
+            Some(Command::Key { keysyms }) => keysyms.as_slice() == [KEY_Return],
+            _ => false,
+        };
+        submit && matches!(inputs.next(), Some(Command::Type { .. }))
+    }
+
     // Clicks in this batch are only counted once the round settles.
     fn unanswered_clicks(&self, reaction: Option<Instant>) -> impl Iterator<Item = &CommandRecord> {
         self.successful_inputs().filter(move |r| {
@@ -1124,6 +1380,18 @@ impl Round {
         self.input_records()
             .filter(|record| !matches!(record.outcome, CommandOutcome::Skipped))
             .count()
+    }
+
+    fn waiting_for_tab_close(&self) -> bool {
+        self.input_started == 0
+            && self
+                .records
+                .iter()
+                .any(|r| r.outcome == CommandOutcome::WaitingForTabClose)
+    }
+
+    fn wait_only(&self) -> bool {
+        self.only_wait && self.valid_commands > 0 && self.engine_failure.is_none()
     }
 
     fn idle_kind(&self) -> Option<IdleRound> {
@@ -1176,8 +1444,12 @@ struct CommandSignature {
 const NO_COMMAND_NOTICE: &str = "Your reply contained no command, so nothing happened and the user did not see it. To give the user an answer, write done \"answer\"; otherwise write a command.";
 const MAGNIFIER_NOTICE: &str = "The mouse pointer over your last click is a magnifying glass: that is a picture, and clicking only zooms it. The buttons and text in it are painted and cannot be used. Do not click in it again. Look for the real control outside the picture; if there is none, write done and tell the user that this is only a picture.";
 const PICTURE_FINISH_NOTICE: &str = "The control you were looking for exists only in the picture. Unless the current picture shows the real control, write done now and tell the user why you cannot use it.";
+const PICTURE_SCROLL_NOTICE: &str = "You already clicked a painted button on this page. It is part of a picture: the click did nothing, so there is no result to look for in another page or application. Do not click in the picture again and do not leave to check. Look for the real control outside the picture, and scroll if you have not seen the whole page yet. If there is none, write done now and tell the user that the button is only in a picture.";
+const PICTURE_RETURN_NOTICE: &str = "You came back to the picture whose painted button you already clicked. Nothing in it works. The click did nothing: no file, no message and no other result exists, here or in another page or application. Do not click in it and do not switch away again. Unless you can see the real control outside the picture, your reply must be done, telling the user that the button is only in a picture.";
+const PICTURE_WORK_RETURN_NOTICE: &str = r#"You came back to the picture whose painted button you already clicked. That click did nothing: no file, no message and no other result of it exists anywhere, and searching longer will not find one. If you came back to read a value the task needs, start your reply with note "that value". Otherwise, unless you can see the real control outside the picture, your reply must be done, telling the user that the button is only in a picture."#;
 const BACK_AND_FORTH_NOTICE: &str = "You are alternating between the same two actions. Earlier pictures are gone: if this picture shows a value the task needs, write it down with note now, before you leave.";
 const BACK_AND_FORTH_NOTES_NOTICE: &str = "You are going back and forth between the same two places, but the values under Remembered notes are already saved. Do not go back to look at them again. Use them here: do the next step of the task in this picture now, for example type a noted value into its field or open the next page you have not read. If this picture shows a needed value that is not in the notes, write it down with note first.";
+const REVISIT_NOTICE: &str = r#"You were on this page before and left it without a note, so what it showed is lost. Compare this picture with the notes: if it shows a value the task needs that is missing there, your reply must start with note "that value". Do not close or leave this page before that. If the notes already hold everything this page needs, do not write a note: enter the noted value here now."#;
 const SWITCHING_NOTICE: &str = "You switched again without doing anything else. If this picture shows a value the task needs, write it down with note in this reply, before any switch.";
 const SWITCHING_NOTES_NOTICE: &str = "You switched again without doing anything else. The notes above already hold what you wrote down. Do the next step of the task in this application now, using the notes. Do not go back for something that is already noted.";
 const NOTE_RETURN_REFUSAL: &str = "not switched: nothing was done since the last visit; the notes already hold the value; do the next step here.";
@@ -1192,10 +1464,12 @@ const INEFFECTIVE_WARNING: usize = 4;
 const INEFFECTIVE_LIMIT: usize = 12;
 const PICTURE_ROUND_WARNING: usize = 8;
 const PICTURE_ROUND_LIMIT: usize = 14;
+const PICTURE_RETURN_LIMIT: usize = 3;
 const PAINTED_CLICK_WAIT: Duration = Duration::from_millis(2500);
 const SPOT_RADIUS: u32 = 24;
 const MAX_SPOTS: usize = 8;
 const MAX_SPOT_PAGES: usize = 4;
+const MAX_VISITED_PAGES: usize = 16;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Repetition {
@@ -1222,9 +1496,202 @@ impl Repetition {
 }
 
 #[derive(Clone, Debug)]
-struct NoteApp {
+enum NoteApp {
+    Single { id: String, returned: bool },
+    Multiple,
+}
+
+struct Page {
     id: String,
-    returns: usize,
+    title: Option<String>,
+    focus: Option<uuid::Uuid>,
+}
+
+fn page_title(scene: &SceneState) -> Option<&str> {
+    scene
+        .focused_window_title
+        .as_deref()
+        .map(without_unread_count)
+}
+
+impl Page {
+    fn new(id: &str, scene: &SceneState) -> Self {
+        Self {
+            id: id.to_owned(),
+            title: page_title(scene).map(str::to_owned),
+            focus: scene.focused_window_key,
+        }
+    }
+
+    fn matches(&self, id: &str, scene: &SceneState) -> bool {
+        self.id == id
+            && self.focus == scene.focused_window_key
+            && (page_title(scene) == self.title.as_deref()
+                || same_image(self.title.as_deref(), page_title(scene)))
+    }
+}
+
+struct VisitedPage {
+    page: Page,
+    noted: bool,
+}
+
+struct PaintedPage {
+    page: Page,
+    image_name: Option<String>,
+    idle_returns: usize,
+    visit: PictureVisit,
+    // Either a magnifier or a scroll on this page rules out suggesting a scroll.
+    suggest_scroll: bool,
+}
+
+// Follow the pictured page the model replied to, even if the live window has changed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PictureVisit {
+    Here,
+    Away,
+    WorkedElsewhere,
+}
+
+enum VisitReminder {
+    Revisit,
+    Picture(String),
+    Pause,
+}
+
+impl PaintedPage {
+    fn away_notice(&self) -> String {
+        let title =
+            super::context::sanitize_title(self.page.title.as_deref().unwrap_or_default(), 80)
+                .replace('"', "\\\"");
+        let place = match title.trim() {
+            "" => String::new(),
+            name => format!(" \"{name}\""),
+        };
+        format!("You left the picture{place}. The button you clicked there is only painted: the click did nothing, so no file, no message and no other result of it exists, here or anywhere else. Do not look for one and do not go back to that picture. Go on only if this picture is the next step of the task, for example a form for a noted value, or shows the real control or a way to it. Otherwise write done now and tell the user that the button is only in a picture.")
+    }
+
+    fn replied(&mut self, id: &str, scene: &SceneState) {
+        if self.page.matches(id, scene) {
+            match self.visit {
+                PictureVisit::Here => return,
+                PictureVisit::Away => self.idle_returns += 1,
+                PictureVisit::WorkedElsewhere => self.idle_returns = 0,
+            }
+            self.visit = PictureVisit::Here;
+        } else if self.visit == PictureVisit::Here {
+            self.visit = PictureVisit::Away;
+        }
+    }
+}
+
+#[derive(Default)]
+struct PageVisits {
+    recent: VecDeque<VisitedPage>,
+    painted: Option<PaintedPage>,
+    // First frame of the visit still awaiting a reply. Older pictures can be in flight.
+    first_frame: Option<u64>,
+}
+
+impl PageVisits {
+    fn pending_for(&self, picture: &Picture) -> bool {
+        self.first_frame.is_some_and(|frame| picture.frame >= frame)
+    }
+
+    fn confirm_picture(&mut self, id: &str, scene: &SceneState, magnifier: bool) -> bool {
+        if let Some(painted) = &mut self.painted {
+            if painted.page.matches(id, scene) {
+                painted.suggest_scroll &= !magnifier;
+                return false;
+            }
+        }
+        self.painted = Some(PaintedPage {
+            page: Page::new(id, scene),
+            image_name: scene
+                .focused_window_title
+                .as_deref()
+                .and_then(image_file)
+                .map(|(name, _)| super::context::sanitize_title(name, 80).replace('"', "\\\"")),
+            idle_returns: 0,
+            visit: PictureVisit::Here,
+            suggest_scroll: !magnifier,
+        });
+        true
+    }
+
+    fn reminder(&self, id: &str, picture: &Picture) -> Option<VisitReminder> {
+        if !self.pending_for(picture) {
+            return None;
+        }
+        if let Some(painted) = &self.painted {
+            match (painted.visit, painted.page.matches(id, &picture.scene)) {
+                (PictureVisit::Here, false) => {
+                    return Some(VisitReminder::Picture(painted.away_notice()));
+                }
+                (PictureVisit::WorkedElsewhere, true) => {
+                    return Some(VisitReminder::Picture(PICTURE_WORK_RETURN_NOTICE.into()));
+                }
+                (PictureVisit::Away, true) => {
+                    // Count on reply, but stop before sending a third idle return.
+                    if painted.idle_returns + 1 >= PICTURE_RETURN_LIMIT {
+                        return Some(VisitReminder::Pause);
+                    }
+                    let notice = if painted.suggest_scroll {
+                        PICTURE_SCROLL_NOTICE
+                    } else {
+                        PICTURE_RETURN_NOTICE
+                    };
+                    return Some(VisitReminder::Picture(notice.into()));
+                }
+                _ => {}
+            }
+        }
+        self.recent
+            .iter()
+            .any(|visit| !visit.noted && visit.page.matches(id, &picture.scene))
+            .then_some(VisitReminder::Revisit)
+    }
+
+    // A reply and its notes belong to the picture sent, even if the live window has changed.
+    fn replied(&mut self, id: &str, picture: &Picture) {
+        let scene = &picture.scene;
+        if self.pending_for(picture) {
+            self.first_frame = None;
+            if let Some(painted) = &mut self.painted {
+                painted.replied(id, scene);
+            }
+        }
+        let Some(title) = page_title(scene) else {
+            return;
+        };
+        if title.trim().is_empty() || blank_tab(title) {
+            return;
+        }
+        let previous = self
+            .recent
+            .iter()
+            .position(|visit| visit.page.matches(id, scene));
+        let page = if let Some(index) = previous {
+            self.recent.remove(index).unwrap()
+        } else {
+            if self.recent.len() == MAX_VISITED_PAGES {
+                self.recent.pop_front();
+            }
+            VisitedPage {
+                page: Page::new(id, scene),
+                noted: false,
+            }
+        };
+        self.recent.push_back(page);
+    }
+
+    fn noted(&mut self, id: &str, picture: Option<&Picture>) {
+        if let (Some(visit), Some(picture)) = (self.recent.back_mut(), picture) {
+            if visit.page.matches(id, &picture.scene) {
+                visit.noted = true;
+            }
+        }
+    }
 }
 
 fn digit_words(text: &str) -> impl Iterator<Item = &str> {
@@ -1381,13 +1848,20 @@ struct PageSpots {
     spots: VecDeque<DeadSpot>,
 }
 
+#[derive(Clone, Copy)]
+enum PictureInput {
+    Click { can_zoom: bool, away: bool },
+    TypeElsewhere,
+    Other,
+}
+
 #[derive(Default)]
 struct PictureWatch {
     // Only a firm or magnifier notice starts counting, across applications.
     rounds: Option<usize>,
     warning_due: bool,
-    // Start of the last input that can make progress, and whether it can zoom.
-    input: Option<(Instant, bool)>,
+    // A reaction can arrive after the input has changed pages.
+    input: Option<(Instant, PictureInput)>,
 }
 
 #[derive(Default)]
@@ -1406,6 +1880,7 @@ struct ClickWait {
     // Where the last input clicked, and when the window or its title last changed.
     clicked: Option<(u32, u32)>,
     turned_at: Option<Instant>,
+    visits: PageVisits,
     picture_watch: PictureWatch,
     // Start of the last input, and whether its reaction keeps confirmed spots.
     watch_reaction_from: Option<(Instant, bool)>,
@@ -1413,13 +1888,34 @@ struct ClickWait {
 
 impl ClickWait {
     fn watch_input(&mut self, command: &Command, started_at: Instant) {
-        // Moving and scrolling can change the view without enabling a button.
-        let keep = matches!(command, Command::Scroll { .. } | Command::Move { .. });
-        self.picture_watch.input = (!keep).then(|| (started_at, plain_left_click(command)));
-        self.watch_reaction_from = Some((started_at, keep));
+        let away = self
+            .visits
+            .painted
+            .as_ref()
+            .is_some_and(|page| page.visit != PictureVisit::Here);
+        let input = match command {
+            Command::Click { .. } => Some(PictureInput::Click {
+                can_zoom: plain_left_click(command),
+                away,
+            }),
+            Command::Type { .. } if away => Some(PictureInput::TypeElsewhere),
+            // Moving and scrolling can change the view without enabling a button.
+            Command::Move { .. } => None,
+            Command::Scroll { .. } => {
+                if let Some(page) = self.visits.painted.as_mut().filter(|_| !away) {
+                    page.suggest_scroll = false;
+                }
+                None
+            }
+            _ => Some(PictureInput::Other),
+        };
+        self.picture_watch.input = input.map(|input| (started_at, input));
+        self.watch_reaction_from = Some((started_at, input.is_none()));
     }
 
     fn leave_app(&mut self, id: &str, title: Option<String>, focus: Option<uuid::Uuid>) {
+        // Frame numbers belong to the application we just left.
+        self.visits.first_frame = Some(0);
         self.watch_reaction_from = None;
         self.picture_watch.input = None;
         self.clicked = None;
@@ -1462,9 +1958,15 @@ impl ClickWait {
         title: Option<String>,
         focus: Option<uuid::Uuid>,
         scene: &SceneState,
+        frame: u64,
         now: Instant,
     ) {
         self.turned_at = Some(now);
+        if focus != scene.focused_window_key
+            || title.as_deref().map(without_unread_count) != page_title(scene)
+        {
+            self.visits.first_frame = Some(frame);
+        }
         self.firm_sent = false;
         self.scroll_stalled = false;
         let marks = || self.places.iter().chain(&self.spots);
@@ -1634,6 +2136,7 @@ pub struct TaskMachine {
     apps_enabled: bool,
     pub(super) cleanup: AppCleanup,
     pub(super) initial_apps: Option<String>,
+    pub(super) listed_apps: Vec<ListedApp>,
     last_running_apps: Option<Vec<String>>,
     target_notice: Option<String>,
     missing: bool,
@@ -1641,6 +2144,7 @@ pub struct TaskMachine {
     switches: usize,
     note_app: Option<NoteApp>,
     idle_rounds: Option<(IdleRound, usize)>,
+    wait_run: Option<WaitRun>,
     has_marks: bool,
     settings: TaskSettings,
     context: TaskContext,
@@ -1735,6 +2239,7 @@ impl TaskMachine {
             target,
             apps_enabled,
             initial_apps: None,
+            listed_apps: Vec::new(),
             last_running_apps: None,
             target_notice: None,
             missing: false,
@@ -1742,6 +2247,7 @@ impl TaskMachine {
             switches: 0,
             note_app: None,
             idle_rounds: None,
+            wait_run: None,
             has_marks: false,
             settings,
             context,
@@ -1932,6 +2438,8 @@ impl TaskMachine {
             self.revision += 1;
         }
         if self.state != previous.0 && terminal(self.state) {
+            self.click_wait.visits.painted = None;
+            self.pending_closes.clear();
             let elapsed = self.started_at.map_or(0, |start| {
                 now.saturating_duration_since(start).as_millis() as u64
             });
@@ -2089,6 +2597,9 @@ impl TaskMachine {
             }
             Input::AppStarted { id, generation } => {
                 self.forget_app(&id);
+                if let Some(app) = self.listed_apps.iter_mut().find(|app| app.id == id) {
+                    app.state = "running";
+                }
                 self.cleanup.started.insert(id, generation);
                 self.save = true;
             }
@@ -2109,25 +2620,21 @@ impl TaskMachine {
             Input::Closed { epoch, result } => {
                 if matches!(self.pending_app(epoch, now), Some(Command::Close { .. })) {
                     let outcome = result.map(|id| {
-                        self.cleanup.started.remove(&id);
-                        self.cleanup.inherited.remove(&id);
-                        self.forget_app(&id);
+                        self.forget_stopped_app(&id);
                         CommandOutcome::Ok
                     });
                     self.app_result(outcome, None, now, effects);
                 }
             }
             Input::AppsChecked {
-                turn,
-                text,
-                remaining,
+                turn, remaining, ..
             } => {
                 if self
                     .round
                     .as_ref()
                     .is_some_and(|r| r.turn == turn && r.checking_apps)
                 {
-                    self.check_done(text, remaining, now, effects);
+                    self.check_done(remaining, now, effects);
                 }
             }
             Input::NoteReturnChecked {
@@ -2211,6 +2718,8 @@ impl TaskMachine {
         self.save = true;
         self.done_check.answer = None;
         self.done_check.next_command_at_check = 0;
+        self.done_check.progress = CleanupProgress::default();
+        self.wait_run = None;
         self.engine_failures.clear();
         self.switches = 0;
         self.note_app = None;
@@ -2218,6 +2727,7 @@ impl TaskMachine {
         self.click_wait.forget_spots();
         self.click_wait.parked.clear();
         self.click_wait.turned_at = Some(now);
+        self.click_wait.visits = PageVisits::default();
         self.click_wait.picture_watch = PictureWatch::default();
         if self.state == TaskState::Paused {
             self.context.add_user_text(&text);
@@ -2289,6 +2799,10 @@ impl TaskMachine {
         if terminal(self.state) || self.state == TaskState::Paused {
             return;
         }
+        if reason == PauseReason::Stuck && self.done_check.answer.is_some() {
+            self.finish_done(now, effects);
+            return;
+        }
         self.cancel_current_turn(effects);
         self.abandon_work(now, effects);
         self.release_lease(effects);
@@ -2321,7 +2835,9 @@ impl TaskMachine {
         self.engine_failures.clear();
         self.note_app = None;
         self.idle_rounds = None;
+        self.click_wait.visits.painted = None;
         self.click_wait.picture_watch = PictureWatch::default();
+        self.wait_run = None;
         self.missing = false;
         self.state = TaskState::Running;
         self.reason = None;
@@ -2357,13 +2873,14 @@ impl TaskMachine {
         self.touch();
     }
 
-    fn finish_done(&mut self, summary: Option<String>, now: Instant, effects: &mut Vec<Effect>) {
+    fn finish_done(&mut self, now: Instant, effects: &mut Vec<Effect>) {
         self.abandon_work(now, effects);
         self.release_lease(effects);
         self.state = TaskState::Done;
         self.summary = Some(
-            summary
-                .or_else(|| self.done_check.answer.take())
+            self.done_check
+                .answer
+                .take()
                 .unwrap_or_else(|| "Task completed".into()),
         );
         self.reason = None;
@@ -2383,6 +2900,7 @@ impl TaskMachine {
             done_check: None,
             click_y: None,
             zoom: None,
+            after_submit: false,
             change_restart_used: false,
         }
     }
@@ -2408,6 +2926,7 @@ impl TaskMachine {
             done_check: round.seed.done_check.clone(),
             click_y: round.seed.click_y,
             zoom: round.zoom_next.or(round.seed.zoom),
+            after_submit: round.seed.after_submit,
             change_restart_used: round.change_restart_used,
         }
     }
@@ -2642,19 +3161,47 @@ impl TaskMachine {
         self.start_round(preflight.seed, Some(success), running_apps, now, effects);
     }
 
-    fn tab_cleanup(&self, seed: &RoundSeed, picture: &Picture) -> Option<TabCleanup> {
-        let strip = self.tab_strips.get(self.target.app_id())?;
-        if self.done_check.cleaning_up() && strip.extra_tabs(picture) == Some(false) {
+    fn observe_tabs(&mut self, seed: &RoundSeed, picture: &Picture) -> Option<TabCleanup> {
+        let id = self.target.app_id();
+        // Compare this picture with both the last close and the start of the task.
+        let plus_x = std::cell::LazyCell::new(|| TabStrip::picture_plus_x(picture));
+        if self.pending_closes.get(id).is_some_and(|close| {
+            matches!(close.watch, CloseWatch::Tab { plus_x: Some(start) }
+                if plus_x.is_some_and(|x| x + TAB_TOLERANCE < start))
+        }) {
+            self.pending_closes.remove(id);
+        }
+        let strip = self.tab_strips.get(id);
+        if self.done_check.has_kept_answer() {
+            let measured = strip.filter(|s| s.matches(picture)).and_then(|_| *plus_x);
+            self.done_check
+                .progress
+                .observe(picture.scene.window_count, measured);
+        }
+        let strip = strip?;
+        let extra = self
+            .done_check
+            .cleaning_up()
+            .then(|| strip.extra_tabs(picture, || *plus_x))
+            .flatten();
+        if extra == Some(false) {
             return Some(if strip.filled_blank_tab(picture) {
                 TabCleanup::FilledBlank
             } else {
                 TabCleanup::NoExtra
             });
         }
+        let behind = seed.done_check.is_none()
+            && extra == Some(true)
+            && self.done_check.protects_page(
+                id,
+                picture.scene.focused_window_title.as_deref(),
+                picture.scene.focused_window_key,
+            );
         if seed.done_check.is_none() {
             self.done_check.answer.as_ref()?;
             // A click can close a background tab without a keyboard shortcut.
-            if !self.done_check.reminds_answer() && seed.click_y.is_none() {
+            if !behind && !self.done_check.reminds_answer() && seed.click_y.is_none() {
                 return None;
             }
         }
@@ -2664,7 +3211,12 @@ impl TaskMachine {
         {
             return None;
         }
-        Some(TabCleanup::Compare(Arc::clone(&strip.jpeg)))
+        let jpeg = Arc::clone(&strip.jpeg);
+        Some(if behind {
+            TabCleanup::ExtraBehind(jpeg)
+        } else {
+            TabCleanup::Compare(jpeg)
+        })
     }
 
     fn start_round(
@@ -2697,15 +3249,39 @@ impl TaskMachine {
             self.save |= self.done_check.observe(id, &success.picture);
             // A retry needs fresh instructions for its picture, but counts as the same check.
             if let Some(check) = seed.done_check.as_mut().filter(|check| !check.given) {
-                self.done_check
-                    .given(check.answer.take(), self.next_command);
+                // A final done after a shortcut belongs to this new picture.
+                if check.after_close {
+                    self.check_tab_count(Some(&success.picture));
+                    if !self
+                        .done_check
+                        .needs_cleanup(&check.remaining, self.next_command)
+                    {
+                        self.finish_done(now, effects);
+                        return;
+                    }
+                }
+                self.done_check.given(self.next_command);
                 check.given = true;
                 self.save = true;
             }
-            seed.notices.extend(self.target_notice.take());
+            if let Some(target) = self.target_notice.take() {
+                seed.notices.push(target);
+                if self.switches > 1 {
+                    let reminder = if self.context.history.notes().is_empty() {
+                        SWITCHING_NOTICE
+                    } else {
+                        SWITCHING_NOTES_NOTICE
+                    };
+                    seed.notices.push(reminder.into());
+                }
+            }
         }
         let picture = fetch.as_ref().map(|success| &success.picture);
-        let tabs = picture.and_then(|picture| self.tab_cleanup(&seed, picture));
+        let tabs = picture.and_then(|picture| self.observe_tabs(&seed, picture));
+        if self.done_check.progress.exhausted(false) {
+            self.finish_done(now, effects);
+            return;
+        }
         let tab_protection = match tabs {
             Some(TabCleanup::NoExtra) => Some(NO_EXTRA_TABS),
             Some(TabCleanup::FilledBlank) => {
@@ -2728,13 +3304,20 @@ impl TaskMachine {
                 }
             };
             if only_tabs && self.done_check.changed_windows.is_empty() {
-                self.finish_done(None, now, effects);
+                self.finish_done(now, effects);
                 return;
             }
         }
-        let turn = self.next_turn;
-        self.next_turn += 1;
         let mut notices = seed.notices.clone();
+        let unchanged = picture.is_some() && self.latest_changed_since_fetch.is_none();
+        if !unchanged {
+            self.wait_run = None;
+        } else if let Some(run) = &self.wait_run {
+            let seconds = now.saturating_duration_since(run.since).as_secs();
+            if run.rounds >= 4 && seconds >= 10 {
+                notices.push(format!("The picture has not changed for {seconds} s. Waiting longer will not help unless something on the screen says it is still working. Take the next step, or write done and say what is missing."));
+            }
+        }
         if let Some(picture) = picture {
             self.check_picture_reaction();
             self.check_delayed_reaction();
@@ -2747,7 +3330,43 @@ impl TaskMachine {
                 self.click_wait
                     .confirm_returned(picture, self.running_elapsed(now), returned);
             }
-            self.picture_notice(now, &mut notices);
+            let reminder = if self.done_check.cleaning_up() {
+                None
+            } else {
+                self.click_wait
+                    .visits
+                    .reminder(self.target.app_id(), picture)
+            };
+            // A title change after look can leave the previous page's clicks unanswered.
+            // Don't use them to identify the new page as another picture.
+            let visiting_picture = matches!(
+                reminder,
+                Some(VisitReminder::Picture(_) | VisitReminder::Pause)
+            );
+            if self.click_wait.pending.is_none() && visiting_picture {
+                self.end_click_run();
+            }
+            if let Some(notice) = self.picture_notice(now, picture, visiting_picture) {
+                notices.push(notice);
+            } else {
+                match reminder {
+                    Some(VisitReminder::Pause) => {
+                        self.pause_picture(now, effects);
+                        return;
+                    }
+                    Some(VisitReminder::Picture(notice)) => {
+                        notices.retain(|notice| !navigation_reminder(notice));
+                        notices.push(notice);
+                    }
+                    Some(VisitReminder::Revisit)
+                        if !self.click_wait.picture_watch.warning_due
+                            && !notices.iter().any(|notice| navigation_reminder(notice)) =>
+                    {
+                        notices.push(REVISIT_NOTICE.into());
+                    }
+                    _ => {}
+                }
+            }
         }
         if std::mem::take(&mut self.click_wait.picture_watch.warning_due) {
             notices.push(PICTURE_FINISH_NOTICE.into());
@@ -2761,10 +3380,7 @@ impl TaskMachine {
                 tabs.as_ref(),
             ));
         } else {
-            notices.extend(
-                self.done_check
-                    .answer_notice(matches!(tabs, Some(TabCleanup::Compare(_)))),
-            );
+            notices.extend(self.done_check.answer_notice(tabs.as_ref()));
             if matches!(tabs, Some(TabCleanup::FilledBlank)) {
                 notices.push(FILLED_BLANK.into());
             } else if let Some(reason) = tab_protection {
@@ -2782,7 +3398,7 @@ impl TaskMachine {
         let prompt = super::context::RoundPrompt {
             picture,
             tab_strip: match tabs {
-                Some(TabCleanup::Compare(jpeg)) => Some(jpeg),
+                Some(TabCleanup::Compare(jpeg) | TabCleanup::ExtraBehind(jpeg)) => Some(jpeg),
                 _ => None,
             },
             zoom: fetch.as_ref().and_then(|success| success.zoom.as_ref()),
@@ -2795,6 +3411,8 @@ impl TaskMachine {
         let request = self.context.build_request(prompt);
         let sent_tab_strip = request.has_tab_strip;
         self.latest_changed_since_fetch = None;
+        let turn = self.next_turn;
+        self.next_turn += 1;
         effects.push(Effect::StartTurn {
             epoch: self.run_epoch,
             turn,
@@ -2819,6 +3437,16 @@ impl TaskMachine {
             assistant_lines: Vec::new(),
             invalid: Vec::new(),
             valid_commands: 0,
+            only_wait: true,
+            unchanged,
+            // The close may complete or time out while a requested wait is in progress.
+            pending_tab: self
+                .pending_closes
+                .get(self.target.app_id())
+                .is_some_and(|close| {
+                    matches!(close.watch, CloseWatch::Tab { .. })
+                        && close.waiting(self.running_elapsed(now))
+                }),
             non_note_commands: 0,
             input_lines_seen: 0,
             input_started: 0,
@@ -2830,6 +3458,7 @@ impl TaskMachine {
             close_after_switch: None,
             watch: None,
             wait: None,
+            after_close: None,
             ignore_rest: false,
             batch_notice: None,
             zoom_next: None,
@@ -2838,7 +3467,6 @@ impl TaskMachine {
             say_pending: false,
             say_texts: Vec::new(),
             next_sequence: 1,
-            largest_share_since_picture: 0.0,
         });
         self.phase = Phase::Round;
         self.touch();
@@ -3000,11 +3628,9 @@ impl TaskMachine {
         let sequence = active.sequence;
         let needs_watch = matches!(
             command,
-            Command::Click { .. }
-                | Command::Drag { .. }
-                | Command::Key { .. }
-                | Command::ReplaceTab
-        ) && outcome == CommandOutcome::Ok;
+            Command::Click { .. } | Command::Drag { .. } | Command::Key { .. }
+        ) && outcome == CommandOutcome::Ok
+            && !command.closes_window();
         let mut post: Option<(PauseReason, String)> = None;
         if let Some(round) = self.round.as_mut() {
             round.records.push(CommandRecord {
@@ -3081,14 +3707,21 @@ impl TaskMachine {
                     post = Some((PauseReason::Takeover, "the person took control".into()));
                 }
                 CommandOutcome::Skipped
-                | CommandOutcome::ProtectedTab(_)
+                | CommandOutcome::ProtectedClose(_)
+                | CommandOutcome::WaitingForTabClose
                 | CommandOutcome::Painted(_)
                 | CommandOutcome::WaitedForClicks(_)
                 | CommandOutcome::Interrupted
                 | CommandOutcome::Listed(_) => {}
             }
         }
-        self.note_command_step(&command, &outcome, now, effects);
+        if command.closes_window() && outcome == CommandOutcome::Ok {
+            // No further input can run. Apply the step limit in close_round_ready
+            // after the rest of the reply has had a chance to supply its answer.
+            self.record_command_step(&command, &outcome, now);
+        } else {
+            self.note_command_step(&command, &outcome, now, effects);
+        }
         if let Some((reason, detail)) = post {
             if self.state == TaskState::Running {
                 self.pause(reason, detail, now, effects);
@@ -3144,21 +3777,26 @@ impl TaskMachine {
         match event {
             EngineEvent::Retrying { .. } => {}
             EngineEvent::Text(text) => {
-                if self.timing.first_text.is_none() && text.chars().any(|c| !c.is_whitespace()) {
-                    self.timing.first_text = Some(now);
-                }
                 let Some(mut round) = self.round.take() else {
                     return;
                 };
-                if text.chars().any(|c| !c.is_whitespace()) {
+                if !round.text_started && text.chars().any(|c| !c.is_whitespace()) {
                     round.text_started = true;
+                    self.timing.first_text.get_or_insert(now);
+                    if let Some(picture) = &round.picture {
+                        self.click_wait
+                            .visits
+                            .replied(self.target.app_id(), picture);
+                    }
                 }
                 let lines = round.parser.push(&text);
                 for line in lines {
                     self.process_model_line(&mut round, line, now, effects);
                 }
-                let preview_idle =
-                    !round.ignore_rest && round.active.is_none() && round.items.is_empty();
+                let preview_idle = !round.ignore_rest
+                    && round.after_close.is_none()
+                    && round.active.is_none()
+                    && round.items.is_empty();
                 if preview_idle {
                     if let Some((x, y)) = round
                         .parser
@@ -3181,6 +3819,13 @@ impl TaskMachine {
                 if !round.turn_cancelled {
                     if let Some(line) = round.parser.finish(truncated) {
                         self.process_model_line(&mut round, line, now, effects);
+                    }
+                    if !round.ignore_rest {
+                        if let Some(CloseTail::Done(text)) = &mut round.after_close {
+                            round
+                                .items
+                                .push_back(QueuedItem::Done { text: text.take() });
+                        }
                     }
                 }
                 // Only the terminal event distinguishes a length limit from a failed stream.
@@ -3215,6 +3860,21 @@ impl TaskMachine {
         effects: &mut Vec<Effect>,
     ) {
         if round.ignore_rest {
+            return;
+        }
+        if let Some(tail) = &mut round.after_close {
+            // Dispatch the shortcut immediately, but only accept a final done
+            // once the stream ends. Even look cannot hide intervening input.
+            match (&*tail, line) {
+                (CloseTail::Waiting, Line::Command(Command::Wait { .. } | Command::Look)) => {}
+                (CloseTail::Waiting, Line::Command(Command::Done { text })) => {
+                    *tail = CloseTail::Done(text);
+                }
+                _ => {
+                    round.text_done = true;
+                    round.ignore_rest = true;
+                }
+            }
             return;
         }
         let line = match line {
@@ -3252,6 +3912,10 @@ impl TaskMachine {
             self.switches = 0;
         }
         round.valid_commands += 1;
+        if !matches!(line, Command::Wait { .. } | Command::Look) {
+            round.only_wait = false;
+            self.wait_run = None;
+        }
         if !matches!(line, Command::Note { .. }) {
             round.non_note_commands += 1;
         }
@@ -3262,7 +3926,7 @@ impl TaskMachine {
         round.next_sequence += 1;
         match line {
             Command::Note { text } => {
-                self.remember_note(&text);
+                self.remember_note(&text, round.picture.as_ref());
                 self.context.add_note(&text);
                 round.assistant_lines.push(Command::Note { text }.source());
             }
@@ -3334,8 +3998,7 @@ impl TaskMachine {
                     cancel_turn_effect(round, effects);
                 } else {
                     if command.closes_window() {
-                        round.text_done = true;
-                        round.ignore_rest = true;
+                        round.after_close = Some(CloseTail::Waiting);
                     }
                     round
                         .items
@@ -3366,8 +4029,12 @@ impl TaskMachine {
     }
 
     fn same_window(&self, scene: &SceneState) -> bool {
-        self.latest_title == scene.focused_window_title
-            && self.latest_focus == scene.focused_window_key
+        self.latest_focus == scene.focused_window_key
+            && (self.latest_title == scene.focused_window_title
+                || same_image(
+                    self.latest_title.as_deref(),
+                    scene.focused_window_title.as_deref(),
+                ))
     }
 
     fn observe_scene(&mut self, frame: u64, scene: &SceneState, now: Instant) {
@@ -3375,24 +4042,33 @@ impl TaskMachine {
             return;
         }
         let same_window = self.same_window(scene);
+        if self.latest_frame != 0 && (!same_window || self.latest_windows != scene.window_count) {
+            self.reset_wait_run();
+        }
         let id = self.target.app_id();
-        if let Some(close) = self.pending_closes.get(id) {
-            let WindowHistory(title, count, key) = &close.window;
-            if *title != scene.focused_window_title
-                || *key != scene.focused_window_key
-                || *count != scene.window_count
-            {
-                self.pending_closes.remove(id);
-            }
+        if self.pending_closes.get(id).is_some_and(|close| {
+            close.window_changed(scene) || close.expired(self.running_elapsed(now))
+        }) {
+            self.pending_closes.remove(id);
         }
         if self.latest_frame == 0 {
             self.click_wait.restore(self.target.app_id(), scene);
         } else if !same_window {
+            // A click that opened an image tab was made on the previous page.
+            if scene
+                .focused_window_title
+                .as_deref()
+                .and_then(image_file)
+                .is_some()
+            {
+                self.end_click_run();
+            }
             self.click_wait.turn_page(
                 self.target.app_id(),
                 self.latest_title.take(),
                 self.latest_focus,
                 scene,
+                frame,
                 now,
             );
         }
@@ -3416,8 +4092,8 @@ impl TaskMachine {
             .max(update.last_click_reaction_at);
         let id = self.target.app_id();
         if self.pending_closes.get(id).is_some_and(|close| {
-            self.last_click_reaction_at
-                .is_some_and(|at| at >= close.started)
+            matches!(close.watch, CloseWatch::AnyChangeSince(start)
+                if self.last_click_reaction_at.is_some_and(|at| at >= start))
         }) {
             self.pending_closes.remove(id);
         }
@@ -3437,6 +4113,18 @@ impl TaskMachine {
             }
         }
 
+        // The observer already excludes continuously moving cells from both
+        // the change box and the time of the last visible change.
+        if update.changed_since_fetch.is_some()
+            || new_change.is_some_and(|(at, _, _)| {
+                self.timing.picture_ready.is_some_and(|ready| at >= ready)
+                    && update
+                        .last_click_reaction_at
+                        .is_some_and(|reaction| reaction >= at)
+            })
+        {
+            self.reset_wait_run();
+        }
         if let Some(round) = self.round.as_mut() {
             if let Some(active) = round.active.as_mut() {
                 if update.scene.focused_window_key != active.baseline_focus {
@@ -3473,15 +4161,7 @@ impl TaskMachine {
                     }
                 }
             }
-            if let Some((at, _, share)) = new_change {
-                if round
-                    .picture
-                    .as_ref()
-                    .is_some_and(|picture| update.frame > picture.frame)
-                {
-                    round.largest_share_since_picture =
-                        round.largest_share_since_picture.max(share);
-                }
+            if let Some((at, _, _)) = new_change {
                 if self.timing.next_change.is_none()
                     && self
                         .timing
@@ -3512,11 +4192,23 @@ impl TaskMachine {
         }
 
         let restart = self.round.as_ref().is_some_and(|round| {
+            // A confirmation can be a single line after only 250 ms of quiet.
+            // Ignore motion that was already present before the input.
+            let submit_effect = round.seed.after_submit
+                && update
+                    .last_click_effect_at
+                    .zip(self.timing.picture_ready)
+                    .is_some_and(|(effect, ready)| effect >= ready);
             self.phase == Phase::Round
                 && !round.text_started
-                && round.quiet_at_picture
                 && !round.change_restart_used
-                && round.largest_share_since_picture >= LARGE_CHANGE_SHARE
+                && round
+                    .picture
+                    .as_ref()
+                    .is_some_and(|picture| update.frame > picture.frame)
+                && new_change.is_some_and(|(_, _, share)| {
+                    submit_effect || (round.quiet_at_picture && share >= LARGE_CHANGE_SHARE)
+                })
         });
         if restart {
             self.cancel_current_turn(effects);
@@ -3529,6 +4221,13 @@ impl TaskMachine {
                 self.settle_since = Some(now);
                 self.phase = Phase::ChangeSettling;
             }
+        }
+    }
+
+    fn reset_wait_run(&mut self) {
+        self.wait_run = None;
+        if let Some(round) = self.round.as_mut() {
+            round.unchanged = false;
         }
     }
 
@@ -3749,11 +4448,13 @@ impl TaskMachine {
                         // Resolve the name first. It might be another app's ID,
                         // or the noted app may need to be started again.
                         match &self.note_app {
-                            Some(note) if note.returns > 0 && self.target.app_id() != note.id => {
+                            Some(NoteApp::Single { id, returned: true })
+                                if self.target.app_id() != id =>
+                            {
                                 Effect::CheckNoteReturn {
                                     epoch,
                                     name: name.clone(),
-                                    id: note.id.clone(),
+                                    id: id.clone(),
                                 }
                             }
                             _ => Effect::Retarget {
@@ -3822,6 +4523,12 @@ impl TaskMachine {
                     round
                         .assistant_lines
                         .push(Command::Done { text: text.clone() }.source());
+                    // A pause or limit can interrupt either the app check or the
+                    // picture fetch. Save the answer as soon as done is accepted.
+                    if let Some(answer) = text.as_ref().filter(|answer| !answer.trim().is_empty()) {
+                        self.done_check.answer = Some(answer.clone());
+                        self.save = true;
+                    }
                     if !self.cleanup.started.is_empty()
                         && (self.done_check.can_check_cleanup()
                             || (round.seed.done_check.is_none()
@@ -3835,23 +4542,27 @@ impl TaskMachine {
                         return;
                     }
                 }
-                self.check_done(text, Vec::new(), now, effects);
+                self.check_done(Vec::new(), now, effects);
             }
         }
     }
 
     // Use the last picture before done or leaving this app. A background
     // tab can move the + without changing the focused window's title.
-    fn check_tab_count(&mut self) {
-        let Some(round) = self.round.as_ref() else {
-            return;
-        };
-        if round.input_started > 0 || self.next_command == 1 || round.tab_protection.is_some() {
+    fn check_tab_count(&mut self, after_close: Option<&Picture>) {
+        if self.next_command == 1 {
             return;
         }
+        let picture = after_close.or_else(|| {
+            let round = self.round.as_ref()?;
+            if round.input_started > 0 || round.tab_protection.is_some() {
+                return None;
+            }
+            round.picture.as_ref()
+        });
         let id = self.target.app_id();
-        if let Some((strip, picture)) = self.tab_strips.get(id).zip(round.picture.as_ref()) {
-            self.save |= match strip.extra_tabs(picture) {
+        if let Some((strip, picture)) = self.tab_strips.get(id).zip(picture) {
+            self.save |= match strip.extra_tabs(picture, || TabStrip::picture_plus_x(picture)) {
                 Some(true) => self.done_check.changed_windows.insert(id.to_owned()),
                 Some(false) if !strip.filled_blank_tab(picture) => {
                     self.done_check.changed_windows.remove(id)
@@ -3863,64 +4574,92 @@ impl TaskMachine {
 
     fn check_done(
         &mut self,
-        text: Option<String>,
         remaining: Vec<RemainingApp>,
         now: Instant,
         effects: &mut Vec<Effect>,
     ) {
-        self.check_tab_count();
-        let text = text.filter(|answer| !answer.trim().is_empty());
+        self.check_tab_count(None);
         let Some(round) = self.round.as_mut() else {
             return;
         };
         round.checking_apps = false;
-        let cleanup = !remaining.is_empty()
-            || (self.next_command > 1 && !self.done_check.changed_windows.is_empty());
-        if (cleanup && self.done_check.can_check_cleanup())
+        let after_close = round.after_close.is_some();
+        if after_close
+            || self.done_check.needs_cleanup(&remaining, self.next_command)
             || (round.input_started > 0 && !self.done_check.used)
         {
             round.done_check_pending = Some(CleanupCheck {
                 remaining,
-                had_input: round.input_started > 0,
-                answer: text,
+                had_input: !after_close && round.input_started > 0,
+                after_close,
                 given: false,
             });
         } else if self.done_check.can_retry_cleanup(round) {
             // Typos and unsuccessful cleanup commands share one retry per check.
             self.done_check.retried_cleanup = true;
-            if text.is_some() {
-                self.done_check.answer = text;
-            }
             round.done_check_pending = Some(round.seed.done_check.take().unwrap_or(CleanupCheck {
                 remaining,
                 had_input: round.input_started > 0,
-                answer: None,
+                after_close: false,
                 given: true,
             }));
         } else {
-            self.finish_done(text, now, effects);
+            self.finish_done(now, effects);
         }
     }
 
-    fn remember_note(&mut self, text: &str) {
+    fn remember_note(&mut self, text: &str, picture: Option<&Picture>) {
         // Writing down something new is progress. Repeating a note is not.
         if !new_note(self.context.history.notes(), text) {
             return;
         }
+        self.click_wait.visits.noted(self.target.app_id(), picture);
         self.switches = 0;
-        self.note_app = match &self.target {
-            Target::App { id, .. } => Some(NoteApp {
-                id: id.clone(),
-                returns: 0,
-            }),
-            Target::Desktop | Target::None => None,
+        let Target::App { id: current, .. } = &self.target else {
+            self.note_app = None;
+            return;
         };
+        match &mut self.note_app {
+            None => {
+                self.note_app = Some(NoteApp::Single {
+                    id: current.clone(),
+                    returned: false,
+                });
+            }
+            Some(NoteApp::Single { id, returned }) if id == current => *returned = false,
+            // A value from either app may need to be entered in the other.
+            Some(_) => self.note_app = Some(NoteApp::Multiple),
+        }
     }
 
     fn note_input_sent(&mut self) {
-        if let Some(note) = &mut self.note_app {
-            note.returns = 0;
+        match &mut self.note_app {
+            // The value may still belong elsewhere, so allow one more look.
+            Some(NoteApp::Single { returned, .. }) => *returned = false,
+            _ => self.note_app = None,
         }
+    }
+
+    // A new connection may be to a worker restarted by the user while we were away.
+    pub(super) fn check_app_generation(&mut self, generation: impl FnOnce(&str) -> Option<String>) {
+        let id = self.target.app_id();
+        let expected = self
+            .cleanup
+            .started
+            .get(id)
+            .or_else(|| self.cleanup.inherited.get(id));
+        if expected.is_some_and(|saved| generation(id).as_ref() != Some(saved)) {
+            self.forget_stopped_app(&id.to_owned());
+        }
+    }
+
+    fn forget_stopped_app(&mut self, id: &str) {
+        if let Some(app) = self.listed_apps.iter_mut().find(|app| app.id == id) {
+            app.state = "stopped";
+        }
+        self.cleanup.started.remove(id);
+        self.cleanup.inherited.remove(id);
+        self.forget_app(id);
     }
 
     fn forget_app(&mut self, id: &str) {
@@ -3928,21 +4667,15 @@ impl TaskMachine {
         self.pending_closes.remove(id);
         self.click_wait.forget_app(id, &self.target);
         self.tab_strips.remove(id);
-        if self.note_app.as_ref().is_some_and(|note| note.id == id) {
+        if matches!(&self.note_app, Some(NoteApp::Single { id: noted, .. }) if noted == id) {
             self.note_app = None;
         }
     }
 
     fn note_returned_to(&mut self, target: &Target) {
-        let Target::App { id, .. } = target else {
-            return;
-        };
-        if self.target.app_id() == id {
-            return;
-        }
-        if let Some(note) = &mut self.note_app {
-            if note.id == *id {
-                note.returns += 1;
+        if let Some(NoteApp::Single { id, returned }) = &mut self.note_app {
+            if self.target.app_id() != id && target.app_id() == id {
+                *returned = true;
             }
         }
     }
@@ -3998,10 +4731,13 @@ impl TaskMachine {
         let outcome = result.unwrap_or_else(CommandOutcome::Rejected);
         app.outcome = outcome.clone();
         app.result_at = now;
-        let close_after_switch = round.close_after_switch.is_some();
+        let switched = replacement.is_some() || round.close_after_switch.is_some();
         let switch_alone = round.non_note_commands == 1
             || matches!(&outcome, CommandOutcome::Rejected(reason) if reason == NOTE_RETURN_REFUSAL);
         round.records.push(app);
+        if switched && self.done_check.has_kept_answer() {
+            self.done_check.progress.count(round);
+        }
         self.count_app_switch(&command, stayed, switch_alone);
         if matches!(command, Command::Switch { .. } | Command::Start { .. }) {
             if let Some(replacement) = &replacement {
@@ -4009,10 +4745,9 @@ impl TaskMachine {
             }
         }
         self.timing.first_command_result.get_or_insert(now);
-        let switched = replacement.is_some() || close_after_switch;
         if switched {
             if replacement.is_some() {
-                self.check_tab_count();
+                self.check_tab_count(None);
             }
             self.close_interrupted_round(now, effects);
         }
@@ -4025,10 +4760,17 @@ impl TaskMachine {
             && self.done_check.can_finish_after_close(self.next_command)
         {
             self.record_command_step(&command, &outcome, now);
-            self.finish_done(None, now, effects);
+            self.finish_done(now, effects);
             return;
         }
         self.note_command_step(&command, &outcome, now, effects);
+        if self.state != TaskState::Running {
+            return;
+        }
+        if switched && self.done_check.progress.exhausted(false) {
+            self.finish_done(now, effects);
+            return;
+        }
         if switched && self.finish_picture_round(now, effects) {
             return;
         }
@@ -4047,6 +4789,7 @@ impl TaskMachine {
 
     fn replace_target(&mut self, replacement: Retarget, now: Instant, effects: &mut Vec<Effect>) {
         self.idle_rounds = None;
+        self.done_check.progress.previous = None;
         self.clear_marks(effects);
         self.release_lease(effects);
         effects.push(Effect::ReplacePort {
@@ -4071,16 +4814,7 @@ impl TaskMachine {
             self.latest_focus.take(),
         );
         self.target = replacement.target;
-        let mut notice = format!("Now operating {}. {reminder}", self.target.label());
-        if self.switches > 1 {
-            notice.push(' ');
-            notice.push_str(if self.context.history.notes().is_empty() {
-                SWITCHING_NOTICE
-            } else {
-                SWITCHING_NOTES_NOTICE
-            });
-        }
-        self.target_notice = Some(notice);
+        self.target_notice = Some(format!("Now operating {}. {reminder}", self.target.label()));
         self.window_deadline = replacement.wait_for_window.then_some(now + WINDOW_TIMEOUT);
         self.missing = false;
         self.detail = None;
@@ -4158,16 +4892,17 @@ impl TaskMachine {
         self.note_command_step(&input.command, &outcome, now, effects);
     }
 
-    fn blocked_close(&self, command: &Command, now: Instant) -> Option<&'static str> {
-        if command.is_ctrl_w() {
-            let round = self.round.as_ref()?;
+    fn blocked_close(&self, command: &Command, now: Instant) -> Option<CommandOutcome> {
+        let round = self.round.as_ref()?;
+        let id = self.target.app_id();
+        let scene = &round.picture.as_ref()?.scene;
+        let key = command.close_key();
+        if key == Some(CloseKey::Tab) {
             if let Some(reason) = round.tab_protection {
-                return Some(reason);
+                return Some(CommandOutcome::ProtectedClose(reason));
             }
             // An unread counter can change while the model is replying. Also
             // check the live title in case the starting tab just came back.
-            let id = self.target.app_id();
-            let scene = &round.picture.as_ref()?.scene;
             if self.done_check.protects_page(
                 id,
                 scene.focused_window_title.as_deref(),
@@ -4177,17 +4912,40 @@ impl TaskMachine {
                 self.latest_title.as_deref(),
                 self.latest_focus,
             ) {
-                return Some(if self.done_check.cleaning_up() {
-                    "this page was open when the task began. To close another tab, click the x on it."
-                } else {
-                    "this page was open when the task began. If the user asked you to close this tab, click the x on it."
-                });
+                return Some(CommandOutcome::ProtectedClose(
+                    if self.done_check.cleaning_up() {
+                        "this page was open when the task began. To close another tab, click the x on it."
+                    } else {
+                        "this page was open when the task began. If the user asked you to close this tab, click the x on it."
+                    },
+                ));
+            }
+        } else if matches!(key, Some(CloseKey::Window | CloseKey::Quit))
+            && !self.cleanup.owns_windows(id)
+            && !current_requests(&self.request_text, &self.context.history).any(mentions_closing)
+        {
+            // Quit can take the user's window with it even from a temporary dialog.
+            if key == Some(CloseKey::Quit)
+                || self.done_check.first_windows.get(id).is_none_or(|first| {
+                    first.protects_window(scene.focused_window_key, scene.window_count)
+                        || first.protects_window(self.latest_focus, self.latest_windows)
+                })
+            {
+                return Some(CommandOutcome::ProtectedClose(
+                    "this would close the user's window and everything in it. To leave a page or picture use key alt+left. To finish write done.",
+                ));
             }
         }
-        let close = self.pending_closes.get(self.target.app_id())?;
-        close
-            .waiting(self.running_elapsed(now))
-            .then_some("The last close has had no visible effect yet. Reply wait 2000 then look.")
+        let close = self.pending_closes.get(id)?;
+        if !close.waiting(self.running_elapsed(now)) {
+            return None;
+        }
+        Some(match close.watch {
+            CloseWatch::Tab { .. } => CommandOutcome::WaitingForTabClose,
+            CloseWatch::AnyChangeSince(_) => CommandOutcome::ProtectedClose(
+                "The last close has had no visible effect yet. Reply wait 2000 then look.",
+            ),
+        })
     }
 
     fn start_input(
@@ -4203,7 +4961,6 @@ impl TaskMachine {
         let closes_window = command.closes_window();
         let blocked = if closes_window {
             self.blocked_close(&command, now)
-                .map(CommandOutcome::ProtectedTab)
         } else {
             self.blocked_click(&command, now)
         };
@@ -4217,7 +4974,11 @@ impl TaskMachine {
                     started_at: now,
                     result_at: now,
                 };
-                if !matches!(outcome, CommandOutcome::ProtectedTab(_)) {
+                if closes_window {
+                    round.ignore_rest = true;
+                    round.text_done = true;
+                    skip_queued(round, now);
+                } else {
                     end_batch(
                         round,
                         now,
@@ -4241,26 +5002,16 @@ impl TaskMachine {
             self.note_command_step(&command, &outcome, now, effects);
             return;
         }
-        let Some((picture_size, desktop_size, picture_frame, picture_focus)) = self
-            .round
-            .as_ref()
-            .and_then(|round| round.picture.as_ref())
-            .map(|picture| {
-                (
-                    (picture.image_width, picture.image_height),
-                    (picture.width, picture.height),
-                    picture.frame,
-                    picture.scene.focused_window_key,
-                )
-            })
-        else {
+        let Some(picture) = self.round.as_ref().and_then(|round| round.picture.as_ref()) else {
             return;
         };
+        let picture_frame = picture.frame;
+        let picture_focus = picture.scene.focused_window_key;
         let action = match to_agent_action(
             &command,
             self.settings.coordinate_space,
-            picture_size,
-            desktop_size,
+            (picture.image_width, picture.image_height),
+            (picture.width, picture.height),
         ) {
             Ok(Some(action)) => action,
             Ok(None) => return,
@@ -4289,17 +5040,36 @@ impl TaskMachine {
             let elapsed = self.running_elapsed(now);
             self.pending_closes
                 .retain(|_, close| close.waiting(elapsed));
-            self.pending_closes.insert(
-                self.target.app_id().to_owned(),
-                PendingClose {
-                    command: id,
-                    started: now,
-                    returned: None,
-                    window: WindowHistory(
+            // ReplaceTab ends with Ctrl+W. Another close can shut the last blank tab.
+            let (watch, window) = if (command.close_key() == Some(CloseKey::Tab)
+                || matches!(command, Command::ReplaceTab))
+                && page_title(&picture.scene)
+                    .and_then(browser_suffix)
+                    .is_some()
+            {
+                (
+                    CloseWatch::Tab {
+                        plus_x: TabStrip::picture_plus_x(picture),
+                    },
+                    WindowHistory::from(&picture.scene),
+                )
+            } else {
+                (
+                    CloseWatch::AnyChangeSince(now),
+                    WindowHistory(
                         self.latest_title.clone(),
                         self.latest_windows,
                         self.latest_focus,
                     ),
+                )
+            };
+            self.pending_closes.insert(
+                self.target.app_id().to_owned(),
+                PendingClose {
+                    command: id,
+                    watch,
+                    returned: None,
+                    window,
                 },
             );
         }
@@ -4398,6 +5168,10 @@ impl TaskMachine {
     }
 
     fn close_round_ready(&mut self, now: Instant, effects: &mut Vec<Effect>) {
+        self.check_step_limit(now, effects);
+        if self.state != TaskState::Running {
+            return;
+        }
         let say_pending = self.round.as_ref().is_some_and(|round| round.say_pending);
         if say_pending {
             self.close_interrupted_round(now, effects);
@@ -4523,6 +5297,39 @@ impl TaskMachine {
             }
         }
 
+        if self.done_check.has_kept_answer() {
+            self.done_check.progress.count(&round);
+            // The next picture can still prove a click or shortcut closed a tab.
+            if self
+                .done_check
+                .progress
+                .exhausted(round.successful_inputs().next().is_some())
+            {
+                self.finish_done(now, effects);
+                return;
+            }
+        }
+
+        if round.wait_only() && round.unchanged && !round.pending_tab {
+            let run = self.wait_run.get_or_insert(WaitRun {
+                since: self.timing.picture_ready.unwrap_or(now),
+                rounds: 0,
+            });
+            run.rounds += 1;
+            let seconds = now.saturating_duration_since(run.since).as_secs();
+            if run.rounds >= 12 && seconds >= 60 {
+                self.pause(
+                    PauseReason::Stuck,
+                    format!("kept waiting for {seconds} seconds without a change on the screen"),
+                    now,
+                    effects,
+                );
+                return;
+            }
+        } else {
+            self.wait_run = None;
+        }
+
         self.idle_rounds = round.idle_kind().map(|kind| {
             let count = match self.idle_rounds {
                 Some((previous, count)) if previous == kind => count + 1,
@@ -4554,7 +5361,11 @@ impl TaskMachine {
         }
 
         self.update_repetition(&round, &mut notices);
-        if self.finish_picture_round(now, effects) {
+        // An accepted done either finished immediately or queued a check for the next picture.
+        if round.done_check_pending.is_none()
+            && !round.waiting_for_tab_close()
+            && self.finish_picture_round(now, effects)
+        {
             return;
         }
         if self.repetition.count >= 5 {
@@ -4611,6 +5422,8 @@ impl TaskMachine {
             }
         }
 
+        let after_submit =
+            completion == SettleCompletion::Effective && round.submitted_after_typing();
         if let Some(error) = engine_failure {
             // A reply that already sent input made progress.
             if attempted_input == 0 {
@@ -4628,13 +5441,15 @@ impl TaskMachine {
                     return;
                 }
             }
-            let seed = self.continued_seed(&round, notices, false);
+            let mut seed = self.continued_seed(&round, notices, false);
+            seed.after_submit = after_submit;
             self.begin_seed(seed, now, effects);
             return;
         }
         self.engine_failures.clear();
 
         let mut seed = self.fresh_seed(notices);
+        seed.after_submit = after_submit;
         // A tab-strip click cannot have closed an extra tab if there was none.
         if round.tab_protection.is_none() {
             seed.click_y = self.last_click_y(&round);
@@ -4646,12 +5461,16 @@ impl TaskMachine {
 
     fn push_round_context(&mut self, round: &Round) {
         self.save = true;
-        self.done_check.closed_window = round
-            .successful_inputs()
-            .any(|record| record.command.closes_window());
+        // Keep checking the last delivered close while the screen catches up.
+        if !round.waiting_for_tab_close() {
+            self.done_check.closed_window = round
+                .successful_inputs()
+                .any(|record| record.command.closes_window());
+        }
         self.done_check.cleanup_failed = self.done_check.cleaning_up()
             && round.records.iter().any(|record| {
                 (input_command(&record.command) || matches!(record.command, Command::Close { .. }))
+                    && record.outcome != CommandOutcome::WaitingForTabClose
                     && (record.outcome.withheld()
                         || matches!(
                             record.outcome,
@@ -4684,7 +5503,15 @@ impl TaskMachine {
         effects: &mut Vec<Effect>,
     ) {
         self.record_command_step(command, outcome, now);
+        self.check_step_limit(now, effects);
+    }
+
+    fn check_step_limit(&mut self, now: Instant, effects: &mut Vec<Effect>) {
         if self.steps_in_quota >= self.settings.step_limit {
+            if self.done_check.answer.is_some() {
+                self.finish_done(now, effects);
+                return;
+            }
             self.pause(
                 PauseReason::Limit,
                 "the step limit was reached".into(),
@@ -4696,7 +5523,9 @@ impl TaskMachine {
 
     fn record_command_step(&mut self, command: &Command, outcome: &CommandOutcome, now: Instant) {
         self.step_views_total += 1;
-        self.steps_in_quota += 1;
+        if *outcome != CommandOutcome::WaitingForTabClose {
+            self.steps_in_quota += 1;
+        }
         self.steps.push(StepView {
             number: self.step_views_total,
             kind: command_kind(command).into(),
@@ -4726,14 +5555,7 @@ impl TaskMachine {
             self.steps.drain(..extra);
         }
         self.touch();
-        if self.steps_in_quota >= self.settings.step_limit {
-            self.pause(
-                PauseReason::Limit,
-                "the step limit was reached".into(),
-                now,
-                effects,
-            );
-        }
+        self.check_step_limit(now, effects);
     }
 
     fn end_click_run(&mut self) {
@@ -4747,23 +5569,41 @@ impl TaskMachine {
     // Check before the next input or switch can change the screen, and after settling.
     fn check_picture_reaction(&mut self) {
         let watch = &mut self.click_wait.picture_watch;
-        let Some((start, can_zoom)) = watch.input else {
+        let Some((start, input)) = watch.input else {
             return;
         };
-        if can_zoom && zoom_cursor(self.latest_cursor_shape.as_deref()) {
+        if matches!(input, PictureInput::Click { can_zoom: true, .. })
+            && zoom_cursor(self.latest_cursor_shape.as_deref())
+        {
             // Zooming, even intentionally, doesn't make a painted button work.
             self.click_wait.watch_reaction_from = None;
             self.click_wait.clicked = None;
             watch.input = None;
             return;
         }
-        if self.last_click_reaction_at.is_some_and(|at| at >= start) {
+        let reacted = self.last_click_reaction_at.is_some_and(|at| at >= start);
+        if matches!(input, PictureInput::Click { away: false, .. }) && reacted {
+            self.click_wait.visits.painted = None;
+        } else if let Some(page) = &mut self.click_wait.visits.painted {
+            let useful = match input {
+                PictureInput::Click { away: true, .. } => reacted,
+                PictureInput::TypeElsewhere => self.last_change_at.is_some_and(|at| at >= start),
+                _ => false,
+            };
+            if page.visit == PictureVisit::Away && useful {
+                page.visit = PictureVisit::WorkedElsewhere;
+            }
+        }
+        if reacted {
             *watch = PictureWatch::default();
         }
     }
 
     // A switch that replaces the port finishes its round outside complete_round.
     fn finish_picture_round(&mut self, now: Instant, effects: &mut Vec<Effect>) -> bool {
+        if self.done_check.cleaning_up() {
+            return false;
+        }
         self.check_picture_reaction();
         let watch = &mut self.click_wait.picture_watch;
         if let Some(rounds) = &mut watch.rounds {
@@ -4773,6 +5613,11 @@ impl TaskMachine {
         if self.click_wait.blocked < 3 && watch.rounds.unwrap_or(0) < PICTURE_ROUND_LIMIT {
             return false;
         }
+        self.pause_picture(now, effects);
+        true
+    }
+
+    fn pause_picture(&mut self, now: Instant, effects: &mut Vec<Effect>) {
         self.click_wait.blocked = 0;
         self.pause(
             PauseReason::Stuck,
@@ -4780,7 +5625,6 @@ impl TaskMachine {
             now,
             effects,
         );
-        true
     }
 
     // A reaction can arrive after settling, while waiting for a picture or a reply.
@@ -4930,41 +5774,94 @@ impl TaskMachine {
         })
     }
 
+    fn image_notice(&self, name: &str, first: bool, magnifier: bool) -> String {
+        if !first {
+            return format!("This tab still shows only an image file ({name}), so there is no working control in it and your click had no result anywhere. If the task only needs something read from this picture, answer from what you see or write it down with note. Otherwise, unless another application or tab is clearly the real one, your reply must be done, telling the user that this is only a picture. Do not click, scroll or wait here to make a button work.");
+        }
+        let effect = if magnifier {
+            "only zoomed it"
+        } else {
+            "did nothing"
+        };
+        let mut apps = self
+            .listed_apps
+            .iter()
+            .filter(|app| app.id != self.target.app_id())
+            .take(5)
+            .map(|app| format!("{} ({})", app.label, app.state))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if !apps.is_empty() {
+            apps = format!(" Other applications here: {apps}.");
+        }
+        format!("This tab shows only an image file ({name}): every button, row and text in it is painted, and there is nothing else on the page. Your click {effect}, so nothing was exported, opened or saved.{apps} If the task only needs something read from this picture, read it. Otherwise, unless another application or tab is clearly the real one, write done now and tell the user that this is only a picture.")
+    }
+
     // Pick one notice for this picture. Retries must not copy a stale one from the seed.
-    fn picture_notice(&mut self, now: Instant, notices: &mut Vec<String>) {
-        let blocked = match self.click_wait.pending.take() {
-            Some(ClickNotice::Magnifier) => {
-                self.click_wait.picture_watch.rounds.get_or_insert(0);
-                notices.push(MAGNIFIER_NOTICE.into());
-                return;
-            }
-            Some(ClickNotice::Ordinary) => return,
+    fn picture_notice(
+        &mut self,
+        now: Instant,
+        picture: &Picture,
+        visiting: bool,
+    ) -> Option<String> {
+        let pending = self.click_wait.pending.take();
+        let magnifier = matches!(pending, Some(ClickNotice::Magnifier));
+        let blocked = match pending {
             Some(ClickNotice::Blocked(n)) => Some(n),
-            None => None,
+            _ => None,
         };
         let n = self.repetition.ineffective_clicks;
-        let waiting = self
-            .click_wait
-            .last
-            .filter(|_| n >= 2 && self.allows_painted_notice());
+        let waiting = self.click_wait.last.filter(|_| {
+            !matches!(
+                pending,
+                Some(ClickNotice::Magnifier | ClickNotice::Ordinary)
+            ) && n >= 2
+                && self.allows_painted_notice()
+        });
         // The deadline can pass while the model is replying to the ordinary notice.
         let waited =
             waiting.is_some_and(|(_, result)| self.remaining_click_wait(result, now).is_zero());
         if waited {
             self.click_wait.remember(n);
         }
-        if waited || (waiting.is_some() && self.click_wait.firm_sent) || blocked.is_some() {
-            self.click_wait.firm_sent = true;
+        let firm = waited || (waiting.is_some() && self.click_wait.firm_sent) || blocked.is_some();
+        let id = self.target.app_id();
+        let first = if magnifier || firm {
+            self.click_wait.firm_sent |= firm;
             self.click_wait.picture_watch.rounds.get_or_insert(0);
+            self.click_wait
+                .visits
+                .confirm_picture(id, &picture.scene, magnifier)
+        } else {
+            false
+        };
+        if let Some(page) = &self.click_wait.visits.painted {
+            if let Some(name) = &page.image_name {
+                // On a visit the existing leave/return notice or pause wins.
+                if visiting {
+                    self.click_wait.picture_watch.warning_due = false;
+                    return None;
+                }
+                if page.page.matches(id, &picture.scene) {
+                    self.click_wait.picture_watch.warning_due = false;
+                    return Some(self.image_notice(name, first, magnifier));
+                }
+            }
+        }
+        if magnifier {
+            Some(MAGNIFIER_NOTICE.into())
+        } else if firm {
             let n = blocked.unwrap_or(n);
             let advice = if self.click_wait.scroll_stalled {
                 "You also scrolled and the page did not move: there is nothing more to see on this page. Do not scroll again. Nothing inside that picture can be used, not its rows and not its other buttons. Unless a link or menu outside the picture clearly leads to the real control, write done now and tell the user that these buttons are only in a picture."
             } else {
                 "The real control is somewhere else: scroll the page now to look for it, or open another page. Only if you have already looked everywhere, write done and tell the user that these buttons are only in a picture."
             };
-            notices.push(format!("You waited after your last {n} clicks and nothing changed: what you clicked is only painted, part of a picture or screenshot shown on the page. It never reacts. Do not click it again and do not wait again. {advice}"));
+            Some(format!("You waited after your last {n} clicks and nothing changed: what you clicked is only painted, part of a picture or screenshot shown on the page. It never reacts. Do not click it again and do not wait again. {advice}"))
         } else if waiting.is_some() {
-            notices.push(format!("Your last {n} clicks changed nothing. Either the application is still working, or what you clicked is only painted: part of a picture or screenshot shown on the page, which never reacts. If you have not waited yet, reply wait 3000 then look. If the screen is still the same after that, do not click there again: look for the real control outside the picture (scroll, another page). If there is none, write done and tell the user that these buttons are only in a picture."));
+            Some(format!("Your last {n} clicks changed nothing. Either the application is still working, or what you clicked is only painted: part of a picture or screenshot shown on the page, which never reacts. If you have not waited yet, reply wait 3000 then look. If the screen is still the same after that, do not click there again: look for the real control outside the picture (scroll, another page). If there is none, write done and tell the user that these buttons are only in a picture."))
+        } else {
+            None
         }
     }
 
@@ -5367,7 +6264,7 @@ impl TaskMachine {
             .last_click_y(round)
             .is_some_and(|y| y < TAB_STRIP_HEIGHT);
         let quiet = if (closing || in_strip) && title.and_then(browser_suffix).is_some() {
-            TAB_SETTLE_QUIET
+            EXTENDED_SETTLE_QUIET
         } else {
             SETTLE_QUIET
         };
@@ -5396,7 +6293,13 @@ impl TaskMachine {
             .last_non_small_change_at
             .is_some_and(|last| last >= effect_start)
         {
-            (quiet, SettleCompletion::Effective)
+            // The first paint after submitting may still be the typed text.
+            let delay = if round.submitted_after_typing() {
+                EXTENDED_SETTLE_QUIET
+            } else {
+                quiet
+            };
+            (delay, SettleCompletion::Effective)
         } else if self.last_change_at.is_some_and(|last| last >= effect_start) {
             (SETTLE_NO_CHANGE, SettleCompletion::SmallOnly)
         } else {
@@ -5869,6 +6772,14 @@ mod tests {
             })
         }
 
+        // A shortcut can be followed by a streamed answer. End the stream
+        // explicitly when the test supplies the whole reply.
+        fn reply(&mut self, turn: u64, text: &str) -> Vec<Effect> {
+            let mut effects = self.text(turn, text);
+            effects.extend(self.text_done(turn, false));
+            effects
+        }
+
         fn ended(&mut self, turn: u64, input: u64, output: u64) -> Vec<Effect> {
             self.input(Input::Engine {
                 epoch: self.machine.run_epoch,
@@ -6154,7 +7065,7 @@ mod tests {
         h.input(connected(h.machine.run_epoch, app, false));
     }
 
-    fn after_first_free_return() -> Harness {
+    fn in_claims_after_order_note() -> Harness {
         let mut h = apps_in("Postroom");
         h.start_task();
         connect_switch(
@@ -6164,6 +7075,11 @@ mod tests {
             "Claims",
         );
         h.start_round(2, 2);
+        h
+    }
+
+    fn after_first_free_return() -> Harness {
+        let mut h = in_claims_after_order_note();
         connect_switch(&mut h, 2, "switch Postroom\n", "Postroom");
         h.start_round(3, 3);
         h
@@ -6173,6 +7089,17 @@ mod tests {
         let mut h = after_first_free_return();
         connect_switch(&mut h, 3, "switch Claims\n", "Claims");
         h.start_round(4, 4);
+        h
+    }
+
+    fn after_notes_in_both_apps() -> Harness {
+        let mut h = in_claims_after_order_note();
+        connect_switch(
+            &mut h,
+            2,
+            "note \"The form is empty\"\nswitch Postroom\n",
+            "Postroom",
+        );
         h
     }
 
@@ -7032,6 +7959,67 @@ mod tests {
     }
 
     #[test]
+    fn notes_in_both_apps_allow_returns_but_still_warn_and_pause_on_the_eighth_switch() {
+        let mut h = after_notes_in_both_apps();
+        // The switch back to Postroom was the first switch since the latest new note.
+        for turn in 3..=9 {
+            let text = request_text(&h.start_round(turn, turn));
+            assert!(!text.contains(NOTE_RETURN_REFUSAL));
+            assert_eq!(text.contains(SWITCHING_NOTES_NOTICE), turn > 3);
+            let next = if turn % 2 == 1 { "Claims" } else { "Postroom" };
+            connect_switch(&mut h, turn, &format!("switch {next}\n"), next);
+        }
+        assert_eq!(h.machine.target, target("Claims"));
+        assert_eq!(h.machine.reason, Some(PauseReason::Stuck));
+        assert_eq!(
+            h.machine.detail.as_deref(),
+            Some("kept switching applications without doing anything else")
+        );
+    }
+
+    #[test]
+    fn input_or_a_user_message_clears_the_apps_of_earlier_notes() {
+        for user_message in [false, true] {
+            let mut h = after_notes_in_both_apps();
+            if user_message {
+                h.start_round(3, 3);
+                h.input(Input::Say {
+                    text: "Use the second order".into(),
+                });
+            } else {
+                click_cycle(&mut h, 3, 3, 1, 3);
+            }
+            h.start_round(4, 4);
+            connect_switch(
+                &mut h,
+                4,
+                "note \"order FS-294807\"\nswitch Claims\n",
+                "Claims",
+            );
+            h.start_round(5, 5);
+            connect_switch(&mut h, 5, "switch Postroom\n", "Postroom");
+            h.start_round(6, 6);
+            connect_switch(&mut h, 6, "switch Claims\n", "Claims");
+            h.start_round(7, 7);
+            h.text(7, "switch Postroom\n");
+            assert!(request_text(&h.start_round(8, 8)).contains(NOTE_RETURN_REFUSAL));
+        }
+    }
+
+    #[test]
+    fn an_input_allows_one_more_return_to_the_noted_application_then_refuses() {
+        let mut h = in_claims_after_order_note();
+        click_cycle(&mut h, 2, 2, 1, 2);
+        h.start_round(3, 3);
+        connect_switch(&mut h, 3, "switch Postroom\n", "Postroom");
+        h.start_round(4, 4);
+        connect_switch(&mut h, 4, "switch Claims\n", "Claims");
+        h.start_round(5, 5);
+        h.text(5, "switch Postroom\n");
+        assert!(request_text(&h.start_round(6, 6)).contains(NOTE_RETURN_REFUSAL));
+    }
+
+    #[test]
     fn notes_in_three_applications_do_not_refuse_the_first_round_of_returns() {
         let mut h = apps_in("Postroom");
         h.start_task();
@@ -7622,7 +8610,7 @@ mod tests {
         other.focused_window_title = Some("Harbor guide".into());
         let text = request_text(&h.round_with_scene(2, 2, other));
         assert!(text.contains("Check the result in this new picture first."));
-        h.text(2, "key ctrl+w\n");
+        h.reply(2, "key ctrl+w\n");
         h.result(2, ActionResult::Ok);
         h.tick(400);
         assert!(!request_text(&h.start_round(3, 3)).contains("Your answer"));
@@ -7721,7 +8709,7 @@ mod tests {
         h.input(Input::Pause);
         h.input(Input::Resume);
         h.start_round(3, 3);
-        h.text(3, "key ctrl+w\n");
+        h.reply(3, "key ctrl+w\n");
         h.result(2, ActionResult::Ok);
         let effects = h.tick(400);
 
@@ -7755,7 +8743,7 @@ mod tests {
             h.text(turn + 1, &format!("done \"{answer}\"\n"));
             let text = request_text(&h.round_with_scene(turn + 2, turn + 2, guide.clone()));
             assert!(text.contains("Before the user gets this answer, clean up."));
-            h.text(turn + 2, "key ctrl+w\n");
+            h.reply(turn + 2, "key ctrl+w\n");
             h.result(command + 1, ActionResult::Ok);
             h.tick(400);
             let text = request_text(&h.start_round(turn + 3, turn + 3));
@@ -7888,7 +8876,7 @@ mod tests {
             assert_eq!(request_images(&effects).len(), 1);
             let text = request_text(&effects);
             assert!(text.contains("reply replacetab now") && !text.contains(NO_EXTRA_TABS));
-            assert_eq!(act_commands(&h.text(3, "replacetab\n")), [2]);
+            assert_eq!(act_commands(&h.reply(3, "replacetab\n")), [2]);
             h.result(2, ActionResult::Ok);
             h.tick(400);
             // The model gets no further turn in which it could open the page again.
@@ -7912,7 +8900,7 @@ mod tests {
             "key ctrl+w -> not done: Do not close the last tab — use replacetab instead."
         ));
         assert!(text.contains(FILLED_BLANK));
-        assert_eq!(act_commands(&h.text(3, "replacetab\n")), [2]);
+        assert_eq!(act_commands(&h.reply(3, "replacetab\n")), [2]);
         h.result(2, ActionResult::Ok);
         h.tick(400);
         h.round_with_picture(4, tab_picture(4, blank, 292, 2, false), None);
@@ -7935,7 +8923,7 @@ mod tests {
         let text = request_text(&retry);
         assert!(text.contains("Invalid lines:\n- `replatab`: unknown command"));
         assert!(text.contains(FILLED_BLANK));
-        assert_eq!(act_commands(&h.text(4, "replacetab\n")), [2]);
+        assert_eq!(act_commands(&h.reply(4, "replacetab\n")), [2]);
         h.result(2, ActionResult::Ok);
         h.tick(400);
         let effects = h.round_with_picture(5, tab_picture(5, blank, 292, 2, false), None);
@@ -7977,7 +8965,7 @@ mod tests {
         h.round_with_picture(2, page.clone(), None);
         h.text(2, "replatab\ndone \"30\"\n");
         h.round_with_picture(3, page, None);
-        assert_eq!(act_commands(&h.text(3, "replacetab\n")), [2]);
+        assert_eq!(act_commands(&h.reply(3, "replacetab\n")), [2]);
         h.result(2, ActionResult::Ok);
         h.tick(400);
         h.round_with_picture(4, tab_picture(3, blank, 292, 2, false), None);
@@ -7991,7 +8979,7 @@ mod tests {
             let mut h = browser_task("Read it", tab_picture(1, START_PAGE, 292, 2, false));
             request_cleanup(&mut h);
             h.round_with_picture(2, tab_picture(2, GUIDE, 758, 2, false), None);
-            assert_eq!(act_commands(&h.text(2, "key ctrl+w\n")), [2]);
+            assert_eq!(act_commands(&h.reply(2, "key ctrl+w\n")), [2]);
             h.result(2, ActionResult::Ok);
             h.tick(400);
             let last = tab_picture(3, START_PAGE, 530, 2, false);
@@ -8021,7 +9009,7 @@ mod tests {
         let mut h = browser_task("Read it", tab_picture(1, START_PAGE, 292, 2, false));
         request_cleanup(&mut h);
         h.round_with_picture(2, tab_picture(2, GUIDE, 758, 2, false), None);
-        assert_eq!(act_commands(&h.text(2, "key ctrl+w\n")), [2]);
+        assert_eq!(act_commands(&h.reply(2, "key ctrl+w\n")), [2]);
         h.result(2, ActionResult::Ok);
         h.tick(400);
         let last = tab_picture(3, "Cedar - Google Chrome", 530, 2, false);
@@ -8163,7 +9151,7 @@ mod tests {
         h.result(1, ActionResult::Ok);
         h.tick(400);
         h.round_with_picture(2, tab_picture(2, GUIDE, 292, 2, false), None);
-        h.text(2, "replacetab\n");
+        h.reply(2, "replacetab\n");
         h.result(2, ActionResult::Ok);
         h.tick(400);
         let next = h.round_with_picture(3, tab_picture(3, blank, 292, 2, false), None);
@@ -8194,7 +9182,7 @@ mod tests {
         h.result(2, ActionResult::Ok);
         h.tick(400);
         h.round_with_picture(3, tab_picture(3, GUIDE, 758, 2, false), None);
-        h.text(3, "key ctrl+w\n");
+        h.reply(3, "key ctrl+w\n");
         h.result(3, ActionResult::Ok);
         h.tick(400);
         h.round_with_picture(4, tab_picture(4, START_PAGE, 520, 2, false), None);
@@ -8232,7 +9220,7 @@ mod tests {
             let effects = h.round_with_picture(3, tab_picture(3, GUIDE, 758, 1, false), None);
             assert_eq!(request_images(&effects).len(), 2);
             assert!(request_text(&effects).contains("Compare the two."));
-            assert_eq!(act_commands(&h.text(3, close)), [2]);
+            assert_eq!(act_commands(&h.reply(3, close)), [2]);
             h.result(2, ActionResult::Ok);
             h.tick(400);
             let effects = h.round_with_picture(4, tab_picture(4, START_PAGE, 520, 1, false), None);
@@ -8368,7 +9356,7 @@ mod tests {
         assert!(decoded.get_pixel(100, 10)[0] > 240);
         assert!(text.contains("Before the user gets this answer, clean up. The narrow extra picture shows the tab strip of this window when the task began; the other picture shows it now. Compare the two. A tab that was already there belongs to the user and stays, even if it shows another page now. If there are more tabs now than then, you opened the extra ones: close one now, with key ctrl+w if it is the tab shown, otherwise click the x on it. If there are as many tabs as then, repeat done with the same answer."));
         assert!(!text.contains("Close temporary tabs"));
-        assert_eq!(act_commands(&h.text(3, "key ctrl+w\n")), [2]);
+        assert_eq!(act_commands(&h.reply(3, "key ctrl+w\n")), [2]);
         h.result(2, ActionResult::Ok);
         h.tick(400);
         let start = browser_picture(4, START_PAGE);
@@ -8417,6 +9405,175 @@ mod tests {
         let back = h.round_with_picture(4, browser_picture(3, "Mail - Chromium"), None);
         assert_eq!(request_images(&back).len(), 2);
         assert_eq!(request_images(&mail)[0], request_images(&back)[0]);
+    }
+
+    #[test]
+    fn confirmed_extra_tabs_behind_the_protected_page_call_for_one_click() {
+        let mut h = browser_task("Compare", tab_picture(1, START_PAGE, 292, 2, false));
+        h.text(1, "click 100 100\ndone \"Cedar\"\n");
+        h.result(1, ActionResult::Ok);
+        h.tick(400);
+        let check = h.round_with_picture(2, tab_picture(2, GUIDE, 996, 2, false), None);
+        assert!(request_text(&check).contains("Compare the two."));
+        assert!(!request_text(&check).contains("It is final:"));
+        h.reply(2, "key ctrl+w\n");
+        h.result(2, ActionResult::Ok);
+        h.tick(400);
+        let behind = r#"Your answer "Cedar" is kept for the user. It is final: do not check or compare anything again and do not open any page. The page shown was open before the task and stays. The tab strip still has extra tabs that you opened; the narrow extra picture shows the strip when the task began. Reply with one click on the x of an extra tab."#;
+        for (turn, plus) in [(3, 758), (4, 758), (5, 530)] {
+            let next = h.round_with_picture(
+                turn,
+                tab_picture(turn, &format!("(2) {START_PAGE}"), plus, 2, false),
+                None,
+            );
+            assert_eq!(request_images(&next).len(), 2);
+            let text = request_text(&next);
+            assert!(text.contains(behind) && !text.contains("If there are more tabs now"));
+            if turn == 3 {
+                h.text(turn, "look\n");
+            } else {
+                h.text(turn, "click 240 10 \"x\"\nlook\n");
+                h.result(turn - 1, ActionResult::Ok);
+                h.tick(400);
+            }
+        }
+        h.round_with_picture(6, tab_picture(6, START_PAGE, 292, 2, false), None);
+        assert_eq!(h.machine.summary.as_deref(), Some("Cedar"));
+    }
+
+    #[test]
+    fn the_eighth_ineffective_cleanup_round_finishes_only_with_a_kept_answer() {
+        for done in ["done \"Cedar\"", "done"] {
+            let mut h = browser_task("Compare", picture(1));
+            h.text(1, &format!("key enter\n{done}\n"));
+            h.result(1, ActionResult::Ok);
+            h.tick(400);
+            for turn in 2..=9 {
+                let mut s = scene();
+                s.focused_window_title = Some(format!("Page {turn}"));
+                assert!(has_start_turn(&h.round_with_scene(turn, turn, s), turn));
+                h.text(turn, "look\n");
+            }
+            if done == "done" {
+                assert_eq!(h.machine.state, TaskState::Running);
+            } else {
+                assert_eq!(h.machine.state, TaskState::Done);
+                assert_eq!(h.machine.summary.as_deref(), Some("Cedar"));
+                assert!(h.machine.lease.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn visible_closing_on_round_eight_resets_the_stall_count_but_not_the_total() {
+        for kind in ["plus", "windows", "replace", "app"] {
+            let mut h = browser_task("Compare", tab_picture(1, START_PAGE, 292, 2, false));
+            request_cleanup(&mut h);
+            let mut page = tab_picture(2, GUIDE, 758, 2, false);
+            if kind == "windows" {
+                page.scene.window_count = 3;
+            }
+            for turn in 2..=9 {
+                h.round_with_picture(turn, page.clone(), None);
+                if turn < 9 {
+                    h.text(turn, "look\n");
+                }
+            }
+            if kind == "app" {
+                h.machine.apps_enabled = true;
+                h.input(Input::AppStarted {
+                    id: "Editor".into(),
+                    generation: "new".into(),
+                });
+                close_other_app(&mut h, 9, "Editor");
+            } else {
+                let action = if kind == "replace" {
+                    "replacetab\n"
+                } else {
+                    "click 230 10 \"x\"\nlook\n"
+                };
+                assert_eq!(act_commands(&h.reply(9, action)), [2]);
+                h.result(2, ActionResult::Ok);
+                h.tick(400);
+                if kind == "plus" {
+                    page = tab_picture(3, GUIDE, 530, 2, false);
+                }
+                if kind == "replace" {
+                    page = tab_picture(3, "New Tab - Google Chrome", 758, 2, false);
+                }
+                if kind == "windows" {
+                    page.scene.window_count -= 1;
+                }
+            }
+            let next = h.round_with_picture(10, page.clone(), None);
+            assert!(has_start_turn(&next, 10), "{kind}");
+            assert_eq!(h.machine.done_check.progress.stalled, 0, "{kind}");
+            assert_eq!(h.machine.done_check.progress.rounds, 8);
+            for turn in 10..=17 {
+                h.text(turn, "look\n");
+                if turn < 17 {
+                    h.round_with_picture(turn + 1, page.clone(), None);
+                }
+            }
+            assert_eq!(h.machine.summary.as_deref(), Some("30"), "{kind}");
+        }
+    }
+
+    #[test]
+    fn cleanup_stops_after_twenty_rounds_even_when_tabs_keep_closing() {
+        let mut h = browser_task("Compare", tab_picture(1, START_PAGE, 292, 2, false));
+        request_cleanup(&mut h);
+        let mut page = tab_picture(2, GUIDE, 530, 2, false);
+        for turn in 2..=21 {
+            assert!(has_start_turn(
+                &h.round_with_picture(turn, page.clone(), None),
+                turn
+            ));
+            // Vary the commands so the alternating-action guard doesn't fire first.
+            if turn % 2 == 0 {
+                h.text(turn, &format!("click {} 100\nlook\n", 20 * turn));
+                page = tab_picture(turn + 1, "Birch - Google Chrome", 758, 2, false);
+            } else {
+                h.reply(turn, "key ctrl+w\n");
+                page = tab_picture(turn + 1, GUIDE, 530, 2, false);
+            }
+            h.change_with_scene(turn + 1, h.now, 0.1, page.scene.clone());
+            h.result(turn, ActionResult::Ok);
+            h.tick(400);
+        }
+        assert_eq!(h.machine.state, TaskState::Done);
+        assert_eq!(h.machine.summary.as_deref(), Some("30"));
+    }
+
+    #[test]
+    fn alternating_during_cleanup_or_hitting_the_step_limit_on_a_look_delivers_the_answer() {
+        for alternating in [true, false] {
+            let mut h = browser_task("Read it", picture(1));
+            request_cleanup(&mut h);
+            h.start_round(2, 2);
+            if alternating {
+                for turn in 2..=12 {
+                    let key = if turn % 2 == 0 { "a" } else { "b" };
+                    h.text(turn, &format!("key {key}\nlook\n"));
+                    let mut s = scene();
+                    s.window_count = 1 + (turn % 2) as usize;
+                    h.change_with_scene(turn + 1, h.now, 0.1, s.clone());
+                    h.result(turn, ActionResult::Ok);
+                    h.tick(400);
+                    if turn < 12 {
+                        assert!(has_start_turn(
+                            &h.round_with_scene(turn + 1, turn + 1, s),
+                            turn + 1
+                        ));
+                    }
+                }
+            } else {
+                h.machine.settings.step_limit = 2;
+                h.text(2, "look\n");
+            }
+            assert_eq!(h.machine.state, TaskState::Done);
+            assert_eq!(h.machine.summary.as_deref(), Some("30"));
+        }
     }
 
     #[test]
@@ -8473,7 +9630,7 @@ mod tests {
             let effects = h.round_with_picture(2, now.clone(), None);
             assert_eq!(request_images(&effects).len(), 1, "{case}");
             assert!(request_text(&effects).contains(PLAIN_CLEANUP), "{case}");
-            h.text(2, "key ctrl+w\n");
+            h.reply(2, "key ctrl+w\n");
             h.result(2, ActionResult::Ok);
             h.tick(400);
             let effects = h.round_with_picture(3, now, None);
@@ -8488,7 +9645,7 @@ mod tests {
         request_cleanup(&mut h);
         let effects = h.round_with_picture(2, browser_picture(2, GUIDE), None);
         assert_eq!(request_images(&effects).len(), 2);
-        h.text(2, "key ctrl+w\n");
+        h.reply(2, "key ctrl+w\n");
         h.result(2, ActionResult::Ok);
         let effects = h.tick(400);
         let data = serde_json::to_value(saved(&effects).unwrap()).unwrap();
@@ -8504,6 +9661,7 @@ mod tests {
         assert!(request_text(&effects).contains(PLAIN_ANSWER));
         assert_eq!(request_images(&effects).len(), 1);
         assert!(h.machine.tab_strips.is_empty());
+        assert!(h.machine.pending_closes.is_empty());
         assert!(act_commands(&h.text(3, "key ctrl+w\n")).is_empty());
     }
 
@@ -8528,7 +9686,7 @@ mod tests {
             let mut page = browser_picture(2, GUIDE);
             let mut effects = h.round_with_picture(2, page.clone(), None);
             if round == 3 {
-                assert_eq!(act_commands(&h.text(2, "key ctrl+w\n")), [2]);
+                assert_eq!(act_commands(&h.reply(2, "key ctrl+w\n")), [2]);
                 h.result(2, ActionResult::Ok);
                 h.tick(400);
                 page = browser_picture(3, "Map - Google Chrome");
@@ -8546,7 +9704,7 @@ mod tests {
             assert!(!request_text(&effects).contains("narrow extra picture"));
             assert_eq!(h.machine.steps.len(), steps);
             assert_eq!(h.machine.done_check.rechecks, 0);
-            assert_eq!(act_commands(&h.text(round + 1, "key ctrl+w\n")), [round]);
+            assert_eq!(act_commands(&h.reply(round + 1, "key ctrl+w\n")), [round]);
             h.result(round, ActionResult::Ok);
             h.tick(400);
             let effects = h.round_with_picture(round + 1, browser_picture(4, START_PAGE), None);
@@ -8653,6 +9811,225 @@ mod tests {
     }
 
     #[test]
+    fn zooming_the_march_report_and_pressing_minus_cannot_close_the_browser() {
+        let report = |frame| {
+            let mut page = image_tab(frame);
+            page.scene.focused_window_title = Some("reports.png - Google Chrome".into());
+            page
+        };
+        let mut h = browser_task(
+            "Export the March report and tell me the file name",
+            report(1),
+        );
+        let next = zoom_click(&mut h, 1, "click 712 127 \"Export\"", report(2));
+        assert!(request_text(&next).contains(MAGNIFIER_NOTICE));
+        let mut effects = h.text(
+            2,
+            "key minus\nkey minus\nkey minus\nkey minus\nkey alt+f4\nkey enter\n",
+        );
+        for id in 2..=5 {
+            assert_eq!(act_commands(&effects), [id]);
+            h.result(id, ActionResult::Ok);
+            assert_eq!(h.machine.steps.last().unwrap().text, "key -");
+            effects = h.tick(120);
+        }
+        assert!(act_commands(&effects).is_empty());
+        h.tick(400);
+        assert_eq!(h.machine.next_command, 6);
+        assert_eq!(h.machine.steps_in_quota, 6);
+        assert!(h.machine.pending_closes.is_empty());
+        let next = request_text(&h.round_with_picture(3, report(2), None));
+        assert!(next.contains("key alt+f4 -> not done: this would close the user's window"));
+        assert!(next.contains("key alt+left") && next.contains("write done"));
+        assert!(!next.contains("unknown key"));
+    }
+
+    #[test]
+    fn window_closes_check_both_focus_keys_even_after_a_title_change() {
+        let first = browser_picture(1, START_PAGE);
+        let mut original = browser_picture(2, GUIDE);
+        original.scene.window_count = 2;
+        let mut second = original.clone();
+        second.scene.focused_window_key = Some(uuid::Uuid::from_u128(11));
+        for key in ["alt+f4", "ctrl+shift+w", "control+W"] {
+            for (picture, live) in [
+                (&original, &original),
+                (&original, &second),
+                (&second, &original),
+            ] {
+                let mut h = browser_task("Read it", first.clone());
+                h.text(1, "look\n");
+                h.round_with_picture(2, picture.clone(), None);
+                h.change_with_scene(3, h.now, 0.01, live.scene.clone());
+                assert!(act_commands(&h.text(2, &format!("key {key}\n"))).is_empty());
+                assert!(matches!(
+                    h.machine.steps.last().unwrap().result,
+                    StepResult::Rejected(_)
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn a_temporary_window_can_be_closed_but_quit_would_also_close_the_original() {
+        for (key, allowed) in [
+            ("alt+f4", true),
+            ("ctrl+shift+w", true),
+            ("ctrl+q", false),
+            ("ctrl+shift+q", false),
+            ("control+Q", false),
+        ] {
+            let mut h = browser_task("Read it", browser_picture(1, START_PAGE));
+            h.text(1, "key ctrl+n\nlook\n");
+            h.result(1, ActionResult::Ok);
+            h.tick(400);
+            let mut second = browser_picture(2, START_PAGE);
+            second.scene.focused_window_key = Some(uuid::Uuid::from_u128(11));
+            second.scene.window_count = 2;
+            h.round_with_picture(2, second, None);
+            let actions = act_commands(&h.text(2, &format!("key {key}\n")));
+            assert_eq!(actions == [2], allowed, "{key}");
+        }
+    }
+
+    #[test]
+    fn after_restart_both_views_must_have_more_windows_than_at_first() {
+        let mut h = browser_task("Read it", browser_picture(1, START_PAGE));
+        h.input(Input::Pause);
+        let data = serde_json::to_value(h.machine.record(h.now)).unwrap();
+        let mut record: TaskRecord = serde_json::from_value(data).unwrap();
+        record.restart();
+        h.machine = TaskMachine::restore(record, TaskSettings::default(), false, h.now, 0).unwrap();
+        h.input(Input::Resume);
+        for (turn, count, live) in [(2, 1, 1), (3, 2, 1), (4, 1, 2), (5, 2, 2)] {
+            let mut page = browser_picture(turn * 2, GUIDE);
+            page.scene.focused_window_key = Some(uuid::Uuid::from_u128(11));
+            page.scene.window_count = count;
+            h.round_with_picture(turn, page.clone(), None);
+            page.scene.window_count = live;
+            h.change_with_scene(turn * 2 + 1, h.now, 0.01, page.scene);
+            let actions = act_commands(&h.text(turn, "key alt+f4\n"));
+            assert_eq!(actions == [1], turn == 5);
+        }
+    }
+
+    #[test]
+    fn editor_windows_are_protected_unless_the_task_or_conversation_owns_the_app() {
+        for owner in ["user", "task", "conversation", "restarted"] {
+            let mut h = Harness::apps();
+            let inherited = BTreeMap::from([("mail".into(), "first".into())]);
+            h.machine
+                .follow_up(7, Some("Earlier tasks: close Mail".into()), inherited);
+            h.start_task();
+            assert!(act_commands(&h.text(1, "key ctrl+q\n")).is_empty());
+            h.start_round(2, 1);
+            if owner == "task" {
+                h.text(2, "start Editor\n");
+                h.input(Input::AppStarted {
+                    id: "editor".into(),
+                    generation: "current".into(),
+                });
+            } else {
+                if owner != "user" {
+                    h.machine
+                        .cleanup
+                        .inherited
+                        .insert("editor".into(), "current".into());
+                }
+                h.text(2, "switch Editor\n");
+            }
+            h.input(connected(h.machine.run_epoch, "Editor", false));
+            let generation = if owner == "restarted" {
+                "new"
+            } else {
+                "current"
+            };
+            h.machine.check_app_generation(|_| Some(generation.into()));
+            h.round_with_picture(3, browser_picture(1, "Draft — Editor"), None);
+            let actions = act_commands(&h.text(3, "key alt+f4\n"));
+            assert_eq!(
+                actions == [1],
+                matches!(owner, "task" | "conversation"),
+                "{owner}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_current_user_close_words_allow_window_shortcuts() {
+        for request in [
+            "关闭浏览器",
+            "把窗口关掉",
+            "关上窗口",
+            "退出",
+            "Please CLOSE it",
+            "quit the editor",
+            "Exit!",
+        ] {
+            let mut h = browser_task(request, picture(1));
+            assert_eq!(act_commands(&h.text(1, "key ctrl+q\n")), [1], "{request}");
+        }
+        let mut h = browser_task("Find the closest exit_code", picture(1));
+        assert!(act_commands(&h.text(1, "note \"close it\"\nkey alt+f4\n")).is_empty());
+        h.input(Input::Say {
+            text: "现在关闭它".into(),
+        });
+        h.start_round(2, 1);
+        assert_eq!(act_commands(&h.text(2, "key alt+f4\n")), [1]);
+    }
+
+    #[test]
+    fn a_directly_negated_close_keeps_the_window_guard() {
+        for request in [
+            "不要关闭浏览器",
+            "请勿关掉窗口",
+            "不能关闭浏览器",
+            "别退出",
+            "不用 关上",
+            "不退出",
+            "don't close the browser",
+            "Don’t QUIT",
+            "You shouldn't exit",
+            "do not exit",
+            "without closing",
+            "never quit",
+            "avoid quitting",
+            "not closed",
+            "the closest exit_code",
+        ] {
+            assert!(!mentions_closing(request), "{request}");
+            let mut h = browser_task(request, picture(1));
+            assert!(
+                act_commands(&h.text(1, "key ctrl+q\n")).is_empty(),
+                "{request}"
+            );
+        }
+        assert!(mentions_closing("Don't close the file, close the browser"));
+        assert!(mentions_closing("不要关闭网页，关闭编辑器"));
+    }
+
+    #[test]
+    fn repeated_window_refusals_reach_the_step_limit_and_keep_the_cleanup_answer() {
+        let mut h = browser_task("Read it", browser_picture(1, START_PAGE));
+        request_cleanup(&mut h);
+        h.machine.settings.step_limit = 8;
+        let before = h.machine.repetition.ineffective;
+        for turn in 2..=8 {
+            h.round_with_picture(turn, browser_picture(2, GUIDE), None);
+            assert!(act_commands(&h.text(turn, "key alt+f4\n")).is_empty());
+            assert_eq!(h.machine.steps_in_quota, turn as usize);
+            assert_eq!(h.machine.repetition.ineffective, before);
+            assert_eq!(h.machine.next_command, 2);
+            assert!(!h.machine.done_check.input_since_check);
+            if turn < 8 {
+                assert_eq!(h.machine.done_check.answer.as_deref(), Some("30"));
+            }
+        }
+        assert_eq!(h.machine.state, TaskState::Done);
+        assert_eq!(h.machine.summary.as_deref(), Some("30"));
+    }
+
+    #[test]
     fn ctrl_w_can_close_a_new_browser_window_with_the_same_title() {
         let blank = "New Tab - Google Chrome";
         let mut h = browser_task("Read it", browser_picture(1, blank));
@@ -8707,7 +10084,7 @@ mod tests {
         h.result(3, ActionResult::Ok);
         assert!(act_commands(&h.tick(400)).is_empty());
         let next = h.round_with_picture(5, browser_picture(2, birch), None);
-        assert!(request_text(&next).contains("- key ctrl+w -> not done: The last close has had no visible effect yet. Reply wait 2000 then look."));
+        assert!(request_text(&next).contains("- key ctrl+w -> not pressed: the screen does not yet show that the last tab was closed. Reply wait 2000 then look."));
         h.text(5, "wait 2000\nlook\n");
         h.tick(2000);
         h.round_with_picture(6, browser_picture(3, "Cedar - Google Chrome"), None);
@@ -8715,10 +10092,261 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_waits_for_the_title_or_plus_to_change_after_a_tab_close() {
+        let four = tab_picture(2, GUIDE, 996, 2, false);
+        // Only the x under the pointer has been repainted.
+        let mut hovered = four.clone();
+        hovered.frame = 3;
+        let mut image = decode_picture(&four).unwrap().to_rgb8();
+        for i in 0..7 {
+            image.put_pixel(352 + i, 7 + i, image::Rgb([255, 0, 0]));
+            image.put_pixel(352 + i, 13 - i, image::Rgb([255, 0, 0]));
+        }
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+            .encode_image(&image)
+            .unwrap();
+        hovered.jpeg = jpeg.into();
+
+        for (title, plus) in [("Cedar - Google Chrome", 996), (GUIDE, 758)] {
+            let mut h = browser_task("Read the tabs", tab_picture(1, START_PAGE, 520, 2, false));
+            request_cleanup(&mut h);
+            h.round_with_picture(2, four.clone(), None);
+            h.tick(77_400);
+            assert_eq!(act_commands(&h.text(2, "click 355 10 \"x\"\nlook\n")), [2]);
+            h.result(2, ActionResult::Ok);
+            h.tick(400);
+            h.round_with_picture(3, four.clone(), None);
+            h.tick(4300);
+            assert_eq!(act_commands(&h.text(3, "key ctrl+w\nkey ctrl+f4\n")), [3]);
+            h.result(3, ActionResult::Ok);
+            h.change_with_scene(3, h.now, 0.001, hovered.scene.clone());
+            h.tick(800);
+            h.round_with_picture(4, hovered.clone(), None);
+            h.tick(2500);
+            assert!(act_commands(&h.text(4, "key ctrl+w\n")).is_empty());
+            assert!(!h.machine.done_check.cleanup_failed);
+            let next = h.round_with_picture(5, hovered.clone(), None);
+            assert!(request_text(&next).contains("not pressed: the screen does not yet show"));
+            h.text(5, "wait 2000\nlook\n");
+            h.tick(2000);
+            h.round_with_picture(6, tab_picture(4, title, plus, 2, false), None);
+            assert_eq!(act_commands(&h.text(6, "key ctrl+w\n")), [4]);
+        }
+    }
+
+    #[test]
+    fn three_extra_tabs_with_the_same_title_can_close_in_quick_succession() {
+        let mut h = browser_task("Read the tabs", tab_picture(1, START_PAGE, 292, 2, true));
+        request_cleanup(&mut h);
+        for (turn, plus) in [(2, 996), (3, 758), (4, 530)] {
+            let page = tab_picture(turn, GUIDE, plus, 2, true);
+            h.round_with_picture(turn, page.clone(), None);
+            assert_eq!(act_commands(&h.reply(turn, "key ctrl+f4\n")), [turn]);
+            h.result(turn, ActionResult::Ok);
+            h.change_with_scene(turn, h.now, 0.01, page.scene);
+            h.tick(250);
+        }
+        h.round_with_picture(5, tab_picture(5, START_PAGE, 292, 2, true), None);
+        assert_eq!(h.machine.summary.as_deref(), Some("30"));
+    }
+
+    #[test]
+    fn the_plus_must_move_left_more_than_forty_desktop_pixels_from_the_close() {
+        let mut h = browser_task("Read it", tab_picture(1, START_PAGE, 292, 2, false));
+        h.text(1, "look\n");
+        h.round_with_picture(2, tab_picture(2, GUIDE, 800, 2, false), None);
+        assert_eq!(act_commands(&h.reply(2, "key ctrl+w\n")), [1]);
+        h.result(1, ActionResult::Ok);
+        h.tick(400);
+        for (turn, x) in [(3, 880), (4, 760)] {
+            h.round_with_picture(turn, tab_picture(turn, GUIDE, x, 2, false), None);
+            assert!(act_commands(&h.text(turn, "key ctrl+w\n")).is_empty());
+        }
+        h.round_with_picture(5, tab_picture(5, GUIDE, 758, 2, false), None);
+        assert_eq!(act_commands(&h.text(5, "key ctrl+w\n")), [2]);
+    }
+
+    #[test]
+    fn a_live_scene_can_confirm_a_tab_close_against_the_models_picture() {
+        for change in ["title", "focus", "count"] {
+            let mut h = browser_task("Read it", browser_picture(1, START_PAGE));
+            h.text(1, "look\n");
+            h.round_with_picture(2, browser_picture(2, GUIDE), None);
+            // An intermediate title while the model replies is not the reference.
+            h.change_with_scene(
+                3,
+                h.now,
+                0.01,
+                browser_picture(3, "Loading - Google Chrome").scene,
+            );
+            assert_eq!(act_commands(&h.reply(2, "key ctrl+w\n")), [1]);
+            h.result(1, ActionResult::Ok);
+            h.tick(400);
+            h.round_with_picture(3, browser_picture(4, GUIDE), None);
+            assert!(act_commands(&h.text(3, "key alt+f4\n")).is_empty());
+            h.round_with_picture(4, browser_picture(4, GUIDE), None);
+            let mut scene = browser_picture(5, GUIDE).scene;
+            match change {
+                "title" => scene.focused_window_title = Some("Cedar - Google Chrome".into()),
+                "focus" => scene.focused_window_key = Some(uuid::Uuid::from_u128(11)),
+                _ => scene.window_count += 1,
+            }
+            h.input(Input::Port(AgentPortEvent::Changed(ObserverUpdate {
+                frame: 5,
+                scene,
+                ..ObserverUpdate::default()
+            })));
+            assert_eq!(act_commands(&h.text(4, "key ctrl+f4\n")), [2], "{change}");
+        }
+    }
+
+    #[test]
+    fn ordinary_window_closes_still_accept_a_pixel_change() {
+        for (title, key) in [
+            ("Editor", "ctrl+w"),
+            ("Editor", "ctrl+f4"),
+            (GUIDE, "alt+f4"),
+            (GUIDE, "ctrl+shift+w"),
+        ] {
+            let page = browser_picture(1, title);
+            let mut h = browser_task("Close it", page.clone());
+            let close = format!("key {key}\n");
+            assert_eq!(act_commands(&h.reply(1, &close)), [1]);
+            h.result(1, ActionResult::Ok);
+            h.tick(400);
+            h.round_with_picture(2, page.clone(), None);
+            h.change_with_scene(2, h.now, 0.001, page.scene);
+            assert_eq!(act_commands(&h.text(2, &close)), [2], "{title} {key}");
+        }
+    }
+
+    #[test]
+    fn a_tab_close_waits_ten_running_seconds_from_success_even_on_a_full_strip() {
+        for (command, plus) in [
+            ("key ctrl+w", 1212),
+            ("key ctrl+f4", 758),
+            ("replacetab", 292),
+        ] {
+            let mut h = browser_task(
+                "Read the tabs",
+                tab_picture(1, "New Tab - Google Chrome", 292, 2, false),
+            );
+            h.text(1, "look\n");
+            h.round_with_picture(2, tab_picture(2, GUIDE, plus, 2, false), None);
+            assert_eq!(act_commands(&h.reply(2, &format!("{command}\n"))), [1]);
+            h.tick(1000);
+            let same = tab_picture(3, &format!("(99+) {GUIDE}"), plus, 2, false);
+            h.change_with_scene(3, h.now, 0.01, same.scene.clone());
+            h.result(1, ActionResult::Ok);
+            h.tick(400);
+            h.round_with_picture(3, same.clone(), None);
+            h.input(Input::Pause);
+            h.tick(60_000);
+            h.input(Input::Resume);
+            h.round_with_picture(4, same.clone(), None);
+            h.tick(9599);
+            assert!(
+                act_commands(&h.text(4, "key ctrl+w\n")).is_empty(),
+                "{command}"
+            );
+            h.round_with_picture(5, same, None);
+            h.tick(1);
+            assert_eq!(act_commands(&h.text(5, "key ctrl+w\n")), [2], "{command}");
+        }
+    }
+
+    #[test]
+    fn waiting_for_a_slow_tab_does_not_spend_the_stall_budget_or_trigger_wait_notices() {
+        let mut h = browser_task("Read", tab_picture(1, START_PAGE, 292, 2, false));
+        request_cleanup(&mut h);
+        let page = tab_picture(2, GUIDE, 758, 2, false);
+        for turn in 2..=8 {
+            h.round_with_picture(turn, page.clone(), None);
+            if turn < 8 {
+                h.text(turn, "look\n");
+            }
+        }
+        h.reply(8, "key ctrl+w\n");
+        h.result(2, ActionResult::Ok);
+        h.tick(400);
+        for turn in 9..=13 {
+            let next = h.round_with_picture(turn, page.clone(), None);
+            assert!(has_start_turn(&next, turn));
+            assert!(!request_text(&next).contains("Waiting longer"));
+            h.text(turn, "wait 2000\nlook\n");
+            h.tick(2000);
+            assert_eq!(h.machine.done_check.progress.stalled, 7);
+        }
+        let next = h.round_with_picture(14, tab_picture(3, GUIDE, 530, 2, false), None);
+        assert!(has_start_turn(&next, 14));
+        assert!(!request_text(&next).contains("Waiting longer"));
+        assert_eq!(h.machine.done_check.progress.stalled, 0);
+    }
+
+    #[test]
+    fn waiting_for_a_tab_close_does_not_pause_or_spend_a_cleanup_retry() {
+        for cleanup in [false, true] {
+            let mut h = browser_task("Read it", browser_picture(1, START_PAGE));
+            if cleanup {
+                request_cleanup(&mut h);
+            } else {
+                h.text(1, "look\n");
+            }
+            let page = browser_picture(2, GUIDE);
+            h.round_with_picture(2, page.clone(), None);
+            let id = h.machine.next_command;
+            assert_eq!(act_commands(&h.reply(2, "key ctrl+w\n")), [id]);
+            h.result(id, ActionResult::Ok);
+            h.tick(400);
+            let ineffective = h.machine.repetition.ineffective;
+            let count = h.machine.repetition.count;
+            h.machine.settings.step_limit = h.machine.steps_in_quota + 1;
+            h.machine.click_wait.picture_watch.rounds = Some(PICTURE_ROUND_LIMIT - 1);
+            for turn in 3..=18 {
+                h.round_with_picture(turn, page.clone(), None);
+                h.tick(500);
+                assert!(act_commands(&h.text(turn, "key ctrl+f4\n")).is_empty());
+                assert_eq!(h.machine.state, TaskState::Running);
+                assert_eq!(h.machine.repetition.ineffective, ineffective);
+                assert_eq!(h.machine.repetition.count, count);
+                assert!(!h.machine.done_check.cleanup_failed);
+            }
+            let next = h.round_with_picture(19, page, None);
+            assert!(request_text(&next).contains("wait 2000 then look"));
+            if cleanup {
+                h.text(19, "done\n");
+                assert_eq!(h.machine.summary.as_deref(), Some("30"));
+                assert!(!h.machine.done_check.retried_cleanup);
+            }
+        }
+    }
+
+    #[test]
+    fn a_pending_tab_close_stays_with_its_application() {
+        let mut h = Harness::apps();
+        h.start_task();
+        open_page(&mut h, 1, "click 80 80", GUIDE, false);
+        assert_eq!(act_commands(&h.reply(2, "key ctrl+w\n")), [2]);
+        h.result(2, ActionResult::Ok);
+        h.tick(400);
+        h.round_with_picture(3, browser_picture(2, GUIDE), None);
+        switch_to(&mut h, 3, "Editor", picture(1));
+        open_page(&mut h, 4, "click 80 80", GUIDE, false);
+        h.tick(5000);
+        assert_eq!(act_commands(&h.reply(5, "key ctrl+w\n")), [4]);
+        h.result(4, ActionResult::Ok);
+        h.tick(400);
+        h.round_with_picture(6, browser_picture(5, GUIDE), None);
+        switch_to(&mut h, 6, "Mail", browser_picture(3, GUIDE));
+        assert!(act_commands(&h.text(7, "key ctrl+w\n")).is_empty());
+    }
+
+    #[test]
     fn a_close_can_be_retried_after_five_running_seconds_from_its_result() {
         let mut h = Harness::new(TaskSettings::default());
         h.start_task();
-        h.text(1, "key ctrl+w\n");
+        h.reply(1, "key ctrl+w\n");
         h.tick(1000);
         h.result(1, ActionResult::Ok);
         h.tick(400);
@@ -8738,12 +10366,12 @@ mod tests {
     fn switching_apps_does_not_acknowledge_a_close_in_the_original_app() {
         let mut h = Harness::apps();
         h.start_task();
-        assert_eq!(act_commands(&h.text(1, "key ctrl+w\n")), [1]);
+        assert_eq!(act_commands(&h.reply(1, "key ctrl+w\n")), [1]);
         h.result(1, ActionResult::Ok);
         h.tick(400);
         h.start_round(2, 1);
         switch_to(&mut h, 2, "Editor", picture(1));
-        assert_eq!(act_commands(&h.text(3, "key ctrl+w\n")), [2]);
+        assert_eq!(act_commands(&h.reply(3, "key ctrl+w\n")), [2]);
         h.result(2, ActionResult::Ok);
         h.tick(400);
         h.start_round(4, 1);
@@ -8797,7 +10425,7 @@ mod tests {
         h.start_task();
         h.change(2, h.now, true, 0.001);
         h.tick(10);
-        h.text(1, "key ctrl+w\n");
+        h.reply(1, "key ctrl+w\n");
         h.result(1, ActionResult::Ok);
         h.input(moving_header(3, h.now));
         h.tick(400);
@@ -8813,7 +10441,7 @@ mod tests {
         for change in ["title", "key", "count", "pixels"] {
             let mut h = Harness::new(TaskSettings::default());
             h.start_task();
-            assert_eq!(act_commands(&h.text(1, "key ctrl+w\n")), [1]);
+            assert_eq!(act_commands(&h.reply(1, "key ctrl+w\n")), [1]);
             let mut update = ObserverUpdate {
                 frame: 2,
                 scene: scene(),
@@ -8857,7 +10485,7 @@ mod tests {
         h.tick(400);
         let text = request_text(&h.start_round(2, 2));
         assert!(text.contains("Before the user gets this answer, clean up."));
-        let effects = h.text(2, "replacetab\n");
+        let effects = h.reply(2, "replacetab\n");
         assert_eq!(act_commands(&effects), [2]);
         h.result(2, ActionResult::Ok);
         h.tick(400);
@@ -9123,7 +10751,7 @@ mod tests {
             ("enter", ActionResult::Stale),
         ] {
             let mut h = app_cleanup_round(&["Editor"], done, scene());
-            h.text(2, &format!("key {key}\nlook\n"));
+            h.reply(2, &format!("key {key}\nlook\n"));
             h.result(1, result);
             h.tick(400);
             h.start_round(3, 3);
@@ -9148,7 +10776,7 @@ mod tests {
             });
             let turn = if pending { 2 } else { 3 };
             h.start_round(turn, turn);
-            h.text(turn, "key ctrl+w\n");
+            h.reply(turn, "key ctrl+w\n");
             h.result(2, ActionResult::Ok);
             h.tick(400);
             let text = request_text(&h.start_round(turn + 1, turn + 1));
@@ -9179,7 +10807,7 @@ mod tests {
             h.tick(400);
             let text = request_text(&h.start_round(3, 3));
             assert!(!text.contains("Your answer"));
-            h.text(3, &format!("{next}\n"));
+            h.reply(3, &format!("{next}\n"));
             if next == "key ctrl+w" {
                 h.result(3, ActionResult::Ok);
                 h.tick(400);
@@ -9217,7 +10845,7 @@ mod tests {
             if more_input && changed {
                 let text = request_text(&h.start_round(4, 4));
                 assert!(text.contains("Before the user gets this answer, clean up."));
-                h.text(4, "key ctrl+w\n");
+                h.reply(4, "key ctrl+w\n");
                 h.result(3, ActionResult::Ok);
                 h.tick(400);
                 h.start_round(5, 5);
@@ -9365,6 +10993,174 @@ mod tests {
     }
 
     #[test]
+    fn streamed_done_after_closing_uses_the_new_strip_and_keeps_the_answer() {
+        for (plus, needs_cleanup) in [(530, true), (292, false)] {
+            let mut h = browser_task("Compare", tab_picture(1, START_PAGE, 292, 2, false));
+            h.text(1, "look\n");
+            h.round_with_picture(2, tab_picture(2, GUIDE, 758, 2, false), None);
+            assert_eq!(act_commands(&h.text(2, "key ctrl+w\n")), [1]);
+            h.change_with_scene(3, h.now, 0.7, browser_picture(3, START_PAGE).scene);
+            h.result(1, ActionResult::Ok);
+            h.tick(800);
+            h.text(2, "wait 2000\nlook\ndo");
+            let effects = h.reply(2, "ne \"Cedar\"");
+            assert!(effects
+                .iter()
+                .any(|e| matches!(e, Effect::Fetch { round: 3, .. })));
+            assert_eq!(h.machine.state, TaskState::Running);
+            assert_eq!(h.machine.next_command, 2);
+            let next = h.round_with_picture(3, tab_picture(3, START_PAGE, plus, 2, false), None);
+            assert_eq!(has_start_turn(&next, 3), needs_cleanup);
+            if needs_cleanup {
+                let text = request_text(&next);
+                assert!(text.contains("Compare the two.") && text.contains("done \"Cedar\""));
+                assert!(!text.contains("It is final:") && !text.contains("Check the result"));
+                assert_eq!(h.machine.done_check.answer.as_deref(), Some("Cedar"));
+                h.text(3, "done\n");
+            }
+            assert_eq!(h.machine.summary.as_deref(), Some("Cedar"));
+        }
+    }
+
+    #[test]
+    fn done_after_a_successful_close_can_be_bare_or_replace_an_earlier_answer() {
+        for shortcut in ["key ctrl+w", "replacetab", "key alt+f4"] {
+            for (tail, expected) in [("done", "30"), ("done \"Maple\"", "Maple")] {
+                let mut h = browser_task("Read then close it", browser_picture(1, START_PAGE));
+                request_cleanup(&mut h);
+                h.round_with_picture(2, browser_picture(2, GUIDE), None);
+                assert_eq!(
+                    act_commands(&h.reply(2, &format!("{shortcut}\n{tail}\n"))),
+                    [2]
+                );
+                h.result(2, ActionResult::Ok);
+                h.tick(400);
+                assert_eq!(h.machine.state, TaskState::Running);
+                h.round_with_picture(3, browser_picture(3, START_PAGE), None);
+                assert_eq!(h.machine.summary.as_deref(), Some(expected));
+            }
+        }
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        h.reply(1, "replacetab\nlook\nwait 10\ndone\n");
+        h.result(1, ActionResult::Ok);
+        h.tick(400);
+        h.start_round(2, 2);
+        assert_eq!(h.machine.summary.as_deref(), Some("Task completed"));
+    }
+
+    #[test]
+    fn a_deferred_done_checks_apps_and_does_not_override_a_correction() {
+        let mut h = Harness::apps();
+        h.start_task();
+        h.input(Input::AppStarted {
+            id: "editor".into(),
+            generation: "new".into(),
+        });
+        h.reply(1, "key ctrl+w\ndone \"Cedar\"\n");
+        let effects = h.result(1, ActionResult::Ok);
+        assert!(
+            matches!(&effects[0], Effect::CheckApps { text: Some(text), .. } if text == "Cedar")
+        );
+        assert_eq!(
+            saved(&effects)
+                .unwrap()
+                .continuation
+                .as_ref()
+                .unwrap()
+                .done_check
+                .answer
+                .as_deref(),
+            Some("Cedar")
+        );
+        h.input(Input::AppsChecked {
+            turn: 1,
+            text: Some("Cedar".into()),
+            remaining: vec![RemainingApp {
+                label: "Editor".into(),
+                close_by: "editor".into(),
+            }],
+        });
+        h.tick(400);
+        let check = h.start_round(2, 2);
+        assert!(request_text(&check).contains("Reply close \"editor\" now"));
+        close_other_app(&mut h, 2, "editor");
+        assert_eq!(h.machine.summary.as_deref(), Some("Cedar"));
+
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        h.reply(1, "key ctrl+w\ndone \"old\"\n");
+        h.result(1, ActionResult::Ok);
+        h.tick(400);
+        h.input(Input::Say {
+            text: "Read it again".into(),
+        });
+        assert!(has_start_turn(&h.start_round(2, 2), 2));
+        h.text(2, "done\n");
+        assert_eq!(h.machine.summary.as_deref(), Some("Task completed"));
+    }
+
+    #[test]
+    fn a_close_on_the_last_step_accepts_only_a_final_answer() {
+        for (rest, answer) in [("", "Cedar"), ("key a\n", "30"), ("done\n", "30")] {
+            let mut h = browser_task("Compare", browser_picture(1, START_PAGE));
+            request_cleanup(&mut h);
+            h.machine.settings.step_limit = 2;
+            h.round_with_picture(2, browser_picture(2, GUIDE), None);
+            assert_eq!(act_commands(&h.text(2, "key ctrl+w\n")), [2]);
+            h.result(2, ActionResult::Ok);
+            h.text(2, "done \"Cedar\"\n");
+            assert_eq!(h.machine.state, TaskState::Running);
+            assert!(act_commands(&h.reply(2, rest)).is_empty());
+            assert_eq!(h.machine.state, TaskState::Done);
+            assert_eq!(h.machine.summary.as_deref(), Some(answer));
+        }
+    }
+
+    #[test]
+    fn refused_failed_interrupted_or_nonfinal_closes_do_not_keep_the_tail() {
+        for case in [
+            "refused",
+            "stale",
+            "failed",
+            "interrupted",
+            "key a",
+            "note \"42\"",
+            "apps",
+            "replacetab",
+        ] {
+            let mut h = browser_task("Read it", picture(1));
+            let close = if case == "refused" {
+                "key alt+f4"
+            } else {
+                "key ctrl+w"
+            };
+            let (middle, result) = match case {
+                "refused" => ("look", None),
+                "stale" => ("look", Some(ActionResult::Stale)),
+                "failed" => ("wait 50", Some(ActionResult::Rejected("failed".into()))),
+                "interrupted" => ("look", Some(ActionResult::Preempted { partial: true })),
+                _ => (case, Some(ActionResult::Ok)),
+            };
+            let effects = h.reply(1, &format!("{close}\nlook\n{middle}\ndone \"wrong\"\n"));
+            assert_eq!(act_commands(&effects).len(), usize::from(result.is_some()));
+            if let Some(result) = result {
+                h.result(1, result);
+                h.tick(400);
+            }
+            if case == "interrupted" {
+                assert_eq!(h.machine.reason, Some(PauseReason::Takeover));
+                h.input(Input::Resume);
+            }
+            let next = h.start_round(2, 2);
+            assert!(has_start_turn(&next, 2), "{case}");
+            assert!(!request_text(&next).contains("wrong"), "{case}");
+            assert!(h.machine.done_check.answer.is_none());
+            assert_eq!(h.machine.steps.len(), 1);
+        }
+    }
+
+    #[test]
     fn closing_shortcuts_end_the_streamed_batch_and_show_the_next_picture() {
         for combo in [
             "ctrl+w",
@@ -9375,11 +11171,11 @@ mod tests {
             "alt+f4",
             "F4+option",
             "ctrl+q",
+            "ctrl+shift+q",
             "control+Q",
             "replacetab",
         ] {
-            let mut h = Harness::new(TaskSettings::default());
-            h.start_task();
+            let mut h = browser_task("Close it", picture(1));
             let first = if combo == "replacetab" {
                 combo.into()
             } else {
@@ -9523,13 +11319,245 @@ mod tests {
     fn zoom_click(h: &mut Harness, turn: u64, click: &str, next: Picture) -> Vec<Effect> {
         let id = h.machine.next_command;
         assert_eq!(
-            act_commands(&h.text(turn, &format!("{click}\nlook\n"))),
+            act_commands(&h.reply(turn, &format!("{click}\nlook\n"))),
             [id]
         );
         h.change_with_scene(next.frame, h.now, 0.9, next.scene.clone());
         h.result(id, ActionResult::Ok);
         h.tick(400);
         h.round_with_picture(turn + 1, next, None)
+    }
+
+    const REPORT: &str = "reports.png (2560×1440) - Google Chrome";
+    const STILL_IMAGE: &str = "This tab still shows only an image file (reports.png), so there is no working control in it and your click had no result anywhere. If the task only needs something read from this picture, answer from what you see or write it down with note. Otherwise, unless another application or tab is clearly the real one, your reply must be done, telling the user that this is only a picture. Do not click, scroll or wait here to make a button work.";
+
+    fn file_tab(frame: u64, title: &str) -> Picture {
+        let mut page = image_tab(frame);
+        page.scene.focused_window_title = Some(title.into());
+        page
+    }
+
+    #[test]
+    fn browser_image_titles_need_the_dimensions_and_the_right_file_or_type() {
+        for (title, name) in [
+            (REPORT, "reports.png"),
+            (
+                "(99+) March (2).JpEg (300x200) - Chromium",
+                "March (2).JpEg",
+            ),
+            (
+                "(2) March (PNG Image, 2560 × 1440 pixels) — Mozilla Firefox",
+                "March",
+            ),
+            (
+                "a.svg (SVG Image, 10 x 15 pixels) — Scaled (50%) — Mozilla Firefox",
+                "a.svg",
+            ),
+            ("reports.png (2560×1440)", "reports.png"),
+        ] {
+            assert_eq!(image_file(title).unwrap().0, name);
+        }
+        for ext in [
+            "png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "avif", "ico",
+        ] {
+            assert!(image_file(&format!("a.{ext} (12x34) - Chromium")).is_some());
+        }
+        for title in [
+            "Wallpaper (1920×1080) - Google Chrome",
+            "page.html (5x7) - Chromium",
+            "photo.png - Google Chrome",
+            "photo.png",
+            "Wallpaper (1920×1080)",
+            "a.png (PNG Image, 2 × 3 pixels)",
+            "a.png (3x4x5) - Chromium",
+            "a.png (x) - Chromium",
+            "a.png (2x3) — Mozilla Firefox",
+            "a.png (PNG Image, 2 × 3 pixels) — Scaled (bad%) — Mozilla Firefox",
+        ] {
+            assert!(image_file(title).is_none(), "{title}");
+        }
+    }
+
+    #[test]
+    fn an_image_title_alone_and_intentional_zoom_do_not_confirm_a_picture() {
+        let mut h = Harness::apps();
+        h.input(Input::Start {
+            text: "Zoom in and read a value".into(),
+        });
+        let first = h.round_with_picture(1, file_tab(1, REPORT), None);
+        let text = request_text(&first);
+        assert!(text.contains("Local apps (* current)\n* \"Mail\" running\n- \"Editor\" stopped"));
+        assert!(!text.contains("only an image file"));
+        let next = zoom_click(&mut h, 1, "click 712 127 \"Zoom in\"", file_tab(2, REPORT));
+        assert!(!request_text(&next).contains("only an image file"));
+        assert!(h.machine.click_wait.visits.painted.is_none());
+        h.text(2, "done \"1234\"\n");
+        assert_eq!(h.machine.summary.as_deref(), Some("1234"));
+
+        let mut h = browser_task("Export", browser_picture(1, START_PAGE));
+        let opened = zoom_click(&mut h, 1, "click 120 80", file_tab(2, REPORT));
+        assert!(!request_text(&opened).contains("only an image file"));
+        let next = zoom_click(&mut h, 2, "click 643 255", file_tab(3, REPORT));
+        assert!(request_text(&next).contains("This tab shows only an image file (reports.png)"));
+    }
+
+    #[test]
+    fn the_first_image_note_includes_only_five_other_apps_and_no_window_titles() {
+        for count in [0, 2, 12] {
+            let mut h = Harness::apps();
+            for i in 0..=count {
+                h.machine.listed_apps.push(ListedApp {
+                    id: if i == 0 { "mail".into() } else { i.to_string() },
+                    label: format!("\"App {i}\""),
+                    state: if i == 1 { "running" } else { "stopped" },
+                });
+            }
+            h.input(Input::Start {
+                text: "Export".into(),
+            });
+            h.round_with_picture(1, file_tab(1, REPORT), None);
+            let next = zoom_click(&mut h, 1, "click 712 127", file_tab(2, REPORT));
+            let text = request_text(&next);
+            let apps = match count {
+                0 => "",
+                2 => r#" Other applications here: "App 1" (running), "App 2" (stopped)."#,
+                _ => {
+                    r#" Other applications here: "App 1" (running), "App 2" (stopped), "App 3" (stopped), "App 4" (stopped), "App 5" (stopped)."#
+                }
+            };
+            assert!(text.contains(&format!("This tab shows only an image file (reports.png): every button, row and text in it is painted, and there is nothing else on the page. Your click only zoomed it, so nothing was exported, opened or saved.{apps} If the task only needs something read from this picture, read it. Otherwise, unless another application or tab is clearly the real one, write done now and tell the user that this is only a picture.")));
+            assert!(!text.contains("Local apps (") && !text.contains(MAGNIFIER_NOTICE));
+            h.text(2, "look\n");
+            let text = request_text(&h.round_with_picture(3, file_tab(2, REPORT), None));
+            assert!(text.contains(STILL_IMAGE) && !text.contains("Other applications here:"));
+        }
+    }
+
+    #[test]
+    fn an_image_in_an_application_window_gets_the_same_notes() {
+        const TITLE: &str = "reports.png (2560×1440)";
+        let mut h = browser_task("Export", file_tab(1, TITLE));
+        let next = zoom_click(&mut h, 1, "click 712 127", file_tab(2, TITLE));
+        let text = request_text(&next);
+        assert!(text.contains("This tab shows only an image file (reports.png)"));
+        assert!(!text.contains(MAGNIFIER_NOTICE));
+        h.text(2, "look\n");
+        let text = request_text(&h.round_with_picture(3, file_tab(2, TITLE), None));
+        assert!(text.contains(STILL_IMAGE));
+    }
+
+    #[test]
+    fn an_unresponsive_image_waits_for_confirmation_then_stops_suggesting_scroll() {
+        let page = browser_picture(1, REPORT);
+        let mut h = browser_task("Export", page.clone());
+        h.text(1, "click 120 80\nclick 120 80\nlook\n");
+        h.result(1, ActionResult::Ok);
+        h.tick(120);
+        h.result(2, ActionResult::Ok);
+        h.tick(400);
+        let early = request_text(&h.round_with_picture(2, page.clone(), None));
+        assert!(early.contains("reply wait 3000") && !early.contains("only an image file"));
+        h.text(2, "wait 3000\nlook\n");
+        h.tick(3000);
+        let first = request_text(&h.round_with_picture(3, page.clone(), None));
+        assert!(first.contains("This tab shows only an image file (reports.png)"));
+        assert!(first.contains(
+            "Your click did nothing, so nothing was exported, opened or saved. If the task"
+        ));
+        assert!(!first.contains("scroll the page now") && !first.contains("Waiting longer"));
+        h.text(3, "look\n");
+        let later = request_text(&h.round_with_picture(4, page, None));
+        assert!(later.contains(STILL_IMAGE) && !later.contains("You waited after"));
+    }
+
+    #[test]
+    fn image_reminder_survives_stale_empty_invalid_and_restarted_replies_until_pause() {
+        let mut h = browser_task("Export", file_tab(1, REPORT));
+        zoom_click(&mut h, 1, "click 712 127", file_tab(2, REPORT));
+        let page = file_tab(3, &format!("(9) {REPORT}"));
+        h.tick(400);
+        let restart = h.change_with_scene(3, h.now, 0.9, page.scene.clone());
+        assert!(has_cancel(&restart, 2));
+        h.tick(80);
+        assert!(request_text(&h.round_with_picture(2, page.clone(), None)).contains(STILL_IMAGE));
+        for turn in 3..=16 {
+            match turn {
+                3 => {
+                    h.text_done(turn, false);
+                }
+                4 => {
+                    h.reply(turn, "oops\n");
+                }
+                5 => {
+                    h.text(turn, "click 50 50\nlook\n");
+                    h.result(2, ActionResult::Stale);
+                    h.tick(300);
+                }
+                _ => {
+                    h.text(turn, "look\n");
+                }
+            }
+            if turn < 16 {
+                let text = request_text(&h.round_with_picture(turn, page.clone(), None));
+                assert_eq!(text.matches(STILL_IMAGE).count(), 1, "{turn}: {text}");
+                assert!(!text.contains(PICTURE_FINISH_NOTICE) && !text.contains(MAGNIFIER_NOTICE));
+            }
+        }
+        assert_eq!(h.machine.reason, Some(PauseReason::Stuck));
+        assert_eq!(
+            h.machine.detail.as_deref(),
+            Some("the button is only in a picture")
+        );
+    }
+
+    #[test]
+    fn firefox_scale_changes_keep_the_same_image_and_clean_its_name() {
+        let title = "re\n\"port (PNG Image, 1200 × 800 pixels)";
+        let scaled = format!("{title} — Scaled (50%) — Mozilla Firefox");
+        let normal = format!("{title} — Mozilla Firefox");
+        let mut h = browser_task("Export", file_tab(1, &scaled));
+        let first = zoom_click(&mut h, 1, "click 712 127", file_tab(2, &normal));
+        assert!(request_text(&first).contains(r#"This tab shows only an image file (re\"port)"#));
+        let again = zoom_click(&mut h, 2, "click 643 255", file_tab(3, &scaled));
+        let text = request_text(&again);
+        assert!(text.contains(r#"This tab still shows only an image file (re\"port)"#));
+        assert!(!text.contains("You left the picture"));
+    }
+
+    #[test]
+    fn leaving_and_returning_to_read_from_a_file_keeps_the_existing_visit_reminders() {
+        let mut h = browser_task(
+            "Read the value and enter it in the form",
+            file_tab(1, REPORT),
+        );
+        zoom_click(&mut h, 1, "click 712 127", file_tab(2, REPORT));
+        for turn in [2, 5] {
+            let away = open_page(&mut h, turn, "key ctrl+tab", "Form", false);
+            assert!(request_text(&away).contains("You left the picture"));
+            assert!(!request_text(&away).contains(STILL_IMAGE));
+            let work = turn == 5;
+            if work {
+                open_page(&mut h, turn + 1, "type \"March\"", "Form", false);
+            }
+            let back_at = turn + 1 + u64::from(work);
+            let back = open_page(&mut h, back_at, "key ctrl+tab", REPORT, false);
+            assert_picture_reminder(
+                &back,
+                if work {
+                    PICTURE_WORK_RETURN_NOTICE
+                } else {
+                    PICTURE_RETURN_NOTICE
+                },
+            );
+            assert!(!request_text(&back).contains(STILL_IMAGE));
+            h.text(back_at + 1, "look\n");
+            let here =
+                h.round_with_picture(back_at + 2, browser_picture(back_at + 2, REPORT), None);
+            assert!(request_text(&here).contains(STILL_IMAGE));
+        }
+        let form = open_page(&mut h, 9, "note \"42\"\nkey ctrl+tab", "Form", false);
+        assert!(request_text(&form).contains("Remembered notes:\n- 42"));
+        assert_eq!(act_commands(&h.text(10, "type \"42\"\nlook\n")).len(), 1);
     }
 
     #[test]
@@ -10040,6 +12068,341 @@ mod tests {
         h
     }
 
+    fn magnifier_page() -> Harness {
+        let mut h = Harness::apps();
+        h.input(Input::Start {
+            text: "Export".into(),
+        });
+        h.round_with_picture(1, image_tab(1), None);
+        let zoomed = zoom_click(&mut h, 1, "click 712 127 \"Export\"", image_tab(2));
+        assert!(request_text(&zoomed).contains(MAGNIFIER_NOTICE));
+        h
+    }
+
+    const AWAY: &str = r#"You left the picture "Window". The button you clicked there is only painted: the click did nothing, so no file, no message and no other result of it exists, here or anywhere else. Do not look for one and do not go back to that picture. Go on only if this picture is the next step of the task, for example a form for a noted value, or shows the real control or a way to it. Otherwise write done now and tell the user that the button is only in a picture."#;
+
+    fn assert_picture_reminder(effects: &[Effect], expected: &str) {
+        let text = request_text(effects);
+        assert_eq!(text.matches(expected).count(), 1, "{text}");
+        assert!(text.split_once(expected).unwrap().1.contains("[frame "));
+        for other in [
+            PICTURE_SCROLL_NOTICE,
+            PICTURE_RETURN_NOTICE,
+            PICTURE_WORK_RETURN_NOTICE,
+            REVISIT_NOTICE,
+            SWITCHING_NOTICE,
+            SWITCHING_NOTES_NOTICE,
+            BACK_AND_FORTH_NOTICE,
+            BACK_AND_FORTH_NOTES_NOTICE,
+        ] {
+            assert!(other == expected || !text.contains(other), "{text}");
+        }
+    }
+
+    fn assert_idle_return_pause(h: &Harness, effects: &[Effect]) {
+        assert!(!effects
+            .iter()
+            .any(|e| matches!(e, Effect::StartTurn { .. })));
+        assert_eq!(h.machine.state, TaskState::Paused);
+        assert_eq!(h.machine.reason, Some(PauseReason::Stuck));
+        assert_eq!(
+            h.machine.detail.as_deref(),
+            Some("the button is only in a picture")
+        );
+    }
+
+    #[test]
+    fn refreshing_downloads_in_another_app_still_pauses_on_the_third_idle_return() {
+        let mut h = magnifier_page();
+        for turn in [2, 5, 8] {
+            connect_switch(&mut h, turn, "switch Chrome\n", "Chrome");
+            let away = h.round_with_picture(turn + 1, browser_picture(1, "Downloads"), None);
+            assert_picture_reminder(&away, AWAY);
+            assert!(request_text(&away).contains("Now operating \"Chrome\""));
+            let refreshed = open_page(&mut h, turn + 1, "key ctrl+r", "Downloads", false);
+            let text = request_text(&refreshed);
+            assert!(!text.contains("only painted") && !text.contains(REVISIT_NOTICE));
+            assert_eq!(h.machine.click_wait.picture_watch.rounds, None);
+
+            connect_switch(&mut h, turn + 2, "switch Mail\n", "Mail");
+            let back = h.start_round(turn + 3, 1);
+            if turn == 8 {
+                assert_idle_return_pause(&h, &back);
+            } else {
+                assert_picture_reminder(&back, PICTURE_RETURN_NOTICE);
+                assert!(request_text(&back).contains("Now operating \"Mail\""));
+            }
+        }
+    }
+
+    #[test]
+    fn opening_and_closing_downloads_in_one_window_pauses_before_the_third_return() {
+        let mut h = magnifier_page();
+        for turn in [2, 4, 6] {
+            let away = open_page(&mut h, turn, "key ctrl+j", "Downloads", false);
+            assert_picture_reminder(&away, AWAY);
+            let back = zoom_click(&mut h, turn + 1, "key ctrl+w", image_tab(turn + 2));
+            if turn == 6 {
+                assert_idle_return_pause(&h, &back);
+            } else {
+                assert_picture_reminder(&back, PICTURE_RETURN_NOTICE);
+            }
+        }
+    }
+
+    #[test]
+    fn only_an_unscrolled_embedded_picture_suggests_scrolling_on_return() {
+        let mut h = painted_page();
+        connect_switch(&mut h, 2, "switch Chrome\n", "Chrome");
+        // Even the same window key and title in another app are a different page.
+        assert_picture_reminder(&h.start_round(3, 1), AWAY);
+        open_page(&mut h, 3, "scroll 50 50 down 1", "Window", false);
+        connect_switch(&mut h, 4, "switch Mail\n", "Mail");
+        assert_picture_reminder(&h.start_round(5, 1), PICTURE_SCROLL_NOTICE);
+        open_page(&mut h, 5, "scroll 50 50 down 1", "Window", false);
+        connect_switch(&mut h, 6, "switch Chrome\n", "Chrome");
+        assert_picture_reminder(&h.start_round(7, 1), AWAY);
+        connect_switch(&mut h, 7, "switch Mail\n", "Mail");
+        let back = h.start_round(8, 1);
+        assert_picture_reminder(&back, PICTURE_RETURN_NOTICE);
+        assert!(request_text(&back).contains("Now operating \"Mail\""));
+    }
+
+    #[test]
+    fn a_painted_page_matches_the_full_title_and_window_but_quotes_only_a_short_title() {
+        let title = format!("R\n\"{}", "界".repeat(90));
+        for named in [true, false] {
+            let mut page = image_tab(1);
+            page.scene.focused_window_title = named.then(|| format!("(1) {title}"));
+            let mut h = browser_task("Export", page.clone());
+            page.frame = 2;
+            let zoomed = zoom_click(&mut h, 1, "click 712 127", page.clone());
+            assert!(request_text(&zoomed).contains(MAGNIFIER_NOTICE));
+            h.text(2, "look\n");
+            let mut other = page.clone();
+            other.frame = 3;
+            if named {
+                // The two titles look identical after shortening.
+                other.scene.focused_window_title = Some(format!("{title} (copy)"));
+            } else {
+                other.scene.focused_window_key = Some(uuid::Uuid::from_u128(12));
+            }
+            let away = h.round_with_picture(3, other, None);
+            let place = if named {
+                format!(" \"R\\\"{}\"", "界".repeat(78))
+            } else {
+                String::new()
+            };
+            assert_picture_reminder(&away, &format!("You left the picture{place}."));
+            h.text(3, "look\n");
+            page.frame = 4;
+            page.scene.focused_window_title = named.then(|| format!("(99+) {title}"));
+            assert_picture_reminder(&h.round_with_picture(4, page, None), PICTURE_RETURN_NOTICE);
+        }
+    }
+
+    #[test]
+    fn a_second_magnifier_notice_on_the_same_page_keeps_the_idle_return_count() {
+        let mut h = magnifier_page();
+        open_page(&mut h, 2, "key ctrl+j", "Downloads", false);
+        let back = zoom_click(&mut h, 3, "key ctrl+w", image_tab(4));
+        assert_picture_reminder(&back, PICTURE_RETURN_NOTICE);
+        let zoomed = zoom_click(&mut h, 4, "click 643 255", image_tab(5));
+        assert!(request_text(&zoomed).contains(MAGNIFIER_NOTICE));
+        let away = open_page(&mut h, 5, "key ctrl+j", "Downloads", false);
+        assert_picture_reminder(&away, AWAY);
+        let page = h.machine.click_wait.visits.painted.as_ref().unwrap();
+        assert_eq!(page.idle_returns, 1);
+    }
+
+    #[test]
+    fn a_successful_type_or_click_without_a_change_is_still_an_idle_trip() {
+        for input in ["type \"report\"", "click 70 60"] {
+            let mut h = magnifier_page();
+            connect_switch(&mut h, 2, "switch Chrome\n", "Chrome");
+            h.start_round(3, 1);
+            assert_eq!(act_commands(&h.text(3, &format!("{input}\nlook\n"))), [2]);
+            h.result(2, ActionResult::Ok);
+            h.tick(400);
+            h.start_round(4, 1);
+            connect_switch(&mut h, 4, "switch Mail\n", "Mail");
+            assert_picture_reminder(&h.start_round(5, 1), PICTURE_RETURN_NOTICE);
+        }
+    }
+
+    #[test]
+    fn useful_work_elsewhere_changes_the_picture_reminder_and_resets_idle_returns() {
+        for work in ["type \"file:///home/user/\"", "click 70 60"] {
+            let mut h = painted_page();
+            open_page(&mut h, 2, "key ctrl+j", "Downloads", false);
+            let back = open_page(&mut h, 3, "key ctrl+w", "Window", false);
+            assert_picture_reminder(&back, PICTURE_SCROLL_NOTICE);
+            let away = open_page(&mut h, 4, "key ctrl+j", "Downloads", false);
+            assert_picture_reminder(&away, AWAY);
+            open_page(&mut h, 5, work, "Downloads", false);
+            let back = open_page(&mut h, 6, "key ctrl+w", "Window", false);
+            assert_picture_reminder(&back, PICTURE_WORK_RETURN_NOTICE);
+            let away = open_page(&mut h, 7, "key ctrl+j", "Downloads", false);
+            assert_picture_reminder(&away, AWAY);
+            let page = h.machine.click_wait.visits.painted.as_ref().unwrap();
+            assert_eq!(page.idle_returns, 0, "{work}");
+        }
+    }
+
+    #[test]
+    fn returning_after_work_takes_priority_over_repeated_app_switches() {
+        let mut h = magnifier_page();
+        switch_to(&mut h, 2, "Chrome", picture(1));
+        open_page(&mut h, 3, "type \"report\"", "Downloads", false);
+        switch_to(&mut h, 4, "Editor", picture(1));
+        connect_switch(&mut h, 5, "switch Mail\n", "Mail");
+        let back = h.start_round(6, 1);
+        assert_picture_reminder(&back, PICTURE_WORK_RETURN_NOTICE);
+        assert!(request_text(&back).contains("Now operating \"Mail\""));
+    }
+
+    #[test]
+    fn returning_after_work_takes_priority_over_alternating_actions() {
+        let mut h = painted_page();
+        for turn in [2, 4] {
+            open_page(&mut h, turn, "key ctrl+j", "Downloads", false);
+            let back = open_page(&mut h, turn + 1, "click 20 5", "Window", false);
+            assert_picture_reminder(&back, PICTURE_WORK_RETURN_NOTICE);
+        }
+        assert_eq!(h.machine.repetition.alternating, 1);
+    }
+
+    #[test]
+    fn a_reacting_control_new_message_or_resume_forgets_the_painted_page() {
+        for reset in ["click", "correction", "resume"] {
+            let mut h = magnifier_page();
+            match reset {
+                "click" => {
+                    h.text(2, "click 120 80 \"Menu\"\nlook\n");
+                    h.change(3, h.now, true, 0.001);
+                    h.result(2, ActionResult::Ok);
+                    h.tick(400);
+                }
+                "correction" => {
+                    h.input(Input::Say {
+                        text: "Read it instead".into(),
+                    });
+                }
+                _ => {
+                    h.input(Input::Pause);
+                    h.input(Input::Resume);
+                }
+            }
+            assert!(has_start_turn(&h.start_round(3, 3), 3));
+            let away = open_page(&mut h, 3, "key ctrl+j", "Downloads", false);
+            assert!(!request_text(&away).contains("only painted"), "{reset}");
+            let back = open_page(&mut h, 4, "key ctrl+w", "Window", false);
+            assert!(request_text(&back).contains(REVISIT_NOTICE), "{reset}");
+        }
+    }
+
+    #[test]
+    fn painted_page_reminders_survive_blank_replies_failures_and_picture_restarts() {
+        let mut h = magnifier_page();
+        connect_switch(&mut h, 2, "switch Chrome\n", "Chrome");
+        assert_picture_reminder(&h.start_round(3, 1), AWAY);
+        h.text(3, "  \n");
+        interrupt_reply(&mut h, 3);
+        assert_picture_reminder(&h.start_round(4, 1), AWAY);
+        h.text(4, "look\n");
+        assert!(!request_text(&h.start_round(5, 1)).contains(AWAY));
+        connect_switch(&mut h, 5, "switch Mail\n", "Mail");
+        assert_picture_reminder(&h.start_round(6, 1), PICTURE_RETURN_NOTICE);
+        assert!(has_cancel(&h.change(2, h.now, false, 0.4), 6));
+        h.tick(80);
+        assert_picture_reminder(&h.start_round(6, 2), PICTURE_RETURN_NOTICE);
+        interrupt_reply(&mut h, 7);
+        assert_picture_reminder(&h.start_round(7, 2), PICTURE_RETURN_NOTICE);
+        h.text(8, "look\n");
+        assert!(!request_text(&h.start_round(8, 2)).contains(PICTURE_RETURN_NOTICE));
+        let page = h.machine.click_wait.visits.painted.as_ref().unwrap();
+        assert_eq!(page.idle_returns, 1);
+    }
+
+    #[test]
+    fn an_older_frame_cannot_consume_the_painted_return_reminder() {
+        let mut h = magnifier_page();
+        open_page(&mut h, 2, "key ctrl+j", "Downloads", false);
+        h.text(3, "look\n");
+        h.change_with_scene(5, h.now, 0.01, scene());
+        let old = h.start_round(4, 4);
+        assert!(!request_text(&old).contains(PICTURE_RETURN_NOTICE));
+        h.text(4, "look\n");
+        assert_picture_reminder(&h.start_round(5, 5), PICTURE_RETURN_NOTICE);
+    }
+
+    #[test]
+    fn cleanup_can_leave_and_return_to_a_painted_page_without_reminders_or_pause() {
+        let mut h = magnifier_page();
+        open_page(&mut h, 2, "key ctrl+j", "Downloads", false);
+        h.text(3, "done \"Only a picture\"\n");
+        let check = request_text(&h.start_round(4, 4));
+        assert!(check.contains("Before the user gets this answer, clean up"));
+        assert!(!check.contains(PICTURE_RETURN_NOTICE));
+        for turn in [4, 6] {
+            let away = open_page(&mut h, turn, "key ctrl+j", "Downloads", false);
+            assert!(!request_text(&away).contains("only painted"));
+            let back = open_page(&mut h, turn + 1, "key ctrl+w", "Window", false);
+            assert!(!request_text(&back).contains(PICTURE_RETURN_NOTICE));
+        }
+        h.text(8, "done\n");
+        // Opening Downloads during cleanup warrants one more check.
+        assert!(request_text(&h.start_round(9, 9)).contains(PLAIN_CLEANUP));
+        h.text(9, "done\n");
+        assert_eq!(h.machine.summary.as_deref(), Some("Only a picture"));
+    }
+
+    #[test]
+    fn done_in_the_fourteenth_picture_round_finishes_with_or_without_cleanup() {
+        for cleanup in [false, true] {
+            let mut h = magnifier_page();
+            let mut next = scene();
+            if cleanup {
+                next.window_count += 1;
+            }
+            // The magnifier notice on turn 2 started the count at zero.
+            for turn in 2..=14 {
+                h.text(turn, "look\n");
+                h.round_with_scene(turn + 1, turn + 1, next.clone());
+            }
+            assert_eq!(h.machine.click_wait.picture_watch.rounds, Some(13));
+            h.text(15, "done \"Only a picture\"\n");
+            assert_eq!(h.machine.click_wait.picture_watch.rounds, Some(13));
+            if cleanup {
+                assert!(request_text(&h.start_round(16, 16)).contains(PLAIN_CLEANUP));
+                h.text(16, "look\n");
+                assert!(has_start_turn(&h.start_round(17, 17), 17));
+                switch_to(&mut h, 17, "Editor", picture(1));
+                assert_eq!(h.machine.click_wait.picture_watch.rounds, Some(13));
+                h.text(18, "done\n");
+            }
+            assert_eq!(h.machine.state, TaskState::Done);
+            assert_eq!(h.machine.summary.as_deref(), Some("Only a picture"));
+        }
+    }
+
+    #[test]
+    fn a_third_blocked_click_during_cleanup_delivers_the_answer() {
+        let mut h = painted_page();
+        h.text(2, "key enter\ndone \"Only a picture\"\n");
+        h.result(3, ActionResult::Ok);
+        h.tick(400);
+        let check = h.round_with_picture(3, browser_picture(1, "Window"), None);
+        assert!(request_text(&check).contains("Before the user gets this answer"));
+        for turn in 3..=4 {
+            refused_export(&mut h, turn);
+            assert_eq!(h.machine.state, TaskState::Running);
+        }
+        assert!(act_commands(&h.text(5, EXPORT)).is_empty());
+        assert_eq!(h.machine.state, TaskState::Done);
+        assert_eq!(h.machine.summary.as_deref(), Some("Only a picture"));
+    }
+
     #[test]
     fn the_scroll_advice_resets_when_the_page_changes_or_a_scroll_moves_one_cell() {
         let scroll = "scroll 100 80 down 1\nlook\n";
@@ -10058,7 +12421,13 @@ mod tests {
             assert!(request_text(&next).contains("Do not scroll again."));
             if leave {
                 h.text(4, "look\n");
-                assert_firm_notice(&h.round_with_picture(5, browser_picture(3, GUIDE), None), 2);
+                let away = h.round_with_picture(5, browser_picture(3, GUIDE), None);
+                assert_picture_reminder(&away, AWAY);
+                h.text(5, "look\n");
+                let same = h.round_with_picture(6, browser_picture(4, GUIDE), None);
+                assert!(!request_text(&same).contains("only painted"));
+                h.text(6, "look\n");
+                assert_picture_reminder(&h.start_round(7, 5), PICTURE_RETURN_NOTICE);
             } else {
                 assert_eq!(act_commands(&h.text(4, scroll)), [5]);
                 h.change(3, h.now, true, 0.001);
@@ -10316,6 +12685,7 @@ mod tests {
         assert!(h.machine.round.as_ref().unwrap().wait.is_some());
         advance_with_header(&mut h, 1);
         assert_eq!(h.machine.click_wait.blocked, 0);
+        assert!(h.machine.wait_run.is_none());
         assert_eq!(h.machine.repetition.ineffective, 3);
         assert_eq!(h.machine.next_command, 4);
         assert_picture_pause(&mut h, 5, false);
@@ -10349,7 +12719,11 @@ mod tests {
                 2,
             );
         }
-        let effects = h.text(4, "click 120 80 double \"Export button\"\nkey enter\n");
+        // The refusal skips the rest of the batch, so this done was never accepted.
+        let effects = h.text(
+            4,
+            "click 120 80 double \"Export button\"\ndone \"skipped\"\n",
+        );
         assert!(act_commands(&effects).is_empty());
         assert_eq!(h.machine.next_command, 3);
         assert_eq!(
@@ -10632,8 +13006,13 @@ mod tests {
         confirm_buttons(&mut h, 2, "120 80", "120 80");
         for turn in [3, 7, 11] {
             switch_to(&mut h, turn, "Chrome", browser_picture(1, "Other"));
-            h.text(turn + 1, "look\n");
-            h.round_with_picture(turn + 2, browser_picture(1, "Other"), None);
+            // Keep the third refusal reachable before the third idle return.
+            if turn == 3 {
+                open_page(&mut h, turn + 1, "type \"report\"", "Other", false);
+            } else {
+                h.text(turn + 1, "look\n");
+                h.round_with_picture(turn + 2, browser_picture(1, "Other"), None);
+            }
             switch_to(
                 &mut h,
                 turn + 2,
@@ -10648,7 +13027,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(h.machine.next_command, 3);
+        assert_eq!(h.machine.next_command, 4); // Two clicks and one type.
         assert_eq!(h.machine.reason, Some(PauseReason::Stuck));
         assert_eq!(
             h.machine.detail.as_deref(),
@@ -10690,7 +13069,7 @@ mod tests {
     fn open_page(h: &mut Harness, turn: u64, line: &str, title: &str, late: bool) -> Vec<Effect> {
         let id = h.machine.next_command;
         h.tick(100);
-        let effects = h.text(turn, &format!("{line}\nlook\n"));
+        let effects = h.reply(turn, &format!("{line}\nlook\n"));
         assert_eq!(act_commands(&effects), [id], "{line}");
         let page = browser_picture(turn + 1, title);
         if late {
@@ -10736,7 +13115,8 @@ mod tests {
             let mut h = painted_page();
             // The second button must keep its own extra click.
             open_page(&mut h, 2, there, "Downloads", late);
-            open_page(&mut h, 3, back, "Window", late);
+            // A reacting click on Downloads makes only the next two returns idle.
+            open_page(&mut h, 3, "click 20 5", "Window", late);
             dead_export(&mut h, 4);
             // The next try waits until the extra click has had its 2.5 seconds.
             assert!(act_commands(&h.text(5, EXPORT)).is_empty());
@@ -11145,7 +13525,7 @@ mod tests {
     #[test]
     fn replacing_the_tab_forgets_a_button_even_if_the_page_looks_the_same() {
         let mut h = painted_page();
-        assert_eq!(act_commands(&h.text(2, "replacetab\n")), [3]);
+        assert_eq!(act_commands(&h.reply(2, "replacetab\n")), [3]);
         h.result(3, ActionResult::Ok);
         h.tick(400);
         h.round_with_picture(3, browser_picture(1, "Window"), None);
@@ -11372,7 +13752,7 @@ mod tests {
         two_dead_clicks(&mut h);
         h.tick(2100);
         let mut other = scene();
-        other.focused_window_title = Some("Guide".into());
+        other.window_count += 1;
         assert_firm_notice(&h.round_with_scene(2, 1, other), 2);
         h.text(2, "note \"March report\"\n");
         h.text_done(2, false);
@@ -11577,6 +13957,254 @@ mod tests {
         h.text(2, "done \"PN-402, Kite, 4\"\n");
         h.text_done(2, false);
         assert_eq!(h.machine.state, TaskState::Done);
+    }
+
+    #[test]
+    fn revisiting_birch_reminds_once_until_a_new_note_is_written() {
+        let birch = "Birch - Google Chrome";
+        let mut h = browser_task("Compare three shops", browser_picture(1, "Maple"));
+        open_page(&mut h, 1, "note \"Maple 12\"\nkey ctrl+2", "Cedar", false);
+        let first = open_page(&mut h, 2, "note \"Cedar 15\"\nkey ctrl+3", birch, false);
+        assert!(!request_text(&first).contains(REVISIT_NOTICE));
+        open_page(&mut h, 3, "key ctrl+w", "Shops", false);
+        let back = request_text(&open_page(&mut h, 4, "click 80 80", birch, true));
+        assert!(back.contains("Remembered notes:\n- Maple 12\n- Cedar 15"));
+        assert_eq!(back.matches(REVISIT_NOTICE).count(), 1);
+        assert_eq!(h.machine.steps.len(), 4);
+
+        h.text(5, "look\n");
+        let same = h.round_with_picture(6, browser_picture(6, birch), None);
+        assert!(!request_text(&same).contains(REVISIT_NOTICE));
+        open_page(&mut h, 6, "note \"Birch 10\"\nkey ctrl+w", "Shops", false);
+        let again = request_text(&open_page(&mut h, 7, "key ctrl+shift+t", birch, false));
+        assert!(again.contains("Birch 10"));
+        assert!(!again.contains(REVISIT_NOTICE));
+        let maple = open_page(&mut h, 8, "key ctrl+1", "Maple", false);
+        assert!(!request_text(&maple).contains(REVISIT_NOTICE));
+    }
+
+    #[test]
+    fn repeating_an_old_note_does_not_count_and_new_user_text_forgets_visits() {
+        let mut h = browser_task("Compare prices", browser_picture(1, "Maple"));
+        open_page(&mut h, 1, "note \"Maple 12\"\nkey ctrl+2", "Birch", false);
+        open_page(&mut h, 2, "note \"price 12\"\nkey ctrl+1", "Maple", false);
+        let back = open_page(&mut h, 3, "click 80 80", "Birch", false);
+        assert!(request_text(&back).contains(REVISIT_NOTICE));
+        open_page(&mut h, 4, "key ctrl+w", "Shops", false);
+        h.input(Input::Say {
+            text: "Check delivery times instead".into(),
+        });
+        let reset = h.round_with_picture(6, browser_picture(6, "Birch"), None);
+        assert!(request_text(&reset).contains("Check delivery times instead"));
+        assert!(!request_text(&reset).contains(REVISIT_NOTICE));
+    }
+
+    #[test]
+    fn unread_counts_do_not_split_a_visit_or_hide_a_return() {
+        let inbox = |frame, count| browser_picture(frame, &format!("({count}) Inbox - Chromium"));
+        let mut h = browser_task("Read mail", inbox(1, "1"));
+        h.text(1, "look\n");
+        let same = h.round_with_picture(2, inbox(2, "2"), None);
+        assert!(!request_text(&same).contains(REVISIT_NOTICE));
+        // The observer saw us leave, even though no picture of the other page was sent.
+        h.change_with_scene(3, h.now, 0.01, scene());
+        h.text(2, "look\n");
+        let back = h.round_with_picture(3, inbox(4, "99+"), None);
+        assert!(request_text(&back).contains(REVISIT_NOTICE));
+    }
+
+    fn unanswered_revisit() -> Harness {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        h.text(1, "look\n");
+        h.round_with_picture(2, browser_picture(2, "Other"), None);
+        h.text(2, "look\n");
+        let back = h.start_round(3, 3);
+        assert_eq!(request_text(&back).matches(REVISIT_NOTICE).count(), 1);
+        h
+    }
+
+    #[test]
+    fn revisit_notice_survives_a_picture_change_before_text() {
+        let mut h = unanswered_revisit();
+        assert!(has_cancel(&h.change(4, h.now, false, 0.4), 3));
+        h.tick(80);
+        let restarted = h.start_round(3, 4);
+        assert_eq!(request_text(&restarted).matches(REVISIT_NOTICE).count(), 1);
+
+        h.text(4, "look\n");
+        let next = h.start_round(4, 5);
+        assert!(has_start_turn(&next, 5));
+        assert!(!request_text(&next).contains(REVISIT_NOTICE));
+    }
+
+    #[test]
+    fn revisit_notice_survives_an_engine_failure_before_text() {
+        let mut h = unanswered_revisit();
+        interrupt_reply(&mut h, 3);
+        let retry = h.start_round(4, 3);
+        assert_eq!(request_text(&retry).matches(REVISIT_NOTICE).count(), 1);
+
+        h.text(4, "look\n");
+        let next = h.start_round(5, 4);
+        assert!(has_start_turn(&next, 5));
+        assert!(!request_text(&next).contains(REVISIT_NOTICE));
+    }
+
+    #[test]
+    fn an_older_picture_does_not_use_the_next_visits_reminder() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        h.text(1, "look\n");
+        h.round_with_picture(2, browser_picture(2, "Other"), None);
+        h.text(2, "look\n");
+        // The observer has already seen the return while frame 3 is still in flight.
+        h.change_with_scene(4, h.now, 0.01, scene());
+        let old = h.round_with_picture(3, browser_picture(3, "Other"), None);
+        assert!(!request_text(&old).contains(REVISIT_NOTICE));
+        h.text(3, "look\n");
+        assert!(request_text(&h.start_round(4, 4)).contains(REVISIT_NOTICE));
+    }
+
+    #[test]
+    fn an_unanswered_picture_does_not_count_and_notes_follow_the_pictured_window() {
+        let mut h = Harness::new(TaskSettings::default());
+        let other = SceneState {
+            focused_window_key: Some(uuid::Uuid::from_u128(11)),
+            ..scene()
+        };
+        h.start_task();
+        interrupt_reply(&mut h, 1);
+        h.round_with_scene(2, 2, other.clone());
+        h.text(2, "look\n");
+        let first = h.start_round(3, 3);
+        assert!(!request_text(&first).contains(REVISIT_NOTICE));
+
+        // The focus changes before the reply to picture 3 arrives.
+        h.change_with_scene(4, h.now, 0.01, other.clone());
+        h.text(3, "note \"price 12\"\nlook\n");
+        let back = h.round_with_scene(4, 4, other);
+        assert!(request_text(&back).contains(REVISIT_NOTICE));
+        h.text(4, "look\n");
+        let noted = h.start_round(5, 5);
+        assert!(request_text(&noted).contains("price 12"));
+        assert!(!request_text(&noted).contains(REVISIT_NOTICE));
+    }
+
+    #[test]
+    fn blank_tabs_and_missing_titles_end_a_visit_but_are_not_pages() {
+        for title in [
+            None,
+            Some(""),
+            Some("New Tab - Google Chrome"),
+            Some("新标签页 - Chromium"),
+        ] {
+            let blank = SceneState {
+                focused_window_title: title.map(String::from),
+                ..scene()
+            };
+            let mut h = Harness::new(TaskSettings::default());
+            h.start_task();
+            h.text(1, "look\n");
+            h.round_with_scene(2, 2, blank.clone());
+            h.text(2, "  \n");
+            assert_eq!(h.machine.click_wait.visits.first_frame, Some(2));
+            h.text(2, "note \"check prices\"\nlook\n");
+            assert_eq!(h.machine.click_wait.visits.first_frame, None);
+            assert!(request_text(&h.start_round(3, 3)).contains(REVISIT_NOTICE));
+            h.text(3, "look\n");
+            let again = h.round_with_scene(4, 4, blank);
+            assert!(has_start_turn(&again, 4));
+            assert!(!request_text(&again).contains(REVISIT_NOTICE));
+        }
+    }
+
+    #[test]
+    fn only_the_sixteen_most_recent_pages_can_trigger_a_revisit_notice() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.input(Input::Start {
+            text: "Compare".into(),
+        });
+        let page = |number| SceneState {
+            focused_window_title: Some(format!("Shop {number}")),
+            ..scene()
+        };
+        for round in 1..=17 {
+            h.round_with_scene(round, round, page(round));
+            h.text(round, "look\n");
+        }
+        let second = h.round_with_scene(18, 18, page(2));
+        assert!(request_text(&second).contains(REVISIT_NOTICE));
+        h.text(18, "look\n");
+        let first = h.round_with_scene(19, 19, page(1));
+        assert!(has_start_turn(&first, 19));
+        assert!(!request_text(&first).contains(REVISIT_NOTICE));
+    }
+
+    #[test]
+    fn revisits_during_cleanup_do_not_ask_for_notes() {
+        let mut h = browser_task("Read the guide", browser_picture(1, START_PAGE));
+        open_page(&mut h, 1, "key ctrl+2", GUIDE, false);
+        h.text(2, "done \"Every half hour\"\n");
+        let check = request_text(&h.round_with_picture(3, browser_picture(3, START_PAGE), None));
+        assert!(check.contains("Before the user gets this answer, clean up"));
+        assert!(!check.contains(REVISIT_NOTICE));
+        let next = open_page(&mut h, 3, "key ctrl+2", GUIDE, false);
+        assert!(!request_text(&next).contains(REVISIT_NOTICE));
+    }
+
+    #[test]
+    fn back_and_forth_takes_priority_on_a_revisit_with_or_without_notes() {
+        for with_notes in [false, true] {
+            let mut h = browser_task("Compare", browser_picture(1, START_PAGE));
+            open_page(&mut h, 1, "key ctrl+2", GUIDE, false);
+            if with_notes {
+                h.text(2, "note \"Guide 42\"\n");
+            }
+            open_page(&mut h, 2, "key ctrl+1", START_PAGE, false);
+            open_page(&mut h, 3, "key ctrl+2", GUIDE, false);
+            let back = request_text(&open_page(&mut h, 4, "key ctrl+1", START_PAGE, false));
+            assert_eq!(back.contains(BACK_AND_FORTH_NOTES_NOTICE), with_notes);
+            assert_eq!(back.contains(BACK_AND_FORTH_NOTICE), !with_notes);
+            assert!(!back.contains(REVISIT_NOTICE));
+            h.text(5, "look\n");
+            let same = h.round_with_picture(6, browser_picture(6, START_PAGE), None);
+            assert!(!request_text(&same).contains(REVISIT_NOTICE));
+        }
+    }
+
+    #[test]
+    fn same_title_in_another_app_is_new_and_switching_takes_priority_on_return() {
+        let mut h = Harness::apps();
+        h.start_task();
+        connect_switch(&mut h, 1, "switch Editor\n", "Editor");
+        assert!(!request_text(&h.start_round(2, 1)).contains(REVISIT_NOTICE));
+        connect_switch(&mut h, 2, "switch Mail\n", "Mail");
+        let back = request_text(&h.start_round(3, 1));
+        assert!(back.contains(SWITCHING_NOTICE));
+        assert!(!back.contains(REVISIT_NOTICE));
+        h.text(3, "look\n");
+        assert!(!request_text(&h.start_round(4, 1)).contains(REVISIT_NOTICE));
+        connect_switch(&mut h, 4, "switch Editor\n", "Editor");
+        assert!(request_text(&h.start_round(5, 1)).contains(REVISIT_NOTICE));
+    }
+
+    #[test]
+    fn painted_button_notices_take_priority_on_a_revisit() {
+        for wait in [400, 2500] {
+            let mut h = Harness::new(TaskSettings::default());
+            h.start_task();
+            h.text(1, "look\n");
+            h.round_with_picture(2, browser_picture(2, "Report"), None);
+            h.text(2, "click 100 80\nclick 120 80\nlook\n");
+            h.result(1, ActionResult::Ok);
+            h.tick(120);
+            h.result(2, ActionResult::Ok);
+            h.tick(wait);
+            let back = request_text(&h.start_round(3, 3));
+            assert!(back.contains("only painted"));
+            assert!(!back.contains(REVISIT_NOTICE));
+        }
     }
 
     #[test]
@@ -12080,6 +14708,127 @@ mod tests {
     }
 
     #[test]
+    fn waiting_requires_both_the_round_and_the_time_threshold() {
+        for (delay, warning, pause) in [(5000, 4, 12), (2000, 5, 30), (10000, 4, 12)] {
+            let mut h = Harness::new(TaskSettings::default());
+            h.start_task();
+            for turn in 1..=pause {
+                h.text(turn, "wait 1000\nwait 1000\nlook\n");
+                h.tick(1000);
+                h.tick(delay - 1000);
+                if turn == pause {
+                    break;
+                }
+                let next = h.start_round(turn + 1, 1);
+                let seconds = turn * delay / 1000;
+                let text = request_text(&next);
+                assert!(text.contains("changed=none"));
+                assert_eq!(
+                    text.contains("Waiting longer will not help"),
+                    turn >= warning
+                );
+                if turn >= warning {
+                    assert!(text.contains(&format!("The picture has not changed for {seconds} s. Waiting longer will not help unless something on the screen says it is still working. Take the next step, or write done and say what is missing.")));
+                }
+            }
+            assert_eq!(h.machine.reason, Some(PauseReason::Stuck));
+            assert!(h
+                .machine
+                .detail
+                .as_deref()
+                .unwrap()
+                .contains("without a change"));
+            h.input(Input::Resume);
+            let next = h.start_round(pause + 1, 1);
+            assert!(has_start_turn(&next, pause + 1));
+            assert!(!request_text(&next).contains("Waiting longer"));
+        }
+    }
+
+    #[test]
+    fn only_valid_waits_and_looks_count_and_every_intervention_resets_the_run() {
+        for reset in [
+            "change", "region", "input", "refused", "apps", "switch", "note", "zoom", "empty",
+            "say", "resume",
+        ] {
+            let mut h = Harness::apps();
+            h.start_task();
+            for turn in 1..=4 {
+                h.tick(3000);
+                // New frames alone do not mean the visible content changed.
+                h.input(moving_header(turn + 1, h.now));
+                h.text(turn, "bad line\nlook\n");
+                let text = request_text(&h.start_round(turn + 1, turn + 1));
+                assert_eq!(text.contains("Waiting longer"), turn == 4, "{reset}");
+            }
+            match reset {
+                "change" => {
+                    h.text(5, "wait 2000\nlook\n");
+                    h.tick(100);
+                    h.change(6, h.now, true, 0.001);
+                    h.tick(2000);
+                }
+                "region" => {
+                    h.text(5, "look\n");
+                    h.input(Input::Port(AgentPortEvent::Changed(ObserverUpdate {
+                        frame: 6,
+                        scene: scene(),
+                        changed_since_fetch: Some(NormalizedRect {
+                            x1: 0,
+                            y1: 0,
+                            x2: 50,
+                            y2: 50,
+                        }),
+                        ..ObserverUpdate::default()
+                    })));
+                }
+                "input" => {
+                    h.text(5, "move 100 100\nlook\n");
+                    h.result(1, ActionResult::Ok);
+                    h.tick(400);
+                }
+                "refused" => {
+                    h.text(5, "key alt+f4\n");
+                }
+                "apps" => {
+                    h.text(5, "apps\n");
+                    h.input(Input::Listed {
+                        epoch: 1,
+                        result: Ok("Local apps (* current)".into()),
+                    });
+                }
+                "switch" => {
+                    connect_switch(&mut h, 5, "switch Editor\n", "Editor");
+                }
+                "note" => {
+                    h.text(5, "note \"42\"\nlook\n");
+                }
+                "zoom" => {
+                    h.text(5, "zoom 20 20 100 100\n");
+                }
+                "empty" => {
+                    h.text_done(5, false);
+                }
+                "say" => {
+                    h.input(Input::Say {
+                        text: "Try the next one".into(),
+                    });
+                }
+                "resume" => {
+                    h.input(Input::Pause);
+                    h.tick(80_000);
+                    h.input(Input::Resume);
+                }
+                _ => unreachable!(),
+            }
+            let next = h.start_round(6, 6);
+            assert!(has_start_turn(&next, 6), "{reset}");
+            assert!(!request_text(&next).contains("Waiting longer"), "{reset}");
+            assert!(h.machine.wait_run.is_none(), "{reset}");
+        }
+    }
+
+    #[test]
     fn wait_ends_after_non_small_change_and_quiet() {
         let mut h = Harness::new(TaskSettings::default());
         h.start_task();
@@ -12229,20 +14978,191 @@ mod tests {
         }
     }
 
-    #[test]
-    fn non_small_change_ends_settle_after_80ms_quiet() {
+    fn start_input_after_typing(command: &str) -> Harness {
         let mut h = Harness::new(TaskSettings::default());
         h.start_task();
-        h.text(1, "click 100 100 \"button\"\n");
+        h.text(1, &format!("type \"FS-294806\"\n{command}\n"));
+        h.text_done(1, false);
+        assert_eq!(act_commands(&h.result(1, ActionResult::Ok)), [2]);
+        h
+    }
+
+    #[test]
+    fn submit_waits_for_the_confirmation_after_a_late_text_paint() {
+        for command in ["click 400 300 \"Save reference\"", "key Enter"] {
+            let mut h = start_input_after_typing(command);
+            h.tick(90);
+            h.change(2, h.now, false, 0.01); // The typed text appears during the submit.
+            h.tick(30);
+            h.result(2, ActionResult::Ok);
+            assert_eq!(
+                h.machine.next_deadline(),
+                Some(h.now + Duration::from_millis(250))
+            );
+            h.tick(170);
+            assert_eq!(h.machine.phase, Phase::Settling, "{command}");
+            h.change(3, h.now, false, 0.01); // Confirmation, 200 ms after the text.
+            assert_eq!(
+                h.machine.next_deadline(),
+                Some(h.now + Duration::from_millis(250))
+            );
+            h.tick(249);
+            assert_eq!(h.machine.phase, Phase::Settling);
+            let effects = h.tick(1);
+            assert_eq!(
+                effects
+                    .iter()
+                    .filter(|e| matches!(e, Effect::Fetch { round: 2, .. }))
+                    .count(),
+                1
+            );
+            assert!(request_text(&h.start_round(2, 3)).contains("[frame 3 "));
+        }
+    }
+
+    #[test]
+    fn submit_uses_the_last_two_successful_inputs_only() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        h.text(
+            1,
+            "type \"FS-294806\"\nwait 50\nnote \"reference\"\ndraw circle 100 100 20\nkey Return\n",
+        );
         h.text_done(1, false);
         h.result(1, ActionResult::Ok);
-        h.tick(100);
-        let at = h.now;
-        h.change(2, at, false, 0.1);
-        let effects = h.tick(80);
-        assert!(effects
+        assert_eq!(act_commands(&h.tick(50)), [2]);
+        h.result(2, ActionResult::Ok);
+        h.change(2, h.now, false, 0.01);
+        assert_eq!(
+            h.machine.next_deadline(),
+            Some(h.now + EXTENDED_SETTLE_QUIET)
+        );
+
+        for command in [
+            "click 400 300 right",
+            "click 400 300 double",
+            "key Shift+Enter",
+        ] {
+            let mut h = start_input_after_typing(command);
+            h.result(2, ActionResult::Ok);
+            h.change(2, h.now, false, 0.01);
+            assert_eq!(
+                h.machine.next_deadline(),
+                Some(h.now + SETTLE_QUIET),
+                "{command}"
+            );
+        }
+
+        let mut h = start_input_after_typing("move 400 300\nclick 400 300");
+        assert_eq!(act_commands(&h.result(2, ActionResult::Ok)), [3]);
+        h.result(3, ActionResult::Ok);
+        h.change(2, h.now, false, 0.01);
+        assert_eq!(h.machine.next_deadline(), Some(h.now + SETTLE_QUIET));
+    }
+
+    #[test]
+    fn submit_extends_only_effective_changes() {
+        let mut h = start_input_after_typing("click 400 300");
+        h.result(2, ActionResult::Ok);
+        assert_eq!(
+            h.machine.settle_deadline(),
+            Some((h.now + SETTLE_NO_CHANGE, SettleCompletion::NoChange))
+        );
+        h.tick(90);
+        h.change(2, h.now, true, 0.001);
+        assert_eq!(
+            h.machine.settle_deadline(),
+            Some((h.now + SETTLE_NO_CHANGE, SettleCompletion::SmallOnly))
+        );
+
+        let mut h = start_input_after_typing("click 400 300\nkey Tab");
+        h.result(2, ActionResult::Ok);
+        assert_eq!(act_commands(&h.tick(120)), [3]);
+        h.result(3, ActionResult::Stale);
+        assert_eq!(
+            h.machine.settle_deadline(),
+            Some((h.now + SETTLE_QUIET, SettleCompletion::Short))
+        );
+    }
+
+    #[test]
+    fn submit_settling_still_stops_at_the_maximum() {
+        let mut h = start_input_after_typing("key Enter");
+        h.result(2, ActionResult::Ok);
+        let limit = h.now + SETTLE_MAX;
+        for frame in 2..=3 {
+            h.change(frame, h.now, false, 0.01);
+            h.tick(200);
+        }
+        h.change(4, h.now, false, 0.01);
+        assert_eq!(h.machine.next_deadline(), Some(limit));
+        h.tick(199);
+        assert_eq!(h.machine.phase, Phase::Settling);
+        assert!(h
+            .tick(1)
             .iter()
-            .any(|effect| matches!(effect, Effect::Fetch { round: 2, .. })));
+            .any(|e| matches!(e, Effect::Fetch { round: 2, .. })));
+    }
+
+    #[test]
+    fn a_late_submit_confirmation_replaces_the_picture_before_text() {
+        let mut h = start_input_after_typing("click 400 300");
+        h.result(2, ActionResult::Ok);
+        h.change(2, h.now, false, 0.01);
+        h.tick(250);
+        assert!(has_start_turn(&h.start_round(2, 2), 2));
+        h.tick(20);
+        assert!(!has_cancel(&h.input(moving_header(3, h.now)), 2));
+        h.tick(20);
+        assert!(!has_cancel(&h.change(4, h.now, true, 0.001), 2));
+        h.tick(20);
+        assert!(has_cancel(&h.change(5, h.now, false, 0.01), 2));
+        assert!(h
+            .tick(80)
+            .iter()
+            .any(|e| matches!(e, Effect::Fetch { round: 2, .. })));
+        let retry = h.start_round(2, 5);
+        assert!(has_start_turn(&retry, 3));
+        assert!(request_text(&retry).contains("[frame 5 "));
+        h.tick(20);
+        assert!(!has_cancel(&h.change(6, h.now, false, 0.4), 3));
+    }
+
+    #[test]
+    fn click_and_type_alone_settle_after_80ms_quiet() {
+        for command in ["click 100 100 \"button\"", "type \"FS-294806\""] {
+            let mut h = Harness::new(TaskSettings::default());
+            h.start_task();
+            h.text(1, &format!("{command}\n"));
+            h.text_done(1, false);
+            h.result(1, ActionResult::Ok);
+            h.tick(100);
+            h.change(2, h.now, false, 0.1);
+            assert_eq!(h.machine.next_deadline(), Some(h.now + SETTLE_QUIET));
+            assert!(h
+                .tick(80)
+                .iter()
+                .any(|e| matches!(e, Effect::Fetch { round: 2, .. })));
+        }
+    }
+
+    #[test]
+    fn typing_in_the_previous_round_does_not_extend_click_settling() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        h.text(1, "click 100 100 \"field\"\ntype \"FS-294806\"\n");
+        h.text_done(1, false);
+        h.result(1, ActionResult::Ok);
+        assert_eq!(act_commands(&h.tick(120)), [2]);
+        h.result(2, ActionResult::Ok);
+        h.change(2, h.now, false, 0.01);
+        h.tick(80);
+        assert!(has_start_turn(&h.start_round(2, 2), 2));
+        h.text(2, "click 400 300 \"Save reference\"\n");
+        h.text_done(2, false);
+        h.result(3, ActionResult::Ok);
+        h.change(3, h.now, false, 0.01);
+        assert_eq!(h.machine.next_deadline(), Some(h.now + SETTLE_QUIET));
     }
 
     fn request_text(effects: &[Effect]) -> String {

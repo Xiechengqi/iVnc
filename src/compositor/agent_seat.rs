@@ -1117,16 +1117,26 @@ impl RunningAction {
                 });
                 let largest = dx.abs().max(dy.abs());
                 let parts = (largest + SCROLL_STEP_PIXELS - 1) / SCROLL_STEP_PIXELS;
-                let parts = parts.max(3) as f64;
+                // Horizontal wheel steps use integer v120 units. Send whole
+                // notches first so even a one-pixel remainder survives.
+                let parts = if dy == 0 { parts } else { parts.max(3) };
                 let mut at = start;
-                for _ in 0..parts as usize {
+                let mut remaining_x = dx;
+                for _ in 0..parts {
+                    let step_x = if dy == 0 {
+                        let step = remaining_x.clamp(-SCROLL_STEP_PIXELS, SCROLL_STEP_PIXELS);
+                        remaining_x -= step;
+                        step as f64
+                    } else {
+                        dx as f64 / parts as f64
+                    };
                     push_step(
                         &mut steps,
                         &mut at,
                         SCROLL_STEP_INTERVAL,
                         Step::Scroll {
-                            dx: dx as f64 / parts,
-                            dy: dy as f64 / parts,
+                            dx: step_x,
+                            dy: dy as f64 / parts as f64,
                         },
                     );
                 }
@@ -1544,6 +1554,37 @@ mod tests {
             .map(|step| step.at)
             .collect::<std::collections::BTreeSet<_>>()
             .len()
+    }
+
+    #[test]
+    fn horizontal_wheel_steps_preserve_distance_and_vertical_steps_stay_smooth() {
+        let steps = |dx, dy| {
+            RunningAction::new(
+                0,
+                None,
+                AgentAction::Scroll { x: 0, y: 0, dx, dy },
+                0,
+                (800, 600),
+                Instant::now(),
+            )
+            .unwrap()
+            .steps
+            .into_iter()
+            .filter_map(|step| match step.step {
+                Step::Scroll { dx, dy } => Some((dx, dy)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(steps(0, 100), vec![(0.0, 100.0 / 3.0); 3]);
+        for dx in [-32768, -6400, -121, -1, 1, 48, 120, 241, 5000] {
+            let parts = steps(dx, 0);
+            assert_eq!(parts.iter().map(|p| p.0).sum::<f64>(), dx as f64);
+            assert!(parts.iter().all(|&(x, y)| y == 0.0
+                && x.fract() == 0.0
+                && x.signum() == (dx as f64).signum()
+                && (1.0..=120.0).contains(&x.abs())));
+        }
     }
 
     #[test]

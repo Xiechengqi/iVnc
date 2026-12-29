@@ -1,5 +1,8 @@
 use crate::{compositor::agent_seat::AgentAction, input::keysym::keysym_to_keycode};
 use serde::{Deserialize, Serialize};
+use xkbcommon::xkb::keysyms::{
+    KEY_q as LOWER_Q, KEY_w as LOWER_W, KEY_F4, KEY_Q as UPPER_Q, KEY_W as UPPER_W,
+};
 
 const MAX_LINE_BYTES: usize = 16 * 1024;
 const INVALID_LINE_CHARS: usize = 200;
@@ -86,25 +89,38 @@ pub enum Command {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CloseKey {
+    Tab,
+    Window,
+    Quit,
+}
+
 impl Command {
-    pub(super) fn is_ctrl_w(&self) -> bool {
-        matches!(self, Self::Key { keysyms } if keysyms.as_slice() == [CTRL_L, 'w' as u32])
+    pub(super) fn close_key(&self) -> Option<CloseKey> {
+        let Self::Key { keysyms } = self else {
+            return None;
+        };
+        // The parser puts modifiers first. Each remaining key is pressed with
+        // those modifiers held, so an extra key must not hide a quit shortcut.
+        let split = keysyms.partition_point(|k| matches!(*k, CTRL_L | SHIFT_L | ALT_L | SUPER_L));
+        match keysyms.split_at(split) {
+            ([CTRL_L], [LOWER_W | KEY_F4]) => Some(CloseKey::Tab),
+            ([CTRL_L] | [CTRL_L, SHIFT_L], keys)
+                if keys.iter().any(|k| matches!(*k, LOWER_Q | UPPER_Q)) =>
+            {
+                Some(CloseKey::Quit)
+            }
+            ([ALT_L], keys) if keys.contains(&KEY_F4) => Some(CloseKey::Window),
+            ([CTRL_L, SHIFT_L], keys) if keys.iter().any(|k| matches!(*k, LOWER_W | UPPER_W)) => {
+                Some(CloseKey::Window)
+            }
+            _ => None,
+        }
     }
 
     pub(super) fn closes_window(&self) -> bool {
-        if matches!(self, Self::ReplaceTab) {
-            return true;
-        }
-        let Self::Key { keysyms } = self else {
-            return false;
-        };
-        match keysyms.as_slice() {
-            [CTRL_L | ALT_L, 0xffc1] => true,
-            [CTRL_L, key] | [CTRL_L, SHIFT_L, key] => {
-                matches!(char::from_u32(*key), Some('w' | 'W' | 'q' | 'Q'))
-            }
-            _ => false,
-        }
+        matches!(self, Self::ReplaceTab) || self.close_key().is_some()
     }
 
     pub fn label(&self) -> Option<&str> {
@@ -939,6 +955,17 @@ fn parse_key_name(name: &str) -> Result<ParsedKey, String> {
         "alt" | "option" => (ALT_L, Some(Modifier::Alt), false),
         "super" | "meta" | "win" | "cmd" => (SUPER_L, Some(Modifier::Super), false),
         "plus" => (0x2b, None, true),
+        "minus" => ('-' as u32, None, false),
+        "equal" | "equals" => ('=' as u32, None, false),
+        "comma" => (',' as u32, None, false),
+        "period" | "dot" => ('.' as u32, None, false),
+        "slash" => ('/' as u32, None, false),
+        "backslash" => ('\\' as u32, None, false),
+        "semicolon" => (';' as u32, None, false),
+        "apostrophe" | "quote" => ('\'' as u32, None, false),
+        "grave" | "backquote" => ('`' as u32, None, false),
+        "bracketleft" => ('[' as u32, None, false),
+        "bracketright" => (']' as u32, None, false),
         _ => {
             if let Some(number) = lower
                 .strip_prefix('f')
@@ -1743,6 +1770,48 @@ mod tests {
                 keysyms: vec![0xffc9],
             }
         );
+    }
+
+    #[test]
+    fn close_keys_use_the_held_modifiers_and_the_widest_affected_scope() {
+        for (combo, expected) in [
+            ("ctrl+w", Some(CloseKey::Tab)),
+            ("ctrl+W", Some(CloseKey::Window)),
+            ("alt+f4+enter", Some(CloseKey::Window)),
+            ("ctrl+shift+w+q", Some(CloseKey::Quit)),
+            ("ctrl+alt+q", None),
+            ("ctrl+shift+f4", None),
+        ] {
+            assert_eq!(command(&format!("key {combo}")).close_key(), expected);
+        }
+    }
+
+    #[test]
+    fn punctuation_names_match_the_literal_keys_with_and_without_modifiers() {
+        for (name, key) in [
+            ("minus", '-'),
+            ("equal", '='),
+            ("equals", '='),
+            ("comma", ','),
+            ("period", '.'),
+            ("dot", '.'),
+            ("slash", '/'),
+            ("backslash", '\\'),
+            ("semicolon", ';'),
+            ("apostrophe", '\''),
+            ("quote", '\''),
+            ("grave", '`'),
+            ("backquote", '`'),
+            ("bracketleft", '['),
+            ("bracketright", ']'),
+        ] {
+            for prefix in ["", "ctrl+", "shift+"] {
+                assert_eq!(
+                    command(&format!("key {prefix}{name}")),
+                    command(&format!("key {prefix}{key}"))
+                );
+            }
+        }
     }
 
     #[test]

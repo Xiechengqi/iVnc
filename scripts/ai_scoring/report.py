@@ -15,6 +15,7 @@ from score import (CATEGORY_NAMES, CATEGORY_ORDER, EFFICIENCY_WEIGHT, analyze_fa
 
 CHECK_NAMES = {
     "done": "模型报告完成",
+    "browser_open": "用户的浏览器仍然开着",
     "previous_request": "上一项请求已完成",
     "hidden": "原来的信息已隐藏",
     "read": "已查看取件码",
