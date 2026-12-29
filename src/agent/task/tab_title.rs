@@ -28,7 +28,7 @@ pub(super) fn marks(image: &DynamicImage, picture: &Picture, scale: f64) -> Vec<
         .collect()
 }
 
-fn close_buttons(strip: &[u32]) -> impl Iterator<Item = usize> + '_ {
+fn close_buttons(strip: &[u32]) -> impl DoubleEndedIterator<Item = usize> + '_ {
     (60..strip.len().saturating_sub(50)).filter_map(|left| {
         if strip[left] == 0 || strip[left - 8..left].iter().any(|&c| c != 0) {
             return None;
@@ -74,6 +74,18 @@ pub(super) fn count(strip: &[u32]) -> Option<usize> {
     let center = 12.0 + (left + right) as f64 / 2.0;
     (right - left < 22 && (center - 36.0).abs() <= 4.0 && !tail[left..=right].contains(&0))
         .then_some(widths.len())
+}
+
+// With a single empty tab at the start, all pages can go. If the rightmost
+// tab still looks like the empty one, close its neighbour instead.
+pub(super) fn rightmost_page(start: &[u32], now: &[u32]) -> Option<usize> {
+    let mut buttons = close_buttons(now).rev();
+    let last = buttons.next()?;
+    if best_match(start, now, last, false).is_some_and(|(_, score)| score >= 0.70) {
+        buttons.next()
+    } else {
+        Some(last)
+    }
 }
 
 // Both strips must already have a count confirmed by the + button.

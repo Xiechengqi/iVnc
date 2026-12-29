@@ -407,7 +407,7 @@ async function scenarios(t, browser, base) {
         assert((await calls(page)).notes[0].closed);
         assert.equal(await page.locator('.chat-question .chat-text').textContent(), hostile);
         assert.equal(await page.locator('.chat-question img').count(), 0);
-        assert.equal(await page.locator('.chat-question a').getAttribute('href'), 'https://example.org/');
+        assert.equal(await page.locator('.chat-question .chat-text a').getAttribute('href'), 'https://example.org/');
         assert(!await page.evaluate(() => JSON.stringify({ ...localStorage }).includes('onerror')));
         await push(page, run, { ...help, reason: 'error', detail: '服务超时' });
         await next(2);

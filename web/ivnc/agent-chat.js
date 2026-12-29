@@ -192,7 +192,7 @@ function createPicture(root) {
     };
 }
 
-export function createAgentChat(host, { client, onSelect, onMissing, onTarget = () => {}, desktop } = {}) {
+export function createAgentChat(host, { client, onSelect, onMissing, onTarget = () => {}, desktop, screenLink } = {}) {
     // The desktop loads its entry module directly, without a stylesheet link.
     if (!document.getElementById('ivnc-chat-styles')) {
         const style = document.createElement('style');
@@ -371,6 +371,10 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
         const disabled = send.disabled || !configured || answered;
         const card = cards.get(current?.id);
         if (card) card.screen.disabled = disabled || !own();
+        if (screenLink) {
+            if (!card || !own() || !asking(current) || answered) screenLink.remove();
+            else if (screenLink.parentElement !== card.answer) card.answer.append(screenLink);
+        }
         desktop?.setScreenDisabled(disabled);
         input.placeholder = own() ? (asking(current) ? t().answer : t().add) : selected ? t().follow : t().input;
         send.textContent = tr(sending ? 'sending' : 'send');
@@ -435,7 +439,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
         meta.append(steps, details);
         article.append(request, additions, answer, body, meta);
         flow.append(article);
-        const card = { article, body, activity, time, actions, pause, screen, stop, task: null };
+        const card = { article, answer, body, activity, time, actions, pause, screen, stop, task: null };
         steps.ontoggle = () => { if (steps.open) renderSteps(list, card.task); };
         card.update = next => {
             const previous = card.task;
@@ -445,7 +449,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
             if (next.corrections?.length !== previous?.corrections?.length) {
                 additions.replaceChildren(...(next.corrections || []).map(text => message('chat-said', text)));
             }
-            if (!previous || previous.state !== next.state || previous.summary !== next.summary || previous.question !== next.question) {
+            if (!previous || previous.state !== next.state || previous.summary !== next.summary || previous.question !== next.question || asking(previous) !== question) {
                 answer.replaceChildren();
                 if (question) answer.append(node('strong', '', t().ask), message('chat-text', next.question || ''));
                 else if (done && next.summary) answer.append(message('chat-text', next.summary));

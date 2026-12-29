@@ -26,6 +26,7 @@ use xkbcommon::xkb::keysyms::{
     KEY_t as LOWER_T, KEY_F6,
 };
 
+mod page_loading;
 mod screen_returns;
 mod tab_title;
 
@@ -432,7 +433,7 @@ fn same_image(a: Option<&str>, b: Option<&str>) -> bool {
             .is_some_and(|((_, a), (_, b))| a == b)
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct TabStrip {
     suffix: &'static str,
     window: Option<uuid::Uuid>,
@@ -449,7 +450,7 @@ struct TabStrip {
 enum TabCleanup {
     NoExtra,
     FilledBlank,
-    CloseTabs,
+    CloseTabs(&'static str),
     Compare(Arc<[u8]>),
     ExtraBehind(Arc<[u8]>),
 }
@@ -459,6 +460,7 @@ const TAB_TOLERANCE: f64 = 40.0;
 const FINISH_CLOSE_TABS: &str = r#"You opened extra tabs in this browser. When you have everything the user asked for, reply closetabs and then done "answer" in the same reply. Until then, do not use closetabs. If a page should stay open for the user, write only done."#;
 const FINISH_REPLACE_TAB: &str = r#"You opened a page in the only tab of this browser. When you have everything the user asked for, reply replacetab and then done "answer" in the same reply. Until then, do not use replacetab. If the page should stay open for the user, write only done."#;
 const CLOSE_TABS_NOTICE: &str = "Reply closetabs now to close all the tabs you opened and keep the user's tabs. Only if one should stay open for the user, close the others one at a time.";
+const CLOSE_ALL_TABS_NOTICE: &str = "This browser started with one empty tab, and you opened all the tabs it shows now. If the user only wanted information, reply closetabs now: it closes them all and brings the empty tab back. Only if the user wants a page left open, or one holds unsaved work, close the others one at a time and repeat done with the same answer.";
 const UNCLEAR_TABS: &str =
     "Cannot identify all the user's tabs. Close extra tabs one at a time with key ctrl+w or the x.";
 const KEEP_TABS: &str = "The user may want a tab left open. Close only unneeded tabs one at a time with key ctrl+w or the x.";
@@ -467,6 +469,18 @@ const FILLED_BLANK: &str = "This browser started with one empty tab, and you ope
 
 fn decode_picture(picture: &Picture) -> Option<image::DynamicImage> {
     image::load_from_memory_with_format(&picture.jpeg, image::ImageFormat::Jpeg).ok()
+}
+
+fn decode_chrome(picture: &Picture) -> Option<image::DynamicImage> {
+    let title = picture.scene.focused_window_title.as_deref()?;
+    if !matches!(
+        browser_suffix(title),
+        Some(" - Google Chrome" | " - Chromium")
+    ) || picture.height == 0
+    {
+        return None;
+    }
+    decode_picture(picture).filter(|image| image.width() == picture.image_width)
 }
 
 fn image_pixels_per_logical_pixel(image: &image::DynamicImage, picture: &Picture) -> f64 {
@@ -524,17 +538,7 @@ struct TabMeasurement {
 
 impl TabMeasurement {
     fn read(picture: &Picture) -> Self {
-        let suffix = picture
-            .scene
-            .focused_window_title
-            .as_deref()
-            .and_then(browser_suffix);
-        if !matches!(suffix, Some(" - Google Chrome" | " - Chromium")) || picture.height == 0 {
-            return Self::default();
-        }
-        let Some(image) =
-            decode_picture(picture).filter(|image| image.width() == picture.image_width)
-        else {
+        let Some(image) = decode_chrome(picture) else {
             return Self::default();
         };
         let scale = image_pixels_per_logical_pixel(&image, picture);
@@ -577,12 +581,18 @@ impl TabStrip {
 
     fn capture(picture: &Picture) -> Option<Self> {
         let title = picture.scene.focused_window_title.as_deref()?;
-        let suffix = browser_suffix(title)?;
+        browser_suffix(title)?;
         if picture.scene.window_count != 1 || picture.height == 0 {
             return None;
         }
         let image = decode_picture(picture)?;
         let scale = image_pixels_per_logical_pixel(&image, picture);
+        Self::from_image(picture, &image, scale)
+    }
+
+    fn from_image(picture: &Picture, image: &image::DynamicImage, scale: f64) -> Option<Self> {
+        let title = picture.scene.focused_window_title.as_deref()?;
+        let suffix = browser_suffix(title)?;
         let height = ((TAB_STRIP_HEIGHT * scale).round() as u32).clamp(1, image.height());
         let strip = image.crop_imm(0, 0, image.width(), height);
         let tabs = match suffix {
@@ -627,11 +637,19 @@ impl TabStrip {
                 .is_some_and(|title| title.ends_with(self.suffix))
     }
 
+    fn started_empty(&self) -> bool {
+        self.single_blank && self.layout.count == Some(1)
+    }
+
     fn close_target(&self, now: &TabMeasurement) -> Option<usize> {
         if now.layout.count? <= self.layout.count? {
             return None;
         }
-        tab_title::rightmost_extra(&self.title_marks, &now.marks)
+        if self.started_empty() {
+            tab_title::rightmost_page(&self.title_marks, &now.marks)
+        } else {
+            tab_title::rightmost_extra(&self.title_marks, &now.marks)
+        }
     }
 
     fn can_close_extra(&self, now: &TabMeasurement) -> bool {
@@ -928,9 +946,9 @@ impl DoneCheck {
 
     fn answer_notice(&self, tabs: Option<&TabCleanup>) -> Option<String> {
         let answer: String = self.answer.as_ref()?.chars().take(600).collect();
-        if matches!(tabs, Some(TabCleanup::CloseTabs)) {
+        if let Some(TabCleanup::CloseTabs(notice)) = tabs {
             return Some(format!(
-                "Your answer {answer:?} is kept for the user. {CLOSE_TABS_NOTICE}"
+                "Your answer {answer:?} is kept for the user. {notice}"
             ));
         }
         if matches!(tabs, Some(TabCleanup::ExtraBehind(_))) {
@@ -1187,9 +1205,9 @@ fn cleanup_notice(
         ));
         return text;
     }
-    if let Some(TabCleanup::CloseTabs) = tabs {
+    if let Some(TabCleanup::CloseTabs(notice)) = tabs {
         text.push(' ');
-        text.push_str(CLOSE_TABS_NOTICE);
+        text.push_str(notice);
         return text;
     }
     if let Some(TabCleanup::Compare(_)) = tabs {
@@ -1448,6 +1466,7 @@ pub enum Effect {
 struct ClosingTabs {
     expected: Option<usize>,
     clicks: usize,
+    replacing: bool,
     deadline: Instant,
     done: Option<Option<String>>,
     picture: Option<TaskPicture>,
@@ -1484,10 +1503,17 @@ enum PreflightStage {
     RunningApps,
 }
 
+#[derive(Debug, Default)]
+struct PreparedPicture {
+    strip: Option<TabStrip>,
+    tabs: Option<TabMeasurement>,
+    page: Option<page_loading::Page>,
+}
+
 #[derive(Clone, Debug)]
 struct Preflight {
     seed: RoundSeed,
-    tabs: Option<Arc<OnceLock<TabMeasurement>>>,
+    prepared: Option<Arc<OnceLock<PreparedPicture>>>,
     stage: PreflightStage,
     acquire_started: Instant,
     next_acquire: Instant,
@@ -1636,6 +1662,7 @@ struct ActiveCommand {
     id: u64,
     command: Command,
     single_click: Option<ClickPoint>,
+    near_stale_click: bool,
     started_at: Instant,
     baseline_focus: Option<uuid::Uuid>,
     baseline_windows: usize,
@@ -1726,7 +1753,12 @@ impl WaitMotion {
 struct LoadingWait {
     until: Instant,
     motion: WaitMotion,
-    notices: Vec<String>,
+    next: LoadingNext,
+}
+
+enum LoadingNext {
+    AfterWait(Vec<String>),
+    Recheck(RoundSeed),
 }
 
 impl LoadingWait {
@@ -1748,6 +1780,7 @@ struct Round {
     turn: u64,
     epoch: u64,
     picture: Option<Picture>,
+    page: Option<page_loading::Page>,
     tab_measurement: OnceCell<TabMeasurement>,
     sent_tab_strip: bool,
     tab_protection: Option<&'static str>,
@@ -1824,11 +1857,11 @@ impl Round {
         )
     }
 
-    fn automatic_tab_click(&self) -> bool {
+    fn automatic_tab_close(&self) -> bool {
         self.seed
             .closing_tabs
             .as_ref()
-            .is_some_and(|run| run.clicks > 0)
+            .is_some_and(|run| run.expected.is_some())
     }
 
     fn text_over(&self) -> bool {
@@ -2726,6 +2759,9 @@ pub struct TaskMachine {
     idle_rounds: Option<(IdleRound, usize)>,
     wait_run: Option<WaitRun>,
     loading: Option<LoadingWait>,
+    // Page changes wake the wait, but the next picture can still be blank.
+    loading_since: Option<Instant>,
+    input_pages: BTreeMap<String, Option<page_loading::Page>>,
     has_marks: bool,
     settings: TaskSettings,
     context: TaskContext,
@@ -2768,6 +2804,7 @@ pub struct TaskMachine {
     repetition: Repetition,
     click_wait: ClickWait,
     stale_clicks: [Option<ClickPoint>; 2],
+    pending_scroll: Option<Instant>,
     // A reaction in one application says nothing about a close in another.
     pending_closes: BTreeMap<String, PendingClose>,
     effort_override: Option<String>,
@@ -2831,6 +2868,8 @@ impl TaskMachine {
             idle_rounds: None,
             wait_run: None,
             loading: None,
+            loading_since: None,
+            input_pages: BTreeMap::new(),
             has_marks: false,
             settings,
             context,
@@ -2873,6 +2912,7 @@ impl TaskMachine {
             repetition: Repetition::default(),
             click_wait: ClickWait::default(),
             stale_clicks: [None; 2],
+            pending_scroll: None,
             pending_closes: BTreeMap::new(),
             effort_override: None,
             engine_failures: Vec::new(),
@@ -3353,6 +3393,8 @@ impl TaskMachine {
         if mentions_closing(&text) {
             self.done_check.kept_apps.clear();
         }
+        self.input_pages.clear();
+        self.loading_since = None;
         self.wait_run = None;
         self.engine_failures.clear();
         self.switches = 0;
@@ -3599,7 +3641,7 @@ impl TaskMachine {
                 let round = seed.logical;
                 self.preflight = Some(Preflight {
                     seed,
-                    tabs: None,
+                    prepared: None,
                     stage: PreflightStage::RunningApps,
                     acquire_started: now,
                     next_acquire: now,
@@ -3611,7 +3653,7 @@ impl TaskMachine {
                 });
                 self.touch();
             } else {
-                self.start_round(seed, None, None, OnceCell::new(), now, effects);
+                self.start_round(seed, None, None, PreparedPicture::default(), now, effects);
             }
             return;
         }
@@ -3625,7 +3667,7 @@ impl TaskMachine {
         };
         self.preflight = Some(Preflight {
             seed,
-            tabs: None,
+            prepared: None,
             stage,
             acquire_started: now,
             next_acquire: now,
@@ -3721,7 +3763,14 @@ impl TaskMachine {
                             round,
                         });
                     } else {
-                        self.start_round(preflight.seed, None, None, OnceCell::new(), now, effects);
+                        self.start_round(
+                            preflight.seed,
+                            None,
+                            None,
+                            PreparedPicture::default(),
+                            now,
+                            effects,
+                        );
                     }
                 }
             }
@@ -3776,7 +3825,7 @@ impl TaskMachine {
             preflight.seed,
             None,
             running_apps,
-            OnceCell::new(),
+            PreparedPicture::default(),
             now,
             effects,
         );
@@ -3814,7 +3863,7 @@ impl TaskMachine {
         if (success.picture.scene.window_count == 0 || success.picture.scene.blank)
             && self.window_deadline.is_some_and(|deadline| now < deadline)
         {
-            preflight.tabs = None;
+            preflight.prepared = None;
             preflight.stage = PreflightStage::WindowWait;
             self.preflight = Some(preflight);
             self.phase = Phase::Preflight;
@@ -3827,20 +3876,62 @@ impl TaskMachine {
                 .notices
                 .push("The application is running but has not opened a window yet.".into());
         }
-        let measurement = preflight
-            .tabs
+        let prepared = preflight
+            .prepared
             .and_then(Arc::into_inner)
             .and_then(OnceLock::into_inner)
-            .map(OnceCell::from)
             .unwrap_or_default();
+        if let Some(until) = self.page_wait_deadline(prepared.page.as_ref(), now) {
+            let mut motion = WaitMotion::default();
+            motion.observe(self.latest_frame, now);
+            self.loading = Some(LoadingWait {
+                until,
+                motion,
+                next: LoadingNext::Recheck(preflight.seed),
+            });
+            self.phase = Phase::Loading;
+            self.touch();
+            return;
+        }
         self.start_round(
             preflight.seed,
             Some(success),
             running_apps,
-            measurement,
+            prepared,
             now,
             effects,
         );
+    }
+
+    fn page_wait_deadline(
+        &mut self,
+        page: Option<&page_loading::Page>,
+        now: Instant,
+    ) -> Option<Instant> {
+        let before = self.input_pages.get(self.target.app_id());
+        if !page
+            .zip(before)
+            .is_some_and(|(page, before)| page.still_loading(before.as_ref()))
+        {
+            if self.loading_since.take().is_some() {
+                self.wait_run = None;
+            }
+            return None;
+        }
+        // Frames can pause while the cross stays. Idle frames only call for a
+        // fresh picture, at most once a second.
+        if self.loading_since.is_none() {
+            self.wait_run = None;
+        }
+        let since = *self.loading_since.get_or_insert(now);
+        let until = since + LOADING_WAIT;
+        let run = self.wait_run.get_or_insert(WaitRun {
+            since,
+            rounds: 0,
+            slow_page: false,
+        });
+        run.slow_page |= now >= until;
+        (now < until).then_some(until)
     }
 
     fn finish_strip(&self, seed: &RoundSeed) -> Option<&TabStrip> {
@@ -3858,21 +3949,41 @@ impl TaskMachine {
         Some(strip)
     }
 
-    // The runner can decode and compare the new picture while the fetch is
-    // still in flight. The task decides whether to show the notice afterwards.
-    pub(super) fn prepare_finish_tabs(&mut self) -> Option<impl FnOnce(Picture) + 'static> {
-        let strip = self.finish_strip(&self.preflight.as_ref()?.seed)?.clone();
+    // Share one decode on the fetch worker, including the initial tab strip.
+    pub(super) fn prepare_picture(&mut self) -> Option<impl FnOnce(Picture) + 'static> {
+        let seed = &self.preflight.as_ref()?.seed;
+        if seed.done_check.is_some() || seed.closing_tabs.is_some() || self.done_check.cleaning_up()
+        {
+            return None;
+        }
+        let strip = self.finish_strip(seed).cloned();
         let id = self.target.app_id();
         let changed = self.done_check.changed_windows.contains(id);
-        let first = self.done_check.first_windows.get(id)?.0.clone();
-        let tabs = Arc::new(OnceLock::new());
-        self.preflight.as_mut()?.tabs = Some(Arc::clone(&tabs));
+        let first = self.done_check.first_windows.get(id);
+        let capture = first.is_none();
+        let title = first.and_then(|w| w.0.clone());
+        let prepared = Arc::new(OnceLock::new());
+        self.preflight.as_mut()?.prepared = Some(Arc::clone(&prepared));
         Some(move |picture: Picture| {
-            if (changed || first != picture.scene.focused_window_title) && strip.matches(&picture) {
-                let measurement = TabMeasurement::read(&picture);
-                strip.can_close_extra(&measurement);
-                let _ = tabs.set(measurement);
+            let Some(image) = decode_chrome(&picture) else {
+                return;
+            };
+            let scale = image_pixels_per_logical_pixel(&image, &picture);
+            let mut result = PreparedPicture {
+                page: Some(page_loading::Page::read(&image, scale)),
+                ..Default::default()
+            };
+            if capture && picture.scene.window_count == 1 {
+                result.strip = TabStrip::from_image(&picture, &image, scale);
+            } else if let Some(strip) = strip.filter(|strip| {
+                (changed || strip.started_empty() || title != picture.scene.focused_window_title)
+                    && strip.matches(&picture)
+            }) {
+                let tabs = TabMeasurement::measure(&image, &picture, scale);
+                strip.can_close_extra(&tabs);
+                result.tabs = Some(tabs);
             }
+            let _ = prepared.set(result);
         })
     }
 
@@ -3883,12 +3994,14 @@ impl TaskMachine {
         measurement: &OnceCell<TabMeasurement>,
         now: Instant,
     ) -> Option<&'static str> {
-        // A background tab can still be discovered by the usual check on done.
+        // The original empty tab can still be active above new background tabs.
         let id = self.target.app_id();
-        if !self.done_check.changed_windows.contains(id) || self.stale_tab_picture(picture) {
+        let strip = self.finish_strip(seed)?;
+        if (!strip.started_empty() && !self.done_check.changed_windows.contains(id))
+            || self.stale_tab_picture(picture)
+        {
             return None;
         }
-        let strip = self.finish_strip(seed)?;
         match strip.extra_tabs(picture, measurement)? {
             true if !self.done_check.strips_rejected
                 && strip.can_close_extra(measurement.get()?) =>
@@ -3962,7 +4075,11 @@ impl TaskMachine {
             return None;
         }
         if offer_close && extra == Some(true) && strip.can_close_extra(measure()) {
-            return Some(TabCleanup::CloseTabs);
+            return Some(TabCleanup::CloseTabs(if strip.started_empty() {
+                CLOSE_ALL_TABS_NOTICE
+            } else {
+                CLOSE_TABS_NOTICE
+            }));
         }
         let jpeg = Arc::clone(&strip.jpeg);
         Some(if behind {
@@ -3977,10 +4094,11 @@ impl TaskMachine {
         mut seed: RoundSeed,
         fetch: Option<FetchSuccess>,
         running_apps: Option<Vec<String>>,
-        measurement: OnceCell<TabMeasurement>,
+        prepared: PreparedPicture,
         now: Instant,
         effects: &mut Vec<Effect>,
     ) {
+        let measurement = prepared.tabs.map(OnceCell::from).unwrap_or_default();
         self.timing = TimingInstants {
             picture_ready: fetch.as_ref().map(|_| now),
             ..TimingInstants::default()
@@ -3995,7 +4113,10 @@ impl TaskMachine {
             });
             let id = self.target.app_id();
             if !self.done_check.first_windows.contains_key(id) {
-                if let Some(strip) = TabStrip::capture(&success.picture) {
+                if let Some(strip) = prepared
+                    .strip
+                    .or_else(|| TabStrip::capture(&success.picture))
+                {
                     let _ = measurement.set(TabMeasurement {
                         layout: strip.layout,
                         marks: strip.title_marks.clone(),
@@ -4019,28 +4140,52 @@ impl TaskMachine {
                 let start = strip.and_then(|s| s.layout.count);
                 let count = start.and_then(|_| measure().layout.count);
                 let confirmed = run.expected.is_none() || count == run.expected;
-                let finished = confirmed && count.is_some() && count == start;
-                if confirmed && !finished && now < run.deadline {
-                    if let Some((x, n)) = strip.and_then(|s| s.close_target(measure())).zip(count) {
-                        let command = self.tab_click(picture, x, run.clicks == 0);
+                let started_empty = strip.is_some_and(TabStrip::started_empty);
+                let replace = started_empty
+                    && count == Some(1)
+                    && strip.is_some_and(|s| s.filled_blank_tab(picture));
+                let finished = confirmed && count.is_some() && count == start && !replace;
+                let mut command = None;
+                let mut done = None;
+                // When we started empty, only the picture after the last click
+                // tells us whether done can run now or must follow a replacement.
+                if finished && run.clicks > 0 {
+                    done = run.done.take();
+                } else if confirmed && !run.replacing && now < run.deadline {
+                    if replace
+                        && self.pending_close(now).is_none()
+                        && !self.stale_tab_picture(picture)
+                    {
+                        command = Some(Command::ReplaceTab);
+                        run.replacing = true;
+                        run.expected = Some(1);
+                        done = run.done.take();
+                    } else if let Some((x, n)) =
+                        strip.and_then(|s| s.close_target(measure())).zip(count)
+                    {
+                        command = Some(self.tab_click(picture, x, run.clicks == 0));
                         run.clicks += 1;
                         run.expected = Some(n - 1);
-                        let done = if run.expected == start {
-                            run.done.take()
-                        } else {
-                            None
-                        };
-                        seed.closing_tabs = Some(run);
-                        self.prepare_round(seed, Some(picture.clone()), measurement, now);
-                        if let Some(round) = self.round.as_mut() {
-                            round.after_close = Some(CloseTail::Waiting);
-                            if let Some(text) = done {
-                                round.items.push_back(QueuedItem::Done { text });
-                            }
+                        if !started_empty && run.expected == start {
+                            done = run.done.take();
                         }
-                        self.send_input(1, command, now, effects);
-                        return;
                     }
+                }
+                if command.is_some() || done.is_some() {
+                    seed.closing_tabs = Some(run);
+                    self.prepare_round(seed, Some(picture.clone()), measurement, now);
+                    if let Some(round) = self.round.as_mut() {
+                        if command.is_some() {
+                            round.after_close = Some(CloseTail::Waiting);
+                        }
+                        if let Some(text) = done {
+                            round.items.push_back(QueuedItem::Done { text });
+                        }
+                    }
+                    if let Some(command) = command {
+                        self.send_input(1, command, now, effects);
+                    }
+                    return;
                 }
                 if !finished && start.is_some() && now < run.deadline {
                     seed.closing_tabs = Some(run);
@@ -4050,7 +4195,7 @@ impl TaskMachine {
                     self.touch();
                     return;
                 }
-                if run.clicks == 0 {
+                if run.expected.is_none() {
                     let reason = if finished {
                         NO_EXTRA_TABS
                     } else {
@@ -4064,13 +4209,12 @@ impl TaskMachine {
                     }
                     close_failed = true;
                 } else if !finished {
-                    let closed = run.clicks - usize::from(!confirmed);
+                    let closed = run.clicks - usize::from(!confirmed && !run.replacing);
                     let unit = if closed == 1 { "tab" } else { "tabs" };
                     seed.notices.push(format!(
                         "Closed {closed} {unit} so far — close the rest one at a time."
                     ));
-                    // A delivered click can time out before the last click,
-                    // where the trailing done would normally be processed.
+                    // A delivered click can time out before the trailing done.
                     if run.done.is_some_and(|text| {
                         self.done_check.keep_answer(
                             text.as_deref(),
@@ -4153,7 +4297,8 @@ impl TaskMachine {
             }
         }
         let mut notices = seed.notices.clone();
-        let unchanged = picture.is_some() && self.latest_changed_since_fetch.is_none();
+        let unchanged = picture.is_some()
+            && (self.latest_changed_since_fetch.is_none() || self.loading_since.is_some());
         if !unchanged {
             self.wait_run = None;
         } else if let Some(run) = &self.wait_run {
@@ -4226,7 +4371,11 @@ impl TaskMachine {
         } else {
             notices.extend(self.done_check.answer_notice(tabs.as_ref()));
             if matches!(tabs, Some(TabCleanup::FilledBlank)) {
-                notices.push(FILLED_BLANK.into());
+                // The + alone cannot confirm a close. Keep protecting the last
+                // tab, but don't suggest replacing it after an unconfirmed click.
+                if !close_failed {
+                    notices.push(FILLED_BLANK.into());
+                }
             } else if let Some(reason) = tab_protection {
                 notices.push(reason.into());
             } else if !closing_tabs {
@@ -4286,6 +4435,7 @@ impl TaskMachine {
         });
         self.prepare_round(seed, fetch.map(|success| success.picture), measurement, now);
         if let Some(round) = self.round.as_mut() {
+            round.page = prepared.page;
             round.sent_tab_strip = sent_tab_strip;
             round.tab_protection = tab_protection;
         }
@@ -4301,7 +4451,8 @@ impl TaskMachine {
         let quiet_at_picture = self
             .last_change_at
             .is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_millis(300));
-        let unchanged = picture.is_some() && self.latest_changed_since_fetch.is_none();
+        let unchanged = picture.is_some()
+            && (self.latest_changed_since_fetch.is_none() || self.loading_since.is_some());
         self.latest_changed_since_fetch = None;
         let automatic = seed.closing_tabs.is_some();
         self.round = Some(Round {
@@ -4309,6 +4460,7 @@ impl TaskMachine {
             turn: self.next_turn - 1,
             epoch: self.run_epoch,
             picture,
+            page: None,
             tab_measurement: measurement,
             sent_tab_strip: false,
             tab_protection: None,
@@ -4521,7 +4673,7 @@ impl TaskMachine {
         let command = active.command.clone();
         let sequence = active.sequence;
         let closing =
-            command.closes_window() || self.round.as_ref().is_some_and(Round::automatic_tab_click);
+            command.closes_window() || self.round.as_ref().is_some_and(Round::automatic_tab_close);
         let needs_watch = matches!(
             command,
             Command::Click { .. } | Command::Drag { .. } | Command::Key { .. }
@@ -4542,7 +4694,9 @@ impl TaskMachine {
                 outcome == CommandOutcome::Stale && !round.say_pending && !active.focus_changed
             }) {
                 self.stale_clicks = [self.stale_clicks[1], Some(point)];
-            } else if outcome == CommandOutcome::Ok || matches!(command, Command::Click { .. }) {
+            } else if matches!(command, Command::Click { .. })
+                && (outcome != CommandOutcome::Ok || active.near_stale_click)
+            {
                 self.stale_clicks = [None; 2];
             }
             round.records.push(CommandRecord {
@@ -4557,8 +4711,22 @@ impl TaskMachine {
             }
             match &outcome {
                 CommandOutcome::Ok => {
+                    if round.input_started == 1
+                        && !round.say_pending
+                        && !round.automatic_tab_close()
+                    {
+                        self.input_pages.insert(id.to_owned(), round.page.take());
+                    }
+                    // A new address gets its own time to load.
+                    if matches!(&command, Command::Key { keysyms } if keysyms.as_slice() == [KEY_Return])
+                    {
+                        self.loading_since = None;
+                    }
                     self.done_check.input_since_check |= !closing;
                     self.click_wait.watch_input(&command, active.started_at);
+                    if matches!(command, Command::Scroll { .. }) {
+                        self.pending_scroll = Some(active.started_at);
+                    }
                     if matches!(command, Command::ReplaceTab) {
                         self.click_wait
                             .forget_app(self.target.app_id(), &self.target);
@@ -5028,9 +5196,18 @@ impl TaskMachine {
         if frame < self.latest_frame {
             return;
         }
-        if self.latest_frame != 0 && self.latest_focus != scene.focused_window_key {
+        let focus_changed = self.latest_focus != scene.focused_window_key;
+        if self.latest_frame != 0 && focus_changed {
             self.address_bar_possible = false;
+        }
+        if self.latest_frame != 0
+            && (focus_changed || self.latest_title != scene.focused_window_title)
+        {
             self.stale_clicks = [None; 2];
+            // A stale result for the previous page must not count on this one.
+            if let Some(active) = self.round.as_mut().and_then(|round| round.active.as_mut()) {
+                active.single_click = None;
+            }
         }
         let same_window = self.same_window(scene);
         if self.latest_frame != 0 && (!same_window || self.latest_windows != scene.window_count) {
@@ -5450,7 +5627,10 @@ impl TaskMachine {
         }) else {
             return;
         };
-        let seed = self.fresh_seed(loading.notices);
+        let seed = match loading.next {
+            LoadingNext::AfterWait(notices) => self.fresh_seed(notices),
+            LoadingNext::Recheck(seed) => seed,
+        };
         if let Some(run) = &mut self.wait_run {
             run.slow_page |= loading.until <= loading.motion.idle_at();
             self.begin_seed(seed, now, effects);
@@ -5573,8 +5753,11 @@ impl TaskMachine {
             QueuedItem::Done { text } => {
                 let check_apps = self.has_apps_to_close();
                 if let Some(round) = self.round.as_mut() {
-                    if let Some(closing) =
-                        round.seed.closing_tabs.as_mut().filter(|c| c.clicks == 0)
+                    if let Some(closing) = round
+                        .seed
+                        .closing_tabs
+                        .as_mut()
+                        .filter(|c| c.expected.is_none())
                     {
                         closing.done = Some(text);
                         return;
@@ -5874,6 +6057,7 @@ impl TaskMachine {
         self.pending_closes.remove(id);
         self.click_wait.forget_app(id, &self.target);
         self.tab_strips.remove(id);
+        self.input_pages.remove(id);
         if self.note_app.as_ref().is_some_and(|app| app.id == id) {
             self.note_app = None;
         }
@@ -6009,6 +6193,7 @@ impl TaskMachine {
     }
 
     fn replace_target(&mut self, replacement: Retarget, now: Instant, effects: &mut Vec<Effect>) {
+        self.loading_since = None;
         self.address_bar_possible = false;
         self.stale_clicks = [None; 2];
         self.idle_rounds = None;
@@ -6028,6 +6213,7 @@ impl TaskMachine {
         self.check_delayed_reaction();
         self.end_click_run();
         if replacement.wait_for_window || replacement.target.app_id() == self.target.app_id() {
+            self.input_pages.remove(replacement.target.app_id());
             self.click_wait
                 .forget_app(replacement.target.app_id(), &self.target);
         }
@@ -6252,11 +6438,12 @@ impl TaskMachine {
         let blocked = if command == Command::CloseTabs {
             if current_requests(&self.request_text, &self.context.history).any(may_want_app_open) {
                 Some(CommandOutcome::ProtectedClose(KEEP_TABS))
-            } else if self
-                .tab_strips
-                .get(self.target.app_id())
-                .and_then(|s| s.layout.count)
-                .is_none()
+            } else if self.done_check.strips_rejected
+                || self
+                    .tab_strips
+                    .get(self.target.app_id())
+                    .and_then(|s| s.layout.count)
+                    .is_none()
             {
                 Some(CommandOutcome::ProtectedClose(UNCLEAR_TABS))
             } else {
@@ -6265,6 +6452,7 @@ impl TaskMachine {
                     round.seed.closing_tabs = Some(ClosingTabs {
                         expected: None,
                         clicks: 0,
+                        replacing: false,
                         deadline: now + TAB_CLOSE_TIMEOUT,
                         done: None,
                         picture: self.last_picture.clone(),
@@ -6372,31 +6560,45 @@ impl TaskMachine {
                 return;
             }
         };
-        let single_click = match &mut action {
-            AgentAction::Click {
-                x,
-                y,
-                button: 0,
-                count: 1,
-                modifiers,
-                allow_line_change,
-            } if modifiers.is_empty()
-                && !round.automatic_tab_click()
-                && picture_focus == self.latest_focus =>
+        // A scroll can take effect after its acknowledgement. Check up to the
+        // next input so a later key or click cannot be mistaken for scrolling.
+        if self
+            .pending_scroll
+            .take()
+            .zip(self.last_click_reaction_at)
+            .is_some_and(|(start, at)| at >= start)
+        {
+            self.stale_clicks = [None; 2];
+        }
+        let mut single_click = None;
+        let mut near_stale_click = false;
+        if let AgentAction::Click {
+            x,
+            y,
+            button,
+            count,
+            modifiers,
+            allow_line_change,
+        } = &mut action
+        {
+            let point = ClickPoint {
+                x: *x,
+                y: *y,
+                scale: picture.scale,
+            };
+            let [first, second] = self.stale_clicks.map(|p| p.is_some_and(|p| point.near(p)));
+            near_stale_click = first || second;
+            if *button == 0
+                && *count == 1
+                && modifiers.is_empty()
+                && !round.automatic_tab_close()
+                && picture_focus == self.latest_focus
+                && picture.scene.focused_window_title == self.latest_title
             {
-                let point = ClickPoint {
-                    x: *x,
-                    y: *y,
-                    scale: picture.scale,
-                };
-                *allow_line_change = self
-                    .stale_clicks
-                    .iter()
-                    .all(|p| p.is_some_and(|p| point.near(p)));
-                Some(point)
+                *allow_line_change = first && second;
+                single_click = Some(point);
             }
-            _ => None,
-        };
+        }
         let id = self.next_command;
         self.next_command += 1;
         if closes_window {
@@ -6476,7 +6678,7 @@ impl TaskMachine {
         }
         if let Some(round) = self.round.as_mut() {
             round.input_started += 1;
-            if !round.automatic_tab_click() {
+            if !round.automatic_tab_close() {
                 round.assistant_lines.push(command.source());
             }
             round.active = Some(ActiveCommand {
@@ -6484,6 +6686,7 @@ impl TaskMachine {
                 id,
                 command,
                 single_click,
+                near_stale_click,
                 started_at: now,
                 baseline_focus: self.latest_focus,
                 baseline_windows: self.latest_windows,
@@ -6612,6 +6815,10 @@ impl TaskMachine {
         self.preflight = None;
         self.change_seed = None;
         self.loading = None;
+        self.input_pages.clear();
+        if self.loading_since.take().is_some() {
+            self.wait_run = None;
+        }
         if self.round.is_some() {
             self.close_interrupted_round(now, effects);
         }
@@ -6633,16 +6840,22 @@ impl TaskMachine {
         resolve_unfinished(&mut round, now);
         round.records.sort_by_key(|record| record.sequence);
         self.retire_turn(&round, now, effects);
-        if round.automatic_tab_click() {
-            // A click has its own step and settling, but no engine turn or cleanup retry.
+        if round.automatic_tab_close() {
+            // Each action has its own step and settling, but no engine turn or cleanup retry.
             if round.done_check_pending.is_some() {
                 self.push_round_context(&round);
             }
             let mut seed = self.fresh_seed(Vec::new());
             seed.done_check = round.done_check_pending.take();
             let success = round.successful_inputs().next_back().map(|r| r.result_at);
-            self.done_check.closed_window = success.is_some() && self.done_check.has_kept_answer();
-            if let Some(mut run) = round.seed.closing_tabs.take() {
+            if let Some(mut run) = round
+                .seed
+                .closing_tabs
+                .take()
+                .filter(|_| round.input_started > 0)
+            {
+                self.done_check.closed_window =
+                    success.is_some() && (run.replacing || self.done_check.has_kept_answer());
                 if success.is_none() {
                     run.done = None;
                 }
@@ -6864,7 +7077,7 @@ impl TaskMachine {
             self.loading = Some(LoadingWait {
                 until,
                 motion: round.wait_motion,
-                notices,
+                next: LoadingNext::AfterWait(notices),
             });
             self.phase = Phase::Loading;
             self.touch();
@@ -7696,7 +7909,13 @@ impl TaskMachine {
             .last_change_at
             .filter(|last| *last >= since)
             .unwrap_or(since);
-        let deadline = (quiet_start + CHANGE_RESTART_QUIET).min(since + CHANGE_RESTART_MAX);
+        let mut deadline = (quiet_start + CHANGE_RESTART_QUIET).min(since + CHANGE_RESTART_MAX);
+        if let Some(start) = self.loading_since {
+            // Settling a loading picture counts towards its 20 seconds.
+            if since <= start + LOADING_WAIT {
+                deadline = deadline.min(start + LOADING_WAIT);
+            }
+        }
         Some(
             self.change_seed
                 .as_ref()?
@@ -8137,7 +8356,10 @@ mod tests {
             self.now += Duration::from_millis(ms);
             self.input(Input::Port(AgentPortEvent::Changed(ObserverUpdate {
                 frame: self.machine.latest_frame + count,
-                scene: scene(),
+                scene: SceneState {
+                    focused_window_title: self.machine.latest_title.clone(),
+                    ..scene()
+                },
                 ..ObserverUpdate::default()
             })))
         }
@@ -8234,6 +8456,16 @@ mod tests {
                     epoch,
                     result: AcquireInput::Acquired { lease: LEASE },
                 });
+            }
+            if self
+                .machine
+                .preflight
+                .as_ref()
+                .is_some_and(|p| p.prepared.is_none())
+            {
+                if let Some(prepare) = self.machine.prepare_picture() {
+                    prepare(picture.clone());
+                }
             }
             let epoch = self.machine.run_epoch;
             self.input(Input::Fetch {
@@ -10227,20 +10459,32 @@ mod tests {
     }
 
     #[test]
-    fn successful_input_resets_stale_clicks_but_observation_and_drawing_do_not() {
+    fn stale_clicks_survive_escape_until_a_nearby_click_succeeds() {
+        let mut h = two_stale_clicks();
+        assert_eq!(act_commands(&h.reply(3, "key Escape")), [3]);
+        h.result(3, ActionResult::Ok);
+        h.tick(400);
+        h.start_round(4, 4);
+        assert!(allows_line_change(&h.reply(4, "click 320 220")));
+        h.result(4, ActionResult::Ok);
+        h.tick(400);
+        h.start_round(5, 5);
+        assert!(!allows_line_change(&h.reply(5, "click 200 200")));
+    }
+
+    #[test]
+    fn stale_clicks_survive_other_input_and_observation_on_the_same_page() {
         for line in [
+            "click 800 700",
+            "click 800 700 right",
             "key enter",
             "type \"query\"",
             "move 220 215",
-            "scroll 200 200 down 1",
             "drag 200 200 300 300",
         ] {
             let mut h = two_stale_clicks();
-            assert_eq!(act_commands(&h.reply(3, line)), [3], "{line}");
-            h.result(3, ActionResult::Ok);
-            h.tick(400);
-            h.start_round(4, 4);
-            assert!(!allows_line_change(&h.reply(4, "click 200 200")), "{line}");
+            act_and_fetch(&mut h, 3, line, picture(4));
+            assert!(allows_line_change(&h.reply(4, "click 200 200")), "{line}");
         }
         for line in [
             "wait 50",
@@ -10252,16 +10496,57 @@ mod tests {
             let mut h = two_stale_clicks();
             h.reply(3, line);
             h.tick(50);
-            let mut renamed = scene();
-            renamed.focused_window_title = Some("New title".into());
-            h.round_with_scene(4, 4, renamed);
+            h.start_round(4, 4);
             assert!(allows_line_change(&h.reply(4, "click 200 200")), "{line}");
         }
     }
 
     #[test]
-    fn stale_clicks_reset_on_correction_pause_takeover_or_a_different_app_or_window() {
-        for case in ["correction", "pause", "takeover", "app", "window"] {
+    fn only_a_scroll_that_moves_the_page_resets_stale_clicks() {
+        for moved in [false, true] {
+            let mut h = two_stale_clicks();
+            assert_eq!(act_commands(&h.reply(3, "scroll 200 200 down 1")), [3]);
+            h.result(3, ActionResult::Ok);
+            if moved {
+                h.change(4, h.now, true, 0.001);
+            } else {
+                h.input(moving_header(4, h.now));
+            }
+            h.tick(400);
+            h.start_round(4, 4);
+            assert_eq!(allows_line_change(&h.reply(4, "click 200 200")), !moved);
+        }
+    }
+
+    #[test]
+    fn a_scroll_only_counts_reactions_before_the_next_input() {
+        for moved in [false, true] {
+            let mut h = two_stale_clicks();
+            h.reply(3, "scroll 200 200 down 1\nkey Escape");
+            if moved {
+                h.change(4, h.now, false, 0.1);
+            }
+            assert_eq!(act_commands(&h.result(3, ActionResult::Ok)), [4]);
+            h.tick(10);
+            h.change(5, h.now, false, 0.1);
+            h.result(4, ActionResult::Ok);
+            h.tick(400);
+            h.start_round(4, 5);
+            assert_eq!(allows_line_change(&h.reply(4, "click 200 200")), !moved);
+        }
+    }
+
+    #[test]
+    fn stale_clicks_reset_on_correction_pause_takeover_restart_or_page_change() {
+        for case in [
+            "correction",
+            "pause",
+            "takeover",
+            "restart",
+            "app",
+            "window",
+            "title",
+        ] {
             let mut h = two_stale_clicks();
             let mut next = scene();
             match case {
@@ -10282,10 +10567,22 @@ mod tests {
                     });
                     h.input(Input::Resume);
                 }
+                "restart" => {
+                    let mut record = h.machine.record(h.now);
+                    record.restart();
+                    h.machine =
+                        TaskMachine::restore(record, TaskSettings::default(), true, h.now, 0)
+                            .unwrap();
+                    h.input(Input::Resume);
+                }
                 "app" => connect_switch(&mut h, 3, "switch Editor\n", "Editor"),
-                _ => {
+                "window" => {
                     h.reply(3, "look");
                     next.focused_window_key = Some(uuid::Uuid::from_u128(11));
+                }
+                _ => {
+                    h.reply(3, "look");
+                    next.focused_window_title = Some("New title".into());
                 }
             }
             h.round_with_scene(4, 4, next);
@@ -10294,17 +10591,26 @@ mod tests {
     }
 
     #[test]
-    fn a_stale_result_after_a_correction_cannot_start_a_new_run() {
-        let mut h = two_stale_clicks();
-        assert!(allows_line_change(&h.text(3, "click 200 200\n")));
-        h.input(Input::Say {
-            text: "new query".into(),
-        });
-        h.result(3, ActionResult::Stale);
-        h.start_round(4, 4);
-        stale_click(&mut h, 4, "click 200 200", false);
-        h.start_round(5, 5);
-        assert!(!allows_line_change(&h.reply(5, "click 200 200")));
+    fn a_stale_result_after_a_correction_or_title_change_cannot_start_a_new_run() {
+        for correction in [true, false] {
+            let mut h = two_stale_clicks();
+            assert!(allows_line_change(&h.text(3, "click 200 200\n")));
+            let mut next = scene();
+            if correction {
+                h.input(Input::Say {
+                    text: "new query".into(),
+                });
+            } else {
+                next.focused_window_title = Some("New title".into());
+                h.change_with_scene(4, h.now, 0.01, next.clone());
+            }
+            h.result(3, ActionResult::Stale);
+            h.tick(80);
+            h.round_with_scene(4, 4, next.clone());
+            stale_click(&mut h, 4, "click 200 200", false);
+            h.round_with_scene(5, 5, next);
+            assert!(!allows_line_change(&h.reply(5, "click 200 200")));
+        }
     }
 
     #[test]
@@ -11328,6 +11634,108 @@ mod tests {
         }
     }
 
+    fn assert_replace_tab(effects: &[Effect], id: u64, frame: u64) {
+        assert_eq!(act_commands(effects), [id]);
+        assert!(effects.iter().any(|effect| matches!(effect,
+            Effect::Act { frame: f, action: AgentAction::ReplaceTab, .. } if *f == frame
+        )));
+        assert!(!effects
+            .iter()
+            .any(|e| matches!(e, Effect::StartTurn { .. })));
+    }
+
+    #[test]
+    fn finish_notice_and_closetabs_restore_a_single_empty_tab_before_delivering_done() {
+        let blank = strip_picture(1, NEW_TAB, &[6], 1.0);
+        let gap = |n| if n == 5 { 225 } else { 238 };
+        let pages: Vec<_> = (1..=5)
+            .map(|n| spaced_tabs(2, GUIDE, &[10, 14, 18, 22, 26][..n], 1.0, gap(n)))
+            .collect();
+        for total in [1, 2, 3, 5] {
+            for active in 0..total {
+                let page = |frame, count: usize| {
+                    let mut picture = pages[count - 1].clone();
+                    picture.frame = frame;
+                    let current = active.min(count - 1);
+                    picture.scene.focused_window_title =
+                        Some(format!("Page {current} - Google Chrome"));
+                    picture
+                };
+                let mut h = browser_task("Compare", blank.clone());
+                click_cycle(&mut h, 1, 1, 1, 1);
+                let offer = h.round_with_picture(2, page(2, total), None);
+                let answer = h.picture();
+                let notice = if total == 1 {
+                    FINISH_REPLACE_TAB
+                } else {
+                    FINISH_CLOSE_TABS
+                };
+                assert_finish_notice(&offer, Some(notice));
+                let steps = h.machine.steps.len();
+                assert!(act_commands(&h.reply(2, "closetabs\ndone \"Maple\"")).is_empty());
+                let mut id = 2;
+                for n in (2..=total).rev() {
+                    let click = h.round_with_picture(id + 1, page(id, n), None);
+                    assert_tab_click(&click, id, id, 18 + gap(n) * n as u32, 1.0);
+                    h.result(id, ActionResult::Ok);
+                    h.tick(400);
+                    assert!(h.machine.done_check.answer.is_none());
+                    id += 1;
+                }
+                let replace = h.round_with_picture(id + 1, page(id, 1), None);
+                assert_replace_tab(&replace, id, id);
+                h.result(id, ActionResult::Ok);
+                h.tick(400);
+                let waiting = h.round_with_picture(id + 2, page(id + 1, 1), None);
+                assert!(act_commands(&waiting).is_empty() && !has_start_turn(&waiting, 3));
+                assert_eq!(h.machine.state, TaskState::Running);
+                h.tick(80);
+                let end = h.round_with_picture(
+                    id + 2,
+                    Picture {
+                        frame: id + 2,
+                        ..blank.clone()
+                    },
+                    None,
+                );
+                assert!(act_commands(&end).is_empty());
+                assert_eq!(h.machine.next_turn, 3);
+                assert_eq!(h.machine.state, TaskState::Done);
+                assert_eq!(h.machine.summary.as_deref(), Some("Maple"));
+                h.assert_picture(&answer);
+                let actions = &h.machine.steps[steps..];
+                assert_eq!(actions.len(), total);
+                assert!(actions.iter().all(|s| s.result == StepResult::Ok));
+                assert!(actions[..total - 1].iter().all(|s| s.kind == "click"));
+                assert_eq!(actions[total - 1].kind, "replacetab");
+                assert_eq!(h.machine.steps_in_quota, 1 + total);
+            }
+        }
+    }
+
+    #[test]
+    fn closetabs_keeps_the_original_empty_tab_even_when_it_becomes_rightmost() {
+        let mut h = browser_task("Read", strip_picture(1, NEW_TAB, &[6], 1.0));
+        click_cycle(&mut h, 1, 1, 1, 1);
+        let three = strip_picture(2, NEW_TAB, &[10, 6, 14], 1.0);
+        let offer = h.round_with_picture(2, three.clone(), None);
+        assert_finish_notice(&offer, Some(FINISH_CLOSE_TABS));
+        let answer = h.picture();
+        h.reply(2, "closetabs\ndone \"Maple\"");
+        assert_tab_click(&h.round_with_picture(3, three, None), 2, 2, 732, 1.0);
+        h.result(2, ActionResult::Ok);
+        h.tick(400);
+        let two = strip_picture(3, NEW_TAB, &[10, 6], 1.0);
+        assert_tab_click(&h.round_with_picture(4, two, None), 3, 3, 256, 1.0);
+        h.result(3, ActionResult::Ok);
+        h.tick(400);
+        let end = h.round_with_picture(5, strip_picture(4, NEW_TAB, &[6], 1.0), None);
+        assert!(act_commands(&end).is_empty());
+        assert_eq!(h.machine.next_turn, 3);
+        assert_eq!(h.machine.summary.as_deref(), Some("Maple"));
+        h.assert_picture(&answer);
+    }
+
     #[test]
     fn finish_notice_and_closetabs_deliver_the_answer_after_one_to_three_confirmed_clicks() {
         for scale in [1.0, 2.0] {
@@ -11409,7 +11817,7 @@ mod tests {
         let mut h = browser_task("Read", first);
         click_cycle(&mut h, 1, 1, 1, 1);
         for turn in 2..=3 {
-            let prepare = h.machine.prepare_finish_tabs().unwrap();
+            let prepare = h.machine.prepare_picture().unwrap();
             prepare(extra.clone());
             let prompt = h.round_with_picture(turn, extra.clone(), None);
             assert_finish_notice(&prompt, Some(FINISH_CLOSE_TABS));
@@ -11468,7 +11876,7 @@ mod tests {
                 _ => {}
             }
             click_cycle(&mut h, 1, 1, 1, 1);
-            if let Some(prepare) = h.machine.prepare_finish_tabs() {
+            if let Some(prepare) = h.machine.prepare_picture() {
                 prepare(current.clone());
             }
             if case == "newer title" {
@@ -11507,7 +11915,7 @@ mod tests {
     fn a_keep_request_during_fetch_overrides_the_prepared_notice() {
         let mut h = browser_task("Read", strip_picture(1, START_PAGE, &[6], 1.0));
         click_cycle(&mut h, 1, 1, 1, 1);
-        let prepare = h.machine.prepare_finish_tabs().unwrap();
+        let prepare = h.machine.prepare_picture().unwrap();
         let extra = strip_picture(2, GUIDE, &[6, 10], 1.0);
         h.input(Input::Say {
             text: "Keep the guide".into(),
@@ -11683,7 +12091,6 @@ mod tests {
                 for (start, current) in [(&first, &extra), (&blank, &filled)] {
                     let mut h = browser_task(request, start.clone());
                     click_cycle(&mut h, 1, 1, 1, 1);
-                    assert!(h.machine.prepare_finish_tabs().is_none());
                     let prompt = h.round_with_picture(2, current.clone(), None);
                     assert_finish_notice(&prompt, None);
                     let round = h.machine.round.as_ref().unwrap();
@@ -12031,6 +12438,62 @@ mod tests {
     }
 
     #[test]
+    fn closetabs_only_treats_all_tabs_as_temporary_after_a_confirmed_empty_start() {
+        let blank = strip_picture(1, NEW_TAB, &[6], 1.0);
+        let three = strip_picture(2, GUIDE, &[14, 18, 22], 1.0);
+        let mut other = three.clone();
+        other.scene.focused_window_key = Some(uuid::Uuid::from_u128(11));
+        let mut windows = three.clone();
+        windows.scene.window_count = 2;
+        for (request, first, current) in [
+            ("打开指南，告诉我价格", blank.clone(), three.clone()),
+            ("Keep the guide", blank.clone(), three.clone()),
+            (
+                "Read",
+                tab_picture(1, NEW_TAB, 292, 1, false),
+                three.clone(),
+            ),
+            (
+                "Read",
+                strip_picture(1, NEW_TAB, &[6, 10], 1.0),
+                three.clone(),
+            ),
+            // Two narrow tabs put the + at the usual single-tab position.
+            (
+                "Read",
+                spaced_tabs(1, NEW_TAB, &[6, 10], 1.0, 119),
+                three.clone(),
+            ),
+            (
+                "Read",
+                strip_picture(1, START_PAGE, &[6], 1.0),
+                three.clone(),
+            ),
+            ("Read", blank.clone(), other),
+            ("Read", blank.clone(), windows),
+            ("Rejected strip", blank.clone(), three),
+        ] {
+            let mut h = browser_task(request, first);
+            h.machine.done_check.strips_rejected = request == "Rejected strip";
+            click_cycle(&mut h, 1, 1, 1, 1);
+            let prompt = h.round_with_picture(2, current.clone(), None);
+            assert_finish_notice(&prompt, None);
+            h.text(2, "done \"30\"\n");
+            let check = h.round_with_picture(3, current.clone(), None);
+            assert!(!request_text(&check).contains(CLOSE_ALL_TABS_NOTICE));
+            assert!(act_commands(&h.reply(3, "closetabs\ndone \"wrong\"")).is_empty());
+            let mut next = h.round_with_picture(4, current.clone(), None);
+            assert!(act_commands(&next).is_empty());
+            if !has_start_turn(&next, 4) {
+                h.tick(2000);
+                next = h.round_with_picture(4, current, None);
+            }
+            assert!(act_commands(&next).is_empty() && has_start_turn(&next, 4));
+            assert_eq!(h.machine.done_check.answer.as_deref(), Some("30"));
+        }
+    }
+
+    #[test]
     fn closetabs_requires_a_readable_chrome_strip_and_no_request_to_keep_tabs() {
         let chrome = strip_picture(1, START_PAGE, &[6], 1.0);
         for (request, first, reason) in [
@@ -12088,6 +12551,42 @@ mod tests {
             assert!(has_start_turn(&next, 3));
             assert!(h.machine.done_check.answer.is_none());
         }
+    }
+
+    #[test]
+    fn closetabs_after_done_and_with_a_kept_answer_offers_to_restore_the_empty_tab() {
+        let mut h = browser_task("Read", strip_picture(1, NEW_TAB, &[6], 1.0));
+        click_cycle(&mut h, 1, 1, 1, 1);
+        let three = strip_picture(2, GUIDE, &[10, 14, 18], 1.0);
+        h.round_with_picture(2, three.clone(), None);
+        let answer = h.picture();
+        h.text(2, "done \"30\"\n");
+        let check = h.round_with_picture(3, three, None);
+        assert_finish_notice(&check, None);
+        assert_eq!(request_images(&check).len(), 1);
+        let text = request_text(&check);
+        assert!(text.contains(CLOSE_ALL_TABS_NOTICE) && !text.contains(CLOSE_TABS_NOTICE));
+        assert_eq!(act_commands(&h.reply(3, "key ctrl+w\n")), [2]);
+        h.result(2, ActionResult::Ok);
+        h.tick(400);
+        let two = strip_picture(3, GUIDE, &[10, 14], 1.0);
+        let reminder = h.round_with_picture(4, two.clone(), None);
+        assert_eq!(request_images(&reminder).len(), 1);
+        assert!(request_text(&reminder).contains(&format!(
+            "Your answer \"30\" is kept for the user. {CLOSE_ALL_TABS_NOTICE}"
+        )));
+        h.reply(4, "closetabs\n");
+        assert_tab_click(&h.round_with_picture(5, two, None), 3, 3, 494, 1.0);
+        h.result(3, ActionResult::Ok);
+        h.tick(400);
+        let replace = h.round_with_picture(6, strip_picture(4, GUIDE, &[10], 1.0), None);
+        assert_replace_tab(&replace, 4, 4);
+        h.result(4, ActionResult::Ok);
+        h.tick(400);
+        h.round_with_picture(7, strip_picture(5, NEW_TAB, &[6], 1.0), None);
+        assert_eq!(h.machine.next_turn, 5);
+        assert_eq!(h.machine.summary.as_deref(), Some("30"));
+        h.assert_picture(&answer);
     }
 
     #[test]
@@ -12170,19 +12669,21 @@ mod tests {
                 });
             }
             h.tick(400);
-            let end = h.round_with_picture(5, strip_picture(4, START_PAGE, &[6], 1.0), None);
-            if other == "none" {
+            let mut end = h.round_with_picture(5, strip_picture(4, START_PAGE, &[6], 1.0), None);
+            if other == "blank" {
+                assert_replace_tab(&end, 3, 4);
+                h.result(3, ActionResult::Ok);
+                h.tick(400);
+                end = h.round_with_picture(6, strip_picture(5, NEW_TAB, &[6], 1.0), None);
+            }
+            if matches!(other, "none" | "blank") {
                 assert_eq!(h.machine.summary.as_deref(), Some("Maple"));
                 assert!(!has_start_turn(&end, 3));
             } else {
                 let text = request_text(&end);
                 assert_eq!(h.machine.done_check.answer.as_deref(), Some("Maple"));
                 assert!(text.contains("done \"Maple\""));
-                assert!(text.contains(if other == "blank" {
-                    FILLED_BLANK
-                } else {
-                    NO_EXTRA_TABS
-                }));
+                assert!(text.contains(NO_EXTRA_TABS));
                 if other == "app" {
                     assert!(text.contains("Reply close \"editor\" now"));
                 }
@@ -12201,6 +12702,79 @@ mod tests {
         h.reply(2, "closetabs\n");
         assert_tab_click(&h.round_with_picture(3, tabs, None), 2, 2, 732, 1.0);
         h
+    }
+
+    #[test]
+    fn closetabs_never_replaces_after_an_unconfirmed_click_from_an_empty_start() {
+        let two = strip_picture(2, GUIDE, &[10, 14], 1.0);
+        for after in [
+            two.clone(), // A prompt kept the tab open.
+            strip_picture(3, GUIDE, &[10, 14, 18], 1.0),
+            tab_picture(3, GUIDE, 292, 1, false), // Only the + can be read.
+        ] {
+            let mut h = browser_task("Read", strip_picture(1, NEW_TAB, &[6], 1.0));
+            click_cycle(&mut h, 1, 1, 1, 1);
+            h.round_with_picture(2, two.clone(), None);
+            let answer = h.picture();
+            h.reply(2, "closetabs\ndone \"Maple\"");
+            assert_tab_click(&h.round_with_picture(3, two.clone(), None), 2, 2, 494, 1.0);
+            h.result(2, ActionResult::Ok);
+            h.tick(400);
+            let waiting = h.round_with_picture(4, after.clone(), None);
+            assert!(act_commands(&waiting).is_empty() && !has_start_turn(&waiting, 3));
+            h.tick(1600);
+            let next = h.round_with_picture(4, after, None);
+            assert!(act_commands(&next).is_empty() && has_start_turn(&next, 3));
+            let text = request_text(&next);
+            assert!(text.contains("Closed 0 tabs so far") && !text.contains(CLOSE_ALL_TABS_NOTICE));
+            assert!(!text.contains(FILLED_BLANK));
+            assert_eq!(h.machine.next_command, 3);
+            assert_eq!(h.machine.done_check.answer.as_deref(), Some("Maple"));
+            h.text(3, "done\n");
+            assert_eq!(h.machine.summary.as_deref(), Some("Maple"));
+            h.assert_picture(&answer);
+        }
+    }
+
+    #[test]
+    fn closetabs_confirms_the_empty_tab_after_replacement_even_for_bare_done() {
+        let blank = strip_picture(1, NEW_TAB, &[6], 1.0);
+        let filled = strip_picture(2, GUIDE, &[10], 1.0);
+        for closed in [true, false] {
+            let mut h = browser_task("Read", blank.clone());
+            h.text(1, "click 100 100\ndone\n");
+            h.result(1, ActionResult::Ok);
+            h.tick(400);
+            let check = h.round_with_picture(2, filled.clone(), None);
+            assert!(request_text(&check).contains(FILLED_BLANK));
+            h.reply(2, "closetabs\n");
+            assert_replace_tab(&h.round_with_picture(3, filled.clone(), None), 2, 2);
+            h.result(2, ActionResult::Ok);
+            h.tick(400);
+            // The new tab appeared but the old one may still be open.
+            let two = strip_picture(3, NEW_TAB, &[10, 6], 1.0);
+            let waiting = h.round_with_picture(4, two.clone(), None);
+            assert!(act_commands(&waiting).is_empty() && !has_start_turn(&waiting, 3));
+            if closed {
+                h.tick(80);
+                h.round_with_picture(
+                    4,
+                    Picture {
+                        frame: 4,
+                        ..blank.clone()
+                    },
+                    None,
+                );
+                assert_eq!(h.machine.state, TaskState::Done);
+                assert_eq!(h.machine.next_turn, 3);
+            } else {
+                h.tick(1600);
+                let next = h.round_with_picture(4, two, None);
+                assert!(has_start_turn(&next, 3) && act_commands(&next).is_empty());
+                assert!(request_text(&next).contains("Closed 0 tabs so far"));
+            }
+            assert_eq!(h.machine.next_command, 3);
+        }
     }
 
     #[test]
@@ -12251,11 +12825,32 @@ mod tests {
 
     #[test]
     fn closetabs_stops_between_clicks_on_intervention_limits_or_restart() {
-        let two = strip_picture(3, START_PAGE, &[6, 10], 1.0);
+        check_closetabs_interruptions(
+            closing_two_tabs,
+            strip_picture(3, START_PAGE, &[6, 10], 1.0),
+        );
+    }
+
+    #[test]
+    fn closetabs_stops_before_replacing_on_intervention_limits_or_restart() {
+        let blank = strip_picture(1, NEW_TAB, &[6], 1.0);
+        let two = strip_picture(2, GUIDE, &[10, 14], 1.0);
+        let closing = || {
+            let mut h = browser_task("Read", blank.clone());
+            request_cleanup(&mut h);
+            h.round_with_picture(2, two.clone(), None);
+            h.reply(2, "closetabs\n");
+            assert_tab_click(&h.round_with_picture(3, two.clone(), None), 2, 2, 494, 1.0);
+            h
+        };
+        check_closetabs_interruptions(closing, strip_picture(3, GUIDE, &[10], 1.0));
+    }
+
+    fn check_closetabs_interruptions(closing: impl Fn() -> Harness, after: Picture) {
         for case in [
             "takeover", "pause", "say", "stop", "time", "steps", "restart",
         ] {
-            let mut h = closing_two_tabs();
+            let mut h = closing();
             if case == "steps" {
                 h.machine.settings.step_limit = h.machine.steps_in_quota + 1;
             }
@@ -12269,7 +12864,7 @@ mod tests {
                 "stop" => {
                     h.input(Input::Stop);
                     assert_eq!(h.machine.state, TaskState::Stopped);
-                    assert!(act_commands(&h.round_with_picture(4, two.clone(), None)).is_empty());
+                    assert!(act_commands(&h.round_with_picture(4, after.clone(), None)).is_empty());
                     continue;
                 }
                 "say" => {
@@ -12280,7 +12875,7 @@ mod tests {
                 }
                 "time" => {
                     h.machine.settings.running_limit = h.machine.limit_running_elapsed(h.now);
-                    assert!(act_commands(&h.round_with_picture(4, two.clone(), None)).is_empty());
+                    assert!(act_commands(&h.round_with_picture(4, after.clone(), None)).is_empty());
                     assert_eq!(h.machine.reason, Some(PauseReason::Limit));
                 }
                 "pause" => {
@@ -12311,7 +12906,7 @@ mod tests {
             if case != "say" {
                 h.input(Input::Resume);
             }
-            let next = h.round_with_picture(if case == "say" { 4 } else { 5 }, two.clone(), None);
+            let next = h.round_with_picture(if case == "say" { 4 } else { 5 }, after.clone(), None);
             assert!(
                 has_start_turn(&next, 3) && act_commands(&next).is_empty(),
                 "{case}"
@@ -19476,6 +20071,330 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    fn chrome_page(frame: u64, loading: bool, ink: u8) -> Picture {
+        let mut image = image::RgbImage::from_fn(320, 244, |x, y| {
+            let line = y >= 84 && y % 16 < 5 && x % 32 < 24;
+            image::Rgb([if line { ink } else { 255 }; 3])
+        });
+        let icon: &[u8] = if loading {
+            include_bytes!("task/fixtures/loading.png")
+        } else {
+            include_bytes!("task/fixtures/ready.png")
+        };
+        image::imageops::replace(
+            &mut image,
+            &image::load_from_memory(icon).unwrap().to_rgb8(),
+            82,
+            50,
+        );
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 80)
+            .encode_image(&image)
+            .unwrap();
+        Picture {
+            jpeg: jpeg.into(),
+            frame,
+            width: image.width(),
+            height: image.height(),
+            scale: 1.0,
+            image_width: image.width(),
+            image_height: image.height(),
+            scene: SceneState {
+                focused_window_title: Some(NEW_TAB.into()),
+                ..scene()
+            },
+        }
+    }
+
+    fn entered_address() -> Harness {
+        let mut h = browser_task("Read", chrome_page(1, false, 20));
+        h.reply(1, r#"type "https://example.org\n""#);
+        h.ended(1, 10, 2);
+        assert_return(&h.result(1, ActionResult::Ok));
+        h.result(2, ActionResult::Ok);
+        assert_eq!(fetches(&h.tick(400)), [2]);
+        h
+    }
+
+    fn chrome_loading() -> Harness {
+        let mut h = entered_address();
+        let waiting = h.round_with_picture(2, chrome_page(2, true, 20), None);
+        assert_eq!(
+            view(&waiting).unwrap().activity.as_ref().unwrap().kind,
+            ActivityKind::Wait
+        );
+        assert!(!has_start_turn(&waiting, 2));
+        assert_eq!(h.machine.phase, Phase::Loading);
+        h
+    }
+
+    fn changed_page(h: &mut Harness, picture: Picture) -> Vec<Effect> {
+        let effects = h.change_with_scene(picture.frame, h.now, 0.6, picture.scene.clone());
+        assert!(fetches(&effects).is_empty());
+        assert_eq!(h.machine.phase, Phase::ChangeSettling);
+        assert_eq!(fetches(&h.tick(80)), [2]);
+        h.round_with_picture(2, picture, None)
+    }
+
+    #[test]
+    fn chrome_loading_rechecks_the_old_and_blank_pages_before_one_request() {
+        let mut h = chrome_loading();
+        let mut white = chrome_page(3, true, 255);
+        white.scene.focused_window_title = Some("Untitled - Google Chrome".into());
+        assert!(!has_start_turn(&changed_page(&mut h, white), 2));
+        assert_eq!(h.machine.phase, Phase::Loading);
+        let content = chrome_page(4, false, 110);
+        let request = changed_page(&mut h, content.clone());
+        assert!(has_start_turn(&request, 2));
+        assert_eq!(request_images(&request), [&*content.jpeg]);
+        assert_eq!(h.machine.next_turn, 3);
+        assert_eq!(h.machine.next_round, 3);
+        assert_eq!(h.machine.steps_in_quota, 2);
+        assert_eq!(h.machine.steps.len(), 2);
+        assert!(h.machine.wait_run.is_none());
+        assert!(h.tick(20_000).is_empty());
+    }
+
+    #[test]
+    fn chrome_loading_requires_input_a_cross_and_no_new_content() {
+        let first = browser_task("Read", chrome_page(1, true, 255));
+        assert_eq!(first.machine.phase, Phase::Round);
+        let mut h = entered_address();
+        let mut page = chrome_page(2, true, 110);
+        page.scene.focused_window_title = Some("Guide - Chromium".into());
+        let content = h.round_with_picture(2, page.clone(), None);
+        assert!(has_start_turn(&content, 2));
+        // Looking again does not make this new page the input's baseline.
+        h.text(2, "look\n");
+        assert!(has_start_turn(&h.round_with_picture(3, page, None), 3));
+
+        let mut h = chrome_loading();
+        assert!(has_start_turn(
+            &changed_page(&mut h, chrome_page(3, false, 20)),
+            2
+        ));
+
+        let mut h = browser_task("Read", chrome_page(1, false, 20));
+        click_cycle(&mut h, 1, 1, 1, 1);
+        let click = h.round_with_picture(2, chrome_page(1, false, 20), None);
+        assert!(has_start_turn(&click, 2));
+        assert!(request_text(&click).contains("No change was visible"));
+    }
+
+    #[test]
+    fn chrome_loading_skips_other_windows_apps_and_cleanup() {
+        for title in ["Guide — Mozilla Firefox", "Editor"] {
+            let mut h = entered_address();
+            let mut page = chrome_page(2, true, 255);
+            page.scene.focused_window_title = Some(title.into());
+            assert!(has_start_turn(&h.round_with_picture(2, page, None), 2));
+            assert!(h.machine.round.as_ref().unwrap().page.is_none());
+        }
+        let mut h = entered_address();
+        h.machine.target = target("Other");
+        assert!(has_start_turn(
+            &h.round_with_picture(2, chrome_page(2, true, 255), None),
+            2
+        ));
+
+        let mut h = browser_task("Read", chrome_page(1, false, 20));
+        request_cleanup(&mut h);
+        let cleanup = h.round_with_picture(2, chrome_page(2, true, 255), None);
+        assert!(has_start_turn(&cleanup, 2));
+        assert!(h.machine.done_check.cleaning_up());
+        h.text(2, "look\n");
+        assert!(has_start_turn(
+            &h.round_with_picture(3, chrome_page(3, true, 255), None),
+            3
+        ));
+    }
+
+    #[test]
+    fn chrome_loading_keeps_waiting_when_frames_pause_beside_the_cross() {
+        let mut h = chrome_loading();
+        let until = h.now + LOADING_WAIT;
+        for _ in 0..3 {
+            assert!(fetches(&h.tick(999)).is_empty());
+            assert_eq!(fetches(&h.tick(1)), [2]);
+            let still = h.round_with_picture(2, chrome_page(2, true, 20), None);
+            assert!(!has_start_turn(&still, 2));
+            assert!(fetches(&still).is_empty());
+            assert_eq!(h.machine.loading.as_ref().unwrap().until, until);
+        }
+        assert_eq!(fetches(&h.tick(1_000)), [2]);
+        let ready = h.round_with_picture(2, chrome_page(2, false, 20), None);
+        assert!(has_start_turn(&ready, 2));
+        assert!(!request_text(&ready).contains("The page has been loading"));
+        h.tick(20_000);
+        h.text(2, "look\n");
+        h.round_with_picture(3, chrome_page(3, true, 20), None);
+        assert_eq!(h.machine.phase, Phase::Loading);
+        assert_eq!(
+            h.machine.loading.as_ref().unwrap().until,
+            h.now + LOADING_WAIT
+        );
+    }
+
+    #[test]
+    fn chrome_loading_gives_a_new_address_its_own_time() {
+        let mut h = chrome_loading();
+        assert_eq!(fetches(&h.loading_for(20)), [2]);
+        let page = chrome_page(h.machine.latest_frame, true, 20);
+        let slow = h.round_with_picture(2, page.clone(), None);
+        assert!(request_text(&slow).contains("The page has been loading for 20 seconds"));
+        h.reply(2, r#"type "https://example.com\n""#);
+        h.ended(2, 10, 2);
+        assert_return(&h.result(3, ActionResult::Ok));
+        h.result(4, ActionResult::Ok);
+        assert_eq!(fetches(&h.tick(400)), [3]);
+        assert!(!has_start_turn(&h.round_with_picture(3, page, None), 3));
+        assert_eq!(h.machine.phase, Phase::Loading);
+        assert_eq!(
+            h.machine.loading.as_ref().unwrap().until,
+            h.now + LOADING_WAIT
+        );
+    }
+
+    #[test]
+    fn chrome_loading_also_checks_the_picture_for_a_restarted_request() {
+        let mut h = entered_address();
+        let early = h.round_with_picture(2, chrome_page(2, false, 20), None);
+        assert!(has_start_turn(&early, 2));
+        let white = chrome_page(3, true, 255);
+        let changed = h.change_with_scene(3, h.now, 0.7, white.scene.clone());
+        assert!(has_cancel(&changed, 2));
+        assert_eq!(fetches(&h.tick(80)), [2]);
+        let wait = h.round_with_picture(2, white, None);
+        assert!(!has_start_turn(&wait, 3));
+        assert_eq!(h.machine.phase, Phase::Loading);
+        let next = changed_page(&mut h, chrome_page(4, true, 110));
+        assert!(has_start_turn(&next, 3));
+        assert!(h.machine.round.as_ref().unwrap().change_restart_used);
+        assert_eq!(h.machine.next_round, 3);
+    }
+
+    #[test]
+    fn chrome_loading_keeps_the_deadline_during_settling() {
+        let mut h = chrome_loading();
+        h.loading_for(19);
+        h.frames(980, 20);
+        let page = chrome_page(h.machine.latest_frame + 1, true, 255);
+        h.change_with_scene(page.frame, h.now, 0.7, page.scene.clone());
+        assert_eq!(h.machine.phase, Phase::ChangeSettling);
+        assert_eq!(fetches(&h.tick(20)), [2]);
+        let prompt = h.round_with_picture(2, page, None);
+        assert!(request_text(&prompt).contains("The page has been loading for 20 seconds"));
+    }
+
+    #[test]
+    fn chrome_loading_counts_across_pictures_then_uses_the_slow_page_limits() {
+        let mut h = chrome_loading();
+        let start = h.now;
+        for ink in [255, 20, 255] {
+            assert!(fetches(&h.loading_for(5)).is_empty());
+            let page = chrome_page(h.machine.latest_frame + 1, true, ink);
+            assert!(!has_start_turn(&changed_page(&mut h, page), 2));
+            assert_eq!(
+                h.machine.loading.as_ref().unwrap().until,
+                start + LOADING_WAIT
+            );
+        }
+        h.loading_for(4);
+        h.frames(759, 15);
+        assert_eq!(h.machine.next_deadline(), Some(start + LOADING_WAIT));
+        assert_eq!(fetches(&h.tick(1)), [2]);
+        for (turn, seconds) in [(2, 20), (3, 50), (4, 80), (5, 110)] {
+            let prompt =
+                h.round_with_picture(turn, chrome_page(h.machine.latest_frame, true, 255), None);
+            assert!(has_start_turn(&prompt, turn));
+            assert!(request_text(&prompt)
+                .contains(&format!("The page has been loading for {seconds} seconds")));
+            assert_eq!(
+                h.machine.wait_run.as_ref().unwrap().rounds,
+                turn as usize - 2
+            );
+            h.reply(turn, "wait 10000\nlook\n");
+            h.ended(turn, 10, 2);
+            if turn < 5 {
+                assert_eq!(fetches(&h.loading_for(30)), [turn + 1]);
+            }
+        }
+        assert!(fetches(&h.loading_for(10)).is_empty());
+        assert_eq!(h.machine.reason, Some(PauseReason::Stuck));
+        assert_eq!(h.now - start, SLOW_PAGE_LIMIT);
+    }
+
+    #[test]
+    fn chrome_loading_yields_to_interruptions_even_if_the_next_picture_is_blank() {
+        for (input, reason) in [
+            (Input::Stop, None),
+            (Input::Pause, Some(PauseReason::User)),
+            (
+                Input::Port(AgentPortEvent::Preempted {
+                    lease: LEASE,
+                    command: None,
+                    escape: false,
+                }),
+                Some(PauseReason::Takeover),
+            ),
+            (
+                Input::Port(AgentPortEvent::Closed),
+                Some(PauseReason::Error),
+            ),
+        ] {
+            let mut h = chrome_loading();
+            let effects = h.input(input);
+            assert!(effects
+                .iter()
+                .any(|e| matches!(e, Effect::Release { lease: LEASE })));
+            assert_eq!(h.machine.reason, reason);
+            assert_eq!(
+                h.machine.state,
+                if reason.is_some() {
+                    TaskState::Paused
+                } else {
+                    TaskState::Stopped
+                }
+            );
+            assert!(h.machine.next_deadline().is_none());
+            assert!(h.tick(120_000).is_empty());
+            if reason == Some(PauseReason::User) {
+                h.input(Input::Resume);
+                let next =
+                    h.round_with_picture(h.machine.next_round - 1, chrome_page(3, true, 255), None);
+                assert!(has_start_turn(&next, 2));
+                assert!(!request_text(&next).contains("The page has been loading"));
+            }
+        }
+        let lost = |reason| {
+            Input::Port(AgentPortEvent::LeaseEnded {
+                lease: LEASE,
+                reason,
+            })
+        };
+        for (input, notice) in [
+            (
+                Input::Say {
+                    text: "new plan".into(),
+                },
+                "new plan",
+            ),
+            (lost(LeaseEndReason::Expired), "The input lease ended"),
+            (lost(LeaseEndReason::Resized), "The desktop size changed"),
+        ] {
+            let mut h = chrome_loading();
+            let effects = h.input(input);
+            assert!(effects
+                .iter()
+                .any(|e| matches!(e, Effect::Fetch { .. } | Effect::Acquire { .. })));
+            let next =
+                h.round_with_picture(h.machine.next_round - 1, chrome_page(3, true, 255), None);
+            assert!(has_start_turn(&next, 2));
+            assert!(request_text(&next).contains(notice));
+            assert!(h.tick(20_000).is_empty());
+        }
     }
 
     fn loading_page() -> Harness {
