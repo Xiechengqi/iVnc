@@ -10,6 +10,7 @@
     "serve": "vite",
     "build": "vite build",
     "preview": "vite preview",
+    "test:desktop-launcher": "node --test ../../scripts/desktop_launcher_test.mjs",
     "test:toolbar": "node ../../scripts/toolbar_interaction_test.mjs",
     "test:hover-preview": "node ../../scripts/toolbar_hover_preview_test.mjs",
     "test:settings": "node ../../scripts/settings_interaction_test.mjs",

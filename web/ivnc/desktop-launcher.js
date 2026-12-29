@@ -1,0 +1,289 @@
+import styles from './desktop-launcher.css?inline';
+import { appIcon, requestApp } from './app-api.js';
+import { isDesktopPage } from './display-notice.js';
+import { getLang, onLangChange, serverErrorText } from './lib/i18n.js?v=1';
+
+const copy = {
+    zh: {
+        title: '打开应用', running: '正在运行', starting: '正在启动…', add: '添加应用',
+        empty: '桌面上没有打开的应用。', retry: '重试', logs: '查看日志',
+        loadFailed: '无法加载应用列表。', startFailed: '应用启动失败。',
+    },
+    en: {
+        title: 'Open an app', running: 'Running', starting: 'Starting…', add: 'Add an app',
+        empty: 'No app is open on the desktop.', retry: 'Try again', logs: 'View log',
+        loadFailed: 'Could not load apps.', startFailed: 'Could not start the app.',
+    },
+};
+
+export function createDesktopLauncher(streams, settings, connected) {
+    if (!isDesktopPage()) return null;
+    const enabled = window.__IVNC_UI_CONFIG__?.features?.console === true;
+    const host = document.getElementById('app');
+    const assist = document.querySelector('.toolbar-assist');
+    const toolbar = document.getElementById('taskbar');
+    const style = document.createElement('style');
+    style.textContent = styles;
+    document.head.append(style);
+    const root = document.createElement('section');
+    root.className = 'desktop-launcher allow-native-input';
+    root.innerHTML = `<div class="launcher-panel">
+        <h2></h2><p role="status"></p><button type="button" class="launcher-retry"></button>
+        <div class="launcher-list"></div><button type="button" class="launcher-add"></button>
+    </div>`;
+    const [title, message, retry, list, add] = root.firstChild.children;
+    if (!enabled) root.firstChild.replaceChildren(message);
+    const rows = new Map(), starts = new Map(), errors = new Map();
+    let snapshot, catalog, request, intent, showTimer, refresh = false;
+    let tabs = new Map();
+    const eligible = () => snapshot?.windows?.length === 0 && connected() && !document.hidden
+        && !window.__ivncAuthRedirecting && !streams.coversDesktop()
+        && !['starting', 'connecting'].includes(tabs.get(streams.restoreId())?.status);
+
+    function state(app) {
+        if (starts.has(app.id)) return 'starting';
+        const status = tabs.get(app.id)?.status ?? app.status;
+        if (status === 'running' || status === 'connected') return 'running';
+        // The failure response can precede removal of the starting tab.
+        if (errors.has(app.id)) return 'stopped';
+        if (status === 'starting' || status === 'connecting') return 'starting';
+        return 'stopped';
+    }
+
+    async function open(id) {
+        const app = catalog?.get(id);
+        if (!app || !eligible() || state(app) === 'starting') return;
+        const choice = intent = new AbortController();
+        const wanted = () => intent === choice && eligible();
+        if (state(app) === 'running') return streams.selectStarted(id, wanted);
+        starts.set(id, choice);
+        errors.delete(id);
+        paint();
+        try {
+            await requestApp('/api/apps/' + encodeURIComponent(id) + '/start', { method: 'POST' }, choice, 120000);
+            // Keep this button busy if the tab announcement follows the POST.
+            const current = catalog?.get(id);
+            if (current && !tabs.has(id)) current.status = 'starting';
+            if (wanted()) streams.selectStarted(id, wanted);
+        } catch (error) {
+            if (starts.has(id)) errors.set(id, error.body || {});
+        } finally {
+            starts.delete(id);
+            paint();
+        }
+    }
+
+    function createRow(id) {
+        const row = document.createElement('div');
+        row.dataset.appId = id;
+        row.innerHTML = `<button type="button" class="launcher-open">
+            <span class="launcher-icon" aria-hidden="true"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7">
+                <rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 9h18"/></svg></span>
+            <span class="launcher-name"></span><span class="launcher-state" aria-live="polite"></span>
+        </button>
+        <div class="launcher-error" hidden><p role="alert"></p><button type="button"></button><button type="button"></button></div>`;
+        const [button, failure] = row.children;
+        const [icon, name, label] = button.children;
+        const [detail, again, logs] = failure.children;
+        button.onclick = () => open(id);
+        again.onclick = () => { button.focus({ preventScroll: true }); open(id); };
+        logs.onclick = () => settings.openAppAction('logs', { appId: id, appName: name.textContent }, logs);
+        row.update = (app, strings) => {
+            const tab = tabs.get(id);
+            if (tab?.name && (tab.name_revision ?? 0) >= (app.name_revision ?? 0)) {
+                app.name = tab.name;
+                app.name_revision = tab.name_revision;
+            }
+            if (tab?.icon_version) app.icon_version = tab.icon_version;
+            if (row.version !== app.icon_version) {
+                row.version = app.icon_version;
+                icon.querySelector('img')?.remove();
+                if (row.version) icon.prepend(appIcon(id, row.version, 28));
+            }
+            name.textContent = app.name;
+            const status = row.dataset.state = state(app);
+            button.setAttribute('aria-disabled', String(status === 'starting'));
+            const text = strings[status] || '';
+            if (label.textContent !== text) label.textContent = text;
+            const error = status === 'stopped' && (errors.get(id) || app.launch_error);
+            failure.hidden = !error;
+            if (error) {
+                detail.textContent = serverErrorText(error) || strings.startFailed;
+                again.textContent = strings.retry;
+                logs.textContent = strings.logs;
+            }
+        };
+        rows.set(id, row);
+        return row;
+    }
+
+    function paint() {
+        if (!root.isConnected) return;
+        const strings = copy[getLang()];
+        const failed = catalog === null;
+        const apps = catalog ? [...catalog.values()] : [];
+        title.hidden = !apps.length;
+        title.textContent = strings.title;
+        message.hidden = !!apps.length;
+        message.textContent = failed ? strings.loadFailed : strings.empty;
+        retry.hidden = !failed;
+        retry.textContent = strings.retry;
+        add.hidden = !enabled || failed;
+        add.textContent = strings.add;
+        apps.sort((a, b) => Number(state(b) === 'running') - Number(state(a) === 'running'));
+        const focused = document.activeElement;
+        let cursor = list.firstChild;
+        for (const app of apps) {
+            const row = rows.get(app.id) || createRow(app.id);
+            row.update(app, strings);
+            if (row !== cursor) list.insertBefore(row, cursor);
+            cursor = row.nextSibling;
+        }
+        while (cursor) {
+            rows.delete(cursor.dataset.appId);
+            const next = cursor.nextSibling;
+            cursor.remove();
+            cursor = next;
+        }
+        if (root.contains(focused) && focused !== document.activeElement) focused.focus({ preventScroll: true });
+    }
+
+    function show() {
+        if (!root.isConnected) host.append(root);
+        paint();
+        layout();
+    }
+
+    async function load() {
+        if (request) { refresh = true; return; }
+        request = new AbortController();
+        let apps;
+        try {
+            const result = await requestApp('/api/apps', { cache: 'no-store' }, request);
+            apps = new Map();
+            for (const app of result.apps) {
+                const { id, name, name_revision, icon_version, launch_error } = app;
+                if (id === 'builtin-miao' || !['desktop', 'web', 'remote'].includes(app.app_type)) continue;
+                apps.set(id, { id, name, name_revision, icon_version, launch_error, status: app.remote_state ?? app.status });
+            }
+        } catch (_) {
+            apps = null;
+        } finally {
+            request = null;
+        }
+        if (!eligible() || showTimer) return;
+        if (refresh) { refresh = false; return load(); }
+        catalog = apps;
+        show();
+    }
+    retry.onclick = () => { if (!request) load(); };
+    add.onclick = () => settings.openAppAction('add', null, add);
+    const cancelChoice = () => { intent = null; };
+
+    function update() {
+        if (!eligible()) {
+            clearTimeout(showTimer);
+            showTimer = intent = null;
+            refresh = false;
+            request?.abort();
+            root.remove();
+            return;
+        }
+        if (showTimer || root.isConnected || (request && !request.signal.aborted)) return;
+        // A view switch can briefly uncover the desktop. Give session restore
+        // time to consume the initial snapshots before offering another app.
+        showTimer = setTimeout(() => {
+            showTimer = null;
+            if (!eligible()) return;
+            if (enabled) load();
+            else show();
+        }, streams.restoreId() ? 500 : 120);
+    }
+
+    function taskbar(data) {
+        const previous = snapshot;
+        snapshot = data;
+        const oldTabs = tabs;
+        tabs = new Map((data?.apps || []).filter(app => app?.id).map(app => [app.id, app]));
+        update();
+        if (!enabled || !eligible() || showTimer) return;
+        // Stream pushes cover runtime changes. Only the list has stopped
+        // apps, new definitions and the reason a starting stream disappeared.
+        let reload = false;
+        for (const [id, tab] of oldTabs) {
+            if (tabs.has(id)) continue;
+            const app = catalog?.get(id);
+            if (app) { app.status = 'stopped'; app.launch_error = null; }
+            if (request || (tab.status === 'starting' && !errors.has(id))) reload = true;
+        }
+        for (const [id, tab] of tabs) {
+            if (oldTabs.get(id)?.status !== tab.status) errors.delete(id);
+            if (catalog && !catalog.has(id) && !oldTabs.has(id)) reload = true;
+        }
+        if (data.order_revision !== previous?.order_revision) {
+            const ids = data.ordered_ids;
+            const known = new Set(previous?.ordered_ids);
+            if (!catalog || request || !ids || ids.some(id => !known.has(id))) reload = true;
+            else catalog = new Map(ids.filter(id => catalog.has(id)).map(id => [id, catalog.get(id)]));
+        }
+        if (reload) load();
+        paint();
+    }
+
+    // #app already excludes the toolbar and docked sidebar. Restrict the
+    // panel to the visual viewport when pinched, leaving the floating tool free.
+    function layout() {
+        if (!root.isConnected) return;
+        const area = host.getBoundingClientRect(), view = window.visualViewport;
+        let left = view?.offsetLeft || 0, top = view?.offsetTop || 0;
+        let right = Math.min(area.right, left + (view?.width || innerWidth));
+        let bottom = Math.min(area.bottom, top + (view?.height || innerHeight), toolbar.getBoundingClientRect().top);
+        left = Math.max(area.left, left);
+        top = Math.max(area.top, top);
+        if (assist && !assist.hidden) {
+            const circle = assist.getBoundingClientRect();
+            if (circle.left - left <= 9 || right - circle.right <= 9) {
+                const center = right - left >= 360;
+                if (center || circle.left - left <= 9) left += circle.width + 8;
+                if (center || right - circle.right <= 9) right -= circle.width + 8;
+            } else if (circle.top - top <= 9) top = circle.bottom;
+            else bottom = Math.min(bottom, circle.top);
+        }
+        root.style.inset = `${top - area.top}px ${area.right - right}px ${area.bottom - bottom}px ${left - area.left}px`;
+    }
+
+    // Remote input normally captures Tab on window in the capture phase.
+    function enter(event) {
+        if (event.key !== 'Tab' || event.ctrlKey || event.metaKey || event.altKey || event.isComposing
+            || !root.isConnected || !event.target.matches?.('body, html, #overlayInput, .ivnc-text-input')
+            || document.documentElement.hasAttribute('data-ivnc-modal-blocked')) return;
+        const target = event.shiftKey && !add.hidden ? add : root.querySelector('button:not([hidden])');
+        if (!target) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        window.__ivncInput?.resetKeyboard();
+        target.focus();
+    }
+    const observer = new MutationObserver(layout);
+    if (assist) observer.observe(assist, { attributes: true, attributeFilter: ['style', 'hidden'] });
+    const unsubscribe = onLangChange(paint);
+    const availability = window.__ivncRecovery?.onAvailability(update);
+    window.addEventListener('ivnc-overlay-interaction', cancelChoice);
+    window.addEventListener('keydown', enter, true);
+    document.addEventListener('visibilitychange', update);
+    return {
+        update, taskbar, layout,
+        destroy() {
+            taskbar(null);
+            for (const controller of starts.values()) controller.abort();
+            starts.clear();
+            observer.disconnect();
+            unsubscribe();
+            availability?.();
+            window.removeEventListener('ivnc-overlay-interaction', cancelChoice);
+            window.removeEventListener('keydown', enter, true);
+            document.removeEventListener('visibilitychange', update);
+            style.remove();
+        },
+    };
+}

@@ -1,0 +1,112 @@
+/* After the input surface at the same level, below cursor marks and overlays. */
+.desktop-launcher {
+    position: absolute;
+    z-index: 3;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    pointer-events: none;
+    padding: 10px;
+    color: #f4f6fa;
+    font: 15px/1.4 system-ui, sans-serif;
+    container-type: inline-size;
+}
+.desktop-launcher [hidden] { display: none !important; }
+.launcher-panel {
+    box-sizing: border-box;
+    width: min(392px, 100%);
+    max-height: 100%;
+    padding: 20px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+    scrollbar-color: #717784 transparent;
+    background: #232428;
+    border: 1px solid #414349;
+    border-radius: 18px;
+    box-shadow: 0 12px 38px #0004;
+    overflow-wrap: anywhere;
+}
+/* WebKit needs a hit-testable scroll container for native wheel scrolling. */
+.launcher-panel:has(button:hover, button:active) { pointer-events: auto; }
+.launcher-panel h2 { margin: 0 0 16px; font-size: 21px; line-height: 1.3; font-weight: 600; }
+.launcher-panel p { margin: 0; color: #d7dde7; }
+.launcher-panel button {
+    pointer-events: auto;
+    touch-action: pan-y pinch-zoom;
+    cursor: pointer;
+    box-sizing: border-box;
+    min-height: 48px;
+    min-width: 44px;
+    border: 1px solid transparent;
+    border-radius: 10px;
+    background: transparent;
+    color: #97c5ff;
+    font: inherit;
+    font-weight: 500;
+    overflow-wrap: anywhere;
+    padding: 8px 10px;
+}
+.launcher-panel button:focus-visible { outline: 2px solid #92c4ff; outline-offset: 2px; }
+.launcher-list { display: grid; gap: 8px; }
+.launcher-panel .launcher-open, .launcher-panel .launcher-add {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    width: 100%;
+    text-align: left;
+}
+.launcher-panel .launcher-open {
+    padding: 11px 14px;
+    color: #f5f7fa;
+    background: #303237;
+    border-color: #45474e;
+}
+.launcher-icon, .launcher-add::before {
+    display: grid;
+    place-items: center;
+    flex: none;
+    width: 36px;
+    height: 36px;
+}
+.launcher-icon { background: #354861; border-radius: 9px; color: #a6cfff; }
+.launcher-icon img + svg { display: none; }
+.launcher-name { flex: 1; font-size: 16px; }
+.launcher-state { font-size: 13px; color: #ffd18a; }
+[data-state="running"] .launcher-state { color: #89e6ad; }
+.launcher-state:empty { display: none; }
+.launcher-open:not([aria-disabled="true"])::after {
+    content: "";
+    width: 7px;
+    height: 7px;
+    flex: none;
+    border: solid #b4bcc9;
+    border-width: 1.6px 1.6px 0 0;
+    transform: rotate(45deg);
+    margin-right: 4px;
+}
+.launcher-panel .launcher-add { margin-top: 8px; padding: 5px 14px; }
+.launcher-add::before { content: "+"; font: 24px/1 system-ui, sans-serif; }
+.launcher-panel button[aria-disabled="true"] { cursor: progress; }
+.launcher-error p { color: #ffb4b4; margin: 10px 10px 0; }
+.launcher-panel > p { display: inline; }
+.launcher-panel .launcher-retry { margin-left: 6px; }
+@media (hover: hover) {
+    .launcher-panel button:not([aria-disabled="true"]):hover { background: #3a404a; }
+}
+.launcher-panel button:not([aria-disabled="true"]):active { background: #384d68; }
+@container (max-width: 320px) {
+    .launcher-panel { padding: 12px; }
+    .launcher-panel .launcher-open, .launcher-panel .launcher-add { padding: 8px; gap: 8px; }
+    .launcher-panel .launcher-open { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; row-gap: 0; }
+    .launcher-state { grid-area: 2 / 2; }
+    .launcher-name:has(+ .launcher-state:empty) { grid-row: 1 / 3; }
+    .launcher-icon, .launcher-open::after { grid-row: 1 / 3; }
+    .launcher-open::after { grid-column: 3; }
+}
+@container (max-width: 215px) {
+    .launcher-panel { padding: 7px; }
+    .launcher-panel h2 { margin-bottom: 8px; font-size: 17px; }
+    .launcher-panel .launcher-open, .launcher-panel .launcher-add { display: flex; flex-direction: column; text-align: center; gap: 4px; }
+    .launcher-panel .launcher-open::after { display: none; }
+}
