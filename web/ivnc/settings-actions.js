@@ -11,7 +11,9 @@ const STRINGS = {
         passwordChanged: '密码已修改，所有连接需要重新登录。',
         passwordNotice: '修改后所有连接需要重新登录。此次修改在服务重启后恢复为配置文件中的密码。',
         cancel: '取消', confirm: '确定', close: '关闭', pending: '处理中…',
-        updateNotice: '将重启 iVnc 服务，当前连接会断开，恢复后需要重新登录。',
+        updateNotice: '重启 iVnc 会断开当前连接，服务恢复后需要重新登录。',
+        updateApps: '以下应用会被关闭，重启后会重新打开，未保存的内容会丢失：',
+        updateFallback: '运行中的本机应用会被关闭，重启后会重新打开，未保存的内容会丢失。',
         upgrade: '升级到最新版本', upgradeHint: '勾选后会先更新 iVnc 程序，再重启服务。',
         useGithubProxy: '使用 GitHub 中国代理', githubProxy: 'GitHub 代理', customProxy: '自定义代理',
         proxyAddress: '代理地址', proxyHint: '优先使用所选代理下载，失败时自动尝试其他来源。',
@@ -22,7 +24,9 @@ const STRINGS = {
         recovered: '服务已恢复。', notRecovered: '服务尚未恢复，请稍后刷新页面。',
         networkError: '请求失败，请检查网络后重试。', upgradeFailed: '升级连接中断，无法确认升级结果，请检查服务状态。',
         failed: '操作失败', minimalHint: '账户与服务操作',
-        shutdownNotice: '确认关闭 iVnc？系统将保存应用运行状态、关闭当前连接并退出 iVnc。再次使用时需要手动启动服务。',
+        shutdownNotice: '关机会断开当前连接并退出 iVnc。再次使用时需要手动启动服务。',
+        shutdownApps: '以下应用会被关闭，下次启动 iVnc 后会重新打开，未保存的内容会丢失：',
+        shutdownFallback: '运行中的本机应用会被关闭，下次启动 iVnc 后会重新打开，未保存的内容会丢失。',
         shutdownConfirm: '确认关机', shutdownPending: '正在发送关机请求…',
         shutdownAccepted: '关机请求已接受，iVnc 正在退出。',
         shutdownUncertain: '连接中断，无法确认关机结果，请检查服务状态。',
@@ -35,7 +39,9 @@ const STRINGS = {
         passwordChanged: 'Password changed. All connections must sign in again.',
         passwordNotice: 'All connections must sign in again. Restarting the service restores the password from its configuration file.',
         cancel: 'Cancel', confirm: 'Confirm', close: 'Close', pending: 'Working…',
-        updateNotice: 'The iVnc service will restart. Connections will close and require a new sign-in after recovery.',
+        updateNotice: 'Restarting iVnc disconnects everyone. You’ll need to sign in again.',
+        updateApps: 'These apps will close and reopen after the restart. Unsaved changes will be lost.',
+        updateFallback: 'Running local apps will close and reopen after the restart, and unsaved changes will be lost.',
         upgrade: 'Upgrade to latest', upgradeHint: 'Update the iVnc program before restarting the service.',
         useGithubProxy: 'Use a GitHub proxy for China', githubProxy: 'GitHub proxy', customProxy: 'Custom proxy',
         proxyAddress: 'Proxy address', proxyHint: 'Download through the selected proxy first, then try other sources if it fails.',
@@ -46,7 +52,9 @@ const STRINGS = {
         recovered: 'Service recovered.', notRecovered: 'The service has not recovered. Refresh the page later.',
         networkError: 'Request failed. Check your network and retry.', upgradeFailed: 'Upgrade connection closed unexpectedly. Check the service status before retrying.',
         failed: 'Operation failed', minimalHint: 'Account and service actions',
-        shutdownNotice: 'Shut down iVnc? Running application state will be saved, connections will close, and iVnc will exit. Start the service manually to use it again.',
+        shutdownNotice: 'Shutting down iVnc disconnects everyone. You’ll need to start the service manually to use it again.',
+        shutdownApps: 'These apps will close and reopen the next time you start iVnc. Unsaved changes will be lost.',
+        shutdownFallback: 'Running local apps will close and reopen the next time you start iVnc, and unsaved changes will be lost.',
         shutdownConfirm: 'Confirm shutdown', shutdownPending: 'Sending shutdown request…',
         shutdownAccepted: 'Shutdown accepted. iVnc is exiting.',
         shutdownUncertain: 'Connection interrupted. The shutdown result could not be confirmed. Check the service status.',
@@ -57,7 +65,7 @@ const icon = content => `<svg width="16" height="16" viewBox="0 0 24 24" fill="n
 
 // Shared by the full console and the account/service-only settings page. No
 // privileged request, including the upgrade WebSocket, starts when mounting.
-export function createSettingsActions(element, dialogs) {
+export function createSettingsActions(element, dialogs, appsUrl) {
     if (!document.getElementById('ivnc-settings-action-styles')) {
         const style = document.createElement('style');
         style.id = 'ivnc-settings-action-styles'; style.textContent = styles;
@@ -88,8 +96,8 @@ export function createSettingsActions(element, dialogs) {
     const unauth = onAuthChange(value => { password.hidden = !value.enabled; });
     language.addEventListener('click', () => setLang(getLang() === 'zh' ? 'en' : 'zh'));
     password.addEventListener('click', () => openPassword(dialogs));
-    update.addEventListener('click', () => openUpdate(dialogs));
-    shutdown.addEventListener('click', () => openShutdown(dialogs));
+    update.addEventListener('click', () => openUpdate(dialogs, appsUrl));
+    shutdown.addEventListener('click', () => openShutdown(dialogs, appsUrl));
     window.addEventListener('pagehide', event => { if (!event.persisted) { untranslate(); unauth(); } });
 }
 
@@ -100,9 +108,13 @@ function openDialog(dialogs, type, contents, onClose = () => {}) {
     overlay.innerHTML = `<form class="modal settings-dialog ${type}-dialog">
         <h2 id="settings-dialog-title">${settingsText({ pwd: 'password', update: 'update', shutdown: 'shutdown' }[type])}</h2>${contents}</form>`;
     document.body.appendChild(overlay);
+    const form = overlay.querySelector('form');
     const viewport = window.visualViewport;
+    const recenter = () => form.style.removeProperty('--app-list-space');
+    form.addEventListener('submit', recenter);
     const layout = () => {
         if (!viewport || Math.abs(viewport.scale - 1) > .01) return;
+        recenter();
         overlay.style.top = `${viewport.offsetTop}px`;
         overlay.style.height = `${viewport.height}px`;
         overlay.style.setProperty('--settings-dialog-height', `${viewport.height}px`);
@@ -116,7 +128,7 @@ function openDialog(dialogs, type, contents, onClose = () => {}) {
     };
     const session = dialogs.open(overlay, cleanup);
     if (!session) { cleanup(); return null; }
-    return { overlay, session, form: overlay.querySelector('form'), find: selector => overlay.querySelector(selector) };
+    return { overlay, session, form, find: selector => overlay.querySelector(selector) };
 }
 
 async function request(url, options, session, timeout = 15000, readResponse = response => response) {
@@ -128,12 +140,48 @@ async function request(url, options, session, timeout = 15000, readResponse = re
     finally { clearTimeout(timer); session.abort.signal.removeEventListener('abort', abort); }
 }
 
-function openShutdown(dialogs) {
+const closingApps = '<div class="settings-closing-apps" aria-live="polite"></div>';
+
+async function showClosingApps({ session, form, overlay, find }, appsUrl, type) {
+    let names;
+    // Minimal settings has no access to the apps API. Use the general warning.
+    if (appsUrl) {
+        try {
+            names = await request(appsUrl, {}, session, 3000, async response => {
+                if (!response.ok) throw Error();
+                const { apps } = await response.json();
+                const local = apps.filter(app => (app.app_type === 'desktop' || app.app_type === 'background')
+                    && app.id !== 'builtin-miao' && (app.status === 'running' || app.status === 'starting'))
+                    .map(app => app.name);
+                return local.every(name => typeof name === 'string' && name.trim()) ? local : null;
+            });
+        } catch { /* unavailable or timed out, including the response body */ }
+    }
+    if (!session.isCurrent() || session.locked) return;
+    const block = find('.settings-closing-apps');
+    // Keep the actions under the pointer. Grow into the space above the
+    // dialog, then scroll long names within the warning.
+    const space = overlay.getBoundingClientRect().bottom - form.getBoundingClientRect().bottom
+        - parseFloat(getComputedStyle(overlay).paddingBottom);
+    form.style.setProperty('--app-list-space', `${space}px`);
+    if (names?.length === 0) { block.hidden = true; return; }
+    block.textContent = settingsText(type + (names ? 'Apps' : 'Fallback'));
+    if (!names) return;
+    const list = document.createElement('strong');
+    const zh = getLang() === 'zh';
+    list.textContent = names.slice(0, 6).join(zh ? '、' : ', ');
+    if (names.length > 6) list.textContent += zh ? ` 等 ${names.length} 个应用` : ` and ${names.length - 6} more`;
+    block.append(list);
+}
+
+function openShutdown(dialogs, appsUrl) {
     const view = openDialog(dialogs, 'shutdown', `
         <p class="settings-hint">${settingsText('shutdownNotice')}</p>
+        ${closingApps}
         <p id="shutdown-msg" class="settings-message" role="status" aria-live="polite"></p>
         <div class="settings-dialog-buttons"><button id="shutdown-cancel" type="button" autofocus>${settingsText('cancel')}</button><button id="shutdown-ok" class="settings-danger" type="submit">${settingsText('shutdownConfirm')}</button></div>`);
     if (!view) return;
+    showClosingApps(view, appsUrl, 'shutdown');
     const { session, form, find } = view;
     const message = find('#shutdown-msg'), ok = find('#shutdown-ok'), cancel = find('#shutdown-cancel');
     let accepted = false;
@@ -208,11 +256,12 @@ function openPassword(dialogs) {
     });
 }
 
-function openUpdate(dialogs) {
+function openUpdate(dialogs, appsUrl) {
     let socket, pollTimer, activityTimer;
     let running = false, waiting = false, sawRestart = false, failed = false, lastLevel, lastMessage;
     const view = openDialog(dialogs, 'update', `
         <div id="update-info"><p class="settings-hint">${settingsText('updateNotice')}</p>
+            ${closingApps}
             <label class="settings-upgrade-option"><input id="upgrade-latest" type="checkbox">${settingsText('upgrade')}</label>
             <p class="settings-hint">${settingsText('upgradeHint')}</p>
             <div id="upgrade-proxy-options" class="settings-proxy-options" hidden>
@@ -241,6 +290,7 @@ function openUpdate(dialogs) {
         if (socket) { socket.onclose = socket.onerror = socket.onmessage = null; socket.close(); }
     });
     if (!view) return;
+    showClosingApps(view, appsUrl, 'update');
     const { session, form, find } = view;
     const ok = find('#update-ok'), cancel = find('#update-cancel'), upgrade = find('#upgrade-latest');
     const useProxy = find('#upgrade-use-proxy'), proxySelect = find('#upgrade-proxy'), customProxy = find('#upgrade-custom-proxy');
@@ -297,6 +347,7 @@ function openUpdate(dialogs) {
     }
     cancel.addEventListener('click', () => dialogs.close());
     function syncProxyOptions() {
+        form.style.removeProperty('--app-list-space');
         ok.textContent = settingsText(upgrade.checked ? 'upgradeRestart' : 'restart');
         find('#upgrade-proxy-options').hidden = !upgrade.checked;
         useProxy.disabled = !upgrade.checked;

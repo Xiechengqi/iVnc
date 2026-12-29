@@ -2285,7 +2285,7 @@ async fn perform_upgrade_with_logs(
     // Step 0: Save running apps state (before upgrade)
     send_log(0, "保存运行中的应用状态...", "info", None).await;
     if let Some(apps_state) = state.apps_state().cloned() {
-        if let Err(e) = apps_state.save_running_state() {
+        if let Err(e) = apps_state.save_running_state().await {
             log::warn!("Failed to save running apps state: {}", e);
             send_log(0, &format!("保存应用状态失败: {}", e), "error", None).await;
         } else {

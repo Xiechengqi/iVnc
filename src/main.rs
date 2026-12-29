@@ -333,6 +333,9 @@ fn main() {
         error!("Fatal error: {}", e);
         std::process::exit(1);
     }
+    if remote::worker::application_failed() {
+        std::process::exit(1);
+    }
 }
 
 fn run(
@@ -489,23 +492,23 @@ fn run(
     // Tokio runtime for async services
     let tokio_rt = tokio::runtime::Runtime::new()?;
     {
-        let r = running.clone();
+        let state = shared_state.clone();
         tokio_rt.spawn(async move {
             if tokio::signal::ctrl_c().await.is_ok() {
                 info!("Ctrl+C received, shutting down gracefully");
-                r.store(false, Ordering::SeqCst);
+                state.request_shutdown();
             }
         });
     }
     #[cfg(unix)]
     {
-        let r = running.clone();
+        let state = shared_state.clone();
         tokio_rt.spawn(async move {
             match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
                 Ok(mut sigterm) => {
                     sigterm.recv().await;
                     info!("SIGTERM received, shutting down gracefully");
-                    r.store(false, Ordering::SeqCst);
+                    state.request_shutdown();
                 }
                 Err(err) => warn!("Failed to install SIGTERM handler: {}", err),
             }
@@ -1211,19 +1214,19 @@ fn run(
     }
 
     info!("Shutting down...");
-    running.store(false, Ordering::SeqCst);
+    shared_state.request_shutdown();
     shared_state.terminals.shutdown();
     uplink::shutdown();
-    shared_state.proxy_panel.begin_shutdown();
-    if let Some(apps_state) = shared_state.apps_state().cloned() {
-        if let Err(err) = tokio_rt.block_on(apps_state.shutdown_running_apps_with_state()) {
-            warn!(
-                "Failed to save and stop running apps during shutdown: {}",
-                err
-            );
-        }
-    }
-    tokio_rt.block_on(shared_state.proxy_panel.shutdown());
+    tokio_rt.block_on(async {
+        let stop_apps = async {
+            if let Some(apps) = shared_state.apps_state() {
+                if let Err(err) = apps.shutdown_running_apps_with_state().await {
+                    warn!("Failed to save running apps during shutdown: {err}");
+                }
+            }
+        };
+        tokio::join!(shared_state.proxy_panel.shutdown(), stop_apps);
+    });
     let _ = pipeline.stop();
     tokio_rt.shutdown_timeout(Duration::from_secs(3));
     cleanup_env_file();
@@ -2305,7 +2308,7 @@ async fn run_async_services(
                 let ps_arc = std::sync::Arc::new(ps);
                 ps_arc.start_monitor();
 
-                // Restore previously running apps after update
+                // Restore the last running set before applying autostart rules.
                 let ps_clone = ps_arc.clone();
                 tokio::spawn(async move {
                     if let Err(error) = ps_clone.start_builtin_apps().await {
@@ -2313,16 +2316,7 @@ async fn run_async_services(
                     }
                     // Wait a bit for the system to stabilize
                     tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
-                    if let Err(e) = ps_clone.restore_running_state().await {
-                        log::warn!("Failed to restore running apps: {}", e);
-                    } else {
-                        log::info!("Running apps restoration completed");
-                    }
-                    if let Err(e) = ps_clone.start_autostart_apps().await {
-                        log::warn!("Failed to start autostart apps: {}", e);
-                    } else {
-                        log::info!("Autostart apps initialization completed");
-                    }
+                    ps_clone.initialize_running_apps().await;
                 });
 
                 Some(ps_arc)
