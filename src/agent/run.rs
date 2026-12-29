@@ -1479,7 +1479,7 @@ pub(crate) mod tests {
         release: Gate,
         fetch: Gate,
         preempt_on_acquire: bool,
-        frames: Arc<Mutex<VecDeque<u64>>>,
+        pub(crate) pictures: Arc<Mutex<VecDeque<Picture>>>,
     }
 
     impl Default for ScriptControls {
@@ -1490,7 +1490,7 @@ pub(crate) mod tests {
                 release: Gate::new(false),
                 fetch: Gate::new(false),
                 preempt_on_acquire: false,
-                frames: Arc::default(),
+                pictures: Arc::default(),
             }
         }
     }
@@ -1704,8 +1704,8 @@ pub(crate) mod tests {
             Box::pin(async move {
                 self.record(PortOp::FetchStarted { max_side, region });
                 self.controls.fetch.wait().await;
-                let frame = self.controls.frames.lock().unwrap().pop_front();
-                Ok(picture(frame.unwrap_or(1)))
+                let next = self.controls.pictures.lock().unwrap().pop_front();
+                Ok(next.unwrap_or_else(|| picture(1)))
             })
         }
     }
@@ -2663,7 +2663,7 @@ pub(crate) mod tests {
             (vec![4, 5, 6, 7], 4, (6, 7)),
         ] {
             let controls = ScriptControls::default();
-            *controls.frames.lock().unwrap() = frames.into();
+            *controls.pictures.lock().unwrap() = frames.into_iter().map(picture).collect();
             let script = Arc::new(ScriptedPort::new(controls));
             let port = Arc::new(AgentPort::Test(Arc::clone(&script) as _));
             let result = fetch_pair(port, 1280, Some(region)).await.unwrap();

@@ -574,7 +574,7 @@ enum EngineEvent {
 | --- | --- |
 | `GET /ai` | 对话页，登录后返回原对话。关闭 AI 操作或在工作进程中访问时返回 404 |
 | `GET /api/agent/ws` | 任务控制和状态 |
-| `GET /api/agent/picture` | 当前或最近一次任务发给模型的最后一张画面，JPEG，`Cache-Control: no-store`。没有画面时返回 404，访问权限与任务接口相同 |
+| `GET /api/agent/picture` | 当前或最近一次任务的画面，JPEG，`Cache-Control: no-store`。任务完成后返回给出答案时的画面，其他状态返回模型最近看到的画面。没有画面时返回 404，访问权限与任务接口相同 |
 | `GET/PUT /api/agent/config` | 配置；返回 `key_set: true`，不返回密钥 |
 | `POST /api/agent/test` | 测试模型 |
 | `GET/DELETE /api/agent/tasks` | 任务列表；清空历史 |

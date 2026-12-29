@@ -3063,17 +3063,24 @@ mod tests {
 
     #[tokio::test]
     async fn picture_tracks_model_rounds_and_never_enters_saved_history() {
+        use super::super::run::tests::picture as screen;
         let (base, _, model) = mock_server(|_, index| {
-            let answer = if index == 1 {
-                "ask \"Which?\"\n"
-            } else {
-                "done \"OK\"\n"
+            let answer = match index {
+                1 => "ask \"Which?\"\n",
+                2 => "click 100 100\ndone \"OK\"\n",
+                3 => "key ctrl+w\n",
+                4 => "done\n",
+                _ => "done \"OK\"\n",
             };
             vec![chat_response(answer, 1, 1)]
         })
         .await;
         let store = configured_store(&base);
-        let factory = Arc::new(PortFactory::new(ScriptControls::default()));
+        let controls = ScriptControls::default();
+        let mut cleanup = screen(4);
+        cleanup.jpeg = Arc::from([4, 5, 6]);
+        *controls.pictures.lock().unwrap() = [screen(1), screen(2), screen(3), cleanup].into();
+        let factory = Arc::new(PortFactory::new(controls.clone()));
         let service = service_with_connector(store.clone(), None, factory_connector(&factory));
         let state = browser_state(true, &service);
         let (url, server) = listen(browser_router(state)).await;
@@ -3094,7 +3101,17 @@ mod tests {
             &paused.picture.unwrap().jpeg
         ));
         service.say("the invoice".into()).unwrap();
+        let port = factory.script(0);
+        port.wait_actions(1).await;
+        let answer = service.picture().unwrap();
+        port.result(1, crate::compositor::agent_seat::ActionResult::Ok);
+        port.wait_actions(2).await;
+        port.result(2, crate::compositor::agent_seat::ActionResult::Ok);
         let done = wait_task(&service, |v| v.state == TaskState::Done).await;
+        let kept = done.picture.as_ref().unwrap();
+        assert_eq!(kept.number, answer.number);
+        assert!(Arc::ptr_eq(&kept.jpeg, &answer.jpeg));
+        assert!(controls.pictures.lock().unwrap().is_empty());
         assert_ne!(first["picture"], done.picture.unwrap().number);
         assert_eq!(done.corrections, ["the invoice"]);
         let response = get().await.unwrap();
@@ -3114,9 +3131,14 @@ mod tests {
         assert_eq!(get().await.unwrap().status(), StatusCode::NOT_FOUND);
         service.stop().unwrap();
         wait_task(&service, |v| v.ended_at.is_some()).await;
+        let fresh = screen(5);
+        controls.pictures.lock().unwrap().push_back(fresh.clone());
         service.start("third".into(), Some(&target), None).unwrap();
         let last = wait_task(&service, |v| v.state == TaskState::Done).await;
         assert!(last.picture.is_some());
+        let picture = last.picture.unwrap();
+        assert_ne!(picture.number, answer.number);
+        assert!(Arc::ptr_eq(&picture.jpeg, &fresh.jpeg));
         service.delete_conversation(last.conversation).unwrap();
         assert_eq!(get().await.unwrap().status(), StatusCode::NOT_FOUND);
         server.abort();
