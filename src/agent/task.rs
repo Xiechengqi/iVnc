@@ -709,7 +709,7 @@ impl DoneCheck {
 struct CleanupCheck {
     remaining: Vec<RemainingApp>,
     had_input: bool,
-    after_close: bool,
+    recheck_tabs: bool,
     given: bool,
 }
 
@@ -3249,8 +3249,8 @@ impl TaskMachine {
             self.save |= self.done_check.observe(id, &success.picture);
             // A retry needs fresh instructions for its picture, but counts as the same check.
             if let Some(check) = seed.done_check.as_mut().filter(|check| !check.given) {
-                // A final done after a shortcut belongs to this new picture.
-                if check.after_close {
+                // A close or a late window change can leave the old strip out of date.
+                if check.recheck_tabs {
                     self.check_tab_count(Some(&success.picture));
                     if !self
                         .done_check
@@ -4549,11 +4549,11 @@ impl TaskMachine {
 
     // Use the last picture before done or leaving this app. A background
     // tab can move the + without changing the focused window's title.
-    fn check_tab_count(&mut self, after_close: Option<&Picture>) {
+    fn check_tab_count(&mut self, fresh: Option<&Picture>) {
         if self.next_command == 1 {
             return;
         }
-        let picture = after_close.or_else(|| {
+        let picture = fresh.or_else(|| {
             let round = self.round.as_ref()?;
             if round.input_started > 0 || round.tab_protection.is_some() {
                 return None;
@@ -4572,6 +4572,25 @@ impl TaskMachine {
         }
     }
 
+    fn stale_tab_picture(&self) -> bool {
+        let Some(strip) = self.tab_strips.get(self.target.app_id()) else {
+            return false;
+        };
+        let Some(picture) = self.round.as_ref().and_then(|round| round.picture.as_ref()) else {
+            return false;
+        };
+        let scene = &picture.scene;
+        let title = page_title(scene);
+        let Some(tab) = title.and_then(|title| title.strip_suffix(strip.suffix)) else {
+            return false;
+        };
+        self.latest_focus != scene.focused_window_key
+            || self.latest_windows != scene.window_count
+            || self.latest_title.as_deref().map(without_unread_count) != title
+            || (self.latest_frame > picture.frame
+                && matches!(tab, "Untitled" | "about:blank" | "无标题" | "未命名"))
+    }
+
     fn check_done(
         &mut self,
         remaining: Vec<RemainingApp>,
@@ -4579,6 +4598,7 @@ impl TaskMachine {
         effects: &mut Vec<Effect>,
     ) {
         self.check_tab_count(None);
+        let stale = self.stale_tab_picture();
         let Some(round) = self.round.as_mut() else {
             return;
         };
@@ -4591,7 +4611,7 @@ impl TaskMachine {
             round.done_check_pending = Some(CleanupCheck {
                 remaining,
                 had_input: !after_close && round.input_started > 0,
-                after_close,
+                recheck_tabs: after_close,
                 given: false,
             });
         } else if self.done_check.can_retry_cleanup(round) {
@@ -4600,9 +4620,16 @@ impl TaskMachine {
             round.done_check_pending = Some(round.seed.done_check.take().unwrap_or(CleanupCheck {
                 remaining,
                 had_input: round.input_started > 0,
-                after_close: false,
+                recheck_tabs: false,
                 given: true,
             }));
+        } else if stale {
+            round.done_check_pending = Some(CleanupCheck {
+                remaining,
+                had_input: false,
+                recheck_tabs: true,
+                given: false,
+            });
         } else {
             self.finish_done(now, effects);
         }
@@ -8862,6 +8889,154 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, Effect::Fetch { .. } | Effect::StartTurn { .. })));
         }
+    }
+
+    const UNTITLED: &str = "Untitled - Google Chrome";
+    const OFFER: &str = "Cedar • Northbank - Google Chrome";
+
+    fn after_offer_click(title: &str) -> Harness {
+        let mut h = browser_task("Which offer?", tab_picture(1, START_PAGE, 292, 2, false));
+        click_cycle(&mut h, 1, 1, 1, 1);
+        h.round_with_picture(2, tab_picture(2, title, 292, 2, false), None);
+        h
+    }
+
+    #[test]
+    fn done_recounts_tabs_when_the_title_arrives_before_the_new_strip() {
+        for (plus, extra) in [(530, true), (292, false)] {
+            let mut h = after_offer_click(UNTITLED);
+            h.input(Input::Port(AgentPortEvent::Changed(ObserverUpdate {
+                frame: 2,
+                scene: browser_picture(2, OFFER).scene,
+                ..ObserverUpdate::default()
+            })));
+            let effects = h.text(2, "done \"Cedar\"\n");
+            assert!(effects
+                .iter()
+                .any(|e| matches!(e, Effect::Fetch { round: 3, .. })));
+            assert_eq!(h.machine.state, TaskState::Running);
+            let next = h.round_with_picture(3, tab_picture(3, OFFER, plus, 2, false), None);
+            assert_eq!(has_start_turn(&next, 3), extra);
+            if extra {
+                assert_eq!(h.machine.state, TaskState::Running);
+                assert_eq!(request_images(&next).len(), 2);
+                assert!(request_text(&next).contains("Compare the two."));
+                h.text(3, "done\n");
+            }
+            assert_eq!(h.machine.state, TaskState::Done);
+            assert_eq!(h.machine.summary.as_deref(), Some("Cedar"));
+        }
+    }
+
+    #[test]
+    fn done_rechecks_a_loading_tab_when_only_the_pixels_changed() {
+        for title in [
+            UNTITLED,
+            "about:blank - Google Chrome",
+            "无标题 - Google Chrome",
+            "未命名 - Google Chrome",
+        ] {
+            let mut h = after_offer_click(title);
+            h.change_with_scene(3, h.now, 0.01, browser_picture(3, title).scene);
+            h.text(2, "done \"Cedar\"\n");
+            let next = h.round_with_picture(3, tab_picture(3, title, 530, 2, false), None);
+            assert!(request_text(&next).contains("Compare the two."), "{title}");
+        }
+    }
+
+    #[test]
+    fn done_refreshes_once_even_if_the_window_changes_again_during_fetch() {
+        for change in ["title", "focus", "count"] {
+            let mut h = after_offer_click(GUIDE);
+            let mut live = browser_picture(3, GUIDE).scene;
+            match change {
+                "title" => live.focused_window_title = Some(UNTITLED.into()),
+                "focus" => live.focused_window_key = Some(uuid::Uuid::from_u128(11)),
+                _ => live.window_count += 1,
+            }
+            h.change_with_scene(3, h.now, 0.01, live);
+            let mut effects = h.text(2, "done \"Cedar\"\n");
+            effects.extend(h.change_with_scene(
+                5,
+                h.now,
+                0.01,
+                browser_picture(5, START_PAGE).scene,
+            ));
+            effects.extend(h.round_with_picture(3, tab_picture(4, OFFER, 292, 2, false), None));
+            assert_eq!(
+                effects
+                    .iter()
+                    .filter(|e| matches!(e, Effect::Fetch { .. }))
+                    .count(),
+                1,
+                "{change}"
+            );
+            assert!(!has_start_turn(&effects, 3));
+            assert_eq!(h.machine.summary.as_deref(), Some("Cedar"));
+        }
+    }
+
+    #[test]
+    fn done_skips_a_refresh_for_an_unchanged_window_or_an_unread_count() {
+        for (title, update) in [
+            (UNTITLED, None),
+            (GUIDE, Some(GUIDE)),
+            (
+                "(1) Inbox - Google Chrome",
+                Some("(99+) Inbox - Google Chrome"),
+            ),
+        ] {
+            let mut h = after_offer_click(title);
+            if let Some(update) = update {
+                h.change_with_scene(3, h.now, 0.01, browser_picture(3, update).scene);
+            }
+            let effects = h.text(2, "done \"Cedar\"\n");
+            assert_eq!(h.machine.state, TaskState::Done);
+            assert!(!effects.iter().any(|e| matches!(e, Effect::Fetch { .. })));
+        }
+    }
+
+    #[test]
+    fn done_needs_both_a_browser_picture_and_a_recorded_strip_to_refresh() {
+        for (first, current) in [(START_PAGE, "Editor"), ("Editor", START_PAGE)] {
+            let mut h = browser_task("Read it", browser_picture(1, first));
+            h.text(1, "look\n");
+            h.round_with_picture(2, browser_picture(2, current), None);
+            h.change_with_scene(3, h.now, 0.01, browser_picture(3, GUIDE).scene);
+            let effects = h.text(2, "done \"Cedar\"\n");
+            assert_eq!(h.machine.state, TaskState::Done);
+            assert!(!effects.iter().any(|e| matches!(e, Effect::Fetch { .. })));
+        }
+    }
+
+    #[test]
+    fn done_keeps_the_answer_if_the_tab_refresh_fails_or_hits_a_limit() {
+        for reason in [PauseReason::Error, PauseReason::Limit] {
+            let mut h = after_offer_click(UNTITLED);
+            h.machine.settings.running_limit = Duration::from_millis(500);
+            h.change_with_scene(3, h.now, 0.01, browser_picture(3, OFFER).scene);
+            h.text(2, "done \"Cedar\"\n");
+            let effects = if reason == PauseReason::Error {
+                h.input(Input::Fetch {
+                    epoch: h.machine.run_epoch,
+                    round: 3,
+                    result: Err("no observed frame".into()),
+                })
+            } else {
+                h.tick(100)
+            };
+            assert_eq!(h.machine.state, TaskState::Paused);
+            assert_eq!(h.machine.reason, Some(reason));
+            let saved = saved(&effects).unwrap().continuation.as_ref().unwrap();
+            assert_eq!(saved.done_check.answer.as_deref(), Some("Cedar"));
+        }
+
+        let mut h = after_offer_click(UNTITLED);
+        h.machine.settings.step_limit = 2;
+        h.change_with_scene(3, h.now, 0.01, browser_picture(3, OFFER).scene);
+        let effects = h.text(2, "done \"Cedar\"\n");
+        assert_eq!(h.machine.summary.as_deref(), Some("Cedar"));
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Fetch { .. })));
     }
 
     #[test]
