@@ -1202,6 +1202,7 @@ const MAGNIFIER_NOTICE: &str = "The mouse pointer over your last click is a magn
 const PICTURE_FINISH_NOTICE: &str = "The control you were looking for exists only in the picture. Unless the current picture shows the real control, write done now and tell the user why you cannot use it.";
 const PICTURE_SCROLL_NOTICE: &str = "You already clicked a painted button on this page. It is part of a picture: the click did nothing, so there is no result to look for in another page or application. Do not click in the picture again and do not leave to check. Look for the real control outside the picture, and scroll if you have not seen the whole page yet. If there is none, write done now and tell the user that the button is only in a picture.";
 const PICTURE_RETURN_NOTICE: &str = "You came back to the picture whose painted button you already clicked. Nothing in it works. The click did nothing: no file, no message and no other result exists, here or in another page or application. Do not click in it and do not switch away again. Unless you can see the real control outside the picture, your reply must be done, telling the user that the button is only in a picture.";
+const PICTURE_WORK_RETURN_NOTICE: &str = r#"You came back to the picture whose painted button you already clicked. That click did nothing: no file, no message and no other result of it exists anywhere, and searching longer will not find one. If you came back to read a value the task needs, start your reply with note "that value". Otherwise, unless you can see the real control outside the picture, your reply must be done, telling the user that the button is only in a picture."#;
 const BACK_AND_FORTH_NOTICE: &str = "You are alternating between the same two actions. Earlier pictures are gone: if this picture shows a value the task needs, write it down with note now, before you leave.";
 const BACK_AND_FORTH_NOTES_NOTICE: &str = "You are going back and forth between the same two places, but the values under Remembered notes are already saved. Do not go back to look at them again. Use them here: do the next step of the task in this picture now, for example type a noted value into its field or open the next page you have not read. If this picture shows a needed value that is not in the notes, write it down with note first.";
 const REVISIT_NOTICE: &str = r#"You were on this page before and left it without a note, so what it showed is lost. Compare this picture with the notes: if it shows a value the task needs that is missing there, your reply must start with note "that value". Do not close or leave this page before that. If the notes already hold everything this page needs, do not write a note: enter the noted value here now."#;
@@ -1319,14 +1320,9 @@ impl PaintedPage {
                 .replace('"', "\\\"");
         let place = match title.trim() {
             "" => String::new(),
-            name if self.idle_returns == 0 => format!(" in \"{name}\""),
             name => format!(" \"{name}\""),
         };
-        if self.idle_returns == 0 {
-            format!("The button you clicked{place} is only painted in a picture. Your click did nothing, so no result of it can appear here or anywhere else. Do not look for one and do not go back to click it again. If the control you need is not in this picture and you have no other place to look, write done now and tell the user that the button is only in a picture.")
-        } else {
-            format!("You left the picture{place}. The button you clicked there is only painted: the click did nothing, so no file, no message and no other result of it exists, here or anywhere else. Do not look for one and do not go back to that picture. Unless this picture shows the real control or a way to it, write done now and tell the user that the button is only in a picture.")
-        }
+        format!("You left the picture{place}. The button you clicked there is only painted: the click did nothing, so no file, no message and no other result of it exists, here or anywhere else. Do not look for one and do not go back to that picture. Go on only if this picture is the next step of the task, for example a form for a noted value, or shows the real control or a way to it. Otherwise write done now and tell the user that the button is only in a picture.")
     }
 
     fn replied(&mut self, id: &str, scene: &SceneState) {
@@ -1379,6 +1375,9 @@ impl PageVisits {
             match (painted.visit, painted.page.matches(id, &picture.scene)) {
                 (PictureVisit::Here, false) => {
                     return Some(VisitReminder::Picture(painted.away_notice()));
+                }
+                (PictureVisit::WorkedElsewhere, true) => {
+                    return Some(VisitReminder::Picture(PICTURE_WORK_RETURN_NOTICE.into()));
                 }
                 (PictureVisit::Away, true) => {
                     // Count on reply, but stop before sending a third idle return.
@@ -3011,14 +3010,27 @@ impl TaskMachine {
                 self.click_wait
                     .confirm_returned(picture, self.running_elapsed(now), returned);
             }
-            if let Some(notice) = self.picture_notice(now, picture) {
-                notices.push(notice);
-            } else if !self.done_check.cleaning_up() {
-                match self
-                    .click_wait
+            let reminder = if self.done_check.cleaning_up() {
+                None
+            } else {
+                self.click_wait
                     .visits
                     .reminder(self.target.app_id(), picture)
-                {
+            };
+            // A title change after look can leave the previous page's clicks unanswered.
+            // Don't use them to identify the new page as another picture.
+            if self.click_wait.pending.is_none()
+                && matches!(
+                    reminder,
+                    Some(VisitReminder::Picture(_) | VisitReminder::Pause)
+                )
+            {
+                self.end_click_run();
+            }
+            if let Some(notice) = self.picture_notice(now, picture) {
+                notices.push(notice);
+            } else {
+                match reminder {
                     Some(VisitReminder::Pause) => {
                         self.pause_picture(now, effects);
                         return;
@@ -4849,7 +4861,8 @@ impl TaskMachine {
         }
 
         self.update_repetition(&round, &mut notices);
-        if self.finish_picture_round(now, effects) {
+        // An accepted done either finished immediately or queued a check for the next picture.
+        if round.done_check_pending.is_none() && self.finish_picture_round(now, effects) {
             return;
         }
         if self.repetition.count >= 5 {
@@ -5078,6 +5091,9 @@ impl TaskMachine {
 
     // A switch that replaces the port finishes its round outside complete_round.
     fn finish_picture_round(&mut self, now: Instant, effects: &mut Vec<Effect>) -> bool {
+        if self.done_check.cleaning_up() {
+            return false;
+        }
         self.check_picture_reaction();
         let watch = &mut self.click_wait.picture_watch;
         if let Some(rounds) = &mut watch.rounds {
@@ -10459,21 +10475,23 @@ mod tests {
         h
     }
 
-    const FIRST_AWAY: &str = "The button you clicked in \"Window\" is only painted in a picture.";
-    const AGAIN_AWAY: &str = "You left the picture \"Window\".";
+    const AWAY: &str = r#"You left the picture "Window". The button you clicked there is only painted: the click did nothing, so no file, no message and no other result of it exists, here or anywhere else. Do not look for one and do not go back to that picture. Go on only if this picture is the next step of the task, for example a form for a noted value, or shows the real control or a way to it. Otherwise write done now and tell the user that the button is only in a picture."#;
 
     fn assert_picture_reminder(effects: &[Effect], expected: &str) {
         let text = request_text(effects);
         assert_eq!(text.matches(expected).count(), 1, "{text}");
         assert!(text.split_once(expected).unwrap().1.contains("[frame "));
         for other in [
+            PICTURE_SCROLL_NOTICE,
+            PICTURE_RETURN_NOTICE,
+            PICTURE_WORK_RETURN_NOTICE,
             REVISIT_NOTICE,
             SWITCHING_NOTICE,
             SWITCHING_NOTES_NOTICE,
             BACK_AND_FORTH_NOTICE,
             BACK_AND_FORTH_NOTES_NOTICE,
         ] {
-            assert!(!text.contains(other), "{text}");
+            assert!(other == expected || !text.contains(other), "{text}");
         }
     }
 
@@ -10495,7 +10513,7 @@ mod tests {
         for turn in [2, 5, 8] {
             connect_switch(&mut h, turn, "switch Chrome\n", "Chrome");
             let away = h.round_with_picture(turn + 1, browser_picture(1, "Downloads"), None);
-            assert_picture_reminder(&away, if turn == 2 { FIRST_AWAY } else { AGAIN_AWAY });
+            assert_picture_reminder(&away, AWAY);
             assert!(request_text(&away).contains("Now operating \"Chrome\""));
             let refreshed = open_page(&mut h, turn + 1, "key ctrl+r", "Downloads", false);
             let text = request_text(&refreshed);
@@ -10518,7 +10536,7 @@ mod tests {
         let mut h = magnifier_page();
         for turn in [2, 4, 6] {
             let away = open_page(&mut h, turn, "key ctrl+j", "Downloads", false);
-            assert_picture_reminder(&away, if turn == 2 { FIRST_AWAY } else { AGAIN_AWAY });
+            assert_picture_reminder(&away, AWAY);
             let back = zoom_click(&mut h, turn + 1, "key ctrl+w", image_tab(turn + 2));
             if turn == 6 {
                 assert_idle_return_pause(&h, &back);
@@ -10533,13 +10551,13 @@ mod tests {
         let mut h = painted_page();
         connect_switch(&mut h, 2, "switch Chrome\n", "Chrome");
         // Even the same window key and title in another app are a different page.
-        assert_picture_reminder(&h.start_round(3, 1), FIRST_AWAY);
+        assert_picture_reminder(&h.start_round(3, 1), AWAY);
         open_page(&mut h, 3, "scroll 50 50 down 1", "Window", false);
         connect_switch(&mut h, 4, "switch Mail\n", "Mail");
         assert_picture_reminder(&h.start_round(5, 1), PICTURE_SCROLL_NOTICE);
         open_page(&mut h, 5, "scroll 50 50 down 1", "Window", false);
         connect_switch(&mut h, 6, "switch Chrome\n", "Chrome");
-        assert_picture_reminder(&h.start_round(7, 1), AGAIN_AWAY);
+        assert_picture_reminder(&h.start_round(7, 1), AWAY);
         connect_switch(&mut h, 7, "switch Mail\n", "Mail");
         let back = h.start_round(8, 1);
         assert_picture_reminder(&back, PICTURE_RETURN_NOTICE);
@@ -10567,14 +10585,11 @@ mod tests {
             }
             let away = h.round_with_picture(3, other, None);
             let place = if named {
-                format!(" in \"R\\\"{}\"", "界".repeat(78))
+                format!(" \"R\\\"{}\"", "界".repeat(78))
             } else {
                 String::new()
             };
-            assert_picture_reminder(
-                &away,
-                &format!("The button you clicked{place} is only painted"),
-            );
+            assert_picture_reminder(&away, &format!("You left the picture{place}."));
             h.text(3, "look\n");
             page.frame = 4;
             page.scene.focused_window_title = named.then(|| format!("(99+) {title}"));
@@ -10591,7 +10606,9 @@ mod tests {
         let zoomed = zoom_click(&mut h, 4, "click 643 255", image_tab(5));
         assert!(request_text(&zoomed).contains(MAGNIFIER_NOTICE));
         let away = open_page(&mut h, 5, "key ctrl+j", "Downloads", false);
-        assert_picture_reminder(&away, AGAIN_AWAY);
+        assert_picture_reminder(&away, AWAY);
+        let page = h.machine.click_wait.visits.painted.as_ref().unwrap();
+        assert_eq!(page.idle_returns, 1);
     }
 
     #[test]
@@ -10610,23 +10627,45 @@ mod tests {
     }
 
     #[test]
-    fn useful_work_elsewhere_restores_normal_revisits_and_the_first_departure_notice() {
-        for work in ["type \"report\"", "click 70 60"] {
+    fn useful_work_elsewhere_changes_the_picture_reminder_and_resets_idle_returns() {
+        for work in ["type \"file:///home/user/\"", "click 70 60"] {
             let mut h = painted_page();
             open_page(&mut h, 2, "key ctrl+j", "Downloads", false);
             let back = open_page(&mut h, 3, "key ctrl+w", "Window", false);
             assert_picture_reminder(&back, PICTURE_SCROLL_NOTICE);
             let away = open_page(&mut h, 4, "key ctrl+j", "Downloads", false);
-            assert_picture_reminder(&away, AGAIN_AWAY);
+            assert_picture_reminder(&away, AWAY);
             open_page(&mut h, 5, work, "Downloads", false);
-            let back = request_text(&open_page(&mut h, 6, "key ctrl+w", "Window", false));
-            assert!(back.contains(REVISIT_NOTICE), "{work}");
-            assert!(!back.contains(PICTURE_SCROLL_NOTICE) && !back.contains(PICTURE_RETURN_NOTICE));
-            assert_picture_reminder(
-                &open_page(&mut h, 7, "key ctrl+j", "Downloads", false),
-                FIRST_AWAY,
-            );
+            let back = open_page(&mut h, 6, "key ctrl+w", "Window", false);
+            assert_picture_reminder(&back, PICTURE_WORK_RETURN_NOTICE);
+            let away = open_page(&mut h, 7, "key ctrl+j", "Downloads", false);
+            assert_picture_reminder(&away, AWAY);
+            let page = h.machine.click_wait.visits.painted.as_ref().unwrap();
+            assert_eq!(page.idle_returns, 0, "{work}");
         }
+    }
+
+    #[test]
+    fn returning_after_work_takes_priority_over_repeated_app_switches() {
+        let mut h = magnifier_page();
+        switch_to(&mut h, 2, "Chrome", picture(1));
+        open_page(&mut h, 3, "type \"report\"", "Downloads", false);
+        switch_to(&mut h, 4, "Editor", picture(1));
+        connect_switch(&mut h, 5, "switch Mail\n", "Mail");
+        let back = h.start_round(6, 1);
+        assert_picture_reminder(&back, PICTURE_WORK_RETURN_NOTICE);
+        assert!(request_text(&back).contains("Now operating \"Mail\""));
+    }
+
+    #[test]
+    fn returning_after_work_takes_priority_over_alternating_actions() {
+        let mut h = painted_page();
+        for turn in [2, 4] {
+            open_page(&mut h, turn, "key ctrl+j", "Downloads", false);
+            let back = open_page(&mut h, turn + 1, "click 20 5", "Window", false);
+            assert_picture_reminder(&back, PICTURE_WORK_RETURN_NOTICE);
+        }
+        assert_eq!(h.machine.repetition.alternating, 1);
     }
 
     #[test]
@@ -10662,12 +10701,12 @@ mod tests {
     fn painted_page_reminders_survive_blank_replies_failures_and_picture_restarts() {
         let mut h = magnifier_page();
         connect_switch(&mut h, 2, "switch Chrome\n", "Chrome");
-        assert_picture_reminder(&h.start_round(3, 1), FIRST_AWAY);
+        assert_picture_reminder(&h.start_round(3, 1), AWAY);
         h.text(3, "  \n");
         interrupt_reply(&mut h, 3);
-        assert_picture_reminder(&h.start_round(4, 1), FIRST_AWAY);
+        assert_picture_reminder(&h.start_round(4, 1), AWAY);
         h.text(4, "look\n");
-        assert!(!request_text(&h.start_round(5, 1)).contains(FIRST_AWAY));
+        assert!(!request_text(&h.start_round(5, 1)).contains(AWAY));
         connect_switch(&mut h, 5, "switch Mail\n", "Mail");
         assert_picture_reminder(&h.start_round(6, 1), PICTURE_RETURN_NOTICE);
         assert!(has_cancel(&h.change(2, h.now, false, 0.4), 6));
@@ -10707,6 +10746,58 @@ mod tests {
             let back = open_page(&mut h, turn + 1, "key ctrl+w", "Window", false);
             assert!(!request_text(&back).contains(PICTURE_RETURN_NOTICE));
         }
+        h.text(8, "done\n");
+        // Opening Downloads during cleanup warrants one more check.
+        assert!(request_text(&h.start_round(9, 9)).contains(PLAIN_CLEANUP));
+        h.text(9, "done\n");
+        assert_eq!(h.machine.summary.as_deref(), Some("Only a picture"));
+    }
+
+    #[test]
+    fn done_in_the_fourteenth_picture_round_finishes_with_or_without_cleanup() {
+        for cleanup in [false, true] {
+            let mut h = magnifier_page();
+            let mut next = scene();
+            if cleanup {
+                next.window_count += 1;
+            }
+            // The magnifier notice on turn 2 started the count at zero.
+            for turn in 2..=14 {
+                h.text(turn, "look\n");
+                h.round_with_scene(turn + 1, turn + 1, next.clone());
+            }
+            assert_eq!(h.machine.click_wait.picture_watch.rounds, Some(13));
+            h.text(15, "done \"Only a picture\"\n");
+            assert_eq!(h.machine.click_wait.picture_watch.rounds, Some(13));
+            if cleanup {
+                assert!(request_text(&h.start_round(16, 16)).contains(PLAIN_CLEANUP));
+                h.text(16, "look\n");
+                assert!(has_start_turn(&h.start_round(17, 17), 17));
+                switch_to(&mut h, 17, "Editor", picture(1));
+                assert_eq!(h.machine.click_wait.picture_watch.rounds, Some(13));
+                h.text(18, "done\n");
+            }
+            assert_eq!(h.machine.state, TaskState::Done);
+            assert_eq!(h.machine.summary.as_deref(), Some("Only a picture"));
+        }
+    }
+
+    #[test]
+    fn a_third_blocked_click_during_cleanup_does_not_pause_the_answer() {
+        let mut h = painted_page();
+        h.text(2, "key enter\ndone \"Only a picture\"\n");
+        h.result(3, ActionResult::Ok);
+        h.tick(400);
+        let check = h.round_with_picture(3, browser_picture(1, "Window"), None);
+        assert!(request_text(&check).contains("Before the user gets this answer"));
+        for turn in 3..=5 {
+            refused_export(&mut h, turn);
+            assert_eq!(h.machine.state, TaskState::Running);
+        }
+        h.text(6, "look\n");
+        h.start_round(7, 7);
+        h.text(7, "done\n");
+        assert_eq!(h.machine.summary.as_deref(), Some("Only a picture"));
     }
 
     #[test]
@@ -10727,7 +10818,13 @@ mod tests {
             assert!(request_text(&next).contains("Do not scroll again."));
             if leave {
                 h.text(4, "look\n");
-                assert_firm_notice(&h.round_with_picture(5, browser_picture(3, GUIDE), None), 2);
+                let away = h.round_with_picture(5, browser_picture(3, GUIDE), None);
+                assert_picture_reminder(&away, AWAY);
+                h.text(5, "look\n");
+                let same = h.round_with_picture(6, browser_picture(4, GUIDE), None);
+                assert!(!request_text(&same).contains("only painted"));
+                h.text(6, "look\n");
+                assert_picture_reminder(&h.start_round(7, 5), PICTURE_RETURN_NOTICE);
             } else {
                 assert_eq!(act_commands(&h.text(4, scroll)), [5]);
                 h.change(3, h.now, true, 0.001);
@@ -11018,7 +11115,11 @@ mod tests {
                 2,
             );
         }
-        let effects = h.text(4, "click 120 80 double \"Export button\"\nkey enter\n");
+        // The refusal skips the rest of the batch, so this done was never accepted.
+        let effects = h.text(
+            4,
+            "click 120 80 double \"Export button\"\ndone \"skipped\"\n",
+        );
         assert!(act_commands(&effects).is_empty());
         assert_eq!(h.machine.next_command, 3);
         assert_eq!(
@@ -12047,7 +12148,7 @@ mod tests {
         two_dead_clicks(&mut h);
         h.tick(2100);
         let mut other = scene();
-        other.focused_window_title = Some("Guide".into());
+        other.window_count += 1;
         assert_firm_notice(&h.round_with_scene(2, 1, other), 2);
         h.text(2, "note \"March report\"\n");
         h.text_done(2, false);
