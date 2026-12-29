@@ -269,6 +269,75 @@ try {
     await waitFor('HTTP immediate clipboard updated',()=>local.evaluate(`window.__httpCopies.includes('HTTP_FAST_COPY')&&window.__ivncClipboard.copySnapshot()===null`));
     await verifyNative('HTTP_FAST_COPY');
     pass('HTTP immediate remote copy/paste retains current text while compatibility copy updates the local clipboard');
+
+    // Return to localhost so writing B doesn't move focus away from the
+    // viewer or cancel A. Issue both native gestures before waiting for either.
+    await local.call('Browser.grantPermissions', {origin:base,permissions:['clipboardReadWrite','clipboardSanitizedWrite']});
+    await local.call('Page.navigate',{url:await workerView(base)});
+    await waitFor('pair viewer', () => local.evaluate(`isSecureContext &&
+        window.__ivncWebRTC?._send_channel?.readyState === 'open' && document.querySelector('video')?.videoWidth > 0`));
+    await observeClipboard();
+    await waitFor('pair paste capability', () => local.evaluate('window.__clipReplies.some(m=>m.type==="clipboard_caps")'));
+    await local.evaluate('document.getElementById("overlayInput").focus()');
+    const pastePairs = async (count, busy = false) => {
+        const label = busy ? 'busy 100/120 ms' : 'idle';
+        for (let i = 1; i <= count; ++i) {
+            const name = `${label} pair ${i}/${count}`;
+            await reset();
+            await local.evaluate('window.__clipReplies.length = 0');
+            if (busy && i === 1) await remote.evaluate(`(() => {
+                const block = () => {
+                    const until = performance.now() + 100;
+                    while (performance.now() < until) {}
+                };
+                setTimeout(block, 0);
+                window.__busyTimer = setInterval(block, 120);
+            })()`);
+            await writeLocal('A'); await paste(); await writeLocal('B'); await paste();
+            const statuses = await waitFor(name + ' acknowledgements', () => local.evaluate(`(() => {
+                const replies = window.__clipReplies.filter(m => m.type === 'paste_ack');
+                return replies.length >= 2 && replies.map(m => m.data.status);
+            })()`), 3000);
+            assert.deepEqual(statuses, ['applied','applied'], name);
+            assert.equal(await value(), 'AB', name);
+        }
+        pass(`${count} back-to-back A/B pairs on ${label} page`);
+    };
+    await pastePairs(30);
+    try {
+        await pastePairs(20, true);
+    } finally {
+        await remote.evaluate('clearInterval(window.__busyTimer)');
+    }
+
+    await reset();
+    await remote.evaluate(`(() => {
+        window.__prevented = false;
+        window.__letterAt = 0;
+        window.__blockPaste = event => {
+            if (event.ctrlKey && event.code === 'KeyV') {
+                event.preventDefault();
+                window.__prevented = event.defaultPrevented;
+            } else if (window.__prevented && event.code === 'KeyA') {
+                window.__letterAt = Date.now();
+            }
+        };
+        document.addEventListener('keydown', window.__blockPaste);
+    })()`);
+    await writeLocal('IGNORED'); await paste();
+    const sentAt = Date.now();
+    for (const type of ['keyDown','keyUp']) await local.call('Input.dispatchKeyEvent', {
+        type, key:'a', code:'KeyA', windowsVirtualKeyCode:65, modifiers:0
+    });
+    // Both browsers run on this host. Use the event time to exclude CDP polling delay.
+    const letterAt = await waitFor('letter after prevented Ctrl+V', () => remote.evaluate('window.__letterAt'), 2000);
+    assert(letterAt - sentAt <= 1500, `Letter took ${letterAt - sentAt} ms after prevented Ctrl+V`);
+    assert.equal(await value(), 'a');
+    await remote.evaluate(`document.removeEventListener('keydown', window.__blockPaste)`);
+    await writeLocal('NEXT'); await paste();
+    await waitFor('normal paste after prevented Ctrl+V', async () => await value() === 'aNEXT', 3000);
+    pass('prevented Ctrl+V releases the next letter within 1.5 s and the next paste works');
+
     console.log(`Clipboard smoke: ${passed} passed`);
 } catch (error) {
     console.error(error); console.error(`Artifacts: ${work}`); process.exitCode = 1;

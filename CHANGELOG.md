@@ -70,6 +70,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `apps.before-isolation.db` backup, `public-ipv4` probe and `scripts/remote_isolation_smoke.py`
 
 ### Fixed
+- Fixed lost or duplicated text in back-to-back [pastes](docs/CLIPBOARD.md) by tracking late clipboard reads separately for plain and rich content. If the application ignores the paste shortcut, queued keys and clicks resume after one second.
 - [Recover the desktop and application views](docs/WEAK_NETWORK.md#断网恢复) after network changes and server restarts without losing open panels or reloading offline. The toolbar and picture report the same outage. Updated servers discard stale input queued during a long interruption.
 - Prevented delayed key releases from typing extra characters or deleting text when both ends support browser key repeat. Holds follow the local keyboard settings and stale repeats expire after a stall.
 - Fixed delayed audio on playback start and resume by requesting 20 ms PulseAudio fragments and dropping stale audio before WebRTC transmission.
