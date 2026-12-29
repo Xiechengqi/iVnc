@@ -566,6 +566,9 @@ fn run(
         ensure_pulseaudio();
     }
 
+    let window_updates = remote::worker::launch().map(|launch| {
+        remote::worker::window_updates(tokio_rt.handle(), &launch.root, &launch.generation)
+    });
     remote::worker::start_application()?;
 
     // Audio capture thread
@@ -857,12 +860,12 @@ fn run(
                     "can_rename": name.is_some_and(|n| n.can_rename),
                 }));
             }
-            // Runtimes have no apps manager, so their list of tabs stays empty.
-            if !window_pids.is_empty() {
-                remote::worker::window_seen();
-            }
+            // The taskbar includes minimized windows, even when the space is empty.
+            let window_seen = window_updates
+                .as_ref()
+                .map(|tx| remote::worker::update_windows(tx, !windows_json.is_empty()));
             shared_state.set_window_pids(window_pids);
-            let json = web::shared::taskbar_json(windows_json, &snapshot);
+            let json = web::shared::taskbar_json(windows_json, &snapshot, window_seen);
             if json != prev_taskbar_json {
                 prev_taskbar_json = json.clone();
                 let msg = format!("taskbar,{}", json);

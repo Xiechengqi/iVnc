@@ -531,14 +531,18 @@ impl ProcessManager {
     }
 
     pub fn window_ready(&self, app_id: &str) -> Option<bool> {
-        self.processes
-            .lock()
-            .unwrap()
-            .get_mut(app_id)
-            .and_then(|r| {
-                (r.generation.is_none() && matches!(r.child.try_wait(), Ok(None)))
-                    .then_some(r.window_ready)
-            })
+        let generation = {
+            let mut processes = self.processes.lock().unwrap();
+            let running = processes.get_mut(app_id)?;
+            if !matches!(running.child.try_wait(), Ok(None)) {
+                return None;
+            }
+            let Some(generation) = &running.generation else {
+                return Some(running.window_ready);
+            };
+            generation.clone()
+        };
+        crate::remote::worker::window_ready(&self.runtime_dir(app_id), &generation)
     }
 
     /// Resolve Wayland peer credentials against live managed process trees.

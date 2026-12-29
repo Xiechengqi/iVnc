@@ -3100,6 +3100,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn application_list_tracks_only_the_live_workers_windows() {
+        use crate::remote::worker;
+        use tokio::time::{sleep, timeout, Duration};
+
+        let state = state(None, None);
+        let app = ManagedApp::for_test("window-test", AppType::DesktopApp);
+        state.store.add(&app).unwrap();
+        let id = &app.id;
+        let root = state.process.runtime_dir(id);
+        std::fs::create_dir_all(&root).unwrap();
+        state.process.testing_insert(id, true);
+        let endpoint = json!({"supervisor": state.process.pid(id), "generation":"current", "port":1, "password":""});
+        std::fs::write(root.join("endpoint.json"), endpoint.to_string()).unwrap();
+        let listed = || async {
+            let response = list_apps(State(state.clone())).await;
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let row = body["apps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|a| a["id"] == *id)
+                .unwrap();
+            assert_eq!(row["status"], "running");
+            assert!(row["launch_error"].is_null());
+            row["window_ready"].clone()
+        };
+        // No snapshot (older worker), then one left over from a previous launch.
+        assert!(listed().await.is_null());
+        std::fs::write(
+            root.join("window.json"),
+            r#"{"generation":"old","ready":true}"#,
+        )
+        .unwrap();
+        assert!(listed().await.is_null());
+        let tx = worker::window_updates(&tokio::runtime::Handle::current(), &root, "current");
+        for ready in [false, true, false, true] {
+            worker::update_windows(&tx, ready);
+            timeout(Duration::from_secs(2), async {
+                while state.process.window_ready(id) != Some(ready) {
+                    sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(listed().await, ready);
+            let changes = tx.subscribe();
+            worker::update_windows(&tx, ready);
+            assert!(!changes.has_changed().unwrap());
+        }
+        state.process.stop(id).unwrap();
+        assert_eq!(state.process.window_ready(id), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn a_late_crash_reaches_the_list_before_and_after_collection() {
         let state = state(None, None);
         let app = ManagedApp::for_test("late", AppType::DesktopApp);

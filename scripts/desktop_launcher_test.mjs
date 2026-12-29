@@ -57,7 +57,7 @@ async function connect(page) {
     });
 }
 
-async function device(t, browser, phone, { apps = [chrome], path = '/', enabled = true, lang = 'en' } = {}) {
+async function device(t, browser, phone, { apps = [chrome], path = '/', enabled = true, lang = 'en', clock = false } = {}) {
     const page = await browser.newPage({
         serviceWorkers: 'block', hasTouch: phone, isMobile: phone, deviceScaleFactor: phone ? 2 : 1,
         viewport: phone ? { width: 390, height: 844 } : { width: 1280, height: 800 },
@@ -109,6 +109,10 @@ async function device(t, browser, phone, { apps = [chrome], path = '/', enabled 
             }
         }).observe(document, { childList: true, subtree: true });
     }, { lang, phone });
+    if (clock) {
+        await page.clock.install({ time: Date.now() - 5000 });
+        await page.clock.pauseAt(new Date());
+    }
     await page.goto(origin + path);
     await connect(page);
     return { page, api };
@@ -580,3 +584,290 @@ async function catalog(t, browser, phone) {
     assert.equal(await box.count(), 0);
     assert.equal(api.lists, count + 1, 'a late answer does not trigger a hidden refresh');
 }
+
+// Application views receive their own taskbar, separate from the desktop's tabs.
+const windows = (view, list, seen) => view.evaluate(data =>
+    receive('taskbar,' + JSON.stringify(data)), { windows: list, window_seen: seen });
+const waiting = 'Waiting for the application window…';
+const missing = 'The application is running but has not opened a window.';
+const closedWindow = "The application's window is closed, but it is still running.";
+
+for (const engine of ['chromium', 'webkit']) test(engine + ' / application windows', async t => {
+    const browser = await engines[engine].launch(engine === 'chromium' ? { executablePath: process.env.CHROME_BIN } : {});
+    t.after(() => browser.close());
+    await t.test('N1–N3 N7 thresholds, fast starts, splash gaps, minimize and reopen', async t => {
+        const { page, api } = await device(t, browser, false, { path: '/app-view/test/', clock: true });
+        const advance = ms => page.clock.fastForward(ms);
+        const status = page.locator('.window-notice [role=status]');
+        await play(page);
+        await advance(16000);
+        assert.equal(await status.textContent(), '', 'no snapshot yet');
+        await page.evaluate(() => {
+            window.changes = [];
+            const node = document.querySelector('.window-notice [role=status]');
+            new MutationObserver(() => changes.push(node.textContent)).observe(node, { childList: true });
+        });
+        for (const app_id of ['google-chrome', 'org.gtk.Demo', 'ivnc-web']) {
+            for (let i = 0; i < 10; i++) {
+                await windows(page, [], false);
+                await advance(1499);
+                await windows(page, [{ id: i, app_id }], true);
+                await advance(16000);
+            }
+        }
+        assert.deepEqual(await page.evaluate(() => changes), [], 'no flash on 30 fast starts');
+        // Measure only timers scheduled by the taskbar handler, excluding
+        // existing activity reports, recovery and the fixture's fake clock.
+        assert.deepEqual(await page.evaluate(() => {
+            const original = { setTimeout, clearTimeout, setInterval };
+            const pending = new Map();
+            window.setTimeout = (fn, ms) => {
+                const id = original.setTimeout(fn, ms);
+                pending.set(id, ms);
+                return id;
+            };
+            window.clearTimeout = id => { pending.delete(id); original.clearTimeout(id); };
+            window.setInterval = window.setTimeout;
+            try {
+                receive('taskbar,{"windows":[],"window_seen":true}');
+                const timers = [...pending.values()];
+                receive('taskbar,{"windows":[{"id":1,"minimized":true}]}');
+                receive('taskbar,{"windows":[{"id":1}]}');
+                return [timers, [...pending.values()]];
+            } finally { Object.assign(window, original); }
+        }), [[1500], []], 'no idle window timer');
+        await windows(page, [], false);
+        await advance(1499);
+        assert.equal(await status.textContent(), '');
+        await advance(1);
+        assert.equal(await status.textContent(), waiting);
+        await advance(6500);
+        await windows(page, windowList, true);
+        assert.equal(await status.textContent(), '', 'late window at 8 s');
+        await windows(page, [], true);
+        await advance(1000);
+        await windows(page, [{ id: 2, minimized: true }], true);
+        await advance(18000);
+        assert.deepEqual(await page.evaluate(() => changes), [waiting, '']);
+        await windows(page, [], true);
+        await advance(1499);
+        assert.equal(await status.textContent(), '');
+        await advance(1);
+        assert.equal(await status.textContent(), closedWindow);
+        await windows(page, windowList, true);
+        assert.equal(await status.textContent(), '');
+        await windows(page, [], false);
+        await advance(1500);
+        await windows(page, [], false);
+        await advance(13499);
+        assert.equal(await status.textContent(), waiting);
+        await advance(1);
+        assert.match(await status.textContent(), /^The application is running but has not opened a window\.\n.*server.*command-line/);
+        await windows(page, [], false);
+        assert.equal(await page.evaluate(() => changes.length), 6, 'one live change per transition');
+        await language(page, 'zh');
+        assert.match(await status.textContent(), /^应用正在运行，但没有打开窗口。/);
+        assert.deepEqual(api.logs.concat(api.starts), []);
+    });
+    await t.test('N4 a fresh viewer, reload, reconnect, old runtime and competing notices', async t => {
+        const { page } = await device(t, browser, false, { path: '/app-view/second/', clock: true });
+        const status = page.locator('.window-notice [role=status]');
+        for (const seen of [true, false]) {
+            await windows(page, [], seen);
+            await page.clock.fastForward(16000);
+            assert.equal(await status.textContent(), '', 'no video yet');
+            await play(page);
+            assert((await status.textContent()).startsWith(seen ? closedWindow : missing));
+            await page.reload();
+            await connect(page);
+        }
+        await play(page);
+        await windows(page, [], true);
+        await page.clock.fastForward(1500);
+        for (const fault of ['blocked', 'decode-error', 'playback-error', 'no-data', 'connection-error', 'unsupported']) {
+            await play(page, fault);
+            assert.equal(await status.textContent(), '');
+            assert(await page.locator('#status-display').isVisible());
+            await play(page);
+            assert.equal(await status.textContent(), closedWindow);
+        }
+        await page.evaluate(() => __ivncWebRTC.onconnectionstatechange('disconnected'));
+        assert.equal(await status.textContent(), '');
+        await page.evaluate(() => __ivncWebRTC.ondatachannelclose());
+        await connect(page);
+        await page.evaluate(() => __ivncWebRTC.onconnectionstatechange('connected'));
+        await page.clock.fastForward(16000);
+        assert.equal(await status.textContent(), '', 'await the new channel snapshot');
+        await windows(page, []);
+        await page.clock.fastForward(16000);
+        assert.equal(await status.textContent(), waiting, 'legacy snapshot cannot establish past windows');
+        await windows(page, windowList);
+        await windows(page, []);
+        await page.clock.fastForward(1500);
+        assert.equal(await status.textContent(), closedWindow);
+        await page.evaluate(() => window.dispatchEvent(new CustomEvent('ivnc-view-ended', { detail: 'administrator' })));
+        await page.clock.fastForward(16000);
+        assert.equal(await status.textContent(), '');
+    });
+    await t.test('N4 N6 reloading an embedded view drops its history, popups and restrictions take priority', async t => {
+        const { page } = await device(t, browser, false, { path: '/?app=web', clock: true, enabled: false, lang: 'zh' });
+        await play(page);
+        await push(page, [tab(web)]);
+        const frame = await (await active(page, web.id).elementHandle()).contentFrame();
+        await connect(frame);
+        await play(frame);
+        await windows(frame, [], true);
+        await page.clock.fastForward(1500);
+        const notice = page.locator('.app-stream.active .window-notice');
+        await notice.getByText('应用的窗口已关闭，程序仍在运行。').waitFor();
+        assert.equal(await notice.locator('button').count(), 0);
+        const clipboard = frame.locator('.clipboard-assist');
+        await clipboard.evaluate(el => el.hidden = false);
+        await notice.waitFor({ state: 'hidden' });
+        await clipboard.evaluate(el => el.hidden = true);
+        await notice.waitFor();
+        await Promise.all([page.waitForEvent('framenavigated', f => f === frame), frame.evaluate(() => location.reload())]);
+        await connect(frame);
+        await play(frame);
+        await windows(frame, windowList, true);
+        await frame.evaluate(() => parent.postMessage({ type: 'ivnc-view-window', view: '/app-view/old/', state: 'closed' }, location.origin));
+        await page.clock.fastForward(16000);
+        assert(await notice.isHidden());
+        await windows(frame, [], false);
+        await page.clock.fastForward(1500);
+        await notice.getByText('正在等待应用窗口…').waitFor();
+        await frame.evaluate(() => window.dispatchEvent(new CustomEvent('ivnc-view-ended', { detail: 'revoked' })));
+        await notice.waitFor({ state: 'hidden' });
+    });
+    await t.test('N6 remote, hover and small grid views never offer management actions', async t => {
+        const { page, api } = await device(t, browser, false, { clock: true });
+        await page.evaluate(members => localStorage.setItem('ivnc.multiAppView', JSON.stringify(members)), [remote, web]);
+        await page.reload();
+        await connect(page);
+        await play(page);
+        await push(page, [{ ...tab(remote), preview_supported: true }, tab(web)]);
+        const open = async (app, seen) => {
+            await page.locator(`.taskbar-item[data-app-id="${app.id}"]`).click();
+            const frame = await (await active(page, app.id).elementHandle()).contentFrame();
+            await connect(frame);
+            await play(frame);
+            await windows(frame, [], seen);
+            await page.clock.fastForward(15000);
+        };
+        await open(remote, false);
+        const notice = page.locator('.app-stream.active .window-notice');
+        await notice.getByText(missing, { exact: false }).waitFor();
+        assert.equal(await notice.locator('button').count(), 0);
+        await open(web, true);
+        await notice.getByText(closedWindow).waitFor();
+        await page.locator('.taskbar-item[data-app-id="remote"]').hover();
+        await page.clock.fastForward(500);
+        const popup = page.locator('.toolbar-hover-preview');
+        await popup.getByText('No window open').waitFor();
+        assert(await notice.isHidden());
+        assert.equal(await popup.locator('button').count(), 0);
+        await page.locator('.toolbar-multi-app').click();
+        await page.setViewportSize({ width: 370, height: 520 });
+        await page.evaluate(() => window.dispatchEvent(new Event('resize')));
+        await page.clock.runFor(300);
+        const tiles = page.locator('.app-stream.preview .window-notice');
+        assert.deepEqual(await tiles.allTextContents(), ['No window open', 'Window closed']);
+        assert.equal(await tiles.locator('button').count(), 0);
+        assert(await tiles.evaluateAll(nodes => nodes.every(node => node.clientHeight > 0
+            && node.clientWidth >= node.scrollWidth && node.clientHeight <= node.parentElement.clientHeight - 28)));
+        assert.deepEqual(api.logs.concat(api.starts), []);
+    });
+    for (const input of ['mouse', 'keyboard', 'touch']) await t.test('N1 N5 application actions by ' + input, async t => {
+        const phone = input === 'touch';
+        const { page } = await device(t, browser, phone, { path: '/?app=server', clock: true });
+        const app = { id: 'server', name: 'Server' };
+        const requests = [];
+        await page.route('**/api/apps/server/{logs,stop,restart}', route => {
+            const request = route.request();
+            requests.push([request.method(), new URL(request.url()).pathname.split('/').pop()]);
+            return route.fulfill({ json: { ok: true, logs: 'Listening on http://127.0.0.1:7860' } });
+        });
+        await play(page);
+        await push(page, [tab(app)]);
+        const view = async () => {
+            const frame = await (await active(page, app.id).elementHandle()).contentFrame();
+            await connect(frame);
+            await play(frame);
+            return frame;
+        };
+        const frame = await view();
+        await windows(frame, [], false);
+        const notice = page.locator('.app-stream.active .window-notice');
+        await page.clock.fastForward(1500);
+        await notice.getByText(waiting).waitFor();
+        assert.equal(await notice.locator('button').count(), 0);
+        await page.clock.fastForward(13500);
+        await notice.getByText(missing, { exact: false }).waitFor();
+        assert.deepEqual(requests, []);
+        assert.deepEqual(await notice.locator('button').allTextContents(), ['View log', 'Restart', 'Stop']);
+        assert(await page.locator('[data-app-id="server"] .taskbar-app-dot.connected').isVisible());
+        assert.match(await page.locator('.taskbar-item[data-app-id="server"]').getAttribute('aria-label'), /running/);
+        assert(await active(page, app.id).evaluate(node => document.activeElement === node));
+        if (input === 'mouse') {
+            const line = await notice.locator('[role=status]').boundingBox();
+            await frame.evaluate(() => {
+                window.wheeled = false;
+                document.querySelector('#overlayInput').addEventListener('wheel', () => window.wheeled = true);
+            });
+            await page.mouse.move(line.x + line.width / 2, line.y + 5);
+            await page.mouse.wheel(0, 75);
+            await frame.waitForFunction(() => window.wheeled);
+            await page.keyboard.press('a');
+            assert(await frame.evaluate(() => sent.includes('kd,97')));
+            await page.keyboard.press('Tab');
+            await windows(frame, windowList, true);
+            await notice.waitFor({ state: 'hidden', timeout: 300 });
+            await page.keyboard.press('Tab');
+            assert(await frame.evaluate(() => sent.includes('kd,65289')), 'Tab returns to the window');
+            await windows(frame, [], true);
+            await page.clock.fastForward(1500);
+            await notice.getByText(closedWindow).waitFor();
+        }
+        const enter = async name => {
+            const button = notice.getByRole('button', { name, exact: true });
+            if (phone) return button.tap();
+            if (input === 'mouse') return button.click();
+            for (let i = 0; i < 3 && !(await button.evaluate(el => document.activeElement === el)); i++) {
+                await page.keyboard.press('Tab');
+            }
+            assert(await button.evaluate(el => document.activeElement === el), name);
+            await page.keyboard.press('Enter');
+        };
+        if (phone) {
+            const line = await notice.locator('[role=status]').boundingBox();
+            await frame.evaluate(() => document.querySelector('#overlayInput').addEventListener('touchstart', () => window.touched = true));
+            await page.touchscreen.tap(line.x + line.width / 2, line.y + 5);
+            assert(await frame.evaluate(() => window.touched));
+            for (const [width, height] of [[320, 640], [640, 320]]) {
+                await page.setViewportSize({ width, height });
+                await page.evaluate(() => window.dispatchEvent(new Event('resize')));
+                await page.clock.runFor(100);
+                const rect = await notice.boundingBox();
+                assert(rect.x >= 0 && rect.y >= 0 && rect.x + rect.width <= width && rect.y + rect.height <= height, JSON.stringify(rect));
+            }
+        }
+        await enter('View log');
+        const settings = page.frameLocator('#settings-frame');
+        await settings.locator('#log-content').getByText('Listening on http://127.0.0.1:7860').waitFor();
+        assert(await notice.isHidden());
+        await settings.locator('#log-close-btn').click();
+        await notice.waitFor();
+        await Promise.all([page.waitForEvent('framedetached', f => f === frame), enter('Restart')]);
+        const next = await view();
+        await windows(next, [], true);
+        await page.clock.fastForward(1500);
+        assert(await page.locator('.toolbar-notice').isVisible());
+        assert(await notice.isHidden());
+        await page.clock.fastForward(3501);
+        await notice.getByText(closedWindow).waitFor();
+        await Promise.all([page.waitForResponse('**/api/apps/server/stop'), enter('Stop')]);
+        assert.deepEqual(requests, [['GET', 'logs'], ['POST', 'restart'], ['POST', 'stop']]);
+        await push(page);
+        assert.equal(await notice.count(), 0);
+    });
+});
