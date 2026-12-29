@@ -542,12 +542,34 @@ impl Shape {
     }
 }
 
+// The opening “ has already been consumed. Inner pairs can span lines.
+#[derive(Default)]
+struct CurlyQuotes {
+    nested: usize,
+}
+
+impl CurlyQuotes {
+    fn split<'a>(&mut self, body: &'a str) -> Option<(&'a str, &'a str)> {
+        for (i, mark) in body.match_indices(['“', '”']) {
+            if mark == "“" {
+                self.nested += 1;
+            } else if self.nested > 0 {
+                self.nested -= 1;
+            } else {
+                return Some((&body[..i], &body[i + mark.len()..]));
+            }
+        }
+        None
+    }
+}
+
 // Keep the original command so quoted escapes are decoded just once, and so an
 // unterminated done can still be read line by line if it contains commands.
 struct OpenText {
     raw: String,
     limit: usize,
     done: bool,
+    curly: Option<CurlyQuotes>,
     last_close: Option<usize>,
     rejected: bool,
 }
@@ -560,22 +582,41 @@ impl OpenText {
         if !done && !name.eq_ignore_ascii_case("note") && !name.eq_ignore_ascii_case("ask") {
             return None;
         }
-        let body = scanner.rest().trim_start().strip_prefix('"')?;
-        // Quotes in pairs belong to the text, as in `done "About "May Day":`.
-        // An odd one closes it, even if other text follows on the line.
-        let quotes = body
-            .match_indices('"')
-            .filter(|(i, _)| !escaped(&body[..*i]));
-        if quotes.count() % 2 == 1 {
-            return None;
-        }
+        let tail = scanner.rest().trim_start();
+        let (body, curly) = if let Some(body) = tail.strip_prefix('“') {
+            let mut quotes = CurlyQuotes::default();
+            if quotes.split(body).is_some() {
+                return None;
+            }
+            (body, Some(quotes))
+        } else {
+            let body = tail.strip_prefix('"')?;
+            // Quotes in pairs belong to the text, as in `done "About "May Day":`.
+            // An odd one closes it, even if other text follows on the line.
+            let quotes = body
+                .match_indices('"')
+                .filter(|(i, _)| !escaped(&body[..*i]));
+            if quotes.count() % 2 == 1 {
+                return None;
+            }
+            (body, None)
+        };
         Some(Self {
             raw: raw.into(),
             limit: raw.len() - body.len() + MAX_TEXT_BYTES,
             done,
+            curly,
             last_close: None,
             rejected: false,
         })
+    }
+
+    fn closing_quote(&self) -> &'static str {
+        if self.curly.is_some() {
+            "”"
+        } else {
+            "\""
+        }
     }
 
     fn reject(&mut self, reason: &str, lines: &mut Vec<Line>) {
@@ -596,8 +637,12 @@ impl OpenText {
             // Keep the bounded prefix as an overlong line in the suffix. Its
             // actual ending is still being read, so the prefix cannot close done.
             None
+        } else if let Some(quotes) = &mut self.curly {
+            quotes
+                .split(raw.trim_end())
+                .and_then(|(body, suffix)| suffix.is_empty().then_some(body))
         } else {
-            before_closing_quote(raw)
+            before_closing_quote(raw, "\"")
         };
         // Lines after a possible closing quote are a separate, bounded suffix
         // until a later quote makes them part of the answer.
@@ -622,7 +667,7 @@ impl OpenText {
     fn close(mut self, lines: &mut Vec<Line>) {
         if !self.rejected {
             if self.last_close.is_none() {
-                self.raw.push('"');
+                self.raw.push_str(self.closing_quote());
             }
             lines.extend(parse_complete_line(&self.raw));
         }
@@ -633,8 +678,8 @@ fn escaped(before: &str) -> bool {
     before.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
 }
 
-fn before_closing_quote(raw: &str) -> Option<&str> {
-    raw.trim_end().strip_suffix('"').filter(|s| !escaped(s))
+fn before_closing_quote<'a>(raw: &'a str, quote: &str) -> Option<&'a str> {
+    raw.trim_end().strip_suffix(quote).filter(|s| !escaped(s))
 }
 
 fn length_error(raw: &str, reason: &str) -> Line {
@@ -646,6 +691,7 @@ fn length_error(raw: &str, reason: &str) -> Line {
 
 // Even a discarded line can contain the closing quote. Track just its ending.
 struct OverlongLine {
+    quote: &'static str,
     escape: bool,
     closing: bool,
 }
@@ -668,7 +714,7 @@ impl LineParser {
             }
             if let Some(end) = &mut self.overlong {
                 if !c.is_whitespace() {
-                    end.closing = c == '"' && !end.escape;
+                    end.closing = end.quote.starts_with(c) && !end.escape;
                 }
                 end.escape = c == '\\' && !end.escape;
                 continue;
@@ -676,11 +722,16 @@ impl LineParser {
             self.line.push(c);
             if self.line.len() > MAX_LINE_BYTES {
                 let raw = std::mem::take(&mut self.line);
-                self.overlong = Some(OverlongLine {
-                    escape: escaped(&raw),
-                    closing: before_closing_quote(&raw).is_some(),
-                });
                 self.accept_line(&raw, &mut lines);
+                let quote = self
+                    .open_text
+                    .as_ref()
+                    .map_or("\"", OpenText::closing_quote);
+                self.overlong = Some(OverlongLine {
+                    quote,
+                    escape: escaped(&raw),
+                    closing: before_closing_quote(&raw, quote).is_some(),
+                });
             }
         }
         lines
@@ -723,7 +774,7 @@ impl LineParser {
     fn complete_line(&mut self, lines: &mut Vec<Line>) {
         if let Some(end) = self.overlong.take() {
             if end.closing && self.open_text.is_some() {
-                self.accept_line("\"", lines);
+                self.accept_line(end.quote, lines);
             }
             return;
         }
@@ -929,11 +980,15 @@ fn parse_click(mut scanner: Scanner<'_>) -> Result<Command, String> {
     let mut button = None;
     let mut count = None;
     let mut modifiers = Modifiers::default();
-    let (before, label, after) = match (tail.find('"'), tail.rfind('"')) {
-        (Some(open), Some(close)) if open < close => (
+    let quoted = tail.find(['"', '“']).and_then(|open| {
+        let (_, after) = split_quoted(&tail[open..])?;
+        Some((open, after))
+    });
+    let (before, label, after) = match quoted {
+        Some((open, after)) => (
             &tail[..open],
-            parse_label(&tail[open..=close], false)?,
-            &tail[close + 1..],
+            parse_label(&tail[open..tail.len() - after.len()], false)?,
+            after,
         ),
         _ => (tail, None, ""),
     };
@@ -1010,7 +1065,7 @@ fn parse_scroll(mut scanner: Scanner<'_>) -> Result<Command, String> {
     let tail = scanner.rest().trim_start();
     let mut screens = 0.5;
     let mut label_tail = tail;
-    if !tail.is_empty() && !tail.starts_with('"') {
+    if !tail.is_empty() && !tail.starts_with(['"', '“']) {
         let end = tail.find(char::is_whitespace).unwrap_or(tail.len());
         let amount = tail[..end]
             .parse::<f64>()
@@ -1033,11 +1088,11 @@ fn parse_scroll(mut scanner: Scanner<'_>) -> Result<Command, String> {
 
 fn parse_type(scanner: Scanner<'_>) -> Result<Command, String> {
     let tail = scanner.rest().trim();
-    let text = if let Some(quoted) = tail.strip_suffix(r"\n").filter(|s| s.ends_with('"')) {
-        quoted_text(quoted)? + "\n"
-    } else {
-        quoted_text(tail)?
-    };
+    let newline = tail.strip_suffix(r"\n").filter(|s| s.ends_with(['"', '”']));
+    let mut text = quoted_text(newline.unwrap_or(tail))?.ok_or("missing opening quote")?;
+    if newline.is_some() {
+        text.push('\n');
+    }
     if text.is_empty() {
         return Err("empty text".into());
     }
@@ -1045,25 +1100,27 @@ fn parse_type(scanner: Scanner<'_>) -> Result<Command, String> {
 }
 
 fn parse_app_name(tail: &str) -> Result<String, String> {
-    let Some(quoted) = tail.strip_prefix('"') else {
+    let (name, suffix) = if let Some(quoted) = tail.strip_prefix('"') {
+        let (i, _) = quoted
+            .match_indices('"')
+            .find(|(i, _)| !escaped(&quoted[..*i]))
+            .ok_or("missing closing quote")?;
+        (&quoted[..i], &quoted[i + 1..])
+    } else if let Some(quoted) = tail.strip_prefix('“') {
+        let Some(pair) = CurlyQuotes::default().split(quoted) else {
+            return Ok(tail.to_owned());
+        };
+        pair
+    } else {
         return Ok(tail.to_owned());
     };
-    let mut chars = quoted.char_indices();
-    while let Some((i, c)) = chars.next() {
-        if c == '\\' {
-            chars.next();
-        } else if c == '"' {
-            // A command glued to the quote (e.g. "Mail"look) is still invalid.
-            let suffix = &quoted[i + 1..];
-            if !suffix.starts_with(char::is_whitespace)
-                && suffix.split_whitespace().next().is_some_and(known_command)
-            {
-                return Err("unexpected trailing text".into());
-            }
-            return Ok(unescape(&quoted[..i]));
-        }
+    // A command glued to the quote (e.g. "Mail"look) is still invalid.
+    if !suffix.starts_with(char::is_whitespace)
+        && suffix.split_whitespace().next().is_some_and(known_command)
+    {
+        return Err("unexpected trailing text".into());
     }
-    Err("missing closing quote".into())
+    Ok(unescape(name))
 }
 
 fn parse_text_command(scanner: Scanner<'_>, optional: bool) -> Result<Option<String>, String> {
@@ -1075,11 +1132,7 @@ fn parse_text_command(scanner: Scanner<'_>, optional: bool) -> Result<Option<Str
             Err("empty text".into())
         };
     }
-    let text = if tail.starts_with('"') {
-        quoted_text(tail)?
-    } else {
-        tail.to_string()
-    };
+    let text = quoted_text(tail)?.unwrap_or_else(|| tail.to_owned());
     if text.is_empty() && !optional {
         return Err("empty text".into());
     }
@@ -1301,18 +1354,22 @@ fn parse_zoom(mut scanner: Scanner<'_>) -> Result<Command, String> {
     Ok(Command::Zoom { x1, y1, x2, y2 })
 }
 
-fn quoted_text(tail: &str) -> Result<String, String> {
-    let tail = tail.trim();
-    if !tail.starts_with('"') {
-        return Err("missing opening quote".into());
+fn split_quoted(tail: &str) -> Option<(&str, &str)> {
+    if let Some(body) = tail.strip_prefix('"') {
+        body.rsplit_once('"')
+    } else {
+        CurlyQuotes::default().split(tail.strip_prefix('“')?)
     }
-    let Some(close) = tail.rfind('"').filter(|close| *close != 0) else {
-        return Err("missing closing quote".into());
-    };
-    if !tail[close + 1..].trim().is_empty() {
-        return Err("unexpected trailing text".into());
+}
+
+// A leading curly quote can also be part of ordinary prose, as in “五一”放假安排.
+fn quoted_text(tail: &str) -> Result<Option<String>, String> {
+    match split_quoted(tail) {
+        Some((body, "")) => Ok(Some(unescape(body))),
+        Some(_) if tail.starts_with('"') => Err("unexpected trailing text".into()),
+        None if tail.starts_with(['"', '“']) => Err("missing closing quote".into()),
+        _ => Ok(None),
     }
-    Ok(unescape(&tail[1..close]))
 }
 
 fn unescape(text: &str) -> String {
@@ -1343,14 +1400,11 @@ fn parse_label(tail: &str, unquoted: bool) -> Result<Option<String>, String> {
     if tail.is_empty() {
         return Ok(None);
     }
-    if !tail.starts_with('"') {
-        return if unquoted && !tail.contains('"') {
-            Ok(Some(label_text(tail)))
-        } else {
-            Err("unexpected trailing text".into())
-        };
+    match quoted_text(tail)? {
+        Some(label) => Ok(Some(label_text(&label))),
+        None if unquoted && !tail.contains('"') => Ok(Some(label_text(tail))),
+        None => Err("unexpected trailing text".into()),
     }
-    quoted_text(tail).map(|label| Some(label_text(&label)))
 }
 
 /// Labels are shown and kept in the history, one line each.
@@ -1838,6 +1892,197 @@ mod tests {
         Line::Command(Command::Done {
             text: Some(text.into()),
         })
+    }
+
+    fn streamed_reply(text: &str) -> Vec<Line> {
+        let mut parser = LineParser::default();
+        let mut lines = Vec::new();
+        for c in text.chars() {
+            lines.extend(parser.push(c.encode_utf8(&mut [0; 4])));
+        }
+        lines.extend(parser.finish(false));
+        assert_eq!(lines, reply(text));
+        lines
+    }
+
+    #[test]
+    fn curly_quotes_delimit_the_search_label_query_and_answer() {
+        let text = "click 755 155 “搜索框”\ntype “2027年国庆节放假安排”\nkey enter\ndone “…”";
+        let expected = [
+            r#"click 755 155 "搜索框""#,
+            r#"type "2027年国庆节放假安排""#,
+            "key enter",
+            r#"done "…""#,
+        ];
+        let lines = streamed_reply(text);
+        assert_eq!(lines.len(), expected.len());
+        for (line, source) in lines.iter().zip(expected) {
+            let Line::Command(parsed) = line else {
+                panic!("{line:?}");
+            };
+            assert_eq!(parsed.source(), source);
+            assert_eq!(*parsed, command(source));
+        }
+    }
+
+    #[test]
+    fn curly_quotes_work_in_each_quoted_argument() {
+        for prefix in [
+            "type",
+            "done",
+            "ask",
+            "note",
+            "click 1 2 ctrl",
+            "move 1 2",
+            "drag 1 2 3 4",
+            "scroll 1 2 down",
+            "scroll 1 2 up 2",
+            "zoom 1 2 3 4",
+            "draw circle 1 2 3",
+            "draw box 1 2 3 4",
+            "draw arrow 1 2 3 4",
+            "draw text 1 2",
+            "start",
+            "switch",
+            "close",
+        ] {
+            let body = r#"a “nested “word”” \t\"b\" \\c"#;
+            let expected = command(&format!(r#"{prefix} "{body}""#));
+            assert_eq!(
+                streamed_reply(&format!("{prefix} “{body}” \t\r\n")),
+                [Line::Command(expected)],
+                "{prefix}"
+            );
+        }
+        assert_eq!(
+            command("click 1 2 ctrl “turn right” shift"),
+            command(r#"click 1 2 ctrl "turn right" shift"#)
+        );
+        assert_eq!(command(r#"type “line”\n"#), command(r#"type "line\n""#));
+        assert_eq!(
+            command("start “Mail Client” now"),
+            command("start Mail Client")
+        );
+        assert!(parse_command("close “Mail”key enter").is_err());
+    }
+
+    #[test]
+    fn only_a_matching_outer_pair_is_removed() {
+        assert_eq!(
+            command(r#"type "“x”""#),
+            Command::Type {
+                text: "“x”".into()
+            }
+        );
+        assert_eq!(command("type ““x””"), command(r#"type "“x”""#));
+        assert_eq!(command("type “\"x\"”"), command(r#"type "\"x\"""#));
+        assert_eq!(command("done “”"), command(r#"done """#));
+        for name in ["done", "ask", "note"] {
+            for text in [
+                "“五一”放假安排如下",
+                "“甲”和“乙”",
+                r#"“甲”\n“乙”"#,
+                "‘x’",
+                "「x」",
+            ] {
+                let source = format!("{name} \"{}\"", escape_quoted(text));
+                assert_eq!(
+                    streamed_reply(&format!("{name} {text}\nlook")),
+                    [
+                        Line::Command(command(&source)),
+                        Line::Command(Command::Look)
+                    ]
+                );
+            }
+        }
+        for line in [
+            "done“…”",
+            r#"done"…""#,
+            "type “甲”和“乙”",
+            "type “五一”放假安排如下",
+            "type ‘x’",
+            "type 「x」",
+            "type “”",
+            "note “”",
+            "ask “”",
+        ] {
+            assert!(
+                matches!(&streamed_reply(line)[..], [Line::Invalid { .. }]),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn multiline_curly_quotes_keep_inner_pairs_and_replay_following_commands() {
+        for name in ["done", "ask", "note"] {
+            let text = format!(
+                "1. {name} “first line\r\n“inner\r\npair”\r\n\"quoted\"\r\nlast line” \t\r\nlook"
+            );
+            let expected = command(&format!(
+                r#"{name} "first line\n“inner\npair”\n\"quoted\"\nlast line""#
+            ));
+            assert_eq!(
+                streamed_reply(&text),
+                [Line::Command(expected), Line::Command(Command::Look)]
+            );
+        }
+        let mut parser = LineParser::default();
+        assert!(parser.push("done “first line\nclick 1 2 ").is_empty());
+        assert_eq!(parser.preview(), None);
+        assert!(parser.push("\nlast line”\n").is_empty());
+        assert_eq!(
+            parser.finish(false),
+            [answer("first line\nclick 1 2 \nlast line")]
+        );
+    }
+
+    #[test]
+    fn missing_multiline_curly_quotes_recover_like_straight_quotes() {
+        for name in ["done", "ask", "note"] {
+            let text = format!("{name} “first\nsecond");
+            assert_eq!(
+                streamed_reply(&text),
+                reply(&format!("{name} \"first\nsecond"))
+            );
+            let mut parser = LineParser::default();
+            assert!(parser.push(&text).is_empty());
+            assert!(parser.finish(true).is_empty());
+            assert_eq!(parser.push("look\n"), [Line::Command(Command::Look)]);
+        }
+        for name in ["ask", "note"] {
+            assert_eq!(
+                streamed_reply(&format!("{name} “first\nsecond\nkey enter")),
+                reply(&format!("{name} \"first\nsecond\nkey enter"))
+            );
+        }
+        assert!(matches!(
+            &streamed_reply("done “first\nkey enter")[..],
+            [Line::Invalid { reason, .. }, Line::Command(Command::Key { .. })]
+                if reason == "missing closing quote"
+        ));
+    }
+
+    #[test]
+    fn multiline_curly_quotes_respect_line_and_text_byte_limits() {
+        let full = format!("{}\n", "界".repeat(1365)).repeat(16);
+        assert_eq!(full.len(), MAX_TEXT_BYTES);
+        assert_eq!(
+            streamed_reply(&format!("done “{full}”  \nlook")),
+            [answer(&full), Line::Command(Command::Look)]
+        );
+        let long = "x".repeat(MAX_LINE_BYTES + 1);
+        for name in ["done", "ask", "note"] {
+            for (body, error) in [
+                (format!("{full}x"), "text too long"),
+                (format!("first\n{long}"), "line too long"),
+            ] {
+                assert!(matches!(
+                    &streamed_reply(&format!("{name} “{body}” \r\nlook"))[..],
+                    [Line::Invalid { reason, .. }, Line::Command(Command::Look)] if reason == error
+                ));
+            }
+        }
     }
 
     #[test]

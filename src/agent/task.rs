@@ -485,8 +485,8 @@ enum TabCleanup {
 
 const TAB_STRIP_HEIGHT: f64 = 44.0;
 const TAB_TOLERANCE: f64 = 40.0;
-const FINISH_CLOSE_TABS: &str = r#"You opened extra tabs in this browser. When you have everything the user asked for, reply closetabs and then done "answer" in the same reply. Until then, do not use closetabs. If a page should stay open for the user, write only done."#;
-const FINISH_REPLACE_TAB: &str = r#"You opened a page in the only tab of this browser. When you have everything the user asked for, reply replacetab and then done "answer" in the same reply. Until then, do not use replacetab. If the page should stay open for the user, write only done."#;
+const FINISH_CLOSE_TABS: &str = r#"You opened extra tabs in this browser. When you have everything the user asked for, reply closetabs and then done "answer" in the same reply. Until then, do not use closetabs. If the user asked for a page to stay open, write only done. Do not say in the answer that a page was left open."#;
+const FINISH_REPLACE_TAB: &str = r#"You opened a page in the only tab of this browser. When you have everything the user asked for, reply replacetab and then done "answer" in the same reply. Until then, do not use replacetab. If the user asked for a page to stay open, write only done. Do not say in the answer that a page was left open."#;
 const CLOSE_TABS_NOTICE: &str = "Reply closetabs now to close all the tabs you opened and keep the user's tabs. Only if one should stay open for the user, close the others one at a time.";
 const CLOSE_ALL_TABS_NOTICE: &str = "This browser started with one empty tab, and you opened all the tabs it shows now. If the user only wanted information, reply closetabs now: it closes them all and brings the empty tab back. Only if the user wants a page left open, or one holds unsaved work, close the others one at a time and repeat done with the same answer.";
 const UNCLEAR_TABS: &str =
@@ -12487,6 +12487,13 @@ mod tests {
         assert!(!effects
             .iter()
             .any(|e| matches!(e, Effect::StartTurn { .. })));
+    }
+
+    #[test]
+    fn finish_notices_tell_the_model_to_avoid_claiming_a_page_was_left_open() {
+        for notice in [FINISH_CLOSE_TABS, FINISH_REPLACE_TAB] {
+            assert!(notice.ends_with("If the user asked for a page to stay open, write only done. Do not say in the answer that a page was left open."));
+        }
     }
 
     fn assert_finish_notice(effects: &[Effect], expected: Option<&str>) {
