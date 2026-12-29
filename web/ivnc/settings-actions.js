@@ -1,21 +1,23 @@
-import { getLang, setLang, onLangChange } from './lib/i18n.js?v=1';
+import { getLang, setLang, onLangChange, t } from './lib/i18n.js?v=1';
 import { bindLogoutButton, onAuthChange, credentialsChanged } from './auth-client.js';
+import { passwordText, passwordError } from './lib/password.js';
 import styles from './settings-actions.css?inline';
 
 const STRINGS = {
     zh: {
         settings: '设置', password: '修改密码', update: '重启或升级', shutdown: '关机', language: '切换为英文',
-        newPassword: '新密码', confirmPassword: '确认新密码', passwordHint: '至少 4 个字符',
-        passwordShort: '密码至少需要 4 个字符', passwordLong: '密码不能超过 4096 个 UTF-8 字节',
-        mismatch: '两次输入的密码不一致', passwordFailed: '修改密码失败',
+        ...passwordText.zh,
         passwordChanged: '密码已修改，所有连接需要重新登录。',
         passwordNotice: '修改后所有连接需要重新登录。新密码重启后仍有效。忘记密码时，请在服务器上修改配置文件中的密码并重启。',
-        passwordSaveFailed: '无法保存新密码，原密码仍有效。请检查服务器磁盘空间和目录写入权限。',
         cancel: '取消', confirm: '确定', close: '关闭', pending: '处理中…',
         updateNotice: '重启 iVnc 会断开当前连接，服务恢复后需要重新登录。',
         updateApps: '以下应用会被关闭，重启后会重新打开，未保存的内容会丢失：',
         updateFallback: '运行中的本机应用会被关闭，重启后会重新打开，未保存的内容会丢失。',
-        upgrade: '升级到最新版本', upgradeHint: '勾选后会先更新 iVnc 程序，再重启服务。',
+        upgrade: '升级到最新版本', checkingVersion: '正在检查新版本…', viewChanges: '查看改动',
+        upToDate: date => `已是最新版本（${date}）。`,
+        newVersion: (latest, current) => `有新版本：${latest}。当前版本：${current}。`,
+        unknownVersion: latest => `最新版本：${latest}。无法确定当前版本是否更旧。`,
+        checkFailed: '暂时无法检查新版本，仍可升级。',
         useGithubProxy: '使用 GitHub 中国代理', githubProxy: 'GitHub 代理', customProxy: '自定义代理',
         proxyAddress: '代理地址', proxyHint: '优先使用所选代理下载，失败时自动尝试其他来源。',
         proxyAddressHint: '填写代理地址前缀，如 https://example.com/gh/；省略协议时默认使用 HTTPS。',
@@ -34,17 +36,18 @@ const STRINGS = {
     },
     en: {
         settings: 'Settings', password: 'Change password', update: 'Restart or upgrade', shutdown: 'Shut down', language: 'Switch to Chinese',
-        newPassword: 'New password', confirmPassword: 'Confirm new password', passwordHint: 'At least 4 characters',
-        passwordShort: 'Use at least 4 characters', passwordLong: 'Password cannot exceed 4096 UTF-8 bytes',
-        mismatch: 'Passwords do not match', passwordFailed: 'Could not change password',
+        ...passwordText.en,
         passwordChanged: 'Password changed. All connections must sign in again.',
         passwordNotice: 'All connections must sign in again. The new password survives restarts. If you forget it, change it in the server configuration file and restart iVnc.',
-        passwordSaveFailed: 'Could not save the new password. Your old password still works. Check disk space and write permissions on the server.',
         cancel: 'Cancel', confirm: 'Confirm', close: 'Close', pending: 'Working…',
         updateNotice: 'Restarting iVnc disconnects everyone. You’ll need to sign in again.',
         updateApps: 'These apps will close and reopen after the restart. Unsaved changes will be lost.',
         updateFallback: 'Running local apps will close and reopen after the restart, and unsaved changes will be lost.',
-        upgrade: 'Upgrade to latest', upgradeHint: 'Update the iVnc program before restarting the service.',
+        upgrade: 'Upgrade to latest', checkingVersion: 'Checking for updates…', viewChanges: 'View changes',
+        upToDate: date => `You’re up to date (${date}).`,
+        newVersion: (latest, current) => `New version available (${latest}). Current version (${current}).`,
+        unknownVersion: latest => `Latest version (${latest}). We can’t tell if your version is older.`,
+        checkFailed: 'Unable to check for updates right now. You can still upgrade.',
         useGithubProxy: 'Use a GitHub proxy for China', githubProxy: 'GitHub proxy', customProxy: 'Custom proxy',
         proxyAddress: 'Proxy address', proxyHint: 'Download through the selected proxy first, then try other sources if it fails.',
         proxyAddressHint: 'Enter a proxy URL prefix, such as https://example.com/gh/. HTTPS is used when the scheme is omitted.',
@@ -62,7 +65,7 @@ const STRINGS = {
         shutdownUncertain: 'Connection interrupted. The shutdown result could not be confirmed. Check the service status.',
     },
 };
-export const settingsText = key => STRINGS[getLang()][key];
+export const settingsText = (key, ...args) => t(STRINGS, key, ...args);
 const icon = content => `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${content}</svg>`;
 
 // Shared by the full console and the account/service-only settings page. No
@@ -107,7 +110,7 @@ function openDialog(dialogs, type, contents, onClose = () => {}) {
     if (dialogs.current?.locked) return null;
     const overlay = document.createElement('div');
     overlay.className = `modal-bg settings-dialog-bg ${type}-overlay allow-native-input`;
-    overlay.innerHTML = `<form class="modal settings-dialog ${type}-dialog">
+    overlay.innerHTML = `<form method="post" class="modal settings-dialog ${type}-dialog">
         <h2 id="settings-dialog-title">${settingsText({ pwd: 'password', update: 'update', shutdown: 'shutdown' }[type])}</h2>${contents}</form>`;
     document.body.appendChild(overlay);
     const form = overlay.querySelector('form');
@@ -215,10 +218,11 @@ function openShutdown(dialogs, appsUrl) {
 function openPassword(dialogs) {
     const view = openDialog(dialogs, 'pwd', `
         <p class="settings-hint">${settingsText('passwordNotice')}</p>
+        <input name="username" autocomplete="username" value="user" hidden aria-hidden="true">
         <label for="pwd-new">${settingsText('newPassword')}</label>
-        <input id="pwd-new" type="password" autocomplete="new-password" placeholder="${settingsText('passwordHint')}" autofocus required>
+        <input id="pwd-new" name="new-password" type="password" autocomplete="new-password" placeholder="${settingsText('passwordHint')}" autofocus required>
         <label for="pwd-confirm">${settingsText('confirmPassword')}</label>
-        <input id="pwd-confirm" type="password" autocomplete="new-password" required>
+        <input id="pwd-confirm" name="confirm-password" type="password" autocomplete="new-password" required>
         <p id="pwd-msg" class="settings-message" role="status" aria-live="polite"></p>
         <div class="settings-dialog-buttons"><button id="pwd-cancel" type="button">${settingsText('cancel')}</button><button id="pwd-ok" class="settings-primary" type="submit">${settingsText('confirm')}</button></div>`);
     if (!view) return;
@@ -229,8 +233,7 @@ function openPassword(dialogs) {
         event.preventDefault();
         if (session.locked || !session.isCurrent()) return;
         const password = find('#pwd-new').value;
-        const error = password.length < 4 ? 'passwordShort' : new TextEncoder().encode(password).length > 4096 ? 'passwordLong'
-            : password !== find('#pwd-confirm').value ? 'mismatch' : null;
+        const error = passwordError(password, find('#pwd-confirm').value);
         message.classList.remove('success');
         if (error) { message.textContent = settingsText(error); return; }
         session.setLocked(true); ok.disabled = cancel.disabled = true;
@@ -241,7 +244,7 @@ function openPassword(dialogs) {
             if (!session.isCurrent()) return;
             if (!response.ok) {
                 const data = await response.json().catch(() => ({}));
-                throw Error(data.error === 'password_save_failed' ? settingsText('passwordSaveFailed') : data.error || settingsText('passwordFailed'));
+                throw Error(settingsText(data.error) || data.error || settingsText('passwordFailed'));
             }
             message.classList.add('success'); message.textContent = settingsText('passwordChanged');
             // Notify other tabs before revoked media can navigate the parent
@@ -258,14 +261,22 @@ function openPassword(dialogs) {
     });
 }
 
+function versionDate(value) {
+    const date = new Date(value);
+    if (!value || !Number.isFinite(date.getTime())) return null;
+    return date.toLocaleString(getLang(), {
+        month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+    });
+}
+
 function openUpdate(dialogs, appsUrl) {
     let socket, pollTimer, activityTimer;
     let running = false, waiting = false, sawRestart = false, failed = false, lastLevel, lastMessage;
     const view = openDialog(dialogs, 'update', `
         <div id="update-info"><p class="settings-hint">${settingsText('updateNotice')}</p>
             ${closingApps}
-            <label class="settings-upgrade-option"><input id="upgrade-latest" type="checkbox">${settingsText('upgrade')}</label>
-            <p class="settings-hint">${settingsText('upgradeHint')}</p>
+            <label class="settings-upgrade-option"><input id="upgrade-latest" type="checkbox" aria-describedby="upgrade-version">${settingsText('upgrade')}</label>
+            <p id="upgrade-version" class="settings-hint" role="status">${settingsText('checkingVersion')}</p>
             <div id="upgrade-proxy-options" class="settings-proxy-options" hidden>
                 <label class="settings-upgrade-option"><input id="upgrade-use-proxy" type="checkbox" disabled>${settingsText('useGithubProxy')}</label>
                 <div id="upgrade-proxy-settings" class="settings-proxy-fields" hidden>
@@ -363,6 +374,40 @@ function openUpdate(dialogs, appsUrl) {
     }
     for (const control of [upgrade, useProxy, proxySelect]) control.addEventListener('change', syncProxyOptions);
     customProxy.addEventListener('input', () => { proxyMessage.hidden = true; });
+    // A late check can change the button's action between press and release.
+    let pressedUpgrade = false;
+    const rememberAction = event => { if (!event.repeat) pressedUpgrade = upgrade.checked; };
+    ok.addEventListener('pointerdown', rememberAction);
+    ok.addEventListener('keydown', rememberAction);
+    ok.addEventListener('click', event => {
+        if (pressedUpgrade && !upgrade.checked) event.preventDefault();
+        pressedUpgrade = false;
+    });
+    async function checkVersion() {
+        // Each of the three release sources can take up to 10 seconds.
+        const data = await request('/api/version', {}, session, 35000, response => response.ok ? response.json() : null)
+            .catch(() => null);
+        if (!session.isCurrent() || running || failed) return;
+        const line = find('#upgrade-version');
+        const latest = versionDate(data?.latest_date), current = versionDate(data?.current_date);
+        if (!latest) {
+            line.textContent = settingsText('checkFailed');
+        } else if (data.has_update === false) {
+            line.textContent = settingsText('upToDate', current || latest);
+            upgrade.disabled = true;
+            if (upgrade.checked) { upgrade.checked = false; syncProxyOptions(); }
+        } else if (data.has_update === true && (current || /^[a-f0-9]{7}$/i.test(data.current))) {
+            line.textContent = settingsText('newVersion', latest, current || data.current);
+            if (!/^https:\/\/github\.com\/Xiechengqi\/iVnc\/compare\/[a-f0-9]{40}\.\.\.[a-f0-9]{40}$/i.test(data.changes_url)) return;
+            const link = document.createElement('a');
+            link.href = data.changes_url; link.target = '_blank'; link.rel = 'noopener noreferrer';
+            link.textContent = settingsText('viewChanges');
+            line.append(' ', link);
+        } else {
+            line.textContent = settingsText('unknownVersion', latest);
+        }
+    }
+    checkVersion();
     form.addEventListener('submit', async event => {
         event.preventDefault();
         if (running || failed || !session.isCurrent()) return;

@@ -23,16 +23,14 @@ const [viewUrl, root, ...flags] = process.argv.slice(2);
 assert(viewUrl && root, 'usage: remote_view_smoke.mjs <view-url> <workdir> [flags]');
 const embed = flags.includes('--embed');
 const targetUrl = new URL(viewUrl);
-const credentials = targetUrl.username
-    ? { username: decodeURIComponent(targetUrl.username), password: decodeURIComponent(targetUrl.password) }
-    : null;
+const password = decodeURIComponent(targetUrl.password);
 targetUrl.username = ''; targetUrl.password = ''; targetUrl.search = '';
 const pagePath = embed ? '/ui-config' : targetUrl.pathname;
 // Authenticate through the same form as users. URL credentials and injected
 // Basic headers cannot exercise the browser's Cookie session or iframe sharing.
 const launchUrl = new URL(targetUrl);
-launchUrl.pathname = credentials ? '/auth/login' : pagePath;
-if (credentials) launchUrl.searchParams.set('next', pagePath);
+launchUrl.pathname = password ? '/auth/login' : pagePath;
+if (password) launchUrl.searchParams.set('next', pagePath);
 
 const server = net.createServer();
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -119,12 +117,11 @@ try {
     await call('Runtime.enable');
     await call('Page.enable');
 
-    if (credentials) {
+    if (password) {
         await waitFor('login form', () => evaluateTop(
-            `location.pathname === '/auth/login' && !!document.getElementById('login-form') && !!window.__ivncAuthReady`));
+            `location.pathname === '/auth/login' && !!document.querySelector('#login-form:not([hidden])')`));
         await evaluateTop(`(() => {
-            document.getElementById('username').value = ${JSON.stringify(credentials.username)};
-            document.getElementById('password').value = ${JSON.stringify(credentials.password)};
+            document.getElementById('password').value = ${JSON.stringify(password)};
             document.getElementById('login-form').requestSubmit();
             return true;
         })()`);

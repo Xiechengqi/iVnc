@@ -11,8 +11,6 @@ const MIAO_BIN: &str = "miao-rust-linux-amd64";
 const MIAO_INTEGRATION_VERSION: &str = "2";
 
 fn main() {
-    println!("cargo:rerun-if-env-changed=IVNC_BUILD_GIT_COMMIT");
-    println!("cargo:rerun-if-env-changed=IVNC_BUILD_GIT_MESSAGE");
     println!("cargo:rerun-if-env-changed=IVNC_MIAO_BIN");
     println!("cargo:rerun-if-env-changed=IVNC_REFRESH_MIAO");
     println!("cargo:rerun-if-env-changed=IVNC_MIAO_URL");
@@ -50,22 +48,21 @@ fn main() {
 }
 
 fn emit_build_metadata() {
-    let commit = env::var("IVNC_BUILD_GIT_COMMIT")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .or_else(|| git_output(&["rev-parse", "HEAD"]))
-        .unwrap_or_else(|| "unknown".to_string());
-    let message = env::var("IVNC_BUILD_GIT_MESSAGE")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .or_else(|| git_output(&["log", "-1", "--pretty=%s"]))
-        .unwrap_or_else(|| "unknown".to_string());
-
-    println!("cargo:rustc-env=IVNC_BUILD_GIT_COMMIT={}", commit.trim());
-    println!(
-        "cargo:rustc-env=IVNC_BUILD_GIT_MESSAGE={}",
-        first_line(message.trim())
-    );
+    if let Some(path) = git_output(&["rev-parse", "--git-path", "logs/HEAD"]) {
+        if Path::new(&path).exists() {
+            println!("cargo:rerun-if-changed={path}");
+        }
+    }
+    for (key, format) in [("COMMIT", "%H"), ("DATE", "%cI"), ("MESSAGE", "%s")] {
+        let name = format!("IVNC_BUILD_GIT_{key}");
+        println!("cargo:rerun-if-env-changed={name}");
+        let value = env::var(&name)
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| git_output(&["log", "-1", &format!("--pretty={format}")]))
+            .unwrap_or_else(|| "unknown".to_string());
+        println!("cargo:rustc-env={name}={}", first_line(value.trim()));
+    }
 }
 
 fn git_output(args: &[&str]) -> Option<String> {

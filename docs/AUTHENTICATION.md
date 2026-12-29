@@ -1,15 +1,18 @@
 # Web 登录与会话
 
-iVnc 的浏览器登录使用服务端会话和 HttpOnly Cookie。用户名和初始密码由 `[http]` 的 `basic_auth_user` / `basic_auth_password` 配置。`--basic-auth-enabled false` 关闭外层认证。参数名称为兼容旧部署而保留。
+iVnc 是单用户实例，登录只需密码。初始密码由 `[http]` 下的 `basic_auth_password` 或命令行参数 `--basic-auth-password` 设置。旧配置项 `basic_auth_user` 和参数 `--basic-auth-user` 仍可解析，值会被忽略。`--basic-auth-enabled false` 关闭外层认证。
 
-未登录时打开桌面或控制台会进入 `/auth/login`。登录成功后恢复原来的同源地址，普通刷新、应用切换和后台恢复不要求重新输入密码。浏览器禁止 Cookie 时，登录页会说明无法保存登录状态。登录页支持中文、英文、密码管理器自动填充及输入框内的显示／隐藏密码按钮。明文显示状态不持久化，重新加载及页面恢复时隐藏密码。
+**请在对外开放前设置自己的密码。** 如果当前生效的密码是公开的 `mypasswd`，任何知道它的人都能登录并改密。即使配置中明确写入该值，或旧版网页保存过该值，也必须先改密。登录页会显示“设置新密码”，保存后自动用新密码登录并返回原地址。
+
+改密前，密码登录、Basic 和 IP 白名单会话都只能访问改密接口和原有公开路径。受保护的页面跳转到登录页，API、WebSocket 和远程应用入口返回 `403` 和 `password_change_required`。改密成功后限制立即解除。认证关闭时和内部 worker 不受影响。
+
+浏览器登录使用服务端会话和 HttpOnly Cookie。未登录时打开桌面或控制台会进入 `/auth/login`。登录成功后恢复原来的同源地址，普通刷新、应用切换和后台恢复不要求重新输入密码。浏览器禁止 Cookie 时，登录页会说明无法保存登录状态。登录页支持中文、英文、密码管理器自动填充及输入框内的显示／隐藏密码按钮。明文显示状态不持久化，重新加载及页面恢复时隐藏密码。
 
 ## 生命周期
 
 ```toml
 [http]
 basic_auth_enabled = true
-basic_auth_user = "user"
 basic_auth_password = "change-me"
 auth_session_idle_seconds = 86400
 auth_session_max_seconds = 604800
@@ -27,13 +30,13 @@ auth_session_max_seconds = 604800
 
 网页改密将新密码和当时的配置密码分别做加盐 Argon2id 哈希，以 0600 权限原子写入 `$IVNC_HOME/password.json`（默认 `$HOME/.ivnc/password.json`）。配置文件可以只读。Docker 部署需持久化该数据目录。内部 worker 和远程应用的访问密码独立管理。
 
-忘记密码时，在服务器上将 `basic_auth_password` 改为与上次配置不同的安全密码并重启。如果使用了命令行参数，请修改对应的 `--basic-auth-password`。启动时，只有实际生效的配置密码改变，iVnc 才会清除已保存的网页密码并改用配置密码。仅修改用户名会保留网页密码。
+保存失败时，请检查服务器磁盘空间和数据目录的写入权限。无法写入或忘记密码时，在服务器上将 `basic_auth_password` 改为与上次配置不同的安全密码并重启。如果使用了命令行参数，请修改对应的 `--basic-auth-password`。启动时，只有实际生效的配置密码改变，iVnc 才会清除已保存的网页密码并改用配置密码。
 
 如果文件损坏或无法读取，密码登录和 Basic 认证会停用，IP 白名单免密登录仍可用。请先确认配置密码安全，再删除 `$IVNC_HOME/password.json` 并重启。
 
 ## IP 白名单免密登录
 
-“设置 → 高级”提供免密开关与 IP 白名单，默认关闭。每行填写一个 IPv4、IPv6 或 CIDR 网段，例如 `192.168.1.20`、`192.168.1.0/24`、`2001:db8::/64`。匹配访问者来源 IP，获得与当前配置账户相同的管理权限；名单外仍可通过用户名和密码登录。关闭开关可保留规则，启用时至少需要一条规则。
+“设置 → 高级”提供免密开关与 IP 白名单，默认关闭。每行填写一个 IPv4、IPv6 或 CIDR 网段，例如 `192.168.1.20`、`192.168.1.0/24`、`2001:db8::/64`。来源 IP 匹配的访问者获得与密码登录相同的管理权限。名单外仍可使用密码登录。关闭开关可保留规则，启用时至少需要一条规则。
 
 保存会规范化网段、去重并立即生效，持久化到 `$IVNC_HOME/access.json`（默认 `$HOME/.ivnc/access.json`）。最多 256 条不同规则；无效规则使整次保存失败，并标明输入行。文件以 0600 权限原子写入，失败时保留当前策略；启动时文件损坏或无法读取会关闭免密能力，密码认证继续可用。
 
@@ -74,7 +77,7 @@ Cookie 写请求要求同源 Origin 和 `X-IVNC-CSRF`。浏览器模块自动附
 
 ## 兼容性
 
-显式 Basic Auth 继续支持脚本、管理 API、内部 worker 与旧工具，不会自动签发浏览器会话。浏览器缺少会话时通过登录页认证；普通 API 认证失败返回 `401` 和 `X-IVNC-Auth: required`，浏览器请求不收到 Basic challenge，避免弹出原生用户名/密码框。
+HTTP Basic 只校验密码，冒号前的用户名可以任意填写或留空。显式 Basic Auth 继续支持脚本、管理 API、内部 worker 与旧工具，不会自动签发浏览器会话。浏览器缺少会话时通过登录页认证；普通 API 认证失败返回 `401` 和 `X-IVNC-Auth: required`，浏览器请求不收到 Basic challenge，避免弹出原生用户名/密码框。
 
 已过期或主动退出的浏览器 Cookie 不回退到缓存的 Basic 凭据。退出响应保留一个无授权能力的退出标记，新登录会替换它。远程应用的 `/remote/v1/apps/` 保持独立的应用级密码和 Bearer 令牌，不能用网页登录会话替代。
 
@@ -83,26 +86,26 @@ Cookie 写请求要求同源 Origin 和 `X-IVNC-CSRF`。浏览器模块自动附
 | 接口 | 行为 |
 |---|---|
 | `GET /auth/login?next=/...` | 登录页；登录后的返回地址限于本站，拒绝外站和登录页循环 |
-| `POST /auth/login` | JSON `{username,password}`；同源 Origin；成功签发 Cookie 和 CSRF 令牌 |
+| `POST /auth/login` | JSON `{password}`，忽略旧请求的 `username`。同源 Origin，成功签发 Cookie 和 CSRF 令牌 |
 | `GET /auth/session` | 返回 `enabled`、`authenticated`、`kind` 和当前会话的 `csrf`；不创建会话 |
 | `POST /auth/auto-login` | JSON `{manual:false}`；同源 Origin、匹配来源 IP；创建或复用会话。退出标记要求显式 `{manual:true}` |
 | `POST /auth/logout` | 同源 Origin、有效会话的 CSRF；撤销当前会话并设置退出标记 |
-| `POST /api/change-password` | JSON `{new_password}`。保存失败返回 500 和 `password_save_failed`。关闭认证时返回 403 |
+| `POST /api/change-password` | JSON `{new_password}`。新密码为 `mypasswd` 时返回 400 和 `default_password_forbidden`。保存失败返回 500 和 `password_save_failed`。关闭认证时返回 403 |
 | `GET /api/settings/access` | 返回配置、当前客户端 IP、规则覆盖状态 `covered`、免密开关与规则均匹配的状态 `matches`，以及配置版本 `etag` |
 | `PUT /api/settings/access` | 校验并保存 JSON `{enabled,ip_allowlist}`。可把上次响应中的 `etag` 传入 `If-Match`，版本冲突返回 412 和最新配置 |
 | `POST /api/settings/access/current-ip` | 接收空 JSON 对象 `{}`。服务端解析并追加当前来源 IP，保留免密开关，返回最新配置及是否发生写入的 `changed` 字段。来源不明时返回 400 |
 
-状态接口另返回 `method`（`password` 或 `ip_whitelist`）、`auto_login_available` 和 `auto_login_suppressed`；未认证时不返回白名单内容。
+登录和免密登录成功响应及状态接口均返回 `password_change_required`，表示当前认证是否要求先改密。状态接口另返回 `method`（`password` 或 `ip_whitelist`）、`auto_login_available` 和 `auto_login_suppressed`；未认证时不返回白名单内容。
 
-登录接口限制请求体大小；同一实际来源地址在 15 分钟内失败 8 次后返回 `429`，不锁住其他来源。认证失败不区分未知用户名和密码错误。日志不输出凭据、Cookie 或 CSRF。
+登录接口限制请求体大小；同一实际来源地址在 15 分钟内失败 8 次后返回 `429`，不锁住其他来源。日志不输出凭据、Cookie 或 CSRF。
 
 ## 验证
 
 先构建前端及启用 TLS 的 iVnc，再运行：
 
 ```sh
-cargo test --features tls --lib web::auth --offline
+cargo test --features tls --bin ivnc --offline -- args::tests web::auth web::http_server web::access
 node scripts/auth_smoke.mjs
 ```
 
-集成测试使用独立数据目录和真实表单，在 Chromium / WebKit 的移动视口下验证 HTTP/HTTPS 连续刷新、Cookie 属性、无 Basic 头登录、CSRF、WebSocket 来源、跨标签退出、后台恢复、Cookie 拒绝提示、返回地址、共享应用 iframe、密码撤销、会话过期及服务重启。测试不会执行真实在线升级；只验证升级端点的认证拒绝行为。完整回归与 review 记录见 [AUTHENTICATION_REVIEW.md](AUTHENTICATION_REVIEW.md)。
+集成测试使用独立数据目录和真实表单，在 Chromium / WebKit 的移动视口下验证默认密码强制修改、自动重新登录、保存失败重试、HTTP/HTTPS 连续刷新、Cookie 属性、无 Basic 头登录、CSRF、WebSocket 来源、跨标签退出、后台恢复、Cookie 拒绝提示、返回地址、共享应用 iframe、密码撤销、会话过期及服务重启。测试不会执行真实在线升级；只验证升级端点的认证拒绝行为。完整回归与 review 记录见 [AUTHENTICATION_REVIEW.md](AUTHENTICATION_REVIEW.md)。

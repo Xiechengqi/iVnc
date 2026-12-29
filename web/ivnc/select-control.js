@@ -48,7 +48,6 @@ export function enhanceSelect(select, label) {
             if (!node) {
                 node = document.createElement('div');
                 node.id = `${popup.id}-${i}`; node.setAttribute('role', 'option');
-                node.addEventListener('pointermove', () => highlight(i));
                 node.addEventListener('click', () => choose(i));
                 popup.appendChild(node);
             }
@@ -97,6 +96,13 @@ export function enhanceSelect(select, label) {
             event.preventDefault(); event.stopPropagation();
         }
     });
+    // Track the pointer even while closed. WebKit replays pointermove after layout or scrolling.
+    let pointerX, pointerY;
+    listen(document, 'pointermove', ({ clientX, clientY, target }) => {
+        if (clientX === pointerX && clientY === pointerY) return;
+        pointerX = clientX; pointerY = clientY;
+        if (!popup.hidden && target.parentNode === popup) highlight([...popup.children].indexOf(target));
+    }, { capture: true });
     listen(document, 'pointerdown', event => {
         if (!button.contains(event.target) && !popup.contains(event.target)) close();
     }, { capture: true });

@@ -25,12 +25,12 @@
         #password-toggle:focus-visible { outline: 2px solid #0984e3; outline-offset: -3px; }
         #password-toggle svg { width: 20px; height: 20px; pointer-events: none; }
         #ip-login { width: 100%; min-height: 44px; border: 1px solid #8fc2ee; border-radius: 6px; background: #eef6ff; color: #075fa8; margin-bottom: 18px; }
-        #login-check { color: #52657b; font-size: 14px; }
+        #login-check, #change-hint { color: #52657b; font-size: 14px; }
         button { cursor: pointer; font: inherit; }
         #language { background: none; border: 0; padding: 6px 0 6px 12px; color: #52657b; font-size: 13px; }
-        #submit { width: 100%; min-height: 44px; background: #0984e3; color: #fff; border: 0; border-radius: 6px; }
-        #submit:hover { background: #0872c3; }
-        #submit:disabled { opacity: .6; cursor: wait; }
+        button[type=submit] { width: 100%; min-height: 44px; background: #0984e3; color: #fff; border: 0; border-radius: 6px; }
+        button[type=submit]:hover { background: #0872c3; }
+        button[type=submit]:disabled { opacity: .6; cursor: wait; }
         #error { margin: 16px 0 0; color: #bc3232; font-size: 14px; overflow-wrap: anywhere; }
         #error:empty { display: none; }
         @media (max-height: 480px) { body { place-items: start center; } }
@@ -43,8 +43,7 @@
         <p id="login-check" role="status">正在检查登录状态…</p>
         <button id="ip-login" type="button" hidden>免密进入</button>
         <form id="login-form" method="post" hidden>
-            <label for="username" id="username-label">用户名</label>
-            <input id="username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required maxlength="256">
+            <input name="username" autocomplete="username" value="user" hidden aria-hidden="true">
             <label for="password" id="password-label">密码</label>
             <div class="password-field">
                 <input id="password" name="password" type="password" autocomplete="current-password" autocapitalize="none" spellcheck="false" required maxlength="4096">
@@ -53,8 +52,17 @@
                 </button>
             </div>
             <button id="submit" type="submit">登录</button>
-            <p id="error" role="alert" aria-live="polite"></p>
         </form>
+        <form id="change-form" method="post" hidden>
+            <p id="change-hint">默认密码是公开的，请先设置新密码。</p>
+            <input name="username" autocomplete="username" value="user" hidden aria-hidden="true">
+            <label for="new-password" id="new-label">新密码</label>
+            <input id="new-password" name="new-password" type="password" autocomplete="new-password" required>
+            <label for="confirm-password" id="confirm-label">确认新密码</label>
+            <input id="confirm-password" name="confirm-password" type="password" autocomplete="new-password" required>
+            <button id="save" type="submit">保存并登录</button>
+        </form>
+        <p id="error" role="alert" aria-live="polite"></p>
     </main>
     <script type="module" src="/login.js"></script>
 </body>

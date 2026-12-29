@@ -13,6 +13,8 @@ window.pastes=[];window.moves=[];window.inputs=[];window.clicks=0;document.addEv
 document.addEventListener('paste',e=>pastes.push({text:e.clipboardData.getData('text/plain'),html:e.clipboardData.getData('text/html'),types:[...e.clipboardData.types]}));
 document.addEventListener('mousemove',e=>moves.push([e.clientX,e.clientY,e.movementX,e.movementY]));
 document.addEventListener('input',e=>inputs.push(e.target.value));
+window.keyups=[];
+document.getElementById('text').addEventListener('keyup',e=>keyups.push({code:e.code,value:e.target.value}));
 const canvas=document.createElement('canvas');canvas.width=canvas.height=24;const c=canvas.getContext('2d');c.fillStyle='#e64c80';c.fillRect(0,0,18,18);c.fillStyle='#ffffff';c.fillRect(4,4,10,10);document.getElementById('custom').style.cursor='url('+canvas.toDataURL()+') 3 4, auto';
 </script>`);
 async function create(name, options = {}) {

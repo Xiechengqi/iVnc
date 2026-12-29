@@ -10,11 +10,10 @@ iVnc 让你从电脑、平板或手机的浏览器里操作 Linux 服务器上�
 
 官方镜像面向 Linux x86-64（`linux/amd64`），基于 Ubuntu 24.04，默认构建包含 WebKitGTK、Google Chrome、GStreamer 和 PulseAudio。
 
-在空目录里创建 `ivnc.toml`。把你要使用的登录密码填入空引号中，也可以更改用户名。
+在空目录里创建 `ivnc.toml`。在空引号里填入自己的登录密码。请在对外开放前设置好密码。使用公开的默认密码 `mypasswd` 登录后，必须先改密才能进入桌面。
 
 ```toml
 [http]
-basic_auth_user = "ivnc"
 basic_auth_password = ""
 ```
 
@@ -30,7 +29,7 @@ docker run -d --name ivnc \
   ghcr.io/xiechengqi/ivnc:latest
 ```
 
-1. 在浏览器打开 `http://<服务器IP>:8008/`，使用刚才设置的用户名和密码登录。[登录与会话](docs/AUTHENTICATION.md)
+1. 在浏览器打开 `http://<服务器IP>:8008/`，使用刚才设置的密码登录。[登录与会话](docs/AUTHENTICATION.md)
 2. 点工具栏的齿轮进入 **设置 → 应用**，在 **Chrome** 这一行点 **启动**。这里也可以查看该应用的日志。
 3. 点击底部的 **Chrome** 标签开始浏览。打开多个应用后，按住标签左右拖动即可调整顺序。
 
