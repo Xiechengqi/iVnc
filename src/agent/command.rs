@@ -9,6 +9,8 @@ const INVALID_LINE_CHARS: usize = 200;
 const LABEL_CHARS: usize = 120;
 const DRAW_LABEL_CHARS: usize = 80;
 const NORMALIZED_RANGE: f64 = 1000.0;
+// Leave some overlap so browser tabs and toolbars don't hide text between screens.
+const SCROLL_SCREEN_FRACTION: f64 = 0.8;
 
 const SHIFT_L: u32 = 0xffe1;
 const CTRL_L: u32 = 0xffe3;
@@ -651,7 +653,7 @@ fn parse_complete_line(raw: &str) -> Option<Line> {
     })
 }
 
-fn parse_command(line: &str) -> Result<Command, String> {
+pub(super) fn parse_command(line: &str) -> Result<Command, String> {
     let line = strip_known_bullet(line);
     let mut scanner = Scanner::new(line);
     let Some(name) = scanner.token() else {
@@ -1413,14 +1415,16 @@ pub fn to_agent_action(
             ..
         } => {
             let (x, y) = point(*x, *y)?;
-            let horizontal = (*screens * desktop_size.0 as f64).round().max(1.0);
-            let vertical = (*screens * desktop_size.1 as f64).round().max(1.0);
-            let clamp = |value: f64| value.min(crate::input::scroll::MAX_SCROLL_PIXELS) as i32;
+            let pixels = |size: u32| {
+                (*screens * SCROLL_SCREEN_FRACTION * size as f64)
+                    .round()
+                    .clamp(1.0, crate::input::scroll::MAX_SCROLL_PIXELS) as i32
+            };
             let (dx, dy) = match direction {
-                ScrollDirection::Up => (0, -clamp(vertical)),
-                ScrollDirection::Down => (0, clamp(vertical)),
-                ScrollDirection::Left => (-clamp(horizontal), 0),
-                ScrollDirection::Right => (clamp(horizontal), 0),
+                ScrollDirection::Up => (0, -pixels(desktop_size.1)),
+                ScrollDirection::Down => (0, pixels(desktop_size.1)),
+                ScrollDirection::Left => (-pixels(desktop_size.0), 0),
+                ScrollDirection::Right => (pixels(desktop_size.0), 0),
             };
             AgentAction::Scroll { x, y, dx, dy }
         }
@@ -2108,7 +2112,7 @@ mod tests {
                 x: 50,
                 y: 50,
                 dx: 0,
-                dy: 101,
+                dy: 81,
             })
         );
         assert_eq!(
@@ -2131,6 +2135,43 @@ mod tests {
             .unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn scroll_distance_uses_the_desktop_axis_and_screen_count() {
+        for (size, screens, horizontal, vertical) in [
+            ((1280, 720), 0.5, 512, 288),
+            ((1280, 720), 1.0, 1024, 576),
+            ((1280, 720), 3.0, 3072, 1728),
+            ((1920, 1080), 0.5, 768, 432),
+            ((1920, 1080), 1.0, 1536, 864),
+            ((1920, 1080), 3.0, 4608, 2592),
+        ] {
+            for (direction, dx, dy) in [
+                ("up", 0, -vertical),
+                ("down", 0, vertical),
+                ("left", -horizontal, 0),
+                ("right", horizontal, 0),
+            ] {
+                let scroll = command(&format!("scroll 0 0 {direction} {screens}"));
+                assert_eq!(
+                    to_agent_action(&scroll, CoordinateSpace::ImagePixels, (640, 360), size)
+                        .unwrap(),
+                    Some(AgentAction::Scroll { x: 0, y: 0, dx, dy }),
+                    "{size:?} {scroll:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scroll_defaults_to_half_a_screen_and_clamps_the_amount() {
+        for (amount, expected) in [("", "0.5"), (" 0", "0.1"), (" 5", "3")] {
+            assert_eq!(
+                command(&format!("scroll 0 0 down{amount}")).describe(),
+                format!("scroll 0 0 down {expected}")
+            );
+        }
     }
 
     #[test]
