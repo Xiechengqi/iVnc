@@ -21,9 +21,38 @@ use tokio::sync::OnceCell;
 #[folder = "web/ivnc/dist"]
 pub struct WebAssets;
 
-/// Only the embedded asset handler can opt out of the auth layer's no-store.
+/// Only static file handlers can opt out of the auth layer's no-store.
 #[derive(Clone)]
 pub(super) struct StaticAsset;
+
+pub(super) const IMMUTABLE: &str = "private, max-age=31536000, immutable";
+
+// Vite's [hash] is eight base64url characters, including possible '-'s.
+// Limit root matches to build entries (e.g. advanced-settings.js is plain).
+pub(crate) fn hashed_asset(path: &str) -> Option<&str> {
+    let path = path.trim_start_matches('/');
+    let (stem, ext) = path.rsplit_once('.')?;
+    let (name, hash) = stem.split_at_checked(stem.len().checked_sub(8)?)?;
+    let name = name.strip_suffix('-')?;
+    if ext == "html"
+        || !hash
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return None;
+    }
+    if name.starts_with("assets/")
+        || (ext == "js"
+            && matches!(
+                name,
+                "main" | "ivnc-core" | "login" | "auth-client" | "console" | "settings" | "ai"
+            ))
+    {
+        Some(name)
+    } else {
+        None
+    }
+}
 
 pub fn has_embedded_assets() -> bool {
     WebAssets::get("index.html").is_some()
@@ -127,7 +156,7 @@ pub async fn get_embedded_file(path: &str, headers: &HeaderMap) -> Response {
     let path = path.trim_start_matches('/');
     let path = if path.is_empty() { "index.html" } else { path };
     let Some(file) = WebAssets::get(path) else {
-        return (StatusCode::NOT_FOUND, "Not found").into_response();
+        return super::auth::no_store((StatusCode::NOT_FOUND, "Not found").into_response());
     };
     let content = Representation {
         hash: file.metadata.sha256_hash(),
@@ -164,10 +193,15 @@ async fn serve(path: &str, headers: &HeaderMap, content: Representation) -> Resp
     if ext == "html" || path == "sw.js" {
         builder = builder.header(header::CACHE_CONTROL, "no-store, max-age=0");
     } else {
+        let policy = if hashed_asset(path).is_some() {
+            IMMUTABLE
+        } else {
+            "private, no-cache"
+        };
         let etag = format!("\"{}\"", STANDARD.encode(content.hash));
         builder = builder
             .extension(StaticAsset)
-            .header(header::CACHE_CONTROL, "private, no-cache")
+            .header(header::CACHE_CONTROL, policy)
             .header(header::ETAG, &etag);
         if matches_etag(headers, &etag) {
             return builder
@@ -209,6 +243,35 @@ mod tests {
         ] {
             headers.insert(header::ACCEPT_ENCODING, accept.parse().unwrap());
             assert_eq!(negotiate_gzip(&headers, true), expected, "{accept}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_content_named_files_are_immutable() {
+        for path in [
+            "assets/core-X-y_z123.js",
+            "assets/console-Abcdefg-.css",
+            "login-_1234567.js",
+        ] {
+            let response = serve(path, &HeaderMap::new(), content(b"file")).await;
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                IMMUTABLE,
+                "{path}"
+            );
+        }
+        for path in [
+            "advanced-settings.js",
+            "assets/plain.js",
+            "rime/pinyin-worker.js",
+            "auth-client.js",
+        ] {
+            let response = serve(path, &HeaderMap::new(), content(b"file")).await;
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                "private, no-cache",
+                "{path}"
+            );
         }
     }
 

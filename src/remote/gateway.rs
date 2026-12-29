@@ -1432,10 +1432,14 @@ async fn view_data(
     // Only trusted A assets are embedded. No HTML or JavaScript is loaded from B.
     if path.contains("..")
         || path.starts_with("api/")
-        || matches!(path.trim_start_matches('/'), "ai" | "ai.html" | "ai.js")
-        || path == "console"
-        || path == "console.html"
-        || path == "console.js"
+        || matches!(
+            path.trim_start_matches('/'),
+            "ai" | "ai.html" | "ai.js" | "console" | "console.html" | "console.js"
+        )
+        || matches!(
+            crate::web::embedded_assets::hashed_asset(&path),
+            Some("ai" | "console")
+        )
     {
         return error(
             StatusCode::NOT_FOUND,

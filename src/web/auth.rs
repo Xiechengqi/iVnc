@@ -528,7 +528,7 @@ fn csrf_matches(context: &AuthContext, headers: &HeaderMap) -> bool {
     }
 }
 
-fn no_store(mut response: Response) -> Response {
+pub(super) fn no_store(mut response: Response) -> Response {
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("no-store, max-age=0"),
@@ -554,6 +554,9 @@ fn public_path(path: &str) -> bool {
             | "/login.html"
             | "/login.js"
             | "/auth-client.js"
+    ) || matches!(
+        super::embedded_assets::hashed_asset(path),
+        Some("login" | "auth-client")
     ) || path.starts_with("/icons/")
         || path.starts_with("/assets/")
 }

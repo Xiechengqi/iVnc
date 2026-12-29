@@ -138,7 +138,10 @@ impl RtcSession {
         if self.video_codec == VideoCodec::H264 && self.h264_level.is_none() {
             return Err(WebRTCError::MediaError("IVNC_VIDEO_UNSUPPORTED: H.264 Constrained Baseline with packetization-mode=1 is required".into()));
         }
-        let offer = SdpOffer::from_sdp_string(offer_sdp)
+        // str0m defaults to passive for actpass. Select active before it
+        // initializes DTLS and SCTP, consistently across all bundled m-lines.
+        let offer_sdp = offer_sdp.replace("\na=setup:actpass", "\na=setup:passive");
+        let offer = SdpOffer::from_sdp_string(&offer_sdp)
             .map_err(|e| WebRTCError::SdpError(format!("Failed to parse SDP offer: {}", e)))?;
 
         let answer = self
@@ -147,7 +150,10 @@ impl RtcSession {
             .accept_offer(offer)
             .map_err(|e| WebRTCError::SdpError(format!("Failed to accept offer: {}", e)))?;
 
-        let answer = answer.to_sdp_string();
+        // Keep str0m lite for its disconnect timeout. Advertising lite makes
+        // Chrome defer USE-CANDIDATE until a later check. The controlled lite
+        // agent accepts nomination on the first such request, unblocking DTLS.
+        let answer = answer.to_sdp_string().replace("\na=ice-lite\r\n", "\n");
         // Validate the actual sending section. An accepted camera or a VP8
         // entry elsewhere in the codec table cannot satisfy the screen.
         for section in answer.split("\nm=").skip(1) {
@@ -492,6 +498,146 @@ mod video_tests {
 
     fn offer(profile: u32, packetization: bool) -> (String, Mid) {
         offer_at_pt(profile, packetization, 96)
+    }
+
+    #[test]
+    fn answer_prefers_active_and_respects_explicit_dtls_roles() {
+        let (offer, _) = offer(0x42e01f, true);
+        for (remote, local) in [
+            ("actpass", "active"),
+            ("passive", "active"),
+            ("active", "passive"),
+        ] {
+            let sdp = offer.replace("setup:actpass", &format!("setup:{remote}"));
+            let mut session = RtcSession::new("setup".into(), VideoCodec::H264, &sdp);
+            let answer = session.accept_offer(&sdp).unwrap();
+            assert!(!answer.contains("a=ice-lite"), "{answer}");
+            assert_eq!(answer.matches("a=setup:").count(), 2);
+            assert_eq!(answer.matches(&format!("a=setup:{local}")).count(), 2);
+        }
+    }
+
+    // str0m's full agent normally checks first and nominates later. Model
+    // Chrome by nominating on the very first check, keeping its transaction.
+    fn nominate_first_check(packet: &mut net::Transmit, password: &str) {
+        use str0m::ice::{StunMessage, StunMessageBuilder};
+        let check = StunMessage::parse(&packet.contents).unwrap();
+        let request = StunMessageBuilder::new()
+            .binding()
+            .request()
+            .username(check.username().unwrap())
+            .prio(check.prio().unwrap())
+            .ice_controlling(check.ice_controlling().unwrap())
+            .use_candidate()
+            .build(check.trans_id());
+        let hmac = str0m::crypto::from_feature_flags().sha1_hmac_provider;
+        let mut buf = vec![0; 1500];
+        let len = request
+            .to_bytes(Some(password.as_bytes()), &mut buf, |key, data| {
+                hmac.sha1_hmac(key, data)
+            })
+            .unwrap();
+        buf.truncate(len);
+        packet.contents = buf.into();
+    }
+
+    #[test]
+    fn first_nomination_starts_dtls_and_carries_video_and_control() {
+        use str0m::change::SdpAnswer;
+        let mut peer = Rtc::builder().set_rtp_mode(true).build(Instant::now());
+        let local = Candidate::builder()
+            .tcp()
+            .host("127.0.0.1:9000".parse().unwrap())
+            .tcptype(net::TcpType::Active)
+            .build()
+            .unwrap();
+        peer.add_local_candidate(local);
+        let mut changes = peer.sdp_api();
+        changes.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+        let channel = changes.add_channel("input".into());
+        let (offer, pending) = changes.apply().unwrap();
+        let sdp = offer.to_sdp_string();
+        let mut session = RtcSession::new("peer".into(), VideoCodec::VP8, &sdp);
+        session
+            .add_local_tcp_candidate("127.0.0.1:9001".parse().unwrap())
+            .unwrap();
+        let answer = session.accept_offer(&sdp).unwrap();
+        peer.sdp_api()
+            .accept_answer(pending, SdpAnswer::from_sdp_string(&answer).unwrap())
+            .unwrap();
+        let password = session.rtc.direct_api().local_ice_credentials().pass;
+
+        let mut now = Instant::now();
+        let mut first = true;
+        let mut hello = false;
+        let mut control = false;
+        let mut video = false;
+        for _ in 0..500 {
+            // Drain each side's whole flight before processing replies.
+            for server in [false, true] {
+                let (sender, receiver) = if server {
+                    (&mut session.rtc, &mut peer)
+                } else {
+                    (&mut peer, &mut session.rtc)
+                };
+                sender.handle_input(Input::Timeout(now)).unwrap();
+                loop {
+                    match sender.poll_output().unwrap() {
+                        Output::Timeout(_) => break,
+                        Output::Transmit(mut packet) => {
+                            if first {
+                                assert!(!server);
+                                nominate_first_check(&mut packet, &password);
+                                first = false;
+                            }
+                            if server && packet.contents[0] == 22 {
+                                hello = true;
+                            }
+                            receiver
+                                .handle_input(Input::Receive(now, (&packet).try_into().unwrap()))
+                                .unwrap();
+                        }
+                        Output::Event(Event::ChannelOpen(id, label)) => {
+                            assert_eq!(label, "input");
+                            assert_eq!(
+                                sender.direct_api().sctp_stream_id_by_channel_id(id),
+                                Some(1)
+                            );
+                            if !server {
+                                assert_eq!(id, channel);
+                                assert!(sender
+                                    .channel(id)
+                                    .unwrap()
+                                    .write(false, b"click")
+                                    .unwrap());
+                            }
+                        }
+                        Output::Event(Event::ChannelData(data)) => {
+                            assert!(server);
+                            assert_eq!(data.data, b"click");
+                            control = true;
+                        }
+                        Output::Event(Event::RtpPacket(packet)) => {
+                            assert!(!server);
+                            assert_eq!(packet.payload, [0x10, 0x01]);
+                            video = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            assert!(first || hello, "no ClientHello on first nomination");
+            if session.rtc.is_connected() && session.video_seq == 0 {
+                session
+                    .write_video_rtp(&[0x80, 0xe0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0x10, 1])
+                    .unwrap();
+            }
+            if control && video {
+                return;
+            }
+            now += Duration::from_millis(5);
+        }
+        panic!("handshake timed out: hello={hello} control={control} video={video}");
     }
 
     #[test]
