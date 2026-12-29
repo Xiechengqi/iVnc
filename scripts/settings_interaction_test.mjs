@@ -386,8 +386,12 @@ const cases = [
         const frame=page.frameLocator('#settings-frame');
         await frame.locator('#settings-password').waitFor();
         assert((await page.locator('#settings-frame').getAttribute('src')).endsWith('/settings.html'));
-        await frame.locator('#settings-update').click(); await frame.locator('#update-cancel').click();
-        await openShutdown(frame); await frame.locator('#shutdown-cancel').click();
+        await frame.locator('#settings-update').click();
+        assert.match(await frame.locator('.settings-closing-apps').textContent(), /重启后会重新打开.*未保存/);
+        await frame.locator('#update-cancel').click();
+        await openShutdown(frame);
+        assert.match(await frame.locator('.settings-closing-apps').textContent(), /下次启动 iVnc 后会重新打开.*未保存/);
+        await frame.locator('#shutdown-cancel').click();
         assert(!calls.some(c=>c.url==='/api/shutdown'));
         assert(!calls.slice(count).some(c => ['/console','/console.css','/console.js'].includes(c.url) || c.url.startsWith('/api/console/') || c.url.startsWith('/api/apps')));
         assert.equal(await frame.locator('.nav-item').count(), 0);
@@ -609,11 +613,101 @@ const cases = [
         assert.equal(calls.find(c=>c.url==='/api/restart').csrf,'fixture-csrf');
         await frame.locator('#update-cancel').click(); await closed(frame);
     }],
+    ['restart and shutdown name local apps without moving actions or focus', async ({ page, frame, calls }) => {
+        const names = ['<b>Editor</b>', 'Backup', 'Browser', 'Mail', 'Notes', 'Music', 'Seventh', 'Eighth'];
+        const apps = names.map((name, i) => ({id:String(i), name, app_type:i===1?'background':'desktop',
+            status:i===2?'starting':'running'}));
+        let gate;
+        await page.route('**/api/apps', async route => {
+            await gate;
+            await route.fulfill({json:{apps}});
+        });
+        const geometry = () => frame.evaluate(() => {
+            const dialog = document.querySelector('.settings-dialog');
+            const buttons = dialog.querySelector('.settings-dialog-buttons').getBoundingClientRect();
+            return {x:buttons.x, y:buttons.y, focus:document.activeElement.id,
+                fits:dialog.scrollWidth <= dialog.clientWidth && buttons.right <= innerWidth && buttons.bottom <= innerHeight};
+        });
+        for (const zh of [true, false]) {
+            if (!zh) await frame.locator('#lang-toggle').click();
+            for (const width of [360, 1280]) {
+                await page.setViewportSize({width,height:800});
+                await frame.waitForFunction(small => (innerWidth <= 360) === small, width === 360);
+                for (const [type, open] of [['update', openUpdate], ['shutdown', openShutdown]]) {
+                    let release;
+                    gate = new Promise(resolve => { release = resolve; });
+                    await open(frame);
+                    const block = frame.locator('.settings-closing-apps');
+                    assert.equal(await block.textContent(), '');
+                    const before = await geometry();
+                    assert.equal(before.focus, type === 'update' ? 'upgrade-latest' : 'shutdown-cancel');
+                    assert(before.fits);
+                    release();
+                    await block.locator('strong').waitFor();
+                    const text = await block.textContent();
+                    assert(text.includes(zh ? '未保存的内容会丢失' : 'Unsaved changes will be lost'));
+                    assert(text.includes(type === 'update'
+                        ? (zh ? '重启后会重新打开' : 'reopen after the restart')
+                        : (zh ? '下次启动 iVnc 后会重新打开' : 'reopen the next time you start iVnc')));
+                    assert.equal(await block.locator('strong').textContent(),
+                        names.slice(0,6).join(zh?'、':', ') + (zh?' 等 8 个应用':' and 2 more'));
+                    assert.equal(await block.locator('b').count(), 0);
+                    assert.deepEqual(await geometry(), before);
+                    await frame.locator(`#${type}-cancel`).click(); await closed(frame);
+                }
+            }
+        }
+        assert(!calls.some(c=>c.method==='POST' || c.method==='WS'));
+    }],
+    ['service dialogs omit the warning when no local app is running and reread on open', async ({page,frame}) => {
+        const apps = [
+            {id:'builtin-miao', name:'Miao', app_type:'background', status:'running'},
+            {id:'elsewhere', name:'Remote', app_type:'remote', status:'running'},
+            {id:'tool', name:'CLI', app_type:'cli', status:'running'},
+            {id:'editor', name:'Editor', app_type:'desktop', status:'stopped'},
+            {id:'service', name:'Service', app_type:'background', status:'crashed'},
+        ];
+        await page.route('**/api/apps', route => route.fulfill({json:{apps}}));
+        await openShutdown(frame);
+        await frame.locator('.settings-closing-apps').waitFor({state:'hidden'});
+        await frame.locator('#shutdown-cancel').click(); await closed(frame);
+        apps[3].status = 'running';
+        await openUpdate(frame);
+        await frame.locator('.settings-closing-apps strong').waitFor();
+        await frame.locator('#upgrade-latest').check();
+        assert.equal(await frame.locator('.settings-closing-apps strong').textContent(), 'Editor');
+    }],
+    ['service dialogs fall back on failure and abort a stalled list after three seconds', async ({page,frame}) => {
+        await page.route('**/api/apps', route => route.fulfill({status:503, body:'unavailable'}));
+        await openUpdate(frame);
+        const block = frame.locator('.settings-closing-apps');
+        await block.filter({hasText:'运行中的本机应用'}).waitFor();
+        assert.match(await block.textContent(), /会被关闭，重启后会重新打开，未保存的内容会丢失。/);
+        await frame.locator('#update-cancel').click(); await closed(frame);
+        await frame.locator('#lang-toggle').click();
+        await page.clock.install();
+        await frame.evaluate(() => {
+            const original = window.fetch;
+            window.fetch = (url, options) => url !== '/api/apps' ? original(url, options) :
+                Promise.resolve(new Response(new ReadableStream({
+                    start(controller) { options.signal.addEventListener('abort', () => {
+                        window.appsAborted = true;
+                        controller.error(new DOMException('Aborted','AbortError'));
+                    }); },
+                })));
+        });
+        await openShutdown(frame);
+        assert.equal(await block.textContent(), '');
+        await page.clock.runFor(3001);
+        assert.equal(await frame.evaluate(() => window.appsAborted), true);
+        assert.match(await block.textContent(), /close and reopen the next time you start iVnc.*unsaved changes will be lost/);
+        assert(await frame.locator('#shutdown-cancel').evaluate(el => document.activeElement === el));
+    }],
     ['shutdown cancellation never sends a request and dismisses only the confirmation', async ({ page, frame, calls }) => {
         for (const method of ['cancel','escape','backdrop','parent']) {
             await openShutdown(frame);
             assert(await frame.locator('#shutdown-cancel').evaluate(el=>document.activeElement===el));
-            assert.match(await frame.locator('.shutdown-dialog').textContent(),/保存应用运行状态/);
+            assert.match(await frame.locator('.shutdown-dialog').textContent(),/断开当前连接.*手动启动服务/);
             if(method==='cancel') await frame.locator('#shutdown-cancel').click();
             else if(method==='escape') await frame.locator('#shutdown-cancel').press('Escape');
             else if(method==='backdrop') await frame.locator('.shutdown-overlay').click({position:{x:2,y:2}});

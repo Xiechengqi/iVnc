@@ -21,7 +21,7 @@ let sharingState = null;   // persisted sharing settings, or the initial disable
 let appSignature = '';     // launch settings as last saved; a change on a running app needs a restart
 let modalSaved = false;    // the open dialog has saved at least once
 const dialogs = createConsoleDialogs();
-createSettingsActions(document.getElementById('settings-actions'), dialogs);
+createSettingsActions(document.getElementById('settings-actions'), dialogs, API);
 const advancedSettings = createAdvancedSettings(document.getElementById('advanced-settings'));
 const agentSettings = createAgentSettings(document.getElementById('agent-settings'));
 const pendingAppWrites = new Map();

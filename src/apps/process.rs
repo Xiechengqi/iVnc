@@ -2,6 +2,7 @@ use super::app::{AppStatus, ManagedApp};
 use super::error::ApiError;
 use super::launch::{self, LogCursor};
 use super::native;
+use super::state_recovery::Recovery;
 use crate::remote::store::RemoteStore;
 use log::{info, warn};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -105,12 +106,26 @@ fn terminate_group(pid: u32, app_id: &str, mut exited: impl FnMut() -> std::io::
     }
 }
 
+type AppLock = Arc<Mutex<()>>;
+
+/// Keep validation, process replacement and the entire termination wait ordered
+/// for one ID, without blocking the shutdown of unrelated process groups.
+#[derive(Clone, Default)]
+pub(super) struct Operations(Arc<Mutex<HashMap<String, AppLock>>>);
+
+impl Operations {
+    pub fn for_app(&self, id: &str) -> AppLock {
+        let mut locks = self.0.lock().unwrap();
+        locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        locks.entry(id.to_owned()).or_default().clone()
+    }
+}
+
 #[derive(Clone)]
 pub struct ProcessManager {
-    operations: Arc<Mutex<()>>,
+    operations: Operations,
+    recovery: Arc<Recovery>,
     processes: Arc<Mutex<HashMap<String, RunningApp>>>,
-    /// App IDs that were explicitly stopped by the user (should not auto-restart)
-    stopped_by_user: Arc<Mutex<HashSet<String>>>,
     restarts: Arc<Mutex<HashMap<String, Restart>>>,
     failures: Arc<Mutex<HashMap<String, ApiError>>>,
     /// App store reference for watchdog restarts
@@ -122,11 +137,15 @@ pub struct ProcessManager {
 }
 
 impl ProcessManager {
-    pub fn new(remote: Arc<RemoteStore>, runtimes: PathBuf) -> Self {
+    pub(super) fn new(
+        remote: Arc<RemoteStore>,
+        runtimes: PathBuf,
+        recovery: Arc<Recovery>,
+    ) -> Self {
         Self {
-            operations: Arc::new(Mutex::new(())),
+            operations: Default::default(),
+            recovery,
             processes: Arc::new(Mutex::new(HashMap::new())),
-            stopped_by_user: Arc::new(Mutex::new(HashSet::new())),
             restarts: Arc::new(Mutex::new(HashMap::new())),
             failures: Arc::new(Mutex::new(HashMap::new())),
             store: None,
@@ -136,16 +155,19 @@ impl ProcessManager {
     }
 
     pub fn set_store(&mut self, store: Arc<super::store::AppStore>) {
+        use tokio::signal::unix::{signal, SignalKind};
         self.store = Some(store.clone());
-        self.start_watchdog(store);
-    }
-
-    fn start_watchdog(&self, store: Arc<super::store::AppStore>) {
         let manager = self.clone();
+        // Start the five-second grace at exit. Keep the regular tick for
+        // retries and missed signals.
+        let mut children = signal(SignalKind::child()).ok();
         tokio::spawn(async move {
+            let mut retry = tokio::time::interval(Duration::from_secs(3));
             loop {
-                tokio::time::sleep(Duration::from_secs(3)).await;
-                // Building a command opens databases.
+                tokio::select! {
+                    _ = retry.tick() => {}
+                    Some(_) = async { children.as_mut()?.recv().await } => {}
+                }
                 let manager = manager.clone();
                 let store = store.clone();
                 let _ = tokio::task::spawn_blocking(move || manager.watchdog_tick(&store)).await;
@@ -154,27 +176,34 @@ impl ProcessManager {
     }
 
     fn watchdog_tick(&self, store: &super::store::AppStore) {
-        let _operation = self.operations.lock().unwrap();
-        let now = Instant::now();
-        let mut exited = Vec::new();
-        {
-            let mut procs = self.processes.lock().unwrap();
-            let user_stopped = self.stopped_by_user.lock().unwrap();
-            procs.retain(|app_id, running| match running.child.try_wait() {
-                Ok(Some(_)) | Err(_) => {
-                    if !user_stopped.contains(app_id) {
-                        exited.push((
-                            app_id.clone(),
-                            running.started.elapsed(),
-                            running.log.failure(),
-                        ));
-                    }
-                    false
-                }
-                Ok(None) => true,
-            });
+        if self.recovery.frozen() {
+            return;
         }
-        for (app_id, ran, failure) in exited {
+        let now = Instant::now();
+        let ids: Vec<_> = self.processes.lock().unwrap().keys().cloned().collect();
+        for app_id in ids {
+            let operation = self.operations.for_app(&app_id);
+            let Ok(_guard) = operation.try_lock() else {
+                continue;
+            };
+            let mut procs = self.processes.lock().unwrap();
+            let Some(running) = procs.get_mut(&app_id) else {
+                continue;
+            };
+            let status = match running.child.try_wait() {
+                Ok(None) => continue,
+                Ok(Some(status)) => Some(status),
+                Err(_) => None,
+            };
+            let running = procs.remove(&app_id).unwrap();
+            drop(procs);
+            if status.is_some_and(|status| status.success()) {
+                self.restarts.lock().unwrap().remove(&app_id);
+                self.recovery.exited(&app_id, now);
+                continue;
+            }
+            let ran = running.started.elapsed();
+            let failure = running.log.failure();
             let mut restarts = self.restarts.lock().unwrap();
             let mut next = next_restart(restarts.get(&app_id).copied(), ran, now);
             if let Some(failure) = failure {
@@ -193,6 +222,7 @@ impl ProcessManager {
                     due.saturating_duration_since(now).as_secs()
                 );
             } else {
+                self.recovery.exited(&app_id, now);
                 warn!(
                     "Watchdog: app {} failed to start {} times; giving up until it is started again",
                     app_id, next.failures
@@ -209,6 +239,18 @@ impl ProcessManager {
             .map(|(id, _)| id.clone())
             .collect();
         for app_id in due {
+            let operation = self.operations.for_app(&app_id);
+            let _guard = operation.lock().unwrap();
+            // A stop or manual start may have retired this retry while we waited.
+            let retry = self
+                .restarts
+                .lock()
+                .unwrap()
+                .get(&app_id)
+                .and_then(|r| r.due);
+            if self.recovery.frozen() || retry.is_none_or(|due| due > now) {
+                continue;
+            }
             match store
                 .get(&app_id)
                 .and_then(|app| self.spawn(&app).map(|r| (app, r)))
@@ -230,6 +272,9 @@ impl ProcessManager {
                         next_restart(restarts.get(&app_id).copied(), Duration::ZERO, now);
                     if launch::permanent(&e) {
                         next.due = None;
+                    }
+                    if next.due.is_none() {
+                        self.recovery.exited(&app_id, now);
                     }
                     self.failures.lock().unwrap().insert(app_id.clone(), e);
                     restarts.insert(app_id, next);
@@ -259,6 +304,9 @@ impl ProcessManager {
         let worker = native::runs_in_worker(&app, &self.remote)?;
         let mut command = native::build_command(&app, worker)?;
         let log = LogCursor::new(native::log_path(&app.id));
+        if !self.recovery.started(&app.id) {
+            return Err("iVnc is shutting down".into());
+        }
         let child = command
             .spawn()
             .map_err(|e| format!("Failed to start: {}", e))?;
@@ -275,7 +323,11 @@ impl ProcessManager {
     }
 
     pub fn start(&self, app: &ManagedApp) -> Result<u32, ApiError> {
-        let _operation = self.operations.lock().unwrap();
+        let operation = self.operations.for_app(&app.id);
+        let _guard = operation.lock().unwrap();
+        if self.recovery.frozen() {
+            return Err("iVnc is shutting down".into());
+        }
         if self.is_running(&app.id) {
             return Err(ApiError::new(
                 "app_already_running",
@@ -287,21 +339,18 @@ impl ProcessManager {
         // generation before validating a new attempt, including failed preflight.
         self.processes.lock().unwrap().remove(&app.id);
 
-        // Remove from user-stopped set so watchdog will restart if it crashes
-        self.stopped_by_user.lock().unwrap().remove(&app.id);
         self.restarts.lock().unwrap().remove(&app.id);
         self.failures.lock().unwrap().remove(&app.id);
 
-        let running = self.spawn(app).map_err(|e| {
+        let running = self.spawn(app).inspect_err(|e| {
+            self.recovery.stopped(&app.id);
             self.failures
                 .lock()
                 .unwrap()
                 .insert(app.id.clone(), e.clone());
-            e
         })?;
         let pid = running.pid;
         info!("Started managed app '{}' (pid={})", app.name, pid);
-
         self.processes
             .lock()
             .unwrap()
@@ -318,14 +367,11 @@ impl ProcessManager {
         app_id: &str,
         validate: impl FnOnce() -> Result<(), ApiError>,
     ) -> Result<(), ApiError> {
-        let _operation = self.operations.lock().unwrap();
+        let operation = self.operations.for_app(app_id);
+        let _guard = operation.lock().unwrap();
         // The watchdog must not replace the process between validation and stop.
         validate()?;
-        // Mark as user-stopped so watchdog won't restart it
-        self.stopped_by_user
-            .lock()
-            .unwrap()
-            .insert(app_id.to_string());
+        self.recovery.stopped(app_id);
         let pending = self.restarts.lock().unwrap().remove(app_id).is_some();
         let failed = self.failures.lock().unwrap().remove(app_id).is_some();
 
@@ -349,7 +395,8 @@ impl ProcessManager {
         id: &str,
         operation: impl FnOnce() -> Result<T, ApiError>,
     ) -> Result<T, ApiError> {
-        let _operation = self.operations.lock().unwrap();
+        let lock = self.operations.for_app(id);
+        let _guard = lock.lock().unwrap();
         if self.is_running(id) {
             return Err(ApiError::new(
                 "chrome_profile_busy",
@@ -430,7 +477,8 @@ impl ProcessManager {
     }
 
     pub fn record_failure(&self, app_id: &str, error: ApiError) {
-        let _operation = self.operations.lock().unwrap();
+        let lock = self.operations.for_app(app_id);
+        let _guard = lock.lock().unwrap();
         // An older HTTP startup request must not mark a newer live attempt failed.
         if self.is_running(app_id) {
             return;
@@ -528,8 +576,14 @@ impl ProcessManager {
     #[cfg(test)]
     pub(crate) fn testing_insert(&self, app_id: &str, worker: bool) {
         let mut command = std::process::Command::new("sleep");
-        command.arg("30").stdin(std::process::Stdio::null());
-        let child = command.spawn().expect("sleep");
+        command.arg("30");
+        native::configure_app_session(&mut command);
+        self.testing_insert_child(app_id, worker, command.spawn().expect("sleep"));
+    }
+
+    #[cfg(test)]
+    fn testing_insert_child(&self, app_id: &str, worker: bool, child: Child) {
+        self.recovery.started(app_id);
         self.processes.lock().unwrap().insert(
             app_id.to_string(),
             RunningApp {
@@ -537,7 +591,7 @@ impl ProcessManager {
                 child,
                 started: Instant::now(),
                 worker,
-                log: LogCursor::new(native::log_path(app_id)),
+                log: LogCursor::new(self.runtime_dir(app_id).join("app.log")),
                 window_ready: false,
                 _chrome: None,
             },
@@ -563,9 +617,151 @@ impl ProcessManager {
 mod tests {
     use super::*;
 
+    use crate::apps::{api::AppsState, app::AppType};
+
+    #[test]
+    fn clean_exit_expires_but_a_pending_watchdog_retry_survives() {
+        let state = AppsState::for_test(None, None);
+        let manager = &state.process;
+        for (id, program) in [("done", "true"), ("retry", "false")] {
+            let mut child = std::process::Command::new(program).spawn().unwrap();
+            child.wait().unwrap();
+            manager.testing_insert_child(id, false, child);
+        }
+        manager.watchdog_tick(&state.store);
+        let now = Instant::now();
+        assert_eq!(manager.status("done"), AppStatus::Stopped);
+        assert_eq!(manager.status("retry"), AppStatus::Crashed);
+        assert_eq!(manager.recovery.ids(now), ["done", "retry"]);
+        assert_eq!(
+            manager.recovery.ids(now + Duration::from_secs(5)),
+            ["retry"]
+        );
+        manager.stop("retry").unwrap();
+        assert!(manager.recovery.ids(now).is_empty());
+    }
+
+    #[tokio::test]
+    async fn closing_a_desktop_during_restore_or_shutdown_does_not_relaunch_it() {
+        let state = AppsState::for_test(None, None);
+        let manager = &state.process;
+        let root = manager.runtimes.parent().unwrap();
+        std::fs::create_dir_all(root).unwrap();
+        let path = root.join("app_running_state.json");
+        std::fs::write(&path, r#"{"app_ids":["closed.app"],"timestamp":1}"#).unwrap();
+        manager.recovery.prepare(&state.store).unwrap();
+        // A dot in the ID ensures any accidental launch fails before spawning a runtime.
+        let mut app = ManagedApp::for_test("closed.app", AppType::DesktopApp);
+        app.autostart = true;
+        state.store.add(&app).unwrap();
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        child.wait().unwrap();
+        manager.testing_insert_child(&app.id, true, child);
+        manager.watchdog_tick(&state.store);
+        let now = Instant::now();
+        assert!(manager
+            .recovery
+            .ids(now + Duration::from_secs(5))
+            .is_empty());
+        state.start_autostart_apps().await.unwrap();
+        assert_eq!(manager.status(&app.id), AppStatus::Stopped);
+
+        // An explicit close racing shutdown must not change the frozen list
+        // or make the shutdown wait for an already reaped process.
+        manager.recovery.enable(now);
+        manager.testing_insert(&app.id, true);
+        state.begin_shutdown();
+        manager.stop(&app.id).unwrap();
+        manager.watchdog_tick(&state.store);
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            state.shutdown_running_apps_with_state(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(manager.status(&app.id), AppStatus::Stopped);
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(saved["app_ids"], serde_json::json!([app.id]));
+        assert_eq!(saved["attempts"], 0);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn stubborn(manager: &ProcessManager, id: &str) {
+        use std::io::Read;
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "trap '' TERM; echo ready; exec sleep 30"])
+            .stdout(std::process::Stdio::piped());
+        native::configure_app_session(&mut cmd);
+        let mut child = cmd.spawn().unwrap();
+        let mut ready = [0; 6];
+        child.stdout.take().unwrap().read_exact(&mut ready).unwrap();
+        assert_eq!(&ready, b"ready\n");
+        manager.testing_insert_child(id, true, child);
+    }
+
+    #[tokio::test]
+    async fn shutdown_stops_stubborn_groups_in_parallel_and_same_id_start_waits() {
+        let state = AppsState::for_test(None, None);
+        let manager = &state.process;
+        let root = manager.runtimes.parent().unwrap();
+        std::fs::create_dir_all(root).unwrap();
+        state.initialize_running_apps().await;
+        stubborn(manager, "single");
+        let started = Instant::now();
+        let stop = {
+            let manager = manager.clone();
+            tokio::task::spawn_blocking(move || manager.stop("single"))
+        };
+        while manager.pid("single").is_some() {
+            tokio::task::yield_now().await;
+        }
+        // Already removed from the recovery list, still waiting for SIGKILL.
+        assert!(manager.recovery.ids(Instant::now()).is_empty());
+        // An invalid preflight exercises the actual start path without launching
+        // a runtime. It cannot run until the previous generation is reaped.
+        let invalid = ManagedApp::for_test("single", AppType::BackgroundApp);
+        let start = {
+            let manager = manager.clone();
+            tokio::task::spawn_blocking(move || manager.start(&invalid))
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!start.is_finished());
+        stop.await.unwrap().unwrap();
+        let single = started.elapsed();
+        assert!(single >= Duration::from_secs(5));
+        assert!(start.await.unwrap().is_err());
+
+        for id in ["first", "second", "third"] {
+            let mut app = ManagedApp::for_test(id, AppType::DesktopApp);
+            app.name = id.to_owned();
+            state.store.add(&app).unwrap();
+            stubborn(manager, id);
+            assert_eq!(manager.status(id), AppStatus::Starting);
+        }
+        let started = Instant::now();
+        state.shutdown_running_apps_with_state().await.unwrap();
+        let all = started.elapsed();
+        assert!(
+            all >= Duration::from_secs(5) && all < 2 * single,
+            "{all:?} vs {single:?}"
+        );
+        assert!(manager.processes.lock().unwrap().is_empty());
+        assert_eq!(
+            manager.recovery.ids(Instant::now()),
+            ["first", "second", "third"]
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn suspended_supervisor_is_reported_without_restarting_and_clears_on_resume() {
-        let manager = ProcessManager::new(Arc::new(RemoteStore::in_memory()), PathBuf::new());
+        let manager = ProcessManager::new(
+            Arc::new(RemoteStore::in_memory()),
+            PathBuf::new(),
+            Arc::new(Recovery::new(PathBuf::new())),
+        );
         let mut command = std::process::Command::new("sleep");
         command.arg("30");
         native::configure_app_session(&mut command);
@@ -616,7 +812,11 @@ mod tests {
 
     #[test]
     fn failed_preflight_cannot_be_overwritten_by_an_uncollected_old_exit() {
-        let manager = ProcessManager::new(Arc::new(RemoteStore::in_memory()), PathBuf::new());
+        let manager = ProcessManager::new(
+            Arc::new(RemoteStore::in_memory()),
+            PathBuf::new(),
+            Arc::new(Recovery::new(PathBuf::new())),
+        );
         let app = ManagedApp::for_test("stale-start", super::super::app::AppType::BackgroundApp);
         let mut child = std::process::Command::new("true").spawn().unwrap();
         child.wait().unwrap();
@@ -726,7 +926,11 @@ mod tests {
     fn shared_apps_start_until_their_runtime_is_ready() {
         let runtimes =
             std::env::temp_dir().join(format!("ivnc-runtimes-{}", crate::remote::token()));
-        let manager = ProcessManager::new(Arc::new(RemoteStore::in_memory()), runtimes.clone());
+        let manager = ProcessManager::new(
+            Arc::new(RemoteStore::in_memory()),
+            runtimes.clone(),
+            Arc::new(Recovery::new(PathBuf::new())),
+        );
         let run = |id: &str, worker| {
             let child = std::process::Command::new("sleep")
                 .arg("30")
@@ -787,12 +991,11 @@ mod tests {
             Some("current")
         );
         let refused = manager.stop_if(&shared, || {
-            assert!(manager.operations.try_lock().is_err());
+            assert!(manager.operations.for_app(&shared).try_lock().is_err());
             Err("generation changed".into())
         });
         assert!(refused.is_err());
         assert_eq!(manager.status(&shared), AppStatus::Running);
-        assert!(!manager.stopped_by_user.lock().unwrap().contains(&shared));
 
         for id in [local, shared] {
             let mut running = manager.processes.lock().unwrap().remove(&id).unwrap();
