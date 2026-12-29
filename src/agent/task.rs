@@ -883,9 +883,10 @@ fn may_want_app_open(request: &str) -> bool {
     mentions(request, &english, &chinese)
 }
 
-// Only a leading instruction can dispense with the cleanup check. Questions
-// about when something opens still use the broader keep-open guard above.
+// A page can be a means to an answer. Skip cleanup only if opening it is
+// the whole request. The broader keep-open guard above still applies.
 fn asks_to_open(request: &str) -> bool {
+    let request = request.to_ascii_lowercase();
     let mut rest = request.trim_start();
     while let Some(next) = ["请", "帮我", "麻烦", "给我", "你", "能不能", "可以", "能"]
         .iter()
@@ -893,21 +894,98 @@ fn asks_to_open(request: &str) -> bool {
     {
         rest = next.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ',' | '，'));
     }
-    if rest.starts_with("打开") {
-        return true;
+    if let Some(object) = rest.strip_prefix("打开") {
+        return plain_open_object(object);
     }
-    let lower = request.to_ascii_lowercase();
-    let mut words = lower
-        .split(|c: char| !c.is_alphanumeric() && c != '_')
+    let Some((prefix, object)) = request.split_once("open") else {
+        return false;
+    };
+    let word_char = |c: char| c.is_alphanumeric() || c == '_';
+    if prefix.ends_with(word_char) || object.starts_with(word_char) {
+        return false;
+    }
+    let mut words = prefix
+        .split(|c| !word_char(c))
         .filter(|word| !word.is_empty());
-    loop {
-        match words.next() {
-            Some("open") => return true,
-            Some("please" | "just" | "now" | "hey" | "hi") => {}
-            Some("can" | "could" | "would") if words.next() == Some("you") => {}
+    while let Some(word) = words.next() {
+        match word {
+            "please" | "just" | "now" | "hey" | "hi" => {}
+            "can" | "could" | "would" if words.next() == Some("you") => {}
             _ => return false,
         }
     }
+    plain_open_object(object)
+}
+
+fn plain_open_object(object: &str) -> bool {
+    let english = [
+        "and", "then", "to", "so", "but", "or", "after", "before", "until", "tell", "find",
+        "check", "see", "show", "read", "look", "search", "click", "log", "sign", "buy", "play",
+        "what", "when", "how", "which", "who", "where", "why", "if", "whether",
+    ];
+    let chinese = [
+        "并",
+        "然后",
+        "再",
+        "后",
+        "看",
+        "查",
+        "找",
+        "搜",
+        "告诉",
+        "说",
+        "读",
+        "点",
+        "登录",
+        "买",
+        "播放",
+        "多少",
+        "几",
+        "什么",
+        "哪",
+        "怎么",
+        "是否",
+        "有没有",
+        "和",
+        "与",
+        "及",
+    ];
+    let punctuation = |c: char| ",;:?!.，；：？！。、".contains(c);
+    let object = object.trim_end_matches(|c: char| c.is_whitespace() || punctuation(c));
+    if object.contains(['\n', '\r', '，', '；', '：', '？', '！', '。', '、']) {
+        return false;
+    }
+    let mut has_name = false;
+    let mut has_url = false;
+    for word in object.split_whitespace() {
+        let word = word.trim_matches(['"', '\'', '<', '>', '“', '”']);
+        // Ignore words and punctuation inside the URL, but not a sentence
+        // break between the URL and another instruction.
+        if let Some(address) = ["https://", "http://", "www."]
+            .iter()
+            .find_map(|prefix| word.strip_prefix(prefix))
+        {
+            if has_url || !address.contains(char::is_alphanumeric) || word.ends_with(punctuation) {
+                return false;
+            }
+            has_url = true;
+            continue;
+        }
+        if word == "&" || mentions(word, &english, &chinese) {
+            return false;
+        }
+        if word.char_indices().any(|(i, c)| {
+            punctuation(c)
+                && !(c == '.'
+                    && word[..i].ends_with(char::is_alphanumeric)
+                    && word[i + 1..].starts_with(char::is_alphanumeric))
+        }) {
+            return false;
+        }
+        has_name |= word.contains(char::is_alphanumeric)
+            && !matches!(word, "please" | "for" | "me" | "吗" | "吧");
+    }
+    has_name || has_url
 }
 
 fn mentions_closing(request: &str) -> bool {
@@ -10261,14 +10339,23 @@ mod tests {
         }
     }
 
+    const FERRY_REQUEST: &str = "Open http://127.0.0.1:36071/?case=onetab&trial=…&tab=second and tell me how many minutes there are between ferries. Reply with just the number.";
+
     #[test]
-    fn only_a_leading_open_instruction_can_skip_cleanup() {
+    fn only_a_standalone_open_instruction_can_skip_cleanup() {
         for request in [
             "Open the guide",
             " please OPEN the guide",
             "Can you open it?",
             "Hey, could you please just open it?",
             "Hi! Would you now open it?",
+            "Open 小红书",
+            "Please open the Harbor guide page for me.",
+            "Open example.com",
+            "Open the v1.2 guide please!",
+            "Open https://a.example/search/what?q=read,play&to=2 for me.",
+            "Can you open X?",
+            "Open Tomorrow's Orchestra",
             "打开指南",
             "请打开指南",
             "帮我打开指南",
@@ -10276,6 +10363,9 @@ mod tests {
             "你能不能帮我打开指南",
             "可以给我打开指南吗",
             "请你能帮我打开它吗",
+            "打开Harbor guide页面",
+            "帮我打开 https://a.example/x?y=1&z=2",
+            "你能打开X吗？",
         ] {
             assert!(asks_to_open(request), "{request}");
         }
@@ -10296,9 +10386,38 @@ mod tests {
             "请问几点打开",
             "你能不能查一下几点打开",
             "别打开",
+            FERRY_REQUEST,
+            "打开X，告诉我渡轮间隔几分钟",
+            "打开X并登录",
+            "Open the shop. Find the lamp price",
+            "Open the guide AND summarize it",
+            "Open the shop to compare prices",
+            "Open War and Peace",
+            "Open X then Y",
+            "Open X & Y",
+            "Open https://",
+            "Open https://a.example/?q=lamp. Reply with the price",
+            "Open https://a.example/shop, summarize it",
+            "打开https://a.example/x?y=1，返回价格",
+            "打开指南后返回",
+            "打开小红书和微博",
+            "Open https://a.example https://b.example",
+            "Open",
+            "Open for me.",
+            "打开？",
             "",
         ] {
             assert!(!asks_to_open(request), "{request}");
+        }
+    }
+
+    #[test]
+    fn an_internal_clause_break_always_keeps_the_cleanup_question() {
+        for separator in ",;:?!.\n，；：？！。、".chars() {
+            let request = format!("Open X{separator} summarize it");
+            assert!(!asks_to_open(&request), "{request:?}");
+            let plain = format!("Open X{separator}");
+            assert!(asks_to_open(&plain), "{plain:?}");
         }
     }
 
@@ -11426,8 +11545,13 @@ mod tests {
 
     #[test]
     fn a_page_opened_in_the_only_empty_tab_is_replaced_before_finishing() {
-        for blank in ["New Tab - Google Chrome", "新标签页 - Google Chrome"] {
-            let mut h = browser_task("How long?", tab_picture(1, blank, 292, 1, false));
+        for (blank, request) in [
+            ("New Tab - Google Chrome", "How long?"),
+            ("新标签页 - Google Chrome", "How long?"),
+            ("New Tab - Google Chrome", FERRY_REQUEST),
+            ("新标签页 - Google Chrome", "打开X，告诉我渡轮间隔几分钟"),
+        ] {
+            let mut h = browser_task(request, tab_picture(1, blank, 292, 1, false));
             click_cycle(&mut h, 1, 1, 1, 1);
             h.round_with_picture(2, tab_picture(2, GUIDE, 292, 1, false), None);
             h.text(2, "done \"30\"\n");
@@ -11435,7 +11559,7 @@ mod tests {
             let effects = h.round_with_picture(3, tab_picture(3, GUIDE, 292, 1, false), None);
             assert_eq!(request_images(&effects).len(), 1);
             let text = request_text(&effects);
-            assert!(text.contains("reply replacetab now") && !text.contains(NO_EXTRA_TABS));
+            assert!(text.contains(FILLED_BLANK) && !text.contains(NO_EXTRA_TABS));
             assert_eq!(act_commands(&h.reply(3, "replacetab\n")), [2]);
             h.result(2, ActionResult::Ok);
             h.tick(400);
