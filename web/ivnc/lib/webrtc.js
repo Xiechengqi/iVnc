@@ -553,7 +553,12 @@ export class WebRTCDemo {
 		}
 
 		if ((msg.type === 'network' || msg.type === 'input_capabilities') && Number.isSafeInteger(msg.data?.input_ms)) {
-			this.inputStamp = { ms: msg.data.input_ms, arrived: performance.now() };
+			// Samples can queue behind video. Age the best offset by 200 ppm for clock drift.
+			const arrived = performance.now();
+			const previous = this.inputStamp;
+			let offset = msg.data.input_ms - arrived;
+			if (previous) offset = Math.max(offset, previous.offset - (arrived - previous.arrived) * 0.0002);
+			this.inputStamp = { offset, arrived };
 		}
 		if (msg.type !== 'force_disconnect') this.recovery?.alive();
 		if (msg.type === 'probe') {
@@ -749,8 +754,7 @@ export class WebRTCDemo {
 		if (input) {
 			if (this.inputBlocked) return false;
 			if (this.inputStamp) {
-				const { ms, arrived } = this.inputStamp;
-				const stamp = ms + Math.floor(performance.now() - arrived);
+				const stamp = Math.floor(performance.now() + this.inputStamp.offset);
 				message = 'live,' + stamp + ',' + message;
 			}
 		}

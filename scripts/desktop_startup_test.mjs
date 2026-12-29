@@ -17,7 +17,7 @@ function attachMessage(message, expected) {
     return owner;
 }
 
-async function fixture(t) {
+async function fixture(t, { nativeView = false } = {}) {
     const core = [], requests = [];
     const server = createServer((req, res) => {
         const path = new URL(req.url, 'http://localhost').pathname;
@@ -40,18 +40,24 @@ async function fixture(t) {
         if (path === '/ws-config') return res.end('{"upload_ack":1,"version":"0.0.0","ui_version":"a"}');
         res.end(path === '/auth/session' ? '{"enabled":false}' : '{}');
     });
+    // Leave the native view handshake unanswered until its frame goes away.
+    if (nativeView) server.on('upgrade', (_, socket) => t.after(() => socket.destroy()));
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
     t.after(() => server.close());
     const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN });
     t.after(() => browser.close());
     const page = await browser.newPage({ serviceWorkers: 'block' });
-    await page.addInitScript(() => {
+    await page.addInitScript(nativeView => {
+        if (nativeView && window !== top) return;
         window.WebSocket = class extends EventTarget {
+            static CONNECTING = 0;
+            readyState = 0;
             constructor(url) {
                 super();
                 this.path = new URL(url).pathname;
                 queueMicrotask(() => {
                     const blocked = this.path === '/health' && !window.healthOnline;
+                    this.readyState = blocked ? 3 : 1;
                     this.dispatchEvent(new Event(blocked ? 'error' : 'open'));
                 });
             }
@@ -60,7 +66,7 @@ async function fixture(t) {
             }
             close() {}
         };
-    });
+    }, nativeView);
     return { page, core, requests, origin: `http://127.0.0.1:${server.address().port}` };
 }
 
@@ -322,6 +328,8 @@ test('the desktop and terminal reserve the address while their WebSockets open',
         // Hold real page handshakes at the transport boundary.
         window.handshakes = [];
         window.WebSocket = class extends EventTarget {
+            static CONNECTING = 0;
+            readyState = 0;
             constructor(url) {
                 super();
                 this.path = new URL(url).pathname;
@@ -351,6 +359,39 @@ test('the desktop and terminal reserve the address while their WebSockets open',
     assert.deepEqual(result, {
         duringTerminal: 1, closed: true, paths: ['/terminal/ws', '/health', '/webrtc/signaling/'],
     });
+});
+
+test('removing a connecting app iframe costs one handshake and leaves outage probes available', async t => {
+    const { page, origin } = await fixture(t, { nativeView: true });
+    await page.clock.install();
+    await page.goto(origin);
+    await openChannel(page);
+    await page.evaluate(() => {
+        window.view = document.createElement('iframe');
+        view.src = '/app-view/token/?embed=1';
+        document.body.appendChild(view);
+    });
+    await page.waitForFunction(() => view.contentWindow.__ivncWebRTC?.signaling._ws_conn?.readyState === 0);
+    await page.evaluate(() => {
+        window.socket = view.contentWindow.__ivncWebRTC.signaling._ws_conn;
+        window.events = [];
+        for (const type of ['open', 'error', 'close']) socket.addEventListener(type, () => events.push(type));
+        view.remove();
+        window.probes = 0;
+        window.WebSocket = class extends WebSocket {
+            constructor(url) {
+                super(url);
+                if (this.path === '/health') window.probes++;
+            }
+        };
+    });
+    await page.waitForFunction(() => socket.readyState === 3);
+    await page.route('**/clients', () => {});
+    await page.evaluate(() => window.dispatchEvent(new Event('offline')));
+    await page.waitForFunction(() => __ivncRecovery.offline);
+    await page.clock.runFor(35000);
+    // One desktop success allows 20 failures, including the abandoned socket.
+    assert.deepEqual(await page.evaluate(() => ({ events, probes })), { events: [], probes: 19 });
 });
 
 test('hidden terminal acknowledges bounded arrival before parsing without moving the resume offset', async t => {

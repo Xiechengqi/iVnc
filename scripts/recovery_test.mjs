@@ -30,6 +30,8 @@ function fixture({ child = false, random = () => 0.5, initialUi = '1', storage =
         clearInterval: id => tasks.delete(id), clearTimeout: id => tasks.delete(id),
         loads: 0, uiVersion: '1', route: 'ok', token: 200, httpDelay: 0, probeDelay: 0,
         WebSocket: class extends EventTarget {
+            static CONNECTING = 0;
+            readyState = 0;
             constructor(url) {
                 super();
                 this.url = url;
@@ -68,6 +70,7 @@ function fixture({ child = false, random = () => 0.5, initialUi = '1', storage =
                         this.dispatchEvent(new Event('error'));
                         this.close();
                     } else {
+                        this.readyState = 1;
                         this.opened = time;
                         this.dispatchEvent(new Event('open'));
                     }
@@ -80,6 +83,7 @@ function fixture({ child = false, random = () => 0.5, initialUi = '1', storage =
             }
             close() {
                 if (this.closed) return;
+                this.readyState = 3;
                 this.closed = time;
                 if (!this.opened) this.failed = time;
                 tasks.delete(this.task);
@@ -533,6 +537,21 @@ test('a real handshake blocks a due healthy check and preempts one already in fl
     assert.equal(f.probes[0].closed, f.now());
     assert.equal(terminal.queued, 0);
     assert.deepEqual(f.availability, []);
+});
+
+test('a late close after a silent frame removal cannot spend the handshake budget twice', async () => {
+    const f = fixture();
+    f.add().alive();
+    const view = f.recovery.openSocket('wss://local.test:8008/app-view/a/webrtc',
+        class extends EventTarget { readyState = 0; });
+    view.readyState = 3;
+    await f.healthy(10000);
+    assert.equal(f.probes.length, 1);
+    assert(f.probes[0].opened);
+    view.dispatchEvent(new Event('close'));
+    f.host.route = 'hang';
+    await f.advance(30000);
+    assert.equal(f.probes.length - 1, 19);
 });
 
 test('a real open, an error followed by close and a cancellation each count once', async () => {

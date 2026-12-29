@@ -299,7 +299,7 @@ test('reconnect clears clipboard chunks and ignores callbacks from old channels 
     oldChannel.onmessage({ target: oldChannel, data: 'clipboard_start,{"revision":1}' });
     oldChannel.onmessage({ target: oldChannel, data: 'clipboard_data,T0xE' });
     oldChannel.onmessage({ target: oldChannel, data: 'network,{"input_ms":50}' });
-    assert.equal(rtc.inputStamp.ms, 50);
+    assert.equal(rtc.inputStamp.offset, 50 - rtc.inputStamp.arrived);
     rtc.reset();
     assert.deepEqual(calls, ['connect', 'disconnect', 'connect']);
     assert.equal(rtc.inputStamp, null);
@@ -308,6 +308,10 @@ test('reconnect clears clipboard chunks and ignores callbacks from old channels 
     assert.equal(rtc._clipboardMetadata, null);
     const channel = rtc._send_channel;
     channel.onopen();
+    oldChannel.onmessage({ target: oldChannel, data: 'network,{"input_ms":5000}' });
+    assert.equal(rtc.inputStamp, null);
+    channel.onmessage({ target: channel, data: 'input_capabilities,{"input_ms":1}' });
+    assert.equal(rtc.inputStamp.offset, 1 - rtc.inputStamp.arrived);
     rtc.createAuxDataChannel();
     const auxiliary = rtc._aux_channel;
     oldChannel.onclose(); oldChannel.onerror(); oldChannel.onopen();

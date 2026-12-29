@@ -221,7 +221,7 @@ function controlChannel() {
     return { rtc, receive, sent, at: ms => { time = ms; } };
 }
 
-test('input stamps advance from arrival on the monotonic clock and follow each new sample', () => {
+test('input stamps advance on the monotonic clock and take a faster sample immediately', () => {
     const { rtc, sent, receive, at } = controlChannel();
     const key = () => rtc.sendDataChannelMessage('kd,97', true);
     key();
@@ -236,6 +236,52 @@ test('input stamps advance from arrival on the monotonic clock and follow each n
     key();
     rtc.sendDataChannelMessage('kr');
     assert.deepEqual(sent, ['kd,97', 'live,1400,kd,97', 'live,1499,kd,97', 'live,1720,kd,97', 'kr']);
+});
+
+function keyStamp({ rtc, sent }) {
+    rtc.sendDataChannelMessage('kd,97', true);
+    const [type, stamp] = sent.pop().split(',');
+    assert.equal(type, 'live');
+    return Number(stamp);
+}
+
+test('a queued picture does not age fresh input or hide an uplink stall', () => {
+    const channel = controlChannel();
+    for (const [i, downlink] of [100, 3400, 2000, 150].entries()) {
+        const sample = 20000 + i * 5000;
+        const arrived = 1000 + i * 5000 + downlink;
+        channel.at(arrived);
+        channel.receive((i ? 'network' : 'input_capabilities') + ',' + JSON.stringify({ input_ms: sample }));
+        channel.at(arrived + 250);
+        const server = sample + downlink + 250;
+        const stamp = keyStamp(channel);
+        // The 100 ms baseline ages by 200 ppm over 15 seconds.
+        assert(server - stamp >= 100 && server - stamp <= 104);
+        assert(server + 100 - stamp < 3500);
+        assert(server + 3501 - stamp >= 3500);
+    }
+});
+
+for (const ppm of [-100, 100]) test('input clock follows ' + ppm + ' ppm of drift over 24 hours', () => {
+    const channel = controlChannel();
+    const rate = 1 + ppm / 1e6;
+    for (let elapsed = 0; elapsed <= 86400000; elapsed += 60000) {
+        const server = elapsed + 10000;
+        channel.at(elapsed * rate);
+        channel.receive('network,' + JSON.stringify({ input_ms: server - 100 }));
+        channel.at((elapsed + 1000) * rate);
+        assert(Math.abs(keyStamp(channel) - (server + 1000 - 100)) <= 1);
+    }
+});
+
+test('the first sample after an hour of sleep corrects a stopped page clock', () => {
+    const channel = controlChannel();
+    channel.at(8000);
+    channel.receive('input_capabilities,{"input_ms":1000}');
+    assert.equal(keyStamp(channel), 1000);
+    channel.receive('network,{"input_ms":3601000}');
+    channel.at(8500);
+    assert.equal(keyStamp(channel), 3601500);
 });
 
 test('picture probes echo synchronously on the current control channel, even when hidden', () => {

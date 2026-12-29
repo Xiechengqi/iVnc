@@ -332,11 +332,13 @@ network,{"delay_ms":185,"kbps":1700,"reduced":true,"input_ms":8300}
 
 ### 输入时效检查
 
-支持时效检查的服务端在 `input_capabilities` 和每秒的 `network` 中发送 `input_ms`，表示本进程启动以来的单调毫秒数。浏览器收到采样时记录 `arrived = performance.now()`。发送输入时用最近的采样计算 `stamp = input_ms + Math.floor(performance.now() - arrived)`。例如收到 `input_ms=8300` 后经过 900 ms 才按键，发送 `live,9200,kd,97`。
+支持时效检查的服务端在 `input_capabilities` 和每秒的 `network` 中发送 `input_ms`，表示本进程启动以来的单调毫秒数。浏览器收到采样时记录 `arrived = performance.now()`，用首个采样初始化时钟偏移 `offset = input_ms - arrived`。后续每次按 `offset = max(offset - forget, input_ms - arrived)` 更新，其中 `forget = (arrived - 上次 arrived) × 0.0002`。这样优先采用下行延迟最小的采样，旧值按 200 ppm 衰减以跟随时钟漂移。休眠期间页面时钟若停走，唤醒后的首个新采样可立即调高偏移。
+
+发送输入时计算 `stamp = floor(performance.now() + offset)`。例如首次收到 `input_ms=8300` 后经过 900 ms 按键，发送 `live,9200,kd,97`。
 
 有序的 `input` 通道用 `live,<stamp>,<原消息>` 包装键盘、鼠标、滚动、文本和粘贴提交等输入。没有采样时沿用原格式，换连接时清除旧采样。释放所有按键的 `kr`、事务取消和文件数据不受此期限限制。
 
-服务端按 `max(0, 当前单调毫秒数 - stamp)` 估算下行和上行的总延迟，允许两端时钟略有漂移。时间戳无效或延迟达到 3500 ms 时丢弃输入并清除该连接的按键和鼠标按钮状态。通过检查的 `krep` 仍须满足按键重复的时限。
+服务端按 `max(0, 当前单调毫秒数 - stamp)` 估算输入年龄，其中包含上行耗时和采样的下行基础延迟，允许两端时钟略有漂移。时间戳无效或延迟达到 3500 ms 时丢弃输入并清除该连接的按键和鼠标按钮状态。通过检查的 `krep` 仍须满足按键重复的时限。
 
 ### 6.1 鼠标移动 `m`
 

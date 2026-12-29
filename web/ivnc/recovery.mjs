@@ -64,6 +64,16 @@ export function createRecovery(host, uiVersion, now = Date.now, random = Math.ra
         return socket;
     }
 
+    function hasOpeningSocket() {
+        // Removing an iframe can close its socket without delivering any event.
+        for (const socket of opening) {
+            if (socket.readyState === host.WebSocket.CONNECTING) continue;
+            opening.delete(socket);
+            handshake(false);
+        }
+        return opening.size > 0;
+    }
+
     function cancel() {
         pending?.abort();
         pending = null;
@@ -139,10 +149,11 @@ export function createRecovery(host, uiVersion, now = Date.now, random = Math.ra
         if (!longOutage && patientDue && !fetchFirst) clients(true);
         if (!immediate && time < next) return;
 
+        const busy = hasOpeningSocket();
         // Replacing a pending probe will cost one more failure.
         const left = allowance(time) - (probe ? 1 : 0);
         const override = immediate && time >= nextOverride;
-        const canProbe = !opening.size && (left > 0 || override);
+        const canProbe = !busy && (left > 0 || override);
         // Keep an HTTP slot even if a proxy rejects every upgrade.
         const fallback = longOutage && patientDue && (!canProbe || (!immediate && !probe));
         if ((fetchFirst && !pending) || fallback) {
@@ -419,8 +430,8 @@ export function createRecovery(host, uiVersion, now = Date.now, random = Math.ra
         if (offlineSince !== null) search(time);
         else {
             if (poll && time >= next && !pending) check();
-            if (active && !negotiating && time >= nextHealthy && host.navigator.onLine !== false
-                && !probe && !opening.size && allowance(time) > 0) {
+            if (active && !negotiating && !hasOpeningSocket() && time >= nextHealthy
+                && host.navigator.onLine !== false && !probe && allowance(time) > 0) {
                 healthCheck(time, true);
             }
         }
