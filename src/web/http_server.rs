@@ -197,7 +197,8 @@ fn http_router(
             "/auth/login",
             get(auth::login_page)
                 .post(auth::login)
-                .layer(DefaultBodyLimit::max(8192)),
+                // JSON can escape each password byte as six ASCII characters.
+                .layer(DefaultBodyLimit::max(6 * 4096 + 1024)),
         )
         .route("/login.html", get(auth::login_page))
         .route("/auth/session", get(auth::status))
@@ -1208,6 +1209,7 @@ fn static_files(root: &str) -> Router {
 /// Change password handler
 async fn change_password_handler(
     State(state): State<Arc<SharedState>>,
+    Extension(auth): Extension<AuthContext>,
     axum::extract::Json(body): axum::extract::Json<serde_json::Value>,
 ) -> Response {
     if !state.config.http.basic_auth_enabled {
@@ -1225,15 +1227,29 @@ async fn change_password_handler(
             json!({"error":"password must be 4–4096 bytes"}),
         );
     }
-    if let Err(error) = state.auth.change_password(password.to_owned()).await {
-        warn!("Cannot save web login password: {error}");
+    if password == crate::config::DEFAULT_BASIC_AUTH_PASSWORD {
         return json_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            json!({"error":"password_save_failed"}),
+            StatusCode::BAD_REQUEST,
+            json!({"error":"default_password_forbidden"}),
         );
     }
-    info!("Password changed via /api/change-password");
-    json_response(StatusCode::OK, json!({"ok":true}))
+    match auth.change_password(password.to_owned()).await {
+        Ok(true) => {
+            info!("Password changed via /api/change-password");
+            json_response(StatusCode::OK, json!({"ok":true}))
+        }
+        Ok(false) => json_response(
+            StatusCode::UNAUTHORIZED,
+            json!({"error":"authentication_required"}),
+        ),
+        Err(error) => {
+            warn!("Cannot save web login password: {error}");
+            json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"error":"password_save_failed"}),
+            )
+        }
+    }
 }
 
 /// Console page handler - serves the Apps management UI
@@ -1797,6 +1813,7 @@ pub(super) fn is_miao_request(path: &str, headers: &HeaderMap) -> bool {
         || (path.starts_with("/api/")
             && referer_from_proxy
             && !is_console_management_path(path)
+            && path != "/api/change-password"
             && !path.starts_with("/api/settings/")
             && !path.starts_with("/api/proxy/"))
 }
@@ -2745,7 +2762,9 @@ mod tests {
     };
 
     fn shutdown_test_state() -> std::sync::Arc<SharedState> {
-        http_test_state(crate::config::Config::default())
+        let mut config = crate::config::Config::default();
+        config.http.basic_auth_password = "test-password".into();
+        http_test_state(config)
     }
 
     fn http_test_state(config: crate::config::Config) -> std::sync::Arc<SharedState> {
@@ -2758,6 +2777,127 @@ mod tests {
             None,
             Some(false),
         ))
+    }
+
+    #[tokio::test]
+    async fn default_password_restricts_password_ip_basic_and_remote_access_until_saved() {
+        use super::{auth, header, Body, Request, Service};
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use serde_json::Value;
+        use std::{fs, sync::Arc};
+
+        let home = tempfile::tempdir().unwrap();
+        fs::write(
+            home.path().join("access.json"),
+            r#"{"enabled":true,"ip_allowlist":["127.0.0.1"]}"#,
+        )
+        .unwrap();
+        let config = toml::from_str(
+            r#"[http]
+            basic_auth_user = "legacy"
+            basic_auth_password = "mypasswd""#,
+        )
+        .unwrap();
+        let mut state = http_test_state(config);
+        Arc::get_mut(&mut state).unwrap().auth = Arc::new(auth::AuthStore::with_home(
+            &state.config.http,
+            home.path().into(),
+            false,
+        ));
+        let app = super::http_router(state, None, None)
+            .layer(super::Extension(super::TransportSecurity(false)))
+            .layer(super::Extension(super::HttpPeerAddr(
+                "127.0.0.1:1234".parse().unwrap(),
+            )));
+        let call = async |req: axum::http::request::Builder, body: &str, status: u16| {
+            let req = req
+                .header(header::HOST, "localhost")
+                .header(header::ORIGIN, "http://localhost")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_owned()))
+                .unwrap();
+            let response = app.clone().call(req).await.unwrap();
+            assert_eq!(response.status(), status);
+            let (parts, body) = response.into_parts();
+            let bytes = super::to_bytes(body, 1024 * 1024).await.unwrap();
+            (
+                parts.headers,
+                serde_json::from_slice::<Value>(&bytes).unwrap_or_default(),
+            )
+        };
+        let basic = |user: &str, password: &str| {
+            Request::get("/clients").header(
+                header::AUTHORIZATION,
+                format!("Basic {}", STANDARD.encode(format!("{user}:{password}"))),
+            )
+        };
+        let login = || Request::post("/auth/login");
+        call(login(), r#"{"password":"wrong"}"#, 401).await;
+        call(basic("legacy", "wrong"), "", 401).await;
+        for (req, body) in [
+            (login(), r#"{"password":"mypasswd"}"#),
+            (login(), r#"{"username":"other","password":"mypasswd"}"#),
+            (Request::post("/auth/auto-login"), "{}"),
+        ] {
+            let (headers, result) = call(req, body, 200).await;
+            assert_eq!(result["password_change_required"], true);
+            let cookie = headers[header::SET_COOKIE]
+                .to_str()
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap();
+            let get = |path: &str| Request::get(path).header(header::COOKIE, cookie);
+            let (_, session) = call(get("/auth/session"), "", 200).await;
+            assert_eq!(session["password_change_required"], true);
+            let (headers, _) =
+                call(get("/?a=1").header(header::ACCEPT, "text/html"), "", 303).await;
+            assert_eq!(headers[header::LOCATION], "/auth/login?next=%2F%3Fa%3D1");
+            for req in [
+                get("/api/apps").header(header::ACCEPT, "text/html"),
+                get("/terminal/ws").header(header::UPGRADE, "websocket"),
+                get("/webrtc/signaling").header(header::UPGRADE, "websocket"),
+                get("/proxy/"),
+            ] {
+                assert_eq!(
+                    call(req, "", 403).await.1["error"],
+                    "password_change_required"
+                );
+            }
+        }
+        for req in [
+            basic("", "mypasswd"),
+            Request::post("/remote/v1/apps/x/authenticate"),
+        ] {
+            assert_eq!(
+                call(req, "", 403).await.1["error"],
+                "password_change_required"
+            );
+        }
+        let change = || {
+            Request::post("/api/change-password").header(
+                header::AUTHORIZATION,
+                format!("Basic {}", STANDARD.encode(":mypasswd")),
+            )
+        };
+        let (_, rejected) = call(change(), r#"{"new_password":"mypasswd"}"#, 400).await;
+        assert_eq!(rejected["error"], "default_password_forbidden");
+        let path = home.path().join("password.json");
+        fs::create_dir(&path).unwrap();
+        let password = r#"{"new_password":"new:secret"}"#;
+        assert_eq!(
+            call(change(), password, 500).await.1["error"],
+            "password_save_failed"
+        );
+        call(basic("other", "mypasswd"), "", 403).await;
+        fs::remove_dir(path).unwrap();
+        call(change(), password, 200).await;
+        call(basic("legacy", "mypasswd"), "", 401).await;
+        for user in ["", "other"] {
+            call(basic(user, "new:secret"), "", 200).await;
+        }
+        let (_, result) = call(login(), r#"{"password":"new:secret"}"#, 200).await;
+        assert_eq!(result["password_change_required"], false);
     }
 
     #[tokio::test]
@@ -2820,10 +2960,8 @@ mod tests {
         use base64::Engine;
         let state = shutdown_test_state();
         let http = &state.config.http;
-        let credentials = base64::engine::general_purpose::STANDARD.encode(format!(
-            "{}:{}",
-            http.basic_auth_user, http.basic_auth_password
-        ));
+        let credentials = base64::engine::general_purpose::STANDARD
+            .encode(format!(":{}", http.basic_auth_password));
         let mut app = Router::new()
             .route("/", get(super::index_handler))
             .route("/auth/login", get(auth::login_page))
@@ -3176,10 +3314,7 @@ mod tests {
             StatusCode::UNAUTHORIZED
         );
         let authorize = |request: reqwest::RequestBuilder| {
-            request.basic_auth(
-                &state.config.http.basic_auth_user,
-                Some(&state.config.http.basic_auth_password),
-            )
+            request.basic_auth("any", Some(&state.config.http.basic_auth_password))
         };
         assert_eq!(
             authorize(request("ftp://proxy.example/"))
@@ -3502,7 +3637,11 @@ mod tests {
             axum::http::header::REFERER,
             "http://localhost:8008/proxy/".parse().unwrap(),
         );
-        for path in ["/api/settings/access", "/api/settings/access/current-ip"] {
+        for path in [
+            "/api/settings/access",
+            "/api/settings/access/current-ip",
+            "/api/change-password",
+        ] {
             assert!(!super::is_miao_request(path, &headers));
             assert!(!is_console_management_path(path));
         }

@@ -582,6 +582,17 @@ const cases = [
             assert.equal(await page.evaluate(()=>document.documentElement.hasAttribute('data-ivnc-modal-blocked')),false);
         }
     }],
+    ['password change refuses the public default and permits retry', async ({ page, frame }) => {
+        await page.route('**/api/change-password', route => {
+            assert.equal(route.request().postDataJSON().new_password, 'mypasswd');
+            return route.fulfill({status:400, json:{error:'default_password_forbidden'}});
+        });
+        await openPassword(frame);
+        await frame.locator('#pwd-new').fill('mypasswd'); await frame.locator('#pwd-confirm').fill('mypasswd');
+        await frame.locator('#pwd-ok').click();
+        await frame.locator('#pwd-msg').filter({hasText:'不能使用公开的默认密码'}).waitFor();
+        assert(await frame.locator('#pwd-new').isEditable());
+    }],
     ['password save failure explains storage errors and unlocks the form for retry', async ({ page, frame, calls }) => {
         let release;
         const gate=new Promise(resolve=>{release=resolve});
@@ -598,7 +609,7 @@ const cases = [
             assert(await frame.locator('#pwd-cancel').isDisabled());
             assert.equal(calls.filter(c=>c.url==='/api/change-password').length,1);
             release(); await unlocked(frame);
-            assert.match(await frame.locator('#pwd-msg').textContent(), /原密码仍有效.*磁盘空间.*写入权限/);
+            assert.match(await frame.locator('#pwd-msg').textContent(), /原密码仍有效.*磁盘空间.*写入权限.*basic_auth_password.*重启/);
             assert(await frame.locator('#pwd-new').isEditable());
             assert(await frame.locator('#pwd-ok').isEnabled());
             assert.equal(await page.locator('#web-console-minimize').isDisabled(),false);

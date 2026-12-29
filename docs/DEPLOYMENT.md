@@ -257,7 +257,7 @@ refresh_rate = 60
 host = "0.0.0.0"
 port = 8008
 basic_auth_enabled = true
-basic_auth_user = "user"
+# 在开放访问前设置自己的密码，使用公开的默认密码登录后必须改密。
 basic_auth_password = "change_me"
 
 [encoding]

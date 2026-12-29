@@ -50,7 +50,7 @@ try {
     browser = await chromium.launch({ executablePath: chrome, headless: true, env: A.env });
     const page = await browser.newPage({ viewport: { width: 1280, height: 760 } });
     const signIn = async () => {
-        const reply = await page.request.post(base + '/auth/login', { headers: { Origin: base }, data: { username: 'user', password: login } });
+        const reply = await page.request.post(base + '/auth/login', { headers: { Origin: base }, data: { password: login } });
         assert(reply.ok());
         return (await reply.json()).csrf;
     };

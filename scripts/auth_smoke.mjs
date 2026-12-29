@@ -18,7 +18,7 @@ const engines = require('playwright'), { WebSocket } = require('ws');
 const root = path.resolve(new URL('..', import.meta.url).pathname);
 const work = mkdtempSync(path.join(tmpdir(), 'ivnc-auth-'));
 const binary = path.resolve(process.env.IVNC_BIN || path.join(root, 'target/debug/ivnc'));
-const username = 'session-test', originalPassword = 'test-session-secret';
+const originalPassword = 'test-session-secret';
 let passed = 0;
 const pass = name => { passed++; console.log(`PASS ${name}`); };
 const servers = [], browsers = [], sockets = [];
@@ -51,15 +51,16 @@ function request(server, target, { method = 'GET', headers = {}, body } = {}) {
         req.on('error', reject); req.on('timeout', () => req.destroy(Error('HTTP timeout'))); req.end(payload);
     });
 }
-async function startServer(name, { tls = false, idle = 600, maximum = 3600, enabled = true, consoleEnabled = true, trustedProxies = [], host: httpHost } = {}) {
+async function startServer(name, { tls = false, idle = 600, maximum = 3600, enabled = true, password = originalPassword, autoLogin = false, consoleEnabled = true, trustedProxies = [], host: httpHost } = {}) {
     const dir = path.join(work, name); mkdirSync(dir);
     const env = { ...process.env, IVNC_HOME: path.join(dir, 'home'), XDG_RUNTIME_DIR: path.join(dir, 'run'),
         XDG_CONFIG_HOME: path.join(dir, 'config'), XDG_DATA_HOME: path.join(dir, 'data'), XDG_CACHE_HOME: path.join(dir, 'cache'), IVNC_MIAO_PORT: String(await freePort()) };
     for (const key of ['IVNC_HOME','XDG_RUNTIME_DIR','XDG_CONFIG_HOME','XDG_DATA_HOME','XDG_CACHE_HOME']) mkdirSync(env[key], { mode: 0o700 });
     const port = await freePort(), config = path.join(dir, 'ivnc.toml');
-    writeFileSync(config, `[http]\nport=${port}\nbasic_auth_enabled=${enabled}\nbasic_auth_user=${JSON.stringify(username)}\nbasic_auth_password=${JSON.stringify(originalPassword)}\nauth_session_idle_seconds=${idle}\nauth_session_max_seconds=${maximum}\ntrusted_proxy_cidrs=${JSON.stringify(trustedProxies)}\n[ui_features]\nconsole_enabled=${consoleEnabled}\n[audio]\nenabled=false\nsample_rate=48000\nchannels=2\nbitrate=128000\n`, { mode: 0o600 });
+    writeFileSync(config, `[http]\nport=${port}\nbasic_auth_enabled=${enabled}\nbasic_auth_password=${JSON.stringify(password)}\nauth_session_idle_seconds=${idle}\nauth_session_max_seconds=${maximum}\ntrusted_proxy_cidrs=${JSON.stringify(trustedProxies)}\n[ui_features]\nconsole_enabled=${consoleEnabled}\n[audio]\nenabled=false\nsample_rate=48000\nchannels=2\nbitrate=128000\n`, { mode: 0o600 });
+    if (autoLogin) writeFileSync(path.join(env.IVNC_HOME, 'access.json'), JSON.stringify({enabled:true, ip_allowlist:['127.0.0.1']}));
     const host = tls ? '127.0.0.1' : (httpHost || process.env.IVNC_TEST_HTTP_HOST || '127.0.0.1');
-    const server = { tls, port, dir, config, env, password: originalPassword, origin: `${tls ? 'https' : 'http'}://${host}:${port}` };
+    const server = { tls, port, dir, config, env, password, origin: `${tls ? 'https' : 'http'}://${host}:${port}` };
     servers.push(server);
     await launchServer(server); return server;
 }
@@ -79,9 +80,9 @@ async function stopServer(server) {
             .catch(() => server.child.kill('SIGKILL'));
     }
 }
-const basic = server => ({ Authorization: 'Basic ' + Buffer.from(`${username}:${server.password}`).toString('base64') });
+const basic = server => ({ Authorization: 'Basic ' + Buffer.from(`:${server.password}`).toString('base64') });
 async function loginApi(server) {
-    const result = await request(server, '/auth/login', { method: 'POST', headers: { Origin: server.origin }, body: { username, password: server.password } });
+    const result = await request(server, '/auth/login', { method: 'POST', headers: { Origin: server.origin }, body: { password: server.password } });
     assert.equal(result.status, 200);
     return { Cookie: result.headers['set-cookie'][0].split(';', 1)[0], Origin: server.origin, 'X-IVNC-CSRF': result.json.csrf };
 }
@@ -110,11 +111,68 @@ async function refusedSocket(server, credentials, status) {
 }
 async function formLogin(page, server, next = '/') {
     await page.goto(server.origin + '/auth/login?next=' + encodeURIComponent(next));
-    await page.locator('#username').fill(username); await page.locator('#password').fill(server.password);
+    await page.locator('#password').fill(server.password);
     await page.locator('#submit').click();
     await page.waitForURL(server.origin + next);
     await page.locator(next === '/console' ? '#nav-overview' : '#taskbar').waitFor();
 }
+async function checkLoginFields(page, selector, autocomplete, count) {
+    const form = page.locator(selector), user = form.locator('input[autocomplete=username]');
+    assert(await user.inputValue() && await user.isHidden());
+    assert.equal(await user.getAttribute('aria-hidden'), 'true');
+    assert.equal(await form.locator('input:visible').count(), count);
+    assert.equal(await form.locator(`input[type=password][name][autocomplete=${autocomplete}]:visible`).count(), count);
+    assert(await form.evaluate(el => document.documentElement.scrollWidth <= innerWidth && el.getBoundingClientRect().bottom <= innerHeight));
+}
+
+async function firstLogin(browser, name) {
+    const autoLogin = name === 'webkit';
+    const server = await startServer('default-' + name, { password: 'mypasswd', autoLogin, host: '127.0.0.1' });
+    const context = await browser.newContext({ locale: 'zh-CN', viewport: { width: 390, height: 844 }, isMobile: true });
+    const page = await context.newPage(), target = server.origin + '/console?from=first#apps';
+    await refusedSocket(server, basic(server), 403);
+    const logins = [];
+    page.on('request', r => { if (r.method() === 'POST' && r.url().endsWith('/auth/login')) logins.push(r.postDataJSON()); });
+    await page.goto(target);
+    if (!autoLogin) {
+        await page.locator('#password').fill(server.password);
+        await page.locator('#submit').click();
+    }
+    await page.locator('#change-form').waitFor();
+    assert.equal(await page.locator('#change-hint').textContent(), '默认密码是公开的，请先设置新密码。');
+    assert.deepEqual(logins, autoLogin ? [] : [{password: server.password}]);
+    await page.reload(); await page.locator('#change-form').waitFor();
+    await checkLoginFields(page, '#change-form', 'new-password', 2);
+    assert(await page.locator('#ip-login').isHidden());
+    const submit = async (value, confirm = value) => {
+        await page.locator('#new-password').fill(value);
+        await page.locator('#confirm-password').fill(confirm);
+        await page.locator('#save').click();
+    };
+    const error = hasText => page.locator('#error').filter({hasText}).waitFor();
+    await submit('abc'); await error('4');
+    await submit('abcd', 'dcba'); await error('不一致');
+    await submit('mypasswd'); await error('不能使用公开的默认密码');
+    await page.locator('#language').click();
+    assert.equal(await page.locator('#heading').textContent(), 'Set a new password');
+    const file = path.join(server.env.IVNC_HOME, 'password.json');
+    mkdirSync(file);
+    server.password = autoLogin ? '"'.repeat(4096) : 'new-session-secret';
+    await submit(server.password); await error(/basic_auth_password.*restart/);
+    await checkLoginFields(page, '#change-form', 'new-password', 2);
+    rmSync(file, {recursive:true});
+    await page.locator('#save').click();
+    await page.waitForURL(target); await page.locator('#nav-overview').waitFor();
+    assert.deepEqual(logins.at(-1), {password: server.password});
+    assert.equal((await (await page.request.get(server.origin + '/auth/session')).json()).password_change_required, false);
+    await context.close();
+    await stopServer(server); await launchServer(server);
+    const session = await request(server, '/auth/session', {headers:basic(server)});
+    assert(session.json.authenticated && !session.json.password_change_required);
+    await stopServer(server);
+    pass(`${name}: default password via ${autoLogin ? 'IP' : 'form'}, validation, failed save, automatic sign-in, original URL and restart`);
+}
+
 async function openSettings(page) {
     const gear = page.locator('#console-btn');
     await gear.waitFor({ state: 'attached' });
@@ -160,7 +218,7 @@ try {
         assert.equal(insecureBrowser.headers['x-ivnc-auth'], 'required');
         const nav = await request(server, '/console', { headers: { Accept: 'text/html' } }); assert.equal(nav.status, 303); assert(nav.headers.location.startsWith('/auth/login?next=')); assert(!nav.headers['www-authenticate']);
         const valid = await request(server, '/api/apps', { headers: basic(server) }); assert.equal(valid.status, 200); assert(!valid.headers['set-cookie']);
-        assert.equal((await request(server, '/auth/login', { method: 'POST', headers: { Origin: 'http://foreign.test' }, body: { username, password: server.password } })).status, 403);
+        assert.equal((await request(server, '/auth/login', { method: 'POST', headers: { Origin: 'http://foreign.test' }, body: { password: server.password } })).status, 403);
         assert.equal((await request(server, '/sw.js')).status, 200);
         assert.match((await request(server, '/sw.js')).body, /No fetch interception/);
         assert.equal((await request(server, '/manifest.json')).status, 200);
@@ -189,6 +247,7 @@ try {
     }
     for (const name of (process.env.BROWSERS || 'chromium,webkit').split(',')) {
         const browser = await engines[name].launch({ ...(name === 'chromium' ? { executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome', args: ['--no-sandbox', '--disable-dev-shm-usage'] } : {}) }); browsers.push(browser);
+        await firstLogin(browser, name);
         for (const server of [plain, secure]) {
             const tag = `${name} ${server.tls ? 'HTTPS' : 'HTTP'}`;
             const context = await browser.newContext({ ignoreHTTPSErrors: true, locale: 'zh-CN', viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
@@ -198,8 +257,12 @@ try {
             await page.goto(server.origin + '/'); await page.locator('#login-form').waitFor();
             assert(!await page.evaluate(() => document.documentElement.scrollWidth > innerWidth));
             await page.screenshot({ path: path.join(work, `${name}-${server.tls ? 'https' : 'http'}-login.png`) });
-            await page.locator('#username').fill(username); await page.locator('#password').fill('wrong'); await page.locator('#submit').click();
-            await page.locator('#error').filter({ hasText: '用户名或密码不正确' }).waitFor();
+            await checkLoginFields(page, '#login-form', 'current-password', 1);
+            await page.locator('#password').fill('wrong'); await page.locator('#submit').click();
+            await page.locator('#error').filter({ hasText: /^密码不正确。$/ }).waitFor();
+            await page.locator('#language').click();
+            assert.equal(await page.locator('#error').textContent(), 'Incorrect password.');
+            await page.locator('#language').click();
             await page.locator('#password').fill(server.password); await page.locator('#submit').click();
             await page.waitForURL(server.origin + '/'); await page.locator('#taskbar').waitFor();
             const cookie = (await context.cookies()).find(c => c.name.startsWith('ivnc_session_'));
@@ -265,13 +328,13 @@ try {
             await route.fulfill({ response, headers });
         });
         await page.goto(plain.origin + '/auth/login?next=%2Fconsole');
-        await page.locator('#username').fill(username); await page.locator('#password').fill(plain.password);
+        await page.locator('#password').fill(plain.password);
         await page.locator('#submit').click();
         await page.locator('#error').filter({ hasText: '请允许此站点使用 Cookie' }).waitFor();
         assert.equal(new URL(page.url()).pathname, '/auth/login');
         await page.unroute('**/auth/login');
         await page.goto(plain.origin + '/auth/login?next=%2F%2Fforeign.test');
-        await page.locator('#username').fill(username); await page.locator('#password').fill(plain.password);
+        await page.locator('#password').fill(plain.password);
         await page.locator('#submit').click();
         await page.waitForURL(plain.origin + '/'); await page.locator('#taskbar').waitFor();
         for (const next of ['/\\foreign.test', 'https://foreign.test', '/auth/login', '/login.html']) {
@@ -355,6 +418,9 @@ try {
     const anotherPage = await settingsContext.newPage(); await anotherPage.goto(restricted.origin + '/settings.html');
     await anotherPage.locator('#settings-password').waitFor();
     await settings.locator('#settings-password').click();
+    await settings.locator('#pwd-new').fill('mypasswd'); await settings.locator('#pwd-confirm').fill('mypasswd');
+    await settings.locator('#pwd-ok').click();
+    await settings.locator('#pwd-msg').filter({hasText:'不能使用公开的默认密码'}).waitFor();
     await settings.locator('#pwd-new').fill('new-settings-password'); await settings.locator('#pwd-confirm').fill('new-settings-password');
     await settings.locator('#pwd-ok').click();
     await settingsPage.waitForURL(/\/auth\/login/); await anotherPage.waitForURL(/\/auth\/login/);
@@ -365,7 +431,7 @@ try {
     await confirmShutdown(settingsPage, settingsPage.frameLocator('#settings-frame'), restricted);
     pass('console-disabled settings confirms shutdown and the isolated process exits cleanly');
     await settingsContext.close(); await settingsBrowser.close();
-    const open = await startServer('disabled', { enabled: false });
+    const open = await startServer('disabled', { enabled: false, password: 'mypasswd' });
     assert.equal((await request(open, '/api/apps')).status, 200);
     assert.equal((await request(open, '/api/change-password', {method:'POST',body:{new_password:'ignored-password'}})).status, 403);
     assert(!existsSync(path.join(open.env.IVNC_HOME, 'password.json')));

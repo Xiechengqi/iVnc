@@ -88,7 +88,7 @@ export function checkAuthentication({ redirect = true, allowAutoLogin = true, in
             state = next; csrf = next.csrf || null;
             listeners.forEach(listener => listener(next));
             const authenticated = !next.enabled || (next.authenticated && next.kind === 'session');
-            if (!authenticated && redirect) redirectToLogin();
+            if (redirect && (!authenticated || next.password_change_required)) redirectToLogin();
             return authenticated;
         } catch { return null; /* network failure is handled by the normal reconnect path */ }
         finally { clearTimeout(timeout); checking = null; }

@@ -95,9 +95,9 @@ async function manager(name, executable = binary, { audio = false, uplink = '', 
         mkdirSync(env[key], { recursive: true, mode: 0o700 });
     }
     const config = path.join(work, name, 'ivnc.toml');
-    const credentials = login ? `basic_auth_user="user"\nbasic_auth_password=${JSON.stringify(login)}\n` : '';
+    const loginConfig = login ? `basic_auth_password=${JSON.stringify(login)}\n` : '';
     const transfers = input ? `[input]\n${input}\n` : '';
-    writeFileSync(config, `[http]\nhost="127.0.0.1"\nport=${port}\nbasic_auth_enabled=${!!login}\n${credentials}${transfers}[audio]\nenabled=${audio}\nsample_rate=48000\nchannels=2\nbitrate=128000\n[uplink]\n${uplink}\n[shell_profile]\napps=false\nterminal=false\n`);
+    writeFileSync(config, `[http]\nhost="127.0.0.1"\nport=${port}\nbasic_auth_enabled=${!!login}\n${loginConfig}${transfers}[audio]\nenabled=${audio}\nsample_rate=48000\nchannels=2\nbitrate=128000\n[uplink]\n${uplink}\n[shell_profile]\napps=false\nterminal=false\n`);
     const log = openSync(path.join(work, name, 'ivnc.log'), 'a', 0o600);
     if (audio) {
         const pulse = spawn('pulseaudio', ['--daemonize=no', '--exit-idle-time=-1', '--disable-shm', '-n',
