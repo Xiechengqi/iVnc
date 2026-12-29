@@ -94,6 +94,97 @@ class ReportTests(unittest.TestCase):
         old_dir.mkdir(parents=True, exist_ok=True)
         (old_dir / "r0001-0.jpg").write_bytes(b"not a copied picture")
 
+    def model_report(self, root, new, old, unknown=0):
+        for version, counts in (("new", new), ("old", old)):
+            path = root / "trials" / version / "task<x>" / "001" / "result.json"
+            result = report.load_json(path)
+            result.update(response_models=counts, requests=sum(counts.values()) + unknown)
+            write_json(path, result)
+        lines = report.build(root)
+        return lines, (root / "report.html").read_text(), report.load_json(root / "scores.json")["analysis"]
+
+    def test_old_folders_show_unknown_for_each_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.make_run(root)
+            lines = report.build(root)
+            for text in ("\n".join(lines), (root / "report.html").read_text()):
+                self.assertIn("新版请求模型 test-model", text)
+                self.assertIn("旧版请求模型 test-model", text)
+                self.assertEqual(text.count("未知（unknown） 1 次"), 2)
+                self.assertNotIn("警告", text)
+
+    def test_same_dated_and_versioned_names_are_shown_without_warning(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.make_run(root)
+            new = {"test-model": 1, "test-model-2026-01-01": 2, "test-model-v2.1": 1}
+            lines, page, analysis = self.model_report(root, new, {"test-model": 3}, unknown=1)
+            for text in ("\n".join(lines), page):
+                for name, n in new.items():
+                    self.assertIn(f"{name} {n} 次", text)
+                self.assertIn("未知（unknown） 1 次", text)
+                self.assertNotIn("警告", text)
+            self.assertFalse(analysis["models"]["different_mixes"])
+            self.assertIsNotNone(analysis["comparison"])
+
+    def test_same_unexpected_name_warns_even_if_neither_version_changed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.make_run(root)
+            lines, page, analysis = self.model_report(root, {"test-model-mini": 2}, {"test-model-mini": 3})
+            self.assertIn("不能归于请求的模型 test-model", lines[0])
+            self.assertIn("test-model-mini", lines[0])
+            self.assertLess(page.index("警告"), page.index("<h1>"))
+            self.assertNotIn("比较无效", page)
+            self.assertIsNotNone(analysis["comparison"])
+
+    def test_first_change_uses_run_order_not_sorted_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.make_run(root)
+            run = report.load_json(root / "run.json")
+            run.update(repeat=2, tasks=[dict(run["tasks"][0], id=t) for t in ("z", "task<x>", "a")])
+            write_json(root / "run.json", run)
+            for version in ("new", "old"):
+                for i, task in enumerate(run["tasks"]):
+                    for repeat in (1, 2):
+                        changed = repeat == 2 and (i == 2 or (i == 1 and version == "old"))
+                        name = "glm<other>" if changed else "test-model"
+                        path = root / "trials" / version / task["id"] / f"{repeat:03}" / "result.json"
+                        write_json(path, dict(success=True, steps=1, seconds=1, requests=2, response_models={name: 2}))
+            lines = report.build(root)
+            page = (root / "report.html").read_text().split('<div class="totals">')[0]
+            self.assertIn("从旧版 task<x> 第 2 次试验起", lines[0])
+            self.assertIn(report.esc(lines[0]), page)
+            self.assertIn("glm&lt;other&gt; 4 次", page)
+            self.assertNotIn("glm<other>", page)
+            self.assertIn("比较无效", lines[0])
+
+    def test_different_model_proportions_invalidate_only_the_comparison(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.make_run(root)
+            new = {"test-model": 3, "other": 1}
+            old = {"test-model-2026-01-01": 1, "other": 3}
+            lines, page, analysis = self.model_report(root, new, old)
+            self.assertTrue(analysis["complete"])
+            self.assertIsNone(analysis["comparison"])
+            self.assertIn("比较无效", lines[0])
+            self.assertIn("比较无效", page)
+            self.assertNotIn("新版减旧版", page)
+            self.assertIn("新版部分总分", page)
+            for old in ({"test-model-v2": 6, "other": 2}, {"test-model": 13, "other": 7}):
+                lines, page, analysis = self.model_report(root, new, old)
+                self.assertIn("警告", lines[0])
+                self.assertNotIn("比较无效", page)
+            lines, page, analysis = self.model_report(root, new, {"test-model": 16, "other": 9})
+            self.assertIn("比较无效", page)
+            lines, page, analysis = self.model_report(root, new, {"test-model-v2": 6, "other": 2})
+            self.assertIn("警告", lines[0])
+            self.assertNotIn("比较无效", page)
+            self.assertIsNotNone(analysis["comparison"])
+
     def test_report_outputs_offline_escaped_html_and_scores(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

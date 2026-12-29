@@ -54,6 +54,60 @@ def version_settings(run, version):
     return settings.get(version, settings)
 
 
+def model_identity(requested, name):
+    """Fold only a date or numeric version appended to the requested name."""
+    if requested and name.startswith(requested) and re.fullmatch(
+            r"-(?:[0-9]{4}-[0-9]{2}-[0-9]{2}|v?[0-9]+(?:\.[0-9]+)*)", name[len(requested):]):
+        return requested
+    return name
+
+
+def model_usage(run, entries, order):
+    requested = run.get("model")
+    counts = {v: Counter() for v in order}
+    unknown = Counter()
+    mixes = {v: Counter() for v in order}
+    first = None
+    seen = set()
+    # The runner iterates repeats, then tasks in manifest order, with both versions in parallel.
+    positions = {task["id"]: i for i, task in enumerate(run["tasks"])}
+
+    def trial_order(entry):
+        result = entry["result"]
+        return (int(entry.get("repeat") or result["repeat"]), positions[entry.get("task") or result["task"]],
+                result.get("started") or 0)
+
+    for entry in sorted(entries, key=trial_order):
+        result = entry["result"]
+        version = entry.get("version") or result["version"]
+        previous = result.get("previous_attempt") or {}
+        models = Counter(previous.get("response_models"))
+        models.update(result.get("response_models") or {})
+        counts[version].update(models)
+        requests = result.get("requests")
+        if requests is None:
+            requests = len(entry.get("records") or [])
+        unknown[version] += max(0, requests + previous.get("requests", 0) - sum(models.values()))
+        for name, count in models.items():
+            identity = model_identity(requested, name)
+            mixes[version][identity] += count
+            seen.add(identity)
+            if first is None and (len(seen) > 1 or (requested and identity != requested)):
+                first = {"version": version, "task": entry.get("task") or result["task"],
+                         "repeat": int(entry.get("repeat") or result["repeat"]), "model": name}
+
+    # The versions run in parallel but need different numbers of requests, so a change
+    # in the middle of a run never leaves exactly equal shares. Allow ten points.
+    shares = [Counter({name: Fraction(n, sum(mix.values())) for name, n in mix.items()}) for mix in mixes.values()]
+    different = len(shares) == 2 and all(shares) and any(
+        abs(shares[0][name] - shares[1][name]) > Fraction(1, 10) for name in seen)
+    return {
+        "requested": requested, "first_mismatch": first,
+        "different_mixes": different,
+        "versions": {v: {"counts": dict(counts[v]), "unknown": unknown[v]} for v in order},
+    }
+
+
 def group_entries(run, entries):
     tasks = {task["id"]: task for task in run["tasks"]}
     grouped = defaultdict(lambda: defaultdict(lambda: defaultdict(dict)))
@@ -383,10 +437,12 @@ def analyze_run(run, entries):
     data = [_observations(run, grouped[v]) for v in order]
     versions = {v: summarize_version(run, v, grouped[v], observations, complete)
                 for v, observations in zip(order, data)}
+    models = model_usage(run, entries, order)
     analysis = {
         "complete": complete, "halt": halt,
-        "versions": versions, "version_order": order,
-        "comparison": compare_versions(run, *data) if complete and len(order) == 2 else None,
+        "versions": versions, "version_order": order, "models": models,
+        "comparison": (compare_versions(run, *data)
+                       if complete and len(order) == 2 and not models["different_mixes"] else None),
     }
     if run.get("check_regressions"):
         analysis["check_regressions"] = run["check_regressions"]

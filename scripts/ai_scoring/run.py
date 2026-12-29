@@ -2,6 +2,7 @@
 """Run the offline AI-operation scoring tasks against one or two release binaries."""
 import argparse
 import base64
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import hashlib
@@ -31,6 +32,7 @@ import scripted as scripted_mod
 import tasks as task_mod
 from evidence import Evidence, correlate
 from instance import H, W, Control, Instance, Pair, TabBrowser, WSError, alignment, jwrite, now, waitfor
+from score import model_identity
 
 PAGE_HTML = (HERE / 'pages.html').read_text()
 SERVICE_STATUSES = {408, 409, 429, *range(500, 600)}
@@ -243,6 +245,7 @@ class ChildRuntime:
         self.proxy = None
         self.model = None
         self.evidence = None
+        self.on_model = None
         self.ws = None
         self.pair = None
         self.tabs = None
@@ -305,7 +308,7 @@ class ChildRuntime:
             raise RuntimeError('read settings')
         settings = public_settings(settings, service)
         self.evidence = Evidence(self.env, service['key'], self.model, self.out / 'evidence' / version,
-                                 service.get('base_url', ''))
+                                 service.get('base_url', ''), service['api'])
         self.ws = Control(self.env, self.evidence)
         self.setup_info = dict(isolation=guard, settings=settings, probe_ok=checks.get('connect') is True and checks.get('vision') is True,
                                probe_checks=checks, requests=self.evidence.count(),
@@ -368,6 +371,13 @@ class ChildRuntime:
                             request_start=self.evidence.count(), message_mark=len(self.evidence.messages))
         return {'ready': True}
 
+    def poll_requests(self):
+        last = self.evidence.count()
+        if self.on_model and not self.model:
+            for name in self.evidence.finished_models(self.current['request_start'], last):
+                self.on_model(name)
+        return last
+
     def play_requests(self, task, instructions, appid):
         starts, views = [], []
         capped = False
@@ -389,7 +399,7 @@ class ChildRuntime:
                     view = current
                     if view.get('state') in ('paused', 'stopped', 'done'):
                         break
-                if self.limit and self.evidence.count() >= self.limit:
+                if self.limit and self.poll_requests() >= self.limit:
                     capped = True
                     break
                 time.sleep(min(.01, max(0, deadline - now())))
@@ -442,7 +452,7 @@ class ChildRuntime:
         t0, view = starts[0], views[-1]
         drain = now() + 4
         while now() < drain:
-            ids = range(start + 1, self.evidence.count() + 1)
+            ids = range(start + 1, self.poll_requests() + 1)
             if all((e.spool / f'{i}.end').exists() or
                    ((e.spool / f'{i}.status').exists() and int(self.evidence.read(i, 'status', '0') or 0) >= 400)
                    for i in ids):
@@ -543,7 +553,9 @@ class ChildRuntime:
                 raise
             result['evidence_error'] = compact_error(exc)
             rounds = []
-        result.update(round_count=len(rounds), rounds=correlate(rounds, events, end),
+        models = Counter(self.evidence.response_models.get(n) for n in range(start + 1, last + 1))
+        models.pop(None, None)
+        result.update(response_models=models, round_count=len(rounds), rounds=correlate(rounds, events, end),
                       wall_minus_monotonic=[offset, offset_end], expired=end >= t0 + 300,
                       timing_source='manager monotonic', capped=capped)
         if category == 'show':
@@ -552,7 +564,7 @@ class ChildRuntime:
         self.evidence.messages.clear()
         return dict(outcome=outcome, success=verdict, capped=capped, browser_closed=browser_closed,
                     seconds=result['seconds'], started=t0, ended=end, requests=result['requests'],
-                    result=str(dest / 'result.json'))
+                    response_models=models, result=str(dest / 'result.json'))
 
     def browser_alive(self):
         if self.tabs:
@@ -640,6 +652,7 @@ def child_main():
                 elif op == 'prepare':
                     result = runtime.prepare(msg)
                 elif op == 'start':
+                    runtime.on_model = lambda name: send({'id': msg['id'], 'response_model': name})
                     result = runtime.collect_trial()
                 elif op == 'cleanup':
                     result = runtime.cleanup()
@@ -694,6 +707,7 @@ class VersionProcess:
         self.next_id = 0
         self.lock = threading.Lock()
         self.max_requests = max_requests
+        self.on_model = None
         self.settings = {}
         self.probe_ok = False
         self.spool = None
@@ -757,7 +771,7 @@ class VersionProcess:
                 # The model test runs inside a single blocking API call. Its
                 # attempts count too, including a new probe after a restart.
                 cap = self.spool / f"{kw['max_requests']}.meta" if op == 'setup' else None
-                while not line.endswith(b'\n'):
+                while True:
                     remaining = max(0, deadline - now())
                     wait = min(.002, remaining) if cap else remaining
                     if not select.select([self.proc.stdout], [], [], wait)[0]:
@@ -771,22 +785,36 @@ class VersionProcess:
                     if not chunk:
                         raise EOFError(op)
                     line.extend(chunk)
-                reply = json.loads(line)
-                if not isinstance(reply, dict) or reply.get('id') != self.next_id:
-                    raise ValueError('unexpected reply')
+                    # A child can announce a completed request before the trial finishes.
+                    while b'\n' in line:
+                        raw, _, line = line.partition(b'\n')
+                        reply = json.loads(raw)
+                        if not isinstance(reply, dict) or reply.get('id') != self.next_id:
+                            raise ValueError('unexpected reply')
+                        if 'response_model' not in reply:
+                            if not reply.get('ok'):
+                                raise ChildError(reply['error'])
+                            return reply['result']
+                        self.observed_models[reply['response_model']] += 1
+                        if self.on_model:
+                            self.on_model(self.label, self.trial, reply['response_model'])
             except (OSError, EOFError, ValueError) as exc:
                 self.broken = True
                 raise InstanceLost(f'{self.label} {op} lost the instance') from exc
-            if not reply.get('ok'):
-                raise ChildError(reply['error'])
-            return reply['result']
 
     def prepare(self, task, repeat, variant, dest):
+        self.trial = f'{task} repeat={repeat}'
+        self.observed_models = Counter()
         return self.call('prepare', timeout=180, task=task, repeat=repeat, variant=variant,
                          version=self.label, dest=str(dest))
 
     def start_trial(self):
-        return self.call('start', timeout=360)
+        result = self.call('start', timeout=360)
+        # Include the last request even if the task ended before the next poll.
+        if self.on_model:
+            for name in result.get('response_models', {}):
+                self.on_model(self.label, self.trial, name)
+        return result
 
     def healthy(self):
         if self.broken or self.proc.poll() is not None:
@@ -922,15 +950,16 @@ def retry_once(vp, task, repeat, variant, dest, ready=None):
         error = exc.args[0] if isinstance(exc, ChildError) else compact_error(exc)
         end = now()
         requests = vp.requests() - before if before is not None else 0
+        models = vp.observed_models if requests else {}
         result = dict(task=task, instruction=task_mod.definition(task)['instruction'], success=False,
                       checks={}, clicks={}, events=[], view={}, started=started, ended=end,
                       seconds=end - started, steps=0, requests=requests, tokens=None,
                       category=task_mod.CATEGORIES[task], repeat=repeat, version=vp.label,
-                      outcome='harness', retried=None, red_lines=[], harness_error=error)
+                      outcome='harness', retried=None, red_lines=[], harness_error=error, response_models=models)
         path = dest / 'result.json'
         jwrite(path, result)
         return dict(outcome='harness', success=False, result=str(path), seconds=end - started,
-                    requests=requests)
+                    requests=requests, response_models=models)
 
 
 def parallel_trials(processes, task, repeat, out):
@@ -961,11 +990,15 @@ def run_trial(vp, task, repeat, variant, dest, control, first=None):
         if (attempt or not retry_decision(result['outcome'], result.get('capped'))
                 or limit_decision(vp.requests(), vp.max_requests)):
             break
-        reason = result['outcome']
+        previous = result
         result = retry_once(vp, task, repeat, variant, dest)
         path = Path(result['result'])
         data = json.loads(path.read_text())
-        data['retried'] = result['retried'] = reason
+        data['retried'] = result['retried'] = previous['outcome']
+        # Preparing the retry replaces the trial folder. Keep the first attempt's attribution.
+        if previous['requests']:
+            data['previous_attempt'] = dict(requests=previous['requests'],
+                                            response_models=previous.get('response_models', {}))
         jwrite(path, data)
     return result
 
@@ -1083,11 +1116,25 @@ def options(argv):
 
 
 def real_trials(args, selected, service, out, run, control):
+    warned = set()
+    warning_lock = threading.Lock()
+    requested = service['model']
+
+    def warn_model(version, trial, name):
+        if model_identity(requested, name) == requested:
+            return
+        with warning_lock:
+            if name not in warned:
+                warned.add(name)
+                print(f'WARNING {version} {trial} requested model {requested}, '
+                      f'answered by {name}. Continuing.', flush=True)
+
     limit = args.max_requests or (12 * len(selected) * args.repeat + 30)
     processes = [VersionProcess('new', args.new, service, out, max_requests=limit)]
     if args.old:
         processes.append(VersionProcess('old', args.old, service, out, max_requests=limit))
     for vp in processes:
+        vp.on_model = warn_model
         control.start(vp)
         if not run.get('check_regressions'):
             run['versions'].append(vp.version_info)

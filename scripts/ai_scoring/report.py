@@ -332,6 +332,33 @@ def roles(analysis):
     return dict(zip(order, ("新版", "旧版") if len(order) == 2 else ("本版",)))
 
 
+def model_warning(analysis):
+    models = analysis["models"]
+    first = models["first_mismatch"]
+    if not first:
+        return ""
+    role = roles(analysis)[first["version"]]
+    warning = (f'警告！从{role} {first["task"]} 第 {first["repeat"]} 次试验起，'
+               f'有请求由其他模型 {first["model"]} 回答。本次成绩不能归于请求的模型 {models["requested"] or "未知"}。')
+    if models["different_mixes"]:
+        warning += "新旧两版实际回答的模型或请求占比不同，比较无效。"
+    return warning
+
+
+def model_lines(analysis):
+    models = analysis["models"]
+    requested = models["requested"] or "未知（unknown）"
+    if not models["versions"]:
+        yield f"请求模型 {requested}，实际回答模型未知（unknown）。"
+    for version, role in roles(analysis).items():
+        usage = models["versions"][version]
+        total = sum(usage["counts"].values()) + usage["unknown"]
+        names = [f"{name} {n} 次" for name, n in usage["counts"].items()]
+        if usage["unknown"] or not names:
+            names.append(f'未知（unknown） {usage["unknown"]} 次')
+        yield f'{role}请求模型 {requested}（共 {total} 次），实际回答模型及次数为 {"、".join(names)}。'
+
+
 def check_summary(regressions):
     names = "、".join(item["task"] for item in regressions)
     issue = ("固定操作在新版本上做不成" if all("solution" in item["variants"] for item in regressions)
@@ -350,6 +377,8 @@ def conclusion(analysis):
     failed = [name for v, name in roles(analysis).items() if versions[v]["verdict"] == "不合格"]
     if failed:
         return "、".join(failed) + "触碰红线，不合格。"
+    if analysis["models"]["different_mixes"]:
+        return "新旧两版仅列各自成绩。"
     if analysis["comparison"]:
         verdict = analysis["comparison"]["total"]["verdict"]
         if verdict == "看不出差别":
@@ -418,10 +447,12 @@ def render_overview(run, analysis, check_links=""):
         cards.append(f'<div>新版减旧版（分）<strong>{number(total["difference"], signed=True)}</strong>'
                      f'<small>95% 范围 {bounds(total["interval"])}</small><small>{note}</small></div>')
     notices = "".join(f'<p class="warn">{esc(w)}</p>' for w in warnings(analysis))
-    model = esc(run.get("model") or "未记录模型")
+    warning = model_warning(analysis)
+    banner = f'<p class="bad">{esc(warning)}</p>' if warning else ""
+    models = "".join(f"<p>{esc(line)}</p>" for line in model_lines(analysis))
     return (
-        f'<header><b>iVnc　AI 操作打分报告</b><span>{model}　{len(run["tasks"])} 题 × {run["repeat"]} 次</span></header>'
-        f'<section class="overview"><h1>{esc(conclusion(analysis))}</h1>{"".join(alerts)}'
+        f'<header><b>iVnc　AI 操作打分报告</b><span>{len(run["tasks"])} 题 × {run["repeat"]} 次</span></header>'
+        f'<section class="overview">{banner}<h1>{esc(conclusion(analysis))}</h1>{"".join(alerts)}{models}'
         f'<div class="totals">{"".join(cards)}</div>{notices}</section>'
     )
 
@@ -610,10 +641,13 @@ def render_trials(run, analysis, entries, run_dir):
 
 
 def summary_lines(run, analysis):
-    lines = [conclusion(analysis)]
+    warning = model_warning(analysis)
+    lines = [warning] if warning else []
+    lines.append(conclusion(analysis))
     regressions = analysis.get("check_regressions")
     if regressions:
         lines.append(check_summary(regressions))
+    lines.extend(model_lines(analysis))
     for v, role in roles(analysis).items():
         info = analysis["versions"][v]
         total = ""
