@@ -1,6 +1,8 @@
 import './auth-client.js';
 import { getLang, onLangChange } from './lib/i18n.js?v=1';
 import { createAgentClient } from './agent-client.js';
+import { createAgentNotice } from './agent-notice.js';
+import { setPageStatus } from './page-mark.js';
 import { createAgentChat } from './agent-chat.js';
 import { createConversationList } from './agent-list.js';
 import { tr } from './agent-text.js';
@@ -27,6 +29,8 @@ const chat = createAgentChat(byId('chat'), {
     },
 });
 const conversations = createConversationList({ list, title, client, chat, choose, notice });
+const reminders = createAgentNotice({ client, notice, open: navigate });
+desktop.before(reminders.button);
 let selected = null, noticeTimer;
 
 function notice(message) {
@@ -69,7 +73,7 @@ function choose(id) {
 
 function translate() {
     document.documentElement.lang = getLang() === 'zh' ? 'zh-CN' : 'en';
-    document.title = t().title + ' · iVnc';
+    setPageStatus(t().title + ' · iVnc');
     nav.setAttribute('aria-label', tr('list'));
     open.setAttribute('aria-label', tr('list'));
     close.textContent = tr('close');
@@ -100,12 +104,15 @@ window.visualViewport?.addEventListener('scroll', fitViewport);
 window.addEventListener('resize', fitViewport);
 window.addEventListener('pagehide', event => {
     if (!event.persisted) {
+        clearTimeout(noticeTimer);
+        untranslate();
+        reminders.destroy();
         conversations.destroy();
         chat.destroy();
         client.destroy();
     }
 });
-onLangChange(translate);
+const untranslate = onLangChange(translate);
 fitViewport();
 translate();
 route();
