@@ -1452,6 +1452,7 @@ const BACK_AND_FORTH_NOTES_NOTICE: &str = "You are going back and forth between 
 const REVISIT_NOTICE: &str = r#"You were on this page before and left it without a note, so what it showed is lost. Compare this picture with the notes: if it shows a value the task needs that is missing there, your reply must start with note "that value". Do not close or leave this page before that. If the notes already hold everything this page needs, do not write a note: enter the noted value here now."#;
 const SWITCHING_NOTICE: &str = "You switched again without doing anything else. If this picture shows a value the task needs, write it down with note in this reply, before any switch.";
 const SWITCHING_NOTES_NOTICE: &str = "You switched again without doing anything else. The notes above already hold what you wrote down. Do the next step of the task in this application now, using the notes. Do not go back for something that is already noted.";
+const FIRST_NOTE_RETURN_REFUSAL: &str = "not switched: you have done nothing here yet, and the notes hold what you wrote down there. Do the next step here, using the notes. Only if a value you need is missing from the notes, repeat the switch.";
 const NOTE_RETURN_REFUSAL: &str = "not switched: nothing was done since the last visit; the notes already hold the value; do the next step here.";
 const DRAWING_NOTICE: &str =
     "You keep drawing. Only the user sees the marks. Finish with done and explain in words.";
@@ -1497,8 +1498,30 @@ impl Repetition {
 
 #[derive(Clone, Debug)]
 enum NoteApp {
-    Single { id: String, returned: bool },
+    Single { id: String, state: NoteReturn },
     Multiple,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoteReturn {
+    Noted,
+    RefuseOnce,
+    Retry,
+    Allowed,
+    Returned,
+}
+
+impl NoteReturn {
+    fn refuse(&mut self) -> Option<&'static str> {
+        match self {
+            Self::RefuseOnce => {
+                *self = Self::Retry;
+                Some(FIRST_NOTE_RETURN_REFUSAL)
+            }
+            Self::Returned => Some(NOTE_RETURN_REFUSAL),
+            Self::Noted | Self::Retry | Self::Allowed => None,
+        }
+    }
 }
 
 struct Page {
@@ -2642,15 +2665,16 @@ impl TaskMachine {
                 same_running_app,
             } => {
                 if let Some(Command::Switch { name } | Command::Start { name }) =
-                    self.pending_app(epoch, now)
+                    self.pending_app(epoch, now).cloned()
                 {
-                    if same_running_app {
-                        self.app_result(Err(NOTE_RETURN_REFUSAL.into()), None, now, effects);
+                    let refusal = match &mut self.note_app {
+                        Some(NoteApp::Single { state, .. }) if same_running_app => state.refuse(),
+                        _ => None,
+                    };
+                    if let Some(reason) = refusal {
+                        self.app_result(Err(reason.into()), None, now, effects);
                     } else {
-                        effects.push(Effect::Retarget {
-                            epoch,
-                            name: name.clone(),
-                        });
+                        effects.push(Effect::Retarget { epoch, name });
                     }
                 }
             }
@@ -4448,15 +4472,14 @@ impl TaskMachine {
                         // Resolve the name first. It might be another app's ID,
                         // or the noted app may need to be started again.
                         match &self.note_app {
-                            Some(NoteApp::Single { id, returned: true })
-                                if self.target.app_id() != id =>
-                            {
-                                Effect::CheckNoteReturn {
-                                    epoch,
-                                    name: name.clone(),
-                                    id: id.clone(),
-                                }
-                            }
+                            Some(NoteApp::Single {
+                                id,
+                                state: NoteReturn::RefuseOnce | NoteReturn::Returned,
+                            }) if self.target.app_id() != id => Effect::CheckNoteReturn {
+                                epoch,
+                                name: name.clone(),
+                                id: id.clone(),
+                            },
                             _ => Effect::Retarget {
                                 epoch,
                                 name: name.clone(),
@@ -4650,10 +4673,10 @@ impl TaskMachine {
             None => {
                 self.note_app = Some(NoteApp::Single {
                     id: current.clone(),
-                    returned: false,
+                    state: NoteReturn::Noted,
                 });
             }
-            Some(NoteApp::Single { id, returned }) if id == current => *returned = false,
+            Some(NoteApp::Single { id, state }) if id == current => *state = NoteReturn::Noted,
             // A value from either app may need to be entered in the other.
             Some(_) => self.note_app = Some(NoteApp::Multiple),
         }
@@ -4662,7 +4685,7 @@ impl TaskMachine {
     fn note_input_sent(&mut self) {
         match &mut self.note_app {
             // The value may still belong elsewhere, so allow one more look.
-            Some(NoteApp::Single { returned, .. }) => *returned = false,
+            Some(NoteApp::Single { state, .. }) => *state = NoteReturn::Allowed,
             _ => self.note_app = None,
         }
     }
@@ -4699,12 +4722,21 @@ impl TaskMachine {
         }
     }
 
-    fn note_returned_to(&mut self, target: &Target) {
-        if let Some(NoteApp::Single { id, returned }) = &mut self.note_app {
+    // Return true if the refusal already counted this switch in the current streak.
+    fn note_switch(&mut self, target: &Target) -> bool {
+        if let Some(NoteApp::Single { id, state }) = &mut self.note_app {
             if self.target.app_id() != id && target.app_id() == id {
-                *returned = true;
+                let counted = *state == NoteReturn::Retry && self.switches > 0;
+                *state = NoteReturn::Returned;
+                return counted;
+            }
+            if self.target.app_id() == id && target.app_id() != id && *state == NoteReturn::Noted {
+                *state = NoteReturn::RefuseOnce;
+            } else if *state == NoteReturn::Retry {
+                *state = NoteReturn::Allowed;
             }
         }
+        false
     }
 
     fn count_app_switch(&mut self, command: &Command, stayed: bool, alone: bool) {
@@ -4760,17 +4792,16 @@ impl TaskMachine {
         app.result_at = now;
         let switched = replacement.is_some() || round.close_after_switch.is_some();
         let switch_alone = round.non_note_commands == 1
-            || matches!(&outcome, CommandOutcome::Rejected(reason) if reason == NOTE_RETURN_REFUSAL);
+            || matches!(&outcome, CommandOutcome::Rejected(reason)
+                if matches!(reason.as_str(), FIRST_NOTE_RETURN_REFUSAL | NOTE_RETURN_REFUSAL));
         round.records.push(app);
         if switched && self.done_check.has_kept_answer() {
             self.done_check.progress.count(round);
         }
-        self.count_app_switch(&command, stayed, switch_alone);
-        if matches!(command, Command::Switch { .. } | Command::Start { .. }) {
-            if let Some(replacement) = &replacement {
-                self.note_returned_to(&replacement.target);
-            }
-        }
+        let counted = replacement
+            .as_ref()
+            .is_some_and(|to| self.note_switch(&to.target));
+        self.count_app_switch(&command, stayed, switch_alone && !counted);
         self.timing.first_command_result.get_or_insert(now);
         if switched {
             if replacement.is_some() {
@@ -7105,17 +7136,29 @@ mod tests {
         h
     }
 
-    fn after_first_free_return() -> Harness {
+    fn refuse_first_return(h: &mut Harness, turn: u64) {
+        let effects = h.text(turn, "switch Postroom\n");
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Retarget { .. })));
+        assert_eq!(
+            h.machine.steps.last().unwrap().result,
+            StepResult::Rejected(FIRST_NOTE_RETURN_REFUSAL.into())
+        );
+        let text = request_text(&h.start_round(turn + 1, turn + 1));
+        assert!(text.contains(FIRST_NOTE_RETURN_REFUSAL));
+    }
+
+    fn after_first_return() -> Harness {
         let mut h = in_claims_after_order_note();
-        connect_switch(&mut h, 2, "switch Postroom\n", "Postroom");
-        h.start_round(3, 3);
+        refuse_first_return(&mut h, 2);
+        connect_switch(&mut h, 3, "switch Postroom\n", "Postroom");
+        h.start_round(4, 4);
         h
     }
 
     fn back_in_claims_after_return() -> Harness {
-        let mut h = after_first_free_return();
-        connect_switch(&mut h, 3, "switch Claims\n", "Claims");
-        h.start_round(4, 4);
+        let mut h = after_first_return();
+        connect_switch(&mut h, 4, "switch Claims\n", "Claims");
+        h.start_round(5, 5);
         h
     }
 
@@ -7893,33 +7936,62 @@ mod tests {
     }
 
     #[test]
+    fn first_return_without_input_keeps_the_model_in_claims_to_fill_the_form() {
+        let mut h = in_claims_after_order_note();
+        refuse_first_return(&mut h, 2);
+        assert_eq!(h.machine.target, target("Claims"));
+        assert_eq!(h.machine.steps.len(), 2);
+        assert_eq!(h.machine.switches, 2);
+        assert_eq!(h.machine.repetition.ineffective, 0);
+        assert_eq!(h.machine.repetition.alternating, 0);
+        assert!(matches!(h.machine.idle_rounds, Some((IdleRound::Apps, 1))));
+        assert_eq!(act_commands(&h.text(3, "type \"FS-294806\"\n")), [1]);
+    }
+
+    #[test]
     fn second_return_to_a_noted_app_is_refused_and_typing_continues() {
         let mut h = back_in_claims_after_return();
-        let effects = h.text(4, "switch Postroom\n");
+        let effects = h.text(5, "switch Postroom\n");
         assert!(effects
             .iter()
             .all(|effect| !matches!(effect, Effect::Retarget { .. })));
         assert!(effects
             .iter()
-            .any(|effect| matches!(effect, Effect::Fetch { round: 5, .. })));
+            .any(|effect| matches!(effect, Effect::Fetch { round: 6, .. })));
         assert_eq!(h.machine.target, target("Claims"));
 
-        let text = request_text(&h.start_round(5, 5));
+        let text = request_text(&h.start_round(6, 6));
         assert!(text.contains(NOTE_RETURN_REFUSAL));
-        let effects = h.text(5, "type \"FS-294806\"\n");
+        let effects = h.text(6, "type \"FS-294806\"\n");
         assert_eq!(act_commands(&effects).len(), 1);
     }
 
     #[test]
     fn repeating_the_same_note_does_not_allow_another_return() {
         let mut h = back_in_claims_after_return();
-        let effects = h.text(4, "note \"confirmed: FS-294806\"\nstart Postroom\n");
+        let effects = h.text(5, "note \"confirmed: FS-294806\"\nstart Postroom\n");
         assert!(effects
             .iter()
             .all(|effect| !matches!(effect, Effect::Retarget { .. })));
         assert_eq!(h.machine.target, target("Claims"));
-        let text = request_text(&h.start_round(5, 5));
+        let text = request_text(&h.start_round(6, 6));
         assert!(text.contains(NOTE_RETURN_REFUSAL));
+    }
+
+    #[test]
+    fn visiting_a_third_app_preserves_the_first_refusal_and_repeating_a_note_does_not_renew_it() {
+        let mut h = in_claims_after_order_note();
+        connect_switch(&mut h, 2, "start Editor\n", "Editor");
+        h.start_round(3, 3);
+        h.text(3, "start postroom\n");
+        assert!(request_text(&h.start_round(4, 4)).contains(FIRST_NOTE_RETURN_REFUSAL));
+        assert_eq!(h.machine.target, target("Editor"));
+        connect_switch(
+            &mut h,
+            4,
+            "note \"confirmed: FS-294806\"\nswitch Postroom\n",
+            "Postroom",
+        );
     }
 
     #[test]
@@ -7929,43 +8001,77 @@ mod tests {
             id: "postroom".into(),
             generation: "new".into(),
         });
-        connect_switch(&mut h, 4, "switch Postroom\n", "Postroom");
+        connect_switch(&mut h, 5, "switch Postroom\n", "Postroom");
     }
 
-    #[test]
-    fn a_possible_note_return_needs_the_app_id_and_running_state_before_refusal() {
-        let mut h = back_in_claims_after_return();
-        // A command can be an exact ID of another application, and the app
-        // called Postroom could have exited while Claims was in the foreground.
-        h.machine.handle(
+    fn pending_note_return(h: &mut Harness, turn: u64) -> u64 {
+        let epoch = h.machine.run_epoch;
+        let effects = h.machine.handle(
             Input::Engine {
-                epoch: h.machine.run_epoch,
-                turn: 4,
+                epoch,
+                turn,
                 event: EngineEvent::Text("start Postroom\n".into()),
                 timing: TurnTiming::default(),
             },
             h.now,
         );
+        assert!(
+            matches!(&effects[0], Effect::CheckNoteReturn { id, name, .. }
+            if id == "postroom" && name == "Postroom")
+        );
         assert!(h.machine.waiting_for_app());
-        assert_eq!(h.machine.steps.len(), 3);
-        let effects = h.input(Input::NoteReturnChecked {
-            epoch: h.machine.run_epoch,
-            same_running_app: false,
-        });
-        assert!(effects
-            .iter()
-            .any(|e| matches!(e, Effect::Retarget { name, .. } if name == "Postroom")));
+        assert_eq!(h.machine.steps.len(), turn as usize - 1);
+        epoch
     }
 
     #[test]
-    fn repeating_a_note_on_every_switch_still_pauses_on_the_eighth_attempt() {
+    fn a_possible_note_return_needs_the_app_id_and_running_state_before_refusal() {
+        // A command can be an exact ID of another application, and the app
+        // called Postroom could have exited while Claims was in the foreground.
+        for (mut h, turn) in [
+            (in_claims_after_order_note(), 2),
+            (back_in_claims_after_return(), 5),
+        ] {
+            let epoch = pending_note_return(&mut h, turn);
+            let effects = h.input(Input::NoteReturnChecked {
+                epoch,
+                same_running_app: false,
+            });
+            assert!(effects
+                .iter()
+                .any(|e| matches!(e, Effect::Retarget { name, .. } if name == "Postroom")));
+        }
+    }
+
+    #[test]
+    fn repeating_the_refused_switch_does_not_bring_the_pause_forward() {
+        let mut h = in_claims_after_order_note();
+        for turn in 2..=6 {
+            let next = if turn % 2 == 0 { "Editor" } else { "Claims" };
+            connect_switch(&mut h, turn, &format!("switch {next}\n"), next);
+            h.start_round(turn + 1, turn + 1);
+        }
+        refuse_first_return(&mut h, 7);
+        connect_switch(&mut h, 8, "switch Postroom\n", "Postroom");
+        assert_eq!(h.machine.state, TaskState::Running);
+        assert_eq!(h.machine.steps.len(), 8);
+        assert_eq!(h.machine.switches, 7);
+        h.start_round(9, 9);
+        connect_switch(&mut h, 9, "switch Claims\n", "Claims");
+        assert_eq!(h.machine.reason, Some(PauseReason::Stuck));
+    }
+
+    #[test]
+    fn repeating_a_note_on_every_switch_still_pauses_on_the_eighth_switch() {
         let mut h = back_in_claims_after_return();
-        for turn in 4..=8 {
+        assert_eq!(h.machine.switches, 3);
+        for turn in 5..=9 {
             h.text(turn, "note \"confirmed FS-294806\"\nswitch Postroom\n");
-            if turn < 8 {
+            if turn < 9 {
                 assert!(has_start_turn(&h.start_round(turn + 1, turn + 1), turn + 1));
             }
         }
+        assert_eq!(h.machine.switches, 8);
         assert_eq!(h.machine.reason, Some(PauseReason::Stuck));
         assert_eq!(
             h.machine.detail.as_deref(),
@@ -7974,14 +8080,15 @@ mod tests {
     }
 
     #[test]
-    fn a_note_with_a_new_value_allows_the_return() {
-        let mut h = after_first_free_return();
-        h.text(3, "note \"second value AB-1234\"\n");
-        h.text_done(3, false);
-        h.start_round(4, 4);
-        connect_switch(&mut h, 4, "switch Claims\n", "Claims");
+    fn a_note_with_a_new_value_refuses_once_then_allows_the_return() {
+        let mut h = after_first_return();
+        h.text(4, "note \"second value AB-1234\"\n");
+        h.text_done(4, false);
         h.start_round(5, 5);
-        connect_switch(&mut h, 5, "switch Postroom\n", "Postroom");
+        connect_switch(&mut h, 5, "start Claims\n", "Claims");
+        h.start_round(6, 6);
+        refuse_first_return(&mut h, 6);
+        connect_switch(&mut h, 7, "switch Postroom\n", "Postroom");
         assert_eq!(h.machine.target, target("Postroom"));
     }
 
@@ -8024,13 +8131,70 @@ mod tests {
                 "Claims",
             );
             h.start_round(5, 5);
-            connect_switch(&mut h, 5, "switch Postroom\n", "Postroom");
-            h.start_round(6, 6);
-            connect_switch(&mut h, 6, "switch Claims\n", "Claims");
+            refuse_first_return(&mut h, 5);
+            connect_switch(&mut h, 6, "switch Postroom\n", "Postroom");
             h.start_round(7, 7);
-            h.text(7, "switch Postroom\n");
-            assert!(request_text(&h.start_round(8, 8)).contains(NOTE_RETURN_REFUSAL));
+            connect_switch(&mut h, 7, "switch Claims\n", "Claims");
+            h.start_round(8, 8);
+            h.text(8, "switch Postroom\n");
+            assert!(request_text(&h.start_round(9, 9)).contains(NOTE_RETURN_REFUSAL));
         }
+    }
+
+    #[test]
+    fn user_intervention_cancels_a_pending_return_check_and_only_new_notes_can_refuse_again() {
+        for input in [
+            Input::Pause,
+            Input::Port(AgentPortEvent::Preempted {
+                lease: LEASE,
+                command: None,
+                escape: false,
+            }),
+            Input::Say {
+                text: "Check the order again".into(),
+            },
+        ] {
+            let mut h = in_claims_after_order_note();
+            let epoch = pending_note_return(&mut h, 2);
+            h.input(input);
+            if h.machine.state == TaskState::Paused {
+                h.input(Input::Resume);
+            }
+            h.start_round(3, 3);
+            let effects = h.text(3, "switch Postroom\n");
+            assert!(matches!(effects[0], Effect::Retarget { .. }));
+            assert!(h
+                .input(Input::NoteReturnChecked {
+                    epoch,
+                    same_running_app: true,
+                })
+                .is_empty());
+            h.input(connected(h.machine.run_epoch, "Postroom", false));
+            h.start_round(4, 4);
+            connect_switch(
+                &mut h,
+                4,
+                "note \"order FS-294807\"\nswitch Claims\n",
+                "Claims",
+            );
+            h.start_round(5, 5);
+            refuse_first_return(&mut h, 5);
+            connect_switch(&mut h, 6, "switch Postroom\n", "Postroom");
+        }
+    }
+
+    #[test]
+    fn input_in_the_noted_app_before_leaving_allows_the_first_return() {
+        let mut h = apps_in("Postroom");
+        h.start_task();
+        let effects = h.text(1, "note \"order FS-294806\"\nkey a\nswitch Claims\n");
+        assert_eq!(act_commands(&effects), [1]);
+        h.result(1, ActionResult::Ok);
+        let effects = h.tick(120);
+        assert!(matches!(effects[0], Effect::Retarget { .. }));
+        h.input(connected(h.machine.run_epoch, "Claims", false));
+        h.start_round(2, 2);
+        connect_switch(&mut h, 2, "switch Postroom\n", "Postroom");
     }
 
     #[test]
@@ -8090,18 +8254,18 @@ mod tests {
     #[test]
     fn an_input_between_returns_allows_the_next_return() {
         let mut h = back_in_claims_after_return();
-        let effects = h.text(4, "click 100 100\n");
+        let effects = h.text(5, "click 100 100\n");
         assert_eq!(act_commands(&effects), [1]);
-        h.text_done(4, false);
+        h.text_done(5, false);
         h.result(1, ActionResult::Ok);
         let at = h.now;
-        h.change(5, at, false, 0.1);
+        h.change(6, at, false, 0.1);
         let effects = h.tick(120);
         assert!(effects
             .iter()
-            .any(|effect| matches!(effect, Effect::Fetch { round: 5, .. })));
-        h.start_round(5, 5);
-        connect_switch(&mut h, 5, "switch Postroom\n", "Postroom");
+            .any(|effect| matches!(effect, Effect::Fetch { round: 6, .. })));
+        h.start_round(6, 6);
+        connect_switch(&mut h, 6, "switch Postroom\n", "Postroom");
         assert_eq!(h.machine.target, target("Postroom"));
     }
 
@@ -8127,7 +8291,7 @@ mod tests {
     #[test]
     fn repeated_refused_returns_end_in_the_switching_pause() {
         let mut h = back_in_claims_after_return();
-        for turn in 4..12 {
+        for turn in 5..13 {
             let effects = h.text(turn, "switch Postroom\n");
             assert!(effects
                 .iter()
@@ -8157,7 +8321,7 @@ mod tests {
             };
             connect_switch(&mut h, 1, reply, "Claims");
             h.start_round(2, 2);
-            connect_switch(&mut h, 2, "switch Postroom\n", "Postroom");
+            connect_switch(&mut h, 2, "switch Editor\n", "Editor");
             let text = request_text(&h.start_round(3, 3));
             assert_eq!(text.contains(SWITCHING_NOTES_NOTICE), with_notes);
             assert_eq!(text.contains(SWITCHING_NOTICE), !with_notes);
