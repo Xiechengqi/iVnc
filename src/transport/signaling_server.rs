@@ -153,7 +153,7 @@ pub async fn handle_signaling_connection(
                             &e.to_string(),
                             session_id.clone(),
                         );
-                        if let Some(msg) = format_signaling_message(&error, wire_format) {
+                        if let Some(msg) = format_signaling_message(&error, wire_format, &state) {
                             let _ = tx.send_timeout(msg, REPLY_TIMEOUT).await;
                         }
                     }
@@ -237,7 +237,8 @@ async fn handle_signaling_message(
                             session_manager.config().video_codec.as_str(),
                             "input",
                         );
-                        if let Some(payload) = format_signaling_message(&ready, wire_format) {
+                        if let Some(payload) = format_signaling_message(&ready, wire_format, state)
+                        {
                             let _ = tx.send_timeout(payload, REPLY_TIMEOUT).await;
                         }
                     }
@@ -247,13 +248,15 @@ async fn handle_signaling_message(
                         let complete = SignalingMessage::IceComplete {
                             session_id: sid.clone(),
                         };
-                        if let Some(payload) = format_signaling_message(&complete, wire_format) {
+                        if let Some(payload) =
+                            format_signaling_message(&complete, wire_format, state)
+                        {
                             let _ = tx.send_timeout(payload, REPLY_TIMEOUT).await;
                         }
                     }
 
                     let answer = SignalingMessage::answer(answer_sdp, sid);
-                    format_signaling_message(&answer, wire_format)
+                    format_signaling_message(&answer, wire_format, state)
                 }
                 Err(e) => {
                     error!("Failed to create session: {}", e);
@@ -262,7 +265,7 @@ async fn handle_signaling_message(
                         &e.to_string(),
                         provided_session_id,
                     );
-                    format_signaling_message(&error, wire_format)
+                    format_signaling_message(&error, wire_format, state)
                 }
             }
         }
@@ -316,7 +319,7 @@ async fn handle_signaling_message(
 
         SignalingMessage::Ping { timestamp } => {
             let pong = SignalingMessage::Pong { timestamp };
-            format_signaling_message(&pong, wire_format)
+            format_signaling_message(&pong, wire_format, state)
         }
 
         SignalingMessage::Close {
@@ -400,7 +403,11 @@ fn parse_gstreamer_json_message(text: &str) -> Option<SignalingMessage> {
     None
 }
 
-fn format_signaling_message(message: &SignalingMessage, wire_format: WireFormat) -> Option<String> {
+fn format_signaling_message(
+    message: &SignalingMessage,
+    wire_format: WireFormat,
+    state: &SharedState,
+) -> Option<String> {
     match wire_format {
         WireFormat::Selkies => message.to_json().ok(),
         WireFormat::GStreamer => match message {
@@ -408,7 +415,15 @@ fn format_signaling_message(message: &SignalingMessage, wire_format: WireFormat)
                 Some(json!({ "sdp": { "type": "offer", "sdp": sdp } }).to_string())
             }
             SignalingMessage::Answer { sdp, .. } => {
-                Some(json!({ "sdp": { "type": "answer", "sdp": sdp } }).to_string())
+                // Input can precede the first control-channel clock sample.
+                // Use this worker's clock even when the answer crosses a relay.
+                Some(
+                    json!({
+                        "sdp": { "type": "answer", "sdp": sdp },
+                        "input_ms": state.uptime().as_millis()
+                    })
+                    .to_string(),
+                )
             }
             SignalingMessage::IceCandidate {
                 candidate,
@@ -438,6 +453,30 @@ fn format_signaling_message(message: &SignalingMessage, wire_format: WireFormat)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_answer_samples_the_input_clock() {
+        let config = crate::config::Config::default();
+        let state = SharedState::new(
+            config.clone(),
+            crate::config::ui::UiConfig::from_env(&config),
+            mpsc::unbounded_channel().0,
+            Arc::new(crate::runtime_settings::RuntimeSettings::new(&config)),
+            None,
+            Some(false),
+        );
+        let answer = SignalingMessage::answer("v=0".into(), "session".into());
+        let before = state.uptime().as_millis();
+        let text = format_signaling_message(&answer, WireFormat::GStreamer, &state).unwrap();
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["sdp"], json!({ "type": "answer", "sdp": "v=0" }));
+        let stamp = u128::from(value["input_ms"].as_u64().unwrap());
+        assert!((before..=state.uptime().as_millis()).contains(&stamp));
+        assert_eq!(
+            format_signaling_message(&answer, WireFormat::Selkies, &state),
+            answer.to_json().ok()
+        );
+    }
 
     #[test]
     fn test_signaling_config_default() {

@@ -230,8 +230,7 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 		const preview = inPreview(s);
 		const state = {
 			type: 'ivnc-view-active',
-			// Input attaches only after the DataChannel is ready. Playback may
-			// still be waiting for a frame or a manual play gesture.
+			// A first frame can precede the input channel.
 			active: single && s.state !== 'ended',
 			visible: single || ((preview || peeking(s)) && ready(s) && !document.hidden && !s.withdrawn),
 			preview: (!single && !s.unlocked) || preview,

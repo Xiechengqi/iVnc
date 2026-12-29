@@ -362,7 +362,7 @@ appsrc (RGBA) → videoconvert → capsfilter → encoder → rtph264pay → app
 基于 str0m Sans-I/O 的 WebRTC 实现。
 
 `RtcSession`：
-- ICE-lite 模式，仅提供 TCP passive candidate
+- 仅提供 TCP passive candidate。str0m 保留 ICE-lite 的断线判断，answer 省略 `a=ice-lite`，让 Chrome 尽早提名。浏览器提供 `actpass` 时，由服务端发起 DTLS。
 - RTP 模式，GStreamer RTP 包通过 `write_rtp()` 传入
 - NullPacer，每次 `handle_timeout()` → `poll_output()` 发射一个包
 - DataChannel 用于输入事件和控制消息
@@ -378,9 +378,9 @@ appsrc (RGBA) → videoconvert → capsfilter → encoder → rtph264pay → app
 
 #### 3.2.4 web 模块
 
-Axum HTTP 服务器，同端口复用 HTTP/WebSocket/ICE-TCP。
+Axum HTTP 服务器，同端口复用 HTTP/WebSocket/ICE-TCP，区分协议前就启用 `TCP_NODELAY`。
 
-桌面和应用视图从主实例的同一路径预加载脚本及其依赖，并行请求会话状态与两份配置。视图页面、配置、渲染状态和信令仍校验视图令牌。支持 gzip 时按嵌入文件的内容哈希复用首次压缩结果。只有静态资源处理器标记的响应才能在认证通过后用强 ETag 重新验证。页面、登录、认证失败及动态接口继续使用 `no-store`。
+桌面和应用视图加载脚本时就并行请求会话状态与两份配置。视图页面、配置、渲染状态和信令仍校验视图令牌。入口和依赖共用主实例带内容哈希的地址，浏览器可直接复用一年。固定脚本地址用强 ETag 重新验证。HTML、`sw.js`、认证失败和动态接口继续使用 `no-store`。详见[远距离打开](WEAK_NETWORK.md#远距离打开)。
 
 `SharedState`：
 - 跨线程共享状态（Arc 包装）

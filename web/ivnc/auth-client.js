@@ -48,9 +48,9 @@ export function onAuthChange(listener) {
     return () => listeners.delete(listener);
 }
 
-async function readSession(signal) {
-    const response = await nativeFetch('/auth/session', { cache: 'no-store', credentials: 'same-origin', signal });
-    if (!response.ok || !(response.headers.get('content-type') || '').includes('application/json')) return null;
+async function readSession(signal, initial) {
+    const response = await (initial || nativeFetch('/auth/session', { cache: 'no-store', credentials: 'same-origin', signal }));
+    if (!response?.ok || !(response.headers.get('content-type') || '').includes('application/json')) return null;
     const value = await response.json();
     return typeof value.enabled === 'boolean' ? value : null;
 }
@@ -63,13 +63,15 @@ async function requestIpLogin(manual, signal) {
     if (!response.ok) throw Error('auto_login_unavailable');
 }
 
-export function checkAuthentication({ redirect = true, allowAutoLogin = true } = {}) {
+export function checkAuthentication({ redirect = true, allowAutoLogin = true, initial } = {}) {
     if (checking) return checking;
     checking = (async () => {
-        const controller = new AbortController();
+        // Keep the usual deadline through reading the response body, even
+        // when index.html started the request before this module loaded.
+        const controller = initial?.controller || new AbortController();
         const timeout = setTimeout(() => controller.abort(), 4000);
         try {
-            let next = await readSession(controller.signal);
+            let next = await readSession(controller.signal, initial?.response);
             if (!next) return null;
             if (allowAutoLogin && !autoLoginFailed && next.enabled && !(next.authenticated && next.kind === 'session')
                 && next.auto_login_available && !next.auto_login_suppressed) {
@@ -103,8 +105,13 @@ export async function loginByIp() {
     } finally { clearTimeout(timeout); }
 }
 
-const ready = checkAuthentication({ redirect: !loginPage });
+const ready = checkAuthentication({ redirect: !loginPage, initial: window.__ivncStartup?.session });
 window.__ivncAuthReady = ready;
+
+export function checkResponse(response) {
+    if (response?.status === 401 && response.headers.get('x-ivnc-auth') === 'required') redirectToLogin();
+    return response;
+}
 
 window.fetch = async function(input, init) {
     const url = new URL(input instanceof Request ? input.url : String(input), location.href);
@@ -121,9 +128,7 @@ window.fetch = async function(input, init) {
             options = { ...init, headers };
         }
     }
-    const response = await nativeFetch(input, options);
-    if (response.status === 401 && response.headers.get('x-ivnc-auth') === 'required') redirectToLogin();
-    return response;
+    return checkResponse(await nativeFetch(input, options));
 };
 
 export async function logout() {
