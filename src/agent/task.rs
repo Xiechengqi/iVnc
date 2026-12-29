@@ -3982,7 +3982,7 @@ impl TaskMachine {
                         )
                         && !notice.starts_with("Your last ")
                 });
-                notices.push(format!("This screen came back {n} times after the same action, so that action does not help. Look at what it asks for. If it is a login, a verification code or a captcha, only the user can do that: your reply must be ask, telling the user what to do on this screen; the task goes on after that. If it is anything else, go on with the task in another way."));
+                notices.push(format!("This screen came back {n} times after the same action. Look at what it shows. A login, a verification code or a captcha: only the user can do that, your reply must be ask, telling the user what to do on this screen; the task goes on after that. A value the task needs that is not under Remembered notes: your reply must start with note \"that value\". A field for a value you already noted: click it and type the value now. The task is already finished here: done."));
             }
         }
         let has_full_list = notices
@@ -14384,7 +14384,7 @@ mod tests {
             let text = request_text(&back);
             assert_eq!(text.matches(RETURNED).count(), usize::from(turn == 3));
             if turn == 3 {
-                assert!(text.contains("This screen came back 2 times after the same action, so that action does not help. Look at what it asks for. If it is a login, a verification code or a captcha, only the user can do that: your reply must be ask, telling the user what to do on this screen; the task goes on after that. If it is anything else, go on with the task in another way.\n\n[frame 5 "));
+                assert!(text.contains("This screen came back 2 times after the same action. Look at what it shows. A login, a verification code or a captcha: only the user can do that, your reply must be ask, telling the user what to do on this screen; the task goes on after that. A value the task needs that is not under Remembered notes: your reply must start with note \"that value\". A field for a value you already noted: click it and type the value now. The task is already finished here: done.\n\n[frame 5 "));
                 assert!(!text.contains(BACK_AND_FORTH_NOTICE));
             }
         }
