@@ -407,8 +407,8 @@ try {
     await send('focus-key,'+secondBefore.window_key);
     await waitFor('stable key survives index shift',async()=>(await windowState('Electron Second')).focused);
     pass('window keys survive index changes and stale keys cannot focus another window');
-    const log=(await api(`/api/apps/${appId}/logs`)).logs;
-    assert(!log.includes('Wayland protocol error'));
+    const {logs,runtime_logs=''}=await api(`/api/apps/${appId}/logs`);
+    assert(!logs.includes('Wayland protocol error')&&!runtime_logs.includes('Wayland protocol error'));
     console.log(`Electron Wayland smoke: ${passed} passed`);
 } catch(error) {
     console.error(error);

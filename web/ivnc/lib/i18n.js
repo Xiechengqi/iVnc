@@ -280,9 +280,15 @@ const SERVER_ERRORS = {
         desktop_backend_conflict: 'The command explicitly selects X11. Remove that setting or choose raw execution in advanced launch settings.',
         desktop_sandbox_conflict: 'Preserve sandbox conflicts with --no-sandbox in the command.',
         desktop_command_unsupported: 'Use a direct executable and arguments for Electron adaptation, or choose raw execution for a shell command.',
+        desktop_command_not_found: (p) => `Command “${p.command}” not found. Check the launch command or install the program.`,
+        desktop_not_executable: (p) => p.command ? `“${p.command}” is not executable.` : 'The app is not executable.',
+        desktop_library_missing: (p) => `Missing shared library “${p.library}”.`,
+        desktop_exit: (p) => `The app exited with code ${p.exit_code}.`,
+        desktop_signal: (p) => `The app was terminated by ${p.signal}.`,
+        desktop_no_window: 'The app exited without opening a window.',
         desktop_root_sandbox: 'Electron refuses to run as root with its sandbox. Run iVnc and the app as the same non-root user, or explicitly add --no-sandbox for this app.',
         desktop_wayland_connect: 'Cannot connect to the Wayland session. Check su/sudo wrappers, display variables and socket permissions.',
-        desktop_x11_backend: 'This app selected X11. For Electron, use --ozone-platform=wayland.',
+        desktop_x11_backend: 'This app uses X11, but iVnc only supports Wayland apps. For Electron, use --ozone-platform=wayland.',
         desktop_sandbox_unavailable: 'Application sandbox unavailable. Check its installation and the host user namespace / AppArmor policy.',
         desktop_runtime_missing: 'Missing XDG_RUNTIME_DIR. Start iVnc in the application’s user session.',
         desktop_runtime_invalid: (p) => `Invalid runtime directory: ${p.path}. It must belong to the running user with mode 0700.`,
@@ -397,9 +403,15 @@ const SERVER_ERRORS = {
         desktop_backend_conflict: '命令显式选择了 X11，请移除该参数，或在高级启动设置中选择原样执行。',
         desktop_sandbox_conflict: '保留沙箱与命令中的 --no-sandbox 参数冲突。',
         desktop_command_unsupported: 'Electron 自动适配需要直接填写程序和参数；复杂 shell 命令请选择原样执行。',
+        desktop_command_not_found: (p) => `找不到命令“${p.command}”。请检查启动命令，或先安装该程序。`,
+        desktop_not_executable: (p) => p.command ? `“${p.command}”没有执行权限。` : '应用没有执行权限。',
+        desktop_library_missing: (p) => `缺少共享库“${p.library}”。`,
+        desktop_exit: (p) => `应用已退出（退出码 ${p.exit_code}）。`,
+        desktop_signal: (p) => `应用被信号 ${p.signal} 终止。`,
+        desktop_no_window: '应用没有打开窗口就结束了。',
         desktop_root_sandbox: 'Electron 拒绝以 root 身份启用沙箱。请让 iVnc 和应用以同一普通用户运行，或仅对此应用显式添加 --no-sandbox。',
         desktop_wayland_connect: '无法连接 Wayland 会话。请检查 su/sudo 包装命令、显示环境变量和 socket 权限。',
-        desktop_x11_backend: '应用选择了 X11 后端。Electron 请使用 --ozone-platform=wayland。',
+        desktop_x11_backend: '应用使用了 X11，而 iVnc 只支持 Wayland 应用。Electron 请使用 --ozone-platform=wayland。',
         desktop_sandbox_unavailable: '应用沙箱不可用。请检查应用安装以及宿主机的 user namespace / AppArmor 配置。',
         desktop_runtime_missing: '缺少 XDG_RUNTIME_DIR，请在应用所属用户的会话中启动 iVnc。',
         desktop_runtime_invalid: (p) => `运行目录无效：${p.path}。应由当前运行用户拥有，权限为 0700。`,
@@ -473,5 +485,8 @@ export function serverErrorText(body) {
     if (!entry) return _lang === 'zh' && error ? note('请求失败', error) : error;
     if (code === 'internal') return note(entry, error);
     const text = typeof entry === 'function' ? entry(params || {}) : entry;
+    if (params?.detail && ['desktop_exit', 'desktop_signal', 'desktop_no_window'].includes(code)) {
+        return text.replace(/[.。]$/, '') + (_lang === 'zh' ? '：' : ': ') + params.detail;
+    }
     return params?.detail ? note(text, params.detail) : text;
 }

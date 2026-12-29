@@ -279,7 +279,9 @@ else
   cat "$TMP/view-smoke.log"
 fi
 
-APP_LOG="$TMP/b/home/apps/$APP_ID/app.log"
+APP_LOG="$TMP/b/home/runtimes/$APP_ID/runtime.log"
+# Older runtimes wrote compositor diagnostics to the application's log.
+[ -f "$APP_LOG" ] || APP_LOG="$TMP/b/home/apps/$APP_ID/app.log"
 click_ok=""
 for _ in $(seq 1 20); do
   if grep -q 'ButtonMask changed' "$APP_LOG" 2>/dev/null; then click_ok=1; break; fi
