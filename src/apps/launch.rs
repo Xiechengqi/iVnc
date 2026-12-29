@@ -258,12 +258,21 @@ fn shell_notice(line: &str) -> bool {
             return true;
         }
     }
-    matches!(line, "exit" | "logout")
-        || line.contains("cannot set terminal process group")
+    matches!(line, "exit" | "logout") || no_terminal(line)
+}
+
+/// What an interactive shell without a terminal prints at every start.
+fn no_terminal(line: &str) -> bool {
+    line.contains("cannot set terminal process group")
         || line.contains("no job control in this shell")
         || line.contains("tcsetattr: Inappropriate ioctl")
         || line.contains("无法设置终端进程组")
         || line.contains("此 shell 中无任务控制")
+}
+
+/// The log as shown, without the shell's notices about a missing terminal.
+pub fn shown(log: &str) -> impl DoubleEndedIterator<Item = &str> {
+    log.lines().filter(|line| !no_terminal(line))
 }
 
 fn output_lines(log: &str) -> impl Iterator<Item = &str> {
@@ -362,7 +371,20 @@ fn exit_error(status: ExitStatus, window_seen: bool, log: &str) -> ApiError {
         }
         return ApiError::new("desktop_not_executable", "The app is not executable.");
     }
-    let mut error = if let Some(number) = status.signal() {
+    // A shell reports a crash of its command as 128 + the signal number.
+    let crash = status.code().map(|code| code - 128).filter(|signal| {
+        matches!(
+            *signal,
+            libc::SIGILL
+                | libc::SIGABRT
+                | libc::SIGBUS
+                | libc::SIGFPE
+                | libc::SIGKILL
+                | libc::SIGSEGV
+                | libc::SIGTERM
+        )
+    });
+    let mut error = if let Some(number) = status.signal().or(crash) {
         let signal = nix::sys::signal::Signal::try_from(number)
             .map_or_else(|_| number.to_string(), |s| s.to_string());
         ApiError::new(
@@ -585,6 +607,18 @@ mod tests {
         let error = exit_error(ExitStatus::from_raw(3 << 8), false, attempt(&log));
         assert_eq!(error.params["detail"], "new failure");
         assert!(!permanent(&error));
+    }
+
+    #[test]
+    fn a_shell_reporting_a_crash_of_its_command_names_the_signal() {
+        for (code, signal) in [(139, "SIGSEGV"), (134, "SIGABRT"), (137, "SIGKILL")] {
+            let error = exit_error(ExitStatus::from_raw(code << 8), false, "");
+            assert_eq!(error.params["signal"], signal);
+        }
+        for code in [1, 128, 130, 200, 255] {
+            let error = exit_error(ExitStatus::from_raw(code << 8), false, "");
+            assert_eq!(error.params["exit_code"], code);
+        }
     }
 
     #[test]

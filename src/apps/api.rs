@@ -2271,7 +2271,7 @@ fn log_body(state: &AppsState, app: &ManagedApp, log_file: &std::path::Path) -> 
 }
 
 fn last_lines(content: &str) -> String {
-    let mut lines: Vec<_> = content.lines().rev().take(200).collect();
+    let mut lines: Vec<_> = super::launch::shown(content).rev().take(200).collect();
     lines.reverse();
     lines.join("\n")
 }
@@ -3242,6 +3242,12 @@ mod tests {
         let body = read();
         assert_eq!(body["logs"].as_str().unwrap().chars().count(), 65536);
         assert_eq!(body["runtime_logs"].as_str().unwrap().lines().count(), 200);
+        std::fs::write(
+            &path,
+            "bash: cannot set terminal process group (1): x\nbash: no job control in this shell\nhello",
+        )
+        .unwrap();
+        assert_eq!(read()["logs"], "hello");
         std::fs::write(&path, "[iVnc] Starting application at 12:00\n").unwrap();
         state
             .process
