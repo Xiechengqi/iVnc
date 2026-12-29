@@ -235,6 +235,26 @@ async function scenarios(t, browser, base) {
         assert.equal(await page.title(), desktopTitle);
     });
 
+    for (const sound of [false, true]) await check(`tidying waits for the real end before the ${sound ? 'sound' : 'notification'} and title mark`, async load => {
+        const page = await load('/ai', { insecure: sound });
+        const normal = await icon(page);
+        await bell(page).click();
+        const tidy = { ...run, tidying: true, summary: '第一版' };
+        await push(page, run, tidy, { ...tidy, state: 'paused', reason: 'user' }, { ...tidy, summary: done.summary });
+        await delay(1400);
+        assert.equal(await page.title(), aiTitle);
+        assert.equal(await icon(page), normal);
+        assert.equal((await calls(page)).sounds.length, sound ? 2 : 0); // Preview only.
+        assert.deepEqual((await calls(page)).notes, []);
+        await push(page, done, { ...done, revision: 9 });
+        await title(page, finished + aiTitle);
+        await markedIcon(page, true);
+        await delay(1400);
+        const result = await calls(page);
+        assert.equal(result.sounds.length, sound ? 4 : 0);
+        assert.deepEqual(result.notes.map(n => n.title), sound ? [] : ['AI 已完成']);
+    });
+
     await check('initial snapshots, immediately reconnecting on unlock and finishing offline', async load => {
         const page = await load('/ai', { initial: done });
         assert.equal(await page.title(), aiTitle);

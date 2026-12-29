@@ -233,6 +233,8 @@ pub struct TaskView {
     pub(super) picture: Option<TaskPicture>,
     pub question: Option<String>,
     pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tidying: bool,
     pub activity: Option<ActivityView>,
     pub steps: Vec<StepView>,
     pub usage: Usage,
@@ -784,6 +786,11 @@ struct DoneCheck {
     input_since_check: bool,
     next_command_at_check: u64,
     answer: Option<String>,
+    shown: bool,
+    // A trailing done can be visible before a close yields control back
+    // to the model. Keep it separate from the model's cleanup checks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    closing_answer: Option<String>,
     progress: CleanupProgress,
     closed_window: bool,
     changed_app: bool,
@@ -904,15 +911,30 @@ impl DoneCheck {
         self.cleaning_up() && self.answer.is_some()
     }
 
+    fn shown_answer(&self) -> Option<&String> {
+        self.closing_answer
+            .as_ref()
+            .or(self.answer.as_ref())
+            .filter(|_| self.shown)
+    }
+
     fn keep_answer(
         &mut self,
         text: Option<&str>,
         picture: Option<&TaskPicture>,
         answer_picture: &mut AnswerPicture,
+        reply: Option<&Round>,
     ) -> bool {
         let text = text.filter(|answer| !answer.trim().is_empty());
+        let kept = self.answer.is_some() || self.closing_answer.is_some();
+        // Only the original reply can confirm a held answer. Automatic
+        // closetabs clicks and their timeout belong to that same reply.
+        if let Some(round) = reply {
+            self.shown |=
+                kept || (text.is_some() && !round.records.iter().any(|r| real_input(&r.command)));
+        }
         // An input in the same reply as done acts on that very picture.
-        let replace = if self.answer.is_none() {
+        let replace = if !kept {
             text.is_some()
         } else {
             answer_picture
@@ -923,7 +945,12 @@ impl DoneCheck {
             answer_picture.kept = picture.cloned();
         }
         if let Some(answer) = text {
-            self.answer = Some(answer.to_owned());
+            if reply.is_some_and(|r| r.seed.closing_tabs.is_some() || r.app.is_some()) {
+                self.closing_answer = Some(answer.to_owned());
+            } else {
+                self.closing_answer = None;
+                self.answer = Some(answer.to_owned());
+            }
             return true;
         }
         false
@@ -1255,6 +1282,10 @@ impl TaskRecord {
                 .skip(1)
                 .map(str::to_owned)
                 .collect();
+            if saved.done_check.shown_answer().is_some() {
+                self.stop(super::service::timestamp());
+                return;
+            }
         }
         if view.reason == Some(PauseReason::Limit) {
             if let Some(saved) = &mut self.continuation {
@@ -1283,12 +1314,17 @@ impl TaskRecord {
     }
 
     pub(super) fn stop(&mut self, timestamp: u64) {
+        self.view.state = TaskState::Stopped;
         if let Some(saved) = self.continuation.take() {
+            if let Some(answer) = saved.done_check.shown_answer() {
+                self.view.state = TaskState::Done;
+                self.view.summary = Some(answer.clone());
+            }
             self.remember(&saved.history, saved.cleanup.as_ref());
         }
         self.end_question = self.view.question.take();
         self.view.revision += 1;
-        self.view.state = TaskState::Stopped;
+        self.view.tidying = false;
         self.view.reason = None;
         self.view.detail = None;
         self.view.error = None;
@@ -3190,6 +3226,10 @@ impl TaskMachine {
     }
 
     pub fn view(&self, now: Instant) -> TaskView {
+        let answer = self
+            .done_check
+            .shown_answer()
+            .filter(|_| !terminal(self.state));
         TaskView {
             target: self.target.clone(),
             id: self.id,
@@ -3212,13 +3252,14 @@ impl TaskMachine {
                         .flat_map(|round| round.say_texts.iter().map(|(text, _)| text.clone())),
                 )
                 .collect(),
-            picture: if self.state == TaskState::Done {
+            picture: if self.state == TaskState::Done || answer.is_some() {
                 self.answer_picture.kept.clone()
             } else {
                 self.last_picture.clone()
             },
             question: self.question.clone(),
-            summary: self.summary.clone(),
+            summary: answer.or(self.summary.as_ref()).cloned(),
+            tidying: answer.is_some(),
             activity: self.activity(),
             steps: self.steps.clone(),
             usage: self.usage.clone(),
@@ -3303,6 +3344,16 @@ impl TaskMachine {
                     let outcome = result.map(|id| {
                         self.forget_stopped_app(&id);
                         self.answer_picture.last_work = None;
+                        if let Some(round) = self.round.as_ref().filter(|r| !r.ignore_rest) {
+                            if let Some(CloseTail::Done(text)) = &round.after_close {
+                                self.done_check.keep_answer(
+                                    text.as_deref(),
+                                    round.picture.as_ref().and(self.last_picture.as_ref()),
+                                    &mut self.answer_picture,
+                                    Some(round),
+                                );
+                            }
+                        }
                         CommandOutcome::Ok
                     });
                     self.app_result(outcome, None, now, effects);
@@ -3410,6 +3461,8 @@ impl TaskMachine {
         }
         self.save = true;
         self.done_check.answer = None;
+        self.done_check.closing_answer = None;
+        self.done_check.shown = false;
         self.answer_picture = AnswerPicture::default();
         self.done_check.next_command_at_check = 0;
         self.done_check.progress = CleanupProgress::default();
@@ -3509,6 +3562,14 @@ impl TaskMachine {
         if terminal(self.state) || self.state == TaskState::Paused {
             return;
         }
+        if matches!(
+            reason,
+            PauseReason::Limit | PauseReason::Stuck | PauseReason::Error
+        ) && self.done_check.shown_answer().is_some()
+        {
+            self.stop(now, effects);
+            return;
+        }
         if reason == PauseReason::Stuck && self.done_check.answer.is_some() {
             self.finish_done(now, effects);
             return;
@@ -3525,6 +3586,8 @@ impl TaskMachine {
         }
         self.detail = Some(detail.clone());
         if reason == PauseReason::Question {
+            self.done_check.shown = false;
+            self.done_check.closing_answer = None;
             self.question = Some(detail);
         }
         self.stop_running_clock(now);
@@ -3585,6 +3648,11 @@ impl TaskMachine {
             return;
         }
         self.cancel_current_turn(effects);
+        if self.done_check.shown_answer().is_some() {
+            self.run_epoch += 1;
+            self.finish_done(now, effects);
+            return;
+        }
         self.abandon_work(now, effects);
         self.release_lease(effects);
         self.run_epoch += 1;
@@ -3605,12 +3673,14 @@ impl TaskMachine {
         self.state = TaskState::Done;
         self.summary = Some(
             self.done_check
-                .answer
+                .closing_answer
                 .take()
+                .or(self.done_check.answer.take())
                 .unwrap_or_else(|| "Task completed".into()),
         );
         self.reason = None;
         self.detail = None;
+        self.error = None;
         self.question = None;
         self.stop_running_clock(now);
         self.phase = Phase::Idle;
@@ -3979,7 +4049,10 @@ impl TaskMachine {
     // Share one decode on the fetch worker, including the initial tab strip.
     pub(super) fn prepare_picture(&mut self) -> Option<impl FnOnce(Picture) + 'static> {
         let seed = &self.preflight.as_ref()?.seed;
-        if seed.done_check.is_some() || seed.closing_tabs.is_some() || self.done_check.cleaning_up()
+        if seed.done_check.is_some()
+            || seed.closing_tabs.is_some()
+            || self.done_check.cleaning_up()
+            || self.done_check.shown_answer().is_some()
         {
             return None;
         }
@@ -4254,6 +4327,7 @@ impl TaskMachine {
                             text.as_deref(),
                             run.picture.as_ref(),
                             &mut self.answer_picture,
+                            None,
                         )
                     }) {
                         self.done_check.closed_window = true;
@@ -4943,7 +5017,11 @@ impl TaskMachine {
                     for line in round.parser.finish(truncated) {
                         self.process_model_line(&mut round, line, now, effects);
                     }
-                    round.queue_close_answer();
+                    // App commands already end their reply. Never dispatch an
+                    // extra command or change the history sent to the model.
+                    if !round.text_done {
+                        round.queue_close_answer();
+                    }
                 }
                 // Only the terminal event distinguishes a length limit from a failed stream.
                 round.text_done = !truncated || round.valid_commands > 0;
@@ -5129,11 +5207,17 @@ impl TaskMachine {
             | Command::Start { .. }
             | Command::Close { .. } => {
                 round.text_done = true;
+                // A successful app close can supply a first answer for display.
+                // Closing the last app with an existing answer still ends there.
+                if matches!(line, Command::Close { .. }) && self.done_check.answer.is_none() {
+                    round.after_close = Some(CloseTail::Waiting);
+                } else {
+                    round.ignore_rest = true;
+                }
                 round.items.push_back(QueuedItem::App(QueuedInput {
                     sequence,
                     command: line,
                 }));
-                round.ignore_rest = true;
             }
             Command::Zoom { x1, y1, x2, y2 } => {
                 let Some(picture) = &round.picture else {
@@ -5722,7 +5806,12 @@ impl TaskMachine {
                 for line in lines {
                     self.process_model_line(&mut round, line, now, effects);
                 }
-                if round.text_done {
+                // As at the end of the stream, an app command ends its reply.
+                let app = round
+                    .items
+                    .iter()
+                    .any(|item| matches!(item, QueuedItem::App(_)));
+                if round.text_done && !app {
                     round.queue_close_answer();
                 }
                 self.round = Some(round);
@@ -5822,6 +5911,19 @@ impl TaskMachine {
             QueuedItem::Done { text } => {
                 let check_apps = self.has_apps_to_close();
                 if let Some(round) = self.round.as_mut() {
+                    // Save before waiting for a tab, app check or picture fetch.
+                    let picture = match &round.seed.closing_tabs {
+                        Some(run) => run.picture.as_ref(),
+                        None => round.picture.as_ref().and(self.last_picture.as_ref()),
+                    };
+                    self.done_check.keep_answer(
+                        text.as_deref(),
+                        picture,
+                        &mut self.answer_picture,
+                        (!round.automatic_tab_close()).then_some(round),
+                    );
+                    self.save = true;
+                    self.dirty = true;
                     if let Some(closing) = round
                         .seed
                         .closing_tabs
@@ -5834,17 +5936,6 @@ impl TaskMachine {
                     round
                         .assistant_lines
                         .push(Command::Done { text: text.clone() }.source());
-                    // A pause or limit can interrupt either the app check or the
-                    // picture fetch. Save the answer as soon as done is accepted.
-                    let picture = match &round.seed.closing_tabs {
-                        Some(run) => run.picture.as_ref(),
-                        None => round.picture.as_ref().and(self.last_picture.as_ref()),
-                    };
-                    self.save |= self.done_check.keep_answer(
-                        text.as_deref(),
-                        picture,
-                        &mut self.answer_picture,
-                    );
                     if check_apps
                         && (self.done_check.can_check_cleanup()
                             || (round.seed.done_check.is_none()
@@ -7230,7 +7321,8 @@ impl TaskMachine {
     }
 
     fn step_limit_reached(&mut self, now: Instant, effects: &mut Vec<Effect>) {
-        if self.done_check.answer.is_some() {
+        // Visible answers go through the usual cancellation path in pause.
+        if self.done_check.answer.is_some() && self.done_check.shown_answer().is_none() {
             self.finish_done(now, effects);
             return;
         }
@@ -7940,7 +8032,8 @@ impl TaskMachine {
         if round.engine_terminal {
             return;
         }
-        if round.text_done {
+        // A usage event may already be in flight when tidying is cancelled.
+        if round.text_done || (round.turn_cancelled && self.done_check.shown_answer().is_some()) {
             self.usage_drains.push(UsageDrain {
                 epoch: round.epoch,
                 turn: round.turn,
@@ -8092,6 +8185,13 @@ fn input_command(command: &Command) -> bool {
             | Command::ReplaceTab
             | Command::CloseTabs
     )
+}
+
+fn real_input(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Switch { .. } | Command::Start { .. } | Command::Draw(_)
+    ) || (input_command(command) && !command.closes_window() && *command != Command::CloseTabs)
 }
 
 fn command_kind(command: &Command) -> &'static str {
@@ -8374,11 +8474,16 @@ mod tests {
 
     impl Harness {
         fn picture(&self) -> TaskPicture {
+            // After more work, capture the new source for the next answer.
+            // The view still displays the previous answer until the next done.
+            if self.machine.done_check.input_since_check {
+                return self.machine.last_picture.clone().unwrap();
+            }
             self.machine.view(self.now).picture.unwrap()
         }
 
         fn assert_picture(&self, expected: &TaskPicture) {
-            let actual = self.picture();
+            let actual = self.machine.view(self.now).picture.unwrap();
             assert_eq!(actual.number, expected.number);
             assert!(Arc::ptr_eq(&actual.jpeg, &expected.jpeg));
         }
@@ -10970,26 +11075,22 @@ mod tests {
         other.focused_window_title = Some("Harbor guide".into());
         let mut effects = h.round_with_scene(2, 2, other);
 
-        for turn in [3, 5] {
-            let data = serde_json::to_vec(saved(&effects).unwrap()).unwrap();
-            let mut record: TaskRecord = serde_json::from_slice(&data).unwrap();
-            record.restart();
-            h.machine =
-                TaskMachine::restore(record, TaskSettings::default(), false, h.now, 0).unwrap();
-            let round = h.machine.next_round;
-            h.input(Input::Resume);
-            h.start_round(round, turn);
-            h.text(turn, "done \"every half hour\"\n");
-            if turn == 3 {
-                effects = h.start_round(round + 1, 4);
-                let text = request_text(&effects);
-                assert!(text
-                    .contains("Before the user gets this answer, clean up. Close temporary tabs"));
-                assert!(!text.contains("Check the result in this new picture first."));
-            }
-        }
-        assert_eq!(h.machine.state, TaskState::Done);
-        assert_eq!(h.machine.summary.as_deref(), Some("every half hour"));
+        let data = serde_json::to_vec(saved(&effects).unwrap()).unwrap();
+        let mut record: TaskRecord = serde_json::from_slice(&data).unwrap();
+        record.restart();
+        h.machine = TaskMachine::restore(record, TaskSettings::default(), false, h.now, 0).unwrap();
+        let round = h.machine.next_round;
+        h.input(Input::Resume);
+        h.start_round(round, 3);
+        h.text(3, "done \"every half hour\"\n");
+        effects = h.start_round(round + 1, 4);
+        let text = request_text(&effects);
+        assert!(text.contains("Before the user gets this answer, clean up. Close temporary tabs"));
+        assert!(!text.contains("Check the result in this new picture first."));
+        let mut record = saved(&effects).unwrap().clone();
+        record.restart();
+        assert_eq!(record.view.state, TaskState::Done);
+        assert_eq!(record.view.summary.as_deref(), Some("every half hour"));
     }
 
     #[test]
@@ -11240,6 +11341,275 @@ mod tests {
         assert!(has_start_turn(&h.start_round(3, 3), 3));
         assert!(h.machine.done_check.cleaning_up());
         first
+    }
+
+    #[track_caller]
+    fn assert_tidying(h: &Harness, text: &str, picture: &TaskPicture) {
+        let view = h.machine.view(h.now);
+        assert!(view.tidying && !terminal(view.state));
+        assert_eq!(view.summary.as_deref(), Some(text));
+        h.assert_picture(picture);
+    }
+
+    #[test]
+    fn the_answer_is_visible_before_cleanup_and_changes_only_on_another_done() {
+        for (first, close) in [
+            ("done\n", "key ctrl+w"),
+            ("done\n", "replacetab"),
+            ("done \"30\"\n", "key ctrl+w"),
+        ] {
+            let mut h = Harness::apps();
+            h.start_task();
+            h.input(Input::AppStarted {
+                id: "editor".into(),
+                generation: "new".into(),
+            });
+            let picture = h.picture();
+            let reply = h.text(1, first);
+            let initial = view(&reply).unwrap();
+            assert_eq!(initial.state, TaskState::Running);
+            assert_eq!(initial.tidying, first.contains("30"));
+            if initial.tidying {
+                assert_tidying(&h, "30", &picture);
+            } else {
+                assert!(initial.summary.is_none());
+            }
+            h.input(Input::AppsChecked {
+                turn: 1,
+                text: initial.summary.clone(),
+                remaining: vec![RemainingApp {
+                    label: "Editor".into(),
+                    close_by: "editor".into(),
+                }],
+            });
+            h.start_round(2, 2);
+            let next = h.machine.last_picture.clone().unwrap();
+            h.reply(2, &format!("{close}\ndone \"45\"\n"));
+            h.result(1, ActionResult::Ok);
+            let kept = if initial.tidying { &picture } else { &next };
+            assert_tidying(&h, "45", kept);
+            h.tick(400);
+            h.start_round(3, 3);
+            let end = h.machine.view(h.now);
+            assert_eq!(end.state, TaskState::Done);
+            assert!(serde_json::to_value(&end).unwrap().get("tidying").is_none());
+            assert_eq!(end.summary.as_deref(), Some("45"));
+            h.assert_picture(kept);
+        }
+    }
+
+    #[test]
+    fn close_can_show_a_first_answer_without_changing_the_next_request() {
+        let mut expected = None;
+        for tail in ["", "done \"saved\"\n"] {
+            let mut h = Harness::apps();
+            h.start_task();
+            let picture = h.picture();
+            h.input(Input::AppStarted {
+                id: "editor".into(),
+                generation: "new".into(),
+            });
+            let effects = h.reply(1, &format!("close Editor\n{tail}"));
+            let Effect::Close { epoch, .. } = effects[0] else {
+                panic!("missing close")
+            };
+            h.input(Input::Closed {
+                epoch,
+                result: Ok("editor".into()),
+            });
+            let next = h.start_round(2, 2);
+            if tail.is_empty() {
+                expected = Some(request(&next).clone());
+            } else {
+                assert_tidying(&h, "saved", &picture);
+                assert_eq!(Some(request(&next)), expected.as_ref());
+                h.text(2, "done\n");
+                assert_eq!(h.machine.summary.as_deref(), Some("saved"));
+                h.assert_picture(&picture);
+            }
+        }
+    }
+
+    #[test]
+    fn input_with_done_waits_for_confirmation_even_when_followed_by_a_close() {
+        for command in ["key escape", "click 100 100", "key escape\nclose Editor"] {
+            let mut h = Harness::apps();
+            h.start_task();
+            let first = h.picture();
+            if command.contains("close") {
+                h.input(Input::AppStarted {
+                    id: "editor".into(),
+                    generation: "new".into(),
+                });
+            }
+            h.reply(1, &format!("{command}\ndone \"30\"\n"));
+            h.result(1, ActionResult::Ok);
+            h.tick(400);
+            if command.contains("close") {
+                h.input(Input::Closed {
+                    epoch: h.machine.run_epoch,
+                    result: Ok("editor".into()),
+                });
+                h.tick(400);
+            }
+            h.start_round(2, 2);
+            assert!(!h.machine.view(h.now).tidying);
+            assert!(h.machine.view(h.now).summary.is_none());
+            h.reply(2, "replacetab\ndone\n");
+            h.result(2, ActionResult::Ok);
+            assert_tidying(&h, "30", &first);
+        }
+    }
+
+    #[test]
+    fn closetabs_shows_the_answer_while_waiting_and_after_a_partial_close_or_timeout() {
+        for closed in [0, 1] {
+            let mut h = browser_task("Read", strip_picture(1, START_PAGE, &[6], 1.0));
+            click_cycle(&mut h, 1, 1, 1, 1);
+            let page = strip_picture(2, GUIDE, &[6, 10, 14, 18], 1.0);
+            h.round_with_picture(2, page.clone(), None);
+            let answer = h.picture();
+            h.reply(2, "closetabs\ndone \"Maple\"");
+            assert_tidying(&h, "Maple", &answer);
+            assert_eq!(
+                act_commands(&h.round_with_picture(3, page.clone(), None)),
+                [2]
+            );
+            h.result(2, ActionResult::Ok);
+            h.tick(400);
+            assert_tidying(&h, "Maple", &answer);
+            h.now += TAB_CLOSE_TIMEOUT;
+            let after = if closed == 0 {
+                page
+            } else {
+                strip_picture(3, GUIDE, &[6, 10, 14], 1.0)
+            };
+            assert!(has_start_turn(&h.round_with_picture(4, after, None), 3));
+            assert_tidying(&h, "Maple", &answer);
+            h.input(Input::Stop);
+            assert_eq!(h.machine.summary.as_deref(), Some("Maple"));
+            h.assert_picture(&answer);
+        }
+    }
+
+    #[test]
+    fn interrupting_cleanup_finishes_with_the_visible_answer_and_releases_input() {
+        for cause in ["stop", "time", "steps", "stream", "stuck", "service", "app"] {
+            let mut h = Harness::new(TaskSettings::default());
+            let first = answer_in_new_window(&mut h);
+            assert_tidying(&h, "30", &first);
+            let effects = match cause {
+                "stop" => h.input(Input::Stop),
+                "time" => {
+                    h.machine.settings.running_limit = h.machine.limit_running_elapsed(h.now);
+                    h.tick(1)
+                }
+                "steps" => {
+                    h.machine.settings.step_limit = h.machine.steps_in_quota + 1;
+                    h.text(3, "look\n")
+                }
+                "stream" => {
+                    h.machine.settings.step_limit = h.machine.steps_in_quota + 1;
+                    h.text(3, "key escape\n");
+                    h.result(2, ActionResult::Ok)
+                }
+                "stuck" => {
+                    h.machine.no_valid_rounds = NO_COMMAND_LIMIT - 1;
+                    h.text_done(3, false)
+                }
+                "service" => fail_request(&mut h, EngineErrorKind::Server, 503),
+                _ => h.input(Input::Port(AgentPortEvent::Closed)),
+            };
+            if matches!(cause, "stop" | "time" | "stream" | "app") {
+                assert!(has_cancel(&effects, 3), "{cause}");
+            }
+            assert!(
+                effects
+                    .iter()
+                    .any(|e| matches!(e, Effect::Release { lease: LEASE })),
+                "{cause}"
+            );
+            let end = view(&effects).unwrap();
+            assert_eq!(end.state, TaskState::Done, "{cause}");
+            assert!(!end.tidying && end.error.is_none() && end.reason.is_none());
+            assert_eq!(end.summary.as_deref(), Some("30"));
+            h.assert_picture(&first);
+            h.ended(2, 10, 2);
+            assert_eq!(h.machine.usage.input, Some(10));
+            if has_cancel(&effects, 3) {
+                h.ended(3, 7, 1);
+                assert_eq!(h.machine.usage.input, Some(17));
+            }
+        }
+    }
+
+    #[test]
+    fn pausing_keeps_the_visible_answer_but_a_question_or_correction_hides_it() {
+        for takeover in [false, true] {
+            let mut h = Harness::new(TaskSettings::default());
+            let first = answer_in_new_window(&mut h);
+            let pause = if takeover {
+                Input::Port(AgentPortEvent::Preempted {
+                    lease: LEASE,
+                    command: None,
+                    escape: false,
+                })
+            } else {
+                Input::Pause
+            };
+            h.input(pause);
+            assert_eq!(h.machine.state, TaskState::Paused);
+            assert_tidying(&h, "30", &first);
+            h.input(Input::Resume);
+            assert!(has_start_turn(&h.start_round(4, 4), 4));
+            assert_tidying(&h, "30", &first);
+            if takeover {
+                h.text(4, "ask \"Which date?\"\n");
+                let question = h.machine.view(h.now);
+                assert!(!question.tidying && question.summary.is_none());
+                assert_eq!(question.question.as_deref(), Some("Which date?"));
+                assert_eq!(question.reason, Some(PauseReason::Question));
+            }
+            h.input(Input::Say {
+                text: "Today".into(),
+            });
+            let corrected = h.machine.view(h.now);
+            assert!(!corrected.tidying && corrected.summary.is_none());
+            assert!(h.machine.done_check.answer.is_none() && !h.machine.done_check.shown);
+            assert!(request_text(&h.start_round(5, 5)).contains("Today"));
+        }
+    }
+
+    #[test]
+    fn restart_and_restored_stop_keep_only_an_answer_that_was_shown() {
+        let mut h = Harness::new(TaskSettings::default());
+        answer_in_new_window(&mut h);
+        let mut data = serde_json::to_value(h.machine.record(h.now)).unwrap();
+        for restart in [true, false] {
+            let mut record: TaskRecord = serde_json::from_value(data.clone()).unwrap();
+            if restart {
+                record.restart();
+            } else {
+                record.stop(1234);
+            }
+            assert!(record.valid(record.view.id, true));
+            assert!(!record.view.tidying);
+            assert_eq!(record.view.state, TaskState::Done);
+            assert_eq!(record.view.summary.as_deref(), Some("30"));
+            assert!(super::super::conversation::context(&[record])
+                .unwrap()
+                .contains("Result: 30"));
+        }
+        data["continuation"]
+            .as_object_mut()
+            .unwrap()
+            .remove("shown");
+        data["view"].as_object_mut().unwrap().remove("tidying");
+        data["view"]["summary"] = serde_json::Value::Null;
+        let mut old: TaskRecord = serde_json::from_value(data).unwrap();
+        old.restart();
+        assert_eq!(old.view.reason, Some(PauseReason::Restarted));
+        assert!(!old.view.tidying);
     }
 
     #[test]
@@ -13447,10 +13817,11 @@ mod tests {
             } else {
                 h.tick(100)
             };
-            assert_eq!(h.machine.state, TaskState::Paused);
-            assert_eq!(h.machine.reason, Some(reason));
-            let saved = saved(&effects).unwrap().continuation.as_ref().unwrap();
-            assert_eq!(saved.done_check.answer.as_deref(), Some("Cedar"));
+            assert_eq!(h.machine.state, TaskState::Done);
+            assert_eq!(h.machine.reason, None);
+            let saved = saved(&effects).unwrap();
+            assert!(saved.continuation.is_none());
+            assert_eq!(saved.view.summary.as_deref(), Some("Cedar"));
         }
 
         let mut h = after_offer_click(UNTITLED);
