@@ -57,9 +57,10 @@ export function streamPreviewSource(handle) {
     return {
         interval: VIDEO_INTERVAL_MS,
         async frame() {
+            const note = handle.notice?.();
             const video = handle.video();
-            if (video) return { image: video, width: video.videoWidth, height: video.videoHeight };
-            return { text: handle.status() || tr('loading') };
+            if (video) return { image: video, width: video.videoWidth, height: video.videoHeight, note };
+            return { text: note || handle.status() || tr('loading') };
         },
         dispose() { handle.release(); },
     };

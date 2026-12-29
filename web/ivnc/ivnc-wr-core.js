@@ -37,6 +37,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import terminalStyles from "@xterm/xterm/css/xterm.css?inline";
 import { t, onLangChange, getLang } from "./lib/i18n.js?v=1";
 import { createFitNotice } from "./display-notice.js";
+import { createWindowNotice, watchWindows } from "./window-notice.js";
 import { createDesktopLauncher } from "./desktop-launcher.js";
 import { createAppStreams } from "./app-streams.js";
 import { createToolbar } from "./toolbar.js";
@@ -868,6 +869,32 @@ function InitUI() {
 	.web-terminal-pin[aria-pressed="true"]:hover,
 	.web-terminal-pin[aria-pressed="true"]:focus-visible { color: #c4deff; background: #355d8e; }
 	.web-terminal-pin[aria-pressed="true"]:active { color: #c4deff; background: #244268; }
+	.window-notice {
+		position: absolute; z-index: 4; top: 50%; left: 50%; transform: translate(-50%, -50%);
+		width: max-content; max-width: min(440px, calc(100% - 20px)); box-sizing: border-box;
+		pointer-events: none; text-align: center; white-space: pre-line; overflow-wrap: anywhere;
+		font: 14px/1.45 system-ui, sans-serif; color: #fff;
+	}
+	.window-notice.shown {
+		background: #1e293bf2; border: 1px solid #52647b; border-radius: 10px;
+		padding: 10px 14px; box-shadow: 0 3px 14px #0005;
+	}
+	.window-notice small { color: #cbd5e1; font-size: 13px; }
+	.window-notice [role=status] + div { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; margin-top: 10px; }
+	.window-notice button {
+		pointer-events: auto; cursor: pointer; touch-action: manipulation; min-height: 44px;
+		border: 1px solid #52647b; border-radius: 6px; background: #283649; color: inherit;
+		padding: 5px 10px; font: inherit;
+	}
+	.window-notice button:first-child { background: #e0f2fe; color: #0c4a6e; }
+	.window-notice button:focus-visible { outline: 2px solid #7dd3fc; outline-offset: 2px; }
+	.app-stream.preview .window-notice.shown { top: calc(50% + 14px); padding: 3px 5px; font-size: 12px; max-width: 100%; }
+	/* Without a window there is nothing to fit; the advice returns with it. */
+	body:has(.window-notice.shown) .display-notice { display: none; }
+	body:has(.web-terminal-modal:not(.minimized), dialog[open], .download-panel, .upload-toast,
+		:is(.toolbar-app-menu, .toolbar-rename, .toolbar-notice, .toolbar-info, .toolbar-more-menu,
+			.toolbar-hover-preview, .clipboard-assist, #capture-notice):not([hidden]),
+		.pwd-overlay, .update-overlay, .force-update-modal) .window-notice { display: none; }
 	.display-notice {
         position: fixed; z-index: 995; top: max(10px, env(safe-area-inset-top));
         left: calc((100% - var(--ivnc-sidebar-width, 0px)) / 2); transform: translateX(-50%);
@@ -2082,7 +2109,7 @@ export default function webrtc() {
 	let agentCursorControl = null;
 	let gestureController = null;
 	let cleanupGestureEvents = () => {};
-	let viewportController = null, fitNotice = null, desktopLauncher = null;
+	let viewportController = null, fitNotice = null, desktopLauncher = null, appWindows = null;
 	let virtualKeyboard = null;
 	let virtualKeyboardSettingsBridge = null;
 	let lastVirtualTargetInput = null;
@@ -2488,8 +2515,12 @@ export default function webrtc() {
 		webrtc.unmuteAudio();
 	}
 
+	const playing = () => videoPlaybackState === 'playing' && !recoveryState && !ended && !recovery.offline
+		&& (!videoConnected || videoConnected === 'connected');
+
 	function updateStatusDisplay() {
 		desktopLauncher?.update();
+		appWindows?.update();
         syncDisplayModeButton();
 		const key = ended || recoveryState || { connecting: 'videoConnecting', waiting: 'videoWaiting', blocked: 'videoBlocked',
 			'no-data': 'videoNoData', 'decode-error': 'videoDecodeError', 'playback-error': 'videoPlaybackError',
@@ -3705,9 +3736,17 @@ export default function webrtc() {
 			const postToParent = (message) => {
 				if (window.__IVNC_EMBED__) window.parent.postMessage({ ...message, view: window.location.pathname }, window.location.origin);
 			};
-			if (!window.__IVNC_APP_VIEW__) {
+			if (window.__IVNC_APP_VIEW__) {
+				window.__ivncHasWindows = false;
+				const standalone = !window.__IVNC_EMBED__ && createWindowNotice(videoContainer);
+				appWindows = watchWindows(() => playing() && !showStart, state => {
+					if (standalone) standalone.paint(state);
+					else postToParent({ type: 'ivnc-view-window', state });
+				});
+			} else {
 				appStreams = createAppStreams({
 					viewport: videoContainer,
+					onWindowAction: toolbarFeatureEnabled('console') ? toolbarController.windowAction : null,
 					onAgentDismiss: (id, through) => agentCursorControl?.dismissMarks(id, through),
                     displayMode: () => displayMode,
 					onDisplayChange: () => fitNotice?.update(),
@@ -3761,9 +3800,7 @@ export default function webrtc() {
 				toolbarController.addAppControl(appStreams.multiAppButton);
 				window.__ivncLocalDisplayId = () => appStreams?.localDisplay()?.id || '';
 				fitNotice = createFitNotice(appStreams, () => !!lastTaskbarData.windows?.length);
-				desktopLauncher = createDesktopLauncher(appStreams, consoleController, () =>
-					videoPlaybackState === 'playing' && !recoveryState && !ended && !recovery.offline
-					&& (!videoConnected || videoConnected === 'connected'));
+				desktopLauncher = createDesktopLauncher(appStreams, consoleController, playing);
 			}
 
 			videoContainer.appendChild(statusDisplayElement);
@@ -3849,6 +3886,7 @@ export default function webrtc() {
 				agentPanel?.destroy(); agentPanel = null;
 				fitNotice?.destroy(); fitNotice = null;
 				desktopLauncher?.destroy(); desktopLauncher = null;
+				appWindows?.destroy(); appWindows = null;
 				appStreams?.destroy(); appStreams = null;
                 cleanupDownloads();
                 cleanupUploads();
@@ -3915,6 +3953,7 @@ export default function webrtc() {
 			});
 			window.addEventListener('pagehide', event => {
 				if (event.persisted) return;
+				appWindows?.destroy(); appWindows = null;
 				cleanupUploads();
 				webrtc?.recovery.destroy();
 			});
@@ -4092,6 +4131,7 @@ export default function webrtc() {
 				postToParent({ type: 'ivnc-view-display' });
 			};
 			webrtc.ondatachannelopen = () => {
+				appWindows?.taskbar(null);
 				webrtc.recovery.alive();
 				uploads.reconnect();
 				startupInput.update();
@@ -4141,6 +4181,7 @@ export default function webrtc() {
 
 			webrtc.ondatachannelclose = () => {
 				desktopLauncher?.taskbar(null);
+				appWindows?.taskbar(null);
 				clearDisplayState();
 				startupInput.cancel();
 				suspendedChannel = null;
@@ -4223,6 +4264,11 @@ export default function webrtc() {
 
 			webrtc.ontaskbarupdate = (data) => {
 				lastTaskbarData = data || {};
+				appWindows?.taskbar(data);
+				if (window.__IVNC_APP_VIEW__ && window.__ivncHasWindows !== !!data?.windows?.length) {
+					window.__ivncHasWindows = !window.__ivncHasWindows;
+					postToParent({ type: 'ivnc-view-display' });
+				}
 				desktopLauncher?.taskbar(data);
 				if (appStreams) appStreams.update(lastTaskbarData.apps || []);
 				fitNotice?.update();
@@ -4379,6 +4425,7 @@ export default function webrtc() {
 			networkQualityBadge = null;
 			fitNotice?.destroy(); fitNotice = null;
 			desktopLauncher?.destroy(); desktopLauncher = null;
+			appWindows?.destroy(); appWindows = null;
 			appStreams?.destroy(); appStreams = null;
 			cleanupGestureEvents(); cleanupGestureEvents = () => {};
 			gestureController?.reset(); gestureController = null;

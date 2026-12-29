@@ -57,6 +57,20 @@ const cases = [
         }
         assert.equal(writes(calls).length, fixtures.length);
     }],
+    ['N7 independent desktop readiness changes without a process status change', async ({ page, seed }) => {
+        const app = seed({ independent_runtime: true, status: 'running', launch_error: null, window_ready: false });
+        const row = page.locator(`tr[data-app-id="${app.id}"]`);
+        for (const [ready, label] of [[false, '进程运行中 · 等待窗口'], [true, '窗口已出现'], [null, '运行中']]) {
+            app.window_ready = ready;
+            await page.locator('#nav-apps').click();
+            await row.getByText(label, { exact: true }).waitFor();
+            assert(await row.locator('.status-running').isVisible());
+        }
+        await page.evaluate(async () => (await import('/lib/i18n.js?v=1')).setLang('en'));
+        app.window_ready = false;
+        await page.locator('#nav-apps').click();
+        await row.getByText('Process running · waiting for window').waitFor();
+    }],
     ['suspended desktop, shared and background processes show a live warning with stop/restart available', async ({ page, apps, seed }) => {
         const fixtures = [
             seed({ name: 'Suspended desktop', status: 'running', window_ready: false }),

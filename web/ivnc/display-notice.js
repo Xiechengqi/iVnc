@@ -55,7 +55,8 @@ export function createFitNotice(streams, mainHasWindows) {
         const { id, view } = owner;
         const state = view.__ivncDisplayState;
         if (!state?.desktop || state.locked !== false || !state.scale) return null;
-        return { id, state, video: view.document.getElementById('stream') };
+        // Undefined in the view of an older version, which cannot tell.
+        return { id, state, video: view.document.getElementById('stream'), empty: !!id && view.__ivncHasWindows === false };
     }
 
     function dismiss() {
@@ -97,7 +98,7 @@ export function createFitNotice(streams, mainHasWindows) {
         const { width, height } = video.getBoundingClientRect();
         const ratio = Math.min(width / state.desktop.width, height / state.desktop.height) * state.scale;
         if (!(ratio > 0 && ratio < 0.5)) return dismiss();
-        if (!notice && firstVisit('ivnc.display-fit.v1:' + (id ? 'app:' + id : 'main'))) {
+        if (!notice && !active.empty && firstVisit('ivnc.display-fit.v1:' + (id ? 'app:' + id : 'main'))) {
             notice = { id, status: 'small', revision: state.revision };
             paint();
         }

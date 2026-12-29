@@ -133,9 +133,17 @@ pub struct TaskbarAppName {
 }
 
 /// The taskbar message body: desktop windows and application tabs.
-pub fn taskbar_json(windows: Vec<Value>, snapshot: &TaskbarApps) -> String {
-    json!({ "windows": windows, "apps": snapshot.apps,
-        "ordered_ids": snapshot.order.ordered_ids, "order_revision": snapshot.order.order_revision }).to_string()
+pub fn taskbar_json(
+    windows: Vec<Value>,
+    snapshot: &TaskbarApps,
+    window_seen: Option<bool>,
+) -> String {
+    let mut data = json!({ "windows": windows, "apps": snapshot.apps,
+        "ordered_ids": snapshot.order.ordered_ids, "order_revision": snapshot.order.order_revision });
+    if let Some(seen) = window_seen {
+        data["window_seen"] = Value::Bool(seen);
+    }
+    data.to_string()
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1197,11 +1205,18 @@ mod tests {
     #[test]
     fn taskbar_lists_windows_and_application_tabs() {
         let empty: serde_json::Value =
-            serde_json::from_str(&taskbar_json(vec![], &TaskbarApps::default())).unwrap();
+            serde_json::from_str(&taskbar_json(vec![], &TaskbarApps::default(), None)).unwrap();
         assert_eq!(
             empty,
             json!({"windows": [], "apps": [], "ordered_ids": [], "order_revision": 0})
         );
+        for seen in [false, true] {
+            let worker: Value =
+                serde_json::from_str(&taskbar_json(vec![], &TaskbarApps::default(), Some(seen)))
+                    .unwrap();
+            assert_eq!(worker["window_seen"], seen);
+            assert_eq!(worker["windows"], json!([]));
+        }
         let apps = [
             StreamApp {
                 id: "local".into(),
@@ -1230,6 +1245,7 @@ mod tests {
                 apps: apps.to_vec(),
                 ..Default::default()
             },
+            None,
         ))
         .unwrap();
         assert_eq!(value["windows"][0]["title"], "Files");
@@ -1450,7 +1466,7 @@ mod tests {
         snapshot.window_apps.insert(42, "a".into());
         state.set_taskbar_apps(snapshot.clone());
         assert_eq!(state.apps_generation.load(Ordering::Relaxed), 3);
-        let message: Value = serde_json::from_str(&taskbar_json(vec![], &snapshot)).unwrap();
+        let message: Value = serde_json::from_str(&taskbar_json(vec![], &snapshot, None)).unwrap();
         assert_eq!(message["ordered_ids"], json!(["b", "a"]));
         assert_eq!(message["order_revision"], 3);
         assert_eq!(message["apps"], json!([]));
