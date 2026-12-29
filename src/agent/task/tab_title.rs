@@ -52,11 +52,28 @@ fn close_buttons(strip: &[u32]) -> impl Iterator<Item = usize> + '_ {
     })
 }
 
-pub(super) fn count(strip: &[u32], plus_x: Option<f64>) -> Option<usize> {
-    let plus = plus_x?;
-    let n = close_buttons(strip).count();
-    let expected = 292.0 + 238.0 * n.checked_sub(1)? as f64;
-    ((plus - expected).abs() <= super::TAB_TOLERANCE).then_some(n)
+pub(super) fn count(strip: &[u32]) -> Option<usize> {
+    // The first × is one tab width from x=17, even when Chrome shrinks the tabs.
+    let mut last = 17;
+    let mut widths = Vec::new();
+    for x in close_buttons(strip) {
+        widths.push(x - last);
+        last = x;
+    }
+    widths.sort_unstable();
+    let widest = *widths.last()?;
+    // One tab can still be growing. A tab without an × would leave a wider gap.
+    if !(60..=242).contains(&widest) || widths.get(1).is_some_and(|w| widest - w > 4) {
+        return None;
+    }
+
+    // Only the + should remain between the last × and the window controls.
+    let tail = strip.get(last + 12..strip.len().checked_sub(42)?)?;
+    let left = tail.iter().position(|&c| c != 0)?;
+    let right = tail.iter().rposition(|&c| c != 0)?;
+    let center = 12.0 + (left + right) as f64 / 2.0;
+    (right - left < 22 && (center - 36.0).abs() <= 4.0 && !tail[left..=right].contains(&0))
+        .then_some(widths.len())
 }
 
 // Both strips must already have a count confirmed by the + button.
