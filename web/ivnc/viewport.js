@@ -1,3 +1,5 @@
+import { createPinchZoom } from './pinch-zoom.js';
+
 // Legacy original-size preferences now select a complete, stretched picture.
 export function normalizeDisplayMode(value) {
     if (value === 'native') return 'fill';
@@ -5,7 +7,10 @@ export function normalizeDisplayMode(value) {
 }
 
 // One work area for the desktop, input surface and embedded application views.
-export function createViewport({ root, container, video, overlay, toolbar, sidebar, isPinned, isToolbarReserved = isPinned, embedded, onChange }) {
+export function createViewport({ root, container, video, overlay, toolbar, sidebar, isPinned, isToolbarReserved = isPinned, embedded, cancelTouch, onChange }) {
+    const zoom = createPinchZoom({ root, container, overlay, cancelTouch, layout });
+    // Only the top-level visual viewport shrinks for the system keyboard.
+    const visualWindow = embedded ? window.frameElement?.ownerDocument.defaultView : window;
     let disposed = false, frame = 0, mode = 'fit', previousSize = '', pixelRatioQuery;
     let occlusion = { top: 0, inset: 0, left: 0, right: 0 };
     let caretRect = null, caretDesktop = null, caretActive = false, appliedShift = 0, virtualOverlayElement = null;
@@ -16,17 +21,18 @@ export function createViewport({ root, container, video, overlay, toolbar, sideb
     function layout() {
         if (disposed || !container.isConnected) return;
         const fullscreen = document.fullscreenElement;
-        // Software keyboards can resize only the visual viewport (not innerHeight
-        // or 100dvh). Embedded views already inherit their parent's work area.
-        const visual = !embedded && window.visualViewport;
+        const active = !embedded || window.__ivncViewActive !== false;
+        const visual = visualWindow?.visualViewport;
         const unzoomed = visual && Math.abs(visual.scale - 1) < 0.01;
         if (unzoomed) {
-            occlusion = {
-                top: Math.max(0, visual.offsetTop),
-                inset: Math.max(0, window.innerHeight - visual.height - visual.offsetTop),
-                left: Math.max(0, visual.offsetLeft || 0),
-                right: Math.max(0, window.innerWidth - (visual.width || window.innerWidth) - (visual.offsetLeft || 0)),
-            };
+            occlusion.inset = Math.max(0, visualWindow.innerHeight - visual.height - visual.offsetTop);
+            // Frames inherit the work area. Only the covered bottom edge is
+            // needed to lift a field in the frame's own zoomed picture.
+            if (!embedded) {
+                occlusion.top = Math.max(0, visual.offsetTop);
+                occlusion.left = Math.max(0, visual.offsetLeft || 0);
+                occlusion.right = Math.max(0, window.innerWidth - (visual.width || window.innerWidth) - (visual.offsetLeft || 0));
+            }
         } else if (!visual) {
             occlusion = { top: 0, inset: 0, left: 0, right: 0 };
         }
@@ -78,16 +84,14 @@ export function createViewport({ root, container, video, overlay, toolbar, sideb
             }
         }
         const effectiveInset = Math.max(inset, virtualInset);
-        let left = 0, videoTop = 0, videoWidth = width, videoHeight = areaHeight;
         const frameWidth = video.videoWidth || Math.max(1, width), frameHeight = video.videoHeight || Math.max(1, areaHeight);
-        const scale = Math.min(width / frameWidth, areaHeight / frameHeight);
+        const magnification = zoom.display(active);
+        const scale = Math.min(width / frameWidth, areaHeight / frameHeight) * magnification;
         const sourceWidth = frameWidth * scale, sourceHeight = frameHeight * scale;
-        if (mode === 'fit') {
-            videoWidth = sourceWidth; videoHeight = sourceHeight;
-            left = (width - videoWidth) / 2; videoTop = (areaHeight - videoHeight) / 2;
-        }
-        const presentedHeight = mode === 'fill' ? areaHeight : videoHeight;
-        const shift = caretShift(videoTop, presentedHeight, areaHeight, effectiveInset, reserved);
+        const videoWidth = mode === 'fit' ? sourceWidth : width * magnification;
+        const videoHeight = mode === 'fit' ? sourceHeight : areaHeight * magnification;
+        const left = origin(width, videoWidth, zoom.x), videoTop = origin(areaHeight, videoHeight, zoom.y);
+        const shift = active ? caretShift(videoTop, videoHeight, areaHeight, effectiveInset, reserved) : 0;
         if (shift !== appliedShift) {
             set(container, 'transition', window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'none' : 'transform .18s ease');
             appliedShift = shift;
@@ -102,10 +106,9 @@ export function createViewport({ root, container, video, overlay, toolbar, sideb
         // despite object-fit:fill, cropping a wide stream on a portrait iPad.
         // Keep the media box proportional, then stretch the whole layer. Its
         // bounding rect still matches the overlay, including input/caret math.
-        // The untransformed box also fits inside the area, so it adds no scroll.
         if (mode === 'fill' && sourceWidth > 0 && sourceHeight > 0) {
             set(video, 'transformOrigin', '0 0');
-            set(video, 'transform', `scale(${width / sourceWidth}, ${areaHeight / sourceHeight})`);
+            set(video, 'transform', `scale(${videoWidth / sourceWidth}, ${videoHeight / sourceHeight})`);
         } else {
             set(video, 'transform', 'none');
             set(video, 'transformOrigin', '');
@@ -116,6 +119,9 @@ export function createViewport({ root, container, video, overlay, toolbar, sideb
         const changed = size !== previousSize;
         previousSize = size;
         onChange({ width, height: areaHeight, changed });
+    }
+    function origin(area, size, center) {
+        return size <= area ? (area - size) / 2 : Math.max(area - size, Math.min(0, area / 2 - center * size));
     }
     function caretShift(originY, boxHeight, areaHeight, inset, reserved) {
         if (!caretActive || inset < 80 || !caretRect || !caretDesktop) return 0;
@@ -137,9 +143,20 @@ export function createViewport({ root, container, video, overlay, toolbar, sideb
     video.addEventListener('resize', schedule);
     video.addEventListener('loadedmetadata', schedule);
     window.addEventListener('resize', schedule);
-    if (!embedded) {
-        window.visualViewport?.addEventListener('resize', schedule);
-        window.visualViewport?.addEventListener('scroll', schedule);
+    // Preview and active frames can have exactly the same dimensions.
+    if (embedded) {
+        overlay.addEventListener('ivnc-view-active', layout);
+        window.addEventListener('pagehide', unwatchVisual);
+    }
+    const observed = visualWindow?.visualViewport;
+    const visualChanged = () => { if (!embedded || caretActive) schedule(); };
+    observed?.addEventListener('resize', visualChanged);
+    observed?.addEventListener('scroll', visualChanged);
+    function unwatchVisual(event) {
+        if (event?.persisted) return;
+        observed?.removeEventListener('resize', visualChanged);
+        observed?.removeEventListener('scroll', visualChanged);
+        window.removeEventListener('pagehide', unwatchVisual);
     }
     document.addEventListener('fullscreenchange', schedule);
     container.addEventListener('scroll', schedule, { passive: true });
@@ -170,11 +187,12 @@ export function createViewport({ root, container, video, overlay, toolbar, sideb
         manual(width, height, fit) { this.mode(fit ? 'fit' : 'fill'); },
         destroy() {
             disposed = true; cancelAnimationFrame(frame); observer.disconnect();
+            zoom.destroy();
             video.removeEventListener('resize', schedule);
             video.removeEventListener('loadedmetadata', schedule);
             window.removeEventListener('resize', schedule);
-            window.visualViewport?.removeEventListener('resize', schedule);
-            window.visualViewport?.removeEventListener('scroll', schedule);
+            overlay.removeEventListener('ivnc-view-active', layout);
+            unwatchVisual();
             document.removeEventListener('fullscreenchange', schedule);
             container.removeEventListener('scroll', schedule);
             pixelRatioQuery.removeEventListener('change', pixelRatioChanged);

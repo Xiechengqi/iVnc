@@ -374,6 +374,9 @@ test('AI conversation page', async t => {
                 }
                 await run('answer or confirm an action in Chinese', phone, 'light', questionReplies);
                 await run('answer or confirm an action in English', desktop, 'dark', questionReplies, 'en-US');
+                for (const width of [320, 390]) for (const locale of ['zh-CN', 'en-US']) {
+                    await run(`question link ${width} ${locale}`, { width, height: 844 }, 'light', questionLink, locale);
+                }
                 await run('model errors in Chinese', phone, 'light', modelErrors);
                 await run('model errors in English', desktop, 'dark', modelErrors, 'en-US');
                 for (const viewport of [desktop, phone, { width: 320, height: 640 }]) {
@@ -434,6 +437,43 @@ async function modelErrors(page, api, base) {
     await page.locator('.chat-actions .chat-pause').click();
     await visible(page, '[data-state=running]');
     assert(await page.locator('.chat-open-settings:visible, .chat-service-message:visible, .chat-error:visible').count() === 0);
+}
+
+async function questionLink(page, api, base) {
+    await page.goto(base + '/ai');
+    await ready(page);
+    const en = await page.evaluate(() => document.documentElement.lang === 'en');
+    const input = page.locator('.chat-input'), link = page.locator('.chat-question > a');
+    await input.fill(en ? 'Fill out my travel expense report.' : '帮我填写差旅报销单');
+    await input.press('Enter');
+    await visible(page, '[data-state=running]');
+    assert.equal(await link.count(), 0);
+    api.update({ state: 'paused', reason: 'question', picture: 1,
+        question: en ? 'Please sign in on the screen. Let me know when you are ready.' : '请在屏幕上登录报销系统，登录后告诉我。' });
+    await picture(page);
+    for (const [target, href] of [[{ app: 'form' }, '/?app=form'], [{ desktop: true }, '/'], [{ app: 'a/b &c' }, '/?app=a%2Fb%20%26c']]) {
+        api.update({ target });
+        await page.waitForFunction(href => document.querySelector('#desktop').getAttribute('href') === href, href);
+        assert.equal(await link.textContent(), en ? 'Go to the screen' : '去屏幕上处理');
+        const attributes = el => [el.getAttribute('href'), el.target, el.rel];
+        assert.deepEqual(await link.evaluate(attributes), await page.locator('#desktop').evaluate(attributes));
+        assert.deepEqual(await link.evaluate(attributes), [href, '_blank', 'noopener noreferrer']);
+        const box = await link.boundingBox(), text = await page.locator('.chat-question .chat-text').boundingBox();
+        assert(box.height >= 44 && box.y >= text.y + text.height && box.x >= 0 && box.x + box.width <= page.viewportSize().width);
+        await fit(page);
+        if (target.app === 'form') {
+            if (!en && page.context().browser().browserType().name() === 'chromium') {
+                await page.screenshot({ path: path.join(shots, 'question-' + page.viewportSize().width + '.png'), scale: 'css' });
+            }
+            const [screen] = await Promise.all([page.context().waitForEvent('page'), link.tap()]);
+            await screen.waitForURL(base + href);
+            await screen.waitForFunction(() => window.streams?.activeId() === 'form');
+            await screen.close();
+        }
+    }
+    await page.locator('.chat-screen-done').click();
+    await visible(page, '[data-state=running]');
+    assert.equal(await page.locator('.chat-answer a').count(), 0);
 }
 
 async function questionReplies(page, api, base) {

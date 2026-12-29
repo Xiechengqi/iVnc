@@ -27,14 +27,15 @@ const root=document.querySelector('#app'),container=document.querySelector('.vid
 let width=1280,height=720,pinned=true,pendingFrame;
 Object.defineProperties(video,{videoWidth:{get:()=>width},videoHeight:{get:()=>height}});
 video.requestVideoFrameCallback=cb=>{pendingFrame=cb};
-const messages=[];
+const messages=[],changes=[];
 const input=new Input(overlay,m=>messages.push(m));
 let viewport,interacting=false;
 const visibility=createToolbarVisibility({element:toolbar,pinned,onChange:()=>viewport?.layout(),interacting:()=>interacting});
-viewport=createViewport({root,container,video,overlay,toolbar,isToolbarReserved:()=>visibility.isReserved(),embedded:false,onChange:()=>input.resize()});
+viewport=createViewport({root,container,video,overlay,toolbar,isToolbarReserved:()=>visibility.isReserved(),embedded:false,
+ cancelTouch:()=>input.cancelTouch(),onChange:({changed})=>{changes.push(changed);input.resize()}});
 input.attach();
 input.setDisplayState({protocol:1,revision:1,desktop:{width:1920,height:1080},encoded:{width:1280,height:720}});
-window.fixture={input,viewport,visibility,messages,container,video,overlay,
+window.fixture={input,viewport,visibility,messages,changes,container,video,overlay,
  pin(value){pinned=value;visibility.setPinned(value);viewport.layout()},
  interact(value){interacting=value},
  frame(w,h){width=w;height=h;video.dispatchEvent(new Event('resize'));pendingFrame?.()},
@@ -75,7 +76,461 @@ async function cursorFixture(page) {
     });
 }
 
+async function phone(page, mode = 'fit') {
+    await page.setViewportSize({width:390,height:844});
+    await nextLayout(page);
+    await page.evaluate(async mode => {
+        const {createGestureNavigation} = await import('/gesture-navigation.mjs');
+        const {setLang} = await import('/lib/i18n.js?v=1');
+        setLang('zh');
+        const {input,viewport,messages,changes} = fixture;
+        const nav = createGestureNavigation({canHandle:()=>true, navigate:dir=>messages.push('switch,'+dir)});
+        input.gestureNavigation = () => nav;
+        input.setDisplayState({...input.displayState,desktop:{width:1280,height:720}});
+        input.setInputCapabilities({scroll_pixels:1});
+        viewport.mode(mode);
+        changes.length = messages.length = 0;
+        // Hold each contact's original target, including a second finger on a black bar.
+        const active = new Map(), factory = document.createTouch && document.createTouchList;
+        const list = items => factory ? document.createTouchList(...items) : items;
+        function touch(type,...points) {
+            const changed = points.map(([identifier,clientX,clientY]) => {
+                const previous = active.get(identifier);
+                if (type === 'end' || type === 'cancel') {
+                    active.delete(identifier);
+                    return previous;
+                }
+                const target = previous?.target || document.elementFromPoint(clientX,clientY);
+                const point = factory ? document.createTouch(window,target,identifier,clientX,clientY,clientX,clientY)
+                    : new Touch({identifier,clientX,clientY,target});
+                active.set(identifier,point);
+                return point;
+            });
+            const target = changed[0].target, all = [...active.values()];
+            const event = new TouchEvent('touch'+type,{bubbles:true,cancelable:true,touches:list(all),
+                targetTouches:list(all.filter(t=>t.target===target)),changedTouches:list(changed)});
+            target.dispatchEvent(event);
+            return event.defaultPrevented;
+        }
+        const pair = (d,x=195,y=404) => [[1,x-d/2,y],[2,x+d/2,y]];
+        const start = (...args) => pair(...args).forEach(p=>touch('start',p));
+        const move = (...args) => touch('move',...pair(...args));
+        const end = () => touch('end',[1],[2]);
+        Object.assign(fixture,{touch,start,move,end,setLang, pinch(from,to) { start(from); move(to); end(); }});
+    },mode);
+}
+
+async function tapPicture(page, x, y) {
+    const {video,input} = await bounds(page);
+    sameRect(video,input);
+    const px = Math.round((x-video.left)*1280/video.width), py = Math.round((y-video.top)*720/video.height);
+    await page.evaluate(()=>fixture.clear());
+    await page.touchscreen.tap(x,y);
+    await page.waitForFunction(()=>fixture.messages.length>=2);
+    const messages = await pointer(page);
+    assert.equal(messages.length,2);
+    for (const [index,message] of messages.entries()) {
+        const [, ,type,mx,my,button] = message.split(',');
+        assert.equal(type,'m');
+        assert.equal(+button,1-index);
+        assert(Math.abs(mx-px)<=2 && Math.abs(my-py)<=2, JSON.stringify({messages,px,py}));
+    }
+}
+
 const cases = [
+    ...['fit','fill'].map(mode=>['phone pinch maps taps before and after pan and rotation in '+mode, async page => {
+        await phone(page,mode);
+        await tapPicture(page,83,373);
+        await page.evaluate(()=>{fixture.clear();fixture.pinch(100,250)});
+        sameRect((await bounds(page)).video,{width:975});
+        assert.deepEqual(await page.evaluate(()=>fixture.messages),[]);
+        await tapPicture(page,297,448);
+        await page.evaluate(()=>{
+            fixture.clear();
+            fixture.pinch(100,180); // capped at 4x
+            fixture.start(80); fixture.move(80,75,370); fixture.end();
+        });
+        const {video:v} = await bounds(page);
+        sameRect(v,{width:1560,left:-705});
+        assert.deepEqual(await page.evaluate(()=>fixture.messages),[]);
+        const changes=await page.evaluate(()=>fixture.changes);
+        assert(changes.length && !changes.includes(true));
+        await tapPicture(page,154,320);
+        await page.evaluate(()=>{
+            fixture.container.style.display='none'; fixture.viewport.layout();
+        });
+        assert.equal((await bounds(page)).area.width,0);
+        await page.evaluate(()=>{fixture.container.style.display='';fixture.viewport.layout()});
+        sameRect((await bounds(page)).video,v);
+        await page.setViewportSize({width:844,height:390}); await nextLayout(page);
+        const rotated=await bounds(page);
+        assert(Math.abs((422-rotated.video.left)/rotated.video.width-(195-v.left)/v.width)<.001);
+        sameRect(rotated.video,{height:4*354});
+        await tapPicture(page,699,244);
+        await page.evaluate(()=>{fixture.frame(720,1280);document.querySelector('#toolbar').style.height='80px'});
+        await nextLayout(page);
+        const {area,video,input}=await bounds(page);
+        sameRect(input,video);
+        if(mode==='fit') sameRect(video,{left:(area.width-video.width)/2});
+        else assert(video.left<=0 && video.left+video.width>=area.width);
+        assert(video.top<=0 && video.bottom>=area.bottom);
+    }]),
+    ['phone pinch draws a 47 px login button at least 32 CSS pixels high at 2.5x', async page => {
+        await phone(page);
+        await page.evaluate(async()=>{
+            const image=new Image();
+            image.src=fixture.video.poster='data:image/svg+xml,'+encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720" font-family="sans-serif">
+              <rect width="1280" height="720" fill="#eaf0f6"/>
+              <path fill="#264660" d="M0 0h1280v56H0z"/>
+              <rect x="420" y="150" width="440" height="390" rx="16" fill="white"/>
+              <text x="470" y="225" font-size="28" fill="#18354c">登录报销系统</text>
+              <g fill="#f7f9fb" stroke="#b9c8d4">
+                <rect x="470" y="267" width="340" height="50" rx="6"/>
+                <rect x="470" y="338" width="340" height="50" rx="6"/>
+              </g>
+              <g fill="#576b80" font-size="19"><text x="486" y="299">邮箱</text><text x="486" y="370">密码</text></g>
+              <rect x="470" y="427" width="340" height="47" rx="6" fill="#1766cc"/>
+              <text x="640" y="458" text-anchor="middle" fill="white" font-size="20">登录</text>
+            </svg>`);
+            await image.decode();
+            fixture.pinch(100,250);
+        });
+        await nextLayout(page);
+        sameRect((await bounds(page)).video,{width:975,height:548.4375});
+        const png=await page.screenshot({scale:'css',path:page.context().browser().browserType().name()==='chromium'
+            ? path.resolve(root,'../../target/ui/zoom-390.png') : undefined});
+        // Count the blue pixels through the button, away from its lettering.
+        const height=await page.evaluate(async url=>{
+            const image=new Image(); image.src=url; await image.decode();
+            const canvas=document.createElement('canvas'); canvas.height=image.height;
+            const ctx=canvas.getContext('2d'); ctx.drawImage(image,0,0);
+            const {data}=ctx.getImageData(100,0,1,image.height);
+            let rows=0;
+            for(let i=0;i<data.length;i+=4) if(data[i]<40 && data[i+1]<120 && data[i+2]>190) rows++;
+            return rows;
+        },'data:image/png;base64,'+png.toString('base64'));
+        assert(height>=32 && height<=37, String(height));
+    }],
+    ['phone pinch holds undecided moves, follows an off-centre point and gives ties to scroll', async page => {
+        await phone(page,'fill');
+        const result=await page.evaluate(()=>{
+            const {input,overlay,start,move,end}=fixture;
+            input._clock=()=>1000;
+            let moves=0;
+            overlay.addEventListener('touchmove',()=>moves++);
+            start(100,130,300);
+            const contacts=input._activeTouches.size;
+            const held=move(111,139,300);
+            const width=fixture.bounds().video.width;
+            move(112,140,300); end();
+            return {contacts,held,width,moves};
+        });
+        assert.deepEqual(result,{contacts:2,held:true,width:390,moves:0});
+        sameRect((await bounds(page)).video,{width:436.8,left:-5.6,top:-36});
+        assert.deepEqual(await page.evaluate(()=>fixture.messages),[]);
+        await page.evaluate(()=>{
+            fixture.pinch(112,100);
+            fixture.start(100); fixture.move(112,195,416); fixture.move(200,195,452); fixture.end();
+            fixture.input.scrollInput.flush();
+        });
+        sameRect((await bounds(page)).video,{width:390});
+        assert.deepEqual(await pointer(page),['i,1,w2,0,-48']);
+    }],
+    ['phone ignores a resting toolbar thumb for scrolling, pinching and lifting', async page => {
+        await phone(page);
+        for (const trackpad of [false,true]) {
+            const result=await page.evaluate(trackpad=>{
+                const {input,touch,messages,start,end}=fixture;
+                input.setTrackpadMode(trackpad);
+                input._clock=()=>1000;
+                touch('start',[9,100,826]);
+                fixture.clear();
+                function scroll() {
+                    touch('start',[1,195,404]); touch('move',[1,195,356]); touch('end',[1]);
+                    input.scrollInput.flush();
+                    return messages.splice(0).map(m=>m.split(',').slice(-2).join(','));
+                }
+                const single=scroll();
+                // Each finger moves separately. The first move is below the decision threshold.
+                start(100); touch('move',[1,145,395]); touch('move',[2,245,389]); end();
+                input.scrollInput.flush();
+                const pair=messages.splice(0);
+                fixture.pinch(100,200);
+                const zoom=fixture.bounds().video.width;
+                const pinch=messages.splice(0), zoomed=scroll();
+                fixture.pinch(200,100);
+                touch('end',[9]);
+                return {single,pair,zoom,pinch,zoomed};
+            },trackpad);
+            assert.deepEqual(result,{single:['1,0','0,0','0,120'],pair:['i,1,w2,0,12'],
+                zoom:780,pinch:[],zoomed:['1,0','0,0','0,120']});
+        }
+    }],
+    ['phone pinch captures the black bar and all remaining touches', async page => {
+        await phone(page);
+        await page.evaluate(()=>{
+            fixture.touch('start',[1,195,400]);
+            fixture.touch('start',[2,195,530]); // below the 219 px picture
+        });
+        await page.waitForTimeout(800);
+        await page.evaluate(()=>{
+            const {touch}=fixture;
+            touch('move',[1,195,335],[2,195,595]);
+            touch('end',[2]); touch('move',[1,235,335]);
+        });
+        await page.waitForTimeout(900);
+        await page.evaluate(()=>fixture.touch('end',[1]));
+        sameRect((await bounds(page)).video,{width:780});
+        assert.deepEqual(await page.evaluate(()=>fixture.messages),[]);
+        await tapPicture(page,215,390);
+    }],
+    ['phone pinch can resume, ignore a third finger, cancel and snap to 1x', async page => {
+        await phone(page);
+        await page.evaluate(()=>{
+            const {start,move,touch}=fixture;
+            start(100); move(250); touch('end',[2]); touch('move',[1,110,360]);
+        });
+        const before=(await bounds(page)).video;
+        sameRect(before,{width:975});
+        await page.evaluate(()=>{
+            const {touch}=fixture;
+            touch('start',[2,210,360]); touch('start',[3,320,458]);
+            touch('move',[3,70,340]); touch('end',[3]); touch('move',[1,110,360],[2,210,360]);
+        });
+        sameRect((await bounds(page)).video,before);
+        await page.evaluate(()=>{fixture.move(100,210,360);fixture.touch('cancel',[1],[2])});
+        sameRect((await bounds(page)).video,{left:before.left+50});
+        await page.evaluate(()=>fixture.pinch(250,104));
+        sameRect((await bounds(page)).video,{width:390,left:0});
+        assert.deepEqual(await page.evaluate(()=>fixture.messages),[]);
+        await tapPicture(page,222,415);
+    }],
+    ['phone slowly separates scroll from pinch and keeps a decided gesture until release', async page => {
+        await phone(page,'fill');
+        for(const trackpad of [false,true]) {
+            const scroll=await page.evaluate(trackpad=>{
+                const {input,start,move,touch,messages}=fixture;
+                input.setTrackpadMode(trackpad);
+                let time=1000;
+                input._clock=()=>time;
+                fixture.clear(); start(100);
+                for(let i=1;i<=100;i++) { time+=20; move(100+i%9,195,404-i*2); }
+                touch('end',[2]); touch('end',[1]); input.scrollInput.flush();
+                return messages;
+            },trackpad);
+            assert(scroll.every(m=>m.startsWith('i,1,w2,0,')),JSON.stringify(scroll));
+            assert(Math.abs(scroll.reduce((sum,m)=>sum+Number(m.split(',')[4]),0)-200)<.05);
+            sameRect((await bounds(page)).video,{width:390});
+        }
+        await page.evaluate(()=>{
+            fixture.input.setTrackpadMode(false);
+            fixture.clear(); fixture.start(100);
+            for(let i=1;i<=75;i++) fixture.move(100+i*2,195+i/2,404+i/3);
+            fixture.end();
+        });
+        await nextLayout(page);
+        sameRect((await bounds(page)).video,{width:975,left:-255,top:-581});
+        assert.deepEqual(await page.evaluate(()=>fixture.messages),[]);
+        await tapPicture(page,182,324);
+    }],
+    ['phone spreading after a swipe starts cancels the reserved switch at 1x', async page => {
+        await phone(page);
+        for (const trackpad of [false,true]) {
+            const sent=await page.evaluate(trackpad=>{
+                const {input,start,move,end,messages}=fixture;
+                input.setTrackpadMode(trackpad);
+                input._clock=()=>1000;
+                fixture.clear();
+                start(100); move(100,210); move(120,305); end();
+                input.scrollInput.flush();
+                const lateSpread=messages.splice(0);
+                start(100); move(100,210); move(100,305); end();
+                return {lateSpread,parallel:messages};
+            },trackpad);
+            assert.deepEqual(sent,{lateSpread:[],parallel:['switch,-1']});
+            sameRect((await bounds(page)).video,{width:390});
+        }
+    }],
+    ['phone pinch keeps app switching at 1x and only one-finger scrolling while zoomed', async page => {
+        await phone(page);
+        const sent=await page.evaluate(()=>{
+            const {start,move,end,messages,touch,input}=fixture;
+            input._clock=()=>1000;
+            start(100); move(100,207); move(100,306); end();
+            const swipe=messages.splice(0);
+            fixture.pinch(100,200);
+            start(100); move(100,305); move(100,325); end();
+            const pan=messages.splice(0);
+            touch('start',[1,195,404]);touch('move',[1,195,356]);touch('end',[1]);
+            input.scrollInput.flush();
+            const scroll=messages.splice(0);
+            fixture.overlay.dispatchEvent(new WheelEvent('wheel',{bubbles:true,cancelable:true,
+                ctrlKey:true,clientX:195,clientY:404,deltaY:120}));
+            input.scrollInput.flush();
+            return {swipe,pan,scroll,wheel:messages};
+        });
+        assert.deepEqual(sent.swipe,['switch,-1']);
+        assert.deepEqual(sent.pan,[]);
+        assert.deepEqual(sent.scroll.map(m=>m.split(',').slice(-2).join(',')),['1,0','0,0','0,120']);
+        assert.deepEqual(sent.wheel,['i,1,w2,0,120']);
+        sameRect((await bounds(page)).video,{width:780,left:-65});
+    }],
+    ...['fit','fill'].map(mode=>['phone zoomed taps survive repeated layouts and keyboard caret shifts in '+mode, async page => {
+        await phone(page,mode);
+        await page.emulateMedia({reducedMotion:'reduce'});
+        await page.evaluate(()=>{
+            fixture.pinch(100,250);
+            fixture.start(100); fixture.move(100,117); fixture.end();
+        });
+        const original=(await bounds(page)).video;
+        sameRect(original,{width:975,left:-370.5});
+        const bottom=mode==='fit'?700:495;
+        const resetScroll=await page.evaluate(bottom=>{
+            const visual=Object.assign(new EventTarget(),{width:390,height:486,offsetTop:0,offsetLeft:0,scale:1});
+            Object.defineProperty(window,'visualViewport',{configurable:true,value:visual});
+            const {viewport,container}=fixture;
+            for(let i=0;i<40;i++) {
+                container.scrollLeft=80; container.scrollTop=40;
+                viewport.caret([600,i%2?bottom-18:50,2,18],{width:1280,height:720},true);
+                viewport.layout();
+                if(container.scrollLeft || container.scrollTop) return false;
+            }
+            return true;
+        },bottom);
+        assert(resetScroll);
+        await nextLayout(page);
+        const {video,area,bar}=await bounds(page);
+        assert(area.top<0 && bar.top===450);
+        assert(Math.abs(video.top+video.height*bottom/720-(bar.top-44))<1);
+        sameRect(video,{left:original.left,top:original.top+area.top,width:975});
+        await tapPicture(page,98,182);
+        await tapPicture(page,246,398);
+        await page.evaluate(()=>fixture.viewport.caret(null));
+        await nextLayout(page);
+        sameRect((await bounds(page)).video,original);
+        assert.deepEqual((await bounds(page)).scroll,[0,0]);
+    }]),
+    ['phone pinch keeps the zoomed caret above the keyboard and reset in the root', async page => {
+        await phone(page);
+        await page.emulateMedia({reducedMotion:'reduce'});
+        const reset=page.getByRole('button',{name:'还原画面大小',exact:true});
+        assert.equal(await reset.count(),0);
+        await page.evaluate(()=>fixture.pinch(100,250));
+        assert.equal(await reset.textContent(),'还原');
+        const box=await reset.boundingBox();
+        assert(box.width>=44 && box.height>=44 && box.y<=20 && box.x+box.width>=370);
+        assert(await reset.evaluate(el=>el.parentElement.id==='app'));
+        await page.evaluate(()=>{
+            const visual=Object.assign(new EventTarget(),{width:390,height:486,offsetTop:0,offsetLeft:0,scale:1});
+            Object.defineProperty(window,'visualViewport',{configurable:true,value:visual});
+            fixture.viewport.caret([600,676,2,24],{width:1280,height:720},true);
+        });
+        await nextLayout(page);
+        const {video,bar}=await bounds(page);
+        assert(Math.abs(video.top+video.height*700/720-(bar.top-44))<1);
+        assert.deepEqual(await reset.boundingBox(),box);
+        await page.evaluate(()=>fixture.setLang('en'));
+        const english=page.getByRole('button',{name:'Reset picture size',exact:true});
+        assert.equal(await english.textContent(),'Reset');
+        await english.tap();
+        await english.waitFor({state:'hidden'});
+        sameRect((await bounds(page)).video,{width:390});
+        await page.evaluate(()=>{fixture.viewport.caret(null);fixture.viewport.layout();fixture.pinch(100,200)});
+        await english.press('Enter');
+        await english.waitFor({state:'hidden'});
+        sameRect((await bounds(page)).video,{width:390});
+        assert.deepEqual(await page.evaluate(()=>fixture.messages),[]);
+        await page.evaluate(()=>{fixture.pinch(100,200);fixture.viewport.destroy()});
+        assert.equal(await page.locator('#app button').count(),0);
+        assert(await page.evaluate(()=>{
+            fixture.setLang('zh');
+            fixture.start(100);
+            const delivered=fixture.input._activeTouches.size===2;
+            fixture.end();
+            return delivered;
+        }));
+    }],
+    ['phone pinch drops a one-finger scroll before its queued wheel or fling can fire', async page => {
+        await phone(page);
+        await page.evaluate(()=>{
+            const {touch,move,end}=fixture;
+            touch('start',[1,145,365]); touch('move',[1,145,404]); fixture.clear();
+            touch('start',[2,245,404]); move(200); end();
+        });
+        await page.waitForTimeout(100);
+        sameRect((await bounds(page)).video,{width:780});
+        assert.deepEqual(await page.evaluate(()=>fixture.messages),[]);
+        // At 2x the second contact alone cancels scrolling, even with no layout.
+        await page.evaluate(()=>{
+            const {touch,end,input}=fixture;
+            touch('start',[1,145,365]); touch('move',[1,145,404]); fixture.clear();
+            touch('start',[2,245,404]); end(); input.scrollInput.flush();
+        });
+        assert.deepEqual(await page.evaluate(()=>fixture.messages),[]);
+    }],
+    ['phone pinch clears keyboard double-tap history and restores the drawn cursor', async page => {
+        await phone(page);
+        const result=await page.evaluate(async()=>{
+            const {input,overlay,touch,messages}=fixture;
+            await input.setUseBrowserCursors(false);
+            let opens=0;
+            input.onscreendoubletap=()=>opens++;
+            const primary=type=>overlay.dispatchEvent(new PointerEvent('pointer'+type,{
+                pointerType:'touch',isPrimary:true,clientX:145,clientY:404,bubbles:true}));
+            primary('down'); fixture.start(100);
+            touch('move',[2,345,404]); primary('up'); fixture.end();
+            primary('down'); primary('up');
+            return {opens,visibility:getComputedStyle(input.cursorDiv).visibility,messages};
+        });
+        assert.deepEqual(result,{opens:0,visibility:'visible',messages:[]});
+        sameRect((await bounds(page)).video,{width:780});
+    }],
+    ['pinch after a drag releases exactly once at the last drag position', async page => {
+        await phone(page);
+        await page.evaluate(()=>{
+            const {touch,move,end}=fixture;
+            touch('start',[1,105,404]); touch('move',[1,145,404]);
+            touch('start',[2,245,404]); move(250); end();
+        });
+        assert.deepEqual(await page.evaluate(()=>fixture.messages),['i,1,m,476,360,1,0','i,1,m,476,360,0,0']);
+        sameRect((await bounds(page)).video,{width:975});
+        await page.evaluate(()=>{
+            const {touch,move,end}=fixture;
+            fixture.clear();
+            touch('start',[1,105,404]); touch('move',[1,145,404]);
+            touch('start',[2,245,404]); move(150); end();
+        });
+        assert.deepEqual(await page.evaluate(()=>fixture.messages),['i,1,m,574,360,1,0','i,1,m,574,360,0,0']);
+    }],
+    ['trackpad drag releases on a second finger and a cancelled tap never clicks', async page => {
+        await phone(page);
+        await page.evaluate(()=>{
+            const {input,touch,start,move,end}=fixture;
+            input.setTrackpadMode(true);
+            input._clock=()=>1000;
+            touch('start',[1,145,404]); touch('end',[1]);
+            start(100); move(100,195,356); end();
+            input.scrollInput.flush();
+            start(100); touch('cancel',[2]); touch('end',[1]);
+        });
+        await page.waitForTimeout(260);
+        assert.deepEqual(await pointer(page),['i,1,m2,0,0,1,0','i,1,m2,0,0,0,0','i,1,w2,0,48']);
+    }],
+    ['trackpad two-finger tap right-clicks and pinch is local', async page => {
+        await phone(page);
+        await page.evaluate(()=>{
+            fixture.input.setTrackpadMode(true);
+            fixture.start(100); fixture.touch('end',[2]); fixture.touch('end',[1]);
+        });
+        await page.waitForTimeout(260);
+        assert.deepEqual(await pointer(page),['i,1,m2,0,0,4,0','i,1,m2,0,0,0,0']);
+        await page.evaluate(()=>{
+            fixture.clear(); fixture.pinch(100,250);
+            fixture.start(100); fixture.move(100,305); fixture.end();
+        });
+        sameRect((await bounds(page)).video,{width:975,left:-182.5});
+        assert.deepEqual(await page.evaluate(()=>fixture.messages),[]);
+    }],
     ['proportional fit, measured toolbar and portrait reflow', async page => {
         let b=await bounds(page); assert.equal(b.area.height,764); assert.equal(b.video.width,1280); assert.equal(b.video.height,720); assert.equal(b.video.top,22); assert.deepEqual(b.video,b.input);
         await page.setViewportSize({width:500,height:1000}); await nextLayout(page);
