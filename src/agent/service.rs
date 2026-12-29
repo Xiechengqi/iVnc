@@ -562,6 +562,8 @@ impl TaskEntry {
 #[derive(Default)]
 struct ServiceState {
     task: Option<TaskEntry>,
+    // A manual pause can be queued ahead of a correction before its view is published.
+    pause_requested: bool,
 }
 
 struct ServiceInner {
@@ -631,7 +633,10 @@ impl AgentService {
                 store,
                 latency: Mutex::default(),
                 targets: Targets { apps, connector },
-                state: Mutex::new(ServiceState { task }),
+                state: Mutex::new(ServiceState {
+                    task,
+                    ..Default::default()
+                }),
                 history_change: Mutex::new(()),
                 history: watch::channel(()).0,
                 views: watch::channel(None).0,
@@ -685,7 +690,7 @@ impl AgentService {
         state.task.as_ref()?.read(|view| view.picture.clone())
     }
 
-    fn model(&self) -> Result<(TaskSettings, Engine), ApiError> {
+    fn model(&self, current: Option<&Engine>) -> Result<(TaskSettings, Engine), ApiError> {
         let stored = self.inner.store.settings().map_err(ApiError::from)?;
         if !stored.settings.configured() {
             return Err(ApiError::new(
@@ -695,7 +700,16 @@ impl AgentService {
         }
         let task_settings = stored.settings.task_settings();
         let config = stored.engine_config();
-        let mut engine = Engine::new(config.clone()).map_err(|error| {
+        if let Some(engine) = current.filter(|engine| engine.matches(&config)) {
+            return Ok((task_settings, engine.clone()));
+        }
+        // TaskSettings supplies effort on each request, so clearing it doesn't
+        // require a new client or fall back to an old engine default.
+        let mut engine = Engine::new(EngineConfig {
+            effort: None,
+            ..config.clone()
+        })
+        .map_err(|error| {
             ApiError::new(
                 "agent_engine_invalid",
                 "The agent model configuration cannot be used",
@@ -760,7 +774,7 @@ impl AgentService {
                 _ => Target::None,
             },
         };
-        let (settings, engine) = self.model()?;
+        let (settings, engine) = self.model(None)?;
         let apps = self.inner.targets.apps.is_some();
         let id = self.inner.store.reserve_task()?;
         let mut machine = TaskMachine::for_target(id, settings, target, apps, timestamp());
@@ -855,6 +869,7 @@ impl AgentService {
         ));
         let view = handle.view.borrow().clone();
         state.task = Some(TaskEntry::Live(Arc::clone(&handle)));
+        state.pause_requested = false;
         self.inner
             .views
             .send_replace(Some((view.clone(), view.target.json())));
@@ -867,8 +882,10 @@ impl AgentService {
     }
 
     pub fn pause(&self) -> Result<(), ApiError> {
-        if let TaskEntry::Live(handle) = self.inner.state.lock().unwrap().live_task()? {
+        let mut state = self.inner.state.lock().unwrap();
+        if let TaskEntry::Live(handle) = state.live_task()? {
             handle.pause();
+            state.pause_requested = true;
         }
         Ok(())
     }
@@ -878,20 +895,19 @@ impl AgentService {
     }
 
     fn continue_task(&self, text: Option<String>) -> Result<(), ApiError> {
-        let id = {
+        let (id, current) = {
             let state = self.inner.state.lock().unwrap();
             match state.live_task()? {
-                TaskEntry::Live(handle) => {
-                    match text {
-                        Some(text) => handle.say(text),
-                        None => handle.resume(),
-                    }
-                    return Ok(());
-                }
-                TaskEntry::Restored(record) => record.view.id,
+                TaskEntry::Live(handle) => (
+                    handle.view.borrow().id,
+                    Some(handle.engine.borrow().clone()),
+                ),
+                TaskEntry::Restored(record) => (record.view.id, None),
             }
         };
-        let (settings, engine) = self.model()?;
+        // A pause can already be queued while the published view is still running.
+        // Let the runner decide whether this command actually resumes the task.
+        let model = self.model(current.as_ref());
         let apps = self.inner.targets.apps.is_some();
         let mut state = self.inner.state.lock().unwrap();
         // A stop or another browser's resume may have won while reading settings.
@@ -901,11 +917,23 @@ impl AgentService {
         }
         match entry {
             TaskEntry::Live(handle) => {
-                if let Some(text) = text {
-                    handle.say(text);
-                }
+                let model = match model {
+                    Ok(model) => Some(model),
+                    // A correction to a running task needs no saved model.
+                    Err(_)
+                        if text.is_some()
+                            && !state.pause_requested
+                            && handle.view.borrow().state == TaskState::Running =>
+                    {
+                        None
+                    }
+                    Err(error) => return Err(error),
+                };
+                handle.continue_with(text, model);
+                state.pause_requested = false;
             }
             TaskEntry::Restored(record) => {
+                let (settings, engine) = model?;
                 let machine = TaskMachine::restore(
                     *record.clone(),
                     settings,
@@ -1549,6 +1577,252 @@ mod tests {
         .await
     }
 
+    fn refusal(status: &str, message: &str) -> Vec<u8> {
+        let body = json!({"error":{"message":message}}).to_string();
+        format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}", body.len()).into_bytes()
+    }
+
+    #[tokio::test]
+    async fn resume_and_say_after_401_use_the_saved_service_and_keep_the_task() {
+        for say in [false, true] {
+            let (old, mut first, old_server) =
+                mock_server(|_, _| vec![refusal("401 Unauthorized", "invalid key secret-key")])
+                    .await;
+            let (new, mut second, new_server) =
+                mock_server(|_, _| vec![chat_response("done \"all set\"\n", 4, 2)]).await;
+            let store = configured_store(&old);
+            let factory = Arc::new(PortFactory::new(ScriptControls::default()));
+            let service = service_with_connector(store.clone(), None, factory_connector(&factory));
+            let start = service
+                .start("my request".into(), Some(&json!({"desktop":true})), None)
+                .unwrap();
+            let paused = wait_task(&service, |v| v.state == TaskState::Paused).await;
+            let original = soon(first.recv()).await.unwrap();
+            assert!(original.authorization.as_deref() == Some("Bearer secret-key"));
+            let (url, server) = listen(browser_router(browser_state(true, &service))).await;
+            let mut socket = connect_browser(&url).await;
+            let data = client_json(&mut socket).await["task"].take();
+            assert!(!data.to_string().contains("secret-key"));
+            assert_eq!(data["error"], json!({"kind":"auth","status":401}));
+            assert_eq!(data["detail"], "invalid key <redacted>");
+            let tasks = url.replace("ws://", "http://").replace("/ws", "/tasks");
+            let history: Value = reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap()
+                .get(tasks)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(history["tasks"][0]["error"], data["error"]);
+            assert!(!history.to_string().contains("secret-key"));
+            server.abort();
+
+            store
+                .save(&parse_patch(&json!({"model":""})).unwrap())
+                .unwrap();
+            for message in [r#"{"type":"resume"}"#, r#"{"type":"say","text":"ignored"}"#] {
+                let reply = handle_client_text(&service, message);
+                assert_eq!(reply["code"], "agent_not_configured");
+                assert_eq!(service.snapshot().task.unwrap(), paused);
+            }
+            let fixed = store.save(&parse_patch(&json!({
+                "base_url":new,"key":"corrected-key","model":"new-model","effort":"high",
+                "coordinates":"normalized","instructions":"new instructions","mode":"careful"
+            })).unwrap()).unwrap();
+            service.settings_changed(&fixed);
+            if say {
+                service.say("include details".into()).unwrap();
+            } else {
+                service.resume().unwrap();
+            }
+            let next = soon(second.recv()).await.unwrap();
+            assert!(next.authorization.as_deref() == Some("Bearer corrected-key"));
+            let body = next.json();
+            assert_eq!(body["model"], "new-model");
+            assert_eq!(body["reasoning_effort"], "high");
+            let text = body.to_string();
+            for expected in [
+                "my request",
+                "new instructions",
+                "0-1000 grid",
+                "At most 1 input",
+            ] {
+                assert!(text.contains(expected));
+            }
+            assert_eq!(text.contains("include details"), say);
+            assert!(!text.contains("ignored") && !text.contains("iVnc was restarted"));
+            let done = wait_task(&service, |v| v.state == TaskState::Done).await;
+            assert_eq!(done.id, start.id);
+            assert_eq!(done.summary.as_deref(), Some("all set"));
+            assert!(done.error.is_none() && done.detail.is_none());
+            assert!(!serde_json::to_string(&done)
+                .unwrap()
+                .contains("corrected-key"));
+            assert!(first.try_recv().is_err() && second.try_recv().is_err());
+            old_server.abort();
+            new_server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn only_changes_to_the_model_connection_replace_the_client() {
+        let store = configured_store("http://localhost/v1");
+        let factory = Arc::new(PortFactory::new(ScriptControls::default()));
+        let service = service_with_connector(store.clone(), None, factory_connector(&factory));
+        let (_, mut engine) = service.model(None).unwrap();
+        for (patch, reuse) in [
+            (
+                json!({"base_url":"http://localhost/v1/chat/completions/"}),
+                true,
+            ),
+            (json!({"effort":"high", "coordinates":"normalized"}), true),
+            (json!({"key":"new-key"}), false),
+            (json!({"model":"other"}), false),
+            (json!({"base_url":"http://localhost/v2"}), false),
+            (json!({"api":"responses"}), false),
+            (
+                json!({"proxy":"http://localhost:3128", "key":"new-key"}),
+                false,
+            ),
+        ] {
+            service.settings_changed(&store.save(&parse_patch(&patch).unwrap()).unwrap());
+            let (_, next) = service.model(Some(&engine)).unwrap();
+            assert_eq!(engine.same_client(&next), reuse);
+            engine = next;
+        }
+    }
+
+    #[tokio::test]
+    async fn saving_unchanged_or_task_only_settings_preserves_fallback_and_prompt_prefix() {
+        let (base, mut requests, server) = mock_server(|_, n| match n {
+            1 => vec![refusal("400 Bad Request", "unsupported stream_options")],
+            2..=4 => vec![chat_response("ask \"ready?\"\n", 3, 1)],
+            _ => vec![chat_response("done\n", 3, 1)],
+        })
+        .await;
+        let store = configured_store(&base);
+        let save = |values| store.save(&parse_patch(&values).unwrap()).unwrap();
+        save(json!({"effort":"low"}));
+        let factory = Arc::new(PortFactory::new(ScriptControls::default()));
+        let service = service_with_connector(store.clone(), None, factory_connector(&factory));
+        service
+            .start("work".into(), Some(&json!({"desktop":true})), None)
+            .unwrap();
+        assert!(soon(requests.recv())
+            .await
+            .unwrap()
+            .json()
+            .get("stream_options")
+            .is_some());
+        let first = soon(requests.recv()).await.unwrap().json();
+        let prefix = &first["messages"].as_array().unwrap()[..2];
+        for (values, effort) in [
+            (
+                json!({"key":"secret-key","model":"test-model"}),
+                json!("low"),
+            ),
+            (json!({"effort":"high","max_steps":200}), json!("high")),
+            (json!({"effort":""}), Value::Null),
+        ] {
+            wait_task(&service, |v| v.reason == Some(PauseReason::Question)).await;
+            service.settings_changed(&save(values));
+            service.resume().unwrap();
+            let request = soon(requests.recv()).await.unwrap().json();
+            assert!(request.get("stream_options").is_none());
+            assert_eq!(request["reasoning_effort"], effort);
+            assert_eq!(&request["messages"].as_array().unwrap()[..2], prefix);
+        }
+        wait_task(&service, |v| v.state == TaskState::Done).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn say_while_running_keeps_the_active_model_and_instructions() {
+        let (base, mut requests, server) = mock_server(|_, n| {
+            vec![chat_response(
+                if n == 1 { "move 10 10\n" } else { "done\n" },
+                1,
+                1,
+            )]
+        })
+        .await;
+        let store = configured_store(&base);
+        let factory = Arc::new(PortFactory::new(ScriptControls::default()));
+        let service = service_with_connector(store.clone(), None, factory_connector(&factory));
+        service
+            .start("work".into(), Some(&json!({"desktop":true})), None)
+            .unwrap();
+        soon(requests.recv()).await.unwrap();
+        let port = factory.script(0);
+        port.wait_actions(1).await;
+        let changed = store
+            .save(&parse_patch(&json!({"model":"other","instructions":"unused"})).unwrap())
+            .unwrap();
+        service.settings_changed(&changed);
+        service.say("more".into()).unwrap();
+        let removed = store
+            .save(&parse_patch(&json!({"model":""})).unwrap())
+            .unwrap();
+        service.settings_changed(&removed);
+        service.say("keep going".into()).unwrap();
+        port.result(1, crate::compositor::agent_seat::ActionResult::Ok);
+        let next = soon(requests.recv()).await.unwrap().json();
+        assert_eq!(next["model"], "test-model");
+        let prompt = next.to_string();
+        assert!(
+            prompt.contains("more") && prompt.contains("keep going") && !prompt.contains("unused")
+        );
+        wait_task(&service, |v| v.state == TaskState::Done).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn queued_pause_resume_and_correction_apply_only_the_first_resume_settings() {
+        let (base, mut requests, server) =
+            mock_server(|_, _| vec![chat_response("done\n", 1, 1)]).await;
+        let store = configured_store(&base);
+        let factory = Arc::new(PortFactory::new(ScriptControls::default()));
+        let service = service_with_connector(store.clone(), None, factory_connector(&factory));
+        service
+            .start("work".into(), Some(&json!({"desktop":true})), None)
+            .unwrap();
+        // No yield between controls. The published state hasn't caught up.
+        service.pause().unwrap();
+        let removed = store
+            .save(&parse_patch(&json!({"model":""})).unwrap())
+            .unwrap();
+        service.settings_changed(&removed);
+        assert_eq!(service.resume().unwrap_err().code, "agent_not_configured");
+        assert_eq!(
+            service.say("ignored".into()).unwrap_err().code,
+            "agent_not_configured"
+        );
+        let save = |key, effort| {
+            store
+                .save(
+                    &parse_patch(&json!({"model":"test-model", "key":key, "effort":effort}))
+                        .unwrap(),
+                )
+                .unwrap()
+        };
+        service.settings_changed(&save("first-change", "low"));
+        service.resume().unwrap();
+        service.settings_changed(&save("second-change", "high"));
+        service.say("correction".into()).unwrap();
+        let request = soon(requests.recv()).await.unwrap();
+        assert!(request.authorization.as_deref() == Some("Bearer first-change"));
+        assert_eq!(request.json()["reasoning_effort"], "low");
+        assert!(request.json().to_string().contains("correction"));
+        assert!(!request.json().to_string().contains("ignored"));
+        wait_task(&service, |v| v.state == TaskState::Done).await;
+        assert!(requests.try_recv().is_err());
+        server.abort();
+    }
+
     #[tokio::test]
     async fn backup_history_follows_the_model_across_tasks() {
         use tokio::sync::oneshot;
@@ -2183,7 +2457,7 @@ mod tests {
             factory_connector(&factory),
         );
         // Exclude the one-time system certificate load from the measurement.
-        service.model().unwrap();
+        service.model(None).unwrap();
         let start = std::time::Instant::now();
         service
             .start("find a window".into(), Some(&json!({"app":"app4"})), None)

@@ -2,6 +2,7 @@
 // BROWSERS=chromium narrows local iteration; default covers Chromium and WebKit.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { errorCases, checkErrorCard } from './agent_error_cases.mjs';
 import { readFileSync, mkdtempSync, mkdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -1013,6 +1014,60 @@ const cases=[
  await moveTask(page,null,8,{id:'task-2',steps:failed,state:'paused',reason:'user'});
  await check('已手动暂停');
 }],
+...[1280,390,320].map(width=>[width+' px model errors in the capsule and sidebar',async page=>{
+ const capsule=page.locator('.agent-capsule'),open=capsule.locator('.agent-open-settings');
+ let revision=20;
+ for(const en of [false,true]){
+  await page.evaluate(en=>fixture.setLang(en?'en':'zh'),en);
+  const errors=errorCases(en),label=width+'-'+(en?'en':'zh');
+  const request=en?'Summarize this page':'总结当前打开的页面';
+  for(const {kind,text,settings,view} of errors){
+   await moveTask(page,'shared',++revision,{request,...view});
+   assert.equal(await capsule.locator('.agent-capsule-activity').textContent(),text);
+   assert((await page.locator('.agent-live').textContent()).includes(text));
+   assert.equal(await open.isVisible(),settings);
+   if(!kind)continue;
+   assert(!(await capsule.textContent()).includes(view.detail));
+   assert(await capsule.evaluate((el,touch)=>{
+    const activity=el.querySelector('.agent-capsule-activity');
+    return el.scrollWidth<=el.clientWidth&&el.getBoundingClientRect().right<=innerWidth
+     &&activity.scrollWidth<=activity.clientWidth+1&&activity.scrollHeight<=activity.clientHeight+1
+     &&[...el.querySelectorAll('button:not([hidden])')].every(b=>b.offsetWidth>=44&&b.offsetHeight>=(touch?44:32));
+   },width<900),label+' '+kind);
+   if(kind==='auth'||kind==='timeout')await shot(page,'capsule-'+kind+'-'+label);
+   if(kind==='auth'){
+    assert.equal(await open.textContent(),en?'Open settings':'打开设置');
+    assert.equal(await open.evaluate(el=>el.previousElementSibling.textContent),en?'Resume':'继续');
+    await open.click();
+    assert(await capsule.isVisible());
+   }
+  }
+  await capsule.locator('.agent-capsule-main').click();
+  for(const entry of errors){
+   await moveTask(page,'shared',++revision,{request,...entry.view});
+   await checkErrorCard(page,entry);
+   assert(await page.locator('.chat-card').evaluate(el=>el.scrollWidth<=el.clientWidth));
+   if(entry.kind==='auth'||entry.kind==='timeout')await shot(page,'card-'+entry.kind+'-'+label);
+   if(entry.kind==='auth')await page.locator('.chat-actions .chat-open-settings').click();
+  }
+  await page.locator('.agent-sidebar .agent-close').click();
+ }
+ assert.equal(await page.evaluate(()=>fixture.settings),4);
+ assert.equal(messages.length,0);
+ await moveTask(page,null,++revision,errorCases(true)[0].view);
+ api.resumeError='agent_not_configured';
+ await capsule.getByRole('button',{name:'Resume',exact:true}).click();
+ await assertText(page,'.chat-compose .chat-error','No model is configured');
+ api.resumeError='agent_engine_invalid';
+ await page.locator('.chat-actions .chat-pause').click();
+ await assertText(page,'.chat-compose .chat-error','The model configuration is invalid');
+ api.resumeError=null;
+ await page.locator('.chat-actions .chat-pause').click();
+ await page.locator('.chat-task[data-state=running]').waitFor();
+ assert(await page.locator('.chat-service-message').isHidden());
+ assert(await page.locator('.chat-actions .chat-open-settings').isHidden());
+ assert(await page.locator('.chat-compose .chat-error').isHidden());
+}]),
 ...[1280,390,320].map(width=>[width+' px questions in the folded capsule',async page=>{
  await page.setViewportSize({width,height:600});
  const capsule=page.locator('.agent-capsule'),text=capsule.locator('.agent-capsule-activity');
@@ -1868,6 +1923,7 @@ await test('agent UI browser behaviour',async t=>{
     ws.on('error',()=>{}); ws.on('message',raw=>{
      const incoming=JSON.parse(raw); messages.push(incoming);
      const reply=(ok,extra={})=>ws.send(JSON.stringify({type:'reply',id:incoming.id,ok,...extra}));
+     if(incoming.type==='resume'&&api.resumeError)return reply(false,{code:api.resumeError});
      if(incoming.type==='start'){
       if(last)api.tasks.unshift({...last,target:lastTarget});
       const conversation=incoming.conversation??(startCount+1);

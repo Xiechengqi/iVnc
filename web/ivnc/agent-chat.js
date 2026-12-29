@@ -2,7 +2,7 @@ import chatStyles from './agent-chat.css?inline';
 import { getLang, onLangChange } from './lib/i18n.js?v=1';
 import {
     tr, live, ended, asking, stateText, durationText, createActivity, pauseText, errorText, commandText,
-    recentActions, stepFailure, timingText, fmtNumber,
+    recentActions, stepFailure, timingText, fmtNumber, taskError, showSettings,
 } from './agent-text.js';
 
 const strings = {
@@ -253,6 +253,18 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
         else control(current.state === 'paused' ? 'resume' : 'pause');
     }
 
+    function updateSettingsAction(pause, task) {
+        let action = pause.parentElement.querySelector('.chat-open-settings');
+        if (!showSettings(task)) return action?.remove();
+        if (!action) {
+            action = desktop ? button('', '', desktop.openSettings) : settings.cloneNode();
+            action.className = 'chat-open-settings';
+            action.hidden = false;
+            pause.after(action);
+        }
+        action.textContent = tr('openSettings');
+    }
+
     const quickPause = button('chat-pause', '', pauseOrResume);
     const quickStop = button('chat-stop', '', () => control('stop'));
     shortcuts.append(quickPause, quickStop);
@@ -270,6 +282,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
             observed = card?.actions;
             if (observed) controls.observe(observed);
         }
+        updateSettingsAction(quickPause, card?.task);
         if (card) {
             quickPause.textContent = card.pause.textContent;
             quickStop.textContent = tr('stop');
@@ -386,6 +399,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
         recent.setAttribute('role', 'list');
         recent.setAttribute('aria-label', tr('recent'));
         const activity = node('div', 'chat-activity'), time = node('div', 'chat-time');
+        const detail = node('div', 'chat-service-message');
         const actions = node('div', 'chat-actions');
         const pause = button('chat-pause', '', pauseOrResume);
         const screen = button('chat-screen-done', tr('screenDone'), screenDone);
@@ -394,7 +408,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
         const again = button('chat-again', t().retry, () => fill(task.request));
         const copyAnswer = button('chat-copy', t().copy, () => copy(card.task.summary, copyAnswer));
         actions.append(pause, screen, stop, copyAnswer, again);
-        info.append(heading, activity, time, actions);
+        info.append(heading, activity, detail, time, actions);
         body.append(info);
         const meta = node('div', 'chat-meta');
         const steps = node('details', 'chat-steps'), list = node('ol', '');
@@ -431,6 +445,11 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
                 activity.textContent = next.state === 'paused' ? pauseText(next)
                     : progress.status(next, previous?.state === 'running' && activity.textContent);
             }
+            const kind = taskError(next);
+            article.classList.toggle('chat-has-error', !!kind);
+            detail.textContent = kind && kind !== 'app_closed' && next.detail
+                ? tr('pair')(tr('serviceMessage'), next.detail) : '';
+            updateSettingsAction(pause, next);
             pause.hidden = stop.hidden = done;
             pause.textContent = question ? tr('respond') : tr(next.state === 'paused' ? 'resume' : 'pause');
             pause.classList.toggle('chat-respond', question);
@@ -463,7 +482,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
 
     function announce(task) {
         if (!task) return;
-        const key = [task.id, task.state, task.reason, task.corrections?.length || 0, task.question, task.summary].join('/');
+        const key = [task.id, task.state, task.reason, taskError(task), task.corrections?.length || 0, task.question, task.summary].join('/');
         if (announced === key) return;
         const text = asking(task) ? task.question : ended(task) ? task.summary
             : task.state === 'paused' ? pauseText(task) : task.corrections?.at(-1) || task.request;
@@ -620,6 +639,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
     translate();
     return {
         select, refreshTarget, refreshActivity, screenDone,
+        showError(e) { error.textContent = errorText(e); },
         focus() {
             (box.hidden ? view : input).focus({ preventScroll: true });
             const question = own() && asking(current) && flow.querySelector('.chat-question');

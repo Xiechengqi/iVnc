@@ -71,6 +71,18 @@ pub enum PauseReason {
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TaskError {
+    AppClosed,
+    #[serde(untagged)]
+    Model {
+        kind: EngineErrorKind,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        status: Option<u16>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskMode {
     Careful,
@@ -88,7 +100,7 @@ impl TaskMode {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskSettings {
     pub max_side: u32,
     pub coordinate_space: CoordinateSpace,
@@ -97,6 +109,17 @@ pub struct TaskSettings {
     pub effort: Option<String>,
     pub step_limit: usize,
     pub running_limit: Duration,
+}
+
+impl TaskSettings {
+    fn context(&self, apps: bool) -> TaskContext {
+        TaskContext::new(
+            self.coordinate_space,
+            self.mode.command_limit(),
+            self.custom_instructions.as_deref(),
+            apps,
+        )
+    }
 }
 
 impl Default for TaskSettings {
@@ -194,6 +217,8 @@ pub struct TaskView {
     pub state: TaskState,
     pub reason: Option<PauseReason>,
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<TaskError>,
     pub request: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub corrections: Vec<String>,
@@ -1130,6 +1155,7 @@ impl TaskRecord {
         view.state = TaskState::Paused;
         view.reason = Some(PauseReason::Restarted);
         view.detail = None;
+        view.error = None;
         view.activity = None;
         if view.summary.is_none() {
             let action = view.steps.iter().rev().find(|step| step.kind != "round");
@@ -1154,6 +1180,7 @@ impl TaskRecord {
         self.view.state = TaskState::Stopped;
         self.view.reason = None;
         self.view.detail = None;
+        self.view.error = None;
         self.view.activity = None;
         self.view.ended_at = Some(timestamp);
     }
@@ -2528,6 +2555,7 @@ pub struct TaskMachine {
     state: TaskState,
     reason: Option<PauseReason>,
     detail: Option<String>,
+    error: Option<TaskError>,
     question: Option<String>,
     summary: Option<String>,
     request_text: String,
@@ -2599,12 +2627,7 @@ impl TaskMachine {
         apps_enabled: bool,
         started_at_ms: u64,
     ) -> Self {
-        let context = TaskContext::new(
-            settings.coordinate_space,
-            settings.mode.command_limit(),
-            settings.custom_instructions.as_deref(),
-            apps_enabled,
-        );
+        let context = settings.context(apps_enabled);
         Self {
             id,
             conversation: id,
@@ -2633,6 +2656,7 @@ impl TaskMachine {
             state: TaskState::Running,
             reason: None,
             detail: None,
+            error: None,
             question: None,
             summary: None,
             request_text: String::new(),
@@ -2693,6 +2717,33 @@ impl TaskMachine {
 
     pub(super) fn set_utc_offset(&mut self, offset: Option<i16>) {
         self.context.history.utc_offset = offset;
+    }
+
+    pub(super) fn is_paused(&self) -> bool {
+        self.state == TaskState::Paused
+    }
+
+    pub(super) fn update_settings(&mut self, settings: TaskSettings, new_engine: bool) {
+        debug_assert!(self.is_paused());
+        if new_engine {
+            self.usage_drains.clear();
+        }
+        if new_engine
+            || self.settings.effort != settings.effort
+            || self.settings.mode != settings.mode
+        {
+            self.effort_override = None;
+        }
+        if settings != self.settings {
+            // As on restore, only future commands use the new coordinate space.
+            let mut context = settings.context(self.apps_enabled);
+            if self.conversation != self.id {
+                context.allow_conversation_close();
+            }
+            context.history = std::mem::take(&mut self.context.history);
+            self.context = context;
+            self.settings = settings;
+        }
     }
 
     pub(super) fn follow_up(
@@ -2890,6 +2941,7 @@ impl TaskMachine {
             state: self.state,
             reason: self.reason,
             detail: self.detail.clone(),
+            error: self.error,
             request: self.request_text.clone(),
             corrections: self
                 .context
@@ -3213,8 +3265,12 @@ impl TaskMachine {
         if self.state != TaskState::Paused {
             return;
         }
-        if self.reason == Some(PauseReason::Limit) {
+        // A newly lowered limit may already be spent, even after a manual pause.
+        let limit = self.reason == Some(PauseReason::Limit);
+        if limit || self.steps_in_quota >= self.settings.step_limit {
             self.steps_in_quota = 0;
+        }
+        if limit || self.limit_running_total >= self.settings.running_limit {
             self.limit_running_total = Duration::ZERO;
         }
         let restarted = self.reason == Some(PauseReason::Restarted);
@@ -3238,6 +3294,7 @@ impl TaskMachine {
         self.state = TaskState::Running;
         self.reason = None;
         self.detail = None;
+        self.error = None;
         self.question = None;
         self.running_since = Some(now);
         self.touch();
@@ -3264,6 +3321,7 @@ impl TaskMachine {
         self.end_question = self.question.take();
         self.reason = None;
         self.detail = None;
+        self.error = None;
         self.stop_running_clock(now);
         self.phase = Phase::Idle;
         self.touch();
@@ -4000,7 +4058,10 @@ impl TaskMachine {
             changed_since_fetch: self.latest_changed_since_fetch,
             notices: &notices,
             other_apps: other_apps.as_deref(),
-            effort: self.effort_override.clone(),
+            effort: self
+                .effort_override
+                .clone()
+                .or_else(|| self.settings.effort.clone()),
         };
         let request = self.context.build_request(prompt);
         let sent_tab_strip = request.has_tab_strip;
@@ -4114,6 +4175,10 @@ impl TaskMachine {
 
     fn app_closed(&mut self, now: Instant, effects: &mut Vec<Effect>) {
         self.forget_app(&self.target.app_id().to_owned());
+        if self.state != TaskState::Running {
+            return;
+        }
+        self.error = Some(TaskError::AppClosed);
         let message = match self.target {
             Target::Desktop | Target::None => "the application was closed".into(),
             Target::App { .. } => format!("{} was closed", self.target.label()),
@@ -6359,6 +6424,10 @@ impl TaskMachine {
                     || self.engine_failures.len() >= 3
                     || self.engine_failures.ends_with(&[Timeout, Timeout])
                 {
+                    self.error = Some(TaskError::Model {
+                        kind: error.kind,
+                        status: error.status,
+                    });
                     self.pause(PauseReason::Error, error.message, now, effects);
                     return;
                 }
@@ -17702,6 +17771,195 @@ mod tests {
     }
 
     #[test]
+    fn model_error_is_optional_in_saved_views_and_only_lasts_for_the_pause() {
+        use EngineErrorKind::*;
+        for (kind, name) in [
+            (Config, "config"),
+            (Connect, "connect"),
+            (Auth, "auth"),
+            (NotFound, "not_found"),
+            (Rejected, "rejected"),
+            (RateLimited, "rate_limited"),
+            (Server, "server"),
+            (Timeout, "timeout"),
+            (Protocol, "protocol"),
+            (Interrupted, "interrupted"),
+        ] {
+            let mut h = Harness::new(TaskSettings::default());
+            h.start_task();
+            let effects = fail_request(&mut h, kind, 400);
+            let mut data = serde_json::to_value(saved(&effects).unwrap()).unwrap();
+            assert_eq!(
+                data["view"]["error"],
+                serde_json::json!({"kind":name,"status":400})
+            );
+            let mut record: TaskRecord = serde_json::from_value(data.clone()).unwrap();
+            assert_eq!(record.view.error, view(&effects).unwrap().error);
+            record.restart();
+            assert!(record.view.error.is_none());
+            data["view"].as_object_mut().unwrap().remove("error");
+            let old: TaskRecord = serde_json::from_value(data).unwrap();
+            assert!(old.view.error.is_none());
+            let resumed = h.input(Input::Resume);
+            let data = serde_json::to_value(view(&resumed).unwrap()).unwrap();
+            assert!(data.get("error").is_none());
+            h.start_round(2, 2);
+            fail_request(&mut h, kind, 400);
+            assert!(view(&h.input(Input::Stop)).unwrap().error.is_none());
+        }
+    }
+
+    #[test]
+    fn changing_coordinates_on_resume_keeps_history_but_discards_the_old_batch_and_usage() {
+        use CoordinateSpace::*;
+        for (from, to, unit, expected) in [
+            (Normalized, ImagePixels, "pixels in the scaled picture", 500),
+            (ImagePixels, Normalized, "0-1000 grid", 250),
+        ] {
+            let mut h = Harness::new(TaskSettings {
+                coordinate_space: from,
+                ..Default::default()
+            });
+            h.machine
+                .follow_up(42, Some("prior task".into()), BTreeMap::new());
+            h.start_task();
+            let effects = h.reply(1, "note \"saved\"\nclick 123 234\nkey x\n");
+            assert_eq!(act_commands(&effects), [1]);
+            h.input(Input::Pause);
+            assert_eq!(h.machine.usage_drains.len(), 1);
+            let changed = TaskSettings {
+                coordinate_space: to,
+                max_side: 900,
+                ..Default::default()
+            };
+            h.machine.update_settings(changed, true);
+            h.input(Input::Resume);
+            let acquire = h.input(Input::Acquire {
+                epoch: 3,
+                result: AcquireInput::Acquired { lease: LEASE + 1 },
+            });
+            assert!(matches!(
+                acquire[0],
+                Effect::Fetch {
+                    max_side: 900,
+                    zoom: None,
+                    ..
+                }
+            ));
+            let old = h.input(Input::Fetch {
+                epoch: 1,
+                round: 1,
+                result: Ok(FetchSuccess {
+                    picture: picture(1),
+                    zoom: None,
+                    running_apps: None,
+                }),
+            });
+            assert!(old.is_empty());
+            let fresh = Picture {
+                image_width: 500,
+                image_height: 500,
+                jpeg: Arc::from([9]),
+                ..picture(2)
+            };
+            let next = h.round_with_picture(2, fresh, None);
+            assert_eq!(request_images(&next), [&[9][..]]);
+            assert!(request(&next).instructions.contains(unit));
+            assert!(request(&next).instructions.contains("Exception for close"));
+            for text in ["prior task", "saved", "click 123 234"] {
+                assert!(request_text(&next).contains(text));
+            }
+            assert!(h.result(1, ActionResult::Ok).is_empty());
+            for event in [
+                EngineEvent::Text("key y\n".into()),
+                EngineEvent::Failed(EngineError {
+                    kind: EngineErrorKind::Auth,
+                    message: "late".into(),
+                    status: Some(401),
+                }),
+                EngineEvent::Ended {
+                    usage: Usage {
+                        input: Some(88),
+                        ..Default::default()
+                    },
+                },
+            ] {
+                assert!(h
+                    .input(Input::Engine {
+                        epoch: 1,
+                        turn: 1,
+                        event,
+                        timing: TurnTiming::default()
+                    })
+                    .is_empty());
+            }
+            let click = h.text(2, "click 250 250\n");
+            assert_eq!(act_commands(&click), [2]);
+            assert!(click.iter().any(|e| matches!(e, Effect::Act { frame: 2, action: AgentAction::Click { x, y, .. }, .. } if (*x, *y) == (expected, expected))));
+            h.ended(2, 7, 1);
+            h.ended(2, 7, 1);
+            assert_eq!(h.machine.usage.input, Some(7));
+        }
+    }
+
+    #[test]
+    fn changed_limits_grant_the_new_allowance_without_resetting_lifetime_totals() {
+        for (before, after) in [(1, 3), (3, 1)] {
+            let settings = |n| TaskSettings {
+                step_limit: n,
+                running_limit: Duration::from_secs(n as u64),
+                ..Default::default()
+            };
+            for by_time in [false, true] {
+                let mut h = Harness::new(settings(before));
+                h.start_task();
+                if by_time {
+                    h.tick(before as u64 * 1000);
+                } else {
+                    for _ in 0..before {
+                        h.machine.note_round_step(h.now, &mut Vec::new());
+                    }
+                }
+                assert_eq!(h.machine.reason, Some(PauseReason::Limit));
+                h.machine.update_settings(settings(after), false);
+                h.input(Input::Resume);
+                h.tick(after as u64 * 1000 - 1);
+                assert_eq!(h.machine.state, TaskState::Running);
+                if by_time {
+                    h.tick(1);
+                    assert_eq!(
+                        h.machine.running_total,
+                        Duration::from_secs((before + after) as u64)
+                    );
+                } else {
+                    for _ in 0..after {
+                        assert_eq!(h.machine.state, TaskState::Running);
+                        h.machine.note_round_step(h.now, &mut Vec::new());
+                    }
+                    assert_eq!(h.machine.step_views_total, (before + after) as u64);
+                }
+                assert_eq!(h.machine.reason, Some(PauseReason::Limit));
+            }
+        }
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        h.tick(2000);
+        h.input(Input::Pause);
+        h.machine.update_settings(
+            TaskSettings {
+                running_limit: Duration::from_secs(1),
+                ..Default::default()
+            },
+            false,
+        );
+        h.input(Input::Resume);
+        h.tick(999);
+        assert_eq!(h.machine.state, TaskState::Running);
+        h.tick(1);
+        assert_eq!(h.machine.reason, Some(PauseReason::Limit));
+    }
+
+    #[test]
     fn step_limit_pauses_and_resume_grants_new_quota() {
         let settings = TaskSettings {
             step_limit: 1,
@@ -17965,6 +18223,10 @@ mod tests {
             h.machine.detail.as_deref(),
             Some("the application was closed")
         );
+        let data = serde_json::to_value(h.machine.view(h.now)).unwrap();
+        assert_eq!(data["error"], serde_json::json!({"kind":"app_closed"}));
+        h.input(Input::Stop);
+        assert!(h.machine.error.is_none());
 
         let mut h = Harness::new(TaskSettings::default());
         h.start_task();
@@ -17997,6 +18259,7 @@ mod tests {
         h.tick(4900);
         assert_eq!(h.machine.state, TaskState::Paused);
         assert_eq!(h.machine.reason, Some(PauseReason::Error));
+        assert!(h.machine.error.is_none());
     }
 
     #[test]

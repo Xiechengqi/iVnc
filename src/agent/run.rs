@@ -34,6 +34,7 @@ pub struct CursorUpdate {
 
 pub struct TaskHandle {
     control: mpsc::UnboundedSender<Control>,
+    pub(super) engine: watch::Receiver<Engine>,
     pub view: watch::Receiver<TaskView>,
     cursor: broadcast::Sender<CursorUpdate>,
     finished: watch::Receiver<bool>,
@@ -41,6 +42,14 @@ pub struct TaskHandle {
 }
 
 impl TaskHandle {
+    pub(super) fn continue_with(
+        &self,
+        text: Option<String>,
+        model: Option<(TaskSettings, Engine)>,
+    ) {
+        let _ = self.control.send(Control::Continue { text, model });
+    }
+
     pub fn say(&self, text: impl Into<String>) {
         let _ = self.control.send(Control::Say(text.into()));
     }
@@ -88,8 +97,11 @@ impl Drop for TaskHandle {
     }
 }
 
-#[derive(Clone, Debug)]
 enum Control {
+    Continue {
+        text: Option<String>,
+        model: Option<(TaskSettings, Engine)>,
+    },
     Say(String),
     Pause,
     Resume,
@@ -248,13 +260,14 @@ pub(super) fn spawn_machine(
     let initial = machine.handle(input, started_at);
     let initial_view = machine.view(started_at);
     let (view_tx, view) = watch::channel(initial_view);
+    let (engine_tx, engine) = watch::channel(engine);
     let (cursor, _) = broadcast::channel(CURSOR_CAPACITY);
     let (finished_tx, finished) = watch::channel(false);
     let (control_tx, control_rx) = mpsc::unbounded_channel();
     let mut runner = Runner::new(
         store,
         machine,
-        engine,
+        engine_tx,
         targets,
         view_tx,
         cursor.clone(),
@@ -267,6 +280,7 @@ pub(super) fn spawn_machine(
     let join = tokio::spawn(runner.run());
     TaskHandle {
         control: control_tx,
+        engine,
         view,
         cursor,
         finished,
@@ -277,7 +291,7 @@ pub(super) fn spawn_machine(
 struct Runner {
     store: Option<Arc<AgentStore>>,
     machine: TaskMachine,
-    engine: Engine,
+    engine: watch::Sender<Engine>,
     targets: Targets,
     app_task: Option<JoinHandle<()>>,
     replacement: Option<(AgentPort, AgentEvents)>,
@@ -311,7 +325,7 @@ impl Runner {
     fn new(
         store: Option<Arc<AgentStore>>,
         machine: TaskMachine,
-        engine: Engine,
+        engine: watch::Sender<Engine>,
         targets: Targets,
         view_tx: watch::Sender<TaskView>,
         cursor_tx: broadcast::Sender<CursorUpdate>,
@@ -484,6 +498,24 @@ impl Runner {
 
     fn handle_control(&mut self, control: Control) {
         let input = match control {
+            Control::Continue { text, model } => {
+                // Another browser may already have resumed. Apply both halves before
+                // the machine can emit any effects for this resume or correction.
+                if self.machine.is_paused() {
+                    let Some((settings, engine)) = model else {
+                        return;
+                    };
+                    let changed = !self.engine.borrow().same_client(&engine);
+                    self.machine.update_settings(settings, changed);
+                    if changed {
+                        for (_, entry) in self.turns.drain() {
+                            entry.task.abort();
+                        }
+                        self.engine.send_replace(engine);
+                    }
+                }
+                text.map_or(Input::Resume, |text| Input::Say { text })
+            }
             Control::Say(text) => Input::Say { text },
             Control::Pause => Input::Pause,
             Control::Resume => Input::Resume,
@@ -803,9 +835,10 @@ impl Runner {
     }
 
     fn start_turn(&mut self, epoch: u64, turn_number: u64, request: super::engine::TurnRequest) {
-        let mut turn = self
-            .engine
-            .start_tagged(request, self.view_tx.borrow().id, turn_number);
+        let mut turn =
+            self.engine
+                .borrow()
+                .start_tagged(request, self.view_tx.borrow().id, turn_number);
         let tx = self.engine_tx.clone();
         let task = tokio::spawn(async move {
             loop {
@@ -1194,7 +1227,10 @@ impl Runner {
         if view.state != TaskState::Running || view.activity.is_none() {
             self.pending_acquire = None;
         }
-        if matches!(view.state, TaskState::Done | TaskState::Stopped) {
+        if view.state == TaskState::Paused {
+            // Don't let an unsent action pick up the next lease on resume.
+            self.cancel_port_work();
+        } else if matches!(view.state, TaskState::Done | TaskState::Stopped) {
             self.terminal = true;
             self.begin_cleanup();
         }
@@ -1237,19 +1273,20 @@ impl Runner {
         for (_, connect) in self.connects.drain() {
             connect.task.abort();
         }
+        self.cancel_port_work();
+    }
+
+    fn cancel_port_work(&mut self) {
         if let Some(port) = self.port.as_mut() {
             port.lease_queue
                 .retain(|op| matches!(op, LeaseOp::Release { .. }));
-            let lease_tasks: Vec<u64> = port
-                .tasks
-                .iter()
-                .filter_map(|(id, (kind, _))| (*kind != PortTaskKind::Lease).then_some(*id))
-                .collect();
-            for id in lease_tasks {
-                if let Some((_, task)) = port.tasks.remove(&id) {
+            port.tasks.retain(|_, (kind, task)| {
+                if *kind != PortTaskKind::Lease {
                     task.abort();
+                    return false;
                 }
-            }
+                true
+            });
         }
     }
 
@@ -1765,10 +1802,11 @@ pub(crate) mod tests {
         }
     }
 
-    #[derive(Clone, Debug)]
+    #[derive(Clone)]
     pub(crate) struct RecordedRequest {
         method: String,
         path: String,
+        pub(crate) authorization: Option<String>,
         body: Vec<u8>,
     }
 
@@ -1825,6 +1863,10 @@ pub(crate) mod tests {
         Some(RecordedRequest {
             method,
             path,
+            authorization: headers
+                .into_iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+                .map(|(_, value)| value),
             body: bytes[header_end..header_end + length].to_vec(),
         })
     }
@@ -2444,6 +2486,39 @@ pub(crate) mod tests {
         handle.stop();
         soon(handle.wait()).await;
         model.server.abort();
+    }
+
+    #[tokio::test]
+    async fn resume_discards_a_pending_fetch_before_using_the_new_settings() {
+        let (base, mut requests, server) =
+            mock_server(|_, _| vec![chat_response("done\n", 1, 1)]).await;
+        let controls = ScriptControls {
+            fetch: Gate::new(true),
+            ..Default::default()
+        };
+        let factory = Arc::new(PortFactory::new(controls));
+        let engine = test_engine(base);
+        let handle = spawn_runner(&factory, engine.clone());
+        factory.wait_connects(1).await;
+        let script = factory.script(0);
+        script.wait_fetches(1).await;
+        handle.pause();
+        let settings = TaskSettings {
+            max_side: 900,
+            ..Default::default()
+        };
+        handle.continue_with(None, Some((settings, engine)));
+        script.wait_fetches(2).await;
+        assert!(matches!(
+            script.ops().last(),
+            Some(PortOp::FetchStarted { max_side: 900, .. })
+        ));
+        assert_eq!(script.controls.fetch.held.receiver_count(), 1);
+        script.controls.fetch.open();
+        soon(handle.wait()).await;
+        assert_eq!(handle.view.borrow().state, TaskState::Done);
+        assert!(requests.try_recv().is_ok() && requests.try_recv().is_err());
+        server.abort();
     }
 
     #[tokio::test]

@@ -1,6 +1,7 @@
 // Production chat page against an in-memory agent, with a shared history and control socket.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { errorCases, checkErrorCard } from './agent_error_cases.mjs';
 import { createRequire } from 'node:module';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -86,8 +87,9 @@ function agent(jpeg) {
             messages.push(msg);
             const reply = extra => send(socket, { type: 'reply', id: msg.id, ok: true, ...extra });
             if (fail) {
+                const code = fail;
                 fail = false;
-                return reply({ ok: false, code: 'task_ended' });
+                return reply({ ok: false, code });
             }
             if (msg.type === 'start') {
                 const id = tasks.at(-1).id + 1;
@@ -148,7 +150,7 @@ function agent(jpeg) {
         api, connect, messages, deleted, update,
         count: () => pictures,
         config(value) { configured = value; broadcast({ type: 'config', configured }); },
-        fail() { fail = true; },
+        fail(code = 'task_ended') { fail = code; },
         disconnect() { blocked = true; for (const socket of sockets) socket.close(); },
         reconnect() { blocked = false; },
         many() { tasks = Array.from({ length: 200 }, (_, i) => task(i + 1, '对话 ' + (i + 1))); },
@@ -370,6 +372,8 @@ test('AI conversation page', async t => {
                 }
                 await run('answer or confirm an action in Chinese', phone, 'light', questionReplies);
                 await run('answer or confirm an action in English', desktop, 'dark', questionReplies, 'en-US');
+                await run('model errors in Chinese', phone, 'light', modelErrors);
+                await run('model errors in English', desktop, 'dark', modelErrors, 'en-US');
             } finally { await browser.close(); }
         });
     } finally {
@@ -378,6 +382,52 @@ test('AI conversation page', async t => {
         rmSync(work, { recursive: true, force: true });
     }
 });
+
+async function modelErrors(page, api, base) {
+    await page.goto(base + '/ai');
+    await ready(page);
+    const en = await page.evaluate(() => document.documentElement.lang === 'en');
+    await page.locator('.chat-examples button').first().click();
+    await visible(page, '[data-state=running]');
+    const errors = errorCases(en);
+    for (const entry of errors) {
+        api.update({ ...entry.view, picture: 1 });
+        await picture(page);
+        await checkErrorCard(page, entry);
+        await fit(page);
+        if (entry.kind === 'auth' || entry.kind === 'timeout') {
+            if (page.context().browser().browserType().name() === 'chromium') {
+                await page.screenshot({ path: path.join(shots, 'card-' + entry.kind + (en ? '-en' : '-zh') + '.png'), scale: 'css' });
+            }
+        }
+        if (entry.settings) {
+            const link = page.locator('.chat-actions a.chat-open-settings');
+            assert.equal(await link.getAttribute('href'), '/console#agent');
+            assert.equal(await link.getAttribute('target'), '_blank');
+            assert.match(await link.getAttribute('rel'), /noopener/);
+            if (entry.kind === 'auth') {
+                const [settings] = await Promise.all([page.waitForEvent('popup'), link.click()]);
+                await settings.waitForURL('**/console#agent');
+                await visible(settings, '#section-agent.active');
+                await settings.close();
+            }
+        }
+    }
+    assert.equal(api.messages.length, 1);
+    await page.setViewportSize({ width: 320, height: 640 });
+    api.update(errors[0].view);
+    await checkErrorCard(page, errors[0]);
+    await fit(page);
+    api.config(false);
+    api.fail('agent_not_configured');
+    await page.locator('.chat-actions .chat-pause').click();
+    await hasText(page, '.chat-compose .chat-error', en ? 'No model is configured' : '尚未配置模型');
+    await visible(page, '[data-state=paused]');
+    api.config(true);
+    await page.locator('.chat-actions .chat-pause').click();
+    await visible(page, '[data-state=running]');
+    assert(await page.locator('.chat-open-settings:visible, .chat-service-message:visible, .chat-error:visible').count() === 0);
+}
 
 async function questionReplies(page, api, base) {
     await page.goto(base + '/ai');
