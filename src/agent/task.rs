@@ -3388,13 +3388,10 @@ impl TaskMachine {
         }
         self.started = true;
         self.save = true;
-        let request = self
-            .prior_context
-            .take()
-            .map(|context| format!("{context}\n\nCurrent request:\n{text}"));
-        self.context.history.add_user_event(
-            Some(request.as_deref().unwrap_or(&text)),
+        self.context.history.add_user_event_with_context(
+            Some(&text),
             self.started_at_ms,
+            self.prior_context.take().as_deref(),
         );
         self.request_text = text;
         self.started_at = Some(now);
@@ -8735,6 +8732,36 @@ mod tests {
     }
 
     #[test]
+    fn relative_days_belong_only_to_the_current_message() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.machine.started_at_ms = 1_798_579_020_000;
+        h.machine.set_utc_offset(Some(480));
+        h.machine.follow_up(
+            42,
+            Some("Earlier tasks: 今天、昨天、前天".into()),
+            BTreeMap::new(),
+        );
+        h.input(Input::Start {
+            text: "明天天气如何？".into(),
+        });
+        let prefix = "Earlier tasks: 今天、昨天、前天\n\nCurrent request:\n明天天气如何？\n\n\
+            [asked on Wednesday 2026-12-30 at 05:17, UTC+08:00; \"明天\" is Thursday 2026-12-31, \
+            even if a page gives that name to another date]";
+        assert!(request_text(&h.start_round(1, 1)).starts_with(prefix));
+        h.now += Duration::from_secs(60);
+        h.input(Input::Say {
+            text: "那后天呢？".into(),
+        });
+        let second = request_text(&h.start_round(2, 2));
+        assert!(second.starts_with(prefix));
+        assert!(second.contains(
+            "那后天呢？\n\n[now Wednesday 2026-12-30, 05:18, UTC+08:00; \"后天\" is Friday 2027-01-01, \
+             even if a page gives that name to another date]"
+        ));
+        assert_eq!(h.machine.view(h.now).corrections, ["那后天呢？"]);
+    }
+
+    #[test]
     fn queued_correction_keeps_its_date_across_midnight_and_restart() {
         let mut h = Harness::new(TaskSettings {
             running_limit: Duration::from_secs(24 * 3600),
@@ -8746,16 +8773,17 @@ mod tests {
         h.text(1, "click 300 200\n");
         h.now += Duration::from_secs(11 * 3600 + 7 * 60);
         let effects = h.input(Input::Say {
-            text: "try again".into(),
+            text: "try again tomorrow".into(),
         });
         let bytes = serde_json::to_vec(saved(&effects).unwrap()).unwrap();
         let mut record: TaskRecord = serde_json::from_slice(&bytes).unwrap();
         h.now += Duration::from_secs(120);
         h.result(1, ActionResult::Ok);
-        let stamp = "try again\n\n[now Wednesday 2026-12-30, 08:12, UTC+08:00]";
+        let stamp = "try again tomorrow\n\n[now Wednesday 2026-12-30, 08:12, UTC+08:00; \
+            \"tomorrow\" is Thursday 2026-12-31, even if a page gives that name to another date]";
         assert!(request_text(&h.start_round(2, 2)).contains(stamp));
         record.restart();
-        assert_eq!(record.view.corrections, ["try again"]);
+        assert_eq!(record.view.corrections, ["try again tomorrow"]);
         h.machine = TaskMachine::restore(
             record,
             h.machine.settings.clone(),
