@@ -2116,7 +2116,7 @@ mod tests {
                 let mut pixels = vec![0; 96 * 60 * 4];
                 pixels[..96 * 4].fill(header);
                 pixels[96 * 4..97 * 4].fill(field);
-                observer.push(pixels, 96, 60, Default::default(), at(ms));
+                observer.push(pixels, 96, 60, 1.0, Default::default(), at(ms));
                 observer.wait_processed(generation);
                 updates.borrow().clone()
             };

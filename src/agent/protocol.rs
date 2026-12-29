@@ -1,6 +1,6 @@
 use crate::compositor::{
     agent_seat::{ActionResult, AgentAction, LeaseEndReason},
-    observer::{NormalizedRect, ObserverUpdate, Picture, SceneState},
+    observer::{frame_scale, NormalizedRect, ObserverUpdate, Picture, SceneState},
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -109,6 +109,10 @@ impl ServerMessage {
     }
 }
 
+fn default_scale() -> f64 {
+    1.0
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct PictureHeader {
     #[serde(rename = "type")]
@@ -117,6 +121,8 @@ pub(crate) struct PictureHeader {
     pub frame: u64,
     pub width: u32,
     pub height: u32,
+    #[serde(default = "default_scale")]
+    pub scale: f64,
     pub image_width: u32,
     pub image_height: u32,
     pub scene: SceneState,
@@ -129,6 +135,7 @@ pub(crate) fn encode_picture(id: u64, picture: &Picture) -> Result<Vec<u8>, Stri
         frame: picture.frame,
         width: picture.width,
         height: picture.height,
+        scale: picture.scale,
         image_width: picture.image_width,
         image_height: picture.image_height,
         scene: picture.scene.clone(),
@@ -150,11 +157,12 @@ pub(crate) fn decode_picture(bytes: &[u8]) -> Result<(PictureHeader, Arc<[u8]>),
     if header_len == 0 || header_len > PICTURE_HEADER_LIMIT || header_len + 4 > bytes.len() {
         return Err("invalid picture header length".into());
     }
-    let header: PictureHeader = serde_json::from_slice(&bytes[4..4 + header_len])
+    let mut header: PictureHeader = serde_json::from_slice(&bytes[4..4 + header_len])
         .map_err(|_| "invalid picture header".to_string())?;
     if header.kind != "fetch_result" {
         return Err("invalid picture type".into());
     }
+    header.scale = frame_scale(header.scale);
     Ok((header, Arc::from(&bytes[4 + header_len..])))
 }
 
@@ -166,6 +174,23 @@ pub(crate) fn text<T: Serialize>(message: &T) -> Result<String, String> {
 mod tests {
     use super::*;
     use crate::compositor::observer::ObserverUpdate;
+
+    #[test]
+    fn picture_scale_round_trips_and_defaults_for_older_workers() {
+        for scale in [1.5, 2.0] {
+            let mut picture = crate::agent::run::tests::picture(7);
+            picture.scale = scale;
+            let bytes = encode_picture(3, &picture).unwrap();
+            let (header, jpeg) = decode_picture(&bytes).unwrap();
+            assert_eq!(header.scale, scale);
+            assert_eq!(jpeg, picture.jpeg);
+
+            let mut old = serde_json::to_value(header).unwrap();
+            old.as_object_mut().unwrap().remove("scale");
+            let header: PictureHeader = serde_json::from_value(old).unwrap();
+            assert_eq!(header.scale, 1.0);
+        }
+    }
 
     #[test]
     fn changed_message_carries_share_and_defaults_for_older_peers() {

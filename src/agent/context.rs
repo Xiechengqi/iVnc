@@ -464,6 +464,7 @@ mod tests {
             frame,
             width: 1000,
             height: 1000,
+            scale: 1.0,
             image_width: 1000,
             image_height: 1000,
             scene: SceneState {

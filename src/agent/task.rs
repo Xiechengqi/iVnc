@@ -355,6 +355,7 @@ struct TabStrip {
     suffix: &'static str,
     window: Option<uuid::Uuid>,
     width: u32,
+    scale: f64,
     plus_x: Option<f64>,
     single_blank: bool,
     jpeg: Arc<[u8]>,
@@ -378,9 +379,33 @@ fn decode_picture(picture: &Picture) -> Option<image::DynamicImage> {
     image::load_from_memory_with_format(&picture.jpeg, image::ImageFormat::Jpeg).ok()
 }
 
+fn image_pixels_per_logical_pixel(image: &image::DynamicImage, picture: &Picture) -> f64 {
+    image.height() as f64 / picture.height as f64 * picture.scale
+}
+
+fn logical_click_point(
+    x: f64,
+    y: f64,
+    space: CoordinateSpace,
+    picture: &Picture,
+) -> Option<(u32, u32)> {
+    let (x, y) = point_to_desktop(
+        x,
+        y,
+        space,
+        (picture.image_width, picture.image_height),
+        (picture.width, picture.height),
+    )
+    .ok()?;
+    Some((
+        (x as f64 / picture.scale) as u32,
+        (y as f64 / picture.scale) as u32,
+    ))
+}
+
 impl TabStrip {
     // In Chrome and Chromium the last mark before the window controls is the
-    // new-tab button. Return desktop pixels, independent of screenshot scale.
+    // new-tab button. Return logical pixels, independent of screenshot scale.
     fn plus_x(image: &image::DynamicImage, scale: f64) -> Option<f64> {
         use image::{GenericImageView, Pixel};
 
@@ -406,13 +431,13 @@ impl TabStrip {
             return None;
         }
         let image = decode_picture(picture)?;
-        let scale = image.height() as f64 / picture.height as f64;
+        let scale = image_pixels_per_logical_pixel(&image, picture);
         let height = ((TAB_STRIP_HEIGHT * scale).round() as u32).clamp(1, image.height());
         let strip = image.crop_imm(0, 0, image.width(), height);
         let (plus_x, title_marks) = match suffix {
             " - Google Chrome" | " - Chromium" => (
                 Self::plus_x(&strip, scale),
-                tab_title::marks(&strip, picture.width, scale),
+                tab_title::marks(&strip, picture, scale),
             ),
             _ => (None, Vec::new()),
         };
@@ -424,6 +449,7 @@ impl TabStrip {
             suffix,
             window: picture.scene.focused_window_key,
             width: image.width(),
+            scale: picture.scale,
             plus_x,
             // Chrome's first full-width tab puts the + near 292, the second near 530.
             single_blank: blank_tab(title)
@@ -436,6 +462,7 @@ impl TabStrip {
 
     fn matches(&self, picture: &Picture) -> bool {
         picture.image_width == self.width
+            && picture.scale == self.scale
             && picture.scene.window_count == 1
             && self
                 .window
@@ -457,7 +484,7 @@ impl TabStrip {
         if image.width() != picture.image_width {
             return None;
         }
-        let scale = image.height() as f64 / picture.height as f64;
+        let scale = image_pixels_per_logical_pixel(&image, picture);
         Self::plus_x(&image, scale)
     }
 
@@ -505,7 +532,7 @@ impl WindowHistory {
 enum CloseWatch {
     AnyChangeSince(Instant),
     // A hover on the x can repaint the strip before the tab actually closes.
-    Tab { plus_x: Option<f64> },
+    Tab { plus_x: Option<f64>, scale: f64 },
 }
 
 struct PendingClose {
@@ -3288,8 +3315,8 @@ impl TaskMachine {
         // Compare this picture with both the last close and the start of the task.
         let plus_x = std::cell::LazyCell::new(|| TabStrip::picture_plus_x(picture));
         if self.pending_closes.get(id).is_some_and(|close| {
-            matches!(close.watch, CloseWatch::Tab { plus_x: Some(start) }
-                if plus_x.is_some_and(|x| x + TAB_TOLERANCE < start))
+            matches!(close.watch, CloseWatch::Tab { plus_x: Some(start), scale }
+                if scale == picture.scale && plus_x.is_some_and(|x| x + TAB_TOLERANCE < start))
         }) {
             self.pending_closes.remove(id);
         }
@@ -5197,14 +5224,7 @@ impl TaskMachine {
         let id = self.target.app_id();
         let strip = self.tab_strips.get_mut(id)?;
         let picture = self.round.as_ref()?.picture.as_ref()?;
-        let (x, y) = point_to_desktop(
-            x,
-            y,
-            self.settings.coordinate_space,
-            (picture.image_width, picture.image_height),
-            (picture.width, picture.height),
-        )
-        .ok()?;
+        let (x, y) = logical_click_point(x, y, self.settings.coordinate_space, picture)?;
         let middle = button == MouseButton::Middle;
         if button == MouseButton::Right
             || !(4..36).contains(&y)
@@ -5220,8 +5240,8 @@ impl TaskMachine {
         if image.width() != picture.image_width {
             return None;
         }
-        let scale = image.height() as f64 / picture.height as f64;
-        let now = tab_title::marks(&image, picture.width, scale);
+        let scale = image_pixels_per_logical_pixel(&image, picture);
+        let now = tab_title::marks(&image, picture, scale);
         let (start, score) = tab_title::best_match(&strip.title_marks, &now, x as usize, middle)?;
         // Narrowing a tab can shift the left edge of the matched part of its title.
         if score < 0.70 || strip.kept_tabs.iter().any(|&old| old.abs_diff(start) <= 24) {
@@ -5334,6 +5354,7 @@ impl TaskMachine {
                 (
                     CloseWatch::Tab {
                         plus_x: TabStrip::picture_plus_x(picture),
+                        scale: picture.scale,
                     },
                     WindowHistory::from(&picture.scene),
                 )
@@ -5448,7 +5469,7 @@ impl TaskMachine {
         };
         let picture = round.picture.as_ref()?;
         let (_, y) = self.normalized_point((x, y), picture)?;
-        Some(y * picture.height as f64)
+        Some(y * picture.height as f64 / picture.scale)
     }
 
     fn close_round_ready(&mut self, now: Instant, effects: &mut Vec<Effect>) {
@@ -6868,6 +6889,7 @@ mod tests {
             frame,
             width: 1000,
             height: 1000,
+            scale: 1.0,
             image_width: 1000,
             image_height: 1000,
             scene: scene(),
@@ -9301,6 +9323,7 @@ mod tests {
             frame,
             width: 320,
             height: 240,
+            scale: 1.0,
             image_width: 160,
             image_height: 120,
             scene: SceneState {
@@ -9351,6 +9374,18 @@ mod tests {
         dark: bool,
         tabs: &[(u32, u32)],
     ) -> Picture {
+        scaled_tabs(frame, title, plus, downscale, dark, tabs, 1.0)
+    }
+
+    fn scaled_tabs(
+        frame: u64,
+        title: &str,
+        plus: u32,
+        downscale: u32,
+        dark: bool,
+        tabs: &[(u32, u32)],
+        scale: f64,
+    ) -> Picture {
         let mut image = image::RgbImage::from_fn(1280 / downscale, 240 / downscale, |x, y| {
             let (x, y) = (x * downscale, y * downscale);
             let (dx, dy) = (x.abs_diff(plus), y.abs_diff(20));
@@ -9392,6 +9427,15 @@ mod tests {
             }
             left = close + 54;
         }
+        let px = |n: u32| (n as f64 * scale).round() as u32;
+        if scale != 1.0 {
+            image = image::imageops::resize(
+                &image,
+                px(image.width()),
+                px(image.height()),
+                image::imageops::FilterType::Nearest,
+            );
+        }
         let mut jpeg = Vec::new();
         image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
             .encode_image(&image)
@@ -9399,8 +9443,9 @@ mod tests {
         Picture {
             jpeg: jpeg.into(),
             frame,
-            width: 1280,
-            height: 240,
+            width: px(1280),
+            height: px(240),
+            scale,
             image_width: image.width(),
             image_height: image.height(),
             scene: SceneState {
@@ -9408,6 +9453,62 @@ mod tests {
                 ..scene()
             },
         }
+    }
+
+    #[test]
+    fn scaled_tab_cleanup_uses_logical_plus_positions_and_click_rows() {
+        for scale in [1.25, 1.5, 2.0] {
+            let page = |frame, title, plus| scaled_tabs(frame, title, plus, 2, false, &[], scale);
+            let blank = "New Tab - Google Chrome";
+            let mut h = browser_task("Read it", page(1, blank, 292));
+            let strip = &h.machine.tab_strips[""];
+            assert!(strip.single_blank);
+            assert!((strip.plus_x.unwrap() - 298.0).abs() <= 2.0);
+            request_cleanup(&mut h);
+            let check = h.round_with_picture(2, page(2, GUIDE, 530), None);
+            let images = request_images(&check);
+            assert_eq!(images.len(), 2);
+            let strip = image::load_from_memory(images[0]).unwrap();
+            assert_eq!(strip.height(), (22.0 * scale).round() as u32);
+
+            // Middle-click at logical row 32 in the half-size picture.
+            let close = format!("click {} {} middle\nlook\n", 200.0 * scale, 16.0 * scale);
+            assert_eq!(act_commands(&h.reply(2, &close)), [2]);
+            h.result(2, ActionResult::Ok);
+            h.tick(400);
+            let next = h.round_with_picture(3, page(3, blank, 324), None);
+            assert!(!has_start_turn(&next, 3));
+            assert_eq!(h.machine.state, TaskState::Done);
+            assert_eq!(h.machine.summary.as_deref(), Some("30"));
+        }
+    }
+
+    #[test]
+    fn scaled_tab_click_refuses_only_the_users_close_button() {
+        for scale in [1.25, 1.5, 2.0] {
+            let first = scaled_tabs(1, START_PAGE, 292, 1, false, &[(256, 6)], scale);
+            let now = scaled_tabs(2, GUIDE, 530, 1, false, &[(256, 6), (494, 10)], scale);
+            let mut h = browser_task("Read it", first);
+            h.text(1, "look\n");
+            h.round_with_picture(2, now.clone(), None);
+            let click = |x: f64| format!("click {} {}\n", x * scale, 20.0 * scale);
+            assert!(act_commands(&h.text(2, &click(256.0))).is_empty());
+            let next = h.round_with_picture(3, now, None);
+            assert!(request_text(&next).contains("not clicked: this tab was open"));
+            assert_eq!(act_commands(&h.text(3, &click(494.0))), [1]);
+        }
+    }
+
+    #[test]
+    fn a_scale_change_prevents_comparing_strips_of_the_same_width() {
+        let first = scaled_tabs(1, START_PAGE, 292, 2, false, &[], 1.5);
+        let mut h = browser_task("Read it", first);
+        request_cleanup(&mut h);
+        let mut now = scaled_tabs(2, GUIDE, 530, 2, false, &[], 1.5);
+        now.scale = 2.0;
+        let check = h.round_with_picture(2, now, None);
+        assert_eq!(request_images(&check).len(), 1);
+        assert!(request_text(&check).contains(PLAIN_CLEANUP));
     }
 
     #[test]
@@ -12308,6 +12409,7 @@ mod tests {
             frame,
             width: image.width(),
             height: image.height(),
+            scale: 1.0,
             image_width: image.width(),
             image_height: image.height(),
             scene: cursor(shape),

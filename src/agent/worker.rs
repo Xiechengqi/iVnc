@@ -1088,6 +1088,7 @@ fn handle_picture(inner: &Arc<ClientInner>, bytes: &[u8]) -> Result<(), String> 
         frame,
         width,
         height,
+        scale,
         image_width,
         image_height,
         scene,
@@ -1105,6 +1106,7 @@ fn handle_picture(inner: &Arc<ClientInner>, bytes: &[u8]) -> Result<(), String> 
         frame,
         width,
         height,
+        scale,
         image_width,
         image_height,
         scene,
@@ -1669,6 +1671,7 @@ mod tests {
             pixels(width, height, seed),
             width as u32,
             height as u32,
+            1.0,
             SceneState {
                 cursor_shape: Some("zoom-out".into()),
                 ..SceneState::default()
@@ -2084,6 +2087,7 @@ mod tests {
             bytes,
             width as u32,
             height as u32,
+            1.0,
             SceneState::default(),
             Instant::now(),
         );

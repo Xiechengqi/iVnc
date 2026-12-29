@@ -1,13 +1,15 @@
+use super::Picture;
 use image::{DynamicImage, GenericImageView, Pixel};
 
-// One bit per desktop row, so sliding a title across the strip only compares columns.
-pub(super) fn marks(image: &DynamicImage, width: u32, scale: f64) -> Vec<u32> {
+// One bit per logical row, so sliding a title across the strip only compares columns.
+pub(super) fn marks(image: &DynamicImage, picture: &Picture, scale: f64) -> Vec<u32> {
     let rows: [u32; 24] = std::array::from_fn(|i| ((8.5 + i as f64) * scale) as u32);
-    if width == 0 || image.width() == 0 || rows[23] >= image.height() {
+    let width = picture.width as f64 / picture.scale;
+    if width < 1.0 || image.width() == 0 || rows[23] >= image.height() {
         return Vec::new();
     }
-    let scale_x = image.width() as f64 / width as f64;
-    (0..width)
+    let scale_x = image.width() as f64 / width;
+    (0..width as u32)
         .map(|x| {
             let x = ((x as f64 + 0.5) * scale_x) as u32;
             let column = rows.map(|y| image.get_pixel(x, y).to_luma()[0]);
