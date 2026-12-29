@@ -27,7 +27,7 @@ static WORKER: OnceLock<Launch> = OnceLock::new();
 static READY_FD: OnceLock<RawFd> = OnceLock::new();
 static WINDOW_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-pub fn window_seen() {
+fn window_seen() {
     if let Some(launch) = launch() {
         if !WINDOW_SEEN.swap(true, std::sync::atomic::Ordering::Relaxed) {
             if let Some(path) = launch
@@ -41,6 +41,63 @@ pub fn window_seen() {
             }
         }
     }
+}
+
+const WINDOW_FILE: &str = "window.json";
+
+#[derive(Serialize, Deserialize)]
+struct WindowState {
+    generation: String,
+    ready: bool,
+}
+
+/// Only /api/apps reads this snapshot. Old workers and other launches are unknown.
+pub fn window_ready(root: &Path, generation: &str) -> Option<bool> {
+    let data = crate::apps::launch::read_tail(&root.join(WINDOW_FILE))?;
+    let state: WindowState = serde_json::from_str(&data).ok()?;
+    (state.generation == generation).then_some(state.ready)
+}
+
+/// One ordered writer off the compositor thread. Publish the initial empty
+/// display even if no viewer connects, then only first/last window changes.
+pub fn window_updates(
+    runtime: &tokio::runtime::Handle,
+    root: &Path,
+    generation: &str,
+) -> tokio::sync::watch::Sender<bool> {
+    let path = root.join(WINDOW_FILE);
+    let generation = generation.to_owned();
+    let (tx, mut rx) = tokio::sync::watch::channel(false);
+    runtime.spawn(async move {
+        loop {
+            let state = WindowState {
+                generation: generation.clone(),
+                ready: *rx.borrow_and_update(),
+            };
+            let path = path.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Err(error) = private_write(&path, &serde_json::to_vec(&state).unwrap()) {
+                    let _ = fs::remove_file(path);
+                    log::warn!("Cannot publish application window state: {error}");
+                }
+            })
+            .await;
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+    });
+    tx
+}
+
+pub fn update_windows(tx: &tokio::sync::watch::Sender<bool>, ready: bool) -> bool {
+    if *tx.borrow() != ready {
+        if ready {
+            window_seen();
+        }
+        tx.send_replace(ready);
+    }
+    WINDOW_SEEN.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 const LOG_LIMIT: u64 = 8 * 1024 * 1024;

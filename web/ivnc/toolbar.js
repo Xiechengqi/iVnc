@@ -318,10 +318,10 @@ export function createToolbar({ element, canReorder = false, canRename = false, 
         return true;
     }
 
-    async function runAppAction(action) {
-        if (!appMenu || destroyed) return;
-        const state = appMenu, entry = state.entry;
-        if (!menuActions(entry).includes(action) || appMenuButtons.get(action)?.disabled) return;
+    async function runAppAction(action, state = appMenu, opener = null) {
+        if (!state || destroyed) return;
+        const { entry } = state;
+        if (!menuActions(entry).includes(action) || (state === appMenu && appMenuButtons.get(action)?.disabled)) return;
         if (action === 'rename') {
             const node = nodes.get(state.key);
             closeAppMenu(false);
@@ -331,7 +331,7 @@ export function createToolbar({ element, canReorder = false, canRename = false, 
         if (action === 'edit' || action === 'logs') {
             closeAppMenu(true);
             const unavailable = () => notify(tr('manageUnavailable'), true);
-            if (onAppAction) onAppAction(action, entry, nodes.get(state.key), unavailable);
+            if (onAppAction) onAppAction(action, entry, opener || nodes.get(state.key), unavailable);
             else unavailable();
             return;
         }
@@ -1135,6 +1135,11 @@ export function createToolbar({ element, canReorder = false, canRename = false, 
         status,
         addTool, refreshTools: layout,
         addAppControl(node) { appStrip.prepend(node); layout(); },
+        windowAction(id, action, opener) {
+            const entry = entries.find(e => e.appId === id && e.active && e.kind === 'shared');
+            if (!canRename || !entry?.canManage || !entry.available || !['logs', 'restart', 'stop'].includes(action)) return;
+            return runAppAction(action, { id, key: entry.key, entry }, opener);
+        },
         canNavigate: direction => !!navigationTarget(direction),
         navigate(direction) {
             const entry = navigationTarget(direction);

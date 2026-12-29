@@ -12,6 +12,7 @@
 // owns stream tabs; embedded views never create them.
 import { appText, onLangChange, remoteStateText, serverErrorText } from "./lib/i18n.js?v=1";
 import { createMultiAppView, multiAppText } from './multi-app-view.js';
+import { createWindowNotice, windowPreviewText } from './window-notice.js';
 
 // Taskbar `status` at which a view can be opened.
 const READY = { shared: 'running', remote: 'connected' };
@@ -33,7 +34,7 @@ const closeView = (url) => fetch(`${url}close`, { method: 'POST', keepalive: tru
 const fromConsole = (source) => Array.from(document.querySelectorAll('iframe.web-console-frame'))
 	.some((frame) => frame.contentWindow === source);
 
-export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady = () => {}, onDisplayChange = () => {}, displayMode = () => 'fit', imeMode = () => null, onImePreference = () => {}, onImeError = () => {}, onTextInputState = () => {}, onScreenDoubleTap = () => {}, onCaptureTarget = () => {}, onDownload = () => {}, onAgentDismiss = () => {} }) {
+export function createAppStreams({ viewport, onChange, onEdgeHover, onWindowAction, onFrameReady = () => {}, onDisplayChange = () => {}, displayMode = () => 'fit', imeMode = () => null, onImePreference = () => {}, onImeError = () => {}, onTextInputState = () => {}, onScreenDoubleTap = () => {}, onCaptureTarget = () => {}, onDownload = () => {}, onAgentDismiss = () => {} }) {
 	const streams = new Map();
 	const recovery = window.__ivncRecovery;
 	const activeStorageKey = `ivnc.app-stream.active.v1:${location.pathname}`;
@@ -99,6 +100,9 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 	layout();
 
 	const ready = (s) => s.app.status === READY[s.app.kind];
+	const windowState = s => ready(s) && !s.withdrawn && !recovery?.offline && s.state === 'connected'
+		&& s.playback === 'playing' ? s.windowState : null;
+	const canManage = s => onWindowAction && s.id === activeId && s.app.kind === 'shared' && s.app.can_rename !== false;
 	const canPreview = s => s.app.kind === 'shared' || s.app.preview_supported === true;
 	const slot = id => previews.findIndex(member => member.id === id);
 	const inPreview = s => slot(s.id) >= 0 && canPreview(s);
@@ -126,6 +130,10 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 	function entry(app) {
 		const parts = tile(layer);
 		parts.button.onclick = () => activate(app.id);
+		parts.notice = createWindowNotice(parts.wrap, (action, button) => {
+			const s = streams.get(app.id);
+			if (s?.wrap === parts.wrap && windowState(s) && canManage(s)) onWindowAction(s.id, action, button);
+		});
 		// state: null (never opened) | 'connecting' | 'connected' | 'ended'
 		// error: the server's answer when a view could not be opened.
 		return { id: app.id, app, ...parts, frame: null, url: null, state: null, error: null, withdrawn: false, renewing: false,
@@ -146,7 +154,7 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 		s.renewing = s.state === 'ended';
 		s.state = 'connecting';
 		s.error = null;
-		s.playback = null;
+		s.playback = s.windowState = null;
 		refresh();
 		try {
 			const response = await fetch(`/api/apps/${encodeURIComponent(s.id)}/view`, { method: 'POST', signal: request.signal });
@@ -210,6 +218,18 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 			return;
 		}
 		onFrameReady(s.frame.contentDocument);
+		// Input normally forwards Tab to the remote application. Only leave
+		// the picture for a currently visible, actionable notice.
+		s.frame.contentWindow.addEventListener('keydown', event => {
+			if (event.key !== 'Tab' || event.altKey || event.ctrlKey || event.metaKey
+				|| event.isComposing || !event.target.matches?.('body, html, #overlayInput, .ivnc-text-input')) return;
+			const button = s.notice.box.querySelector(event.shiftKey ? 'button:last-child' : 'button');
+			if (!button?.getClientRects().length) return;
+			event.preventDefault();
+			event.stopImmediatePropagation();
+			s.frame.contentWindow.__ivncInput?.resetKeyboard();
+			button.focus({ preventScroll: true });
+		}, true);
 		sync(s);
 	}
 
@@ -255,7 +275,7 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
             || document.documentElement.hasAttribute('data-ivnc-modal-blocked')) return;
         const target = document.activeElement;
         if (following && target && !target.matches('body, html, #overlayInput, .ivnc-text-input, .app-streams iframe')) return;
-        if (target?.closest?.('.web-terminal-modal, .clipboard-assist, .download-panel, .download-notice, .pwd-overlay, .update-overlay, .toolbar-rename, .agent-capsule, .agent-sidebar')) return;
+        if (target?.closest?.('.web-terminal-modal, .clipboard-assist, .download-panel, .download-notice, .pwd-overlay, .update-overlay, .toolbar-rename, .window-notice, .agent-capsule, .agent-sidebar')) return;
         s.frame?.contentWindow?.focus();
     }
 
@@ -292,7 +312,7 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 		s.state = 'ended';
 		s.renewing = false;
 		s.error = error;
-		s.playback = null;
+		s.playback = s.windowState = null;
 		// Withdrawn access is not retried until the user clicks the tab or the app recovers.
 		if (['revoked', 'replaced', 'administrator', 'refused'].includes(reason)) {
 			s.withdrawn = true;
@@ -317,7 +337,7 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 		s.frame?.remove();
 		if (s.url) closeView(s.url);
 		s.frame = s.url = s.presentation = null;
-		s.state = s.playback = s.error = null;
+		s.state = s.playback = s.windowState = s.error = null;
 	}
 
 	function remove(s) {
@@ -334,7 +354,7 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 		if (s.playback === 'offline' || ((s.state === 'ended' || s.renewing) && recovery?.offline)) return { dot: 'connecting', text: appText('streamOffline') };
 		if (s.playback === 'reconnecting' || s.renewing) return { dot: 'connecting', text: appText('streamReconnecting') };
 		if (!ready(s)) return { dot: status === 'starting' || status === 'connecting' ? 'connecting' : 'ended', text: statusText };
-		if (s.state === 'connected') return { dot: 'connected', text: remoteStateText('connected') };
+		if (s.state === 'connected') return { dot: 'connected', text: statusText };
 		if (s.state === 'ended') return { dot: 'ended', text: serverErrorText(s.error) || appText('streamReconnecting') };
 		if (s.state === 'connecting') return { dot: 'connecting', text: remoteStateText('connecting') };
 		return { dot: 'connected', text: statusText };
@@ -348,6 +368,7 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 			s.wrap.classList.toggle('active', normal);
 			s.wrap.classList.toggle('peek', !normal && index < 0 && peeking(s));
 			paintTile(s, index, s.app.name, ready(s) && !s.withdrawn);
+			s.notice.paint(!fallback && (normal || index >= 0) ? windowState(s) : null, !normal, canManage(s));
 			if (s.frame) s.frame.hidden = fallback || (!normal && index >= 0 && (!ready(s) || s.withdrawn));
 			s.status.textContent = fallback && ready(s) ? multiAppText('unsupported') : describe(s).text;
 			// The embedded client owns playback/codec error UI once loaded.
@@ -589,6 +610,16 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 		// Messages from a view this page already replaced are stale.
 		if (!s || (message.view && message.view !== s.url)) return;
 		switch (message.type) {
+			case 'ivnc-view-window': {
+				if (message.view !== s.url || s.state === 'ended') break;
+				const state = ['waiting', 'missing', 'closed'].includes(message.state) ? message.state : null;
+				if (s.windowState === state) break;
+				s.windowState = state;
+				const restore = s.id === activeId && s.notice.box.contains(document.activeElement);
+				paint();
+				if (restore && !s.windowState) focusFrame(s);
+				break;
+			}
 			case 'ivnc-view-ready':
 				sync(s);
 				if (s.id === activeId) { onCaptureTarget(false); onChange(); }
@@ -763,6 +794,7 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 					} catch (_) { return null; }
 				},
 				status: () => current() ? describe(s).text : null,
+				notice: () => current() && windowPreviewText(windowState(s)),
 				release() {
 					if (released) return;
 					released = true;

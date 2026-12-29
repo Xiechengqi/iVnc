@@ -279,7 +279,7 @@ taskbar,{json_data}
 }
 ```
 
-`windows` 是主桌面合成器中的窗口。`apps` 是不在主合成器中绘制、需要通过应用视图打开的应用：
+`windows` 是当前视图合成器中的窗口（含最小化窗口）。`apps` 是不在主合成器中绘制、需要通过应用视图打开的应用：
 
 | 字段 | 说明 |
 |------|------|
@@ -296,6 +296,10 @@ taskbar,{json_data}
 关联的普通窗口还包含 `managed_app_name`、`name_revision`、`can_rename`；未关联时前两项为 `null`，`can_rename` 为 `false`。原始 `title` 保持窗口自己的标题。名称元数据由后台应用监视器缓存，主合成循环不读取数据库。
 
 排序、名称或窗口关联变化、`apps` 变化时以及每个新 DataChannel 打开时重发整条消息；即使没有流式应用，名称变化也触发广播。客户端保留较新版本的名称，避免旧 API 或 DataChannel 快照覆盖改名结果。应用运行环境（worker）内的 `apps` 始终为空数组。客户端在 `status` 为 `running`（`shared`）或 `connected`（`remote`）时才打开视图。
+
+只有 worker 在同一条快照内附带布尔值 `window_seen`，表示本次运行是否曾出现窗口。这样刷新、重连、第二个浏览器和远程访问者都能从首次推送区分“尚未打开”和“已关闭”，无需另发请求。旧版缺少此字段时，视图只在本次连接看到过窗口后才提示关闭。
+
+本机 `/api/apps` 的 `window_ready` 表示当前是否有窗口。worker 在初始化及有无窗口发生变化时写入私有快照，管理进程按请求读取并核对启动代次，快照缺失、无效或过期时返回 `null`。
 
 ### 5.4 统计消息 `stats`
 
@@ -889,6 +893,7 @@ iframe → 父页面（每条消息另带 `view: <iframe 的 pathname>`，父页
 | `{type: "ivnc-download", data: {count, file}}` | 当前应用的文件已就绪，父页面按该应用的视图地址生成下载链接 |
 | `{type: "ivnc-view-ready"}` | iframe 已安装消息监听；父页面随即重发当前的 `ivnc-view-active`，用户已选中过该标签时再发 `ivnc-unmute`。iframe `load` 时发出的同类消息可能早于监听而丢失 |
 | `{type: "ivnc-view-state", state: "connecting" \| "connected" \| "ended", playback?: string, reason?: string}` | `playback` 含播放状态或重连状态 `offline`、`reconnecting`。`ended` 报告终止原因 |
+| `{type: "ivnc-view-window", view: string, state: "waiting" \| "missing" \| "closed" \| null}` | 当前视图的窗口提示，`null` 清除提示。父页面核对视图路径并根据当前标签和权限决定可用操作 |
 | `{type: "ivnc-ime-state", active: bool}` | 输入法模式变化 |
 | `{type: "ivnc-edge-hover"}` | 指针到达底边，用于显示未固定的工具栏 |
 | `{type: "ivnc-reopen"}` | 网关通过 410 或 409 确认原令牌失效，请父页面立即申请新令牌并重新打开 |
