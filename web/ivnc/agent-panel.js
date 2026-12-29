@@ -1,8 +1,9 @@
 import agentStyles from './agent.css?inline';
 import { createAgentChat } from './agent-chat.js';
+import { createAgentNotice } from './agent-notice.js';
 import { createConversationList } from './agent-list.js';
 import { onLangChange } from './lib/i18n.js?v=1';
-import { tr, ended, live, createActivity, pauseText, errorText } from './agent-text.js';
+import { tr, ended, live, asking, createActivity, pauseText, errorText } from './agent-text.js';
 import { releaseOverlayInput } from './overlay-manager.js';
 
 // Task ids persist across restarts, so a dismissed result stays closed on reload.
@@ -74,16 +75,20 @@ export function createAgentPanel({
     const capCount = document.createElement('span');
     capCount.className = 'agent-capsule-count';
     capsuleMain.append(dot, capName, capActivity, capCount);
+    const answerButton = document.createElement('button');
+    const screenButton = document.createElement('button');
     const viewButton = document.createElement('button');
     const pauseButton = document.createElement('button');
     const stopButton = document.createElement('button');
     const closeButton = document.createElement('button');
-    for (const control of [viewButton, pauseButton, stopButton, closeButton]) {
+    for (const control of [answerButton, screenButton, viewButton, pauseButton, stopButton, closeButton]) {
         control.type = 'button';
         control.className = 'agent-capsule-action';
     }
+    answerButton.classList.add('agent-respond');
+    screenButton.classList.add('agent-screen-done');
     closeButton.classList.add('agent-close');
-    capsule.append(capsuleMain, viewButton, pauseButton, stopButton, closeButton);
+    capsule.append(capsuleMain, answerButton, screenButton, viewButton, pauseButton, stopButton, closeButton);
 
     const liveRegion = document.createElement('div');
     liveRegion.className = 'agent-live';
@@ -113,11 +118,13 @@ export function createAgentPanel({
     icon('page', 'M14 4h6v6M20 4 10 14M10 5H5a1 1 0 0 0-1 1v13a1 1 0 0 0 1 1h13a1 1 0 0 0 1-1v-5', () => {
         window.open('/ai' + (selected ? '#' + selected : ''), '_blank', 'noopener,noreferrer');
     });
-    icon('settings', 'M4 6h8m4 0h4M4 12h3m4 0h9M4 18h9m4 0h3M12 4v4M7 10v4m6 2v4', openSettings);
-    icon('close', 'M5 5l14 14M5 19 19 5', () => setExpanded(false, true));
     const notice = document.createElement('div');
     notice.className = 'chat-error';
     notice.setAttribute('role', 'alert');
+    const reminders = createAgentNotice({ client, notice: message => { notice.textContent = message; } });
+    header.append(reminders.button);
+    icon('settings', 'M4 6h8m4 0h4M4 12h3m4 0h9M4 18h9m4 0h3M12 4v4M7 10v4m6 2v4', openSettings);
+    icon('close', 'M5 5l14 14M5 19 19 5', () => setExpanded(false, true));
     const body = document.createElement('div');
     body.className = 'agent-conversation';
     const nav = document.createElement('nav');
@@ -186,6 +193,11 @@ export function createAgentPanel({
             },
             desktop: {
                 getTarget: targetInfo, activateTarget, instructed, taskName, progress,
+                setScreenDisabled(disabled) { screenButton.disabled = disabled; },
+                answerFailed(error) {
+                    setExpanded(true);
+                    notice.textContent = errorText(error);
+                },
                 canView: (target, info) => !!targetKey(target) && targetKey(target) !== info.key,
                 started(id, text, info) {
                     rememberTarget(info.key, info.name);
@@ -266,6 +278,7 @@ export function createAgentPanel({
 
     function stateText() {
         if (!task) return '';
+        if (asking(task)) return task.question || tr('pause_question');
         if (!connected) return tr('connecting');
         if (task.state === 'running') return progress.capsule(task);
         if (task.state === 'paused') return pauseText(task);
@@ -277,25 +290,40 @@ export function createAgentPanel({
         capsuleMain.setAttribute('aria-label', `${capName.textContent} · ${capActivity.textContent}`);
     }
 
+    function measureQuestion() {
+        screenButton.hidden = !asking(task) || !task.question?.trim() || !capActivity.clientWidth
+            || capActivity.scrollHeight > capActivity.clientHeight || capActivity.scrollWidth > capActivity.clientWidth;
+    }
+    const questionSize = new ResizeObserver(measureQuestion);
+    questionSize.observe(capActivity);
+
     function renderCapsule(info) {
         const show = !expanded && !!task && !dismissed;
         capsule.hidden = !show;
         if (!show) return;
+        const question = asking(task);
+        capsule.classList.toggle('asking', question);
         capName.textContent = taskName();
         refreshCapsuleText();
+        capsuleMain.title = question ? capActivity.textContent : '';
         const count = task.steps?.at(-1)?.number || task.steps?.length || 0;
         capCount.textContent = tr('stepCount')(count);
         capsuleMain.setAttribute('aria-expanded', String(expanded));
+        answerButton.hidden = !question;
+        if (!chat) screenButton.disabled = !connected || !configured;
+        answerButton.textContent = tr('respond');
+        screenButton.textContent = question ? tr('screenDone') : '';
         viewButton.hidden = !taskKey() || taskMatchesView(info);
-        pauseButton.hidden = !(task.state === 'running' || task.state === 'paused');
+        pauseButton.hidden = question || !live(task);
         stopButton.hidden = !live(task);
         closeButton.hidden = !ended(task);
-        pauseButton.textContent = tr(task.state === 'paused' ? 'resume' : 'pause');
+        pauseButton.textContent = question ? '' : tr(task.state === 'paused' ? 'resume' : 'pause');
         stopButton.textContent = tr('stop');
         closeButton.textContent = '×';
         closeButton.title = tr('close');
         closeButton.setAttribute('aria-label', tr('close'));
         viewButton.textContent = tr('view');
+        measureQuestion();
     }
 
     function render() {
@@ -308,10 +336,11 @@ export function createAgentPanel({
 
     function announce() {
         if (!task) return;
-        const fingerprint = `${task.id}:${task.state}:${task.reason || ''}`;
+        const fingerprint = `${task.id}:${task.state}:${task.reason || ''}:${task.question || ''}`;
         if (fingerprint === announced) return;
         announced = fingerprint;
         const state = task.state === 'running' ? tr('taskRunning')
+            : asking(task) ? stateText()
             : task.state === 'paused' ? tr('pair')(tr('taskPaused'), pauseText(task))
             : task.state === 'done' ? tr('taskDone') : tr('taskStopped');
         liveRegion.textContent = `${taskName()} · ${state}`;
@@ -363,6 +392,17 @@ export function createAgentPanel({
         event.stopPropagation();
         setExpanded(!expanded, true);
     });
+    answerButton.onclick = event => {
+        event.stopPropagation();
+        setExpanded(true, true);
+    };
+    screenButton.onclick = event => {
+        event.stopPropagation();
+        measureQuestion();
+        if (screenButton.hidden) return;
+        if (!chat) mountChat();
+        chat.screenDone();
+    };
     viewButton.addEventListener('click', event => {
         event.stopPropagation();
         activateTarget(target);
@@ -441,7 +481,7 @@ export function createAgentPanel({
         sidebar.setAttribute('aria-label', tr('tool'));
         nav.setAttribute('aria-label', tr('list'));
         back.textContent = tr('back');
-        for (const control of header.querySelectorAll('button')) {
+        for (const control of header.querySelectorAll('button[data-label]')) {
             control.title = tr(control.dataset.label);
             control.setAttribute('aria-label', control.title);
         }
@@ -461,6 +501,8 @@ export function createAgentPanel({
             window.removeEventListener('blur', clearKey);
             conversations?.destroy();
             chat?.destroy();
+            questionSize.disconnect();
+            reminders.destroy();
             progress.destroy();
             offState();
             untranslate();

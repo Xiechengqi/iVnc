@@ -21,7 +21,10 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use xkbcommon::xkb::keysyms::KEY_Return;
+use xkbcommon::xkb::keysyms::{
+    KEY_Alt_L as ALT_L, KEY_Control_L as CTRL_L, KEY_Return, KEY_d as LOWER_D, KEY_l as LOWER_L,
+    KEY_t as LOWER_T, KEY_F6,
+};
 
 mod screen_returns;
 mod tab_title;
@@ -237,6 +240,8 @@ struct Continuation {
     next_round: u64,
     next_turn: u64,
     next_command: u64,
+    #[serde(default)]
+    address_bar_possible: bool,
     steps_in_quota: usize,
     limit_running: Duration,
     no_valid_rounds: usize,
@@ -278,6 +283,51 @@ fn browser_suffix(title: &str) -> Option<&'static str> {
     [" - Google Chrome", " - Chromium", " — Mozilla Firefox"]
         .into_iter()
         .find(|suffix| title.ends_with(suffix))
+}
+
+fn line_before_newline(text: &str) -> Option<&str> {
+    let line = text.strip_suffix('\n')?.trim_end_matches(' ');
+    (!line.is_empty() && !line.contains(char::is_control)).then_some(line)
+}
+
+fn web_address(address: &str) -> Option<&str> {
+    if address.contains(char::is_whitespace) {
+        return None;
+    }
+    let (http, rest) = match address.split_once("://") {
+        Some((scheme, rest))
+            if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") =>
+        {
+            (true, rest)
+        }
+        _ => (false, address),
+    };
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() || authority.contains(['@', '\\']) || authority.ends_with(':') {
+        return None;
+    }
+    let url = reqwest::Url::parse(&format!("http://{rest}")).ok()?;
+    let host = url.host_str()?;
+    if http || host == "localhost" {
+        return Some(address);
+    }
+    let endings = [
+        "com", "cn", "org", "net", "io", "gov", "edu", "co", "uk", "jp", "de", "ai", "dev",
+    ];
+    let (_, suffix) = host.rsplit_once('.')?;
+    if !host.starts_with("www.") && !endings.contains(&suffix) {
+        return None;
+    }
+    host.split('.')
+        .all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        .then_some(address)
 }
 
 fn blank_tab(title: &str) -> bool {
@@ -1498,6 +1548,7 @@ struct QueuedInput {
 #[derive(Clone, Debug)]
 enum QueuedItem {
     Input(QueuedInput),
+    Address(QueuedInput),
     Draw(QueuedInput),
     App(QueuedInput),
     Wait {
@@ -1596,6 +1647,7 @@ struct Round {
     pending_tab: bool,
     non_note_commands: usize,
     input_lines_seen: usize,
+    skip_next_enter: bool,
     input_started: usize,
     large_changes_after_input: usize,
     items: VecDeque<QueuedItem>,
@@ -1624,6 +1676,19 @@ enum IdleRound {
 }
 
 impl Round {
+    fn count_command(&mut self, command: &Command) -> u64 {
+        self.valid_commands += 1;
+        if !matches!(command, Command::Note { .. }) {
+            self.non_note_commands += 1;
+        }
+        if input_command(command) {
+            self.input_lines_seen += 1;
+        }
+        let sequence = self.next_sequence;
+        self.next_sequence += 1;
+        sequence
+    }
+
     fn append_corrections(&self, history: &mut History) {
         for (text, at) in &self.say_texts {
             history.add_user_event(Some(text), *at);
@@ -2546,6 +2611,7 @@ pub struct TaskMachine {
     next_round: u64,
     next_turn: u64,
     next_command: u64,
+    address_bar_possible: bool,
     usage: Usage,
     usage_drains: Vec<UsageDrain>,
     steps: Vec<StepView>,
@@ -2651,6 +2717,7 @@ impl TaskMachine {
             next_round: 1,
             next_turn: 1,
             next_command: 1,
+            address_bar_possible: false,
             usage: Usage::default(),
             usage_drains: Vec::new(),
             steps: Vec::new(),
@@ -2748,6 +2815,7 @@ impl TaskMachine {
         task.next_round = saved.next_round;
         task.next_turn = saved.next_turn;
         task.next_command = saved.next_command;
+        task.address_bar_possible = saved.address_bar_possible;
         task.steps_in_quota = saved.steps_in_quota;
         task.limit_running_total = saved.limit_running;
         task.no_valid_rounds = saved.no_valid_rounds;
@@ -2784,6 +2852,7 @@ impl TaskMachine {
                 next_round: self.next_round,
                 next_turn: self.next_turn,
                 next_command: self.next_command,
+                address_bar_possible: self.address_bar_possible,
                 steps_in_quota: self.steps_in_quota,
                 limit_running: self.limit_running_elapsed(now),
                 no_valid_rounds: self.no_valid_rounds,
@@ -3200,6 +3269,9 @@ impl TaskMachine {
         self.run_epoch += 1;
         self.state = TaskState::Paused;
         self.reason = Some(reason);
+        if reason == PauseReason::Takeover {
+            self.address_bar_possible = false;
+        }
         self.detail = Some(detail.clone());
         if reason == PauseReason::Question {
             self.question = Some(detail);
@@ -4063,6 +4135,7 @@ impl TaskMachine {
                 }),
             non_note_commands: 0,
             input_lines_seen: 0,
+            skip_next_enter: false,
             input_started: 0,
             large_changes_after_input: 0,
             items: VecDeque::new(),
@@ -4248,6 +4321,15 @@ impl TaskMachine {
             Command::Click { .. } | Command::Drag { .. } | Command::Key { .. }
         ) && outcome == CommandOutcome::Ok
             && !closing;
+        if outcome == CommandOutcome::Ok {
+            if let Some(focus) = self
+                .round
+                .as_ref()
+                .and_then(|round| self.address_bar_after(&command, round.picture.as_ref()?))
+            {
+                self.address_bar_possible = focus && !active.focus_changed;
+            }
+        }
         let mut post: Option<(PauseReason, String)> = None;
         if let Some(round) = self.round.as_mut() {
             round.records.push(CommandRecord {
@@ -4436,7 +4518,7 @@ impl TaskMachine {
                     return;
                 };
                 if !round.turn_cancelled {
-                    if let Some(line) = round.parser.finish(truncated) {
+                    for line in round.parser.finish(truncated) {
                         self.process_model_line(&mut round, line, now, effects);
                     }
                     if !round.ignore_rest {
@@ -4471,6 +4553,50 @@ impl TaskMachine {
         }
     }
 
+    fn address_bar_after(&self, command: &Command, picture: &Picture) -> Option<bool> {
+        match command {
+            Command::ReplaceTab => Some(true),
+            Command::Key { keysyms } => Some(matches!(
+                keysyms.as_slice(),
+                [CTRL_L, LOWER_L | LOWER_T] | [ALT_L, LOWER_D] | [KEY_F6]
+            )),
+            Command::Click { x, y, count: 1, .. } if plain_left_click(command) => Some(
+                self.normalized_point((*x, *y), picture)
+                    .is_some_and(|(_, y)| y < 0.125),
+            ),
+            Command::Click { .. } | Command::Drag { .. } => Some(false),
+            _ => None,
+        }
+    }
+
+    fn address_to_submit<'a>(&self, round: &Round, command: &'a Command) -> Option<&'a str> {
+        let Command::Type { text } = command else {
+            return None;
+        };
+        let line = line_before_newline(text)?;
+        let picture = round.picture.as_ref()?;
+        let title = page_title(&picture.scene)?;
+        browser_suffix(title)?;
+        // An empty tab only takes an address or a search.
+        if blank_tab(title) {
+            return Some(line);
+        }
+        let address = web_address(line)?;
+        // An earlier input may still be queued or in flight. If it fails, the batch stops.
+        round
+            .items
+            .iter()
+            .rev()
+            .filter_map(|item| match item {
+                QueuedItem::Input(input) => Some(&input.command),
+                _ => None,
+            })
+            .chain(round.active.iter().map(|active| &active.command))
+            .find_map(|command| self.address_bar_after(command, picture))
+            .unwrap_or(self.address_bar_possible)
+            .then_some(address)
+    }
+
     fn process_model_line(
         &mut self,
         round: &mut Round,
@@ -4503,6 +4629,12 @@ impl TaskMachine {
             }
             Line::Command(command) => command,
         };
+        if input_command(&line)
+            && std::mem::take(&mut round.skip_next_enter)
+            && matches!(&line, Command::Key { keysyms } if keysyms.as_slice() == [KEY_Return])
+        {
+            return;
+        }
         let app_command = matches!(
             line,
             Command::Apps | Command::Switch { .. } | Command::Start { .. } | Command::Close { .. }
@@ -4530,19 +4662,14 @@ impl TaskMachine {
         ) {
             self.switches = 0;
         }
-        round.valid_commands += 1;
         if !matches!(line, Command::Wait { .. } | Command::Look) {
             round.only_wait = false;
             self.wait_run = None;
         }
-        if !matches!(line, Command::Note { .. }) {
-            round.non_note_commands += 1;
-        }
         if self.timing.first_command_complete.is_none() {
             self.timing.first_command_complete = Some(now);
         }
-        let sequence = round.next_sequence;
-        round.next_sequence += 1;
+        let sequence = round.count_command(&line);
         match line {
             Command::Note { text } => {
                 self.remember_note(&text, round.picture.as_ref());
@@ -4600,7 +4727,6 @@ impl TaskMachine {
                 round.ignore_rest = true;
             }
             command if input_command(&command) => {
-                round.input_lines_seen += 1;
                 if round.input_lines_seen > self.settings.mode.command_limit() {
                     round.records.push(CommandRecord {
                         sequence,
@@ -4615,6 +4741,22 @@ impl TaskMachine {
                     ));
                     round.ignore_rest = true;
                     cancel_turn_effect(round, effects);
+                } else if let Some(address) = self.address_to_submit(round, &command) {
+                    // Admit the pair together even in careful mode, which has one slot.
+                    round.items.push_back(QueuedItem::Address(QueuedInput {
+                        sequence,
+                        command: Command::Type {
+                            text: address.into(),
+                        },
+                    }));
+                    let command = Command::Key {
+                        keysyms: vec![KEY_Return],
+                    };
+                    let sequence = round.count_command(&command);
+                    round
+                        .items
+                        .push_back(QueuedItem::Input(QueuedInput { sequence, command }));
+                    round.skip_next_enter = true;
                 } else {
                     if command.closes_window() || command == Command::CloseTabs {
                         round.after_close = Some(CloseTail::Waiting);
@@ -4659,6 +4801,9 @@ impl TaskMachine {
     fn observe_scene(&mut self, frame: u64, scene: &SceneState, now: Instant) {
         if frame < self.latest_frame {
             return;
+        }
+        if self.latest_frame != 0 && self.latest_focus != scene.focused_window_key {
+            self.address_bar_possible = false;
         }
         let same_window = self.same_window(scene);
         if self.latest_frame != 0 && (!same_window || self.latest_windows != scene.window_count) {
@@ -4983,6 +5128,15 @@ impl TaskMachine {
                 round.active.is_none() && round.watch.is_none() && round.wait.is_none()
             });
             if can_start {
+                if self.steps_in_quota + 1 >= self.settings.step_limit
+                    && matches!(
+                        self.round.as_ref().and_then(|r| r.items.front()),
+                        Some(QueuedItem::Address(_))
+                    )
+                {
+                    self.step_limit_reached(now, effects);
+                    return;
+                }
                 let item = self
                     .round
                     .as_mut()
@@ -5044,7 +5198,7 @@ impl TaskMachine {
 
     fn start_queued_item(&mut self, item: QueuedItem, now: Instant, effects: &mut Vec<Effect>) {
         match item {
-            QueuedItem::Input(input) => {
+            QueuedItem::Input(input) | QueuedItem::Address(input) => {
                 self.start_input(input.sequence, input.command, now, effects)
             }
             QueuedItem::Draw(input) => self.draw(input, now, effects),
@@ -5566,6 +5720,7 @@ impl TaskMachine {
     }
 
     fn replace_target(&mut self, replacement: Retarget, now: Instant, effects: &mut Vec<Effect>) {
+        self.address_bar_possible = false;
         self.idle_rounds = None;
         self.done_check.progress.previous = None;
         self.clear_marks(effects);
@@ -6437,17 +6592,21 @@ impl TaskMachine {
 
     fn check_step_limit(&mut self, now: Instant, effects: &mut Vec<Effect>) {
         if self.steps_in_quota >= self.settings.step_limit {
-            if self.done_check.answer.is_some() {
-                self.finish_done(now, effects);
-                return;
-            }
-            self.pause(
-                PauseReason::Limit,
-                "the step limit was reached".into(),
-                now,
-                effects,
-            );
+            self.step_limit_reached(now, effects);
         }
+    }
+
+    fn step_limit_reached(&mut self, now: Instant, effects: &mut Vec<Effect>) {
+        if self.done_check.answer.is_some() {
+            self.finish_done(now, effects);
+            return;
+        }
+        self.pause(
+            PauseReason::Limit,
+            "the step limit was reached".into(),
+            now,
+            effects,
+        );
     }
 
     fn record_command_step(&mut self, command: &Command, outcome: &CommandOutcome, now: Instant) {
@@ -7319,7 +7478,11 @@ fn command_kind(command: &Command) -> &'static str {
 fn skip_queued(round: &mut Round, now: Instant) {
     let items: Vec<_> = round.items.drain(..).collect();
     for item in items {
-        if let QueuedItem::Input(input) | QueuedItem::App(input) | QueuedItem::Draw(input) = item {
+        if let QueuedItem::Input(input)
+        | QueuedItem::Address(input)
+        | QueuedItem::App(input)
+        | QueuedItem::Draw(input) = item
+        {
             round.records.push(CommandRecord {
                 sequence: input.sequence,
                 command: input.command,
@@ -18367,6 +18530,323 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, Effect::Fetch { round: 2, .. })));
         }
+    }
+
+    const NEW_TAB: &str = "New Tab - Google Chrome";
+
+    fn typed_text(effects: &[Effect]) -> &str {
+        assert_eq!(act_commands(effects).len(), 1);
+        effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::Act {
+                    action: AgentAction::Type { text },
+                    ..
+                } => Some(text.as_str()),
+                _ => None,
+            })
+            .expect("expected type")
+    }
+
+    fn assert_return(effects: &[Effect]) {
+        assert_eq!(act_commands(effects).len(), 1);
+        assert!(effects.iter().any(|e| matches!(
+            e, Effect::Act { action: AgentAction::Key { keysyms }, .. } if keysyms.as_slice() == [KEY_Return]
+        )));
+    }
+
+    #[test]
+    fn an_address_can_be_the_first_input_and_submits_once() {
+        for (reply, address) in [
+            (
+                r#"type "https://www.dangdang.com\n""#,
+                "https://www.dangdang.com",
+            ),
+            (
+                r#"type "http://www.weather.com.cn"\n"#,
+                "http://www.weather.com.cn",
+            ),
+            (
+                "type \"https://www.baidu.com\r\n  \"",
+                "https://www.baidu.com",
+            ),
+            (
+                "type \"https://www.12306.cn/index/\nkey enter",
+                "https://www.12306.cn/index/",
+            ),
+            (r#"type "www.example.test   \n""#, "www.example.test"),
+            (r#"type "三体 全集 价格\n""#, "三体 全集 价格"),
+            (r#"type "map.baidu.com\n""#, "map.baidu.com"),
+            (r#"type "example.org/a?b=c\n""#, "example.org/a?b=c"),
+            (r#"type "EXAMPLE.NET:80/a\n""#, "EXAMPLE.NET:80/a"),
+            (r#"type "localhost:8080\n""#, "localhost:8080"),
+            (
+                r#"type "https://intranet/@上海\n""#,
+                "https://intranet/@上海",
+            ),
+        ] {
+            let mut h = browser_task("Visit", browser_picture(1, NEW_TAB));
+            assert_eq!(typed_text(&h.reply(1, reply)), address, "{reply}");
+            assert_return(&h.result(1, ActionResult::Ok));
+            assert!(act_commands(&h.result(2, ActionResult::Ok)).is_empty());
+            let round = h.machine.round.as_ref().unwrap();
+            assert!(round.submitted_after_typing());
+            assert_eq!(round.valid_commands, 2);
+            assert_eq!(round.records.len(), 2);
+            assert_eq!(h.machine.steps.len(), 2);
+            assert_eq!(
+                h.machine.steps[0].text,
+                format!("type {} characters", address.chars().count())
+            );
+            assert_eq!(h.machine.steps[1].text, "key enter");
+            h.tick(400);
+            let history = request_text(&h.round_with_picture(2, browser_picture(2, GUIDE), None));
+            assert!(history.contains(&format!("type \"{address}\"\nkey enter")));
+        }
+    }
+
+    #[test]
+    fn other_text_and_other_windows_keep_the_entire_input() {
+        for text in [
+            "上海\n",
+            "find it   \n",
+            "3.14\n",
+            "file.txt\n",
+            "me@example.com\n",
+            "www.user@example.org\n",
+            "https://example.com/a b\n",
+            "example.org\nexample.com\n",
+            "example.org\n\n",
+            "example.org\n  \n",
+            "example.org",
+            "example.org:bad\n",
+            "bad..example.org\n",
+            "word,example.org\n",
+            "https://\n",
+            "example.org\t\n",
+        ] {
+            let mut h = browser_task("Visit", browser_picture(1, GUIDE));
+            let line = Command::Type { text: text.into() }.source();
+            assert_eq!(typed_text(&h.reply(1, &line)), text);
+            assert!(act_commands(&h.result(1, ActionResult::Ok)).is_empty());
+            assert_eq!(h.machine.phase, Phase::Settling);
+        }
+        for text in ["one\ntwo\n", "one\n\n", " \n", "one"] {
+            let mut h = browser_task("Visit", browser_picture(1, NEW_TAB));
+            let line = Command::Type { text: text.into() }.source();
+            assert_eq!(typed_text(&h.reply(1, &line)), text);
+        }
+        let mut h = browser_task("Visit", browser_picture(1, GUIDE));
+        assert_eq!(
+            typed_text(&h.reply(1, r#"type "example.org\n""#)),
+            "example.org\n"
+        );
+        let mut h = browser_task("Visit", browser_picture(1, NEW_TAB));
+        h.reply(1, "click 50 40\ntype \"example.org\\n\"");
+        h.result(1, ActionResult::Ok);
+        assert_eq!(typed_text(&h.tick(120)), "example.org");
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        assert_eq!(
+            typed_text(&h.reply(1, r#"type "example.org\n""#)),
+            "example.org\n"
+        );
+        assert!(act_commands(&h.result(1, ActionResult::Ok)).is_empty());
+    }
+
+    #[test]
+    fn only_the_next_input_can_duplicate_a_generated_return() {
+        let mut h = browser_task("Visit", browser_picture(1, NEW_TAB));
+        h.text(1, "type \"example.org\\n\"\n");
+        assert_return(&h.result(1, ActionResult::Ok));
+        h.result(2, ActionResult::Ok);
+        h.reply(1, "wait 50\nkey return\nkey enter\n");
+        h.tick(120);
+        assert_return(&h.tick(50));
+        h.result(3, ActionResult::Ok);
+        let round = h.machine.round.as_ref().unwrap();
+        assert_eq!(
+            round.assistant_lines,
+            [r#"type "example.org""#, "key enter", "wait 50", "key enter"]
+        );
+        assert_eq!(round.records.len(), 4);
+        assert_eq!(round.input_lines_seen, 3);
+        assert_eq!(round.valid_commands, 4);
+
+        let mut h = browser_task("Visit", browser_picture(1, NEW_TAB));
+        h.reply(1, "type \"example.org\\n\"\nmove 40 70\nkey enter");
+        h.result(1, ActionResult::Ok);
+        h.result(2, ActionResult::Ok);
+        assert_eq!(act_commands(&h.tick(120)), [3]);
+        assert_return(&h.result(3, ActionResult::Ok));
+
+        let mut h = browser_task("Visit", browser_picture(1, NEW_TAB));
+        h.reply(1, r#"type "example.org\n""#);
+        h.result(1, ActionResult::Ok);
+        h.result(2, ActionResult::Ok);
+        h.tick(400);
+        h.round_with_picture(2, browser_picture(2, GUIDE), None);
+        assert_return(&h.reply(2, "key enter"));
+    }
+
+    #[test]
+    fn address_submission_checks_queued_and_in_flight_focus_inputs() {
+        use CoordinateSpace::{ImagePixels, Normalized};
+        for (space, input, submit) in [
+            (ImagePixels, "click 50 14", true),
+            (ImagePixels, "click 50 15", false),
+            (ImagePixels, "click 50 14 right", false),
+            (ImagePixels, "click 50 14 ctrl", false),
+            (ImagePixels, "click 50 14 double", false),
+            (ImagePixels, "click 50 70", false),
+            (Normalized, "click 500 124", true),
+            (Normalized, "click 500 125", false),
+            (ImagePixels, "key tab", false),
+            (ImagePixels, "key alt+tab", false),
+        ] {
+            let mut h = browser_task("Visit", browser_picture(1, GUIDE));
+            h.machine.settings.coordinate_space = space;
+            h.text(1, &format!("{input}\n"));
+            h.reply(1, r#"type "example.org\n""#);
+            h.result(1, ActionResult::Ok);
+            let effects = h.tick(120);
+            assert_eq!(
+                typed_text(&effects),
+                if submit {
+                    "example.org"
+                } else {
+                    "example.org\n"
+                },
+                "{input}"
+            );
+            assert_eq!(
+                act_commands(&h.result(2, ActionResult::Ok)).len(),
+                usize::from(submit)
+            );
+        }
+        for key in ["ctrl+l", "ctrl+t", "alt+d", "F6"] {
+            let mut h = browser_task("Visit", browser_picture(1, "Site — Mozilla Firefox"));
+            h.reply(
+                1,
+                &format!("click 50 70\nkey {key}\ntype \"example.org\\n\""),
+            );
+            h.result(1, ActionResult::Ok);
+            h.tick(120);
+            h.result(2, ActionResult::Ok);
+            assert_eq!(typed_text(&h.tick(120)), "example.org", "{key}");
+            assert_return(&h.result(3, ActionResult::Ok));
+        }
+    }
+
+    #[test]
+    fn address_focus_survives_rounds_but_skipped_and_withheld_inputs_do_not_count() {
+        let mut h = browser_task("Visit", browser_picture(1, GUIDE));
+        h.reply(1, "click 50 70\nkey ctrl+l\ntype \"example.org\\n\"");
+        h.result(1, ActionResult::Ok);
+        h.change_with_scene(2, h.now, 0.5, browser_picture(2, GUIDE).scene);
+        let round = h.machine.round.as_ref().unwrap();
+        assert_eq!(round.records.len(), 4);
+        assert!(round.records[1..]
+            .iter()
+            .all(|r| r.outcome == CommandOutcome::Skipped));
+        h.tick(400);
+        h.round_with_picture(2, browser_picture(2, GUIDE), None);
+        h.reply(2, "move 40 60\ntype \"example.org\\n\"");
+        assert_eq!(typed_text(&h.result(2, ActionResult::Ok)), "example.org\n");
+        assert!(act_commands(&h.result(3, ActionResult::Ok)).is_empty());
+
+        h.tick(400);
+        h.round_with_picture(3, browser_picture(3, GUIDE), None);
+        h.reply(3, "replacetab");
+        h.result(4, ActionResult::Ok);
+        h.tick(400);
+        h.round_with_picture(4, browser_picture(4, GUIDE), None);
+        assert!(act_commands(&h.reply(4, "key ctrl+w")).is_empty());
+        h.round_with_picture(5, browser_picture(5, GUIDE), None);
+        assert_eq!(
+            typed_text(&h.reply(5, r#"type "example.org\n""#)),
+            "example.org"
+        );
+        assert_return(&h.result(5, ActionResult::Ok));
+    }
+
+    #[test]
+    fn a_window_or_app_switch_loses_address_bar_focus() {
+        let mut h = browser_task("Visit", browser_picture(1, GUIDE));
+        h.reply(1, "key ctrl+l");
+        h.result(1, ActionResult::Ok);
+        h.tick(400);
+        let mut other = browser_picture(2, GUIDE);
+        other.scene.focused_window_key = Some(uuid::Uuid::from_u128(20));
+        h.round_with_picture(2, other, None);
+        assert_eq!(
+            typed_text(&h.reply(2, r#"type "example.org\n""#)),
+            "example.org\n"
+        );
+
+        let mut h = Harness::apps();
+        h.start_task();
+        connect_switch(&mut h, 1, "switch Editor\n", "Editor");
+        h.round_with_picture(2, browser_picture(2, GUIDE), None);
+        assert_eq!(
+            typed_text(&h.reply(2, r#"type "example.org\n""#)),
+            "example.org\n"
+        );
+    }
+
+    #[test]
+    fn the_batch_limit_admits_the_whole_address_pair_and_charges_both_inputs() {
+        for (mode, moves) in [
+            (TaskMode::Careful, 0),
+            (TaskMode::Balanced, 4),
+            (TaskMode::Balanced, 5),
+        ] {
+            let mut h = browser_task("Visit", browser_picture(1, NEW_TAB));
+            h.machine.settings.mode = mode;
+            let mut reply = "move 40 50\n".repeat(moves);
+            reply.push_str("type \"example.org\\n\"\nkey enter\nkey tab\n");
+            let mut effects = h.reply(1, &reply);
+            for n in 1..=moves as u64 {
+                effects = h.result(n, ActionResult::Ok);
+            }
+            assert_eq!(typed_text(&effects), "example.org");
+            assert_return(&h.result(moves as u64 + 1, ActionResult::Ok));
+            assert!(act_commands(&h.result(moves as u64 + 2, ActionResult::Ok)).is_empty());
+            let round = h.machine.round.as_ref().unwrap();
+            assert!(round.submitted_after_typing());
+            assert_eq!(round.records.len(), moves + 3);
+            assert!(round.records.iter().any(|r| {
+                r.outcome == CommandOutcome::Skipped && r.command.source() == "key tab"
+            }));
+        }
+        let mut h = browser_task("Visit", browser_picture(1, NEW_TAB));
+        h.machine.settings.step_limit = 1;
+        assert!(act_commands(&h.reply(1, r#"type "example.org\n""#)).is_empty());
+        assert_eq!(h.machine.reason, Some(PauseReason::Limit));
+        assert!(h.machine.steps.is_empty());
+    }
+
+    #[test]
+    fn takeover_after_typing_discards_the_pending_return() {
+        let mut h = browser_task("Visit", browser_picture(1, NEW_TAB));
+        assert_eq!(
+            typed_text(&h.reply(1, r#"type "example.org\n""#)),
+            "example.org"
+        );
+        // Take control between recording the completed type and servicing the queue.
+        let mut effects = Vec::new();
+        h.machine
+            .action_result(1, ActionResult::Ok, h.now, &mut effects);
+        assert_eq!(h.machine.steps[0].result, StepResult::Ok);
+        assert!(act_commands(&effects).is_empty());
+        let takeover = h.input(Input::Port(AgentPortEvent::Preempted {
+            lease: LEASE,
+            command: None,
+            escape: false,
+        }));
+        assert_eq!(h.machine.reason, Some(PauseReason::Takeover));
+        assert!(act_commands(&takeover).is_empty());
+        assert!(act_commands(&h.tick(500)).is_empty());
     }
 
     fn start_input_after_typing(command: &str) -> Harness {

@@ -5,6 +5,7 @@
  */
 
 import webrtc from "./ivnc-wr-core.js?v=53";
+import { setPageStatus } from './page-mark.js';
 import { createRecovery } from './recovery.mjs';
 
 const STATUS_UPDATE_INTERVAL_MS = 10000;
@@ -52,17 +53,6 @@ function renderFavicon(state) {
 	return canvas.toDataURL("image/png");
 }
 
-function setFavicon(state) {
-	const href = renderFavicon(state);
-	let link = document.querySelector('link[rel="icon"]');
-	if (!link) {
-		link = document.createElement("link");
-		link.rel = "icon";
-		document.head.appendChild(link);
-	}
-	link.href = href;
-}
-
 function titleStateLabel(state) {
 	if (state === "viewer_quiet_idle") return "idle";
 	if (state === "no_viewer_idle") return "sleep";
@@ -70,14 +60,13 @@ function titleStateLabel(state) {
 	return "";
 }
 
-function setStatusTitle(state, cpuPercent) {
+function setStatus(state, cpuPercent) {
 	const label = titleStateLabel(state);
-	if (state === "offline") {
-		document.title = `${DEFAULT_TITLE} - offline`;
-		return;
-	}
 	const cpu = Number.isFinite(cpuPercent) ? Math.round(cpuPercent) : 0;
-	document.title = label ? `${DEFAULT_TITLE} - ${label} - ${cpu}% cpu` : `${DEFAULT_TITLE} - ${cpu}% cpu`;
+	const title = label ? `${DEFAULT_TITLE} - ${label}` : DEFAULT_TITLE;
+	let icon;
+	try { icon = renderFavicon(state); } catch { /* The title still works without canvas. */ }
+	setPageStatus(state === "offline" ? title : `${title} - ${cpu}% cpu`, icon);
 }
 
 async function updateBrowserStatus() {
@@ -91,11 +80,9 @@ async function updateBrowserStatus() {
 		const status = await response.json();
 		const state = status.render_state || "offline";
 		const cpu = Number(status.ivnc_cpu_percent);
-		setFavicon(state);
-		setStatusTitle(state, cpu);
+		setStatus(state, cpu);
 	} catch (error) {
-		setFavicon("offline");
-		setStatusTitle("offline", 0);
+		setStatus("offline", 0);
 	}
 }
 
