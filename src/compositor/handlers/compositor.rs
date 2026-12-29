@@ -29,6 +29,10 @@ impl CompositorHandler for Compositor {
         &client.get_data::<ClientState>().unwrap().compositor_state
     }
 
+    fn destroyed(&mut self, surface: &WlSurface) {
+        self.fractional_surfaces.remove(&surface.id());
+    }
+
     fn commit(&mut self, surface: &WlSurface) {
         on_commit_buffer_handler::<Self>(surface);
         if self.cursor_status

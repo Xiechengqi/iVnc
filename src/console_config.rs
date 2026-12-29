@@ -11,7 +11,7 @@ use std::path::PathBuf;
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ConsoleConfig {
     #[serde(default)]
-    pub display: Option<crate::display::Size>,
+    pub display: Option<crate::display::Desktop>,
     #[serde(default)]
     pub runtime: RuntimeConsoleConfig,
 }
@@ -77,13 +77,23 @@ fn save_at(path: &std::path::Path, config: &ConsoleConfig) -> Result<(), String>
 mod tests {
     use super::*;
     #[test]
+    fn old_console_display_keeps_scale_one() {
+        let old: ConsoleConfig =
+            serde_json::from_str(r#"{"display":{"width":1280,"height":720}}"#).unwrap();
+        assert_eq!(
+            old.display,
+            Some(crate::display::Desktop::new(1280, 720, 1.0))
+        );
+    }
+
+    #[test]
     fn atomic_settings_keep_runtime_and_geometry_and_private_permissions() {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("ivnc-console-{}", uuid::Uuid::new_v4()));
         let path = dir.join("console.json");
         let mut config = ConsoleConfig::default();
         config.runtime.target_fps = Some(24);
-        config.display = Some(crate::display::Size::new(1280, 720));
+        config.display = Some(crate::display::Desktop::new(1280, 720, 1.75));
         save_at(&path, &config).unwrap();
         let restored: ConsoleConfig =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();

@@ -2685,10 +2685,15 @@ export class Input {
                     this._geometryFrameReady = true;
                     this._geometryMetadataPending = false;
                 }
-                else video.requestVideoFrameCallback?.(ready);
+                else waitForPicture();
             };
-            if (video?.requestVideoFrameCallback) video.requestVideoFrameCallback(ready);
-            else this._geometryFrameReady = true; // Metadata check below still gates old-sized frames.
+            // A scale-only revision can have exactly the same encoded size.
+            // Older browsers still need evidence that playback advanced.
+            const waitForPicture = () => {
+                if (video?.requestVideoFrameCallback) video.requestVideoFrameCallback(ready);
+                else video?.addEventListener('timeupdate', ready, { once: true });
+            };
+            waitForPicture();
         }
         this._windowMath();
         this.textInput.position();
@@ -2778,6 +2783,7 @@ export class Input {
 
     _localChrome(target) {
         return this._targetHasClass(target, 'taskbar')
+            || this._targetHasClass(target, 'display-notice')
             || this._targetHasClass(target, 'agent-sidebar')
             || this._targetHasClass(target, 'ivnc-virtual-keyboard')
             || this._targetHasClass(target, 'toolbar-assist')

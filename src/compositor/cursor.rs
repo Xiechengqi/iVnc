@@ -9,6 +9,17 @@ use smithay::{
     wayland::{compositor::with_states, shm::with_buffer_contents},
 };
 
+// A cursor's destination and hotspot are surface-local. Its SHM buffer
+// may be integer-scaled or mapped to that destination by wp_viewporter.
+fn cursor_axis(length: i32, hotspot: i32, scale: f64) -> Option<(usize, i32)> {
+    let pixels = (f64::from(length) * scale).round() as i32;
+    if !(1..=128).contains(&pixels) {
+        return None;
+    }
+    let hot = (f64::from(hotspot) * scale).round() as i32;
+    Some((pixels as usize, hot.clamp(0, pixels - 1)))
+}
+
 impl Compositor {
     pub fn cursor_message(&self) -> String {
         let override_message =
@@ -38,24 +49,19 @@ impl Compositor {
             }
             let buffer_size = data.buffer_size()?;
             let view = data.view()?;
-            if buffer_size != data.surface_size()?
-                || view.src.loc != (0.0, 0.0).into()
-                || view.src.size != buffer_size.to_f64()
-            {
+            if view.src.loc != (0.0, 0.0).into() || view.src.size != buffer_size.to_f64() {
                 return None;
             }
             let buffer = data.buffer()?;
-            let scale = data.buffer_scale().max(1) as usize;
+            let scale = self.output_scale();
+            let (width, hotx) = cursor_axis(view.dst.w, hotspot.x, scale)?;
+            let (height, hoty) = cursor_axis(view.dst.h, hotspot.y, scale)?;
             let image = with_buffer_contents(buffer, |ptr, len, meta| {
                 if meta.width <= 0
                     || meta.height <= 0
                     || meta.offset < 0
                     || meta.stride < meta.width.checked_mul(4)?
                 {
-                    return None;
-                }
-                let (width, height) = (meta.width as usize / scale, meta.height as usize / scale);
-                if width == 0 || height == 0 || width > 128 || height > 128 {
                     return None;
                 }
                 if !matches!(meta.format, Format::Argb8888 | Format::Xrgb8888) {
@@ -70,8 +76,10 @@ impl Compositor {
                 // Read only inside Smithay's guarded SHM mapping callback.
                 for y in 0..height {
                     for x in 0..width {
+                        let src_x = x * meta.width as usize / width;
+                        let src_y = y * meta.height as usize / height;
                         let offset =
-                            meta.offset as usize + y * scale * meta.stride as usize + x * scale * 4;
+                            meta.offset as usize + src_y * meta.stride as usize + src_x * 4;
                         let pixel = u32::from_ne_bytes(unsafe {
                             std::ptr::read_volatile(ptr.add(offset).cast::<[u8; 4]>())
                         });
@@ -101,20 +109,36 @@ impl Compositor {
                 encoder.set_color(png::ColorType::Rgba);
                 encoder.set_depth(png::BitDepth::Eight);
                 encoder.write_header().ok()?.write_image_data(&rgba).ok()?;
-                Some((png, width as i32, height as i32))
+                Some(png)
             })
             .ok()??;
-            Some((image, hotspot))
+            Some((image, hotx, hoty))
         });
         match image {
-            Some(((png, width, height), hotspot)) => format!(
+            Some((png, hotx, hoty)) => format!(
                 "cursor,{}",
                 serde_json::json!({
                     "handle": 1, "curdata": base64::engine::general_purpose::STANDARD.encode(png),
-                    "hotx": hotspot.x.clamp(0, width - 1), "hoty": hotspot.y.clamp(0, height - 1)
+                    "hotx": hotx, "hoty": hoty
                 })
             ),
             None => override_message("default"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn physical_cursor_size_and_hotspot_follow_surface_not_buffer() {
+        assert_eq!(cursor_axis(24, 7, 1.0), Some((24, 7)));
+        assert_eq!(cursor_axis(24, 7, 1.5), Some((36, 11)));
+        assert_eq!(cursor_axis(24, 7, 2.75), Some((66, 19)));
+        assert_eq!(cursor_axis(24, 24, 2.0), Some((48, 47)));
+        assert_eq!(cursor_axis(24, -1, 3.0), Some((72, 0)));
+        assert_eq!(cursor_axis(0, 0, 1.0), None);
+        assert_eq!(cursor_axis(64, 0, 3.0), None);
     }
 }

@@ -2,6 +2,7 @@ import { getLang, onLangChange, APP_STRINGS, remoteStateText, serverErrorText } 
 import { notifyAppStarted } from './app-streams.js';
 import { createOrderNotifications } from './app-order.js';
 import { createConsoleDialogs } from './console-dialogs.js';
+import { applyDesktop, desktopSelection, displayUrl, fitViewer } from './display-fit.mjs';
 import { enhanceSelect } from './select-control.js';
 import { createChromePreset } from './chrome-preset.js';
 import { createSettingsActions } from './settings-actions.js';
@@ -42,16 +43,20 @@ window.addEventListener('pagehide', () => orderNotifications.destroy(), { once: 
 let currentLang = getLang();
 let activeSection = 'overview';
 let displaySnapshot = null, displayScopeControl = null, displayLoading = 0;
-let displayPollTimer = null;
+let displayPollTimer = null, displayScaleControl = null, displayUndo = null;
+const scaleLabel = scale => Number((scale * 100).toFixed(2)) + '%';
 let overviewCache = null;
 let lastOverviewAt = 0;
 
 const I18N = {
     en: {
         displayTitle: 'Desktop resolution', displayHint: 'Changes affect every connection to the selected desktop. Fit window and fill screen affect only this browser.',
+        displayScale: 'Interface scale', displayFit: 'Fit to this screen', displayReset: 'Restore default', displayUndo: 'Undo',
+        displayConflict: 'Another viewer changed this desktop. Review the current settings and try again.',
+        displayInvalid: 'Use even dimensions and at least 320 × 200 logical pixels at the selected scale.',
         displayScope: 'Desktop', displayMain: 'Main desktop', displayWidth: 'Width', displayHeight: 'Height', displayApply: 'Apply to selected desktop',
         displayLocked: 'Locked by server configuration', displayBusy: 'Applying…', displaySaved: 'Desktop resolution applied and saved',
-        displayDimensions: (s) => `Desktop ${s.desktop.width}×${s.desktop.height} · Video ${s.encoded.width}×${s.encoded.height}`,
+        displayDimensions: (s) => `Desktop ${s.desktop.width}×${s.desktop.height} @ ${scaleLabel(s.scale ?? 1)} · Video ${s.encoded.width}×${s.encoded.height}`,
 
         pageTitle: 'Settings',
         subtitle: 'Manage apps and runtime settings',
@@ -287,9 +292,12 @@ const I18N = {
     },
     zh: {
         displayTitle: '桌面分辨率', displayHint: '修改会影响所选桌面的所有连接。适应窗口和铺满屏幕仅影响当前浏览器。',
+        displayScale: '界面缩放', displayFit: '适配此屏幕', displayReset: '恢复默认', displayUndo: '撤销',
+        displayConflict: '其他连接正在修改或已修改此桌面。请核对当前设置后重试。',
+        displayInvalid: '请使用偶数宽高，并确保缩放后的逻辑尺寸至少为 320 × 200。',
         displayScope: '桌面', displayMain: '主桌面', displayWidth: '宽度', displayHeight: '高度', displayApply: '应用到所选桌面',
         displayLocked: '服务器配置已锁定', displayBusy: '正在应用…', displaySaved: '桌面分辨率已应用并保存',
-        displayDimensions: (s) => `桌面 ${s.desktop.width}×${s.desktop.height} · 视频 ${s.encoded.width}×${s.encoded.height}`,
+        displayDimensions: (s) => `桌面 ${s.desktop.width}×${s.desktop.height} @ ${scaleLabel(s.scale ?? 1)} · 视频 ${s.encoded.width}×${s.encoded.height}`,
 
         pageTitle: '设置',
         subtitle: '管理应用与运行参数',
@@ -599,7 +607,8 @@ function applyTranslations() {
     setText('nav-advanced', 'navAdvanced');
     setText('overview-meta-auto', 'metaAutoRefresh');
 
-    for (const [id,key] of [['display-title','displayTitle'],['display-hint','displayHint'],['display-scope-label','displayScope'],['display-width-label','displayWidth'],['display-height-label','displayHeight'],['display-apply','displayApply']]) setText(id,key);
+    for (const [id,key] of [['display-title','displayTitle'],['display-hint','displayHint'],['display-scope-label','displayScope'],['display-width-label','displayWidth'],['display-height-label','displayHeight'],['display-scale-label','displayScale'],
+        ['display-reset','displayReset'],['display-fit','displayFit'],['display-undo','displayUndo'],['display-apply','displayApply']]) setText(id,key);
     const mainOption = document.querySelector('#display-scope option[value=""]');
     if (mainOption) mainOption.textContent = t('displayMain');
     displayScopeControl?.sync();
@@ -1179,19 +1188,29 @@ async function loadDisplayScopes() {
     } catch (e) { toast(t('fetchFailed') + e, 'err'); }
 }
 
-function displayUrl() {
-    const scope = document.getElementById('display-scope').value;
-    return `${CONSOLE_API}/display${scope ? '?app_id=' + encodeURIComponent(scope) : ''}`;
+function fillDisplay({ width, height, scale }) {
+    setValue('display-width', width);
+    setValue('display-height', height);
+    const select = document.getElementById('display-scale');
+    const choices = new Set(Array.from({ length: 9 }, (_, i) => 1 + i / 4));
+    choices.add(scale);
+    select.replaceChildren(...[...choices].sort((a, b) => a - b).map(value =>
+        new Option(scaleLabel(value), String(value), false, value === scale)));
+    displayScaleControl.sync();
+}
+
+function disableDisplay(disabled) {
+    for (const name of ['width', 'height', 'scale', 'fit', 'reset', 'apply', 'undo']) {
+        document.getElementById('display-' + name).disabled = disabled;
+    }
+    displayScaleControl.sync();
 }
 
 function paintDisplayState(resetInputs = true) {
     const s = displaySnapshot;
-    for (const axis of ['width','height']) {
-        const input = document.getElementById(`display-${axis}`);
-        if (resetInputs) input.value = s.desktop[axis];
-        input.disabled = s.locked || !!s.pending;
-    }
-    document.getElementById('display-apply').disabled = s.locked || !!s.pending;
+    if (resetInputs) fillDisplay(desktopSelection(s));
+    disableDisplay(s.locked || !!s.pending);
+    document.getElementById('display-undo').hidden = !displayUndo || s.locked || !!s.pending;
     setTextById('display-status', s.locked ? t('displayLocked') : s.pending ? t('displayBusy') : t('displayDimensions')(s));
     clearTimeout(displayPollTimer);
     if (s.pending && activeSection === 'settings') displayPollTimer = setTimeout(() => loadDisplay(), 300);
@@ -1200,31 +1219,46 @@ function paintDisplayState(resetInputs = true) {
 async function loadDisplay(resetInputs = true) {
     clearTimeout(displayPollTimer);
     const generation = ++displayLoading;
-    displaySnapshot = null;
-    document.getElementById('display-apply').disabled = true;
+    displaySnapshot = displayUndo = null;
+    disableDisplay(true);
+    document.getElementById('display-undo').hidden = true;
     try {
-        const s = await fetchJson(displayUrl());
+        const s = await fetchJson(displayUrl(document.getElementById('display-scope').value));
         if (generation !== displayLoading) return;
         displaySnapshot = s; paintDisplayState(resetInputs);
     } catch(e) { if (generation === displayLoading) setTextById('display-status', t('fetchFailed') + e); }
 }
 
-async function saveDisplay() {
-    if (!displaySnapshot) return;
+async function saveDisplay(action) {
+    const previous = displaySnapshot;
+    if (!previous || previous.locked || previous.pending) return;
     clearTimeout(displayPollTimer);
-    const url = displayUrl(), generation = ++displayLoading;
-    const button = document.getElementById('display-apply');
-    button.disabled = true;
+    const scope = document.getElementById('display-scope').value;
+    const generation = ++displayLoading;
+    displaySnapshot = null;
+    disableDisplay(true);
     setTextById('display-status', t('displayBusy'));
     try {
-        const s = await putJson(url, {width:numberValue('display-width'), height:numberValue('display-height'), revision:displaySnapshot.revision});
+        if (action === 'fit') fillDisplay(fitViewer());
+        if (action === 'undo') fillDisplay(displayUndo);
+        if (action === 'reset') {
+            const { display } = await fetchJson(CONSOLE_API + '/overview');
+            if (generation !== displayLoading) return;
+            fillDisplay({ width: display.configured_width, height: display.configured_height,
+                scale: Math.round((display.configured_scale ?? 1) * 120) / 120 });
+        }
+        const selection = { width: numberValue('display-width'), height: numberValue('display-height'), scale: numberValue('display-scale') };
+        const s = await applyDesktop(scope, selection, previous.revision);
         if (generation !== displayLoading) return;
+        displayUndo = action !== 'undo' && s.revision !== previous.revision ? desktopSelection(previous) : null;
         displaySnapshot = s; paintDisplayState();
         toast(t('displaySaved'), 'ok'); loadOverview();
     } catch(e) {
         if (generation !== displayLoading) return;
-        await loadDisplay(false);
-        toast(t('actionFailed') + e, 'err');
+        // Never resubmit an old selection automatically after a conflict.
+        const reason = { 409: 'displayConflict', 423: 'displayLocked', 400: 'displayInvalid' }[e.status];
+        toast(reason ? t(reason) : t('actionFailed') + e, 'err');
+        await loadDisplay(e.status !== 400);
     }
 }
 
@@ -2403,7 +2437,10 @@ document.addEventListener('DOMContentLoaded', () => {
     document.body.dataset.section = activeSection;
     displayScopeControl = enhanceSelect(document.getElementById('display-scope'), document.getElementById('display-scope-label'));
     document.getElementById('display-scope').addEventListener('change', () => loadDisplay());
-    document.getElementById('display-apply').addEventListener('click', () => saveDisplay());
+    displayScaleControl = enhanceSelect(document.getElementById('display-scale'), document.getElementById('display-scale-label'));
+    for (const action of ['apply', 'fit', 'reset', 'undo']) {
+        document.getElementById('display-' + action).addEventListener('click', () => saveDisplay(action));
+    }
     chromePreset = createChromePreset(() => ({ session: appDialog, id: editId, builtin: editBuiltin,
         env: parseEnvText(document.getElementById('f-env').value) }), fieldError);
     appTypeControl = enhanceSelect(document.getElementById('f-app-type'), document.getElementById('label-app-type'));

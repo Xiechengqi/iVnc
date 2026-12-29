@@ -34,11 +34,8 @@ delegate_xdg_foreign!(Compositor);
 
 impl FractionalScaleHandler for Compositor {
     fn new_fractional_scale(&mut self, surface: WlSurface) {
-        // The video/output dimensions already represent physical pixels. Client
-        // browser DPR must not be applied a second time to the Wayland output.
-        with_states(&surface, |states| {
-            with_fractional_scale(states, |scale| scale.set_preferred_scale(1.0))
-        });
+        prefer_scale(&surface, self.output_scale());
+        self.fractional_surfaces.insert(surface.id(), surface);
     }
 }
 delegate_fractional_scale!(Compositor);
@@ -107,7 +104,27 @@ impl XdgActivationHandler for Compositor {
 }
 delegate_xdg_activation!(Compositor);
 
+fn prefer_scale(surface: &WlSurface, value: f64) {
+    with_states(surface, |states| {
+        with_fractional_scale(states, |scale| scale.set_preferred_scale(value))
+    });
+}
+
 impl Compositor {
+    pub fn output_scale(&self) -> f64 {
+        self.space
+            .outputs()
+            .next()
+            .map_or(1.0, |o| o.current_scale().fractional_scale())
+    }
+
+    pub fn refresh_fractional_scale(&self) {
+        let scale = self.output_scale();
+        for surface in self.fractional_surfaces.values() {
+            prefer_scale(surface, scale);
+        }
+    }
+
     pub fn pointer_locked(&self) -> bool {
         let pointer = self.seat.get_pointer().unwrap();
         pointer.current_focus().is_some_and(|surface| {

@@ -38,6 +38,7 @@ use compositor::{
     agent_seat::{
         AgentInjector, AgentPasteHandle, AgentSeat, HumanEventDecision, AGENT_PASTE_TIMEOUT,
     },
+    coordinates::PointerPosition,
     observer::Staleness,
     Compositor, HeadlessBackend,
 };
@@ -295,7 +296,7 @@ fn main() {
     let (input_tx, input_rx) = mpsc::unbounded_channel::<InputEventData>();
     let ui_config = config::ui::UiConfig::from_env(&config);
 
-    if let Err(e) = display::initial_size(&config, &ui_config) {
+    if let Err(e) = display::initial_desktop(&config, &ui_config) {
         error!("Invalid desktop dimensions: {e}");
         std::process::exit(1);
     }
@@ -439,7 +440,7 @@ fn run(
     let display: Display<Compositor> = Display::new()?;
     let mut comp = Compositor::new(&mut event_loop, display);
 
-    let mut backend = HeadlessBackend::new(width, height)?;
+    let mut backend = HeadlessBackend::new(width, height, shared_state.display.snapshot().scale)?;
     let _output_global = backend
         .output()
         .create_global::<Compositor>(&comp.display_handle);
@@ -585,7 +586,7 @@ fn run(
     let mut prev_button_mask: u32 = 0;
     let mut key_repeats = KeyRepeats::default();
     let (disp_w, disp_h) = shared_state.display_size();
-    let mut prev_cursor_pos: (f64, f64) = (disp_w as f64 / 2.0, disp_h as f64 / 2.0);
+    let mut prev_cursor_pos = PointerPosition::new(disp_w, disp_h);
     let mut prev_cursor_message: String = "default".to_string();
     let mut prev_taskbar_json: String = String::new();
     let mut prev_text_input_message = String::new();
@@ -841,8 +842,11 @@ fn run(
         }
 
         let resize = shared_state.display.take_request();
-        let old_desktop = shared_state.display.snapshot().desktop;
-        let target = resize.as_ref().map(|r| r.size).unwrap_or(old_desktop);
+        let previous = shared_state.display.snapshot();
+        let target = resize.as_ref().map_or(previous.desktop, |r| r.target.size);
+        let scale = resize.as_ref().map_or(previous.scale, |r| r.target.scale);
+        let size_changed = target != previous.desktop;
+        let layout_changed = size_changed || scale != previous.scale;
         let (w, h, fps, bitrate) = shared_state.video_parameters(target.width, target.height);
         let current = pipeline.config();
         let format_changed = (
@@ -874,54 +878,71 @@ fn run(
         if resize.is_some() || (rebuild && Instant::now() >= video_update_retry_at) {
             video_update_retry_at = Instant::now() + Duration::from_secs(3);
             let result = (|| -> Result<(), String> {
-                if !rebuild {
-                    return console_config::update(|c| c.display = Some(target));
-                }
-                let prepared = if target != old_desktop {
+                let prepared = if size_changed {
                     Some(backend.prepare_resize(target.width, target.height)?)
                 } else {
                     None
                 };
-                let new_pipeline = gstreamer::VideoPipeline::with_bitrate(
-                    PipelineConfig {
-                        source_width: target.width,
-                        source_height: target.height,
-                        width: w,
-                        height: h,
-                        framerate: fps,
-                        bitrate,
-                        codec: config.webrtc.video_codec,
-                        hardware_encoder: config.webrtc.hardware_encoder,
-                        keyframe_interval: runtime_settings.keyframe_interval(),
-                        latency_ms: config.webrtc.pipeline_latency_ms,
-                    },
-                    kbps,
-                )
-                .map_err(|e| e.to_string())?;
-                let _ = pipeline.stop();
-                if let Err(e) = new_pipeline.start() {
-                    let _ = new_pipeline.stop();
-                    let _ = pipeline.start();
-                    return Err(e.to_string());
-                }
-                let rollback = prepared.map(|p| backend.apply_resize(p));
-                if resize.is_some() {
-                    if let Err(e) = console_config::update(|c| c.display = Some(target)) {
-                        if let Some(old) = rollback {
-                            backend.apply_resize(old);
-                        }
+                let replacement = if rebuild {
+                    let new_pipeline = gstreamer::VideoPipeline::with_bitrate(
+                        PipelineConfig {
+                            source_width: target.width,
+                            source_height: target.height,
+                            width: w,
+                            height: h,
+                            framerate: fps,
+                            bitrate,
+                            codec: config.webrtc.video_codec,
+                            hardware_encoder: config.webrtc.hardware_encoder,
+                            keyframe_interval: runtime_settings.keyframe_interval(),
+                            latency_ms: config.webrtc.pipeline_latency_ms,
+                        },
+                        kbps,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let _ = pipeline.stop();
+                    if let Err(e) = new_pipeline.start() {
                         let _ = new_pipeline.stop();
                         let _ = pipeline.start();
+                        return Err(e.to_string());
+                    }
+                    Some(new_pipeline)
+                } else {
+                    None
+                };
+                if let Some(request) = &resize {
+                    if let Err(e) = console_config::update(|c| c.display = Some(request.target)) {
+                        if let Some(new_pipeline) = replacement {
+                            let _ = new_pipeline.stop();
+                            let _ = pipeline.start();
+                        }
                         return Err(format!("Cannot save desktop size: {e}"));
                     }
                 }
-                pipeline = new_pipeline;
-                if !format_changed {
-                    rate_rebuild_at = Instant::now() + Duration::from_secs(3);
+                // No Wayland state is changed until the entire transaction
+                // can commit. Scale alone never enters the video format.
+                if let Some(new_pipeline) = replacement {
+                    pipeline = new_pipeline;
+                    if !format_changed {
+                        rate_rebuild_at = Instant::now() + Duration::from_secs(3);
+                    }
+                    rtp.reset();
                 }
-                if target != old_desktop {
-                    comp.resize_windows(target.width, target.height);
+                if layout_changed {
+                    comp.release_pointer_constraint();
+                    prev_cursor_pos.reset_remainder();
+                    backend.apply_resize(prepared, scale);
+                    comp.refresh_fractional_scale();
+                    comp.resize_windows();
+                    comp.cursor_dirty = true;
+                    comp.text_input.dirty = true;
+                    backend.send_frame_callbacks(&comp);
+                    for (window, _) in comp.minimized_windows.values() {
+                        backend.send_window_frame(window, &comp);
+                    }
+                    comp.display_handle.flush_clients().ok();
                     last_render = Instant::now() - Duration::from_secs(1);
+                    rtp.force_keyframe = true;
                     let _ = shared_state.input_sender.send(InputEventData {
                         event_type: InputEvent::KeyboardReset,
                         ..Default::default()
@@ -930,13 +951,11 @@ fn run(
                 if resize.is_none() {
                     display_changed |= shared_state.display.set_encoded(display::Size::new(w, h));
                 }
-                comp.needs_redraw = true;
-                comp.taskbar_dirty = true;
-                // Never reuse packets from the previous encoder.
-                rtp.reset();
+                comp.needs_redraw |= rebuild || layout_changed;
+                comp.taskbar_dirty |= rebuild || layout_changed;
                 video_update_retry_at = Instant::now();
                 info!(
-                    "Desktop {}x{}, video {}x{} at {} fps, {} kbps",
+                    "Desktop {}x{} at scale {scale}, video {}x{} at {} fps, {} kbps",
                     target.width, target.height, w, h, fps, kbps
                 );
                 Ok(())
@@ -1475,30 +1494,23 @@ fn inject_pointer_motion(
     state: &mut Compositor,
     ev: &InputEventData,
     shared: &Arc<web::SharedState>,
-    prev_cursor_pos: &mut (f64, f64),
+    prev_cursor_pos: &mut PointerPosition,
     serial: smithay::utils::Serial,
     time: u32,
 ) -> (f64, f64) {
-    let (mut x, mut y) = if ev.text == "relative" {
-        (
-            prev_cursor_pos.0 + ev.mouse_x as f64,
-            prev_cursor_pos.1 + ev.mouse_y as f64,
-        )
-    } else {
-        (ev.mouse_x as f64, ev.mouse_y as f64)
-    };
-    let (disp_w, disp_h) = shared.display_size();
-    x = x.clamp(0.0, disp_w.saturating_sub(1) as f64);
-    y = y.clamp(0.0, disp_h.saturating_sub(1) as f64);
     let ptr = state.seat.get_pointer().unwrap();
-    let old = ptr.current_location();
-    let delta = if ev.text == "relative" {
-        (ev.mouse_x as f64, ev.mouse_y as f64).into()
-    } else {
-        smithay::utils::Point::from((x, y)) - old
-    };
-    let pos = state.constrained_pointer_position((x, y).into());
-    *prev_cursor_pos = (pos.x, pos.y);
+    let scale = state.output_scale();
+    let (next, delta) = prev_cursor_pos.motion(
+        (ev.mouse_x, ev.mouse_y),
+        ev.text == "relative",
+        shared.display_size(),
+        scale,
+        ptr.current_location(),
+    );
+    let pos = state.constrained_pointer_position(next);
+    if pos != next {
+        prev_cursor_pos.constrained(pos, scale);
+    }
     let under = state.surface_under(pos);
     ptr.relative_motion(
         state,
@@ -1541,7 +1553,7 @@ fn inject_pointer_motion(
         }
         state.kbd_focus_needs_reenter = false;
     }
-    (x, y)
+    prev_cursor_pos.physical()
 }
 
 struct MainAgentInjector<'a> {
@@ -1550,7 +1562,7 @@ struct MainAgentInjector<'a> {
     shared: &'a Arc<web::SharedState>,
     source_width: u32,
     source_height: u32,
-    prev_cursor_pos: &'a mut (f64, f64),
+    prev_cursor_pos: &'a mut PointerPosition,
 }
 
 impl MainAgentInjector<'_> {
@@ -2335,9 +2347,36 @@ async fn run_async_services(
     Ok(())
 }
 
+#[test]
+fn cli_dimensions_only_override_explicit_axes() {
+    let mut config: Config =
+        toml::from_str("[display]\nwidth=1280\nheight=800\nscale=1.5").unwrap();
+    apply_cli_overrides(&mut config, &RunArgs::parse_from(["ivnc"]));
+    assert_eq!(
+        (
+            config.display.width,
+            config.display.height,
+            config.display.scale
+        ),
+        (1280, 800, 1.5)
+    );
+    apply_cli_overrides(
+        &mut config,
+        &RunArgs::parse_from(["ivnc", "--width", "1600"]),
+    );
+    assert_eq!(
+        (
+            config.display.width,
+            config.display.height,
+            config.display.scale
+        ),
+        (1600, 800, 1.5)
+    );
+}
+
 fn apply_cli_overrides(config: &mut Config, args: &RunArgs) {
-    config.display.width = args.width;
-    config.display.height = args.height;
+    config.display.width = args.width.unwrap_or(config.display.width);
+    config.display.height = args.height.unwrap_or(config.display.height);
 
     if let Some(port) = args.http_port {
         config.http.port = port;

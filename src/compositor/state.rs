@@ -49,6 +49,8 @@ pub struct Compositor {
     pub text_input: super::text_input::TextInputState,
     pub cursor_shape: smithay::wayland::cursor_shape::CursorShapeManagerState,
     pub viewporter: smithay::wayland::viewporter::ViewporterState,
+    // Includes subsurfaces, cursors and unmapped surfaces with fractional scale objects.
+    pub fractional_surfaces: HashMap<ObjectId, WlSurface>,
     pub fractional_scale: smithay::wayland::fractional_scale::FractionalScaleManagerState,
     pub activation: smithay::wayland::xdg_activation::XdgActivationState,
     pub xdg_foreign: smithay::wayland::xdg_foreign::XdgForeignState,
@@ -142,7 +144,7 @@ impl Compositor {
         let socket_name = Self::init_wayland_listener(display, event_loop);
         let loop_signal = event_loop.get_signal();
 
-        log::info!("Native Wayland desktop: Pixman/SHM, output scale=1; text-input-v3, cursor-shape, viewporter, fractional-scale, xdg-activation/foreign, relative-pointer/constraints enabled");
+        log::info!("Native Wayland desktop: Pixman/SHM; text-input-v3, cursor-shape, viewporter, fractional-scale, xdg-activation/foreign, relative-pointer/constraints enabled");
 
         Self {
             start_time,
@@ -161,6 +163,7 @@ impl Compositor {
             cursor_shape,
             viewporter,
             fractional_scale,
+            fractional_surfaces: HashMap::new(),
             activation,
             xdg_foreign,
             relative_pointer,

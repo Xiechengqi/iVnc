@@ -56,6 +56,75 @@ function testResult(step, effort='') {
 }
 
 const cases = [
+    ['desktop resolution uses the viewer, honors locks and reloads concurrent changes without retry', async ({page,frame,calls}) => {
+        const writes = [];
+        const main = {desktop:{width:1920,height:1080},scale:1,revision:7,locked:true};
+        let worker = {desktop:{width:1600,height:1000},scale:163/120,revision:2,locked:false};
+        let conflict = false;
+        await page.route('**/api/apps',route=>route.fulfill({json:{apps:[
+            {id:'local',name:'Local',app_type:'desktop',sharing:{enabled:true},status:'running'},
+            {id:'remote',name:'Remote',app_type:'remote',sharing:{enabled:true},status:'running'},
+        ]}}));
+        await page.route('**/api/console/overview',route=>route.fulfill({json:{display:{
+            configured_width:1280,configured_height:800,configured_scale:1.25
+        }}}));
+        await page.route('**/api/console/display**',route=>{
+            const req = route.request(), app = new URL(req.url()).searchParams.get('app_id');
+            if (req.method()==='PUT') {
+                const body = req.postDataJSON();
+                writes.push({app,...body});
+                if (conflict) {
+                    worker = {...worker,revision:worker.revision+1,scale:2};
+                    return route.fulfill({status:409,json:{error:'stale'}});
+                }
+                worker = {...worker,desktop:{width:body.width,height:body.height},scale:body.scale,revision:body.revision+1};
+            }
+            return route.fulfill({json:{...(app ? worker : main),encoded:{width:1280,height:720}}});
+        });
+        await page.setViewportSize({width:320,height:760});
+        await frame.waitForFunction(() => innerWidth <= 320);
+        await page.evaluate(()=>{
+            const root = document.createElement('div');
+            root.id = 'app'; root.style.setProperty('--ivnc-toolbar-height','36px'); document.body.append(root);
+            Object.defineProperty(window,'devicePixelRatio',{value:2});
+            Object.defineProperty(window,'visualViewport',{value:Object.assign(new EventTarget(),{width:200,height:380,scale:1.6,offsetTop:30})});
+        });
+        await frame.locator('#nav-settings').click();
+        await wait(frame,()=>document.getElementById('display-status').textContent.includes('锁定'));
+        for (const id of ['apply','fit','reset','scale','width','height']) assert(await frame.locator('#display-'+id).isDisabled());
+        assert.equal(await frame.locator('#display-scope option').count(),2);
+        assert.equal(await frame.locator('#display-fit').textContent(),'适配此屏幕');
+        await frame.locator('#display-scope + button').press('End');
+        await frame.locator('#display-scope + button').press('Enter');
+        await frame.locator('#display-fit:enabled').waitFor();
+        assert.equal(await frame.locator('#display-scale option').count(),10);
+        assert.equal(await frame.locator('#display-scale + button').textContent(),'135.83%');
+        await frame.locator('#lang-toggle').click();
+        const scale = frame.getByRole('combobox',{name:'Interface scale'});
+        await scale.press('Home'); await scale.press('ArrowDown'); await scale.press('Enter');
+        assert.equal(await frame.locator('#display-scale').inputValue(),'1.25');
+        assert.deepEqual(writes,[]);
+        assert(await frame.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+        await frame.getByRole('button',{name:'Fit to this screen'}).click();
+        await frame.locator('#display-undo:enabled').waitFor();
+        assert.deepEqual(writes[0],{app:'local',width:640,height:1448,scale:2,revision:2});
+        assert.equal(await frame.locator('#display-height').inputValue(),'1448');
+        await frame.locator('#display-undo').click();
+        await frame.locator('#display-reset:enabled').waitFor();
+        assert.deepEqual(writes[1],{app:'local',width:1600,height:1000,scale:163/120,revision:3});
+        await frame.getByRole('button',{name:'Restore default'}).click();
+        await frame.locator('#display-apply:enabled').waitFor();
+        assert.deepEqual(writes[2],{app:'local',width:1280,height:800,scale:1.25,revision:4});
+        conflict = true;
+        await scale.press('End'); await scale.press('Enter');
+        await frame.locator('#display-apply').click();
+        await frame.locator('#display-apply:enabled').waitFor();
+        assert.equal(writes[3].scale,3);
+        assert.equal(writes.length,4);
+        assert.equal(await frame.locator('#display-scale').inputValue(),'2');
+        assert(await frame.locator('#display-undo').isHidden());
+        assert(calls.filter(c=>c.url==='/api/console/display' && c.method==='PUT').every(c=>c.csrf==='fixture-csrf'));
+    }],
     ['settings and proxy windows use proportional mobile geometry without changing desktop caps', async ({ page, url }) => {
         await page.goto(url+'?cold=1');
         await page.waitForFunction(()=>!!window.fixture);

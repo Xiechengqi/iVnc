@@ -108,23 +108,27 @@ async function automatic(peer = local) {
         return b;
     });
 }
-async function clickBottom(peer = local, fitted = true) {
+async function clickControl(peer, id, fitted = true) {
     await peer.call('Page.bringToFront');
     if (fitted) await automatic(peer);
     await waitFor('decoded video and valid input mapping',()=>peer.evaluate(`document.getElementById('stream')?.readyState>=2 && window.__ivncInput?._geometryReady()`),60000);
-    const before = await remote.evaluate('window.clicks');
     const b = await peer.evaluate(bounds);
     const state = await api('/api/console/display');
     // Chrome enforces a 500px minimum window width even on narrow outputs.
     // Use its real horizontal position and distance from the content bottom;
     // Chrome's outerHeight/screenY can include off-screen CSD decorations.
-    const p=await remote.evaluate(`(() => {const r=document.getElementById('bottom').getBoundingClientRect();
+    const p=await remote.evaluate(`(() => {const r=document.getElementById(${JSON.stringify(id)}).getBoundingClientRect();
         return {x:r.left+r.width/2,bottom:innerHeight-r.top-r.height/2}})()`);
-    const x=b.video.left+p.x*b.video.width/state.desktop.width, y=b.video.bottom-p.bottom*b.video.height/state.desktop.height;
+    const x=b.video.left+p.x*state.scale*b.video.width/state.desktop.width;
+    const y=b.video.bottom-p.bottom*state.scale*b.video.height/state.desktop.height;
     for (const type of ['mouseMoved','mousePressed','mouseReleased']) await peer.call('Input.dispatchMouseEvent', {
         type,x,y,button:type==='mouseMoved'?'none':'left',buttons:type==='mousePressed'?1:0,clickCount:1,
     });
-    await waitFor('remote bottom button receives the click',()=>remote.evaluate(`window.clicks===${before+1}`));
+}
+async function clickBottom(peer = local, fitted = true, id = 'bottom') {
+    const before = await remote.evaluate('window.clicks');
+    await clickControl(peer,id,fitted);
+    await waitFor('remote ' + id + ' button receives the click',()=>remote.evaluate(`window.clicks===${before+1}`));
 }
 let viewer2, lowViewer;
 let server;
@@ -280,12 +284,71 @@ try {
     pass('explicit global resize updates both viewers and native window; stale revisions and excessive resource requests fail');
     const configPath=path.join(env.IVNC_HOME,'console.json'), savedConfig=readFileSync(configPath,'utf8');
     renameSync(configPath,configPath+'.saved'); mkdirSync(configPath);
-    const failed=await fetch(base+'/api/console/display',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({width:1280,height:720,revision:changed.revision})});assert.equal(failed.status,500);
+    const failed=await fetch(base+'/api/console/display',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({width:1280,height:720,scale:2,revision:changed.revision})});assert.equal(failed.status,500);
     rmSync(configPath,{recursive:true});renameSync(configPath+'.saved',configPath);
     assert.deepEqual((await display()).desktop,changed.desktop);assert.equal((await display()).revision,changed.revision);
+    assert.equal((await display()).scale,1);
     assert((await display()).last_error.includes('Cannot save desktop size'));
     await automatic(); await clickBottom(); assert.equal(readFileSync(configPath,'utf8'),savedConfig);
     pass('persistence failure rolls back actual geometry and revision; video/input recover');
+    // A scale-only revision must reconfigure the existing Chrome surface,
+    // without changing the video format or reconnecting either player.
+    const channel = 'window.__ivncWebRTC._send_channel';
+    for (const peer of [local, viewer2]) await peer.evaluate(`window.beforeScale = ${channel};true`);
+    const scaled = await api('/api/console/display','PUT',{...changed.desktop,scale:2,revision:changed.revision});
+    assert.equal(scaled.scale,2);
+    assert.equal(scaled.revision,changed.revision+1);
+    assert.deepEqual(scaled.desktop,changed.desktop);
+    assert.deepEqual(scaled.encoded,changed.encoded);
+    // Client-side decorations can extend above the screen. Check the full
+    // output and the window's usable width instead of assuming a frame height.
+    await waitFor('Chrome logical window and screen at 2x',()=>remote.evaluate(
+        'devicePixelRatio===2 && screen.width===800 && screen.height===500 && outerWidth===800 && innerWidth===800 && innerHeight>0 && innerHeight<=500'));
+    await remote.evaluate(`(() => {
+        document.body.insertAdjacentHTML('beforeend',
+            '<button id="tiny" style="position:fixed;right:2px;bottom:50px;padding:0;border:0;width:6px;height:6px;background:red"></button>'+
+            '<select id="list" style="position:fixed;right:12px;bottom:90px"><option>One</option><option>Two</option></select>');
+        document.getElementById('tiny').onclick=()=>window.clicks++;
+    })()`);
+    for (const peer of [local, viewer2]) {
+        await automatic(peer);
+        await waitFor('both players receive new scale and picture',()=>peer.evaluate(
+            `__ivncDisplayState.scale===2 && __ivncDisplayState.revision===${scaled.revision} && __ivncInput._geometryReady()`));
+        assert(await peer.evaluate(`beforeScale===${channel}`));
+        await clickBottom(peer,true,'tiny');
+    }
+    await clickControl(local,'list');
+    await waitFor('native select list opens',()=>remote.evaluate(
+        `document.activeElement.id==='list' && (!CSS.supports('selector(select:open)') || document.activeElement.matches(':open'))`));
+    for (const [key, code] of [['ArrowDown',40],['Enter',13]]) {
+        for (const type of ['keyDown','keyUp']) await local.call('Input.dispatchKeyEvent',
+            {type,key,code:key,windowsVirtualKeyCode:code});
+    }
+    await waitFor('native select accepts selection',()=>remote.evaluate("document.getElementById('list').selectedIndex===1"));
+    pass('scale-only revision at 2x, 6px right-edge target on two connections and native popup');
+
+    // Chrome can report a minimum outerWidth of 500 even if the web content
+    // fits. Exercise the last few pixels and retain the browser frame for
+    // visual inspection of native controls (outside the page's CDP target).
+    const narrow = await api('/api/console/display','PUT',{width:786,height:1440,revision:scaled.revision});
+    assert.equal(narrow.scale,2,'old resize requests preserve scale');
+    await local.call('Emulation.setDeviceMetricsOverride',{width:393,height:756,deviceScaleFactor:2,mobile:false});
+    await waitFor('393 logical pixel output and Chrome content',()=>remote.evaluate(
+        'devicePixelRatio===2 && screen.width===393 && screen.height===720 && innerWidth===393'));
+    await automatic();
+    await waitFor('portrait video',()=>local.evaluate(`__ivncDisplayState.revision===${narrow.revision} && __ivncInput._geometryReady()`));
+    const narrowGeometry = await geometry();
+    console.log('Chrome narrow geometry',narrowGeometry);
+    await delay(300);
+    const shot = await local.call('Page.captureScreenshot');
+    writeFileSync(path.join(work,'chrome-393.png'), Buffer.from(shot.data,'base64'));
+    if (process.env.KEEP_TMP) console.log('Inspect menu and close button in', path.join(work,'chrome-393.png'));
+    await clickBottom(local,true,'tiny');
+    await local.call('Emulation.setDeviceMetricsOverride',{width:1024,height:601,deviceScaleFactor:1,mobile:false});
+    await api('/api/console/display','PUT',{...changed.desktop,scale:2,revision:narrow.revision});
+    await waitFor('restore 2x output',()=>remote.evaluate('screen.width===800 && screen.height===500'));
+    await automatic();
+    pass('narrow portrait content remains reachable at the right edge');
     const app=(await api('/api/apps','POST',{name:'Viewport shared GTK',app_type:'desktop',exec_command:'gtk3-demo'})).app;
     await api(`/api/apps/${app.id}/sharing`,'PUT',{enabled:true,password:'viewport-smoke-password'});await api(`/api/apps/${app.id}/start`,'POST');
     await waitFor('shared app tab',()=>local.evaluate(`!!document.querySelector('[data-key="app:${app.id}"]')`));
@@ -330,8 +393,12 @@ try {
     await local.call('Emulation.setPageScaleFactor',{pageScaleFactor:1});
     await waitFor('embedded zoom reset',embeddedFits);
     const workerUrl=`/api/console/display?app_id=${app.id}`, workerState=await api(workerUrl);
-    await api(workerUrl,'PUT',{width:1280,height:720,revision:workerState.revision});
-    await waitFor('worker resized',()=>local.evaluate(`document.querySelector('.app-stream.active iframe').contentWindow.__ivncDisplayState?.desktop.width===1280`));
+    assert.equal(workerState.scale,1,'new worker ignores the main desktop selection');
+    await api(workerUrl,'PUT',{width:1280,height:720,scale:2,revision:workerState.revision});
+    await waitFor('worker resized',()=>local.evaluate(`(() => {
+        const view=document.querySelector('.app-stream.active iframe').contentWindow;
+        return view.__ivncDisplayState?.desktop.width===1280 && view.__ivncDisplayState.scale===2 && view.__ivncInput._geometryReady();
+    })()`));
     assert.deepEqual((await display()).desktop,changed.desktop);
     assert(await local.evaluate(`window.__savedFrame===document.querySelector('.app-stream.active iframe') && window.__savedChannel===window.__savedFrame.contentWindow.__ivncWebRTC._send_channel`));
     const view=await api(`/api/apps/${app.id}/view`,'POST');
@@ -352,21 +419,24 @@ try {
     await consolePage.evaluate(`document.getElementById('display-width').value='1366';document.getElementById('display-height').value='768';document.getElementById('display-apply').click()`);
     await waitFor('console saved',()=>consolePage.evaluate(`!document.getElementById('display-apply').disabled && document.getElementById('display-status').textContent.includes('1366')`));
     assert.deepEqual((await api(workerUrl)).desktop,{width:1366,height:768});
+    assert.equal((await api(workerUrl)).scale,2);
     assert.deepEqual((await display()).desktop,changed.desktop);
     await local.call('Target.closeTarget',{targetId:consoleTarget.targetId});
     pass('console styled desktop selector loads main/worker dimensions and applies an explicit scoped change');
     // Stop/restart confirms per-worker persistent size and process-level main restoration.
     await api(`/api/apps/${app.id}/stop`,'POST');await api(`/api/apps/${app.id}/start`,'POST');
     assert.deepEqual((await api(workerUrl)).desktop,{width:1366,height:768});
+    assert.equal((await api(workerUrl)).scale,2);
     await api(`/api/apps/${app.id}/stop`,'POST');await api('/api/apps/builtin-chrome/stop','POST');
     server.kill('SIGTERM');await waitFor('server stops',()=>server.exitCode!==null || !!server.signalCode);
     server=launch(binary,args,'server-restarted',{env,cwd:root});await waitFor('restarted server',()=>display());
     assert.deepEqual((await display()).desktop,changed.desktop);
+    assert.equal((await display()).scale,2);
     pass('main and per-worker administrator selections survive service/worker restart');
     server.kill('SIGTERM');await waitFor('server stops before locked startup',()=>server.exitCode!==null || !!server.signalCode);
     const lockedConfig=path.join(work,'locked.toml');writeFileSync(lockedConfig,'[display]\nlocked = true\n');
     server=launch(binary,['-c',lockedConfig,...args],'server-locked',{env,cwd:root});await waitFor('locked server',()=>display());
-    const locked=await display();assert(locked.locked);assert.deepEqual(locked.desktop,initial);
+    const locked=await display();assert(locked.locked);assert.equal(locked.scale,1);assert.deepEqual(locked.desktop,initial);
     const lockedWrite=await fetch(base+'/api/console/display',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({width:1280,height:720,revision:locked.revision})});assert.equal(lockedWrite.status,423);
     pass('locked server configuration overrides saved dimensions and rejects runtime changes');
     console.log(`Viewport smoke: ${passed} passed`);

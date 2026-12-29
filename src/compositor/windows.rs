@@ -211,7 +211,7 @@ impl Compositor {
             state.size = if special {
                 output.map(|g| g.size)
             } else {
-                saved.map(|g| g.size)
+                saved.map(|g| output.map_or(g.size, |area| g.size.clamp((1, 1), area.size)))
             };
             special
         });
@@ -254,50 +254,66 @@ impl Compositor {
             .into()
     }
 
-    pub fn resize_windows(&mut self, width: u32, height: u32) {
-        let size = (width as i32, height as i32).into();
+    pub fn resize_windows(&mut self) {
+        // Space uses the output transform and rounds outward so every physical
+        // pixel, including the last column at a fractional scale, is covered.
+        let Some(area) = self
+            .space
+            .outputs()
+            .next()
+            .and_then(|o| self.space.output_geometry(o))
+        else {
+            return;
+        };
+        let size = area.size;
         for window in self
             .space
             .elements()
             .chain(self.minimized_windows.values().map(|(w, _)| w))
         {
             let toplevel = window.toplevel().unwrap();
+            let current = window.geometry().size;
             toplevel.with_pending_state(|state| {
+                state.bounds = Some(size);
                 if state.states.contains(State::Maximized)
                     || state.states.contains(State::Fullscreen)
                 {
                     state.size = Some(size);
+                } else if current.w > size.w || current.h > size.h {
+                    // Floating windows and dialogs may have their own minimum.
+                    state.size = Some(current.clamp((1, 1), size));
                 }
             });
             if toplevel.is_initial_configure_sent() {
-                toplevel.send_pending_configure();
+                toplevel.send_configure();
             }
+            *self
+                .window_content_seq
+                .entry(toplevel.wl_surface().id())
+                .or_default() += 1;
         }
-        // Keep floating/dialog windows reachable after a viewer shrinks. Their
-        // preferred sizes remain the application's decision.
         let reposition: Vec<_> = self
             .space
             .elements()
             .filter_map(|window| {
-                let geometry = self.space.element_geometry(window)?;
                 let location = self.space.element_location(window)?;
-                let x = geometry
-                    .loc
-                    .x
-                    .clamp(0, (width as i32 - geometry.size.w).max(0));
-                let y = geometry
-                    .loc
-                    .y
-                    .clamp(0, (height as i32 - geometry.size.h).max(0));
                 Some((
                     window.clone(),
-                    location
-                        + smithay::utils::Point::from((x - geometry.loc.x, y - geometry.loc.y)),
+                    self.reachable_window_location(window, location),
                 ))
             })
             .collect();
         for (window, location) in reposition {
             self.space.map_element(window, location, false);
         }
+        for popup in self.xdg_shell_state.popup_surfaces() {
+            self.unconstrain_popup(popup);
+            if popup.is_initial_configure_sent() && popup.send_configure().is_err() {
+                // xdg-shell forbids moving non-reactive popups. Dismiss these
+                // so the client can reopen them against the new work area.
+                popup.send_popup_done();
+            }
+        }
+        self.space.refresh();
     }
 }

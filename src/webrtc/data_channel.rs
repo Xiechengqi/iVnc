@@ -274,8 +274,10 @@ mod tests {
 
     #[test]
     fn geometry_input_separates_desktop_pixels_from_legacy_encoded_pixels() {
-        let controller =
-            crate::display::DisplayController::new(crate::display::Size::new(1920, 1080), false);
+        let controller = crate::display::DisplayController::new(
+            crate::display::Desktop::new(1920, 1080, 2.75),
+            false,
+        );
         controller.set_encoded(crate::display::Size::new(1280, 720));
         let s = controller.snapshot();
         let old = InputDataChannel::parse_display_input("m,640,360,1", &s).unwrap();
@@ -287,6 +289,8 @@ mod tests {
         assert!(InputDataChannel::parse_display_input("i,1,k,65,1", &s).is_err());
         let relative = InputDataChannel::parse_display_input("m2,20,-10,0", &s).unwrap();
         assert_eq!((relative.mouse_x, relative.mouse_y), (30, -15));
+        let relative = InputDataChannel::parse_display_input("i,1,m2,20,-10,0", &s).unwrap();
+        assert_eq!((relative.mouse_x, relative.mouse_y), (20, -10));
         assert_eq!(
             InputDataChannel::parse_display_input("i,1,w,0,1", &s)
                 .unwrap()
@@ -346,12 +350,16 @@ mod tests {
     #[test]
     fn pixel_scroll_is_precise_bounded_and_geometry_checked() {
         use crate::input::scroll::ScrollDelta;
-        let state =
-            crate::display::DisplayController::new(crate::display::Size::new(1920, 1080), false)
-                .snapshot();
+        let state = crate::display::DisplayController::new(
+            crate::display::Desktop::new(1920, 1080, 2.75),
+            false,
+        )
+        .snapshot();
         let event = InputDataChannel::parse_display_input("i,1,w2,0.25,-100.125", &state).unwrap();
         assert_eq!(event.event_type, InputEvent::MouseWheel);
         assert_eq!(event.scroll, ScrollDelta::from_pixels(0.25, -100.125));
+        let notch = InputDataChannel::parse_display_input("i,1,w2,0,120", &state).unwrap();
+        assert_eq!(notch.scroll.unwrap().axis_frame(0).axis, (0., 10.));
         assert_eq!(event.geometry_revision, Some(1));
         assert_eq!((event.wheel_delta_x, event.wheel_delta_y), (0, 0));
         assert!(InputDataChannel::parse_display_input("i,0,w2,0,10", &state).is_err());

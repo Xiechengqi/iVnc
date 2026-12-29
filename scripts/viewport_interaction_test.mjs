@@ -234,6 +234,19 @@ const cases = [
         await page.evaluate(()=>{fixture.input.setDisplayState({protocol:1,revision:3,desktop:{width:1920,height:1080},encoded:{width:1920,height:1080}});fixture.input.setDisplayState(null);fixture.clear()});
         await page.mouse.click(640,382);assert((await pointer(page)).some(m=>m.startsWith('m,')));
     }],
+    ['scale-only changes wait for a picture even at the same encoded size and keep physical coordinates', async page => {
+        await page.evaluate(() => {
+            fixture.input.setDisplayState({protocol:1,revision:2,scale:2.75,desktop:{width:1920,height:1080},encoded:{width:1280,height:720}});
+            fixture.clear();
+        });
+        await page.mouse.click(640,382);
+        assert.deepEqual(await pointer(page),[]);
+        await page.evaluate(()=>fixture.frame(1280,720));
+        await page.mouse.click(640,382);
+        assert((await pointer(page)).includes('i,2,m,960,540,1,0'));
+        await page.touchscreen.tap(640,382);
+        assert((await pointer(page)).filter(m => m === 'i,2,m,960,540,1,0').length >= 2);
+    }],
     ['old servers use encoded coordinates and relative motion retains fractions', async page => {
         await page.evaluate(()=>{fixture.input.setDisplayState(null);fixture.clear()});
         await page.mouse.click(640,382);assert((await pointer(page)).includes('m,640,360,1,0'));

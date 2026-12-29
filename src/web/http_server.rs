@@ -1242,6 +1242,7 @@ async fn console_overview_handler(State(state): State<Arc<SharedState>>) -> Resp
                 "height": screen_height,
                 "configured_width": state.config.display.width,
                 "configured_height": state.config.display.height,
+                "configured_scale": state.config.display.scale,
                 "refresh_rate": state.config.display.refresh_rate,
                 "state": display,
             },

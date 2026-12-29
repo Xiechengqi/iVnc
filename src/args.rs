@@ -36,12 +36,12 @@ pub struct RunArgs {
     pub config: PathBuf,
 
     /// Display width
-    #[arg(long, default_value = "1920")]
-    pub width: u32,
+    #[arg(long)]
+    pub width: Option<u32>,
 
     /// Display height
-    #[arg(long, default_value = "1080")]
-    pub height: u32,
+    #[arg(long)]
+    pub height: Option<u32>,
 
     /// HTTP port for health/UI
     #[arg(long)]
