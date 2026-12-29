@@ -105,7 +105,8 @@ impl HumanInputSender {
             }
             InputEvent::MouseWheel => false,
             InputEvent::Keyboard => event.key_pressed,
-            InputEvent::KeyboardReset
+            InputEvent::KeyboardRepeat { .. }
+            | InputEvent::KeyboardReset
             | InputEvent::Clipboard
             | InputEvent::ClipboardBinary
             | InputEvent::Ping => false,
@@ -173,6 +174,13 @@ mod tests {
             (event(InputEvent::MouseMove), 0, true),
             (event(InputEvent::MouseWheel), 0, true),
             (event(InputEvent::Keyboard), 0, false),
+            (
+                event(InputEvent::KeyboardRepeat {
+                    expires: Instant::now(),
+                }),
+                0,
+                false,
+            ),
             (event(InputEvent::KeyboardReset), 0, false),
             (event(InputEvent::Clipboard), 0, false),
             (event(InputEvent::ClipboardBinary), 0, false),

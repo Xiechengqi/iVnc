@@ -11,8 +11,8 @@
 #   2. Wrong access passwords are rejected; tokens are scoped to one app.
 #   3. A remote app can be added on A only with a valid URL + password, and
 #      connects when it is started.
-#   4. A browser connected only to A receives real video and can upload and
-#      send input that reaches the application running on B.
+#   4. A browser connected only to A receives video and picture delivery
+#      reports, and can upload and send input to the application on B.
 #   5. Further connections (a second A page as an embedded stream tab, and B
 #      itself) view the same process in parallel, and every one may control.
 #   6. Disabling sharing on B force-disconnects the live remote view; stopping
@@ -269,6 +269,11 @@ for _ in $(seq 1 240); do
 done
 if [ "$input_ok" = "1" ]; then
   pass "browser connected and received video through relay"
+  if grep -q '^PASS picture-delivery-feedback$' "$TMP/view-smoke.log"; then
+    pass "picture delivery feedback crossed the relay"
+  else
+    fail "no picture delivery feedback through relay"
+  fi
 else
   fail "browser did not reach input stage"
   cat "$TMP/view-smoke.log"
@@ -338,7 +343,8 @@ resp="$(curl -sS -m 15 -u "$B_AUTH" -X PUT "$BASE_B/api/apps/$APP_ID/sharing" \
   -H 'Content-Type: application/json' -d '{"enabled":false}')"
 check_eq "sharing disabled on B" "true" "$(jq -r '.ok' <<<"$resp")"
 check_eq "disabling reports disconnected sessions" "true" "$(jq -r '.revoked' <<<"$resp")"
-check_eq "disabling a running shared app needs a restart" "true" "$(jq -r '.restart_required' <<<"$resp")"
+check_eq "disabling sharing needs no desktop restart" "false" "$(jq -r '.restart_required' <<<"$resp")"
+check_eq "disabling sharing preserves the worker process" "$remote_pid_before" "$(curl -sS -m 15 -u "$B_AUTH" "$BASE_B/api/apps/$APP_ID" | jq -r '.pid')"
 
 revoke_ok=""
 for _ in $(seq 1 60); do

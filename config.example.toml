@@ -56,7 +56,9 @@ enable_clipboard = true
 enable_binary_clipboard = true
 # Enable command execution from client messages
 enable_commands = false
-# Allowed file transfer directions (use [] or ["download"] to disable uploads)
+# "download" lets desktop viewers fetch files from upload_dir and local apps' Downloads.
+# App viewers (including remote viewers) can fetch that app's Downloads only.
+# Use ["upload"] on the source server to disable downloads, or [] to disable both.
 file_transfers = ["upload", "download"]
 # Directory to store uploaded files (default: $HOME/.ivnc/Desktop)
 upload_dir = "~/.ivnc/Desktop"
@@ -150,5 +152,6 @@ hardware_encoder = "auto"
 # GStreamer pipeline latency in milliseconds
 pipeline_latency_ms = 50
 
-# Keyframe interval in frames (lower = more keyframes = better error recovery)
+# Keyframe interval in frames. x264 counts substantial changes and defers
+# periodic IDRs until sustained motion with a wide VBV (docs/WEAK_NETWORK.md).
 keyframe_interval = 60

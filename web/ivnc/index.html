@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#1a1a2e">
   <title>iVnc Remote Desktop</title>
+  <base href="/">
   <link rel="manifest" href="/manifest.json">
   <link rel="icon" href="/icons/icon.svg">
   <link rel="apple-touch-icon" href="/icons/icon-192.png">
@@ -12,9 +13,10 @@
 <body>
   <div id="app"></div>
   <script type="module">
+    import '/auth-client.js';
+    import { startDesktop } from '/ivnc-core.js';
+
     (async function() {
-      await import('/auth-client.js');
-      if (await window.__ivncAuthReady === false) return;
       window.__IVNC_APP_VIEW__ = window.location.pathname.startsWith('/app-view/');
       // Embedded app views are stream tabs of the main desktop page (app-streams.js).
       window.__IVNC_EMBED__ = window.__IVNC_APP_VIEW__ && window.parent !== window
@@ -34,35 +36,21 @@
         window.__IVNC_WS_PORT__ = "8007";
       }
       window.__IVNC_TCP_ONLY__ = false;
-      Promise.all([
-        fetch(`${configBase}ws-config?ts=${Date.now()}`, { cache: 'no-store' })
-          .then((resp) => resp.ok ? resp.json() : null),
-        fetch(`${configBase}ui-config?ts=${Date.now()}`, { cache: 'no-store' })
-          .then((resp) => resp.ok ? resp.json() : null)
-      ])
-        .then(([wsConfig, uiConfig]) => {
-          window.__IVNC_WEB_NAVIGATION__ = window.__IVNC_APP_VIEW__ && wsConfig?.web_navigation === 1;
-          window.__IVNC_UPLINK__ = wsConfig?.uplink?.v === 1 ? wsConfig.uplink : null;
-          if (wsConfig && wsConfig.ws_port) {
-            window.__IVNC_WS_PORT__ = String(wsConfig.ws_port);
-            console.log('iVnc WS port set from ws-config', window.__IVNC_WS_PORT__);
-          }
-          if (wsConfig && typeof wsConfig.tcp_only === 'boolean') {
-            window.__IVNC_TCP_ONLY__ = wsConfig.tcp_only;
-          }
-          if (uiConfig) {
-            window.__IVNC_UI_CONFIG__ = uiConfig;
-          }
-        })
-        .catch((err) => {
-          console.warn('iVnc startup config fetch failed', err);
-        })
-        .finally(() => {
-          const script = document.createElement('script');
-          script.type = 'module';
-          script.src = 'ivnc-core.js?v=63';
-          document.head.appendChild(script);
-        });
+      const config = name => fetch(`${configBase}${name}`, { cache: 'no-store' })
+        .then(resp => resp.ok ? resp.json() : null)
+        .catch(err => console.warn('iVnc startup config fetch failed', err));
+      const [authenticated, wsConfig, uiConfig] = await Promise.all([
+        window.__ivncAuthReady, config('ws-config'), config('ui-config')
+      ]);
+      if (authenticated === false || window.__ivncAuthRedirecting) return;
+      window.__IVNC_WEB_NAVIGATION__ = window.__IVNC_APP_VIEW__ && wsConfig?.web_navigation === 1;
+      window.__IVNC_DOWNLOAD__ = wsConfig?.download === 1;
+      window.__IVNC_UPLOAD_ACK__ = wsConfig?.upload_ack === 1;
+      window.__IVNC_UPLINK__ = wsConfig?.uplink?.v === 1 ? wsConfig.uplink : null;
+      if (wsConfig?.ws_port) window.__IVNC_WS_PORT__ = String(wsConfig.ws_port);
+      if (typeof wsConfig?.tcp_only === 'boolean') window.__IVNC_TCP_ONLY__ = wsConfig.tcp_only;
+      if (uiConfig) window.__IVNC_UI_CONFIG__ = uiConfig;
+      startDesktop();
     })();
   </script>
 </body>

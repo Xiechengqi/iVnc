@@ -1,0 +1,17 @@
+<!doctype html><meta charset=utf-8><title>bench</title>
+<style>::-webkit-scrollbar{display:none}body{margin:0;background:#fff;font:15px/1.5 sans-serif}#c{position:fixed;left:0;top:0;z-index:9}#t{padding:90px 20px}p{margin:8px 0}</style>
+<canvas id=c width=1280 height=80></canvas><div id=t></div>
+<script>
+// 32 cells of 40 px: 24 bits of milliseconds, 6 bits of key count, 2 parity bits.
+const x=c.getContext('2d');let keys=0,mode='still',y=0,n=0;
+function code(){const t=Date.now()&0xffffff;let v=[];for(let i=23;i>=0;i--)v.push(t>>i&1);for(let i=5;i>=0;i--)v.push(keys>>i&1);
+ const p=v.reduce((a,b)=>a^b,0),q=v.reduce((a,b,i)=>i%2?a^b:a,0);v.push(p,q);
+ v.forEach((b,i)=>{x.fillStyle=b?'#fff':'#000';x.fillRect(i*40,0,40,80)})}
+let s='';for(let i=0;i<900;i++){const h=(i*47)%360;s+=`<p style="color:hsl(${h},70%,30%);background:hsl(${(h+180)%360},60%,${88+i%9}%)">${i} `+Array.from({length:26},(_,k)=>((i*7919+k*104729)%1679616).toString(36)).join(' ')+'</p>'}
+t.innerHTML=s;
+addEventListener('keydown',e=>{keys=(keys+1)&63;code();const at=Date.now();fetch('/key?n='+keys+'&t='+at);});
+const es=new EventSource('/mode');es.onmessage=e=>{mode=e.data};
+// "scroll" is a reading user: quick scrolls; "video" changes most of the picture all the time.
+function tick(){n++;if(mode==='scroll'){y+=24;if(y>18000)y=0;scrollTo(0,y)}
+ if(mode!=='still'||n%6===0)code();requestAnimationFrame(tick)}tick();
+</script>

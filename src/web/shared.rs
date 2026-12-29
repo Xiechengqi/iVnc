@@ -9,6 +9,8 @@ use crate::config::Config;
 use crate::input::{human::HumanInput, InputEventData};
 use crate::proxy_panel::ProxyPanelManager;
 use crate::runtime_settings::RuntimeSettings;
+use crate::webrtc::media_track::{self, VideoFrame, VideoPlan, VideoSender};
+use crate::webrtc::pacing::VideoRate;
 use base64::Engine;
 use log::{info, warn};
 use serde::{Deserialize, Serialize};
@@ -31,6 +33,7 @@ pub struct ConnectionInfo {
     pub client_visible: bool,
     pub client_focused: bool,
     pub client_preview: bool,
+    pub video: Option<VideoSender>,
     input_needs_reset: bool,
     pub last_client_input_ms: u64,
     pub last_client_focus_ms: u64,
@@ -146,6 +149,7 @@ pub struct TaskbarApps {
 /// Shared state for the application
 #[derive(Clone)]
 pub struct SharedState {
+    pub(crate) downloads: Arc<super::downloads::Watch>,
     pub media_router: Arc<crate::remote::media::MediaRouter>,
     pub app_views: Arc<crate::remote::gateway::Views>,
 
@@ -212,11 +216,7 @@ pub struct SharedState {
     pub last_webrtc_stats_video: Arc<Mutex<Option<String>>>,
     pub last_webrtc_stats_audio: Arc<Mutex<Option<String>>>,
 
-    /// Cached keyframe RTP packets for new session replay
-    pub keyframe_cache: Arc<Mutex<Vec<Vec<u8>>>>,
-
-    /// Per-session mpsc senders for RTP (reliable cross-thread wakeup)
-    pub rtp_subscribers: Arc<Mutex<Vec<Subscriber<Vec<u8>>>>>,
+    pub video_rate: Arc<Mutex<VideoRate>>,
     /// Per-session mpsc senders for audio
     pub audio_subscribers: Arc<Mutex<Vec<Subscriber<AudioPacket>>>>,
     /// Per-session mpsc senders for text
@@ -224,6 +224,7 @@ pub struct SharedState {
 
     /// Browser sessions, compatible Basic credentials and live revocation.
     pub auth: Arc<super::auth::AuthStore>,
+    pub terminals: Arc<crate::terminal::Registry>,
 
     /// Cached latest taskbar JSON for the window list
     pub last_taskbar_json: Arc<Mutex<Option<String>>>,
@@ -285,7 +286,9 @@ impl SharedState {
 
         Self {
             auth: Arc::new(super::auth::AuthStore::new(&config.http)),
+            terminals: Arc::default(),
             media_router: Arc::new(crate::remote::media::MediaRouter::default()),
+            downloads: Arc::default(),
             app_views: Arc::new(crate::remote::gateway::Views::default()),
             taskbar_apps: Arc::new(Mutex::new(TaskbarApps::default())),
             window_pids: Arc::new(Mutex::new(HashSet::new())),
@@ -310,8 +313,7 @@ impl SharedState {
             runtime_settings,
             last_webrtc_stats_video: Arc::new(Mutex::new(None)),
             last_webrtc_stats_audio: Arc::new(Mutex::new(None)),
-            keyframe_cache: Arc::new(Mutex::new(Vec::new())),
-            rtp_subscribers: Arc::new(Mutex::new(Vec::new())),
+            video_rate: Arc::default(),
             audio_subscribers: Arc::new(Mutex::new(Vec::new())),
             text_subscribers: Arc::new(Mutex::new(Vec::new())),
             last_taskbar_json: Arc::new(Mutex::new(None)),
@@ -586,7 +588,11 @@ impl SharedState {
 
     pub fn video_parameters(&self, width: u32, height: u32) -> (u32, u32, u32, u32) {
         let fps = self.runtime_settings.target_fps();
-        let kbps = self.runtime_settings.video_bitrate_kbps();
+        let kbps = self
+            .runtime_settings
+            .video_bitrate_kbps()
+            .min(self.config.webrtc.video_bitrate_max)
+            .max(1);
         if self.config.webrtc.video_codec == crate::config::VideoCodec::H264 {
             let level = self.video_receive_level();
             let (w, h, fps) = level.fit(width, height, fps);
@@ -673,33 +679,45 @@ impl SharedState {
         self.force_keyframe.swap(false, Ordering::Relaxed)
     }
 
-    /// Broadcast an RTP packet to all WebRTC sessions
-    pub fn broadcast_rtp(&self, packet: Vec<u8>) {
-        let recovered = deliver(&mut self.rtp_subscribers.lock().unwrap(), &packet);
-        // Video dropped during congestion is unusable until the next keyframe.
-        if recovered {
-            self.request_keyframe();
+    pub fn broadcast_rtp(&self, frame: VideoFrame, keyframe: bool) {
+        let mut connections = self.connections.lock().unwrap();
+        let ready = connections
+            .values()
+            .any(|c| c.client_visible && c.video.as_ref().is_some_and(|v| !v.blocked()));
+        for viewer in connections.values_mut().filter_map(|c| c.video.as_mut()) {
+            viewer.send(&frame, keyframe, ready);
         }
     }
 
-    /// Get current RTP subscriber count
     pub fn rtp_receiver_count(&self) -> usize {
-        self.rtp_subscribers.lock().unwrap().len()
-    }
-
-    /// Subscribe to RTP packets via mpsc (reliable cross-thread wakeup)
-    pub fn subscribe_rtp_mpsc(&self) -> mpsc::Receiver<Vec<u8>> {
-        let (tx, rx) = mpsc::channel(2048);
-        self.rtp_subscribers
+        self.connections
             .lock()
             .unwrap()
-            .push(Subscriber::new(tx));
-        rx
+            .values()
+            .filter(|c| c.video.is_some())
+            .count()
+    }
+
+    pub fn video_plan(&self, target: u32) -> VideoPlan {
+        let now = now_millis();
+        let connections = self.connections.lock().unwrap();
+        let visible = connections
+            .values()
+            .filter(|c| c.client_visible)
+            .filter_map(|c| Some((c.video.as_ref()?, c.client_preview, c.last_client_input_ms)));
+        media_track::video_plan(visible, target, now)
+    }
+
+    pub fn record_video_skip(&self) {
+        let mut connections = self.connections.lock().unwrap();
+        for video in connections.values_mut().filter_map(|c| c.video.as_mut()) {
+            video.skipped += 1;
+        }
     }
 
     /// Subscribe to audio packets via mpsc
     pub fn subscribe_audio_mpsc(&self) -> mpsc::Receiver<AudioPacket> {
-        let (tx, rx) = mpsc::channel(512);
+        let (tx, rx) = mpsc::channel(AudioPacket::QUEUE_CAPACITY);
         self.audio_subscribers
             .lock()
             .unwrap()
@@ -719,7 +737,10 @@ impl SharedState {
 
     /// Broadcast audio to all subscribers
     pub fn broadcast_audio(&self, packet: AudioPacket) {
-        deliver(&mut self.audio_subscribers.lock().unwrap(), &packet);
+        // After a delayed wakeup, don't fill session queues with expired audio.
+        if packet.is_fresh(std::time::Instant::now()) {
+            deliver(&mut self.audio_subscribers.lock().unwrap(), &packet);
+        }
     }
 
     /// Broadcast text to all subscribers
@@ -745,13 +766,6 @@ impl SharedState {
                 })
                 .is_ok()
         });
-    }
-
-    /// Update the keyframe cache with a new set of RTP packets
-    pub fn set_keyframe_cache(&self, packets: Vec<Vec<u8>>) {
-        if let Ok(mut cache) = self.keyframe_cache.lock() {
-            *cache = packets;
-        }
     }
 
     /// Increment WebRTC session count
@@ -803,7 +817,8 @@ impl SharedState {
             client_focused: true,
             client_preview: false,
             input_needs_reset: false,
-            last_client_input_ms: now_millis(),
+            video: None,
+            last_client_input_ms: 0,
             last_client_focus_ms: now_millis(),
             last_client_hidden_ms: 0,
             last_client_heartbeat_ms: now_millis(),

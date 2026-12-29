@@ -79,6 +79,19 @@ test('rapid identical pastes and A/B pastes retain distinct operations and order
     } finally { t.controller.destroy(); }
 });
 
+test('repeats cannot fill the paste queue or displace real presses and releases', async () => {
+    const t = setup();
+    try {
+        t.controller.beginPaste(t.event(), 'ctrl-v'); t.paste('PASTE');
+        t.controller.sendInput('kd,97');
+        for (let n = 0; n < 600; n++) assert.equal(t.controller.sendInput('krep,97,' + n), false);
+        t.controller.sendInput('ku,97');
+        t.ack(); await tick();
+        assert.deepEqual(t.sent.slice(-2), ['kd,97', 'ku,97']);
+        assert.deepEqual(t.errors, []);
+    } finally { t.controller.destroy(); }
+});
+
 test('queued text reports actual send or cancellation without losing paste ordering', async () => {
     const t = setup();
     try {

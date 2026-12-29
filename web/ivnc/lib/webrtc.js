@@ -181,6 +181,7 @@ export class WebRTCDemo {
 		 * @type {RTCDataChannel}
 		 */
 		this._send_channel = null;
+		this.networkReport = null;
 
 		/**
 		 * @type {RTCDataChannel}
@@ -296,7 +297,7 @@ export class WebRTCDemo {
 	}
 
 	/**
-	 * Called when the signaling server is ready (SESSION_OK).
+	 * Called when the signaling socket opens.
 	 * Creates an SDP offer and sends it to the server.
 	 * With str0m ICE-lite, the browser initiates the offer.
 	 */
@@ -548,7 +549,17 @@ export class WebRTCDemo {
 			}
 		}
 
-		if (msg.type === 'uplink') {
+		if (msg.type === 'probe') {
+			if (Number.isInteger(msg.data) && msg.data >= 0 && msg.data <= 0xffffffff) {
+				this.sendDataChannelMessage(`_echo,${msg.data}`);
+			}
+		} else if (msg.type === 'network') {
+			this.networkReport = msg.data;
+		} else if (msg.type === 'download') {
+			this.ondownloadmessage?.(msg.data);
+		} else if (msg.type === 'upload') {
+			this.onuploadmessage?.(msg.data);
+		} else if (msg.type === 'uplink') {
 			this.uplink?.message(msg.data);
 		} else if (msg.type === 'clipboard_caps' || msg.type === 'paste_ack' || msg.type === 'clipboard_status') {
 			this.onclipboardmessage?.(msg.type, msg.data);
@@ -753,8 +764,6 @@ export class WebRTCDemo {
 			this._aux_channel.onopen = () => {
 				if (this._aux_channel !== channel) return;
 				this._setStatus("An auxiliary data channel opened up");
-				// A theoretical buffer threshold to not overflow the browser impl buffer limit
-				this._aux_channel.bufferedAmountLowThreshold = 10 * 1024 * 1024;
 			}
 			this._aux_channel.onmessage = (msg) => {
 				this._setDebug("Received msg from auxiliary data channel: ", msg);
@@ -775,45 +784,6 @@ export class WebRTCDemo {
 	}
 
 	/**
-	 * Waits for the Auxiliary data channel to open
-	 * @returns {Promise}
-	 */
-	waitForAuxChannelOpen(timeout = 5000) {
-		return new Promise((resolve, reject) => {
-			const start = Date.now();
-			const check = () => {
-				if (this._aux_channel !== null && this._aux_channel.readyState === 'open') {
-					return resolve();
-				}
-				if (Date.now() - start > timeout) {
-					return reject(new Error('Timeout: Auxiliary data channel did not open'));
-				}
-				setTimeout(check, 50);
-			};
-			check();
-		});
-	}
-
-	/**
-	 * Sends data to peer data channel
-	 * @param {ArrayBuffer} data
-	 */
-	sendAuxChannelData(data) {
-		if (this._aux_channel !== null && this._aux_channel.readyState === 'open') {
-			try {
-				this._aux_channel.send(data);
-				return true;
-			} catch (err) {
-				this._setError("Failed to send on auxiliary data channel: ", err);
-				return false;
-			}
-		} else {
-			console.warn("Auxiliary data channel closed or uninitialized");
-			return false;
-		}
-	}
-
-	/**
 	 * Closes the auxiliary data channel
 	 */
 	closeAuxDataChannel() {
@@ -823,66 +793,6 @@ export class WebRTCDemo {
 		} else {
 			console.warn("Aux data channel does not exist, or already closed");
 		}
-	}
-
-	/**
-	 * Returns true if Auxiliary data channel buffer reached the set threshold, else false.
-	 * Based on the return value, the caller can slow down the data push rate to the channel.
-	 * @returns {boolean}
-	 */
-	isAuxBufferNearThreshold() {
-		if (this._aux_channel === null || this._aux_channel.readyState !== 'open') {
-			console.warn("Auxiliary data channel does not exist");
-			return false;
-		} else {
-			let threshold = this._aux_channel.bufferedAmount / this._aux_channel.bufferedAmountLowThreshold;
-			if (threshold >= 0.9) {
-				this._setDebug(`Auxiliary data channel buffer reached ${Math.trunc(threshold*100)}% threshold`);
-				return true;
-			}
-		}
-		return false;
-	}
-
-	/**
-	 * Waits for the Auxiliary data channel buffer to drain.
-	 * @param {number} optional optional timeout in ms (if omitted, waits until drained)
-	 * @returns {Promise} - Resolves when the auxiliary data channel buffer is drained.
-	 */
-	awaitForAuxBufferToDrain(timeoutMs) {
-		const pollInterval = 50;
-		const start = Date.now();
-
-		return new Promise((resolve, reject) => {
-			if (this._aux_channel === null) {
-				resolve();
-				return;
-			}
-
-		// Check the buffer status periodically
-		let lastLoggedAmount = -1;
-		const check = () => {
-			if (this._aux_channel && this._aux_channel.bufferedAmount === 0) {
-				console.log("Auxiliary data channel buffer drained");
-				resolve();
-				return;
-			}
-			// Log buffer amount every 5 seconds
-			const currentAmount = this._aux_channel ? this._aux_channel.bufferedAmount : 0;
-			const elapsed = Date.now() - start;
-			if (elapsed % 5000 < pollInterval && currentAmount !== lastLoggedAmount) {
-				console.log(`[Buffer] Still waiting... bufferedAmount: ${currentAmount} bytes, elapsed: ${Math.round(elapsed/1000)}s`);
-				lastLoggedAmount = currentAmount;
-			}
-			if (typeof timeoutMs === 'number' && elapsed >= timeoutMs) {
-				console.error(`[Buffer] Timeout after ${Math.round(elapsed/1000)}s, bufferedAmount: ${currentAmount} bytes`);
-				reject(new Error("Timeout waiting for aux data channel buffer to drain"));
-				return;
-			}
-			setTimeout(check, pollInterval);
-		};
-			check();
-		});
 	}
 
 	/**
@@ -1236,6 +1146,7 @@ export class WebRTCDemo {
 		const channel = this._send_channel;
 		this.ondatachannelclose?.();
 		this._send_channel = null;
+		this.networkReport = null;
 		this.clipboardcontent.length = 0;
 		this._clipboardEncodedLength = 0;
 		this._clipboardMetadata = null;

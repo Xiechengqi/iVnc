@@ -41,8 +41,8 @@ Client                                          Server
    │                                               │
 ```
 
-1. 通过当前视图的 `ws-config` 获取可选的 `uplink` 对象。只有 `v=1` 才启用协商。对象中的 `audio` 和 `video` 各含 `codecs` 数组和 `reason`，并提供 `remote`、`camera` 模式和可选的 `application` 显示名。
-2. 浏览器通过 WebSocket 信令发送 SDP offer。保留两段 recvonly 下行，按双方能力交集分别增加无轨道的 sendonly 麦克风、摄像头。缺少能力或版本未知时只保留下行。可选协商失败时最多重试一次纯下行。屏幕格式不兼容时保留显式错误。
+1. 浏览器并行请求 `/auth/session`、当前视图的 `ui-config` 和 `ws-config`。通过 `ws-config` 获取可选的 `uplink` 对象。只有 `v=1` 才启用协商。对象中的 `audio` 和 `video` 各含 `codecs` 数组和 `reason`，并提供 `remote`、`camera` 模式和可选的 `application` 显示名。
+2. WebSocket 打开后，浏览器依次发送兼容消息 `HELLO <peer_id>` 和 `SESSION 0`，随即创建并发送 SDP offer。服务端按顺序处理，`HELLO` 和 `SESSION_OK` 回应无需等待，也不会触发第二次协商。保留两段 recvonly 下行，按双方能力交集分别增加无轨道的 sendonly 麦克风、摄像头。缺少能力或版本未知时只保留下行。可选协商失败时最多重试一次纯下行。屏幕格式不兼容时保留显式错误。
 3. 服务端返回包含 ICE-lite TCP passive candidate 的 SDP answer。按每段的 MID、方向和已接受 PT 独立确定收发能力。浏览器在同端口完成 ICE-TCP、DTLS/SRTP 和有序 input DataChannel 握手。
 4. 开启采集时通过当前连接的 input 通道请求目标设备。网关只转发媒体，由来源端验证策略、授予独占写权限并单播响应。麦克风与摄像头独立仲裁。隔离模式下，`ws-config` 中的视频能力表示可协商的格式，节点在处理 `start` 时才分配。池中节点均被占用时返回 `busy`，释放后可用新 id 重试。
 
@@ -59,6 +59,8 @@ uplink,{"v":1,"kind":"audio","id":1,"action":"stop"}
 `kind` 可为 `audio` 或 `video`。收到 `granted` 后浏览器才调用 `replaceTrack`，服务端按接收流的 MID 和 PT 匹配 RTP。首个缓冲写入后返回 `live`。临时故障返回 `retrying`，最多自动重建两次。`error` 为终态，`reason` 可为 `policy`、`busy`、`stale`、`codec`、`device`、`plugin`、`decode`、`write` 或 `timeout` 等。停止后封锁入队，释放完设备再回复。连接结束、撤权、控制通道关闭会取消授权。授权后约 8 秒未建立管线、运行中约 4 秒无包或 5 秒无写入也会回收。详见[媒体上行](MEDIA_UPLINK.md)。
 
 视频格式只从本次 SDP 实际接受的 media payload 中选择，不能使用全局 codec 能力列表猜测 PT。H.264 要求 Constrained Baseline、packetization-mode=1，输出为 8-bit 4:2:0；实际尺寸、帧率和码率不得超过接收 level。公共流按当前接收者共同能力适配，不兼容的 offer 返回 `SESSION_ERROR`（详情包含 `IVNC_VIDEO_UNSUPPORTED`）。前端将连接建立和首帧播放分开报告，详细行为见 [视频兼容与 Review](SAFARI_VIDEO_REVIEW.md)。
+
+屏幕视频的 offer 若包含 `http://www.webrtc.org/experiments/rtp-hdrext/playout-delay`，answer 在对应的媒体段使用对端分配的 `extmap` ID。下行视频 RTP 包将最小、最大播放延迟都设为 0，建议接收端解码后立即显示。未提供该扩展时沿用原有协商和发送流程。音频包不带此指示。
 
 ### 2.3 同端口复用
 
@@ -109,6 +111,51 @@ SDP Answer 中包含 ICE-lite TCP passive candidate，指向同一端口。
 ```
 
 二进制消息用于文件上传。
+
+### 4.2 文件上传
+
+浏览器检查**接收文件的视图**的 `ws-config`，应用视图使用 `/app-view/{token}/ws-config`。`upload_ack: 1` 表示支持下述协议，是否允许上传由接收端在每次请求时检查。请求、二进制块和回复都走同一条可靠有序的 `input` 通道。回复只发给上传连接。
+
+每个连接一次传一个文件。页面为每个文件分配新的非零 `u32` 编号。以下示例上传 3 字节的文件。
+
+| 方向 | 消息 | 含义 |
+|---|---|---|
+| 页面 → 服务端 | `upload,{"action":"start","id":7,"name":"dir/a.txt","size":3}` | 相对于上传目录的文件路径和字节数，允许 0，最多 512 MiB |
+| 服务端 → 页面 | `upload,{"id":7,"status":"accepted"}` | 已检查目标并创建临时文件，可以发送数据 |
+| 页面 → 服务端 | `02 00 00 00 07 61 62 63`（十六进制） | 二进制前缀 `0x02`，4 字节大端编号，随后是文件数据 |
+| 服务端 → 页面 | `upload,{"id":7,"status":"progress","written":3}` | 累计成功写入的文件字节数，不含消息头 |
+| 页面 → 服务端 | `upload,{"action":"end","id":7}` | 所有字节已确认，空文件收到 `accepted` 即可结束 |
+| 服务端 → 页面 | `upload,{"id":7,"status":"done","written":3}` | 大小匹配，临时文件已刷新并原子重命名为目标文件 |
+
+进度可以合并，通常每 5 ms 最多一次，写完最后一块可立即回复。`written` 只统计写入临时文件的字节数，只有 `done` 表示成功。页面可发送 `upload,{"action":"abort","id":7}` 取消。服务端失败时回复 `upload,{"id":7,"status":"failed","reason":"write_failed"}`。编号缺失或无效时用 0 报错。已结束文件的迟到数据、结束和取消消息不会影响当前文件。
+
+新旧协议均在开始和最终重命名前检查目标。目标可以不存在，已有目标必须是可写且只有一个硬链接的普通文件。上传期间原文件保持可用，只有成功时才会被替换；替换结果保留原文件的权限位（`& 0777`），新文件为 `0600`。失败、取消、被新上传取代或断开连接时只清理本次上传的临时文件。
+
+| `reason` | 含义 |
+|---|---|
+| `disabled` | 配置禁止上传 |
+| `too_large` | 超过 512 MiB |
+| `invalid_name` | 文件名或相对路径无效，或名称超过文件系统长度限制 |
+| `invalid_request` | 编号、操作或大小无效 |
+| `create_failed` | 上传目录不可用、初次目标检查失败或无法创建临时文件 |
+| `write_failed` | 写入、刷新、最终检查或重命名失败 |
+| `size_mismatch` | 数据超出声明长度，或结束时长度不足 |
+| `aborted` | 客户端取消 |
+| `replaced` | 新的上传请求取代了未完成的文件 |
+| `stalled` | 30 秒没有写入进展 |
+
+**兼容旧版本。** 服务端仍接收 `FILE_UPLOAD_START:<相对路径>:<字节数>`、前缀为 `0x01` 的二进制块、`FILE_UPLOAD_END:<相对路径>` 和 `FILE_UPLOAD_ERROR:<说明>`，兼容旧辅助通道上的数据块。此协议不要求窗口，也没有写入回执。接收端未声明 `upload_ack: 1` 时，新页面使用旧协议，直接在有序的 `input` 通道上发送，提示无法确认保存结果。旧服务端不接受空文件。
+
+### 4.3 文件下载
+
+来源视图的 `ws-config` 返回 `download: 1` 时显示下载按钮。主桌面使用根路径，应用视图使用 `/app-view/{token}/` 前缀，远程中继使用 B 的 `/remote/v1/apps/{id}/data/` 前缀和该应用的 Bearer 令牌。来源服务器的 `[input].file_transfers` 决定是否开放。旧来源或未启用时隐藏入口。
+
+- `GET api/downloads` 返回 `{"files":[{"id":"YS50eHQ","name":"a.txt","size":3,"modified":1760000000000}],"folders":false,"truncated":false}`。大小单位为字节，修改时间为 Unix 毫秒。按修改时间倒序，最多 200 项。`folders` 表示存在子目录，`truncated` 表示还有更早的文件。
+- 主桌面的上传目录项没有 `app` 字段。本机桌面应用的文件另带 `app`（应用 ID）和 `label`（应用名）。应用视图只提供自身 `Downloads` 顶层的文件，不接受 `app` 参数。
+- 文件就绪时通过可靠数据通道发送 `download,{"count":1,"file":{...}}`，`file` 格式同列表项。多文件用 `{"count":3,"file":null}`，点击提示打开列表。提示不重放。只有观看时才用 inotify 监视目录，按重命名事件识别上传，文件至少 700 ms 未变化才提供。忽略隐藏文件、临时后缀、空文件、无效 UTF-8 文件名、软链接、硬链接和非普通文件。
+- `GET` 或 `HEAD api/downloads/file?id=<id>`。仅主桌面下载应用文件时追加 `&app=<app>`。`id` 是单个 UTF-8 文件名的无填充 base64url 编码。服务器固定目录后独立检查文件，不接受路径。附件使用 `application/octet-stream`、`filename*`、`nosniff` 和 `no-store`，不压缩。文件不经过数据通道。
+- 返回 `Content-Length`、强 `ETag` 和 `Accept-Ranges: bytes`。支持单个 `Range: bytes=start-end`、`bytes=start-` 或 `bytes=-count`，成功为 206，非法或越界为 416 和 `Content-Range: bytes */总长度`。`If-Range` 与当前 ETag 不一致时返回 200 和完整新版本。传输中读取失败或版本变化会断开连接。
+- 每一跳按需读取，不限制文件大小或总时间。等待来源响应或下一块数据超过 30 秒会中断。TCP 未确认数据连续 60 秒没有进展时可断开，用 Range 续传。中继只转交范围请求头，校验来源的版本、长度和范围，重新生成附件响应头。列表等 JSON 文档仍有 30 秒总超时和 1 MiB 上限。
 
 ## 5. 服务端消息 (Server → Client via DataChannel)
 
@@ -268,6 +315,19 @@ ping
 pong
 ```
 
+### 5.7 画面送达探测与网络状态
+
+客户端在有序的 `input` 通道声明支持探测后，服务端只在该连接上发送以下消息。
+
+```
+probe,42
+network,{"delay_ms":185,"kbps":1700,"reduced":true}
+```
+
+- 收到能力声明后先发一次 `probe`，计入声明前已发送的视频。首次回执只覆盖控制消息时，视频仍受初始预算限制。视频探测跟在帧末包之后，首次视频探测和恢复关键帧后的探测可立即发送，其他视频探测通常至少间隔 32 ms。等待回执时约 250 ms 可补发一次新序号。序号为十进制无符号 32 位整数，允许回绕。
+- `network` 每秒一次。`delay_ms` 估算从帧末包进入发送缓冲到浏览器收到探测的时间，单位毫秒。用探测往返时间减去近期最小往返时间的一半，等待中的探测也提供延迟下界。该数值包含中继和排队时间，不含浏览器解码、显示时间。还没有有效测量时为 `null`。
+- `kbps` 是公共视频编码器当前采用的 kbit/s。`reduced` 表示该值因网络自适应而低于配置和协商能力允许的目标值。工具栏按 ICE 往返时间与画面延迟中较大者判断网络等级，同时保留丢包和抖动判断。旧服务端没有此消息时沿用原有判断。
+
 ## 6. 客户端消息 (Client → Server via DataChannel)
 
 ### 6.1 鼠标移动 `m`
@@ -333,11 +393,13 @@ w,0,-120   # 向上滚动
 w,0,120    # 向下滚动
 ```
 
-### 6.4 键盘事件 `k`
+### 6.4 键盘事件 `k`、`kd`、`ku`、`krep`
 
 **格式:**
 ```
 k,{keysym},{pressed}
+kd,{keysym}
+ku,{keysym}
 ```
 
 **字段:**
@@ -346,7 +408,7 @@ k,{keysym},{pressed}
 | keysym | u32 | X11 KeySym 值 |
 | pressed | u8 | 状态 (0=释放, 1=按下) |
 
-服务端将 X11 keysym 转换为 xkb keycode（evdev + 8）注入 Wayland 合成器。
+`kd`、`ku` 分别等价于 `k` 的按下和释放。服务端将十进制 X11 keysym 转换为 xkb keycode（evdev + 8）注入 Wayland 合成器。按下和释放始终通过可靠有序的 `input` DataChannel 发送，沿用原来的消息顺序和格式，不受重复事件的过期和限速规则影响。
 
 **常用 KeySym 值:**
 | 键 | KeySym (十六进制) |
@@ -375,6 +437,29 @@ k,97,1     # 'a' 按下 (Ctrl+A)
 k,97,0     # 'a' 释放
 k,65507,0  # Ctrl 释放
 ```
+
+#### 浏览器按键重复 v1
+
+每次打开控制通道，页面先清除旧能力，再依次发送前两条消息。支持此协议的服务端在收到有效声明后对该通道停用旧版重复计时，收到 `_input,1` 时返回第三条消息。
+
+```text
+_key_repeat,1,1300
+_input,1
+{"type":"input_capabilities","data":{"scroll_pixels":1,"key_repeat":1}}
+```
+
+只有收到当前通道的数字 `key_repeat: 1` 后，页面才为已按下的实体键转发浏览器标有 `event.repeat` 的 keydown。格式为 `krep,{keysym},{ms}`，沿用首次按下时转换后的 keysym。声明和重复消息中的时间均为页面的 `Math.floor(performance.now())`，单位为毫秒。一次长按可产生以下消息。
+
+```text
+kd,97
+krep,97,2100
+krep,97,2140
+ku,97
+```
+
+服务端只接受同一通道在当前焦点按下且仍保持的可重复键。修饰键、锁定键、未知键和无效消息不会触发重复。声明时间用于估算初始延迟，额外排队达到 100 ms 的重复会被丢弃，合成器等待时间也计入。粘贴阻塞期间页面直接跳过重复。输入法提交、移动端编辑键及屏幕键盘继续使用原有文本或成对按键消息。
+
+旧页面只发 `_input,1` 时，服务端只报告 `scroll_pixels`，并为旧输入保留 200 ms 后每秒 25 次的重复。旧服务端忽略 `_key_repeat`，新页面只发送原有按下和释放。任一端为旧版时，仍可能因释放延迟而重复。
 
 ### 6.5 文本输入 `t`
 
@@ -437,7 +522,7 @@ paste_ack,{"id":1,"status":"applied","revision":12}
 
 ### 6.8 键盘重置 `kr`
 
-释放所有修饰键（Shift/Ctrl/Alt/Super），清除粘滞状态。
+重置共享座位上由人操作的按键、鼠标按钮及按键重复状态，保留代理自行管理的按键。控制连接断开时沿用相同的释放规则，未操作过座位的预览断开不会重置其他人的输入。页面失焦、隐藏或切换视图时清除本地按键，恢复后只有新的按下能开始长按。
 
 **格式:**
 ```
@@ -501,6 +586,17 @@ _client_activity,{json}     # 页面可见性、焦点与输入活动
 ```
 
 `_client_activity` 报告页面可见性、焦点和输入。可见的只读预览报告 `visible: true, focused: false, preview: true`，在心跳有效期间持续参与画面调度。页面隐藏或某视图不在当前工作区时报告 `visible: false`。所有连接均空闲时，服务端让合成器进入空闲。消息省略 `preview` 时使用该连接原有状态，新连接默认使用单窗口状态。
+
+### 6.14 画面探测能力与回执
+
+```
+_probe,1
+_echo,42
+```
+
+客户端在 `input` 通道打开时发送 `_probe,1`。收到 `probe,42` 时直接在同一通道回送 `_echo,42`，页面隐藏、暂停播放或尚未解码时也要立即回复。无需客户端时钟。服务端仅接受本连接待确认的序号，一次回执同时确认此前的探测。
+
+协商了数据通道的连接在能力声明前只发送首幅画面。控制通道打开 500 ms 后仍未声明能力，或未协商数据通道时，视频只受本地发送缓冲限制。声明后，首次确认视频前的在途预算最多为 48 KiB，允许发完已开始的帧。等待任意回执（含首次回执）期间，连续 2 秒没有进展将暂停发送新视频帧，保留码率限制和带宽估计，`delay_ms` 继续反映等待时间。画面静止时也会补发新序号，后续有效回执可一并确认丢失回执所覆盖的数据。静止期间没有待确认的探测时保留已有容量估计。
 
 ## 7. 消息序列图
 
@@ -602,13 +698,38 @@ debug!("Session {} DC parse error: {}", session.id, e);
 |------|------|------|
 | `/` | GET | Web 界面（嵌入式前端资源） |
 | `/webrtc` | GET (WS) | WebRTC 信令 WebSocket |
+| `/terminal/ws` | GET (WS) | Web 终端接入、输入及输出回放 |
 | `/health` | GET | 健康检查（JSON） |
 | `/metrics` | GET | Prometheus 指标 |
 | `/clients` | GET | 活跃连接列表 |
 | `/ui-config` | GET | UI 配置 |
-| `/ws-config` | GET | WebSocket 端口配置 |
+| `/ws-config` | GET | WebSocket 端口、传输配置、媒体上行、文件上传和下载能力 |
+| `/api/downloads` | GET | [当前视图的最近文件](#43-文件下载) |
+| `/api/downloads/file` | GET、HEAD | 下载单个附件，支持断点续传 |
 
 浏览器使用 HttpOnly Cookie 会话；HTTP API 与内部 worker 兼容显式 Basic Auth（可配置）。认证、CSRF、登录与退出接口见 [网页登录与会话](AUTHENTICATION.md)。远程应用接口继续使用独立的应用级认证。
+
+嵌入的 JS、CSS、HTML、JSON、SVG 和 WASM 按 `Accept-Encoding` 协商 gzip，响应带 `Vary: Accept-Encoding`。可缓存的静态资源使用 `Cache-Control: private, no-cache`，强 ETag 取实际响应字节的 SHA-256，因此原文与 gzip 版本的标记不同。每次取用都要重新验证，访问检查通过且 `If-None-Match` 匹配时返回无正文的 304。HTML、登录、会话、动态接口和认证失败响应仍禁止存储。
+
+桌面和应用视图共用主实例根路径下的脚本。应用的 `ws-config`、`ui-config`、`api/render-status` 和信令仍在 `/app-view/{token}/` 下。运行时文档中继向工作进程和远端实例转发 `Accept-Encoding` 和 `If-None-Match`，保留 `Content-Encoding`、`ETag`、`Vary` 和 304 状态，仍使用 `no-store`。
+
+### 9.1 Web 终端
+
+每次升级 `/terminal/ws` 都经登录和同源检查。会话 ID 不放在 URL 中。控制消息使用 JSON 文本帧，位置按 PTY 原始输出字节累计，从 0 开始，指向下一字节。
+
+| 方向 | 消息 | 含义 |
+|------|------|------|
+| 页面 → 服务端 | `{"type":"attach","id":null,"offset":0,"owner":"…"}` | 10 秒内发送的首条消息。`owner` 是页面加载时在内存中生成的随机标识，复制标签页不会相同。无 ID 时接回最近断开的会话或新建。已有 ID 时按 ID 接入，未知与过期 ID 均新建。刷新从 0 开始，原页面续接使用已解析的位置。自动重试另带上一次的 `previous` 连接序号；序号过期时只有相同 `owner` 能替换自己的半开连接，其他页面会被拒绝，防止抢回已被接管的会话。 |
+| 服务端 → 页面 | `{"type":"ready","id":"…","generation":2,"shell":"/bin/sh","start":10,"replay":80,"modes":null}` | 从 `start` 开始，至 `replay` 之前为回放。两段分帧发送。没有已有文本的页面从 0 接入时，服务端最多截取末尾约 256 KiB，并在完整 UTF-8 字符和控制序列边界开始；仍有文本的页面按自己的位置完整续接。`modes` 为 null 时延续当前解析状态。字符串（含空串）表示开头有省略，先复位、显示一次本地化提示并写入该模式串。 |
+| 服务端 → 页面 | 二进制帧 | 前 8 字节是该帧结束位置（无符号 64 位大端），其余为最多 32 KiB 原始输出。 |
+| 页面 → 服务端 | `{"type":"ack","offset":80}` | 通常以 xterm 解析后的位置累计确认。页面隐藏且自身未解析积压低于 8 MiB 时，可在字节到达时提前确认，避免服务端暂停前台输出；超过该积压后仍只在解析后确认。断线续传位置始终使用已解析位置，确认不得倒退。重复、倒退、超出已发送位置的确认不推进窗口。未确认上限 112 KiB，回放与实时输出共用。 |
+| 页面 → 服务端 | `{"type":"input","data":"ls\r"}` 或二进制帧 | 文本按 UTF-8 写入 PTY。xterm 的二进制鼠标报告直接写入。WebSocket 消息最大 16 MiB；每个会话尚未写入 PTY 的输入最多保留 16 MiB，超过即关闭连接。 |
+| 页面 → 服务端 | `{"type":"resize","cols":100,"rows":30}` | 接入后发送一次，之后随尺寸变化发送。限制为 20–400 列、5–160 行。 |
+| 双向 | `{"type":"ping"}`、`{"type":"pong"}` | 服务端每 15 秒发 ping，页面立即回 pong。40 秒内没有 pong 或 ack 即断开。 |
+| 服务端 → 页面 | `displaced`、`full`、`error` | `type` 分别表示被接管、会话已满、启动失败。页面暂停自动重试，等待用户操作。 |
+| 服务端 → 页面 | `{"type":"exit"}` | shell 已退出，页面重新连接以启动新 shell。 |
+
+注销或撤权会关闭对应的 WebSocket。单用户实例保留已断开的 PTY，下一次登录可以接回。保留及回收规则见 [Web 终端](TERMINAL.md)。
 
 ---
 
@@ -692,10 +813,10 @@ WebKitGTK 的创建和更新请求支持 `web_config`。省略时保留，传 `n
 | `POST /remote/v1/apps/{id}/authenticate` | 请求体 `{"password"}`，换取仅绑定此应用和当前策略版本的短期会话令牌；按来源地址限流 |
 | `GET /remote/v1/apps/{id}/info` | 持 Bearer 令牌读取名称、状态、`ready`/`detail`（是否需重启应用）、节点身份、协议版本与 `preview_supported` |
 | `GET /remote/v1/apps/{id}/socket` | 持 Bearer 令牌建立中继信令 WebSocket |
-| `GET /remote/v1/apps/{id}/data/{path}` | 仅转发 UI 配置和渲染状态；不代理管理 API，也不提供文件下载 |
+| `GET /remote/v1/apps/{id}/data/{path}` | 仅允许 `ui-config`、`ws-config`、`api/render-status`、`api/downloads` 和 `api/downloads/file`。附件也支持 HEAD。仅可[下载共享应用的文件](#43-文件下载) |
 | `DELETE /remote/v1/apps/{id}/session` | 持 Bearer 令牌结束该会话令牌；A 的“测试连接”用完即调用，不占用每个应用的会话名额 |
 
-响应为 `{"protocol", "node_id", "app_id", "name", "token"}`。令牌只保存在 B 的内存中，空闲 12 小时后失效；每个应用的令牌数有上限，超出时只淘汰该应用最旧的令牌。B 关闭共享或修改密码时策略版本递增，已签发的令牌立即失效，使用它们的信令和媒体同时结束；A 收到 401 后用保存的密码重新认证。协议版本不一致时 A 显示 `incompatible`。
+响应为 `{"protocol", "node_id", "app_id", "name", "token"}`。令牌只保存在 B 的内存中，空闲 12 小时后失效；每个应用的令牌数有上限，超出时只淘汰该应用最旧的令牌。B 关闭共享或修改密码时策略版本递增，已签发的令牌立即失效，使用它们的信令、媒体和文件下载同时结束；A 收到 401 后用保存的密码重新认证。协议版本不一致时 A 显示 `incompatible`。
 
 以下旧接口已删除：`/api/desktop/services`、`DELETE /api/apps/{id}/sessions/{session}`、`DELETE /api/apps/{id}/grants/{grant}`、`DELETE /remote/v1/apps/{id}/credential`，以及运行环境的 `/app/files*`。
 
@@ -722,6 +843,7 @@ iframe → 父页面（每条消息另带 `view: <iframe 的 pathname>`，父页
 
 | 消息 | 说明 |
 | --- | --- |
+| `{type: "ivnc-download", data: {count, file}}` | 当前应用的文件已就绪，父页面按该应用的视图地址生成下载链接 |
 | `{type: "ivnc-view-ready"}` | iframe 已安装消息监听；父页面随即重发当前的 `ivnc-view-active`，用户已选中过该标签时再发 `ivnc-unmute`。iframe `load` 时发出的同类消息可能早于监听而丢失 |
 | `{type: "ivnc-view-state", state: "connecting" \| "connected" \| "ended", reason?: string}` | 连接状态；`ended` 的 `reason` 来自 `ivnc_revoked` |
 | `{type: "ivnc-ime-state", active: bool}` | 输入法模式变化 |

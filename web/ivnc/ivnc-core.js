@@ -102,7 +102,8 @@ function startBrowserStatusUpdates() {
 	window.setInterval(updateBrowserStatus, STATUS_UPDATE_INTERVAL_MS);
 }
 
-startBrowserStatusUpdates();
-
-const mode = webrtc();
-mode.initialize();
+export function startDesktop() {
+	startBrowserStatusUpdates();
+	const mode = webrtc();
+	mode.initialize();
+}

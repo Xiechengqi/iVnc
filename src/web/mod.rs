@@ -7,6 +7,7 @@ pub mod auth;
 pub mod shared;
 pub use shared::SharedState;
 
+pub(crate) mod downloads;
 pub mod embedded_assets;
 
 mod github_update;

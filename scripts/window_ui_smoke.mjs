@@ -67,6 +67,11 @@ const pinAppearance = () => evaluate(`(() => {
 const isTerminalOpen = () => evaluate(`!!document.querySelector('[data-terminal-background]:not(.minimized)')`);
 const consoleOpen = () => evaluate(`!![...document.querySelectorAll('.web-console-modal')].find(n=>n.querySelector('#web-console-minimize')&&!n.classList.contains('minimized'))`);
 const childOpen = () => con(`!!document.querySelector('.modal-bg.show')`);
+const toolbarPin = `[...document.querySelectorAll('.taskbar-pin')].find(n=>['pinTaskbar','unpinTaskbar'].includes(n._titleKey))`;
+async function clickToolbarPin() {
+    assert(await evaluate(`!!(${toolbarPin})`), 'toolbar pin control missing');
+    await evaluate(`(${toolbarPin}).click()`);
+}
 async function mouse(type, x, y) {
     if (type === 'mousePressed') mouseDown = true;
     if (type === 'mouseReleased') mouseDown = false;
@@ -167,7 +172,7 @@ try {
     await call('Emulation.setDeviceMetricsOverride',{width:1280,height:800,deviceScaleFactor:1,mobile:false});
     const capture=`(() => {
         if(window.__terminalSent)return;window.__terminalSent=[];window.__terminalSockets=[];
-        const Original=WebSocket;window.WebSocket=class extends Original{constructor(...args){super(...args);if(String(args[0]).endsWith('/terminal/ws')){window.__terminalSockets.push(this);const send=this.send.bind(this);this.send=d=>{window.__terminalSent.push(JSON.parse(d));return send(d)}}}};
+        const Original=WebSocket;window.WebSocket=class extends Original{constructor(...args){super(...args);if(String(args[0]).endsWith('/terminal/ws')){window.__terminalSockets.push(this);const send=this.send.bind(this);this.send=d=>{if(typeof d==="string"){const m=JSON.parse(d);if(m.type==="input"||m.type==="resize")window.__terminalSent.push(m)}return send(d)}}}};
     })()`;
     await call('Page.addScriptToEvaluateOnNewDocument',{source:capture});await evaluate(capture);
     await waitFor('desktop',()=>evaluate(`!!document.querySelector('#console-btn')&&window.__ivncWebRTC?._send_channel?.readyState==='open'`),60000);
@@ -306,6 +311,11 @@ try {
     await click('#remote-test',true);await waitFor('held probe',()=>con('__held.length===1'));await closeChild();await openAdd();
     await con(`document.querySelector('#f-name').value='New draft';__held.shift()();window.fetch=__realFetch`);await delay(150);
     assert.equal(await con(`document.querySelector('#f-name').value`),'New draft');await closeChild();
+    // A message such as "saved" lies over the buttons for a moment; clicks still reach them.
+    assert(await con(`(()=>{const n=document.querySelector('#toast'),old=n.className,b=document.querySelector('#lang-toggle').getBoundingClientRect();n.className='toast show toast-ok';n.textContent='A message that is wide enough to cover the buttons';
+        const hit=document.elementFromPoint(b.x+b.width/2,b.y+b.height/2);n.className=old;return hit?.id==='lang-toggle'})()`),'message covers the language button');
+    // The first language follows the browser, which may be either one.
+    if(await con(`document.querySelector('#lang-toggle').textContent!=='English'`)){await click('#lang-toggle',true);await waitFor('Chinese labels',()=>con(`document.querySelector('#nav-overview').textContent==='概览'`));}
     await click('#lang-toggle',true);await waitFor('English labels',()=>con(`document.querySelector('#nav-overview').textContent==='Overview'`));
     await openAdd();assert.equal(await con(`document.querySelector('#f-app-type + .console-select').textContent`),'Background App');await closeChild();
     pass('remote probes are scoped to their dialog; translated selectors retain their value and disabled state');
@@ -459,7 +469,7 @@ try {
 
     const toolbarPinned=await evaluate(`document.querySelector('.taskbar').classList.contains('pinned')`);
     for(const pinned of [!toolbarPinned,toolbarPinned]) {
-        await evaluate(`document.querySelector('.taskbar-pin').click()`);
+        await clickToolbarPin();
         await waitFor('toolbar pin change',()=>evaluate(`document.querySelector('.taskbar').classList.contains('pinned')===${pinned}`));
         await delay(250);await click('#web-terminal-restore');await assertDefaultGeometry();
     }

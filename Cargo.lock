@@ -1844,6 +1844,7 @@ dependencies = [
  "criterion",
  "dirs",
  "env_logger",
+ "flate2",
  "futures",
  "gstreamer",
  "gstreamer-app",

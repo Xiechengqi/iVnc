@@ -1181,6 +1181,7 @@ export class Input {
         this._EVENT_MARKER = '_GUAC_KEYBOARD_HANDLED_BY_' + this._guacKeyboardID;
 
         this._keyDownList = {}; // Maps event.code -> keysym
+        this.keyRepeat = false;
         this._altGrArmed = false;
         this._altGrTimeout = null;
         this._altGrCtrlTime = 0;
@@ -1552,6 +1553,8 @@ export class Input {
 
     resetKeyboard() {
         this.resetScroll();
+        clearTimeout(this._altGrTimeout);
+        this._altGrArmed = false;
         for (const code in this._keyDownList) {
             this._sendKeyEvent(this._keyDownList[code], code, false);
         }
@@ -1610,11 +1613,6 @@ export class Input {
 
         if (this.textInput.keydown(event)) return;
 
-        const keycode = KeyboardUtil.getKeyCode(event);
-        if (keycode in this._keyDownList) {
-            _stopEvent(event);
-            return;
-        }
         if (this.isComposing || event.isComposing) {
             _stopEvent(event);
             return;
@@ -1623,6 +1621,21 @@ export class Input {
         // Without this guard, system IMEs (e.g. Chinese/Japanese) report 229
         // for ALL keystrokes on contentEditable elements, breaking input.
         if (event.keyCode === 229 && this._imeModeActive) {
+            _stopEvent(event);
+            return;
+        }
+        const code = KeyboardUtil.getKeyCode(event);
+        const shortcut = pasteShortcut(event);
+        const isClipboardKey = (code === 'KeyC' || code === 'KeyX') &&
+            (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey;
+        // After blur or a view switch, a repeat must never start a new press.
+        if (event.repeat || code in this._keyDownList) {
+            const keysym = this._keyDownList[code];
+            if (event.repeat && this.keyRepeat && keysym != null && !document.hidden
+                && !/^(Shift|Control|Alt|Meta|CapsLock|NumLock|ScrollLock)/.test(code)
+                && !shortcut && !isClipboardKey) {
+                this.send(`krep,${keysym},${Math.floor(performance.now())}`);
+            }
             _stopEvent(event);
             return;
         }
@@ -1668,7 +1681,6 @@ export class Input {
             }
         }
 
-        const code = KeyboardUtil.getKeyCode(event);
         let keysym = KeyboardUtil.getKeysym(event);
 
         if (this._altGrArmed) {
@@ -1717,10 +1729,6 @@ export class Input {
             }
         }
 
-        if (code in this._keyDownList) { // Key already pressed
-            keysym = this._keyDownList[code];
-        }
-
         if ((browser.isMac() || browser.isIOS()) && (code === 'CapsLock')) {
             // macOS uses CapsLock for IME switching (pinyin/english).
             // getModifierState('CapsLock') returns true in pinyin mode,
@@ -1741,19 +1749,14 @@ export class Input {
             return;
         }
 
-        const shortcut = pasteShortcut(event);
         if (shortcut) {
             if (this.clipboard?.beginPaste(event, shortcut)) return;
             // Clipboard sync explicitly disabled: use the remote selection.
-            if (!event.repeat) {
-                this._sendKeyEvent(keysym, code, true);
-                this._sendKeyEvent(keysym, code, false);
-            }
+            this._sendKeyEvent(keysym, code, true);
+            this._sendKeyEvent(keysym, code, false);
             _stopEvent(event);
             return;
         }
-        const isClipboardKey = (code === 'KeyC' || code === 'KeyX') &&
-            (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey;
         if (isClipboardKey) {
             this.clipboard?.noteCopy();
             this._sendKeyEvent(keysym, code, true);
@@ -2627,7 +2630,10 @@ export class Input {
     }
 
     resetScroll() { ++this._scrollEpoch; this._stopTouchFling(); this.scrollInput?.reset(); this._gestureNav()?.cancelPending(window); }
-    setInputCapabilities(data) { this.scrollInput.setProtocol(data?.scroll_pixels); }
+    setInputCapabilities(data) {
+        this.scrollInput.setProtocol(data?.scroll_pixels);
+        this.keyRepeat = data?.key_repeat === 1;
+    }
 
     _contextMenu(event) {
         if (this.element.contains(event.target)) {
@@ -2874,11 +2880,11 @@ export class Input {
         this.restoreImeFocus();
     }
 
-    _resumeIme() { if (document.hidden) this.resetScroll(); else this.restoreImeFocus(); }
+    _resumeIme() { if (document.hidden) this.resetKeyboard(); else this.restoreImeFocus(); }
 
     detach() {
         this.resetScroll();
-        this.scrollInput.setProtocol(0);
+        this.setInputCapabilities(null);
         this._unsubscribeScrollSpeed?.(); this._unsubscribeScrollSpeed = null;
         removeListeners(this.listeners);
         this.listeners = [];

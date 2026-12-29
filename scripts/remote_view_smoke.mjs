@@ -189,6 +189,11 @@ try {
     const bytes1 = await videoBytes();
     assert(bytes1 > bytes0, `video bytes did not increase (${bytes0} -> ${bytes1})`);
     console.log(`PASS video-flowing bytes=${bytes1}`);
+    await waitFor('picture delivery through the relay', () => evaluate(`(() => {
+        const report = window.__ivncWebRTC.networkReport;
+        return report?.kbps > 0 && Number.isFinite(report.delay_ms);
+    })()`));
+    console.log('PASS picture-delivery-feedback');
     if (flags.includes('--audio')) {
         await waitFor('application audio', () => evaluate(`(async () => {
             return [...(await window.__ivncWebRTC.peerConnection.getStats()).values()]

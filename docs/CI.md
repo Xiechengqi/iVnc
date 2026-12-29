@@ -27,6 +27,7 @@ npm --prefix web/ivnc run test:viewport
 npm --prefix web/ivnc run test:mobile-input
 npm --prefix web/ivnc run test:ime
 npm --prefix web/ivnc run test:settings
+npm --prefix web/ivnc run test:file-download
 npm --prefix web/ivnc run test:overlay-layout
 npm --prefix web/ivnc run test:scroll
 npm --prefix web/ivnc run test:app-sharing
@@ -62,6 +63,9 @@ python3 scripts/app_session_smoke.py
 CHROME_BIN=/usr/bin/google-chrome node scripts/scroll_input_smoke.mjs
 # 2–4 个真实 Chrome 视图、输入隔离、连接回收和远程撤权
 IVNC_BIN=target/debug/ivnc node scripts/multi_app_view_smoke.mjs
+# 文件下载、续传、隔离及撤权。HTTPS 另需 openssl 和带 tls 的构建
+IVNC_BIN=target/debug/ivnc node scripts/file_download_smoke.mjs
+REMOTE_SMOKE_TLS=1 IVNC_BIN=target/debug/ivnc node scripts/file_download_smoke.mjs
 # 可设置 LEGACY_IVNC_BIN 验证旧来源的单窗口回退；旧二进制需支持应用共享
 IVNC_BIN=target/debug/ivnc LEGACY_IVNC_BIN=/path/to/old/ivnc node scripts/multi_app_view_smoke.mjs
 # 同样可验证向旧来源下发滚轮事件

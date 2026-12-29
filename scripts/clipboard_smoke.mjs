@@ -71,6 +71,7 @@ try {
     launch(binary, ['--http-port',String(port),'--basic-auth-enabled','false','--proxy-enabled','false','--proxy-autostart','false','--width','800','--height','600'], 'server', {env,cwd:root});
     await waitFor('server', () => api('/api/apps'));
     await api('/api/apps/builtin-chrome/start', 'POST');
+    const workerView = async origin => origin + (await api('/api/apps/builtin-chrome/view', 'POST')).url;
     remote = await cdp(remotePort);
     const html = '<html><body style="margin:0"><textarea id="text" style="width:98vw;height:85vh;font-size:24px"></textarea></body></html>';
     await remote.call('Page.navigate', {url:'data:text/html,' + encodeURIComponent(html)});
@@ -78,20 +79,21 @@ try {
     launch(process.env.CHROME_BIN || 'google-chrome', ['--headless=new','--no-sandbox','--disable-gpu','--disable-dev-shm-usage',
         '--no-first-run','--no-default-browser-check','--disable-background-networking','--password-store=basic','--autoplay-policy=no-user-gesture-required',
         '--no-proxy-server',
-        `--user-data-dir=${path.join(work,'viewer')}`,`--remote-debugging-port=${browserPort}`,'--window-size=1280,800',base], 'viewer');
+        `--user-data-dir=${path.join(work,'viewer')}`,`--remote-debugging-port=${browserPort}`,'--window-size=1280,800',await workerView(base)], 'viewer');
     local = await cdp(browserPort);
     // Transport cases inspect the OS clipboard directly. Default/denied write
     // permissions are exercised separately below and in clipboard_ui_smoke.mjs.
     await local.call('Browser.grantPermissions', {origin:base,permissions:['clipboardReadWrite','clipboardSanitizedWrite']});
     await waitFor('WebRTC', () => local.evaluate('window.__ivncWebRTC?._send_channel?.readyState === "open"'),60000);
     await waitFor('decoded video', () => local.evaluate('document.querySelector("video")?.videoWidth > 0'),60000);
-    await local.evaluate(`(() => { window.__clipSent=[]; window.__clipReplies=[]; window.__clipUpdates=[];
+    const observeClipboard = () => local.evaluate(`(() => { window.__clipSent=[]; window.__clipReplies=[]; window.__clipUpdates=[];
         const rtc=window.__ivncWebRTC,send=rtc.sendDataChannelMessage.bind(rtc),reply=rtc.onclipboardmessage;
         const content=rtc.onclipboardcontent;rtc.onclipboardcontent=(text,meta)=>{window.__clipUpdates.push(meta);content(text,meta)};
         rtc.sendDataChannelMessage=m=>{if(m.startsWith('paste,'))window.__clipSent.push(m);return send(m)};
         rtc.onclipboardmessage=(type,data)=>{window.__clipReplies.push({type,data});reply(type,data)};
         rtc.sendDataChannelMessage('paste,{"type":"hello"}');
     })()`);
+    await observeClipboard();
     await waitFor('paste capability', () => local.evaluate('window.__clipReplies.some(m=>m.type==="clipboard_caps")'));
     const point = await local.evaluate(`(() => {const r=document.getElementById('overlayInput').getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2}})()`);
     for (const type of ['mouseMoved','mousePressed','mouseReleased']) await local.call('Input.dispatchMouseEvent',{type,...point,button:type==='mouseMoved'?'none':'left',buttons:type==='mousePressed'?1:0,clickCount:1});
@@ -195,14 +197,6 @@ try {
     await waitFor('duplicate rejection', () => local.evaluate(`window.__clipReplies.some(m=>m.data?.status==='duplicate')`));
     assert.equal(await value(),'once');
     pass('replayed transaction cannot paste twice');
-    await local.evaluate(`(() => {const n=document.querySelector('.toolbar-list [data-app-id="builtin-chrome"]');n.dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true}));document.querySelector('.toolbar-app-menu [data-action="rename"]').click();})()`);
-    await waitFor('rename input', () => local.evaluate(`document.activeElement?.classList.contains('toolbar-rename-input')`));
-    const before = await local.evaluate('window.__clipSent.length');
-    await writeLocal('local rename text'); await paste();
-    assert.equal(await local.evaluate(`document.querySelector('.toolbar-rename-input').value`), 'local rename text');
-    assert.equal(await local.evaluate('window.__clipSent.length'),before);
-    assert.equal(await value(),'once');
-    pass('native paste into toolbar rename stays local');
     // Reserve the old surface, then open another real Wayland window before commit.
     const interrupted = await local.evaluate(`(() => {const id=Math.max(...window.__clipSent.map(m=>JSON.parse(m.slice(6)).id||0))+1;
         window.__ivncWebRTC.sendDataChannelMessage('paste,'+JSON.stringify({type:'start',id,size:4,shortcut:'ctrl-v',target:0}));return id;})()`);
@@ -213,13 +207,28 @@ try {
     assert.equal(await value(),'once');
     pass('focus change during transfer rejects paste instead of targeting another window');
 
-    // A non-loopback origin has no modern clipboard API. Exercise the actual
-    // production input path and Wayland selection without granting permissions.
     await remote.call('Target.closeTarget',{targetId:otherWindow.targetId});
     await remote.call('Page.bringToFront');
     await waitFor('original remote window focused',()=>remote.evaluate('document.hasFocus()'));
+
+    // The main desktop owns the rename menu. Chrome's clipboard lives in its worker.
+    await local.call('Page.navigate',{url:base});
+    await waitFor('desktop toolbar', () => local.evaluate(`window.__ivncWebRTC?._send_channel?.readyState === 'open' &&
+        !!document.querySelector('.toolbar-list [data-app-id="builtin-chrome"]')`));
+    await observeClipboard();
+    await local.evaluate(`(() => {const n=document.querySelector('.toolbar-list [data-app-id="builtin-chrome"]');n.dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true}));document.querySelector('.toolbar-app-menu [data-action="rename"]').click();})()`);
+    await waitFor('rename input', () => local.evaluate(`document.activeElement?.classList.contains('toolbar-rename-input')`));
+    const before = await local.evaluate('window.__clipSent.length');
+    await writeLocal('local rename text'); await paste();
+    assert.equal(await local.evaluate(`document.querySelector('.toolbar-rename-input').value`), 'local rename text');
+    assert.equal(await local.evaluate('window.__clipSent.length'),before);
+    assert.equal(await value(),'once');
+    pass('native paste into toolbar rename stays local');
+
+    // A non-loopback origin has no modern clipboard API. Exercise the actual
+    // production input path and Wayland selection without granting permissions.
     await local.call('Browser.resetPermissions');
-    await local.call('Page.navigate',{url:httpBase});
+    await local.call('Page.navigate',{url:await workerView(httpBase)});
     await waitFor('HTTP WebRTC',()=>local.evaluate('window.__ivncWebRTC?._send_channel?.readyState === "open"'),60000);
     await waitFor('HTTP decoded video',()=>local.evaluate('document.querySelector("video")?.videoWidth > 0'),60000);
     assert.equal(await local.evaluate('isSecureContext'),false);

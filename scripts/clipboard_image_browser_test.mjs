@@ -113,6 +113,39 @@ await test('image clipboard browser compatibility', async t => {
                         } finally { await context.close(); }
                     });
 
+                    await t.test('image delivered while hidden appears when focus returns', async () => {
+                        const context = await browser.newContext();
+                        try {
+                            const page = await visit(context, `http://127.0.0.1:${port}/`);
+                            await page.evaluate(() => {
+                                window.imageWrites = 0;
+                                const write = navigator.clipboard.write?.bind(navigator.clipboard);
+                                if (write) navigator.clipboard.write = (...args) => { ++imageWrites; return write(...args); };
+                                controller.noteCopy();
+                                Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+                                Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+                                document.hasFocus = () => false;
+                                document.dispatchEvent(new Event('visibilitychange'));
+                                window.dispatchEvent(new Event('blur'));
+                            });
+                            await page.evaluate(() => receiveImage());
+                            assert.equal(await page.evaluate(() => document.querySelector('.clipboard-image').src), '');
+                            await page.evaluate(() => {
+                                Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+                                Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+                                document.dispatchEvent(new Event('visibilitychange'));
+                            });
+                            assert.equal(await page.evaluate(() => document.querySelector('.clipboard-image').src), '');
+                            await page.evaluate(() => {
+                                document.hasFocus = () => true;
+                                window.dispatchEvent(new Event('focus'));
+                            });
+                            await page.waitForFunction(() => document.querySelector('.clipboard-image')?.naturalWidth === 3);
+                            assert.equal(await page.locator('.clipboard-download').isVisible(), true);
+                            assert.equal(await page.evaluate(() => imageWrites), 0);
+                        } finally { await context.close(); }
+                    });
+
                     await t.test('typed failures and disabled sync do not expose invalid actions', async () => {
                         const context = await browser.newContext();
                         try {
