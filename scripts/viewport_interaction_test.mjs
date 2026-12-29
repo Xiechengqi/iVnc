@@ -51,6 +51,30 @@ const shownToolbar = page => page.waitForFunction(()=>new DOMMatrixReadOnly(getC
 const sameRect = (actual, expected) => {
     for (const key of Object.keys(expected)) assert(Math.abs(actual[key]-expected[key])<0.1, `${key}: ${actual[key]} vs ${expected[key]}`);
 };
+
+// Exercise the wire decoder too, including the optional bitmap density.
+async function cursorFixture(page) {
+    await page.evaluate(async () => {
+        const { WebRTCDemo } = await import('/lib/webrtc.js');
+        const { input, overlay } = fixture;
+        const rtc = Object.create(WebRTCDemo.prototype);
+        let painted;
+        rtc.oncursorchange = data => { painted = input.updateServerCursor(data); };
+        rtc.ondisplaystate = data => input.setDisplayState(data);
+        const receive = (type, data) => rtc._onPeerDataChannelMessage({data:type + ',' + JSON.stringify(data)});
+        fixture.scale = scale => receive('display', {...input.displayState, scale, revision:input.displayState.revision + 1});
+        fixture.bitmap = (width, height, hotx, hoty, scale) => {
+            const png = document.createElement('canvas');
+            png.width = width; png.height = height;
+            png.getContext('2d').fillRect(0, 0, width, height);
+            fixture.url = png.toDataURL();
+            receive('cursor', {handle:1, curdata:fixture.url.split(',')[1], hotx, hoty, scale});
+            return painted;
+        };
+        fixture.cursor = () => getComputedStyle(overlay).cursor.replace(fixture.url, 'PNG');
+    });
+}
+
 const cases = [
     ['proportional fit, measured toolbar and portrait reflow', async page => {
         let b=await bounds(page); assert.equal(b.area.height,764); assert.equal(b.video.width,1280); assert.equal(b.video.height,720); assert.equal(b.video.top,22); assert.deepEqual(b.video,b.input);
@@ -233,6 +257,91 @@ const cases = [
         const press=(await pointer(page)).find(m=>m.endsWith(',1,0')).split(',').map(Number);assert(Math.abs(press[3]-800)<=1 && Math.abs(press[4]-500)<=1, JSON.stringify(press));
         await page.evaluate(()=>{fixture.input.setDisplayState({protocol:1,revision:3,desktop:{width:1920,height:1080},encoded:{width:1920,height:1080}});fixture.input.setDisplayState(null);fixture.clear()});
         await page.mouse.click(640,382);assert((await pointer(page)).some(m=>m.startsWith('m,')));
+    }],
+    ['scale-only changes wait for a picture even at the same encoded size and keep physical coordinates', async page => {
+        await page.evaluate(() => {
+            fixture.input.setDisplayState({protocol:1,revision:2,scale:2.75,desktop:{width:1920,height:1080},encoded:{width:1280,height:720}});
+            fixture.clear();
+        });
+        await page.mouse.click(640,382);
+        assert.deepEqual(await pointer(page),[]);
+        await page.evaluate(()=>fixture.frame(1280,720));
+        await page.mouse.click(640,382);
+        assert((await pointer(page)).includes('i,2,m,960,540,1,0'));
+        await page.touchscreen.tap(640,382);
+        assert((await pointer(page)).filter(m => m === 'i,2,m,960,540,1,0').length >= 2);
+    }],
+    ['bitmap cursor keeps the 1x spelling and repaints at the desktop or capped PNG density', async page => {
+        await cursorFixture(page);
+        const cursors = await page.evaluate(async () => {
+            fixture.scale(1);
+            await fixture.bitmap(48, 36, 18, 12);
+            const original = fixture.cursor();
+            fixture.scale(2);
+            const doubled = fixture.cursor();
+            fixture.scale(2.75);
+            await fixture.bitmap(128, 64, 24, 16, 128 / 48);
+            const capped = fixture.cursor();
+            await fixture.bitmap(66, 66, 19, 11);
+            const fractional = fixture.cursor();
+            fixture.scale(1);
+            return {original, doubled, capped, fractional, restored:fixture.cursor()};
+        });
+        assert.equal(cursors.original, 'url("PNG") 18 12, default');
+        assert.match(cursors.doubled, /^(?:-webkit-)?image-set\(url\("PNG"\) 2(?:dppx|x)\) 9 6, default$/);
+        assert.match(cursors.capped, / 2\.6666\d*(?:dppx|x)\) 9 6, default$/);
+        assert.match(cursors.fractional, / 2\.75(?:dppx|x)\) 7 4, default$/);
+        assert.equal(cursors.restored, 'url("PNG") 19 11, default');
+    }],
+    ['bitmap cursor tries prefixed image-set and falls back to a logical PNG without stale paints', async page => {
+        await cursorFixture(page);
+        const result = await page.evaluate(async () => {
+            const supports = CSS.supports.bind(CSS);
+            CSS.supports = (property, value) => value.startsWith('-webkit-image-set') && supports(property, value);
+            fixture.scale(2);
+            await fixture.bitmap(48, 36, 18, 12);
+            const prefixed = fixture.cursor();
+            CSS.supports = () => false;
+            await fixture.bitmap(48, 36, 18, 12);
+            const fallback = fixture.cursor();
+            const image = new Image();
+            image.src = fallback.split('"')[1];
+            await image.decode();
+            const pending = fixture.bitmap(64, 48, 6, 8);
+            await fixture.input.updateServerCursor({override:'text'});
+            await pending;
+            return {prefixed, fallback, size:[image.naturalWidth, image.naturalHeight], current:fixture.cursor()};
+        });
+        assert.match(result.prefixed, /image-set\(url\("PNG"\) 2(?:dppx|x)\) 9 6, default$/);
+        assert.match(result.fallback, /^url\("data:image\/png;base64,.*"\) 9 6, default$/);
+        assert.deepEqual(result.size, [24, 18]);
+        assert.equal(result.current, 'text');
+    }],
+    ['drawn cursor uses bitmap density on scaled desktops and retains 1x preferences', async page => {
+        await cursorFixture(page);
+        const sizes = await page.evaluate(async () => {
+            const {input} = fixture;
+            await input.setUseBrowserCursors(false);
+            const read = () => [input.cursorDiv.style.width, input.cursorDiv.style.height,
+                input.cursorHotspot.x, input.cursorHotspot.y];
+            await fixture.bitmap(48, 36, 18, 12);
+            const legacy = read(); // DPR 2, CSS scaling off
+            fixture.scale(3);
+            const scaled = read();
+            input.updateCssScaling(true);
+            const css = read();
+            fixture.scale(2);
+            const matching = read();
+            await fixture.bitmap(128, 64, 24, 16, 128 / 48);
+            const capped = read();
+            fixture.scale(1);
+            await fixture.bitmap(48, 36, 18, 12);
+            return [legacy, scaled, css, matching, capped, read()];
+        });
+        assert.deepEqual(sizes, [
+            ['24px','18px',9,6], ['16px','12px',6,4], ['16px','12px',6,4],
+            ['24px','18px',9,6], ['48px','24px',9,6], ['48px','36px',18,12],
+        ]);
     }],
     ['old servers use encoded coordinates and relative motion retains fractions', async page => {
         await page.evaluate(()=>{fixture.input.setDisplayState(null);fixture.clear()});

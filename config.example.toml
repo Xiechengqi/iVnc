@@ -11,13 +11,16 @@ foreground = false
 # pidfile = "/root/.ivnc/ivnc.pid"
 
 [display]
-# Browser sizes are local; true locks the shared desktop to these dimensions.
-# Otherwise the console's last saved desktop size takes precedence on startup.
+# Lock the physical size and interface scale for all connections.
+# Otherwise each desktop uses its own last saved selection on startup.
 locked = false
 # Display width in pixels
 width = 1920
 # Display height in pixels
 height = 1080
+# Physical pixels per Wayland logical pixel, 1.0 to 3.0 in units of 1/120.
+# Width and height divided by scale must be at least 320 and 200.
+scale = 1.0
 # Display refresh rate in Hz
 refresh_rate = 60
 

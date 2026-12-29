@@ -43,21 +43,26 @@ impl XdgShellHandler for Compositor {
         let is_dialog = surface.parent().is_some();
         let window = Window::new_wayland_window(surface.clone());
         self.space.map_element(window, (0, 0), false);
+        if let Some(geometry) = self
+            .space
+            .outputs()
+            .next()
+            .and_then(|o| self.space.output_geometry(o))
+        {
+            surface.with_pending_state(|state| {
+                if self.output_scale() != 1.0 {
+                    state.bounds = Some(geometry.size);
+                }
+                if !is_dialog {
+                    // Fill the desktop without telling Electron it entered fullscreen.
+                    state.states.set(xdg_toplevel::State::Maximized);
+                    state.size = Some(geometry.size);
+                }
+            });
+        }
         if is_dialog {
             self.dialog_surfaces.insert(surface.wl_surface().id());
         } else {
-            // Fill the desktop without telling Electron it entered fullscreen.
-            if let Some(geometry) = self
-                .space
-                .outputs()
-                .next()
-                .and_then(|o| self.space.output_geometry(o))
-            {
-                surface.with_pending_state(|state| {
-                    state.states.set(xdg_toplevel::State::Maximized);
-                    state.size = Some(geometry.size);
-                });
-            }
             self.window_registry.push(surface.wl_surface().clone());
         }
         // Initial configure is sent on the first commit, after set_parent,
@@ -449,7 +454,7 @@ pub fn handle_commit(
 }
 
 impl Compositor {
-    fn unconstrain_popup(&self, popup: &PopupSurface) {
+    pub(crate) fn unconstrain_popup(&self, popup: &PopupSurface) {
         let Ok(root) = find_popup_root_surface(&PopupKind::Xdg(popup.clone())) else {
             return;
         };

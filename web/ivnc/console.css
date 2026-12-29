@@ -1276,6 +1276,21 @@ body.app-dialog-only > .console-shell { display: none; }
   margin-right: auto;
 }
 
+#section-settings .display-fields { grid-template-columns: minmax(0, 2fr) repeat(3, minmax(0, 1fr)); }
+.display-fields .console-select, #display-scope-listbox { overflow-wrap: anywhere; }
+.display-actions { flex-wrap: wrap; gap: 8px; }
+.display-actions [hidden] { display: none; }
+.display-actions .btn { min-height: 36px; }
+@media (max-width: 760px) {
+  #section-settings .info-label { position: relative; }
+  #section-settings .info-tip { position: static; }
+  #section-settings .default-text { left: 0; right: auto; max-width: 100%; }
+  #section-settings .display-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .display-fields .form-line:first-child, .display-fields .form-line:last-child { grid-column: 1 / -1; }
+  .display-actions .muted-hint { flex-basis: 100%; }
+  .display-actions .btn { flex: 1 1 auto; }
+}
+
 /* Inputs with unit suffix */
 .input-suffix {
   position: relative;

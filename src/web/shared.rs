@@ -275,7 +275,7 @@ impl SharedState {
         proxy_ip: Option<std::net::IpAddr>,
         proxy_autostart: Option<bool>,
     ) -> Self {
-        let (initial_size, locked) = crate::display::initial_size(&config, &ui_config)
+        let (initial_desktop, locked) = crate::display::initial_desktop(&config, &ui_config)
             .expect("validated desktop dimensions");
         let proxy_panel = Arc::new(ProxyPanelManager::new(
             config.ui_features.proxy_enabled,
@@ -299,7 +299,10 @@ impl SharedState {
             agent_sender,
             agent_receiver: Arc::new(Mutex::new(Some(agent_receiver))),
             human_input: Arc::new(HumanInput::new(std::time::Instant::now())),
-            display: Arc::new(crate::display::DisplayController::new(initial_size, locked)),
+            display: Arc::new(crate::display::DisplayController::new(
+                initial_desktop,
+                locked,
+            )),
             video_receive_levels: Arc::new(Mutex::new(BTreeMap::new())),
             clipboard: Arc::new(Mutex::new(None)),
             force_keyframe: Arc::new(AtomicBool::new(false)),

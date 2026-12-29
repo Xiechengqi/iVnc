@@ -36,7 +36,7 @@ pub struct PreparedResize {
 
 impl HeadlessBackend {
     /// Create a new headless backend with the given dimensions
-    pub fn new(width: u32, height: u32) -> Result<Self, Box<dyn std::error::Error>> {
+    pub fn new(width: u32, height: u32, scale: f64) -> Result<Self, Box<dyn std::error::Error>> {
         let mut renderer = PixmanRenderer::new()
             .map_err(|e| format!("Failed to create Pixman renderer: {:?}", e))?;
 
@@ -60,13 +60,18 @@ impl HeadlessBackend {
             size: (width as i32, height as i32).into(),
             refresh: 60_000,
         };
-        output.change_current_state(Some(mode), None, None, Some((0, 0).into()));
+        output.change_current_state(
+            Some(mode),
+            None,
+            Some(smithay::output::Scale::Fractional(scale)),
+            Some((0, 0).into()),
+        );
         output.set_preferred(mode);
 
         let damage_tracker = OutputDamageTracker::from_output(&output);
 
         info!(
-            "Headless backend created: {}x{} @ 60Hz (Pixman)",
+            "Headless backend created: {}x{} @ 60Hz, scale {scale} (Pixman)",
             width, height
         );
 
@@ -117,10 +122,12 @@ impl HeadlessBackend {
         max_h: u32,
     ) -> Option<(u32, u32, Vec<u8>)> {
         let geometry = window.geometry();
-        let (width, height, scale) =
-            crate::web::window_preview::fit(geometry.size.w, geometry.size.h, max_w, max_h)?;
+        let output_scale = self.output.current_scale().fractional_scale();
+        let pixels = geometry.size.to_physical_precise_round(output_scale);
+        let (width, height, reduction) =
+            crate::web::window_preview::fit(pixels.w, pixels.h, max_w, max_h)?;
         let size: Size<i32, Physical> = (width as i32, height as i32).into();
-        let scale = Scale::from(scale);
+        let scale = Scale::from(output_scale * reduction);
         let offset = geometry.loc.to_f64().to_physical(scale);
         let location: Point<i32, Physical> =
             Point::<f64, Physical>::from((-offset.x, -offset.y)).to_i32_round();
@@ -218,7 +225,7 @@ impl HeadlessBackend {
         }
     }
 
-    /// Allocate before changing the output. Applying/rolling back never allocates.
+    /// Allocate before committing any output or persistent state.
     pub fn prepare_resize(&mut self, width: u32, height: u32) -> Result<PreparedResize, String> {
         let buffer = self
             .renderer
@@ -231,27 +238,69 @@ impl HeadlessBackend {
         })
     }
 
-    pub fn apply_resize(&mut self, prepared: PreparedResize) -> PreparedResize {
-        let previous = PreparedResize {
-            buffer: std::mem::replace(&mut self.buffer, prepared.buffer),
-            width: self.width,
-            height: self.height,
-        };
-        self.width = prepared.width;
-        self.height = prepared.height;
-        let mode = Mode {
-            size: (self.width as i32, self.height as i32).into(),
-            refresh: 60_000,
-        };
-        self.output
-            .change_current_state(Some(mode), None, None, None);
-        self.output.set_preferred(mode);
-        self.damage_tracker = OutputDamageTracker::from_output(&self.output);
-        info!("Headless backend resized to {}x{}", self.width, self.height);
-        previous
+    /// All fallible work (including persistence) is complete before announcing
+    /// a mode or scale to clients. A scale-only change reuses the framebuffer.
+    pub fn apply_resize(&mut self, prepared: Option<PreparedResize>, scale: f64) {
+        let mode = prepared.map(|prepared| {
+            self.buffer = prepared.buffer;
+            self.width = prepared.width;
+            self.height = prepared.height;
+            Mode {
+                size: (self.width as i32, self.height as i32).into(),
+                refresh: 60_000,
+            }
+        });
+        self.output.change_current_state(
+            mode,
+            None,
+            Some(smithay::output::Scale::Fractional(scale)),
+            None,
+        );
+        if let Some(mode) = mode {
+            self.output.set_preferred(mode);
+        }
+        self.reset_damage();
+        info!(
+            "Headless backend resized to {}x{}, scale {scale}",
+            self.width, self.height
+        );
     }
 
     pub fn reset_damage(&mut self) {
         self.damage_tracker = OutputDamageTracker::from_output(&self.output);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scale_only_keeps_the_physical_mode_and_framebuffer() {
+        let mut backend = HeadlessBackend::new(1080, 2000, 1.0).unwrap();
+        let buffer = backend.buffer.as_ptr();
+        let mut space = smithay::desktop::Space::<Window>::default();
+        space.map_output(backend.output(), (0, 0));
+        backend.apply_resize(None, 2.75);
+        assert_eq!(backend.buffer.as_ptr(), buffer);
+        let output = backend.output();
+        assert_eq!(output.current_mode().unwrap().size, (1080, 2000).into());
+        assert_eq!(output.current_scale().fractional_scale(), 2.75);
+        assert_eq!(output.current_scale().integer_scale(), 3);
+        assert_eq!(
+            space.output_geometry(output).unwrap().size,
+            (393, 728).into()
+        );
+
+        // Dropping a prepared change (e.g. on save failure) is a rollback.
+        drop(backend.prepare_resize(800, 600).unwrap());
+        assert_eq!(backend.output().current_scale().fractional_scale(), 2.75);
+        assert_eq!(backend.buffer.as_ptr(), buffer);
+        let prepared = backend.prepare_resize(1280, 720).unwrap();
+        backend.apply_resize(Some(prepared), 2.0);
+        assert_eq!(
+            space.output_geometry(backend.output()).unwrap().size,
+            (640, 360).into()
+        );
     }
 }

@@ -935,3 +935,173 @@ test('only a confirmed authentication failure navigates to login', async t => {
     await restoreLink(page);
     await page.waitForURL(/\/auth\/login/, { timeout: 5000 });
 });
+
+// Feed the production player a decoded size and the same display message a
+// second viewer receives. This fixture has no media server or management API.
+async function showDesktop(frame, overrides = {}) {
+    await frame.evaluate(overrides => {
+        const video = document.getElementById('stream');
+        const state = { protocol: 1, revision: 4, scale: 1.5, locked: false,
+            desktop: { width: 1920, height: 1080 }, encoded: { width: 1280, height: 720 }, ...overrides };
+        Object.defineProperties(video, {
+            videoWidth: { configurable: true, value: state.encoded.width },
+            videoHeight: { configurable: true, value: state.encoded.height },
+        });
+        receive('display,' + JSON.stringify(state));
+        video.dispatchEvent(new Event('resize'));
+    }, overrides);
+}
+
+async function mainWindows(page, visible = true) {
+    await page.evaluate(visible => __ivncWebRTC.ontaskbarupdate({
+        windows: visible ? [{id:0, title:'Editor', focused:true}] : [], apps:[],
+    }), visible);
+}
+
+test('desktop fit notice respects logical size and lock, applies only on click, undoes once and stays dismissed', async t => {
+    const { page, origin } = await fixture(t);
+    page.setDefaultTimeout(6000);
+    await page.route('**/auth/session', route => route.fulfill({json:{
+        enabled:true, authenticated:true, kind:'session', csrf:'fit-csrf'
+    }}));
+    await page.route('**/ui-config', route => route.fulfill({json:{features:{console:true}}}));
+    const writes = [];
+    await page.route('**/api/console/display', route => {
+        assert.equal(route.request().method(), 'PUT');
+        assert.equal(route.request().headers()['x-ivnc-csrf'], 'fit-csrf');
+        const { width, height, scale, revision } = route.request().postDataJSON();
+        writes.push({ width, height, scale, revision });
+        return route.fulfill({json:{desktop:{width,height},scale,revision:revision+1}});
+    });
+    await page.setViewportSize({width:640,height:740});
+    await page.goto(origin);
+    await openChannel(page);
+    await mainWindows(page);
+    const box = page.locator('.display-notice');
+    await showDesktop(page);
+    assert.equal(await box.count(), 0, 'exactly half size');
+    await showDesktop(page, {locked:true});
+    await page.setViewportSize({width:320,height:740});
+    await showDesktop(page, {locked:true});
+    assert.equal(await box.count(), 0);
+    await showDesktop(page);
+    await box.waitFor();
+    assert.match(await box.innerText(), /The picture is small on this screen/);
+    const bounds = await box.boundingBox();
+    assert(bounds.x >= 0 && bounds.x + bounds.width <= 320);
+    const toolbar = await page.evaluate(() => parseFloat(getComputedStyle(document.getElementById('app')).getPropertyValue('--ivnc-toolbar-height')));
+    assert.deepEqual(writes, []);
+    await box.getByRole('button', {name:'Fit to this screen'}).press('Enter');
+    await box.getByRole('button', {name:'Undo'}).waitFor();
+    assert.equal(await page.evaluate(() => document.activeElement.textContent), 'Undo');
+    assert.deepEqual(writes, [{width:320,height:740-toolbar,scale:1,revision:4}]);
+    await showDesktop(page, {desktop:{width:320,height:740-toolbar}, scale:1, revision:5});
+    await page.keyboard.press('Enter');
+    await box.waitFor({state:'detached'});
+    assert.deepEqual(writes[1], {width:1920,height:1080,scale:1.5,revision:5});
+    await page.reload();
+    await openChannel(page);
+    await mainWindows(page);
+    await showDesktop(page);
+    assert.equal(await box.count(), 0);
+    assert.equal(writes.length, 2);
+});
+
+test('desktop fit notice waits for a window and only times out Undo while idle', async t => {
+    const { page, origin } = await fixture(t);
+    page.setDefaultTimeout(6000);
+    await page.route('**/ui-config', route => route.fulfill({json:{features:{console:true}}}));
+    await page.route('**/api/console/display', route => route.fulfill({json:{revision:5}}));
+    await page.setViewportSize({width:390,height:760});
+    await page.goto(origin);
+    await openChannel(page);
+    await mainWindows(page, false);
+    await showDesktop(page);
+    const box = page.locator('.display-notice');
+    assert.equal(await box.count(), 0);
+    assert.equal(await page.evaluate(() => localStorage.getItem('ivnc.display-fit.v1:main')), null);
+    await mainWindows(page);
+    await box.waitFor();
+    await page.clock.install();
+    await page.clock.fastForward(16_000);
+    await box.getByRole('button', {name:'Fit to this screen'}).click();
+    const undo = box.getByRole('button', {name:'Undo'});
+    await undo.waitFor();
+    await undo.hover();
+    await page.clock.fastForward(16_000);
+    assert(await undo.isVisible(), 'pointer over the notice keeps Undo available');
+    await page.mouse.move(1, 500);
+    assert(await undo.evaluate(el => el !== document.activeElement), 'a mouse click does not pin Undo');
+    await undo.focus();
+    await page.clock.fastForward(16_000);
+    assert(await undo.isVisible(), 'keyboard focus keeps Undo available');
+    await undo.blur();
+    await page.clock.fastForward(14_000);
+    assert(await undo.isVisible());
+    await page.clock.fastForward(1_000);
+    assert.equal(await box.count(), 0);
+});
+
+test('desktop fit notice targets only an active local worker, reports conflicts and never manages app views', async t => {
+    const { page, origin } = await fixture(t);
+    page.setDefaultTimeout(6000);
+    await page.addInitScript(() => localStorage.setItem('ivnc.lang', 'zh'));
+    await page.route('**/ui-config', route => route.fulfill({json:{features:{console:true}}}));
+    await page.route('**/api/apps/*/view', route => route.fulfill({json:{url:'/app-view/token/'}}));
+    const writes = [];
+    await page.route('**/api/console/display**', route => {
+        writes.push(new URL(route.request().url()).search);
+        return route.fulfill({status:409,json:{error:'stale'}});
+    });
+    await page.setViewportSize({width:390,height:760});
+    const box = page.locator('.display-notice');
+    for (const kind of ['remote', 'shared']) {
+        await page.goto(origin + '/?app=' + kind);
+        await openChannel(page);
+        await page.evaluate(kind => __ivncWebRTC.ontaskbarupdate({ windows: [], apps: [
+            { id:kind, name:kind, kind, status:kind==='shared'?'running':'connected' }
+        ] }), kind);
+        const frame = await (await page.locator('.app-stream.active iframe').elementHandle()).contentFrame();
+        await openChannel(frame);
+        await showDesktop(frame);
+        await frame.evaluate(() => parent.postMessage({type:'ivnc-view-state',view:location.pathname,state:'connected'},location.origin));
+        await page.locator('.taskbar-app-dot.connected').waitFor({state:'attached'});
+        assert.equal(await page.evaluate(() => window.__ivncLocalDisplayId()), kind === 'shared' ? kind : '');
+        assert.equal(await frame.locator('.display-notice').count(), 0);
+        if (kind === 'remote') {
+            assert.equal(await box.count(), 0);
+        } else {
+            await box.getByRole('button', {name:'适配此屏幕'}).click();
+            await box.getByText(/桌面已变更/).waitFor();
+            assert.deepEqual(writes, ['?app_id=shared']);
+            await box.getByRole('button', {name:'关闭'}).click();
+        }
+    }
+    await page.goto(origin + '/app-view/token/');
+    await openChannel(page);
+    await mainWindows(page);
+    await showDesktop(page);
+    assert.equal(await box.count(), 0);
+    assert.equal(writes.length, 1);
+});
+
+test('desktop fit notice tolerates blocked storage and disabled management', async t => {
+    const { page, origin } = await fixture(t);
+    page.setDefaultTimeout(6000);
+    let enabled = false;
+    await page.route('**/ui-config', route => route.fulfill({json:{features:{console:enabled}}}));
+    for (enabled of [false, true]) {
+        await page.goto(origin);
+        await openChannel(page);
+        await page.setViewportSize({width:390,height:760});
+        await page.evaluate(() => Object.defineProperty(window,'localStorage',{get(){throw new Error('denied')}}));
+        await mainWindows(page);
+        await showDesktop(page);
+        const box = page.locator('.display-notice');
+        if (enabled) {
+            await box.getByRole('button', {name:'Close'}).click();
+            await showDesktop(page);
+        }
+        assert.equal(await box.count(), 0);
+    }
+});

@@ -46,3 +46,36 @@ test('automatic resolution uses the work area without applying DPR or accepting 
     element.parentElement.clientHeight = 0;
     assert.deepEqual(Array.from(input.getWindowResolution()), [1001, 0]);
 });
+
+import { fitDesktop } from '../web/ivnc/display-fit.mjs';
+
+test('explicit desktop fit uses the available CSS area and keeps logical size until density reaches one', () => {
+    for (const [width, height, dpr, w, h, units] of [
+        [390, 724, 3, 1112, 2066, 342], // portrait phone
+        [760, 354, 3, 2222, 1034, 351], // landscape phone
+        [1512, 824, 1, 1512, 824, 120],
+        [1512, 824, 1.5, 2054, 1118, 163],
+        [1512, 824, 2, 2054, 1118, 163],
+        [1280, 720, 1.5, 1920, 1080, 180],
+        [3840, 2160, 1, 2022, 1136, 120],
+        [3840, 2160, 2, 2022, 1136, 120],
+        [111, 89, 0.8, 320, 200, 120],
+        [320, 200, 4, 960, 600, 360],
+    ]) {
+        assert.deepEqual(fitDesktop(width, height, dpr), { width: w, height: h, scale: units / 120 });
+    }
+});
+
+test('even fit dimensions and scale are valid together at the pixel, logical and axis limits', () => {
+    for (const w of [1, 319, 320, 321, 393, 1001, 7680, 9000])
+        for (const h of [1, 200, 205, 724, 1523, 4320, 9000])
+            for (const dpr of [0.5, 1, 1.29, 1.5, 2, 2.75, 3, 4]) {
+                const { width, height, scale } = fitDesktop(w, h, dpr);
+                assert(width <= 7680 && height <= 4320 && width * height <= 2_300_000);
+                assert(width % 2 === 0 && height % 2 === 0);
+                const units = Math.round(scale * 120);
+                assert.equal(scale, units / 120);
+                assert(scale >= 1 && scale <= 3);
+                assert(width * 120 >= 320 * units && height * 120 >= 200 * units);
+            }
+});

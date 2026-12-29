@@ -655,6 +655,7 @@ export class WebRTCDemo {
 					curdata: msg.data.curdata,
 					hotx: msg.data.hotx,
 					hoty: msg.data.hoty,
+					scale: msg.data.scale,
 					handle: msg.data.handle,
 					x: msg.data.x,
 					y: msg.data.y,

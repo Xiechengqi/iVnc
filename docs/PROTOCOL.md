@@ -185,7 +185,15 @@ cursor,{"override":"text"}
 cursor,{"override":"none"}
 ```
 
-常规 SHM 位图光标使用 `cursor,{"handle":1,"curdata":"<base64 PNG>","hotx":3,"hoty":4}`。热点是逻辑像素；不支持的格式、变换或超过 128×128 的光标回退为 default。命名光标也可由 cursor-shape 协议产生。
+常规 SHM 位图光标使用 `cursor,{"handle":1,"curdata":"<base64 PNG>","hotx":3,"hoty":4}`。`hotx` 和 `hoty` 是 PNG 内的像素坐标。可选的 `scale` 表示每个逻辑像素对应的位图像素数。省略时使用当前桌面缩放，旧服务端未提供桌面缩放时按 1 处理。
+
+PNG 每边最多 128 像素。按桌面缩放绘制会超限时，服务器按最长边计算能容纳的最大倍率，等比缩放位图和热点，并发送实际倍率。例如 48×24 逻辑像素的光标在 2.75 倍桌面上使用 128×64 的 PNG，逻辑热点 (9, 6) 对应以下报文。
+
+```text
+cursor,{"handle":1,"curdata":"<base64 PNG>","hotx":24,"hoty":16,"scale":2.6666666666666665}
+```
+
+浏览器按位图倍率将尺寸和热点还原为 CSS 像素。支持 `image-set` 或 `-webkit-image-set` 时保留 PNG 分辨率，否则用画布缩小后再设置光标。1 倍位图仍直接使用原 PNG。旧页面可忽略新增字段。逻辑尺寸本身超过 128×128、无法读取的格式、变换或裁剪仍回退为 `default`。命名光标也可由 cursor-shape 协议产生。
 
 ### 5.2 剪贴板消息 `clipboard`
 
@@ -270,7 +278,7 @@ taskbar,{json_data}
 | `name` | 显示名称 |
 | `name_revision` | 本实例为此应用保存的名称版本，与排序版本独立 |
 | `can_rename` | 应用本身是否允许改名，客户端还须检查控制台及内嵌视图权限 |
-| `kind` | `shared` 为本实例在独立运行环境中运行的桌面应用。`remote` 为本实例已启动的远程应用 |
+| `kind` | `shared` 为本实例在独立运行环境中运行的桌面应用，包括未开启共享的应用。`remote` 为本实例已启动的远程应用 |
 | `status` | `shared` 为 `starting` 或 `running`；`remote` 为 `/api/apps` 的 `remote_state`（`connecting`、`connected`、`starting`、`stopped`、`not_ready`、`auth_required`、`incompatible`、`unreachable`） |
 | `preview_supported` | 来源支持多应用预览。对远程应用取自已鉴权的 `/remote/v1/apps/{id}/info`，省略字段的旧来源继续使用单窗口 |
 
@@ -405,6 +413,10 @@ w,0,-120   # 向上滚动
 w,0,120    # 向下滚动
 ```
 
+协商 `scroll_pixels` 后，使用 `w2,dx,dy` 发送可带小数的 CSS 像素增量。滚轮、触控板和触摸滚动都沿用原校准，120 CSS 像素对应 10 个 Wayland 连续轴单位。旧 `w` 仍使用原来的轴单位。两种消息均不乘除桌面缩放。
+
+AI 操作按桌面截图的物理像素指定滚动量。注入时先将两个分量各除以桌面缩放，再生成 Wayland 轴事件。纯水平滚动使用滚轮事件，非零的 `v120` 保留方向且绝对值至少为 1。
+
 ### 6.4 键盘事件 `k`、`kd`、`ku`、`krep`
 
 **格式:**
@@ -524,13 +536,19 @@ paste_ack,{"id":1,"status":"applied","revision":12}
 
 ### 6.7 显示状态与客户端工作区
 
-客户端发送 `_display,1` 请求协议 1 的权威状态，服务端返回 `display,{json}`，尺寸变化时广播。JSON 包含 `protocol`、`revision`、`desktop:{width,height}`、`encoded:{width,height}`、`locked`、`pending`、`last_error`。`revision` 只在实际桌面坐标尺寸改变时递增；编码降级只改变 `encoded`，不改变合成器或应用窗口。
+客户端发送 `_display,1` 请求协议 1 的权威状态，服务端返回 `display,{json}`。物理桌面尺寸或界面缩放改变时，`revision` 递增一次并广播状态。编码降级只改变 `encoded`，不影响版本或应用窗口。示例报文如下。
 
-协商后，指针消息采用 `i,<revision>,<原 m/m2/b/w 消息>`，坐标及相对位移均使用桌面像素。入队和消费时均拒绝过期版本。无包装的旧指针消息仍按当前视频像素换算为桌面坐标。客户端在桌面变化时释放输入，并等待新视频帧后恢复指针操作。
+```text
+display,{"protocol":1,"revision":4,"desktop":{"width":1600,"height":1000},"scale":2.0,"encoded":{"width":1280,"height":800},"locked":false,"pending":null,"last_error":null}
+```
+
+`desktop` 为物理像素，`scale` 为每个 Wayland 逻辑像素对应的物理像素数，旧服务端缺失时按 1 处理。更改期间 `pending` 为目标 `{width,height,scale}`，顶层字段仍是生效中的值。上例的逻辑桌面是 800×500，中心输入为 `i,4,m,800,500,0,0`。`text_input.data.cursor` 的 `[x,y,width,height]` 使用桌面物理像素。位图光标的实际倍率和热点见 [光标消息](#51-光标消息-cursor)。
+
+协商后，指针消息采用 `i,<revision>,<原 m/m2/b/w/w2 消息>`，位置和相对位移均使用桌面物理像素。服务端在入队和消费时拒绝过期版本。无包装的旧指针消息仍按当前视频像素换算为桌面坐标。客户端在版本变化时释放输入，等待新视频帧后恢复指针操作，即使编码尺寸相同也要等待。
 
 客户端发送 `_viewport,{"width":1280,"height":764,"dpr":2,"mode":"fit"}` 仅报告本地工作区。客户端独立选择 `fit`（完整等比居中）或 `fill`（完整画面横纵分别拉伸），两者均在 toolbar 上方显示，无需查看区域滚动。历史 `native` 偏好与模式控制消息迁移为 `fill`；旧 `r,1920x1080` 等消息被忽略，不再改变共享桌面。
 
-实际桌面尺寸只能通过受控制台认证及访问策略保护的 `GET/PUT /api/console/display` 管理；共享应用视图不提供此权限。完整参数、管理范围、启动优先级、事务及兼容行为见 [显示适配](DISPLAY_ADAPTATION.md)。
+桌面尺寸和缩放通过现有控制台认证及访问策略保护的 `GET/PUT /api/console/display` 管理。PUT 提交 `{width,height,revision,scale?}`，省略缩放保留当前值。缩放范围 1–3，四舍五入至 1/120，逻辑尺寸至少 320×200。版本冲突或请求待处理返回 409，锁定返回 423，范围错误返回 400。附加 `?app_id=<id>` 可选择本机正在运行的任一桌面应用，无需开启共享。管理器只向当前应用进程发布的端点转发请求，未运行或端点未就绪时返回 409。远程应用、后台应用和未知 ID 返回 400。应用视图和共享页面无此管理权限。完整参数、管理范围、启动优先级、事务及兼容行为见 [显示适配](DISPLAY_ADAPTATION.md)。
 
 ### 6.8 键盘重置 `kr`
 
