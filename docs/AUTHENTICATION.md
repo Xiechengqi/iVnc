@@ -1,6 +1,6 @@
 # Web 登录与会话
 
-iVnc 的浏览器登录使用服务端会话和 HttpOnly Cookie，用户名和密码继续由 `[http]` 的 `basic_auth_user` / `basic_auth_password` 配置。`--basic-auth-enabled false` 仍关闭外层认证；参数名称为兼容旧部署而保留。
+iVnc 的浏览器登录使用服务端会话和 HttpOnly Cookie。用户名和初始密码由 `[http]` 的 `basic_auth_user` / `basic_auth_password` 配置。`--basic-auth-enabled false` 关闭外层认证。参数名称为兼容旧部署而保留。
 
 未登录时打开桌面或控制台会进入 `/auth/login`。登录成功后恢复原来的同源地址，普通刷新、应用切换和后台恢复不要求重新输入密码。浏览器禁止 Cookie 时，登录页会说明无法保存登录状态。登录页支持中文、英文、密码管理器自动填充及输入框内的显示／隐藏密码按钮。明文显示状态不持久化，重新加载及页面恢复时隐藏密码。
 
@@ -19,9 +19,17 @@ auth_session_max_seconds = 604800
 - Cookie 的有效期为最长寿命。服务端只在内存中保存随机令牌的 SHA-256 摘要和会话元数据，**服务重启后需要重新登录**。
 - 每实例最多 64 个浏览器会话，达到上限时撤销最久未使用的会话。密码登录会话不绑定 IP，因此移动网络切换不会结束这类登录；IP 白名单会话绑定实际识别的客户端 IP。
 - 底部 toolbar 的齿轮打开“设置”，顶部右侧提供修改密码和退出按钮；认证关闭时隐藏这两个账户操作。退出当前浏览器会话会通知同一地址下的其他标签页，并终止该会话的桌面媒体、输入、应用视图、终端和代理 WebSocket。单用户实例会保留[终端的 shell 和历史](TERMINAL.md)，下次登录仍可接回。控制台管理关闭时，精简设置页仍保留账户与服务操作，详见 [设置](SETTINGS.md)。
-- 修改密码撤销所有网页会话和旧 Basic 连接。沿用现有改密行为：网页修改只影响当前服务进程，重启后恢复配置文件中的密码；需要永久修改时更新配置并重启。
+- 网页改密成功后，所有网页会话和旧 Basic 连接立即失效。新密码在重启和升级后继续有效。保存失败时，原密码和现有会话仍然有效。
 
 会话的授权生命周期独立于 WebSocket。即使信令已经关闭，退出、改密或超时仍会终止实际 WebRTC 输入和媒体连接。
+
+## 密码保存与恢复
+
+网页改密将新密码和当时的配置密码分别做加盐 Argon2id 哈希，以 0600 权限原子写入 `$IVNC_HOME/password.json`（默认 `$HOME/.ivnc/password.json`）。配置文件可以只读。Docker 部署需持久化该数据目录。内部 worker 和远程应用的访问密码独立管理。
+
+忘记密码时，在服务器上将 `basic_auth_password` 改为与上次配置不同的安全密码并重启。如果使用了命令行参数，请修改对应的 `--basic-auth-password`。启动时，只有实际生效的配置密码改变，iVnc 才会清除已保存的网页密码并改用配置密码。仅修改用户名会保留网页密码。
+
+如果文件损坏或无法读取，密码登录和 Basic 认证会停用，IP 白名单免密登录仍可用。请先确认配置密码安全，再删除 `$IVNC_HOME/password.json` 并重启。
 
 ## IP 白名单免密登录
 
@@ -79,6 +87,7 @@ Cookie 写请求要求同源 Origin 和 `X-IVNC-CSRF`。浏览器模块自动附
 | `GET /auth/session` | 返回 `enabled`、`authenticated`、`kind` 和当前会话的 `csrf`；不创建会话 |
 | `POST /auth/auto-login` | JSON `{manual:false}`；同源 Origin、匹配来源 IP；创建或复用会话。退出标记要求显式 `{manual:true}` |
 | `POST /auth/logout` | 同源 Origin、有效会话的 CSRF；撤销当前会话并设置退出标记 |
+| `POST /api/change-password` | JSON `{new_password}`。保存失败返回 500 和 `password_save_failed`。关闭认证时返回 403 |
 | `GET /api/settings/access` | 返回配置、当前客户端 IP、规则覆盖状态 `covered`、免密开关与规则均匹配的状态 `matches`，以及配置版本 `etag` |
 | `PUT /api/settings/access` | 校验并保存 JSON `{enabled,ip_allowlist}`。可把上次响应中的 `etag` 传入 `If-Match`，版本冲突返回 412 和最新配置 |
 | `POST /api/settings/access/current-ip` | 接收空 JSON 对象 `{}`。服务端解析并追加当前来源 IP，保留免密开关，返回最新配置及是否发生写入的 `changed` 字段。来源不明时返回 400 |

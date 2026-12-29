@@ -9,7 +9,8 @@ const STRINGS = {
         passwordShort: '密码至少需要 4 个字符', passwordLong: '密码不能超过 4096 个 UTF-8 字节',
         mismatch: '两次输入的密码不一致', passwordFailed: '修改密码失败',
         passwordChanged: '密码已修改，所有连接需要重新登录。',
-        passwordNotice: '修改后所有连接需要重新登录。此次修改在服务重启后恢复为配置文件中的密码。',
+        passwordNotice: '修改后所有连接需要重新登录。新密码重启后仍有效。忘记密码时，请在服务器上修改配置文件中的密码并重启。',
+        passwordSaveFailed: '无法保存新密码，原密码仍有效。请检查服务器磁盘空间和目录写入权限。',
         cancel: '取消', confirm: '确定', close: '关闭', pending: '处理中…',
         updateNotice: '重启 iVnc 会断开当前连接，服务恢复后需要重新登录。',
         updateApps: '以下应用会被关闭，重启后会重新打开，未保存的内容会丢失：',
@@ -37,7 +38,8 @@ const STRINGS = {
         passwordShort: 'Use at least 4 characters', passwordLong: 'Password cannot exceed 4096 UTF-8 bytes',
         mismatch: 'Passwords do not match', passwordFailed: 'Could not change password',
         passwordChanged: 'Password changed. All connections must sign in again.',
-        passwordNotice: 'All connections must sign in again. Restarting the service restores the password from its configuration file.',
+        passwordNotice: 'All connections must sign in again. The new password survives restarts. If you forget it, change it in the server configuration file and restart iVnc.',
+        passwordSaveFailed: 'Could not save the new password. Your old password still works. Check disk space and write permissions on the server.',
         cancel: 'Cancel', confirm: 'Confirm', close: 'Close', pending: 'Working…',
         updateNotice: 'Restarting iVnc disconnects everyone. You’ll need to sign in again.',
         updateApps: 'These apps will close and reopen after the restart. Unsaved changes will be lost.',
@@ -239,7 +241,7 @@ function openPassword(dialogs) {
             if (!session.isCurrent()) return;
             if (!response.ok) {
                 const data = await response.json().catch(() => ({}));
-                throw Error(data.error || settingsText('passwordFailed'));
+                throw Error(data.error === 'password_save_failed' ? settingsText('passwordSaveFailed') : data.error || settingsText('passwordFailed'));
             }
             message.classList.add('success'); message.textContent = settingsText('passwordChanged');
             // Notify other tabs before revoked media can navigate the parent

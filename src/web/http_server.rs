@@ -1210,33 +1210,30 @@ async fn change_password_handler(
     State(state): State<Arc<SharedState>>,
     axum::extract::Json(body): axum::extract::Json<serde_json::Value>,
 ) -> Response {
-    let new_password = match body.get("new_password").and_then(|v| v.as_str()) {
-        Some(p) => p,
-        None => {
-            return Response::builder()
-                .status(StatusCode::BAD_REQUEST)
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"error":"missing new_password field"}"#))
-                .unwrap();
-        }
-    };
-
-    if new_password.len() < 4 || new_password.len() > 4096 {
-        return Response::builder()
-            .status(StatusCode::BAD_REQUEST)
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(r#"{"error":"password must be 4–4096 bytes"}"#))
-            .unwrap();
+    if !state.config.http.basic_auth_enabled {
+        return StatusCode::FORBIDDEN.into_response();
     }
-
-    state.auth.change_password(new_password);
+    let Some(password) = body.get("new_password").and_then(|v| v.as_str()) else {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            json!({"error":"missing new_password field"}),
+        );
+    };
+    if !(4..=4096).contains(&password.len()) {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            json!({"error":"password must be 4–4096 bytes"}),
+        );
+    }
+    if let Err(error) = state.auth.change_password(password.to_owned()).await {
+        warn!("Cannot save web login password: {error}");
+        return json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"error":"password_save_failed"}),
+        );
+    }
     info!("Password changed via /api/change-password");
-
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(r#"{"ok":true}"#))
-        .unwrap()
+    json_response(StatusCode::OK, json!({"ok":true}))
 }
 
 /// Console page handler - serves the Apps management UI
