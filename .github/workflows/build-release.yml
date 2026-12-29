@@ -43,6 +43,7 @@ jobs:
         id: build-meta
         run: |
           echo "commit=${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+          echo "date=$(git log -1 --pretty=%cI)" >> "$GITHUB_OUTPUT"
           {
             echo "message<<EOF"
             git log -1 --pretty=%s
@@ -120,6 +121,7 @@ jobs:
             -e ARCH=${{ matrix.arch }} \
             -e IVNC_MIAO_URL="${{ vars.IVNC_MIAO_URL }}" \
             -e IVNC_BUILD_GIT_COMMIT="${{ steps.build-meta.outputs.commit }}" \
+            -e IVNC_BUILD_GIT_DATE="${{ steps.build-meta.outputs.date }}" \
             -e IVNC_BUILD_GIT_MESSAGE="${{ steps.build-meta.outputs.message }}" \
             ubuntu:22.04 \
             /bin/bash /docker-build.sh

@@ -2128,15 +2128,6 @@ fn inject_proxy_panel_rewrite(bytes: Bytes) -> Bytes {
 // Force Update Feature
 // ============================================================================
 
-/// Version information
-#[derive(Serialize, Clone)]
-struct VersionInfo {
-    current: String,
-    latest: String,
-    has_update: bool,
-    download_url: String,
-}
-
 /// Public build version information
 #[derive(Serialize, Clone)]
 struct PublicVersionInfo {
@@ -2198,48 +2189,11 @@ async fn public_version_handler() -> axum::Json<PublicVersionInfo> {
 }
 
 /// GET /api/version - Check for updates
-async fn get_version_handler() -> axum::Json<VersionInfo> {
-    let current = env!("CARGO_PKG_VERSION").to_string();
-
-    let Some(arch) = release_arch() else {
-        return axum::Json(VersionInfo {
-            current: current.clone(),
-            latest: current,
-            has_update: false,
-            download_url: String::new(),
-        });
-    };
-
-    // Fetch latest version from GitHub
-    let client = match github_update::client() {
-        Ok(c) => c,
-        Err(_) => {
-            return axum::Json(VersionInfo {
-                current: current.clone(),
-                latest: current,
-                has_update: false,
-                download_url: String::new(),
-            });
-        }
-    };
-
-    let latest_version = match github_update::latest_version(&client).await {
-        Ok(version) => version,
-        Err(error) => {
-            warn!("All GitHub release sources failed: {}", error);
-            current.clone()
-        }
-    };
-
-    let has_update = latest_version != current;
-    let download_url = github_update::binary_url(arch);
-
-    axum::Json(VersionInfo {
-        current,
-        latest: latest_version,
-        has_update,
-        download_url,
-    })
+async fn get_version_handler() -> impl IntoResponse {
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        axum::Json(github_update::check_version().await),
+    )
 }
 
 /// POST /api/restart - Restart iVNC without upgrading
