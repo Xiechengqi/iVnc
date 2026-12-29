@@ -1706,6 +1706,7 @@ enum QueuedItem {
 enum CloseTail {
     Waiting,
     Done(Option<String>),
+    Invalid,
 }
 
 #[derive(Clone, Debug)]
@@ -5106,6 +5107,12 @@ impl TaskMachine {
                 (CloseTail::Waiting, Line::Command(Command::Done { text })) => {
                     *tail = CloseTail::Done(text);
                 }
+                (_, Line::Invalid { line, reason }) => {
+                    // Keep reading diagnostics, but don't accept a done across a bad line.
+                    round.invalid.push(ContextInvalidLine { line, reason });
+                    *tail = CloseTail::Invalid;
+                }
+                (CloseTail::Invalid, _) => {}
                 _ => {
                     round.text_done = true;
                     round.ignore_rest = true;
@@ -8430,6 +8437,8 @@ mod tests {
     use super::*;
     use crate::compositor::observer::{ObserverUpdate, SceneState, TextFocus};
     use std::sync::Arc;
+
+    mod long_answer;
 
     const LEASE: u64 = 77;
 
