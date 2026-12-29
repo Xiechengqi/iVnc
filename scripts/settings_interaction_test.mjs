@@ -62,6 +62,19 @@ function testResult(step, effort='') {
 }
 
 const cases = [
+    ['A4 – Add fits in the Settings frame at desktop and phone sizes', async ({ page, frame }) => {
+        await frame.locator('#nav-apps').click();
+        for (const viewport of [{ width: 1280, height: 720 }, { width: 390, height: 844 }]) {
+            await page.setViewportSize(viewport);
+            await frame.locator('#add-app-btn').click();
+            assert.equal(await frame.locator('#f-app-type').inputValue(), 'desktop');
+            assert(await frame.locator('#f-desktop-preset + button').evaluate(el => el === document.activeElement));
+            const size = await frame.locator('.app-modal').evaluate(el =>
+                [el.clientWidth, el.scrollWidth, el.clientHeight, el.scrollHeight]);
+            assert(size[1] <= size[0] + 1 && size[3] <= size[2] + 1, JSON.stringify(size));
+            await page.keyboard.press('Escape');
+        }
+    }],
     ['F1 F2 – Settings shows the translated exit reason, including literal application output', async ({page,frame}) => {
         const reasons = [
             ['desktop_command_not_found', {command:'gedti'}, '找不到命令“gedti”。请检查启动命令，或先安装该程序。', 'Command “gedti” not found'],
@@ -217,7 +230,8 @@ const cases = [
         assert.equal(await frame.locator('#display-scale option').count(),10);
         assert.equal(await frame.locator('#display-scale + button').textContent(),'135.83%');
         await frame.locator('#lang-toggle').click();
-        const scale = frame.getByRole('combobox',{name:'Interface scale'});
+        // Changing language reloads the display settings and temporarily disables the control.
+        const scale = frame.getByRole('combobox',{name:'Interface scale', disabled:false});
         await scale.press('Home'); await scale.press('ArrowDown'); await scale.press('Enter');
         assert.equal(await frame.locator('#display-scale').inputValue(),'1.25');
         assert.deepEqual(writes,[]);

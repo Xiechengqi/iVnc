@@ -10,6 +10,7 @@ pub mod datadir;
 pub mod desktop;
 pub mod desktop_entry;
 pub mod error;
+mod installed;
 pub mod launch;
 pub mod native;
 pub mod process;

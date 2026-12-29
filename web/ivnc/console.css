@@ -746,6 +746,7 @@ body.app-dialog-only > .console-shell { display: none; }
   z-index: 110;
   padding: 4px;
   overflow-y: auto;
+  overscroll-behavior: contain;
   border: 1px solid #d1d8e0;
   border-radius: 6px;
   background: var(--surface);
@@ -754,6 +755,7 @@ body.app-dialog-only > .console-shell { display: none; }
   font-size: 14px;
 }
 .console-select-popup[hidden] { display: none; }
+#f-desktop-preset + button, #f-desktop-preset-listbox { overflow-wrap: anywhere; }
 .console-select-popup [role="option"] { min-height: 34px; display: flex; align-items: center; padding: 6px 10px; border-radius: 4px; cursor: pointer; }
 .console-select-popup [aria-selected="true"] { color: #075fa8; font-weight: 600; background: #e2f0ff; }
 .console-select-popup .highlighted { outline: 1px solid #7cb3df; outline-offset: -1px; background: #eef6ff; }
@@ -795,23 +797,21 @@ body.app-dialog-only > .console-shell { display: none; }
   gap: 8px;
 }
 .advanced-title::after { content: ""; flex: 1; height: 1px; background: transparent; }
-.advanced-title.modal-section-first {
-  margin-top: 0;
-  padding-top: 0;
-  border-top: none;
-}
 
 /* Inline field errors and the modal-level error line */
-.field-error { color: var(--danger); }
+.field-hint.field-error { color: var(--danger); }
 .form-line.command-line > .field-hint { grid-column: 1 / -1; }
 .launch-advanced { margin: 0 0 18px; color: var(--text-muted); }
 .launch-advanced summary { cursor: pointer; font-size: 12px; padding: 6px 0; }
 .launch-advanced[open] > summary { margin-bottom: 10px; }
 .launch-advanced .form-line { margin-bottom: 14px; }
+#app-more { margin-bottom: 0; }
+#app-more > summary { font-size: 13px; font-weight: 600; color: var(--text-main); padding: 10px 0; }
 .launch-info { max-height: 210px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; line-height: 1.6; padding: 10px; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; user-select: text; }
 .launch-error { color: var(--danger); max-width: 360px; white-space: normal; overflow-wrap: anywhere; font-size: 12px; margin-top: 4px; }
 .form-error { margin-top: 12px; }
 .app-modal input.invalid,
+.app-modal select.invalid + button,
 .app-modal textarea.invalid {
   border-color: var(--danger);
   box-shadow: 0 0 0 3px rgba(214, 48, 49, 0.08);
@@ -1055,8 +1055,6 @@ body.app-dialog-only > .console-shell { display: none; }
   }
 
   .app-modal {
-    width: auto;
-    max-width: 95vw;
     padding: 20px;
   }
   .clear-modal {
@@ -1690,6 +1688,14 @@ body.app-dialog-only > .console-shell { display: none; }
 #chrome-profile-effective, #chrome-crash-effective { overflow-wrap: anywhere; }
 #f-exec[inputmode="url"] { min-height: 0; }
 #help-independent-runtime { margin-bottom: 14px; }
+
+/* Settings leaves less height for its child dialog than the desktop does. */
+@media (max-height: 640px) {
+  .app-modal { padding: 16px; }
+  .app-modal .form-line { margin-bottom: 12px; }
+  .app-modal .modal-actions { margin-top: 12px; }
+  #f-exec[rows="3"] { min-height: 0; }
+}
 
 @media (max-width: 600px) {
   .app-modal .form-label { position: relative; }

@@ -50,6 +50,9 @@ function validWebUrl(value) {
 export function createChromePreset(context, fieldError) {
     const el = id => document.getElementById(id);
     const preset = el('f-desktop-preset'), manual = el('f-chrome-manual'), exec = el('f-exec');
+    const name = el('f-name'), presetCount = preset.length;
+    const programs = new Map();
+    let suggestedName = '';
     const control = enhanceSelect(preset, el('label-desktop-preset'));
     const web = webSettings(fieldError);
     const engine = el('f-web-engine');
@@ -72,6 +75,41 @@ export function createChromePreset(context, fieldError) {
         const { session, id, env } = context();
         return { ...(id ? { id } : { creation_id: session.draftId }), env_vars: env };
     };
+
+    // Discovery belongs to the dialog, independent of browser polling and
+    // previews. A slow response only appends choices, never changes the draft.
+    async function loadPrograms(session) {
+        session.programsRequested = true;
+        try {
+            const response = await fetch(`/api/apps/installed?lang=${getLang()}`, {
+                signal: session.abort.signal, cache: 'no-store',
+            });
+            if (!response.ok) return;
+            const { apps } = await response.json();
+            if (!session.isCurrent() || !Array.isArray(apps)) return;
+            const options = document.createDocumentFragment();
+            for (const app of apps) {
+                if (typeof app?.name !== 'string' || !app.name || typeof app.command !== 'string' || !app.command) continue;
+                const key = 'installed-' + programs.size;
+                programs.set(key, app);
+                options.append(new Option(app.name, key));
+            }
+            preset.append(options);
+        } catch { /* The three built-in choices always work offline. */ }
+    }
+
+    function suggestName() {
+        if (context().id || (name.value.trim() && name.value !== suggestedName)) return;
+        const url = exec.value.trim();
+        suggestedName = !visible() ? '' : isWeb() && validWebUrl(url)
+            ? new URL(url).hostname : programs.get(preset.value)?.name || '';
+        name.value = suggestedName;
+        if (suggestedName) {
+            name.classList.remove('invalid');
+            el('err-f-name').textContent = '';
+        }
+    }
+    name.addEventListener('input', () => { suggestedName = ''; });
 
     async function post(path, body, signal) {
         const response = await fetch(`/api/apps/${path}`, { method: 'POST',
@@ -213,7 +251,7 @@ export function createChromePreset(context, fieldError) {
             custom: [text.commandOrUrl, text.commandHelp, text.commandExample, 3],
             chrome: [text.command, text.chromeHelp, 'google-chrome', 5],
             web: [text.url, text.urlHelp, 'https://example.com', 2],
-        }[preset.value];
+        }[isBrowser() ? preset.value : 'custom'];
         el('label-exec').textContent = label;
         el('label-exec-help').textContent = help;
         exec.placeholder = placeholder;
@@ -243,6 +281,7 @@ export function createChromePreset(context, fieldError) {
         preset.disabled = builtin || busy || id === 'builtin-chrome';
         manual.disabled = builtin || busy || previewPending;
         renderStatus(); control.sync(); engineControl.sync();
+        if (visible() && !session.programsRequested && !preset.disabled) loadPrograms(session);
         if (!visible()) { stop(); activeSession = null; }
         else if (activeSession !== session) {
             activeSession = session; inventory();
@@ -253,6 +292,8 @@ export function createChromePreset(context, fieldError) {
     function reset() {
         web.load();
         stop(); activeSession = null;
+        preset.length = presetCount;
+        programs.clear(); suggestedName = '';
         preset.value = 'custom'; engine.value = 'webkitgtk'; manual.checked = false;
         customCommand = webUrl = generatedCommand = manualCommand = ''; lastPort = null;
         el('chrome-settings').open = false;
@@ -298,12 +339,13 @@ export function createChromePreset(context, fieldError) {
     function restoreInput() {
         if (isWeb()) exec.value = webUrl;
         else if (isBrowser()) exec.value = manual.checked ? manualCommand : generatedCommand;
-        else exec.value = customCommand;
+        else exec.value = programs.get(preset.value)?.command ?? customCommand;
     }
 
     function changePreset() {
         stop(); activeSession = null;
         restoreInput();
+        suggestName();
         el('chrome-settings').open = false;
         el('chrome-preview-error').textContent = '';
         el('err-f-exec').textContent = '';
@@ -315,13 +357,17 @@ export function createChromePreset(context, fieldError) {
     }
     preset.addEventListener('change', changePreset);
     engine.addEventListener('change', sync);
+    el('f-app-type').addEventListener('change', suggestName);
     exec.addEventListener('input', () => {
-        if (isWeb()) webUrl = exec.value;
+        if (isWeb()) { webUrl = exec.value; suggestName(); }
         else if (isBrowser()) manualCommand = exec.value;
         else if (/^(?:[a-z][a-z0-9+.-]*:\/\/|(?:https?|file|javascript|data|blob|about|mailto):)/i.test(exec.value.trim())) {
             webUrl = exec.value;
             preset.value = 'web';
             changePreset();
+        } else if (programs.has(preset.value)) {
+            // Keep the program selected and its edits separate from Custom.
+            programs.get(preset.value).command = exec.value;
         } else customCommand = exec.value;
     });
     manual.addEventListener('change', () => {

@@ -122,7 +122,12 @@ export function createVideoPlayback({ video, onChange = () => {}, getStats = asy
                 timer = setInterval(tick, intervalMs);
                 if (state === 'connection-error') notify('waiting');
                 rendered();
-                if (!firstFrame && !['blocked', 'unsupported', 'decode-error', 'playback-error'].includes(state)) notify('waiting');
+                if (!firstFrame && !['blocked', 'unsupported', 'decode-error', 'playback-error'].includes(state)) {
+                    notify('waiting');
+                    // "connecting" may have replaced an earlier refusal to
+                    // autoplay. Ask again, or nothing tells the person to click.
+                    if (video.srcObject && video.paused) play();
+                }
                 watchFrame();
             } else {
                 cancelFrame();
