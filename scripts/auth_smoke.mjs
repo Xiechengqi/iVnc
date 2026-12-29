@@ -324,10 +324,15 @@ try {
     assert.equal((await request(plain, '/api/apps', { headers: basic(plain) })).status, 401);
     plain.password = 'new-test-session-secret'; const newCredentials = await loginApi(plain);
     assert.equal((await request(plain, '/api/apps', { headers: newCredentials })).status, 200);
-    await stopServer(plain); await launchServer(plain); plain.password = originalPassword;
+    await stopServer(plain); await launchServer(plain);
     assert.equal((await request(plain, '/api/apps', { headers: newCredentials })).status, 401);
     assert.equal((await request(plain, '/api/apps', { headers: basic(plain) })).status, 200);
-    pass('password changes revoke sessions/Basic sockets; process restart ends in-memory sessions');
+    assert.equal((await request(plain, '/api/apps', { headers: basic({ password: originalPassword }) })).status, 401);
+    for (const file of [path.join(plain.env.IVNC_HOME, 'password.json'), path.join(plain.dir, 'server.log')]) {
+        const text = readFileSync(file, 'utf8');
+        assert(!text.includes(originalPassword) && !text.includes(plain.password), 'password leaked to disk or logs');
+    }
+    pass('password changes revoke sessions and Basic sockets and survive restart');
     const short = await startServer('expiry', { idle: 1, maximum: 2 }), expiring = await loginApi(short);
     const expiringSocket = await terminal(short, expiring);
     await waitFor('idle expiration closes an otherwise live terminal', () => expiringSocket.readyState === WebSocket.CLOSED, 5000);
@@ -362,6 +367,8 @@ try {
     await settingsContext.close(); await settingsBrowser.close();
     const open = await startServer('disabled', { enabled: false });
     assert.equal((await request(open, '/api/apps')).status, 200);
+    assert.equal((await request(open, '/api/change-password', {method:'POST',body:{new_password:'ignored-password'}})).status, 403);
+    assert(!existsSync(path.join(open.env.IVNC_HOME, 'password.json')));
     const noAuthSocket = await terminal(open, {}); noAuthSocket.close();
     const noAuthBrowser = await engines.chromium.launch({ executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome', args: ['--no-sandbox', '--disable-dev-shm-usage'] }); browsers.push(noAuthBrowser);
     const noAuthPage = await noAuthBrowser.newPage(); await noAuthPage.goto(open.origin + '/settings.html');
