@@ -1088,7 +1088,7 @@ fn run(
                                 pixels.clone(),
                                 pipeline.config().source_width,
                                 pipeline.config().source_height,
-                                1.0,
+                                comp.output_scale(),
                                 frame_at,
                             );
                         }
@@ -1137,7 +1137,7 @@ fn run(
                             pixels,
                             pipeline.config().source_width,
                             pipeline.config().source_height,
-                            1.0,
+                            comp.output_scale(),
                             last_render,
                         );
                     }
@@ -1715,7 +1715,7 @@ impl AgentInjector for MainAgentInjector<'_> {
             pixels,
             self.source_width,
             self.source_height,
-            1.0,
+            self.state.output_scale(),
             now,
         );
         staleness
