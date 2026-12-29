@@ -752,7 +752,7 @@ impl Runner {
         let targets = self.targets.clone();
         let current = self.machine.target.clone();
         let query_apps = targets.apps.is_some();
-        let prepare_tabs = self.machine.prepare_finish_tabs();
+        let prepare_picture = self.machine.prepare_picture();
         let task = tokio::spawn(async move {
             let running_apps = query_apps
                 .then(|| tokio::task::spawn_blocking(move || targets.running_apps(&current)));
@@ -770,7 +770,7 @@ impl Runner {
                 });
             if let Ok(success) = &mut result {
                 success.running_apps = running_apps;
-                if let Some(prepare) = prepare_tabs {
+                if let Some(prepare) = prepare_picture {
                     let picture = success.picture.clone();
                     let _ = tokio::task::spawn_blocking(move || prepare(picture)).await;
                 }
