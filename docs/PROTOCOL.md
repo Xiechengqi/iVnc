@@ -43,7 +43,7 @@ Client                                          Server
 
 1. 浏览器并行请求 `/auth/session`、当前视图的 `ui-config` 和 `ws-config`。主桌面记下 `ws-config` 的页面标识 `ui_version`。各视图通过自己的 `ws-config` 获取可选的 `uplink` 对象。只有 `v=1` 才启用协商。对象中的 `audio` 和 `video` 各含 `codecs` 数组和 `reason`，并提供 `remote`、`camera` 模式和可选的 `application` 显示名。
 2. WebSocket 打开后，浏览器依次发送兼容消息 `HELLO <peer_id>` 和 `SESSION 0`，随即创建并发送 SDP offer。服务端按顺序处理，`HELLO` 和 `SESSION_OK` 回应无需等待，也不会触发第二次协商。保留两段 recvonly 下行，按双方能力交集分别增加无轨道的 sendonly 麦克风、摄像头。缺少能力或版本未知时只保留下行。可选协商失败时最多重试一次纯下行。屏幕格式不兼容时保留显式错误。
-3. 服务端返回包含 ICE-lite TCP passive candidate 的 SDP answer。按每段的 MID、方向和已接受 PT 独立确定收发能力。浏览器在同端口完成 ICE-TCP、DTLS/SRTP 和有序 input DataChannel 握手。
+3. 服务端返回包含 TCP passive candidate 的 SDP answer。按每段的 MID、方向和已接受 PT 独立确定收发能力。浏览器在同端口完成 ICE-TCP、DTLS/SRTP 和有序 input DataChannel 握手。
 4. 开启采集时通过当前连接的 input 通道请求目标设备。网关只转发媒体，由来源端验证策略、授予独占写权限并单播响应。麦克风与摄像头独立仲裁。隔离模式下，`ws-config` 中的视频能力表示可协商的格式，节点在处理 `start` 时才分配。池中节点均被占用时返回 `busy`，释放后可用新 id 重试。
 
 上行请求使用 `uplink,` 后接 JSON。每个连接内同类通道的 start 使用严格递增的正整数 id，stop 沿用相应 id。新的连接重新申请，不得跨连接复用授权。
@@ -98,7 +98,9 @@ WebRTC 信令使用 JSON 格式通过 WebSocket 传输。
 }
 ```
 
-SDP Answer 中包含 ICE-lite TCP passive candidate，指向同一端口。
+服务端内部用 ICE-lite，answer 不声明 `a=ice-lite`，让 Chrome 尽早发送 `USE-CANDIDATE`。各媒体段的 `setup:actpass` 和 `setup:passive` 都应答 `active`，由服务端发起 DTLS。明确的 `setup:active` 应答 `passive`。DTLS 客户端分配偶数 SCTP 流号，另一端分配奇数流号。
+
+网页使用的信令格式为 `{"sdp":{"type":"answer","sdp":"…"},"input_ms":7300}`。`input_ms` 取自实际接收输入的进程，网关原样转发。
 
 ## 4. DataChannel 消息格式
 
@@ -332,9 +334,9 @@ network,{"delay_ms":185,"kbps":1700,"reduced":true,"input_ms":8300}
 
 ### 输入时效检查
 
-支持时效检查的服务端在 `input_capabilities` 和每秒的 `network` 中发送 `input_ms`，表示本进程启动以来的单调毫秒数。浏览器收到采样时记录 `arrived = performance.now()`，用首个采样初始化时钟偏移 `offset = input_ms - arrived`。后续每次按 `offset = max(offset - forget, input_ms - arrived)` 更新，其中 `forget = (arrived - 上次 arrived) × 0.0002`。这样优先采用下行延迟最小的采样，旧值按 200 ppm 衰减以跟随时钟漂移。休眠期间页面时钟若停走，唤醒后的首个新采样可立即调高偏移。
+服务端在网页信令的 answer、`input_capabilities` 和每秒的 `network` 中发送 `input_ms`，表示本进程启动以来的单调毫秒数。浏览器收到采样时记录 `arrived = performance.now()`，用首个采样初始化时钟偏移 `offset = input_ms - arrived`。后续每次按 `offset = max(offset - forget, input_ms - arrived)` 更新，其中 `forget = (arrived - 上次 arrived) × 0.0002`。这样优先采用下行延迟最小的采样，旧值按 200 ppm 衰减以跟随时钟漂移。休眠期间页面时钟若停走，唤醒后的首个新采样可立即调高偏移。
 
-发送输入时计算 `stamp = floor(performance.now() + offset)`。例如首次收到 `input_ms=8300` 后经过 900 ms 按键，发送 `live,9200,kd,97`。
+用输入发生时的 `performance.now()` 计算 `stamp = floor(performance.now() + offset)`。例如首次收到 `input_ms=8300` 后经过 900 ms 按键，即使控制通道稍后才打开，也发送 `live,9200,kd,97`。
 
 有序的 `input` 通道用 `live,<stamp>,<原消息>` 包装键盘、鼠标、滚动、文本和粘贴提交等输入。没有采样时沿用原格式，换连接时清除旧采样。释放所有按键的 `kr`、事务取消和文件数据不受此期限限制。
 
@@ -722,7 +724,7 @@ debug!("Session {} DC parse error: {}", session.id, e);
 
 浏览器使用 HttpOnly Cookie 会话；HTTP API 与内部 worker 兼容显式 Basic Auth（可配置）。认证、CSRF、登录与退出接口见 [网页登录与会话](AUTHENTICATION.md)。远程应用接口继续使用独立的应用级认证。
 
-嵌入的 JS、CSS、HTML、JSON、SVG 和 WASM 按 `Accept-Encoding` 协商 gzip，响应带 `Vary: Accept-Encoding`。可缓存的静态资源使用 `Cache-Control: private, no-cache`，强 ETag 取实际响应字节的 SHA-256，因此原文与 gzip 版本的标记不同。每次取用都要重新验证，访问检查通过且 `If-None-Match` 匹配时返回无正文的 304。HTML、登录、会话、动态接口和认证失败响应仍禁止存储。
+嵌入的 JS、CSS、HTML、JSON、SVG 和 WASM 按 `Accept-Encoding` 协商 gzip，响应带 `Vary: Accept-Encoding`。文件名带内容哈希的静态资源使用 `Cache-Control: private, max-age=31536000, immutable`。固定文件名的静态资源用 `private, no-cache`，强 ETag 取实际响应字节的 SHA-256。访问检查通过且 `If-None-Match` 匹配时返回 304。HTML、`sw.js`、会话、动态接口、认证失败和 404 响应禁止存储。
 
 桌面和应用视图共用主实例根路径下的脚本。应用的 `ws-config`、`ui-config`、`api/render-status` 和信令仍在 `/app-view/{token}/` 下。运行时文档中继向工作进程和远端实例转发 `Accept-Encoding` 和 `If-None-Match`，保留 `Content-Encoding`、`ETag`、`Vary` 和 304 状态，仍使用 `no-store`。
 

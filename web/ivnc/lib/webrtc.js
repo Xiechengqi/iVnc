@@ -355,10 +355,12 @@ export class WebRTCDemo {
 	 *
 	 * @param {RTCSessionDescription} sdp
 	 */
-	_onSDP(sdp) {
+	_onSDP(sdp, inputMs) {
 		const peer = this.peerConnection;
 		if (!peer || this._destroyed) return;
 		if (sdp.type === "answer") {
+			// The first picture may arrive before the channel's clock samples.
+			if (Number.isSafeInteger(inputMs)) this._sampleInputClock(inputMs);
 			this.recovery?.negotiating();
 			// Rewrite ICE candidate IPs in the SDP answer to match the host
 			// the browser actually connected to. This is needed when the server
@@ -553,12 +555,7 @@ export class WebRTCDemo {
 		}
 
 		if ((msg.type === 'network' || msg.type === 'input_capabilities') && Number.isSafeInteger(msg.data?.input_ms)) {
-			// Samples can queue behind video. Age the best offset by 200 ppm for clock drift.
-			const arrived = performance.now();
-			const previous = this.inputStamp;
-			let offset = msg.data.input_ms - arrived;
-			if (previous) offset = Math.max(offset, previous.offset - (arrived - previous.arrived) * 0.0002);
-			this.inputStamp = { offset, arrived };
+			this._sampleInputClock(msg.data.input_ms);
 		}
 		if (msg.type !== 'force_disconnect') this.recovery?.alive();
 		if (msg.type === 'probe') {
@@ -745,16 +742,25 @@ export class WebRTCDemo {
 		}
 	}
 
+	_sampleInputClock(inputMs) {
+		// Samples can queue behind video. Age the best offset by 200 ppm for clock drift.
+		const arrived = performance.now();
+		const previous = this.inputStamp;
+		let offset = inputMs - arrived;
+		if (previous) offset = Math.max(offset, previous.offset - (arrived - previous.arrived) * 0.0002);
+		this.inputStamp = { offset, arrived };
+	}
+
 	/**
 	 * Sends message to peer data channel.
 	 *
 	 * @param {String} message
 	 */
-	sendDataChannelMessage(message, input = false) {
+	sendDataChannelMessage(message, input = false, capturedAt) {
 		if (input) {
 			if (this.inputBlocked) return false;
 			if (this.inputStamp) {
-				const stamp = Math.floor(performance.now() + this.inputStamp.offset);
+				const stamp = Math.floor((capturedAt ?? performance.now()) + this.inputStamp.offset);
 				message = 'live,' + stamp + ',' + message;
 			}
 		}
@@ -1104,7 +1110,8 @@ export class WebRTCDemo {
 		}
 
 		// Create the data channel from the browser side so it appears in the offer.
-		// The server will accept it via str0m's ChannelOpen event.
+		// Leave IDs to DCEP on every attempt. The browser picks odd streams
+		// for an active answer and even streams for a passive answer.
 		this._send_channel = this.peerConnection.createDataChannel("input", { ordered: true });
 		this._send_channel.onmessage = this._onPeerDataChannelMessage.bind(this);
 		const channel = this._send_channel;

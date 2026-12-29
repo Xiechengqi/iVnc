@@ -25,7 +25,7 @@ function guardReplay(term, replaying) {
     };
 }
 
-export function createTerminalSession({ term, tt, setStatus, retryButton }) {
+export function createTerminalSession({ term, tt, setStatus, retryButton, firstSignal }) {
     const recovery = window.__ivncRecovery;
     const key = 'ivnc.terminal.session';
     const owner = globalThis.crypto?.randomUUID?.() || `terminal-${Date.now()}-${Math.random().toString(36).slice(2)}`;
@@ -160,6 +160,10 @@ export function createTerminalSession({ term, tt, setStatus, retryButton }) {
 
     function connect() {
         if (!canConnect()) return;
+        if (firstSignal) {
+            firstSignal.then(() => { firstSignal = null; connect(); });
+            return;
+        }
         if (socket && Date.now() - lastSeen < (ready ? 40000 : 10000)) return;
         close();
         lastSeen = Date.now();

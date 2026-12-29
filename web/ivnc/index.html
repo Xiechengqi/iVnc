@@ -6,6 +6,19 @@
   <meta name="theme-color" content="#1a1a2e">
   <title>iVnc Remote Desktop</title>
   <base href="/">
+  <script>
+    // Fetch alongside the module graph. Only the two configs belong to the view.
+    (() => {
+      const base = location.pathname.startsWith('/app-view/') ? location.pathname : '/';
+      const get = (url, signal) => fetch(url, { cache: 'no-store', credentials: 'same-origin', signal })
+        .catch(error => { console.warn('iVnc startup fetch failed', error); return null; });
+      const controller = new AbortController();
+      window.__ivncStartup = {
+        session: { response: get('/auth/session', controller.signal), controller },
+        ws: get(base + 'ws-config'), ui: get(base + 'ui-config')
+      };
+    })();
+  </script>
   <link rel="manifest" href="/manifest.json">
   <link rel="icon" href="/icons/icon.svg">
   <link rel="apple-touch-icon" href="/icons/icon-192.png">
@@ -13,7 +26,7 @@
 <body>
   <div id="app"></div>
   <script type="module">
-    import '/auth-client.js';
+    import { checkResponse } from '/auth-client.js';
     import { startDesktop } from '/ivnc-core.js';
 
     (async function() {
@@ -25,7 +38,6 @@
       if (!window.__IVNC_APP_VIEW__ && 'serviceWorker' in navigator) {
         navigator.serviceWorker.register('/sw.js').catch(err => console.warn('Service worker unavailable', err));
       }
-      const configBase = window.__IVNC_APP_VIEW__ ? window.location.pathname : '/';
       window.__IVNC_WS_HOST__ = window.location.hostname;
       // Server replaces __IVNC_INJECTED_PORT__ with actual port (e.g., "8007")
       // The variable name __IVNC_WS_PORT__ is preserved
@@ -36,11 +48,13 @@
         window.__IVNC_WS_PORT__ = "8007";
       }
       window.__IVNC_TCP_ONLY__ = false;
-      const config = name => fetch(`${configBase}${name}`, { cache: 'no-store' })
-        .then(resp => resp.ok ? resp.json() : null)
+      const config = pending => pending.then(checkResponse)
+        .then(resp => resp?.ok ? resp.json() : null)
         .catch(err => console.warn('iVnc startup config fetch failed', err));
+      const { ws, ui } = window.__ivncStartup;
+      delete window.__ivncStartup;
       const [authenticated, wsConfig, uiConfig] = await Promise.all([
-        window.__ivncAuthReady, config('ws-config'), config('ui-config')
+        window.__ivncAuthReady, config(ws), config(ui)
       ]);
       if (authenticated === false || window.__ivncAuthRedirecting) return;
       window.__IVNC_WEB_NAVIGATION__ = window.__IVNC_APP_VIEW__ && wsConfig?.web_navigation === 1;

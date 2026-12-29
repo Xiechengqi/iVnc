@@ -29,6 +29,7 @@ import { WebRTCDemo } from "./lib/webrtc.js?v=28";
 import { WebRTCDemoSignaling } from "./lib/signaling.js?v=1";
 import { stringToBase64 } from "./lib/util.js?v=1";
 import { Input } from "./lib/input2.js?v=23";
+import { createStartupInput } from "./lib/startup-input.js";
 import { usesTouchKeyboard } from "./lib/text-input.js";
 import { Terminal } from "@xterm/xterm";
 import { createTerminalSession } from "./terminal-session.js";
@@ -478,7 +479,8 @@ function InitUI() {
 		display: flex;
 		align-items: center;
 		padding: 0 4px;
-		z-index: 1000;
+		/* Keep running-task controls above the video connection status. */
+		z-index: 1003;
 		box-sizing: border-box;
 		transform: translateY(100%);
 		transition: transform 0.15s ease;
@@ -1184,7 +1186,7 @@ function minimizeOverlayControllersExcept(activeController = null) {
     minimizeOtherOverlays(activeController);
 }
 
-function createWebTerminalController() {
+function createWebTerminalController(firstSignal) {
 	installOverlayModalInputGuard();
 	let modal = null;
 	let terminal = null;
@@ -1385,7 +1387,7 @@ function createWebTerminalController() {
 		body.addEventListener('keydown', handleTerminalShortcut);
 		body.addEventListener('paste', handleTerminalPaste);
 		session = createTerminalSession({
-			term: terminal, tt, setStatus,
+			term: terminal, tt, setStatus, firstSignal,
 			retryButton: modal.querySelector('.web-terminal-retry'),
 		});
 		terminal.onSelectionChange(copyCompletedSelection);
@@ -2018,7 +2020,14 @@ export default function webrtc() {
 	let debugEntries = [];
 	const toolbarFeatures = (window.__IVNC_UI_CONFIG__ && window.__IVNC_UI_CONFIG__.features) || {};
 	const toolbarFeatureEnabled = (name) => toolbarFeatures[name] !== false;
-	const terminalController = createWebTerminalController();
+	// Chrome serializes WebSocket handshakes to the same address. Give this
+	// view's first signaling attempt priority, even when recovery is shared.
+	let releaseSockets;
+	const firstSignal = new Promise(resolve => {
+		const timeout = setTimeout(resolve, 3000);
+		releaseSockets = () => { clearTimeout(timeout); resolve(); };
+	});
+	const terminalController = createWebTerminalController(firstSignal);
 	const proxyController = createProxyModalController();
 	const consoleController = createConsoleModalController(toolbarFeatureEnabled('console'));
 	let encoderLabel = "";
@@ -2093,6 +2102,7 @@ export default function webrtc() {
 	var metricsLoopId = null;
 	var webrtc = null;
 	var input = null;
+	let startupInput;
 	let useCssScaling = true;
 	let networkQualityBadge = null;
 	let networkQualityLevel = 'unknown';
@@ -3185,7 +3195,9 @@ export default function webrtc() {
 				}
 			}
 
-			if (!window.__IVNC_APP_VIEW__ && !window.__IVNC_EMBED__ && toolbarFeatures.agent === true) {
+			function startAgent() {
+				if (!viewportController || window.__ivncAuthRedirecting || window.__IVNC_APP_VIEW__
+					|| window.__IVNC_EMBED__ || toolbarFeatures.agent !== true) return;
 				agentPanel?.destroy();
 				const agentClient = createAgentClient();
 				agentCursorControl?.destroy();
@@ -3210,7 +3222,8 @@ export default function webrtc() {
 					openSettings: () => consoleController.openSection('agent'),
 					onInteraction: () => viewportController?.layout(),
 				});
-				toolbarController.addTool(agentPanel.button);
+				toolbarController.addTool(agentPanel.button, false, null, 0);
+				viewportController.setSidebar(agentPanel.sidebar);
 			}
 			// Pin button (first element in taskbar)
 			let taskbarPinned = getBoolParam('taskbar_pinned', true);
@@ -3711,6 +3724,7 @@ export default function webrtc() {
 						if (covered !== mainCovered) {
 							mainCovered = covered;
 							input?.setViewActive(!covered);
+							startupInput?.update();
 							updateStatusDisplay();
 							webrtc?.playback?.setActive(!covered);
 							clipboardController?.cancel();
@@ -3733,7 +3747,6 @@ export default function webrtc() {
 			viewportController?.destroy();
 			viewportController = createViewport({
 				root: appDiv, container: videoContainer, video: videoElement, overlay: overlayInput,
-				sidebar: agentPanel?.sidebar,
 				toolbar: taskbar, isToolbarReserved: () => taskbarVisibility.isReserved(), embedded: !!window.__IVNC_EMBED__,
 				onChange: ({ changed }) => {
 					input?.resize();
@@ -3794,6 +3807,7 @@ export default function webrtc() {
             window.addEventListener('ivnc-overlay-interaction', () => { if (!virtualKeyboard?.pinned?.()) virtualKeyboard?.close('overlay'); });
             document.addEventListener('visibilitychange', () => { if (document.hidden && !virtualKeyboard?.pinned?.()) virtualKeyboard?.close('hidden'); });
             window.addEventListener('ivnc-auth-ended', () => {
+                startupInput?.cancel();
                 terminalController.destroy();
                 virtualKeyboardSettingsBridge = null;
                 virtualKeyboard?.destroy(); virtualKeyboard = null;
@@ -3852,6 +3866,7 @@ export default function webrtc() {
 					recoveryState = value;
 					webrtc.inputBlocked = !!value;
 					if (value && !wasBlocked) {
+						startupInput.cancel();
 						clipboardController?.cancel(false);
 						gestureController?.reset();
 						toolbarController?.resetNavigation();
@@ -3874,8 +3889,10 @@ export default function webrtc() {
 			});
 			webrtc.onplaybackstatechange = ({ state }) => {
 				videoPlaybackState = state;
+				startupInput.update();
 				showStart = ['blocked', 'no-data', 'decode-error', 'playback-error', 'connection-error', 'unsupported'].includes(state);
 				if (state === 'unsupported' || state === 'connection-error') {
+					startupInput.cancel();
 					webrtc.recovery.stop();
 					resetNetworkQuality('offline');
 				}
@@ -3895,6 +3912,7 @@ export default function webrtc() {
 						window.__ivncViewActive = active;
 						embeddedPreview = message.preview === true;
 						embeddedVisible = message.visible ?? active;
+						startupInput.update();
 						webrtc.setAudioMuted(embeddedPreview || message.muted === true);
 						webrtc.playback.setActive(embeddedVisible);
 						if (embeddedPreview && !embeddedVisible && !videoElement.paused) videoElement.pause();
@@ -3929,14 +3947,21 @@ export default function webrtc() {
 			const send = (data, isCurrent = null) => {
 				if (embeddedPreview || webrtc.inputBlocked) return false;
 				agentCursorOverlay?.input(data);
+				if (startupInput.capturing) return startupInput.record(data, isCurrent);
+				if (webrtc._send_channel?.readyState !== 'open') return false;
 				if (clipboardController) return clipboardController.sendInput(data, isCurrent);
 				if (isCurrent && !isCurrent()) return false;
 				return webrtc.sendDataChannelMessage(data, true);
 			}
 			input = new Input(overlayInput, send, false, 0, useCssScaling);
+			startupInput = createStartupInput(webrtc, input, () => videoPlaybackState === 'playing' && !recovery.offline
+				&& !webrtc.inputBlocked && !document.hidden && !mainCovered && !embeddedPreview
+				&& window.__ivncViewActive !== false && (!window.__IVNC_EMBED__ || embeddedVisible));
             // Releases and cancellation must reach the old connection even
             // after it becomes inactive; they must not wait behind a paste.
-            input.sendControl = data => !embeddedPreview && webrtc._send_channel?.readyState === 'open' && webrtc.sendDataChannelMessage(data);
+            input.sendControl = data => !embeddedPreview && (startupInput.capturing
+                ? startupInput.record(data, null, true)
+                : webrtc._send_channel?.readyState === 'open' && webrtc.sendDataChannelMessage(data));
 			window.__ivncInput = input;
 			input.onimepreferencechange = enabled => setImePreference(enabled, true);
             input.ontextinputerror = reason => {
@@ -3972,7 +3997,10 @@ export default function webrtc() {
 				else if (/\(40[13] /.test(message)) endView('revoked');
 			};
 
-			signaling.ondisconnect = () => webrtc.recovery.socketClosed();
+			signaling.ondisconnect = () => {
+				startupInput.cancel();
+				webrtc.recovery.socketClosed();
+			};
 
 			// Send webrtc status and error messages to logs.
 			webrtc.onstatus = (message) => {
@@ -3996,6 +4024,7 @@ export default function webrtc() {
 
 			webrtc.onconnectionstatechange = (state) => {
 				videoConnected = state;
+				if (['disconnected', 'failed', 'closed'].includes(state)) startupInput.cancel();
 				if (['failed', 'closed'].includes(state)) {
 					webrtc.recovery.failed();
 					uploads.disconnect();
@@ -4028,14 +4057,15 @@ export default function webrtc() {
 			};
 			webrtc.ondatachannelopen = () => {
 				webrtc.recovery.alive();
+				startupInput.update();
 				lastSentResolution = null;
 				console.log("Data channel opened");
 				routeMediaCapture();
 				// Bind input handlers.
 				input.setInputCapabilities(null);
-				input.attach();
+				if (!input.inputAttached) input.attach();
 				clipboardController?.connected();
-				input.setDisplayState(null);
+				if (input.displayState) input.setDisplayState(null);
 				webrtc.sendDataChannelMessage("_probe,1");
 				webrtc.sendDataChannelMessage("_display,1");
 				webrtc.sendDataChannelMessage(`_key_repeat,1,${Math.floor(performance.now())}`);
@@ -4045,6 +4075,7 @@ export default function webrtc() {
 				sendClientPersistedSettings();
 				sendClientBrowserFeatures();
 				startClientActivityReporting();
+				startupInput.open();
 
                 // Restore desired state, never toggle on reconnect. Embedded
                 // views inherit the parent's latest preference, not storage.
@@ -4071,6 +4102,7 @@ export default function webrtc() {
 			}
 
 			webrtc.ondatachannelclose = () => {
+				startupInput.cancel();
 				suspendedChannel = null;
 				uploads.disconnect();
 				webrtc.networkReport = null;
@@ -4217,9 +4249,16 @@ export default function webrtc() {
 			// TCP-only: directly connect using the SDP answer's TCP candidate.
 			const windowResolution = input.getWindowResolution();
 			signaling.currRes = windowResolution;
+			firstSignal.then(startAgent);
 			webrtc.connect();
+			webrtc._send_channel?.addEventListener('error', startupInput.cancel, { once: true });
+			const socket = signaling._ws_conn;
+			if (socket?.readyState === WebSocket.CONNECTING) {
+				for (const type of ['open', 'error', 'close']) socket.addEventListener(type, releaseSockets, { once: true });
+			} else releaseSockets();
 		},
 		cleanup() {
+			startupInput?.cancel();
 			cleanupCapture();
 			stopPlaybackLanguageUpdates();
 			stopDisplayModeLanguageUpdates();

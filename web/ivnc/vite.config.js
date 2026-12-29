@@ -60,8 +60,20 @@ export default defineConfig({
     host: '0.0.0.0',
     allowedHosts: true,
   },
+  // A page can start the keyboard long after a server update. Like the
+  // Rime modules it imports, keep the lazy worker at a revalidated URL.
+  worker: { rollupOptions: { output: { entryFileNames: 'rime/[name].js' } } },
   plugins: [
     rimeAssets(),
+    // The proxy panel and older callers use fixed entry URLs. Re-export
+    // the canonical module so it still runs just once per document.
+    { name: 'ivnc-entry-aliases', generateBundle(_, bundle) {
+      for (const chunk of Object.values(bundle)) {
+        if (chunk.type !== 'chunk' || !chunk.isEntry) continue;
+        this.emitFile({ type: 'asset', fileName: chunk.name + '.js',
+          source: `export * from "./${chunk.fileName}";\n` });
+      }
+    } },
     { name: 'ivnc-public-shell', closeBundle() {
       const root = fileURLToPath(new URL('.', import.meta.url));
       copyFileSync(root + 'sw.js', root + 'dist/sw.js');
@@ -75,6 +87,7 @@ export default defineConfig({
   build: {
     target: 'chrome94',
     rollupOptions: {
+      preserveEntrySignatures: 'exports-only',
       input: {
         main: './index.html',
         ai: './ai.html',
@@ -85,9 +98,7 @@ export default defineConfig({
         'auth-client': './auth-client.js',
       },
       output: {
-        entryFileNames: (chunkInfo) => {
-          return chunkInfo.name === 'ivnc-core' ? 'ivnc-core.js' : '[name].js';
-        }
+        entryFileNames: '[name]-[hash].js',
       }
     }
   },

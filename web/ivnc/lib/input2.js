@@ -1250,6 +1250,7 @@ export class Input {
         this._trackpadLastTapTime = 0;
         this._trackpadIsDragging = false;
         this._trackpadTapTimeout = null;
+        this._touchReleases = new Set();
         this._trackpadLastScrollCentroid = null;
         this._touchScrollLastCentroid = null;
         this.gestureNavigation = null;
@@ -2075,7 +2076,7 @@ export class Input {
 
             if (touchCountBeforeEnd === 2 && wasTap) {
                 this.buttonMask |= (1 << 2); this.send(`m2,0,0,${this.buttonMask},0`);
-                setTimeout(() => { this.buttonMask &= ~(1 << 2); this.send(`m2,0,0,${this.buttonMask},0`); }, 50);
+                this._releaseTap(1 << 2, 50, true);
                 this._trackpadGestureMode = 'completed';
                 this._trackpadLastTapTime = 0;
             }
@@ -2083,7 +2084,7 @@ export class Input {
                 this._trackpadLastTapTime = now;
                 this._trackpadTapTimeout = setTimeout(() => {
                     this.buttonMask |= 1; this.send(`m2,0,0,${this.buttonMask},0`);
-                    setTimeout(() => { this.buttonMask &= ~1; this.send(`m2,0,0,${this.buttonMask},0`); }, 50);
+                    this._releaseTap(1, 50, true);
                 }, 200);
             }
 
@@ -2204,7 +2205,21 @@ export class Input {
         }
     }
 
+    _releaseTap(mask, delay, relative = false) {
+        const timer = setTimeout(() => {
+            this._touchReleases.delete(timer);
+            if (!(this.buttonMask & mask)) return;
+            this.buttonMask &= ~mask;
+            if (relative) this.send(`m2,0,0,${this.buttonMask},0`);
+            else this._sendMouseState();
+        }, delay);
+        this._touchReleases.add(timer);
+    }
+
     _resetTouchState() {
+        // A delayed release must not reach a new view or connection.
+        for (const timer of this._touchReleases) clearTimeout(timer);
+        this._touchReleases.clear();
         this._activeTouches.clear();
         this._trackpadTouches.clear();
         this._activeTouchIdentifier = null;
@@ -2293,12 +2308,7 @@ export class Input {
                                 this.y = physicalYAtPressStart;
                                 this.buttonMask |= (1 << 2);
                                 this._sendMouseState();
-                                setTimeout(() => {
-                                    if ((this.buttonMask & (1 << 2)) !== 0) {
-                                        this.buttonMask &= ~(1 << 2);
-                                        this._sendMouseState();
-                                    }
-                                }, 50);
+                                this._releaseTap(1 << 2, 50);
                             }
                         }
                         this._longPressTimer = null;
@@ -2431,7 +2441,7 @@ export class Input {
                         const origin = { clientX: startData.startX, clientY: startData.startY };
                         this._calculateTouchCoordinates(origin); this.buttonMask |= 1; this._sendMouseState(); preventDefault = true;
                         this.textInput.touch(origin);
-                        setTimeout(() => { this.buttonMask &= ~1; this._sendMouseState(); }, 10);
+                        this._releaseTap(1, 10);
                     }
                 } else if (!swipeDetected && identifier === this._activeTouchIdentifier) {
                     this._calculateTouchCoordinates(endedTouch); this.buttonMask &= ~1; this._sendMouseState();
@@ -2484,7 +2494,7 @@ export class Input {
                                         currentActiveTouchData.longPressCompleted = true;
                                         this.x = physicalXAtPressStart; this.y = physicalYAtPressStart;
                                         this.buttonMask |= (1 << 2); this._sendMouseState();
-                                        setTimeout(() => { if ((this.buttonMask & (1 << 2)) !== 0) { this.buttonMask &= ~(1 << 2); this._sendMouseState(); } }, 50);
+                                        this._releaseTap(1 << 2, 50);
                                     }
                                 }
                                 this._longPressTimer = null;

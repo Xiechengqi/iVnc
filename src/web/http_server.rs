@@ -10,7 +10,9 @@
 
 use crate::web::auth::{self, AuthContext, TransportSecurity};
 use crate::web::downloads;
-use crate::web::embedded_assets::{get_embedded_file, has_embedded_assets, ui_version};
+use crate::web::embedded_assets::{
+    get_embedded_file, has_embedded_assets, hashed_asset, ui_version,
+};
 use crate::web::github_update::{self, DownloadEvent, GithubProxy};
 use crate::web::proxy_cookies::MiaoCookieScope;
 use crate::web::shared::SharedState;
@@ -38,7 +40,7 @@ use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tower::Service;
-use tower_http::services::{ServeDir, ServeFile};
+use tower_http::services::ServeDir;
 
 use crate::apps::api::AppsState;
 use crate::webrtc::SessionManager;
@@ -278,9 +280,8 @@ pub async fn run_http_server_with_webrtc(
         app.fallback(embedded_fallback_handler).with_state(state)
     } else {
         let static_root = std::env::var("IVNC_WEB_ROOT").unwrap_or_else(|_| "web/ivnc".to_string());
-        let index_path = PathBuf::from(&static_root).join("index.html");
-        let static_service = ServeDir::new(&static_root).fallback(ServeFile::new(index_path));
-        app.fallback_service(static_service).with_state(state)
+        app.fallback_service(static_files(&static_root))
+            .with_state(state)
     };
 
     // Merge apps routes after with_state (both are Router<()> now)
@@ -360,6 +361,9 @@ pub async fn run_http_server_with_webrtc(
             }
         };
 
+        if let Err(e) = tcp_stream.set_nodelay(true) {
+            warn!("Cannot set TCP_NODELAY for {peer_addr}: {e}");
+        }
         let app = app.clone();
         let sm = session_manager.clone();
         let media_router = metrics_state.media_router.clone();
@@ -551,7 +555,7 @@ fn state_change_needs_same_origin(path: &str) -> bool {
 async fn worker_boundary(req: Request<Body>, next: middleware::Next) -> Response {
     let path = req.uri().path();
     if crate::remote::worker::is_worker() && !worker_path_allowed(path) {
-        return (StatusCode::NOT_FOUND, "Not found").into_response();
+        return auth::no_store((StatusCode::NOT_FOUND, "Not found").into_response());
     }
     if state_change_needs_same_origin(path)
         && !matches!(*req.method(), Method::GET | Method::HEAD)
@@ -559,7 +563,13 @@ async fn worker_boundary(req: Request<Body>, next: middleware::Next) -> Response
     {
         return (StatusCode::FORBIDDEN, "Invalid request origin").into_response();
     }
-    next.run(req).await
+    // This outer boundary also covers public routes and disabled features
+    // which can return a 404 before the authentication middleware runs.
+    let response = next.run(req).await;
+    if response.status() == StatusCode::NOT_FOUND {
+        return auth::no_store(response);
+    }
+    response
 }
 
 /// Serves the configured certificate and reloads it when the files change, so a
@@ -881,7 +891,10 @@ async fn console_remote_access_middleware(
     req: Request<Body>,
     next: middleware::Next,
 ) -> Response {
-    if !state.config.agent.enabled && matches!(req.uri().path(), "/ai" | "/ai.html" | "/ai.js") {
+    if !state.config.agent.enabled
+        && (matches!(req.uri().path(), "/ai" | "/ai.html" | "/ai.js")
+            || hashed_asset(req.uri().path()) == Some("ai"))
+    {
         return StatusCode::NOT_FOUND.into_response();
     }
     if state.config.ui_features.console_enabled || !is_console_management_path(req.uri().path()) {
@@ -916,6 +929,7 @@ fn is_console_management_path(path: &str) -> bool {
         || path == "/console.html"
         || path == "/console.css"
         || path == "/console.js"
+        || hashed_asset(path) == Some("console")
         || path.starts_with("/api/console/")
         || path == "/api/apps"
         || path.starts_with("/api/apps/")
@@ -1107,6 +1121,36 @@ async fn embedded_fallback_handler(method: Method, uri: Uri, headers: HeaderMap)
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
     get_embedded_file(uri.path(), &headers).await
+}
+
+// IVNC_WEB_ROOT keeps its navigation fallback, but an old chunk URL
+// must never get a cacheable copy of the new index.html.
+fn static_files(root: &str) -> Router {
+    use super::embedded_assets::{StaticAsset, IMMUTABLE};
+    let fallback = get(|uri: Uri, headers: HeaderMap| async move {
+        if hashed_asset(uri.path()).is_some() {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        index_handler(headers).await
+    });
+    Router::new()
+        .fallback_service(ServeDir::new(root).fallback(fallback))
+        .layer(middleware::map_response(
+            |uri: Uri, mut response: Response| async move {
+                if hashed_asset(uri.path()).is_none()
+                    || !(response.status().is_success()
+                        || response.status() == StatusCode::NOT_MODIFIED)
+                {
+                    return auth::no_store(response);
+                }
+                response.extensions_mut().insert(StaticAsset);
+                response.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    header::HeaderValue::from_static(IMMUTABLE),
+                );
+                response
+            },
+        ))
 }
 
 /// Change password handler
@@ -1666,7 +1710,9 @@ async fn proxy_panel_ws_handler(
             request.headers_mut().insert(name, value.clone());
         }
     }
-    let upstream_socket = match tokio_tungstenite::connect_async(request).await {
+    let upstream_socket = match tokio_tungstenite::connect_async_with_config(request, None, true)
+        .await
+    {
         Ok((socket, _)) => socket,
         Err(error) => {
             let status = match &error {
@@ -2728,12 +2774,12 @@ mod tests {
                 "127.0.0.1:1234".parse().unwrap(),
             )))
             .with_state(state);
-        let get = |path| {
+        let get = |path: &str| {
             Request::get(path)
                 .header(header::AUTHORIZATION, format!("Basic {credentials}"))
                 .header(header::ACCEPT_ENCODING, "gzip")
         };
-        for path in ["/", "/auth/login", "/auth/session", "/ui-config"] {
+        for path in ["/", "/auth/login", "/auth/session", "/ui-config", "/sw.js"] {
             let response = app
                 .call(get(path).body(Body::empty()).unwrap())
                 .await
@@ -2743,6 +2789,41 @@ mod tests {
                 response.headers()[header::CACHE_CONTROL],
                 "no-store, max-age=0"
             );
+            assert!(!response.headers().contains_key(header::ETAG));
+        }
+        use crate::web::embedded_assets::{hashed_asset, WebAssets, IMMUTABLE};
+        for entry in ["main", "ivnc-core", "auth-client", "login"] {
+            let asset = WebAssets::iter()
+                .find(|path| hashed_asset(path) == Some(entry))
+                .unwrap();
+            let path = format!("/{asset}");
+            let response = app
+                .call(get(&path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], IMMUTABLE);
+            let public = app
+                .call(Request::get(&path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let expected = if matches!(entry, "login" | "auth-client") {
+                StatusCode::OK
+            } else {
+                StatusCode::UNAUTHORIZED
+            };
+            assert_eq!(public.status(), expected, "{path}");
+        }
+        for path in ["/assets/missing-X-y_z123.js", "/ivnc-core-12345678.js"] {
+            let response = app
+                .call(get(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            assert!(response.headers()[header::CACHE_CONTROL]
+                .to_str()
+                .unwrap()
+                .contains("no-store"));
             assert!(!response.headers().contains_key(header::ETAG));
         }
         let path = "/ivnc-core.js";
@@ -2772,6 +2853,32 @@ mod tests {
             denied.headers()[header::CACHE_CONTROL],
             "no-store, max-age=0"
         );
+    }
+
+    #[tokio::test]
+    async fn web_root_never_caches_the_navigation_fallback_as_a_chunk() {
+        use super::{header, Body, Request, Service};
+        use crate::web::embedded_assets::{hashed_asset, WebAssets, IMMUTABLE};
+        let mut app = super::static_files("web/ivnc/dist");
+        let asset = WebAssets::iter()
+            .find(|path| hashed_asset(path) == Some("ivnc-core"))
+            .unwrap();
+        for (path, status, policy) in [
+            (format!("/{asset}"), StatusCode::OK, IMMUTABLE),
+            (
+                "/assets/missing-X-y_z123.js".into(),
+                StatusCode::NOT_FOUND,
+                "no-store, max-age=0",
+            ),
+            ("/sw.js".into(), StatusCode::OK, "no-store, max-age=0"),
+        ] {
+            let response = app
+                .call(Request::get(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], policy);
+        }
     }
 
     #[tokio::test]
@@ -2808,6 +2915,10 @@ mod tests {
                     .unwrap();
                 let response = app.call(req).await.unwrap();
                 assert_eq!(response.status(), expected);
+                assert_eq!(
+                    response.headers()[header::CACHE_CONTROL],
+                    "no-store, max-age=0"
+                );
                 if expected == StatusCode::SEE_OTHER {
                     assert_eq!(
                         response.headers()[header::LOCATION],
@@ -2817,7 +2928,9 @@ mod tests {
                     let body = super::to_bytes(response.into_body(), 64 * 1024)
                         .await
                         .unwrap();
-                    assert!(String::from_utf8(body.to_vec()).unwrap().contains("ai.js"));
+                    assert!(String::from_utf8(body.to_vec())
+                        .unwrap()
+                        .contains("src=\"./ai-"));
                 }
             }
             if login && enabled {
@@ -3122,6 +3235,7 @@ mod tests {
             "/console.html",
             "/console.css",
             "/console.js",
+            "/console-X-y_z123.js",
             "/api/console/sessions",
             "/api/console/display",
             "/api/apps",
