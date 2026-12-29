@@ -18,6 +18,12 @@ use tokio::sync::mpsc;
 const COMMIT_DELAY: Duration = Duration::from_millis(5);
 const QUIET: Duration = Duration::from_millis(100);
 const MAX_WAIT: Duration = Duration::from_secs(1);
+const TAIL_BYTES: usize = 64;
+
+enum Trigger {
+    Poll,
+    TextCommit { matched_revision: Option<u64> },
+}
 
 #[derive(Clone, Copy)]
 enum OfferKind {
@@ -209,19 +215,42 @@ impl PasteGate {
         }
     }
 
-    pub(crate) fn text_commit(&mut self, focus: &WlSurface, now: Instant) {
+    /// Compare while handling set_surrounding_text. Only the revision needs
+    /// to survive until commit, even if the selection changes in between.
+    pub(crate) fn matching_revision(&self, before_cursor: &str) -> Option<u64> {
+        let pending = self.pending.as_ref()?;
+        let plain = pending.command.plain_text()?;
+        // Skip a partial first code point without scanning a large clipboard.
+        let tail = &plain[plain.len().saturating_sub(TAIL_BYTES)..];
+        let start = tail.iter().position(|b| !(0x80..=0xbf).contains(b))?;
+        let tail = std::str::from_utf8(&tail[start..]).ok()?;
+        // Textareas normalize line endings to LF, including trailing newlines.
+        let matches = if tail.contains('\r') {
+            before_cursor.ends_with(&tail.replace("\r\n", "\n").replace('\r', "\n"))
+        } else {
+            before_cursor.ends_with(tail)
+        };
+        matches.then_some(pending.revision)
+    }
+
+    pub(crate) fn text_commit(
+        &mut self,
+        focus: &WlSurface,
+        matched_revision: Option<u64>,
+        now: Instant,
+    ) {
         if self.focus() == Some(focus) {
-            self.advance(now, true);
+            self.advance(now, Trigger::TextCommit { matched_revision });
         }
     }
 
     /// Returns the next absolute wakeup. A first read still in progress keeps
     /// the command's own timeout, including the shorter IME and agent limits.
     pub fn poll(&mut self, now: Instant) -> Option<Instant> {
-        self.advance(now, false)
+        self.advance(now, Trigger::Poll)
     }
 
-    fn advance(&mut self, now: Instant, commit: bool) -> Option<Instant> {
+    fn advance(&mut self, now: Instant, trigger: Trigger) -> Option<Instant> {
         let pending = self.pending.as_ref()?;
         if !pending.command.is_valid_at(now) {
             // Internal (id 0) commands own a private reply channel. Closing it
@@ -257,13 +286,23 @@ impl PasteGate {
         let mut history = PasteHistory::for_client(&client);
         let expected = &mut history.counts[pending.kind as usize];
         let enough = reads.in_flight == 0 && reads.count >= (*expected).max(1);
+        let committed = match trigger {
+            Trigger::Poll => false,
+            Trigger::TextCommit { matched_revision } => {
+                // A new client's second read may still be coming. Keep the
+                // original timing rules for its first single-read sample.
+                let inserted = matched_revision == Some(pending.revision)
+                    && (*expected != 0 || reads.count > 1);
+                now >= last + COMMIT_DELAY || (inserted && now >= last)
+            }
+        };
         let quiet = last + QUIET;
         if now >= limit {
             // Forget a high outlier instead of forcing every later paste to
             // hit the limit. Never learn from a partial set of reads.
             *expected = 0;
             history.last = None;
-        } else if enough && (now >= quiet || (commit && now >= last + COMMIT_DELAY)) {
+        } else if enough && (now >= quiet || committed) {
             *expected = reads.count;
             history.last = Some((pending.revision, pending.kind));
         } else {

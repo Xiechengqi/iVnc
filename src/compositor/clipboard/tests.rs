@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     clipboard::paste::TRANSFER_TIMEOUT,
-    compositor::state::ClientState,
+    compositor::{state::ClientState, text_input::InputState},
     input::{InputEvent, InputEventData},
 };
 use smithay::reexports::{
@@ -50,6 +50,7 @@ struct Seat {
     focus: WlSurface,
     events: EventLoop<'static, ()>,
     gate: PasteGate,
+    editor: InputState,
     base: Instant,
     reply: mpsc::UnboundedSender<String>,
     replies: mpsc::UnboundedReceiver<String>,
@@ -60,12 +61,18 @@ impl Seat {
         let display = Display::new().unwrap();
         let (peer, focus) = connect(&display);
         let (reply, replies) = mpsc::unbounded_channel();
+        let gate = PasteGate::default();
+        let mut editor = InputState::default();
+        editor.enable();
+        editor.set_surrounding_text("", 0, &gate);
+        editor.commit();
         Self {
             display,
             peer,
             focus,
             events: EventLoop::try_new().unwrap(),
-            gate: PasteGate::default(),
+            gate,
+            editor,
             base: Instant::now(),
             reply,
             replies,
@@ -113,8 +120,14 @@ impl Seat {
             .finish(true, self.at(ms));
     }
 
+    fn surrounding(&mut self, text: &str) {
+        self.editor
+            .set_surrounding_text(text, text.len() as i32, &self.gate);
+    }
+
     fn commit(&mut self, ms: u64) {
-        self.gate.text_commit(&self.focus, self.at(ms));
+        let matched = self.editor.commit();
+        self.gate.text_commit(&self.focus, matched, self.at(ms));
     }
 
     fn expect(&mut self, id: u64, status: &str) {
@@ -135,10 +148,155 @@ impl Seat {
 }
 
 #[test]
+fn insertion_before_the_cursor_settles_in_two_ms_even_for_repeated_text() {
+    let mut seat = Seat::new();
+    seat.surrounding("后");
+    seat.commit(0);
+    for (id, prefix) in [(1, "你好🙂"), (2, "你好🙂你好🙂")] {
+        let start = id * 10;
+        seat.begin(seat.command(id, "你好🙂"), start);
+        seat.read(id, start + 1);
+        seat.read(id, start + 2);
+        seat.editor
+            .set_surrounding_text(&format!("{prefix}后"), prefix.len() as i32, &seat.gate);
+        assert!(seat.replies.try_recv().is_err());
+        seat.commit(start + 4);
+        seat.expect(id, "applied");
+    }
+}
+
+#[test]
+fn matches_need_the_learned_count_and_every_eof_on_that_commit() {
+    let mut seat = Seat::new();
+    seat.begin(seat.command(1, "A"), 0);
+    seat.read(1, 0);
+    let unfinished = seat.start_read(1, 1).unwrap();
+    seat.surrounding("A");
+    seat.commit(2);
+    assert!(seat.gate.busy());
+    unfinished.finish(true, seat.at(3));
+    assert_eq!(seat.gate.poll(seat.at(4)), Some(seat.at(103)));
+    seat.surrounding("A");
+    seat.commit(5); // replaying the same state after EOF cannot prove an edit
+    assert!(seat.gate.busy());
+    seat.commit(8);
+    seat.expect(1, "applied");
+
+    seat.begin(seat.command(2, "B"), 10);
+    seat.read(2, 10);
+    seat.surrounding("AB");
+    seat.commit(12);
+    assert_eq!(seat.gate.poll(seat.at(110)), Some(seat.at(1010)));
+    seat.read(2, 140);
+    assert_eq!(seat.gate.poll(seat.at(142)), Some(seat.at(240)));
+    seat.commit(145);
+    seat.expect(2, "applied");
+}
+
+#[test]
+fn unchanged_surrounding_cursor_updates_and_earlier_typing_keep_the_commit_delay() {
+    let mut seat = Seat::new();
+    seat.surrounding("A");
+    seat.commit(0);
+    seat.begin(seat.command(1, "A"), 1);
+    seat.read(1, 1);
+    seat.read(1, 2);
+    seat.commit(4); // no surrounding update
+    seat.surrounding("A");
+    seat.commit(4);
+    seat.surrounding("AA");
+    seat.surrounding("Ax"); // only the last request in this commit counts
+    seat.commit(4);
+    assert_eq!(seat.gate.poll(seat.at(6)), Some(seat.at(102)));
+    seat.commit(7);
+    seat.expect(1, "applied");
+
+    seat.begin(seat.command(2, "A"), 10);
+    seat.read(2, 10);
+    seat.read(2, 11);
+    seat.editor.set_surrounding_text("Ax", 1, &seat.gate); // cursor moved, text unchanged
+    seat.commit(13);
+    for cursor in [-1, 2, 99] {
+        // negative, inside a code point, past the end
+        seat.editor.set_surrounding_text("A🙂", cursor, &seat.gate);
+        seat.commit(13);
+    }
+    assert!(seat.gate.busy());
+    seat.surrounding("AxA");
+    seat.commit(14);
+    seat.expect(2, "applied");
+}
+
+#[test]
+fn a_buffered_match_cannot_confirm_a_later_paste_of_the_same_text() {
+    let mut seat = Seat::new();
+    seat.begin(seat.command(1, "A"), 0);
+    seat.read(1, 0);
+    seat.surrounding("A");
+    seat.gate.poll(seat.at(100));
+    seat.expect(1, "applied");
+    seat.begin(seat.command(2, "A"), 110);
+    seat.read(2, 110);
+    seat.commit(112);
+    assert!(seat.gate.busy());
+    seat.surrounding("AA");
+    seat.commit(113);
+    seat.expect(2, "applied"); // a learned single-read client
+}
+
+#[test]
+fn matches_only_a_nonempty_plain_text_tail_with_textarea_line_endings() {
+    let suffix = "界".repeat(21); // 63 bytes, so the 64-byte cut splits the emoji
+    let long = format!("{}🙂{suffix}", "a".repeat(150));
+    for (paste, inserted) in [
+        (long.as_str(), suffix.as_str()),
+        ("one\r\ntwo\r\n", "one\ntwo\n"),
+        ("a\rb\n\n", "a\nb\n\n"),
+        ("\n", "\n"),
+    ] {
+        let mut seat = Seat::new();
+        seat.begin(seat.command(1, paste), 0);
+        assert_eq!(seat.gate.matching_revision(inserted), Some(1));
+        let mut truncated = inserted.to_owned();
+        truncated.pop();
+        assert_eq!(seat.gate.matching_revision(&truncated), None);
+    }
+
+    let mut seat = Seat::new();
+    seat.begin(seat.command(1, ""), 0);
+    assert_eq!(seat.gate.matching_revision("anything"), None);
+    let mut seat = Seat::new();
+    let mut rich = seat.command(2, "<b>A</b>");
+    rich.formats.push(FormatSpec {
+        mime: "text/html".into(),
+        size: 8,
+    });
+    seat.begin(rich.clone(), 0);
+    seat.read(2, 1);
+    seat.read(2, 2);
+    seat.surrounding("<b>A</b>");
+    seat.commit(4);
+    assert!(seat.gate.busy());
+    seat.commit(7);
+    seat.expect(2, "applied");
+    rich.id = 3;
+    rich.text = Arc::from(&b"<b>A</b>A"[..]);
+    rich.formats.push(FormatSpec {
+        mime: "text/plain".into(),
+        size: 1,
+    });
+    seat.begin(rich, 10);
+    assert_eq!(seat.gate.matching_revision("A"), Some(3));
+}
+
+#[test]
 fn busy_first_paste_teaches_the_second_read_even_after_the_quiet_period() {
     let mut seat = Seat::new();
     seat.begin(seat.command(1, "A"), 0);
     seat.read(1, 0);
+    seat.surrounding("A");
+    seat.commit(2);
+    assert_eq!(seat.gate.poll(seat.at(99)), Some(seat.at(100)));
     assert_eq!(seat.gate.poll(seat.at(100)), None);
     seat.expect(1, "applied");
     assert!(seat.start_read(1, 130).is_none());
@@ -149,7 +307,8 @@ fn busy_first_paste_teaches_the_second_read_even_after_the_quiet_period() {
     assert_eq!(seat.gate.poll(seat.at(300)), Some(seat.at(1200)));
     assert!(seat.replies.try_recv().is_err());
     seat.read(2, 330);
-    seat.commit(335);
+    seat.surrounding("AB");
+    seat.commit(332);
     seat.expect(2, "applied");
 
     // A stale offer must no longer influence this client's next paste.
@@ -439,7 +598,7 @@ fn only_focused_commits_count_and_focus_or_selection_changes_end_the_wait() {
     seat.begin(seat.command(1, "A"), 0);
     seat.read(1, 1);
     seat.read(1, 2);
-    seat.gate.text_commit(&other, seat.at(12));
+    seat.gate.text_commit(&other, None, seat.at(12));
     seat.gate.focus_changed(Some(&seat.focus), seat.at(13));
     assert!(seat.gate.busy());
     assert!(seat.replies.try_recv().is_err());
