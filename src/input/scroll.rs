@@ -1,4 +1,4 @@
-//! High precision scroll input, in browser logical pixels (not encoded pixels).
+//! High precision scroll input in logical pixels.
 
 use smithay::{
     backend::input::{Axis, AxisSource},
@@ -16,6 +16,12 @@ pub struct ScrollDelta {
 }
 
 impl ScrollDelta {
+    /// The agent measures distances on the physical desktop image. Viewers
+    /// already send CSS pixels and use `from_pixels` directly.
+    pub fn from_agent_pixels(x: f64, y: f64, output_scale: f64) -> Option<Self> {
+        Self::from_pixels(x / output_scale, y / output_scale)
+    }
+
     pub fn from_pixels(x: f64, y: f64) -> Option<Self> {
         [x, y]
             .iter()
@@ -61,6 +67,26 @@ mod tests {
         assert_eq!(frame.axis.1, -10.0);
         assert_eq!(frame.v120, None);
         assert_eq!(frame.time, 42);
+    }
+
+    #[test]
+    fn agent_distances_scale_before_axis_and_wheel_conversion() {
+        let frame = |x, y, scale| {
+            ScrollDelta::from_agent_pixels(x, y, scale)
+                .unwrap()
+                .agent_axis_frame(42)
+        };
+        for (x, y) in [(120., 0.), (0., -120.), (-120., 120.)] {
+            let normal = frame(x, y, 1.);
+            let scaled = frame(x * 2., y * 2., 2.);
+            assert_eq!(scaled.source, normal.source);
+            assert_eq!(scaled.axis, normal.axis);
+            assert_eq!(scaled.v120, normal.v120);
+        }
+        assert_eq!(frame(240., 0., 2.).v120, Some((120, 0)));
+        for sign in [-1, 1] {
+            assert_eq!(frame(f64::from(sign), 0., 2.75).v120, Some((sign, 0)));
+        }
     }
 
     #[test]

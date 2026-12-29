@@ -5,6 +5,7 @@
 
 pub mod agent_seat;
 pub mod clipboard;
+pub mod coordinates;
 pub mod cursor;
 pub mod extensions;
 pub mod grabs;

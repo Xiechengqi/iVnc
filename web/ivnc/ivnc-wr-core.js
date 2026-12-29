@@ -36,6 +36,7 @@ import { createTerminalSession } from "./terminal-session.js";
 import { FitAddon } from "@xterm/addon-fit";
 import terminalStyles from "@xterm/xterm/css/xterm.css?inline";
 import { t, onLangChange, getLang } from "./lib/i18n.js?v=1";
+import { createFitNotice } from "./display-notice.js";
 import { createAppStreams } from "./app-streams.js";
 import { createToolbar } from "./toolbar.js";
 import { windowPreviewSource, streamPreviewSource, staticPreviewSource } from "./hover-preview.js";
@@ -882,6 +883,26 @@ function InitUI() {
 	.web-terminal-pin[aria-pressed="true"]:hover,
 	.web-terminal-pin[aria-pressed="true"]:focus-visible { color: #c4deff; background: #355d8e; }
 	.web-terminal-pin[aria-pressed="true"]:active { color: #c4deff; background: #244268; }
+	.display-notice {
+        position: fixed; z-index: 995; top: max(10px, env(safe-area-inset-top));
+        left: calc((100% - var(--ivnc-sidebar-width, 0px)) / 2); transform: translateX(-50%);
+        width: max-content; max-width: calc(100% - var(--ivnc-sidebar-width, 0px) - 20px);
+        box-sizing: border-box; display: grid; grid-template-columns: 1fr auto auto;
+        align-items: center; gap: 4px 10px; padding: 8px 10px 8px 14px;
+        background: #1e293b; color: #fff; border: 1px solid #52647b; border-radius: 10px;
+        box-shadow: 0 3px 14px #0005; font: 14px/1.4 system-ui,sans-serif;
+    }
+    .display-notice small { grid-column: 1 / -1; color: #cbd5e1; }
+    .display-notice button { border: 0; border-radius: 6px; min-height: 34px; padding: 5px 9px; font: inherit; cursor: pointer; }
+    .display-notice button:focus-visible { outline: 2px solid #7dd3fc; outline-offset: 2px; }
+    .display-notice-action { background: #e0f2fe; color: #0c4a6e; }
+    .display-notice .display-notice-close { color: inherit; background: transparent; font-size: 20px; min-width: 34px; }
+    @media (max-width: 540px) {
+        .display-notice { grid-template-columns: 1fr auto; }
+        .display-notice small { grid-row: 2; }
+        .display-notice-action { grid-row: 3; justify-self: start; }
+        .display-notice-close { grid-column: 2; grid-row: 1; }
+    }
 	#capture-notice { position: fixed; z-index: 10005; top: max(8px, env(safe-area-inset-top)); left: calc((100% - var(--ivnc-sidebar-width, 0px)) / 2); transform: translateX(-50%);
 		max-width: calc((100vw - var(--ivnc-sidebar-width, 0px)) * .92); width: max-content; padding: 6px 8px 6px 12px; color: #fff; background: #522024; border: 1px solid #bd636a;
 		border-radius: 10px; font: 13px/1.5 system-ui,sans-serif; box-shadow: 0 2px 12px #0004; overflow-wrap: anywhere; }
@@ -1668,9 +1689,12 @@ function createConsoleModalController(consoleEnabled) {
 			if (childBridge.childState()?.locked) { childBridge.childState().focus(); return; }
 			minimize();
 		}
-		if (frame.hasAttribute('data-app-dialog')) {
+		const fromDialog = frame.hasAttribute('data-app-dialog');
+		if (fromDialog) {
 			frame.removeAttribute('data-app-dialog');
 			frame.contentDocument?.body?.classList.remove('app-dialog-only');
+		}
+		if (fromDialog || (modal.classList.contains('minimized') && frame.contentDocument?.body?.dataset.section === 'settings')) {
 			frame.contentDocument?.defaultView?.dispatchEvent(new Event('ivnc-console-show'));
 		}
 		minimizeOverlayControllersExcept(controller);
@@ -2073,7 +2097,7 @@ export default function webrtc() {
 	let agentCursorControl = null;
 	let gestureController = null;
 	let cleanupGestureEvents = () => {};
-	let viewportController = null;
+	let viewportController = null, fitNotice = null;
 	let virtualKeyboard = null;
 	let virtualKeyboardSettingsBridge = null;
 	let lastVirtualTargetInput = null;
@@ -3687,11 +3711,16 @@ export default function webrtc() {
 				taskbar.removeEventListener('mouseleave', hideTaskbar);
 			};
 
+			// A parent ignores messages from a view it already replaced.
+			const postToParent = (message) => {
+				if (window.__IVNC_EMBED__) window.parent.postMessage({ ...message, view: window.location.pathname }, window.location.origin);
+			};
 			if (!window.__IVNC_APP_VIEW__) {
 				appStreams = createAppStreams({
 					viewport: videoContainer,
 					onAgentDismiss: (id, through) => agentCursorControl?.dismissMarks(id, through),
                     displayMode: () => displayMode,
+					onDisplayChange: () => fitNotice?.update(),
                     imeMode: () => usesTouchKeyboard() ? null : imeModeActive,
                     onImePreference: enabled => setImePreference(enabled, true),
                     onImeError: reportTextInputError,
@@ -3701,6 +3730,7 @@ export default function webrtc() {
 					onDownload: data => downloads?.ready(data),
 					onFrameReady: doc => doc?.documentElement?.classList.toggle('ivnc-gesture-navigation', !!gestureController?.enabled()),
 					onChange: () => {
+						fitNotice?.update();
 						routeDownloads();
 						renderNetworkQualityBadge();
 						agentCursorControl?.sync();
@@ -3739,6 +3769,8 @@ export default function webrtc() {
 					},
 				});
 				toolbarController.addAppControl(appStreams.multiAppButton);
+				window.__ivncLocalDisplayId = () => appStreams?.localDisplay()?.id || '';
+				fitNotice = createFitNotice(appStreams, () => !!lastTaskbarData.windows?.length);
 			}
 
 			videoContainer.appendChild(statusDisplayElement);
@@ -3751,6 +3783,8 @@ export default function webrtc() {
 				onChange: ({ changed }) => {
 					input?.resize();
 					appStreams?.layout();
+					fitNotice?.update();
+					if (changed) postToParent({ type: 'ivnc-view-display' });
 					agentCursorOverlay?.layout();
 					updateVideoImageRendering();
 					updateOverlayModalScale();
@@ -3818,16 +3852,12 @@ export default function webrtc() {
 				agentCursorControl?.destroy(); agentCursorControl = null;
 				agentCursorOverlay?.destroy(); agentCursorOverlay = null;
 				agentPanel?.destroy(); agentPanel = null;
+				fitNotice?.destroy(); fitNotice = null;
 				appStreams?.destroy(); appStreams = null;
                 cleanupDownloads();
                 cleanupUploads();
                 webrtc?.destroy();
             }, { once: true });
-			// Embedded stream tab: the parent page drives activation, audio, upload and IME.
-			// `view` lets the parent ignore messages from a view it already replaced.
-			const postToParent = (message) => {
-				if (window.__IVNC_EMBED__) window.parent.postMessage({ ...message, view: window.location.pathname }, window.location.origin);
-			};
 			if (window.__IVNC_APP_VIEW__ && !window.__IVNC_EMBED__) {
 				window.addEventListener('ivnc-view-ended', () => downloads?.route(null), { once: true });
 			}
@@ -4055,12 +4085,18 @@ export default function webrtc() {
 				routeMediaCapture();
 				postToParent({ type: 'ivnc-view-ready' });
 			};
+			const clearDisplayState = () => {
+				window.__ivncDisplayState = null;
+				fitNotice?.update();
+				postToParent({ type: 'ivnc-view-display' });
+			};
 			webrtc.ondatachannelopen = () => {
 				webrtc.recovery.alive();
 				startupInput.update();
 				lastSentResolution = null;
 				console.log("Data channel opened");
 				routeMediaCapture();
+				clearDisplayState();
 				// Bind input handlers.
 				input.setInputCapabilities(null);
 				if (!input.inputAttached) input.attach();
@@ -4102,6 +4138,7 @@ export default function webrtc() {
 			}
 
 			webrtc.ondatachannelclose = () => {
+				clearDisplayState();
 				startupInput.cancel();
 				suspendedChannel = null;
 				uploads.disconnect();
@@ -4184,6 +4221,7 @@ export default function webrtc() {
 			webrtc.ontaskbarupdate = (data) => {
 				lastTaskbarData = data || {};
 				if (appStreams) appStreams.update(lastTaskbarData.apps || []);
+				fitNotice?.update();
 				renderTaskbar(true);
 			}
 
@@ -4232,6 +4270,7 @@ export default function webrtc() {
                 window.__ivncDisplayState = state;
                 input?.setDisplayState(state);
                 viewportController?.layout();
+                postToParent({ type: 'ivnc-view-display' });
             };
             webrtc.onserversettings = (obj) => {
 				console.log("Received server settings payload:", obj.settings);
@@ -4334,6 +4373,7 @@ export default function webrtc() {
 			if (metricsLoopId) { clearInterval(metricsLoopId); metricsLoopId = null; }
 			resetNetworkQuality('unknown');
 			networkQualityBadge = null;
+			fitNotice?.destroy(); fitNotice = null;
 			appStreams?.destroy(); appStreams = null;
 			cleanupGestureEvents(); cleanupGestureEvents = () => {};
 			gestureController?.reset(); gestureController = null;

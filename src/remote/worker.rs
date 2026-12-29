@@ -152,9 +152,10 @@ pub fn command(app: &ManagedApp) -> Result<Command, crate::apps::error::ApiError
     }
     // Preserve explicit display locks across the worker's clean environment.
     let ui = crate::config::ui::UiConfig::from_env(&config);
-    if let Ok((size, true)) = crate::display::initial_size(&config, &ui) {
-        config.display.width = size.width;
-        config.display.height = size.height;
+    if let Ok((desktop, true)) = crate::display::initial_desktop(&config, &ui) {
+        config.display.width = desktop.size.width;
+        config.display.height = desktop.size.height;
+        config.display.scale = desktop.scale;
         config.display.locked = true;
     }
     // The supervisor assigns a free loopback port; only it and the gateway connect.

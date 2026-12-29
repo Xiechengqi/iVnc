@@ -8,10 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- [Fit to this screen](docs/DISPLAY_ADAPTATION.md) adjusts desktop resolution and interface scale together, with a 2.3-megapixel budget, Undo and Restore default. The main desktop and every local desktop app keep their own settings across restarts, even with sharing off. Settings opens on the local app in view. The one-time prompt skips an empty main desktop and the Undo notice hides after 15 idle seconds.
 - [Download files to this computer](docs/REMOTE_APPS.md#文件下载) from a ready notification or the toolbar. The browser handles large files and HTTP range requests. Remote viewers can fetch the shared app’s Downloads by default. Set `[input].file_transfers = ["upload"]` on the source to disable downloads.
 - Toolbar hover previews: hovering an inactive application tab with a mouse shows a small live view ([docs/TOOLBAR.md](docs/TOOLBAR.md#悬停预览))
   - Desktop windows, including covered and minimized ones, use `GET /api/windows/{window_key}/preview` (single-window off-screen render, ~5 fps JPEG, 204 when unchanged)
-  - Shared apps and remote apps with `preview_supported` reuse or open a muted, read-only view; other remote apps show a status card
+  - Local desktop apps and remote apps with `preview_supported` reuse or open a muted, read-only view; other remote apps show a status card
   - Settings → Advanced → Toolbar switch, on by default
 - Bidirectional clipboard sync between browser and remote Wayland applications
   - Browser → remote: `set_data_device_selection()` with 500ms echo suppression
@@ -70,6 +71,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `apps.before-isolation.db` backup, `public-ipv4` probe and `scripts/remote_isolation_smoke.py`
 
 ### Fixed
+- Fixed an application freezing on the next click after one of its popup menus closed. GTK 3 menus triggered it reliably.
 - Fixed lost or duplicated text in back-to-back [pastes](docs/CLIPBOARD.md) by tracking late clipboard reads separately for plain and rich content. If the application ignores the paste shortcut, queued keys and clicks resume after one second.
 - [Recover the desktop and application views](docs/WEAK_NETWORK.md#断网恢复) after network changes and server restarts without losing open panels or reloading offline. The toolbar and picture report the same outage. Updated servers discard stale input queued during a long interruption.
 - Prevented delayed key releases from typing extra characters or deleting text when both ends support browser key repeat. Holds follow the local keyboard settings and stale repeats expire after a stall.

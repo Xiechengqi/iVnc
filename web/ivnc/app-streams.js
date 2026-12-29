@@ -33,7 +33,7 @@ const closeView = (url) => fetch(`${url}close`, { method: 'POST', keepalive: tru
 const fromConsole = (source) => Array.from(document.querySelectorAll('iframe.web-console-frame'))
 	.some((frame) => frame.contentWindow === source);
 
-export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady = () => {}, displayMode = () => 'fit', imeMode = () => null, onImePreference = () => {}, onImeError = () => {}, onTextInputState = () => {}, onScreenDoubleTap = () => {}, onCaptureTarget = () => {}, onDownload = () => {}, onAgentDismiss = () => {} }) {
+export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady = () => {}, onDisplayChange = () => {}, displayMode = () => 'fit', imeMode = () => null, onImePreference = () => {}, onImeError = () => {}, onTextInputState = () => {}, onScreenDoubleTap = () => {}, onCaptureTarget = () => {}, onDownload = () => {}, onAgentDismiss = () => {} }) {
 	const streams = new Map();
 	const recovery = window.__ivncRecovery;
 	const activeStorageKey = `ivnc.app-stream.active.v1:${location.pathname}`;
@@ -627,6 +627,9 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
             case 'ivnc-ime-error':
                 if (message.view === s.url && s.id === activeId && typeof message.reason === 'string') onImeError(message.reason);
                 break;
+            case 'ivnc-view-display':
+                if (message.view === s.url && s.id === activeId) onDisplayChange();
+                break;
             case 'ivnc-text-input-state':
                 if (message.view === s.url && s.id === activeId) onTextInputState(message.state, s);
                 break;
@@ -764,6 +767,16 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 		isPreviewing: () => previews.length > 0,
 		isActiveFrame: (frame) => !!activeId && streams.get(activeId)?.frame?.contentWindow === frame,
 		frames: () => Array.from(streams.values()).map(s => s.frame).filter(Boolean),
+        localDisplay() {
+            const s = active();
+            if (!s || disposed || previews.length || s.app.kind !== 'shared' || s.withdrawn
+                || !ready(s) || s.state !== 'connected' || s.renewing) return null;
+            try {
+                const view = s.frame?.contentWindow;
+                if (view?.location.pathname === s.url) return { id: s.id, view };
+            } catch (_) {}
+            return null;
+        },
         webNavigationTarget() {
             const s = active();
             if (!s || disposed || previews.length || s.withdrawn || !ready(s) || s.state !== 'connected'

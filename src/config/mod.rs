@@ -187,6 +187,10 @@ pub struct DisplayConfig {
     #[serde(default = "default_display_height")]
     pub height: u32,
 
+    /// Physical pixels per logical Wayland pixel.
+    #[serde(default = "crate::display::default_scale")]
+    pub scale: f64,
+
     /// Refresh rate in Hz
     #[serde(default = "default_refresh_rate")]
     pub refresh_rate: u32,
@@ -198,6 +202,7 @@ impl Default for DisplayConfig {
             locked: false,
             width: default_display_width(),
             height: default_display_height(),
+            scale: crate::display::default_scale(),
             refresh_rate: default_refresh_rate(),
         }
     }
@@ -552,6 +557,9 @@ impl Config {
             return Err("Display dimensions must be non-zero".into());
         }
 
+        crate::display::Desktop::new(self.display.width, self.display.height, self.display.scale)
+            .validate()?;
+
         if self.encoding.target_fps > self.encoding.max_fps {
             return Err("Target FPS cannot exceed max FPS".into());
         }
@@ -642,6 +650,12 @@ mod tests {
         let mut cfg = Config::default();
         cfg.display.width = 0;
         assert!(cfg.validate().is_err());
+        for scale in ["nan", "inf", "0.99", "3.1", "2.5"] {
+            let cfg: Config =
+                toml::from_str(&format!("[display]\nwidth=640\nheight=480\nscale={scale}"))
+                    .unwrap();
+            assert!(cfg.validate().is_err());
+        }
     }
 
     #[test]
@@ -668,6 +682,7 @@ port = 9000
 
         assert_eq!(cfg.display.width, 1280);
         assert_eq!(cfg.display.height, 720);
+        assert_eq!(cfg.display.scale, 1.0);
         assert_eq!(cfg.display.refresh_rate, 60);
         assert_eq!(cfg.http.host, "0.0.0.0");
         assert_eq!(cfg.http.port, 9000);

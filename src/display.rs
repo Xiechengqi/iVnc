@@ -33,15 +33,54 @@ impl Size {
     }
 }
 
+pub fn default_scale() -> f64 {
+    1.0
+}
+
+/// One persistent selection. Physical dimensions also describe the encoder
+/// source, while scale only affects the compositor's logical coordinate space.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Desktop {
+    #[serde(flatten)]
+    pub size: Size,
+    #[serde(default = "default_scale")]
+    pub scale: f64,
+}
+
+impl Desktop {
+    pub fn new(width: u32, height: u32, scale: f64) -> Self {
+        Self {
+            size: Size::new(width, height),
+            scale,
+        }
+    }
+
+    pub fn validate(mut self) -> Result<Self, String> {
+        self.size.validate()?;
+        if !(1.0..=3.0).contains(&self.scale) {
+            return Err("Interface scale must be between 1 and 3".into());
+        }
+        // Compare in wp_fractional_scale units, including exact minimum sizes.
+        let units = (self.scale * 120.0).round() as u32;
+        if self.size.width * 120 < 320 * units || self.size.height * 120 < 200 * units {
+            return Err("Logical desktop size must be at least 320×200".into());
+        }
+        self.scale = f64::from(units) / 120.0;
+        Ok(self)
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct DisplayState {
     pub protocol: u8,
-    /// Changes only when desktop coordinates change, never for an encoder rebuild.
+    /// Changes only when desktop size or interface scale changes, never for an encoder rebuild.
     pub revision: u64,
     pub desktop: Size,
+    pub scale: f64,
     pub encoded: Size,
     pub locked: bool,
-    pub pending: Option<Size>,
+    /// The whole requested selection while the current state is still in use.
+    pub pending: Option<Desktop>,
     /// A previous resize failure is diagnostic state, not an HTTP request error.
     pub last_error: Option<String>,
 }
@@ -50,11 +89,13 @@ pub struct DisplayState {
 pub struct Resize {
     pub width: u32,
     pub height: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<f64>,
     pub revision: u64,
 }
 
 pub struct ResizeRequest {
-    pub size: Size,
+    pub target: Desktop,
     reply: oneshot::Sender<Result<DisplayState, String>>,
 }
 
@@ -66,13 +107,14 @@ struct Inner {
 pub struct DisplayController(Mutex<Inner>);
 
 impl DisplayController {
-    pub fn new(size: Size, locked: bool) -> Self {
+    pub fn new(initial: Desktop, locked: bool) -> Self {
         Self(Mutex::new(Inner {
             state: DisplayState {
                 protocol: 1,
                 revision: 1,
-                desktop: size,
-                encoded: size,
+                desktop: initial.size,
+                scale: initial.scale,
+                encoded: initial.size,
                 locked,
                 pending: None,
                 last_error: None,
@@ -90,9 +132,6 @@ impl DisplayController {
         &self,
         resize: Resize,
     ) -> Result<oneshot::Receiver<Result<DisplayState, String>>, (u16, String)> {
-        let size = Size::new(resize.width, resize.height)
-            .validate()
-            .map_err(|e| (400, e))?;
         let mut inner = self.0.lock().unwrap();
         if inner.state.locked {
             return Err((423, "Desktop size is locked by server configuration".into()));
@@ -103,10 +142,17 @@ impl DisplayController {
                 "Desktop size changed or another change is pending; reload before applying".into(),
             ));
         }
+        let target = Desktop::new(
+            resize.width,
+            resize.height,
+            resize.scale.unwrap_or(inner.state.scale),
+        )
+        .validate()
+        .map_err(|e| (400, e))?;
         let (reply, rx) = oneshot::channel();
-        inner.state.pending = Some(size);
+        inner.state.pending = Some(target);
         inner.state.last_error = None;
-        inner.queued = Some(ResizeRequest { size, reply });
+        inner.queued = Some(ResizeRequest { target, reply });
         Ok(rx)
     }
 
@@ -126,10 +172,13 @@ impl DisplayController {
         inner.state.pending = None;
         if result.is_ok() {
             inner.state.encoded = encoded;
-        }
-        if result.is_ok() && inner.state.desktop != request.size {
-            inner.state.desktop = request.size;
-            inner.state.revision += 1;
+            if inner.state.desktop != request.target.size
+                || inner.state.scale != request.target.scale
+            {
+                inner.state.desktop = request.target.size;
+                inner.state.scale = request.target.scale;
+                inner.state.revision += 1;
+            }
         }
         inner.state.last_error = result.as_ref().err().cloned();
         let _ = request.reply.send(result.map(|_| inner.state.clone()));
@@ -144,26 +193,35 @@ impl DisplayController {
 }
 
 /// Locked config > locked environment settings > saved selection > display config.
-pub fn initial_size(
+pub fn initial_desktop(
     config: &crate::config::Config,
     ui: &crate::config::ui::UiConfig,
-) -> Result<(Size, bool), String> {
-    resolve_size(config, ui, crate::console_config::load().display)
+) -> Result<(Desktop, bool), String> {
+    resolve_desktop(config, ui, crate::console_config::load().display)
 }
 
-fn resolve_size(
+fn resolve_desktop(
     config: &crate::config::Config,
     ui: &crate::config::ui::UiConfig,
-    saved: Option<Size>,
-) -> Result<(Size, bool), String> {
+    saved: Option<Desktop>,
+) -> Result<(Desktop, bool), String> {
     let locked = ui.screen.manual_resolution.locked && ui.screen.manual_resolution.value;
-    let configured = Size::new(config.display.width, config.display.height);
+    let configured = Desktop::new(
+        config.display.width,
+        config.display.height,
+        config.display.scale,
+    );
     if config.display.locked {
         return Ok((configured.validate()?, true));
     }
     if locked {
         return Ok((
-            Size::new(ui.screen.width.value, ui.screen.height.value).validate()?,
+            Desktop::new(
+                ui.screen.width.value,
+                ui.screen.height.value,
+                config.display.scale,
+            )
+            .validate()?,
             true,
         ));
     }
@@ -182,30 +240,84 @@ mod tests {
     #[test]
     fn startup_precedence_and_invalid_saved_values() {
         let mut config = crate::config::Config::default();
+        config.display.scale = 1.5;
         let mut ui = crate::config::ui::UiConfig::from_env(&config);
         ui.screen.manual_resolution.locked = false;
         assert_eq!(
-            resolve_size(&config, &ui, Some(Size::new(800, 600))).unwrap(),
-            (Size::new(800, 600), false)
+            resolve_desktop(&config, &ui, Some(Desktop::new(800, 600, 2.0))).unwrap(),
+            (Desktop::new(800, 600, 2.0), false)
         );
         assert_eq!(
-            resolve_size(&config, &ui, Some(Size::new(8000, 6000))).unwrap(),
-            (Size::new(1920, 1080), false)
+            resolve_desktop(&config, &ui, Some(Desktop::new(8000, 6000, 1.0))).unwrap(),
+            (Desktop::new(1920, 1080, 1.5), false)
         );
         ui.screen.manual_resolution.value = true;
         ui.screen.manual_resolution.locked = true;
         ui.screen.width.value = 1280;
         ui.screen.height.value = 720;
         assert_eq!(
-            resolve_size(&config, &ui, Some(Size::new(800, 600))).unwrap(),
-            (Size::new(1280, 720), true)
+            resolve_desktop(&config, &ui, Some(Desktop::new(800, 600, 2.0))).unwrap(),
+            (Desktop::new(1280, 720, 1.5), true)
         );
         config.display.locked = true;
         assert_eq!(
-            resolve_size(&config, &ui, Some(Size::new(800, 600))).unwrap(),
-            (Size::new(1920, 1080), true)
+            resolve_desktop(&config, &ui, Some(Desktop::new(800, 600, 2.0))).unwrap(),
+            (Desktop::new(1920, 1080, 1.5), true)
         );
     }
+    #[test]
+    fn scale_bounds_rounding_and_logical_minimum() {
+        for scale in [f64::NAN, f64::INFINITY, 0.999, 3.001] {
+            assert!(Desktop::new(1920, 1080, scale).validate().is_err());
+        }
+        assert!(Desktop::new(960, 600, 3.0).validate().is_ok());
+        assert!(Desktop::new(958, 600, 3.0).validate().is_err());
+        assert!(Desktop::new(960, 598, 3.0).validate().is_err());
+        assert!(Desktop::new(480, 300, 1.504).validate().is_ok());
+        assert!(Desktop::new(480, 300, 1.505).validate().is_err());
+        assert_eq!(
+            Desktop::new(1080, 2000, 2.756).validate().unwrap().scale,
+            331.0 / 120.0
+        );
+    }
+
+    #[test]
+    fn scale_alone_advances_revision_and_legacy_resize_preserves_it() {
+        let c = DisplayController::new(Desktop::new(1920, 1080, 1.0), false);
+        for (scale, revision) in [(2.001, 1), (2.0, 2)] {
+            let mut rx = c
+                .request(Resize {
+                    width: 1920,
+                    height: 1080,
+                    scale: Some(scale),
+                    revision,
+                })
+                .unwrap();
+            c.complete(c.take_request().unwrap(), Ok(()), Size::new(960, 540));
+            let s = rx.try_recv().unwrap().unwrap();
+            assert_eq!(
+                (s.revision, s.scale, s.encoded),
+                (2, 2.0, Size::new(960, 540))
+            );
+        }
+        let old = serde_json::from_str(r#"{"width":1280,"height":720,"revision":2}"#).unwrap();
+        let mut rx = c.request(old).unwrap();
+        c.complete(c.take_request().unwrap(), Ok(()), Size::new(1280, 720));
+        let s = rx.try_recv().unwrap().unwrap();
+        assert_eq!((s.revision, s.scale), (3, 2.0));
+        assert_eq!(
+            c.request(Resize {
+                width: 320,
+                height: 200,
+                revision: 3,
+                scale: None
+            })
+            .unwrap_err()
+            .0,
+            400
+        );
+    }
+
     #[test]
     fn resource_bounds() {
         assert!(Size::new(3840, 2160).validate().is_ok());
@@ -215,11 +327,12 @@ mod tests {
     }
     #[test]
     fn changes_are_transactional_and_revisioned() {
-        let c = DisplayController::new(Size::new(1920, 1080), false);
+        let c = DisplayController::new(Desktop::new(1920, 1080, 1.5), false);
         let mut rx = c
             .request(Resize {
                 width: 1280,
                 height: 720,
+                scale: Some(2.0),
                 revision: 1,
             })
             .unwrap();
@@ -227,14 +340,23 @@ mod tests {
             .request(Resize {
                 width: 800,
                 height: 600,
+                scale: None,
                 revision: 1
             })
             .is_err());
         assert_eq!(c.snapshot().desktop, Size::new(1920, 1080));
+        let pending = serde_json::to_value(c.snapshot()).unwrap();
+        assert_eq!(pending["scale"], 1.5);
+        assert_eq!(
+            pending["pending"],
+            serde_json::json!({"width":1280,"height":720,"scale":2.0})
+        );
         let r = c.take_request().unwrap();
         c.complete(r, Err("allocation failed".into()), Size::new(1280, 720));
         assert!(rx.try_recv().unwrap().is_err());
         assert_eq!(c.snapshot().revision, 1);
+        assert_eq!(c.snapshot().scale, 1.5);
+        assert_eq!(c.snapshot().desktop, Size::new(1920, 1080));
         let snapshot = serde_json::to_value(c.snapshot()).unwrap();
         assert_eq!(snapshot["last_error"], "allocation failed");
         assert!(snapshot.get("error").is_none());
@@ -242,6 +364,7 @@ mod tests {
             .request(Resize {
                 width: 1280,
                 height: 720,
+                scale: Some(2.0),
                 revision: 1,
             })
             .unwrap();
@@ -253,31 +376,35 @@ mod tests {
             .request(Resize {
                 width: 800,
                 height: 600,
+                scale: None,
                 revision: 1
             })
             .is_err());
         c.set_encoded(Size::new(640, 360));
         assert_eq!(c.snapshot().desktop, Size::new(1280, 720));
         assert_eq!(c.snapshot().revision, 2);
+        assert_eq!(c.snapshot().scale, 2.0);
     }
     #[test]
     fn locked_and_cancelled_requests() {
-        let c = DisplayController::new(Size::new(800, 600), true);
+        let c = DisplayController::new(Desktop::new(800, 600, 1.0), true);
         assert_eq!(
             c.request(Resize {
                 width: 1280,
                 height: 720,
+                scale: None,
                 revision: 1
             })
             .unwrap_err()
             .0,
             423
         );
-        let c = DisplayController::new(Size::new(800, 600), false);
+        let c = DisplayController::new(Desktop::new(800, 600, 2.0), false);
         drop(
             c.request(Resize {
                 width: 1280,
                 height: 720,
+                scale: Some(2.0),
                 revision: 1,
             })
             .unwrap(),

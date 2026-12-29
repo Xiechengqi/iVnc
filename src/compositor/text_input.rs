@@ -260,12 +260,17 @@ impl Compositor {
                 // Popup/subsurface coordinates require their own transforms;
                 // omit those rather than send a misleading desktop position.
                 if top.as_ref() == Some(surface) {
-                    cursor = data.cursor.and_then(|mut rect| {
+                    cursor = data.cursor.and_then(|rect| {
                         let window = self.window_for_surface(surface)?;
                         let location = self.space.element_location(&window)?;
-                        rect[0] = rect[0].saturating_add(location.x);
-                        rect[1] = rect[1].saturating_add(location.y);
-                        Some(rect)
+                        // Smithay maps the window geometry, which may be
+                        // inset from the wl_surface origin by decorations.
+                        let origin = location - window.geometry().loc;
+                        Some(super::coordinates::desktop_rect(
+                            rect,
+                            origin,
+                            self.output_scale(),
+                        ))
                     });
                 }
                 break;
