@@ -896,6 +896,20 @@ impl Runner {
                         });
                     }));
                 }
+                Effect::CheckNoteReturn { epoch, name, id } => {
+                    let targets = self.targets.clone();
+                    let tx = self.op_tx.clone();
+                    self.app_task = Some(tokio::task::spawn_blocking(move || {
+                        let same_running_app = targets.is_running_app(&name, &id);
+                        let _ = tx.send(OpMessage::App {
+                            input: Input::NoteReturnChecked {
+                                epoch,
+                                same_running_app,
+                            },
+                            port: None,
+                        });
+                    }));
+                }
                 Effect::Retarget { epoch, name } => {
                     let targets = self.targets.clone();
                     let current = self.machine.target.clone();

@@ -254,6 +254,11 @@ impl Targets {
             .collect())
     }
 
+    pub(super) fn is_running_app(&self, name: &str, id: &str) -> bool {
+        self.resolve(name)
+            .is_ok_and(|(app, status)| app.id == id && status == AppStatus::Running)
+    }
+
     fn resolve(&self, name: &str) -> Result<(ManagedApp, AppStatus), String> {
         let apps = self
             .apps
@@ -2191,6 +2196,24 @@ mod tests {
                 "{target}"
             );
         }
+    }
+
+    #[test]
+    fn a_note_return_checks_the_resolved_id_and_current_status() {
+        let apps = FakeApps::new();
+        apps.add("source", "Mail", AppStatus::Running);
+        let targets = Targets {
+            apps: Some(apps.clone()),
+            connector: unused_connector(),
+        };
+        assert!(targets.is_running_app("MAIL", "source"));
+        apps.add("Mail", "Receipts", AppStatus::Running);
+        assert!(!targets.is_running_app("Mail", "source"));
+        apps.add("other", "MAIL", AppStatus::Running);
+        assert!(!targets.is_running_app("mail", "source"));
+        assert!(targets.is_running_app("source", "source"));
+        apps.set("source", AppStatus::Stopped, None);
+        assert!(!targets.is_running_app("source", "source"));
     }
 
     #[tokio::test]

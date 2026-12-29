@@ -140,7 +140,20 @@ def public_settings(settings, service):
     return result
 
 
+def close_other_pages(cdp):
+    """Closes the tabs and windows that the last trial left open."""
+    own = cdp.cmd('Target.getTargetInfo')['targetInfo']['targetId']
+    others = [t['targetId'] for t in cdp.cmd('Target.getTargets')['targetInfos']
+              if t['type'] == 'page' and t['targetId'] != own]
+    for target in others:
+        cdp.cmd('Target.closeTarget', {'targetId': target})
+    if others:
+        cdp.cmd('Page.bringToFront')
+        waitfor(lambda: cdp.eval('[innerWidth,innerHeight]') == [W, H], 5, 'page size without other tabs')
+
+
 def open_page(e, task):
+    close_other_pages(e.app_cdp)
     token = secrets.token_hex(12)
     url = f'http://127.0.0.1:{e.fixture.port}/?case={task}&fresh={token}'
     e.app_cdp.cmd('Page.navigate', {'url': url})
@@ -300,7 +313,7 @@ class ChildRuntime:
                 agent.release()
                 agent.close()
             if page0['viewport'] != [W, H] or page0['task'] != task:
-                raise RuntimeError('viewport or document mismatch')
+                raise RuntimeError(f'viewport or document mismatch: {page0["viewport"]} {page0["task"]}')
         if self.model:
             if variant == 'solution':
                 scenario = task_mod.scripted(task, 'solve')
