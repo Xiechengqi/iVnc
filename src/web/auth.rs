@@ -1,6 +1,8 @@
 //! Browser sessions are independent of HTTP Basic's browser credential cache.
 //! Only token digests are retained, in memory; a restart ends every session.
 
+mod password;
+
 use super::access::{normalize_ip, AccessConfig, AccessPolicy, TrustedProxies, ValidationError};
 use super::{http_server::HttpPeerAddr, SharedState};
 use crate::config::HttpConfig;
@@ -13,6 +15,7 @@ use axum::{
     Json,
 };
 use base64::Engine;
+use password::{Password, PasswordFile};
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -21,14 +24,14 @@ use std::{
     future::Future,
     net::IpAddr,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
-use tokio::sync::watch;
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 
 const SESSION_LIMIT: usize = 64;
 const LOGIN_WINDOW: Duration = Duration::from_secs(15 * 60);
-const LOGIN_FAILURE_LIMIT: u32 = 8;
+const LOGIN_FAILURE_LIMIT: usize = 8;
 const LOGIN_SOURCE_LIMIT: usize = 4096;
 
 type TokenDigest = [u8; 32];
@@ -36,11 +39,7 @@ fn digest(text: &str) -> TokenDigest {
     Sha256::digest(text.as_bytes()).into()
 }
 fn equal_secret(a: &str, b: &str) -> bool {
-    digest(a)
-        .iter()
-        .zip(digest(b))
-        .fold(0u8, |v, (a, b)| v | (*a ^ b))
-        == 0
+    password::fast(a) == password::fast(b)
 }
 
 struct Session {
@@ -57,10 +56,10 @@ enum LoginSource {
 }
 struct Attempts {
     since: Instant,
-    failures: u32,
+    remaining: Arc<Semaphore>,
 }
 struct Inner {
-    password: String,
+    password: Password,
     revision: u64,
     sessions: HashMap<TokenDigest, Session>,
     attempts: HashMap<IpAddr, Attempts>,
@@ -74,6 +73,10 @@ pub struct AuthStore {
     idle: Duration,
     maximum: Duration,
     inner: Mutex<Inner>,
+    password_file: Option<PasswordFile>,
+    basic_jobs: Arc<Semaphore>,
+    login_jobs: Arc<Semaphore>,
+    password_writer: Arc<tokio::sync::Mutex<()>>,
     changes: watch::Sender<u64>,
     trusted_proxies: TrustedProxies,
     access_path: PathBuf,
@@ -117,11 +120,24 @@ pub struct TransportSecurity(pub bool);
 
 impl AuthStore {
     pub fn new(config: &HttpConfig) -> Self {
-        Self::with_access_path(config, crate::paths::ivnc_home().join("access.json"))
+        #[cfg(not(test))]
+        let home = crate::paths::ivnc_home();
+        // Unrelated unit tests construct SharedState with synthetic credentials.
+        // Never let them reset a real password file.
+        #[cfg(test)]
+        let home = std::env::temp_dir().join(format!("ivnc-auth-unit-{}", uuid::Uuid::new_v4()));
+        Self::with_home(config, home, crate::remote::worker::is_worker())
     }
 
-    fn with_access_path(config: &HttpConfig, access_path: PathBuf) -> Self {
+    fn with_home(config: &HttpConfig, home: PathBuf, worker: bool) -> Self {
+        let access_path = home.join("access.json");
         let access = AccessPolicy::load(&access_path);
+        let password_file = (config.basic_auth_enabled && !worker)
+            .then(|| PasswordFile::new(home.join("password.json"), config));
+        let mut password = Password::Cached(password::fast(&config.basic_auth_password));
+        if let Some(file) = &password_file {
+            password = file.load(password);
+        }
         Self {
             enabled: config.basic_auth_enabled,
             username: config.basic_auth_user.clone(),
@@ -129,12 +145,16 @@ impl AuthStore {
             idle: Duration::from_secs(config.auth_session_idle_seconds),
             maximum: Duration::from_secs(config.auth_session_max_seconds),
             inner: Mutex::new(Inner {
-                password: config.basic_auth_password.clone(),
+                password,
                 revision: 0,
                 sessions: HashMap::new(),
                 attempts: HashMap::new(),
                 access,
             }),
+            password_file,
+            basic_jobs: Arc::new(Semaphore::new(2)),
+            login_jobs: Arc::new(Semaphore::new(1)),
+            password_writer: Arc::default(),
             changes: watch::channel(0).0,
             trusted_proxies: TrustedProxies::new(&config.trusted_proxy_cidrs),
             access_path,
@@ -189,7 +209,7 @@ impl AuthStore {
         found
     }
 
-    fn authenticate(
+    async fn authenticate(
         self: &Arc<Self>,
         headers: &HeaderMap,
         client_ip: Option<IpAddr>,
@@ -197,14 +217,13 @@ impl AuthStore {
         if !self.enabled {
             return Some(self.disabled());
         }
-        let mut inner = self.inner.lock().unwrap();
-        let revision = inner.revision;
         if let Some(token) = self.cookie_token(headers) {
             // An expired or signed-out browser must never fall back to cached Basic credentials.
             if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return None;
             }
             let key = digest(token);
+            let mut inner = self.inner.lock().unwrap();
             let session = inner.sessions.get_mut(&key)?;
             if !self.session_valid(session) {
                 inner.sessions.remove(&key);
@@ -218,7 +237,7 @@ impl AuthStore {
             session.used = Instant::now();
             return Some(AuthContext {
                 store: self.clone(),
-                identity: Identity::Session(key, revision),
+                identity: Identity::Session(key, inner.revision),
             });
         }
         let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
@@ -231,40 +250,110 @@ impl AuthStore {
             .ok()?;
         let decoded = String::from_utf8(decoded).ok()?;
         let (username, password) = decoded.split_once(':')?;
-        if !(equal_secret(username, &self.username) & equal_secret(password, &inner.password)) {
-            return None;
-        }
+        let revision = self
+            .check_password(username, password, None)
+            .await
+            .ok()?
+            .revision;
         Some(AuthContext {
             store: self.clone(),
             identity: Identity::Basic(revision),
         })
     }
 
-    fn login(
+    // Return the guard so login cannot issue a session for a superseded password.
+    async fn check_password(
+        &self,
+        username: &str,
+        password: &str,
+        login_ip: Option<IpAddr>,
+    ) -> Result<MutexGuard<'_, Inner>, StatusCode> {
+        let user_ok = equal_secret(username, &self.username);
+        let mut login_job = None;
+        if let Some(ip) = login_ip {
+            let attempt = self.reserve_login(ip)?;
+            if user_ok && matches!(self.inner.lock().unwrap().password, Password::Saved { .. }) {
+                login_job = Some(self.login_jobs.clone().acquire_owned().await.unwrap());
+            }
+            // Dropping a queued request returns its attempt. Charge only once it runs.
+            attempt.forget();
+        }
+        if !user_ok {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        let candidate = password::fast(password);
+        // A previous check may have populated the cache while we waited.
+        let (hash, revision) = {
+            let inner = self.inner.lock().unwrap();
+            match &inner.password {
+                Password::Cached(expected) if *expected == candidate => return Ok(inner),
+                Password::Saved { hash, failed_basic }
+                    if login_ip.is_some() || *failed_basic != Some(candidate) =>
+                {
+                    (hash.clone(), inner.revision)
+                }
+                _ => return Err(StatusCode::UNAUTHORIZED),
+            }
+        };
+        let permit = match login_job {
+            Some(job) => job,
+            None => self
+                .basic_jobs
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?,
+        };
+        let password = password.to_owned();
+        // Publish the result before waking the next queued login.
+        let (_permit, valid) = tokio::task::spawn_blocking(move || {
+            (
+                permit,
+                crate::remote::store::verify_password(&hash, &password),
+            )
+        })
+        .await
+        .map_err(|_| StatusCode::UNAUTHORIZED)?;
+        let mut inner = self.inner.lock().unwrap();
+        if revision != inner.revision {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        if !valid {
+            if let (None, Password::Saved { failed_basic, .. }) = (login_ip, &mut inner.password) {
+                *failed_basic = Some(candidate);
+            }
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        inner.password = Password::Cached(candidate);
+        Ok(inner)
+    }
+
+    fn reserve_login(&self, ip: IpAddr) -> Result<OwnedSemaphorePermit, StatusCode> {
+        let mut inner = self.inner.lock().unwrap();
+        inner.attempts.retain(|_, a| {
+            a.since.elapsed() < LOGIN_WINDOW
+                && a.remaining.available_permits() < LOGIN_FAILURE_LIMIT
+        });
+        if !inner.attempts.contains_key(&ip) && inner.attempts.len() >= LOGIN_SOURCE_LIMIT {
+            return Err(StatusCode::TOO_MANY_REQUESTS);
+        }
+        let attempt = inner.attempts.entry(ip).or_insert_with(|| Attempts {
+            since: Instant::now(),
+            remaining: Arc::new(Semaphore::new(LOGIN_FAILURE_LIMIT)),
+        });
+        attempt
+            .remaining
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| StatusCode::TOO_MANY_REQUESTS)
+    }
+
+    async fn login(
         self: &Arc<Self>,
         ip: IpAddr,
         username: &str,
         password: &str,
     ) -> Result<(String, AuthContext), StatusCode> {
-        let mut inner = self.inner.lock().unwrap();
-        inner
-            .attempts
-            .retain(|_, a| a.since.elapsed() < LOGIN_WINDOW);
-        if !inner.attempts.contains_key(&ip) && inner.attempts.len() >= LOGIN_SOURCE_LIMIT {
-            return Err(StatusCode::TOO_MANY_REQUESTS);
-        }
-        let attempt = inner.attempts.entry(ip).or_insert(Attempts {
-            since: Instant::now(),
-            failures: 0,
-        });
-        if attempt.failures >= LOGIN_FAILURE_LIMIT {
-            return Err(StatusCode::TOO_MANY_REQUESTS);
-        }
-        // Reserve the attempt before checking credentials, including concurrent attempts.
-        attempt.failures += 1;
-        if !(equal_secret(username, &self.username) & equal_secret(password, &inner.password)) {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
+        let mut inner = self.check_password(username, password, Some(ip)).await?;
         inner.attempts.remove(&ip);
         Ok(self.create_session(&mut inner, LoginSource::Password))
     }
@@ -371,12 +460,25 @@ impl AuthStore {
         Ok(true)
     }
 
-    pub fn change_password(&self, password: &str) {
-        let mut inner = self.inner.lock().unwrap();
-        inner.password = password.to_string();
-        inner.revision = inner.revision.wrapping_add(1);
-        inner.sessions.clear();
-        self.changes.send_modify(|v| *v = v.wrapping_add(1));
+    pub async fn change_password(self: &Arc<Self>, password: String) -> Result<(), String> {
+        let writer = self.password_writer.clone().lock_owned().await;
+        let auth = self.clone();
+        tokio::task::spawn_blocking(move || {
+            // Keep persistence and revocation together even if the request is dropped.
+            let _writer = writer;
+            auth.password_file
+                .as_ref()
+                .ok_or("Password changes disabled")?
+                .save(&password)?;
+            let mut inner = auth.inner.lock().unwrap();
+            inner.password = Password::Cached(password::fast(&password));
+            inner.revision = inner.revision.wrapping_add(1);
+            inner.sessions.clear();
+            auth.changes.send_modify(|v| *v = v.wrapping_add(1));
+            Ok(())
+        })
+        .await
+        .map_err(|e| e.to_string())?
     }
 
     fn logout(&self, headers: &HeaderMap) {
@@ -615,7 +717,7 @@ pub async fn middleware(
         .extensions()
         .get::<HttpPeerAddr>()
         .and_then(|peer| state.auth.client_ip(*peer, req.headers()));
-    if let Some(context) = state.auth.authenticate(req.headers(), client_ip) {
+    if let Some(context) = state.auth.authenticate(req.headers(), client_ip).await {
         let websocket = req
             .headers()
             .get(header::UPGRADE)
@@ -719,11 +821,15 @@ pub(crate) async fn login(
     if body.username.len() > 256 || body.password.len() > 4096 {
         return failure(StatusCode::BAD_REQUEST, "credentials_too_long");
     }
-    match state.auth.login(
-        state.auth.client_ip(peer, &headers).unwrap_or(peer.0.ip()),
-        &body.username,
-        &body.password,
-    ) {
+    match state
+        .auth
+        .login(
+            state.auth.client_ip(peer, &headers).unwrap_or(peer.0.ip()),
+            &body.username,
+            &body.password,
+        )
+        .await
+    {
         Ok((token, context)) => {
             // Replace a previous browser session without allowing session fixation.
             state.auth.logout(&headers);
@@ -761,7 +867,7 @@ pub(crate) async fn status(
     headers: HeaderMap,
 ) -> Response {
     let client_ip = state.auth.client_ip(peer, &headers);
-    let context = state.auth.authenticate(&headers, client_ip);
+    let context = state.auth.authenticate(&headers, client_ip).await;
     let auto_login_available =
         state.auth.enabled && state.auth.inner.lock().unwrap().access.matches(client_ip);
     no_store(Json(json!({"enabled":state.config.http.basic_auth_enabled,"authenticated":context.is_some(),
@@ -799,6 +905,7 @@ pub(crate) async fn auto_login(
     if let Some(context) = state
         .auth
         .authenticate(&headers, ip)
+        .await
         .filter(AuthContext::is_session)
     {
         return no_store(Json(json!({"ok":true,"csrf":context.csrf()})).into_response());
@@ -908,6 +1015,7 @@ pub(crate) async fn logout(
     if let Some(context) = state
         .auth
         .authenticate(&headers, state.auth.client_ip(peer, &headers))
+        .await
     {
         if context.is_session() && !csrf_matches(&context, &headers) {
             return failure(StatusCode::FORBIDDEN, "csrf_invalid");
@@ -926,30 +1034,234 @@ pub(crate) async fn logout(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
     fn store() -> Arc<AuthStore> {
         test_store(&HttpConfig::default())
     }
     fn test_store(config: &HttpConfig) -> Arc<AuthStore> {
-        Arc::new(AuthStore::with_access_path(
-            config,
-            std::env::temp_dir()
-                .join(format!("ivnc-auth-unit-{}", uuid::Uuid::new_v4()))
-                .join("access.json"),
+        Arc::new(AuthStore::new(config))
+    }
+    fn open(home: &tempfile::TempDir) -> Arc<AuthStore> {
+        Arc::new(AuthStore::with_home(
+            &HttpConfig::default(),
+            home.path().into(),
+            false,
         ))
     }
     fn basic() -> HeaderMap {
+        credentials("user", "mypasswd")
+    }
+    fn credentials(user: &str, password: &str) -> HeaderMap {
         let mut h = HeaderMap::new();
         h.insert(
             header::AUTHORIZATION,
             format!(
                 "Basic {}",
-                base64::engine::general_purpose::STANDARD.encode("user:mypasswd")
+                base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"))
             )
             .parse()
             .unwrap(),
         );
         h
     }
+
+    #[tokio::test]
+    async fn password_survives_restart_and_basic_uses_the_cached_digest() {
+        let home = tempfile::tempdir().unwrap();
+        let s = open(&home);
+        let ip = "127.0.0.1".parse().unwrap();
+        let (_, session) = s.login(ip, "user", "mypasswd").await.unwrap();
+        s.change_password("web-secret".into()).await.unwrap();
+        assert!(session.remaining().is_none());
+
+        let path = home.path().join("password.json");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let record = fs::read_to_string(path).unwrap();
+        assert!(!record.contains("mypasswd") && !record.contains("web-secret"));
+        assert_eq!(record.matches("$argon2id$").count(), 2);
+
+        let s = open(&home);
+        let new = credentials("user", "web-secret");
+        assert!(s.authenticate(&basic(), None).await.is_none());
+        assert!(s.authenticate(&new, None).await.is_some());
+        let _busy = s.basic_jobs.try_acquire_many(2).unwrap();
+        for _ in 0..200 {
+            assert!(s.authenticate(&new, None).await.is_some());
+            assert!(s.authenticate(&basic(), None).await.is_none());
+        }
+        assert!(s.login(ip, "user", "web-secret").await.is_ok());
+        assert!(open(&home).login(ip, "user", "web-secret").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn first_login_waits_only_for_web_capacity_and_cancellation_costs_no_attempts() {
+        let home = tempfile::tempdir().unwrap();
+        open(&home)
+            .change_password("web-secret".into())
+            .await
+            .unwrap();
+        let s = open(&home);
+        let ip = "127.0.0.1".parse().unwrap();
+        let headers = credentials("user", "web-secret");
+        let _basic = s.basic_jobs.try_acquire_many(2).unwrap();
+        assert!(s.authenticate(&headers, None).await.is_none());
+        let web = s.login_jobs.try_acquire().unwrap();
+        for _ in 0..LOGIN_FAILURE_LIMIT {
+            let mut cancelled = std::pin::pin!(s.login(ip, "user", "wrong"));
+            assert!(futures::poll!(&mut cancelled).is_pending());
+        }
+        let mut login = std::pin::pin!(s.login(ip, "user", "web-secret"));
+        assert!(futures::poll!(&mut login).is_pending());
+        drop(web);
+        login.await.unwrap();
+        assert!(!s.inner.lock().unwrap().attempts.contains_key(&ip));
+        assert!(s.authenticate(&headers, None).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn wrong_user_and_repeated_bad_basic_password_skip_argon2() {
+        let home = tempfile::tempdir().unwrap();
+        open(&home)
+            .change_password("web-secret".into())
+            .await
+            .unwrap();
+        let s = open(&home);
+        assert!(s.authenticate(&basic(), None).await.is_none());
+        let _busy = s.basic_jobs.try_acquire_many(2).unwrap();
+        for (user, password, expected) in [
+            ("user", "mypasswd", StatusCode::UNAUTHORIZED),
+            ("other", "web-secret", StatusCode::UNAUTHORIZED),
+            ("user", "different", StatusCode::TOO_MANY_REQUESTS),
+        ] {
+            assert_eq!(
+                s.check_password(user, password, None).await.err(),
+                Some(expected)
+            );
+        }
+        s.change_password("mypasswd".into()).await.unwrap();
+        assert!(s.authenticate(&basic(), None).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn only_a_configured_password_change_resets_the_override_and_workers_ignore_it() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("password.json");
+        let start = |config: &HttpConfig, worker| {
+            Arc::new(AuthStore::with_home(config, home.path().into(), worker))
+        };
+        open(&home)
+            .change_password("web-secret".into())
+            .await
+            .unwrap();
+        let mut config = HttpConfig {
+            basic_auth_user: "admin".into(),
+            ..HttpConfig::default()
+        };
+        let web = credentials("admin", "web-secret");
+        let renamed = start(&config, false);
+        assert!(path.exists());
+        assert!(renamed.authenticate(&web, None).await.is_some());
+        assert!(renamed
+            .authenticate(&credentials("admin", "mypasswd"), None)
+            .await
+            .is_none());
+
+        config.basic_auth_password = "reset-password".into();
+        let reset = credentials("admin", "reset-password");
+        let worker = start(&config, true);
+        assert!(worker.authenticate(&reset, None).await.is_some());
+        assert!(worker.change_password("ignored".into()).await.is_err());
+        assert!(path.exists());
+        let s = start(&config, false);
+        assert!(!path.exists());
+        assert!(s.authenticate(&reset, None).await.is_some());
+        assert!(s.authenticate(&web, None).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_failed_password_write_keeps_credentials_and_connections() {
+        let home = tempfile::tempdir().unwrap();
+        let s = open(&home);
+        let basic_context = s.authenticate(&basic(), None).await.unwrap();
+        let (token, session) = s
+            .login("127.0.0.1".parse().unwrap(), "user", "mypasswd")
+            .await
+            .unwrap();
+        // Force rename to fail even when running as root.
+        fs::create_dir(home.path().join("password.json")).unwrap();
+        assert!(s.change_password("unsaved".into()).await.is_err());
+        assert_eq!(fs::read_dir(home.path()).unwrap().count(), 1);
+        assert!(basic_context.remaining().is_some() && session.remaining().is_some());
+        assert!(s.authenticate(&cookie(&s, &token), None).await.is_some());
+        assert!(s.authenticate(&basic(), None).await.is_some());
+        assert!(s
+            .authenticate(&credentials("user", "unsaved"), None)
+            .await
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn corrupt_or_unreadable_records_lock_only_password_login_until_removed() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("password.json");
+        let ip = "127.0.0.1".parse().unwrap();
+        let s = open(&home);
+        s.update_access(AccessEdit::Replace(
+            AccessPolicy::parse(AccessConfig {
+                enabled: true,
+                ip_allowlist: vec!["127.0.0.1".into()],
+            })
+            .unwrap(),
+            None,
+        ))
+        .unwrap();
+        s.change_password("web-secret".into()).await.unwrap();
+        let mut damaged: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        damaged["configured"] = damaged["password"].clone();
+        for contents in [serde_json::to_string(&damaged).unwrap(), "{".into()] {
+            fs::write(&path, contents).unwrap();
+            let s = open(&home);
+            assert!(s.authenticate(&basic(), None).await.is_none());
+            assert!(s.login(ip, "user", "web-secret").await.is_err());
+            let (token, _) = s.ip_login(Some(ip)).unwrap();
+            assert!(s
+                .authenticate(&cookie(&s, &token), Some(ip))
+                .await
+                .is_some());
+        }
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink("missing", &path).unwrap();
+        assert!(open(&home).authenticate(&basic(), None).await.is_none());
+        fs::remove_file(path).unwrap();
+        assert!(open(&home).authenticate(&basic(), None).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn racing_password_changes_leave_the_same_password_on_disk() {
+        let home = tempfile::tempdir().unwrap();
+        let s = open(&home);
+        let (a, b) = tokio::join!(
+            s.change_password("first".into()),
+            s.change_password("second".into())
+        );
+        a.unwrap();
+        b.unwrap();
+        let restarted = open(&home);
+        let mut matches = 0;
+        for password in ["first", "second"] {
+            let h = credentials("user", password);
+            let current = s.authenticate(&h, None).await.is_some();
+            assert_eq!(current, restarted.authenticate(&h, None).await.is_some());
+            matches += usize::from(current);
+        }
+        assert_eq!(matches, 1);
+    }
+
     fn cookie(store: &AuthStore, token: &str) -> HeaderMap {
         let mut h = HeaderMap::new();
         h.insert(
@@ -958,13 +1270,14 @@ mod tests {
         );
         h
     }
-    #[test]
-    fn sessions_survive_requests_without_basic_and_do_not_store_raw_tokens() {
+    #[tokio::test]
+    async fn sessions_survive_requests_without_basic_and_do_not_store_raw_tokens() {
         let s = store();
         let (token, c) = s
             .login("127.0.0.1".parse().unwrap(), "user", "mypasswd")
+            .await
             .unwrap();
-        assert!(s.authenticate(&cookie(&s, &token), None).is_some());
+        assert!(s.authenticate(&cookie(&s, &token), None).await.is_some());
         assert!(c.csrf().is_some());
         assert!(s
             .inner
@@ -972,14 +1285,15 @@ mod tests {
             .unwrap()
             .sessions
             .contains_key(&digest(&token)));
-        assert!(s.authenticate(&HeaderMap::new(), None).is_none());
+        assert!(s.authenticate(&HeaderMap::new(), None).await.is_none());
     }
     #[tokio::test]
     async fn logout_and_password_changes_revoke_connections_and_block_basic_fallback() {
         let s = store();
-        let basic_context = s.authenticate(&basic(), None).unwrap();
+        let basic_context = s.authenticate(&basic(), None).await.unwrap();
         let (token, c) = s
             .login("127.0.0.1".parse().unwrap(), "user", "mypasswd")
+            .await
             .unwrap();
         s.logout(&cookie(&s, &token));
         tokio::time::timeout(Duration::from_millis(100), c.cancelled())
@@ -990,22 +1304,24 @@ mod tests {
             header::COOKIE,
             format!("{}=signed-out", s.cookie_name).parse().unwrap(),
         );
-        assert!(s.authenticate(&h, None).is_none());
-        assert!(s.authenticate(&basic(), None).is_some());
-        s.change_password("new-password");
+        assert!(s.authenticate(&h, None).await.is_none());
+        assert!(s.authenticate(&basic(), None).await.is_some());
+        s.change_password("new-password".into()).await.unwrap();
+        std::fs::remove_dir_all(s.access_path.parent().unwrap()).unwrap();
         tokio::time::timeout(Duration::from_millis(100), basic_context.cancelled())
             .await
             .unwrap();
-        assert!(s.authenticate(&basic(), None).is_none());
+        assert!(s.authenticate(&basic(), None).await.is_none());
         assert!(s
             .login("127.0.0.1".parse().unwrap(), "user", "new-password")
+            .await
             .is_ok());
     }
-    #[test]
-    fn expirations_are_idle_and_absolute_and_sessions_are_bounded() {
+    #[tokio::test]
+    async fn expirations_are_idle_and_absolute_and_sessions_are_bounded() {
         let s = store();
         let ip = "127.0.0.1".parse().unwrap();
-        let (old, c) = s.login(ip, "user", "mypasswd").unwrap();
+        let (old, c) = s.login(ip, "user", "mypasswd").await.unwrap();
         s.inner
             .lock()
             .unwrap()
@@ -1014,8 +1330,8 @@ mod tests {
             .unwrap()
             .used = Instant::now() - s.idle;
         assert!(c.remaining().is_none());
-        assert!(s.authenticate(&cookie(&s, &old), None).is_none());
-        let (old, c) = s.login(ip, "user", "mypasswd").unwrap();
+        assert!(s.authenticate(&cookie(&s, &old), None).await.is_none());
+        let (old, c) = s.login(ip, "user", "mypasswd").await.unwrap();
         s.inner
             .lock()
             .unwrap()
@@ -1025,33 +1341,35 @@ mod tests {
             .created = Instant::now() - s.maximum;
         assert!(c.remaining().is_none());
         for _ in 0..SESSION_LIMIT + 1 {
-            s.login(ip, "user", "mypasswd").unwrap();
+            s.login(ip, "user", "mypasswd").await.unwrap();
         }
         assert_eq!(s.inner.lock().unwrap().sessions.len(), SESSION_LIMIT);
     }
-    #[test]
-    fn failed_logins_are_source_limited_without_locking_out_other_sources() {
+    #[tokio::test]
+    async fn failed_logins_are_source_limited_without_locking_out_other_sources() {
         let s = store();
         let ip = "127.0.0.1".parse().unwrap();
         for _ in 0..LOGIN_FAILURE_LIMIT {
             assert!(matches!(
-                s.login(ip, "user", "wrong"),
+                s.login(ip, "user", "wrong").await,
                 Err(StatusCode::UNAUTHORIZED)
             ));
         }
         assert!(matches!(
-            s.login(ip, "user", "mypasswd"),
+            s.login(ip, "user", "mypasswd").await,
             Err(StatusCode::TOO_MANY_REQUESTS)
         ));
         assert!(s
             .login("127.0.0.2".parse().unwrap(), "user", "mypasswd")
+            .await
             .is_ok());
     }
-    #[test]
-    fn origin_csrf_cookie_attributes_and_proxy_filtering() {
+    #[tokio::test]
+    async fn origin_csrf_cookie_attributes_and_proxy_filtering() {
         let s = store();
         let (token, c) = s
             .login("127.0.0.1".parse().unwrap(), "user", "mypasswd")
+            .await
             .unwrap();
         let mut h = cookie(&s, &token);
         h.insert(header::HOST, "example.test:8007".parse().unwrap());
@@ -1080,16 +1398,17 @@ mod tests {
         s.strip_cookie(&mut h);
         assert_eq!(h[header::COOKIE], "miao_session=keep; unrelated=keep");
     }
-    #[test]
-    fn duplicate_cookies_and_new_process_sessions_are_rejected() {
+    #[tokio::test]
+    async fn duplicate_cookies_and_new_process_sessions_are_rejected() {
         let s = store();
         let (token, _) = s
             .login("127.0.0.1".parse().unwrap(), "user", "mypasswd")
+            .await
             .unwrap();
         let mut h = cookie(&s, &token);
-        assert!(store().authenticate(&h, None).is_none());
+        assert!(store().authenticate(&h, None).await.is_none());
         h.append(header::COOKIE, h[header::COOKIE].clone());
-        assert!(s.authenticate(&h, None).is_none());
+        assert!(s.authenticate(&h, None).await.is_none());
     }
 
     #[test]
@@ -1160,7 +1479,8 @@ mod tests {
     #[tokio::test]
     async fn ip_sessions_are_source_bound_and_policy_changes_revoke_only_removed_sources() {
         let s = store();
-        let ip = Some("192.168.1.20".parse().unwrap());
+        let address = "192.168.1.20".parse().unwrap();
+        let ip = Some(address);
         assert!(s.ip_login(ip).is_err());
         let enabled = |rule: &str| {
             AccessPolicy::parse(AccessConfig {
@@ -1175,16 +1495,18 @@ mod tests {
         let headers = cookie(&s, &token);
         assert_eq!(context.method(), Some("ip_whitelist"));
         assert!(context.csrf().is_some());
-        assert!(s.authenticate(&headers, ip).is_some());
+        assert!(s.authenticate(&headers, ip).await.is_some());
         assert!(s
             .authenticate(&headers, Some("::ffff:192.168.1.20".parse().unwrap()))
+            .await
             .is_some());
         assert!(s
             .authenticate(&headers, Some("192.168.1.21".parse().unwrap()))
+            .await
             .is_none());
-        assert!(s.authenticate(&headers, None).is_none());
-        assert!(s.authenticate(&headers, ip).is_some()); // a foreign source cannot revoke the owner
-        let (password, password_context) = s.login(ip.unwrap(), "user", "mypasswd").unwrap();
+        assert!(s.authenticate(&headers, None).await.is_none());
+        assert!(s.authenticate(&headers, ip).await.is_some()); // a foreign source cannot revoke the owner
+        let (password, password_context) = s.login(address, "user", "mypasswd").await.unwrap();
         assert_eq!(password_context.method(), Some("password"));
         s.update_access(AccessEdit::Replace(enabled("192.168.0.0/16"), None))
             .unwrap();
@@ -1194,10 +1516,10 @@ mod tests {
         tokio::time::timeout(Duration::from_millis(100), context.cancelled())
             .await
             .unwrap();
-        assert!(s.authenticate(&headers, ip).is_none());
-        assert!(s.authenticate(&cookie(&s, &password), None).is_some());
+        assert!(s.authenticate(&headers, ip).await.is_none());
+        assert!(s.authenticate(&cookie(&s, &password), None).await.is_some());
         assert!(password_context.remaining().is_some());
-        assert!(s.authenticate(&basic(), None).is_some());
+        assert!(s.authenticate(&basic(), None).await.is_some());
         assert!(s.ip_login(ip).is_err());
         s.update_access(AccessEdit::Replace(AccessPolicy::default(), None))
             .unwrap();
@@ -1230,6 +1552,7 @@ mod tests {
         let s = test_store(&config);
         let (_, context) = s
             .login("127.0.0.1".parse().unwrap(), "user", "mypasswd")
+            .await
             .unwrap();
         tokio::time::timeout(Duration::from_secs(2), context.cancelled())
             .await
