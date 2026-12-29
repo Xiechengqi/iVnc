@@ -126,7 +126,8 @@ export function createVideoPlayback({ video, onChange = () => {}, getStats = asy
                 watchFrame();
             } else {
                 cancelFrame();
-                if (state !== 'unsupported') notify(['failed', 'disconnected', 'closed'].includes(next) ? 'connection-error' : 'connecting');
+                // Transient transport loss is timed and displayed by recovery.
+                if (next === 'connecting' && state !== 'unsupported') notify('connecting');
             }
         },
         setActive(value) { const changed = active !== !!value; active = !!value; if (changed) resume(); },

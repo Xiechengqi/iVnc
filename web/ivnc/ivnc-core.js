@@ -5,6 +5,7 @@
  */
 
 import webrtc from "./ivnc-wr-core.js?v=53";
+import { createRecovery } from './recovery.mjs';
 
 const STATUS_UPDATE_INTERVAL_MS = 10000;
 const DEFAULT_TITLE = "iVNC";
@@ -80,6 +81,7 @@ function setStatusTitle(state, cpuPercent) {
 }
 
 async function updateBrowserStatus() {
+	if (document.hidden || window.__ivncRecovery?.offline) return;
 	try {
 		const response = await fetch(`${window.__IVNC_APP_VIEW__ ? location.pathname : '/'}api/render-status?ts=${Date.now()}`, {
 			cache: "no-store",
@@ -97,13 +99,16 @@ async function updateBrowserStatus() {
 	}
 }
 
-function startBrowserStatusUpdates() {
+export function startDesktop(uiVersion) {
+	if (window.__IVNC_EMBED__) {
+		try { window.__ivncRecovery = window.parent.__ivncRecovery; } catch { /* cross-origin frame */ }
+	}
+	if (!window.__ivncRecovery) {
+		const recovery = window.__ivncRecovery = createRecovery(window, uiVersion);
+		window.addEventListener('ivnc-auth-ended', recovery.destroy, { once: true });
+		window.setInterval(updateBrowserStatus, STATUS_UPDATE_INTERVAL_MS);
+	}
 	updateBrowserStatus();
-	window.setInterval(updateBrowserStatus, STATUS_UPDATE_INTERVAL_MS);
-}
-
-export function startDesktop() {
-	startBrowserStatusUpdates();
 	const mode = webrtc();
 	mode.initialize();
 }

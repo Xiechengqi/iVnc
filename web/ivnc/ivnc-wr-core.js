@@ -46,7 +46,6 @@ import { createClipboardUI } from "./clipboard-ui.js";
 import { createViewport, normalizeDisplayMode } from "./viewport.js";
 import { createVirtualKeyboard } from "./virtual-keyboard/virtual-keyboard.js";
 import { createToolbarVisibility } from "./toolbar-visibility.js";
-import { checkAuthentication } from "./auth-client.js";
 import { createFloatingWindow } from "./floating-window.js";
 import { installOverlayGuard, minimizeOtherOverlays, createConsoleShield, releaseOverlayInput } from "./overlay-manager.js";
 import { computeOverlaySizes, computeTerminalOverlaySize } from "./overlay-layout.js";
@@ -149,7 +148,12 @@ const MAIN_I18N = {
 		networkQualityGood: '网络：优',
 		networkQualityFair: '网络：良',
 		networkQualityPoor: '网络：差',
-		networkQualityOffline: '网络：断开',
+		networkQualityOffline: '离线',
+		offline: '网络已断开，正在重新连接…',
+		reconnecting: '正在重新连接…',
+		restored: '连接已恢复。',
+		accessEnded: '访问已结束。',
+		administrator: '您已被管理员断开连接，请刷新页面重新连接。',
 		networkQualityUnknown: '网络：检测中',
 		networkQualityTooltip: (rtt, loss, fps, bitrate, jitter, type) => `RTT: ${rtt}\n丢包: ${loss}\nFPS: ${fps}\n码率: ${bitrate}\n抖动: ${jitter}\n类型: ${type}`,
 		currentConnectionsCount: n => `当前连接数: ${n}`,
@@ -265,7 +269,12 @@ const MAIN_I18N = {
 		networkQualityGood: 'Network: Good',
 		networkQualityFair: 'Network: Fair',
 		networkQualityPoor: 'Network: Poor',
-		networkQualityOffline: 'Network: Offline',
+		networkQualityOffline: 'Offline',
+		offline: 'Connection lost. Reconnecting…',
+		reconnecting: 'Reconnecting…',
+		restored: 'Connection restored.',
+		accessEnded: 'Access ended.',
+		administrator: 'You have been disconnected by an administrator. Please refresh to reconnect.',
 		networkQualityUnknown: 'Network: Checking',
 		networkQualityTooltip: (rtt, loss, fps, bitrate, jitter, type) => `RTT: ${rtt}\nLoss: ${loss}\nFPS: ${fps}\nBitrate: ${bitrate}\nJitter: ${jitter}\nType: ${type}`,
 		currentConnectionsCount: n => `Current connections: ${n}`,
@@ -414,6 +423,11 @@ function InitUI() {
 		color: #fff;
 		text-align: center;
 		z-index: 1001;
+	}
+	.video-container .status-bar.recovering {
+		top: 0;
+		bottom: auto;
+		pointer-events: none;
 	}
 
 	.loading-text {
@@ -1371,7 +1385,7 @@ function createWebTerminalController() {
 		body.addEventListener('keydown', handleTerminalShortcut);
 		body.addEventListener('paste', handleTerminalPaste);
 		session = createTerminalSession({
-			term: terminal, tt, setStatus, checkAuthentication,
+			term: terminal, tt, setStatus,
 			retryButton: modal.querySelector('.web-terminal-retry'),
 		});
 		terminal.onSelectionChange(copyCompletedSelection);
@@ -1996,11 +2010,12 @@ export default function webrtc() {
 	let audioBitRate = 96000;
 	let showStart = false;
 	let videoPlaybackState = 'connecting';
+	let recoveryState = null, ended = null, announcement = null, announcedLoss = false;
+	const recovery = window.__ivncRecovery;
 	let showDrawer = false;
 	// TODO: how do we want to handle the log and debug entries
 	let logEntries = [];
 	let debugEntries = [];
-	let status = 'connecting';
 	const toolbarFeatures = (window.__IVNC_UI_CONFIG__ && window.__IVNC_UI_CONFIG__.features) || {};
 	const toolbarFeatureEnabled = (name) => toolbarFeatures[name] !== false;
 	const terminalController = createWebTerminalController();
@@ -2147,14 +2162,19 @@ export default function webrtc() {
 
 	function renderNetworkQualityBadge() {
 		if (!networkQualityBadge) return;
+		const local = recoveryState || ended || ['connection-error', 'unsupported'].includes(videoPlaybackState) ?
+			{ level: 'offline', recovery: recoveryState } :
+			{ level: networkQualityLevel, metrics: networkQualityMetrics };
 		if (window.__IVNC_EMBED__ && webrtc) {
-			webrtc.networkQuality = networkQualityMetrics?.network
-				? { level: networkQualityLevel, metrics: networkQualityMetrics } : null;
+			webrtc.networkQuality = local;
 			return;
 		}
-		const active = appStreams?.activeNetwork();
-		const level = active?.level ?? networkQualityLevel;
-		const metrics = active?.metrics ?? networkQualityMetrics;
+		const { level, metrics, recovery: loss } = appStreams?.activeNetwork() ?? local;
+		if (announcement && announcedLoss !== !!loss) {
+			announcedLoss = !!loss;
+			if (loss) virtualKeyboard?.cancelComposition();
+			announcement.textContent = loss ? tt(loss) : level === 'offline' ? '' : tt('restored');
+		}
 		const key = {
 			good: 'networkQualityGood',
 			fair: 'networkQualityFair',
@@ -2293,7 +2313,7 @@ export default function webrtc() {
 	function markNetworkQualitySampleFailed() {
 		networkQualityFailures += 1;
 		if (networkQualityFailures >= 3) {
-			resetNetworkQuality('offline');
+			resetNetworkQuality('unknown');
 		}
 	}
 
@@ -2444,22 +2464,24 @@ export default function webrtc() {
 	function playStream() {
 		showStart = false;
 		if (playButtonElement) playButtonElement.classList.add('hidden');
-		if (['no-data', 'decode-error', 'connection-error'].includes(videoPlaybackState)) webrtc.reset();
+		if (['no-data', 'decode-error', 'connection-error', 'unsupported'].includes(videoPlaybackState)) webrtc.recovery.retry();
 		else webrtc.playStream();
 		webrtc.unmuteAudio();
 	}
 
 	function updateStatusDisplay() {
         syncDisplayModeButton();
-		const key = { connecting: 'videoConnecting', waiting: 'videoWaiting', blocked: 'videoBlocked',
+		const key = ended || recoveryState || { connecting: 'videoConnecting', waiting: 'videoWaiting', blocked: 'videoBlocked',
 			'no-data': 'videoNoData', 'decode-error': 'videoDecodeError', 'playback-error': 'videoPlaybackError',
 			'connection-error': 'videoConnectionError', unsupported: 'videoUnsupported' }[videoPlaybackState];
 		if (statusDisplayElement) {
-			statusDisplayElement.textContent = key ? tt(key) : '';
-			statusDisplayElement.classList.toggle('hidden', mainCovered || videoPlaybackState === 'playing');
+			const message = key ? tt(key) : '';
+			if (message !== statusDisplayElement.textContent) statusDisplayElement.textContent = message;
+			statusDisplayElement.classList.toggle('recovering', !!recoveryState);
+			statusDisplayElement.classList.toggle('hidden', mainCovered || !message || (!!ended && window.__IVNC_EMBED__));
 		}
 		if (playButtonElement) {
-			playButtonElement.classList.toggle('hidden', mainCovered || !showStart);
+			playButtonElement.classList.toggle('hidden', mainCovered || !!recoveryState || !!ended || !showStart);
 			playButtonElement.textContent = tt(videoPlaybackState === 'blocked' ? 'videoPlay' : 'videoRetry');
 		}
 	}
@@ -2686,7 +2708,7 @@ export default function webrtc() {
 				break;
 			case "clipboardUpdateFromUI":
 				console.log("Received clipboard from UI, sending it to server");
-				webrtc.sendDataChannelMessage(`cw,${stringToBase64(message.text)}`);
+				webrtc.sendDataChannelMessage(`cw,${stringToBase64(message.text)}`, true);
 				break;
 			case "settings":
 				console.log("Received settings msg from dashboard:", message.settings);
@@ -2696,7 +2718,7 @@ export default function webrtc() {
 				if (message.value !== null && message.value !== undefined) {
 					const commandString = message.value;
 					console.log(`Received 'command' message with value: "${commandString}"`);
-					webrtc.sendDataChannelMessage(`cmd,${commandString}`);
+					webrtc.sendDataChannelMessage(`cmd,${commandString}`, true);
 				} else {
 					console.warn(`Received invalid command from dashboard: ${message.value}`)
 				}
@@ -2876,29 +2898,12 @@ export default function webrtc() {
 			var previousPacketsLost = null;
 			var previousNetworkVideoBytesReceived = null;
 			var statsStart = new Date().getTime() / 1000;
-			var lastSessionCount = null;
-			var sessionCountPending = false;
-
-			async function refreshSessionCount() {
-				if (sessionCountPending || window.__IVNC_EMBED__) return;
-				sessionCountPending = true;
-				try {
-					const resp = await fetch('/clients', { cache: 'no-store' });
-					if (resp.ok) {
-						const data = await resp.json();
-						if (typeof data.webrtc_sessions === 'number') {
-							lastSessionCount = data.webrtc_sessions;
-						}
-					}
-				} catch (err) {
-					// Ignore fetch errors; keep last known count.
-				} finally {
-					sessionCountPending = false;
-				}
-			}
 			statsLoopId = setInterval(async () => {
-				refreshSessionCount();
+				const peer = webrtc?.peerConnection;
+				if (!peer || recoveryState || document.hidden) return;
+				const lastSessionCount = recovery.sessions;
 				webrtc.getConnectionStats().then((stats) => {
+					if (peer !== webrtc?.peerConnection || recoveryState) return;
 					statWatchEnabled = true;
 					var now = new Date().getTime() / 1000;
 					const intervalSeconds = Math.max(now - statsStart, 0.001);
@@ -2956,6 +2961,7 @@ export default function webrtc() {
 				const deltaPacketsTotal = deltaPacketsReceived + deltaPacketsLost;
 				const lossRatePct = deltaPacketsTotal > 0 ? (deltaPacketsLost / deltaPacketsTotal) * 100 : 0;
 				const deltaVideoBytes = previousNetworkVideoBytesReceived === null ? 0 : Math.max(stats.video.bytesReceived - previousNetworkVideoBytesReceived, 0);
+				if (deltaPacketsReceived > 0) webrtc.recovery.traffic(statsStart * 1000);
 				const bitrateMbps = deltaVideoBytes * 8 / intervalSeconds / 1e+6;
 				applyNetworkQualitySample({
 					network: webrtc.networkReport,
@@ -3008,7 +3014,7 @@ export default function webrtc() {
 					webrtc.sendDataChannelMessage(`_stats_video,${JSON.stringify(summary)}`);
 				}
 			}).catch((err) => {
-				markNetworkQualitySampleFailed();
+				if (peer === webrtc?.peerConnection && !recoveryState) markNetworkQualitySampleFailed();
 				if (debug) console.warn("[webrtc] Failed to collect connection stats:", err);
 			});
 		// Stats refresh interval (1000 ms)
@@ -3082,7 +3088,13 @@ export default function webrtc() {
 			statusDisplayElement = document.createElement('div');
 			statusDisplayElement.id = 'status-display';
 			statusDisplayElement.className = 'status-bar';
-			statusDisplayElement.setAttribute('role', 'status');
+			if (!window.__IVNC_EMBED__) {
+				announcement = document.createElement('div');
+				announcement.setAttribute('role', 'status');
+				announcement.setAttribute('aria-live', 'polite');
+				announcement.style.cssText = 'position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)';
+				videoContainer.appendChild(announcement);
+			}
 			statusDisplayElement.textContent = tt('videoConnecting');
 
 			let overlayInput = document.createElement('input');
@@ -3152,7 +3164,7 @@ export default function webrtc() {
 				canRename: !window.__IVNC_APP_VIEW__ && toolbarFeatureEnabled('console'),
 				activateWindow: (id, key) => {
 					input?.resetScroll();
-					if (!webrtc.sendDataChannelMessage(key ? `focus-key,${key}` : `focus,${id}`)) return false;
+					if (!webrtc.sendDataChannelMessage(key ? `focus-key,${key}` : `focus,${id}`, true)) return false;
 					appStreams?.activate(null);
 					input?.restoreImeFocus(true);
 					return true;
@@ -3809,16 +3821,67 @@ export default function webrtc() {
 				if (window.__IVNC_EMBED__) postToParent({ type: 'ivnc-download', data });
 				else if (!appStreams?.coversDesktop()) downloads?.ready(data);
 			};
+			function publishPlayback() {
+				updateStatusDisplay();
+				if (ended) return;
+				const playback = recoveryState || videoPlaybackState;
+				postToParent({ type: 'ivnc-view-state', state: playback === 'playing' ? 'connected' : 'connecting', playback });
+			}
+			function endView(reason) {
+				if (ended) return;
+				ended = reason === 'administrator' ? 'administrator' : 'accessEnded';
+				recoveryState = null;
+				webrtc.inputBlocked = true;
+				webrtc.ondatachannelclose();
+				webrtc.destroy();
+				updateStatusDisplay();
+				postToParent(reason === 'expired' ? { type: 'ivnc-reopen' } : { type: 'ivnc-view-state', state: 'ended', reason });
+			}
+			window.addEventListener('ivnc-view-ended', event => endView(event.detail), { once: true });
+			let suspendedChannel = null;
+			webrtc.recovery = recovery.addPeer({
+				view: window.__IVNC_APP_VIEW__ ? location.pathname : null,
+				ping: () => {
+					if (webrtc._send_channel?.readyState === 'open') webrtc.sendDataChannelMessage('_input,1');
+				},
+				abort: () => webrtc.closePeer(),
+				replace: () => webrtc.reset(),
+				expired: (reason = 'expired') => endView(reason),
+				changed(value) {
+					const wasBlocked = webrtc.inputBlocked;
+					recoveryState = value;
+					webrtc.inputBlocked = !!value;
+					if (value && !wasBlocked) {
+						clipboardController?.cancel(false);
+						gestureController?.reset();
+						toolbarController?.resetNavigation();
+						if (input?.inputAttached) {
+							suspendedChannel = webrtc._send_channel;
+							input.detach_context();
+						}
+					} else if (!value && suspendedChannel === webrtc._send_channel && suspendedChannel?.readyState === 'open') {
+						suspendedChannel = null;
+						webrtc.sendDataChannelMessage('_input,1');
+						input.attach_context();
+						if (videoPlaybackState === 'playing') webrtc.playback.resume();
+					}
+					resetNetworkQuality(value ? 'offline' : 'unknown');
+					publishPlayback();
+				},
+			});
+			window.addEventListener('pagehide', event => {
+				if (!event.persisted) webrtc?.recovery.destroy();
+			});
 			webrtc.onplaybackstatechange = ({ state }) => {
 				videoPlaybackState = state;
-				showStart = ['blocked', 'no-data', 'decode-error', 'playback-error', 'connection-error'].includes(state);
-				updateStatusDisplay();
-				postToParent({ type: 'ivnc-view-state', state: state === 'playing' ? 'connected' : 'connecting', playback: state });
+				showStart = ['blocked', 'no-data', 'decode-error', 'playback-error', 'connection-error', 'unsupported'].includes(state);
+				if (state === 'unsupported' || state === 'connection-error') {
+					webrtc.recovery.stop();
+					resetNetworkQuality('offline');
+				}
+				publishPlayback();
 			};
 			if (window.__IVNC_EMBED__) {
-				window.addEventListener('ivnc-view-ended', (event) => {
-					postToParent({ type: 'ivnc-view-state', state: 'ended', reason: event.detail });
-				});
 				window.addEventListener('message', (event) => {
 					if (event.origin !== window.location.origin || event.source !== window.parent) return;
 					const message = event.data || {};
@@ -3864,11 +3927,11 @@ export default function webrtc() {
 				postToParent({ type: 'ivnc-view-ready' });
 			}
 			const send = (data, isCurrent = null) => {
-				if (embeddedPreview) return false;
+				if (embeddedPreview || webrtc.inputBlocked) return false;
 				agentCursorOverlay?.input(data);
 				if (clipboardController) return clipboardController.sendInput(data, isCurrent);
 				if (isCurrent && !isCurrent()) return false;
-				return webrtc.sendDataChannelMessage(data);
+				return webrtc.sendDataChannelMessage(data, true);
 			}
 			input = new Input(overlayInput, send, false, 0, useCssScaling);
             // Releases and cancellation must reach the old connection even
@@ -3905,33 +3968,11 @@ export default function webrtc() {
 				console.log("[signaling ERROR] " + message);
 				if (message.startsWith('SESSION_ERROR: SDP error:') && webrtc.retryDownlink()) return;
 				if (message.includes('IVNC_VIDEO_UNSUPPORTED')) webrtc.playback.fail('unsupported', message);
-				else if (message.includes('SESSION_ERROR')) webrtc.playback.fail('connection-error', message);
+				else if (/SESSION_ERROR|[Tt]oo many application|\(429 |session limit/.test(message)) webrtc.playback.fail('connection-error', message);
+				else if (/\(40[13] /.test(message)) endView('revoked');
 			};
 
-			signaling.ondisconnect = (reconnect) => {
-				if (!reconnect || window.__IVNC_APP_VIEW__) webrtc.uplink?.close();
-				postToParent(reconnect
-					? { type: 'ivnc-view-state', state: 'connecting' }
-					: { type: 'ivnc-view-state', state: 'ended', reason: window.__ivncViewEnded || 'closed' });
-				videoElement.style.cursor = "auto";
-				if (reconnect) {
-					// If WebRTC media is already flowing, don't tear it down
-					// just because the signaling WebSocket was closed by a proxy.
-					// Only reset when the peer connection is actually dead.
-					var pc = webrtc.peerConnection;
-					if (!window.__IVNC_APP_VIEW__ && pc && (pc.connectionState === 'connected' || pc.connectionState === 'connecting')) {
-						console.log("[signaling] WebSocket closed but WebRTC still alive, reconnecting signaling only");
-						status = 'connected';
-						signaling.connect();
-					} else {
-						status = 'connecting';
-						webrtc.reset();
-					}
-				} else {
-					status = 'disconnected';
-				}
-				updateStatusDisplay();
-			};
+			signaling.ondisconnect = () => webrtc.recovery.socketClosed();
 
 			// Send webrtc status and error messages to logs.
 			webrtc.onstatus = (message) => {
@@ -3955,7 +3996,8 @@ export default function webrtc() {
 
 			webrtc.onconnectionstatechange = (state) => {
 				videoConnected = state;
-				if (['failed', 'disconnected', 'closed'].includes(state)) {
+				if (['failed', 'closed'].includes(state)) {
+					webrtc.recovery.failed();
 					uploads.disconnect();
 					gestureController?.reset();
 					toolbarController?.resetNavigation();
@@ -3972,19 +4014,10 @@ export default function webrtc() {
 							}
 						}, 15);
 					});
-					status = state;
 					if (!statWatchEnabled) {
 						enableStatWatch();
 					}
 					resetNetworkQuality('unknown');
-				} else if (videoConnected === "failed" && !window.__FORCE_DISCONNECTED__) {
-					// WebRTC connection died — reset and reconnect
-					console.log("[webrtc] Connection failed, resetting");
-					status = 'connecting';
-					resetNetworkQuality('offline');
-					webrtc.reset();
-				} else if (videoConnected === "disconnected" || videoConnected === "closed") {
-					resetNetworkQuality('offline');
 				}
 				updateStatusDisplay();
 			};
@@ -3994,6 +4027,7 @@ export default function webrtc() {
 				postToParent({ type: 'ivnc-view-ready' });
 			};
 			webrtc.ondatachannelopen = () => {
+				webrtc.recovery.alive();
 				lastSentResolution = null;
 				console.log("Data channel opened");
 				routeMediaCapture();
@@ -4037,6 +4071,7 @@ export default function webrtc() {
 			}
 
 			webrtc.ondatachannelclose = () => {
+				suspendedChannel = null;
 				uploads.disconnect();
 				webrtc.networkReport = null;
 				routeMediaCapture();
@@ -4047,6 +4082,7 @@ export default function webrtc() {
 				clearTimeout(resizeTimer); resizeTimer = null;
 				resetNetworkQuality('offline');
 				stopClientActivityReporting();
+				clearInterval(metricsLoopId);
 				clipboardController?.disconnected();
 				input.detach();
 				// Disable upload button
@@ -4096,7 +4132,7 @@ export default function webrtc() {
 			});
 			clipboardController = createClipboard({
 				webrtc, overlay: overlayInput, imeTarget: () => input?._imeTextarea,
-				isActive: () => window.__ivncViewActive !== false && !appStreams?.coversDesktop() && document.visibilityState !== 'hidden',
+				isActive: () => !webrtc.inputBlocked && window.__ivncViewActive !== false && !appStreams?.coversDesktop() && document.visibilityState !== 'hidden',
 				isViewActive: () => window.__ivncViewActive !== false && !appStreams?.coversDesktop(),
 				getTarget: () => lastTaskbarData?.windows?.find(w => w.focused)?.id,
 				report: reportClipboardError,
@@ -4135,10 +4171,7 @@ export default function webrtc() {
 			webrtc.onsystemaction = (action) => {
 				webrtc._setStatus("Executing system action: " + action);
 				if (action === 'reload') {
-					setTimeout(() => {
-						// trigger webrtc.reset() by disconnecting from the signaling server.
-						signaling.disconnect();
-					}, 700);
+					webrtc.recovery.retry();
 				} else {
 					webrtc._setStatus('Server sent acknowledgement for ' + action);
 				}
@@ -4227,7 +4260,6 @@ export default function webrtc() {
 			showDrawer = false;
 			logEntries = [];
 			debugEntries = [];
-			status = 'connecting';
 			encoderLabel = "";
 			encoder = ""
 			connectionStat = {

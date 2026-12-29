@@ -2905,6 +2905,7 @@ export class Input {
              this.buttonMask &= ~1;
              this._sendMouseState();
         }
+        this.buttonMask = 0;
         this.inputAttached = false;
         this._exitPointerLock();
     }

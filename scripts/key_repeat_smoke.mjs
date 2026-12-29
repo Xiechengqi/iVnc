@@ -61,7 +61,9 @@ async function open(app, { legacyPage = false, negotiated = true } = {}) {
         RTCDataChannel.prototype.send = function(data) {
             if (typeof data === 'string') {
                 if (legacyPage && data.startsWith('_key_repeat,')) return;
-                if (/^(kd|ku|krep),/.test(data)) keyMessages.push(data);
+                const plain = data.replace(/^live,\d+,/, '');
+                if (/^(kd|ku|krep),/.test(plain)) keyMessages.push(plain);
+                if (legacyPage) data = plain;
             }
             return send.call(this, data);
         };

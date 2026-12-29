@@ -147,7 +147,7 @@ test('transient transport loss recovers and late rejection of an older play atte
         reject(new DOMException('old attempt', 'NotAllowedError')); await delay(1);
         assert.equal(t.player.state(), 'playing');
         t.player.connection('disconnected');
-        assert.equal(t.player.state(), 'connection-error');
+        assert.equal(t.player.state(), 'playing');
         t.player.connection('connected');
         assert.equal(t.player.state(), 'playing');
     } finally { t.player.destroy(); }
@@ -165,18 +165,14 @@ test('capability probes ignore unoffered, non-H264 and inactive fmtp lines', asy
     assert(medium.sdp.includes('profile-level-id=42e02a'));
 });
 
-test('replaced signaling sockets and disposed retry timers cannot renegotiate a new peer', async () => {
+test('signaling reports each close once and ignores errors from replaced sockets', () => {
     const source = readFileSync(new URL('../web/ivnc/lib/signaling.js', import.meta.url), 'utf8')
         .replace(/^import .*;\s*$/gm, '').replace('export class WebRTCDemoSignaling', 'class WebRTCDemoSignaling');
     class Socket extends EventTarget {
         close() { this.closed = true; }
         send(message) { (this.messages ||= []).push(message); }
     }
-    const timers = new Map(); let sequence = 0;
-    let authentication = Promise.resolve(true);
-    const context = { WebSocket: Socket, setInterval, clearInterval, console, window: {},
-        checkAuthentication: () => authentication,
-        setTimeout: fn => { const id = ++sequence; timers.set(id, fn); return id; }, clearTimeout: id => timers.delete(id) };
+    const context = { WebSocket: Socket, setInterval, clearInterval, console, window: {} };
     vm.createContext(context); vm.runInContext(source + '\nglobalThis.Signaling=WebRTCDemoSignaling;', context);
     const signal = new context.Signaling('ws://localhost/webrtc');
     let ready = 0; signal.onready = () => ready++;
@@ -193,29 +189,103 @@ test('replaced signaling sockets and disposed retry timers cannot renegotiate a 
     current.dispatchEvent(message());
     assert.equal(ready, 1);
     assert.equal(current.messages.length, 2);
-    // A delayed authentication response must not let a previous socket's
-    // close/error callback disconnect or schedule retries for its replacement.
-    let resolveAuthentication;
-    authentication = new Promise(resolve => { resolveAuthentication = resolve; });
-    const closing = signal._onServerClose({ code: 1006 }), failing = signal._onServerError();
     let disconnects = 0; signal.ondisconnect = () => disconnects++;
-    signal.connect(); current = signal._ws_conn; signal.state = 'connected';
-    resolveAuthentication(true); await Promise.all([closing, failing]);
-    assert.equal(disconnects, 0); assert.equal(signal.state, 'connected');
-    assert.equal(signal.retry_count, 0); assert.equal(timers.size, 0);
-    current.dispatchEvent(Object.assign(new Event('message'), { data: "ERROR peer '0' not found" }));
-    assert.equal(timers.size, 1);
+    const close = code => Object.assign(new Event('close'), { code });
+    old.dispatchEvent(close(1006)); old.dispatchEvent(new Event('error'));
+    assert.equal(disconnects, 0);
+    for (const code of [1000, 1001, 1006]) {
+        current.dispatchEvent(close(code)); current.dispatchEvent(new Event('error'));
+        assert.equal(signal.state, 'disconnected');
+        signal.connect(); current = signal._ws_conn;
+    }
+    current.dispatchEvent(new Event('error')); current.dispatchEvent(close(1006));
+    assert.equal(disconnects, 4);
+    signal.connect(); current = signal._ws_conn;
+    context.window.__FORCE_DISCONNECTED__ = true;
+    current.dispatchEvent(close(1000));
     signal.destroy(); signal.connect(); current.dispatchEvent(message());
-    assert.equal(timers.size, 0); assert.equal(signal._ws_conn, null); assert.equal(ready, 1);
+    assert.equal(disconnects, 4); assert.equal(signal._ws_conn, null); assert.equal(ready, 1);
+
 });
 
-test('picture probes echo synchronously on the current control channel, even when hidden', () => {
+function controlChannel() {
+    let time = 0;
     const source = readFileSync(new URL('../web/ivnc/lib/webrtc.js', import.meta.url), 'utf8')
         .replace(/^import .*;\s*$/gm, '').replace('export class WebRTCDemo', 'class WebRTCDemo');
-    const prototype = vm.runInNewContext(source + '\nWebRTCDemo.prototype', { document: { hidden: true } });
+    const prototype = vm.runInNewContext(source + '\nWebRTCDemo.prototype', {
+        document: { hidden: true }, performance: { now: () => time },
+    });
     const sent = [], channel = { readyState: 'open', send: m => sent.push(m) };
     const rtc = Object.assign(Object.create(prototype), { _send_channel: channel });
     const receive = (data, target = channel) => rtc._onPeerDataChannelMessage({ data, target });
+    return { rtc, receive, sent, at: ms => { time = ms; } };
+}
+
+test('input stamps advance on the monotonic clock and take a faster sample immediately', () => {
+    const { rtc, sent, receive, at } = controlChannel();
+    const key = () => rtc.sendDataChannelMessage('kd,97', true);
+    key();
+    at(8000.5);
+    receive('input_capabilities,{"input_ms":500}');
+    at(8900.8);
+    key();
+    at(8999.5);
+    key();
+    receive('network,{"input_ms":1700}');
+    at(9019.5);
+    key();
+    rtc.sendDataChannelMessage('kr');
+    assert.deepEqual(sent, ['kd,97', 'live,1400,kd,97', 'live,1499,kd,97', 'live,1720,kd,97', 'kr']);
+});
+
+function keyStamp({ rtc, sent }) {
+    rtc.sendDataChannelMessage('kd,97', true);
+    const [type, stamp] = sent.pop().split(',');
+    assert.equal(type, 'live');
+    return Number(stamp);
+}
+
+test('a queued picture does not age fresh input or hide an uplink stall', () => {
+    const channel = controlChannel();
+    for (const [i, downlink] of [100, 3400, 2000, 150].entries()) {
+        const sample = 20000 + i * 5000;
+        const arrived = 1000 + i * 5000 + downlink;
+        channel.at(arrived);
+        channel.receive((i ? 'network' : 'input_capabilities') + ',' + JSON.stringify({ input_ms: sample }));
+        channel.at(arrived + 250);
+        const server = sample + downlink + 250;
+        const stamp = keyStamp(channel);
+        // The 100 ms baseline ages by 200 ppm over 15 seconds.
+        assert(server - stamp >= 100 && server - stamp <= 104);
+        assert(server + 100 - stamp < 3500);
+        assert(server + 3501 - stamp >= 3500);
+    }
+});
+
+for (const ppm of [-100, 100]) test('input clock follows ' + ppm + ' ppm of drift over 24 hours', () => {
+    const channel = controlChannel();
+    const rate = 1 + ppm / 1e6;
+    for (let elapsed = 0; elapsed <= 86400000; elapsed += 60000) {
+        const server = elapsed + 10000;
+        channel.at(elapsed * rate);
+        channel.receive('network,' + JSON.stringify({ input_ms: server - 100 }));
+        channel.at((elapsed + 1000) * rate);
+        assert(Math.abs(keyStamp(channel) - (server + 1000 - 100)) <= 1);
+    }
+});
+
+test('the first sample after an hour of sleep corrects a stopped page clock', () => {
+    const channel = controlChannel();
+    channel.at(8000);
+    channel.receive('input_capabilities,{"input_ms":1000}');
+    assert.equal(keyStamp(channel), 1000);
+    channel.receive('network,{"input_ms":3601000}');
+    channel.at(8500);
+    assert.equal(keyStamp(channel), 3601500);
+});
+
+test('picture probes echo synchronously on the current control channel, even when hidden', () => {
+    const { rtc, sent, receive } = controlChannel();
     receive('probe,4294967295');
     receive('probe,0');
     receive('probe,1', {});

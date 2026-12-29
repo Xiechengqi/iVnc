@@ -10,7 +10,7 @@
 
 use crate::web::auth::{self, AuthContext, TransportSecurity};
 use crate::web::downloads;
-use crate::web::embedded_assets::{get_embedded_file, has_embedded_assets};
+use crate::web::embedded_assets::{get_embedded_file, has_embedded_assets, ui_version};
 use crate::web::github_update::{self, DownloadEvent, GithubProxy};
 use crate::web::proxy_cookies::MiaoCookieScope;
 use crate::web::shared::SharedState;
@@ -693,8 +693,22 @@ fn create_tls_acceptor() -> Result<tokio_rustls::TlsAcceptor, Box<dyn std::error
     Ok(tokio_rustls::TlsAcceptor::from(StdArc::new(config)))
 }
 
-/// Health check handler
-async fn health_handler(State(state): State<Arc<SharedState>>) -> String {
+/// A probe must work even after login expires. Close immediately without
+/// entering signaling, creating a media session or logging each attempt.
+async fn health_handler(
+    State(state): State<Arc<SharedState>>,
+    Extension(TransportSecurity(secure)): Extension<TransportSecurity>,
+    headers: HeaderMap,
+    upgrade: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
+) -> Response {
+    if let Ok(ws) = upgrade {
+        if !auth::same_origin(&headers, secure, true) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        return ws.on_upgrade(|mut socket| async move {
+            let _ = socket.send(AxumWsMessage::Close(None)).await;
+        });
+    }
     let uptime = state.uptime();
     let clients = state.connection_count();
 
@@ -709,6 +723,7 @@ async fn health_handler(State(state): State<Arc<SharedState>>) -> String {
         clients,
         env!("CARGO_PKG_VERSION")
     )
+    .into_response()
 }
 
 /// Metrics handler (Prometheus format)
@@ -922,16 +937,12 @@ fn host_header_is_loopback(host: &str) -> bool {
     false
 }
 
-/// Clients handler - returns WebRTC session count
-async fn clients_handler(State(state): State<Arc<SharedState>>) -> String {
-    let webrtc_sessions = state.webrtc_sessions();
-
-    format!(
-        r#"{{
-  "webrtc_sessions": {}
-}}"#,
-        webrtc_sessions
-    )
+/// The desktop's session count poll also checks authenticated reachability.
+async fn clients_handler(State(state): State<Arc<SharedState>>) -> axum::Json<serde_json::Value> {
+    axum::Json(json!({
+        "webrtc_sessions": state.webrtc_sessions(),
+        "ui_version": ui_version(),
+    }))
 }
 
 /// UI configuration handler
@@ -966,6 +977,8 @@ async fn ws_config_handler(
         serde_json::Value::Null
     };
     let payload = json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "ui_version": ui_version(),
         "ws_port": state.config.http.port,
         "tcp_only": state.config.webrtc.tcp_only,
         "web_navigation": crate::remote::worker::launch()
@@ -1002,15 +1015,7 @@ async fn disconnect_handler(
     // Wait briefly for message to be sent
     tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
 
-    // Get the connection and send shutdown signal
-    let shutdown_tx = {
-        let mut conns = state.connections.lock().unwrap();
-        conns.remove(&id).and_then(|conn| conn.shutdown_tx)
-    };
-
-    if let Some(tx) = shutdown_tx {
-        let _ = tx.send(());
-    }
+    state.disconnect_connection(&id);
 
     Response::builder()
         .status(StatusCode::OK)
@@ -2643,6 +2648,60 @@ mod tests {
             None,
             Some(false),
         ))
+    }
+
+    #[tokio::test]
+    async fn clients_and_ws_config_share_the_embedded_ui_version() {
+        let version = super::ui_version();
+        assert_eq!(version.len(), 16);
+        assert!(version.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(version, super::ui_version());
+
+        let state = shutdown_test_state();
+        let clients = super::clients_handler(State(state.clone())).await.0;
+        let config = super::ws_config_handler(State(state), super::HeaderMap::new()).await;
+        let body = super::to_bytes(config.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let config: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(clients["ui_version"], version);
+        assert_eq!(config["ui_version"], version);
+        assert!(clients.get("version").is_none());
+        assert_eq!(config["version"], env!("CARGO_PKG_VERSION"));
+    }
+
+    #[tokio::test]
+    async fn health_upgrade_closes_without_a_session_or_login() {
+        use super::{auth, get, header, middleware, Router, TokioIo};
+        use futures::StreamExt;
+        use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+
+        let state = shutdown_test_state();
+        let app = Router::new()
+            .route("/health", get(super::health_handler))
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                auth::middleware,
+            ))
+            .with_state(state.clone());
+        let (browser, server) = tokio::io::duplex(4096);
+        let task = tokio::spawn(super::serve_http(
+            TokioIo::new(server),
+            app,
+            "127.0.0.1:1234".parse().unwrap(),
+            false,
+            None,
+        ));
+        let mut request = "ws://localhost/health".into_client_request().unwrap();
+        request
+            .headers_mut()
+            .insert(header::ORIGIN, "http://localhost".parse().unwrap());
+        let (mut socket, _) = tokio_tungstenite::client_async(request, browser)
+            .await
+            .unwrap();
+        assert!(matches!(socket.next().await, Some(Ok(Message::Close(_)))));
+        task.await.unwrap();
+        assert_eq!(state.webrtc_sessions(), 0);
     }
 
     #[tokio::test]

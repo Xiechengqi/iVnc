@@ -131,7 +131,8 @@ export const APP_STRINGS = {
         remoteUrlInvalid: 'Enter a valid http(s) URL',
         remotePasswordRequired: 'Enter the access password',
         remotePasswordForUrl: 'Enter the password when changing the URL',
-        streamReconnecting: 'Disconnected; reconnecting…',
+        streamOffline: 'Connection lost. Reconnecting…',
+        streamReconnecting: 'Reconnecting…',
         streamRevoked: 'Access was withdrawn. Click the tab to retry.',
     },
     zh: {
@@ -204,7 +205,8 @@ export const APP_STRINGS = {
         remoteUrlInvalid: '请输入有效的 http(s) 地址',
         remotePasswordRequired: '请输入访问密码',
         remotePasswordForUrl: '修改连接地址时需输入访问密码',
-        streamReconnecting: '连接已断开，正在重连…',
+        streamOffline: '网络已断开，正在重新连接…',
+        streamReconnecting: '正在重新连接…',
         streamRevoked: '访问已被撤销，点击标签重试。',
     }
 };
