@@ -548,7 +548,11 @@
     <div class="modal-bg" id="log-modal">
         <div class="modal log-modal">
             <h2 id="log-title">应用日志</h2>
-            <div class="log-content" id="log-content">(加载中...)</div>
+            <div class="log-content" id="log-content" tabindex="0" aria-labelledby="log-title">(加载中...)</div>
+            <details id="runtime-log" hidden>
+                <summary id="runtime-log-title" tabindex="0">iVnc 运行日志</summary>
+                <div class="log-content" tabindex="0" aria-labelledby="runtime-log-title"></div>
+            </details>
             <div class="modal-actions">
                 <button class="btn btn-cancel" id="log-close-btn">关闭</button>
             </div>

@@ -37,6 +37,6 @@ systemctl enable --now ivnc-user.service
 
 ## 启动排障
 
-认证后的 `GET /api/apps/launch-context` 提供实际身份；应用详情的 `launch_error` 包含错误码和说明。日志分类只针对当前启动尝试，旧错误不会覆盖成功启动。主桌面应用的 `window_ready` 区分进程存在与窗口出现；独立应用返回 null，使用其运行环境状态判断会话就绪。
+认证后的 `GET /api/apps/launch-context` 提供实际身份；应用详情的 `launch_error` 包含错误码和说明。应用异常退出后，启动器和设置会显示原因，直到下次启动或手动停止。若没有更具体的诊断，会显示退出码或信号，以及本次尝试最后一行有效输出（最多 300 个字符）。主桌面应用的 `window_ready` 区分进程存在与窗口出现；独立应用返回 null，使用其运行环境状态判断会话就绪。
 
 运行身份和上次启动详情位于编辑器默认折叠的“高级启动设置”。启动命令通常只需填程序名，参数按需由后端补齐；root 自动兼容会仅对确认的 Electron 添加 `--no-sandbox`，具体策略见 [ELECTRON.md](ELECTRON.md)。

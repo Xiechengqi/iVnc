@@ -120,13 +120,16 @@ pub fn runs_in_worker(app: &ManagedApp, remote: &RemoteStore) -> Result<bool, St
 }
 
 /// Build the launch command for a desktop app, in its own runtime if `worker`.
-pub fn build_command(app: &ManagedApp, worker: bool) -> Result<Command, super::error::ApiError> {
+pub fn build_command(
+    app: &ManagedApp,
+    generation: Option<&str>,
+) -> Result<Command, super::error::ApiError> {
     if app.app_type != AppType::DesktopApp {
         return Err("BackgroundApp runs as a background process".into());
     }
 
-    let mut cmd = if worker {
-        crate::remote::worker::command(app)?
+    let mut cmd = if let Some(generation) = generation {
+        crate::remote::worker::command(app, generation)?
     } else {
         build_desktop_command(app)?
     };
