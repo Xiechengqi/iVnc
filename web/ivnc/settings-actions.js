@@ -1,16 +1,14 @@
 import { getLang, setLang, onLangChange } from './lib/i18n.js?v=1';
 import { bindLogoutButton, onAuthChange, credentialsChanged } from './auth-client.js';
+import { passwordText, passwordError } from './lib/password.js';
 import styles from './settings-actions.css?inline';
 
 const STRINGS = {
     zh: {
         settings: '设置', password: '修改密码', update: '重启或升级', shutdown: '关机', language: '切换为英文',
-        newPassword: '新密码', confirmPassword: '确认新密码', passwordHint: '至少 4 个字符',
-        passwordShort: '密码至少需要 4 个字符', passwordLong: '密码不能超过 4096 个 UTF-8 字节',
-        mismatch: '两次输入的密码不一致', passwordFailed: '修改密码失败',
+        ...passwordText.zh,
         passwordChanged: '密码已修改，所有连接需要重新登录。',
         passwordNotice: '修改后所有连接需要重新登录。新密码重启后仍有效。忘记密码时，请在服务器上修改配置文件中的密码并重启。',
-        passwordSaveFailed: '无法保存新密码，原密码仍有效。请检查服务器磁盘空间和目录写入权限。',
         cancel: '取消', confirm: '确定', close: '关闭', pending: '处理中…',
         updateNotice: '重启 iVnc 会断开当前连接，服务恢复后需要重新登录。',
         updateApps: '以下应用会被关闭，重启后会重新打开，未保存的内容会丢失：',
@@ -34,12 +32,9 @@ const STRINGS = {
     },
     en: {
         settings: 'Settings', password: 'Change password', update: 'Restart or upgrade', shutdown: 'Shut down', language: 'Switch to Chinese',
-        newPassword: 'New password', confirmPassword: 'Confirm new password', passwordHint: 'At least 4 characters',
-        passwordShort: 'Use at least 4 characters', passwordLong: 'Password cannot exceed 4096 UTF-8 bytes',
-        mismatch: 'Passwords do not match', passwordFailed: 'Could not change password',
+        ...passwordText.en,
         passwordChanged: 'Password changed. All connections must sign in again.',
         passwordNotice: 'All connections must sign in again. The new password survives restarts. If you forget it, change it in the server configuration file and restart iVnc.',
-        passwordSaveFailed: 'Could not save the new password. Your old password still works. Check disk space and write permissions on the server.',
         cancel: 'Cancel', confirm: 'Confirm', close: 'Close', pending: 'Working…',
         updateNotice: 'Restarting iVnc disconnects everyone. You’ll need to sign in again.',
         updateApps: 'These apps will close and reopen after the restart. Unsaved changes will be lost.',
@@ -107,7 +102,7 @@ function openDialog(dialogs, type, contents, onClose = () => {}) {
     if (dialogs.current?.locked) return null;
     const overlay = document.createElement('div');
     overlay.className = `modal-bg settings-dialog-bg ${type}-overlay allow-native-input`;
-    overlay.innerHTML = `<form class="modal settings-dialog ${type}-dialog">
+    overlay.innerHTML = `<form method="post" class="modal settings-dialog ${type}-dialog">
         <h2 id="settings-dialog-title">${settingsText({ pwd: 'password', update: 'update', shutdown: 'shutdown' }[type])}</h2>${contents}</form>`;
     document.body.appendChild(overlay);
     const form = overlay.querySelector('form');
@@ -215,10 +210,11 @@ function openShutdown(dialogs, appsUrl) {
 function openPassword(dialogs) {
     const view = openDialog(dialogs, 'pwd', `
         <p class="settings-hint">${settingsText('passwordNotice')}</p>
+        <input name="username" autocomplete="username" value="user" hidden aria-hidden="true">
         <label for="pwd-new">${settingsText('newPassword')}</label>
-        <input id="pwd-new" type="password" autocomplete="new-password" placeholder="${settingsText('passwordHint')}" autofocus required>
+        <input id="pwd-new" name="new-password" type="password" autocomplete="new-password" placeholder="${settingsText('passwordHint')}" autofocus required>
         <label for="pwd-confirm">${settingsText('confirmPassword')}</label>
-        <input id="pwd-confirm" type="password" autocomplete="new-password" required>
+        <input id="pwd-confirm" name="confirm-password" type="password" autocomplete="new-password" required>
         <p id="pwd-msg" class="settings-message" role="status" aria-live="polite"></p>
         <div class="settings-dialog-buttons"><button id="pwd-cancel" type="button">${settingsText('cancel')}</button><button id="pwd-ok" class="settings-primary" type="submit">${settingsText('confirm')}</button></div>`);
     if (!view) return;
@@ -229,8 +225,7 @@ function openPassword(dialogs) {
         event.preventDefault();
         if (session.locked || !session.isCurrent()) return;
         const password = find('#pwd-new').value;
-        const error = password.length < 4 ? 'passwordShort' : new TextEncoder().encode(password).length > 4096 ? 'passwordLong'
-            : password !== find('#pwd-confirm').value ? 'mismatch' : null;
+        const error = passwordError(password, find('#pwd-confirm').value);
         message.classList.remove('success');
         if (error) { message.textContent = settingsText(error); return; }
         session.setLocked(true); ok.disabled = cancel.disabled = true;
@@ -241,7 +236,7 @@ function openPassword(dialogs) {
             if (!session.isCurrent()) return;
             if (!response.ok) {
                 const data = await response.json().catch(() => ({}));
-                throw Error(data.error === 'password_save_failed' ? settingsText('passwordSaveFailed') : data.error || settingsText('passwordFailed'));
+                throw Error(settingsText(data.error) || data.error || settingsText('passwordFailed'));
             }
             message.classList.add('success'); message.textContent = settingsText('passwordChanged');
             // Notify other tabs before revoked media can navigate the parent

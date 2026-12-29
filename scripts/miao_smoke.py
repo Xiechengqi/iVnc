@@ -108,7 +108,7 @@ class Instance:
     def boot(self, enabled=True, autostart=None, proxy_ip=None):
         self.log = (self.root / "ivnc.log").open("a")
         args = [str(self.binary), "--foreground", "--http-port", str(self.http_port),
-                "--basic-auth-enabled", "true", "--basic-auth-user", "smoke",
+                "--basic-auth-enabled", "true",
                 "--basic-auth-password", "isolated-test", "--proxy-enabled", str(enabled).lower()]
         if autostart is not None:
             args.extend(["--proxy-autostart", str(autostart).lower()])

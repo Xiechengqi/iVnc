@@ -163,7 +163,6 @@ pub fn command(app: &ManagedApp) -> Result<Command, crate::apps::error::ApiError
     config.http.host = "127.0.0.1".into();
     config.http.tls = false;
     config.http.basic_auth_enabled = true;
-    config.http.basic_auth_user = "worker".into();
     config.http.basic_auth_password = super::token();
     config.input.enable_commands = false;
     config.input.upload_dir = home.join("Downloads").to_string_lossy().into();

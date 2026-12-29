@@ -38,7 +38,7 @@ const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const sparse = (file,size) => { writeFileSync(file,''); truncateSync(file,size); };
 async function signIn(page, server) {
     const response = await page.request.post(server.base+'/auth/login', {
-        headers:{Origin:server.base},data:{username:'user',password:login},
+        headers:{Origin:server.base},data:{password:login},
     });
     assert(response.ok());
     return (await response.json()).csrf;

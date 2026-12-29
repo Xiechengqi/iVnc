@@ -226,11 +226,7 @@ pub struct HttpConfig {
     #[serde(default = "default_basic_auth_enabled")]
     pub basic_auth_enabled: bool,
 
-    /// Basic auth username
-    #[serde(default = "default_basic_auth_user")]
-    pub basic_auth_user: String,
-
-    /// Basic auth password
+    /// Initial password for browser login and HTTP Basic.
     #[serde(default = "default_basic_auth_password")]
     pub basic_auth_password: String,
 
@@ -259,7 +255,6 @@ impl Default for HttpConfig {
             port: default_http_port(),
             cors_origin: None,
             basic_auth_enabled: default_basic_auth_enabled(),
-            basic_auth_user: default_basic_auth_user(),
             basic_auth_password: default_basic_auth_password(),
             auth_session_idle_seconds: default_auth_session_idle_seconds(),
             auth_session_max_seconds: default_auth_session_max_seconds(),
@@ -790,12 +785,10 @@ fn default_candidate_from_host_header() -> bool {
     true
 }
 
-fn default_basic_auth_user() -> String {
-    "user".to_string()
-}
+pub const DEFAULT_BASIC_AUTH_PASSWORD: &str = "mypasswd";
 
 fn default_basic_auth_password() -> String {
-    "mypasswd".to_string()
+    DEFAULT_BASIC_AUTH_PASSWORD.to_string()
 }
 
 fn default_http_host() -> String {
