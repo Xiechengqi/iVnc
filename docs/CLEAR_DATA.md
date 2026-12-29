@@ -16,6 +16,8 @@
 | `extensions` 扩展及其数据（默认不选） | Extensions、Local Extension Settings、扩展 IndexedDB；并从 Preferences 删除 `extensions` 记录、删除 Secure Preferences 以便 Chrome 重建 | 其他类别；Preferences 无法解析为 JSON 时整体删除重建 |
 | `site_storage` 网站本地存储（默认不选） | Local Storage、Session Storage、WebStorage | Cookie、缓存、历史、密码、书签、扩展、Service Worker 注册 |
 
+清理浏览历史会清除 Chrome 的下载记录，应用 HOME 下的 `Downloads` 文件仍可从工具栏下载。完全重置会删除这些文件。已下载到本机的副本不受影响。
+
 类别清单只列出已知的 Chrome profile 条目。Chrome 更新后新增的未知文件会被保留，因此选择性清理可能留下少量数据。宿主机用户的 `~/.config/google-chrome`、`$IVNC_HOME/.config/google-chrome` 及全局 `/tmp/com.google.Chrome.*` 不属于本应用数据，选择性清理和完全重置都不会删除它们。
 
 ## 扩展数据能否恢复

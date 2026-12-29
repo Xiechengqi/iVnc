@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- [Download files to this computer](docs/REMOTE_APPS.md#文件下载) from a ready notification or the toolbar. The browser handles large files and HTTP range requests. Remote viewers can fetch the shared app’s Downloads by default. Set `[input].file_transfers = ["upload"]` on the source to disable downloads.
 - Toolbar hover previews: hovering an inactive application tab with a mouse shows a small live view ([docs/TOOLBAR.md](docs/TOOLBAR.md#悬停预览))
   - Desktop windows, including covered and minimized ones, use `GET /api/windows/{window_key}/preview` (single-window off-screen render, ~5 fps JPEG, 204 when unchanged)
   - Shared apps and remote apps with `preview_supported` reuse or open a muted, read-only view; other remote apps show a status card
@@ -35,10 +36,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `GET /api/apps` reports `starting`, desktop `sharing {enabled, restart_required}` and remote `started` / `remote_state` (including `starting` while B's runtime starts) / `remote_detail`
 
 ### Changed
+- [Web terminal sessions](docs/TERMINAL.md) survive disconnects, reloads and sign-out until the idle timeout or server shutdown. A tab can take a session back explicitly. Freshly opened terminals replay about the last 256 KiB from a safe terminal boundary, while a live page resumes exactly where it parsed. Hidden tabs can acknowledge bounded arrivals before xterm catches up, with an 8 MiB page backlog cap and a 112 KiB server window, and input is bounded at 16 MiB so large pastes still work.
+- File uploads now limit outstanding data to keep typing responsive. Progress reflects bytes written by the receiving server, and success requires its confirmation. Empty files are supported, failed uploads are cleaned up, and older remote servers show an unconfirmed result.
+- Uploads from both current and legacy clients now replace an existing file atomically after the complete upload passes validation. An interrupted upload leaves the original file intact.
+- Slow links now use end-to-end picture delivery feedback to skip frames and adapt video bitrate without changing saved settings. Input stays responsive during blocked writes, and the network badge reports picture delay and reduced quality.
+- x264 now sharpens text after scrolling or viewer recovery and defers periodic keyframes while the picture is still.
 - WebRTC migrated from webrtc-rs to str0m Sans-I/O library
   - ICE-lite mode with TCP passive candidates
   - RTP mode with NullPacer (no BWE)
-  - Per-packet interleaved `write_rtp()` + `drain_outputs_fast()` for timely delivery
+  - Bounded per-session output with nonblocking, chunked TCP writes
   - RFC 4571 TCP framing for all WebRTC traffic
 - HTTP/WebSocket signaling/ICE-TCP share single port (default 8008)
   - First-byte classification to distinguish HTTP from ICE-TCP
@@ -64,6 +70,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `apps.before-isolation.db` backup, `public-ipv4` probe and `scripts/remote_isolation_smoke.py`
 
 ### Fixed
+- Prevented delayed key releases from typing extra characters or deleting text when both ends support browser key repeat. Holds follow the local keyboard settings and stale repeats expire after a stall.
+- Fixed delayed audio on playback start and resume by requesting 20 ms PulseAudio fragments and dropping stale audio before WebRTC transmission.
 - Remote app clipboard not syncing to browser (deferred read pattern)
 - Browser clipboard requiring two copies to update remote app (echo suppression)
 - Taskbar not showing after WebRTC migration (datachannel_open_count fix)

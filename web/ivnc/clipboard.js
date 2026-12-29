@@ -479,7 +479,10 @@ export function createClipboard({ webrtc, overlay, imeTarget, isActive, getTarge
     const focusChanged = event => {
         if (!remoteTarget(event.target)) cancel(true, { preserveOffer: assistTarget(event.target) });
     };
-    const visibilityChanged = () => { if (document.visibilityState === 'hidden') suspend(); };
+    const visibilityChanged = () => {
+        if (document.visibilityState === 'hidden') suspend();
+        else publishCopy();
+    };
 
     function message(type, data) {
         if (type === 'clipboard_status') {
@@ -534,6 +537,8 @@ export function createClipboard({ webrtc, overlay, imeTarget, isActive, getTarge
     function sendInput(message, isCurrent = null) {
         if (!isActive() || disposed || !open() || (isCurrent && !isCurrent())) return false;
         if (capture || pumping || queue.length) {
+            // A long paste must leave space for the real key release.
+            if (message.startsWith('krep,')) return false;
             if (queue.length >= 512) { fail('limit'); cancel(); return false; }
             // A text receipt timeout starts when it actually leaves this
             // ordered queue, not while a preceding paste is still uploading.

@@ -1,0 +1,356 @@
+// Local page fixture for the production bundle. Run npm run build first.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { createRequire } from 'node:module';
+
+const require = createRequire(new URL('../web/ivnc/package.json', import.meta.url));
+const { chromium } = require('playwright');
+const dist = new URL('../web/ivnc/dist/', import.meta.url);
+
+function attachMessage(message, expected) {
+    const { owner, ...rest } = message;
+    assert.equal(typeof owner, 'string');
+    assert(owner.length >= 16);
+    assert.deepEqual(rest, expected);
+    return owner;
+}
+
+async function fixture(t) {
+    const core = [], requests = [];
+    const server = createServer((req, res) => {
+        const path = new URL(req.url, 'http://localhost').pathname;
+        requests.push(path);
+        res.setHeader('Cache-Control', 'no-store');
+        if (path === '/' || path === '/app-view/token/') {
+            res.setHeader('Content-Type', 'text/html');
+            return res.end(readFileSync(new URL('index.html', dist)));
+        }
+        if (path.endsWith('.js') && !path.startsWith('/app-view/')) {
+            res.setHeader('Content-Type', 'text/javascript');
+            res.setHeader('Cache-Control', 'private, no-cache');
+            res.setHeader('ETag', '"fixture"');
+            if (req.headers['if-none-match'] === '"fixture"') res.statusCode = 304;
+            if (path === '/ivnc-core.js') core.push(res.statusCode);
+            return res.end(res.statusCode === 304 ? undefined : readFileSync(new URL(path.slice(1), dist)));
+        }
+        res.setHeader('Content-Type', 'application/json');
+        if (path === '/ws-config') return res.end('{"upload_ack":1}');
+        res.end(path === '/auth/session' ? '{"enabled":false}' : '{}');
+    });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    t.after(() => server.close());
+    const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN });
+    t.after(() => browser.close());
+    const page = await browser.newPage({ serviceWorkers: 'block' });
+    await page.addInitScript(() => {
+        window.WebSocket = class extends EventTarget {
+            constructor(url) {
+                super();
+                this.path = new URL(url).pathname;
+                queueMicrotask(() => this.dispatchEvent(new Event('open')));
+            }
+            send(data) {
+                if (data.startsWith('{') && JSON.parse(data).sdp?.type === 'offer') window.offer = this.path;
+            }
+            close() {}
+        };
+    });
+    return { page, core, requests, origin: `http://127.0.0.1:${server.address().port}` };
+}
+
+test('desktop and embedded views share modules and keep configuration and signaling scoped', async t => {
+    const { page, core, requests, origin } = await fixture(t);
+    await page.goto(origin);
+    await page.waitForFunction(() => window.offer === '/webrtc/signaling/');
+    await page.evaluate(() => {
+        const frame = document.createElement('iframe');
+        frame.src = '/app-view/token/?embed=1';
+        document.body.appendChild(frame);
+    });
+    await page.waitForFunction(() => document.querySelector('iframe[src^="/app-view/"]').contentWindow.offer === '/app-view/token/webrtc');
+    for (const path of ['ws-config', 'ui-config', 'api/render-status']) {
+        assert(requests.includes('/' + path));
+        assert(requests.includes('/app-view/token/' + path));
+    }
+    assert(!requests.some(path => path.startsWith('/app-view/') && path.endsWith('.js')));
+    assert.deepEqual(core, [200, 304]);
+});
+
+test('production download notices and panel use the current view’s capability and prefix', async t => {
+    const { page, origin } = await fixture(t);
+    await page.setViewportSize({ width: 390, height: 810 });
+    const file = { name: 'a.txt', id: 'YS50eHQ', size: 3, modified: Date.now() };
+    await page.route('**/app-view/token/ws-config', route => route.fulfill({ json: { download: 1 } }));
+    await page.route('**/app-view/token/api/downloads', route => route.fulfill({ json: { files: [file] } }));
+    await page.goto(origin);
+    await page.waitForFunction(() => window.offer);
+    assert.equal(await page.locator('#download-btn').count(), 0);
+    await page.goto(origin + '/app-view/token/');
+    await page.waitForFunction(() => window.offer);
+    await page.evaluate(file => window.__ivncWebRTC._onPeerDataChannelMessage({
+        data: 'download,' + JSON.stringify({ count: 1, file }),
+    }), file);
+    const url = '/app-view/token/api/downloads/file?id=YS50eHQ';
+    assert.equal(await page.locator('.download-action').getAttribute('href'), url);
+    // The narrow toolbar keeps its room for the application tabs.
+    assert.equal(await page.locator('.toolbar-more-menu #download-btn').count(), 1);
+    await page.locator('.toolbar-more').click();
+    await page.locator('#download-btn').click();
+    assert.equal(await page.locator('.download-row').getAttribute('href'), url);
+    await page.keyboard.press('Escape');
+    assert.equal(await page.evaluate(() => document.activeElement.className), 'toolbar-more');
+    assert.equal(await page.locator('.download-notice,.download-panel').count(), 0);
+});
+
+test('production picker and drop use the receiving view’s upload capability and report results', async t => {
+    const { page, origin } = await fixture(t);
+    await page.addInitScript(() => {
+        localStorage.setItem('ivnc.lang', location.pathname === '/' ? 'en' : 'zh');
+        window.events = [];
+        addEventListener('message', event => {
+            if (event.data?.type === 'fileUpload') events.push(event.data.payload);
+        });
+    });
+    async function open(path) {
+        await page.goto(origin + path);
+        await page.waitForFunction(() => window.offer);
+        await page.evaluate(() => {
+            const rtc = window.__ivncWebRTC;
+            window.sent = [];
+            rtc._send_channel = { readyState: 'open', bufferedAmount: 0, send(data) {
+                sent.push(typeof data === 'string' ? data : [...data]);
+            } };
+            window.reply = data => rtc._onPeerDataChannelMessage({
+                data: 'upload,' + JSON.stringify(data), target: rtc._send_channel,
+            });
+        });
+    }
+    await open('/');
+    await page.setInputFiles('#globalFileInput', [
+        { name: '<i>bad', mimeType: 'text/plain', buffer: Buffer.from('a') },
+        { name: 'ok', mimeType: 'text/plain', buffer: Buffer.from('b') },
+    ]);
+    await page.waitForFunction(() => window.sent.length === 1);
+    assert.match(await page.evaluate(() => window.sent[0]), /^upload,/);
+    assert.equal(await page.locator('.upload-toast-filename i').count(), 0);
+    await page.evaluate(() => window.reply({ id: 1, status: 'failed', reason: 'disabled' }));
+    await page.waitForFunction(() => window.sent.length === 2);
+    assert.match(await page.locator('.upload-toast-error').textContent(), /disabled uploads/);
+    await page.evaluate(() => window.reply({ id: 2, status: 'accepted' }));
+    await page.waitForFunction(() => window.sent.length === 3);
+    assert.deepEqual(await page.evaluate(() => window.sent[2]), [2, 0, 0, 0, 2, 98]);
+    assert.equal(await page.locator('.upload-toast-percent').textContent(), '0%');
+    await page.evaluate(() => window.reply({ id: 2, status: 'progress', written: 1 }));
+    assert.equal(await page.locator('.upload-toast-percent').textContent(), '100%');
+    assert.equal(await page.locator('.upload-toast.success').count(), 0);
+    await page.evaluate(() => window.reply({ id: 2, status: 'done', written: 1 }));
+    await page.waitForFunction(() => window.events.at(-1)?.status === 'end');
+    assert.equal(await page.locator('.upload-toast.success').count(), 1);
+
+    await open('/app-view/token/');
+    await page.evaluate(() => {
+        const dataTransfer = new DataTransfer();
+        dataTransfer.items.add(new File(['abc'], 'old'));
+        document.querySelector('#overlayInput').dispatchEvent(new DragEvent('drop', { dataTransfer }));
+    });
+    await page.waitForFunction(() => window.events.at(-1)?.status === 'unconfirmed');
+    assert.deepEqual(await page.evaluate(() => window.sent), [
+        'FILE_UPLOAD_START:old:3', [1, 97, 98, 99], 'FILE_UPLOAD_END:old',
+    ]);
+    assert.match(await page.locator('.upload-toast-title').textContent(), /旧版服务器无法确认/);
+    assert.equal(await page.locator('.upload-toast.success').count(), 0);
+});
+
+async function terminalFixture(t, blockStorage = false) {
+    const { page, origin } = await fixture(t);
+    page.setDefaultTimeout(8000);
+    const errors = [];
+    page.on('pageerror', e => errors.push(e.message));
+    t.after(() => assert.deepEqual(errors, []));
+    await page.addInitScript(block => {
+        localStorage.setItem('ivnc.lang', 'en');
+        if (block) Object.defineProperty(window, 'sessionStorage', { get() { throw Error('denied'); } });
+        const Signaling = WebSocket;
+        window.terminals = [];
+        window.WebSocket = class extends Signaling {
+            static OPEN = 1;
+            constructor(url) {
+                super(url);
+                if (this.path !== '/terminal/ws') return;
+                this.url = url;
+                this.sent = [];
+                this.readyState = 1;
+                terminals.push(this);
+                window.ws = this;
+                queueMicrotask(() => this.onopen());
+            }
+            send(data) {
+                if (!this.sent) return super.send(data);
+                this.sent.push(JSON.parse(data));
+            }
+            close() { this.readyState = 3; this.onclose?.(); }
+            control(type, values = {}) { this.onmessage({ data: JSON.stringify({ type, ...values }) }); }
+            ready(start = 0, replay = 0, modes = null, id = 'session-one') {
+                this.end = start;
+                this.control('ready', { id, generation: terminals.length, shell: '/bin/sh', start, replay, modes });
+            }
+            output(text) {
+                const bytes = new TextEncoder().encode(text);
+                const data = new ArrayBuffer(8 + bytes.length);
+                new DataView(data).setBigUint64(0, BigInt(this.end += bytes.length));
+                new Uint8Array(data, 8).set(bytes);
+                this.onmessage({ data });
+            }
+            get inputs() { return this.sent.filter(m => m.type === 'input').map(m => m.data); }
+            get ack() { return this.sent.filter(m => m.type === 'ack').at(-1)?.offset; }
+        };
+    }, blockStorage);
+    await page.goto(origin);
+    const open = async () => {
+        await page.waitForSelector('#terminal-btn', { state: 'attached' });
+        await page.evaluate(() => document.querySelector('#terminal-btn').click());
+        await page.waitForFunction(() => window.ws?.sent?.length);
+        await page.locator('.xterm-helper-textarea').focus();
+    };
+    await open();
+    return { page, open };
+}
+
+test('terminal resumes after writes drain, reloads from zero and answers only live queries', async t => {
+    const { page, open } = await terminalFixture(t);
+    const owner = attachMessage(await page.evaluate(() => ws.sent[0]), { type: 'attach', id: null, offset: 0 });
+    const query = '\x1b[6n\x1b[?6n\x1b[c\x1b[>c\x1b[?1$p\x1bP$qm\x1b\\\x1b]10;?\x07\x1b]4;1;?\x1b\\\x1b[?1004h';
+    assert.equal(await page.evaluate(text => {
+        ws.ready(0, new TextEncoder().encode(text).length);
+        ws.output(text.slice(0, 2));
+        return ws.ack;
+    }, query), undefined);
+    await page.keyboard.press('x');
+    await page.evaluate(text => {
+        ws.output(text.slice(2));
+        ws.output('\x1b[6n');
+    }, query);
+    await page.waitForFunction(() => ws.ack === ws.end);
+    const inputs = await page.evaluate(() => ws.inputs);
+    assert.equal(inputs.length, 2);
+    assert.equal(inputs[0], 'x');
+    assert.match(inputs[1], /^\x1b\[\d+;\d+R$/);
+    const offset = await page.evaluate(() => {
+        ws.output('中');
+        ws.close();
+        document.dispatchEvent(new Event('visibilitychange'));
+        return terminals[0].end;
+    });
+    await page.waitForFunction(() => terminals.length === 2 && ws.sent.length);
+    assert.equal(attachMessage(await page.evaluate(() => ws.sent[0]), { type: 'attach', id: 'session-one', previous: 1, offset }), owner);
+    assert.equal(await page.evaluate(() => new URL(ws.url).search), '');
+    await page.evaluate(() => { ws.ready(terminals[0].end, terminals[0].end); ws.output('文'); });
+    await page.waitForFunction(() => document.querySelector('.xterm-rows').textContent.includes('中文'));
+    await page.reload();
+    await open();
+    assert.notEqual(attachMessage(await page.evaluate(() => ws.sent[0]), { type: 'attach', id: 'session-one', offset: 0 }), owner);
+    await page.evaluate(() => {
+        ws.ready(500, 503, '\x1b[?1049h\x1b[?1h\x1b[?25l');
+        ws.output('alt');
+    });
+    await page.waitForFunction(() => ws.ack === 503);
+    assert.equal(await page.locator('.web-terminal-status').textContent(), '/bin/sh');
+    await page.keyboard.press('ArrowUp');
+    assert.deepEqual(await page.evaluate(() => ws.inputs), ['\x1bOA']);
+    await page.evaluate(() => ws.output('\x1b[?1049l'));
+    await page.waitForFunction(() => document.querySelector('.xterm-rows').textContent.includes('output is not shown'));
+});
+
+
+test('hidden terminal acknowledges bounded arrival before parsing without moving the resume offset', async t => {
+    const { page } = await terminalFixture(t);
+    await page.evaluate(() => ws.ready());
+    const small = await page.evaluate(() => {
+        Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+        ws.output('hidden');
+        return { ack: ws.ack, end: ws.end };
+    });
+    assert.equal(small.ack, small.end);
+    const large = await page.evaluate(() => {
+        const before = ws.ack;
+        ws.output('x'.repeat(8 * 1024 * 1024 + 1));
+        return { before, ack: ws.ack, end: ws.end };
+    });
+    assert.equal(large.ack, large.before);
+    assert(large.end > large.before + 8 * 1024 * 1024);
+    // Parsing must never move the acknowledgement backwards or duplicate it.
+    const acks = await page.evaluate(() => ws.sent.filter(m => m.type === 'ack').map(m => m.offset));
+    assert.deepEqual(acks, [...acks].sort((a, b) => a - b));
+    assert.equal(new Set(acks).size, acks.length);
+    await page.evaluate(() => delete document.hidden);
+});
+
+test('same page keeps its owner across a retry after a lost ready message', async t => {
+    const { page } = await terminalFixture(t);
+    await page.evaluate(() => ws.ready());
+    const owner = attachMessage(await page.evaluate(() => ws.sent[0]), { type: 'attach', id: null, offset: 0 });
+    await page.evaluate(() => { ws.close(); window.dispatchEvent(new Event('online')); });
+    await page.waitForFunction(() => terminals.length === 2 && ws.sent.length);
+    const firstRetry = await page.evaluate(() => ws.sent[0]);
+    assert.equal(firstRetry.previous, 1);
+    assert.equal(firstRetry.owner, owner);
+    // The server accepted that attach, but its ready message was lost. The
+    // next automatic retry still uses the old generation and same owner.
+    await page.evaluate(() => { ws.close(); window.dispatchEvent(new Event('online')); });
+    await page.waitForFunction(() => terminals.length === 3 && ws.sent.length);
+    const secondRetry = await page.evaluate(() => ws.sent[0]);
+    assert.equal(secondRetry.previous, 1);
+    assert.equal(secondRetry.owner, owner);
+    await page.evaluate(() => { ws.ready(); ws.output('again'); });
+    await page.waitForFunction(() => ws.ack === 5);
+});
+
+test('terminal keeps an in-memory id, drops offline typing and waits for manual takeover', async t => {
+    const { page } = await terminalFixture(t, true);
+    await page.evaluate(() => {
+        ws.ready();
+        ws.control('ping');
+        ws.control('displaced');
+        window.dispatchEvent(new Event('online'));
+        document.dispatchEvent(new Event('visibilitychange'));
+        document.querySelector('#web-terminal-minimize').click();
+        document.querySelector('#terminal-btn').click();
+    });
+    const retry = page.locator('.web-terminal-retry');
+    assert.match(await retry.textContent(), /take it back/);
+    assert.equal(await page.evaluate(() => terminals.length), 1);
+    assert.equal(await page.evaluate(() => ws.sent.at(-1).type), 'pong');
+    await page.locator('.xterm-helper-textarea').focus();
+    await page.keyboard.press('r');
+    await page.waitForFunction(() => terminals.length === 2 && ws.sent.length);
+    attachMessage(await page.evaluate(() => ws.sent[0]), { type: 'attach', id: 'session-one', offset: 0 });
+    await page.evaluate(() => { ws.control('full'); window.dispatchEvent(new Event('online')); });
+    assert.match(await retry.textContent(), /8 terminal sessions/);
+    await retry.click();
+    await page.waitForFunction(() => terminals.length === 3 && ws.sent.length);
+    await page.evaluate(() => {
+        ws.ready();
+        ws.close();
+        document.querySelector('.xterm-helper-textarea').dispatchEvent(new InputEvent('input', {
+            inputType: 'insertText', data: 'lost', bubbles: true
+        }));
+        window.dispatchEvent(new Event('online'));
+    });
+    await page.waitForFunction(() => terminals.length === 4 && ws.sent.length);
+    assert.match(await page.locator('.web-terminal-status').textContent(), /Disconnected/);
+    await page.evaluate(() => {
+        terminals[2].control('displaced');
+        ws.ready(0, 0, null, 'new-session');
+        ws.output('fresh');
+    });
+    await page.waitForFunction(() => ws.ack === 5);
+    assert.deepEqual(await page.evaluate(() => terminals.flatMap(s => s.inputs)), []);
+    await page.waitForFunction(() => document.querySelector('.xterm-rows').textContent.includes('Session ended'));
+    await page.evaluate(() => ws.control('exit'));
+    await page.waitForFunction(() => terminals.length === 5 && ws.sent.length);
+    assert.equal(await page.evaluate(() => ws.sent[0].offset), 0);
+    await page.evaluate(() => window.dispatchEvent(new Event('ivnc-auth-ended')));
+    assert.equal(await page.evaluate(() => ws.readyState), 3);
+});

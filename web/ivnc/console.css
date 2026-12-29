@@ -941,7 +941,6 @@ body.app-dialog-only > .console-shell { display: none; }
 .toast.show {
   opacity: 1;
   transform: translateY(0);
-  pointer-events: auto;
 }
 .toast-ok { background: #062b21; color: #d1fae5; }
 .toast-ok::before { background: var(--success); }

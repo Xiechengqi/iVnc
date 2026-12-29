@@ -14,13 +14,12 @@ use crate::input::InputEventData;
 use crate::runtime_settings::RuntimeSettings;
 use crate::web::SharedState;
 
-use super::tcp_framing::frame_packet;
 use log::{debug, info, warn};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, RwLock};
 
@@ -328,36 +327,15 @@ impl SessionManager {
             shutdown_tx,
         );
 
-        // Feed the first deframed packet (and any extra buffered packets) into str0m
-        for (idx, pkt) in frames.iter().enumerate() {
-            let recv = str0m::net::Receive {
-                proto: str0m::net::Protocol::Tcp,
-                source: peer_addr,
-                destination: candidate_addr,
-                contents: match (&**pkt).try_into() {
-                    Ok(c) => c,
-                    Err(e) => {
-                        if idx == 0 {
-                            return Err(WebRTCError::ConnectionFailed(format!(
-                                "First packet parse: {}",
-                                e
-                            )));
-                        }
-                        continue;
-                    }
-                },
-            };
-            session
-                .rtc
-                .handle_input(Input::Receive(std::time::Instant::now(), recv))
-                .map_err(|e| WebRTCError::ConnectionFailed(format!("handle_input: {}", e)))?;
-        }
-
-        // Immediately drain str0m outputs (DTLS handshake responses, ICE checks)
-        // BEFORE spawning the drive loop. Without this, the browser's DTLS
-        // handshake times out behind TCP proxies because responses sit queued
-        // in str0m until the tokio task is scheduled.
-        if let Err(err) = drain_initial_outputs(&mut session, &mut tcp_stream).await {
+        // Answer the ICE check before scheduling the task. Leave any
+        // unwritten bytes in the same buffer used by the drive loop.
+        if let Err(err) = start_ice(
+            &mut session,
+            &frames,
+            peer_addr,
+            candidate_addr,
+            &tcp_stream,
+        ) {
             self.shared_state.remove_connection(&session_id);
             self.shared_state.decrement_webrtc_sessions();
             return Err(err);
@@ -366,9 +344,7 @@ impl SessionManager {
         // Spawn the session drive loop
         let shared_state = self.shared_state.clone();
         let input_tx = self.input_tx.clone();
-        let upload_handler = Arc::new(Mutex::new(FileUploadHandler::new(
-            self.upload_settings.clone(),
-        )));
+        let upload_handler = FileUploadHandler::new(self.upload_settings.clone());
         let clipboard = Arc::new(Mutex::new(ClipboardReceiver::new(
             self.shared_state.clone(),
         )));
@@ -431,38 +407,52 @@ async fn reap_stale_sessions(
     }
 }
 
-/// Drain str0m outputs immediately after feeding the first ICE packet.
-/// This ensures DTLS handshake responses are sent back to the browser
-/// before the drive loop task is scheduled, preventing timeout behind proxies.
-async fn drain_initial_outputs(
+fn start_ice(
     session: &mut RtcSession,
-    tcp_stream: &mut TcpStream,
+    frames: &[Vec<u8>],
+    source: SocketAddr,
+    destination: SocketAddr,
+    stream: &TcpStream,
 ) -> Result<(), WebRTCError> {
-    let mut count = 0u32;
-    loop {
-        match session.rtc.poll_output() {
-            Ok(Output::Transmit(t)) => {
-                let framed = frame_packet(&t.contents);
-                tcp_stream.write_all(&framed).await.map_err(|e| {
-                    WebRTCError::ConnectionFailed(format!("Initial drain TCP write: {}", e))
-                })?;
-                count += 1;
-            }
-            Ok(Output::Event(event)) => {
-                debug!("Session {} initial event: {:?}", session.id, event);
-            }
-            Ok(Output::Timeout(_)) => break,
-            Err(e) => {
-                return Err(WebRTCError::ConnectionFailed(format!(
-                    "Initial drain poll_output: {}",
-                    e
-                )));
+    for packet in frames {
+        let recv = str0m::net::Receive {
+            proto: str0m::net::Protocol::Tcp,
+            source,
+            destination,
+            contents: packet
+                .as_slice()
+                .try_into()
+                .map_err(|e| WebRTCError::ConnectionFailed(format!("Initial packet: {e}")))?,
+        };
+        session
+            .rtc
+            .handle_input(Input::Receive(Instant::now(), recv))
+            .map_err(|e| WebRTCError::ConnectionFailed(format!("handle_input: {e}")))?;
+        loop {
+            match session.rtc.poll_output() {
+                Ok(Output::Transmit(t)) => session.output.push(&t.contents)?,
+                Ok(Output::Event(event)) => {
+                    debug!("Session {} initial event: {:?}", session.id, event)
+                }
+                Ok(Output::Timeout(_)) => break,
+                Err(e) => {
+                    return Err(WebRTCError::ConnectionFailed(format!(
+                        "Initial poll_output: {e}"
+                    )))
+                }
             }
         }
     }
-    if count > 0 {
-        tcp_stream.flush().await.ok();
-        info!("Session {} drained {} initial packets", session.id, count);
+    if session.output.len() > 0 {
+        match stream.try_write(session.output.chunk()) {
+            Ok(n) => session.output.written(n),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e) => {
+                return Err(WebRTCError::ConnectionFailed(format!(
+                    "Initial TCP write: {e}"
+                )))
+            }
+        }
     }
     Ok(())
 }

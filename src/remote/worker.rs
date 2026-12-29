@@ -81,6 +81,8 @@ pub struct Launch {
     pub config: Config,
     pub root: PathBuf,
     pub generation: String,
+    #[serde(default)]
+    verbose: bool,
     /// The application's environment apart from its session, as the manager
     /// builds it for the main desktop too; see `native::app_environment`.
     pub env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
@@ -180,6 +182,7 @@ pub fn command(app: &ManagedApp) -> Result<Command, crate::apps::error::ApiError
         config,
         root: root.clone(),
         generation: super::token(),
+        verbose: log::log_enabled!(log::Level::Debug),
         env: crate::apps::native::app_environment(app, &home, std::env::vars_os())
             .into_iter()
             .collect(),
@@ -418,6 +421,9 @@ async fn start_runtime(
     let (launch_read, launch_write) = pipe()?;
     let (ready_read, ready_write) = pipe()?;
     let mut worker = tokio::process::Command::new("/proc/self/exe");
+    if launch.verbose {
+        worker.arg("--verbose");
+    }
     worker
         .arg("--app-worker")
         .arg(format!("/proc/self/fd/{}", launch_read.as_raw_fd()))
@@ -899,6 +905,7 @@ mod tests {
             config: Config::default(),
             root: root.clone(),
             generation: super::super::token(),
+            verbose: false,
             env: Vec::new(),
             profile_home: Some(PathBuf::from("/home/user")),
         };

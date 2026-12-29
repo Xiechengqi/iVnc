@@ -32,8 +32,9 @@ async function wait(label, predicate, timeout = 25000) {
     throw Error(`${label}: ${last?.message || 'timed out'}`);
 }
 
+const managerAuth = new Map();
 async function api(base, route, method = 'GET', body, expected = null) {
-    const response = await fetch(base + route, { method, headers: { 'Content-Type': 'application/json' },
+    const response = await fetch(base + route, { method, headers: { 'Content-Type': 'application/json', ...managerAuth.get(base) },
         body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(6000) });
     const result = await response.json();
     assert(expected === null ? response.ok : response.status === expected, JSON.stringify(result));
@@ -82,7 +83,7 @@ const fixture = createServer((request, response) => {
     }
 });
 
-async function manager(name, executable = binary, { audio = false, uplink = '' } = {}) {
+async function manager(name, executable = binary, { audio = false, uplink = '', input = '', tls = false, login = '' } = {}) {
     const reservation = createServer();
     await listen(reservation);
     const port = reservation.address().port;
@@ -94,7 +95,9 @@ async function manager(name, executable = binary, { audio = false, uplink = '' }
         mkdirSync(env[key], { recursive: true, mode: 0o700 });
     }
     const config = path.join(work, name, 'ivnc.toml');
-    writeFileSync(config, `[http]\nhost="127.0.0.1"\nport=${port}\nbasic_auth_enabled=false\n[audio]\nenabled=${audio}\nsample_rate=48000\nchannels=2\nbitrate=128000\n[uplink]\n${uplink}\n[shell_profile]\napps=false\nterminal=false\n`);
+    const credentials = login ? `basic_auth_user="user"\nbasic_auth_password=${JSON.stringify(login)}\n` : '';
+    const transfers = input ? `[input]\n${input}\n` : '';
+    writeFileSync(config, `[http]\nhost="127.0.0.1"\nport=${port}\nbasic_auth_enabled=${!!login}\n${credentials}${transfers}[audio]\nenabled=${audio}\nsample_rate=48000\nchannels=2\nbitrate=128000\n[uplink]\n${uplink}\n[shell_profile]\napps=false\nterminal=false\n`);
     const log = openSync(path.join(work, name, 'ivnc.log'), 'a', 0o600);
     if (audio) {
         const pulse = spawn('pulseaudio', ['--daemonize=no', '--exit-idle-time=-1', '--disable-shm', '-n',
@@ -105,10 +108,11 @@ async function manager(name, executable = binary, { audio = false, uplink = '' }
         await wait('private desktop audio', () => existsSync(env.PULSE_SERVER.slice(5)), 5000);
     }
     const child = spawn(path.resolve(executable), ['--config', config, '--width', '1280', '--height', '720',
-        '--proxy-enabled', 'false', '--proxy-autostart', 'false'], { cwd: root, env, detached: true, stdio: ['ignore', log, log] });
+        '--proxy-enabled', 'false', '--proxy-autostart', 'false', ...(tls ? ['--tls'] : [])], { cwd: root, env, detached: true, stdio: ['ignore', log, log] });
     closeSync(log);
     managers.push(child);
-    const base = `http://127.0.0.1:${port}`;
+    const base = `${tls ? 'https' : 'http'}://127.0.0.1:${port}`;
+    if (login) managerAuth.set(base, { Authorization: 'Basic ' + Buffer.from('user:' + login).toString('base64') });
     await wait(name + ' server', () => api(base, '/api/apps'));
     return { base, env };
 }

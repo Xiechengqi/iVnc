@@ -186,7 +186,13 @@ test('replaced signaling sockets and disposed retry timers cannot renegotiate a 
     assert(old.closed);
     old.dispatchEvent(new Event('open')); old.dispatchEvent(message());
     assert.equal(ready, 0); assert.equal(old.messages, undefined);
-    current.dispatchEvent(message()); assert.equal(ready, 1);
+    current.dispatchEvent(new Event('open'));
+    assert.deepEqual(current.messages, ['HELLO 1', 'SESSION 0']);
+    assert.equal(ready, 1);
+    current.dispatchEvent(Object.assign(new Event('message'), { data: 'HELLO' }));
+    current.dispatchEvent(message());
+    assert.equal(ready, 1);
+    assert.equal(current.messages.length, 2);
     // A delayed authentication response must not let a previous socket's
     // close/error callback disconnect or schedule retries for its replacement.
     let resolveAuthentication;
@@ -201,4 +207,33 @@ test('replaced signaling sockets and disposed retry timers cannot renegotiate a 
     assert.equal(timers.size, 1);
     signal.destroy(); signal.connect(); current.dispatchEvent(message());
     assert.equal(timers.size, 0); assert.equal(signal._ws_conn, null); assert.equal(ready, 1);
+});
+
+test('picture probes echo synchronously on the current control channel, even when hidden', () => {
+    const source = readFileSync(new URL('../web/ivnc/lib/webrtc.js', import.meta.url), 'utf8')
+        .replace(/^import .*;\s*$/gm, '').replace('export class WebRTCDemo', 'class WebRTCDemo');
+    const prototype = vm.runInNewContext(source + '\nWebRTCDemo.prototype', { document: { hidden: true } });
+    const sent = [], channel = { readyState: 'open', send: m => sent.push(m) };
+    const rtc = Object.assign(Object.create(prototype), { _send_channel: channel });
+    const receive = (data, target = channel) => rtc._onPeerDataChannelMessage({ data, target });
+    receive('probe,4294967295');
+    receive('probe,0');
+    receive('probe,1', {});
+    receive('probe,-1');
+    receive('probe,4294967296');
+    assert.deepEqual(sent, ['_echo,4294967295', '_echo,0']);
+    receive('network,{"delay_ms":320,"kbps":1700,"reduced":true}');
+    assert.deepEqual({ ...rtc.networkReport }, { delay_ms: 320, kbps: 1700, reduced: true });
+});
+
+test('network badge uses the slower measurement and preserves ICE-only thresholds', () => {
+    const source = readFileSync(new URL('../web/ivnc/ivnc-wr-core.js', import.meta.url), 'utf8');
+    const classify = vm.runInNewContext(source.slice(source.indexOf('function classifyNetworkSample('),
+        source.indexOf('function applyNetworkQualitySample(')) + '\nclassifyNetworkSample');
+    for (const [ms, level] of [[119, 'good'], [120, 'fair'], [299, 'fair'], [300, 'poor']]) {
+        assert.equal(classify({ rttMs: ms }), level);
+        assert.equal(classify({ rttMs: ms, network: { delay_ms: 20 } }), level);
+        assert.equal(classify({ rttMs: 20, network: { delay_ms: ms } }), level);
+    }
+    assert.equal(classify({ rttMs: 20, network: { delay_ms: null }, lossRatePct: 5 }), 'poor');
 });

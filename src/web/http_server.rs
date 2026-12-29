@@ -9,6 +9,7 @@
 #![allow(dead_code)]
 
 use crate::web::auth::{self, AuthContext, TransportSecurity};
+use crate::web::downloads;
 use crate::web::embedded_assets::{get_embedded_file, has_embedded_assets};
 use crate::web::github_update::{self, DownloadEvent, GithubProxy};
 use crate::web::proxy_cookies::MiaoCookieScope;
@@ -158,6 +159,8 @@ pub async fn run_http_server_with_webrtc(
         .route("/api/windows/{key}/preview", get(window_preview_handler))
         .route("/ui-config", get(ui_config_handler))
         .route("/ws-config", get(ws_config_handler))
+        .route("/api/downloads", get(downloads::list))
+        .route("/api/downloads/file", get(downloads::file))
         .route("/api/change-password", post(change_password_handler))
         .route("/api/version", get(get_version_handler))
         .route("/api/restart", post(restart_handler))
@@ -417,7 +420,10 @@ pub async fn run_http_server_with_webrtc(
                     // TLS handshake
                     match acceptor.accept(tcp_stream).await {
                         Ok(tls_stream) => {
-                            serve_http(TokioIo::new(tls_stream), app, peer_addr, true).await;
+                            let socket =
+                                downloads::Connection::new(tls_stream.get_ref().0, peer_addr);
+                            serve_http(TokioIo::new(tls_stream), app, peer_addr, true, socket.ok())
+                                .await;
                         }
                         Err(e) => {
                             debug!("TLS handshake error from {}: {}", peer_addr, e);
@@ -451,7 +457,8 @@ pub async fn run_http_server_with_webrtc(
                     handle_ice_connection(tcp_stream, peer_addr, sm, media_router).await
                 }
                 ConnectionType::Http | ConnectionType::Tls => {
-                    serve_http(TokioIo::new(tcp_stream), app, peer_addr, false).await;
+                    let socket = downloads::Connection::new(&tcp_stream, peer_addr);
+                    serve_http(TokioIo::new(tcp_stream), app, peer_addr, false, socket.ok()).await;
                 }
                 ConnectionType::Unknown => {
                     warn!(
@@ -465,14 +472,23 @@ pub async fn run_http_server_with_webrtc(
 }
 
 /// Serve HTTP over a generic IO stream
-async fn serve_http<I>(io: TokioIo<I>, app: Router<()>, peer_addr: SocketAddr, secure: bool)
-where
+async fn serve_http<I>(
+    io: TokioIo<I>,
+    app: Router<()>,
+    peer_addr: SocketAddr,
+    secure: bool,
+    socket: Option<downloads::Connection>,
+) where
     I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let service = hyper::service::service_fn(move |req| {
         let mut app = app.clone();
+        let socket = socket.clone();
         async move {
             let mut req = req;
+            if let Some(socket) = socket {
+                req.extensions_mut().insert(socket);
+            }
             req.extensions_mut().insert(HttpPeerAddr(peer_addr));
             req.extensions_mut().insert(TransportSecurity(secure));
             app.call(req).await
@@ -516,6 +532,8 @@ fn worker_path_allowed(path: &str) -> bool {
             | "/ui-config"
             | "/ws-config"
             | "/api/render-status"
+            | "/api/downloads"
+            | "/api/downloads/file"
             | "/api/console/display"
             | "/api/console/clipboard-policy"
             | "/internal/agent"
@@ -536,7 +554,7 @@ async fn worker_boundary(req: Request<Body>, next: middleware::Next) -> Response
         return (StatusCode::NOT_FOUND, "Not found").into_response();
     }
     if state_change_needs_same_origin(path)
-        && req.method() != Method::GET
+        && !matches!(*req.method(), Method::GET | Method::HEAD)
         && !crate::remote::gateway::same_origin(req.headers())
     {
         return (StatusCode::FORBIDDEN, "Invalid request origin").into_response();
@@ -952,6 +970,8 @@ async fn ws_config_handler(
         "tcp_only": state.config.webrtc.tcp_only,
         "web_navigation": crate::remote::worker::launch()
             .filter(|l| l.app.webkit_url().is_some()).map(|_| 1),
+        "upload_ack": 1,
+        "download": downloads::enabled(&state).then_some(1),
         "uplink": uplink
     });
     Response::builder()
@@ -1024,13 +1044,14 @@ async fn terminal_ws_handler(
             .unwrap();
     }
 
-    ws.on_upgrade(move |socket| async move {
-        auth.run(crate::terminal::ws::handle_terminal_websocket(
-            socket, state,
-        ))
-        .await;
-    })
-    .into_response()
+    ws.max_message_size(16 * 1024 * 1024)
+        .on_upgrade(move |socket| async move {
+            auth.run(crate::terminal::ws::handle_terminal_websocket(
+                socket, state,
+            ))
+            .await;
+        })
+        .into_response()
 }
 
 /// Fetch IPv4 address from ipv4.im
@@ -1050,12 +1071,12 @@ async fn fetch_ipv4() -> Result<String, Box<dyn std::error::Error + Send + Sync>
     Ok(ip)
 }
 
-async fn index_handler(State(_state): State<Arc<SharedState>>) -> Response {
+async fn index_handler(headers: HeaderMap) -> Response {
     // Check for embedded assets first, then fall back to filesystem
     let use_embedded = has_embedded_assets() && std::env::var("IVNC_WEB_ROOT").is_err();
 
     if use_embedded {
-        return get_embedded_file("index.html");
+        return get_embedded_file("index.html", &headers).await;
     }
 
     // Fallback to filesystem
@@ -1076,8 +1097,11 @@ async fn index_handler(State(_state): State<Arc<SharedState>>) -> Response {
 }
 
 /// Handler for serving embedded static files
-async fn embedded_fallback_handler(uri: Uri) -> Response {
-    get_embedded_file(uri.path())
+async fn embedded_fallback_handler(method: Method, uri: Uri, headers: HeaderMap) -> Response {
+    if !matches!(method, Method::GET | Method::HEAD) {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+    get_embedded_file(uri.path(), &headers).await
 }
 
 /// Change password handler
@@ -1115,20 +1139,20 @@ async fn change_password_handler(
 }
 
 /// Console page handler - serves the Apps management UI
-async fn console_handler(State(_state): State<Arc<SharedState>>) -> Response {
-    serve_page("console.html").await
+async fn console_handler(headers: HeaderMap) -> Response {
+    serve_page("console.html", &headers).await
 }
 
-async fn ai_handler() -> Response {
-    serve_page("ai.html").await
+async fn ai_handler(headers: HeaderMap) -> Response {
+    serve_page("ai.html", &headers).await
 }
 
-async fn serve_page(file: &'static str) -> Response {
+async fn serve_page(file: &'static str, headers: &HeaderMap) -> Response {
     // Check for embedded assets first, then fall back to filesystem
     let use_embedded = has_embedded_assets() && std::env::var("IVNC_WEB_ROOT").is_err();
 
     if use_embedded {
-        return get_embedded_file(file);
+        return get_embedded_file(file, headers).await;
     }
 
     // Fallback to filesystem
@@ -2622,6 +2646,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn asset_validation_requires_access_and_only_static_files_can_be_cached() {
+        use super::{auth, get, header, middleware, Body, Request, Router, Service};
+        use base64::Engine;
+        let state = shutdown_test_state();
+        let http = &state.config.http;
+        let credentials = base64::engine::general_purpose::STANDARD.encode(format!(
+            "{}:{}",
+            http.basic_auth_user, http.basic_auth_password
+        ));
+        let mut app = Router::new()
+            .route("/", get(super::index_handler))
+            .route("/auth/login", get(auth::login_page))
+            .route("/auth/session", get(auth::status))
+            .route("/ui-config", get(super::ui_config_handler))
+            .fallback(super::embedded_fallback_handler)
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                auth::middleware,
+            ))
+            .layer(super::Extension(super::HttpPeerAddr(
+                "127.0.0.1:1234".parse().unwrap(),
+            )))
+            .with_state(state);
+        let get = |path| {
+            Request::get(path)
+                .header(header::AUTHORIZATION, format!("Basic {credentials}"))
+                .header(header::ACCEPT_ENCODING, "gzip")
+        };
+        for path in ["/", "/auth/login", "/auth/session", "/ui-config"] {
+            let response = app
+                .call(get(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                "no-store, max-age=0"
+            );
+            assert!(!response.headers().contains_key(header::ETAG));
+        }
+        let path = "/ivnc-core.js";
+        let response = app
+            .call(get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_ENCODING], "gzip");
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "private, no-cache"
+        );
+        let tag = &response.headers()[header::ETAG];
+        let validate = |request: axum::http::request::Builder| {
+            request
+                .header(header::IF_NONE_MATCH, tag)
+                .body(Body::empty())
+                .unwrap()
+        };
+        let hit = app.call(validate(get(path))).await.unwrap();
+        assert_eq!(hit.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(hit.headers()[header::CACHE_CONTROL], "private, no-cache");
+        let denied = app.call(validate(Request::get(path))).await.unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            denied.headers()[header::CACHE_CONTROL],
+            "no-store, max-age=0"
+        );
+    }
+
+    #[tokio::test]
     async fn ai_page_uses_login_and_is_hidden_when_disabled() {
         use super::{auth, get, header, middleware, Body, Request, Router, Service};
         for (enabled, login, expected) in [
@@ -2914,11 +3008,17 @@ mod tests {
     fn worker_exposes_only_display_and_clipboard_policy_to_its_authenticated_owner() {
         assert!(worker_path_allowed("/api/console/display"));
         assert!(worker_path_allowed("/api/console/clipboard-policy"));
+        assert!(worker_path_allowed("/api/downloads"));
+        assert!(worker_path_allowed("/api/downloads/file"));
         assert!(is_console_management_path("/api/console/display"));
         for path in [
             "/ai",
             "/ai.html",
             "/ai.js",
+            "/api/downloads/",
+            "/api/downloads/file/other",
+            "/api/downloads%2Ffile",
+            "/api/downloads/../apps",
             "/api/agent/picture",
             "/api/console/display/",
             "/api/console/clipboard-policy/",

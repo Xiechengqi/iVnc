@@ -33,7 +33,7 @@ const closeView = (url) => fetch(`${url}close`, { method: 'POST', keepalive: tru
 const fromConsole = (source) => Array.from(document.querySelectorAll('iframe.web-console-frame'))
 	.some((frame) => frame.contentWindow === source);
 
-export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady = () => {}, displayMode = () => 'fit', imeMode = () => null, onImePreference = () => {}, onImeError = () => {}, onTextInputState = () => {}, onScreenDoubleTap = () => {}, onCaptureTarget = () => {}, onAgentDismiss = () => {} }) {
+export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady = () => {}, displayMode = () => 'fit', imeMode = () => null, onImePreference = () => {}, onImeError = () => {}, onTextInputState = () => {}, onScreenDoubleTap = () => {}, onCaptureTarget = () => {}, onDownload = () => {}, onAgentDismiss = () => {} }) {
 	const streams = new Map();
 	const activeStorageKey = `ivnc.app-stream.active.v1:${location.pathname}`;
 	let order = [];
@@ -245,7 +245,7 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
             || document.documentElement.hasAttribute('data-ivnc-modal-blocked')) return;
         const target = document.activeElement;
         if (following && target && !target.matches('body, html, #overlayInput, .ivnc-text-input, .app-streams iframe')) return;
-        if (target?.closest?.('.web-terminal-modal, .clipboard-assist, .pwd-overlay, .update-overlay, .toolbar-rename, .agent-capsule, .agent-sidebar')) return;
+        if (target?.closest?.('.web-terminal-modal, .clipboard-assist, .download-panel, .download-notice, .pwd-overlay, .update-overlay, .toolbar-rename, .agent-capsule, .agent-sidebar')) return;
         s.frame?.contentWindow?.focus();
     }
 
@@ -564,6 +564,9 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 				sync(s);
 				if (s.id === activeId) { onCaptureTarget(false); onChange(); }
 				break;
+			case 'ivnc-download':
+				if (s.id === activeId && message.view === s.url && s.state !== 'ended') onDownload(message.data);
+				break;
 			case 'ivnc-agent-dismiss':
 				if (message.view === s.url && Number.isSafeInteger(message.through)) onAgentDismiss(s.id, message.through);
 				break;
@@ -724,6 +727,14 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
             } catch (_) {}
             return null;
         },
+		activeNetwork() {
+			const s = active();
+			if (!s || s.state === 'ended' || previews.length) return null;
+			try {
+				const view = s.frame?.contentWindow;
+				return view?.location.pathname === s.url ? view.__ivncWebRTC?.networkQuality : null;
+			} catch (_) { return null; }
+		},
 		activeInput() {
 			try { return active()?.frame?.contentWindow?.__ivncInput || null; } catch (_) { return null; }
 		},
@@ -746,6 +757,15 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onFrameReady
 			// A loading view cannot accept keyboard input yet. Do not queue a
 			// deferred focus which could steal focus from another application.
 			return true;
+		},
+		downloadBase() {
+			const s = active();
+			if (!s || previews.length || s.state === 'ended' || s.withdrawn || !ready(s)) return null;
+			try {
+				const view = s.frame?.contentWindow;
+				if (view?.location.pathname === s.url && view.__IVNC_DOWNLOAD__) return s.url;
+			} catch (_) {}
+			return null;
 		},
 		upload(files) {
 			const s = active();

@@ -140,8 +140,9 @@ function assertPixels(pixels, expected) {
 async function reloadTerminal() {
     await evaluate('window.__terminalReloading=true'); await call('Page.reload');
     await waitFor('new page',()=>evaluate(`!window.__terminalReloading && !!document.getElementById('terminal-btn')`));
-    await evaluate(`document.getElementById('terminal-btn').click()`); await expectLine('IVNC_START_B');
-    await assertLayout();
+    await evaluate(`document.getElementById('terminal-btn').click()`);
+    await waitFor('replayed through last offset',()=>evaluate(`__terminalSockets[0]?.ack >= __terminalSockets[0]?.replay`));
+    await expectLine('ivnc-test#'); await assertLayout();
 }
 async function command(text) {
     await focus(); await call('Input.insertText', {text}); await enter();
@@ -219,13 +220,47 @@ try {
         if (window.__terminalSockets) return;
         window.__terminalSockets=[];window.__terminalSent=[];window.__terminalOutput=[];
         const OriginalWebSocket=window.WebSocket;
+        window.__duplicateTerminal=()=>{
+            const peer=window.__peer=new OriginalWebSocket(__terminalSockets.at(-1).url);
+            peer.binaryType='arraybuffer';
+            peer.onopen=()=>peer.send(JSON.stringify({type:'attach',id:__terminalSockets.at(-1).session,offset:0,owner:'terminal-smoke-peer'}));
+            peer.onmessage=({data})=>{
+                if(typeof data!=='string') return;
+                const m=JSON.parse(data);
+                if(m.type==='ready')peer.attached=m.id===__terminalSockets.at(-1).session;
+                if(m.type==='displaced')peer.displaced=true;
+            };
+        };
         window.WebSocket=class extends OriginalWebSocket {
             constructor(...args) {
                 super(...args);
                 if (String(args[0]).endsWith('/terminal/ws')) {
                     window.__terminalSockets.push(this);
-                    const send=this.send.bind(this);this.send=data=>{window.__terminalSent.push(JSON.parse(data));return send(data)};
-                    this.addEventListener('message',event=>{const m=JSON.parse(event.data);if(m.type==='output')window.__terminalOutput.push(atob(m.data));});
+                    const send=this.send.bind(this), decoder=new TextDecoder();
+                    this.send=data=>{
+                        if(typeof data==='string'){
+                            const msg=JSON.parse(data);
+                            if(msg.type==='ack'){
+                                if(this.hold){this.held=msg.offset;return;}
+                                this.ack=msg.offset;
+                            }
+                            if(msg.type!=='attach')window.__terminalSent.push(msg);
+                        }
+                        return send(data);
+                    };
+                    this.addEventListener('message',({data})=>{
+                        if(typeof data==='string'){
+                            const m=JSON.parse(data);
+                            if(m.type==='ready'){
+                                this.session=m.id;this.replay=m.replay;this.start=this.end=this.ack=m.start;
+                            }
+                            return;
+                        }
+                        const end=Number(new DataView(data).getBigUint64(0));
+                        if(this.end+data.byteLength-8!==end)this.badOffset=true;
+                        this.end=end;
+                        window.__terminalOutput.push(decoder.decode(new Uint8Array(data,8),{stream:true}));
+                    });
                 }
             }
         };
@@ -448,17 +483,35 @@ try {
     await scrollTo('ivnc-test#',120); await expectLine('HISTORY_100'); await assertLayout();
     pass('scrollback and its position survive appearance toggles and reopening, and the last line remains reachable');
 
+    await command('printf "SHELL_%s\\n" "$$"; for i in {1..12}; do printf "REPLAY_%02d\\n" "$i"; sleep 0.1; done');
+    await expectLine('REPLAY_01');
+    const pid=(await rows()).find(line=>/^SHELL_\d+$/.test(line)).slice(6);
     await evaluate('window.__savedSocket.close()');
-    await waitFor('replacement connection',()=>evaluate('window.__terminalSockets.length===2 && window.__terminalSockets[1].readyState===1'));
-    await expectLine('IVNC_START_B'); await delay(650); await expectLine('HISTORY_100'); await assertLayout();
+    await waitFor('replacement connection',()=>evaluate('__terminalSockets.length===2 && !!__terminalSockets[1].session'));
+    await expectLine('REPLAY_12'); await expectLine('HISTORY_100'); await assertLayout();
+    assert(await evaluate(`__terminalSockets[1].start===__savedSocket.end && __terminalSockets.every(s=>!s.badOffset) && __terminalSockets[1].session===__savedSocket.session`));
+    const checkReplay=async()=>{
+        const output=await evaluate('__terminalOutput.join("")');
+        assert.equal(output.match(/IVNC_START_B/g)?.length,1);
+        assert.deepEqual(output.match(/REPLAY_\d+/g),Array.from({length:12},(_,i)=>'REPLAY_'+String(i+1).padStart(2,'0')));
+    };
+    await checkReplay();
+    await command('printf "RESUMED_%s\\n" "$$"');await expectLine('RESUMED_'+pid);
     assert(await evaluate(`window.__savedTerminal===document.querySelector('.xterm')`));
     assert.equal(await backgroundMode(),'translucent');
-    pass('reconnection reuses the renderer and stylesheet without clearing earlier output');
+    pass('reconnection keeps the PID and renders the running loop exactly once');
+    await command("printf '\\033[6n'; IFS= read -rs -d R -t 5 reply && printf '\\nQUERY_HANDLED\\n'");
+    await expectLine('QUERY_HANDLED');
+    assert(await evaluate(String.raw`__terminalSent.some(m=>m.type==='input' && /^\x1b\[\d+;\d+R$/.test(m.data))`));
 
     // Force xterm's supported DOM-measurement fallback, which adds a W x 32 probe.
     await clickBackground(); assert.equal(await backgroundMode(),'opaque');
     await call('Page.addScriptToEvaluateOnNewDocument',{source:'window.OffscreenCanvas=undefined;'});
     await reloadTerminal();
+    await checkReplay();
+    assert.deepEqual(await evaluate(`__terminalSent.filter(m=>m.type==='input')`),[]);
+    await command('printf "RELOADED_%s\\n" "$$"');await expectLine('RELOADED_'+pid);
+    pass('reload restores retained output and the same shell without answering a replayed DSR');
     const fallback=await assertLayout();
     assert(fallback.measures.some(m=>m.text==='W'.repeat(32)));
     assert(!(await rows()).includes('W'.repeat(32)));
@@ -516,6 +569,27 @@ try {
     await call('Page.removeScriptToEvaluateOnNewDocument',{identifier:blockedStorage.identifier});
     await reloadTerminal(); assert.equal(await backgroundMode(),'translucent');
     pass('blocked storage defaults safely and keeps unsaved toggles in memory for reopening');
+    await evaluate('__duplicateTerminal()');
+    await waitFor('takeover notice',()=>evaluate(`__peer.attached && !document.querySelector('.web-terminal-retry').hidden`));
+    await evaluate("window.dispatchEvent(new Event('online'));document.dispatchEvent(new Event('visibilitychange'))");
+    await delay(1000);
+    assert.equal(await evaluate('__terminalSockets.length'),1);
+    await evaluate("document.querySelector('.web-terminal-retry').click()");
+    await waitFor('manual takeover',()=>evaluate(`__peer.displaced && __terminalSockets.length===2 && !!__terminalSockets[1].session`));
+    await command('printf "TAKEN_%s\\n" "$$"');await expectLine('TAKEN_'+pid);
+    pass('a duplicated tab takes over once and the displaced page only reattaches on request');
+
+    await waitFor('last prompt parsed',()=>evaluate(`__terminalSockets.at(-1).end===__terminalSockets.at(-1).ack`));
+    await evaluate('window.__flow=__terminalSockets.at(-1);__flow.hold=true');
+    await command('yes');
+    await waitFor('full output window',()=>evaluate('__flow.held-__flow.ack===112*1024'));
+    await shortcut('c');
+    await waitFor('interrupt while paused',()=>evaluate(String.raw`__terminalSent.some(m=>m.type==='input'&&m.data==='\x03')`));
+    assert(await evaluate('__flow.end-__flow.ack===112*1024'));
+    await evaluate(`__flow.hold=false;__flow.send(JSON.stringify({type:'ack',offset:__flow.held}))`);
+    await expectLine('ivnc-test#');
+    await command('echo AFTER""_INTERRUPT');await expectLine('AFTER_INTERRUPT');
+    pass('with acknowledgements held, output stops at the window and Ctrl+C reaches the foreground job');
     console.log(`Terminal smoke: ${passed} passed`);
 } catch (error) {
     console.error(error); console.error(`Artifacts: ${work}`); process.exitCode=1;
