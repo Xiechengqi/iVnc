@@ -359,7 +359,11 @@ mod tests {
     async fn ignores_existing_uploads_growing_and_placeholders_then_batches_once() {
         let folder = super::super::tests::folder();
         let path = &folder.path;
-        fs::write(path.join("old"), "old").unwrap();
+        // A concurrent fork can delay CLOSE_WRITE for an inherited descriptor until after the watch starts.
+        let staging = super::super::tests::folder();
+        let old = staging.path.join("old");
+        fs::write(&old, "old").unwrap();
+        fs::hard_link(old, path.join("old")).unwrap();
         let mut monitor = Monitor::new(Arc::default(), SystemTime::now()).unwrap();
         monitor.folders.push(folder.clone());
         monitor.poll();
@@ -411,5 +415,6 @@ mod tests {
         let text = notice(&mut reconnected).await;
         assert!(text.contains("\"name\":\"open\""));
         fs::remove_dir_all(path).unwrap();
+        fs::remove_dir_all(staging.path).unwrap();
     }
 }
