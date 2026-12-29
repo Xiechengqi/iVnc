@@ -15,10 +15,14 @@ const first = '查一下明天上海到北京最早的高铁，告诉我车次�
 const second = '把刚才那趟填到报销单里';
 const question = '报销单要选成本中心，有“市场部”和“产品部”，选哪一个？';
 const summary = '已经填好并提交。G102，06:26 出发，¥553，成本中心为产品部。';
+const looking = '正在看画面，准备下一步';
 const steps = [
     { number: 1, kind: 'switch', text: 'switch "报销单"', result: 'ok' },
-    { number: 2, kind: 'click', text: 'click 10 20 "金额"', result: 'ok' },
-    { number: 3, kind: 'type', text: 'type 3 characters', result: 'ok' },
+    { number: 2, kind: 'click', text: 'click 330 110 "车次"', result: 'ok' },
+    { number: 3, kind: 'type', text: 'type 4 characters', result: 'ok' },
+    { number: 4, kind: 'click', text: 'click 330 190 "出发时间"', result: 'ok' },
+    { number: 5, kind: 'type', text: 'type 5 characters', result: 'ok' },
+    { number: 6, kind: 'click', text: 'click 330 270 "金额"', result: 'ok' },
 ];
 const time = id => 1798250400000 + id * 300000;
 function task(id, request, extra = {}) {
@@ -191,7 +195,7 @@ async function choose(page, index) {
 async function fit(page) {
     const errors = await page.evaluate(() => {
         const problems = [];
-        for (const element of document.querySelectorAll('html, body, main, .chat-scroll, .chat-flow, .chat-task, #talks')) {
+        for (const element of document.querySelectorAll('html, body, main, .chat-scroll, .chat-flow, .chat-task, .chat-card, .chat-info, .chat-recent, #talks')) {
             if (element.scrollWidth > element.clientWidth + 1) problems.push(element.className || element.tagName);
         }
         for (const element of document.querySelectorAll('button, summary, #desktop, .chat-settings')) {
@@ -230,8 +234,9 @@ async function conversation(page, api, base, label) {
     assert.equal(await page.locator('details[open]').count(), 0);
     await shot('running');
     const live = await page.locator('[aria-live=polite]').textContent();
-    api.update({ activity: { kind: 'model' }, steps: [...steps, { number: 4, kind: 'look', text: 'look', result: 'ok' }] });
-    await hasText(page, '.chat-activity', '正在等待模型');
+    api.update({ activity: { kind: 'model' }, steps: [...steps, { number: 7, kind: 'type', text: 'type 3 characters', result: 'stale' }] });
+    await hasText(page, '.chat-recent li', '输入 3 个字符 · 没有执行，画面刚变了');
+    await hasText(page, '.chat-activity', looking);
     assert.equal(await page.locator('[aria-live=polite]').textContent(), live);
     assert.equal(api.count(), 1);
     await page.locator('.chat-shot').click();
@@ -242,9 +247,13 @@ async function conversation(page, api, base, label) {
     await page.locator('.chat-pause:visible').click();
     await hasText(page, '.chat-activity', '已手动暂停');
     await page.locator('.chat-pause:visible').click();
-    await hasText(page, '.chat-activity', '正在等待模型');
+    await hasText(page, '.chat-activity', looking);
+    api.update({ state: 'paused', reason: 'stuck', activity: null });
+    await hasText(page, '.chat-activity', '操作连续没有进展');
+    await shot('stuck');
     api.update({ reason: 'question', state: 'paused', question });
     await hasText(page, '.chat-question', question);
+    assert.equal(await page.locator('.chat-recent, .chat-activity:visible').count(), 0);
     assert.match(await input.getAttribute('placeholder'), /回答/);
     await shot('question');
     await input.fill('产品部');
@@ -253,6 +262,7 @@ async function conversation(page, api, base, label) {
     assert.equal(api.messages.at(-1).type, 'say');
     api.update({ state: 'done', summary, ended_at: time(4) + 31000, elapsed_running: 31 });
     await hasText(page, '.chat-answer', summary);
+    assert.equal(await page.locator('.chat-recent, .chat-activity:visible').count(), 0);
     await shot('ended');
     assert.equal(api.count(), 1);
     await page.locator('.chat-details summary').last().click();
@@ -350,6 +360,8 @@ test('AI conversation page', async t => {
                     for (const color of ['light', 'dark']) {
                         const label = device + '-' + color;
                         await run(label, viewport, color, conversation);
+                        await run(label + ' recent actions and fixed controls', viewport, color, recentActions);
+                        await run(label + ' activity and model wait time', viewport, color, activity);
                         await run(label + ' messages, unsafe text, long answer and IME', viewport, color, textAndInput);
                         await run(label + ' 200 conversations, two pages, drafts and recovery', viewport, color, historyAndConnections);
                         await run(label + ' picture rate and keyboard', viewport, color, pictureAndViewport);
@@ -364,6 +376,117 @@ test('AI conversation page', async t => {
         rmSync(work, { recursive: true, force: true });
     }
 });
+
+async function recentActions(page, api, base) {
+    await page.goto(base + '/ai');
+    await ready(page);
+    await page.locator('.chat-examples button').first().click();
+    await visible(page, '[data-state=running]');
+    const list = page.getByRole('list', { name: '最近的操作' });
+    const rows = list.getByRole('listitem');
+    const titles = () => rows.evaluateAll(items => items.map(item => item.title));
+    const positions = () => page.locator('.chat-actions button:visible').evaluateAll(buttons => buttons.map(b => b.getBoundingClientRect().y));
+    const live = await page.locator('.chat-live').textContent();
+    assert(!await list.evaluate(el => el.closest('[aria-live], [role=status]')));
+    let baseline;
+    for (const count of [0, 1, 2, 3, 10]) {
+        const actions = Array.from({ length: count }, (_, i) => ({ ...steps[1], number: i + 1, text: `click 40 80 "项目${i}"` }));
+        api.update({ steps: actions, activity: { kind: 'model' } });
+        await hasText(page, '.chat-time', count + ' 步');
+        assert.deepEqual(await titles(), actions.slice(-3).map(step => '点击 项目' + (step.number - 1)));
+        baseline ??= await positions();
+        assert.equal(baseline.length, 2);
+        assert.deepEqual(await positions(), baseline);
+    }
+    const long = 'X'.repeat(300);
+    api.update({ activity: { kind: 'command', label: `click 5 7 "${long}"` } });
+    await hasText(page, '.chat-recent li', long);
+    assert.equal(await rows.last().getAttribute('title'), '点击 ' + long);
+    assert(await rows.last().evaluate(el => el.scrollWidth > el.clientWidth && getComputedStyle(el).textOverflow === 'ellipsis'));
+    assert.deepEqual(await positions(), baseline);
+    await fit(page);
+
+    const round = { number: 5, kind: 'round', text: 'round without an input command', result: 'completed' };
+    const repeats = [2, 3, 4].map(number => ({ ...steps[1], number }));
+    const finished = [steps[0], ...repeats, round, { ...steps[1], number: 6, result: 'stale' }];
+    const hostile = '<img src="x" onerror="alert(1)"> <b>提交</b>';
+    const label = `click 5 7 "${hostile}"`;
+    api.update({ steps: finished, activity: { kind: 'command', label } });
+    await hasText(page, '.chat-recent li', hostile);
+    const expected = ['点击 车次 ×3', '点击 车次 · 没有执行，画面刚变了', '点击 ' + hostile];
+    assert.deepEqual(await titles(), expected);
+    assert.equal(await list.locator('img, b').count(), 0);
+    assert.deepEqual(await list.locator('[aria-hidden=true]').allTextContents(), ['✓', '✕', '…']);
+    assert(await list.evaluate(el => getComputedStyle(el.lastChild).color === getComputedStyle(el).color
+        && getComputedStyle(el.firstChild).color !== getComputedStyle(el).color));
+    api.update({ steps: [...finished, { ...steps[1], number: 7, text: label }] });
+    await hasText(page, '.chat-time', '7 步');
+    assert.deepEqual(await titles(), expected);
+    assert.deepEqual(await list.locator('[aria-hidden=true]').allTextContents(), ['✓', '✕', '✓']);
+    assert.equal(await page.locator('.chat-live').textContent(), live);
+    api.update({ state: 'paused', reason: 'user' });
+    await hasText(page, '.chat-activity', '已手动暂停');
+    assert.deepEqual(await titles(), expected);
+    assert.deepEqual(await positions(), baseline);
+    api.update({ state: 'stopped' });
+    await visible(page, '[data-state=stopped]');
+    assert.equal(await list.count(), 0);
+}
+
+async function activity(page, api, base) {
+    await page.clock.install({ time: new Date('2026-12-27T00:00:00Z') });
+    await page.clock.pauseAt(new Date('2026-12-27T00:01:00Z'));
+    await page.goto(base + '/ai');
+    await ready(page);
+    await page.locator('.chat-examples button').first().click();
+    await visible(page, '[data-state=running]');
+    const status = page.locator('.chat-activity');
+    const live = await page.locator('.chat-live').textContent();
+    let elapsed = 22;
+    const update = async (kind, label, expected = looking) => {
+        api.update({ activity: { kind, label }, elapsed_running: ++elapsed });
+        await hasText(page, '.chat-time', `已用 ${elapsed} 秒`);
+        assert.equal(await status.textContent(), expected);
+    };
+    for (const kind of ['acquire', 'fetch', 'model', 'command', 'settle']) {
+        await update(kind, kind === 'command' ? 'key ctrl+w' : null);
+        if (kind === 'model') await page.clock.fastForward(8000);
+    }
+    await update('wait', null, '正在等画面变化');
+    await update('app', 'switch "邮件"', '正在等画面变化');
+    await hasText(page, '.chat-recent li:last-child', '切换到 邮件');
+    await update('model');
+    await page.clock.fastForward(5000);
+    await update('model');
+    await page.clock.fastForward(4999);
+    assert.equal(await status.textContent(), looking);
+    await page.clock.fastForward(1);
+    assert.equal(await status.textContent(), '模型还没有回复，已等 10 秒');
+    await page.clock.fastForward(1000);
+    assert.equal(await status.textContent(), '模型还没有回复，已等 11 秒');
+    api.update({ steps: [...steps.slice(1), { ...steps[0], number: 7 }] });
+    await hasText(page, '.chat-time', '7 步');
+    assert.equal(await status.textContent(), looking);
+    await page.clock.fastForward(6000);
+    api.disconnect();
+    await visible(page, '.chat-notice');
+    api.reconnect();
+    await page.clock.fastForward(30000);
+    await page.locator('.chat-notice').waitFor({ state: 'hidden' });
+    await page.clock.fastForward(3999);
+    assert.equal(await status.textContent(), looking);
+    await page.clock.fastForward(1);
+    assert.equal(await status.textContent(), '模型还没有回复，已等 10 秒');
+    assert.equal(await page.locator('.chat-live').textContent(), live);
+    api.update({ state: 'paused', reason: 'stuck' });
+    await hasText(page, '.chat-activity', '操作连续没有进展');
+    await page.clock.fastForward(12000);
+    assert.equal(await status.textContent(), '操作连续没有进展');
+    api.update({ state: 'running', reason: null });
+    await hasText(page, '.chat-activity', looking);
+    await page.clock.fastForward(9999);
+    assert.equal(await status.textContent(), looking);
+}
 
 async function textAndInput(page, api, base) {
     await page.addInitScript(() => {
@@ -512,13 +635,14 @@ async function pictureAndViewport(page, api, base) {
     await page.locator('.chat-examples button').nth(1).click();
     await visible(page, '[data-state=running]');
     api.update({ picture: 7, activity: { kind: 'fetch' } });
-    await hasText(page, '.chat-activity', '读取画面');
+    await hasText(page, '.chat-recent li:last-child', '点击 金额');
+    await hasText(page, '.chat-activity', looking);
     await page.clock.runFor(5);
     await picture(page);
     assert.equal(api.count(), 1);
     api.update({ picture: 8 });
     api.update({ picture: 9, activity: { kind: 'wait' } });
-    await hasText(page, '.chat-activity', '正在等待');
+    await hasText(page, '.chat-activity', '正在等画面变化');
     await page.clock.fastForward(950);
     assert.equal(api.count(), 1);
     const next = page.waitForResponse('**/api/agent/picture');
@@ -526,7 +650,7 @@ async function pictureAndViewport(page, api, base) {
     await next;
     assert.equal(api.count(), 2);
     api.update({ picture: 9, activity: { kind: 'model' } });
-    await hasText(page, '.chat-activity', '等待模型');
+    await hasText(page, '.chat-activity', looking);
     await page.clock.fastForward(3000);
     assert.equal(api.count(), 2);
     assert.equal(await page.locator('.chat-state').evaluate(el => getComputedStyle(el, '::before').animationName), 'none');

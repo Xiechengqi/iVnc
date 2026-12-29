@@ -291,6 +291,13 @@ async function keyboard(page,height,offsetTop=0){
  },{height,offsetTop});
  await page.waitForFunction(bottom=>Math.abs(document.querySelector('#taskbar').getBoundingClientRect().bottom-bottom)<1,height+offsetTop);
 }
+const expenseSteps=[
+ {number:1,kind:'click',text:'click 345 110 "车次"',result:'ok'},
+ {number:2,kind:'type',text:'type 4 characters',result:'ok'},
+ {number:3,kind:'click',text:'click 345 190 "出发时间"',result:'ok'},
+ {number:4,kind:'type',text:'type 5 characters',result:'ok'},
+ {number:5,kind:'click',text:'click 345 270 "金额"',result:'ok'},
+];
 async function expenseForm(page){
  await page.evaluate(()=>{
   const form=document.createElement('div');
@@ -494,9 +501,20 @@ const cases=[
  await noRemoteInput(page);
  await keyboard(page,844);
  await page.locator('.agent-capsule').waitFor();
+ const form={request:'把刚才那趟填到报销单里',steps:expenseSteps,elapsed_running:21};
+ await moveTask(page,null,2,form);
+ await assertText(page,'.agent-capsule-activity','点击 金额');
  await shot(page,'narrow-folded');
+ await moveTask(page,null,3,{...form,steps:[...expenseSteps,{number:6,kind:'type',text:'type 3 characters',result:'stale'}]});
+ await assertText(page,'.agent-capsule-activity','输入 3 个字符 · 没有执行，画面刚变了');
+ assert(await page.locator('.agent-capsule-name,.agent-capsule-activity').evaluateAll(items=>
+  items.every(el=>el.scrollWidth<=el.clientWidth&&el.scrollHeight<=el.clientHeight)));
+ assert(await page.locator('.agent-capsule button:visible').evaluateAll(items=>items.every(b=>b.offsetHeight>=44&&b.offsetWidth>=44)));
+ await shot(page,'narrow-failure');
  await page.locator('.agent-capsule-main').tap();
  await page.locator('.chat-task').waitFor();
+ await assertText(page,'.chat-recent li:last-child','没有执行，画面刚变了');
+ await check(844,0);
  await page.locator('.chat-input').fill('再检查一次');
  await page.locator('.chat-send').tap();
  await assertText(page,'.chat-additions','再检查一次');
@@ -510,7 +528,7 @@ const cases=[
  const first=record(11,'查一下明天上海到北京最早的高铁，告诉我车次和价格',{
   summary:'最早的是 G102，06:26 从上海虹桥出发，二等座 ¥553，目前有票。',target:{app:'browser',name:'Chrome'},elapsed_running:38});
  api.tasks=[first,...historyRows().slice(0,5)];
- const over={id:12,conversation:11,request:'把刚才那趟填到报销单里',activity:{kind:'command',label:'type 3 characters'},steps:first.steps,elapsed_running:21};
+ const over={id:12,conversation:11,request:'把刚才那趟填到报销单里',steps:expenseSteps,elapsed_running:21};
  const state=async(revision,changes={})=>{
   push({type:'task',target:desktopTarget,task:task({...over,...changes,revision})});
   await page.waitForFunction(revision=>fixture.client.state().task?.revision===revision,revision);
@@ -527,6 +545,7 @@ const cases=[
  await assertText(page,'.agent-sidebar header h2',first.request);
  await assertText(page,'.chat-answer',first.summary);
  await assertText(page,'.chat-state','正在操作 报销单');
+ await assertText(page,'.chat-recent li:last-child','点击 金额');
  await capture('running');
  await state(2,{state:'paused',reason:'question',question:'报销单要选成本中心，有“市场部”和“产品部”，选哪一个？'});
  await assertText(page,'.chat-question','成本中心');
@@ -741,10 +760,17 @@ const cases=[
  await assertText(page,'.chat-steps li','标注：<b>密码</b>');
  await assertText(page,'.chat-steps li','标注：箭头');
  await page.evaluate(()=>fixture.setLang('en'));
- await assertText(page,'.chat-activity','Mark: <b>密码</b>');
+ await assertText(page,'.chat-activity','Looking at the screen for the next step');
+ await assertText(page,'.chat-recent li:last-child','Mark: <b>密码</b>');
+ const rows=page.getByRole('list',{name:'Recent actions'}).getByRole('listitem');
+ assert.equal(await rows.count(),3);
+ assert.equal(await rows.last().textContent(),'…Mark: <b>密码</b>');
+ await moveTask(page,null,2,{activity:{kind:'command',label:text},steps:[{number:1,kind:'draw',text,result:'ok'}]});
+ assert.deepEqual(await rows.allTextContents(),['✓Mark: <b>密码</b>']);
+ await moveTask(page,null,3,{steps:[{number:1,kind:'draw',text:'draw clear',result:'ok'}]});
  await page.locator('.chat-steps summary').click();
  await assertText(page,'.chat-steps li','Mark: Clear marks');
- assert.equal(await page.locator('.chat-steps li b,.agent-capsule-activity b').count(),0);
+ assert.equal(await page.locator('.chat-steps li b,.chat-recent b,.agent-capsule-activity b').count(),0);
 }],
 ['draw remains legible over light and dark settings pages at desktop and phone widths',async page=>{
  await page.evaluate(()=>{
@@ -931,17 +957,118 @@ const cases=[
  await page.locator('.agent-list').tap();await page.locator('.agent-back').tap();
  assert(await page.evaluate(()=>document.activeElement.matches('.agent-list')));
 }],
+['capsule and sidebar share the last action and model timer across language changes',async page=>{
+ await page.clock.install({time:new Date('2026-01-01T00:00:00Z')});
+ await page.clock.pauseAt(new Date('2026-01-01T00:01:00Z'));
+ const capsule=page.locator('.agent-capsule-main');
+ const check=async text=>{
+  assert.equal(await page.locator('.agent-capsule-activity').textContent(),text);
+  assert.equal(await capsule.getAttribute('aria-label'),'Chrome · '+text);
+ };
+ const round={number:2,kind:'round',text:'round without an input command',result:'completed'};
+ const step={number:1,kind:'click',text:'click 10 20 "提交"',result:'ok'};
+ await moveTask(page,null,1,{steps:[round]});
+ await check('正在看画面，准备下一步');
+ const live=await page.locator('.agent-live').textContent();
+ await moveTask(page,null,2,{steps:[step,round]});
+ await check('点击 提交');
+ await page.clock.fastForward(9000);
+ await check('点击 提交');
+ await moveTask(page,null,3,{steps:[step,round],activity:{kind:'command',label:'key ctrl+w'}});
+ await check('按 Ctrl+W');
+ const failed=[step,round,{number:3,kind:'key',text:'key ctrl+w',result:{rejected:'not done: This window has no extra tabs.'}}];
+ await moveTask(page,null,4,{steps:failed});
+ await check('按 Ctrl+W · 没有执行');
+ await page.evaluate(()=>fixture.setLang('en'));
+ await check('Press Ctrl+W · Not done');
+ await page.clock.fastForward(9999);
+ await check('Press Ctrl+W · Not done');
+ await page.clock.fastForward(1);
+ await check('No reply from the model yet, waited 10 s');
+ await capsule.evaluate(el=>el.click());
+ await assertText(page,'.chat-activity','No reply from the model yet, waited 10 s');
+ await page.clock.fastForward(1000);
+ await assertText(page,'.chat-activity','No reply from the model yet, waited 11 s');
+ await page.locator('.agent-sidebar .agent-close').evaluate(el=>el.click());
+ await page.clock.fastForward(1000);
+ await check('No reply from the model yet, waited 12 s');
+ await moveTask(page,'shared',5,{steps:failed});
+ await assertText(page,'.agent-capsule-action','View');
+ await assertText(page,'.agent-capsule-activity','No reply from the model yet, waited 12 s');
+ for(const width of [390,320]){
+  await page.setViewportSize({width,height:844});
+  assert(await page.locator('.agent-capsule-activity').evaluate(el=>el.scrollHeight<=el.clientHeight));
+ }
+ await moveTask(page,null,6,{steps:failed});
+ await page.evaluate(()=>fixture.setLang('zh'));
+ await check('模型还没有回复，已等 12 秒');
+ assert.equal(await page.locator('.agent-live').textContent(),live);
+ await moveTask(page,null,7,{id:'task-2',steps:failed});
+ await check('按 Ctrl+W · 没有执行');
+ await page.clock.fastForward(61000);
+ await check('模型还没有回复，已等 1 分 1 秒');
+ await moveTask(page,null,8,{id:'task-2',steps:failed,state:'paused',reason:'user'});
+ await check('已手动暂停');
+}],
+['390 px long actions fit the capsule and the sheet with open steps',async page=>{
+ await page.emulateMedia({colorScheme:'dark',reducedMotion:'reduce'});
+ const long='X'.repeat(300);
+ const steps=[{number:1,kind:'scroll',text:`scroll 20 30 up 0.5 "${long}"`,result:'ok'}];
+ await moveTask(page,null,1,{steps});
+ await assertText(page,'.agent-capsule-activity','向上滚动 '+long);
+ const fits=()=>page.evaluate(()=>[...document.querySelectorAll('.agent-panel,.agent-capsule,.agent-sidebar,.chat-scroll,.chat-card,.chat-recent,.chat-steps')]
+  .every(n=>n.scrollWidth<=n.clientWidth&&n.getBoundingClientRect().right<=innerWidth));
+ assert(await fits());
+ await page.locator('.agent-capsule-main').tap();
+ await assertText(page,'.chat-recent li','向上滚动 '+long);
+ await page.locator('.chat-steps summary').tap();
+ await assertText(page,'.chat-steps li','向上滚动 '+long);
+ assert(await fits());
+}],
+['steps give directions, shortcuts and failure reasons in both languages',async page=>{
+ const steps=[
+  ['round','round without an input command','completed','看了画面，没有操作','Looked at the screen, no action'],
+  ['scroll','scroll 10 20 down 1','ok','向下滚动','Scroll down'],
+  ['scroll','scroll 10 20 up 0.5 "列表"','ok','向上滚动 列表','Scroll up 列表'],
+  ['scroll','scroll 10 20 left 0.5','ok','向左滚动','Scroll left'],
+  ['scroll','scroll 10 20 right 1','ok','向右滚动','Scroll right'],
+  ['key','key ctrl+w','ok','按 Ctrl+W','Press Ctrl+W'],
+  ['key','key ctrl+shift+-','ok','按 Ctrl+Shift+-','Press Ctrl+Shift+-'],
+  ['key','key -','ok','按 -','Press -'],
+  ['click','click 20 30 "提交"','stale','点击 提交 · 没有执行，画面刚变了','Click 提交 · Not done, the screen had just changed'],
+  ['switch','switch "Mail"',{rejected:'not switched: nothing was done since the last visit; the notes already hold the value.'},
+   '切换到 Mail · 没有执行','Switch to Mail · Not done'],
+  ['close','close "Mail"',{rejected:'not closed: the user asked to open it.'},'关闭 Mail · 没有执行','Close Mail · Not done'],
+  ['key','key ctrl+w',{rejected:'not done: This window has no extra tabs.'},'按 Ctrl+W · 没有执行','Press Ctrl+W · Not done'],
+  ['start','start "Mail"',{rejected:'Unknown application. Use apps to list local apps.'},
+   '启动 Mail · 没有执行：找不到这个应用','Start Mail · Not done: Unknown application'],
+  ['switch','switch "Mail"',{rejected:'Application is not running. Use start to launch it.'},
+   '切换到 Mail · 没有执行：应用未运行','Switch to Mail · Not done: The application is not running'],
+  ['close','close "Mail"',{rejected:'Cannot close the current application. Use switch first.'},
+   '关闭 Mail · 没有执行：无法关闭当前应用','Close Mail · Not done: Cannot close the current application'],
+  ['key','key alt+f4',{rejected:'<b>Unknown</b>'},'按 Alt+F4 · 没有执行：<b>Unknown</b>','Press Alt+F4 · Not done: <b>Unknown</b>'],
+ ];
+ await moveTask(page,null,1,{steps:steps.map(([kind,text,result],i)=>({number:i+1,kind,text,result}))});
+ await page.locator('.agent-capsule-main').click();
+ for(const [lang,index] of [['zh',3],['en',4]]){
+  await page.evaluate(lang=>fixture.setLang(lang),lang);
+  await page.locator('.chat-steps summary').click();
+  await page.locator('.chat-steps li').last().waitFor();
+  assert.deepEqual(await page.locator('.chat-steps li').allTextContents(),steps.map(row=>row[index]));
+  assert.equal(await page.locator('.chat-steps b,.chat-recent b').count(),0);
+ }
+}],
 ['application activity and restarted tasks use readable text and keep open questions',async page=>{
  await moveTask(page,null,9,{activity:{kind:'app',label:'close "文档"'}});
- await assertText(page,'.agent-capsule-activity','正在关闭 文档');
+ await assertText(page,'.agent-capsule-activity','关闭 文档');
  await moveTask(page,null,10,{activity:{kind:'app',label:'switch "My Editor"'}});
- await assertText(page,'.agent-capsule-activity','正在切换到 My Editor');
+ await assertText(page,'.agent-capsule-activity','切换到 My Editor');
  await moveTask(page,null,11,{activity:{kind:'app',label:'start "文档"'}});
- await assertText(page,'.agent-capsule-activity','正在启动 文档');
+ await assertText(page,'.agent-capsule-activity','启动 文档');
  await moveTask(page,null,12,{activity:{kind:'app',label:'apps'}});
- await assertText(page,'.agent-capsule-activity','正在查看应用列表');
+ await assertText(page,'.agent-capsule-activity','查看应用列表');
  await moveTask(page,null,13,{activity:{kind:'something_new'}});
- await assertText(page,'.agent-capsule-activity','任务正在运行');
+ await assertText(page,'.agent-capsule-activity','正在看画面，准备下一步');
  await moveTask(page,null,14,{state:'paused',reason:'something_new'});
  await assertText(page,'.agent-capsule-activity','任务已暂停');
  const paused={state:'paused',reason:'restarted',steps:[
@@ -959,7 +1086,7 @@ const cases=[
  await assertText(page,'.chat-steps li','关闭 文档');
  await assertText(page,'.chat-steps li','新建空标签页并关闭当前页');
  await assertText(page,'.chat-steps li span','应用未运行');
- await assertText(page,'.chat-steps li span','Unknown application.');
+ await assertText(page,'.chat-steps li span','没有执行：找不到这个应用');
  await assertText(page,'.chat-steps li span','已中断');
  assert(await page.locator('.chat-question').isHidden());
  await moveTask(page,null,16,{...paused,question:'保存到哪儿？'});
