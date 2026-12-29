@@ -28,12 +28,17 @@ function firstVisit(key) {
     return true;
 }
 
+export function isDesktopPage() {
+    const params = new URLSearchParams(location.search);
+    return window === window.top && !window.__IVNC_APP_VIEW__ && !window.__IVNC_EMBED__
+        && ['/', '/index.html'].includes(location.pathname)
+        && params.get('embed') !== '1' && params.get('preview') !== '1';
+}
+
 // Only the managing page chooses the scope. Child pages can signal a layout
 // change, but never supply an application id, a revision or an action.
 export function createFitNotice(streams, mainHasWindows) {
-    if (window !== window.top || window.__IVNC_APP_VIEW__ || window.__IVNC_EMBED__
-        || !['/', '/index.html'].includes(location.pathname)
-        || window.__IVNC_UI_CONFIG__?.features?.console !== true) return null;
+    if (!isDesktopPage() || window.__IVNC_UI_CONFIG__?.features?.console !== true) return null;
 
     const box = document.createElement('div');
     box.className = 'display-notice allow-native-input';

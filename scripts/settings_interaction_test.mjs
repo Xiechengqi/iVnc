@@ -749,6 +749,12 @@ const cases = [
             await gate;
             await route.fulfill({json:{apps}});
         });
+        // The longest version text can arrive before or after the app names.
+        let versionGate;
+        await page.route('**/api/version', async route => {
+            await versionGate;
+            await route.fulfill({json:newVersion});
+        });
         const geometry = () => frame.evaluate(() => {
             const dialog = document.querySelector('.settings-dialog');
             const buttons = dialog.querySelector('.settings-dialog-buttons').getBoundingClientRect();
@@ -760,15 +766,22 @@ const cases = [
             for (const width of [360, 1280]) {
                 await page.setViewportSize({width,height:800});
                 await frame.waitForFunction(small => (innerWidth <= 360) === small, width === 360);
-                for (const [type, open] of [['update', openUpdate], ['shutdown', openShutdown]]) {
-                    let release;
+                for (const [type, open, versionFirst] of [['update', openUpdate, true], ['update', openUpdate, false], ['shutdown', openShutdown]]) {
+                    let release, releaseVersion;
                     gate = new Promise(resolve => { release = resolve; });
+                    versionGate = new Promise(resolve => { releaseVersion = resolve; });
                     await open(frame);
                     const block = frame.locator('.settings-closing-apps');
                     assert.equal(await block.textContent(), '');
                     const before = await geometry();
                     assert.equal(before.focus, type === 'update' ? 'upgrade-latest' : 'shutdown-cancel');
                     assert(before.fits);
+                    const versionArrives = async () => {
+                        releaseVersion();
+                        await frame.locator('#upgrade-version a').waitFor();
+                        assert.deepEqual(await geometry(), before);
+                    };
+                    if (versionFirst) await versionArrives();
                     release();
                     await block.locator('strong').waitFor();
                     const text = await block.textContent();
@@ -780,6 +793,7 @@ const cases = [
                         names.slice(0,6).join(zh?'、':', ') + (zh?' 等 8 个应用':' and 2 more'));
                     assert.equal(await block.locator('b').count(), 0);
                     assert.deepEqual(await geometry(), before);
+                    if (versionFirst === false) await versionArrives();
                     await frame.locator(`#${type}-cancel`).click(); await closed(frame);
                 }
             }

@@ -1,7 +1,8 @@
 // Owns toolbar DOM, display order and gestures. Stream views remain owned by
 // app-streams.js; moving tabs never moves or recreates an application's iframe.
 import toolbarStyles from './toolbar.css?inline';
-import { appText, getLang, onLangChange, remoteStateText, serverErrorText } from './lib/i18n.js?v=1';
+import { appText, getLang, onLangChange, remoteStateText } from './lib/i18n.js?v=1';
+import { appIcon, requestApp } from './app-api.js';
 import { createOrderNotifications } from './app-order.js';
 import { releaseOverlayInput } from './overlay-manager.js';
 import { createHoverPreview } from './hover-preview.js';
@@ -583,10 +584,7 @@ export function createToolbar({ element, canReorder = false, canRename = false, 
                 node._parts.icon?.remove();
                 node._parts.iconVersion = entry.iconVersion;
                 if (entry.iconVersion) {
-                    const img = document.createElement('img');
-                    img.alt = ''; img.width = img.height = 16;
-                    img.onerror = () => img.remove();
-                    img.src = '/api/apps/' + encodeURIComponent(entry.appId) + '/icon?v=' + encodeURIComponent(entry.iconVersion);
+                    const img = appIcon(entry.appId, entry.iconVersion, 16);
                     node.insertBefore(img, node._parts.label);
                     node._parts.icon = img;
                 }
@@ -764,14 +762,9 @@ export function createToolbar({ element, canReorder = false, canRename = false, 
 
     async function request(url, options = {}, controller = new AbortController(), timeout = 10000) {
         requests.add(controller);
-        const timer = setTimeout(() => controller.abort(), timeout);
         try {
-            const response = await fetch(url, { ...options, signal: controller.signal });
-            const body = await response.json();
-            if (!response.ok) throw Object.assign(new Error(serverErrorText(body) || response.statusText), { status: response.status, body });
-            return body;
+            return await requestApp(url, options, controller, timeout);
         } finally {
-            clearTimeout(timer);
             requests.delete(controller);
         }
     }

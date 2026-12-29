@@ -37,6 +37,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import terminalStyles from "@xterm/xterm/css/xterm.css?inline";
 import { t, onLangChange, getLang } from "./lib/i18n.js?v=1";
 import { createFitNotice } from "./display-notice.js";
+import { createDesktopLauncher } from "./desktop-launcher.js";
 import { createAppStreams } from "./app-streams.js";
 import { createToolbar } from "./toolbar.js";
 import { windowPreviewSource, streamPreviewSource, staticPreviewSource } from "./hover-preview.js";
@@ -125,9 +126,6 @@ const MAIN_I18N = {
 		proxyTitle: '代理',
 		consoleFrameTitle: 'iVnc 设置',
 		proxyFrameTitle: 'iVnc 代理',
-		// no-window overlay
-		waitingAppTitle: '等待应用启动',
-		noAppRunning: '当前没有应用在运行',
 		// connection management
 		connectionMgmtTitle: '连接管理',
 		clientFeatures: '客户端浏览器特征',
@@ -252,8 +250,6 @@ const MAIN_I18N = {
 		proxyTitle: 'Proxy',
 		consoleFrameTitle: 'iVnc Settings',
 		proxyFrameTitle: 'iVnc Proxy',
-		waitingAppTitle: 'Waiting for App',
-		noAppRunning: 'No app is currently running',
 		connectionMgmtTitle: 'Connection Management',
 		clientFeatures: 'Client Browser Features',
 		clientFeatureBrowser: 'Browser',
@@ -458,25 +454,6 @@ function InitUI() {
 		border-radius: 3px;
 		backdrop-filter: blur(5px);
 	}
-	.no-window-overlay {
-		position: absolute;
-		top: 0;
-		left: 0;
-		width: 100%;
-		height: 100%;
-		background: #f5f5f5;
-		display: flex;
-		justify-content: center;
-		align-items: center;
-		z-index: 1000;
-		color: #333;
-		font-family: system-ui, sans-serif;
-	}
-	.no-window-overlay.hidden { display: none; }
-	.no-window-content { text-align: center; }
-	.no-window-content h2 { font-size: 24px; margin-bottom: 10px; }
-	.no-window-content p { font-size: 14px; color: #666; }
-
 	.taskbar {
 		position: fixed;
 		bottom: 0;
@@ -1762,13 +1739,13 @@ function createConsoleModalController(consoleEnabled) {
 	}
 
 	function openAppAction(action, entry, opener, onUnavailable) {
-		if (!consoleEnabled || (action !== 'edit' && action !== 'logs') || !entry?.appId) return;
+		if (!consoleEnabled || (action !== 'add' && (!['edit', 'logs'].includes(action) || !entry?.appId))) return;
 		ensureModal();
 		if (!modal || childBridge.childState()?.locked) return;
 		minimizeOverlayControllersExcept(controller);
 		releaseOverlayInput();
 		actionOpener = opener || document.activeElement;
-		pendingAction = { action, id: entry.appId, name: entry.appName || entry.label, onUnavailable };
+		pendingAction = { action, id: entry?.appId, name: entry?.appName || entry?.label, onUnavailable };
 		frame.setAttribute('data-app-dialog', '');
 		modal.classList.add('app-dialog-only', 'minimized');
 		consoleBtn?.classList.remove('active');
@@ -2105,7 +2082,7 @@ export default function webrtc() {
 	let agentCursorControl = null;
 	let gestureController = null;
 	let cleanupGestureEvents = () => {};
-	let viewportController = null, fitNotice = null;
+	let viewportController = null, fitNotice = null, desktopLauncher = null;
 	let virtualKeyboard = null;
 	let virtualKeyboardSettingsBridge = null;
 	let lastVirtualTargetInput = null;
@@ -2512,6 +2489,7 @@ export default function webrtc() {
 	}
 
 	function updateStatusDisplay() {
+		desktopLauncher?.update();
         syncDisplayModeButton();
 		const key = ended || recoveryState || { connecting: 'videoConnecting', waiting: 'videoWaiting', blocked: 'videoBlocked',
 			'no-data': 'videoNoData', 'decode-error': 'videoDecodeError', 'playback-error': 'videoPlaybackError',
@@ -3180,12 +3158,6 @@ export default function webrtc() {
 			videoContainer.appendChild(videoElement);
 			videoContainer.appendChild(playButtonElement);
 
-			// No-window overlay (shown when no X11 windows are running)
-			const noWindowOverlay = document.createElement('div');
-			noWindowOverlay.className = 'no-window-overlay hidden';
-			noWindowOverlay.innerHTML = `<div class="no-window-content"><h2>${tt('waitingAppTitle')}</h2><p>${tt('noAppRunning')}</p></div>`;
-			if (!window.__IVNC_EMBED__) videoContainer.appendChild(noWindowOverlay);
-
 			// Most views never show a cursor or marks.
 			agentCursorOverlay?.destroy();
 			agentCursorOverlay = null;
@@ -3789,6 +3761,9 @@ export default function webrtc() {
 				toolbarController.addAppControl(appStreams.multiAppButton);
 				window.__ivncLocalDisplayId = () => appStreams?.localDisplay()?.id || '';
 				fitNotice = createFitNotice(appStreams, () => !!lastTaskbarData.windows?.length);
+				desktopLauncher = createDesktopLauncher(appStreams, consoleController, () =>
+					videoPlaybackState === 'playing' && !recoveryState && !ended && !recovery.offline
+					&& (!videoConnected || videoConnected === 'connected'));
 			}
 
 			videoContainer.appendChild(statusDisplayElement);
@@ -3802,6 +3777,7 @@ export default function webrtc() {
 				onChange: ({ changed }) => {
 					input?.resize();
 					appStreams?.layout();
+					desktopLauncher?.layout();
 					fitNotice?.update();
 					if (changed) postToParent({ type: 'ivnc-view-display' });
 					agentCursorOverlay?.layout();
@@ -3872,6 +3848,7 @@ export default function webrtc() {
 				agentCursorOverlay?.destroy(); agentCursorOverlay = null;
 				agentPanel?.destroy(); agentPanel = null;
 				fitNotice?.destroy(); fitNotice = null;
+				desktopLauncher?.destroy(); desktopLauncher = null;
 				appStreams?.destroy(); appStreams = null;
                 cleanupDownloads();
                 cleanupUploads();
@@ -4163,6 +4140,7 @@ export default function webrtc() {
 			}
 
 			webrtc.ondatachannelclose = () => {
+				desktopLauncher?.taskbar(null);
 				clearDisplayState();
 				startupInput.cancel();
 				suspendedChannel = null;
@@ -4245,6 +4223,7 @@ export default function webrtc() {
 
 			webrtc.ontaskbarupdate = (data) => {
 				lastTaskbarData = data || {};
+				desktopLauncher?.taskbar(data);
 				if (appStreams) appStreams.update(lastTaskbarData.apps || []);
 				fitNotice?.update();
 				renderTaskbar(true);
@@ -4399,6 +4378,7 @@ export default function webrtc() {
 			resetNetworkQuality('unknown');
 			networkQualityBadge = null;
 			fitNotice?.destroy(); fitNotice = null;
+			desktopLauncher?.destroy(); desktopLauncher = null;
 			appStreams?.destroy(); appStreams = null;
 			cleanupGestureEvents(); cleanupGestureEvents = () => {};
 			gestureController?.reset(); gestureController = null;

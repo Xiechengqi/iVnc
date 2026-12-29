@@ -30,8 +30,8 @@ docker run -d --name ivnc \
 ```
 
 1. Open `http://<server-ip>:8008/` in your browser and sign in with the password you just set. [Authentication and sessions](docs/AUTHENTICATION.md)
-2. Click the toolbar gear, open **Settings → Apps**, and click **Start** next to **Chrome**. You can also open the app’s log here.
-3. Click the **Chrome** tab in the bottom toolbar to browse. Once you have several apps open, drag their tabs left or right to reorder them.
+2. Select **Chrome** under **Open an app** on the desktop to start browsing.
+3. Use the bottom tabs to switch apps. Drag tabs to reorder them.
 
 <!-- ![The Apps page in Settings with the start and log controls for Chrome](docs/screenshots/apps.png) -->
 

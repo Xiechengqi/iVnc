@@ -1568,6 +1568,7 @@ function showAdd() {
 }
 
 function openToolbarAppAction({ action, id, name }) {
+    if (action === 'add') return showAdd();
     if (typeof id !== 'string' || !id) return;
     if (action === 'edit') showEdit(id);
     else if (action === 'logs') showLogs(id, name || id);

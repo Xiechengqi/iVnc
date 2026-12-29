@@ -145,9 +145,18 @@ async function request(url, options, session, timeout = 15000, readResponse = re
     finally { clearTimeout(timer); session.abort.signal.removeEventListener('abort', abort); }
 }
 
+// Keep the actions under the pointer when text arrives after opening. The
+// dialog then grows into the space above it.
+function keepActions({ form, overlay }) {
+    const space = overlay.getBoundingClientRect().bottom - form.getBoundingClientRect().bottom
+        - parseFloat(getComputedStyle(overlay).paddingBottom);
+    form.style.setProperty('--app-list-space', `${space}px`);
+}
+
 const closingApps = '<div class="settings-closing-apps" aria-live="polite"></div>';
 
-async function showClosingApps({ session, form, overlay, find }, appsUrl, type) {
+async function showClosingApps(view, appsUrl, type) {
+    const { session, find } = view;
     let names;
     // Minimal settings has no access to the apps API. Use the general warning.
     if (appsUrl) {
@@ -164,11 +173,8 @@ async function showClosingApps({ session, form, overlay, find }, appsUrl, type) 
     }
     if (!session.isCurrent() || session.locked) return;
     const block = find('.settings-closing-apps');
-    // Keep the actions under the pointer. Grow into the space above the
-    // dialog, then scroll long names within the warning.
-    const space = overlay.getBoundingClientRect().bottom - form.getBoundingClientRect().bottom
-        - parseFloat(getComputedStyle(overlay).paddingBottom);
-    form.style.setProperty('--app-list-space', `${space}px`);
+    // Long names scroll within the warning once the space above is used.
+    keepActions(view);
     if (names?.length === 0) { block.hidden = true; return; }
     block.textContent = settingsText(type + (names ? 'Apps' : 'Fallback'));
     if (!names) return;
@@ -389,6 +395,7 @@ function openUpdate(dialogs, appsUrl) {
             .catch(() => null);
         if (!session.isCurrent() || running || failed) return;
         const line = find('#upgrade-version');
+        keepActions(view);
         const latest = versionDate(data?.latest_date), current = versionDate(data?.current_date);
         if (!latest) {
             line.textContent = settingsText('checkFailed');
