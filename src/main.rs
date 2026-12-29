@@ -1088,6 +1088,7 @@ fn run(
                                 pixels.clone(),
                                 pipeline.config().source_width,
                                 pipeline.config().source_height,
+                                1.0,
                                 frame_at,
                             );
                         }
@@ -1136,6 +1137,7 @@ fn run(
                             pixels,
                             pipeline.config().source_width,
                             pipeline.config().source_height,
+                            1.0,
                             last_render,
                         );
                     }
@@ -1713,6 +1715,7 @@ impl AgentInjector for MainAgentInjector<'_> {
             pixels,
             self.source_width,
             self.source_height,
+            1.0,
             now,
         );
         staleness
@@ -2054,10 +2057,13 @@ fn push_observer_frame(
     pixels: Vec<u8>,
     width: u32,
     height: u32,
+    scale: f64,
     at: Instant,
 ) {
     let scene = comp.observer_scene();
-    shared_state.observer.push(pixels, width, height, scene, at);
+    shared_state
+        .observer
+        .push(pixels, width, height, scale, scene, at);
 }
 
 /// Answers toolbar hover thumbnails without waking the desktop encoder.

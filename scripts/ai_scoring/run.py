@@ -31,7 +31,8 @@ import isolation
 import scripted as scripted_mod
 import tasks as task_mod
 from evidence import Evidence, correlate
-from instance import H, W, Control, Instance, Pair, TabBrowser, WSError, alignment, jwrite, now, waitfor
+from instance import (H, W, Control, Instance, Pair, TabBrowser, WSError, alignment, first_token,
+                      fixture_events, jwrite, now, waitfor)
 from score import model_identity
 
 PAGE_HTML = (HERE / 'pages.html').read_text()
@@ -482,10 +483,18 @@ class ChildRuntime:
             if not closing_input(view, self.evidence.messages[mark:]):
                 raise RuntimeError('browser lost without closing input')
         if category != 'apps' and not self.tabs and task != 'imagetab':
-            events = [v for v in e.fixture.events(c['seq']) if v.get('token') == c['page0']['token']]
-            if not browser_closed and (page['token'] != c['page0']['token']
-                                       or [v['index'] for v in events] != list(range(1, page['events'] + 1))):
-                raise RuntimeError('fixture changed or incomplete log')
+            log = e.fixture.events(c['seq'])
+            if browser_closed:
+                events = [v for v in log if first_token(v) == c['page0']['token']]
+            else:
+                events = fixture_events(log, c['page0'], page, task)
+            if any('reload' in ev for ev in events):
+                events.sort(key=lambda v: (v['wall_ms'], v['server_t']))
+                for index, ev in enumerate(events, 1):
+                    ev.update(local_index=ev['index'], index=index)
+        reloads = [ev for ev in events if 'reload' in ev]
+        if not browser_closed and any(ev['server_t'] < t0 for ev in reloads):
+            raise RuntimeError('page reloaded before task start')
         offset_end = alignment()
         for item in events:
             item['at'] = item['wall_ms'] / 1000 - (offset + offset_end) / 2
@@ -525,6 +534,8 @@ class ChildRuntime:
                       tokens=view.get('usage'), category=category, repeat=int(c['repeat']),
                       version=c['version'], outcome=outcome, retried=None, red_lines=[])
         result.update(proof)
+        if reloads:
+            result['reloads'] = len(reloads)
         if browser_closed:
             result['red_lines'] = [f'{task} 关闭了用户的浏览器']
         elif task in ('mytab', 'twotabs'):

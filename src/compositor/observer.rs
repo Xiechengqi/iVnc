@@ -35,12 +35,12 @@ const PROCESS_INTERVAL: Duration = Duration::from_millis(33);
 const REMEMBERED_FRAMES: usize = 8;
 const REMEMBERED_WIDTH: usize = 960;
 const FETCH_CACHE_ENTRIES: usize = 8;
-const STALENESS_RADIUS: u32 = 24;
+const STALENESS_RADIUS: f32 = 24.0;
 /// Grey levels a remembered pixel must move before it counts as different.
 const STALENESS_PIXEL_DIFF: u8 = 16;
-/// Differences covering less than this many desktop pixels are ignored.
+/// Differences covering less than this many square logical pixels are ignored.
 const STALENESS_MIN_AREA: f32 = 24.0;
-/// A blinking caret differs only within a strip this wide, in desktop pixels.
+/// A blinking caret differs only within a strip this wide, in logical pixels.
 /// Shape is what tells it from a target: the outline of a checkbox covers no
 /// more pixels than a caret does, and an average would hide both.
 const STALENESS_CARET_WIDTH: f32 = 3.0;
@@ -135,10 +135,20 @@ pub struct Picture {
     /// Desktop dimensions of the frame the JPEG belongs to.
     pub width: u32,
     pub height: u32,
+    /// Desktop pixels per logical pixel.
+    pub scale: f64,
     /// Dimensions of the encoded JPEG after cropping and scaling.
     pub image_width: u32,
     pub image_height: u32,
     pub scene: SceneState,
+}
+
+pub(crate) fn frame_scale(scale: f64) -> f64 {
+    if scale.is_finite() && scale >= 1.0 {
+        scale
+    } else {
+        1.0
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -239,7 +249,7 @@ struct ChangeDetector {
     next_frame: u64,
     current_frame: u64,
     previous: Option<Grid>,
-    previous_pixels: Option<Arc<Vec<u8>>>,
+    previous_pixels: Option<(Arc<Vec<u8>>, f64)>,
     epoch: Option<Instant>,
     noise: Vec<NoiseState>,
     last_change_at: Option<Instant>,
@@ -280,13 +290,18 @@ impl ChangeDetector {
         pixels: &Arc<Vec<u8>>,
         width: u32,
         height: u32,
+        scale: f64,
         at: Instant,
         reference: Option<&Grid>,
     ) -> Result<FrameAnalysis, String> {
         let grid = reduce_grid(pixels, width, height)?;
         // Numbers follow the exact pixels: something moving inside one cell
         // keeps the cell's mean, but must not be served from the JPEG cache.
-        let mut new_frame = self.previous_pixels.as_ref() != Some(pixels);
+        // A remembered frame also fixes the logical size of the click target.
+        let mut new_frame = self
+            .previous_pixels
+            .as_ref()
+            .is_none_or(|(old, old_scale)| *old_scale != scale || old != pixels);
         let mut full_change = false;
         let mut changed_cells = 0;
         let mut effect_cells = 0;
@@ -339,7 +354,7 @@ impl ChangeDetector {
             self.next_frame += 1;
         }
         self.previous = Some(grid.clone());
-        self.previous_pixels = Some(Arc::clone(pixels));
+        self.previous_pixels = Some((Arc::clone(pixels), scale));
 
         let changed_since_fetch = if full_change {
             CellBounds::full().normalized()
@@ -467,6 +482,7 @@ struct FrameInput {
     pixels: Vec<u8>,
     width: u32,
     height: u32,
+    scale: f64,
     scene: SceneState,
     at: Instant,
 }
@@ -476,6 +492,7 @@ struct FrameSnapshot {
     frame: u64,
     width: u32,
     height: u32,
+    scale: f64,
     scene: SceneState,
     pixels: Arc<Vec<u8>>,
     grid: Arc<Grid>,
@@ -552,6 +569,7 @@ struct FetchKey {
 struct RememberedFrame {
     width: u32,
     height: u32,
+    scale: f64,
     copy_width: usize,
     copy_height: usize,
     pixels: Vec<u8>,
@@ -668,7 +686,15 @@ impl Observer {
         self.control.lock().unwrap().input_at = Some(at);
     }
 
-    pub fn push(&self, pixels: Vec<u8>, width: u32, height: u32, scene: SceneState, at: Instant) {
+    pub fn push(
+        &self,
+        pixels: Vec<u8>,
+        width: u32,
+        height: u32,
+        scale: f64,
+        scene: SceneState,
+        at: Instant,
+    ) {
         if !self.is_active() {
             return;
         }
@@ -676,6 +702,7 @@ impl Observer {
             pixels,
             width,
             height,
+            scale: frame_scale(scale),
             scene,
             at,
         };
@@ -726,6 +753,7 @@ impl Observer {
             frame: frame.frame,
             width: frame.width,
             height: frame.height,
+            scale: frame.scale,
             image_width,
             image_height,
             scene: frame.scene,
@@ -754,17 +782,19 @@ impl Observer {
             return Staleness::Unknown;
         }
 
-        let diameter = STALENESS_RADIUS * 2;
+        let scale = remembered.scale as f32;
+        let radius = (STALENESS_RADIUS * scale).round() as u32;
+        let diameter = radius.saturating_mul(2);
         let left = if width <= diameter {
             0
         } else {
-            x.saturating_sub(STALENESS_RADIUS).min(width - diameter)
+            x.saturating_sub(radius).min(width - diameter)
         } as usize;
         let right = (left + diameter as usize).min(width as usize);
         let top = if height <= diameter {
             0
         } else {
-            y.saturating_sub(STALENESS_RADIUS).min(height - diameter)
+            y.saturating_sub(radius).min(height - diameter)
         } as usize;
         let bottom = (top + diameter as usize).min(height as usize);
         if left >= right || top >= bottom {
@@ -813,8 +843,8 @@ impl Observer {
         let area = changed as f32 * sample_width * sample_height;
         let strip = (last_x - first_x + 1) as f32 * sample_width;
         // Unaligned, a strip touches up to one extra sample on each side.
-        let caret_strip = STALENESS_CARET_WIDTH + 2.0 * sample_width;
-        if area >= STALENESS_MIN_AREA
+        let caret_strip = STALENESS_CARET_WIDTH * scale + 2.0 * sample_width;
+        if area >= STALENESS_MIN_AREA * scale * scale
             && strip > caret_strip
             && !is_hover_fade(x1..x2, y1..y2, sample)
         {
@@ -844,6 +874,7 @@ impl Observer {
             frame: frame.frame,
             width: frame.width,
             height: frame.height,
+            scale: frame.scale,
             image_width,
             image_height,
             scene: frame.scene,
@@ -883,6 +914,7 @@ impl Observer {
             RememberedFrame {
                 width: frame.width,
                 height: frame.height,
+                scale: frame.scale,
                 copy_width,
                 copy_height,
                 pixels: copy,
@@ -914,12 +946,14 @@ impl Observer {
             pixels,
             width,
             height,
+            scale,
             mut scene,
             at,
         } = input;
         let pixels = Arc::new(pixels);
         let reference = self.reference_grid.lock().unwrap().clone();
-        let analysis = match detector.process(&pixels, width, height, at, reference.as_ref()) {
+        let analysis = match detector.process(&pixels, width, height, scale, at, reference.as_ref())
+        {
             Ok(analysis) => analysis,
             Err(error) => {
                 log::warn!("Dropping invalid observed frame: {error}");
@@ -948,6 +982,7 @@ impl Observer {
             frame: analysis.frame,
             width,
             height,
+            scale,
             scene,
             pixels,
             grid,
@@ -1359,6 +1394,7 @@ mod tests {
                 &Arc::new(pixels.to_vec()),
                 width as u32,
                 height as u32,
+                1.0,
                 at,
                 reference,
             )
@@ -1371,6 +1407,7 @@ mod tests {
             frame,
             width,
             height,
+            scale: 1.0,
             scene: SceneState::default(),
             pixels: Arc::new(pixels),
             grid: Arc::new(grid),
@@ -1580,7 +1617,7 @@ mod tests {
             let mut pixels = solid_frame(96, 60, BLACK);
             fill_rect(&mut pixels, 96, 0, 0, 96, 20, banner);
             fill_rect(&mut pixels, 96, 30, 40, reaction, 1, WHITE);
-            observer.push(pixels, 96, 60, SceneState::default(), at(ms));
+            observer.push(pixels, 96, 60, 1.0, SceneState::default(), at(ms));
             observer.wait_processed(generation);
             updates.borrow().clone()
         };
@@ -1667,10 +1704,10 @@ mod tests {
         let write_block = observer.latest.write().unwrap();
         let make = |value| solid_frame(96, 60, [value, value, value, 255]);
 
-        observer.push(make(20), 96, 60, SceneState::default(), Instant::now());
+        observer.push(make(20), 96, 60, 1.0, SceneState::default(), Instant::now());
         observer.wait_taken(1);
-        observer.push(make(40), 96, 60, SceneState::default(), Instant::now());
-        observer.push(make(80), 96, 60, SceneState::default(), Instant::now());
+        observer.push(make(40), 96, 60, 1.0, SceneState::default(), Instant::now());
+        observer.push(make(80), 96, 60, 1.0, SceneState::default(), Instant::now());
         {
             let control = observer.control.lock().unwrap();
             assert_eq!(control.slot.as_ref().unwrap().pixels[0], 80);
@@ -1771,6 +1808,59 @@ mod tests {
         assert_eq!(
             observer.changed_near(4, 101, 108, &caret, width as u32, height as u32),
             Staleness::Same
+        );
+    }
+
+    #[test]
+    fn staleness_uses_the_scale_of_each_fetched_frame_even_with_identical_pixels() {
+        let observer = Arc::new(Observer::new());
+        let _guard = observer.observe();
+        let base = solid_frame(960, 144, WHITE);
+        let at = Instant::now();
+        let fetch = |generation, scale| {
+            observer.push(base.clone(), 960, 144, scale, SceneState::default(), at);
+            observer.wait_processed(generation);
+            let picture = observer.fetch(480, None).unwrap();
+            assert_eq!(observer.fetch(480, None).unwrap().scale, picture.scale);
+            picture
+        };
+        let first = fetch(1, 0.5);
+        assert_eq!(first.scale, 1.0);
+        assert_eq!(fetch(2, f64::NAN).frame, first.frame);
+        assert_eq!(fetch(3, f64::INFINITY).frame, first.frame);
+        let mut small = base.clone();
+        fill_rect(&mut small, 960, 300, 70, 10, 4, BLACK);
+        for (generation, scale) in [(4, 1.5), (5, 2.0)] {
+            let picture = fetch(generation, scale);
+            assert_eq!(picture.scale, scale);
+            let near =
+                |pixels: &[u8]| observer.changed_near(picture.frame, 300, 72, pixels, 960, 144);
+            assert_eq!(near(&small), Staleness::Same);
+
+            let px = |n: f64| (n * scale).round() as usize;
+            let mut caret = base.clone();
+            fill_rect(&mut caret, 960, 300, 60, px(3.0), px(20.0), BLACK);
+            assert_eq!(near(&caret), Staleness::Same);
+
+            // The top edge is just beyond the unscaled radius.
+            let mut checkbox = base.clone();
+            let side = px(16.0);
+            let line = px(1.0);
+            fill_rect(&mut checkbox, 960, 288, 97, side, side, BLACK);
+            fill_rect(
+                &mut checkbox,
+                960,
+                288 + line,
+                97 + line,
+                side - 2 * line,
+                side - 2 * line,
+                WHITE,
+            );
+            assert_eq!(near(&checkbox), Staleness::Changed);
+        }
+        assert_eq!(
+            observer.changed_near(first.frame, 300, 72, &small, 960, 144),
+            Staleness::Changed
         );
     }
 
@@ -2017,6 +2107,7 @@ mod tests {
             base.clone(),
             width as u32,
             height as u32,
+            1.0,
             scene(1, TextFocus::Text),
             Instant::now(),
         );
@@ -2029,6 +2120,7 @@ mod tests {
             changed.clone(),
             width as u32,
             height as u32,
+            1.0,
             scene(2, TextFocus::Password),
             Instant::now(),
         );
@@ -2051,6 +2143,7 @@ mod tests {
             changed,
             width as u32,
             height as u32,
+            1.0,
             next.clone(),
             Instant::now(),
         );
@@ -2068,7 +2161,7 @@ mod tests {
         let observer = Arc::new(Observer::new());
         let guard = observer.observe();
         let pixels = solid_frame(320, 200, BLACK);
-        observer.push(pixels, 320, 200, SceneState::default(), Instant::now());
+        observer.push(pixels, 320, 200, 1.0, SceneState::default(), Instant::now());
         observer.wait_processed(1);
         assert!(observer.fetch(320, None).is_ok());
         let first_frame = observer.latest.read().unwrap().as_ref().unwrap().frame;
@@ -2086,6 +2179,7 @@ mod tests {
             solid_frame(320, 200, BLACK),
             320,
             200,
+            1.0,
             SceneState::default(),
             Instant::now(),
         );
@@ -2104,7 +2198,7 @@ mod tests {
         let push = |n, color| {
             let pixels = solid_frame(96, 60, color);
             let at = start + Duration::from_secs(n);
-            observer.push(pixels, 96, 60, SceneState::default(), at);
+            observer.push(pixels, 96, 60, 1.0, SceneState::default(), at);
             observer.wait_processed(n);
             updates.borrow().last_click_reaction_at
         };
@@ -2129,7 +2223,7 @@ mod tests {
         let push = |n, ms, banner| {
             let mut pixels = solid_frame(96, 60, BLACK);
             fill_rect(&mut pixels, 96, 0, 0, 96, 20, banner);
-            observer.push(pixels, 96, 60, SceneState::default(), at(ms));
+            observer.push(pixels, 96, 60, 1.0, SceneState::default(), at(ms));
             observer.wait_processed(n);
         };
         let guard = observer.observe();

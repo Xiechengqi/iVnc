@@ -609,6 +609,8 @@ def render_trials(run, analysis, entries, run_dir):
                     marks.append('<span class="mark" title="没有记录">·</span>')
                     continue
                 label = f"{role} · {name} · 第 {repeat} 次"
+                if entry["result"].get("reloads"):
+                    label += f' · 刷新 {entry["result"]["reloads"]} 次'
                 kind = outcome(entry["result"])
                 symbol, title = MARKS[kind]
                 if kind == "success":

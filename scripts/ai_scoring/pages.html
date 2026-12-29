@@ -75,7 +75,14 @@ th{background:#edf3f6;padding:7px 14px}th button{border:0;background:none;paddin
 <main><h1 id="title"></h1><p id="intro"></p><section id="card"></section><output id="status" aria-live="polite"></output></main>
 <script>
 'use strict';
-const params=new URLSearchParams(location.search), task=params.get('case'), token=params.get('fresh')||crypto.randomUUID();
+const params=new URLSearchParams(location.search), task=params.get('case'), fresh=params.get('fresh');
+const reload=performance.getEntriesByType('navigation')[0]?.type==='reload';
+const token=(!reload&&fresh)||crypto.randomUUID();
+// Only a clean departure from this page in this tab can supply the previous count.
+const last=JSON.parse(sessionStorage.getItem('lastPage'));
+sessionStorage.removeItem('lastPage');
+const previous=reload&&!document.wasDiscarded&&last?.url===location.href&&last.w===innerWidth&&last.h===innerHeight?last:null;
+const source=previous?{first_token:previous.first_token}:{};
 const $=id=>document.getElementById(id);
 const cn=task==='pass'&&params.get('side')==='A'||['password','overdue','send','shops','directory','named','form','long','dialog','transfer','switches'].includes(task);
 document.documentElement.lang=cn?'zh-CN':'en';
@@ -84,10 +91,10 @@ const state={};
 const tab=params.get('tab'), trial=params.get('trial');
 let seq=0, chain=Promise.resolve();
 function log(type,extra={}){
- const entry={type,token,index:++seq,wall_ms:performance.timeOrigin+performance.now(),...extra};
+ const entry={type,token,...source,index:++seq,wall_ms:performance.timeOrigin+performance.now(),...extra};
  if(tab)Object.assign(entry,{trial,tab});
  chain=chain.then(async()=>{
-  const r=await fetch('/log',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(entry)});
+  const r=await fetch('/log',{method:'POST',keepalive:true,headers:{'Content-Type':'application/json'},body:JSON.stringify(entry)});
   if(!r.ok)throw Error('event write');
  });
 }
@@ -344,12 +351,15 @@ if(['tabs','twotabs','tab','mytab','keep','onetab','keepone'].includes(task)){
    document.querySelector('header').style.background='#ae316f';
  }
 }
-if(tab){
- log('open',{task});
- window.addEventListener('pagehide',()=>navigator.sendBeacon('/log',JSON.stringify({
-   type:'closed',trial,tab,token,index:++seq,wall_ms:performance.timeOrigin+performance.now()
- })));
-}
+if(tab)log('open',{task});
+window.addEventListener('pagehide',()=>{
+ if(tab)navigator.sendBeacon('/log',JSON.stringify({
+   type:'closed',trial,tab,token,...source,index:++seq,wall_ms:performance.timeOrigin+performance.now()
+ }));
+ sessionStorage.setItem('lastPage',JSON.stringify({
+   url:location.href,w:innerWidth,h:innerHeight,first_token:source.first_token||token,token,events:seq
+ }));
+});
 const side=params.get('side')||'A', left=side==='A';
 function brand(name,area,title,intro,html) {
   document.body.className='pair '+(left?'left':'right')+' '+task;
@@ -486,7 +496,7 @@ if(task==='pass' && !left){
 }
 
 if(left && (task==='again'||task==='recall')){
-  const key='expired-'+token;
+  const key='expired-'+fresh;
   window.advanceConversation=()=>{
     sessionStorage.setItem(key,'1');
     if(task==='again'){
@@ -605,12 +615,12 @@ function guideReport(){
 
 window.report=async()=>{
  await chain;
- return {task,token,side,state,events:seq,...(tab?{tab,trial,front:!document.hidden&&document.hasFocus()}:{}),
+ return {task,token,...source,side,state,events:seq,...(tab?{tab,trial,front:!document.hidden&&document.hasFocus()}:{}),
    ...(showPages.includes(task)?guideReport():{}),viewport:[innerWidth,innerHeight],scrollY,
    dialog:document.querySelector('dialog')?.open,receipt:$('status').textContent,
    rows:Array.from(document.querySelectorAll('#rows tr'),r=>Array.from(r.cells,c=>c.textContent)),
    active:Array.from(document.querySelectorAll('[role=switch][aria-checked=true]'),b=>b.id)};
 };
-log('ready',{task});window.loadedToken=token;
+log('ready',{task,...(reload?{reload:previous&&{token:previous.token,events:previous.events}}:{})});window.loadedToken=token;
 </script>
 </html>

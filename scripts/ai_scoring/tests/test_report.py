@@ -114,6 +114,18 @@ class ReportTests(unittest.TestCase):
                 self.assertEqual(text.count("未知（unknown） 1 次"), 2)
                 self.assertNotIn("警告", text)
 
+    def test_trial_labels_include_reloads_on_success_and_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.make_run(root)
+            for version, count in (("new", 1), ("old", 2)):
+                path = root / "trials" / version / "task<x>" / "001" / "result.json"
+                write_json(path, dict(report.load_json(path), reloads=count))
+            report.build(root)
+            page = (root / "report.html").read_text()
+            self.assertIn("新版 · task&lt;x&gt; · 第 1 次 · 刷新 1 次", page)
+            self.assertIn("旧版 · task&lt;x&gt; · 第 1 次 · 刷新 2 次", page)
+
     def test_same_dated_and_versioned_names_are_shown_without_warning(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
