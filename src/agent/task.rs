@@ -8383,16 +8383,16 @@ mod tests {
         assert!(request_text(&h.start_round(7, 7)).contains(NOTE_RETURN_REFUSAL));
     }
 
+    fn fill_order(h: &mut Harness, turn: u64, command: u64, item: &str) {
+        let effects = h.text(turn, &format!("type \"{item}\"\nlook\n"));
+        assert_eq!(act_commands(&effects), [command]);
+        h.result(command, ActionResult::Ok);
+        h.tick(400);
+        h.start_round(turn + 1, turn + 1);
+    }
+
     #[test]
     fn repeating_a_return_after_typing_allows_the_next_item_but_not_an_empty_return() {
-        fn fill_order(h: &mut Harness, turn: u64, command: u64, item: &str) {
-            let effects = h.text(turn, &format!("type \"{item}\"\nlook\n"));
-            assert_eq!(act_commands(&effects), [command]);
-            h.result(command, ActionResult::Ok);
-            h.tick(400);
-            h.start_round(turn + 1, turn + 1);
-        }
-
         let mut h = in_claims_after_order_note();
         fill_order(&mut h, 2, 1, "FS-294806");
         h.text(3, "switch Postroom\n");
