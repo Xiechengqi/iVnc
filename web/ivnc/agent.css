@@ -202,4 +202,22 @@
 @media (hover: none), (pointer: coarse), (max-width: 899px) {
     .agent-panel { right: 8px; width: auto; }
     .agent-panel button { min-height: 44px; min-width: 44px; }
+    .agent-panel[data-state="running"] .agent-capsule-main {
+        display: grid;
+        grid-template-columns: 8px minmax(0, 1fr) auto;
+        row-gap: 0;
+        line-height: 1.35;
+    }
+    .agent-panel[data-state="running"] .agent-capsule-activity {
+        grid-column: 2 / -1;
+        grid-row: 2;
+        display: -webkit-box;
+        -webkit-box-orient: vertical;
+        -webkit-line-clamp: 2;
+        white-space: normal;
+        overflow-wrap: anywhere;
+    }
+}
+@media (max-width: 359px) {
+    .agent-panel[data-state="running"] .agent-capsule-activity { -webkit-line-clamp: 3; }
 }

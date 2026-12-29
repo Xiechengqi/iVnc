@@ -1,8 +1,8 @@
 import chatStyles from './agent-chat.css?inline';
 import { getLang, onLangChange } from './lib/i18n.js?v=1';
 import {
-    tr, live, ended, durationText, activityText, pauseText, errorText, commandText,
-    resultText, resultBad, timingText, fmtNumber,
+    tr, live, ended, durationText, createActivity, pauseText, errorText, commandText,
+    recentActions, stepFailure, timingText, fmtNumber,
 } from './agent-text.js';
 
 const strings = {
@@ -71,9 +71,21 @@ function renderSteps(list, task) {
     for (const step of task.steps) {
         const row = node('li', '', commandText(step.kind, step.text));
         row.value = step.number;
-        row.append(node('span', resultBad(step.result) ? 'chat-bad' : '', ' · ' + resultText(step.result)));
+        const failure = stepFailure(step);
+        if (failure) row.append(node('span', 'chat-bad', ' · ' + failure));
         list.append(row);
     }
+}
+
+function renderRecent(list, task) {
+    list.replaceChildren(...recentActions(task).map(({ text, pending, failure, count }) => {
+        const row = node('li', '');
+        const mark = node('span', pending ? 'chat-pending' : failure ? 'chat-bad' : 'chat-ok', pending ? '…' : failure ? '✕' : '✓');
+        mark.setAttribute('aria-hidden', 'true');
+        row.title = count > 1 ? `${text} ×${count}` : text;
+        row.append(mark, row.title);
+        return row;
+    }));
 }
 
 function metrics(task) {
@@ -209,6 +221,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
     root.append(status, shortcuts, scroll, form, liveRegion);
     host.append(root);
     const picture = createPicture(root);
+    const progress = desktop?.progress || createActivity(client, refreshActivity);
     const drafts = new Map(), cards = new Map();
     let selected, tasks = [], current, received, connected = false, configured = false;
     let sending = false, composing = false, destroyed = false, ready = false;
@@ -358,6 +371,9 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
         const answer = node('div', 'chat-answer');
         const body = node('section', 'chat-card');
         const info = node('div', 'chat-info'), heading = node('h2', 'chat-state');
+        const recent = node('ol', 'chat-recent');
+        recent.setAttribute('role', 'list');
+        recent.setAttribute('aria-label', tr('recent'));
         const activity = node('div', 'chat-activity'), time = node('div', 'chat-time');
         const actions = node('div', 'chat-actions');
         const pause = button('chat-pause', '', pauseOrResume);
@@ -375,7 +391,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
         meta.append(steps, details);
         article.append(request, additions, answer, body, meta);
         flow.append(article);
-        const card = { article, body, time, actions, pause, stop, task: null };
+        const card = { article, body, activity, time, actions, pause, stop, task: null };
         steps.ontoggle = () => { if (steps.open) renderSteps(list, card.task); };
         card.update = next => {
             const previous = card.task;
@@ -393,7 +409,15 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
             }
             const name = next.target?.name || (next.target?.desktop && desktop?.taskName());
             heading.textContent = next.state === 'running' ? t().working(name) : stateText(next);
-            activity.textContent = done || question ? '' : next.state === 'paused' ? pauseText(next) : activityText(next.activity);
+            if (done || question) {
+                recent.remove();
+                activity.textContent = '';
+            } else {
+                if (!recent.parentElement) activity.before(recent);
+                renderRecent(recent, next);
+                activity.textContent = next.state === 'paused' ? pauseText(next)
+                    : progress.status(next, previous?.state === 'running' && activity.textContent);
+            }
             pause.hidden = stop.hidden = done;
             pause.textContent = question ? t().respond : tr(next.state === 'paused' ? 'resume' : 'pause');
             pause.disabled = stop.disabled = !connected;
@@ -407,6 +431,11 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
             updateTime(card);
         };
         return card;
+    }
+
+    function refreshActivity() {
+        const card = cards.get(current?.id);
+        if (card) card.activity.textContent = progress.status(current);
     }
 
     function updateTime(card) {
@@ -574,7 +603,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
     if (client.state().connected) receive({ type: 'snapshot' });
     translate();
     return {
-        select, refreshTarget,
+        select, refreshTarget, refreshActivity,
         focus() {
             (box.hidden ? view : input).focus({ preventScroll: true });
         },
@@ -590,6 +619,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
             observer.disconnect();
             controls.disconnect();
             picture.destroy();
+            if (!desktop?.progress) progress.destroy();
             root.remove();
         },
     };
