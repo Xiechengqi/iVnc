@@ -19319,6 +19319,27 @@ mod tests {
     }
 
     #[test]
+    fn a_large_scroll_hint_uses_the_clamped_amount_and_stays_out_of_saved_results() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        h.reply(1, "scroll 640 400 down 5\n");
+        let effects = h.result(1, ActionResult::Ok);
+        let step = &view(&effects).unwrap().steps[0];
+        assert_eq!(step.text, "scroll 640 400 down 3");
+        assert_eq!(step.result, StepResult::Ok);
+
+        let effects = h.tick(400);
+        let data = serde_json::to_value(saved(&effects).unwrap()).unwrap();
+        assert_eq!(data["view"]["steps"][0]["result"], "ok");
+        assert_eq!(
+            data["continuation"]["history"]["entries"][1]["Round"]["results"][0],
+            serde_json::json!({"command": "scroll 640 400 down 3", "outcome": "ok"})
+        );
+        let text = request_text(&h.start_round(2, 2));
+        assert!(text.contains("Results:\n- scroll 640 400 down 3 -> ok; parts of the page in between may not have been shown, use 1 to see them"));
+    }
+
+    #[test]
     fn type_history_uses_source_not_the_safe_view_description() {
         let mut h = Harness::new(TaskSettings::default());
         h.start_task();
