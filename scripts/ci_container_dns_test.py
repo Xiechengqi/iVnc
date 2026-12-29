@@ -13,6 +13,12 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def docker_job():
+    workflow = (ROOT / ".github/workflows/docker-image.yml").read_text()
+    job = workflow.split("\n  docker:\n", 1)[1]
+    return re.split(r"\n  \S", job, maxsplit=1)[0]
+
+
 class ContainerDnsTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory(prefix="ivnc-ci-dns-test-")
@@ -161,8 +167,7 @@ sys.exit(status)
         self.assertFalse(self.output.exists())
 
     def run_workflow_buildkit_preparation(self, status):
-        workflow = (ROOT / ".github/workflows/build-release.yml").read_text()
-        step = workflow.split("      - name: Prepare Docker build DNS\n", 1)[1].split("\n      - name:", 1)[0]
+        step = docker_job().split("      - name: Prepare Docker build DNS\n", 1)[1].split("\n      - name:", 1)[0]
         env = step.split("          IVNC_DNS_PROBE_HOSTS: >-\n", 1)[1].split("        run: |\n", 1)[0]
         hosts = " ".join(env.split())
         run = textwrap.dedent(step.split("        run: |\n", 1)[1])
@@ -197,8 +202,7 @@ sys.exit(status)
         self.assertFalse(self.github_output.exists())
 
     def test_all_image_build_attempts_use_the_prepared_dns_and_host_network(self):
-        workflow = (ROOT / ".github/workflows/build-release.yml").read_text()
-        job = workflow.split("\n  docker:\n", 1)[1].split("\n  release:\n", 1)[0]
+        job = docker_job()
         setup = job.split("uses: docker/setup-buildx-action@v3\n", 1)[1].split("\n      - name:", 1)[0]
         self.assertIn("buildkitd-config: ${{ steps.buildkit-dns.outputs.config }}", setup)
         self.assertIn("driver-opts: network=host", setup)
