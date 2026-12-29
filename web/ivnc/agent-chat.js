@@ -1,7 +1,7 @@
 import chatStyles from './agent-chat.css?inline';
 import { getLang, onLangChange } from './lib/i18n.js?v=1';
 import {
-    tr, live, ended, durationText, createActivity, pauseText, errorText, commandText,
+    tr, live, ended, asking, stateText, durationText, createActivity, pauseText, errorText, commandText,
     recentActions, stepFailure, timingText, fmtNumber,
 } from './agent-text.js';
 
@@ -12,8 +12,8 @@ const strings = {
         other: '另一个对话的任务还没结束。', settings: '在设置中配置模型', retry: '再做一次',
         examples: ['看看有哪些应用可以使用', '总结当前打开的页面', '找出画面中的日期和金额'],
         copy: '复制', copied: '已复制', copyFailed: '复制失败，请选中文字复制。',
-        running: '进行中', paused: '已暂停', done: '已完成', stopped: '已停止', question: '等你回答',
-        working: name => name ? `正在操作 ${name}` : '正在操作', ask: '需要你回答', respond: '回答',
+        otherQuestion: '另一个对话在等你回答。',
+        working: name => name ? `正在操作 ${name}` : '正在操作', ask: '需要你回答',
         details: '详情', picture: '放大画面', screen: '模型上次看到的画面', user: '你',
         failed: '无法加载对话。', elapsed: time => '已用 ' + time,
     },
@@ -23,15 +23,13 @@ const strings = {
         other: 'A task in another conversation is still active.', settings: 'Configure a model in settings', retry: 'Do it again',
         examples: ['Show me which applications are available', 'Summarize the open page', 'Find dates and amounts on the screen'],
         copy: 'Copy', copied: 'Copied', copyFailed: 'Could not copy. Select the text to copy it.',
-        running: 'Running', paused: 'Paused', done: 'Done', stopped: 'Stopped', question: 'Waiting for you',
-        working: name => name ? `Working in ${name}` : 'Working', ask: 'Your answer is needed', respond: 'Answer',
+        otherQuestion: 'Another conversation is waiting for your answer.',
+        working: name => name ? `Working in ${name}` : 'Working', ask: 'Your answer is needed',
         details: 'Details', picture: 'Enlarge picture', screen: 'Last picture seen by the model', user: 'You',
         failed: 'Could not load conversation.', elapsed: time => time + ' elapsed',
     },
 };
 const t = () => strings[getLang()];
-const asking = task => task?.state === 'paused' && (task.reason === 'question' || !!task.question);
-export const stateText = task => t()[asking(task) ? 'question' : task.state];
 
 function node(tag, className, text) {
     const element = document.createElement(tag);
@@ -224,7 +222,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
     const progress = desktop?.progress || createActivity(client, refreshActivity);
     const drafts = new Map(), cards = new Map();
     let selected, tasks = [], current, received, connected = false, configured = false;
-    let sending = false, composing = false, destroyed = false, ready = false;
+    let sending = false, answered = false, composing = false, destroyed = false, ready = false;
     let loading, copyTimer, copied, announced = '', examples, sticky = true;
     const own = () => live(current) && current.conversation === selected;
     const busy = () => live(current) && current.conversation !== selected;
@@ -279,20 +277,26 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
         }
     }
 
-    async function submit() {
-        const draft = input.value;
-        const text = draft.trim();
-        if (!text || !connected || sending || !configured || busy() || composing) return;
-        const id = selected, adding = own();
+    function screenDone() { return submit(true); }
+
+    async function submit(onScreen = false) {
+        if (!connected || sending || !configured || destroyed) return;
+        if (onScreen ? !asking(current) || answered : busy() || composing) return;
+        const draft = onScreen ? null : input.value;
+        const text = onScreen ? tr('screenReply') : draft.trim();
+        if (!text) return;
+        const id = onScreen ? current.conversation : selected, adding = onScreen || own();
         sending = true;
         error.textContent = '';
         renderInput();
         try {
             const info = adding ? null : desktop?.getTarget();
-            const taskId = current?.id;
+            const task = current, taskId = task?.id;
             const fromList = info && id && !info.target ? true : undefined;
             const reply = adding ? await client.say(text) : await client.start(text, info?.target, id ?? undefined, fromList);
             if (destroyed) return;
+            // The reply can precede the update that removes the question.
+            if (task === current && asking(task)) answered = true;
             if (adding) desktop?.instructed(taskId);
             else desktop?.started(taskId, text, info);
             if (selected !== id) {
@@ -305,7 +309,9 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
             resize();
             if (!adding) desktop?.fold();
         } catch (e) {
-            if (selected === id) error.textContent = errorText(e);
+            if (destroyed) return;
+            if (onScreen && selected === undefined) desktop?.answerFailed(e);
+            else if (selected === id) error.textContent = errorText(e);
         } finally {
             sending = false;
             if (!destroyed) renderInput();
@@ -330,7 +336,12 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
         if (wasHidden && !box.hidden) resize();
         settings.hidden = !ready || configured;
         blocked.hidden = !busy();
+        other.textContent = asking(current) ? t().otherQuestion : t().other;
         halt.disabled = send.disabled = !connected || sending;
+        const disabled = send.disabled || !configured || answered;
+        const card = cards.get(current?.id);
+        if (card) card.screen.disabled = disabled || !own();
+        desktop?.setScreenDisabled(disabled);
         input.placeholder = own() ? (asking(current) ? t().answer : t().add) : selected ? t().follow : t().input;
         send.textContent = tr(sending ? 'sending' : 'send');
         if (examples) {
@@ -377,10 +388,12 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
         const activity = node('div', 'chat-activity'), time = node('div', 'chat-time');
         const actions = node('div', 'chat-actions');
         const pause = button('chat-pause', '', pauseOrResume);
+        const screen = button('chat-screen-done', tr('screenDone'), screenDone);
+        screen.onmousedown = event => { if (document.activeElement === input) event.preventDefault(); };
         const stop = button('chat-stop', tr('stop'), () => control('stop'));
         const again = button('chat-again', t().retry, () => fill(task.request));
         const copyAnswer = button('chat-copy', t().copy, () => copy(card.task.summary, copyAnswer));
-        actions.append(pause, stop, copyAnswer, again);
+        actions.append(pause, screen, stop, copyAnswer, again);
         info.append(heading, activity, time, actions);
         body.append(info);
         const meta = node('div', 'chat-meta');
@@ -391,7 +404,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
         meta.append(steps, details);
         article.append(request, additions, answer, body, meta);
         flow.append(article);
-        const card = { article, body, activity, time, actions, pause, stop, task: null };
+        const card = { article, body, activity, time, actions, pause, screen, stop, task: null };
         steps.ontoggle = () => { if (steps.open) renderSteps(list, card.task); };
         card.update = next => {
             const previous = card.task;
@@ -419,7 +432,10 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
                     : progress.status(next, previous?.state === 'running' && activity.textContent);
             }
             pause.hidden = stop.hidden = done;
-            pause.textContent = question ? t().respond : tr(next.state === 'paused' ? 'resume' : 'pause');
+            pause.textContent = question ? tr('respond') : tr(next.state === 'paused' ? 'resume' : 'pause');
+            pause.classList.toggle('chat-respond', question);
+            screen.hidden = !question;
+            screen.disabled = true;
             pause.disabled = stop.disabled = !connected;
             copyAnswer.hidden = !done || !next.summary;
             again.hidden = !done;
@@ -555,7 +571,6 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
     function translate() {
         scroll.setAttribute('aria-label', t().messages);
         input.setAttribute('aria-label', t().message);
-        other.textContent = t().other;
         view.textContent = tr('view');
         halt.textContent = tr('stop');
         settings.textContent = t().settings;
@@ -590,6 +605,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
         status.textContent = connected ? '' : tr('connecting');
         if (message.type !== 'config') {
             current = state.task && { ...state.task, target: state.target };
+            if (!asking(current) || current.id !== previous?.id || current.question !== previous?.question) answered = false;
             received = performance.now();
         }
         if (previous && previous.id !== current?.id && previous.conversation === selected) {
@@ -603,9 +619,14 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
     if (client.state().connected) receive({ type: 'snapshot' });
     translate();
     return {
-        select, refreshTarget, refreshActivity,
+        select, refreshTarget, refreshActivity, screenDone,
         focus() {
             (box.hidden ? view : input).focus({ preventScroll: true });
+            const question = own() && asking(current) && flow.querySelector('.chat-question');
+            if (question && question.getBoundingClientRect().top < scroll.getBoundingClientRect().top) {
+                sticky = false;
+                question.scrollIntoView({ block: 'start' });
+            }
         },
         forget: id => drafts.delete(id),
         destroy() {

@@ -442,7 +442,7 @@ const cases=[
  assert(await page.locator('.chat-shot').isHidden());
  assert(await page.locator('.chat-show-app').isHidden());
  assert.deepEqual(await page.locator('.agent-sidebar header button').evaluateAll(buttons=>buttons.map(n=>n.title===n.getAttribute('aria-label')&&n.title)),
-  ['新对话','对话列表','在新页面打开','设置','关闭']);
+  ['新对话','对话列表','在新页面打开',await page.evaluate(()=>window.Notification&&Notification.permission!=='denied'?'有事时弹出通知':'有事时响提示音'),'设置','关闭']);
  await page.locator('.agent-settings').click();
  assert.equal(await page.evaluate(()=>fixture.settings),1);
  const [peer]=await Promise.all([page.context().waitForEvent('page'),page.locator('.agent-page').click()]);
@@ -456,6 +456,9 @@ const cases=[
  await moveTask(page,'shared',2,{picture:2,state:'paused',reason:'question',question:'保存到哪里？'});
  await assertText(page,'.chat-question','保存到哪里？');
  await assertText(peer,'.chat-question','保存到哪里？');
+ await page.locator('.agent-newTalk').click();
+ await assertText(page,'.chat-blocked','另一个对话在等你回答。');
+ await page.locator('.chat-view').click();
  await page.locator('.chat-shot').waitFor();
  await page.locator('.chat-shot').click();
  await page.keyboard.press('Escape');
@@ -1009,6 +1012,85 @@ const cases=[
  await check('模型还没有回复，已等 1 分 1 秒');
  await moveTask(page,null,8,{id:'task-2',steps:failed,state:'paused',reason:'user'});
  await check('已手动暂停');
+}],
+...[1280,390,320].map(width=>[width+' px questions in the folded capsule',async page=>{
+ await page.setViewportSize({width,height:600});
+ const capsule=page.locator('.agent-capsule'),text=capsule.locator('.agent-capsule-activity');
+ const confirm=capsule.locator('.agent-screen-done');
+ let revision=10;
+ const ask=async question=>{
+  await moveTask(page,'shared',++revision,{state:'paused',reason:'question',question});
+  assert.equal(await text.textContent(),question);
+  assert((await page.locator('.agent-live').textContent()).includes(question));
+ };
+ const layout=async full=>{
+  assert.deepEqual(await capsule.locator('.agent-capsule-action:visible').allTextContents(),
+   ['回答',...(full?['已在屏幕上处理好，继续']:[]),'查看','停止']);
+  assert(await capsule.evaluate((el,width)=>{
+   const main=el.querySelector('.agent-capsule-main').getBoundingClientRect();
+   const buttons=[...el.querySelectorAll('.agent-capsule-action')].filter(b=>!b.hidden).map(b=>b.getBoundingClientRect());
+   return el.scrollWidth<=el.clientWidth&&el.getBoundingClientRect().right<=innerWidth&&el.offsetHeight<=240
+    &&buttons.every(b=>b.top>=main.bottom&&b.width>=44&&(width>390||b.height>=44&&main.height>=44))
+    &&new Set(buttons.map(b=>b.y)).size<=(width===1280?1:2);
+  },width));
+ };
+ for(const q of ['要订哪一天的票？','请在屏幕上登录小红书，登录后告诉我。']){
+  await ask(q);
+  await layout(true);
+ }
+ await shot(page,'capsule-question-'+width);
+ if(width===1280){
+  await ask('订'.repeat(66));
+  await confirm.waitFor();
+  await page.setViewportSize({width:320,height:600});
+  await confirm.waitFor({state:'hidden'});
+  await page.setViewportSize({width,height:600});
+  await confirm.waitFor();
+ }
+ for(const long of ['X'.repeat(300),'问'.repeat(300)]){
+  await ask(long);
+  assert(await text.evaluate(el=>el.scrollHeight>el.clientHeight&&el.clientHeight<=3*parseFloat(getComputedStyle(el).lineHeight)+1));
+  await layout(false);
+  await capsule.locator(long[0]==='X'?'.agent-capsule-main':'.agent-respond').click();
+  assert.equal(await page.locator('.chat-question .chat-text').textContent(),long);
+  assert(await page.locator('.chat-question').evaluate(el=>{
+   const box=el.closest('.chat-scroll').getBoundingClientRect(),top=el.getBoundingClientRect().top;
+   return top>=box.top-1&&top<box.bottom;
+  }));
+  assert(await page.locator('.chat-input').evaluate(el=>el===document.activeElement));
+  await page.locator('.chat-input').fill('草稿');
+  await page.locator('.agent-sidebar .agent-close').click();
+ }
+ await ask('<b>完成了吗？</b>');
+ assert.equal(await text.locator('b').count(),0);
+ await layout(true);
+ assert(await confirm.evaluate(el=>{el.click();el.click();return el.disabled}));
+ await page.waitForFunction(()=>fixture.client.state().task.state==='running');
+ assert.deepEqual(messages.map(m=>[m.type,m.text]),[['say','我已在屏幕上处理好，请继续。']]);
+ await capsule.locator('.agent-capsule-main').click();
+ await assertText(page,'.chat-additions','我已在屏幕上处理好，请继续。');
+ assert.equal(await page.locator('.chat-input').inputValue(),'草稿');
+}]),
+['a question leaves focus in the application and an answer from the capsule enables following',async page=>{
+ await page.evaluate(()=>fixture.streams.activate('shared'));
+ await activeFrame(page,'shared');
+ await page.locator('.app-stream.active iframe').click({position:{x:200,y:200}});
+ await moveTask(page,'shared',10,{state:'paused',reason:'question',question:'请在屏幕上登录小红书，登录后告诉我。'});
+ assert(await page.evaluate(()=>document.activeElement.tagName==='IFRAME'));
+ await page.evaluate(()=>fixture.setLang('en'));
+ await page.getByRole('button',{name:'Done on the screen, go on'}).click();
+ assert.equal((await waitMessage('say')).text,'I have done it on the screen. Please go on.');
+ await page.waitForFunction(()=>fixture.client.state().task.state==='running');
+ await page.evaluate(()=>fixture.addApp('editor'));
+ await moveTask(page,'editor',11);
+ await activeFrame(page,'editor');
+ await openSidebar(page);
+ await page.locator('.chat-input').fill('draft');
+ await moveTask(page,'editor',12,{state:'paused',reason:'question',question:'要订哪一天的票？'});
+ assert(await page.locator('.chat-input').evaluate(el=>el===document.activeElement));
+ await page.locator('.app-stream.active iframe').click({position:{x:200,y:200}});
+ await moveTask(page,'editor',13,{state:'paused',reason:'question',question:'请在屏幕上登录小红书，登录后告诉我。'});
+ assert(await page.evaluate(()=>document.activeElement.tagName==='IFRAME'));
 }],
 ['390 px long actions fit the capsule and the sheet with open steps',async page=>{
  await page.emulateMedia({colorScheme:'dark',reducedMotion:'reduce'});

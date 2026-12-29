@@ -1,6 +1,5 @@
 import { getLang, onLangChange } from './lib/i18n.js?v=1';
-import { stateText } from './agent-chat.js';
-import { tr } from './agent-text.js';
+import { tr, stateText } from './agent-text.js';
 
 function makeItem() {
     const li = document.createElement('li');
