@@ -363,6 +363,8 @@ sudo systemctl start ivnc
 | `NAME` | `ivnc` | Docker 容器名 |
 | `IMAGE` | `ghcr.io/xiechengqi/ivnc:latest` | 镜像引用 |
 
+有新提交时，`latest` 镜像每天重建一次，通常最多比二进制发布版本落后约一天。
+
 ```bash
 PORT=9000 NAME=ivnc-noble IMAGE=ghcr.io/xiechengqi/ivnc:noble ./docker-run.sh
 

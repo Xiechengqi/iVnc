@@ -8,7 +8,6 @@ on:
 
 permissions:
   contents: write
-  packages: write
 
 concurrency:
   group: build-release
@@ -36,6 +35,9 @@ jobs:
 
       - name: Test Docker APT failure handling
         run: python3 scripts/docker_apt_test.py -v
+
+      - name: Test Docker image build decision
+        run: python3 scripts/ci_docker_image_check_test.py -v
 
       - name: Resolve build metadata
         id: build-meta
@@ -133,176 +135,8 @@ jobs:
           name: ivnc-${{ matrix.arch }}
           path: output/ivnc-linux-${{ matrix.arch }}
 
-  docker:
-    runs-on: ubuntu-24.04
-    needs: build
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Resolve build metadata
-        id: build-meta
-        run: |
-          echo "commit=${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
-          {
-            echo "message<<EOF"
-            git log -1 --pretty=%s
-            echo "EOF"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
-
-      - name: Prepare Docker build DNS
-        id: buildkit-dns
-        env:
-          IVNC_DNS_PROBE_HOSTS: >-
-            azure.archive.ubuntu.com security.ubuntu.com deb.debian.org
-            registry.npmjs.org index.crates.io static.crates.io github.com
-            release-assets.githubusercontent.com dl.google.com
-        run: |
-          build_resolv_file="$RUNNER_TEMP/ivnc-buildkit-resolv.conf"
-          buildkit_config="$RUNNER_TEMP/ivnc-buildkitd.toml"
-          bash scripts/ci_container_dns.sh ubuntu:24.04 linux/amd64 "$build_resolv_file"
-          python3 - "$build_resolv_file" "$buildkit_config" <<'PY'
-          import json
-          from pathlib import Path
-          import sys
-
-          nameservers = [line.split()[1] for line in Path(sys.argv[1]).read_text().splitlines()
-                         if line.startswith("nameserver ")]
-          if not nameservers:
-              raise SystemExit("No tested DNS resolvers are available for BuildKit")
-          Path(sys.argv[2]).write_text(
-              "[dns]\nnameservers = " + json.dumps(nameservers)
-              + '\noptions = ["timeout:2", "attempts:2"]\n'
-          )
-          PY
-          cat "$buildkit_config"
-          echo "config=$buildkit_config" >> "$GITHUB_OUTPUT"
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-        with:
-          driver-opts: network=host
-          buildkitd-config: ${{ steps.buildkit-dns.outputs.config }}
-          buildkitd-flags: --allow-insecure-entitlement network.host
-
-      - name: Compute GHCR image name
-        id: image
-        run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
-
-      - name: Log in to GHCR
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ github.token }}
-
-      - name: Log in to Docker Hub
-        uses: docker/login-action@v3
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      - name: Extract Docker metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: |
-            ${{ steps.image.outputs.name }}
-            docker.io/xiechengqi/ivnc
-          tags: |
-            type=raw,value=latest
-            type=raw,value=noble
-            type=sha,prefix=sha-,format=short
-          labels: |
-            org.opencontainers.image.base.name=ubuntu:24.04
-
-      - name: Build and push Docker image
-        id: docker-build
-        continue-on-error: true
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: ./Dockerfile
-          platforms: linux/amd64
-          network: host
-          allow: network.host
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          build-args: |
-            RUNTIME_IMAGE=ubuntu:24.04
-            EXPECTED_RUNTIME_VERSION=24.04
-            IVNC_MIAO_URL=${{ vars.IVNC_MIAO_URL }}
-            IVNC_BUILD_GIT_COMMIT=${{ steps.build-meta.outputs.commit }}
-            IVNC_BUILD_GIT_MESSAGE=${{ steps.build-meta.outputs.message }}
-
-      - name: Wait before first Docker push retry
-        if: steps.docker-build.outcome == 'failure'
-        run: sleep 180
-
-      - name: Retry build and push Docker image
-        id: docker-build-retry
-        if: steps.docker-build.outcome == 'failure'
-        continue-on-error: true
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: ./Dockerfile
-          platforms: linux/amd64
-          network: host
-          allow: network.host
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          build-args: |
-            RUNTIME_IMAGE=ubuntu:24.04
-            EXPECTED_RUNTIME_VERSION=24.04
-            IVNC_MIAO_URL=${{ vars.IVNC_MIAO_URL }}
-            IVNC_BUILD_GIT_COMMIT=${{ steps.build-meta.outputs.commit }}
-            IVNC_BUILD_GIT_MESSAGE=${{ steps.build-meta.outputs.message }}
-
-      - name: Wait before final Docker push retry
-        if: steps.docker-build-retry.outcome == 'failure'
-        run: sleep 300
-
-      - name: Final build and push Docker image retry
-        id: docker-build-final
-        if: steps.docker-build-retry.outcome == 'failure'
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: ./Dockerfile
-          platforms: linux/amd64
-          network: host
-          allow: network.host
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          build-args: |
-            RUNTIME_IMAGE=ubuntu:24.04
-            EXPECTED_RUNTIME_VERSION=24.04
-            IVNC_MIAO_URL=${{ vars.IVNC_MIAO_URL }}
-            IVNC_BUILD_GIT_COMMIT=${{ steps.build-meta.outputs.commit }}
-            IVNC_BUILD_GIT_MESSAGE=${{ steps.build-meta.outputs.message }}
-
-      - name: Verify published Docker images
-        env:
-          GHCR_IMAGE: ${{ steps.image.outputs.name }}
-          DOCKERHUB_IMAGE: docker.io/xiechengqi/ivnc
-          IMAGE_DIGEST: ${{ steps.docker-build-final.outputs.digest || steps.docker-build-retry.outputs.digest || steps.docker-build.outputs.digest }}
-        run: |
-          set -euo pipefail
-          docker buildx imagetools inspect "${GHCR_IMAGE}@${IMAGE_DIGEST}"
-          docker buildx imagetools inspect "${DOCKERHUB_IMAGE}@${IMAGE_DIGEST}"
-
   release:
-    needs:
-      - build
-      - docker
+    needs: build
     runs-on: ubuntu-24.04
 
     steps:
@@ -334,7 +168,6 @@ jobs:
         run: |
           VERSION=$(grep '^version = ' Cargo.toml | head -1 | sed 's/version = "\(.*\)"/\1/')
           echo "version=v${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "short_sha=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
           echo "Current version: v${VERSION}"
 
       - name: Compute GHCR image name
@@ -375,11 +208,12 @@ jobs:
 
             ### Docker 镜像
 
+            Docker 镜像每天单独构建一次，也可手动触发，因此可能落后于本次发布的二进制版本。
+
             GitHub Container Registry:
             ```bash
             docker pull ${{ steps.image.outputs.name }}:latest
             docker pull ${{ steps.image.outputs.name }}:noble
-            docker pull ${{ steps.image.outputs.name }}:sha-${{ steps.version.outputs.short_sha }}
             ```
 
             Docker Hub:

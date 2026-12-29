@@ -1,18 +1,21 @@
 # 持续集成与本地验证
 
-GitHub Actions 只保留 `Build and Release`。UI、浏览器交互以及包含页面操作的端到端测试在本地执行；后续功能实施和整体 review 不再添加自动或手动的 Actions UI 测试入口，除非用户明确要求。
+GitHub Actions 使用两个工作流，分别发布二进制文件和 Docker 镜像。UI、浏览器交互以及包含页面操作的端到端测试在本地执行。除非用户明确要求，后续功能实施和整体 review 不再添加自动或手动的 Actions UI 测试入口。
 
 ## 工作流范围
 
-| 工作流 | 处理 |
-| --- | --- |
-| `Build and Release` | 保留二进制构建、Docker 构建发布和 release，以及 Docker 参数转发、容器 DNS、APT 失败处理检查 |
-| `Web client regression` | 移除工作流定义，并在 GitHub 禁用工作流；不再通过 push、PR 或手动触发浏览器回归 |
-| `Remote application runtime smoke` | 移除工作流定义，并在 GitHub 禁用工作流；它通过远程应用脚本间接启动 Chrome，相关集成测试改为本地执行 |
+| 工作流 | 触发方式 | 任务 |
+| --- | --- | --- |
+| `Build and Release` | 每次推送到 `main` 或手动触发 | 检查 Docker 参数转发、容器 DNS、APT 失败处理和镜像构建判断逻辑，构建二进制文件并更新 `latest` Release |
+| `Build Docker Image` | 每天北京时间 02:17 或手动触发 | 定时按需构建，手动触发时始终构建，镜像推送到 GHCR 和 Docker Hub |
+
+定时任务在 GHCR 和 Docker Hub 中分别比较 `latest` 和 `sha-<当前提交 SHA 的前 7 位>` 的镜像摘要。只有两个仓库中这两个标签的摘要都非空且在各自仓库内一致，才跳过构建。标签缺失或查询失败都会触发构建。
+
+没有新提交且镜像已同步时，定时任务不会重建镜像。如需更新 Chrome 或基础镜像，请在 Actions → Build Docker Image → Run workflow 手动触发，或运行 `gh workflow run docker-image.yml`。
 
 前端生产构建仍执行 `npm ci` 和 `npm run build`，这两个命令没有配置执行 UI 测试的生命周期钩子。本地测试脚本、npm 测试命令、Playwright 和 `ws` 开发依赖保留。发布镜像中的浏览器用于产品运行。
 
-GitHub 的工作流禁用立即阻止后续触发；仓库定义的删除在提交推送后同步。既有运行记录保留供追溯，不代表仍有可执行入口。
+`Web client regression` 和 `Remote application runtime smoke` 已移除并在 GitHub 上禁用，既有运行记录保留供追溯。
 
 ## 本地验证
 
