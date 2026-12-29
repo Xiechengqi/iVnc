@@ -23,8 +23,12 @@ export function createConsoleDialogs() {
     function focus() {
         const element = current?.element;
         if (!element) return;
-        const target = [...element.querySelectorAll('[autofocus], input:not([disabled]):not([type="hidden"]), button:not([disabled]), [tabindex="0"]')]
-            .find(node => !node.matches(':disabled') && node.getClientRects().length && getComputedStyle(node).visibility !== 'hidden');
+        // The desktop asks for focus again after revealing the console frame.
+        // A selector list alone returns the header's close button first.
+        const visible = node => node && !node.matches(':disabled') && node.getClientRects().length && getComputedStyle(node).visibility !== 'hidden';
+        const preferred = current.initialFocus || element.querySelector('[autofocus]');
+        const target = visible(preferred) ? preferred
+            : [...element.querySelectorAll('input:not([type="hidden"]), button, [tabindex="0"]')].find(visible);
         (target || element.querySelector('.modal') || element).focus({ preventScroll: true });
     }
     function close(restoreFocus = true, force = false) {
@@ -78,7 +82,7 @@ export function createConsoleDialogs() {
             // A select popup handles its own first Escape before this bubble listener.
             event.preventDefault(); event.stopPropagation(); close();
         } else if (event.key === 'Tab') {
-            const items = [...current.element.querySelectorAll('button, input, textarea, select, a[href], [tabindex="0"]')]
+            const items = [...current.element.querySelectorAll('button, input, textarea, select, summary, a[href], [tabindex="0"]')]
                 .filter(node => !node.matches(':disabled') && node.tabIndex >= 0 && node.getClientRects().length && getComputedStyle(node).visibility !== 'hidden');
             if (!items.length) { event.preventDefault(); focus(); return; }
             const first = items[0], last = items.at(-1), active = document.activeElement;
@@ -104,5 +108,5 @@ export function createConsoleDialogs() {
         if (window.__ivncConsoleDialogState === state) delete window.__ivncConsoleDialogState;
     });
     notify();
-    return { open, close, get current() { return current; } };
+    return { open, close, focus, get current() { return current; } };
 }

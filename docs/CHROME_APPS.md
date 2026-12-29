@@ -1,6 +1,6 @@
 # Chrome 桌面应用
 
-控制台添加应用时先选“桌面应用”，再从“应用”下拉框选择“自定义命令”、“Chrome”或“[网页应用](WEB_APPS.md)”。网页应用默认使用 WebKitGTK，和 Chrome 分别检测。选择 Chrome 引擎才需要 `google-chrome`，缺少它时仍可保存配置。
+控制台添加应用时默认为“桌面应用”，从“应用”下拉框选择“Chrome”或“[网页应用](WEB_APPS.md)”。网页应用默认使用 WebKitGTK，和 Chrome 分别检测。选择 Chrome 引擎才需要 `google-chrome`，缺少它时仍可保存配置。
 
 检测使用运行 iVnc 的用户、应用环境变量和已启用的 Shell 启动文件，与实际启动环境一致。弹窗打开期间每 5 秒刷新，修改环境变量立即重新检测；关闭弹窗停止检测。检测本身不启动 Chrome，也不创建 profile。没有自动下载或安装浏览器的行为。
 

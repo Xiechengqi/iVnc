@@ -2734,6 +2734,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn installed_programs_require_manager_login_and_are_read_only() {
+        use super::{
+            downloads, header, AppsState, Body, Extension, HttpPeerAddr, Request, Service,
+        };
+        use crate::apps::app::{AppType, ManagedApp};
+        use base64::{engine::general_purpose::STANDARD, Engine};
+
+        let state = shutdown_test_state();
+        let basic = format!(
+            "Basic {}",
+            STANDARD.encode(format!(":{}", state.config.http.basic_auth_password))
+        );
+        let apps = AppsState::for_test(None, None);
+        apps.store
+            .add(&ManagedApp::for_test("shared", AppType::DesktopApp))
+            .unwrap();
+        apps.remote
+            .set_policy("shared", true, Some("share-password"))
+            .unwrap();
+        let token = apps
+            .remote
+            .authenticate("shared", "share-password")
+            .unwrap();
+        let peer = "127.0.0.1:1234".parse().unwrap();
+        let socket = std::os::unix::net::UnixStream::pair().unwrap().0;
+        let app = super::http_router(state, None, Some(apps))
+            .layer(Extension(HttpPeerAddr(peer)))
+            .layer(Extension(
+                downloads::Connection::new(&socket, peer).unwrap(),
+            ));
+        let call = async |request: axum::http::request::Builder| {
+            app.clone()
+                .call(
+                    request
+                        .header(header::HOST, "localhost")
+                        .header(header::ORIGIN, "http://localhost")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        };
+        let url = "/api/apps/installed?lang=zh";
+        assert_eq!(call(Request::get(url)).await.status(), 401);
+        let remote = Request::get("/remote/v1/apps/shared/data/api/apps/installed?lang=en")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"));
+        assert_eq!(call(remote).await.status(), 404);
+        assert!(!worker_path_allowed("/api/apps/installed"));
+        assert_eq!(
+            call(Request::post(url).header(header::AUTHORIZATION, &basic))
+                .await
+                .status(),
+            405
+        );
+        let response = call(Request::get(url).header(header::AUTHORIZATION, basic)).await;
+        assert_eq!(response.status(), 200);
+        assert!(response.headers()[header::CACHE_CONTROL]
+            .to_str()
+            .unwrap()
+            .contains("no-store"));
+        let body = super::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(serde_json::from_slice::<serde_json::Value>(&body).unwrap()["apps"].is_array());
+    }
+
+    #[tokio::test]
     async fn default_password_restricts_password_ip_basic_and_remote_access_until_saved() {
         use super::{auth, header, Body, Request, Service};
         use base64::{engine::general_purpose::STANDARD, Engine};

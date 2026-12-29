@@ -28,7 +28,7 @@ function initialApps() {
 }
 async function add(page) {
     await page.locator('#add-app-btn').click();
-    await page.locator('#f-app-type').selectOption('desktop', { force: true });
+    assert.equal(await page.locator('#f-app-type').inputValue(), 'desktop');
     await page.locator('#f-name').fill('New Chrome');
 }
 async function selectChrome(page) {
@@ -42,6 +42,142 @@ async function edit(page, id = 'builtin-chrome') {
 }
 
 const cases = [
+    ['A4 A6 – four rows per type, ordered focus, keyboard search and Escape', async ({ page, state }) => {
+        state.programs = Array.from({ length: 60 }, (_, i) => ({ name: 'Editor ' + i, command: 'editor-' + i }));
+        state.programs.push({ name: 'Zotero', command: '/usr/bin/zotero' });
+        const rows = () => page.locator('#app-fields .form-line:visible').evaluateAll(nodes =>
+            nodes.map(el => el.querySelector('input:not([type=checkbox]), select, textarea').id));
+        const focused = selector => page.locator(selector).evaluate(el => el === document.activeElement);
+        const picker = '#f-desktop-preset + button';
+        const opener = page.locator('#add-app-btn');
+        await page.setViewportSize({ width: 1280, height: 720 });
+        await opener.press('Enter');
+        assert(await focused(picker));
+        assert.deepEqual(await rows(), ['f-app-type', 'f-desktop-preset', 'f-name', 'f-exec']);
+        assert(await page.locator('#f-autostart').isVisible());
+        assert(await page.locator('#help-independent-runtime').isHidden());
+        await page.keyboard.press('Shift+Tab');
+        assert(await focused('#f-app-type + button'));
+        await page.keyboard.press('Home'); await page.keyboard.press('Enter');
+        assert.deepEqual(await rows(), ['f-name', 'f-app-type', 'f-launch-command', 'f-url']);
+        assert(await page.locator('#f-autostart').isVisible());
+        await page.keyboard.press('ArrowDown'); await page.keyboard.press('Enter');
+        await page.keyboard.press('Tab');
+        assert(await focused(picker));
+        await page.waitForFunction(() => document.querySelector('#f-desktop-preset').length === 64);
+        await page.keyboard.type('zo');
+        const highlight = page.locator('#f-desktop-preset-listbox .highlighted');
+        assert.equal(await highlight.innerText(), 'Zotero');
+        assert(await highlight.evaluate(el => el.parentNode.scrollTop > 0 &&
+            el.getBoundingClientRect().bottom <= el.parentNode.getBoundingClientRect().bottom + 1));
+        await page.keyboard.press('Escape');
+        assert(await focused(picker));
+        await page.keyboard.type('zo'); await page.keyboard.press('Enter');
+        assert.equal(await page.locator('#f-exec').inputValue(), '/usr/bin/zotero');
+        await page.keyboard.press('Tab');
+        assert(await focused('#f-name'));
+        await page.keyboard.press('Escape');
+        assert(await focused('#add-app-btn'));
+    }],
+    ['A3 – hand edits survive program, custom, web and Chrome changes, without stale payload fields', async ({ page, state, calls }) => {
+        state.programs = [{ name: 'Editor', command: 'edit' }, { name: 'Notes', command: 'notes' }];
+        await page.locator('#add-app-btn').click();
+        const name = page.locator('#f-name'), exec = page.locator('#f-exec');
+        const select = i => page.locator('#f-desktop-preset').selectOption({ index: i }, { force: true });
+        await exec.fill('my-script --flag');
+        await select(3); assert.equal(await name.inputValue(), 'Editor');
+        await exec.fill('edit --new');
+        await select(4); assert.equal(await name.inputValue(), 'Notes');
+        assert.equal(await exec.inputValue(), 'notes');
+        await select(2); assert.equal(await name.inputValue(), '');
+        await exec.fill('https://docs.example.org:444/start');
+        assert.equal(await name.inputValue(), 'docs.example.org');
+        await name.fill('My own name');
+        await exec.fill('https://www.example.org/path');
+        await selectChrome(page);
+        await page.locator('#f-proxy-url').fill('http://localhost:8080');
+        await select(0); assert.equal(await exec.inputValue(), 'my-script --flag');
+        await select(2); assert.equal(await exec.inputValue(), 'https://www.example.org/path');
+        await select(3); assert.equal(await exec.inputValue(), 'edit --new');
+        assert.equal(await name.inputValue(), 'My own name');
+        await page.locator('#modal-save').click(); await closed(page);
+        const { creation_id, ...body } = writes(calls)[0].body;
+        assert.deepEqual(body, { name: 'My own name', app_type: 'desktop', desktop_preset: 'custom',
+            exec_command: 'edit --new', autostart: false, independent_runtime: true, env_vars: null,
+            desktop_launch: { compatibility: 'auto', sandbox: 'auto' } });
+        assert.equal(calls.filter(c => c.path.endsWith('/installed')).length, 1);
+        await edit(page, creation_id);
+        assert.equal(await page.locator('#f-desktop-preset').inputValue(), 'custom');
+        assert.equal(await exec.inputValue(), 'edit --new');
+        await select(4); assert.equal(await name.inputValue(), 'My own name');
+        await page.locator('#modal-cancel').click();
+        await page.locator('#add-app-btn').click();
+        await name.fill('Typed first'); await select(3);
+        assert.equal(await name.inputValue(), 'Typed first');
+        assert.equal(await exec.inputValue(), 'edit');
+    }],
+    ['A3 – pasting a URL suggests a hostname until the user types a name', async ({ page, calls }) => {
+        await page.locator('#add-app-btn').click();
+        const name = page.locator('#f-name'), exec = page.locator('#f-exec');
+        await exec.fill('https://example.com:8080/page');
+        assert.equal(await name.inputValue(), 'example.com');
+        await exec.fill('http://another.example.com/path');
+        assert.equal(await name.inputValue(), 'another.example.com');
+        await name.fill('Work');
+        await exec.fill('https://example.com/changed');
+        await page.locator('#modal-save').click(); await closed(page);
+        const body = writes(calls)[0].body;
+        assert.equal(body.desktop_preset, 'web');
+        assert.equal(body.name, 'Work');
+        assert.equal(body.url, 'https://example.com/changed');
+        assert(!('exec_command' in body));
+    }],
+    ['A6 – server errors focus the nested launch control after unlocking', async ({ page }) => {
+        await edit(page, 'custom');
+        await page.route('**/api/apps/custom', route => route.fulfill({ status: 400,
+            json: { error: 'invalid setting', code: 'desktop_launch_invalid' } }));
+        await page.locator('#modal-save').click();
+        await page.locator('#err-f-desktop-compat').waitFor();
+        assert(await page.locator('#f-desktop-compat + button').evaluate(el => el === document.activeElement));
+    }],
+    ['A7 – slow, failed and empty discovery leave the three built-ins usable', async ({ page }) => {
+        await page.evaluate(() => {
+            const fetch = window.fetch;
+            window.discovery = [];
+            window.fetch = (url, options) => {
+                if (!String(url).startsWith('/api/apps/installed?')) return fetch(url, options);
+                return new Promise(resolve => discovery.push({ signal: options.signal, resolve }));
+            };
+        });
+        const open = () => page.locator('#add-app-btn').click();
+        const close = () => page.locator('#modal-cancel').click();
+        await open();
+        await page.locator('#f-name').fill('While waiting');
+        await page.locator('#f-exec').fill('first');
+        await close();
+        assert(await page.evaluate(() => discovery[0].signal.aborted));
+        await open();
+        await page.locator('#f-exec').fill('second');
+        await page.evaluate(() => {
+            discovery[0].resolve(Response.json({ apps: [{ name: 'Old', command: 'old' }] }));
+            discovery[1].resolve(new Response('error', { status: 500 }));
+        });
+        const check = async () => {
+            assert.deepEqual(await page.locator('#f-desktop-preset option').evaluateAll(items => items.map(x => x.value)), ['custom', 'chrome', 'web']);
+            assert.equal(await page.locator('#modal-error').innerText(), '');
+        };
+        await check(); assert.equal(await page.locator('#f-exec').inputValue(), 'second');
+        await close(); await open();
+        await page.evaluate(() => discovery[2].resolve(Response.json({ apps: [] })));
+        await check();
+        await close(); await open();
+        await page.locator('#f-exec').fill('https://example.org/');
+        await page.evaluate(() => discovery[3].resolve(Response.json({ apps: [{ name: 'Late', command: 'late' }] })));
+        await page.waitForFunction(() => document.querySelector('#f-desktop-preset').length === 4);
+        assert.equal(await page.locator('#f-desktop-preset').inputValue(), 'web');
+        assert.equal(await page.locator('#f-name').inputValue(), 'example.org');
+        assert.equal(await page.locator('#f-exec').inputValue(), 'https://example.org/');
+    }],
     ['a URL in the command field saves as a web app and reopens as an editable URL', async ({ page, calls, apps, state }) => {
         state.status = 'missing';
         await add(page);
@@ -118,6 +254,26 @@ const cases = [
         page.once('dialog', d => d.dismiss());
         await page.locator('#modal-save').click();
         assert.equal(writes(calls).length,1);
+    }],
+    ['mobile web app editor preserves site settings when adding a PNG', async ({ page, calls, apps }) => {
+        const web_config = { user_agent: 'TestClient/1', navigation_origins: [], block_ads: true,
+            css: 'body {color:red}', js: 'document.title="ok"' };
+        Object.assign(apps.get('custom'), { desktop_preset: 'web', url: 'https://example.org/', web_engine: 'webkitgtk', web_config });
+        await edit(page, 'custom');
+        await page.locator('#web-settings-label').click();
+        assert.equal(await page.locator('#f-web-agent').inputValue(), web_config.user_agent);
+        const icon = await page.evaluate(() => {
+            const canvas = document.createElement('canvas');
+            canvas.width = canvas.height = 128;
+            canvas.getContext('2d').fillRect(0, 0, 128, 128);
+            return canvas.toDataURL().split(',')[1];
+        });
+        await page.locator('#f-web-icon').setInputFiles({ name: 'app.png', mimeType: 'image/png', buffer: Buffer.from(icon, 'base64') });
+        await page.locator('#web-icon-preview').waitFor();
+        await page.setViewportSize({ width: 390, height: 820 });
+        assert(await page.locator('#webkit-settings').evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+        await page.locator('#modal-save').click(); await closed(page);
+        assert.deepEqual(writes(calls)[0].body.web_config, { ...web_config, icon });
     }],
     ['a bad icon cannot silently replace a working configuration', async ({ page,calls }) => {
         await add(page);
@@ -237,6 +393,7 @@ const cases = [
     }],
     ['installation updates keep an open dropdown and its option nodes intact', async ({ page, state }) => {
         state.status = 'missing'; await add(page);
+        await page.locator('#app-more-label').click();
         await page.waitForFunction(() => document.querySelector('#f-desktop-preset').options[1].textContent.includes('未安装'));
         await page.locator('#f-desktop-preset + button').click();
         await page.evaluate(() => { window.savedOption = document.querySelector('#f-desktop-preset-listbox').children[1]; });
@@ -361,6 +518,7 @@ await test('Chrome desktop preset interaction', async t => {
                     const body = request.method() === 'GET' ? null : request.postDataJSON();
                     calls.push({ path: pathname, method: request.method(), body });
                     const respond = data => route.fulfill({ json: data }).catch(() => {});
+                    if (pathname === '/api/apps/installed') return respond({ apps: state.programs || [] });
                     if (pathname === '/api/apps/desktop-presets') return respond({ presets: [
                         { id: 'chrome', installation: { status: state.status } },
                         { id: 'web', installation: { status: state.webkitStatus || 'installed' } },
