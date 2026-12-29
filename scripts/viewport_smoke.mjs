@@ -77,7 +77,7 @@ const bounds = `(() => {
 })()`;
 const matches = (a,b) => ['left','top','width','height'].every(key=>Math.abs(a[key]-b[key])<1);
 async function pin() {
-    await local.evaluate(`document.querySelector('.toolbar-tools .taskbar-pin').click()`);
+    await local.evaluate(`[...document.querySelectorAll('.taskbar-pin')].find(n=>['pinTaskbar','unpinTaskbar'].includes(n._titleKey)).click()`);
     await local.call('Input.dispatchMouseEvent',{type:'mouseMoved',x:1,y:1});
     await waitFor('toolbar settles after pin toggle',()=>local.evaluate(`(() => {
         const bar=document.querySelector('.taskbar'),reserved=parseFloat(document.getElementById('app').style.getPropertyValue('--ivnc-toolbar-height'))||0;
@@ -391,6 +391,8 @@ try {
 }
 
 async function workerSmoke(changed,shared) {
+    // A page in the background does not open application views.
+    await local.call('Page.bringToFront');
     const app=(await api('/api/apps','POST',{name:'Viewport GTK '+(shared?'shared':'private'),app_type:'desktop',exec_command:'gtk3-demo'})).app;
     const sharingUrl=`/api/apps/${app.id}/sharing`;
     if(shared) await api(sharingUrl,'PUT',{enabled:true,password:'viewport-smoke-password'});
