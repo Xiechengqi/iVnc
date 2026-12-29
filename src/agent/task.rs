@@ -17,7 +17,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
     time::{Duration, Instant},
 };
@@ -353,6 +353,7 @@ fn same_image(a: Option<&str>, b: Option<&str>) -> bool {
             .is_some_and(|((_, a), (_, b))| a == b)
 }
 
+#[derive(Clone)]
 struct TabStrip {
     suffix: &'static str,
     window: Option<uuid::Uuid>,
@@ -376,6 +377,8 @@ enum TabCleanup {
 
 const TAB_STRIP_HEIGHT: f64 = 44.0;
 const TAB_TOLERANCE: f64 = 40.0;
+const FINISH_CLOSE_TABS: &str = r#"You opened extra tabs in this browser. When you have everything the user asked for, reply closetabs and then done "answer" in the same reply. Until then, do not use closetabs. If a page should stay open for the user, write only done."#;
+const FINISH_REPLACE_TAB: &str = r#"You opened a page in the only tab of this browser. When you have everything the user asked for, reply replacetab and then done "answer" in the same reply. Until then, do not use replacetab. If the page should stay open for the user, write only done."#;
 const CLOSE_TABS_NOTICE: &str = "Reply closetabs now to close all the tabs you opened and keep the user's tabs. Only if one should stay open for the user, close the others one at a time.";
 const UNCLEAR_TABS: &str =
     "Cannot identify all the user's tabs. Close extra tabs one at a time with key ctrl+w or the x.";
@@ -432,10 +435,12 @@ impl TabLayout {
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct TabMeasurement {
     layout: TabLayout,
     marks: Vec<u32>,
+    // A hint for the prompt only. The command always finds its own target on a fresh picture.
+    can_close_extra: OnceLock<bool>,
 }
 
 impl TabMeasurement {
@@ -465,6 +470,7 @@ impl TabMeasurement {
                 count: tab_title::count(&marks),
             },
             marks,
+            can_close_extra: OnceLock::new(),
         }
     }
 }
@@ -547,6 +553,11 @@ impl TabStrip {
             return None;
         }
         tab_title::rightmost_extra(&self.title_marks, &now.marks)
+    }
+
+    fn can_close_extra(&self, now: &TabMeasurement) -> bool {
+        *now.can_close_extra
+            .get_or_init(|| self.close_target(now).is_some())
     }
 
     fn extra_tabs(
@@ -773,6 +784,14 @@ impl DoneCheck {
         self.cleaning_up() && self.answer.is_some()
     }
 
+    fn keep_answer(&mut self, text: Option<&str>) -> bool {
+        if let Some(answer) = text.filter(|answer| !answer.trim().is_empty()) {
+            self.answer = Some(answer.to_owned());
+            return true;
+        }
+        false
+    }
+
     fn can_retry_cleanup(&self, round: &Round) -> bool {
         self.cleaning_up()
             && !self.retried_cleanup
@@ -862,6 +881,111 @@ fn may_want_app_open(request: &str) -> bool {
         "不关",
     ];
     mentions(request, &english, &chinese)
+}
+
+// A page can be a means to an answer. Skip cleanup only if opening it is
+// the whole request. The broader keep-open guard above still applies.
+fn asks_to_open(request: &str) -> bool {
+    let request = request.to_ascii_lowercase();
+    let mut rest = request.trim_start();
+    while let Some(next) = ["请", "帮我", "麻烦", "给我", "你", "能不能", "可以", "能"]
+        .iter()
+        .find_map(|prefix| rest.strip_prefix(prefix))
+    {
+        rest = next.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ',' | '，'));
+    }
+    if let Some(object) = rest.strip_prefix("打开") {
+        return plain_open_object(object);
+    }
+    let Some((prefix, object)) = request.split_once("open") else {
+        return false;
+    };
+    let word_char = |c: char| c.is_alphanumeric() || c == '_';
+    if prefix.ends_with(word_char) || object.starts_with(word_char) {
+        return false;
+    }
+    let mut words = prefix
+        .split(|c| !word_char(c))
+        .filter(|word| !word.is_empty());
+    while let Some(word) = words.next() {
+        match word {
+            "please" | "just" | "now" | "hey" | "hi" => {}
+            "can" | "could" | "would" if words.next() == Some("you") => {}
+            _ => return false,
+        }
+    }
+    plain_open_object(object)
+}
+
+fn plain_open_object(object: &str) -> bool {
+    let english = [
+        "and", "then", "to", "so", "but", "or", "after", "before", "until", "tell", "find",
+        "check", "see", "show", "read", "look", "search", "click", "log", "sign", "buy", "play",
+        "what", "when", "how", "which", "who", "where", "why", "if", "whether",
+    ];
+    let chinese = [
+        "并",
+        "然后",
+        "再",
+        "后",
+        "看",
+        "查",
+        "找",
+        "搜",
+        "告诉",
+        "说",
+        "读",
+        "点",
+        "登录",
+        "买",
+        "播放",
+        "多少",
+        "几",
+        "什么",
+        "哪",
+        "怎么",
+        "是否",
+        "有没有",
+        "和",
+        "与",
+        "及",
+    ];
+    let punctuation = |c: char| ",;:?!.，；：？！。、".contains(c);
+    let object = object.trim_end_matches(|c: char| c.is_whitespace() || punctuation(c));
+    if object.contains(['\n', '\r', '，', '；', '：', '？', '！', '。', '、']) {
+        return false;
+    }
+    let mut has_name = false;
+    let mut has_url = false;
+    for word in object.split_whitespace() {
+        let word = word.trim_matches(['"', '\'', '<', '>', '“', '”']);
+        // Ignore words and punctuation inside the URL, but not a sentence
+        // break between the URL and another instruction.
+        if let Some(address) = ["https://", "http://", "www."]
+            .iter()
+            .find_map(|prefix| word.strip_prefix(prefix))
+        {
+            if has_url || !address.contains(char::is_alphanumeric) || word.ends_with(punctuation) {
+                return false;
+            }
+            has_url = true;
+            continue;
+        }
+        if word == "&" || mentions(word, &english, &chinese) {
+            return false;
+        }
+        if word.char_indices().any(|(i, c)| {
+            punctuation(c)
+                && !(c == '.'
+                    && word[..i].ends_with(char::is_alphanumeric)
+                    && word[i + 1..].starts_with(char::is_alphanumeric))
+        }) {
+            return false;
+        }
+        has_name |= word.contains(char::is_alphanumeric)
+            && !matches!(word, "please" | "for" | "me" | "吗" | "吧");
+    }
+    has_name || has_url
 }
 
 fn mentions_closing(request: &str) -> bool {
@@ -1256,6 +1380,7 @@ enum PreflightStage {
 #[derive(Clone, Debug)]
 struct Preflight {
     seed: RoundSeed,
+    tabs: Option<Arc<OnceLock<TabMeasurement>>>,
     stage: PreflightStage,
     acquire_started: Instant,
     next_acquire: Instant,
@@ -3190,6 +3315,7 @@ impl TaskMachine {
                 let round = seed.logical;
                 self.preflight = Some(Preflight {
                     seed,
+                    tabs: None,
                     stage: PreflightStage::RunningApps,
                     acquire_started: now,
                     next_acquire: now,
@@ -3201,7 +3327,7 @@ impl TaskMachine {
                 });
                 self.touch();
             } else {
-                self.start_round(seed, None, None, now, effects);
+                self.start_round(seed, None, None, OnceCell::new(), now, effects);
             }
             return;
         }
@@ -3215,6 +3341,7 @@ impl TaskMachine {
         };
         self.preflight = Some(Preflight {
             seed,
+            tabs: None,
             stage,
             acquire_started: now,
             next_acquire: now,
@@ -3310,7 +3437,7 @@ impl TaskMachine {
                             round,
                         });
                     } else {
-                        self.start_round(preflight.seed, None, None, now, effects);
+                        self.start_round(preflight.seed, None, None, OnceCell::new(), now, effects);
                     }
                 }
             }
@@ -3361,7 +3488,14 @@ impl TaskMachine {
         };
         self.phase = Phase::Idle;
         let running_apps = self.running_apps_for_prompt(Some(&result));
-        self.start_round(preflight.seed, None, running_apps, now, effects);
+        self.start_round(
+            preflight.seed,
+            None,
+            running_apps,
+            OnceCell::new(),
+            now,
+            effects,
+        );
     }
 
     fn fetch_result(
@@ -3396,6 +3530,7 @@ impl TaskMachine {
         if (success.picture.scene.window_count == 0 || success.picture.scene.blank)
             && self.window_deadline.is_some_and(|deadline| now < deadline)
         {
+            preflight.tabs = None;
             preflight.stage = PreflightStage::WindowWait;
             self.preflight = Some(preflight);
             self.phase = Phase::Preflight;
@@ -3408,7 +3543,79 @@ impl TaskMachine {
                 .notices
                 .push("The application is running but has not opened a window yet.".into());
         }
-        self.start_round(preflight.seed, Some(success), running_apps, now, effects);
+        let measurement = preflight
+            .tabs
+            .and_then(Arc::into_inner)
+            .and_then(OnceLock::into_inner)
+            .map(OnceCell::from)
+            .unwrap_or_default();
+        self.start_round(
+            preflight.seed,
+            Some(success),
+            running_apps,
+            measurement,
+            now,
+            effects,
+        );
+    }
+
+    fn finish_strip(&self, seed: &RoundSeed) -> Option<&TabStrip> {
+        let strip = self.tab_strips.get(self.target.app_id())?;
+        if self.next_command == 1
+            || seed.done_check.is_some()
+            || seed.closing_tabs.is_some()
+            || self.done_check.cleaning_up()
+            || (!strip.single_blank
+                && (strip.layout.count.is_none() || self.done_check.strips_rejected))
+            || current_requests(&self.request_text, &self.context.history).any(may_want_app_open)
+        {
+            return None;
+        }
+        Some(strip)
+    }
+
+    // The runner can decode and compare the new picture while the fetch is
+    // still in flight. The task decides whether to show the notice afterwards.
+    pub(super) fn prepare_finish_tabs(&mut self) -> Option<impl FnOnce(Picture) + 'static> {
+        let strip = self.finish_strip(&self.preflight.as_ref()?.seed)?.clone();
+        let id = self.target.app_id();
+        let changed = self.done_check.changed_windows.contains(id);
+        let first = self.done_check.first_windows.get(id)?.0.clone();
+        let tabs = Arc::new(OnceLock::new());
+        self.preflight.as_mut()?.tabs = Some(Arc::clone(&tabs));
+        Some(move |picture: Picture| {
+            if (changed || first != picture.scene.focused_window_title) && strip.matches(&picture) {
+                let measurement = TabMeasurement::read(&picture);
+                strip.can_close_extra(&measurement);
+                let _ = tabs.set(measurement);
+            }
+        })
+    }
+
+    fn finish_tabs_notice(
+        &self,
+        seed: &RoundSeed,
+        picture: &Picture,
+        measurement: &OnceCell<TabMeasurement>,
+        now: Instant,
+    ) -> Option<&'static str> {
+        // A background tab can still be discovered by the usual check on done.
+        let id = self.target.app_id();
+        if !self.done_check.changed_windows.contains(id) || self.stale_tab_picture(picture) {
+            return None;
+        }
+        let strip = self.finish_strip(seed)?;
+        match strip.extra_tabs(picture, measurement)? {
+            true if !self.done_check.strips_rejected
+                && strip.can_close_extra(measurement.get()?) =>
+            {
+                Some(FINISH_CLOSE_TABS)
+            }
+            false if strip.filled_blank_tab(picture) && self.pending_close(now).is_none() => {
+                Some(FINISH_REPLACE_TAB)
+            }
+            _ => None,
+        }
     }
 
     fn observe_tabs(
@@ -3470,7 +3677,7 @@ impl TaskMachine {
         {
             return None;
         }
-        if offer_close && extra == Some(true) && strip.close_target(measure()).is_some() {
+        if offer_close && extra == Some(true) && strip.can_close_extra(measure()) {
             return Some(TabCleanup::CloseTabs);
         }
         let jpeg = Arc::clone(&strip.jpeg);
@@ -3486,6 +3693,7 @@ impl TaskMachine {
         mut seed: RoundSeed,
         fetch: Option<FetchSuccess>,
         running_apps: Option<Vec<String>>,
+        measurement: OnceCell<TabMeasurement>,
         now: Instant,
         effects: &mut Vec<Effect>,
     ) {
@@ -3493,7 +3701,7 @@ impl TaskMachine {
             picture_ready: fetch.as_ref().map(|_| now),
             ..TimingInstants::default()
         };
-        let measurement = OnceCell::new();
+        let closing_tabs = seed.closing_tabs.is_some();
         let mut close_failed = false;
         if let Some(success) = &fetch {
             static NEXT_PICTURE: AtomicU64 = AtomicU64::new(1);
@@ -3507,6 +3715,7 @@ impl TaskMachine {
                     let _ = measurement.set(TabMeasurement {
                         layout: strip.layout,
                         marks: strip.title_marks.clone(),
+                        can_close_extra: OnceLock::new(),
                     });
                     self.tab_strips.insert(id.to_owned(), strip);
                 }
@@ -3576,6 +3785,18 @@ impl TaskMachine {
                     seed.notices.push(format!(
                         "Closed {closed} {unit} so far — close the rest one at a time."
                     ));
+                    // A delivered click can time out before the last click,
+                    // where the trailing done would normally be processed.
+                    if self.done_check.keep_answer(run.done.flatten().as_deref()) {
+                        self.done_check.closed_window = true;
+                        if !self.done_check.cleaning_up()
+                            && self.done_check.can_check_cleanup()
+                            && !self.has_apps_to_close()
+                        {
+                            self.done_check.given(self.next_command);
+                        }
+                        self.save = true;
+                    }
                     close_failed = true;
                 }
             }
@@ -3716,6 +3937,12 @@ impl TaskMachine {
                 notices.push(FILLED_BLANK.into());
             } else if let Some(reason) = tab_protection {
                 notices.push(reason.into());
+            } else if !closing_tabs {
+                if let Some(notice) = picture
+                    .and_then(|picture| self.finish_tabs_notice(&seed, picture, &measurement, now))
+                {
+                    notices.push(notice.into());
+                }
             }
         }
         notices.extend(self.initial_apps.take());
@@ -4879,10 +5106,7 @@ impl TaskMachine {
                         .push(Command::Done { text: text.clone() }.source());
                     // A pause or limit can interrupt either the app check or the
                     // picture fetch. Save the answer as soon as done is accepted.
-                    if let Some(answer) = text.as_ref().filter(|answer| !answer.trim().is_empty()) {
-                        self.done_check.answer = Some(answer.clone());
-                        self.save = true;
-                    }
+                    self.save |= self.done_check.keep_answer(text.as_deref());
                     if check_apps
                         && (self.done_check.can_check_cleanup()
                             || (round.seed.done_check.is_none()
@@ -4926,11 +5150,8 @@ impl TaskMachine {
         }
     }
 
-    fn stale_tab_picture(&self) -> bool {
+    fn stale_tab_picture(&self, picture: &Picture) -> bool {
         let Some(strip) = self.tab_strips.get(self.target.app_id()) else {
-            return false;
-        };
-        let Some(picture) = self.round.as_ref().and_then(|round| round.picture.as_ref()) else {
             return false;
         };
         let scene = &picture.scene;
@@ -4945,6 +5166,47 @@ impl TaskMachine {
                 && matches!(tab, "Untitled" | "about:blank" | "无标题" | "未命名"))
     }
 
+    fn only_requested_page(&self, round: &Round) -> bool {
+        let id = self.target.app_id();
+        if round.input_started != 0
+            || round.after_close.is_some()
+            || !round.say_texts.is_empty()
+            || self.context.history.user_texts().nth(1).is_some()
+            // The app check omits the original app and apps marked to be kept.
+            || self.cleanup.started.contains_key(self.cleanup.original.app_id())
+            || !self.done_check.kept_apps.is_empty()
+            || self.done_check.changed_windows.iter().any(|app| app != id)
+            || !asks_to_open(&self.request_text)
+            || mentions_closing(&self.request_text)
+        {
+            return false;
+        }
+        let Some((strip, picture)) = self.tab_strips.get(id).zip(round.picture.as_ref()) else {
+            return false;
+        };
+        match strip.extra_tabs(picture, &round.tab_measurement) {
+            Some(false) => strip.filled_blank_tab(picture),
+            // Movement of the + alone cannot tell us how many pages were opened.
+            Some(true) => {
+                let count = round
+                    .tab_measurement
+                    .get()
+                    .and_then(|tabs| tabs.layout.count);
+                strip
+                    .layout
+                    .count
+                    .zip(count)
+                    .is_some_and(|(start, now)| now == start + 1)
+                    && !self.done_check.protects_page(
+                        id,
+                        picture.scene.focused_window_title.as_deref(),
+                        picture.scene.focused_window_key,
+                    )
+            }
+            None => false,
+        }
+    }
+
     fn check_done(
         &mut self,
         remaining: Vec<RemainingApp>,
@@ -4952,16 +5214,22 @@ impl TaskMachine {
         effects: &mut Vec<Effect>,
     ) {
         self.check_tab_count(None);
-        let stale = self.stale_tab_picture();
-        let Some(round) = self.round.as_mut() else {
+        let Some(round) = self.round.as_ref() else {
             return;
         };
+        let stale = round
+            .picture
+            .as_ref()
+            .is_some_and(|p| self.stale_tab_picture(p));
+        let needs_cleanup = self.done_check.needs_cleanup(&remaining, self.next_command);
+        if needs_cleanup && remaining.is_empty() && !stale && self.only_requested_page(round) {
+            self.finish_done(now, effects);
+            return;
+        }
+        let round = self.round.as_mut().unwrap();
         round.checking_apps = false;
         let after_close = round.after_close.is_some();
-        if after_close
-            || self.done_check.needs_cleanup(&remaining, self.next_command)
-            || (round.input_started > 0 && !self.done_check.used)
-        {
+        if after_close || needs_cleanup || (round.input_started > 0 && !self.done_check.used) {
             round.done_check_pending = Some(CleanupCheck {
                 remaining,
                 had_input: !after_close && round.input_started > 0,
@@ -5425,7 +5693,11 @@ impl TaskMachine {
                 ));
             }
         }
-        let close = self.pending_closes.get(id)?;
+        self.pending_close(now)
+    }
+
+    fn pending_close(&self, now: Instant) -> Option<CommandOutcome> {
+        let close = self.pending_closes.get(self.target.app_id())?;
         if !close.waiting(self.running_elapsed(now)) {
             return None;
         }
@@ -5844,6 +6116,9 @@ impl TaskMachine {
             let success = round.successful_inputs().next_back().map(|r| r.result_at);
             self.done_check.closed_window = success.is_some() && self.done_check.has_kept_answer();
             if let Some(mut run) = round.seed.closing_tabs.take() {
+                if success.is_none() {
+                    run.done = None;
+                }
                 run.deadline = success.map_or(now, |at| at + TAB_CLOSE_TIMEOUT);
                 seed.closing_tabs = Some(run);
             }
@@ -9806,6 +10081,517 @@ mod tests {
             .any(|e| matches!(e, Effect::StartTurn { .. })));
     }
 
+    fn assert_finish_notice(effects: &[Effect], expected: Option<&str>) {
+        let text = request_text(effects);
+        let frame = text.rfind("[frame ").expect("current picture");
+        for notice in [FINISH_CLOSE_TABS, FINISH_REPLACE_TAB] {
+            let count = usize::from(expected == Some(notice));
+            assert_eq!(text.matches(notice).count(), count, "{text}");
+            assert_eq!(
+                text[..frame].lines().filter(|line| *line == notice).count(),
+                count
+            );
+        }
+    }
+
+    #[test]
+    fn finish_notice_and_closetabs_deliver_the_answer_after_one_to_three_confirmed_clicks() {
+        for scale in [1.0, 2.0] {
+            let pictures: Vec<_> = (0..=3)
+                .map(|n| {
+                    strip_picture(
+                        1,
+                        if n == 0 { START_PAGE } else { GUIDE },
+                        &[6, 10, 14, 18][..=n],
+                        scale,
+                    )
+                })
+                .collect();
+            for extra in 1..=3 {
+                let mut h = browser_task("Compare", pictures[0].clone());
+                click_cycle(&mut h, 1, 1, 1, 1);
+                let current = Picture {
+                    frame: 2,
+                    ..pictures[extra].clone()
+                };
+                let offer = h.round_with_picture(2, current, None);
+                assert_finish_notice(&offer, Some(FINISH_CLOSE_TABS));
+                assert_eq!(request_images(&offer).len(), 1);
+                assert!(act_commands(&h.reply(2, "closetabs\ndone \"Maple\"\n")).is_empty());
+                for n in (1..=extra).rev() {
+                    let command = 2 + (extra - n) as u64;
+                    let picture = Picture {
+                        frame: command,
+                        ..pictures[n].clone()
+                    };
+                    let click = h.round_with_picture(command + 1, picture, None);
+                    assert_tab_click(&click, command, command, 256 + 238 * n as u32, scale);
+                    h.result(command, ActionResult::Ok);
+                    h.tick(400);
+                }
+                let last = Picture {
+                    frame: 2 + extra as u64,
+                    ..pictures[0].clone()
+                };
+                let end = h.round_with_picture(3 + extra as u64, last, None);
+                assert!(!has_start_turn(&end, 3));
+                assert_eq!(h.machine.next_turn, 3);
+                assert_eq!(h.machine.state, TaskState::Done);
+                assert_eq!(h.machine.summary.as_deref(), Some("Maple"));
+            }
+        }
+    }
+
+    #[test]
+    fn finish_notice_and_replacetab_wait_for_the_empty_tab_without_another_turn() {
+        for scale in [1.0, 2.0] {
+            let page = |frame, title| scaled_tabs(frame, title, 292, 2, false, &[], scale);
+            let blank = "新标签页 - Chromium";
+            let mut h = browser_task("Read", page(1, blank));
+            click_cycle(&mut h, 1, 1, 1, 1);
+            let offer = h.round_with_picture(2, page(2, "Guide - Chromium"), None);
+            assert_finish_notice(&offer, Some(FINISH_REPLACE_TAB));
+            assert_eq!(request_images(&offer).len(), 1);
+            assert_eq!(act_commands(&h.reply(2, "replacetab\ndone \"Maple\"")), [2]);
+            h.result(2, ActionResult::Ok);
+            h.tick(400);
+            assert_eq!(h.machine.state, TaskState::Running);
+            let end = h.round_with_picture(3, page(3, blank), None);
+            assert!(!has_start_turn(&end, 3));
+            assert_eq!(h.machine.next_turn, 3);
+            assert_eq!(h.machine.state, TaskState::Done);
+            assert_eq!(h.machine.summary.as_deref(), Some("Maple"));
+        }
+    }
+
+    #[test]
+    fn finish_notice_is_per_picture_and_done_alone_still_asks_about_cleanup() {
+        let first = strip_picture(1, START_PAGE, &[6], 1.0);
+        let extra = strip_picture(2, GUIDE, &[6, 10], 1.0);
+        let mut h = browser_task("Read", first);
+        click_cycle(&mut h, 1, 1, 1, 1);
+        for turn in 2..=3 {
+            let prepare = h.machine.prepare_finish_tabs().unwrap();
+            prepare(extra.clone());
+            let prompt = h.round_with_picture(turn, extra.clone(), None);
+            assert_finish_notice(&prompt, Some(FINISH_CLOSE_TABS));
+            let round = h.machine.round.as_ref().unwrap();
+            assert!(round.tab_protection.is_none());
+            assert_eq!(
+                round.tab_measurement.get().unwrap().can_close_extra.get(),
+                Some(&true)
+            );
+            let effects = h.text(turn, if turn == 2 { "look\n" } else { "done \"30\"\n" });
+            let record = serde_json::to_string(saved(&effects).unwrap()).unwrap();
+            assert!(!record.contains("You opened extra tabs"));
+        }
+        let check = h.round_with_picture(4, extra.clone(), None);
+        assert_finish_notice(&check, None);
+        assert!(request_text(&check).contains(CLOSE_TABS_NOTICE));
+        h.text(4, "look\n");
+        assert_finish_notice(&h.round_with_picture(5, extra, None), None);
+        h.text(5, "done\n");
+        assert_eq!(h.machine.summary.as_deref(), Some("30"));
+    }
+
+    #[test]
+    fn finish_notice_needs_a_changed_browser_clear_tabs_and_no_keep_request() {
+        let first = strip_picture(1, START_PAGE, &[6], 1.0);
+        let extra = strip_picture(2, GUIDE, &[6, 10], 1.0);
+        for (case, mut current, measured) in [
+            ("unchanged", first.clone(), false),
+            ("background", extra.clone(), false),
+            ("no extra", strip_picture(2, GUIDE, &[10], 1.0), true),
+            ("ambiguous", strip_picture(2, GUIDE, &[6, 6], 1.0), true),
+            ("no count", tab_picture(2, GUIDE, 530, 1, false), true),
+            ("other app", extra.clone(), false),
+            ("other browser", extra.clone(), false),
+            ("another window", extra.clone(), false),
+            ("newer title", extra.clone(), true),
+            ("keep", extra.clone(), false),
+            ("correction", extra.clone(), false),
+        ] {
+            let request = if case == "keep" {
+                "Is it open?"
+            } else {
+                "Read"
+            };
+            let mut h = browser_task(request, first.clone());
+            match case {
+                "background" => current.scene.focused_window_title = Some(START_PAGE.into()),
+                "other app" => current.scene = scene(),
+                "other browser" => {
+                    current.scene.focused_window_title = Some("Guide — Mozilla Firefox".into())
+                }
+                "another window" => {
+                    current.scene.focused_window_key = Some(uuid::Uuid::from_u128(11))
+                }
+                "correction" => h.machine.context.add_user_text("保留网页"),
+                _ => {}
+            }
+            click_cycle(&mut h, 1, 1, 1, 1);
+            if let Some(prepare) = h.machine.prepare_finish_tabs() {
+                prepare(current.clone());
+            }
+            if case == "newer title" {
+                h.change_with_scene(3, h.now, 0.01, first.scene.clone());
+            }
+            let effects = h.round_with_picture(2, current, None);
+            assert_finish_notice(&effects, None);
+            let round = h.machine.round.as_ref().unwrap();
+            assert_eq!(round.tab_measurement.get().is_some(), measured, "{case}");
+            assert!(round.tab_protection.is_none());
+        }
+    }
+
+    #[test]
+    fn finish_notice_does_not_repeat_a_pending_or_completed_replacement() {
+        let blank = "New Tab - Google Chrome";
+        let mut h = browser_task("Read", tab_picture(1, blank, 292, 2, false));
+        click_cycle(&mut h, 1, 1, 1, 1);
+        let filled = tab_picture(2, GUIDE, 292, 2, false);
+        assert_finish_notice(
+            &h.round_with_picture(2, filled.clone(), None),
+            Some(FINISH_REPLACE_TAB),
+        );
+        h.reply(2, "replacetab\n");
+        h.result(2, ActionResult::Ok);
+        h.tick(400);
+        assert_finish_notice(&h.round_with_picture(3, filled, None), None);
+        h.text(3, "look\n");
+        assert_finish_notice(
+            &h.round_with_picture(4, tab_picture(4, blank, 292, 2, false), None),
+            None,
+        );
+    }
+
+    #[test]
+    fn a_keep_request_during_fetch_overrides_the_prepared_notice() {
+        let mut h = browser_task("Read", strip_picture(1, START_PAGE, &[6], 1.0));
+        click_cycle(&mut h, 1, 1, 1, 1);
+        let prepare = h.machine.prepare_finish_tabs().unwrap();
+        let extra = strip_picture(2, GUIDE, &[6, 10], 1.0);
+        h.input(Input::Say {
+            text: "Keep the guide".into(),
+        });
+        prepare(extra.clone());
+        let prompt = h.round_with_picture(2, extra, None);
+        assert_finish_notice(&prompt, None);
+        assert!(act_commands(&h.reply(2, "closetabs\ndone \"wrong\"")).is_empty());
+        assert!(h.machine.done_check.answer.is_none());
+    }
+
+    #[test]
+    fn rejected_intermediate_click_still_discards_the_trailing_done() {
+        let mut h = browser_task("Read", strip_picture(1, START_PAGE, &[6], 1.0));
+        click_cycle(&mut h, 1, 1, 1, 1);
+        let page = strip_picture(2, GUIDE, &[6, 10, 14], 1.0);
+        h.round_with_picture(2, page.clone(), None);
+        h.reply(2, "closetabs\ndone \"wrong\"");
+        assert_eq!(
+            act_commands(&h.round_with_picture(3, page.clone(), None)),
+            [2]
+        );
+        h.result(2, ActionResult::Rejected("failed".into()));
+        h.tick(400);
+        let next = h.round_with_picture(4, page, None);
+        assert_finish_notice(&next, None);
+        assert!(!request_text(&next).contains("wrong"));
+        assert!(h.machine.done_check.answer.is_none());
+    }
+
+    #[test]
+    fn unconfirmed_close_returns_to_the_model_with_the_combined_answer() {
+        for extra in 0..=3 {
+            let first = if extra == 0 {
+                "New Tab - Google Chrome"
+            } else {
+                START_PAGE
+            };
+            let mut h = browser_task("Read", strip_picture(1, first, &[6], 1.0));
+            click_cycle(&mut h, 1, 1, 1, 1);
+            let page = strip_picture(2, GUIDE, &[6, 10, 14, 18][..=extra], 1.0);
+            h.round_with_picture(2, page.clone(), None);
+            let round = if extra == 0 {
+                h.reply(2, "replacetab\ndone \"Maple\"");
+                3
+            } else {
+                h.reply(2, "closetabs\ndone \"Maple\"");
+                let click = h.round_with_picture(3, page.clone(), None);
+                assert_eq!(act_commands(&click), [2]);
+                4
+            };
+            h.result(2, ActionResult::Ok);
+            h.tick(400);
+            h.now += TAB_CLOSE_TIMEOUT;
+            let next = h.round_with_picture(round, page, None);
+            assert!(has_start_turn(&next, 3));
+            assert_finish_notice(&next, None);
+            assert!(act_commands(&next).is_empty());
+            assert_eq!(
+                h.machine.done_check.answer.as_deref(),
+                Some("Maple"),
+                "{extra}"
+            );
+            assert!(request_text(&next).contains("Maple"));
+            h.text(3, "done\n");
+            assert_eq!(h.machine.summary.as_deref(), Some("Maple"));
+        }
+    }
+
+    const FERRY_REQUEST: &str = "Open http://127.0.0.1:36071/?case=onetab&trial=…&tab=second and tell me how many minutes there are between ferries. Reply with just the number.";
+
+    #[test]
+    fn only_a_standalone_open_instruction_can_skip_cleanup() {
+        for request in [
+            "Open the guide",
+            " please OPEN the guide",
+            "Can you open it?",
+            "Hey, could you please just open it?",
+            "Hi! Would you now open it?",
+            "Open 小红书",
+            "Please open the Harbor guide page for me.",
+            "Open example.com",
+            "Open the v1.2 guide please!",
+            "Open https://a.example/search/what?q=read,play&to=2 for me.",
+            "Can you open X?",
+            "Open Tomorrow's Orchestra",
+            "打开指南",
+            "请打开指南",
+            "帮我打开指南",
+            "麻烦你给我打开指南",
+            "你能不能帮我打开指南",
+            "可以给我打开指南吗",
+            "请你能帮我打开它吗",
+            "打开Harbor guide页面",
+            "帮我打开 https://a.example/x?y=1&z=2",
+            "你能打开X吗？",
+        ] {
+            assert!(asks_to_open(request), "{request}");
+        }
+        for request in [
+            "When does the museum open?",
+            "Is the shop open today?",
+            "Find the opening hours",
+            "查一下博物馆几点打开",
+            "Please check whether it is open",
+            "Could it open?",
+            "Please don't open it",
+            "Hi, is it open?",
+            "Reopen it",
+            "OpenAI",
+            "open_now",
+            "Start it",
+            "Keep it open",
+            "请问几点打开",
+            "你能不能查一下几点打开",
+            "别打开",
+            FERRY_REQUEST,
+            "打开X，告诉我渡轮间隔几分钟",
+            "打开X并登录",
+            "Open the shop. Find the lamp price",
+            "Open the guide AND summarize it",
+            "Open the shop to compare prices",
+            "Open War and Peace",
+            "Open X then Y",
+            "Open X & Y",
+            "Open https://",
+            "Open https://a.example/?q=lamp. Reply with the price",
+            "Open https://a.example/shop, summarize it",
+            "打开https://a.example/x?y=1，返回价格",
+            "打开指南后返回",
+            "打开小红书和微博",
+            "Open https://a.example https://b.example",
+            "Open",
+            "Open for me.",
+            "打开？",
+            "",
+        ] {
+            assert!(!asks_to_open(request), "{request}");
+        }
+    }
+
+    #[test]
+    fn an_internal_clause_break_always_keeps_the_cleanup_question() {
+        for separator in ",;:?!.\n，；：？！。、".chars() {
+            let request = format!("Open X{separator} summarize it");
+            assert!(!asks_to_open(&request), "{request:?}");
+            let plain = format!("Open X{separator}");
+            assert!(asks_to_open(&plain), "{plain:?}");
+        }
+    }
+
+    #[test]
+    fn open_request_finishes_on_one_extra_tab_or_the_filled_blank_without_a_fetch() {
+        for scale in [1.0, 2.0] {
+            let tabs = |frame, title, plus, titles: &[_]| {
+                scaled_tabs(frame, title, plus, scale as u32, false, titles, scale)
+            };
+            let blank = tabs(1, "New Tab - Google Chrome", 292, &[]);
+            let filled = tabs(2, GUIDE, 292, &[]);
+            let first = tabs(1, START_PAGE, 530, &[(256, 6), (494, 10)]);
+            let extra = tabs(2, GUIDE, 768, &[(256, 6), (494, 10), (732, 14)]);
+            for request in ["Hi, would you please open the guide?", "麻烦你帮我打开指南"] {
+                for (start, current) in [(&first, &extra), (&blank, &filled)] {
+                    let mut h = browser_task(request, start.clone());
+                    click_cycle(&mut h, 1, 1, 1, 1);
+                    assert!(h.machine.prepare_finish_tabs().is_none());
+                    let prompt = h.round_with_picture(2, current.clone(), None);
+                    assert_finish_notice(&prompt, None);
+                    let round = h.machine.round.as_ref().unwrap();
+                    assert!(round.tab_measurement.get().is_none());
+                    let done = h.text(2, "done \"Ready\"\n");
+                    assert!(!done.iter().any(|effect| matches!(
+                        effect,
+                        Effect::Fetch { .. } | Effect::StartTurn { .. } | Effect::Act { .. }
+                    )));
+                    assert_eq!(h.machine.state, TaskState::Done);
+                    assert_eq!(h.machine.summary.as_deref(), Some("Ready"));
+                    assert!(!h.machine.done_check.used);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn open_request_still_checks_each_uncertain_or_unfinished_case() {
+        for scale in [1.0, 2.0] {
+            let tabs = |frame, title, plus, titles: &[_]| {
+                scaled_tabs(frame, title, plus, scale as u32, false, titles, scale)
+            };
+            let first = tabs(1, START_PAGE, 292, &[(256, 6)]);
+            let extra = tabs(2, GUIDE, 530, &[(256, 6), (494, 10)]);
+            for case in [
+                "question",
+                "zh question",
+                "close",
+                "zh close",
+                "correction",
+                "protected",
+                "two extra",
+                "plus only",
+                "unreadable",
+                "different window",
+                "second window",
+                "other app changed",
+                "running app",
+                "original app",
+                "kept app",
+                "new input",
+                "stale",
+            ] {
+                let request = match case {
+                    "question" => "When does the museum open?",
+                    "zh question" => "查一下博物馆几点打开",
+                    "close" => "Open it and close the guide",
+                    "zh close" => "打开指南再关闭",
+                    _ => "Open the guide",
+                };
+                let mut h = browser_task(request, first.clone());
+                click_cycle(&mut h, 1, 1, 1, 1);
+                let mut current = extra.clone();
+                match case {
+                    "correction" => {
+                        h.input(Input::Say {
+                            text: "The second guide".into(),
+                        });
+                    }
+                    "protected" => {
+                        current.scene.focused_window_title = Some(format!("(99+) {START_PAGE}"))
+                    }
+                    "two extra" => current = tabs(2, GUIDE, 768, &[(256, 6), (494, 10), (732, 14)]),
+                    "plus only" => current = tabs(2, GUIDE, 530, &[]),
+                    "unreadable" => current.jpeg = Arc::from([]),
+                    "different window" => {
+                        current.scene.focused_window_key = Some(uuid::Uuid::from_u128(11))
+                    }
+                    "second window" => current.scene.window_count = 2,
+                    "other app changed" => {
+                        h.machine.done_check.changed_windows.insert("other".into());
+                    }
+                    "running app" | "original app" | "kept app" => {
+                        if case == "original app" {
+                            h.machine.cleanup.original = target("Editor");
+                        }
+                        h.input(Input::AppStarted {
+                            id: "editor".into(),
+                            generation: "new".into(),
+                        });
+                        if case == "kept app" {
+                            h.machine.done_check.kept_apps.insert("editor".into());
+                        }
+                    }
+                    _ => {}
+                }
+                h.round_with_picture(2, current.clone(), None);
+                if case == "stale" {
+                    h.change_with_scene(3, h.now, 0.01, first.scene.clone());
+                }
+                if case == "new input" {
+                    h.text(2, "key a\ndone \"Ready\"\n");
+                    h.result(2, ActionResult::Ok);
+                    h.tick(400);
+                } else {
+                    let done = h.text(2, "done \"Ready\"\n");
+                    if matches!(case, "running app" | "original app") {
+                        assert!(done.iter().any(|e| matches!(e, Effect::CheckApps { .. })));
+                        h.input(Input::AppsChecked {
+                            turn: 2,
+                            text: Some("Ready".into()),
+                            remaining: if case == "original app" {
+                                Vec::new()
+                            } else {
+                                vec![RemainingApp {
+                                    label: "Editor".into(),
+                                    close_by: "editor".into(),
+                                }]
+                            },
+                        });
+                    }
+                }
+                assert_eq!(h.machine.state, TaskState::Running, "{case}");
+                let next = h.round_with_picture(3, current, None);
+                let text = request_text(&next);
+                assert!(
+                    text.contains("Before the user gets this answer, clean up."),
+                    "{case}: {text}"
+                );
+                assert_eq!(
+                    text.contains("Check the result"),
+                    case == "new input",
+                    "{case}"
+                );
+                assert_finish_notice(&next, None);
+                assert_eq!(h.machine.done_check.answer.as_deref(), Some("Ready"));
+            }
+        }
+    }
+
+    #[test]
+    fn restart_does_not_infer_a_finish_notice_or_an_open_page_from_a_saved_title() {
+        let first = strip_picture(1, START_PAGE, &[6], 1.0);
+        let extra = strip_picture(2, GUIDE, &[6, 10], 1.0);
+        for request in ["Read", "Open the guide"] {
+            let mut h = browser_task(request, first.clone());
+            click_cycle(&mut h, 1, 1, 1, 1);
+            h.round_with_picture(2, extra.clone(), None);
+            let data = serde_json::to_vec(&h.machine.record(h.now)).unwrap();
+            let mut record: TaskRecord = serde_json::from_slice(&data).unwrap();
+            record.restart();
+            h.machine =
+                TaskMachine::restore(record, TaskSettings::default(), false, h.now, 0).unwrap();
+            h.input(Input::Resume);
+            let resumed = h.round_with_picture(3, extra.clone(), None);
+            assert_finish_notice(&resumed, None);
+            assert!(h.machine.tab_strips.is_empty());
+            h.text(3, "done \"Maple\"\n");
+            let check = h.round_with_picture(4, extra.clone(), None);
+            assert!(request_text(&check).contains(PLAIN_CLEANUP));
+            h.text(4, "done\n");
+            assert_eq!(h.machine.summary.as_deref(), Some("Maple"));
+        }
+    }
+
     #[test]
     fn closetabs_finds_three_background_tabs_on_a_full_strip_and_closes_to_two() {
         for scale in [1.0, 1.5] {
@@ -10759,8 +11545,13 @@ mod tests {
 
     #[test]
     fn a_page_opened_in_the_only_empty_tab_is_replaced_before_finishing() {
-        for blank in ["New Tab - Google Chrome", "新标签页 - Google Chrome"] {
-            let mut h = browser_task("How long?", tab_picture(1, blank, 292, 1, false));
+        for (blank, request) in [
+            ("New Tab - Google Chrome", "How long?"),
+            ("新标签页 - Google Chrome", "How long?"),
+            ("New Tab - Google Chrome", FERRY_REQUEST),
+            ("新标签页 - Google Chrome", "打开X，告诉我渡轮间隔几分钟"),
+        ] {
+            let mut h = browser_task(request, tab_picture(1, blank, 292, 1, false));
             click_cycle(&mut h, 1, 1, 1, 1);
             h.round_with_picture(2, tab_picture(2, GUIDE, 292, 1, false), None);
             h.text(2, "done \"30\"\n");
@@ -10768,7 +11559,7 @@ mod tests {
             let effects = h.round_with_picture(3, tab_picture(3, GUIDE, 292, 1, false), None);
             assert_eq!(request_images(&effects).len(), 1);
             let text = request_text(&effects);
-            assert!(text.contains("reply replacetab now") && !text.contains(NO_EXTRA_TABS));
+            assert!(text.contains(FILLED_BLANK) && !text.contains(NO_EXTRA_TABS));
             assert_eq!(act_commands(&h.reply(3, "replacetab\n")), [2]);
             h.result(2, ActionResult::Ok);
             h.tick(400);
