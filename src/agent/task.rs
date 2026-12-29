@@ -4771,9 +4771,12 @@ impl TaskMachine {
             if app.sources == NoteSources::Multiple {
                 app.sources = NoteSources::Cleared;
             }
+            // Going on with the work after a refusal shows that it was right.
             app.state = if self.target.app_id() != app.id
-                && matches!(app.state, NoteReturn::RefuseOnce | NoteReturn::AfterInput)
-            {
+                && matches!(
+                    app.state,
+                    NoteReturn::RefuseOnce | NoteReturn::AfterInput | NoteReturn::Retry { .. }
+                ) {
                 NoteReturn::AfterInput
             } else {
                 NoteReturn::Allowed
@@ -8433,6 +8436,21 @@ mod tests {
             h.machine.steps.last().unwrap().result,
             StepResult::Rejected(NOTE_RETURN_AFTER_INPUT.into())
         );
+    }
+
+    #[test]
+    fn working_on_after_a_refusal_keeps_checking_the_next_return() {
+        let mut h = in_claims_after_order_note();
+        refuse_first_return(&mut h, 2);
+        for (turn, command) in [(3, 1), (5, 2)] {
+            fill_order(&mut h, turn, command, "FS-294806");
+            h.text(turn + 1, "switch Postroom\n");
+            assert_eq!(h.machine.target, target("Claims"));
+            assert!(
+                request_text(&h.start_round(turn + 2, turn + 2)).contains(NOTE_RETURN_AFTER_INPUT)
+            );
+        }
+        connect_switch(&mut h, 7, "switch Postroom\n", "Postroom");
     }
 
     #[test]
