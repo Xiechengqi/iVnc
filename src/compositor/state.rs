@@ -260,6 +260,9 @@ impl ClientData for ClientState {
 }
 
 #[cfg(test)]
+pub(crate) mod text_input_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use smithay::{

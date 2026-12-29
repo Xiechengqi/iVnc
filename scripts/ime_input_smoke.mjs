@@ -50,7 +50,7 @@ async function select(page,id){
 }
 async function exercise(page,view,app,label){
     const presented=await video(view,label);
-    await app.control('document.getElementById("text").value="";document.getElementById("text").focus();true');
+    await app.control('window.keyups.length=0;document.getElementById("text").value="";document.getElementById("text").focus();true');
     await view.waitForFunction(legacy=>{const s=window.__ivncInput?.textInput.remote;return s?.commit===1&&!!s.focus&&(legacy?!s.enabled:s.enabled)},app.legacy);
     await view.waitForFunction(()=>window.__ivncInput.textInput.focused());
     await view.evaluate(()=>{window.__imeResults=[];const rtc=window.__ivncWebRTC,handler=rtc.ontextinputresult;rtc.ontextinputresult=data=>{window.__imeResults.push(data);handler(data)}});
@@ -59,6 +59,10 @@ async function exercise(page,view,app,label){
     await view.waitForFunction(legacy=>window.__imeResults.some(r=>r.status===(legacy?'applied':'dispatched')),app.legacy);
     assert.equal(await view.evaluate(()=>window.__ivncInput.textCommits.pending.size),0);
     pass(label+': Unicode reaches the application once, with a connection-local receipt');
+    const taps=()=>app.control('window.keyups.filter(e=>e.code==="IntlRo")');
+    if(!app.legacy)await wait(label+' text keyup',async()=>(await taps()).length);
+    assert.deepEqual(await taps(),app.legacy?[]:[{code:'IntlRo',value:text}]);
+    pass(label+(app.legacy?': paste gets no extra keyup':': keyup sees the committed value once'));
     if(!app.legacy&&presented){
         const before=await view.evaluate(()=>[window.__ivncInput._imeTextarea.style.left,window.__ivncInput._imeTextarea.style.top]);
         await app.control('document.getElementById("text").value="x";document.getElementById("text").setSelectionRange(1,1);true');
