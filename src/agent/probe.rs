@@ -813,14 +813,14 @@ async fn collect_turn(engine: &Engine, request: TurnRequest) -> Result<Collected
             EngineEvent::TextDone { truncated } => {
                 if !parser_finished {
                     parser_finished = true;
-                    if let Some(line) = parser.finish(truncated) {
+                    for line in parser.finish(truncated) {
                         record_line(line, &mut collected, &turn, started);
                     }
                 }
             }
             EngineEvent::Ended { usage } => {
                 if !parser_finished {
-                    if let Some(line) = parser.finish(true) {
+                    for line in parser.finish(true) {
                         record_line(line, &mut collected, &turn, started);
                     }
                 }

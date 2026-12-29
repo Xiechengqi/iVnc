@@ -537,6 +537,7 @@ impl Shape {
 #[derive(Default)]
 pub struct LineParser {
     line: String,
+    open_type: Option<String>,
     skipping_overlong: bool,
 }
 
@@ -551,14 +552,12 @@ impl LineParser {
                 continue;
             }
             if c == '\n' {
-                let line = std::mem::take(&mut self.line);
-                if let Some(line) = parse_complete_line(line.strip_suffix('\r').unwrap_or(&line)) {
-                    lines.push(line);
-                }
+                self.complete_line(&mut lines);
                 continue;
             }
             self.line.push(c);
             if self.line.len() > MAX_LINE_BYTES {
+                self.flush_type("", &mut lines);
                 lines.push(Line::Invalid {
                     line: first_chars(&self.line, INVALID_LINE_CHARS),
                     reason: "line too long".into(),
@@ -570,13 +569,60 @@ impl LineParser {
         lines
     }
 
-    pub fn finish(&mut self, truncated: bool) -> Option<Line> {
+    pub fn finish(&mut self, truncated: bool) -> Vec<Line> {
+        let mut lines = Vec::new();
         self.skipping_overlong = false;
-        let line = std::mem::take(&mut self.line);
-        if truncated || line.is_empty() {
-            return None;
+        if truncated {
+            self.line.clear();
+            self.open_type = None;
+        } else {
+            self.complete_line(&mut lines);
+            self.flush_type("\"", &mut lines);
         }
-        parse_complete_line(line.strip_suffix('\r').unwrap_or(&line))
+        lines
+    }
+
+    fn complete_line(&mut self, lines: &mut Vec<Line>) {
+        let mut raw = std::mem::take(&mut self.line);
+        if raw.ends_with('\r') {
+            raw.pop();
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if trimmed == "\"" && self.open_type.is_some() {
+            self.flush_type("\n\"", lines);
+            return;
+        }
+        let line = parse_complete_line(&raw);
+        if matches!(line, Some(Line::Command(_))) {
+            self.flush_type("\"", lines);
+        } else {
+            // Prose or a fence could follow the first line of real multi-line text.
+            self.flush_type("", lines);
+            let mut scanner = Scanner::new(strip_known_bullet(trimmed));
+            if scanner
+                .token()
+                .is_some_and(|s| s.eq_ignore_ascii_case("type"))
+                && scanner
+                    .rest()
+                    .trim_start()
+                    .strip_prefix('"')
+                    .is_some_and(|s| !s.contains('"'))
+            {
+                self.open_type = Some(raw);
+                return;
+            }
+        }
+        lines.extend(line);
+    }
+
+    fn flush_type(&mut self, ending: &str, lines: &mut Vec<Line>) {
+        if let Some(mut raw) = self.open_type.take() {
+            raw.push_str(ending);
+            lines.extend(parse_complete_line(&raw));
+        }
     }
 
     pub fn preview(&self) -> Option<(f64, f64)> {
@@ -800,7 +846,12 @@ fn parse_scroll(mut scanner: Scanner<'_>) -> Result<Command, String> {
 }
 
 fn parse_type(scanner: Scanner<'_>) -> Result<Command, String> {
-    let text = quoted_text(scanner.rest())?;
+    let tail = scanner.rest().trim();
+    let text = if let Some(quoted) = tail.strip_suffix(r"\n").filter(|s| s.ends_with('"')) {
+        quoted_text(quoted)? + "\n"
+    } else {
+        quoted_text(tail)?
+    };
     if text.is_empty() {
         return Err("empty text".into());
     }
@@ -1431,8 +1482,8 @@ mod tests {
         let mut parser = LineParser::default();
         let lines = parser.push(line);
         assert!(lines.is_empty());
-        match parser.finish(false) {
-            Some(Line::Command(command)) => command,
+        match parser.finish(false).as_slice() {
+            [Line::Command(command)] => command.clone(),
             other => panic!("expected command, got {other:?}"),
         }
     }
@@ -1490,7 +1541,7 @@ mod tests {
 
     #[test]
     fn chunks_may_split_every_byte_of_a_multi_command_reply() {
-        let text = "click 1 2 \"是\"\ntype \"汉字\"\nkey ctrl++\n";
+        let text = "click 1 2 \"是\"\ntype \"汉字\"\nkey ctrl++\ntype \"上海";
         for split in 0..=text.len() {
             if !text.is_char_boundary(split) {
                 continue;
@@ -1498,7 +1549,9 @@ mod tests {
             let mut parser = LineParser::default();
             let mut lines = parser.push(&text[..split]);
             lines.extend(parser.push(&text[split..]));
-            assert_eq!(lines.len(), 3, "split {split}");
+            lines.extend(parser.finish(false));
+            assert_eq!(lines.len(), 4, "split {split}");
+            assert_eq!(lines[3], Line::Command(command("type \"上海\"")));
         }
     }
 
@@ -1506,13 +1559,98 @@ mod tests {
     fn finish_discards_a_truncated_last_line() {
         let mut parser = LineParser::default();
         assert!(parser.push("click 1 2").is_empty());
-        assert!(parser.finish(true).is_none());
+        assert!(parser.finish(true).is_empty());
         let mut parser = LineParser::default();
         assert!(parser.push("click 1 2").is_empty());
         assert!(matches!(
-            parser.finish(false),
-            Some(Line::Command(Command::Click { .. }))
+            parser.finish(false).as_slice(),
+            [Line::Command(Command::Click { .. })]
         ));
+    }
+
+    #[test]
+    fn an_open_type_waits_for_a_complete_nonblank_line() {
+        let mut parser = LineParser::default();
+        assert!(parser
+            .push("type \"https://www.baidu.com  \r\n \r\n  \" ")
+            .is_empty());
+        assert_eq!(
+            parser.push("\r\n"),
+            [Line::Command(command(
+                r#"type "https://www.baidu.com  \n""#
+            ))]
+        );
+        assert!(parser.push("1. TYPE \"a\\tb\n\nkey enter").is_empty());
+        assert_eq!(
+            parser.finish(false),
+            [
+                Line::Command(command(r#"type "a\tb""#)),
+                Line::Command(command("key enter"))
+            ]
+        );
+        assert_eq!(
+            parser.push("type \"a\\\"\n"),
+            [Line::Command(Command::Type { text: "a\\".into() })]
+        );
+    }
+
+    #[test]
+    fn open_type_at_the_end_needs_a_complete_reply() {
+        for text in ["type \"上海", "type \"上海\n", "type \"上海\r\n \n"] {
+            for truncated in [false, true] {
+                let mut parser = LineParser::default();
+                assert!(parser.push(text).is_empty());
+                let lines = parser.finish(truncated);
+                if truncated {
+                    assert!(lines.is_empty());
+                } else {
+                    assert_eq!(lines, [Line::Command(command("type \"上海\""))]);
+                }
+                assert!(parser.finish(false).is_empty());
+            }
+        }
+        let mut parser = LineParser::default();
+        assert!(parser.push("type \"unfinished\nkey ent").is_empty());
+        assert!(parser.finish(true).is_empty());
+        assert!(parser.push("type \"").is_empty());
+        assert!(matches!(
+            &parser.finish(false)[..],
+            [Line::Invalid { reason, .. }] if reason == "empty text"
+        ));
+    }
+
+    #[test]
+    fn only_type_recovers_and_never_types_the_first_line_of_prose() {
+        for line in ["note \"a", "ask \"a", "done \"a", "click 1 2 \"a"] {
+            assert!(matches!(
+                &LineParser::default().push(&format!("{line}\n"))[..],
+                [Line::Invalid { reason, .. }] if reason == "missing closing quote"
+            ));
+        }
+        for next in ["another line\"", "key what", "```", "# comment", "type \"b"] {
+            let mut parser = LineParser::default();
+            let mut expected = vec![Line::Invalid {
+                line: "type \"a".into(),
+                reason: "missing closing quote".into(),
+            }];
+            let rest = format!("{next}\nlook\n");
+            expected.extend(LineParser::default().push(&rest));
+            assert!(parser.push("type \"a\n").is_empty());
+            assert_eq!(parser.push(&rest), expected, "{next}");
+        }
+    }
+
+    #[test]
+    fn overlong_lines_cannot_be_recovered_or_overtake_an_open_type() {
+        let long = format!("type \"{}", "x".repeat(MAX_LINE_BYTES));
+        let mut parser = LineParser::default();
+        assert!(parser.push("type \"first\n").is_empty());
+        assert!(matches!(
+            &parser.push(&format!("{long}\nkey enter\n"))[..],
+            [Line::Invalid { reason: first, .. }, Line::Invalid { reason: second, .. }, Line::Command(Command::Key { .. })]
+                if first == "missing closing quote" && second == "line too long"
+        ));
+        assert!(parser.finish(false).is_empty());
     }
 
     #[test]
@@ -1549,7 +1687,7 @@ mod tests {
             lines.last(),
             Some(Line::Command(Command::Click { .. }))
         ));
-        assert!(parser.finish(false).is_none());
+        assert!(parser.finish(false).is_empty());
     }
 
     #[test]
@@ -2006,12 +2144,27 @@ mod tests {
 
     #[test]
     fn every_byte_split_of_ascii_commands_is_equivalent() {
-        let text = "click 1 2\ntype \"abc\"\nkey ctrl+l\n";
-        let expected = commands(text);
+        let text = concat!(
+            "click 1 2\ntype \"abc\"\nkey ctrl+l\n",
+            "type \"https://www.dangdang.com\\n\"\n",
+            "type \"http://www.weather.com.cn\"\\n\r\n",
+            "type \"https://www.baidu.com\r\n\n  \"  \r\n",
+            "type \"https://www.12306.cn/index/\nkey enter\nwait 5000\n",
+            "type \"last\nkey enter"
+        );
+        let expected = commands(concat!(
+            "click 1 2\ntype \"abc\"\nkey ctrl+l\n",
+            "type \"https://www.dangdang.com\\n\"\n",
+            "type \"http://www.weather.com.cn\\n\"\n",
+            "type \"https://www.baidu.com\\n\"\n",
+            "type \"https://www.12306.cn/index/\"\nkey enter\nwait 5000\n",
+            "type \"last\"\nkey enter\n"
+        ));
         for split in 0..=text.len() {
             let mut parser = LineParser::default();
             let mut lines = parser.push(&text[..split]);
             lines.extend(parser.push(&text[split..]));
+            lines.extend(parser.finish(false));
             let parsed: Vec<Command> = lines
                 .into_iter()
                 .map(|line| match line {
@@ -2056,7 +2209,8 @@ mod tests {
             "move 1 2 \"unclosed",
             "scroll 1 2 sideways",
             "scroll 1 2 down nope",
-            "type \"unclosed",
+            "type unquoted",
+            "type \"value\" \\n",
             "type \"\"",
             "key ctrl+wat",
             "key ctrl+",
