@@ -14,6 +14,7 @@ use smithay::reexports::{
         Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, WEnum,
     },
 };
+use smithay::{backend::input::KeyState, input::keyboard::Keycode, utils::SERIAL_COUNTER};
 use std::sync::Mutex;
 
 struct SurroundingUpdate {
@@ -154,7 +155,7 @@ impl TextInputState {
 
     /// False means the focused editor did not enable this protocol. Never infer
     /// support just from a client having bound the manager.
-    pub fn commit_text(&self, text: &str) -> bool {
+    fn commit_text(&self, text: &str) -> bool {
         // Keep every event below Wayland's maximum message size.
         if text.len() > 48 * 1024 || text.contains('\0') {
             return false;
@@ -227,6 +228,44 @@ impl TextInputState {
 }
 
 impl Compositor {
+    pub fn commit_text(&mut self, text: &str) -> bool {
+        if !self.text_input.commit_text(text) {
+            return false;
+        }
+        // Some pages only update suggestions on keyup. Forward a tap without changing XKB state.
+        self.tap_after_text_commit();
+        true
+    }
+
+    fn tap_after_text_commit(&mut self) {
+        const KEY_RO: Keycode = Keycode::new(89 + 8);
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return;
+        };
+        if keyboard.current_focus() != self.text_input.focus
+            || keyboard.pressed_keys().contains(&KEY_RO)
+        {
+            return;
+        }
+        let mapped = keyboard.with_xkb_state(self, |ctx| {
+            let xkb = ctx.xkb().lock().unwrap();
+            // SAFETY: the keymap is only borrowed while the XKB guard is held.
+            let map = unsafe { xkb.keymap() };
+            (0..map.num_layouts_for_key(KEY_RO)).any(|layout| {
+                (0..map.num_levels_for_key(KEY_RO, layout))
+                    .any(|level| !map.key_get_syms_by_level(KEY_RO, layout, level).is_empty())
+            })
+        });
+        if mapped {
+            return;
+        }
+        let time = self.start_time.elapsed().as_millis() as u32;
+        for state in [KeyState::Pressed, KeyState::Released] {
+            let serial = SERIAL_COUNTER.next_serial();
+            keyboard.input_forward(self, KEY_RO, state, serial, time, false);
+        }
+    }
+
     /// Only editor capabilities and caret geometry leave the compositor. Never
     /// expose surrounding text (especially passwords) to browser viewers.
     pub fn text_input_message(&self) -> String {

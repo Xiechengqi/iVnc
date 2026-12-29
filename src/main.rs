@@ -1674,7 +1674,7 @@ impl AgentInjector for MainAgentInjector<'_> {
     }
 
     fn commit_text(&mut self, text: &str) -> bool {
-        self.state.text_input.commit_text(text)
+        self.state.commit_text(text)
     }
 
     fn begin_paste(
@@ -1753,6 +1753,32 @@ impl AgentInjector for MainAgentInjector<'_> {
         );
         staleness
     }
+}
+
+#[test]
+fn agent_commit_has_one_tap_after_done_without_human_activity() {
+    let config = Config::default();
+    let shared = Arc::new(web::SharedState::new(
+        config.clone(),
+        config::ui::UiConfig::from_env(&config),
+        mpsc::unbounded_channel().0,
+        Arc::new(runtime_settings::RuntimeSettings::new(&config)),
+        None,
+        None,
+    ));
+    compositor::state::text_input_tests::assert_commit_with_tap(|state, text| {
+        let mut injector = MainAgentInjector {
+            state,
+            backend: &mut HeadlessBackend::new(64, 64, 1.0).unwrap(),
+            shared: &shared,
+            source_width: 64,
+            source_height: 64,
+            prev_cursor_pos: &mut PointerPosition::new(64, 64),
+        };
+        assert!(!injector.commit_text("a\0b"));
+        assert!(injector.commit_text(text));
+    });
+    assert_eq!(shared.human_input.epoch(), 0);
 }
 
 fn inject_button(
