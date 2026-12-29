@@ -138,7 +138,8 @@ try {
     pass('a valid stream-less track event attaches and displays the received video track');
 
     const blocked = await viewer('blocked', 'blocked');
-    await waitFor('actionable autoplay rejection', async () => (await blocked.evaluate(inspect)).state === 'blocked');
+    await waitFor('actionable autoplay rejection', async () => (await blocked.evaluate(inspect)).state === 'blocked'
+        && await blocked.evaluate(`window.__ivncWebRTC.peerConnection.connectionState === 'connected'`));
     const b = await blocked.evaluate(inspect);
     assert(b.button && !b.statusHidden && b.paused && !b.first);
     await blocked.evaluate('window.__blockVideo=false');

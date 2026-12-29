@@ -197,6 +197,7 @@ try {
     await con(`document.querySelector('#f-exec').value='amp-desktop';document.querySelector('#f-env').value='EXAMPLE=keep'`);
     await screenshot('desktop-launch-simple.png');
     pass('desktop command stays simple with automatic defaults and advanced launch settings collapsed');
+    await click('#app-more-label',true);
     await click('#desktop-launch-advanced > summary',true);
     await waitFor('launch identity',()=>con(`document.querySelector('#desktop-launch-context').textContent.includes('UID')`));
     await click('[aria-controls="f-desktop-compat-listbox"]',true);
@@ -222,8 +223,7 @@ try {
     await key('Escape','Escape',27);assert(!await childOpen());assert(await consoleOpen());
     pass('styled type selector updates native values and dependent fields; Escape closes one level at a time');
     await edit(detailApp.id);
-    assert.equal(await con(`document.querySelector('#desktop-launch-advanced').open`),false);
-    await click('#desktop-launch-advanced > summary',true);
+    assert(await con(`document.querySelector('#app-more').open && document.querySelector('#desktop-launch-advanced').open`));
     assert.equal(await con(`document.querySelector('#f-desktop-sandbox').value`),'preserve');
     await click('#desktop-launch-details > summary',true);
     await waitFor('actual launch report in editor',()=>con(`document.querySelector('#desktop-launch-info').textContent.includes('sleep 599')`));
@@ -231,9 +231,8 @@ try {
     await screenshot('desktop-launch-details.png');await closeChild();
     pass('editing retains saved launch policies and displays the actual server launch report on demand');
 
-    await openAdd();
-    await con(`document.querySelector('#f-app-type').value='desktop';document.querySelector('#f-app-type').dispatchEvent(new Event('change'));
-        document.querySelector('#f-name').value='First shared add';document.querySelector('#f-exec').value='sleep 597';
+    await openAdd(); await click('#app-more-label',true);
+    await con(`document.querySelector('#f-name').value='First shared add';document.querySelector('#f-exec').value='sleep 597';
         document.querySelector('#f-share-enabled').click();document.querySelector('#f-share-password').value='first-sharing-password'`);
     assert(await con(`!document.querySelector('#sharing-section').hidden&&document.querySelector('#share-url-copy').disabled`));
     await click('#modal-save',true);
@@ -284,6 +283,7 @@ try {
     pass('late editor and log replies cannot modify a newer dialog, even when cancellation is ignored');
 
     await edit(a.id);await waitFor('sharing loaded',()=>con(`!document.querySelector('#f-share-enabled').disabled`));
+    await click('#app-more-label',true);
     await con(`window.__writes=[];window.__holdWrite=true;window.fetch=(url,options={})=>{
         const path=String(url);if(options.method==='PUT')__writes.push(path);
         if(path==='/api/apps/${a.id}'&&options.method==='PUT'&&__holdWrite){__holdWrite=false;return new Promise(resolve=>__held.push(()=>__realFetch(url,options).then(resolve)))}
@@ -317,7 +317,7 @@ try {
     // The first language follows the browser, which may be either one.
     if(await con(`document.querySelector('#lang-toggle').textContent!=='English'`)){await click('#lang-toggle',true);await waitFor('Chinese labels',()=>con(`document.querySelector('#nav-overview').textContent==='概览'`));}
     await click('#lang-toggle',true);await waitFor('English labels',()=>con(`document.querySelector('#nav-overview').textContent==='Overview'`));
-    await openAdd();assert.equal(await con(`document.querySelector('#f-app-type + .console-select').textContent`),'Background App');await closeChild();
+    await openAdd();assert.equal(await con(`document.querySelector('#f-app-type + .console-select').textContent`),'Desktop App');await closeChild();
     pass('remote probes are scoped to their dialog; translated selectors retain their value and disabled state');
 
     await openAdd();const oldDialogId=await con('__ivncConsoleDialogState.id');
@@ -517,6 +517,7 @@ try {
     await screenshot('console-narrow.png');
     await click('#add-app-btn');await click('#f-app-type + .console-select');
     await key('Home','Home',36);await key('ArrowDown','ArrowDown',40);await key('Enter','Enter',13);
+    await click('#app-more-label');
     await click('#desktop-launch-advanced > summary');
     await click('[aria-controls="f-desktop-compat-listbox"]');
     const launchPopup=await evaluate(rectCode(`document.querySelector('#f-desktop-compat-listbox')`));

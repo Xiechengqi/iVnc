@@ -173,6 +173,8 @@ for (const engine of ['chromium', 'webkit']) {
     for (const phone of [false, true]) test(`${engine} / ${phone ? 'phone' : 'desktop'}`, { timeout: 90000 }, async t => {
         const browser = await engines[engine].launch(engine === 'chromium' ? { executablePath: process.env.CHROME_BIN } : {});
         t.after(() => browser.close());
+        for (const lang of ['zh', 'en']) await t.test('A1 A4 A6 – add an installed app and open it / ' + lang,
+            t => addProgram(t, browser, phone, lang));
         await t.test('E1 E2 E6 – first launch, two devices and keyboard activation', t =>
             fresh(t, browser, phone, engine === 'chromium'));
         await t.test('E2 E3 E9 – switching, restore, multi view, close, reconnect and end', t => transitions(t, browser, phone));
@@ -183,6 +185,66 @@ for (const engine of ['chromium', 'webkit']) {
         await t.test('E8 E9 – remote input, superseded start and hidden requests', t => inputAndRequests(t, browser, phone));
         await t.test('E9 – late lists, empty catalog, Add and order updates', t => catalog(t, browser, phone));
     });
+}
+
+async function addProgram(t, browser, phone, lang) {
+    const { page, api } = await device(t, browser, phone, { lang, apps: [] });
+    if (!phone) await page.setViewportSize({ width: 1280, height: 720 });
+    const programs = Array.from({ length: 60 }, (_, i) => ({
+        name: (lang === 'zh' ? '程序' : 'Program ') + i, command: `/opt/program-${i} --flag 'two words'`,
+    }));
+    const chosen = programs.at(-1), requests = [];
+    await page.route('**/api/apps/installed*', route => {
+        requests.push(new URL(route.request().url()).search);
+        return route.fulfill({ json: { apps: programs } });
+    });
+    await page.route('**/api/apps', route => {
+        if (route.request().method() !== 'POST') return route.fallback();
+        const body = route.request().postDataJSON();
+        const app = { ...body, id: body.creation_id, status: 'stopped', name_revision: 0 };
+        api.apps.push(app);
+        return route.fulfill({ status: 201, json: { ok: true, app } });
+    });
+    await play(page); await push(page);
+    const click = node => phone ? node.tap() : node.click();
+    const add = launcher(page).locator('.launcher-add');
+    await click(add);
+    const form = page.frameLocator('#settings-frame');
+    const picker = form.locator('#f-desktop-preset + button');
+    await picker.waitFor();
+    assert(await picker.evaluate(el => el === document.activeElement));
+    assert.equal(await form.locator('#app-more-label').innerText(), lang === 'zh' ? '更多设置' : 'More settings');
+    assert(await form.locator('.app-modal').evaluate(el => el.scrollHeight <= el.clientHeight + 1 && el.scrollWidth <= el.clientWidth + 1));
+    await click(picker);
+    const list = form.locator('#f-desktop-preset-listbox');
+    const last = list.getByRole('option', { name: chosen.name, exact: true });
+    await last.waitFor();
+    assert(await list.evaluate(el => el.scrollHeight > el.clientHeight && el.getBoundingClientRect().top >= 0
+        && el.getBoundingClientRect().bottom <= innerHeight && el.children.length === 63));
+    if (!phone) {
+        await list.hover();
+        await page.mouse.wheel(0, 2800);
+        await page.waitForFunction(() => document.querySelector('#settings-frame').contentDocument
+            .querySelector('#f-desktop-preset-listbox').scrollTop > 0);
+    }
+    await click(last);
+    assert.equal(await form.locator('#f-name').inputValue(), chosen.name);
+    assert.equal(await form.locator('#f-exec').inputValue(), chosen.command);
+    await click(form.locator('#modal-save'));
+    await page.locator('#settings-frame').waitFor({ state: 'hidden' });
+    assert.deepEqual(requests, ['?lang=' + lang]);
+    assert.deepEqual(api.starts, []);
+    const [app] = api.apps;
+    assert.equal(app.desktop_preset, 'custom');
+    assert.equal(app.exec_command, chosen.command);
+    await push(page, [], [], 2);
+    await entry(page, app.id).waitFor();
+    assert.equal(await launcher(page).locator('.launcher-name').innerText(), chosen.name);
+    const start = page.waitForRequest('**/api/apps/' + app.id + '/start');
+    await click(entry(page, app.id)); await start;
+    await push(page, [tab(app)], [], 2);
+    await active(page, app.id).waitFor();
+    assert.deepEqual(api.starts, [app.id]);
 }
 
 async function crash(t, browser, phone) {

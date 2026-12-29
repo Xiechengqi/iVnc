@@ -43,6 +43,7 @@ const WATCH_AFTER_INPUT: Duration = Duration::from_millis(120);
 const CLOSE_RETRY: Duration = Duration::from_secs(5);
 const TAB_CLOSE_RETRY: Duration = Duration::from_secs(10);
 const TAB_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+const TAB_CLOSE_SETTLE: Duration = Duration::from_secs(1);
 const LARGE_CHANGE_SHARE: f32 = 0.3;
 const SETTLE_QUIET: Duration = Duration::from_millis(80);
 const EXTENDED_SETTLE_QUIET: Duration = Duration::from_millis(250);
@@ -545,6 +546,14 @@ impl TabLayout {
         self.count.is_some() || self.plus_x.is_some()
     }
 
+    fn extra_tabs(self, now: Self) -> Option<bool> {
+        // After a mouse close, Chrome can keep the tabs narrow until the pointer leaves.
+        if let Some((before, after)) = self.count.zip(now.count) {
+            return Some(after > before);
+        }
+        Some(now.plus_x? > self.plus_x? + TAB_TOLERANCE)
+    }
+
     fn decreased_to(self, now: Self) -> bool {
         if let Some((before, after)) = self.plus_x.zip(now.plus_x) {
             return after + TAB_TOLERANCE < before;
@@ -695,11 +704,7 @@ impl TabStrip {
         let now = measurement
             .get_or_init(|| TabMeasurement::read(picture))
             .layout;
-        // After a mouse close, Chrome can keep the tabs narrow until the pointer leaves.
-        if let Some((before, after)) = self.layout.count.zip(now.count) {
-            return Some(after > before);
-        }
-        Some(now.plus_x? > self.layout.plus_x? + TAB_TOLERANCE)
+        self.layout.extra_tabs(now)
     }
 
     fn filled_blank_tab(&self, picture: &Picture) -> bool {
@@ -1003,6 +1008,11 @@ impl DoneCheck {
 
     fn answer_notice(&self, tabs: Option<&TabCleanup>) -> Option<String> {
         let answer: String = self.answer.as_ref()?.chars().take(600).collect();
+        if matches!(tabs, Some(TabCleanup::NoExtra)) {
+            return Some(format!(
+                "Your answer {answer:?} is kept for the user. There is nothing left to close in this window. After any other cleanup, write done with this answer and do not open a page again."
+            ));
+        }
         if let Some(TabCleanup::CloseTabs(notice)) = tabs {
             return Some(format!(
                 "Your answer {answer:?} is kept for the user. {notice}"
@@ -1528,11 +1538,19 @@ pub enum Effect {
     },
 }
 
+#[derive(Clone, Copy, Debug)]
+enum TabCloseStep {
+    Find,
+    Click { expected: usize },
+    RestoreBlank,
+    // A standalone replacetab should leave the tab count unchanged.
+    Replace(TabLayout),
+}
+
 #[derive(Clone, Debug)]
 struct ClosingTabs {
-    expected: Option<usize>,
+    step: TabCloseStep,
     clicks: usize,
-    replacing: bool,
     deadline: Instant,
     done: Option<Option<String>>,
     picture: Option<TaskPicture>,
@@ -1545,6 +1563,7 @@ struct RoundSeed {
     done_check: Option<CleanupCheck>,
     closing_tabs: Option<ClosingTabs>,
     click_y: Option<f64>,
+    only_tidied: bool,
     zoom: Option<NormalizedRect>,
     after_submit: bool,
     change_restart_used: bool,
@@ -1721,6 +1740,7 @@ enum QueuedItem {
 enum CloseTail {
     Waiting,
     Done(Option<String>),
+    Invalid,
 }
 
 #[derive(Clone, Debug)]
@@ -1938,7 +1958,7 @@ impl Round {
         self.seed
             .closing_tabs
             .as_ref()
-            .is_some_and(|run| run.expected.is_some())
+            .is_some_and(|run| !matches!(run.step, TabCloseStep::Find))
     }
 
     fn text_over(&self) -> bool {
@@ -3837,6 +3857,7 @@ impl TaskMachine {
             done_check: None,
             closing_tabs: None,
             click_y: None,
+            only_tidied: false,
             zoom: None,
             after_submit: false,
             change_restart_used: false,
@@ -3864,6 +3885,7 @@ impl TaskMachine {
             done_check: round.seed.done_check.clone(),
             closing_tabs: None,
             click_y: round.seed.click_y,
+            only_tidied: same_logical_round && round.seed.only_tidied,
             zoom: round.zoom_next.or(round.seed.zoom),
             after_submit: round.seed.after_submit,
             change_restart_used: round.change_restart_used,
@@ -4387,34 +4409,46 @@ impl TaskMachine {
                 let measure = || measurement.get_or_init(|| TabMeasurement::read(picture));
                 let start = strip.and_then(|s| s.layout.count);
                 let count = start.and_then(|_| measure().layout.count);
-                let confirmed = run.expected.is_none() || count == run.expected;
+                let confirmed = match run.step {
+                    TabCloseStep::Find => true,
+                    TabCloseStep::Click { expected } => count == Some(expected),
+                    TabCloseStep::RestoreBlank => count == Some(1),
+                    // A shrinking tab can lose its x before the + slides back into place.
+                    TabCloseStep::Replace(before) => {
+                        strip.is_none() || before.extra_tabs(measure().layout) != Some(true)
+                    }
+                };
                 let started_empty = strip.is_some_and(TabStrip::started_empty);
                 let replace = started_empty
                     && count == Some(1)
                     && strip.is_some_and(|s| s.filled_blank_tab(picture));
-                let finished = confirmed && count.is_some() && count == start && !replace;
+                let standalone = matches!(run.step, TabCloseStep::Replace(_));
+                let finished =
+                    confirmed && (standalone || count.is_some() && count == start && !replace);
                 let mut command = None;
                 let mut done = None;
                 // When we started empty, only the picture after the last click
                 // tells us whether done can run now or must follow a replacement.
                 if finished && run.clicks > 0 {
                     done = run.done.take();
-                } else if confirmed && !run.replacing && now < run.deadline {
+                } else if confirmed
+                    && matches!(run.step, TabCloseStep::Find | TabCloseStep::Click { .. })
+                    && now < run.deadline
+                {
                     if replace
                         && self.pending_close(now).is_none()
                         && !self.stale_tab_picture(picture)
                     {
                         command = Some(Command::ReplaceTab);
-                        run.replacing = true;
-                        run.expected = Some(1);
+                        run.step = TabCloseStep::RestoreBlank;
                         done = run.done.take();
                     } else if let Some((x, n)) =
                         strip.and_then(|s| s.close_target(measure())).zip(count)
                     {
                         command = Some(self.tab_click(picture, x, run.clicks == 0));
                         run.clicks += 1;
-                        run.expected = Some(n - 1);
-                        if !started_empty && run.expected == start {
+                        run.step = TabCloseStep::Click { expected: n - 1 };
+                        if !started_empty && Some(n - 1) == start {
                             done = run.done.take();
                         }
                     }
@@ -4435,7 +4469,7 @@ impl TaskMachine {
                     }
                     return;
                 }
-                if !finished && start.is_some() && now < run.deadline {
+                if !finished && (start.is_some() || standalone) && now < run.deadline {
                     seed.closing_tabs = Some(run);
                     self.change_seed = Some(seed);
                     self.settle_since = Some(now);
@@ -4443,7 +4477,7 @@ impl TaskMachine {
                     self.touch();
                     return;
                 }
-                if run.expected.is_none() {
+                if matches!(run.step, TabCloseStep::Find) {
                     let reason = if finished {
                         NO_EXTRA_TABS
                     } else {
@@ -4455,9 +4489,10 @@ impl TaskMachine {
                     if self.state != TaskState::Running {
                         return;
                     }
-                    close_failed = true;
-                } else if !finished {
-                    let closed = run.clicks - usize::from(!confirmed && !run.replacing);
+                    close_failed = !finished || !self.done_check.has_kept_answer();
+                } else if !finished && !standalone {
+                    let closed = run.clicks
+                        - usize::from(!confirmed && matches!(run.step, TabCloseStep::Click { .. }));
                     let unit = if closed == 1 { "tab" } else { "tabs" };
                     seed.notices.push(format!(
                         "Closed {closed} {unit} so far — close the rest one at a time."
@@ -4536,9 +4571,13 @@ impl TaskMachine {
                         && check.remaining.is_empty()
                 }
                 None => {
-                    (self.done_check.closed_window
-                        || seed.click_y.is_some_and(|y| y < TAB_STRIP_HEIGHT))
-                        && !self.has_apps_to_close()
+                    let tidied = if self.done_check.has_kept_answer() {
+                        seed.only_tidied
+                    } else {
+                        self.done_check.closed_window
+                            || seed.click_y.is_some_and(|y| y < TAB_STRIP_HEIGHT)
+                    };
+                    tidied && !self.has_apps_to_close()
                 }
             };
             if only_tabs && !close_failed && self.done_check.changed_windows.is_empty() {
@@ -4618,8 +4657,11 @@ impl TaskMachine {
                 check.had_input,
                 tabs.as_ref(),
             ));
-        } else {
+        }
+        if seed.done_check.is_none() || matches!(tabs, Some(TabCleanup::NoExtra)) {
             notices.extend(self.done_check.answer_notice(tabs.as_ref()));
+        }
+        if seed.done_check.is_none() {
             if matches!(tabs, Some(TabCleanup::FilledBlank)) {
                 // The + alone cannot confirm a close. Keep protecting the last
                 // tab, but don't suggest replacing it after an unconfirmed click.
@@ -5288,6 +5330,12 @@ impl TaskMachine {
                 (CloseTail::Waiting, Line::Command(Command::Done { text })) => {
                     *tail = CloseTail::Done(text);
                 }
+                (_, Line::Invalid { line, reason }) => {
+                    // Keep reading diagnostics, but don't accept a done across a bad line.
+                    round.invalid.push(ContextInvalidLine { line, reason });
+                    *tail = CloseTail::Invalid;
+                }
+                (CloseTail::Invalid, _) => {}
                 _ => {
                     round.text_done = true;
                     round.ignore_rest = true;
@@ -6110,7 +6158,7 @@ impl TaskMachine {
                         .seed
                         .closing_tabs
                         .as_mut()
-                        .filter(|c| c.expected.is_none())
+                        .filter(|c| matches!(c.step, TabCloseStep::Find))
                     {
                         closing.done = Some(text);
                         return;
@@ -6794,9 +6842,8 @@ impl TaskMachine {
                 if let Some(round) = self.round.as_mut() {
                     round.assistant_lines.push(command.source());
                     round.seed.closing_tabs = Some(ClosingTabs {
-                        expected: None,
+                        step: TabCloseStep::Find,
                         clicks: 0,
-                        replacing: false,
                         deadline: now + TAB_CLOSE_TIMEOUT,
                         done: None,
                         picture: self.last_picture.clone(),
@@ -7107,12 +7154,63 @@ impl TaskMachine {
     }
 
     fn last_click_y(&self, round: &Round) -> Option<f64> {
-        let Command::Click { x, y, .. } = round.successful_inputs().next_back()?.command else {
+        self.click_y(round, &round.successful_inputs().next_back()?.command)
+    }
+
+    fn click_y(&self, round: &Round, command: &Command) -> Option<f64> {
+        let Command::Click { x, y, .. } = *command else {
             return None;
         };
         let picture = round.picture.as_ref()?;
         let (_, y) = self.normalized_point((x, y), picture)?;
         Some(y * picture.height as f64 / picture.scale)
+    }
+
+    fn only_tidied(&self, round: &Round) -> bool {
+        // Refused closes are absent from input_records. Check the whole reply,
+        // since a final close can also follow typing or a click on the page.
+        let mut inputs = round
+            .records
+            .iter()
+            .filter(|r| !matches!(r.command, Command::Wait { .. }))
+            .peekable();
+        (round.seed.closing_tabs.is_some() || inputs.peek().is_some())
+            && inputs.all(|record| match record.outcome {
+                CommandOutcome::KeptTab
+                | CommandOutcome::KeptOpen
+                | CommandOutcome::ProtectedClose(_)
+                | CommandOutcome::WaitingForTabClose => true,
+                CommandOutcome::Ok => {
+                    record.command.closes_window()
+                        || matches!(record.command, Command::Close { .. })
+                        || (round.tab_protection.is_none()
+                            && self
+                                .click_y(round, &record.command)
+                                .is_some_and(|y| y < TAB_STRIP_HEIGHT))
+                }
+                _ => false,
+            })
+    }
+
+    // A standalone replacetab needs the same check as the last step of
+    // closetabs, but its trailing done has already been handled.
+    fn replacement_check(&self, round: &Round) -> Option<ClosingTabs> {
+        let last = round.successful_inputs().next_back()?;
+        if last.command != Command::ReplaceTab {
+            return None;
+        }
+        let strip = self.tab_strips.get(self.target.app_id())?;
+        if !strip.matches(round.picture.as_ref()?) {
+            return None;
+        }
+        let before = round.measure_tabs()?.layout;
+        Some(ClosingTabs {
+            step: TabCloseStep::Replace(before),
+            clicks: 0,
+            deadline: last.result_at + TAB_CLOSE_SETTLE,
+            done: None,
+            picture: None,
+        })
     }
 
     fn close_round_ready(&mut self, now: Instant, effects: &mut Vec<Effect>) {
@@ -7207,8 +7305,10 @@ impl TaskMachine {
                 .take()
                 .filter(|_| round.input_started > 0)
             {
-                self.done_check.closed_window =
-                    success.is_some() && (run.replacing || self.done_check.has_kept_answer());
+                self.done_check.closed_window = success.is_some()
+                    && (matches!(run.step, TabCloseStep::RestoreBlank)
+                        || self.done_check.has_kept_answer());
+                seed.only_tidied = round.seed.only_tidied && success.is_some();
                 if success.is_none() {
                     run.done = None;
                 }
@@ -7438,9 +7538,12 @@ impl TaskMachine {
         }
         let mut seed = self.fresh_seed(notices);
         seed.after_submit = after_submit;
+        seed.only_tidied = self.done_check.has_kept_answer() && self.only_tidied(&round);
         if let Some(mut run) = round.seed.closing_tabs.take() {
             run.deadline = now + TAB_CLOSE_TIMEOUT;
             seed.closing_tabs = Some(run);
+        } else {
+            seed.closing_tabs = self.replacement_check(&round);
         }
         // A tab-strip click cannot have closed an extra tab if there was none.
         if round.tab_protection.is_none() {
@@ -8626,6 +8729,8 @@ mod tests {
     use super::*;
     use crate::compositor::observer::{ObserverUpdate, SceneState, TextFocus};
     use std::sync::Arc;
+
+    mod long_answer;
 
     const LEASE: u64 = 77;
 
@@ -13460,7 +13565,7 @@ mod tests {
         h.tick(400);
         let unchanged = h.round_with_picture(5, two.clone(), None);
         assert!(act_commands(&unchanged).is_empty() && !has_start_turn(&unchanged, 3));
-        h.tick(1600);
+        assert_eq!(fetches(&h.tick(1600)), [5]);
         let next = h.round_with_picture(5, two, None);
         assert!(act_commands(&next).is_empty());
         assert_eq!(h.machine.next_command, 4);
@@ -14087,6 +14192,146 @@ mod tests {
     }
 
     #[test]
+    fn replacetab_waits_out_the_closing_tab_or_finishes_after_a_refused_click() {
+        let blank = strip_picture(1, NEW_TAB, &[6], 1.0);
+        let page = strip_picture(2, GUIDE, &[10], 1.0);
+        // The old tab has lost its x but still pushes the + 50 pixels to the right.
+        let moving = drawn_tabs(4, NEW_TAB, 342, 1, false, &[(256, 6)]);
+        for timeout in [false, true] {
+            let mut h = browser_task("Read", blank.clone());
+            click_cycle(&mut h, 1, 1, 1, 1);
+            h.round_with_picture(2, page.clone(), None);
+            let answer = h.picture();
+            h.text(2, "done \"30\"\n");
+            let check = h.round_with_picture(3, page.clone(), None);
+            assert!(request_text(&check).contains(FILLED_BLANK));
+            assert_replace_tab(&h.reply(3, "replacetab\n"), 2, 2);
+            h.result(2, ActionResult::Ok);
+            h.tick(400);
+            let waiting = h.round_with_picture(4, moving.clone(), None);
+            assert!(!has_start_turn(&waiting, 4) && act_commands(&waiting).is_empty());
+            assert_eq!(fetches(&h.tick(80)), [4]);
+            if timeout {
+                let still_moving = h.round_with_picture(4, moving.clone(), None);
+                assert!(!has_start_turn(&still_moving, 4));
+                assert_eq!(fetches(&h.tick(520)), [4]);
+                let next = h.round_with_picture(4, moving.clone(), None);
+                assert!(request_text(&next).contains("Reply with one click on the x"));
+                assert!(act_commands(&h.text(4, "click 256 20\n")).is_empty());
+                assert!(matches!(&h.machine.steps.last().unwrap().result,
+                    StepResult::Rejected(reason) if reason.contains("this tab was open")));
+            }
+            let round = if timeout { 5 } else { 4 };
+            let end = h.round_with_picture(
+                round,
+                Picture {
+                    frame: 5,
+                    ..blank.clone()
+                },
+                None,
+            );
+            assert!(!has_start_turn(&end, round));
+            assert_eq!(h.machine.state, TaskState::Done);
+            assert_eq!(h.machine.summary.as_deref(), Some("30"));
+            h.assert_picture(&answer);
+        }
+    }
+
+    #[test]
+    fn a_protected_close_finishes_on_no_extra_tabs_only_with_a_kept_answer() {
+        let first = strip_picture(1, START_PAGE, &[6], 1.0);
+        for command in ["key ctrl+w", "key alt+f4", "closetabs"] {
+            for done in ["done", "done \"30\""] {
+                let mut h = browser_task("Read", first.clone());
+                h.text(1, &format!("click 100 100\n{done}\n"));
+                h.result(1, ActionResult::Ok);
+                h.tick(400);
+                h.round_with_picture(2, first.clone(), None);
+                assert!(act_commands(&h.reply(2, command)).is_empty());
+                let next = h.round_with_picture(3, first.clone(), None);
+                if done == "done" {
+                    assert!(has_start_turn(&next, 3), "{command}");
+                    assert!(!request_text(&next).contains("kept for the user"));
+                } else {
+                    assert!(!has_start_turn(&next, 3), "{command}");
+                    assert_eq!(h.machine.summary.as_deref(), Some("30"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_refused_tab_click_does_not_override_other_cleanup() {
+        let first = strip_picture(1, START_PAGE, &[6], 1.0);
+        let two = strip_picture(2, GUIDE, &[6, 10], 1.0);
+        for app in [true, false] {
+            let mut h = browser_task("Read", first.clone());
+            request_cleanup(&mut h);
+            h.round_with_picture(2, two.clone(), None);
+            if app {
+                h.machine.apps_enabled = true;
+                h.input(Input::AppStarted {
+                    id: "editor".into(),
+                    generation: "new".into(),
+                });
+            } else {
+                h.machine.done_check.changed_windows.insert("other".into());
+            }
+            assert!(act_commands(&h.text(2, "click 256 20\n")).is_empty());
+            let next = h.round_with_picture(3, first.clone(), None);
+            assert!(has_start_turn(&next, 3));
+            let text = request_text(&next);
+            assert!(text.contains(NO_EXTRA_TABS));
+            assert!(text.contains(r#"Your answer "30" is kept for the user"#));
+        }
+    }
+
+    #[test]
+    fn a_failed_reply_with_input_does_not_inherit_a_previous_refused_close() {
+        let first = strip_picture(1, START_PAGE, &[6], 1.0);
+        let two = strip_picture(2, GUIDE, &[6, 10], 1.0);
+        let mut h = browser_task("Read", first.clone());
+        request_cleanup(&mut h);
+        h.round_with_picture(2, two.clone(), None);
+        assert!(act_commands(&h.text(2, "click 256 20\n")).is_empty());
+        h.round_with_picture(3, two, None);
+        assert_eq!(act_commands(&h.text(3, "type \"more\"\n")), [2]);
+        fail_request(&mut h, EngineErrorKind::Server, 503);
+        h.result(2, ActionResult::Ok);
+        h.tick(400);
+        assert!(has_start_turn(&h.round_with_picture(4, first, None), 4));
+    }
+
+    #[test]
+    fn real_work_before_a_close_still_needs_the_model_when_no_tabs_remain() {
+        let first = strip_picture(1, START_PAGE, &[6], 1.0);
+        let two = strip_picture(2, GUIDE, &[6, 10], 1.0);
+        for reply in [
+            "type \"more\"\nclick 256 20\n",
+            "click 100 100\nkey ctrl+w\n",
+        ] {
+            let mut h = browser_task("Read", first.clone());
+            request_cleanup(&mut h);
+            h.round_with_picture(2, two.clone(), None);
+            assert_eq!(act_commands(&h.reply(2, reply)), [2]);
+            h.result(2, ActionResult::Ok);
+            if reply.starts_with("click") {
+                assert_eq!(act_commands(&h.tick(120)), [3]);
+                h.result(3, ActionResult::Ok);
+            }
+            h.tick(400);
+            let next = h.round_with_picture(3, first.clone(), None);
+            assert!(has_start_turn(&next, 3), "{reply}");
+            let text = request_text(&next);
+            assert!(text.contains(NO_EXTRA_TABS));
+            assert!(text.contains(r#"Your answer "30" is kept for the user"#));
+            assert!(text.contains("nothing left to close"));
+            assert!(text.contains("write done with this answer"));
+            assert!(text.contains("do not open a page again"));
+        }
+    }
+
+    #[test]
     fn a_filled_empty_tab_needs_replacetab_even_if_the_model_tries_to_close_it() {
         let blank = "New Tab - Google Chrome";
         let mut h = browser_task("How long?", tab_picture(1, blank, 292, 2, false));
@@ -14467,6 +14712,7 @@ mod tests {
         let text = request_text(&effects);
         assert!(text.contains("Check the result in this new picture first."));
         assert!(text.contains(NO_EXTRA_TABS));
+        assert!(text.contains(r#"Your answer "30" is kept for the user"#));
         assert!(!text.contains("Close temporary tabs"));
         // An ordinary page click can mean more work, even after an early answer.
         h.text(2, "click 100 80\nlook\n");
@@ -14480,14 +14726,14 @@ mod tests {
         assert!(act_commands(&h.text(3, "key ctrl+w\nkey enter\n")).is_empty());
         assert_eq!(h.machine.next_command, 3);
         assert!(!h.machine.done_check.closed_window);
-        let effects = h.round_with_picture(4, guide.clone(), None);
-        assert!(request_text(&effects)
-            .contains("- key ctrl+w -> not done: This window has no extra tabs."));
+        // A correction before the fresh picture cancels the kept answer.
         h.input(Input::Say {
             text: "Close that tab".into(),
         });
-        h.round_with_picture(5, guide, None);
-        assert_eq!(act_commands(&h.text(5, "key ctrl+w\n")), [3]);
+        let effects = h.round_with_picture(4, guide, None);
+        assert!(request_text(&effects)
+            .contains("- key ctrl+w -> not done: This window has no extra tabs."));
+        assert_eq!(act_commands(&h.text(4, "key ctrl+w\n")), [3]);
     }
 
     #[test]

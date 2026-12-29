@@ -135,7 +135,7 @@ try {
                 }
             }
             if (!document.querySelector('#f-autostart').checked) throw Error('autostart default is missing');
-            if (!document.querySelector('#f-skill-paths').getClientRects().length) throw Error('skill paths field is hidden');
+            if (!document.querySelector('#app-more').open) throw Error('configured startup settings are collapsed');
             const save = document.querySelector('#modal-save');
             if (!save.hidden || !save.disabled || getComputedStyle(save).display !== 'none') throw Error('read-only form exposes save');
             const saved = await (await fetch('/api/apps/builtin-miao')).json();
@@ -162,11 +162,12 @@ try {
             assertEditable();
             if (document.querySelector('#f-name').disabled || document.querySelector('#f-app-type').disabled) throw Error('add form remains locked');
             const type = document.querySelector('#f-app-type');
-            type.value = 'desktop';
-            type.dispatchEvent(new Event('change'));
+            if (type.value !== 'desktop' || document.querySelector('#app-more').open) throw Error('unexpected Add defaults');
             if (!document.querySelector('#f-exec').getClientRects().length || document.querySelector('#f-exec').readOnly) throw Error('desktop form remains locked');
             type.value = 'background';
             type.dispatchEvent(new Event('change'));
+            document.querySelector('#app-more-label').click();
+            assertEditable();
             document.querySelector('#f-name').value = 'Modal regression';
             document.querySelector('#f-launch-command').value = 'sleep 60';
             document.querySelector('#f-autostart').checked = false;

@@ -11,7 +11,7 @@ use super::store::{validate_app_name, AppStore, OrderedApps};
 use crate::proxy_panel::{ProxyPanelManager, BUILTIN_MIAO_ID, MIAO_START_TIMEOUT_SECS};
 use axum::{
     body::Body,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{header, StatusCode},
     response::Response,
     routing::{get, post, put},
@@ -927,6 +927,7 @@ pub(crate) fn chrome_devtools_port() -> u16 {
 pub fn router(state: Arc<AppsState>) -> Router {
     Router::new()
         .route("/api/apps", get(list_apps).post(add_app))
+        .route("/api/apps/installed", get(installed_apps))
         .route("/api/apps/order", get(get_order).put(reorder_apps))
         .route("/api/apps/launch-context", get(launch_context))
         .route(
@@ -948,6 +949,18 @@ pub fn router(state: Arc<AppsState>) -> Router {
         .route("/api/apps/{id}/logs", get(get_logs))
         .route("/api/apps/{id}/launch-info", get(get_launch_info))
         .with_state(state)
+}
+
+async fn installed_apps(Query(query): Query<HashMap<String, String>>) -> Response {
+    let chinese = query.get("lang").is_some_and(|lang| lang == "zh");
+    tokio::task::spawn_blocking(move || {
+        json_response(
+            StatusCode::OK,
+            json!({ "apps": super::installed::list(chinese) }),
+        )
+    })
+    .await
+    .unwrap_or_else(|e| err_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
 fn parse_desktop_launch(

@@ -460,6 +460,14 @@ fn operator_instructions(
     text
 }
 
+pub(super) fn note_list(notes: &[String]) -> String {
+    notes
+        .iter()
+        .map(|note| format!("- {}", note.replace('\n', " / ")))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn round_prompt_text(context: &TaskContext, prompt: &RoundPrompt<'_>) -> String {
     let mut sections = Vec::new();
     if let Some(apps) = prompt.other_apps {
@@ -473,13 +481,7 @@ fn round_prompt_text(context: &TaskContext, prompt: &RoundPrompt<'_>) -> String 
     if !context.history.notes.is_empty() {
         sections.push(format!(
             "Remembered notes:\n{}",
-            context
-                .history
-                .notes
-                .iter()
-                .map(|note| format!("- {note}"))
-                .collect::<Vec<_>>()
-                .join("\n")
+            note_list(&context.history.notes)
         ));
     }
     if !prompt.notices.is_empty() {

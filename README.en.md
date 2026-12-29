@@ -33,6 +33,8 @@ docker run -d --name ivnc \
 2. Select **Chrome** under **Open an app** on the desktop to start browsing.
 3. Use the bottom tabs to switch apps. Drag tabs to reorder them.
 
+Choose **Add an app** on the desktop or **Settings → Apps → Add App**. The form defaults to **Desktop App**. Pick an installed program under **Application**, review the suggested name and command, then click **Add** and launch it from the desktop. Editing the command keeps the program selected until you save. Reopening it shows **Custom command**. Find environment variables, remote access and advanced launch options under **More settings**.
+
 <!-- ![The Apps page in Settings with the start and log controls for Chrome](docs/screenshots/apps.png) -->
 
 ## Watch several apps at once
