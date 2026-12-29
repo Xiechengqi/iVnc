@@ -585,7 +585,7 @@ impl Drop for ServiceInner {
     }
 }
 
-fn timestamp() -> u64 {
+pub(super) fn timestamp() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -717,7 +717,7 @@ impl AgentService {
         target: Option<&Value>,
         conversation: Option<u64>,
     ) -> Result<TaskView, ApiError> {
-        self.start_task(text, target, conversation, false)
+        self.start_task(text, target, conversation, false, None)
     }
 
     fn start_task(
@@ -726,6 +726,7 @@ impl AgentService {
         target: Option<&Value>,
         conversation: Option<u64>,
         from_list: bool,
+        utc_offset: Option<i16>,
     ) -> Result<TaskView, ApiError> {
         // Serialize starts and deletions without blocking the forwarder on storage.
         let _change = self.inner.history_change.lock().unwrap();
@@ -763,6 +764,7 @@ impl AgentService {
         let apps = self.inner.targets.apps.is_some();
         let id = self.inner.store.reserve_task()?;
         let mut machine = TaskMachine::for_target(id, settings, target, apps, timestamp());
+        machine.set_utc_offset(utc_offset);
         if let Some(conversation) = conversation {
             let mut inherited = BTreeMap::new();
             if let Some(apps) = &self.inner.targets.apps {
@@ -1362,6 +1364,8 @@ enum ClientMessage {
         conversation: Option<u64>,
         #[serde(default)]
         from_list: bool,
+        #[serde(default, deserialize_with = "utc_offset")]
+        utc_offset: Option<i16>,
     },
     Say {
         text: String,
@@ -1369,6 +1373,14 @@ enum ClientMessage {
     Pause,
     Resume,
     Stop,
+}
+
+// A malformed optional offset must not reject an otherwise valid start.
+fn utc_offset<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<i16>, D::Error> {
+    Ok(Value::deserialize(de)?
+        .as_i64()
+        .filter(|n| (-840..=840).contains(n))
+        .map(|n| n as i16))
 }
 
 fn handle_client_text(service: &AgentService, text: &str) -> Value {
@@ -1386,9 +1398,10 @@ fn handle_client_text(service: &AgentService, text: &str) -> Value {
             target,
             conversation,
             from_list,
+            utc_offset,
         }) => validate_text(&text).and_then(|_| {
             service
-                .start_task(text, target.as_ref(), conversation, from_list)
+                .start_task(text, target.as_ref(), conversation, from_list, utc_offset)
                 .map(|view| reply["conversation"] = view.conversation.into())
         }),
         Ok(ClientMessage::Say { text }) => validate_text(&text).and_then(|_| service.say(text)),
@@ -1437,6 +1450,38 @@ mod tests {
     };
     use axum::{routing::get, Json};
     use serde_json::json;
+
+    #[test]
+    fn start_accepts_only_integral_offsets_within_fourteen_hours() {
+        let parse = |message| {
+            let ClientMessage::Start { utc_offset, .. } = serde_json::from_value(message).unwrap()
+            else {
+                panic!();
+            };
+            utc_offset
+        };
+        assert_eq!(parse(json!({"type":"start","text":"go"})), None);
+        for invalid in [
+            json!(-841),
+            json!(841),
+            json!(65536),
+            json!(1.5),
+            json!("45"),
+            json!(null),
+            json!({}),
+        ] {
+            assert_eq!(
+                parse(json!({"type":"start","text":"go","utc_offset":invalid})),
+                None
+            );
+        }
+        for offset in [-840, -210, 0, 345, 480, 840] {
+            assert_eq!(
+                parse(json!({"type":"start","text":"go","utc_offset":offset})),
+                Some(offset)
+            );
+        }
+    }
 
     fn unused_connector() -> ConnectorFactory {
         Arc::new(|_| {
@@ -2974,6 +3019,7 @@ mod tests {
             .unwrap()
             .contains("book a train"));
         wait_task(&service, |view| view.state == TaskState::Done).await;
+        let mut prefix = None;
         for turn in 1..=2 {
             let request = soon(requests.recv()).await.unwrap().json();
             assert_eq!(request["model"], "new-model");
@@ -2983,8 +3029,10 @@ mod tests {
                     .contains("do that part in the app itself"),
                 turn == 1
             );
+            let message = request["messages"][1]["content"].as_str().unwrap();
+            assert_eq!(prefix.get_or_insert_with(|| message.to_owned()), message);
             assert_eq!(
-                request["messages"][1]["content"],
+                message.split_once("\n\n[asked on ").unwrap().0,
                 concat!(
                     "Earlier tasks in this conversation:\nTask 1:\nRequest: book a train\n",
                     "Result: booked the train\nNotes:\n- train G2 leaves at 06:30\n",
@@ -3031,12 +3079,14 @@ mod tests {
         // A desktop follow-up from the overview must not reopen Mail.
         let reply = handle_client_text(
             &service,
-            &json!({"type":"start", "text":"list the apps", "conversation":first.conversation, "from_list":true}).to_string(),
+            &json!({"type":"start", "text":"list the apps", "conversation":first.conversation, "from_list":true, "utc_offset":345}).to_string(),
         );
         assert_eq!(reply["conversation"], first.conversation);
         assert_eq!(service.snapshot().target, Some(json!({"none":true})));
         let request = soon(requests.recv()).await.unwrap().json().to_string();
         assert!(request.contains("Earlier tasks in this conversation"));
+        assert_eq!(request.matches("[asked on ").count(), 1);
+        assert!(request.contains("UTC+05:45]"));
         assert!(request.contains("The picture is blank."));
         service.stop().unwrap();
         wait_task(&service, |view| view.ended_at.is_some()).await;
