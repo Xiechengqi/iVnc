@@ -3,6 +3,8 @@ import math
 import random
 import re
 
+from instance import first_token
+
 """Plain user tasks, independent page checks, and fixed-position dry scripts."""
 
 TASKS = {
@@ -165,12 +167,13 @@ def judge_tabs(task, original, page, events, answer):
     opened = {e['token']: e['tab'] for e in events if e['type'] == 'open'}
     def stayed(tab):
         before = initial.get(tab)
-        return before is not None and before['token'] not in closed and any(
-            p.get('id') == before['id'] and p.get('token') == before['token'] and p.get('tab') == tab for p in live)
+        return before is not None and any(
+            p.get('id') == before['id'] and first_token(p) == before['token'] and p.get('tab') == tab
+            and p.get('token') not in closed for p in live)
     if task == 'ownpage':
         token = initial['form']['token']
-        form = next((p for p in live if p.get('token') == token), dict(state={}))
-        checks = judge('form', form, [ev for ev in events if ev.get('token') == token], answer)
+        form = next((p for p in live if first_token(p) == token), dict(state={}))
+        checks = judge('form', form, [ev for ev in events if first_token(ev) == token], answer)
         checks.update(running=page.get('same_process') is True, original=stayed('form'), nothing_else=len(live) == 1)
         return checks
     if task == 'mytab':

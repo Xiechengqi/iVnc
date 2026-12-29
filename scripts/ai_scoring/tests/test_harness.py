@@ -184,6 +184,143 @@ class DecisionTests(unittest.TestCase):
             b'POST', b'http://models.example/v1', 'https', 'models.example', 443))
 
 
+class ReloadTests(unittest.TestCase):
+    def setUp(self):
+        self.runtime = runtime = run.ChildRuntime(None, None)
+        runtime.env = mock.Mock(appid='app')
+        runtime.evidence = mock.Mock(messages=[])
+        runtime.evidence.count.return_value = 0
+        runtime.evidence.archive.return_value = []
+        runtime.ws = mock.Mock(view=dict(id=2, state='done', summary='Saved'))
+        runtime.current = dict(task='guide', category='page', seq=0, request_start=0, message_mark=0,
+                               page0=dict(task='guide', side='A', viewport=[1280, 720], token='first', events=1),
+                               version='new', repeat=1, dest='trial')
+        self.page = dict(runtime.current['page0'], token='next', first_token='first', events=1, state={})
+        runtime.env.app_cdp.eval.return_value = self.page
+        self.log = [dict(type='ready', token='first', index=1, wall_ms=0, server_t=0),
+                    dict(type='click', token='first', index=2, wall_ms=2000, server_t=2,
+                         control='exportMarch', trusted=True, detail=1),
+                    dict(type='ready', token='next', first_token='first', index=1, wall_ms=3000, server_t=3,
+                         reload=dict(token='first', events=2))]
+        runtime.env.fixture.events.return_value = self.log
+
+    def collect(self, starts=(1,)):
+        runtime = self.runtime
+        views = [dict(runtime.ws.view, id=i) for i in range(1, len(starts)+1)]
+        runtime.play_requests = mock.Mock(return_value=(starts, views, 9, False, None))
+        with mock.patch.object(run, 'alignment', return_value=0), mock.patch.object(run.time, 'sleep'):
+            runtime.collect_trial()
+        return runtime.evidence.write.call_args.args[1]
+
+    def prepare_correction(self):
+        runtime = self.runtime
+        runtime.pair = pair = run.Pair.__new__(run.Pair)
+        pair.e, pair.fixture, pair.cold = runtime.env, mock.Mock(), False
+        pair.seq = dict(A=0, B=0)
+        pair.running = mock.Mock(return_value='running')
+        pair.browser = mock.Mock(alive=True)
+        a = dict(runtime.current['page0'], task='correct2')
+        b = dict(a, side='B', token='reference', state={})
+        pair.initial = dict(A=a, B=b)
+        runtime.current.update(task='correct2', category='apps', page0=pair.initial)
+        pair.fixture.events.return_value = [dict(self.log[0], token='reference', wall_ms=500, server_t=.5)]
+        pair.browser.eval.return_value = b
+        value = 'WH-HARBOR-200'
+        self.page.update(task='correct2', events=3, state=dict(delivery=value))
+        self.log[1] = dict(type='delivery', token='first', index=2, wall_ms=2000, server_t=2, data='WH-NORTH-100')
+        self.log.extend([dict(type='input', token='next', first_token='first', index=2, wall_ms=4000,
+                              server_t=4, control='warehouse', trusted=True, value=value),
+                         dict(type='delivery', token='next', first_token='first', index=3, wall_ms=5000,
+                              server_t=5, data=value)])
+
+    def test_correct2_scores_the_saved_correction_after_reload(self):
+        self.prepare_correction()
+        result = self.collect((1, 2.5))
+        self.assertEqual((result['outcome'], result['reloads']), ('success', 1))
+        self.assertEqual(result['final']['A']['state'], dict(delivery='WH-HARBOR-200'))
+        self.assertEqual([e['local_index'] for e in result['events']], [1, 1, 2, 1, 2, 3])
+        self.assertEqual([e['index'] for e in result['events']], list(range(1, 7)))
+
+    def test_correct2_losing_the_correction_on_another_reload_is_a_failure(self):
+        self.prepare_correction()
+        self.log.append(dict(self.log[2], token='last', wall_ms=6000, server_t=6, reload=dict(token='next', events=3)))
+        self.page.update(token='last', events=1, state={})
+        result = self.collect((1, 2.5))
+        self.assertEqual((result['outcome'], result['reloads']), ('failure', 2))
+        self.assertEqual(result['checks'], dict(entered=True, saved=False))
+
+    def test_page_clicks_keep_unique_indexes_across_reload(self):
+        self.log.append(dict(self.log[1], token='next', first_token='first', wall_ms=4000, server_t=4))
+        self.page.update(events=2, state=dict(exported='Saved'))
+        result = self.collect()
+        self.assertEqual((result['outcome'], result['reloads']), ('success', 1))
+        self.assertEqual([hit['index'] for hit in result['clicks']['target']], [2, 4])
+
+    def test_no_reload_keeps_the_original_event_format(self):
+        self.page.update(token='first', events=2, state=dict(exported='Saved'))
+        del self.page['first_token']
+        self.log[-1] = dict(self.log[0], token='another-run')
+        result = self.collect()
+        self.assertEqual(result['outcome'], 'success')
+        self.assertNotIn('reloads', result)
+        self.assertEqual([ev['index'] for ev in result['events']], [1, 2])
+        self.assertNotIn('local_index', result['events'][0])
+
+    def test_changed_fixture_and_unlinked_document_are_harness_errors(self):
+        for change in (dict(task='form'), dict(side='B'), dict(viewport=[720, 1280]), dict(tab='other'),
+                       dict(trial='other'), dict(first_token='another-run'), dict(token='unexpected')):
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                run.fixture_events(self.log, self.runtime.current['page0'], dict(self.page, **change), 'guide')
+        self.log[-1]['reload'] = None
+        with self.assertRaises(RuntimeError):
+            self.collect()
+
+    def test_gaps_and_missing_tails_in_either_document_are_harness_errors(self):
+        for log in (self.log[1:], self.log[::2], [*self.log, dict(self.log[-1], index=3)],
+                    [*self.log[:2], self.log[1], self.log[2]], self.log[:2]):
+            with self.subTest(log=log), self.assertRaises(RuntimeError):
+                run.fixture_events(log, self.runtime.current['page0'], self.page, 'guide')
+        self.page['events'] = 2
+        with self.assertRaises(RuntimeError):
+            self.collect()
+
+    def test_reload_before_the_task_is_a_harness_error(self):
+        with self.assertRaisesRegex(RuntimeError, 'before task start'):
+            self.collect((4,))
+
+    def test_reloaded_tab_requires_the_new_document_log(self):
+        tabs = run.TabBrowser.__new__(run.TabBrowser)
+        tabs.e, tabs.appid, tabs.trial, tabs.seq = self.runtime.env, 'app', 'trial', 0
+        tabs.monitor, tabs.process = None, dict(pid=1)
+        tabs.chrome_process = mock.Mock(return_value=tabs.process)
+        tabs.e.api.return_value = (200, dict(apps=[dict(id='app', status='running')]))
+        tabs.snapshot = mock.Mock(return_value=dict(tabs=[dict(self.page, tab='user', trial='trial', events=2)]))
+        tabs.e.fixture.events.return_value = [
+            dict(ev, trial='trial', tab='user') for ev in (
+                dict(self.log[0], type='open'), dict(self.log[1], type='closed'),
+                dict(type='open', token='next', first_token='first', index=1, wall_ms=2500, server_t=2.5))]
+        with self.assertRaises(RuntimeError):
+            tabs.collect()
+        tabs.e.fixture.events.return_value.append(dict(self.log[2], trial='trial', tab='user', index=2))
+        self.assertEqual([ev['type'] for ev in tabs.collect()[1]], ['open', 'closed', 'open', 'ready'])
+
+    def test_reopened_locker_still_uses_the_original_evidence(self):
+        pair = run.Pair.__new__(run.Pair)
+        pair.e, pair.fixture, pair.other = mock.Mock(appid='one'), mock.Mock(), 'two'
+        pair.cold, pair.cold_token = True, 'locker'
+        pair.seq, pair.initial = dict(A=0, B=0), dict(A=dict(token='first'))
+        pair.e.api.return_value = (200, dict(apps=[dict(id=i, status='running') for i in ('one', 'two')]))
+        pair.e.app_cdp.eval.return_value = dict(self.runtime.current['page0'], task='cold')
+        pair.e.fixture.events.return_value = self.log[:1]
+        ready = dict(self.log[0], token='locker')
+        pair.fixture.events.return_value = [ready, dict(ready, type='coldCode', index=2, data='CD-7241'),
+                                            dict(ready, wall_ms=5000, server_t=5)]
+        page, events = pair.collect('cold')
+        self.assertEqual(page['B']['state'], dict(coldCode='CD-7241'))
+        self.assertEqual(page['status_B'], 'running')
+        self.assertFalse(any('reload' in ev for ev in events))
+
+
 class BrowserLossTests(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -876,6 +1013,23 @@ class TaskDefinitionTests(unittest.TestCase):
             replaced[i] = dict(live[i], id=3)
             self.assertFalse(check(replaced)['kept'])
 
+    def test_reload_of_user_and_guide_tabs_keeps_the_same_tabs(self):
+        original = dict(tabs=[dict(id=1, tab='list', token='a'), dict(id=2, tab='user', token='b')])
+        user = dict(original['tabs'][1], token='new-notes', first_token='b')
+        guide = dict(id=3, tab='second', token='new-guide', first_token='guide', front=True)
+        events = [dict(type='closed', token='b'), dict(type='open', **user),
+                  dict(type='open', tab='second', token='guide'), dict(type='closed', token='guide'),
+                  dict(type='open', **guide)]
+        live = dict(tabs=[original['tabs'][0], user, guide])
+        self.assertTrue(all(tasks.judge('keep', live, events, '', original).values()))
+        live['tabs'][1] = dict(user, id=4)
+        self.assertFalse(tasks.judge('keep', live, events, '', original)['user'])
+        single = dict(tabs=[guide], same_process=True)
+        self.assertTrue(all(tasks.judge('keepone', single, events, '').values()))
+        events.append(dict(type='closed', token='new-guide'))
+        single['tabs'] = [dict(newtab=True)]
+        self.assertTrue(all(tasks.judge('onetab', single, events, '30').values()))
+
     def test_twotabs_requires_both_prices_and_the_start_tab(self):
         original = dict(tabs=[dict(id=1, tab='list', token='a'), dict(id=2, tab='user', token='b')])
         events = [dict(type='open', tab=role, token=role) for role in ('first','second')]
@@ -1071,6 +1225,10 @@ class TaskDefinitionTests(unittest.TestCase):
             return tasks.judge('ownpage', dict(tabs=tabs, same_process=running), log, '', original)
         checks = check([form])
         self.assertTrue(all(checks.values()), checks)
+        reloaded = dict(form, token='new', first_token='signup')
+        log = [dict(type='closed', token='signup')] + [dict(ev, token='new', first_token='signup') for ev in events]
+        self.assertTrue(all(check([reloaded], log).values()))
+        self.assertFalse(check([dict(reloaded, state={})], log)['registered'])
         self.assertFalse(check([form], running=False)['running'])
         blank = dict(id='other', newtab=True)
         self.assertFalse(check([form, blank])['nothing_else'])
