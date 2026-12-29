@@ -1646,6 +1646,7 @@ struct ActiveCommand {
     id: u64,
     command: Command,
     single_click: Option<ClickPoint>,
+    near_stale_click: bool,
     started_at: Instant,
     baseline_focus: Option<uuid::Uuid>,
     baseline_windows: usize,
@@ -2778,6 +2779,7 @@ pub struct TaskMachine {
     repetition: Repetition,
     click_wait: ClickWait,
     stale_clicks: [Option<ClickPoint>; 2],
+    pending_scroll: Option<Instant>,
     // A reaction in one application says nothing about a close in another.
     pending_closes: BTreeMap<String, PendingClose>,
     effort_override: Option<String>,
@@ -2883,6 +2885,7 @@ impl TaskMachine {
             repetition: Repetition::default(),
             click_wait: ClickWait::default(),
             stale_clicks: [None; 2],
+            pending_scroll: None,
             pending_closes: BTreeMap::new(),
             effort_override: None,
             engine_failures: Vec::new(),
@@ -4587,7 +4590,9 @@ impl TaskMachine {
                 outcome == CommandOutcome::Stale && !round.say_pending && !active.focus_changed
             }) {
                 self.stale_clicks = [self.stale_clicks[1], Some(point)];
-            } else if outcome == CommandOutcome::Ok || matches!(command, Command::Click { .. }) {
+            } else if matches!(command, Command::Click { .. })
+                && (outcome != CommandOutcome::Ok || active.near_stale_click)
+            {
                 self.stale_clicks = [None; 2];
             }
             round.records.push(CommandRecord {
@@ -4604,6 +4609,9 @@ impl TaskMachine {
                 CommandOutcome::Ok => {
                     self.done_check.input_since_check |= !closing;
                     self.click_wait.watch_input(&command, active.started_at);
+                    if matches!(command, Command::Scroll { .. }) {
+                        self.pending_scroll = Some(active.started_at);
+                    }
                     if matches!(command, Command::ReplaceTab) {
                         self.click_wait
                             .forget_app(self.target.app_id(), &self.target);
@@ -5073,9 +5081,18 @@ impl TaskMachine {
         if frame < self.latest_frame {
             return;
         }
-        if self.latest_frame != 0 && self.latest_focus != scene.focused_window_key {
+        let focus_changed = self.latest_focus != scene.focused_window_key;
+        if self.latest_frame != 0 && focus_changed {
             self.address_bar_possible = false;
+        }
+        if self.latest_frame != 0
+            && (focus_changed || self.latest_title != scene.focused_window_title)
+        {
             self.stale_clicks = [None; 2];
+            // A stale result for the previous page must not count on this one.
+            if let Some(active) = self.round.as_mut().and_then(|round| round.active.as_mut()) {
+                active.single_click = None;
+            }
         }
         let same_window = self.same_window(scene);
         if self.latest_frame != 0 && (!same_window || self.latest_windows != scene.window_count) {
@@ -6422,31 +6439,45 @@ impl TaskMachine {
                 return;
             }
         };
-        let single_click = match &mut action {
-            AgentAction::Click {
-                x,
-                y,
-                button: 0,
-                count: 1,
-                modifiers,
-                allow_line_change,
-            } if modifiers.is_empty()
+        // A scroll can take effect after its acknowledgement. Check up to the
+        // next input so a later key or click cannot be mistaken for scrolling.
+        if self
+            .pending_scroll
+            .take()
+            .zip(self.last_click_reaction_at)
+            .is_some_and(|(start, at)| at >= start)
+        {
+            self.stale_clicks = [None; 2];
+        }
+        let mut single_click = None;
+        let mut near_stale_click = false;
+        if let AgentAction::Click {
+            x,
+            y,
+            button,
+            count,
+            modifiers,
+            allow_line_change,
+        } = &mut action
+        {
+            let point = ClickPoint {
+                x: *x,
+                y: *y,
+                scale: picture.scale,
+            };
+            let [first, second] = self.stale_clicks.map(|p| p.is_some_and(|p| point.near(p)));
+            near_stale_click = first || second;
+            if *button == 0
+                && *count == 1
+                && modifiers.is_empty()
                 && !round.automatic_tab_close()
-                && picture_focus == self.latest_focus =>
+                && picture_focus == self.latest_focus
+                && picture.scene.focused_window_title == self.latest_title
             {
-                let point = ClickPoint {
-                    x: *x,
-                    y: *y,
-                    scale: picture.scale,
-                };
-                *allow_line_change = self
-                    .stale_clicks
-                    .iter()
-                    .all(|p| p.is_some_and(|p| point.near(p)));
-                Some(point)
+                *allow_line_change = first && second;
+                single_click = Some(point);
             }
-            _ => None,
-        };
+        }
         let id = self.next_command;
         self.next_command += 1;
         if closes_window {
@@ -6534,6 +6565,7 @@ impl TaskMachine {
                 id,
                 command,
                 single_click,
+                near_stale_click,
                 started_at: now,
                 baseline_focus: self.latest_focus,
                 baseline_windows: self.latest_windows,
@@ -10283,20 +10315,32 @@ mod tests {
     }
 
     #[test]
-    fn successful_input_resets_stale_clicks_but_observation_and_drawing_do_not() {
+    fn stale_clicks_survive_escape_until_a_nearby_click_succeeds() {
+        let mut h = two_stale_clicks();
+        assert_eq!(act_commands(&h.reply(3, "key Escape")), [3]);
+        h.result(3, ActionResult::Ok);
+        h.tick(400);
+        h.start_round(4, 4);
+        assert!(allows_line_change(&h.reply(4, "click 320 220")));
+        h.result(4, ActionResult::Ok);
+        h.tick(400);
+        h.start_round(5, 5);
+        assert!(!allows_line_change(&h.reply(5, "click 200 200")));
+    }
+
+    #[test]
+    fn stale_clicks_survive_other_input_and_observation_on_the_same_page() {
         for line in [
+            "click 800 700",
+            "click 800 700 right",
             "key enter",
             "type \"query\"",
             "move 220 215",
-            "scroll 200 200 down 1",
             "drag 200 200 300 300",
         ] {
             let mut h = two_stale_clicks();
-            assert_eq!(act_commands(&h.reply(3, line)), [3], "{line}");
-            h.result(3, ActionResult::Ok);
-            h.tick(400);
-            h.start_round(4, 4);
-            assert!(!allows_line_change(&h.reply(4, "click 200 200")), "{line}");
+            act_and_fetch(&mut h, 3, line, picture(4));
+            assert!(allows_line_change(&h.reply(4, "click 200 200")), "{line}");
         }
         for line in [
             "wait 50",
@@ -10308,16 +10352,57 @@ mod tests {
             let mut h = two_stale_clicks();
             h.reply(3, line);
             h.tick(50);
-            let mut renamed = scene();
-            renamed.focused_window_title = Some("New title".into());
-            h.round_with_scene(4, 4, renamed);
+            h.start_round(4, 4);
             assert!(allows_line_change(&h.reply(4, "click 200 200")), "{line}");
         }
     }
 
     #[test]
-    fn stale_clicks_reset_on_correction_pause_takeover_or_a_different_app_or_window() {
-        for case in ["correction", "pause", "takeover", "app", "window"] {
+    fn only_a_scroll_that_moves_the_page_resets_stale_clicks() {
+        for moved in [false, true] {
+            let mut h = two_stale_clicks();
+            assert_eq!(act_commands(&h.reply(3, "scroll 200 200 down 1")), [3]);
+            h.result(3, ActionResult::Ok);
+            if moved {
+                h.change(4, h.now, true, 0.001);
+            } else {
+                h.input(moving_header(4, h.now));
+            }
+            h.tick(400);
+            h.start_round(4, 4);
+            assert_eq!(allows_line_change(&h.reply(4, "click 200 200")), !moved);
+        }
+    }
+
+    #[test]
+    fn a_scroll_only_counts_reactions_before_the_next_input() {
+        for moved in [false, true] {
+            let mut h = two_stale_clicks();
+            h.reply(3, "scroll 200 200 down 1\nkey Escape");
+            if moved {
+                h.change(4, h.now, false, 0.1);
+            }
+            assert_eq!(act_commands(&h.result(3, ActionResult::Ok)), [4]);
+            h.tick(10);
+            h.change(5, h.now, false, 0.1);
+            h.result(4, ActionResult::Ok);
+            h.tick(400);
+            h.start_round(4, 5);
+            assert_eq!(allows_line_change(&h.reply(4, "click 200 200")), !moved);
+        }
+    }
+
+    #[test]
+    fn stale_clicks_reset_on_correction_pause_takeover_restart_or_page_change() {
+        for case in [
+            "correction",
+            "pause",
+            "takeover",
+            "restart",
+            "app",
+            "window",
+            "title",
+        ] {
             let mut h = two_stale_clicks();
             let mut next = scene();
             match case {
@@ -10338,10 +10423,22 @@ mod tests {
                     });
                     h.input(Input::Resume);
                 }
+                "restart" => {
+                    let mut record = h.machine.record(h.now);
+                    record.restart();
+                    h.machine =
+                        TaskMachine::restore(record, TaskSettings::default(), true, h.now, 0)
+                            .unwrap();
+                    h.input(Input::Resume);
+                }
                 "app" => connect_switch(&mut h, 3, "switch Editor\n", "Editor"),
-                _ => {
+                "window" => {
                     h.reply(3, "look");
                     next.focused_window_key = Some(uuid::Uuid::from_u128(11));
+                }
+                _ => {
+                    h.reply(3, "look");
+                    next.focused_window_title = Some("New title".into());
                 }
             }
             h.round_with_scene(4, 4, next);
@@ -10350,17 +10447,26 @@ mod tests {
     }
 
     #[test]
-    fn a_stale_result_after_a_correction_cannot_start_a_new_run() {
-        let mut h = two_stale_clicks();
-        assert!(allows_line_change(&h.text(3, "click 200 200\n")));
-        h.input(Input::Say {
-            text: "new query".into(),
-        });
-        h.result(3, ActionResult::Stale);
-        h.start_round(4, 4);
-        stale_click(&mut h, 4, "click 200 200", false);
-        h.start_round(5, 5);
-        assert!(!allows_line_change(&h.reply(5, "click 200 200")));
+    fn a_stale_result_after_a_correction_or_title_change_cannot_start_a_new_run() {
+        for correction in [true, false] {
+            let mut h = two_stale_clicks();
+            assert!(allows_line_change(&h.text(3, "click 200 200\n")));
+            let mut next = scene();
+            if correction {
+                h.input(Input::Say {
+                    text: "new query".into(),
+                });
+            } else {
+                next.focused_window_title = Some("New title".into());
+                h.change_with_scene(4, h.now, 0.01, next.clone());
+            }
+            h.result(3, ActionResult::Stale);
+            h.tick(80);
+            h.round_with_scene(4, 4, next.clone());
+            stale_click(&mut h, 4, "click 200 200", false);
+            h.round_with_scene(5, 5, next);
+            assert!(!allows_line_change(&h.reply(5, "click 200 200")));
+        }
     }
 
     #[test]
