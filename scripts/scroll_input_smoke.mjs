@@ -97,6 +97,7 @@ async function gtk(base,page){
         const before=snapshot();
         await page.mouse.click(x,y,{button:'right'});
         await wait('GTK popup opens',()=>snapshot().menu);
+        await delay(200); // GTK reports the menu before its first picture reaches the desktop.
         if(choice==='mouse'){
             await page.mouse.move(x+60*dx,y+24*dy,{steps:5});
             await page.mouse.click(x+60*dx,y+24*dy);

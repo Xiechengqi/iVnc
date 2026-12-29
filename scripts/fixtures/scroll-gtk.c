@@ -1,5 +1,6 @@
 // Local scroll smoke fixture. Build with pkg-config --cflags --libs gtk+-3.0.
 #include <gtk/gtk.h>
+#include <stdio.h>
 
 static double scroll_x, scroll_y;
 static unsigned count, clicks, activations;
@@ -31,7 +32,17 @@ static gboolean snapshot(gpointer data) {
         "\"menu\":%s,\"activations\":%u,\"clicks\":%u}",
         scroll_x, scroll_y, count, gtk_adjustment_get_value(vertical),
         gtk_widget_get_mapped(menu) ? "true" : "false", activations, clicks);
-    g_file_set_contents(g_getenv("SCROLL_GTK_STATE"), json, -1, NULL);
+    // g_file_set_contents calls fsync. On a busy disk that blocks this main
+    // loop for hundreds of milliseconds and popups appear too late.
+    const char *path = g_getenv("SCROLL_GTK_STATE");
+    char *next = g_strconcat(path, ".new", NULL);
+    FILE *file = fopen(next, "w");
+    if (file) {
+        fputs(json, file);
+        fclose(file);
+        rename(next, path);
+    }
+    g_free(next);
     g_free(json);
     return G_SOURCE_CONTINUE;
 }
