@@ -804,7 +804,7 @@ WebKitGTK 的创建和更新请求支持 `web_config`。省略时保留，传 `n
 | `status` | 全部 | `running`、`starting`（独立运行环境尚未就绪）、`stopped`、`crashed`；CLI 应用另有 `missing`、`installed`、`not_file`、`not_executable`、`invalid_path` |
 | `independent_runtime` | 桌面应用 | 始终为 `true`。保留该字段以兼容旧客户端 |
 | `sharing` | 桌面应用 | `{"enabled": bool, "restart_required": bool}`。桌面应用启动时进入独立运行环境。若当前进程仍在主桌面，`restart_required` 为 `true`；应用停止时为 `false` |
-| `started` | 远程应用 | 是否已启动（连接）；与本机应用的运行状态一起保存，短时间内重启（5 分钟内）后恢复 |
+| `started` | 远程应用 | 是否已启动（连接）。与本机应用的运行状态一起保存，下次启动 iVnc 时恢复，不限停机时长 |
 | `autostart` | 后台、桌面和远程应用 | 原有的随 iVnc 启动偏好，远程应用同样支持：每次 iVnc 启动时自动启动（连接）；通过创建和更新应用接口设置 |
 | `remote_state` | 远程应用 | `disconnected`（未启动）、`connecting`、`connected`、`starting`（B 的应用已开启共享，运行环境仍在启动；不是错误，就绪后自动连接）、`stopped`（B 的应用未运行）、`not_ready`（B 需重启应用）、`auth_required`（密码错误或旧连接）、`incompatible`（协议版本不一致）、`unreachable` |
 | `remote_detail` | 远程应用 | 状态说明的英文文本 |

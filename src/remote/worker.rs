@@ -327,15 +327,14 @@ pub async fn supervise(path: &Path) -> Result<(), String> {
     // If the worker dies while a reader is attached, the supervisor keeps
     // its flock until the application and its descendants have exited.
     let camera_files = crate::uplink::devices::supervise_cameras(&mut launch.config.uplink);
-    let started = tokio::select! {
-        started = start_runtime(launch, &runtime_dir, &camera_files) => Ok(started),
-        _ = term.recv() => Err(Stop::Signalled),
-        _ = parent_exited(parent) => Err(Stop::Ended(Ok(()))),
-    };
-    let stop = match started {
-        Ok(Ok(runtime)) => runtime.run(parent, &mut term).await,
-        Ok(Err(message)) => Stop::Ended(Err(record_failure(&root, &message))),
-        Err(stop) => stop,
+    let stop = tokio::select! {
+        started = start_runtime(launch, &runtime_dir, &camera_files) => match started {
+            Ok(Some(runtime)) => runtime.run(parent, &mut term).await,
+            Ok(None) => Stop::Ended(Ok(())),
+            Err(message) => Stop::Ended(Err(record_failure(&root, &message))),
+        },
+        _ = term.recv() => Stop::Signalled,
+        _ = parent_exited(parent) => Stop::Ended(Ok(())),
     };
     let _ = fs::remove_file(root.join("endpoint.json"));
     let ended = end_process_group(matches!(stop, Stop::Signalled)).await;
@@ -409,7 +408,7 @@ async fn start_runtime(
     mut launch: Launch,
     runtime_dir: &Path,
     cameras: &[fs::File],
-) -> Result<Runtime, String> {
+) -> Result<Option<Runtime>, String> {
     let _ = fs::remove_file(launch.root.join("endpoint.json"));
     // Creating it fails if anything else claimed the name first.
     fs::DirBuilder::new()
@@ -482,10 +481,15 @@ async fn start_runtime(
             if !application_ready {
                 if let Ok(Ok(data)) = tokio::time::timeout(Duration::from_secs(1), &mut ready).await
                 {
-                    if !data.starts_with(b"ready") && !data.is_empty() {
+                    application_ready = data.starts_with(b"ready");
+                    if !application_ready && !data.is_empty() {
                         return Err(worker_failure(&data));
                     }
                 }
+            }
+            // The user may close the app before the first successful health check.
+            if application_ready && status.success() {
+                return Ok(None);
             }
             return Err(format!("Application worker exited: {status}"));
         }
@@ -504,10 +508,10 @@ async fn start_runtime(
         &launch.root.join("endpoint.json"),
         &serde_json::to_vec(&endpoint).unwrap(),
     )?;
-    Ok(Runtime {
+    Ok(Some(Runtime {
         root: launch.root,
         child,
-    })
+    }))
 }
 
 /// Why the worker failed to start the application, from what it wrote to its
@@ -640,6 +644,15 @@ fn start_private_audio(runtime_dir: &Path, microphone: bool) -> Result<(), Strin
     Ok(())
 }
 
+// Both a normal close and a crash request orderly worker cleanup via SIGTERM.
+// Preserve the difference for the supervisor and the manager's watchdog.
+static APPLICATION_FAILED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn application_failed() -> bool {
+    APPLICATION_FAILED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Start the application only after its private display exists.
 pub fn start_application() -> Result<(), String> {
     if !is_worker() {
@@ -702,7 +715,9 @@ fn start_application_inner() -> Result<(), String> {
         .spawn()
         .map_err(|e| format!("Cannot launch application: {e}"))?;
     std::thread::spawn(move || {
-        let _ = child.wait();
+        if !child.wait().is_ok_and(|s| s.success()) {
+            APPLICATION_FAILED.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         unsafe {
             libc::kill(libc::getpid(), libc::SIGTERM);
         }
@@ -775,7 +790,7 @@ pub fn reap(command: Vec<std::ffi::OsString>) -> i32 {
                 Ok(())
             });
         }
-        command.spawn()
+        command.spawn().map(|child| child.id() as i32)
     };
     // Taken synchronously below; the application starts with an empty mask.
     let mut signals: libc::sigset_t = unsafe { std::mem::zeroed() };
@@ -786,10 +801,14 @@ pub fn reap(command: Vec<std::ffi::OsString>) -> i32 {
         }
         libc::sigprocmask(libc::SIG_BLOCK, &signals, std::ptr::null_mut());
     }
-    if let Err(e) = spawn(&plan) {
-        eprintln!("Cannot launch application: {e}");
-        return 1;
-    }
+    let mut leader = match spawn(&plan) {
+        Ok(pid) => pid,
+        Err(e) => {
+            eprintln!("Cannot launch application: {e}");
+            return 1;
+        }
+    };
+    let mut failed = false;
     let group = unsafe { libc::getpgrp() };
     let termination_pending = || unsafe {
         let mut pending: libc::sigset_t = std::mem::zeroed();
@@ -803,7 +822,8 @@ pub fn reap(command: Vec<std::ffi::OsString>) -> i32 {
     let started = Instant::now();
     'running: loop {
         loop {
-            match unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) } {
+            let mut status = 0;
+            match unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) } {
                 0 => break,
                 -1 if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) => {}
                 -1 => {
@@ -815,16 +835,22 @@ pub fn reap(command: Vec<std::ffi::OsString>) -> i32 {
                                 }
                                 eprintln!("{}", crate::apps::compat::RETRY_MARKER);
                                 plan.write_report();
-                                if let Err(error) = spawn(&Some(plan.clone())) {
-                                    eprintln!("Cannot launch application: {error}");
-                                    return 1;
-                                }
+                                leader = match spawn(&Some(plan.clone())) {
+                                    Ok(pid) => pid,
+                                    Err(error) => {
+                                        eprintln!("Cannot launch application: {error}");
+                                        return 1;
+                                    }
+                                };
+                                failed = false;
                                 continue 'running;
                             }
                         }
                     }
-                    return 0;
+                    return i32::from(failed && !terminating);
                 }
+                // Helpers may exit with errors during a normal close.
+                pid if pid == leader => failed = status != 0,
                 _ => {}
             }
         }
@@ -887,6 +913,22 @@ fn signal_descendants(group: libc::pid_t, signal: libc::c_int) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reaper_distinguishes_a_normal_close_from_a_failed_command() {
+        for (cmd, expected) in [("exit 0", 0), ("exit 3", 1), ("kill -KILL $$", 1)] {
+            let pid = unsafe { libc::fork() };
+            assert!(pid >= 0);
+            if pid == 0 {
+                let code = reap(vec!["sh".into(), "-c".into(), cmd.into()]);
+                unsafe { libc::_exit(code) };
+            }
+            let mut status = 0;
+            assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+            assert!(libc::WIFEXITED(status));
+            assert_eq!(libc::WEXITSTATUS(status), expected);
+        }
+    }
 
     #[test]
     fn runtimes_inherit_the_environment_but_not_the_session() {

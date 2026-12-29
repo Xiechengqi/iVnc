@@ -427,6 +427,9 @@ impl SharedState {
 
     pub fn request_shutdown(&self) -> bool {
         if let Some(running) = self.shutdown_flag.get() {
+            if let Some(apps) = self.apps_state() {
+                apps.begin_shutdown();
+            }
             running.store(false, Ordering::SeqCst);
             true
         } else {

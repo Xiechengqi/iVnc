@@ -319,8 +319,10 @@ pub fn run(url: &str) -> Result<(), String> {
     // Let the existing supervisor handle restart backoff if WebKit loses
     // its renderer. An empty GtkWindow would otherwise look healthy forever.
     let handle = main_loop.clone();
+    let failed = Rc::new(std::cell::Cell::new(false));
+    let renderer_failed = failed.clone();
     view.connect_local("web-process-terminated", false, move |_| {
-        eprintln!("[iVnc] WebKit web process terminated");
+        renderer_failed.set(true);
         handle.quit();
         None
     });
@@ -332,5 +334,8 @@ pub fn run(url: &str) -> Result<(), String> {
         (webkit.webkit_web_view_load_uri)(view.as_ptr(), url.as_ptr());
     }
     main_loop.run();
+    if failed.get() {
+        return Err("WebKit web process terminated".into());
+    }
     Ok(())
 }

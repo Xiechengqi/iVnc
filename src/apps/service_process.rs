@@ -1,6 +1,8 @@
 use super::app::{AppStatus, ManagedApp};
+use super::process::Operations;
+use super::state_recovery::Recovery;
 use log::{info, warn};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -12,90 +14,68 @@ struct RunningService {
     pid: u32,
 }
 
+#[derive(Clone)]
 pub struct ServiceProcessManager {
     processes: Arc<Mutex<HashMap<String, RunningService>>>,
-    stopped_by_user: Arc<Mutex<HashSet<String>>>,
+    operations: Operations,
+    recovery: Arc<Recovery>,
 }
 
 impl ServiceProcessManager {
-    pub fn new() -> Self {
+    pub(super) fn new(recovery: Arc<Recovery>) -> Self {
         Self {
-            processes: Arc::new(Mutex::new(HashMap::new())),
-            stopped_by_user: Arc::new(Mutex::new(HashSet::new())),
+            processes: Default::default(),
+            operations: Default::default(),
+            recovery,
         }
     }
 
-    pub fn set_store(&mut self, store: Arc<super::store::AppStore>) {
-        self.start_watchdog(store);
-    }
-
-    fn start_watchdog(&self, store: Arc<super::store::AppStore>) {
-        let processes = self.processes.clone();
-        let stopped_by_user = self.stopped_by_user.clone();
-
+    pub fn set_store(&self, store: Arc<super::store::AppStore>) {
+        let manager = self.clone();
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(3)).await;
-
-                let crashed: Vec<String> = {
-                    let mut procs = processes.lock().unwrap();
-                    let user_stopped = stopped_by_user.lock().unwrap();
-                    let mut crashed = Vec::new();
-                    procs.retain(|app_id, running| match running.child.try_wait() {
-                        Ok(Some(_)) | Err(_) => {
-                            if !user_stopped.contains(app_id) {
-                                crashed.push(app_id.clone());
-                            }
-                            false
-                        }
-                        Ok(None) => true,
-                    });
-                    crashed
-                };
-
-                for app_id in crashed {
-                    if let Ok(app) = store.get(&app_id) {
-                        if !has_launch_command(&app) {
-                            continue;
-                        }
-                        info!("Watchdog: service for app {} exited unexpectedly", app_id);
-                        match build_service_command(&app).and_then(|mut cmd| {
-                            cmd.spawn()
-                                .map_err(|e| format!("Failed to restart service: {}", e))
-                        }) {
-                            Ok(child) => {
-                                let pid = child.id();
-                                info!(
-                                    "Watchdog: restarted service for app '{}' (pid={})",
-                                    app.name, pid
-                                );
-                                processes
-                                    .lock()
-                                    .unwrap()
-                                    .insert(app_id, RunningService { child, pid });
-                            }
-                            Err(e) => warn!(
-                                "Watchdog: failed to restart service for app {}: {}",
-                                app.id, e
-                            ),
-                        }
-                    }
-                }
+                let manager = manager.clone();
+                let store = store.clone();
+                let _ = tokio::task::spawn_blocking(move || manager.watchdog_tick(&store)).await;
             }
         });
     }
 
-    pub async fn start_and_wait(&self, app: &ManagedApp) -> Result<Option<u32>, String> {
-        if !has_launch_command(app) {
-            return Ok(None);
+    fn watchdog_tick(&self, store: &super::store::AppStore) {
+        let ids: Vec<_> = self.processes.lock().unwrap().keys().cloned().collect();
+        for id in ids {
+            let operation = self.operations.for_app(&id);
+            let Ok(_guard) = operation.try_lock() else {
+                continue;
+            };
+            if self.recovery.frozen() {
+                return;
+            }
+            let mut procs = self.processes.lock().unwrap();
+            let Some(running) = procs.get_mut(&id) else {
+                continue;
+            };
+            if matches!(running.child.try_wait(), Ok(None)) {
+                continue;
+            }
+            procs.remove(&id);
+            drop(procs);
+            if let Err(e) = store
+                .get(&id)
+                .and_then(|app| self.spawn(&app).map_err(Into::into))
+            {
+                warn!("Watchdog: failed to restart service for app {id}: {e}");
+                self.recovery.stopped(&id);
+            }
         }
-        if self.is_running(&app.id) {
-            return Ok(self.pid(&app.id));
-        }
+    }
 
-        self.stopped_by_user.lock().unwrap().remove(&app.id);
-
+    fn spawn(&self, app: &ManagedApp) -> Result<u32, String> {
         let mut cmd = build_service_command(app)?;
+        if !self.recovery.started(&app.id) {
+            return Err("iVnc is shutting down".into());
+        }
         let child = cmd
             .spawn()
             .map_err(|e| format!("Failed to start service: {}", e))?;
@@ -105,47 +85,67 @@ impl ServiceProcessManager {
             .lock()
             .unwrap()
             .insert(app.id.clone(), RunningService { child, pid });
-
-        if let Err(err) = self.wait_until_ready(app).await {
-            let _ = self.stop(&app.id);
-            return Err(err);
-        }
-
-        Ok(Some(pid))
+        Ok(pid)
     }
 
-    pub fn stop(&self, app_id: &str) -> Result<(), String> {
-        self.stopped_by_user
-            .lock()
-            .unwrap()
-            .insert(app_id.to_string());
-
-        let mut procs = self.processes.lock().unwrap();
-        if let Some(mut running) = procs.remove(app_id) {
-            terminate_process_group(app_id, running.pid);
-            let _ = running.child.wait();
-            Ok(())
-        } else {
-            Ok(())
+    pub async fn start_and_wait(&self, app: &ManagedApp) -> Result<Option<u32>, String> {
+        if !has_launch_command(app) {
+            return Ok(None);
         }
+        let manager = self.clone();
+        let launch = app.clone();
+        let (pid, started) = tokio::task::spawn_blocking(move || {
+            let operation = manager.operations.for_app(&launch.id);
+            let _guard = operation.lock().unwrap();
+            if manager.recovery.frozen() {
+                return Err("iVnc is shutting down".to_string());
+            }
+            if manager.is_running(&launch.id) {
+                return Ok((manager.pid(&launch.id), false));
+            }
+            manager
+                .spawn(&launch)
+                .inspect_err(|_| manager.recovery.stopped(&launch.id))
+                .map(|pid| (Some(pid), true))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+
+        if started {
+            if let Err(err) = self.wait_until_ready(app).await {
+                let _ = self.stop(&app.id).await;
+                return Err(err);
+            }
+        }
+        Ok(pid)
+    }
+
+    pub async fn stop(&self, app_id: &str) -> Result<(), String> {
+        let manager = self.clone();
+        let id = app_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let operation = manager.operations.for_app(&id);
+            let _guard = operation.lock().unwrap();
+            manager.recovery.stopped(&id);
+            let running = manager.processes.lock().unwrap().remove(&id);
+            if let Some(mut running) = running {
+                terminate_process_group(&id, &mut running);
+                let _ = running.child.wait();
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())
     }
 
     pub fn status(&self, app_id: &str) -> AppStatus {
+        // Only the watchdog consumes exits, so reading status cannot cancel a retry.
         let mut procs = self.processes.lock().unwrap();
-        if let Some(running) = procs.get_mut(app_id) {
-            match running.child.try_wait() {
-                Ok(Some(_)) => {
-                    procs.remove(app_id);
-                    AppStatus::Crashed
-                }
+        match procs.get_mut(app_id) {
+            Some(running) => match running.child.try_wait() {
                 Ok(None) => AppStatus::Running,
-                Err(_) => {
-                    procs.remove(app_id);
-                    AppStatus::Crashed
-                }
-            }
-        } else {
-            AppStatus::Stopped
+                _ => AppStatus::Crashed,
+            },
+            None => AppStatus::Stopped,
         }
     }
 
@@ -302,7 +302,8 @@ fn build_service_command(app: &ManagedApp) -> Result<Command, String> {
     Ok(cmd)
 }
 
-fn terminate_process_group(app_id: &str, pid: u32) {
+fn terminate_process_group(app_id: &str, running: &mut RunningService) {
+    let pid = running.pid;
     let pgid = -(pid as i32);
     info!(
         "Stopping service process group for app {} (pid={}, pgid={})",
@@ -320,6 +321,8 @@ fn terminate_process_group(app_id: &str, pid: u32) {
     }
 
     for _ in 0..20 {
+        // A zombie leader would keep an otherwise empty group alive.
+        let _ = running.child.try_wait();
         if unsafe { libc::kill(pgid, 0) } != 0 {
             let err = std::io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::ESRCH) {
@@ -343,6 +346,102 @@ fn terminate_process_group(app_id: &str, pid: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
+
+    #[tokio::test]
+    async fn watchdog_restarts_services_regardless_of_exit_status() {
+        // Service commands load shell profiles. Isolate both homes from the host.
+        if std::env::var_os("IVNC_SERVICE_TEST_CHILD").is_none() {
+            let root = std::env::temp_dir().join(format!("ivnc-service-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&root).unwrap();
+            let result = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env("IVNC_SERVICE_TEST_CHILD", "1")
+                .env("HOME", &root)
+                .env("IVNC_HOME", root.join("ivnc"))
+                .output()
+                .unwrap();
+            fs::remove_dir_all(root).unwrap();
+            assert!(result.status.success(), "{result:?}");
+            return;
+        }
+        let store = crate::apps::store::AppStore::in_memory();
+        let recovery = Arc::new(Recovery::new(PathBuf::new()));
+        let manager = ServiceProcessManager::new(recovery.clone());
+        let service = |id: &str, command: &str| {
+            let mut app = ManagedApp::for_test(id, crate::apps::app::AppType::BackgroundApp);
+            app.name = id.into();
+            app.launch_command = Some(command.into());
+            app
+        };
+        // A start that fails is reported and not retried.
+        let broken = service("broken", "exit 1");
+        store.add(&broken).unwrap();
+        assert!(manager.start_and_wait(&broken).await.is_err());
+        manager.watchdog_tick(&store);
+        assert_eq!(manager.status("broken"), AppStatus::Stopped);
+        assert!(recovery.ids(Instant::now()).is_empty());
+
+        for (id, command) in [
+            ("clean", "sleep 1; exit 0"),
+            ("failed", "sleep 1; exit 1"),
+            ("deleted", "sleep 1; exit 0"),
+        ] {
+            let mut app = service(id, command);
+            manager.start_and_wait(&app).await.unwrap();
+            while manager.status(id) == AppStatus::Running {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert_eq!(manager.status(id), AppStatus::Crashed);
+            if id != "deleted" {
+                app.launch_command = Some("exec sleep 15".into());
+                store.add(&app).unwrap();
+            }
+        }
+        assert_eq!(recovery.ids(Instant::now()), ["clean", "deleted", "failed"]);
+        manager.watchdog_tick(&store);
+        assert_eq!(recovery.ids(Instant::now()), ["clean", "failed"]);
+        for id in ["clean", "failed"] {
+            assert_eq!(manager.status(id), AppStatus::Running);
+            manager.stop(id).await.unwrap();
+        }
+        manager.watchdog_tick(&store);
+        assert!(recovery.ids(Instant::now()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn stubborn_services_wait_in_parallel_outside_the_process_table() {
+        use std::io::Read;
+        let recovery = Arc::new(Recovery::new(PathBuf::new()));
+        let manager = ServiceProcessManager::new(recovery.clone());
+        let ids = ["one", "two", "three"];
+        for id in ids {
+            let mut child = service_command("trap '' TERM; echo ready; exec sleep 15", &[])
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut ready = [0; 6];
+            child.stdout.take().unwrap().read_exact(&mut ready).unwrap();
+            assert_eq!(&ready, b"ready\n");
+            recovery.started(id);
+            let pid = child.id();
+            manager
+                .processes
+                .lock()
+                .unwrap()
+                .insert(id.into(), RunningService { pid, child });
+        }
+        let start = Instant::now();
+        for result in futures::future::join_all(ids.map(|id| manager.stop(id))).await {
+            result.unwrap();
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= Duration::from_secs(2) && elapsed < Duration::from_secs(4),
+            "{elapsed:?}"
+        );
+        assert!(recovery.ids(Instant::now()).is_empty());
+    }
 
     const COMMAND: &str = "ls /root/.nvm/versions/node/v26.13.1/bin/node; source /root/.bashrc; which node; which dsh; sleep 1000";
 

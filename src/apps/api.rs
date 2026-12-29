@@ -6,7 +6,7 @@ use super::error::ApiError;
 use super::native;
 use super::process::ProcessManager;
 use super::service_process::{self, ServiceProcessManager};
-use super::state_recovery::AppRunningState;
+use super::state_recovery::Recovery;
 use super::store::{validate_app_name, AppStore, OrderedApps};
 use crate::proxy_panel::{ProxyPanelManager, BUILTIN_MIAO_ID, MIAO_START_TIMEOUT_SECS};
 use axum::{
@@ -21,6 +21,7 @@ use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::PermissionsExt;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 pub struct AppsState {
     pub shared: std::sync::OnceLock<std::sync::Weak<crate::web::SharedState>>,
@@ -30,6 +31,7 @@ pub struct AppsState {
     pub store: Arc<AppStore>,
     pub process: ProcessManager,
     pub service: ServiceProcessManager,
+    recovery: Arc<Recovery>,
     /// Remote applications the user started; only these are connected.
     started: Mutex<HashSet<String>>,
     config_operations: tokio::sync::Mutex<()>,
@@ -66,10 +68,14 @@ impl AppsState {
         ensure_builtin_miao(&store)?;
         proxy_panel.start_watchdog();
         let remote = Arc::new(crate::remote::store::RemoteStore::new()?);
-        let mut process =
-            ProcessManager::new(remote.clone(), crate::remote::worker::runtimes_dir());
+        let recovery = Arc::new(Recovery::new(crate::paths::app_running_state()));
+        let mut process = ProcessManager::new(
+            remote.clone(),
+            crate::remote::worker::runtimes_dir(),
+            recovery.clone(),
+        );
         process.set_store(store.clone());
-        let mut service = ServiceProcessManager::new();
+        let service = ServiceProcessManager::new(recovery.clone());
         service.set_store(store.clone());
         Ok(Self {
             shared: std::sync::OnceLock::new(),
@@ -79,6 +85,7 @@ impl AppsState {
             store,
             process,
             service,
+            recovery,
             started: Mutex::new(HashSet::new()),
             config_operations: Default::default(),
             #[cfg(test)]
@@ -106,13 +113,25 @@ impl AppsState {
                 // their state in files.
                 let state = apps.clone();
                 let previous = std::mem::take(&mut listed);
-                listed = tokio::task::spawn_blocking(move || state.publish_stream_apps(previous))
-                    .await
-                    .unwrap_or_default();
-                apps.sync_worker_clipboards().await;
+                let since = Instant::now();
+                listed = tokio::task::spawn_blocking(move || {
+                    if let Err(e) = state.recovery.sync(Instant::now()) {
+                        log::warn!("Failed to save running apps: {e}");
+                    }
+                    state.publish_stream_apps(previous)
+                })
+                .await
+                .unwrap_or_default();
+                // A start or stop must not wait on clipboard HTTP timeouts.
                 tokio::select! {
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
-                    _ = apps.wake.notified() => {}
+                    _ = apps.recovery.changed(since) => {}
+                    _ = async {
+                        apps.sync_worker_clipboards().await;
+                        tokio::select! {
+                            _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
+                            _ = apps.wake.notified() => {}
+                        }
+                    } => {}
                 }
             }
         });
@@ -307,123 +326,81 @@ impl AppsState {
         }
     }
 
-    /// Save current running apps state
-    pub fn save_running_state(&self) -> Result<(), String> {
-        let running_ids = self.running_app_ids()?;
+    pub fn begin_shutdown(&self) {
+        self.recovery.freeze(Instant::now());
+    }
 
-        if running_ids.is_empty() {
-            log::info!("No running apps to save");
-            AppRunningState::clear()?;
-            return Ok(());
-        }
-
-        let state = AppRunningState::new(running_ids);
-        state.save()
+    /// Also used at upgrade step zero. An upgrade may fail, so it must not
+    /// freeze the live list until shutdown is actually requested.
+    pub async fn save_running_state(&self) -> Result<(), String> {
+        let recovery = self.recovery.clone();
+        tokio::task::spawn_blocking(move || recovery.sync(Instant::now()))
+            .await
+            .map_err(|e| e.to_string())?
     }
 
     pub async fn shutdown_running_apps_with_state(&self) -> Result<(), String> {
-        let apps = self.store.list()?;
-        let running_ids: Vec<String> = apps
-            .iter()
-            .filter(|app| app.id != BUILTIN_MIAO_ID)
-            .filter(|app| {
-                matches!(
-                    self.app_status(app),
-                    AppStatus::Running | AppStatus::Starting
-                )
-            })
-            .map(|app| app.id.clone())
-            .collect();
-
-        if running_ids.is_empty() {
-            log::info!("No running apps to save before shutdown");
-            AppRunningState::clear()?;
-        } else {
-            AppRunningState::new(running_ids.clone()).save()?;
-        }
-
-        for app_id in running_ids {
-            match self.store.get(&app_id) {
+        self.begin_shutdown();
+        let saved = self.save_running_state().await;
+        // Even if the disk is full, stop every process group.
+        let ids = self.recovery.ids(Instant::now());
+        futures::future::join_all(ids.into_iter().map(|id| async move {
+            match self.store.get(&id) {
                 Ok(app) => {
-                    log::info!(
-                        "Stopping managed app during shutdown: {} ({})",
-                        app.name,
-                        app.id
-                    );
                     if let Err(err) = self.stop_app_processes(&app).await {
-                        log::warn!("Failed to stop app {} during shutdown: {}", app.id, err);
+                        if err.code != "app_not_running" {
+                            log::warn!("Failed to stop app {id} during shutdown: {err}");
+                        }
                     }
                 }
-                Err(err) => log::warn!(
-                    "Running app {} disappeared before shutdown: {}",
-                    app_id,
-                    err
-                ),
+                Err(err) => log::warn!("App {id} disappeared before shutdown: {err}"),
             }
-        }
-
-        Ok(())
+        }))
+        .await;
+        saved
     }
 
-    fn running_app_ids(&self) -> Result<Vec<String>, String> {
-        let apps = self.store.list()?;
-        Ok(apps
-            .iter()
-            .filter(|app| app.id != BUILTIN_MIAO_ID)
-            .filter(|app| {
-                matches!(
-                    self.app_status(app),
-                    AppStatus::Running | AppStatus::Starting
-                )
-            })
-            .map(|app| app.id.clone())
-            .collect())
+    pub async fn initialize_running_apps(&self) {
+        if let Err(e) = self.restore_running_state().await {
+            log::warn!("Failed to restore running apps: {e}");
+        }
+        let restored = Instant::now();
+        if let Err(e) = self.start_autostart_apps().await {
+            log::warn!("Failed to start autostart apps: {e}");
+        }
+        self.recovery.enable(restored);
     }
 
-    /// Restore previously running apps
-    pub async fn restore_running_state(&self) -> Result<(), String> {
-        let state = match AppRunningState::load() {
-            Ok(s) => s,
-            Err(_) => {
-                log::info!("No previous running state to restore");
-                return Ok(());
+    // Autostart must not reopen a closed desktop or bypass a watchdog retry.
+    fn already_started(&self, app: &ManagedApp) -> bool {
+        matches!(app.app_type, AppType::DesktopApp | AppType::BackgroundApp)
+            && self.recovery.started_during_init(&app.id)
+    }
+
+    async fn restore_running_state(&self) -> Result<(), String> {
+        let recovery = self.recovery.clone();
+        let store = self.store.clone();
+        let ids = tokio::task::spawn_blocking(move || recovery.prepare(&store))
+            .await
+            .map_err(|e| e.to_string())??;
+        for app_id in ids {
+            if self.recovery.frozen() {
+                break;
             }
-        };
-
-        // Only restore if state is recent (within 5 minutes)
-        if !state.is_recent() {
-            log::info!("Running state is too old, skipping restore");
-            AppRunningState::clear()?;
-            return Ok(());
-        }
-
-        log::info!("Restoring {} running apps", state.app_ids.len());
-
-        for app_id in &state.app_ids {
-            if app_id == BUILTIN_MIAO_ID {
-                continue;
-            }
-            match self.store.get(app_id) {
+            match self.store.get(&app_id) {
+                Ok(app) if self.already_started(&app) => continue,
                 Ok(app) => {
                     log::info!("Restoring app: {} ({})", app.name, app_id);
-                    let result = self.start_app_processes(&app).await.map(|_| ());
-
-                    if let Err(e) = result {
-                        log::warn!("Failed to restore app {}: {}", app_id, e);
+                    if let Err(e) = self.start_app_processes(&app).await {
+                        log::warn!("Failed to restore app {app_id}: {e}");
                     } else {
                         // Small delay between starts to avoid overwhelming the system
                         tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
                     }
                 }
-                Err(e) => {
-                    log::warn!("App {} not found in store: {}", app_id, e);
-                }
+                Err(e) => log::warn!("App {app_id} not found in store: {e}"),
             }
         }
-
-        // Clear the state file after restoration
-        AppRunningState::clear()?;
-        log::info!("Running state restoration completed");
         Ok(())
     }
 
@@ -433,6 +410,12 @@ impl AppsState {
             .iter()
             .filter(|app| app.autostart && app.id != BUILTIN_MIAO_ID)
         {
+            if self.recovery.frozen() {
+                break;
+            }
+            if self.already_started(app) {
+                continue;
+            }
             let result = self.start_app_processes(app).await.map(|_| ());
 
             match result {
@@ -475,10 +458,8 @@ impl AppsState {
             }
             Err(e) if e.code == "app_already_running" => Ok((self.app_pid(&app), None)),
             Err(e) => {
-                if id != BUILTIN_MIAO_ID && app.app_type != AppType::RemoteApp {
-                    let _ = self.stop_app_processes(&app).await;
-                }
                 if app.app_type == AppType::DesktopApp {
+                    let _ = self.stop_app_processes(&app).await;
                     self.process.record_failure(id, e.clone());
                 }
                 Err((StatusCode::INTERNAL_SERVER_ERROR, e.or("app_start_failed")))
@@ -521,6 +502,9 @@ impl AppsState {
     }
 
     async fn launch_app(&self, app: &ManagedApp) -> Result<Option<u32>, ApiError> {
+        if self.recovery.frozen() {
+            return Err("iVnc is shutting down".into());
+        }
         if app.id == BUILTIN_MIAO_ID {
             return Ok(self.proxy_panel.start().await?);
         }
@@ -572,12 +556,18 @@ impl AppsState {
             AppType::RemoteApp => {
                 // The process runs on B; starting connects to it.
                 self.remote.target(&app.id)?;
-                if !self.started.lock().unwrap().insert(app.id.clone()) {
+                let mut started = self.started.lock().unwrap();
+                if !started.insert(app.id.clone()) {
                     return Err(ApiError::new(
                         "app_already_running",
                         "App is already running",
                     ));
                 }
+                if !self.recovery.started(&app.id) {
+                    started.remove(&app.id);
+                    return Err("iVnc is shutting down".into());
+                }
+                drop(started);
                 self.remote_health.forget(&app.id);
                 self.wake.notify_one();
                 Ok(None)
@@ -601,9 +591,12 @@ impl AppsState {
                     .await
                     .map_err(|e| e.to_string())?
             }
-            AppType::BackgroundApp => self.service.stop(&app.id).map_err(ApiError::from),
+            AppType::BackgroundApp => self.service.stop(&app.id).await.map_err(ApiError::from),
             AppType::RemoteApp => {
-                self.started.lock().unwrap().remove(&app.id);
+                let mut started = self.started.lock().unwrap();
+                started.remove(&app.id);
+                self.recovery.stopped(&app.id);
+                drop(started);
                 self.remote_health.forget(&app.id);
                 Ok(())
             }
@@ -675,6 +668,7 @@ impl AppsState {
         let remote = Arc::new(crate::remote::store::RemoteStore::in_memory());
         let root =
             std::env::temp_dir().join(format!("ivnc-apps-{} space'quote", uuid::Uuid::new_v4()));
+        let recovery = Arc::new(Recovery::new(root.join("app_running_state.json")));
         Arc::new(Self {
             shared: std::sync::OnceLock::new(),
             remote: remote.clone(),
@@ -686,8 +680,9 @@ impl AppsState {
                 proxy_ip,
                 autostart_override,
             )),
-            process: ProcessManager::new(remote, root.join("runtimes")),
-            service: ServiceProcessManager::new(),
+            process: ProcessManager::new(remote, root.join("runtimes"), recovery.clone()),
+            service: ServiceProcessManager::new(recovery.clone()),
+            recovery,
             started: Mutex::new(HashSet::new()),
             config_operations: Default::default(),
             test_entries: root.join("desktop-entries"),
@@ -3107,6 +3102,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn monitor_persists_starting_and_stopped_apps_without_ui_requests() {
+        use std::fs;
+        use tokio::time::{sleep, timeout, Duration};
+        let state = state(None, None);
+        let root = state.test_entries.parent().unwrap();
+        fs::create_dir_all(root).unwrap();
+        let path = root.join("app_running_state.json");
+        let app = ManagedApp::for_test("local", AppType::DesktopApp);
+        state.store.add(&app).unwrap();
+        state.start_monitor();
+        state.initialize_running_apps().await;
+        let wait_for = |ids: serde_json::Value| {
+            let path = &path;
+            timeout(Duration::from_secs(2), async move {
+                loop {
+                    if let Ok(bytes) = fs::read(path) {
+                        let saved: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                        if saved["app_ids"] == ids {
+                            return;
+                        }
+                    }
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+        };
+        state.process.testing_insert(&app.id, true);
+        assert_eq!(state.app_status(&app), AppStatus::Starting);
+        wait_for(json!(["local"])).await.unwrap();
+        state.stop_app_processes(&app).await.unwrap();
+        wait_for(json!([])).await.unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn remote_apps_are_started_and_stopped_on_this_instance() {
         let state = state(None, None);
         let app = ManagedApp {
@@ -3144,7 +3173,7 @@ mod tests {
         assert_eq!(json()["started"], true);
         assert_eq!(json()["remote_state"], "connecting");
         // Started remote applications are restored with running applications.
-        assert_eq!(state.running_app_ids().unwrap(), vec![app.id.clone()]);
+        assert_eq!(state.recovery.ids(Instant::now()), vec![app.id.clone()]);
         let stream_apps = || state.stream_apps(&state.store.list().unwrap());
         assert_eq!(
             stream_apps(),
@@ -3166,8 +3195,24 @@ mod tests {
         );
         assert_eq!(state.app_status(&app), AppStatus::Stopped);
         assert_eq!(json()["remote_state"], "disconnected");
-        assert!(state.running_app_ids().unwrap().is_empty());
+        assert!(state.recovery.ids(Instant::now()).is_empty());
         assert!(stream_apps().is_empty());
+
+        // Restore an old-format list, skipping deleted IDs and built-in Miao.
+        let root = state.test_entries.parent().unwrap();
+        std::fs::create_dir_all(root).unwrap();
+        let path = root.join("app_running_state.json");
+        let old = json!({"app_ids": ["deleted", BUILTIN_MIAO_ID, app.id], "timestamp": 1});
+        std::fs::write(&path, old.to_string()).unwrap();
+        state.initialize_running_apps().await;
+        assert!(state.remote_started(&app.id));
+        state.save_running_state().await.unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(saved["app_ids"], json!([app.id]));
+        assert_eq!(saved["attempts"], 1);
+        state.stop_app_processes(&app).await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
 
         // Remote applications can start with this instance.
         let response = update_app(
