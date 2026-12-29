@@ -1,5 +1,6 @@
 import agentStyles from './agent.css?inline';
 import { createAgentChat } from './agent-chat.js';
+import { parseAnswer, answerLine } from './agent-answer.js';
 import { createAgentNotice } from './agent-notice.js';
 import { createConversationList } from './agent-list.js';
 import { onLangChange } from './lib/i18n.js?v=1';
@@ -147,6 +148,7 @@ export function createAgentPanel({
     let configured = false;
     let connected = false;
     let task = null;
+    let answer;
     let target = null;
     let instructedId = null;
     let started = null;
@@ -281,16 +283,17 @@ export function createAgentPanel({
     function stateText() {
         if (!task) return '';
         if (asking(task)) return task.question || tr('pause_question');
-        if (task.tidying) return task.summary;
+        if (task.tidying) return answer?.capsule || '';
         if (!connected) return tr('connecting');
         if (task.state === 'running') return progress.capsule(task);
         if (task.state === 'paused') return pauseText(task);
-        return task.summary || tr(task.state === 'done' ? 'taskDone' : 'taskStopped');
+        return answer?.capsule || tr(task.state === 'done' ? 'taskDone' : 'taskStopped');
     }
 
     function refreshCapsuleText() {
+        capActivity.style.whiteSpaceCollapse = answer?.table ? 'preserve' : '';
         capActivity.textContent = stateText();
-        capsuleMain.setAttribute('aria-label', `${capName.textContent} · ${capActivity.textContent}`);
+        capsuleMain.setAttribute('aria-label', `${capName.textContent} · ${answer?.spoken || capActivity.textContent}`);
     }
 
     function measureQuestion() {
@@ -342,11 +345,11 @@ export function createAgentPanel({
 
     function announce() {
         if (!task) return;
-        const fingerprint = task.tidying ? JSON.stringify([task.id, task.summary])
+        const fingerprint = answer ? JSON.stringify([task.id, task.summary])
             : [task.id, task.state, task.reason, taskError(task), task.question].join('/');
         if (fingerprint === announced) return;
         announced = fingerprint;
-        const state = task.tidying ? task.summary : task.state === 'running' ? tr('taskRunning')
+        const state = answer ? answer.spoken : task.state === 'running' ? tr('taskRunning')
             : asking(task) ? stateText()
             : task.state === 'paused' ? tr('pair')(tr('taskPaused'), pauseText(task))
             : task.state === 'done' ? tr('taskDone') : tr('taskStopped');
@@ -359,6 +362,12 @@ export function createAgentPanel({
         configured = !!value.configured;
         connected = !!value.connected;
         task = value.task || null;
+        const summary = (task?.tidying || ended(task)) && !asking(task) && task.summary;
+        if (!summary) answer = null;
+        else if (summary !== answer?.text) {
+            const blocks = parseAnswer(summary);
+            answer = { text: summary, table: blocks.some(block => block.rows), capsule: answerLine(blocks, '  '), spoken: answerLine(blocks) };
+        }
         target = value.target || null;
         if (task?.id !== previousId) {
             instructedId = null;

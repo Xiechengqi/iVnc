@@ -598,6 +598,59 @@ const cases=[
   assert(await image.isHidden()&&await caption.isHidden());
  }
 }]),
+...[1280,390,320].map(width=>[width+' px answer table in the capsule and sidebar',async page=>{
+ const dir=path.join(shots,'../ai-page');
+ mkdirSync(dir,{recursive:true});
+ const browser=page.context().browser().browserType().name();
+ const capsule=page.locator('.agent-capsule-main'),box=page.locator('.chat-table');
+ let revision=0;
+ for(const lang of ['zh','en']){
+  const en=lang==='en';
+  await page.evaluate(lang=>fixture.setLang(lang),lang);
+  const header=en?['Rank','Title','Year','Rating']:['排名','片名','上映年份','评分'];
+  const rows=[header,[1,'肖申克的救赎 The Shawshank Redemption',1994,9.7],[2,'霸王别姬',1993,9.6],
+   [3,'泰坦尼克号',1997,9.5],[4,'阿甘正传',1994,9.5],[5,'千与千寻',2001,9.4],[6,'美丽人生',1997,9.5],
+   [7,'这个杀手不太冷',1994,9.4],[8,'星际穿越',2014,9.4],[9,'盗梦空间',2010,9.4],[10,'楚门的世界',1998,9.4]];
+  const summary=[header,['---','---','---','---'],...rows.slice(1)].map(row=>row.join(' | ')).join('\n').replace(header[0],'**'+header[0]+'**');
+  const task={request:en?'Show the top 10 in a table':'把前十名整理成表格',summary,pages:['Douban']};
+  const spoken=rows.flat().join(', '),line=rows.flat().join('  ');
+  await moveTask(page,null,++revision,{...task,tidying:true});
+  assert.equal(await capsule.locator('.agent-capsule-activity').textContent(),line);
+  assert((await capsule.getAttribute('aria-label')).endsWith(' · '+spoken));
+  assert((await page.locator('.agent-live').textContent()).endsWith(' · '+spoken));
+  await capsule.click();
+  await page.getByRole('region',{name:en?'Table, scrolls sideways':'表格，可左右滚动'}).waitFor();
+  assert((await page.locator('.chat-live').textContent()).endsWith(' · '+spoken));
+  assert.deepEqual(await box.locator('th,td').allTextContents(),rows.flat().map(String));
+  assert(await box.evaluate(el=>el.scrollWidth>el.clientWidth&&el.querySelector('td:nth-child(2)').offsetWidth<=16*15));
+  await page.locator('.chat-scroll').focus();
+  await page.keyboard.press('Tab');
+  assert(await box.evaluate(el=>el===document.activeElement));
+  const table=await box.locator('table').elementHandle(),before=await box.boundingBox();
+  await moveTask(page,null,++revision,{...task,state:'done'});
+  assert(await table.evaluate(el=>el.isConnected));
+  assert(Math.abs((await box.boundingBox()).y-before.y)<=8);
+  await box.evaluate(el=>{
+   el.blur();
+   el.scrollIntoView({block:'start'});
+   el.closest('.chat-scroll').scrollTop-=12;
+  });
+  for(const colorScheme of ['light','dark']){
+   await page.emulateMedia({colorScheme,reducedMotion:'reduce'});
+   assert(await page.evaluate(()=>[...document.querySelectorAll('html,body,.agent-sidebar,.chat-scroll,.chat-task,.chat-answer,.chat-card')]
+    .every(el=>el.scrollWidth<=el.clientWidth+1)));
+   await page.locator('.agent-sidebar').screenshot({path:path.join(dir,['table-sidebar',width,lang,colorScheme,browser].join('-')+'.png'),scale:'css'});
+  }
+  await page.locator('.agent-sidebar .agent-close').click();
+  assert.equal(await capsule.locator('.agent-capsule-activity').textContent(),line);
+ }
+ const number='1234567890'.repeat(6);
+ await moveTask(page,null,++revision,{id:'next',summary:'ID|Name\n---|---\n'+number+'|Alice',state:'done'});
+ assert((await page.locator('.agent-live').textContent()).endsWith(' · ID, Name, '+number+', Alice'));
+ await capsule.click();
+ await box.waitFor();
+ assert(await box.evaluate(el=>el.scrollWidth>el.clientWidth&&el.querySelector('td').offsetHeight===el.querySelector('th').offsetHeight));
+}]),
 ...[1280,390,320].map(width=>[width+' px tidying in the capsule and sidebar, then follow up from the current app',async page=>{
  const tidying={id:'previous',conversation:7,tidying:true,summary:'G102，06:26 出发。',picture:4,steps:expenseSteps};
  await moveTask(page,null,10,tidying);
