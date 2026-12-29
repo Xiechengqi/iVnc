@@ -153,6 +153,22 @@ async function scenarios(t, browser, base) {
         });
     }
 
+    await check('page titles and typed hosts stay out of reminders and browser storage', async load => {
+        const page = await load('/ai');
+        await bell(page).click();
+        const pageTitle = 'Private page title', site = 'private.example';
+        const metadata = { pages: [pageTitle], steps: [{ number: 1, kind: 'type', text: 'type 15 characters', site, result: 'ok' }] };
+        await push(page, { ...run, ...metadata, page: pageTitle }, { ...run, ...metadata, tidying: true, summary: done.summary });
+        assert.equal(await page.title(), aiTitle);
+        await push(page, { ...done, ...metadata });
+        await title(page, finished + aiTitle);
+        await page.waitForFunction(() => calls.notes.length === 1);
+        const notifications = await calls(page);
+        assert.equal(notifications.notes[0].body, run.request);
+        const stored = await page.evaluate(() => JSON.stringify(localStorage));
+        assert(!stored.includes(pageTitle) && !stored.includes(site));
+    });
+
     await check('a watched page stays quiet for questions, automatic pauses and completion', async load => {
         const page = await load('/ai', { hidden: false, focus: true });
         const normal = await icon(page);

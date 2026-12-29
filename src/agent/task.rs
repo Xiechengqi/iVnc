@@ -3,7 +3,10 @@ use super::{
         point_to_desktop, to_agent_action, CloseKey, Command, CoordinateSpace, Drawing, Line,
         LineParser, Modifiers, MouseButton, Shape,
     },
-    context::{History, InvalidLine as ContextInvalidLine, RoundRecord, RoundResult, TaskContext},
+    context::{
+        sanitize_title, History, InvalidLine as ContextInvalidLine, RoundRecord, RoundResult,
+        TaskContext,
+    },
     engine::{EngineError, EngineErrorKind, EngineEvent, TurnTiming, Usage},
     port::AgentPortEvent,
 };
@@ -40,6 +43,7 @@ const WATCH_AFTER_INPUT: Duration = Duration::from_millis(120);
 const CLOSE_RETRY: Duration = Duration::from_secs(5);
 const TAB_CLOSE_RETRY: Duration = Duration::from_secs(10);
 const TAB_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+const TAB_CLOSE_SETTLE: Duration = Duration::from_secs(1);
 const LARGE_CHANGE_SHARE: f32 = 0.3;
 const SETTLE_QUIET: Duration = Duration::from_millis(80);
 const EXTENDED_SETTLE_QUIET: Duration = Duration::from_millis(250);
@@ -159,6 +163,8 @@ pub enum ActivityKind {
 pub struct ActivityView {
     pub kind: ActivityKind,
     pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -179,6 +185,8 @@ pub struct StepView {
     pub number: u64,
     pub kind: String,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site: Option<String>,
     pub result: StepResult,
     pub time_offset: f64,
 }
@@ -231,6 +239,10 @@ pub struct TaskView {
     pub corrections: Vec<String>,
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub(super) picture: Option<TaskPicture>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pages: Vec<String>,
     pub question: Option<String>,
     pub summary: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -332,11 +344,11 @@ fn address_line<'a>(scene: &SceneState, command: &'a Command) -> Option<&'a str>
     if blank_tab(title) {
         Some(line)
     } else {
-        web_address(line)
+        web_address(line).map(|_| line)
     }
 }
 
-fn web_address(address: &str) -> Option<&str> {
+fn web_address(address: &str) -> Option<reqwest::Url> {
     if address.contains(char::is_whitespace) {
         return None;
     }
@@ -355,7 +367,7 @@ fn web_address(address: &str) -> Option<&str> {
     let url = reqwest::Url::parse(&format!("http://{rest}")).ok()?;
     let host = url.host_str()?;
     if http || host == "localhost" {
-        return Some(address);
+        return Some(url);
     }
     let endings = [
         "com", "cn", "org", "net", "io", "gov", "edu", "co", "uk", "jp", "de", "ai", "dev",
@@ -364,16 +376,15 @@ fn web_address(address: &str) -> Option<&str> {
     if !host.starts_with("www.") && !endings.contains(&suffix) {
         return None;
     }
-    host.split('.')
-        .all(|label| {
-            !label.is_empty()
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        })
-        .then_some(address)
+    let valid = host.split('.').all(|label| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    });
+    valid.then_some(url)
 }
 
 fn blank_tab(title: &str) -> bool {
@@ -535,6 +546,14 @@ impl TabLayout {
         self.count.is_some() || self.plus_x.is_some()
     }
 
+    fn extra_tabs(self, now: Self) -> Option<bool> {
+        // After a mouse close, Chrome can keep the tabs narrow until the pointer leaves.
+        if let Some((before, after)) = self.count.zip(now.count) {
+            return Some(after > before);
+        }
+        Some(now.plus_x? > self.plus_x? + TAB_TOLERANCE)
+    }
+
     fn decreased_to(self, now: Self) -> bool {
         if let Some((before, after)) = self.plus_x.zip(now.plus_x) {
             return after + TAB_TOLERANCE < before;
@@ -685,11 +704,7 @@ impl TabStrip {
         let now = measurement
             .get_or_init(|| TabMeasurement::read(picture))
             .layout;
-        // After a mouse close, Chrome can keep the tabs narrow until the pointer leaves.
-        if let Some((before, after)) = self.layout.count.zip(now.count) {
-            return Some(after > before);
-        }
-        Some(now.plus_x? > self.layout.plus_x? + TAB_TOLERANCE)
+        self.layout.extra_tabs(now)
     }
 
     fn filled_blank_tab(&self, picture: &Picture) -> bool {
@@ -923,6 +938,7 @@ impl DoneCheck {
         text: Option<&str>,
         picture: Option<&TaskPicture>,
         answer_picture: &mut AnswerPicture,
+        pages: &mut WebPages,
         reply: Option<&Round>,
     ) -> bool {
         let text = text.filter(|answer| !answer.trim().is_empty());
@@ -943,7 +959,11 @@ impl DoneCheck {
         };
         if replace {
             answer_picture.kept = picture.cloned();
+            // A confirming done can replace a tentative answer's picture.
+            pages.frozen = false;
         }
+        pages.visit();
+        pages.frozen = kept || text.is_some();
         if let Some(answer) = text {
             if reply.is_some_and(|r| r.seed.closing_tabs.is_some() || r.app.is_some()) {
                 self.closing_answer = Some(answer.to_owned());
@@ -988,6 +1008,11 @@ impl DoneCheck {
 
     fn answer_notice(&self, tabs: Option<&TabCleanup>) -> Option<String> {
         let answer: String = self.answer.as_ref()?.chars().take(600).collect();
+        if matches!(tabs, Some(TabCleanup::NoExtra)) {
+            return Some(format!(
+                "Your answer {answer:?} is kept for the user. There is nothing left to close in this window. After any other cleanup, write done with this answer and do not open a page again."
+            ));
+        }
         if let Some(TabCleanup::CloseTabs(notice)) = tabs {
             return Some(format!(
                 "Your answer {answer:?} is kept for the user. {notice}"
@@ -1513,11 +1538,19 @@ pub enum Effect {
     },
 }
 
+#[derive(Clone, Copy, Debug)]
+enum TabCloseStep {
+    Find,
+    Click { expected: usize },
+    RestoreBlank,
+    // A standalone replacetab should leave the tab count unchanged.
+    Replace(TabLayout),
+}
+
 #[derive(Clone, Debug)]
 struct ClosingTabs {
-    expected: Option<usize>,
+    step: TabCloseStep,
     clicks: usize,
-    replacing: bool,
     deadline: Instant,
     done: Option<Option<String>>,
     picture: Option<TaskPicture>,
@@ -1530,6 +1563,7 @@ struct RoundSeed {
     done_check: Option<CleanupCheck>,
     closing_tabs: Option<ClosingTabs>,
     click_y: Option<f64>,
+    only_tidied: bool,
     zoom: Option<NormalizedRect>,
     after_submit: bool,
     change_restart_used: bool,
@@ -1706,6 +1740,7 @@ enum QueuedItem {
 enum CloseTail {
     Waiting,
     Done(Option<String>),
+    Invalid,
 }
 
 #[derive(Clone, Debug)]
@@ -1713,6 +1748,7 @@ struct ActiveCommand {
     sequence: u64,
     id: u64,
     command: Command,
+    site: Option<String>,
     single_click: Option<ClickPoint>,
     near_stale_click: bool,
     started_at: Instant,
@@ -1922,7 +1958,7 @@ impl Round {
         self.seed
             .closing_tabs
             .as_ref()
-            .is_some_and(|run| run.expected.is_some())
+            .is_some_and(|run| !matches!(run.step, TabCloseStep::Find))
     }
 
     fn text_over(&self) -> bool {
@@ -2147,6 +2183,117 @@ fn page_title(scene: &SceneState) -> Option<&str> {
         .focused_window_title
         .as_deref()
         .map(without_unread_count)
+}
+
+fn web_error_title(title: &str) -> bool {
+    if ["Privacy error", "隐私设置错误", "Error"]
+        .iter()
+        .any(|error| title.eq_ignore_ascii_case(error))
+    {
+        return true;
+    }
+    let (code, reason) = title.split_once(' ').unwrap_or((title, ""));
+    let Ok(status) = code.parse::<reqwest::StatusCode>() else {
+        return false;
+    };
+    (status.is_client_error() || status.is_server_error())
+        && (reason.is_empty()
+            || status
+                .canonical_reason()
+                .is_some_and(|text| text.eq_ignore_ascii_case(reason.trim_start())))
+}
+
+// Loading tabs can echo an entire typed address, including credentials or a
+// query. Exclude those even for hosts we wouldn't auto-submit as web_address.
+fn loading_address(title: &str) -> bool {
+    let (host, rest) = title
+        .split_once(['/', '?', '#'])
+        .map_or((title, None), |(host, rest)| (host, Some(rest)));
+    if host.contains(char::is_whitespace) {
+        return false;
+    }
+    if host.contains('@') {
+        return true;
+    }
+    if host.contains(char::is_uppercase) {
+        return false;
+    }
+    if host.is_ascii() {
+        host.contains(['.', ':']) || host == "localhost" || rest.is_some_and(|s| !s.is_empty())
+    } else {
+        host.contains('.') && rest.is_some()
+    }
+}
+
+fn web_page_title(scene: &SceneState) -> Option<String> {
+    let title = page_title(scene)?;
+    let tab = sanitize_title(title.strip_suffix(browser_suffix(title)?)?, 80);
+    let tab = tab.trim();
+    if blank_tab(title)
+        || matches!(tab, "" | "Untitled" | "about:blank" | "无标题" | "未命名")
+        || web_error_title(tab)
+        || loading_address(tab)
+    {
+        return None;
+    }
+    Some(tab.to_owned())
+}
+
+// Separate from PageVisits, which drives reminders sent to the model.
+#[derive(Default)]
+struct WebPages {
+    current: Option<String>,
+    titles: Vec<String>,
+    frozen: bool,
+}
+
+fn without_prices(mut title: &str) -> String {
+    fn decimal(s: &str) -> bool {
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        s.split_once('.')
+            .is_some_and(|(a, b)| digits(a) && digits(b))
+    }
+
+    let mut key = String::new();
+    while let Some(start) = title.find(|c: char| c.is_ascii_digit()) {
+        let (prefix, number) = title.split_at(start);
+        // Read the entire dotted run so a version such as 1.151.1 stays intact.
+        title = number.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
+        let number = &number[..number.len() - title.len()];
+        let sign = prefix.strip_suffix(['+', '-', '−']);
+        let percent = title.strip_prefix('%');
+        // Stock quotes can omit both signs in "1532.00 4.00(0.26%)".
+        let quote = title.split_once('(').is_some_and(|(change, rest)| {
+            let change = change.trim().trim_start_matches(['+', '-', '−']);
+            (change.is_empty() || decimal(change))
+                && rest
+                    .split_once("%)")
+                    .is_some_and(|(p, _)| decimal(p.trim_start_matches(['+', '-', '−'])))
+        });
+        if decimal(number) && (sign.is_some() || percent.is_some() || quote) {
+            key.push_str(sign.unwrap_or(prefix));
+            title = percent.unwrap_or(title);
+        } else {
+            key.push_str(prefix);
+            key.push_str(number);
+        }
+    }
+    key.push_str(title);
+    key
+}
+
+impl WebPages {
+    fn visit(&mut self) {
+        let Some(title) = self.current.as_ref().filter(|_| !self.frozen) else {
+            return;
+        };
+        let key = without_prices(title);
+        self.titles.retain(|old| without_prices(old) != key);
+        self.titles.push(title.clone());
+        if self.titles.len() > 8 {
+            self.titles.remove(0);
+        }
+    }
 }
 
 impl Page {
@@ -2835,6 +2982,7 @@ pub struct TaskMachine {
     request_text: String,
     last_picture: Option<TaskPicture>,
     answer_picture: AnswerPicture,
+    pages: WebPages,
     prior_context: Option<String>,
     end_question: Option<String>,
     started: bool,
@@ -2944,6 +3092,7 @@ impl TaskMachine {
             request_text: String::new(),
             last_picture: None,
             answer_picture: AnswerPicture::default(),
+            pages: WebPages::default(),
             prior_context: None,
             end_question: None,
             started: false,
@@ -3081,6 +3230,9 @@ impl TaskMachine {
         task.question = view.question;
         task.summary = view.summary;
         task.steps = view.steps;
+        task.pages.titles = view.pages;
+        task.pages.frozen =
+            saved.done_check.answer.is_some() || saved.done_check.closing_answer.is_some();
         task.usage = view.usage;
         task.context.history = saved.history;
         task.next_round = saved.next_round;
@@ -3109,6 +3261,7 @@ impl TaskMachine {
         };
         // Pictures only live in memory. The record already retains user text separately.
         record.view.picture = None;
+        record.view.page = None;
         record.view.corrections.clear();
         if terminal(self.state) {
             record.remember(&self.context.history, Some(&self.cleanup));
@@ -3257,6 +3410,13 @@ impl TaskMachine {
             } else {
                 self.last_picture.clone()
             },
+            // The last round's picture still applies while the next one is loading.
+            page: if self.state == TaskState::Running && answer.is_none() {
+                self.pages.current.clone()
+            } else {
+                None
+            },
+            pages: self.pages.titles.clone(),
             question: self.question.clone(),
             summary: answer.or(self.summary.as_ref()).cloned(),
             tidying: answer.is_some(),
@@ -3318,6 +3478,7 @@ impl TaskMachine {
                 }
             }
             Input::AppStarted { id, generation } => {
+                self.dirty |= self.pages.current.take().is_some();
                 self.forget_app(&id);
                 if let Some(app) = self.listed_apps.iter_mut().find(|app| app.id == id) {
                     app.state = "running";
@@ -3350,6 +3511,7 @@ impl TaskMachine {
                                     text.as_deref(),
                                     round.picture.as_ref().and(self.last_picture.as_ref()),
                                     &mut self.answer_picture,
+                                    &mut self.pages,
                                     Some(round),
                                 );
                             }
@@ -3461,6 +3623,7 @@ impl TaskMachine {
         self.done_check.closing_answer = None;
         self.done_check.shown = false;
         self.answer_picture = AnswerPicture::default();
+        self.pages.frozen = false;
         self.done_check.next_command_at_check = 0;
         self.done_check.progress = CleanupProgress::default();
         for strip in self.tab_strips.values_mut() {
@@ -3585,6 +3748,7 @@ impl TaskMachine {
         if reason == PauseReason::Question {
             self.done_check.shown = false;
             self.done_check.closing_answer = None;
+            self.pages.frozen = false;
             self.question = Some(detail);
         }
         self.stop_running_clock(now);
@@ -3693,6 +3857,7 @@ impl TaskMachine {
             done_check: None,
             closing_tabs: None,
             click_y: None,
+            only_tidied: false,
             zoom: None,
             after_submit: false,
             change_restart_used: false,
@@ -3720,6 +3885,7 @@ impl TaskMachine {
             done_check: round.seed.done_check.clone(),
             closing_tabs: None,
             click_y: round.seed.click_y,
+            only_tidied: same_logical_round && round.seed.only_tidied,
             zoom: round.zoom_next.or(round.seed.zoom),
             after_submit: round.seed.after_submit,
             change_restart_used: round.change_restart_used,
@@ -4243,34 +4409,46 @@ impl TaskMachine {
                 let measure = || measurement.get_or_init(|| TabMeasurement::read(picture));
                 let start = strip.and_then(|s| s.layout.count);
                 let count = start.and_then(|_| measure().layout.count);
-                let confirmed = run.expected.is_none() || count == run.expected;
+                let confirmed = match run.step {
+                    TabCloseStep::Find => true,
+                    TabCloseStep::Click { expected } => count == Some(expected),
+                    TabCloseStep::RestoreBlank => count == Some(1),
+                    // A shrinking tab can lose its x before the + slides back into place.
+                    TabCloseStep::Replace(before) => {
+                        strip.is_none() || before.extra_tabs(measure().layout) != Some(true)
+                    }
+                };
                 let started_empty = strip.is_some_and(TabStrip::started_empty);
                 let replace = started_empty
                     && count == Some(1)
                     && strip.is_some_and(|s| s.filled_blank_tab(picture));
-                let finished = confirmed && count.is_some() && count == start && !replace;
+                let standalone = matches!(run.step, TabCloseStep::Replace(_));
+                let finished =
+                    confirmed && (standalone || count.is_some() && count == start && !replace);
                 let mut command = None;
                 let mut done = None;
                 // When we started empty, only the picture after the last click
                 // tells us whether done can run now or must follow a replacement.
                 if finished && run.clicks > 0 {
                     done = run.done.take();
-                } else if confirmed && !run.replacing && now < run.deadline {
+                } else if confirmed
+                    && matches!(run.step, TabCloseStep::Find | TabCloseStep::Click { .. })
+                    && now < run.deadline
+                {
                     if replace
                         && self.pending_close(now).is_none()
                         && !self.stale_tab_picture(picture)
                     {
                         command = Some(Command::ReplaceTab);
-                        run.replacing = true;
-                        run.expected = Some(1);
+                        run.step = TabCloseStep::RestoreBlank;
                         done = run.done.take();
                     } else if let Some((x, n)) =
                         strip.and_then(|s| s.close_target(measure())).zip(count)
                     {
                         command = Some(self.tab_click(picture, x, run.clicks == 0));
                         run.clicks += 1;
-                        run.expected = Some(n - 1);
-                        if !started_empty && run.expected == start {
+                        run.step = TabCloseStep::Click { expected: n - 1 };
+                        if !started_empty && Some(n - 1) == start {
                             done = run.done.take();
                         }
                     }
@@ -4291,7 +4469,7 @@ impl TaskMachine {
                     }
                     return;
                 }
-                if !finished && start.is_some() && now < run.deadline {
+                if !finished && (start.is_some() || standalone) && now < run.deadline {
                     seed.closing_tabs = Some(run);
                     self.change_seed = Some(seed);
                     self.settle_since = Some(now);
@@ -4299,7 +4477,7 @@ impl TaskMachine {
                     self.touch();
                     return;
                 }
-                if run.expected.is_none() {
+                if matches!(run.step, TabCloseStep::Find) {
                     let reason = if finished {
                         NO_EXTRA_TABS
                     } else {
@@ -4311,9 +4489,10 @@ impl TaskMachine {
                     if self.state != TaskState::Running {
                         return;
                     }
-                    close_failed = true;
-                } else if !finished {
-                    let closed = run.clicks - usize::from(!confirmed && !run.replacing);
+                    close_failed = !finished || !self.done_check.has_kept_answer();
+                } else if !finished && !standalone {
+                    let closed = run.clicks
+                        - usize::from(!confirmed && matches!(run.step, TabCloseStep::Click { .. }));
                     let unit = if closed == 1 { "tab" } else { "tabs" };
                     seed.notices.push(format!(
                         "Closed {closed} {unit} so far — close the rest one at a time."
@@ -4324,6 +4503,7 @@ impl TaskMachine {
                             text.as_deref(),
                             run.picture.as_ref(),
                             &mut self.answer_picture,
+                            &mut self.pages,
                             None,
                         )
                     }) {
@@ -4391,9 +4571,13 @@ impl TaskMachine {
                         && check.remaining.is_empty()
                 }
                 None => {
-                    (self.done_check.closed_window
-                        || seed.click_y.is_some_and(|y| y < TAB_STRIP_HEIGHT))
-                        && !self.has_apps_to_close()
+                    let tidied = if self.done_check.has_kept_answer() {
+                        seed.only_tidied
+                    } else {
+                        self.done_check.closed_window
+                            || seed.click_y.is_some_and(|y| y < TAB_STRIP_HEIGHT)
+                    };
+                    tidied && !self.has_apps_to_close()
                 }
             };
             if only_tabs && !close_failed && self.done_check.changed_windows.is_empty() {
@@ -4473,8 +4657,11 @@ impl TaskMachine {
                 check.had_input,
                 tabs.as_ref(),
             ));
-        } else {
+        }
+        if seed.done_check.is_none() || matches!(tabs, Some(TabCleanup::NoExtra)) {
             notices.extend(self.done_check.answer_notice(tabs.as_ref()));
+        }
+        if seed.done_check.is_none() {
             if matches!(tabs, Some(TabCleanup::FilledBlank)) {
                 // The + alone cannot confirm a close. Keep protecting the last
                 // tab, but don't suggest replacing it after an unconfirmed click.
@@ -4530,6 +4717,17 @@ impl TaskMachine {
                 .or_else(|| self.settings.effort.clone()),
         };
         let request = self.context.build_request(prompt);
+        self.pages.current = picture.and_then(|p| web_page_title(&p.scene));
+        if let Some(scene) = picture.map(|p| &p.scene) {
+            // Don't put the user's own tab in history just for passing through it.
+            if !self.done_check.protects_page(
+                self.target.app_id(),
+                scene.focused_window_title.as_deref(),
+                scene.focused_window_key,
+            ) {
+                self.pages.visit();
+            }
+        }
         let sent_tab_strip = request.has_tab_strip;
         let turn = self.next_turn;
         self.next_turn += 1;
@@ -4646,6 +4844,7 @@ impl TaskMachine {
     }
 
     fn app_closed(&mut self, now: Instant, effects: &mut Vec<Effect>) {
+        self.pages.current = None;
         self.forget_app(&self.target.app_id().to_owned());
         if self.state != TaskState::Running {
             return;
@@ -4904,17 +5103,25 @@ impl TaskMachine {
             self.answer_picture.last_work = if closing || tab_click {
                 None
             } else {
+                self.pages.frozen = false;
+                if matches!(command, Command::Drag { .. } | Command::Scroll { .. })
+                    || (matches!(command, Command::Click { .. } | Command::Type { .. })
+                        && !self.address_bar_possible)
+                {
+                    self.pages.visit();
+                }
                 self.last_picture.as_ref().map(|p| p.number)
             };
         }
         if focused_address {
             self.touch();
-        } else if closing && outcome == CommandOutcome::Ok {
-            // No further input can run. Apply the step limit in close_round_ready
-            // after the rest of the reply has had a chance to supply its answer.
-            self.record_command_step(&command, &outcome, now);
         } else {
-            self.note_command_step(&command, &outcome, now, effects);
+            self.record_command_step(&command, &outcome, active.site, now);
+            // After a close apply the limit in close_round_ready, giving the
+            // rest of the reply a chance to supply its answer.
+            if !closing || outcome != CommandOutcome::Ok {
+                self.check_step_limit(now, effects);
+            }
         }
         if let Some((reason, detail)) = post {
             if self.state == TaskState::Running {
@@ -5084,6 +5291,23 @@ impl TaskMachine {
             .then_some(address)
     }
 
+    fn typed_site(&self, picture: &Picture, command: &Command) -> Option<String> {
+        let scene = &picture.scene;
+        let line = address_line(scene, command)?;
+        // At dispatch only the results of earlier inputs count. The queue now
+        // contains *later* commands, often the Enter that leaves the address bar.
+        if !(self.address_bar_possible || page_title(scene).is_some_and(blank_tab))
+            || scene.focused_window_key != self.latest_focus
+            || scene.text_focus == TextFocus::Password
+        {
+            return None;
+        }
+        let url = web_address(line)?;
+        let host = url.host_str()?;
+        let site = host.strip_prefix("www.").unwrap_or(host);
+        (!site.is_empty()).then(|| site.to_owned())
+    }
+
     fn process_model_line(
         &mut self,
         round: &mut Round,
@@ -5106,6 +5330,12 @@ impl TaskMachine {
                 (CloseTail::Waiting, Line::Command(Command::Done { text })) => {
                     *tail = CloseTail::Done(text);
                 }
+                (_, Line::Invalid { line, reason }) => {
+                    // Keep reading diagnostics, but don't accept a done across a bad line.
+                    round.invalid.push(ContextInvalidLine { line, reason });
+                    *tail = CloseTail::Invalid;
+                }
+                (CloseTail::Invalid, _) => {}
                 _ => {
                     round.text_done = true;
                     round.ignore_rest = true;
@@ -5185,6 +5415,7 @@ impl TaskMachine {
         let sequence = round.count_command(&line);
         match line {
             Command::Note { text } => {
+                self.pages.visit();
                 self.remember_note(&text, round.picture.as_ref());
                 self.context.add_note(&text);
                 round.assistant_lines.push(Command::Note { text }.source());
@@ -5892,6 +6123,7 @@ impl TaskMachine {
                 }
             }
             QueuedItem::Zoom { rect, source } => {
+                self.pages.visit();
                 if let Some(round) = self.round.as_mut() {
                     round.zoom_next = Some(rect);
                     round.assistant_lines.push(source);
@@ -5917,6 +6149,7 @@ impl TaskMachine {
                         text.as_deref(),
                         picture,
                         &mut self.answer_picture,
+                        &mut self.pages,
                         (!round.automatic_tab_close()).then_some(round),
                     );
                     self.save = true;
@@ -5925,7 +6158,7 @@ impl TaskMachine {
                         .seed
                         .closing_tabs
                         .as_mut()
-                        .filter(|c| c.expected.is_none())
+                        .filter(|c| matches!(c.step, TabCloseStep::Find))
                     {
                         closing.done = Some(text);
                         return;
@@ -6321,7 +6554,7 @@ impl TaskMachine {
             && !self.has_apps_to_close()
             && self.done_check.can_finish_after_close(self.next_command)
         {
-            self.record_command_step(&command, &outcome, now);
+            self.record_command_step(&command, &outcome, None, now);
             self.finish_done(now, effects);
             return;
         }
@@ -6350,6 +6583,7 @@ impl TaskMachine {
     }
 
     fn replace_target(&mut self, replacement: Retarget, now: Instant, effects: &mut Vec<Effect>) {
+        self.pages.current = None;
         self.loading_since = None;
         self.address_bar_possible = false;
         self.stale_clicks = [None; 2];
@@ -6608,9 +6842,8 @@ impl TaskMachine {
                 if let Some(round) = self.round.as_mut() {
                     round.assistant_lines.push(command.source());
                     round.seed.closing_tabs = Some(ClosingTabs {
-                        expected: None,
+                        step: TabCloseStep::Find,
                         clicks: 0,
-                        replacing: false,
                         deadline: now + TAB_CLOSE_TIMEOUT,
                         done: None,
                         picture: self.last_picture.clone(),
@@ -6688,6 +6921,7 @@ impl TaskMachine {
         };
         let picture_frame = picture.frame;
         let picture_focus = picture.scene.focused_window_key;
+        let site = self.typed_site(picture, &command);
         let mut action = match to_agent_action(
             &command,
             self.settings.coordinate_space,
@@ -6834,6 +7068,8 @@ impl TaskMachine {
         if let Some((x, y, kind)) = self.cursor_for_command(&command) {
             effects.push(Effect::PublishCursor { x, y, kind });
         }
+        // A queued address can start on a timer tick with no other view update.
+        self.dirty |= site.is_some();
         if let Some(round) = self.round.as_mut() {
             round.input_started += 1;
             // Ctrl+L shares the type's sequence. Keep its result if interrupted
@@ -6848,6 +7084,7 @@ impl TaskMachine {
                 sequence,
                 id,
                 command,
+                site,
                 single_click,
                 near_stale_click,
                 started_at: now,
@@ -6917,12 +7154,63 @@ impl TaskMachine {
     }
 
     fn last_click_y(&self, round: &Round) -> Option<f64> {
-        let Command::Click { x, y, .. } = round.successful_inputs().next_back()?.command else {
+        self.click_y(round, &round.successful_inputs().next_back()?.command)
+    }
+
+    fn click_y(&self, round: &Round, command: &Command) -> Option<f64> {
+        let Command::Click { x, y, .. } = *command else {
             return None;
         };
         let picture = round.picture.as_ref()?;
         let (_, y) = self.normalized_point((x, y), picture)?;
         Some(y * picture.height as f64 / picture.scale)
+    }
+
+    fn only_tidied(&self, round: &Round) -> bool {
+        // Refused closes are absent from input_records. Check the whole reply,
+        // since a final close can also follow typing or a click on the page.
+        let mut inputs = round
+            .records
+            .iter()
+            .filter(|r| !matches!(r.command, Command::Wait { .. }))
+            .peekable();
+        (round.seed.closing_tabs.is_some() || inputs.peek().is_some())
+            && inputs.all(|record| match record.outcome {
+                CommandOutcome::KeptTab
+                | CommandOutcome::KeptOpen
+                | CommandOutcome::ProtectedClose(_)
+                | CommandOutcome::WaitingForTabClose => true,
+                CommandOutcome::Ok => {
+                    record.command.closes_window()
+                        || matches!(record.command, Command::Close { .. })
+                        || (round.tab_protection.is_none()
+                            && self
+                                .click_y(round, &record.command)
+                                .is_some_and(|y| y < TAB_STRIP_HEIGHT))
+                }
+                _ => false,
+            })
+    }
+
+    // A standalone replacetab needs the same check as the last step of
+    // closetabs, but its trailing done has already been handled.
+    fn replacement_check(&self, round: &Round) -> Option<ClosingTabs> {
+        let last = round.successful_inputs().next_back()?;
+        if last.command != Command::ReplaceTab {
+            return None;
+        }
+        let strip = self.tab_strips.get(self.target.app_id())?;
+        if !strip.matches(round.picture.as_ref()?) {
+            return None;
+        }
+        let before = round.measure_tabs()?.layout;
+        Some(ClosingTabs {
+            step: TabCloseStep::Replace(before),
+            clicks: 0,
+            deadline: last.result_at + TAB_CLOSE_SETTLE,
+            done: None,
+            picture: None,
+        })
     }
 
     fn close_round_ready(&mut self, now: Instant, effects: &mut Vec<Effect>) {
@@ -6959,7 +7247,7 @@ impl TaskMachine {
                 // A correction can abandon a request without releasing the lease.
                 self.run_epoch += 1;
                 app.result_at = now;
-                self.record_command_step(&app.command, &app.outcome, now);
+                self.record_command_step(&app.command, &app.outcome, None, now);
                 round.records.push(app);
             }
             resolve_unfinished(&mut round, now);
@@ -7017,8 +7305,10 @@ impl TaskMachine {
                 .take()
                 .filter(|_| round.input_started > 0)
             {
-                self.done_check.closed_window =
-                    success.is_some() && (run.replacing || self.done_check.has_kept_answer());
+                self.done_check.closed_window = success.is_some()
+                    && (matches!(run.step, TabCloseStep::RestoreBlank)
+                        || self.done_check.has_kept_answer());
+                seed.only_tidied = round.seed.only_tidied && success.is_some();
                 if success.is_none() {
                     run.done = None;
                 }
@@ -7248,9 +7538,12 @@ impl TaskMachine {
         }
         let mut seed = self.fresh_seed(notices);
         seed.after_submit = after_submit;
+        seed.only_tidied = self.done_check.has_kept_answer() && self.only_tidied(&round);
         if let Some(mut run) = round.seed.closing_tabs.take() {
             run.deadline = now + TAB_CLOSE_TIMEOUT;
             seed.closing_tabs = Some(run);
+        } else {
+            seed.closing_tabs = self.replacement_check(&round);
         }
         // A tab-strip click cannot have closed an extra tab if there was none.
         if round.tab_protection.is_none() {
@@ -7307,7 +7600,7 @@ impl TaskMachine {
         now: Instant,
         effects: &mut Vec<Effect>,
     ) {
-        self.record_command_step(command, outcome, now);
+        self.record_command_step(command, outcome, None, now);
         self.check_step_limit(now, effects);
     }
 
@@ -7331,7 +7624,13 @@ impl TaskMachine {
         );
     }
 
-    fn record_command_step(&mut self, command: &Command, outcome: &CommandOutcome, now: Instant) {
+    fn record_command_step(
+        &mut self,
+        command: &Command,
+        outcome: &CommandOutcome,
+        site: Option<String>,
+        now: Instant,
+    ) {
         self.step_views_total += 1;
         if *outcome != CommandOutcome::WaitingForTabClose {
             self.steps_in_quota += 1;
@@ -7340,6 +7639,7 @@ impl TaskMachine {
             number: self.step_views_total,
             kind: command_kind(command).into(),
             text: command.describe(),
+            site,
             result: outcome.step_result(),
             time_offset: self.task_offset(now),
         });
@@ -7357,6 +7657,7 @@ impl TaskMachine {
             number: self.step_views_total,
             kind: "round".into(),
             text: "round without an input command".into(),
+            site: None,
             result: StepResult::Completed,
             time_offset: self.task_offset(now),
         });
@@ -7944,6 +8245,13 @@ impl TaskMachine {
         if self.state != TaskState::Running {
             return None;
         }
+        let idle = |kind| {
+            Some(ActivityView {
+                kind,
+                label: None,
+                site: None,
+            })
+        };
         match self.phase {
             Phase::Preflight => {
                 let kind = if self.preflight.as_ref().is_some_and(|preflight| {
@@ -7958,7 +8266,7 @@ impl TaskMachine {
                 } else {
                     ActivityKind::Acquire
                 };
-                Some(ActivityView { kind, label: None })
+                idle(kind)
             }
             Phase::Round => {
                 let round = self.round.as_ref()?;
@@ -7966,19 +8274,18 @@ impl TaskMachine {
                     return Some(ActivityView {
                         kind: ActivityKind::App,
                         label: Some(app.command.describe()),
+                        site: None,
                     });
                 }
                 if let Some(active) = round.active.as_ref() {
                     return Some(ActivityView {
                         kind: ActivityKind::Command,
                         label: Some(active.command.describe()),
+                        site: active.site.clone(),
                     });
                 }
                 if round.wait.is_some() {
-                    return Some(ActivityView {
-                        kind: ActivityKind::Wait,
-                        label: None,
-                    });
+                    return idle(ActivityKind::Wait);
                 }
                 if let Some(record) = round
                     .records
@@ -7988,21 +8295,13 @@ impl TaskMachine {
                     return Some(ActivityView {
                         kind: ActivityKind::Command,
                         label: Some(record.command.describe()),
+                        site: None,
                     });
                 }
-                Some(ActivityView {
-                    kind: ActivityKind::Model,
-                    label: None,
-                })
+                idle(ActivityKind::Model)
             }
-            Phase::Loading => Some(ActivityView {
-                kind: ActivityKind::Wait,
-                label: None,
-            }),
-            Phase::Settling | Phase::ChangeSettling => Some(ActivityView {
-                kind: ActivityKind::Settle,
-                label: None,
-            }),
+            Phase::Loading => idle(ActivityKind::Wait),
+            Phase::Settling | Phase::ChangeSettling => idle(ActivityKind::Settle),
             Phase::Idle => None,
         }
     }
@@ -8430,6 +8729,8 @@ mod tests {
     use super::*;
     use crate::compositor::observer::{ObserverUpdate, SceneState, TextFocus};
     use std::sync::Arc;
+
+    mod long_answer;
 
     const LEASE: u64 = 77;
 
@@ -13264,7 +13565,7 @@ mod tests {
         h.tick(400);
         let unchanged = h.round_with_picture(5, two.clone(), None);
         assert!(act_commands(&unchanged).is_empty() && !has_start_turn(&unchanged, 3));
-        h.tick(1600);
+        assert_eq!(fetches(&h.tick(1600)), [5]);
         let next = h.round_with_picture(5, two, None);
         assert!(act_commands(&next).is_empty());
         assert_eq!(h.machine.next_command, 4);
@@ -13891,6 +14192,146 @@ mod tests {
     }
 
     #[test]
+    fn replacetab_waits_out_the_closing_tab_or_finishes_after_a_refused_click() {
+        let blank = strip_picture(1, NEW_TAB, &[6], 1.0);
+        let page = strip_picture(2, GUIDE, &[10], 1.0);
+        // The old tab has lost its x but still pushes the + 50 pixels to the right.
+        let moving = drawn_tabs(4, NEW_TAB, 342, 1, false, &[(256, 6)]);
+        for timeout in [false, true] {
+            let mut h = browser_task("Read", blank.clone());
+            click_cycle(&mut h, 1, 1, 1, 1);
+            h.round_with_picture(2, page.clone(), None);
+            let answer = h.picture();
+            h.text(2, "done \"30\"\n");
+            let check = h.round_with_picture(3, page.clone(), None);
+            assert!(request_text(&check).contains(FILLED_BLANK));
+            assert_replace_tab(&h.reply(3, "replacetab\n"), 2, 2);
+            h.result(2, ActionResult::Ok);
+            h.tick(400);
+            let waiting = h.round_with_picture(4, moving.clone(), None);
+            assert!(!has_start_turn(&waiting, 4) && act_commands(&waiting).is_empty());
+            assert_eq!(fetches(&h.tick(80)), [4]);
+            if timeout {
+                let still_moving = h.round_with_picture(4, moving.clone(), None);
+                assert!(!has_start_turn(&still_moving, 4));
+                assert_eq!(fetches(&h.tick(520)), [4]);
+                let next = h.round_with_picture(4, moving.clone(), None);
+                assert!(request_text(&next).contains("Reply with one click on the x"));
+                assert!(act_commands(&h.text(4, "click 256 20\n")).is_empty());
+                assert!(matches!(&h.machine.steps.last().unwrap().result,
+                    StepResult::Rejected(reason) if reason.contains("this tab was open")));
+            }
+            let round = if timeout { 5 } else { 4 };
+            let end = h.round_with_picture(
+                round,
+                Picture {
+                    frame: 5,
+                    ..blank.clone()
+                },
+                None,
+            );
+            assert!(!has_start_turn(&end, round));
+            assert_eq!(h.machine.state, TaskState::Done);
+            assert_eq!(h.machine.summary.as_deref(), Some("30"));
+            h.assert_picture(&answer);
+        }
+    }
+
+    #[test]
+    fn a_protected_close_finishes_on_no_extra_tabs_only_with_a_kept_answer() {
+        let first = strip_picture(1, START_PAGE, &[6], 1.0);
+        for command in ["key ctrl+w", "key alt+f4", "closetabs"] {
+            for done in ["done", "done \"30\""] {
+                let mut h = browser_task("Read", first.clone());
+                h.text(1, &format!("click 100 100\n{done}\n"));
+                h.result(1, ActionResult::Ok);
+                h.tick(400);
+                h.round_with_picture(2, first.clone(), None);
+                assert!(act_commands(&h.reply(2, command)).is_empty());
+                let next = h.round_with_picture(3, first.clone(), None);
+                if done == "done" {
+                    assert!(has_start_turn(&next, 3), "{command}");
+                    assert!(!request_text(&next).contains("kept for the user"));
+                } else {
+                    assert!(!has_start_turn(&next, 3), "{command}");
+                    assert_eq!(h.machine.summary.as_deref(), Some("30"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_refused_tab_click_does_not_override_other_cleanup() {
+        let first = strip_picture(1, START_PAGE, &[6], 1.0);
+        let two = strip_picture(2, GUIDE, &[6, 10], 1.0);
+        for app in [true, false] {
+            let mut h = browser_task("Read", first.clone());
+            request_cleanup(&mut h);
+            h.round_with_picture(2, two.clone(), None);
+            if app {
+                h.machine.apps_enabled = true;
+                h.input(Input::AppStarted {
+                    id: "editor".into(),
+                    generation: "new".into(),
+                });
+            } else {
+                h.machine.done_check.changed_windows.insert("other".into());
+            }
+            assert!(act_commands(&h.text(2, "click 256 20\n")).is_empty());
+            let next = h.round_with_picture(3, first.clone(), None);
+            assert!(has_start_turn(&next, 3));
+            let text = request_text(&next);
+            assert!(text.contains(NO_EXTRA_TABS));
+            assert!(text.contains(r#"Your answer "30" is kept for the user"#));
+        }
+    }
+
+    #[test]
+    fn a_failed_reply_with_input_does_not_inherit_a_previous_refused_close() {
+        let first = strip_picture(1, START_PAGE, &[6], 1.0);
+        let two = strip_picture(2, GUIDE, &[6, 10], 1.0);
+        let mut h = browser_task("Read", first.clone());
+        request_cleanup(&mut h);
+        h.round_with_picture(2, two.clone(), None);
+        assert!(act_commands(&h.text(2, "click 256 20\n")).is_empty());
+        h.round_with_picture(3, two, None);
+        assert_eq!(act_commands(&h.text(3, "type \"more\"\n")), [2]);
+        fail_request(&mut h, EngineErrorKind::Server, 503);
+        h.result(2, ActionResult::Ok);
+        h.tick(400);
+        assert!(has_start_turn(&h.round_with_picture(4, first, None), 4));
+    }
+
+    #[test]
+    fn real_work_before_a_close_still_needs_the_model_when_no_tabs_remain() {
+        let first = strip_picture(1, START_PAGE, &[6], 1.0);
+        let two = strip_picture(2, GUIDE, &[6, 10], 1.0);
+        for reply in [
+            "type \"more\"\nclick 256 20\n",
+            "click 100 100\nkey ctrl+w\n",
+        ] {
+            let mut h = browser_task("Read", first.clone());
+            request_cleanup(&mut h);
+            h.round_with_picture(2, two.clone(), None);
+            assert_eq!(act_commands(&h.reply(2, reply)), [2]);
+            h.result(2, ActionResult::Ok);
+            if reply.starts_with("click") {
+                assert_eq!(act_commands(&h.tick(120)), [3]);
+                h.result(3, ActionResult::Ok);
+            }
+            h.tick(400);
+            let next = h.round_with_picture(3, first.clone(), None);
+            assert!(has_start_turn(&next, 3), "{reply}");
+            let text = request_text(&next);
+            assert!(text.contains(NO_EXTRA_TABS));
+            assert!(text.contains(r#"Your answer "30" is kept for the user"#));
+            assert!(text.contains("nothing left to close"));
+            assert!(text.contains("write done with this answer"));
+            assert!(text.contains("do not open a page again"));
+        }
+    }
+
+    #[test]
     fn a_filled_empty_tab_needs_replacetab_even_if_the_model_tries_to_close_it() {
         let blank = "New Tab - Google Chrome";
         let mut h = browser_task("How long?", tab_picture(1, blank, 292, 2, false));
@@ -14271,6 +14712,7 @@ mod tests {
         let text = request_text(&effects);
         assert!(text.contains("Check the result in this new picture first."));
         assert!(text.contains(NO_EXTRA_TABS));
+        assert!(text.contains(r#"Your answer "30" is kept for the user"#));
         assert!(!text.contains("Close temporary tabs"));
         // An ordinary page click can mean more work, even after an early answer.
         h.text(2, "click 100 80\nlook\n");
@@ -14284,14 +14726,14 @@ mod tests {
         assert!(act_commands(&h.text(3, "key ctrl+w\nkey enter\n")).is_empty());
         assert_eq!(h.machine.next_command, 3);
         assert!(!h.machine.done_check.closed_window);
-        let effects = h.round_with_picture(4, guide.clone(), None);
-        assert!(request_text(&effects)
-            .contains("- key ctrl+w -> not done: This window has no extra tabs."));
+        // A correction before the fresh picture cancels the kept answer.
         h.input(Input::Say {
             text: "Close that tab".into(),
         });
-        h.round_with_picture(5, guide, None);
-        assert_eq!(act_commands(&h.text(5, "key ctrl+w\n")), [3]);
+        let effects = h.round_with_picture(4, guide, None);
+        assert!(request_text(&effects)
+            .contains("- key ctrl+w -> not done: This window has no extra tabs."));
+        assert_eq!(act_commands(&h.text(4, "key ctrl+w\n")), [3]);
     }
 
     #[test]
@@ -21392,6 +21834,362 @@ mod tests {
 
     const NEW_TAB: &str = "New Tab - Google Chrome";
 
+    #[test]
+    fn web_page_stays_visible_until_the_next_model_picture() {
+        let mut first = chrome_page(1, false, 20);
+        first.scene.focused_window_title = Some(START_PAGE.into());
+        let mut h = browser_task("Read", first);
+        let check = |effects: Vec<Effect>, activity| {
+            let current = view(&effects).unwrap();
+            assert_eq!(current.activity.as_ref().unwrap().kind, activity);
+            assert_eq!(current.page.as_deref(), Some("Start"));
+        };
+        h.reply(1, "key enter");
+        h.ended(1, 10, 2);
+        check(h.result(1, ActionResult::Ok), ActivityKind::Settle);
+        check(h.tick(400), ActivityKind::Fetch);
+        let loading = chrome_page(2, true, 20);
+        check(h.round_with_picture(2, loading, None), ActivityKind::Wait);
+        let mut content = chrome_page(3, false, 110);
+        content.scene.focused_window_title = Some(GUIDE.into());
+        check(
+            h.change_with_scene(3, h.now, 0.6, content.scene.clone()),
+            ActivityKind::Settle,
+        );
+        check(h.tick(80), ActivityKind::Fetch);
+        let next = h.round_with_picture(2, content, None);
+        assert!(has_start_turn(&next, 2));
+        assert_eq!(view(&next).unwrap().page.as_deref(), Some("Harbor guide"));
+        h.text(2, "look\n");
+        assert_eq!(h.machine.view(h.now).page.as_deref(), Some("Harbor guide"));
+        let blank = h.round_with_picture(3, browser_picture(4, NEW_TAB), None);
+        assert!(view(&blank).unwrap().page.is_none());
+    }
+
+    #[test]
+    fn switching_or_starting_an_application_clears_the_web_page_before_the_next_fetch() {
+        for start in [false, true] {
+            let mut h = apps_in("Chrome");
+            h.input(Input::Start {
+                text: "Edit".into(),
+            });
+            h.round_with_picture(1, browser_picture(1, GUIDE), None);
+            assert_eq!(h.machine.view(h.now).page.as_deref(), Some("Harbor guide"));
+            if start {
+                h.text(1, "start Editor\n");
+                let started = h.input(Input::AppStarted {
+                    id: "editor".into(),
+                    generation: "1".into(),
+                });
+                assert!(view(&started).unwrap().page.is_none());
+            } else {
+                h.text(1, "switch Editor\n");
+            }
+            let switched = h.input(connected(h.machine.run_epoch, "Editor", start));
+            assert_eq!(h.machine.target, target("Editor"));
+            assert!(view(&switched).unwrap().page.is_none());
+        }
+    }
+
+    #[test]
+    fn web_page_titles_keep_punctuation_in_names_and_prices() {
+        for title in [
+            "TCP/IP协议详解",
+            "iPhone/iPad对比",
+            "Node.js",
+            "C#入门教程",
+            "Vue.js中文文档",
+            "现价1532.00元",
+            "Re:Zero",
+        ] {
+            let page = browser_picture(1, &format!("{title} - Chromium"));
+            assert_eq!(web_page_title(&page.scene).as_deref(), Some(title));
+        }
+    }
+
+    #[test]
+    fn web_errors_are_excluded_only_when_the_whole_title_is_an_error() {
+        for title in [
+            "unreachable.example",
+            "https://unreachable.example/path?q=secret",
+            "404",
+            "599",
+            "404 Not Found",
+            "502 BAD GATEWAY",
+            "403 forbidden",
+            "503 Service Unavailable",
+            "Privacy Error",
+            "隐私设置错误",
+            "ERROR",
+        ] {
+            let window = format!("(3) {title} - Google Chrome");
+            let mut h = browser_task("Read", browser_picture(1, &window));
+            assert!(h.machine.view(h.now).page.is_none(), "{title}");
+            h.text(1, "done \"OK\"\n");
+            assert!(h.machine.view(h.now).pages.is_empty(), "{title}");
+        }
+        for title in [
+            "Fix 404 errors in nginx",
+            "404 Not Found in nginx",
+            "404 Forbidden",
+            "200 OK",
+            "Error handling",
+        ] {
+            let window = format!("{title} — Mozilla Firefox");
+            let mut h = browser_task("Read", browser_picture(1, &window));
+            assert_eq!(h.machine.view(h.now).page.as_deref(), Some(title));
+            h.text(1, "done \"OK\"\n");
+            assert_eq!(h.machine.view(h.now).pages, [title]);
+        }
+    }
+
+    #[test]
+    fn a_browser_title_never_supplies_the_typed_site() {
+        for (text, site) in [
+            ("search words", None),
+            ("https://www.typed.example/path", Some("typed.example")),
+        ] {
+            let mut h = browser_task("Visit", browser_picture(1, "other.example - Chromium"));
+            h.reply(1, &format!("key ctrl+l\ntype \"{text}\""));
+            h.result(1, ActionResult::Ok);
+            h.tick(120);
+            assert_eq!(h.machine.activity().unwrap().site.as_deref(), site);
+            h.result(2, ActionResult::Ok);
+            let steps = h.machine.view(h.now).steps;
+            assert!(steps[0].site.is_none());
+            assert_eq!(steps[1].site.as_deref(), site);
+        }
+    }
+
+    #[test]
+    fn web_page_titles_exclude_loading_tabs_and_use_the_models_picture() {
+        for title in [
+            NEW_TAB,
+            "新分頁 - Chromium",
+            " - Chromium",
+            "Untitled — Mozilla Firefox",
+            "about:blank - Google Chrome",
+            "www.google.com - Google Chrome",
+            "search.smzdm.com/?s=SECRET - Chromium",
+            "example.xyz:8080/a - Chromium",
+            "intranet?token=SECRET - Chromium",
+            "intranet#SECRET - Google Chrome",
+            "localhost - Chromium",
+            "User@host/SECRET - Chromium",
+            "例え.jp/a?token=SECRET - Google Chrome",
+            "https://user:pw@host/?token=SECRET — Mozilla Firefox",
+            "Notes - Editor",
+        ] {
+            let mut h = browser_task("Read", browser_picture(1, title));
+            assert!(h.machine.view(h.now).page.is_none(), "{title}");
+            let end = h.text(1, "done \"OK\"\n");
+            let json = serde_json::to_value(view(&end).unwrap()).unwrap();
+            assert!(
+                json.get("pages").is_none() && json.get("page").is_none(),
+                "{title}"
+            );
+        }
+        let mut h = browser_task(
+            "Read",
+            browser_picture(1, "(99+)  A\nB\u{7f}  — Mozilla Firefox"),
+        );
+        assert_eq!(h.machine.view(h.now).page.as_deref(), Some("AB"));
+        h.text(1, "done ");
+        h.change_with_scene(2, h.now, 0.01, browser_picture(2, GUIDE).scene);
+        let end = h.text(1, "\"OK\"\n");
+        assert_eq!(view(&end).unwrap().pages, ["AB"]);
+        let long = format!("{} - Chromium", "长".repeat(100));
+        assert_eq!(
+            web_page_title(&browser_picture(1, &long).scene),
+            Some("长".repeat(80))
+        );
+    }
+
+    #[test]
+    fn web_pages_only_include_the_starting_tab_if_used() {
+        for (command, used) in [
+            ("look", false),
+            ("key ctrl+t", false),
+            ("key ctrl+l", false),
+            ("click 50 14", false),
+            ("click 50 80", true),
+            ("drag 30 60 90 70", true),
+            ("scroll 30 60 down 1", true),
+            ("type \"example.com\"", false),
+            ("type \"words\"", true),
+            ("zoom 20 40 90 80", true),
+            ("note \"total\"", true),
+            ("done \"OK\"", true),
+        ] {
+            let mut h = browser_task("Read", browser_picture(1, START_PAGE));
+            let initial = h.machine.view(h.now);
+            assert_eq!(initial.page.as_deref(), Some("Start"));
+            assert!(initial.pages.is_empty());
+            if !act_commands(&h.reply(1, command)).is_empty() {
+                h.result(1, ActionResult::Ok);
+            }
+            assert_eq!(h.machine.view(h.now).pages == ["Start"], used, "{command}");
+        }
+        let mut h = browser_task("Read", browser_picture(1, START_PAGE));
+        h.reply(1, "key ctrl+l\ntype \"example.com\\n\"");
+        h.result(1, ActionResult::Ok);
+        h.tick(120);
+        h.result(2, ActionResult::Ok);
+        h.result(3, ActionResult::Ok);
+        h.tick(400);
+        h.round_with_picture(2, browser_picture(2, GUIDE), None);
+        assert_eq!(h.machine.view(h.now).pages, ["Harbor guide"]);
+    }
+
+    #[test]
+    fn web_pages_distinguish_dates_versions_and_page_numbers_but_merge_stock_quotes() {
+        for (first, second, same) in [
+            ("2026年放假安排", "2027年放假安排", false),
+            ("Release 1.151.1", "Release 1.150.0", false),
+            ("第1页", "第2页", false),
+            ("Chapter 1.2", "Chapter 1.3", false),
+            ("Release +1.151.1", "Release +1.150.0", false),
+            ("Change +2", "Change +3", false),
+            ("Change -2.50", "Change +3.00", true),
+            ("Change 2.50%", "Change -3.00%", true),
+            (
+                "贵州茅台 1532.00 4.00(0.26%)",
+                "贵州茅台 1540.00 -12.00(-0.78%)",
+                true,
+            ),
+        ] {
+            let mut pages = WebPages::default();
+            for title in [first, second] {
+                pages.current = Some(title.into());
+                pages.visit();
+            }
+            let expected = if same {
+                vec![second]
+            } else {
+                vec![first, second]
+            };
+            assert_eq!(pages.titles, expected, "{first}");
+        }
+    }
+
+    #[test]
+    fn web_pages_keep_the_eight_latest_distinct_titles_across_restart() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        for (i, title) in [
+            "Old",
+            "A",
+            "B",
+            "C",
+            "D",
+            "E",
+            "F",
+            "G",
+            "贵州茅台 1532.00 4.00(0.26%)",
+            "C",
+            "贵州茅台 1540.00 12.00(0.78%)",
+            "(12) D",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let n = i as u64 + 1;
+            h.text(n, "look\n");
+            h.round_with_picture(
+                n + 1,
+                browser_picture(n + 1, &format!("{title} - Chromium")),
+                None,
+            );
+        }
+        let pages = [
+            "A",
+            "B",
+            "E",
+            "F",
+            "G",
+            "C",
+            "贵州茅台 1540.00 12.00(0.78%)",
+            "D",
+        ];
+        let paused = h.input(Input::Pause);
+        let data = serde_json::to_vec(saved(&paused).unwrap()).unwrap();
+        let mut record: TaskRecord = serde_json::from_slice(&data).unwrap();
+        assert_eq!(record.view.pages, pages);
+        assert!(record.view.page.is_none());
+        record.restart();
+        h.machine = TaskMachine::restore(record, TaskSettings::default(), false, h.now, 0).unwrap();
+        assert_eq!(h.machine.view(h.now).pages, pages);
+    }
+
+    #[test]
+    fn confirming_an_answer_after_input_keeps_the_page_of_the_confirming_picture_last() {
+        let mut h = browser_task("Read", browser_picture(1, START_PAGE));
+        request_cleanup(&mut h);
+        h.round_with_picture(2, browser_picture(2, GUIDE), None);
+        let check = h.picture();
+        h.text(2, "done\n");
+        h.assert_picture(&check);
+        assert_eq!(h.machine.view(h.now).pages, ["Start", "Harbor guide"]);
+    }
+
+    #[test]
+    fn web_pages_freeze_with_the_answer_and_resume_on_more_work() {
+        for follow in ["done", "ask", "say", "scroll"] {
+            let mut h = browser_task("Read", browser_picture(1, NEW_TAB));
+            h.reply(1, "key enter");
+            h.result(1, ActionResult::Ok);
+            h.tick(400);
+            h.round_with_picture(2, browser_picture(2, GUIDE), None);
+            let answer = h.text(2, "done \"OK\"\n");
+            assert!(view(&answer).unwrap().tidying);
+            let other = browser_picture(3, "Other tab - Google Chrome");
+            h.round_with_picture(3, other, None);
+            let tidying = h.machine.view(h.now);
+            assert!(tidying.page.is_none());
+            assert_eq!(tidying.pages, ["Harbor guide"]);
+            if follow == "done" {
+                h.text(3, "done\n");
+                assert_eq!(h.machine.state, TaskState::Done);
+                assert_eq!(h.machine.view(h.now).pages, tidying.pages);
+                continue;
+            }
+            if follow == "scroll" {
+                h.reply(3, "scroll 50 70 down 1");
+                h.result(2, ActionResult::Ok);
+                h.tick(400);
+            } else {
+                if follow == "ask" {
+                    h.text(3, "ask \"More?\"\n");
+                    assert_eq!(h.machine.reason, Some(PauseReason::Question));
+                }
+                h.input(Input::Say {
+                    text: "More".into(),
+                });
+            }
+            h.round_with_picture(4, browser_picture(4, "New results - Chromium"), None);
+            assert_eq!(
+                h.machine.view(h.now).pages.last().unwrap(),
+                "New results",
+                "{follow}"
+            );
+        }
+    }
+
+    #[test]
+    fn web_fields_are_optional_on_old_records() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        h.reply(1, "type \"private\"");
+        h.result(1, ActionResult::Ok);
+        let data = serde_json::to_value(h.machine.record(h.now)).unwrap();
+        let view = &data["view"];
+        assert!(view.get("page").is_none() && view.get("pages").is_none());
+        assert!(view["activity"].get("site").is_none() && view["steps"][0].get("site").is_none());
+        let old: TaskRecord = serde_json::from_value(data).unwrap();
+        assert!(old.view.pages.is_empty() && old.view.page.is_none());
+        assert!(old.view.activity.unwrap().site.is_none() && old.view.steps[0].site.is_none());
+    }
+
     fn focused_browser_picture(frame: u64, title: &str) -> Picture {
         let mut picture = browser_picture(frame, title);
         picture.scene.text_focus = TextFocus::Text;
@@ -21424,6 +22222,186 @@ mod tests {
         assert!(effects.iter().any(|e| matches!(
             e, Effect::Act { action: AgentAction::Key { keysyms }, .. } if keysyms.as_slice() == [KEY_Return]
         )));
+    }
+
+    #[test]
+    fn an_address_typed_after_the_automatic_address_bar_focus_has_a_site() {
+        let mut h = browser_task("Visit", browser_picture(1, GUIDE));
+        let focus = h.reply(1, "type \"https://www.boc.cn/a?q=1\"\nkey enter");
+        assert!(focus.iter().any(|e| matches!(
+            e, Effect::Act { action: AgentAction::Key { keysyms }, .. } if keysyms.as_slice() == [CTRL_L, LOWER_L]
+        )));
+        h.result(1, ActionResult::Ok);
+        let typing = h.tick(120);
+        assert_eq!(typed_text(&typing), "https://www.boc.cn/a?q=1");
+        let typed = h.result(2, ActionResult::Ok);
+        let steps = &view(&typed).unwrap().steps;
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].site.as_deref(), Some("boc.cn"));
+    }
+
+    #[test]
+    fn web_sites_use_focus_before_typing_and_never_future_inputs() {
+        for (title, before, text, after, expected) in [
+            (
+                NEW_TAB,
+                "",
+                "https://www.Example.com:8080/a?q=1#b",
+                "",
+                Some("example.com"),
+            ),
+            (NEW_TAB, "", "boc.cn\n", "", Some("boc.cn")),
+            (
+                GUIDE,
+                "key ctrl+l",
+                "https://boc.cn",
+                "key enter",
+                Some("boc.cn"),
+            ),
+            (GUIDE, "click 50 14", "www.BOC.cn/a\n", "", Some("boc.cn")),
+            (
+                GUIDE,
+                "key alt+d",
+                "sub.example.net",
+                "",
+                Some("sub.example.net"),
+            ),
+            (GUIDE, "key f6", "https://user:pw@host/", "", None),
+            (NEW_TAB, "", "www.user@example.org\n", "", None),
+            (NEW_TAB, "", "search words\n", "", None),
+            (NEW_TAB, "", "one.org\ntwo.org", "", None),
+            (NEW_TAB, "", "not.a.guess", "", None),
+            (GUIDE, "", "password", "", None),
+            ("Editor", "key ctrl+l", "https://www.boc.cn", "", None),
+        ] {
+            let mut h = browser_task("Visit", browser_picture(1, title));
+            let line = Command::Type { text: text.into() }.source();
+            let mut effects = h.reply(1, &format!("{before}\n{line}\n{after}"));
+            // The address bar is selected first, by the model or by iVnc.
+            let mut id = 1;
+            while !effects.iter().any(|e| {
+                matches!(
+                    e,
+                    Effect::Act {
+                        action: AgentAction::Type { .. },
+                        ..
+                    }
+                )
+            }) {
+                h.result(id, ActionResult::Ok);
+                effects = h.tick(120);
+                id += 1;
+                assert!(id < 4, "{line}");
+            }
+            let typed = typed_text(&effects);
+            let activity = h.machine.activity().unwrap();
+            assert_eq!(activity.site.as_deref(), expected, "{line}");
+            assert_eq!(
+                activity.label,
+                Some(format!("type {} characters", typed.chars().count()))
+            );
+            let result = h.result(id, ActionResult::Ok);
+            let step = view(&result).unwrap().steps.last().unwrap();
+            assert_eq!(step.kind, "type");
+            assert_eq!(step.site, activity.site);
+            assert_eq!(Some(&step.text), activity.label.as_ref());
+            assert_eq!(
+                serde_json::to_value(step).unwrap().get("site").is_some(),
+                expected.is_some()
+            );
+        }
+        // A focused field of the page takes the address, whatever comes later.
+        let mut h = browser_task("Visit", focused_browser_picture(1, GUIDE));
+        let typing = h.reply(1, "type \"https://www.boc.cn\"\nkey ctrl+l");
+        assert_eq!(typed_text(&typing), "https://www.boc.cn");
+        assert!(h.machine.activity().unwrap().site.is_none());
+        assert_eq!(h.machine.view(h.now).pages.len(), 0);
+        h.result(1, ActionResult::Ok);
+        assert_eq!(h.machine.view(h.now).pages, ["Harbor guide"]);
+        let mut picture = browser_picture(1, NEW_TAB);
+        picture.scene.text_focus = TextFocus::Password;
+        let mut h = browser_task("Visit", picture);
+        h.reply(1, r#"type "example.com""#);
+        assert!(h.machine.activity().unwrap().site.is_none());
+    }
+
+    #[test]
+    fn web_metadata_stays_out_of_model_messages_and_typed_addresses_out_of_history() {
+        use super::super::context::RoundPrompt;
+        let mut h = Harness::new(TaskSettings::default());
+        h.machine.set_utc_offset(Some(0));
+        h.input(Input::Start {
+            text: "Reload".into(),
+        });
+        let mut expected = TaskSettings::default().context(false);
+        expected.history.utc_offset = Some(0);
+        expected.history.add_user_event(Some("Reload"), 0);
+        let title = "(3) News — Mozilla Firefox";
+        let check = |h: &mut Harness, turn, expected: &TaskContext, notices: &[String], ms| {
+            let page = browser_picture(turn, title);
+            let effects = h.round_with_picture(turn, page.clone(), None);
+            assert_eq!(
+                request(&effects),
+                &expected.build_request(RoundPrompt {
+                    picture: Some(&page),
+                    zoom: None,
+                    tab_strip: None,
+                    elapsed: Duration::from_millis(ms),
+                    changed_since_fetch: None,
+                    notices,
+                    other_apps: None,
+                    effort: None,
+                })
+            );
+        };
+        check(&mut h, 1, &expected, &[], 0);
+        let address = "https://www.Example.com/a?token=SECRET";
+        let hidden = |json: String| {
+            assert!(!json.contains("token") && !json.contains("SECRET") && !json.contains("/a"));
+        };
+        assert_eq!(
+            act_commands(&h.reply(1, &format!("key ctrl+l\ntype \"{address}\\n\"\nkey enter"))),
+            [1]
+        );
+        h.result(1, ActionResult::Ok);
+        let typing = h.tick(120);
+        assert_eq!(typed_text(&typing), address);
+        hidden(serde_json::to_string(view(&typing).unwrap()).unwrap());
+        assert_return(&h.result(2, ActionResult::Ok));
+        h.result(3, ActionResult::Ok);
+        h.tick(400);
+        expected.push_round(RoundRecord {
+            assistant_text: format!("key ctrl+l\ntype \"{address}\"\nkey enter"),
+            results: ["key ctrl+l", "type 38 characters", "key enter"]
+                .map(|command| RoundResult {
+                    command: command.into(),
+                    outcome: "ok".into(),
+                })
+                .into(),
+            ..Default::default()
+        });
+        check(
+            &mut h,
+            2,
+            &expected,
+            &["No change was visible after the last command.".into()],
+            520,
+        );
+        let end = h.text(2, "done \"Ready\"\n");
+        let done = view(&end).unwrap();
+        assert_eq!(done.state, TaskState::Done);
+        assert!(done.page.is_none());
+        assert_eq!(done.pages, ["News"]);
+        assert_eq!(done.steps[1].site.as_deref(), Some("example.com"));
+        hidden(serde_json::to_string(done).unwrap());
+        let json = serde_json::to_string(saved(&end).unwrap()).unwrap();
+        let record: TaskRecord = serde_json::from_str(&json).unwrap();
+        hidden(json);
+        assert_eq!(record.view.pages, done.pages);
+        assert_eq!(record.view.steps, done.steps);
+        let later = super::super::conversation::context(&[record]).unwrap();
+        assert!(!later.contains("News") && !later.contains("example.com"));
+        hidden(later);
     }
 
     #[test]

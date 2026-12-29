@@ -39,6 +39,7 @@ const STRINGS = {
         error_app_closed: '应用被关闭了。点“继续”，AI 会在需要时尝试重新打开应用。',
         recent: '最近的操作', looking: '正在看画面，准备下一步', waiting: '正在等画面变化',
         slowModel: time => `模型还没有回复，已等 ${time}`,
+        openSite: site => `打开 ${site}`,
         cmd_switch: name => `切换到 ${name}`, cmd_start: name => `启动 ${name}`, cmd_apps: '查看应用列表',
         cmd_close: name => `关闭 ${name}`,
         cmd_draw: label => `标注：${label}`, draw_circle: '圆圈', draw_box: '方框', draw_arrow: '箭头', draw_clear: '清除标注',
@@ -94,6 +95,7 @@ const STRINGS = {
         error_app_closed: 'The app was closed. Select Resume and the AI will try to reopen it if needed.',
         recent: 'Recent actions', looking: 'Looking at the screen for the next step', waiting: 'Waiting for the screen to change',
         slowModel: time => `No reply from the model yet, waited ${time}`,
+        openSite: site => `Open ${site}`,
         cmd_switch: name => `Switch to ${name}`, cmd_start: name => `Start ${name}`, cmd_apps: 'View the application list',
         cmd_close: name => `Close ${name}`,
         cmd_draw: label => `Mark: ${label}`, draw_circle: 'Circle', draw_box: 'Box', draw_arrow: 'Arrow', draw_clear: 'Clear marks',
@@ -131,7 +133,8 @@ function quotedLabel(text) {
     return match ? match[1].replace(/\\(["\\])/g, '$1') : '';
 }
 
-function commandText(kind, text) {
+function commandText(kind, text, site) {
+    if (site) return tr('openSite')(site);
     const first = String(text || '').split(/\s+/, 1)[0].toLowerCase();
     const name = kind && kind !== 'command' ? kind : first;
     const label = quotedLabel(text);
@@ -203,13 +206,21 @@ const acting = activity => activity?.kind === 'command' || activity?.kind === 'a
 
 function recentActions({ state, steps = [], activity }) {
     const rows = [];
-    if (state === 'running' && acting(activity) && activity.label && activity.label !== steps.at(-1)?.text) {
-        rows.push({ text: commandText('', activity.label), pending: true });
+    const pending = state === 'running' && acting(activity) && activity.label
+        && (activity.label !== steps.at(-1)?.text || activity.site !== steps.at(-1)?.site);
+    if (pending) {
+        rows.push({ text: commandText('', activity.label, activity.site), pending: true });
     }
     for (let i = steps.length - 1; i >= 0; i--) {
         const step = steps[i];
         if (step.kind === 'round') continue;
-        const text = commandText(step.kind, step.text), failure = stepFailure(step);
+        const failure = stepFailure(step);
+        if (step.kind === 'key' && !failure) {
+            const next = steps[i + 1] || (pending && activity);
+            if (next?.site && /^key (ctrl\+l|alt\+d|f6)$/i.test(step.text)) continue;
+            if (steps[i - 1]?.kind === 'type' && /^key enter$/i.test(step.text)) continue;
+        }
+        const text = commandText(step.kind, step.text, step.site);
         const last = rows[0];
         if (last && !last.pending && last.text === text && !!last.failure === !!failure) {
             last.count++;

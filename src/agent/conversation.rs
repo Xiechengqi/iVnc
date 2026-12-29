@@ -1,4 +1,7 @@
-use super::task::{TaskRecord, TaskState};
+use super::{
+    context::note_list,
+    task::{TaskRecord, TaskState},
+};
 use serde::Serialize;
 
 const TASK_LIMIT: usize = 6;
@@ -37,7 +40,7 @@ fn block(record: &TaskRecord, limit: Option<usize>) -> String {
     }
     fields.push(("Result: ", result));
     if !record.notes.is_empty() {
-        fields.push(("Notes:\n- ", record.notes.join("\n- ")));
+        fields.push(("Notes:\n", note_list(&record.notes)));
     }
     fields.push(("Application at the end: ", view.target.label()));
 

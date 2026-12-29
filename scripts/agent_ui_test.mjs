@@ -1324,6 +1324,75 @@ const cases=[
  await assertText(page,'.chat-steps li','向上滚动 '+long);
  assert(await fits());
 }],
+...['zh','en'].map(lang=>['browser sites in the capsule, steps and sidebar '+lang,async page=>{
+ const en=lang==='en';
+ await page.evaluate(lang=>fixture.setLang(lang),lang);
+ const open=en?'Open boc.cn':'打开 boc.cn';
+ const request=en?'Check today’s exchange rate.':'查一下今天的外汇牌价';
+ let revision=0;
+ const update=over=>moveTask(page,null,++revision,{request,...over});
+ const key=(number,name,result='ok')=>({number,kind:'key',text:'key '+name,result});
+ const type={number:2,kind:'type',text:'type 19 characters',site:'boc.cn',result:'ok'};
+ const capsule=page.locator('.agent-capsule-activity');
+ await update({steps:[key(1,'ctrl+l')],activity:{kind:'command',label:type.text,site:type.site}});
+ assert.equal(await capsule.textContent(),open);
+ const steps=[key(1,'ctrl+l'),type,key(3,'enter')];
+ await update({steps});
+ assert.equal(await capsule.textContent(),open);
+ await update({steps:[...steps,key(4,'ctrl+l','stale')]});
+ assert.match(await capsule.textContent(),/Ctrl\+L · /);
+ await update({steps:[...steps.slice(0,2),key(3,'enter','stale')]});
+ assert.match(await capsule.textContent(),/Enter · /);
+ await update({steps});
+ await page.locator('.agent-capsule-main').click();
+ const rows=page.locator('.chat-recent li');
+ const labels=()=>rows.evaluateAll(items=>items.map(r=>r.title));
+ const positions=()=>page.locator('.chat-actions button:visible').evaluateAll(buttons=>buttons.map(b=>b.getBoundingClientRect().y));
+ const baseline=await positions();
+ for(const shortcut of ['ctrl+l','alt+d','f6']){
+  await update({steps:[key(1,shortcut)],activity:{kind:'command',label:type.text,site:type.site}});
+  assert.deepEqual(await labels(),[open]);
+  assert(await rows.locator('.chat-pending').isVisible());
+  await update({steps:[key(1,shortcut),type,key(3,'enter')]});
+  assert.deepEqual(await labels(),[open]);
+ }
+ await update({steps:[key(1,'ctrl+l','stale'),type,key(3,'enter','stale')]});
+ assert.equal(await rows.locator('.chat-bad').count(),2);
+ assert.equal((await labels())[1],open);
+ await update({steps:[key(1,'ctrl+l'),{...type,site:undefined},key(3,'enter')]});
+ assert.deepEqual(await labels(),en?['Press Ctrl+L','Type 19 characters']:['按 Ctrl+L','输入 19 个字符']);
+ const title='中国银行外汇牌价 · 人民币汇率查询及历史数据 · 外汇市场行情与每日汇率公告';
+ await update({steps,page:title});
+ const heading=page.locator('.chat-state');
+ assert.equal(await heading.getAttribute('title'),(en?'Working in Chrome':'正在操作 Chrome')+' · '+title);
+ assert(await heading.evaluate(el=>el.scrollWidth>el.clientWidth&&el.clientHeight<=parseFloat(getComputedStyle(el).lineHeight)+1
+  &&getComputedStyle(el).textOverflow==='ellipsis'));
+ assert.deepEqual(await positions(),baseline);
+ const capture=async state=>{
+  assert(await page.evaluate(()=>[...document.querySelectorAll('.agent-sidebar,.chat-scroll,.chat-card,.chat-pages')]
+   .every(el=>el.scrollWidth<=el.clientWidth+1)));
+  if(page.context().browser().browserType().name()==='chromium'){
+   const dir=path.join(shots,'../ai-page');
+   mkdirSync(dir,{recursive:true});
+   await page.locator('.agent-sidebar').screenshot({path:path.join(dir,'pages-sidebar-'+state+'-'+lang+'.png'),scale:'css'});
+  }
+ };
+ await capture('running');
+ await page.locator('.chat-steps summary').click();
+ const all=page.locator('.chat-steps li');
+ await all.last().waitFor();
+ assert.deepEqual(await all.evaluateAll(items=>items.map(r=>r.value)),[1,2,3]);
+ assert.deepEqual(await all.allTextContents(),en?['Press Ctrl+L',open,'Press Enter']:['按 Ctrl+L',open,'按 Enter']);
+ await page.locator('.chat-steps summary').click();
+ const answer={steps,summary:en?'The bank lists separate rates for cash and transfers.':'中国银行分别列出了现汇和现钞的买入价。',pages:['中国银行全球门户网站',title]};
+ await update({...answer,tidying:true});
+ const list=page.locator('.chat-pages');
+ assert.deepEqual(await list.locator('li').allTextContents(),answer.pages);
+ const y=(await list.boundingBox()).y;
+ await update({...answer,state:'done'});
+ assert(Math.abs((await list.boundingBox()).y-y)<=8);
+ await capture('answer');
+}]),
 ['steps give directions, shortcuts and failure reasons in both languages',async page=>{
  const steps=[
   ['round','round without an input command','completed','看了画面，没有操作','Looked at the screen, no action'],
