@@ -1,6 +1,4 @@
-use super::{
-    error_from_value, protocol, EngineError, Output, Part, Role, StreamStep, TurnRequest, Usage,
-};
+use super::{error_from_value, protocol, EngineError, Part, Role, StreamStep, TurnRequest, Usage};
 use base64::Engine as _;
 use serde_json::{json, Value};
 
@@ -74,17 +72,13 @@ impl Default for ChatStream {
 }
 
 impl ChatStream {
-    pub(crate) fn event(
-        &mut self,
-        data: &str,
-        output: &mut Output,
-    ) -> Result<StreamStep, EngineError> {
+    pub(crate) fn event(&mut self, data: &str) -> Result<StreamStep, EngineError> {
         if data.trim() == "[DONE]" {
             self.done = true;
-            return Ok(StreamStep::Complete {
-                truncated: self.finish_truncated.unwrap_or(false),
-                usage: self.usage.clone(),
-            });
+            return Ok(StreamStep::complete(
+                self.finish_truncated.unwrap_or(false),
+                self.usage.clone(),
+            ));
         }
         let value: Value = serde_json::from_str(data)
             .map_err(|_| protocol("malformed JSON in chat stream".to_string()))?;
@@ -99,21 +93,20 @@ impl ChatStream {
             .and_then(Value::as_array)
             .and_then(|choices| choices.first())
         else {
-            return Ok(StreamStep::Continue);
+            return Ok(StreamStep::default());
         };
-        if let Some(text) = choice
-            .get("delta")
-            .and_then(|delta| delta.get("content"))
-            .and_then(Value::as_str)
-        {
-            output.text(text)?;
-        }
+        let delta = &choice["delta"];
+        let mut step = StreamStep {
+            text: delta["content"].as_str().unwrap_or_default().to_owned(),
+            reasoning: has_reasoning(delta),
+            ..Default::default()
+        };
         if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
             let truncated = reason == "length";
             self.finish_truncated = Some(truncated);
-            output.finish_text(truncated);
+            step.text_done = Some(truncated);
         }
-        Ok(StreamStep::Continue)
+        Ok(step)
     }
 
     pub(crate) fn terminal(&self) -> Option<(bool, Usage)> {
@@ -122,7 +115,13 @@ impl ChatStream {
     }
 }
 
-pub(crate) fn plain(value: &Value, output: &mut Output) -> Result<(), EngineError> {
+fn has_reasoning(delta: &Value) -> bool {
+    ["reasoning_content", "reasoning", "reasoning_text"]
+        .iter()
+        .any(|field| delta[field].as_str().is_some_and(|s| !s.is_empty()))
+}
+
+pub(crate) fn plain(value: &Value) -> Result<StreamStep, EngineError> {
     if value.get("error").is_some_and(|error| !error.is_null()) {
         return Err(error_from_value(value, None));
     }
@@ -143,15 +142,15 @@ pub(crate) fn plain(value: &Value, output: &mut Output) -> Result<(), EngineErro
         .and_then(|message| message.get("content"))
         .map(content_text)
         .unwrap_or_default();
-    if !text.is_empty() {
-        output.text(&text)?;
-    }
     let truncated = choice
         .get("finish_reason")
         .and_then(Value::as_str)
         .is_some_and(|reason| reason == "length");
-    output.succeed(truncated, usage);
-    Ok(())
+    Ok(StreamStep {
+        text,
+        reasoning: has_reasoning(&choice["message"]),
+        ..StreamStep::complete(truncated, usage)
+    })
 }
 
 fn content_text(content: &Value) -> String {

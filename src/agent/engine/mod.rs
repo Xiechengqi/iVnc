@@ -2,9 +2,11 @@ mod chat;
 mod responses;
 mod sse;
 
+use axum::body::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
+    collections::VecDeque,
     fmt,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -12,7 +14,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{sync::mpsc, task::JoinHandle};
+use tokio::{sync::mpsc, task::JoinHandle, time::Instant};
 
 use super::trace;
 use sse::{SseDecoder, ThinkFilter};
@@ -31,7 +33,7 @@ pub enum ApiKind {
     Responses,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct EngineConfig {
     pub api: ApiKind,
     pub base_url: String,
@@ -189,9 +191,34 @@ pub struct TurnTiming {
     pub first_text: Option<std::time::Instant>,
 }
 
+#[derive(Clone, Default)]
+pub(super) struct LatencyHistory(Arc<Mutex<VecDeque<Duration>>>);
+
+impl LatencyHistory {
+    fn record(&self, elapsed: Duration) {
+        let mut samples = self.0.lock().unwrap();
+        if samples.len() == 9 {
+            samples.pop_front();
+        }
+        samples.push_back(elapsed);
+    }
+
+    fn backup_delay(&self) -> Option<Duration> {
+        let mut samples = self.0.lock().unwrap().clone();
+        let n = samples.len();
+        if n < 2 {
+            return None;
+        }
+        samples.make_contiguous().sort_unstable();
+        let median = (samples[(n - 1) / 2] + samples[n / 2]) / 2;
+        Some(Duration::from_secs(8).max(median * 4))
+    }
+}
+
 #[derive(Clone)]
 pub struct Engine {
     inner: Arc<EngineInner>,
+    pub(super) history: LatencyHistory,
 }
 
 struct EngineInner {
@@ -239,6 +266,7 @@ impl Engine {
             .build()
             .map_err(|e| config_error(format!("cannot build HTTP client: {e}")))?;
         Ok(Self {
+            history: LatencyHistory::default(),
             inner: Arc::new(EngineInner {
                 api: config.api,
                 endpoint,
@@ -258,13 +286,26 @@ impl Engine {
     }
 
     pub(crate) fn start_tagged(&self, request: TurnRequest, task_id: u64, turn_id: u64) -> Turn {
+        self.start_turn(request, task_id, turn_id, Some(self.history.clone()))
+    }
+
+    pub(super) fn start_probe(&self, request: TurnRequest) -> Turn {
+        self.start_turn(request, 0, 0, None)
+    }
+
+    fn start_turn(
+        &self,
+        request: TurnRequest,
+        task_id: u64,
+        turn_id: u64,
+        history: Option<LatencyHistory>,
+    ) -> Turn {
         let (events, receiver) = mpsc::unbounded_channel();
         let timing = Arc::new(Mutex::new(TurnTiming::default()));
         let output = Output::new(events, Arc::clone(&timing), self.inner.key.clone());
         let inner = Arc::clone(&self.inner);
-        let task_timing = Arc::clone(&timing);
         let task = tokio::spawn(async move {
-            run_turn(inner, request, output, task_timing, task_id, turn_id).await;
+            run_turn(inner, request, output, history, task_id, turn_id).await;
         });
         Turn {
             receiver,
@@ -303,9 +344,26 @@ impl Drop for Turn {
     }
 }
 
-pub(crate) enum StreamStep {
-    Continue,
-    Complete { truncated: bool, usage: Usage },
+// A single parsed event. Do not publish it until its request has won.
+#[derive(Default)]
+struct StreamStep {
+    text: String,
+    reasoning: bool,
+    text_done: Option<bool>,
+    end: Option<(bool, Usage)>,
+}
+
+impl StreamStep {
+    fn complete(truncated: bool, usage: Usage) -> Self {
+        Self {
+            end: Some((truncated, usage)),
+            ..Self::default()
+        }
+    }
+
+    fn has_output(&self) -> bool {
+        self.reasoning || !self.text.is_empty()
+    }
 }
 
 pub(crate) struct Output {
@@ -355,7 +413,7 @@ impl Output {
             trace.append("text", text.as_bytes());
         }
         if !self.text_delivered {
-            self.timing.lock().unwrap().first_text = Some(std::time::Instant::now());
+            self.timing.lock().unwrap().first_text = Some(Instant::now().into_std());
         }
         self.text_delivered = true;
         self.emit(EngineEvent::Text(text));
@@ -371,11 +429,7 @@ impl Output {
         self.emit(EngineEvent::Ended { usage });
     }
 
-    pub(crate) fn fail(mut self, error: EngineError, close_text: bool) {
-        self.fail_in_place(error, close_text);
-    }
-
-    fn fail_in_place(&mut self, error: EngineError, close_text: bool) {
+    fn fail(mut self, error: EngineError, close_text: bool) {
         if close_text || self.text_delivered {
             self.finish_text(true);
         }
@@ -389,10 +443,6 @@ impl Output {
             delay,
             error: self.scrubbed(error),
         });
-    }
-
-    pub(crate) fn delivered_text(&self) -> bool {
-        self.text_delivered
     }
 
     /// The text can be over well before the usage arrives.
@@ -423,10 +473,10 @@ enum ReplyParser {
 }
 
 impl ReplyParser {
-    fn event(&mut self, data: &str, output: &mut Output) -> Result<StreamStep, EngineError> {
+    fn event(&mut self, data: &str) -> Result<StreamStep, EngineError> {
         match self {
-            Self::Chat(parser) => parser.event(data, output),
-            Self::Responses(parser) => parser.event(data, output),
+            Self::Chat(parser) => parser.event(data),
+            Self::Responses(parser) => parser.event(data),
         }
     }
 
@@ -442,11 +492,12 @@ async fn run_turn(
     inner: Arc<EngineInner>,
     request: TurnRequest,
     mut output: Output,
-    timing: Arc<Mutex<TurnTiming>>,
+    history: Option<LatencyHistory>,
     task_id: u64,
     turn_id: u64,
 ) {
     let effort = request.effort.as_deref().or(inner.effort.as_deref());
+    let mut backup_delay = history.as_ref().and_then(LatencyHistory::backup_delay);
     let mut retries = 0;
     loop {
         let include_usage = !inner.omit_stream_options.load(Ordering::Relaxed);
@@ -455,79 +506,41 @@ async fn run_turn(
             ApiKind::Responses => responses::request_body(&request, &inner.model, effort),
         };
         let body = match body {
-            Ok(body) => body,
+            Ok(body) => Bytes::from(body),
             Err(error) => {
                 output.fail(error, false);
                 return;
             }
         };
-        output.trace = inner
-            .trace
-            .as_ref()
-            .and_then(|state| state.begin(task_id, turn_id, &body, inner.key.as_deref()));
-        let mut builder = inner
-            .client
-            .post(inner.endpoint.clone())
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(body);
-        if let Some(key) = inner.key.as_deref() {
-            builder = builder.bearer_auth(key);
-        }
-        {
-            let mut timing = timing.lock().unwrap();
-            timing
-                .request_sent
-                .get_or_insert_with(std::time::Instant::now);
-        }
-        let response = match tokio::time::timeout(inner.timeouts.first_byte, builder.send()).await {
-            Ok(Ok(response)) => response,
-            Ok(Err(error)) => {
-                let error = transport_error(error);
-                if retries < 3 && error.kind == EngineErrorKind::Connect {
-                    let delay = inner.timeouts.retry_backoff[retries.min(2)];
-                    output.retrying(retries as u32 + 1, delay, error);
-                    retries += 1;
-                    tokio::time::sleep(delay).await;
-                    continue;
+
+        let (attempt, result) = first_reply(
+            &inner,
+            body,
+            &output.timing,
+            task_id,
+            turn_id,
+            &mut backup_delay,
+        )
+        .await;
+        output.trace = attempt.trace;
+        let failure = match result {
+            Ok(first) => {
+                if let Some(history) = history.filter(|_| first.has_output()) {
+                    history.record(attempt.sent.elapsed());
                 }
-                output.fail(error, false);
+                output.timing.lock().unwrap().response_headers = attempt.headers;
+                process_reply(first, attempt.stream, output, inner.timeouts).await;
                 return;
             }
-            Err(_) => {
-                output.fail(
-                    EngineError::new(EngineErrorKind::Timeout, "first response byte timed out"),
-                    false,
-                );
-                return;
-            }
+            Err(failure) => failure,
         };
-        {
-            let mut timing = timing.lock().unwrap();
-            timing
-                .response_headers
-                .get_or_insert_with(std::time::Instant::now);
-        }
-        let status = response.status();
-        if let Some(trace) = output.trace.as_ref() {
-            trace.append("status", status.as_str().as_bytes());
-        }
-        if status.is_redirection() {
-            output.fail(redirect_error(&response, &inner.endpoint), false);
-            return;
-        }
-        if !status.is_success() {
-            let retry_after = retry_after(&response);
-            let body = read_error_body(response, inner.timeouts.idle, output.trace.as_ref()).await;
-            let (mut error, code) = status_error(status, body.as_deref().unwrap_or(&[]));
-            error = scrub_error(error, inner.key.as_deref());
-            // The task retries these with a single picture and different instructions.
-            if request.has_tab_strip && error.request_rejected() {
-                output.fail(error, false);
-                return;
-            }
+
+        let error = output.scrubbed(failure.error);
+        // The task retries rejected tab strips with a single picture.
+        if !(request.has_tab_strip && error.request_rejected()) {
             if inner.api == ApiKind::Chat
                 && include_usage
-                && matches!(status.as_u16(), 400 | 422)
+                && matches!(error.status, Some(400 | 422))
                 && error
                     .message
                     .to_ascii_lowercase()
@@ -537,18 +550,197 @@ async fn run_turn(
                 output.trace = None;
                 continue;
             }
-            if let Some(delay) = retry_delay(&error, retry_after, code.as_deref(), retries, &inner)
-            {
+            if let Some(delay) = retry_delay(
+                &error,
+                failure.retry_after,
+                failure.code.as_deref(),
+                retries,
+                &inner,
+            ) {
                 output.retrying(retries as u32 + 1, delay, error);
                 retries += 1;
                 tokio::time::sleep(delay).await;
                 continue;
             }
-            output.fail(error, false);
-            return;
         }
-        process_success(response, inner.api, output, inner.timeouts).await;
+        output.timing.lock().unwrap().response_headers = attempt.headers;
+        output.fail(error, failure.close_text);
         return;
+    }
+}
+
+// The two futures are owned by the turn. Returning the first usable reply
+// drops the other connection, and aborting the turn drops both.
+async fn first_reply(
+    inner: &EngineInner,
+    body: Bytes,
+    timing: &Mutex<TurnTiming>,
+    task_id: u64,
+    turn_id: u64,
+    backup_delay: &mut Option<Duration>,
+) -> (Attempt, Result<StreamStep, AttemptFailure>) {
+    let start = |backup_of| {
+        let trace = inner.trace.as_ref().and_then(|state| {
+            state.begin(task_id, turn_id, &body, inner.key.as_deref(), backup_of)
+        });
+        let sent = Instant::now();
+        timing
+            .lock()
+            .unwrap()
+            .request_sent
+            .get_or_insert(sent.into_std());
+        Attempt {
+            sent,
+            trace,
+            headers: None,
+            stream: None,
+        }
+    };
+    let primary = start(None);
+    let Some(delay) = *backup_delay else {
+        return primary.send(inner, body).await;
+    };
+    let number = primary.trace.as_ref().map(|t| t.number);
+    let deadline = primary.sent + delay;
+    let mut primary = Box::pin(primary.send(inner, body.clone()));
+    tokio::select! {
+        biased;
+        result = &mut primary => return result,
+        _ = tokio::time::sleep_until(deadline) => {}
+    }
+    *backup_delay = None;
+    let mut backup = Box::pin(start(number).send(inner, body));
+    let (done, other) = tokio::select! {
+        biased;
+        result = &mut primary => (result, backup),
+        result = &mut backup => (result, primary),
+    };
+    let selected = if done.1.as_ref().is_ok_and(StreamStep::has_output) {
+        drop(other);
+        done
+    } else {
+        // An error or an empty terminal event cannot beat a pending answer.
+        drop(done);
+        other.await
+    };
+    if let Some(trace) = &selected.0.trace {
+        trace.append("selected", b"1");
+    }
+    selected
+}
+
+struct Attempt {
+    sent: Instant,
+    headers: Option<std::time::Instant>,
+    trace: Option<trace::Attempt>,
+    stream: Option<SseStream>,
+}
+
+struct AttemptFailure {
+    error: EngineError,
+    retry_after: Option<u64>,
+    code: Option<String>,
+    close_text: bool,
+}
+
+impl From<EngineError> for AttemptFailure {
+    fn from(error: EngineError) -> Self {
+        Self {
+            error,
+            retry_after: None,
+            code: None,
+            close_text: false,
+        }
+    }
+}
+
+impl AttemptFailure {
+    fn interrupted(error: EngineError) -> Self {
+        Self {
+            close_text: true,
+            ..error.into()
+        }
+    }
+}
+
+impl Attempt {
+    async fn send(
+        mut self,
+        inner: &EngineInner,
+        body: Bytes,
+    ) -> (Self, Result<StreamStep, AttemptFailure>) {
+        let result = self.first_output(inner, body).await;
+        (self, result)
+    }
+
+    async fn first_output(
+        &mut self,
+        inner: &EngineInner,
+        body: Bytes,
+    ) -> Result<StreamStep, AttemptFailure> {
+        let mut builder = inner
+            .client
+            .post(inner.endpoint.clone())
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body);
+        if let Some(key) = inner.key.as_deref() {
+            builder = builder.bearer_auth(key);
+        }
+        let response = tokio::time::timeout(inner.timeouts.first_byte, builder.send())
+            .await
+            .map_err(|_| {
+                EngineError::new(EngineErrorKind::Timeout, "first response byte timed out")
+            })?
+            .map_err(transport_error)?;
+        self.headers = Some(Instant::now().into_std());
+        let status = response.status();
+        let trace = self.trace.as_ref();
+        if let Some(trace) = trace {
+            trace.append("status", status.as_str().as_bytes());
+        }
+        if status.is_redirection() {
+            return Err(redirect_error(&response, &inner.endpoint).into());
+        }
+        if !status.is_success() {
+            let retry_after = retry_after(&response);
+            let body = read_error_body(response, inner.timeouts.idle, trace).await;
+            let (error, code) = status_error(status, body.as_deref().unwrap_or(&[]));
+            return Err(AttemptFailure {
+                error,
+                retry_after,
+                code,
+                close_text: false,
+            });
+        }
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .map(|value| value.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let step = if content_type == "application/json" || content_type.ends_with("+json") {
+            let body =
+                collect_body(response, PLAIN_BODY_LIMIT, inner.timeouts.first_byte, trace).await?;
+            let value = serde_json::from_slice::<Value>(&body)
+                .map_err(|_| protocol("malformed JSON response"))?;
+            match inner.api {
+                ApiKind::Chat => chat::plain(&value),
+                ApiKind::Responses => responses::plain(&value),
+            }?
+        } else if content_type == "text/html" {
+            return Err(protocol(
+                "the address returned a web page instead of a model reply; check the base URL",
+            )
+            .into());
+        } else {
+            let stream = self.stream.insert(SseStream::new(response, inner.api));
+            stream.next(inner.timeouts.first_byte, trace).await?
+        };
+        if step.text.len() > TEXT_LIMIT {
+            return Err(protocol("response text is too large").into());
+        }
+        Ok(step)
     }
 }
 
@@ -581,168 +773,127 @@ fn retry_delay(
     )
 }
 
-async fn process_success(
+struct SseStream {
     response: reqwest::Response,
-    api: ApiKind,
-    output: Output,
-    timeouts: EngineTimeouts,
-) {
-    let content_type = response
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .map(|value| value.trim().to_ascii_lowercase())
-        .unwrap_or_default();
-    if content_type == "application/json" || content_type.ends_with("+json") {
-        process_plain(response, api, output, timeouts.first_byte).await;
-    } else if content_type == "text/html" {
-        output.fail(
-            protocol(
-                "the address returned a web page instead of a model reply; check the base URL",
-            ),
-            false,
-        );
-    } else {
-        process_sse(response, api, output, timeouts).await;
+    decoder: SseDecoder,
+    parser: ReplyParser,
+    events: std::vec::IntoIter<String>,
+    eof: bool,
+}
+
+impl SseStream {
+    fn new(response: reqwest::Response, api: ApiKind) -> Self {
+        Self {
+            response,
+            decoder: SseDecoder::default(),
+            parser: match api {
+                ApiKind::Chat => ReplyParser::Chat(chat::ChatStream::default()),
+                ApiKind::Responses => ReplyParser::Responses(responses::ResponsesStream::default()),
+            },
+            events: Default::default(),
+            eof: false,
+        }
+    }
+
+    // Keep the decoder, pending events and parser together so the winner can
+    // resume even in the middle of a chunk. Skip keep-alives and metadata.
+    async fn next(
+        &mut self,
+        idle: Duration,
+        trace: Option<&trace::Attempt>,
+    ) -> Result<StreamStep, AttemptFailure> {
+        loop {
+            for event in self.events.by_ref() {
+                let step = self.parser.event(&event)?;
+                if step.has_output() || step.text_done.is_some() || step.end.is_some() {
+                    return Ok(step);
+                }
+            }
+            if self.eof {
+                return self.terminal_or(EngineError::new(
+                    EngineErrorKind::Interrupted,
+                    "response stream ended early",
+                ));
+            }
+            let events = match tokio::time::timeout(idle, self.response.chunk()).await {
+                Ok(Ok(Some(chunk))) => {
+                    if let Some(trace) = trace {
+                        trace.append("wire", &chunk);
+                    }
+                    self.decoder.push(&chunk)
+                }
+                Ok(Ok(None)) => {
+                    self.eof = true;
+                    self.decoder.finish()
+                }
+                Ok(Err(error)) => {
+                    self.eof = true;
+                    return self.terminal_or(EngineError::new(
+                        EngineErrorKind::Interrupted,
+                        format!("response stream interrupted: {}", root_cause(&error)),
+                    ));
+                }
+                Err(_) => {
+                    return self.terminal_or(EngineError::new(
+                        EngineErrorKind::Timeout,
+                        "response stream idle timeout",
+                    ))
+                }
+            };
+            self.events = events
+                .map_err(|e| AttemptFailure::interrupted(protocol(e)))?
+                .into_iter();
+        }
+    }
+
+    fn terminal_or(&self, error: EngineError) -> Result<StreamStep, AttemptFailure> {
+        self.parser
+            .terminal()
+            .map(|(truncated, usage)| StreamStep::complete(truncated, usage))
+            .ok_or_else(|| AttemptFailure::interrupted(error))
     }
 }
 
-async fn process_plain(
-    response: reqwest::Response,
-    api: ApiKind,
-    mut output: Output,
-    idle: Duration,
-) {
-    let body = match collect_body(response, PLAIN_BODY_LIMIT, idle, output.trace.as_ref()).await {
-        Ok(body) => body,
-        Err(error) => {
-            let close_text = output.delivered_text();
-            output.fail(error, close_text);
-            return;
-        }
-    };
-    let value = match serde_json::from_slice::<Value>(&body) {
-        Ok(value) => value,
-        Err(_) => {
-            output.fail(protocol("malformed JSON response".to_string()), false);
-            return;
-        }
-    };
-    let result = match api {
-        ApiKind::Chat => chat::plain(&value, &mut output),
-        ApiKind::Responses => responses::plain(&value, &mut output),
-    };
-    if let Err(error) = result {
-        let close_text = output.delivered_text();
-        output.fail(error, close_text);
-    }
-}
-
-async fn process_sse(
-    response: reqwest::Response,
-    api: ApiKind,
+async fn process_reply(
+    mut step: StreamStep,
+    mut stream: Option<SseStream>,
     mut output: Output,
     timeouts: EngineTimeouts,
 ) {
-    use futures::StreamExt;
-    let mut stream = response.bytes_stream();
-    let mut decoder = SseDecoder::default();
-    let mut parser = match api {
-        ApiKind::Chat => ReplyParser::Chat(chat::ChatStream::default()),
-        ApiKind::Responses => ReplyParser::Responses(responses::ResponsesStream::default()),
-    };
-
-    'events: loop {
-        // Some servers send the headers at once and then load the model or
-        // think silently.
-        let idle = if output.delivered_text() {
+    loop {
+        if !step.text.is_empty() {
+            if let Err(error) = output.text(&step.text) {
+                output.fail(error, false);
+                return;
+            }
+        }
+        if let Some(truncated) = step.text_done {
+            output.finish_text(truncated);
+        }
+        if let Some((truncated, usage)) = step.end {
+            output.succeed(truncated, usage);
+            break;
+        }
+        let stream = stream
+            .as_mut()
+            .expect("nonterminal reply must be streaming");
+        let idle = if output.text_delivered {
             timeouts.idle
         } else {
             timeouts.first_byte
         };
-        let chunk = match tokio::time::timeout(idle, stream.next()).await {
-            Ok(Some(Ok(chunk))) => {
-                if let Some(trace) = output.trace.as_ref() {
-                    trace.append("wire", &chunk);
-                }
-                Some(chunk)
-            }
-            Ok(Some(Err(error))) => {
-                if let Some((truncated, usage)) = parser.terminal() {
-                    output.succeed(truncated, usage);
-                    return;
-                }
-                output.fail(
-                    EngineError::new(
-                        EngineErrorKind::Interrupted,
-                        format!("response stream interrupted: {}", root_cause(&error)),
-                    ),
-                    true,
-                );
-                return;
-            }
-            Ok(None) => None,
-            Err(_) => {
-                if let Some((truncated, usage)) = parser.terminal() {
-                    output.succeed(truncated, usage);
-                    break;
-                }
-                output.fail(
-                    EngineError::new(EngineErrorKind::Timeout, "response stream idle timeout"),
-                    true,
-                );
+        step = match stream.next(idle, output.trace.as_ref()).await {
+            Ok(step) => step,
+            Err(failure) => {
+                output.fail(failure.error, failure.close_text);
                 return;
             }
         };
-
-        let events = match chunk.as_deref() {
-            Some(chunk) => match decoder.push(chunk) {
-                Ok(events) => events,
-                Err(error) => {
-                    output.fail(protocol(error), true);
-                    return;
-                }
-            },
-            None => match decoder.finish() {
-                Ok(events) => events,
-                Err(error) => {
-                    output.fail(protocol(error), true);
-                    return;
-                }
-            },
-        };
-        let eof = chunk.is_none();
-        for event in events {
-            match parser.event(&event, &mut output) {
-                Ok(StreamStep::Continue) => {}
-                Ok(StreamStep::Complete { truncated, usage }) => {
-                    output.succeed(truncated, usage);
-                    if eof {
-                        return;
-                    }
-                    break 'events;
-                }
-                Err(error) => {
-                    let close_text = output.delivered_text();
-                    output.fail(error, close_text);
-                    return;
-                }
-            }
-        }
-        if eof {
-            if let Some((truncated, usage)) = parser.terminal() {
-                output.succeed(truncated, usage);
-            } else {
-                output.fail(
-                    EngineError::new(EngineErrorKind::Interrupted, "response stream ended early"),
-                    true,
-                );
-            }
-            return;
-        }
     }
 
+    let Some(mut stream) = stream.filter(|s| !s.eof) else {
+        return;
+    };
     // Read to HTTP EOF for connection reuse. Keep this attempt's trace alive,
     // but never parse or emit events after Ended. The deadline covers the whole drain.
     let deadline = tokio::time::sleep(timeouts.idle.min(DRAIN_TIMEOUT));
@@ -752,9 +903,9 @@ async fn process_sse(
         let chunk = tokio::select! {
             biased;
             _ = &mut deadline => return,
-            chunk = stream.next() => chunk,
+            chunk = stream.response.chunk() => chunk,
         };
-        let Some(Ok(chunk)) = chunk else { return };
+        let Ok(Some(chunk)) = chunk else { return };
         let len = remaining.min(chunk.len());
         if let Some(trace) = &output.trace {
             trace.append("wire", &chunk[..len]);
@@ -1001,6 +1152,8 @@ pub(crate) fn protocol(message: impl Into<String>) -> EngineError {
 
 #[cfg(test)]
 mod tests {
+    mod backup;
+
     use super::*;
 
     #[test]
@@ -2039,7 +2192,7 @@ data: [DONE]
         let events = collect_turn(engine.start(turn_request())).await;
         server.abort();
         assert!(matches!(events.last(), Some(EngineEvent::Ended { .. })));
-        assert!(state.begin(91, 2, b"{}", None).is_none());
+        assert!(state.begin(91, 2, b"{}", None, None).is_none());
         let _ = std::fs::remove_dir_all(root);
     }
 

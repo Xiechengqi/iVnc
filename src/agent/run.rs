@@ -421,7 +421,7 @@ impl Runner {
         let targets = self.targets.clone();
         let target = self.machine.target.clone();
         let mut listing = targets.apps.is_some();
-        let initial_apps = targets.list(&target, self.machine.is_first_turn());
+        let initial_apps = targets.list_with_apps(&target, self.machine.is_first_turn());
         tokio::pin!(initial_apps);
         loop {
             if self.finish_if_ready() {
@@ -449,9 +449,13 @@ impl Runner {
                     }
                 }
                 result = &mut initial_apps, if listing => {
-                    self.machine.initial_apps = Some(result.unwrap_or_else(|error| {
-                        format!("Cannot list applications: {error}")
-                    }));
+                    self.machine.initial_apps = Some(match result {
+                        Ok((text, apps)) => {
+                            self.machine.listed_apps = apps;
+                            text
+                        }
+                        Err(error) => format!("Cannot list applications: {error}"),
+                    });
                     listing = false;
                 }
                 message = self.op_rx.recv(), if !listing => {
@@ -1091,6 +1095,9 @@ impl Runner {
     }
 
     fn install_port(&mut self, port: AgentPort, mut events: AgentEvents) -> u64 {
+        if let Some(apps) = &self.targets.apps {
+            self.machine.check_app_generation(|id| apps.generation(id));
+        }
         let id = self.next_port;
         self.next_port += 1;
         let tx = self.port_tx.clone();

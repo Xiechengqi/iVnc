@@ -117,3 +117,4 @@ panic = "abort"
 
 [dev-dependencies]
 criterion = "0.5"
+tokio = { version = "1.0", features = ["test-util"] }

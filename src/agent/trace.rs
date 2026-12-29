@@ -114,7 +114,7 @@ pub fn init() {
 
 pub(crate) struct Attempt {
     state: Arc<State>,
-    number: usize,
+    pub(crate) number: usize,
     key: Option<String>,
 }
 
@@ -182,6 +182,7 @@ impl State {
         turn: u64,
         body: &[u8],
         key: Option<&str>,
+        backup_of: Option<usize>,
     ) -> Option<Attempt> {
         if !self.enabled.load(Ordering::SeqCst) {
             return None;
@@ -193,12 +194,15 @@ impl State {
             key: key.map(str::to_owned),
         };
         write(self, &attempt.name("body"), &redacted(body, key), false);
-        let meta = json!({
+        let mut meta = json!({
             "task": task,
             "turn": turn,
             "attempt": number,
             "at": clock(Instant::now()),
         });
+        if let Some(primary) = backup_of {
+            meta["backup_of"] = json!(primary);
+        }
         write(
             self,
             &attempt.name("meta"),
@@ -264,7 +268,7 @@ mod tests {
         let state = State::open(root.clone()).unwrap();
         let body = br#"{"safe":true}"#;
         let attempt = state
-            .begin(7, 3, body, Some("unit-secret"))
+            .begin(7, 3, body, Some("unit-secret"), None)
             .expect("tracing active");
         attempt.append("text", b"reply");
         attempt.append("usage", b"unit-secret");
@@ -280,7 +284,7 @@ mod tests {
         fs::create_dir(&text).unwrap();
         attempt.append("text", b"write error");
         drop(attempt);
-        assert!(state.begin(7, 4, body, None).is_none());
+        assert!(state.begin(7, 4, body, None, None).is_none());
         let _ = fs::remove_dir_all(root);
     }
 }
