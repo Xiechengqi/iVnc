@@ -62,6 +62,7 @@ try {
     await consolePage.goto(`${A.base}/console.html`);
     await consolePage.locator('#nav-apps').click();
     await consolePage.locator(`tr[data-app-id="${first}"] .btn-edit`).click();
+    await consolePage.locator('#app-more-label').click();
     await consolePage.locator('#help-independent-runtime').waitFor({ state: 'visible' });
     assert.equal(await consolePage.locator('#f-independent-runtime').count(), 0);
     const policy = await api(A.base, `/api/apps/${first}/sharing`);

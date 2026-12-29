@@ -119,7 +119,6 @@ const I18N = {
         thData: 'Data',
         thActions: 'Actions',
         capTools: 'tools',
-        capSkills: 'skills',
         capDescribeOk: 'describe ok',
         capDescribeFailed: 'describe failed',
         empty: 'No apps yet. Click "Add App" to create one.',
@@ -141,6 +140,7 @@ const I18N = {
         name: 'Name',
         namePlaceholder: 'App display name',
         appType: 'App Type',
+        moreSettings: 'More settings',
         autostart: 'Autostart',
         miaoService: 'Built-in proxy service',
         configureProxy: 'Configure proxy',
@@ -250,9 +250,6 @@ const I18N = {
         backgroundOption: 'Background App',
         desktopOption: 'Desktop App',
         cliOption: 'CLI App',
-        skillPaths: 'Skill Paths',
-        skillPathsDefault: '(Optional, one .md/.txt file or directory with SKILL.md per line)',
-        skillPathsPlaceholder: '/root/.config/ivnc/skills/app/SKILL.md',
         cliBinary: 'Binary Path',
         cliEnv: 'Execution Environment Variables',
         cliEnvDefault: '(Optional, added when this CLI is invoked; one KEY=value per line)',
@@ -362,7 +359,6 @@ const I18N = {
         thData: '数据',
         thActions: '操作',
         capTools: '工具',
-        capSkills: '技能',
         capDescribeOk: 'describe 正常',
         capDescribeFailed: 'describe 失败',
         empty: '暂无应用，点击"添加应用"创建。',
@@ -384,6 +380,7 @@ const I18N = {
         name: '名称',
         namePlaceholder: '应用显示名称',
         appType: '应用类型',
+        moreSettings: '更多设置',
         autostart: '开机启动',
         miaoService: '内置代理服务',
         configureProxy: '配置代理',
@@ -493,9 +490,6 @@ const I18N = {
         backgroundOption: '后台应用',
         desktopOption: '桌面应用',
         cliOption: 'CLI 应用',
-        skillPaths: 'Skill 路径',
-        skillPathsDefault: '（可选，每行一个 .md/.txt 文件或包含 SKILL.md 的目录）',
-        skillPathsPlaceholder: '/root/.config/ivnc/skills/app/SKILL.md',
         cliBinary: 'Binary Path',
         cliEnv: '执行环境变量',
         cliEnvDefault: '（可选，调用该 CLI 时附加，每行 KEY=value）',
@@ -570,7 +564,6 @@ function getHash(data) {
         error: a.error,
         cli: a.cli_binary_path,
         install: a.install_status,
-        skills: a.skill_paths,
         name: a.name,
         name_revision: a.name_revision,
         icon_version: a.icon_version,
@@ -580,7 +573,6 @@ function getHash(data) {
     })).concat((data.capabilities?.apps || []).map(a => ({
         capId: a.id,
         tools: a.tool_count,
-        skills: a.skill_count,
         diagnostics: a.diagnostics?.length || 0
     }))));
 }
@@ -697,8 +689,6 @@ function applyTranslations() {
     if (cliOpt) cliOpt.textContent = t('cliOption');
     if (remoteOpt) remoteOpt.textContent = t('remoteOption');
     setText('label-autostart', 'autostart');
-    setText('label-skill-paths', 'skillPaths');
-    setText('label-skill-paths-default', 'skillPathsDefault');
     setText('label-launch-command', 'launchCommand');
     setText('label-launch-command-help', 'launchCommandHelp');
     setText('label-launch-cwd', 'launchCwd');
@@ -718,7 +708,7 @@ function applyTranslations() {
     setText('label-cli-env', 'cliEnv');
     setText('label-cli-env-default', 'cliEnvDefault');
     [
-        ['basic-title', 'sectionBasic'],
+        ['app-more-label', 'moreSettings'],
         ['sharing-title', 'sectionSharing'],
         ['label-share-enabled', 'shareEnabled'],
         ['help-share-enabled', 'shareEnabledHelp'],
@@ -767,7 +757,6 @@ function applyTranslations() {
     setPlaceholderById('f-url', t('accessUrlPlaceholder'));
     setPlaceholderById('f-launch-env', t('launchEnvPlaceholder'));
     setPlaceholderById('f-env', t('envPlaceholder'));
-    setPlaceholderById('f-skill-paths', t('skillPathsPlaceholder'));
     setPlaceholderById('f-cli-binary', t('cliBinaryPlaceholder'));
     setPlaceholderById('f-cli-env', t('cliEnvPlaceholder'));
     updateTypePlaceholders();
@@ -935,7 +924,7 @@ async function load() {
             const configStr = isRemote ? (a.url || '') : a.builtin ? t('miaoService') : a.app_type === 'desktop'
                 ? (a.desktop_preset === 'web' ? a.url : a.exec_command) || ''
                 : a.app_type === 'cli'
-                    ? [a.cli_binary_path || '', ...capLines, ...(a.skill_paths || []).map(p => `skill: ${p}`)].filter(Boolean).join('\n')
+                    ? [a.cli_binary_path || '', ...capLines].filter(Boolean).join('\n')
                     : [a.url ? `${t('visit')}: ${a.url}` : '', a.launch_command ? `cmd: ${a.launch_command}` : ''].filter(Boolean).join('\n');
             const configShort = configStr.length > 30 ? configStr.slice(0, 30) + '...' : configStr;
             const plaintext = isRemote && a.remote_plaintext ? `<span class="badge-warn">${esc(t('badgePlaintext'))}</span>` : '';
@@ -1014,7 +1003,6 @@ async function load() {
 function capabilitySummaryLines(cap) {
     const lines = [];
     if (cap.tool_count) lines.push(`${t('capTools')}: ${cap.tool_count}`);
-    if (cap.skill_count) lines.push(`${t('capSkills')}: ${cap.skill_count}`);
     if ((cap.capabilities || []).includes('cli_describe')) {
         lines.push(t('capDescribeOk'));
     } else if ((cap.diagnostics || []).some(d => String(d.code || '').startsWith('describe_'))) {
@@ -1331,7 +1319,7 @@ async function putJson(url, body) {
         body: JSON.stringify(body)
     });
     const d = await parseJsonResponse(r);
-    if (!r.ok || d.error) throw new Error(serverErrorText(d) || r.statusText);
+    if (!r.ok || d.error) throw Object.assign(new Error(serverErrorText(d) || r.statusText), { code: d.code });
     return d;
 }
 
@@ -1460,12 +1448,13 @@ async function copyText(text) {
 // ---------- App dialog ----------
 
 const APP_FIELDS = ['f-name', 'f-url', 'f-launch-command', 'f-launch-cwd', 'f-launch-timeout', 'f-launch-env',
-    'f-exec', 'f-env', 'f-proxy-url', 'f-cli-binary', 'f-cli-env', 'f-skill-paths', 'f-remote-url', 'f-remote-password'];
+    'f-exec', 'f-env', 'f-proxy-url', 'f-cli-binary', 'f-cli-env', 'f-remote-url', 'f-remote-password'];
 
 // Clears per-open state so nothing leaks between apps.
 function resetModal() {
     launchContext = null;
     launchInfo = null;
+    document.getElementById('app-more').open = false;
     document.getElementById('desktop-launch-advanced').open = false;
     document.getElementById('desktop-launch-details').open = false;
     setValue('f-desktop-compat', 'auto'); setValue('f-desktop-sandbox', 'auto');
@@ -1484,7 +1473,6 @@ function resetModal() {
     document.getElementById('remote-plaintext-hint').hidden = true;
     setTestResult('', '');
     document.getElementById('sharing-section').hidden = true;
-    document.getElementById('basic-title').hidden = true;
     document.getElementById('f-share-enabled').checked = false;
     document.getElementById('f-share-enabled').disabled = false;
     document.getElementById('sharing-fields').hidden = true;
@@ -1560,16 +1548,28 @@ async function loadLaunchInfo() {
     }
 }
 
+function focusAppField() {
+    const type = document.getElementById('f-app-type').value;
+    const first = document.querySelector({
+        desktop: '#f-desktop-preset + button:enabled, #f-chrome-manual:enabled, #f-chrome-profile:enabled',
+        background: '#f-launch-command', cli: '#f-cli-binary', remote: '#f-name',
+    }[type]);
+    const touch = navigator.maxTouchPoints > 0 || matchMedia('(pointer: coarse)').matches;
+    const modal = appDialog.element.querySelector('.modal');
+    modal.scrollTop = 0;
+    appDialog.initialFocus = first && (!touch || first.matches('button, [type=checkbox]')) ? first : modal;
+    dialogs.focus();
+}
+
 function showAdd() {
     if (!openAppDialog()) return;
     const modal = document.getElementById('modal');
     modal.querySelector('#modal-title').textContent = t('addModal');
     modal.querySelector('#modal-save').textContent = t('addSave');
     sharingState = { enabled: false, password_set: false, password_viewable: false, share_path: null };
-    document.getElementById('f-app-type').value = 'background';
+    document.getElementById('f-app-type').value = 'desktop';
     updateAppTypeVisibility();
-    appTypeControl?.sync();
-    document.getElementById('f-name').focus();
+    focusAppField();
 }
 
 function openToolbarAppAction({ action, id, name }) {
@@ -1612,7 +1612,6 @@ async function showEdit(id) {
         document.getElementById('f-name').value = a.name;
         document.getElementById('f-app-type').value = appType;
         document.getElementById('f-autostart').checked = !!a.autostart;
-        document.getElementById('f-skill-paths').value = listToText(a.skill_paths);
 
         if (appType === 'remote') {
             document.getElementById('f-remote-url').value = a.url || '';
@@ -1633,6 +1632,12 @@ async function showEdit(id) {
         }
         if (appType === 'desktop') chromePreset?.load(a);
         updateAppTypeVisibility();
+        const advanced = document.getElementById('desktop-launch-advanced');
+        advanced.open = appType === 'desktop' && !advanced.hidden &&
+            ['f-desktop-compat', 'f-desktop-sandbox'].some(id => document.getElementById(id).value !== 'auto');
+        document.getElementById('app-more').open = advanced.open || !!a.sharing?.enabled ||
+            ['f-env', 'f-cli-env', 'f-launch-cwd', 'f-launch-timeout', 'f-launch-env']
+                .some(id => document.getElementById(id).value);
         appSignature = launchSignature(readAppBody(appType));
         appTypeControl?.sync();
         if (appType === 'desktop' && !editBuiltin) loadSharing(id, session);
@@ -1641,7 +1646,7 @@ async function showEdit(id) {
     } finally {
         if (session.isCurrent()) {
             modal.classList.remove('loading'); modal.removeAttribute('aria-busy');
-            dialogs.current?.element.querySelector('.modal').focus({ preventScroll: true });
+            focusAppField();
         }
     }
 }
@@ -1660,10 +1665,16 @@ function fieldError(id, message) {
     const input = document.getElementById(id);
     setTextById('err-' + id, message);
     if (input) {
-        const section = input.closest('details');
-        if (section) section.open = true;
+        for (let section = input.closest('details'); section; section = section.parentElement.closest('details')) {
+            section.open = true;
+        }
         input.classList.add('invalid');
-        input.focus();
+        const target = input.matches('select[hidden]') ? input.nextElementSibling : input;
+        if (target.matches(':disabled')) {
+            const error = document.getElementById('err-' + id);
+            error.tabIndex = -1;
+            error.focus();
+        } else target.focus();
     }
     return false;
 }
@@ -1727,19 +1738,19 @@ function setTestResult(text, tone) {
 
 async function loadSharing(id, session = appDialog) {
     document.getElementById('sharing-section').hidden = false;
-    document.getElementById('basic-title').hidden = false;
     document.getElementById('f-share-enabled').disabled = true;
     document.getElementById('sharing-fields').hidden = true;
     try {
         const data = await fetchJson(`${API}/${id}/sharing`, { signal: session.abort.signal });
         if (session.isCurrent()) renderSharing(data);
     } catch (e) {
-        if (session.isCurrent()) setTextById('err-f-share-enabled', t('sharingLoadFailed') + e.message);
+        if (session.isCurrent()) fieldError('f-share-enabled', t('sharingLoadFailed') + e.message);
     }
 }
 
 function renderSharing(data) {
     sharingState = data;
+    if (data.enabled || data.password_set) document.getElementById('app-more').open = true;
     const enabled = document.getElementById('f-share-enabled');
     enabled.checked = !!data.enabled;
     enabled.disabled = false;
@@ -1935,15 +1946,6 @@ function envToText(envVars) {
     return envVars ? Object.entries(envVars).map(([k, v]) => `${k}=${v}`).join('\n') : '';
 }
 
-function listToText(values) {
-    return Array.isArray(values) ? values.join('\n') : '';
-}
-
-function parseListText(text) {
-    const items = text.split('\n').map(line => line.trim()).filter(Boolean);
-    return items.length ? items : null;
-}
-
 function parseEnvText(text) {
     const trimmed = text.trim();
     if (!trimmed) return null;
@@ -1962,8 +1964,7 @@ function parseEnvText(text) {
 function readAppBody(appType) {
     const body = {
         app_type: appType,
-        autostart: appType !== 'cli' && document.getElementById('f-autostart').checked,
-        skill_paths: parseListText(document.getElementById('f-skill-paths').value)
+        autostart: appType !== 'cli' && document.getElementById('f-autostart').checked
     };
 
     const name = document.getElementById('f-name').value.trim();
@@ -2041,7 +2042,7 @@ async function createDesktopRecord(attempt) {
             return { web_config: attempt.body.web_config, ...data.app };
         }
         rejected = response.status >= 400 && response.status < 500;
-        failure = new Error(serverErrorText(data) || response.statusText);
+        failure = Object.assign(new Error(serverErrorText(data) || response.statusText), { code: data.code });
     } catch (error) { failure = error; }
 
     // The ID belongs to this attempt, so a same-name app from another client
@@ -2108,9 +2109,15 @@ async function saveApp() {
     appTypeControl?.close(); launchModeControl?.close(); sandboxControl?.close(); chromePreset?.close();
     document.getElementById('app-fields').disabled = true;
     btn.disabled = true; btn.textContent = t('savePending');
-    const report = message => {
-        if (session.isCurrent()) showModalError(message);
-        else toast(`${body.name || snapshot.app?.name || ''}: ${message}`, 'err');
+    let fieldIssue;
+    const report = (message, code) => {
+        const field = {
+            desktop_launch_invalid: 'f-desktop-compat', desktop_backend_conflict: 'f-desktop-compat',
+            desktop_command_unsupported: 'f-desktop-compat', desktop_sandbox_conflict: 'f-desktop-sandbox',
+        }[code];
+        if (!session.isCurrent()) toast(`${body.name || snapshot.app?.name || ''}: ${message}`, 'err');
+        else if (field) fieldIssue = [field, message];
+        else showModalError(message);
     };
     const operation = Promise.resolve().then(async () => {
         try {
@@ -2130,7 +2137,7 @@ async function saveApp() {
                         if (session.isCurrent()) editApp = app;
                         load();
                     }
-                    report(serverErrorText(d) || r.statusText);
+                    report(serverErrorText(d) || r.statusText, d.code);
                     return;
                 }
                 saved = d.app || d;
@@ -2161,7 +2168,7 @@ async function saveApp() {
                     const message = session.revealShareAfterSave ? `${t('appSharingIncomplete')} ${e.message}` : e.message;
                     if (session.isCurrent()) {
                         modalSaved = true; setText('modal-cancel', 'close');
-                        setTextById('err-f-share-enabled', message);
+                        fieldIssue = [e.code?.startsWith('share_password_') ? 'f-share-password' : 'f-share-enabled', message];
                     }
                     // The application write has succeeded, even if sharing failed.
                     toast(`${body.name || snapshot.app?.name || ''}: ${message}`, 'err');
@@ -2180,7 +2187,7 @@ async function saveApp() {
             toast(revoked ? t('sharingRevoked') : snapshot.wasEditing ? t('updated') : t('added'), 'ok');
         } catch (e) {
             if (e.definitive) session.creationAttempt = null;
-            report(t('actionFailed') + e.message);
+            report(t('actionFailed') + e.message, e.code);
         } finally {
             session.saving = false;
             if (snapshot.id && pendingAppWrites.get(snapshot.id) === operation) pendingAppWrites.delete(snapshot.id);
@@ -2190,6 +2197,8 @@ async function saveApp() {
                 btn.textContent = t(editId ? 'editSave' : session.creationAttempt ? 'retryCreate' : 'addSave');
                 updateDesktopLaunchControls();
                 chromePreset?.sync();
+                // The fieldset must be enabled before the failing control can take focus.
+                if (fieldIssue) fieldError(...fieldIssue);
             }
         }
     });
@@ -2409,9 +2418,14 @@ function updateAppTypeVisibility() {
     const backgroundSlot = document.getElementById('background-autostart-slot');
     const desktopSlot = document.getElementById('desktop-autostart-slot');
 
-    document.getElementById('background-config').style.display = type === 'background' ? 'block' : 'none';
-    document.getElementById('desktop-config').style.display = type === 'desktop' ? 'block' : 'none';
-    document.getElementById('cli-config').style.display = type === 'cli' ? 'block' : 'none';
+    document.getElementById('app-more').hidden = type === 'remote';
+    for (const kind of ['background', 'desktop', 'cli', 'remote']) {
+        document.getElementById(kind + '-config').hidden = type !== kind;
+        if (kind !== 'remote') document.getElementById(kind + '-more').hidden = type !== kind;
+    }
+    // Move the actual row so keyboard and visual order agree for each type.
+    const nextField = type === 'desktop' ? 'f-exec' : 'f-app-type';
+    document.getElementById(nextField).closest('.form-line').before(document.getElementById('f-name').closest('.form-line'));
 
     autostartControl.classList.remove('inline-slot');
     if (type === 'desktop') {
@@ -2426,13 +2440,10 @@ function updateAppTypeVisibility() {
 
     // A remote app with autostart is started (connected) when iVnc starts.
     autostartControl.style.display = type === 'cli' ? 'none' : '';
-    document.getElementById('remote-config').hidden = type !== 'remote';
 
-    document.getElementById('f-skill-paths').closest('.form-line').hidden = type === 'remote';
     document.getElementById('name-required-mark').hidden = type === 'remote';
     document.getElementById('remote-password-required-mark').hidden = !!editId;
     document.getElementById('sharing-section').hidden = type !== 'desktop' || editBuiltin;
-    document.getElementById('basic-title').hidden = type !== 'desktop' || editBuiltin;
     updateTypePlaceholders();
 
     if (!autostartControl.parentElement) {

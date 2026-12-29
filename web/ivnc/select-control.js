@@ -31,12 +31,12 @@ export function enhanceSelect(select, label) {
         popup.style.left = `${Math.max(8, Math.min(rect.left, innerWidth - popup.offsetWidth - 8))}px`;
         popup.style.top = `${below >= 160 || below >= above ? rect.bottom + 4 : Math.max(8, rect.top - height - 4)}px`;
     }
-    function highlight(next) {
-        const all = options();
-        index = Math.max(0, Math.min(all.length - 1, next));
-        [...popup.children].forEach((node, i) => node.classList.toggle('highlighted', i === index));
+    function highlight(next, scroll = true) {
+        popup.children[index]?.classList.remove('highlighted');
+        index = Math.max(0, Math.min(select.options.length - 1, next));
+        popup.children[index]?.classList.add('highlighted');
         button.setAttribute('aria-activedescendant', `${popup.id}-${index}`);
-        popup.children[index]?.scrollIntoView({ block: 'nearest' });
+        if (scroll) popup.children[index]?.scrollIntoView({ block: 'nearest' });
     }
     function sync() {
         button.textContent = select.selectedOptions[0]?.textContent || '';
@@ -56,7 +56,7 @@ export function enhanceSelect(select, label) {
             if (node.textContent !== option.textContent) node.textContent = option.textContent;
         });
         if (select.disabled) close();
-        if (!popup.hidden) { highlight(index); position(); }
+        if (!popup.hidden) { highlight(index, false); position(); }
     }
     function open() {
         if (select.disabled) return;
@@ -64,12 +64,14 @@ export function enhanceSelect(select, label) {
         position(); highlight(select.selectedIndex);
     }
     function close() {
+        prefix = ''; clearTimeout(prefixTimer);
         popup.hidden = true; button.setAttribute('aria-expanded', 'false');
         button.removeAttribute('aria-activedescendant');
     }
     function choose(next) {
         if (select.disabled || options()[next]?.disabled) return;
         select.selectedIndex = next;
+        select.dispatchEvent(new Event('input', { bubbles: true }));
         select.dispatchEvent(new Event('change', { bubbles: true }));
         close(); sync(); button.focus();
     }
@@ -98,10 +100,11 @@ export function enhanceSelect(select, label) {
     });
     // Track the pointer even while closed. WebKit replays pointermove after layout or scrolling.
     let pointerX, pointerY;
-    listen(document, 'pointermove', ({ clientX, clientY, target }) => {
+    listen(document, 'pointermove', ({ clientX, clientY, target, pointerType }) => {
+        if (pointerType === 'touch') return;
         if (clientX === pointerX && clientY === pointerY) return;
         pointerX = clientX; pointerY = clientY;
-        if (!popup.hidden && target.parentNode === popup) highlight([...popup.children].indexOf(target));
+        if (!popup.hidden && target.parentNode === popup) highlight([...popup.children].indexOf(target), false);
     }, { capture: true });
     listen(document, 'pointerdown', event => {
         if (!button.contains(event.target) && !popup.contains(event.target)) close();

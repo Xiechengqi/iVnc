@@ -22,6 +22,7 @@ async function add(page, type = 'desktop') {
     if (type === 'desktop') await page.locator('#f-exec').fill('example-desktop');
 }
 async function enable(page, password = 'sharing-test-password') {
+    await page.locator('#app-more-label').click();
     await page.locator('#f-share-enabled').check();
     await page.locator('#f-share-password').fill(password);
 }
@@ -29,6 +30,33 @@ async function saved(page) {
     await page.waitForFunction(() => !!document.querySelector('#f-share-url').value && !document.querySelector('#modal-save').disabled);
 }
 const cases = [
+    ['configured More settings reopen and round-trip without extra writes', async ({ page, seed, policies, calls }) => {
+        const desktop = { app_type: 'desktop', autostart: false, env_vars: null,
+            independent_runtime: true, desktop_preset: 'custom', exec_command: 'example-desktop',
+            desktop_launch: { compatibility: 'auto', sandbox: 'auto' } };
+        const fixtures = [
+            [desktop, '#f-share-password'],
+            [{ ...desktop, env_vars: { LANG: 'zh_CN.UTF-8' } }, '#f-env'],
+            [{ ...desktop, desktop_launch: { compatibility: 'electron', sandbox: 'preserve' } }, '#f-desktop-sandbox + button'],
+            [{ app_type: 'background', autostart: true, launch_command: 'test-service',
+                launch_cwd: '/opt/service', launch_env_vars: { PORT: '8920' }, launch_wait_timeout_secs: 62, url: null }, '#f-launch-cwd'],
+            [{ app_type: 'cli', autostart: false, cli_binary_path: '/bin/test', cli_env_vars: { COLOR: '1' } }, '#f-cli-env'],
+        ];
+        for (const [body, selector] of fixtures) {
+            const app = seed({ ...body, name: selector });
+            if (body === desktop) policies.set(app.id, { enabled: true, password_set: true,
+                password_viewable: true, password: 'existing-password' });
+            await page.locator('#nav-apps').click();
+            await page.locator(`tr[data-app-id="${app.id}"] .btn-edit`).click();
+            await page.locator(selector).waitFor();
+            assert(await page.locator('#app-more').evaluate(el => el.open));
+            if (body === desktop) assert.equal(await page.locator(selector).inputValue(), 'existing-password');
+            if (body.app_type === 'desktop') assert.equal(await page.locator('#f-desktop-preset').inputValue(), 'custom');
+            await page.locator('#modal-save').click(); await closed(page);
+            assert.deepEqual(writes(calls).at(-1), { method: 'PUT', path: '/api/apps/' + app.id, body });
+        }
+        assert.equal(writes(calls).length, fixtures.length);
+    }],
     ['suspended desktop, shared and background processes show a live warning with stop/restart available', async ({ page, apps, seed }) => {
         const fixtures = [
             seed({ name: 'Suspended desktop', status: 'running', window_ready: false }),
@@ -56,6 +84,8 @@ const cases = [
     }],
     ['new desktop shows sharing off by default; switching types preserves the draft only within this dialog', async ({ page, calls }) => {
         await add(page);
+        assert(await page.locator('#sharing-section').isHidden());
+        await page.locator('#app-more-label').click();
         assert(await page.locator('#sharing-section').isVisible());
         assert.equal(await page.locator('#f-share-enabled').isChecked(), false);
         await page.locator('#f-share-enabled').check();
@@ -97,8 +127,11 @@ const cases = [
         await add(page); await enable(page);
         for (const password of ['', '1234567', '中'.repeat(86)]) {
             await page.locator('#f-share-password').fill(password);
+            await page.locator('#app-more-label').click();
             await page.locator('#modal-save').click();
             assert(await page.locator('#err-f-share-password').textContent());
+            assert(await page.locator('#err-f-share-password').isVisible());
+            assert(await page.locator('#f-share-password').evaluate(el => el === document.activeElement));
             assert.equal(writes(calls).length, 0);
         }
         await page.locator('#f-share-password').fill('中'.repeat(85));
@@ -107,9 +140,12 @@ const cases = [
     }],
     ['a sharing failure keeps the created ID; retry never adds a duplicate', async ({ page, calls, apps, mode }) => {
         mode.shareFail = true;
-        await add(page); await enable(page); await page.locator('#modal-save').click();
+        await add(page); await enable(page); await page.locator('#app-more-label').click();
+        await page.locator('#modal-save').click();
         await page.waitForFunction(() => document.querySelector('#err-f-share-enabled').textContent.includes('应用已添加'));
         await idle(page);
+        assert(await page.locator('#err-f-share-enabled').isVisible());
+        assert(await page.locator('#f-share-enabled').evaluate(el => el === document.activeElement));
         assert.equal(apps.size, 1);
         assert(await page.locator('#f-app-type').isDisabled());
         assert.equal(await page.locator('#f-share-enabled').isChecked(), true);
@@ -213,7 +249,7 @@ const cases = [
         assert.equal(await page.locator('#f-share-password').inputValue(), '');
         await page.locator('#modal-save').click(); await closed(page);
         assert.equal(policies.get(app.id).enabled, true);
-        await add(page); await page.locator('#f-share-enabled').check();
+        await add(page); await page.locator('#app-more-label').click(); await page.locator('#f-share-enabled').check();
         assert.equal((await page.locator('#f-share-password').inputValue()).length, 24);
         assert.equal(await page.locator('#f-share-password').getAttribute('placeholder'), '');
     }],

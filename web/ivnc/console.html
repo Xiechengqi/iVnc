@@ -193,7 +193,6 @@
                 <button class="modal-close" id="modal-close" type="button" aria-label="关闭">×</button>
             </div>
             <fieldset id="app-fields" class="app-fields">
-            <div class="advanced-title modal-section-first" id="basic-title" hidden>基本信息</div>
             <div class="form-line">
                 <label class="form-label required-label" for="f-name">
                     <span id="label-name">名称</span>
@@ -221,17 +220,6 @@
             </div>
             <div id="general-autostart-slot"></div>
 
-            <div class="form-line">
-                <label class="form-label info-label">
-                    <span id="label-skill-paths">Skill 路径</span>
-                    <span class="info-tip">
-                        <span class="info-icon" tabindex="0" role="img" aria-label="说明">?</span>
-                        <span class="default-text" id="label-skill-paths-default">（可选，每行一个 .md/.txt 文件或包含 SKILL.md 的目录）</span>
-                    </span>
-                </label>
-                <textarea id="f-skill-paths" rows="3" placeholder="/root/.config/ivnc/skills/app/SKILL.md"></textarea>
-            </div>
-            
             <div id="remote-config" hidden>
                 <div class="form-line">
                     <label class="form-label required-label" for="f-remote-url">
@@ -261,7 +249,7 @@
             </div>
             <div id="background-config">
                 <div class="form-line command-line">
-                    <label class="form-label info-label">
+                    <label for="f-launch-command" class="form-label info-label">
                         <span id="label-launch-command">启动命令</span>
                         <span class="info-tip">
                             <span class="info-icon" tabindex="0" role="img" aria-label="说明">?</span>
@@ -276,32 +264,8 @@
                     </div>
                     <div class="field-hint field-error" id="err-f-launch-command"></div>
                 </div>
-                <div class="form-line no-label">
-                    <div class="split-row">
-                        <div class="form-group">
-                            <label class="compact-label">
-                                <span id="label-launch-cwd">工作目录</span>
-                                <span class="info-tip">
-                                    <span class="info-icon" tabindex="0" role="img" aria-label="说明">?</span>
-                                    <span class="default-text" id="label-launch-cwd-default">（可选，默认值：当前目录）</span>
-                                </span>
-                            </label>
-                            <input type="text" id="f-launch-cwd" placeholder="请输入工作目录，例如： /workspace/app">
-                        </div>
-                        <div class="form-group">
-                            <label class="compact-label">
-                                <span id="label-launch-timeout">等待超时（秒）</span>
-                                <span class="info-tip">
-                                    <span class="info-icon" tabindex="0" role="img" aria-label="说明">?</span>
-                                    <span class="default-text" id="label-launch-timeout-default">（可选，默认值：30）</span>
-                                </span>
-                            </label>
-                            <input type="number" id="f-launch-timeout" placeholder="请输入超时时间，例如： 30" min="1" max="600">
-                        </div>
-                    </div>
-                </div>
                 <div class="form-line">
-                    <label class="form-label info-label">
+                    <label for="f-url" class="form-label info-label">
                         <span id="label-access-url">访问地址</span>
                         <span class="info-tip">
                             <span class="info-icon" tabindex="0" role="img" aria-label="说明">?</span>
@@ -311,19 +275,9 @@
                     <input type="text" id="f-url" placeholder="请输入访问地址，例如： http://127.0.0.1:7860">
                     <div class="field-hint field-error" id="err-f-url"></div>
                 </div>
-                <div class="form-line">
-                    <label class="form-label info-label">
-                        <span id="label-launch-env">环境变量</span>
-                        <span class="info-tip">
-                            <span class="info-icon" tabindex="0" role="img" aria-label="说明">?</span>
-                            <span class="default-text" id="label-launch-env-default">（可选，默认值：无）</span>
-                        </span>
-                    </label>
-                    <textarea id="f-launch-env" rows="5" placeholder="请输入环境变量，每行一个，格式：KEY=value&#10;KEY1=value1&#10;KEY2=value2"></textarea>
-                </div>
             </div>
 
-            <div id="desktop-config" style="display:none">
+            <div id="desktop-config" hidden>
                 <div class="form-line">
                     <label class="form-label" id="label-desktop-preset" for="f-desktop-preset">应用</label>
                     <select id="f-desktop-preset">
@@ -436,6 +390,70 @@
                     </fieldset>
                     <div class="field-hint field-error" id="chrome-preview-error" role="status" aria-live="polite"></div>
                 </details>
+            </div>
+
+            <div id="cli-config" hidden>
+                <div class="form-line">
+                    <label for="f-cli-binary" class="form-label required-label">
+                        <span id="label-cli-binary">Binary Path</span>
+                        <span class="required-mark">*</span>
+                    </label>
+                    <input type="text" id="f-cli-binary" placeholder="/usr/local/bin/my-cli">
+                    <div class="field-hint field-error" id="err-f-cli-binary"></div>
+                </div>
+            </div>
+
+            <details id="app-more" class="launch-advanced">
+                <summary id="app-more-label">更多设置</summary>
+            <div id="background-more" hidden>
+                <div class="form-line no-label">
+                    <div class="split-row">
+                        <div class="form-group">
+                            <label for="f-launch-cwd" class="compact-label">
+                                <span id="label-launch-cwd">工作目录</span>
+                                <span class="info-tip">
+                                    <span class="info-icon" tabindex="0" role="img" aria-label="说明">?</span>
+                                    <span class="default-text" id="label-launch-cwd-default">（可选，默认值：当前目录）</span>
+                                </span>
+                            </label>
+                            <input type="text" id="f-launch-cwd" placeholder="请输入工作目录，例如： /workspace/app">
+                        </div>
+                        <div class="form-group">
+                            <label for="f-launch-timeout" class="compact-label">
+                                <span id="label-launch-timeout">等待超时（秒）</span>
+                                <span class="info-tip">
+                                    <span class="info-icon" tabindex="0" role="img" aria-label="说明">?</span>
+                                    <span class="default-text" id="label-launch-timeout-default">（可选，默认值：30）</span>
+                                </span>
+                            </label>
+                            <input type="number" id="f-launch-timeout" placeholder="请输入超时时间，例如： 30" min="1" max="600">
+                        </div>
+                    </div>
+                </div>
+                <div class="form-line">
+                    <label for="f-launch-env" class="form-label info-label">
+                        <span id="label-launch-env">环境变量</span>
+                        <span class="info-tip">
+                            <span class="info-icon" tabindex="0" role="img" aria-label="说明">?</span>
+                            <span class="default-text" id="label-launch-env-default">（可选，默认值：无）</span>
+                        </span>
+                    </label>
+                    <textarea id="f-launch-env" rows="5" placeholder="请输入环境变量，每行一个，格式：KEY=value&#10;KEY1=value1&#10;KEY2=value2"></textarea>
+                </div>
+            </div>
+            <div id="cli-more" hidden>
+                <div class="form-line">
+                    <label for="f-cli-env" class="form-label info-label">
+                        <span id="label-cli-env">执行环境变量</span>
+                        <span class="info-tip">
+                            <span class="info-icon" tabindex="0" role="img" aria-label="说明">?</span>
+                            <span class="default-text" id="label-cli-env-default">（可选，调用该 CLI 时附加，每行 KEY=value）</span>
+                        </span>
+                    </label>
+                    <textarea id="f-cli-env" rows="5" placeholder="NO_COLOR=1&#10;MY_CLI_PROFILE=default"></textarea>
+                </div>
+            </div>
+            <div id="desktop-more" hidden>
                 <p class="field-hint" id="help-independent-runtime">桌面应用始终使用独立画面，不同浏览器可以各自停留在不同应用。已在主桌面运行的应用需重启一次。</p>
                 <details id="desktop-launch-advanced" class="launch-advanced">
                     <summary id="desktop-launch-advanced-label">高级启动设置</summary>
@@ -446,6 +464,7 @@
                             <option value="electron">指定为 Electron</option>
                             <option value="raw">原样执行</option>
                         </select>
+                        <div class="field-hint field-error" id="err-f-desktop-compat"></div>
                     </div>
                     <div class="form-line">
                         <label class="form-label" id="label-desktop-sandbox" for="f-desktop-sandbox">Electron 沙箱</label>
@@ -455,6 +474,7 @@
                             <option value="disabled">对此应用禁用</option>
                         </select>
                         <div class="field-hint" id="desktop-sandbox-help">自动模式仅在 root 运行 Electron 时禁用该应用的沙箱；普通用户保留沙箱。</div>
+                        <div class="field-hint field-error" id="err-f-desktop-sandbox"></div>
                     </div>
                     <div class="field-hint" id="desktop-launch-context" aria-live="polite"></div>
                     <details id="desktop-launch-details">
@@ -463,7 +483,7 @@
                     </details>
                 </details>
                 <div class="form-line">
-                    <label class="form-label info-label">
+                    <label for="f-env" class="form-label info-label">
                         <span id="label-env">环境变量</span>
                         <span class="info-tip">
                             <span class="info-icon" tabindex="0" role="img" aria-label="说明">?</span>
@@ -473,28 +493,6 @@
                     <textarea id="f-env" rows="5" placeholder="请输入环境变量，每行一个，格式：KEY=value"></textarea>
                 </div>
             </div>
-
-            <div id="cli-config" style="display:none">
-                <div class="form-line">
-                    <label class="form-label required-label">
-                        <span id="label-cli-binary">Binary Path</span>
-                        <span class="required-mark">*</span>
-                    </label>
-                    <input type="text" id="f-cli-binary" placeholder="/usr/local/bin/my-cli">
-                    <div class="field-hint field-error" id="err-f-cli-binary"></div>
-                </div>
-                <div class="form-line">
-                    <label class="form-label info-label">
-                        <span id="label-cli-env">执行环境变量</span>
-                        <span class="info-tip">
-                            <span class="info-icon" tabindex="0" role="img" aria-label="说明">?</span>
-                            <span class="default-text" id="label-cli-env-default">（可选，调用该 CLI 时附加，每行 KEY=value）</span>
-                        </span>
-                    </label>
-                    <textarea id="f-cli-env" rows="5" placeholder="NO_COLOR=1&#10;MY_CLI_PROFILE=default"></textarea>
-                </div>
-            </div>
-
             <div id="sharing-section" hidden>
                 <div class="advanced-title" id="sharing-title">远程访问</div>
                 <div class="sharing-toggle">
@@ -526,7 +524,7 @@
                     </div>
                 </div>
             </div>
-
+            </details>
             </fieldset>
             <div class="modal-notice" id="restart-notice" role="status" hidden>
                 <span id="restart-notice-text"></span>

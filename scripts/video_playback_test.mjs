@@ -54,6 +54,20 @@ test('autoplay denial remains actionable after connecting and recovers on a user
     } finally { t.player.destroy(); }
 });
 
+test('autoplay denied before the connection is up still asks for a click afterwards', async () => {
+    const t = setup({ bytesReceived: 1000, framesDecoded: 5 });
+    try {
+        t.video.mode = 'blocked'; t.player.attach({});
+        await delay(10); assert.equal(t.player.state(), 'blocked');
+        t.player.connection('connecting'); t.player.connection('connected');
+        await delay(10); assert.equal(t.player.state(), 'blocked');
+        t.time(10000); await delay(15);
+        assert.equal(t.player.state(), 'blocked');
+        t.video.mode = 'normal'; await t.player.play(); t.video.frame();
+        assert.equal(t.player.state(), 'playing');
+    } finally { t.player.destroy(); }
+});
+
 for (const [name, stats, expected] of [
     ['no video packets', { bytesReceived: 0, framesDecoded: 0 }, 'no-data'],
     ['packets without decoded frames', { bytesReceived: 1000, framesDecoded: 0 }, 'decode-error'],
