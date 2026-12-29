@@ -162,7 +162,7 @@ for (const result of ['open', 'error', 'timeout']) {
             sockets[0].dispatchEvent(new Event(result));
         }, result);
         assert.deepEqual((await paths()).slice(1).sort(), ['/api/agent/ws', '/terminal/ws']);
-        await page.locator('.agent-capsule-action').nth(2).click();
+        await page.locator('.agent-capsule-action').filter({ hasText: /^(Stop|停止)$/ }).click();
         assert.equal(await page.evaluate(() => window.agentCommand), 'stop');
     });
 }
@@ -224,6 +224,8 @@ test('production picker and drop use the receiving view’s upload capability an
             const rtc = window.__ivncWebRTC;
             window.sent = [];
             rtc._send_channel = { readyState: 'open', bufferedAmount: 0, send(data) {
+                // Probes and input share this channel with the upload.
+                if (typeof data === 'string' && !/^(upload,|FILE_UPLOAD_)/.test(data)) return;
                 sent.push(typeof data === 'string' ? data : [...data]);
             } };
             window.reply = data => rtc._onPeerDataChannelMessage({
@@ -765,6 +767,76 @@ async function openChannel(frame) {
         receive('input_capabilities,{"key_repeat":1,"input_ms":123}');
         rtc.onplaybackstatechange({ state: 'playing' });
         document.querySelector('#overlayInput').focus();
+    });
+}
+
+for (const kind of ['shared', 'remote']) {
+    test(`${kind} upload keeps the queue, percentage and cancel button across channel recovery`, async t => {
+        const { page, origin } = await fixture(t);
+        page.setDefaultTimeout(6000);
+        const zh = kind === 'shared';
+        await page.addInitScript(zh => localStorage.setItem('ivnc.lang', zh ? 'zh' : 'en'), zh);
+        let loads = 0;
+        await page.route('**/app-view/token/ws-config', route => {
+            loads++;
+            return route.fulfill({ json: { upload_ack: 1 } });
+        });
+        await page.route('**/api/apps/a/view', route => route.fulfill({ json: { url: '/app-view/token/' } }));
+        await page.goto(origin + '/?app=a');
+        await openChannel(page);
+        await page.evaluate(kind => {
+            setInterval(() => receive('probe,1'), 500);
+            __ivncWebRTC.ontaskbarupdate({ windows: [], apps: [
+                { id: 'a', name: kind, kind, status: kind === 'shared' ? 'running' : 'connected' },
+            ] });
+        }, kind);
+        const view = await (await page.locator('.app-stream.active iframe').elementHandle()).contentFrame();
+        await openChannel(view);
+        const reply = data => view.evaluate(data => receive('upload,' + JSON.stringify(data)), data);
+        const commands = () => view.evaluate(() => sent.filter(m => typeof m === 'string' && m.startsWith('upload,'))
+            .map(m => JSON.parse(m.slice(7))));
+        const chunk = async () => {
+            await view.waitForFunction(() => sent.some(m => m instanceof Uint8Array));
+            return view.evaluate(() => [...sent.find(m => m instanceof Uint8Array).slice(5)]);
+        };
+        const select = (...names) => page.setInputFiles('#globalFileInput',
+            names.map(name => ({ name, mimeType: 'text/plain', buffer: Buffer.from('abcd') })));
+        const cancel = view.getByRole('button', { name: zh ? '取消上传' : 'Cancel upload', exact: true });
+        await select('first', 'next');
+        await cancel.waitFor();
+        await reply({ id: 1, status: 'accepted', resume: 'token', written: 0 });
+        assert.deepEqual(await chunk(), [97, 98, 99, 100]);
+        await reply({ id: 1, status: 'progress', written: 2 });
+        await view.evaluate(() => {
+            window.offer = null;
+            __ivncWebRTC.recovery.retry();
+        });
+        await view.waitForFunction(() => window.offer);
+        assert.match(await view.locator('.upload-toast-title').textContent(), zh ? /断开.*自动继续/ : /lost.*resume automatically/);
+        assert.equal(await view.locator('.upload-toast-percent').textContent(), '50%');
+        if (zh) await cancel.click();
+        await openChannel(view);
+        assert.deepEqual((await commands())[0], { action: 'start', id: 2, name: 'first', size: 4, resume: 'token' });
+        if (!zh) {
+            await reply({ id: 2, status: 'accepted', resume: 'token', written: 3 });
+            assert.deepEqual(await chunk(), [100]);
+            assert.equal(await view.locator('.upload-toast-percent').textContent(), '75%');
+            await cancel.click();
+        }
+        assert.deepEqual((await commands())[1], { action: 'abort', id: 2 });
+        assert.equal((await commands())[2].name, 'next');
+        await reply({ id: 3, status: 'accepted', resume: 'next', written: 0 });
+        await view.waitForFunction(() => sent.some(m => m instanceof Uint8Array && m[4] === 3));
+        await reply({ id: 3, status: 'progress', written: 4 });
+        await reply({ id: 3, status: 'done', written: 4 });
+        await view.locator('.upload-toast.success button').click();
+        assert.equal((await commands()).at(-1).action, 'end');
+        await select('full');
+        await cancel.waitFor();
+        await reply({ id: 4, status: 'failed', reason: 'no_space' });
+        assert.match(await view.locator('.upload-toast-error').textContent(), zh ? /空间不足.*1 GiB/ : /Not enough space.*1 GiB/);
+        assert.equal(loads, 1);
+        assert.equal(await page.locator('.upload-toast').count(), 0);
     });
 }
 

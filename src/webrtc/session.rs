@@ -344,7 +344,8 @@ impl SessionManager {
         // Spawn the session drive loop
         let shared_state = self.shared_state.clone();
         let input_tx = self.input_tx.clone();
-        let upload_handler = FileUploadHandler::new(self.upload_settings.clone());
+        let upload_handler =
+            FileUploadHandler::new(self.upload_settings.clone(), shared_state.uploads.clone());
         let clipboard = Arc::new(Mutex::new(ClipboardReceiver::new(
             self.shared_state.clone(),
         )));
@@ -383,8 +384,7 @@ impl SessionManager {
     }
 }
 
-/// Background task that periodically removes pending sessions that have
-/// exceeded their TTL without receiving a TCP connection.
+/// Reap pending sessions and parked uploads even when no clients connect.
 async fn reap_stale_sessions(
     pending: Arc<RwLock<HashMap<String, PendingSession>>>,
     shared_state: Arc<SharedState>,
@@ -392,8 +392,9 @@ async fn reap_stale_sessions(
     let mut interval = tokio::time::interval(Duration::from_secs(10));
     loop {
         interval.tick().await;
+        let now = tokio::time::Instant::now().into_std();
+        shared_state.uploads.lock().unwrap().reap(now);
         let mut map = pending.write().await;
-        let now = Instant::now();
         let stale: Vec<String> = map
             .iter()
             .filter(|(_, ps)| now.duration_since(ps.created_at) > PENDING_SESSION_TTL)
@@ -405,6 +406,44 @@ async fn reap_stale_sessions(
             warn!("Reaped stale pending session: {}", id);
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_upload_cleanup_runs_without_another_request_and_on_shutdown() {
+    use crate::config::{ui::UiConfig, Config};
+    let config = Config::default();
+    let state = Arc::new(SharedState::new(
+        config.clone(),
+        UiConfig::from_env(&config),
+        mpsc::unbounded_channel().0,
+        Arc::new(RuntimeSettings::new(&config)),
+        None,
+        None,
+    ));
+    state.set_shutdown_flag(Arc::default());
+    let root = tempfile::tempdir().unwrap();
+    let park = || {
+        let mut h = FileUploadHandler::new(
+            FileUploadSettings {
+                upload_dir: Some(root.path().into()),
+                allow_upload: true,
+            },
+            state.uploads.clone(),
+        );
+        h.control(r#"{"action":"start","id":1,"name":"a","size":2,"resume":true}"#);
+        h.handle_binary(b"\x02\0\0\0\x01a");
+    };
+    let parts = || root.path().read_dir().unwrap().count();
+    tokio::spawn(reap_stale_sessions(Arc::default(), state.clone()));
+    park();
+    tokio::time::sleep(Duration::from_secs(599)).await;
+    assert_eq!(parts(), 1);
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    assert_eq!(parts(), 0);
+    park();
+    assert_eq!(parts(), 1);
+    assert!(state.request_shutdown());
+    assert_eq!(parts(), 0);
 }
 
 fn start_ice(
