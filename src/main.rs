@@ -33,6 +33,7 @@ use ::gstreamer as gst;
 use args::{Cli, Command, RunArgs};
 use audio::{run_audio_capture, AudioConfig as RuntimeAudioConfig};
 use base64::Engine;
+#[cfg(test)]
 use clap::Parser;
 use compositor::{
     agent_seat::{
@@ -100,8 +101,8 @@ fn resolve_display_name(app_id: &str) -> Option<String> {
 }
 
 /// Check that required shared libraries are present on the system.
-/// Prints friendly install instructions and exits if any are missing.
-fn check_runtime_deps() {
+/// Print install instructions for missing dependencies.
+fn check_runtime_deps() -> Result<(), Box<dyn std::error::Error>> {
     let deps: &[(&str, &str)] = &[
         ("libgstreamer-1.0.so.0", "libgstreamer1.0-0"),
         ("libgstapp-1.0.so.0", "libgstreamer-plugins-base1.0-0"),
@@ -133,14 +134,11 @@ fn check_runtime_deps() {
         }
         let pkgs: Vec<&str> = missing.iter().map(|(_, p)| *p).collect();
         eprintln!("\nInstall with:\n  apt-get install {}", pkgs.join(" "));
-        std::process::exit(1);
+        return Err(format!("Missing runtime libraries: {}", pkgs.join(" ")).into());
     }
 
     // Check GStreamer plugins
-    if gst::init().is_err() {
-        eprintln!("ERROR: Failed to initialize GStreamer");
-        std::process::exit(1);
-    }
+    gst::init().map_err(|e| format!("Failed to initialize GStreamer: {e}"))?;
 
     let gst_plugins: &[(&str, &str)] = &[
         ("videoconvert", "gstreamer1.0-plugins-base"),
@@ -168,6 +166,7 @@ fn check_runtime_deps() {
         pkgs.dedup();
         eprintln!("\nInstall with:\n  apt-get install {}", pkgs.join(" "));
     }
+    Ok(())
 }
 
 /// Ensure PulseAudio daemon is running so audio capture can connect.
@@ -218,7 +217,7 @@ fn main() {
         }
         return;
     }
-    let cli = Cli::parse();
+    let cli = Cli::parse_startup(env::args_os().collect());
 
     // Handle `ivnc env` subcommand early (no compositor needed)
     if let Some(Command::Env) = &cli.command {
@@ -254,36 +253,64 @@ fn main() {
         ))
         .init();
 
+    if let Err(e) = start(args, worker_config) {
+        eprintln!("Fatal error: {}", e.to_string().trim_end());
+        std::process::exit(1);
+    }
+    if remote::worker::application_failed() {
+        std::process::exit(1);
+    }
+}
+
+fn self_test_dir() -> std::io::Result<tempfile::TempDir> {
+    let root = paths::self_test_environment(|key, value| match value {
+        Some(path) => env::set_var(key, path),
+        None => env::remove_var(key),
+    })?;
+
+    // Release builds abort on panic, bypassing TempDir's destructor.
+    let path = root.path().to_owned();
+    std::panic::set_hook(Box::new(move |panic| {
+        let _ = std::fs::remove_dir_all(&path);
+        eprintln!("{panic}");
+        std::process::exit(1);
+    }));
+    // A Tokio timeout cannot interrupt synchronous config, Wayland or GStreamer startup.
+    let path = root.path().to_owned();
+    std::thread::Builder::new().spawn(move || {
+        std::thread::sleep(Duration::from_secs(20));
+        let _ = std::fs::remove_dir_all(path);
+        eprintln!("启动自检超时（20 秒）");
+        std::process::exit(1);
+    })?;
+    Ok(root)
+}
+
+fn start(args: RunArgs, worker_config: Option<Config>) -> Result<(), Box<dyn std::error::Error>> {
+    let _isolation = args.self_test.then(self_test_dir).transpose()?;
     info!("ivnc v{} starting", env!("CARGO_PKG_VERSION"));
     if worker_config.is_none() {
         agent::trace::init();
     }
 
-    let mut config = match worker_config
+    let mut config = worker_config
         .clone()
         .map(Ok)
         .unwrap_or_else(|| args.load_config())
-    {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("Failed to load config: {}", e);
-            error!("Failed to load config: {}", e);
-            std::process::exit(1);
-        }
-    };
+        .map_err(|e| format!("Failed to load config: {e}"))?;
 
     if worker_config.is_none() {
         apply_cli_overrides(&mut config, &args);
-        uplink::devices::configure(&mut config.uplink);
+        if !args.self_test {
+            uplink::devices::configure(&mut config.uplink);
+        }
     }
-    check_runtime_deps();
+    check_runtime_deps()?;
     shell_profile::configure(&config);
 
-    if let Err(e) = config.validate() {
-        eprintln!("Invalid configuration: {}", e);
-        error!("Invalid configuration: {}", e);
-        std::process::exit(1);
-    }
+    config
+        .validate()
+        .map_err(|e| format!("Invalid configuration: {e}"))?;
     let width = config.display.width;
     let height = config.display.height;
     info!("Display: {}x{}", width, height);
@@ -296,10 +323,8 @@ fn main() {
     let (input_tx, input_rx) = mpsc::unbounded_channel::<InputEventData>();
     let ui_config = config::ui::UiConfig::from_env(&config);
 
-    if let Err(e) = display::initial_desktop(&config, &ui_config) {
-        error!("Invalid desktop dimensions: {e}");
-        std::process::exit(1);
-    }
+    display::initial_desktop(&config, &ui_config)
+        .map_err(|e| format!("Invalid desktop dimensions: {e}"))?;
     let saved_runtime = console_config::load().runtime;
     if let Some(v) = saved_runtime.target_fps {
         runtime_settings.set_target_fps(v);
@@ -328,14 +353,13 @@ fn main() {
         args.proxy_autostart,
     ));
 
-    if let Err(e) = run(config, shared_state, runtime_settings, input_rx) {
-        eprintln!("Fatal error: {}", e);
-        error!("Fatal error: {}", e);
-        std::process::exit(1);
-    }
-    if remote::worker::application_failed() {
-        std::process::exit(1);
-    }
+    run(
+        config,
+        shared_state,
+        runtime_settings,
+        input_rx,
+        args.self_test,
+    )
 }
 
 fn run(
@@ -343,6 +367,7 @@ fn run(
     shared_state: Arc<web::SharedState>,
     runtime_settings: Arc<runtime_settings::RuntimeSettings>,
     mut input_rx: mpsc::UnboundedReceiver<InputEventData>,
+    self_test: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (width, height) = shared_state.display_size();
     let (encoded_width, encoded_height, initial_fps, initial_bitrate) =
@@ -376,11 +401,11 @@ fn run(
         info!("Set XDG_RUNTIME_DIR={}", dir);
     }
 
-    apps::launch::validate_runtime(std::path::Path::new(&env::var("XDG_RUNTIME_DIR")?))
-        .map_err(String::from)?;
+    let xdg_dir = env::var("XDG_RUNTIME_DIR")?;
+    apps::launch::validate_runtime(std::path::Path::new(&xdg_dir)).map_err(String::from)?;
 
     // Clean up wayland sockets: kill non-ivnc processes occupying them
-    if let Ok(xdg_dir) = env::var("XDG_RUNTIME_DIR") {
+    if !self_test {
         for i in 0..3 {
             let sock = format!("{}/wayland-{}", xdg_dir, i);
             let lock = format!("{}.lock", sock);
@@ -450,23 +475,25 @@ fn run(
     comp.space.map_output(backend.output(), (0, 0));
 
     let socket_name = comp.socket_name.clone();
-    env::set_var("WAYLAND_DISPLAY", &socket_name);
-    // Disable GTK3 CSD via gtk3-nocsd (process-level env only)
-    env::set_var("GTK_CSD", "0");
-    let nocsd_lib = "/lib/x86_64-linux-gnu/libgtk3-nocsd.so.0";
-    if std::path::Path::new(nocsd_lib).exists() {
-        let existing = env::var("LD_PRELOAD").unwrap_or_default();
-        if existing.is_empty() {
-            env::set_var("LD_PRELOAD", nocsd_lib);
-        } else {
-            env::set_var("LD_PRELOAD", format!("{}:{}", existing, nocsd_lib));
+    if !self_test {
+        env::set_var("WAYLAND_DISPLAY", &socket_name);
+        // Disable GTK3 CSD via gtk3-nocsd (process-level env only)
+        env::set_var("GTK_CSD", "0");
+        let nocsd_lib = "/lib/x86_64-linux-gnu/libgtk3-nocsd.so.0";
+        if std::path::Path::new(nocsd_lib).exists() {
+            let existing = env::var("LD_PRELOAD").unwrap_or_default();
+            if existing.is_empty() {
+                env::set_var("LD_PRELOAD", nocsd_lib);
+            } else {
+                env::set_var("LD_PRELOAD", format!("{}:{}", existing, nocsd_lib));
+            }
+            info!("gtk3-nocsd enabled via LD_PRELOAD");
         }
-        info!("gtk3-nocsd enabled via LD_PRELOAD");
+        // Set up GTK CSS to hide headerbars on fullscreen windows only.
+        // Dialogs are excluded so their controls (Open/Cancel buttons) stay visible.
+        setup_gtk_css_env();
+        write_env_file();
     }
-    // Set up GTK CSS to hide headerbars on fullscreen windows only.
-    // Dialogs are excluded so their controls (Open/Cancel buttons) stay visible.
-    setup_gtk_css_env();
-    write_env_file();
     info!("Wayland socket: {:?}", socket_name);
 
     // GStreamer pipeline
@@ -491,6 +518,9 @@ fn run(
 
     // Tokio runtime for async services
     let tokio_rt = tokio::runtime::Runtime::new()?;
+    if self_test {
+        return tokio_rt.block_on(web::http_server::self_test_http(shared_state));
+    }
     {
         let state = shared_state.clone();
         tokio_rt.spawn(async move {

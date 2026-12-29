@@ -251,6 +251,8 @@ pub struct SharedState {
     /// One model test at a time for this instance.
     agent_test_permits: Arc<Semaphore>,
 
+    pub(super) upgrade_lock: Arc<tokio::sync::Mutex<()>>,
+
     /// Main loop shutdown flag, attached after the compositor loop creates it.
     shutdown_flag: std::sync::OnceLock<Arc<AtomicBool>>,
 }
@@ -327,6 +329,7 @@ impl SharedState {
             agent_store: Arc::new(Mutex::new(None)),
             agent_service: Arc::new(Mutex::new(None)),
             agent_test_permits: Arc::new(Semaphore::new(1)),
+            upgrade_lock: Arc::default(),
             shutdown_flag: std::sync::OnceLock::new(),
         }
     }

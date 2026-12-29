@@ -105,9 +105,72 @@ pub async fn run_http_server_with_webrtc(
     enable_tls: bool,
     apps_state: Option<Arc<AppsState>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let bind_host = state.config.http.host.clone();
-    let addr = (bind_host.as_str(), port);
+    let listener = TcpListener::bind((state.config.http.host.as_str(), port)).await?;
+    let app = http_router(state.clone(), session_manager.as_ref(), apps_state);
+    // Start IPv4 fetching task
+    let ipv4_state = state.clone();
+    tokio::spawn(async move {
+        let mut last_ip = String::new();
+        loop {
+            match fetch_ipv4().await {
+                Ok(ip) if ip != last_ip => {
+                    *ipv4_state.ipv4_address.write().await = ip.clone();
+                    ipv4_state.send_text(format!("ipv4,{}", ip));
+                    info!("IPv4 address updated: {}", ip);
+                    last_ip = ip;
+                }
+                Err(e) => debug!("Failed to fetch IPv4: {}", e),
+                _ => {}
+            }
+            tokio::time::sleep(Duration::from_secs(300)).await;
+        }
+    });
 
+    serve_connections(listener, app, state, session_manager, enable_tls).await
+}
+
+pub(crate) async fn self_test_http(
+    state: Arc<SharedState>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let tls = state.config.http.tls;
+    if tls && !cfg!(feature = "tls") {
+        return Err("TLS is enabled but this build lacks TLS support".into());
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let scheme = if tls { "https" } else { "http" };
+    let url = format!("{scheme}://{}/version", listener.local_addr()?);
+    // Exercise the real route and middleware, without exposing management endpoints.
+    let app = http_router(state.clone(), None, None).layer(middleware::from_fn(
+        |req: Request<Body>, next: middleware::Next| async move {
+            if req.uri().path() == "/version" {
+                next.run(req).await
+            } else {
+                StatusCode::NOT_FOUND.into_response()
+            }
+        },
+    ));
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .danger_accept_invalid_certs(true) // Only this loopback request, including self-signed TLS.
+        .build()?;
+    tokio::select! {
+        result = serve_connections(listener, app, state, None, tls) => result,
+        response = client.get(url).send() => {
+            let status = response?.status();
+            if status != StatusCode::OK {
+                return Err(format!("/version returned {status}").into());
+            }
+            Ok(())
+        }
+    }
+}
+
+fn http_router(
+    state: Arc<SharedState>,
+    session_manager: Option<&Arc<SessionManager>>,
+    apps_state: Option<Arc<AppsState>>,
+) -> Router {
     // Check for embedded assets first, then fall back to filesystem
     let use_embedded = has_embedded_assets() && std::env::var("IVNC_WEB_ROOT").is_err();
 
@@ -232,7 +295,7 @@ pub async fn run_http_server_with_webrtc(
         );
 
     // Add WebRTC signaling endpoint if session manager is provided
-    if let Some(ref manager) = session_manager {
+    if let Some(manager) = session_manager {
         info!("Adding WebRTC signaling endpoint at /webrtc");
         let state_clone = state.clone();
         let manager_clone = manager.clone();
@@ -275,7 +338,6 @@ pub async fn run_http_server_with_webrtc(
 
     // Set up fallback for static files
     let auth_state = state.clone();
-    let metrics_state = state.clone(); // keep a copy for the accept loop (metrics)
     let mut app: Router<()> = if use_embedded {
         app.fallback(embedded_fallback_handler).with_state(state)
     } else {
@@ -293,22 +355,28 @@ pub async fn run_http_server_with_webrtc(
         ));
     }
 
-    let app = app
-        .layer(middleware::from_fn_with_state(
-            auth_state.clone(),
-            proxy_panel_absolute_path_middleware,
-        ))
-        .layer(middleware::from_fn_with_state(
-            auth_state.clone(),
-            auth::middleware,
-        ))
-        .layer(middleware::from_fn_with_state(
-            auth_state,
-            console_remote_access_middleware,
-        ))
-        .layer(middleware::from_fn(worker_boundary));
+    app.layer(middleware::from_fn_with_state(
+        auth_state.clone(),
+        proxy_panel_absolute_path_middleware,
+    ))
+    .layer(middleware::from_fn_with_state(
+        auth_state.clone(),
+        auth::middleware,
+    ))
+    .layer(middleware::from_fn_with_state(
+        auth_state,
+        console_remote_access_middleware,
+    ))
+    .layer(middleware::from_fn(worker_boundary))
+}
 
-    let listener = TcpListener::bind(addr).await?;
+async fn serve_connections(
+    listener: TcpListener,
+    app: Router,
+    metrics_state: Arc<SharedState>,
+    session_manager: Option<Arc<SessionManager>>,
+    enable_tls: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     let local_addr = listener.local_addr()?;
 
     // TLS setup
@@ -328,27 +396,11 @@ pub async fn run_http_server_with_webrtc(
     }
 
     if session_manager.is_some() {
-        info!("Same-port ICE-TCP multiplexing enabled on :{}", port);
+        info!(
+            "Same-port ICE-TCP multiplexing enabled on :{}",
+            local_addr.port()
+        );
     }
-
-    // Start IPv4 fetching task
-    let ipv4_state = metrics_state.clone();
-    tokio::spawn(async move {
-        let mut last_ip = String::new();
-        loop {
-            match fetch_ipv4().await {
-                Ok(ip) if ip != last_ip => {
-                    *ipv4_state.ipv4_address.write().await = ip.clone();
-                    ipv4_state.send_text(format!("ipv4,{}", ip));
-                    info!("IPv4 address updated: {}", ip);
-                    last_ip = ip;
-                }
-                Err(e) => debug!("Failed to fetch IPv4: {}", e),
-                _ => {}
-            }
-            tokio::time::sleep(Duration::from_secs(300)).await;
-        }
-    });
 
     // Accept loop with first-byte protocol splitting
     loop {
@@ -2086,9 +2138,29 @@ struct UpgradeLogEntry {
     step: u8,
     total_steps: u8,
     message: String,
-    level: String, // "info" | "error" | "success" | "progress"
+    level: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     progress: Option<u8>, // 0-100
+}
+
+impl UpgradeLogEntry {
+    fn new(step: u8, level: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            step,
+            total_steps: 10,
+            level,
+            message: message.into(),
+            progress: None,
+        }
+    }
+}
+
+fn release_arch() -> Option<&'static str> {
+    match std::env::consts::ARCH {
+        "x86_64" => Some("amd64"),
+        "aarch64" => Some("arm64"),
+        _ => None,
+    }
 }
 
 /// GET /version - Public build version information
@@ -2115,12 +2187,7 @@ async fn public_version_handler() -> axum::Json<PublicVersionInfo> {
 async fn get_version_handler() -> axum::Json<VersionInfo> {
     let current = env!("CARGO_PKG_VERSION").to_string();
 
-    // Detect architecture
-    let arch = if cfg!(target_arch = "x86_64") {
-        "amd64"
-    } else if cfg!(target_arch = "aarch64") {
-        "arm64"
-    } else {
+    let Some(arch) = release_arch() else {
         return axum::Json(VersionInfo {
             current: current.clone(),
             latest: current,
@@ -2218,273 +2285,286 @@ async fn upgrade_ws_handler(
     }))
 }
 
-/// Handle WebSocket connection for upgrade
+/// Keep ownership of the upgrade in the task even if the browser disconnects.
 async fn handle_upgrade_websocket(
-    mut socket: axum::extract::ws::WebSocket,
+    mut socket: AxumWebSocket,
     state: Arc<SharedState>,
     proxy: Option<GithubProxy>,
 ) {
     use futures::SinkExt;
-    use tokio::sync::mpsc;
 
-    let (log_tx, mut log_rx) = mpsc::channel::<UpgradeLogEntry>(32);
-
-    // Spawn upgrade task
-    let mut upgrade_task =
-        tokio::spawn(async move { perform_upgrade_with_logs(log_tx, state, proxy).await });
-
-    // Forward logs to WebSocket
-    loop {
-        tokio::select! {
-            Some(entry) = log_rx.recv() => {
-                let json = serde_json::to_string(&entry).unwrap_or_default();
-                if socket.send(axum::extract::ws::Message::Text(json.into())).await.is_err() {
-                    break;
-                }
+    let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+    if let Some(upgrade) = Upgrade::begin(state, tx).await {
+        tokio::spawn(async move {
+            if let Err((step, error)) = upgrade.perform(proxy).await {
+                warn!("升级失败: {error}");
+                upgrade.send(step, "error", error).await;
             }
-            _ = &mut upgrade_task => {
-                break;
-            }
+        });
+    }
+    while let Some(entry) = rx.recv().await {
+        let json = serde_json::to_string(&entry).unwrap_or_default();
+        if socket.send(AxumWsMessage::Text(json.into())).await.is_err() {
+            break;
         }
     }
-
-    // Drain remaining logs
-    while let Ok(entry) = log_rx.try_recv() {
-        let json = serde_json::to_string(&entry).unwrap_or_default();
-        let _ = socket
-            .send(axum::extract::ws::Message::Text(json.into()))
-            .await;
-    }
-
     let _ = socket.close().await;
 }
 
-/// Perform upgrade with real-time logging
-async fn perform_upgrade_with_logs(
-    log_tx: tokio::sync::mpsc::Sender<UpgradeLogEntry>,
+struct Upgrade {
     state: Arc<SharedState>,
-    proxy: Option<GithubProxy>,
-) {
-    use std::fs;
-    use std::os::unix::fs::PermissionsExt;
+    tx: tokio::sync::mpsc::Sender<UpgradeLogEntry>,
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+}
 
-    let send_log = |step: u8, message: &str, level: &str, progress: Option<u8>| {
-        let entry = UpgradeLogEntry {
-            step,
-            total_steps: 10,
-            message: message.to_string(),
-            level: level.to_string(),
-            progress,
+impl Upgrade {
+    async fn begin(
+        state: Arc<SharedState>,
+        tx: tokio::sync::mpsc::Sender<UpgradeLogEntry>,
+    ) -> Option<Self> {
+        let Ok(guard) = state.upgrade_lock.clone().try_lock_owned() else {
+            let error = UpgradeLogEntry::new(0, "error", "已有升级正在进行，请稍后再试");
+            let _ = tx.send(error).await;
+            return None;
         };
-        let tx = log_tx.clone();
-        async move {
-            let _ = tx.send(entry).await;
-        }
-    };
-
-    // Step 0: Save running apps state (before upgrade)
-    send_log(0, "保存运行中的应用状态...", "info", None).await;
-    if let Some(apps_state) = state.apps_state().cloned() {
-        if let Err(e) = apps_state.save_running_state().await {
-            log::warn!("Failed to save running apps state: {}", e);
-            send_log(0, &format!("保存应用状态失败: {}", e), "error", None).await;
-        } else {
-            send_log(0, "应用状态已保存", "success", None).await;
-        }
-    } else {
-        send_log(0, "应用管理器尚未初始化，跳过应用状态保存", "warning", None).await;
+        Some(Self {
+            state,
+            tx,
+            _guard: guard,
+        })
     }
 
-    // Step 1: Detect architecture
-    send_log(1, "检测系统架构...", "info", None).await;
-    let arch = if cfg!(target_arch = "x86_64") {
-        "amd64"
-    } else if cfg!(target_arch = "aarch64") {
-        "arm64"
-    } else {
-        send_log(1, "不支持的系统架构", "error", None).await;
-        return;
-    };
-    send_log(1, &format!("系统架构: {}", arch), "success", None).await;
-    let install_path = match current_install_path() {
-        Ok(path) => path,
-        Err(e) => {
-            send_log(1, &format!("定位当前程序失败: {}", e), "error", None).await;
-            return;
-        }
-    };
-    send_log(
-        1,
-        &format!("当前程序路径: {}", install_path.display()),
-        "success",
-        None,
-    )
-    .await;
+    async fn send(&self, step: u8, level: &'static str, message: impl Into<String>) {
+        let _ = self
+            .tx
+            .send(UpgradeLogEntry::new(step, level, message))
+            .await;
+    }
 
-    // Step 2: Build download URL
-    send_log(2, "准备下载最新版本...", "info", None).await;
-    let download_url = github_update::binary_url(arch);
-    send_log(2, &format!("下载地址: {}", download_url), "success", None).await;
-    if let Some(proxy) = &proxy {
-        send_log(
-            2,
-            &format!("优先使用 GitHub 代理: {}", proxy.prefix()),
-            "info",
-            None,
+    async fn perform(&self, proxy: Option<GithubProxy>) -> Result<(), (u8, String)> {
+        let arch = release_arch().ok_or_else(|| (1, "不支持的系统架构".into()))?;
+        let install = current_install_path().map_err(|e| (1, format!("定位当前程序失败: {e}")))?;
+        self.send(
+            1,
+            "success",
+            format!("系统架构: {arch}，当前程序: {}", install.display()),
         )
         .await;
+
+        let url = github_update::binary_url(arch);
+        self.send(2, "info", format!("下载地址: {url}")).await;
+        if let Some(proxy) = &proxy {
+            self.send(
+                2,
+                "info",
+                format!("优先使用 GitHub 代理: {}", proxy.prefix()),
+            )
+            .await;
+        }
+
+        let client =
+            github_update::client().map_err(|e| (3, format!("创建 HTTP 客户端失败: {e}")))?;
+        let dir = crate::paths::private_temp_dir(install.parent().unwrap())
+            .map_err(|e| (3, format!("创建升级临时目录失败: {e}")))?;
+        let size = github_update::download(
+            &client,
+            &url,
+            &dir.path().join("ivnc"),
+            proxy.as_ref(),
+            |event| async move {
+                let (message, level, progress) = upgrade_download_log(event);
+                let mut entry = UpgradeLogEntry::new(3, level, message);
+                entry.progress = progress;
+                let _ = self.tx.send(entry).await;
+            },
+        )
+        .await
+        .map_err(|e| (3, format!("下载失败: {e}")))?;
+        self.send(
+            3,
+            "success",
+            format!("下载完成，文件大小: {} MB", size / 1024 / 1024),
+        )
+        .await;
+
+        self.install(&install, dir, Duration::from_secs(30)).await?;
+
+        self.send(9, "info", "准备重启服务...").await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        self.send(10, "info", "重启服务...").await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let mode = request_process_restart(&self.state)
+            .await
+            .map_err(|e| (10, format!("重启失败: {e}")))?;
+        self.send(10, "success", format!("重启已触发: {mode}"))
+            .await;
+        Ok(())
     }
 
-    // Step 3: Download new version
-    send_log(3, "开始下载...", "info", None).await;
-    let client = match github_update::client() {
-        Ok(c) => c,
-        Err(e) => {
-            send_log(3, &format!("创建 HTTP 客户端失败: {}", e), "error", None).await;
-            return;
-        }
-    };
+    async fn install(
+        &self,
+        install: &StdPath,
+        dir: tempfile::TempDir,
+        timeout: Duration,
+    ) -> Result<(), (u8, String)> {
+        use std::os::unix::fs::PermissionsExt;
 
-    let temp_path = match upgrade_temp_path(&install_path) {
-        Ok(path) => path,
-        Err(e) => {
-            send_log(3, &format!("创建临时文件路径失败: {}", e), "error", None).await;
-            return;
-        }
-    };
+        let candidate = dir.path().join("ivnc");
+        // download() has already checked the ELF header, architecture and size.
+        self.send(4, "info", "设置执行权限...").await;
+        tokio::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o755))
+            .await
+            .map_err(|e| (4, format!("设置权限失败: {e}")))?;
 
-    if let Err(error) = github_update::download(
-        &client,
-        &download_url,
-        &temp_path,
-        proxy.as_ref(),
-        |event| {
-            let (message, level, progress) = upgrade_download_log(event);
-            let tx = log_tx.clone();
-            async move {
-                let _ = tx
-                    .send(UpgradeLogEntry {
-                        step: 3,
-                        total_steps: 10,
-                        message,
-                        level: level.to_string(),
-                        progress,
-                    })
+        self.send(5, "info", "验证版本并试运行新程序...").await;
+        check_upgrade(&candidate, timeout).await.map_err(|e| {
+            (
+                5,
+                format!("新版本无法在这台机器上启动，已保留当前版本：{e}"),
+            )
+        })?;
+        self.send(5, "success", "新版本启动自检通过").await;
+
+        self.send(6, "info", "保存运行中的应用状态...").await;
+        if let Some(apps) = self.state.apps_state() {
+            if let Err(e) = apps.save_running_state().await {
+                warn!("Failed to save running apps state: {e}");
+                self.send(6, "warning", format!("保存应用状态失败: {e}"))
                     .await;
             }
-        },
-    )
-    .await
-    {
-        send_log(3, &format!("下载失败: {}", error), "error", None).await;
-        return;
-    }
-    send_log(3, "下载完成", "success", None).await;
-
-    // Step 4: Verify download
-    send_log(4, "验证下载文件...", "info", None).await;
-    let metadata = match tokio::fs::metadata(&temp_path).await {
-        Ok(m) => m,
-        Err(e) => {
-            send_log(4, &format!("读取文件信息失败: {}", e), "error", None).await;
-            let _ = tokio::fs::remove_file(&temp_path).await;
-            return;
         }
-    };
 
-    if metadata.len() < 1024 * 1024 {
-        send_log(4, "下载文件过小，可能损坏", "error", None).await;
-        let _ = tokio::fs::remove_file(&temp_path).await;
-        return;
-    }
-    send_log(
-        4,
-        &format!("文件大小: {} MB", metadata.len() / 1024 / 1024),
-        "success",
-        None,
-    )
-    .await;
-
-    // Step 5: Backup current version
-    send_log(5, "备份当前版本...", "info", None).await;
-    let backup_path = PathBuf::from(format!(
-        "{}.backup-{}",
-        install_path.display(),
-        std::time::SystemTime::now()
+        self.send(7, "info", "备份当前版本...").await;
+        let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-    ));
+            .unwrap_or_default()
+            .as_secs();
+        let mut backup = install.as_os_str().to_owned();
+        backup.push(format!(".backup-{ts}"));
+        tokio::fs::copy(install, backup)
+            .await
+            .map_err(|e| (7, format!("备份失败: {e}")))?;
+        cleanup_old_backups(install).await;
 
-    if let Err(e) = tokio::fs::copy(&install_path, &backup_path).await {
-        send_log(5, &format!("备份失败: {}", e), "error", None).await;
-        let _ = tokio::fs::remove_file(&temp_path).await;
-        return;
+        self.send(8, "info", "替换程序文件...").await;
+        tokio::fs::rename(candidate, install)
+            .await
+            .map_err(|e| (8, format!("移动新文件失败: {e}")))?;
+        self.send(8, "success", "文件替换完成").await;
+        Ok(())
     }
-    send_log(5, "备份完成", "success", None).await;
+}
 
-    // Cleanup old backups (keep only the 3 most recent)
-    cleanup_old_backups(&install_path).await;
-
-    // Step 6: Set permissions
-    send_log(6, "设置执行权限...", "info", None).await;
-    if let Err(e) = fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o755)) {
-        send_log(6, &format!("设置权限失败: {}", e), "error", None).await;
-        let _ = tokio::fs::remove_file(&temp_path).await;
-        return;
-    }
-    send_log(6, "权限设置完成", "success", None).await;
-
-    // Step 7: Replace binary
-    send_log(7, "替换程序文件...", "info", None).await;
-    if let Err(e) = tokio::fs::rename(&temp_path, &install_path).await {
-        send_log(7, &format!("移动新文件失败: {}", e), "error", None).await;
-        let _ = tokio::fs::remove_file(&temp_path).await;
-        return;
-    }
-    send_log(7, "文件替换完成", "success", None).await;
-
-    // Step 7.5: Verify new binary
-    send_log(7, "验证新版本...", "info", None).await;
-    match tokio::process::Command::new(&install_path)
-        .arg("--version")
-        .output()
-        .await
-    {
-        Ok(output) if output.status.success() => {
-            send_log(7, "新版本验证通过", "success", None).await;
+// pre_exec must only use async-signal-safe operations. Mark descriptors instead
+// of closing Rust's own pipe for reporting exec errors.
+fn upgrade_close_on_exec(limit: i32) -> std::io::Result<()> {
+    use std::io::Error;
+    unsafe {
+        let flags = libc::CLOSE_RANGE_CLOEXEC;
+        if libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, flags) == 0 {
+            return Ok(());
         }
-        _ => {
-            send_log(7, "新版本验证失败，恢复备份", "error", None).await;
-            // Restore backup
-            let _ = tokio::fs::copy(&backup_path, &install_path).await;
-            let _ = fs::set_permissions(&install_path, fs::Permissions::from_mode(0o755));
-            return;
+        // CLOSE_RANGE_CLOEXEC requires Linux 5.11.
+        if limit < 0 {
+            return Err(Error::last_os_error());
+        }
+        for fd in 3..limit {
+            if libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) < 0 {
+                let e = Error::last_os_error();
+                if e.raw_os_error() != Some(libc::EBADF) {
+                    return Err(e);
+                }
+            }
         }
     }
+    Ok(())
+}
 
-    // Step 8: Cleanup
-    send_log(8, "清理临时文件...", "info", None).await;
-    let _ = tokio::fs::remove_file(&temp_path).await;
-    send_log(8, "清理完成", "success", None).await;
-
-    // Step 9: Prepare restart
-    send_log(9, "准备重启服务...", "info", None).await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    send_log(9, "即将重启", "success", None).await;
-
-    // Step 10: Restart
-    send_log(10, "重启服务...", "info", None).await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
-    match request_process_restart(&state).await {
-        Ok(mode) => {
-            send_log(10, &format!("重启已触发: {}", mode), "success", None).await;
+// Keep draining noisy candidates, but store at most 300 UTF-8 characters' worth of bytes.
+async fn read_upgrade_stderr(
+    mut stderr: tokio::process::ChildStderr,
+    line: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    use tokio::io::AsyncReadExt;
+    let mut buf = [0; 4096];
+    let mut newline = true;
+    loop {
+        let n = stderr.read(&mut buf).await?;
+        if n == 0 {
+            return Ok(());
         }
-        Err(err) => {
-            send_log(10, &format!("重启失败: {}", err), "error", None).await;
+        for &byte in &buf[..n] {
+            if matches!(byte, b'\n' | b'\r') {
+                newline = true;
+            } else if !newline || !byte.is_ascii_whitespace() {
+                if newline {
+                    line.clear();
+                    newline = false;
+                }
+                if line.len() < 4 * 300 {
+                    line.push(byte);
+                }
+            }
         }
     }
+}
+
+async fn check_upgrade(candidate: &StdPath, timeout: Duration) -> Result<(), String> {
+    use std::process::Stdio;
+    use tokio::time::{timeout_at, Instant};
+
+    let deadline = Instant::now() + timeout;
+    let fd_limit = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) } as i32;
+    for flag in ["--version", "--self-test"] {
+        let mut command = tokio::process::Command::new(candidate);
+        let _scratch = crate::paths::self_test_environment(|key, value| {
+            if let Some(path) = value {
+                command.env(key, path);
+            } else {
+                command.env_remove(key);
+            }
+        })
+        .map_err(|e| format!("创建自检目录失败: {e}"))?;
+        command.arg(flag);
+        if flag == "--self-test" {
+            command.args(std::env::args_os().skip(1));
+        }
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true);
+        unsafe {
+            command.pre_exec(move || upgrade_close_on_exec(fd_limit));
+        }
+        let mut child = command.spawn().map_err(|e| format!("{flag}: {e}"))?;
+        let group = child.id().unwrap() as i32;
+        let mut line = Vec::new();
+        let read = read_upgrade_stderr(child.stderr.take().unwrap(), &mut line);
+        let result = timeout_at(deadline, async { tokio::try_join!(child.wait(), read) }).await;
+        // A descendant can still be alive even if the group leader closed its pipes.
+        unsafe { libc::kill(-group, libc::SIGKILL) };
+        let failure = match result {
+            Ok(Ok((status, ()))) if status.success() => continue,
+            Ok(Ok((status, ()))) => status.to_string(),
+            Ok(Err(e)) => {
+                let _ = child.wait().await;
+                e.to_string()
+            }
+            Err(_) => {
+                let _ = child.wait().await;
+                format!("验证超时（{} 秒）", timeout.as_secs_f32())
+            }
+        };
+        let reason: String = String::from_utf8_lossy(&line)
+            .trim()
+            .chars()
+            .take(300)
+            .collect();
+        return Err(format!("{flag} {failure} {reason}").trim_end().to_owned());
+    }
+    Ok(())
 }
 
 fn upgrade_download_log(event: DownloadEvent) -> (String, &'static str, Option<u8>) {
@@ -2650,21 +2730,6 @@ fn resolve_arg0_candidates(arg0: std::ffi::OsString) -> Vec<PathBuf> {
 fn strip_deleted_suffix(path: &StdPath) -> Option<PathBuf> {
     let raw = path.to_string_lossy();
     raw.strip_suffix(" (deleted)").map(PathBuf::from)
-}
-
-fn upgrade_temp_path(install_path: &StdPath) -> Result<PathBuf, String> {
-    let parent = install_path
-        .parent()
-        .ok_or_else(|| format!("{} has no parent directory", install_path.display()))?;
-    let file_name = install_path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| format!("{} has no valid file name", install_path.display()))?;
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|e| e.to_string())?
-        .as_secs();
-    Ok(parent.join(format!(".{}.new-{}-{}", file_name, std::process::id(), ts)))
 }
 
 fn current_process_in_systemd_service(service_name: &str) -> bool {
@@ -3145,6 +3210,153 @@ mod tests {
             assert!(running.load(Ordering::SeqCst));
         }
         server.abort();
+    }
+
+    fn fake_upgrade(script: &str) -> (tempfile::TempDir, std::path::PathBuf, tempfile::TempDir) {
+        let root = tempfile::tempdir().unwrap();
+        let installed = root.path().join("ivnc");
+        std::fs::write(&installed, "original").unwrap();
+        let dir = crate::paths::private_temp_dir(root.path()).unwrap();
+        std::fs::write(dir.path().join("ivnc"), format!("#!/bin/sh\n{script}\n")).unwrap();
+        (root, installed, dir)
+    }
+
+    #[tokio::test]
+    async fn upgrade_failure_leaves_program_untouched_and_reports_last_line() {
+        use std::os::unix::fs::MetadataExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        for flag in ["--version", "--self-test"] {
+            let (root, installed, dir) = fake_upgrade(&format!(
+                r#"
+                if [ "$1" = --version ] && [ "$1" != {flag} ]; then
+                    echo v1; touch "$0.checked"; exit 0
+                fi
+                if [ "$1" = --self-test ]; then test -f "$0.checked" || exit 9; fi
+                echo ignore >&2
+                echo '{}' >&2
+                exit 1"#,
+                "错".repeat(400)
+            ));
+            let before = installed.metadata().unwrap();
+            let state = shutdown_test_state();
+            let running = std::sync::Arc::new(AtomicBool::new(true));
+            state.set_shutdown_flag(running.clone());
+            let upgrade = super::Upgrade::begin(state, tokio::sync::mpsc::channel(32).0)
+                .await
+                .unwrap();
+            let (step, error) = upgrade
+                .install(&installed, dir, super::Duration::from_secs(2))
+                .await
+                .unwrap_err();
+            assert_eq!(step, 5);
+            assert!(error.contains("新版本无法在这台机器上启动，已保留当前版本"));
+            assert!(error.contains(flag) && !error.contains("ignore"), "{error}");
+            assert_eq!(error.matches('错').count(), 300);
+            assert!(running.load(Ordering::SeqCst));
+            assert_eq!(std::fs::read(&installed).unwrap(), b"original");
+            assert_eq!(installed.metadata().unwrap().ino(), before.ino());
+            assert_eq!(
+                installed.metadata().unwrap().modified().unwrap(),
+                before.modified().unwrap()
+            );
+            assert_eq!(root.path().read_dir().unwrap().count(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn upgrade_timeout_kills_the_group_and_removes_the_candidate() {
+        let (root, installed, dir) = fake_upgrade(
+            r#"
+            if [ "$1" = --version ]; then exit 0; fi
+            sleep 60 &
+            echo "$$ $!" > "${0%/*}/../pids"
+            echo "$XDG_RUNTIME_DIR" > "${0%/*}/../scratch"
+            echo stuck >&2
+            wait"#,
+        );
+        let upgrade =
+            super::Upgrade::begin(shutdown_test_state(), tokio::sync::mpsc::channel(32).0)
+                .await
+                .unwrap();
+        let (_, error) = upgrade
+            .install(&installed, dir, super::Duration::from_millis(300))
+            .await
+            .unwrap_err();
+        assert!(error.contains("超时") && error.contains("stuck"), "{error}");
+        let pids = std::fs::read_to_string(root.path().join("pids")).unwrap();
+        for pid in pids.split_whitespace() {
+            let alive = || {
+                std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                    .is_ok_and(|stat| !stat.contains(") Z ") && !stat.contains(") X "))
+            };
+            for _ in 0..50 {
+                if !alive() {
+                    break;
+                }
+                tokio::time::sleep(super::Duration::from_millis(10)).await;
+            }
+            assert!(!alive(), "process {pid} survived");
+        }
+        assert_eq!(std::fs::read(&installed).unwrap(), b"original");
+        let scratch = std::fs::read_to_string(root.path().join("scratch")).unwrap();
+        assert!(!scratch.trim().is_empty() && !super::StdPath::new(scratch.trim()).exists());
+        assert_eq!(root.path().read_dir().unwrap().count(), 3);
+    }
+
+    #[tokio::test]
+    async fn concurrent_upgrade_rejected_while_first_installs_without_inheriting_sockets() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let fd = unsafe { libc::fcntl(listener.as_raw_fd(), libc::F_DUPFD, 100) };
+        assert!(fd >= 100);
+        let _inheritable = unsafe { OwnedFd::from_raw_fd(fd) };
+        let (root, installed, dir) = fake_upgrade(&format!(
+            r#"
+            test ! -e /proc/self/fd/{fd} || exit 1
+            if [ "$1" = --version ]; then test "$#" = 1; exit; fi
+            test "$1" = --self-test || exit 2
+            printf '%s\0' "$@" > "${{0%/*}}/../arguments"
+            while [ ! -f "${{0%/*}}/../go" ]; do sleep .01; done"#
+        ));
+        let state = shutdown_test_state();
+        let (tx, mut first_logs) = tokio::sync::mpsc::channel(32);
+        let upgrade = super::Upgrade::begin(state.clone(), tx).await.unwrap();
+        let path = installed.clone();
+        let first = tokio::spawn(async move {
+            upgrade
+                .install(&path, dir, super::Duration::from_secs(3))
+                .await
+        });
+        while first_logs.recv().await.unwrap().step < 5 {}
+        drop(first_logs);
+        let (tx, mut second_logs) = tokio::sync::mpsc::channel(32);
+        assert!(super::Upgrade::begin(state.clone(), tx).await.is_none());
+        let entry = second_logs.recv().await.unwrap();
+        assert_eq!(entry.level, "error");
+        assert!(entry.step < entry.total_steps && entry.message.contains("已有升级"));
+        assert!(second_logs.recv().await.is_none());
+        std::fs::write(root.path().join("go"), "").unwrap();
+        first.await.unwrap().unwrap();
+        assert!(state.upgrade_lock.try_lock().is_ok());
+        let expected: Vec<_> = std::iter::once(std::ffi::OsString::from("--self-test"))
+            .chain(std::env::args_os().skip(1))
+            .flat_map(|arg| arg.into_encoded_bytes().into_iter().chain([0]))
+            .collect();
+        assert_eq!(
+            std::fs::read(root.path().join("arguments")).unwrap(),
+            expected
+        );
+        assert!(std::fs::read_to_string(installed)
+            .unwrap()
+            .starts_with("#!/bin/sh"));
+        let backup = root
+            .path()
+            .read_dir()
+            .unwrap()
+            .flatten()
+            .find(|e| e.file_name().to_string_lossy().starts_with("ivnc.backup-"))
+            .unwrap();
+        assert_eq!(std::fs::read(backup.path()).unwrap(), b"original");
     }
 
     #[test]
