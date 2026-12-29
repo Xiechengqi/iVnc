@@ -777,7 +777,7 @@ fn retry_delay(
         return None;
     }
     let retryable = error.kind == EngineErrorKind::Connect
-        || matches!(error.status, Some(408 | 429))
+        || matches!(error.status, Some(408 | 409 | 429))
         || error.status.is_some_and(|status| status >= 500);
     if !retryable {
         return None;
@@ -1807,6 +1807,69 @@ data: [DONE]
     }
 
     #[tokio::test]
+    async fn conflict_then_success_delivers_one_answer() {
+        let (base, requests, server) = mock_server(|_, attempt| {
+            if attempt == 1 {
+                vec![http_response(
+                    "409 Conflict",
+                    "application/json",
+                    &[("retry-after", "0")],
+                    br#"{"error":{"message":"state changed before inference"}}"#,
+                )]
+            } else {
+                vec![json_response(r#"{"output_text":"look"}"#)]
+            }
+        })
+        .await;
+        let engine = test_engine(base, ApiKind::Responses, None);
+        let events = collect_turn(engine.start(turn_request())).await;
+        server.abort();
+        assert_eq!(requests.len(), 2);
+        assert!(matches!(
+            &events[..],
+            [
+                EngineEvent::Retrying { attempt: 1, delay, .. },
+                EngineEvent::Text(text),
+                EngineEvent::TextDone { truncated: false },
+                EngineEvent::Ended { .. },
+            ] if delay.is_zero() && text == "look"
+        ));
+    }
+
+    #[tokio::test]
+    async fn persistent_conflict_reports_the_last_error_after_three_retries() {
+        let (base, requests, server) = mock_server(|_, attempt| {
+            vec![http_response(
+                "409 Conflict",
+                "text/plain",
+                &[],
+                format!("revision {attempt} changed before inference").as_bytes(),
+            )]
+        })
+        .await;
+        let engine = test_engine(base, ApiKind::Chat, None);
+        let events = collect_turn(engine.start(turn_request())).await;
+        server.abort();
+        assert_eq!(requests.len(), 4);
+        let delays: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                EngineEvent::Retrying { delay, .. } => Some(*delay),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(delays, engine.inner.timeouts.retry_backoff);
+        assert_eq!(
+            failure(&events),
+            &EngineError::with_status(
+                EngineErrorKind::Rejected,
+                "revision 4 changed before inference",
+                409
+            )
+        );
+    }
+
+    #[tokio::test]
     async fn auth_error_is_not_retried_and_does_not_leak_the_key() {
         let (base, mut requests, server) = mock_server(|_, _| {
             vec![http_response(
@@ -1870,6 +1933,7 @@ data: [DONE]
     async fn rejected_strip_goes_back_to_the_task_before_any_http_retry() {
         for (status, message) in [
             ("408 Request Timeout", "timeout"),
+            ("409 Conflict", "state changed before inference"),
             ("400 Bad Request", "unknown stream_options"),
         ] {
             let (base, mut requests, server) = mock_server(move |_, _| {

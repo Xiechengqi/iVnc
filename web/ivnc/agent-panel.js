@@ -281,6 +281,7 @@ export function createAgentPanel({
     function stateText() {
         if (!task) return '';
         if (asking(task)) return task.question || tr('pause_question');
+        if (task.tidying) return task.summary;
         if (!connected) return tr('connecting');
         if (task.state === 'running') return progress.capsule(task);
         if (task.state === 'paused') return pauseText(task);
@@ -341,10 +342,11 @@ export function createAgentPanel({
 
     function announce() {
         if (!task) return;
-        const fingerprint = [task.id, task.state, task.reason, taskError(task), task.question].join('/');
+        const fingerprint = task.tidying ? JSON.stringify([task.id, task.summary])
+            : [task.id, task.state, task.reason, taskError(task), task.question].join('/');
         if (fingerprint === announced) return;
         announced = fingerprint;
-        const state = task.state === 'running' ? tr('taskRunning')
+        const state = task.tidying ? task.summary : task.state === 'running' ? tr('taskRunning')
             : asking(task) ? stateText()
             : task.state === 'paused' ? tr('pair')(tr('taskPaused'), pauseText(task))
             : task.state === 'done' ? tr('taskDone') : tr('taskStopped');

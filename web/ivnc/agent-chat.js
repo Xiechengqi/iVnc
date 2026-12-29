@@ -13,7 +13,7 @@ const strings = {
         examples: ['看看有哪些应用可以使用', '总结当前打开的页面', '找出画面中的日期和金额'],
         copy: '复制', copied: '已复制', copyFailed: '复制失败，请选中文字复制。',
         otherQuestion: '另一个对话在等你回答。',
-        working: name => name ? `正在操作 ${name}` : '正在操作', ask: '需要你回答',
+        working: name => name ? `正在操作 ${name}` : '正在操作', tidying: '正在收尾', ask: '需要你回答',
         details: '详情', picture: '放大画面', screen: '模型上次看到的画面', user: '你',
         answerScreen: '给出答案时的画面', enlargeAnswer: label => label + '，放大画面',
         failed: '无法加载对话。', elapsed: time => '已用 ' + time,
@@ -25,13 +25,15 @@ const strings = {
         examples: ['Show me which applications are available', 'Summarize the open page', 'Find dates and amounts on the screen'],
         copy: 'Copy', copied: 'Copied', copyFailed: 'Could not copy. Select the text to copy it.',
         otherQuestion: 'Another conversation is waiting for your answer.',
-        working: name => name ? `Working in ${name}` : 'Working', ask: 'Your answer is needed',
+        working: name => name ? `Working in ${name}` : 'Working', tidying: 'Tidying up', ask: 'Your answer is needed',
         details: 'Details', picture: 'Enlarge picture', screen: 'Last picture seen by the model', user: 'You',
         answerScreen: 'Screen when the answer was given', enlargeAnswer: label => label + ', enlarge picture',
         failed: 'Could not load conversation.', elapsed: time => time + ' elapsed',
     },
 };
 const t = () => strings[getLang()];
+const hasResult = task => task?.tidying || ended(task);
+const answerText = task => hasResult(task) ? task.summary : null;
 
 function node(tag, className, text) {
     const element = document.createElement(tag);
@@ -164,9 +166,9 @@ function createPicture(root) {
 
     return {
         show(task, card) {
-            const done = task?.state === 'done';
+            const answer = task?.tidying || task?.state === 'done';
             // The answer can precede both the displayed and the in-flight cleanup picture.
-            const stale = done && [loaded, request?.number].some(n => n && n !== task.picture);
+            const stale = answer && [loaded, request?.number].some(n => n && n !== task.picture);
             if (task?.id !== id || !task?.picture || stale) {
                 clear();
                 id = task?.id;
@@ -176,10 +178,10 @@ function createPicture(root) {
                 shot.remove();
                 return;
             }
-            const label = done ? t().answerScreen : t().screen;
-            caption.hidden = !done;
-            caption.textContent = done ? label : '';
-            shot.setAttribute('aria-label', done ? t().enlargeAnswer(label) : t().picture);
+            const label = answer ? t().answerScreen : t().screen;
+            caption.hidden = !answer;
+            caption.textContent = answer ? label : '';
+            shot.setAttribute('aria-label', answer ? t().enlargeAnswer(label) : t().picture);
             dialog.setAttribute('aria-label', label);
             close.setAttribute('aria-label', tr('close'));
             close.title = tr('close');
@@ -293,6 +295,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
     }, { root: scroll, threshold: .95 });
 
     function watchControls(card) {
+        shortcuts.classList.toggle('chat-tidying', !!card?.task.tidying);
         if (observed !== card?.actions) {
             controls.disconnect();
             shortcuts.hidden = true;
@@ -309,17 +312,44 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
 
     function screenDone() { return submit(true); }
 
+    // A stop reply only acknowledges the command. The task update confirms
+    // that the answer is in the conversation and another start can succeed.
+    async function finishTidying(id) {
+        let timer, unsubscribe;
+        try {
+            await new Promise((resolve, reject) => {
+                timer = setTimeout(() => reject({ code: 'task_running' }), 10000);
+                unsubscribe = client.onState(({ task, connected }) => {
+                    if (!connected) reject({ code: 'disconnected' });
+                    else if (task?.id !== id || ended(task)) resolve();
+                });
+                client.stop().catch(e => {
+                    if (e.code !== 'task_ended') reject(e);
+                });
+            });
+        } finally {
+            clearTimeout(timer);
+            unsubscribe();
+        }
+    }
+
     async function submit(onScreen = false) {
         if (!connected || sending || !configured || destroyed) return;
         if (onScreen ? !asking(current) || answered : busy() || composing) return;
         const draft = onScreen ? null : input.value;
         const text = onScreen ? tr('screenReply') : draft.trim();
         if (!text) return;
-        const id = onScreen ? current.conversation : selected, adding = onScreen || own();
+        const id = onScreen ? current.conversation : selected;
+        const follow = own() && current.tidying;
+        const adding = onScreen || (own() && !follow);
         sending = true;
         error.textContent = '';
         renderInput();
         try {
+            if (follow) {
+                await finishTidying(current.id);
+                if (destroyed) return;
+            }
             const info = adding ? null : desktop?.getTarget();
             const task = current, taskId = task?.id;
             const fromList = info && id && !info.target ? true : undefined;
@@ -362,7 +392,8 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
     function renderInput() {
         const wasHidden = box.hidden;
         box.hidden = !configured || busy();
-        targetLine.hidden = box.hidden || own();
+        const adding = own() && !current.tidying;
+        targetLine.hidden = box.hidden || adding;
         if (wasHidden && !box.hidden) resize();
         settings.hidden = !ready || configured;
         blocked.hidden = !busy();
@@ -376,7 +407,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
             else if (screenLink.parentElement !== card.answer) card.answer.append(screenLink);
         }
         desktop?.setScreenDisabled(disabled);
-        input.placeholder = own() ? (asking(current) ? t().answer : t().add) : selected ? t().follow : t().input;
+        input.placeholder = adding ? (asking(current) ? t().answer : t().add) : selected ? t().follow : t().input;
         send.textContent = tr(sending ? 'sending' : 'send');
         if (examples) {
             examples.hidden = !configured || busy();
@@ -428,7 +459,8 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
         const stop = button('chat-stop', tr('stop'), () => control('stop'));
         const again = button('chat-again', t().retry, () => fill(task.request));
         const copyAnswer = button('chat-copy', t().copy, () => copy(card.task.summary, copyAnswer));
-        actions.append(pause, screen, stop, copyAnswer, again);
+        // Copy stays in place when the buttons before it change at the end.
+        actions.append(pause, screen, stop, again, copyAnswer);
         info.append(heading, activity, detail, time, actions);
         body.append(info);
         const meta = node('div', 'chat-meta');
@@ -446,18 +478,21 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
             card.task = next;
             const done = ended(next), question = asking(next);
             article.dataset.state = next.state;
+            article.classList.toggle('chat-result', !!hasResult(next));
+            article.classList.toggle('chat-tidying', !!next.tidying);
             if (next.corrections?.length !== previous?.corrections?.length) {
                 additions.replaceChildren(...(next.corrections || []).map(text => message('chat-said', text)));
             }
-            if (!previous || previous.state !== next.state || previous.summary !== next.summary || previous.question !== next.question || asking(previous) !== question) {
+            if (answerText(previous) !== answerText(next) || asking(previous) !== question || (question && previous.question !== next.question)) {
                 answer.replaceChildren();
                 if (question) answer.append(node('strong', '', t().ask), message('chat-text', next.question || ''));
-                else if (done && next.summary) answer.append(message('chat-text', next.summary));
+                else if (answerText(next)) answer.append(message('chat-text', next.summary));
                 answer.classList.toggle('chat-question', !!question);
             }
             const name = next.target?.name || (next.target?.desktop && desktop?.taskName());
-            heading.textContent = next.state === 'running' ? t().working(name) : stateText(next);
-            if (done || question) {
+            heading.textContent = next.state !== 'running' ? stateText(next)
+                : next.tidying ? t().tidying : t().working(name);
+            if (hasResult(next) || question) {
                 recent.remove();
                 activity.textContent = '';
             } else {
@@ -477,7 +512,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
             screen.hidden = !question;
             screen.disabled = true;
             pause.disabled = stop.disabled = !connected;
-            copyAnswer.hidden = !done || !next.summary;
+            copyAnswer.hidden = !answerText(next);
             again.hidden = !done;
             const count = next.step_count ?? next.steps?.at(-1)?.number ?? 0;
             card.count = tr('stepCount')(count);
@@ -491,23 +526,24 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
 
     function refreshActivity() {
         const card = cards.get(current?.id);
-        if (card) card.activity.textContent = progress.status(current);
+        if (card && !current.tidying) card.activity.textContent = progress.status(current);
     }
 
     function updateTime(card) {
         const { task, time, count } = card;
         const delta = connected && task === current && task.state === 'running' ? (performance.now() - received) / 1000 : 0;
         const duration = durationText((task.elapsed_running || 0) + delta);
-        time.textContent = [count, ended(task) ? duration : t().elapsed(duration), ended(task) && task.target?.name].filter(Boolean).join(' · ');
+        time.textContent = [count, hasResult(task) ? duration : t().elapsed(duration), hasResult(task) && task.target?.name].filter(Boolean).join(' · ');
     }
 
     function announce(task) {
         if (!task) return;
-        const key = [task.id, task.state, task.reason, taskError(task), task.corrections?.length || 0, task.question, task.summary].join('/');
+        const key = answerText(task) ? JSON.stringify([task.id, task.summary])
+            : [task.id, task.state, task.reason, taskError(task), task.corrections?.length || 0, task.question, task.summary].join('/');
         if (announced === key) return;
-        const text = asking(task) ? task.question : ended(task) ? task.summary
+        const text = asking(task) ? task.question : hasResult(task) ? task.summary
             : task.state === 'paused' ? pauseText(task) : task.corrections?.at(-1) || task.request;
-        liveRegion.textContent = [stateText(task), text].filter(Boolean).join(' · ');
+        liveRegion.textContent = [task.tidying ? t().tidying : stateText(task), text].filter(Boolean).join(' · ');
         announced = key;
     }
 
@@ -561,7 +597,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
             showApp.textContent = tr('view');
             if (showApp.parentElement !== card.actions) card.actions.append(showApp);
         } else showApp.remove();
-        picture.show(visible && (current.state === 'done' || elsewhere) ? current : null, card?.body);
+        picture.show(visible && (current.tidying || current.state === 'done' || elsewhere) ? current : null, card?.body);
     }
 
     async function load() {
