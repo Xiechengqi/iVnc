@@ -143,6 +143,7 @@ sys.exit(status)
         run = textwrap.dedent(run.split("\n      - name:", 1)[0])
         values = {"matrix.docker_platform": "linux/amd64", "matrix.arch": "amd64",
                   "vars.IVNC_MIAO_URL": "", "steps.build-meta.outputs.commit": "test-sha",
+                  "steps.build-meta.outputs.date": "2026-12-29T23:41:00+08:00",
                   "steps.build-meta.outputs.message": "DNS regression fixture"}
         run = re.sub(r"\$\{\{\s*(.*?)\s*\}\}", lambda match: values[match[1]], run)
         return subprocess.run(["bash", "-e", "-c", run], cwd=self.workspace,
@@ -159,6 +160,7 @@ sys.exit(status)
         mount = builds[0]["args"][builds[0]["args"].index("--mount") + 1]
         self.assertEqual(mount, f"type=bind,src={self.output},dst=/etc/resolv.conf,readonly")
         self.assertEqual(builds[0]["args"][builds[0]["args"].index("--network") + 1], "host")
+        self.assertIn("IVNC_BUILD_GIT_DATE=2026-12-29T23:41:00+08:00", builds[0]["args"])
 
     def test_workflow_never_starts_build_when_container_dns_fails(self):
         result = self.run_workflow_build(1)
@@ -213,6 +215,7 @@ sys.exit(status)
             inputs = attempt.split("\n      - name:", 1)[0]
             self.assertIn("network: host", inputs)
             self.assertIn("allow: network.host", inputs)
+            self.assertIn("IVNC_BUILD_GIT_DATE=${{ steps.build-meta.outputs.date }}", inputs)
 
 
 if __name__ == "__main__":

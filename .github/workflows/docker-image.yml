@@ -42,6 +42,7 @@ jobs:
         id: build-meta
         run: |
           echo "commit=${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+          echo "date=$(git log -1 --pretty=%cI)" >> "$GITHUB_OUTPUT"
           {
             echo "message<<EOF"
             git log -1 --pretty=%s
@@ -135,6 +136,7 @@ jobs:
             EXPECTED_RUNTIME_VERSION=24.04
             IVNC_MIAO_URL=${{ vars.IVNC_MIAO_URL }}
             IVNC_BUILD_GIT_COMMIT=${{ steps.build-meta.outputs.commit }}
+            IVNC_BUILD_GIT_DATE=${{ steps.build-meta.outputs.date }}
             IVNC_BUILD_GIT_MESSAGE=${{ steps.build-meta.outputs.message }}
 
       - name: Wait before first Docker push retry
@@ -160,6 +162,7 @@ jobs:
             EXPECTED_RUNTIME_VERSION=24.04
             IVNC_MIAO_URL=${{ vars.IVNC_MIAO_URL }}
             IVNC_BUILD_GIT_COMMIT=${{ steps.build-meta.outputs.commit }}
+            IVNC_BUILD_GIT_DATE=${{ steps.build-meta.outputs.date }}
             IVNC_BUILD_GIT_MESSAGE=${{ steps.build-meta.outputs.message }}
 
       - name: Wait before final Docker push retry
@@ -184,6 +187,7 @@ jobs:
             EXPECTED_RUNTIME_VERSION=24.04
             IVNC_MIAO_URL=${{ vars.IVNC_MIAO_URL }}
             IVNC_BUILD_GIT_COMMIT=${{ steps.build-meta.outputs.commit }}
+            IVNC_BUILD_GIT_DATE=${{ steps.build-meta.outputs.date }}
             IVNC_BUILD_GIT_MESSAGE=${{ steps.build-meta.outputs.message }}
 
       - name: Verify published Docker images

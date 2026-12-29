@@ -48,6 +48,7 @@ tower-http = { version = "0.5", features = ["fs"] }
 
 # HTTP client for updates
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+time = { version = "0.3", features = ["parsing"] }
 
 # Embedded web assets
 rust-embed = "8.5"
