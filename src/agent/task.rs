@@ -13,6 +13,7 @@ use crate::compositor::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    cell::OnceCell,
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -33,6 +34,7 @@ const FIRST_DRAWING_TIMEOUT: Duration = Duration::from_secs(5);
 const WATCH_AFTER_INPUT: Duration = Duration::from_millis(120);
 const CLOSE_RETRY: Duration = Duration::from_secs(5);
 const TAB_CLOSE_RETRY: Duration = Duration::from_secs(10);
+const TAB_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const LARGE_CHANGE_SHARE: f32 = 0.3;
 const SETTLE_QUIET: Duration = Duration::from_millis(80);
 const EXTENDED_SETTLE_QUIET: Duration = Duration::from_millis(250);
@@ -367,12 +369,17 @@ struct TabStrip {
 enum TabCleanup {
     NoExtra,
     FilledBlank,
+    CloseTabs,
     Compare(Arc<[u8]>),
     ExtraBehind(Arc<[u8]>),
 }
 
 const TAB_STRIP_HEIGHT: f64 = 44.0;
 const TAB_TOLERANCE: f64 = 40.0;
+const CLOSE_TABS_NOTICE: &str = "Reply closetabs now to close all the tabs you opened and keep the user's tabs. Only if one should stay open for the user, close the others one at a time.";
+const UNCLEAR_TABS: &str =
+    "Cannot identify all the user's tabs. Close extra tabs one at a time with key ctrl+w or the x.";
+const KEEP_TABS: &str = "The user may want a tab left open. Close only unneeded tabs one at a time with key ctrl+w or the x.";
 const NO_EXTRA_TABS: &str = "This window has no extra tabs. Leave its tabs open.";
 const FILLED_BLANK: &str = "This browser started with one empty tab, and you opened a page in it. If the user only wanted information from this page, reply replacetab now: it brings the empty tab back. Only if the user wants the page itself left open, or it holds unsaved work, repeat done with the same answer.";
 
@@ -402,6 +409,39 @@ fn logical_click_point(
         (x as f64 / picture.scale) as u32,
         (y as f64 / picture.scale) as u32,
     ))
+}
+
+#[derive(Default)]
+struct TabMeasurement {
+    plus_x: Option<f64>,
+    marks: Vec<u32>,
+}
+
+impl TabMeasurement {
+    fn read(picture: &Picture) -> Self {
+        let suffix = picture
+            .scene
+            .focused_window_title
+            .as_deref()
+            .and_then(browser_suffix);
+        if !matches!(suffix, Some(" - Google Chrome" | " - Chromium")) || picture.height == 0 {
+            return Self::default();
+        }
+        let Some(image) =
+            decode_picture(picture).filter(|image| image.width() == picture.image_width)
+        else {
+            return Self::default();
+        };
+        let scale = image_pixels_per_logical_pixel(&image, picture);
+        Self {
+            plus_x: TabStrip::plus_x(&image, scale),
+            marks: tab_title::marks(&image, picture, scale),
+        }
+    }
+
+    fn count(&self) -> Option<usize> {
+        tab_title::count(&self.marks, self.plus_x)
+    }
 }
 
 impl TabStrip {
@@ -477,17 +517,15 @@ impl TabStrip {
                 .is_some_and(|title| title.ends_with(self.suffix))
     }
 
-    fn picture_plus_x(picture: &Picture) -> Option<f64> {
-        let suffix = browser_suffix(picture.scene.focused_window_title.as_deref()?)?;
-        if !matches!(suffix, " - Google Chrome" | " - Chromium") || picture.height == 0 {
+    fn count(&self) -> Option<usize> {
+        tab_title::count(&self.title_marks, self.plus_x)
+    }
+
+    fn close_target(&self, now: &TabMeasurement) -> Option<usize> {
+        if now.count()? <= self.count()? {
             return None;
         }
-        let image = decode_picture(picture)?;
-        if image.width() != picture.image_width {
-            return None;
-        }
-        let scale = image_pixels_per_logical_pixel(&image, picture);
-        Self::plus_x(&image, scale)
+        tab_title::rightmost_extra(&self.title_marks, &now.marks)
     }
 
     fn extra_tabs(&self, picture: &Picture, plus_x: impl FnOnce() -> Option<f64>) -> Option<bool> {
@@ -736,6 +774,11 @@ impl DoneCheck {
 
     fn answer_notice(&self, tabs: Option<&TabCleanup>) -> Option<String> {
         let answer: String = self.answer.as_ref()?.chars().take(600).collect();
+        if matches!(tabs, Some(TabCleanup::CloseTabs)) {
+            return Some(format!(
+                "Your answer {answer:?} is kept for the user. {CLOSE_TABS_NOTICE}"
+            ));
+        }
         if matches!(tabs, Some(TabCleanup::ExtraBehind(_))) {
             return Some(format!(
                 "Your answer {answer:?} is kept for the user. It is final: do not check or compare anything again and do not open any page. The page shown was open before the task and stays. The tab strip still has extra tabs that you opened; the narrow extra picture shows the strip when the task began. Reply with one click on the x of an extra tab."
@@ -883,6 +926,11 @@ fn cleanup_notice(
         text.push_str(&format!(
             " {NO_EXTRA_TABS} If nothing else is left to close, repeat done with the same answer."
         ));
+        return text;
+    }
+    if let Some(TabCleanup::CloseTabs) = tabs {
+        text.push(' ');
+        text.push_str(CLOSE_TABS_NOTICE);
         return text;
     }
     if let Some(TabCleanup::Compare(_)) = tabs {
@@ -1136,10 +1184,19 @@ pub enum Effect {
 }
 
 #[derive(Clone, Debug)]
+struct ClosingTabs {
+    expected: Option<usize>,
+    clicks: usize,
+    deadline: Instant,
+    done: Option<Option<String>>,
+}
+
+#[derive(Clone, Debug)]
 struct RoundSeed {
     logical: u64,
     notices: Vec<String>,
     done_check: Option<CleanupCheck>,
+    closing_tabs: Option<ClosingTabs>,
     click_y: Option<f64>,
     zoom: Option<NormalizedRect>,
     after_submit: bool,
@@ -1363,6 +1420,7 @@ struct Round {
     turn: u64,
     epoch: u64,
     picture: Option<Picture>,
+    tab_measurement: OnceCell<TabMeasurement>,
     sent_tab_strip: bool,
     tab_protection: Option<&'static str>,
     parser: LineParser,
@@ -1408,6 +1466,21 @@ enum IdleRound {
 }
 
 impl Round {
+    fn measure_tabs(&self) -> Option<&TabMeasurement> {
+        let picture = self.picture.as_ref()?;
+        Some(
+            self.tab_measurement
+                .get_or_init(|| TabMeasurement::read(picture)),
+        )
+    }
+
+    fn automatic_tab_click(&self) -> bool {
+        self.seed
+            .closing_tabs
+            .as_ref()
+            .is_some_and(|run| run.clicks > 0)
+    }
+
     fn text_over(&self) -> bool {
         self.text_done || self.turn_cancelled || self.engine_terminal
     }
@@ -2623,17 +2696,7 @@ impl TaskMachine {
         if let Some((deadline, _)) = self.settle_deadline() {
             deadlines.push(deadline);
         }
-        if self.phase == Phase::ChangeSettling {
-            if let Some(seed_since) = self.change_seed_since() {
-                let quiet_start = self
-                    .last_change_at
-                    .filter(|last| *last >= seed_since)
-                    .unwrap_or(seed_since);
-                deadlines.push(
-                    (quiet_start + CHANGE_RESTART_QUIET).min(seed_since + CHANGE_RESTART_MAX),
-                );
-            }
-        }
+        deadlines.extend(self.change_settle_deadline());
         deadlines.extend(
             self.usage_drains
                 .iter()
@@ -2924,9 +2987,11 @@ impl TaskMachine {
                 // is taken afterwards.
                 if let Some(preflight) = self.preflight.as_mut() {
                     preflight.seed.done_check = None;
+                    preflight.seed.closing_tabs = None;
                 }
                 if let Some(seed) = self.change_seed.as_mut() {
                     seed.done_check = None;
+                    seed.closing_tabs = None;
                 }
                 self.context.add_user_text(&text);
                 self.touch();
@@ -3050,6 +3115,7 @@ impl TaskMachine {
             logical,
             notices,
             done_check: None,
+            closing_tabs: None,
             click_y: None,
             zoom: None,
             after_submit: false,
@@ -3076,6 +3142,7 @@ impl TaskMachine {
             logical,
             notices,
             done_check: round.seed.done_check.clone(),
+            closing_tabs: None,
             click_y: round.seed.click_y,
             zoom: round.zoom_next.or(round.seed.zoom),
             after_submit: round.seed.after_submit,
@@ -3313,19 +3380,27 @@ impl TaskMachine {
         self.start_round(preflight.seed, Some(success), running_apps, now, effects);
     }
 
-    fn observe_tabs(&mut self, seed: &RoundSeed, picture: &Picture) -> Option<TabCleanup> {
+    fn observe_tabs(
+        &mut self,
+        seed: &RoundSeed,
+        picture: &Picture,
+        measurement: &OnceCell<TabMeasurement>,
+        offer_close: bool,
+    ) -> Option<TabCleanup> {
         let id = self.target.app_id();
         // Compare this picture with both the last close and the start of the task.
-        let plus_x = std::cell::LazyCell::new(|| TabStrip::picture_plus_x(picture));
+        let measure = || measurement.get_or_init(|| TabMeasurement::read(picture));
         if self.pending_closes.get(id).is_some_and(|close| {
             matches!(close.watch, CloseWatch::Tab { plus_x: Some(start), scale }
-                if scale == picture.scale && plus_x.is_some_and(|x| x + TAB_TOLERANCE < start))
+                if scale == picture.scale && measure().plus_x.is_some_and(|x| x + TAB_TOLERANCE < start))
         }) {
             self.pending_closes.remove(id);
         }
         let strip = self.tab_strips.get(id);
         if self.done_check.has_kept_answer() {
-            let measured = strip.filter(|s| s.matches(picture)).and_then(|_| *plus_x);
+            let measured = strip
+                .filter(|s| s.matches(picture))
+                .and_then(|_| measure().plus_x);
             self.done_check
                 .progress
                 .observe(picture.scene.window_count, measured);
@@ -3334,7 +3409,7 @@ impl TaskMachine {
         let extra = self
             .done_check
             .cleaning_up()
-            .then(|| strip.extra_tabs(picture, || *plus_x))
+            .then(|| strip.extra_tabs(picture, || measure().plus_x))
             .flatten();
         if extra == Some(false) {
             return Some(if strip.filled_blank_tab(picture) {
@@ -3363,6 +3438,9 @@ impl TaskMachine {
         {
             return None;
         }
+        if offer_close && extra == Some(true) && strip.close_target(measure()).is_some() {
+            return Some(TabCleanup::CloseTabs);
+        }
         let jpeg = Arc::clone(&strip.jpeg);
         Some(if behind {
             TabCleanup::ExtraBehind(jpeg)
@@ -3379,13 +3457,12 @@ impl TaskMachine {
         now: Instant,
         effects: &mut Vec<Effect>,
     ) {
-        let quiet_at_picture = self
-            .last_change_at
-            .is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_millis(300));
         self.timing = TimingInstants {
             picture_ready: fetch.as_ref().map(|_| now),
             ..TimingInstants::default()
         };
+        let measurement = OnceCell::new();
+        let mut close_failed = false;
         if let Some(success) = &fetch {
             static NEXT_PICTURE: AtomicU64 = AtomicU64::new(1);
             self.last_picture = Some(TaskPicture {
@@ -3395,15 +3472,86 @@ impl TaskMachine {
             let id = self.target.app_id();
             if !self.done_check.first_windows.contains_key(id) {
                 if let Some(strip) = TabStrip::capture(&success.picture) {
+                    let _ = measurement.set(TabMeasurement {
+                        plus_x: strip.plus_x,
+                        marks: strip.title_marks.clone(),
+                    });
                     self.tab_strips.insert(id.to_owned(), strip);
                 }
             }
             self.save |= self.done_check.observe(id, &success.picture);
+            if let Some(mut run) = seed.closing_tabs.take() {
+                self.check_time_limit(now, effects);
+                if self.state != TaskState::Running {
+                    return;
+                }
+                let picture = &success.picture;
+                let strip = self
+                    .tab_strips
+                    .get(self.target.app_id())
+                    .filter(|s| s.matches(picture));
+                let measure = || measurement.get_or_init(|| TabMeasurement::read(picture));
+                let start = strip.and_then(TabStrip::count);
+                let count = start.and_then(|_| measure().count());
+                let confirmed = run.expected.is_none() || count == run.expected;
+                let finished = confirmed && count.is_some() && count == start;
+                if confirmed && !finished && now < run.deadline {
+                    if let Some((x, n)) = strip.and_then(|s| s.close_target(measure())).zip(count) {
+                        let command = self.tab_click(picture, x, run.clicks == 0);
+                        run.clicks += 1;
+                        run.expected = Some(n - 1);
+                        let done = if run.expected == start {
+                            run.done.take()
+                        } else {
+                            None
+                        };
+                        seed.closing_tabs = Some(run);
+                        self.prepare_round(seed, Some(picture.clone()), measurement, now);
+                        if let Some(round) = self.round.as_mut() {
+                            round.after_close = Some(CloseTail::Waiting);
+                            if let Some(text) = done {
+                                round.items.push_back(QueuedItem::Done { text });
+                            }
+                        }
+                        self.send_input(1, command, now, effects);
+                        return;
+                    }
+                }
+                if !finished && start.is_some() && now < run.deadline {
+                    seed.closing_tabs = Some(run);
+                    self.change_seed = Some(seed);
+                    self.settle_since = Some(now);
+                    self.phase = Phase::ChangeSettling;
+                    self.touch();
+                    return;
+                }
+                if run.clicks == 0 {
+                    let reason = if finished {
+                        NO_EXTRA_TABS
+                    } else {
+                        UNCLEAR_TABS
+                    };
+                    let outcome = CommandOutcome::ProtectedClose(reason);
+                    seed.notices.push(outcome.text());
+                    self.note_command_step(&Command::CloseTabs, &outcome, now, effects);
+                    if self.state != TaskState::Running {
+                        return;
+                    }
+                    close_failed = true;
+                } else if !finished {
+                    let closed = run.clicks - usize::from(!confirmed);
+                    let unit = if closed == 1 { "tab" } else { "tabs" };
+                    seed.notices.push(format!(
+                        "Closed {closed} {unit} so far — close the rest one at a time."
+                    ));
+                    close_failed = true;
+                }
+            }
             // A retry needs fresh instructions for its picture, but counts as the same check.
             if let Some(check) = seed.done_check.as_mut().filter(|check| !check.given) {
                 // A close or a late window change can leave the old strip out of date.
-                if check.recheck_tabs {
-                    self.check_tab_count(Some(&success.picture));
+                if check.recheck_tabs && !close_failed {
+                    self.check_tab_count(Some((&success.picture, &measurement)));
                     if !self
                         .done_check
                         .needs_cleanup(&check.remaining, self.next_command)
@@ -3429,7 +3577,8 @@ impl TaskMachine {
             }
         }
         let picture = fetch.as_ref().map(|success| &success.picture);
-        let tabs = picture.and_then(|picture| self.observe_tabs(&seed, picture));
+        let tabs = picture
+            .and_then(|picture| self.observe_tabs(&seed, picture, &measurement, !close_failed));
         if self.done_check.progress.exhausted(false) {
             self.finish_done(now, effects);
             return;
@@ -3455,7 +3604,7 @@ impl TaskMachine {
                         && !self.has_apps_to_close()
                 }
             };
-            if only_tabs && self.done_check.changed_windows.is_empty() {
+            if only_tabs && !close_failed && self.done_check.changed_windows.is_empty() {
                 self.finish_done(now, effects);
                 return;
             }
@@ -3560,7 +3709,6 @@ impl TaskMachine {
         };
         let request = self.context.build_request(prompt);
         let sent_tab_strip = request.has_tab_strip;
-        self.latest_changed_since_fetch = None;
         let turn = self.next_turn;
         self.next_turn += 1;
         effects.push(Effect::StartTurn {
@@ -3568,21 +3716,42 @@ impl TaskMachine {
             turn,
             request,
         });
+        self.prepare_round(seed, fetch.map(|success| success.picture), measurement, now);
+        if let Some(round) = self.round.as_mut() {
+            round.sent_tab_strip = sent_tab_strip;
+            round.tab_protection = tab_protection;
+        }
+    }
+
+    fn prepare_round(
+        &mut self,
+        seed: RoundSeed,
+        picture: Option<Picture>,
+        measurement: OnceCell<TabMeasurement>,
+        now: Instant,
+    ) {
+        let quiet_at_picture = self
+            .last_change_at
+            .is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_millis(300));
+        let unchanged = picture.is_some() && self.latest_changed_since_fetch.is_none();
+        self.latest_changed_since_fetch = None;
+        let automatic = seed.closing_tabs.is_some();
         self.round = Some(Round {
             logical: seed.logical,
-            turn,
+            turn: self.next_turn - 1,
             epoch: self.run_epoch,
-            picture: fetch.map(|success| success.picture),
-            sent_tab_strip,
-            tab_protection,
+            picture,
+            tab_measurement: measurement,
+            sent_tab_strip: false,
+            tab_protection: None,
             parser: LineParser::default(),
             quiet_at_picture,
             change_restart_used: seed.change_restart_used,
             seed,
-            text_started: false,
-            text_done: false,
+            text_started: automatic,
+            text_done: automatic,
             turn_cancelled: false,
-            engine_terminal: false,
+            engine_terminal: automatic,
             engine_failure: None,
             assistant_lines: Vec::new(),
             invalid: Vec::new(),
@@ -3776,11 +3945,13 @@ impl TaskMachine {
         let outcome = CommandOutcome::from_action(&result);
         let command = active.command.clone();
         let sequence = active.sequence;
+        let closing =
+            command.closes_window() || self.round.as_ref().is_some_and(Round::automatic_tab_click);
         let needs_watch = matches!(
             command,
             Command::Click { .. } | Command::Drag { .. } | Command::Key { .. }
         ) && outcome == CommandOutcome::Ok
-            && !command.closes_window();
+            && !closing;
         let mut post: Option<(PauseReason, String)> = None;
         if let Some(round) = self.round.as_mut() {
             round.records.push(CommandRecord {
@@ -3795,12 +3966,12 @@ impl TaskMachine {
             }
             match &outcome {
                 CommandOutcome::Ok => {
-                    self.done_check.input_since_check |= !command.closes_window();
+                    self.done_check.input_since_check |= !closing;
                     self.click_wait.watch_input(&command, active.started_at);
                     if matches!(command, Command::ReplaceTab) {
                         self.click_wait
                             .forget_app(self.target.app_id(), &self.target);
-                    } else if plain_left_click(&command) {
+                    } else if !closing && plain_left_click(&command) {
                         round.pending_click = Some((active.started_at, elapsed));
                         if let (Some(point), Some(picture)) =
                             (self.click_wait.clicked, round.picture.as_ref())
@@ -3867,7 +4038,7 @@ impl TaskMachine {
                 | CommandOutcome::Listed(_) => {}
             }
         }
-        if command.closes_window() && outcome == CommandOutcome::Ok {
+        if closing && outcome == CommandOutcome::Ok {
             // No further input can run. Apply the step limit in close_round_ready
             // after the rest of the reply has had a chance to supply its answer.
             self.record_command_step(&command, &outcome, now);
@@ -4149,7 +4320,7 @@ impl TaskMachine {
                     round.ignore_rest = true;
                     cancel_turn_effect(round, effects);
                 } else {
-                    if command.closes_window() {
+                    if command.closes_window() || command == Command::CloseTabs {
                         round.after_close = Some(CloseTail::Waiting);
                     }
                     round
@@ -4557,18 +4728,9 @@ impl TaskMachine {
     }
 
     fn service_change_settling(&mut self, now: Instant, effects: &mut Vec<Effect>) {
-        if self.phase != Phase::ChangeSettling {
-            return;
-        }
-        let Some(since) = self.settle_since else {
-            return;
-        };
-        let quiet_start = self
-            .last_change_at
-            .filter(|last| *last >= since)
-            .unwrap_or(since);
-        if now.saturating_duration_since(quiet_start) >= CHANGE_RESTART_QUIET
-            || now.saturating_duration_since(since) >= CHANGE_RESTART_MAX
+        if self
+            .change_settle_deadline()
+            .is_some_and(|deadline| now >= deadline)
         {
             if let Some(seed) = self.change_seed.take() {
                 self.settle_since = None;
@@ -4674,6 +4836,12 @@ impl TaskMachine {
             QueuedItem::Done { text } => {
                 let check_apps = self.has_apps_to_close();
                 if let Some(round) = self.round.as_mut() {
+                    if let Some(closing) =
+                        round.seed.closing_tabs.as_mut().filter(|c| c.clicks == 0)
+                    {
+                        closing.done = Some(text);
+                        return;
+                    }
                     round
                         .assistant_lines
                         .push(Command::Done { text: text.clone() }.source());
@@ -4703,7 +4871,7 @@ impl TaskMachine {
 
     // Use the last picture before done or leaving this app. A background
     // tab can move the + without changing the focused window's title.
-    fn check_tab_count(&mut self, fresh: Option<&Picture>) {
+    fn check_tab_count(&mut self, fresh: Option<(&Picture, &OnceCell<TabMeasurement>)>) {
         if self.next_command == 1 {
             return;
         }
@@ -4712,11 +4880,15 @@ impl TaskMachine {
             if round.input_started > 0 || round.tab_protection.is_some() {
                 return None;
             }
-            round.picture.as_ref()
+            Some((round.picture.as_ref()?, &round.tab_measurement))
         });
         let id = self.target.app_id();
-        if let Some((strip, picture)) = self.tab_strips.get(id).zip(picture) {
-            self.save |= match strip.extra_tabs(picture, || TabStrip::picture_plus_x(picture)) {
+        if let Some((strip, (picture, measurement))) = self.tab_strips.get(id).zip(picture) {
+            self.save |= match strip.extra_tabs(picture, || {
+                measurement
+                    .get_or_init(|| TabMeasurement::read(picture))
+                    .plus_x
+            }) {
                 Some(true) => self.done_check.changed_windows.insert(id.to_owned()),
                 Some(false) if !strip.filled_blank_tab(picture) => {
                     self.done_check.changed_windows.remove(id)
@@ -5169,12 +5341,7 @@ impl TaskMachine {
             && !current_requests(&self.request_text, &self.context.history).any(mentions_closing)
     }
 
-    fn blocked_close(
-        &self,
-        command: &Command,
-        now: Instant,
-        plus_x: impl FnOnce(&Picture) -> Option<f64>,
-    ) -> Option<CommandOutcome> {
+    fn blocked_close(&self, command: &Command, now: Instant) -> Option<CommandOutcome> {
         let round = self.round.as_ref()?;
         let id = self.target.app_id();
         let picture = round.picture.as_ref()?;
@@ -5208,7 +5375,7 @@ impl TaskMachine {
                 && round.successful_inputs().next().is_none()
                 && self.protect_user_window()
                 && self.tab_strips.get(id).is_some_and(|strip| {
-                    strip.extra_tabs(picture, || plus_x(picture)) == Some(false)
+                    strip.extra_tabs(picture, || round.measure_tabs()?.plus_x) == Some(false)
                 })
             {
                 return Some(CommandOutcome::ProtectedClose(
@@ -5261,18 +5428,14 @@ impl TaskMachine {
         if strip.title_marks.is_empty() || !strip.matches(picture) {
             return None;
         }
-        let image = decode_picture(picture)?;
-        if image.width() != picture.image_width {
-            return None;
-        }
-        let scale = image_pixels_per_logical_pixel(&image, picture);
-        let now = tab_title::marks(&image, picture, scale);
-        let (start, score) = tab_title::best_match(&strip.title_marks, &now, x as usize, middle)?;
+        let now = round.measure_tabs()?;
+        let (start, score) =
+            tab_title::best_match(&strip.title_marks, &now.marks, x as usize, middle)?;
         let (kept, position) = if score >= 0.70 {
             (&mut strip.kept_tabs, start)
         } else if !self.done_check.cleaning_up()
             && round.successful_inputs().next().is_none()
-            && strip.extra_tabs(picture, || TabStrip::plus_x(&image, scale)) == Some(false)
+            && strip.extra_tabs(picture, || now.plus_x) == Some(false)
         {
             // Unrelated titles can have the same weak match on the starting strip.
             (&mut strip.kept_clicks, x as usize)
@@ -5298,11 +5461,30 @@ impl TaskMachine {
         self.check_delayed_reaction();
         self.capture_pending_click();
         let closes_window = command.closes_window();
-        let measured = std::cell::OnceCell::new();
-        let plus_x =
-            |picture: &Picture| *measured.get_or_init(|| TabStrip::picture_plus_x(picture));
-        let blocked = if closes_window {
-            self.blocked_close(&command, now, plus_x)
+        let blocked = if command == Command::CloseTabs {
+            if current_requests(&self.request_text, &self.context.history).any(may_want_app_open) {
+                Some(CommandOutcome::ProtectedClose(KEEP_TABS))
+            } else if self
+                .tab_strips
+                .get(self.target.app_id())
+                .and_then(TabStrip::count)
+                .is_none()
+            {
+                Some(CommandOutcome::ProtectedClose(UNCLEAR_TABS))
+            } else {
+                if let Some(round) = self.round.as_mut() {
+                    round.assistant_lines.push(command.source());
+                    round.seed.closing_tabs = Some(ClosingTabs {
+                        expected: None,
+                        clicks: 0,
+                        deadline: now + TAB_CLOSE_TIMEOUT,
+                        done: None,
+                    });
+                }
+                return;
+            }
+        } else if closes_window {
+            self.blocked_close(&command, now)
         } else {
             self.blocked_tab_click(&command)
                 .or_else(|| self.blocked_click(&command, now))
@@ -5317,7 +5499,10 @@ impl TaskMachine {
                     started_at: now,
                     result_at: now,
                 };
-                if closes_window || outcome == CommandOutcome::KeptTab {
+                if closes_window
+                    || command == Command::CloseTabs
+                    || outcome == CommandOutcome::KeptTab
+                {
                     round.ignore_rest = true;
                     round.text_done = true;
                     skip_queued(round, now);
@@ -5345,6 +5530,17 @@ impl TaskMachine {
             self.note_command_step(&command, &outcome, now, effects);
             return;
         }
+        self.send_input(sequence, command, now, effects);
+    }
+
+    fn send_input(
+        &mut self,
+        sequence: u64,
+        command: Command,
+        now: Instant,
+        effects: &mut Vec<Effect>,
+    ) {
+        let closes_window = command.closes_window();
         let Some(picture) = self.round.as_ref().and_then(|round| round.picture.as_ref()) else {
             return;
         };
@@ -5392,7 +5588,11 @@ impl TaskMachine {
             {
                 (
                     CloseWatch::Tab {
-                        plus_x: plus_x(picture),
+                        plus_x: self
+                            .round
+                            .as_ref()
+                            .and_then(Round::measure_tabs)
+                            .and_then(|m| m.plus_x),
                         scale: picture.scale,
                     },
                     WindowHistory::from(&picture.scene),
@@ -5448,7 +5648,9 @@ impl TaskMachine {
         }
         if let Some(round) = self.round.as_mut() {
             round.input_started += 1;
-            round.assistant_lines.push(command.source());
+            if !round.automatic_tab_click() {
+                round.assistant_lines.push(command.source());
+            }
             round.active = Some(ActiveCommand {
                 sequence,
                 id,
@@ -5470,6 +5672,23 @@ impl TaskMachine {
             focus,
             action,
         });
+    }
+
+    fn tab_click(&self, picture: &Picture, x: usize, first: bool) -> Command {
+        let (width, height) = match self.settings.coordinate_space {
+            CoordinateSpace::Normalized => (1000.0, 1000.0),
+            CoordinateSpace::ImagePixels => {
+                (picture.image_width as f64, picture.image_height as f64)
+            }
+        };
+        Command::Click {
+            x: (x as f64 + 0.5) * picture.scale * width / picture.width as f64,
+            y: 20.0 * picture.scale * height / picture.height as f64,
+            button: MouseButton::Left,
+            count: 1,
+            modifiers: Modifiers::default(),
+            label: first.then(|| "closetabs".into()),
+        }
     }
 
     fn cursor_for_command(&self, command: &Command) -> Option<(f64, f64, CursorKind)> {
@@ -5586,6 +5805,23 @@ impl TaskMachine {
         resolve_unfinished(&mut round, now);
         round.records.sort_by_key(|record| record.sequence);
         self.retire_turn(&round, now, effects);
+        if round.automatic_tab_click() {
+            // A click has its own step and settling, but no engine turn or cleanup retry.
+            if round.done_check_pending.is_some() {
+                self.push_round_context(&round);
+            }
+            let mut seed = self.fresh_seed(Vec::new());
+            seed.done_check = round.done_check_pending.take();
+            let success = round.successful_inputs().next_back().map(|r| r.result_at);
+            self.done_check.closed_window = success.is_some() && self.done_check.has_kept_answer();
+            if let Some(mut run) = round.seed.closing_tabs.take() {
+                run.deadline = success.map_or(now, |at| at + TAB_CLOSE_TIMEOUT);
+                seed.closing_tabs = Some(run);
+            }
+            self.save = true;
+            self.begin_seed(seed, now, effects);
+            return;
+        }
         if round.sent_tab_strip
             && !round.text_started
             && round
@@ -5623,6 +5859,7 @@ impl TaskMachine {
         self.lease_losses = 0;
 
         if attempted_input == 0
+            && round.seed.closing_tabs.is_none()
             && !round.records.iter().any(|record| {
                 record.outcome.withheld()
                     || matches!(
@@ -5644,11 +5881,9 @@ impl TaskMachine {
         if self.done_check.has_kept_answer() {
             self.done_check.progress.count(&round);
             // The next picture can still prove a click or shortcut closed a tab.
-            if self
-                .done_check
-                .progress
-                .exhausted(round.successful_inputs().next().is_some())
-            {
+            if self.done_check.progress.exhausted(
+                round.seed.closing_tabs.is_some() || round.successful_inputs().next().is_some(),
+            ) {
                 self.finish_done(now, effects);
                 return;
             }
@@ -5794,6 +6029,10 @@ impl TaskMachine {
 
         let mut seed = self.fresh_seed(notices);
         seed.after_submit = after_submit;
+        if let Some(mut run) = round.seed.closing_tabs.take() {
+            run.deadline = now + TAB_CLOSE_TIMEOUT;
+            seed.closing_tabs = Some(run);
+        }
         // A tab-strip click cannot have closed an extra tab if there was none.
         if round.tab_protection.is_none() {
             seed.click_y = self.last_click_y(&round);
@@ -6586,10 +6825,23 @@ impl TaskMachine {
         }
     }
 
-    fn change_seed_since(&self) -> Option<Instant> {
-        (self.phase == Phase::ChangeSettling)
-            .then_some(self.settle_since)
-            .flatten()
+    fn change_settle_deadline(&self) -> Option<Instant> {
+        if self.phase != Phase::ChangeSettling {
+            return None;
+        }
+        let since = self.settle_since?;
+        let quiet_start = self
+            .last_change_at
+            .filter(|last| *last >= since)
+            .unwrap_or(since);
+        let deadline = (quiet_start + CHANGE_RESTART_QUIET).min(since + CHANGE_RESTART_MAX);
+        Some(
+            self.change_seed
+                .as_ref()?
+                .closing_tabs
+                .as_ref()
+                .map_or(deadline, |run| deadline.min(run.deadline)),
+        )
     }
 
     fn settle_deadline(&self) -> Option<(Instant, SettleCompletion)> {
@@ -6682,6 +6934,7 @@ fn input_command(command: &Command) -> bool {
             | Command::Type { .. }
             | Command::Key { .. }
             | Command::ReplaceTab
+            | Command::CloseTabs
     )
 }
 
@@ -6694,6 +6947,7 @@ fn command_kind(command: &Command) -> &'static str {
         Command::Type { .. } => "type",
         Command::Key { .. } => "key",
         Command::ReplaceTab => "replacetab",
+        Command::CloseTabs => "closetabs",
         Command::Wait { .. } => "wait",
         Command::Look => "look",
         Command::Apps => "apps",
@@ -9491,6 +9745,398 @@ mod tests {
                 focused_window_title: Some(title.into()),
                 ..scene()
             },
+        }
+    }
+
+    fn strip_picture(frame: u64, title: &str, titles: &[u32], scale: f64) -> Picture {
+        let tabs: Vec<_> = titles
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| (256 + i as u32 * 238, t))
+            .collect();
+        scaled_tabs(
+            frame,
+            title,
+            292 + 238 * (titles.len() as u32 - 1),
+            1,
+            false,
+            &tabs,
+            scale,
+        )
+    }
+
+    fn assert_tab_click(effects: &[Effect], id: u64, frame: u64, x: u32, scale: f64) {
+        assert_eq!(act_commands(effects), [id]);
+        assert!(effects.iter().any(|e| matches!(e,
+            Effect::Act {frame: f, action: AgentAction::Click {x: cx, y, button: 0, count: 1, modifiers}, ..}
+            if *f == frame && modifiers.is_empty() && (*cx as f64 / scale - x as f64).abs() <= 1.0 && (*y as f64 / scale - 20.0).abs() <= 1.0
+        )));
+        assert!(effects.iter().any(
+            |e| matches!(e, Effect::PublishCursor { x: cx, y, kind: CursorKind::Click }
+            if (cx * 1280.0 - x as f64).abs() <= 1.0 && (y * 240.0 - 20.0).abs() <= 1.0)
+        ));
+        assert!(!effects
+            .iter()
+            .any(|e| matches!(e, Effect::StartTurn { .. })));
+    }
+
+    #[test]
+    fn closetabs_closes_two_tabs_in_one_reply_and_delivers_the_answer() {
+        for (title, scale) in [(START_PAGE, 1.0), (GUIDE, 1.5)] {
+            let page = |frame, title, titles: &[u32]| strip_picture(frame, title, titles, scale);
+            let mut h = browser_task("Compare", page(1, START_PAGE, &[6, 10]));
+            click_cycle(&mut h, 1, 1, 1, 1);
+            h.round_with_picture(2, page(2, title, &[6, 14, 18, 10]), None);
+            h.text(2, "done \"12\"\n");
+            let offer = h.round_with_picture(3, page(3, title, &[6, 14, 18, 10]), None);
+            assert!(
+                request_text(&offer).contains(CLOSE_TABS_NOTICE),
+                "{}",
+                request_text(&offer)
+            );
+            assert_eq!(request_images(&offer).len(), 1);
+            assert!(act_commands(&h.reply(3, "closetabs\n")).is_empty());
+            let first = h.round_with_picture(4, page(4, title, &[6, 14, 18, 10]), None);
+            assert_tab_click(&first, 2, 4, 732, scale);
+            h.result(2, ActionResult::Ok);
+            h.tick(400);
+            let second = h.round_with_picture(5, page(5, title, &[6, 14, 10]), None);
+            assert_tab_click(&second, 3, 5, 494, scale);
+            h.result(3, ActionResult::Ok);
+            h.tick(400);
+            let end = h.round_with_picture(6, page(6, START_PAGE, &[6, 10]), None);
+            assert!(!has_start_turn(&end, 4));
+            assert_eq!(h.machine.next_turn, 4);
+            assert_eq!(h.machine.state, TaskState::Done);
+            assert_eq!(h.machine.summary.as_deref(), Some("12"));
+            let steps = &h.machine.steps[2..];
+            assert_eq!(steps.len(), 2);
+            assert!(steps
+                .iter()
+                .all(|s| s.kind == "click" && s.result == StepResult::Ok));
+            assert_eq!(
+                steps
+                    .iter()
+                    .filter(|s| s.text.contains("closetabs"))
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn closetabs_preserves_the_old_notices_for_uncertain_titles_and_counts() {
+        let first = strip_picture(1, START_PAGE, &[6, 10], 1.0);
+        for now in [
+            strip_picture(2, GUIDE, &[6, 6, 10], 1.0), // Extra copy of a starting title.
+            strip_picture(2, GUIDE, &[6, 14, 18], 1.0), // Navigated the second tab.
+            strip_picture(2, GUIDE, &[10, 14, 6], 1.0), // Out of order.
+            strip_picture(2, GUIDE, &[6, 14, 6], 1.0), // Same starting position twice.
+            drawn_tabs(2, GUIDE, 768, 1, false, &[(256, 6), (494, 10)]),
+            drawn_tabs(2, GUIDE, 1212, 1, false, &[(256, 6), (494, 14), (732, 10)]),
+        ] {
+            let mut h = browser_task("Compare", first.clone());
+            request_cleanup(&mut h);
+            let check = h.round_with_picture(2, now.clone(), None);
+            assert_eq!(request_images(&check).len(), 2);
+            assert!(request_text(&check).contains("Compare the two."));
+            assert!(!request_text(&check).contains(CLOSE_TABS_NOTICE));
+            h.reply(2, "closetabs\ndone \"wrong\"\n");
+            h.now += TAB_CLOSE_TIMEOUT;
+            let refused = h.round_with_picture(3, now, None);
+            assert!(act_commands(&refused).is_empty());
+            assert!(request_text(&refused).contains(&format!("not done: {UNCLEAR_TABS}")));
+            assert_eq!(h.machine.done_check.answer.as_deref(), Some("30"));
+        }
+    }
+
+    #[test]
+    fn closetabs_requires_a_readable_chrome_strip_and_no_request_to_keep_tabs() {
+        let chrome = strip_picture(1, START_PAGE, &[6], 1.0);
+        for (request, first, reason) in [
+            ("Keep it", chrome.clone(), KEEP_TABS),
+            ("保留结果", chrome.clone(), KEEP_TABS),
+            (
+                "Compare",
+                strip_picture(1, "Start — Mozilla Firefox", &[6], 1.0),
+                UNCLEAR_TABS,
+            ),
+            (
+                "Compare",
+                drawn_tabs(1, START_PAGE, 530, 1, false, &[(256, 6)]),
+                UNCLEAR_TABS,
+            ),
+        ] {
+            let mut h = browser_task(request, first.clone());
+            let refused = h.reply(1, "closetabs\ndone \"wrong\"\n");
+            assert!(act_commands(&refused).is_empty());
+            let next = h.round_with_picture(2, first, None);
+            assert!(request_text(&next).contains(&format!("not done: {reason}")));
+            assert!(h.machine.done_check.answer.is_none());
+        }
+        let mut h = browser_task("Read", chrome.clone());
+        h.reply(1, "closetabs\n");
+        let next = h.round_with_picture(2, chrome, None);
+        assert!(request_text(&next).contains("not done: This window has no extra tabs."));
+        assert!(act_commands(&next).is_empty());
+    }
+
+    #[test]
+    fn closetabs_rechecks_a_moving_strip_and_closes_to_the_left_of_the_users_tab() {
+        for (scale, space) in [
+            (1.25, CoordinateSpace::Normalized),
+            (2.0, CoordinateSpace::ImagePixels),
+        ] {
+            let mut h = browser_task("Read", strip_picture(1, START_PAGE, &[6], scale));
+            h.machine.settings.coordinate_space = space;
+            h.text(1, "look\n");
+            h.round_with_picture(2, strip_picture(2, GUIDE, &[6, 10], scale), None);
+            h.reply(2, "closetabs\n");
+            let moving = scaled_tabs(3, GUIDE, 440, 1, false, &[(256, 6), (405, 10)], scale);
+            let effects = h.round_with_picture(3, moving, None);
+            assert!(act_commands(&effects).is_empty() && !has_start_turn(&effects, 3));
+            assert_eq!(
+                h.machine.next_deadline(),
+                Some(h.now + CHANGE_RESTART_QUIET)
+            );
+            h.tick(80);
+            let ready = h.round_with_picture(3, strip_picture(4, GUIDE, &[10, 6], scale), None);
+            assert_tab_click(&ready, 1, 4, 256, scale);
+            h.result(1, ActionResult::Ok);
+            h.tick(400);
+            let next = h.round_with_picture(4, strip_picture(5, START_PAGE, &[6], scale), None);
+            assert!(has_start_turn(&next, 3));
+            assert!(h.machine.done_check.answer.is_none());
+        }
+    }
+
+    #[test]
+    fn closetabs_offered_again_with_kept_answer_even_when_unread_count_changes() {
+        let mut h = browser_task(
+            "Read it",
+            strip_picture(1, "(1) Start - Google Chrome", &[6], 1.0),
+        );
+        request_cleanup(&mut h);
+        let check = h.round_with_picture(2, strip_picture(2, GUIDE, &[6, 10, 14], 1.0), None);
+        assert!(request_text(&check).contains(CLOSE_TABS_NOTICE));
+        h.reply(2, "key ctrl+w\n");
+        h.result(2, ActionResult::Ok);
+        h.tick(400);
+        let mut behind = strip_picture(3, "(2) Start - Google Chrome", &[6, 10], 1.0);
+        // Change some strokes at the start of the title as well as the window text.
+        let mut image = decode_picture(&behind).unwrap().to_rgb8();
+        for y in 14..26 {
+            image.put_pixel(78, y, image::Rgb([230; 3]));
+            image.put_pixel(81, y, image::Rgb([40; 3]));
+        }
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+            .encode_image(&image)
+            .unwrap();
+        behind.jpeg = jpeg.into();
+        let next = h.round_with_picture(3, behind.clone(), None);
+        assert_eq!(request_images(&next).len(), 1);
+        assert!(request_text(&next).contains(&format!(
+            "Your answer \"30\" is kept for the user. {CLOSE_TABS_NOTICE}"
+        )));
+        h.reply(3, "closetabs\n");
+        assert_tab_click(&h.round_with_picture(4, behind, None), 3, 3, 494, 1.0);
+        h.result(3, ActionResult::Ok);
+        h.tick(400);
+        h.round_with_picture(5, strip_picture(4, START_PAGE, &[6], 1.0), None);
+        assert_eq!(h.machine.summary.as_deref(), Some("30"));
+    }
+
+    #[test]
+    fn closetabs_respects_a_final_done_and_checks_other_cleanup() {
+        for other in ["none", "window", "app", "blank"] {
+            let title = if other == "blank" {
+                "New Tab - Google Chrome"
+            } else {
+                START_PAGE
+            };
+            let mut h = browser_task("Read", strip_picture(1, title, &[6], 1.0));
+            if other == "window" {
+                h.machine.done_check.changed_windows.insert("other".into());
+            } else if other == "app" {
+                h.input(Input::AppStarted {
+                    id: "editor".into(),
+                    generation: "new".into(),
+                });
+            }
+            h.text(1, "look\n");
+            let tabs = strip_picture(2, GUIDE, &[6, 10, 14], 1.0);
+            h.round_with_picture(2, tabs.clone(), None);
+            h.text(2, "closetabs\ndo");
+            h.tick(2500);
+            h.reply(2, "ne \"Maple\"");
+            assert_tab_click(&h.round_with_picture(3, tabs, None), 1, 2, 732, 1.0);
+            h.result(1, ActionResult::Ok);
+            h.tick(400);
+            let next = h.round_with_picture(4, strip_picture(3, GUIDE, &[6, 10], 1.0), None);
+            assert_tab_click(&next, 2, 3, 494, 1.0);
+            let effects = h.result(2, ActionResult::Ok);
+            if other == "app" {
+                assert!(effects
+                    .iter()
+                    .any(|e| matches!(e, Effect::CheckApps { turn: 2, .. })));
+                h.input(Input::AppsChecked {
+                    turn: 2,
+                    text: Some("Maple".into()),
+                    remaining: vec![RemainingApp {
+                        label: "Editor".into(),
+                        close_by: "editor".into(),
+                    }],
+                });
+            }
+            h.tick(400);
+            let end = h.round_with_picture(5, strip_picture(4, START_PAGE, &[6], 1.0), None);
+            if other == "none" {
+                assert_eq!(h.machine.summary.as_deref(), Some("Maple"));
+                assert!(!has_start_turn(&end, 3));
+            } else {
+                let text = request_text(&end);
+                assert_eq!(h.machine.done_check.answer.as_deref(), Some("Maple"));
+                assert!(text.contains("done \"Maple\""));
+                assert!(text.contains(if other == "blank" {
+                    FILLED_BLANK
+                } else {
+                    NO_EXTRA_TABS
+                }));
+                if other == "app" {
+                    assert!(text.contains("Reply close \"editor\" now"));
+                }
+            }
+        }
+        let mut h = browser_task("Compare", strip_picture(1, START_PAGE, &[6], 1.0));
+        h.reply(1, "done \"Maple\"\nclosetabs\n");
+        assert_eq!(h.machine.summary.as_deref(), Some("Maple"));
+    }
+
+    fn closing_two_tabs() -> Harness {
+        let mut h = browser_task("Compare", strip_picture(1, START_PAGE, &[6], 1.0));
+        request_cleanup(&mut h);
+        let tabs = strip_picture(2, START_PAGE, &[6, 10, 14], 1.0);
+        h.round_with_picture(2, tabs.clone(), None);
+        h.reply(2, "closetabs\n");
+        assert_tab_click(&h.round_with_picture(3, tabs, None), 2, 2, 732, 1.0);
+        h
+    }
+
+    #[test]
+    fn closetabs_waits_for_exactly_one_fewer_and_never_clicks_the_same_tab_twice() {
+        let mut h = closing_two_tabs();
+        h.result(2, ActionResult::Ok);
+        h.tick(400);
+        let stale = h.round_with_picture(4, strip_picture(3, GUIDE, &[6, 10, 14], 1.0), None);
+        assert!(act_commands(&stale).is_empty());
+        h.tick(80);
+        let two = strip_picture(4, START_PAGE, &[6, 10], 1.0);
+        assert_tab_click(&h.round_with_picture(4, two.clone(), None), 3, 4, 494, 1.0);
+        h.result(3, ActionResult::Ok);
+        h.tick(400);
+        let unchanged = h.round_with_picture(5, two.clone(), None);
+        assert!(act_commands(&unchanged).is_empty() && !has_start_turn(&unchanged, 3));
+        h.tick(1600);
+        let next = h.round_with_picture(5, two, None);
+        assert!(act_commands(&next).is_empty());
+        assert_eq!(h.machine.next_command, 4);
+        let text = request_text(&next);
+        assert!(text.contains("Closed 1 tab") && text.contains("one at a time"));
+        assert!(text.contains("It is final:") && !text.contains(CLOSE_TABS_NOTICE));
+        assert_eq!(request_images(&next).len(), 2);
+        assert_eq!(h.machine.done_check.answer.as_deref(), Some("30"));
+    }
+
+    #[test]
+    fn closetabs_stops_if_the_fresh_strip_loses_the_users_title() {
+        let mut h = closing_two_tabs();
+        h.result(2, ActionResult::Ok);
+        let changed = strip_picture(3, GUIDE, &[14, 10], 1.0);
+        h.change_with_scene(3, h.now, 0.6, changed.scene.clone());
+        assert_eq!(
+            h.machine.next_deadline(),
+            Some(h.now + EXTENDED_SETTLE_QUIET)
+        );
+        h.tick(250);
+        let uncertain = h.round_with_picture(4, changed.clone(), None);
+        assert!(act_commands(&uncertain).is_empty() && !has_start_turn(&uncertain, 3));
+        h.tick(1750);
+        let next = h.round_with_picture(4, changed, None);
+        assert!(act_commands(&next).is_empty());
+        assert!(request_text(&next).contains("Closed 1 tab so far"));
+        assert!(request_text(&next).contains("The narrow extra picture"));
+        assert_eq!(h.machine.next_command, 3);
+    }
+
+    #[test]
+    fn closetabs_stops_between_clicks_on_intervention_limits_or_restart() {
+        let two = strip_picture(3, START_PAGE, &[6, 10], 1.0);
+        for case in [
+            "takeover", "pause", "say", "stop", "time", "steps", "restart",
+        ] {
+            let mut h = closing_two_tabs();
+            if case == "steps" {
+                h.machine.settings.step_limit = h.machine.steps_in_quota + 1;
+            }
+            h.result(2, ActionResult::Ok);
+            let effects = h.tick(400);
+            match case {
+                "steps" => {
+                    assert_eq!(h.machine.summary.as_deref(), Some("30"));
+                    continue;
+                }
+                "stop" => {
+                    h.input(Input::Stop);
+                    assert_eq!(h.machine.state, TaskState::Stopped);
+                    assert!(act_commands(&h.round_with_picture(4, two.clone(), None)).is_empty());
+                    continue;
+                }
+                "say" => {
+                    h.input(Input::Say {
+                        text: "Read the second page".into(),
+                    });
+                    assert!(h.machine.done_check.answer.is_none());
+                }
+                "time" => {
+                    h.machine.settings.running_limit = h.machine.limit_running_elapsed(h.now);
+                    assert!(act_commands(&h.round_with_picture(4, two.clone(), None)).is_empty());
+                    assert_eq!(h.machine.reason, Some(PauseReason::Limit));
+                }
+                "pause" => {
+                    h.input(Input::Pause);
+                    assert_eq!(h.machine.reason, Some(PauseReason::User));
+                }
+                "takeover" => {
+                    h.input(Input::Port(AgentPortEvent::Preempted {
+                        lease: LEASE,
+                        command: None,
+                        escape: false,
+                    }));
+                    assert_eq!(h.machine.reason, Some(PauseReason::Takeover));
+                }
+                "restart" => {
+                    let mut record: TaskRecord = serde_json::from_value(
+                        serde_json::to_value(saved(&effects).unwrap()).unwrap(),
+                    )
+                    .unwrap();
+                    record.restart();
+                    h.machine =
+                        TaskMachine::restore(record, TaskSettings::default(), false, h.now, 0)
+                            .unwrap();
+                    assert_eq!(h.machine.reason, Some(PauseReason::Restarted));
+                }
+                _ => unreachable!(),
+            }
+            if case != "say" {
+                h.input(Input::Resume);
+            }
+            let next = h.round_with_picture(if case == "say" { 4 } else { 5 }, two.clone(), None);
+            assert!(
+                has_start_turn(&next, 3) && act_commands(&next).is_empty(),
+                "{case}"
+            );
+            assert_eq!(h.machine.next_command, 3);
         }
     }
 

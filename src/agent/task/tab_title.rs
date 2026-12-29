@@ -52,6 +52,39 @@ fn close_buttons(strip: &[u32]) -> impl Iterator<Item = usize> + '_ {
     })
 }
 
+pub(super) fn count(strip: &[u32], plus_x: Option<f64>) -> Option<usize> {
+    let plus = plus_x?;
+    let n = close_buttons(strip).count();
+    let expected = 292.0 + 238.0 * n.checked_sub(1)? as f64;
+    ((plus - expected).abs() <= super::TAB_TOLERANCE).then_some(n)
+}
+
+// Both strips must already have a count confirmed by the + button.
+pub(super) fn rightmost_extra(start: &[u32], now: &[u32]) -> Option<usize> {
+    let mut original = close_buttons(start);
+    let mut left = 0;
+    let mut extra = None;
+    for x in close_buttons(now) {
+        let (position, score) = best_match(start, now, x, false)?;
+        if score >= 0.70 {
+            // Each match must fall in the next original tab, even if a title shifted.
+            let right = original.next()?;
+            if !(left..right).contains(&position) {
+                return None;
+            }
+            left = right;
+        } else if score < 0.66 {
+            extra = Some(x);
+        } else {
+            return None;
+        }
+    }
+    if original.next().is_some() {
+        return None;
+    }
+    extra
+}
+
 fn clicked_title(strip: &[u32], x: usize, middle: bool) -> Option<&[u32]> {
     let mut left = 66;
     for close in close_buttons(strip) {
