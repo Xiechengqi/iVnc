@@ -292,6 +292,25 @@ fn read_launch(path: &Path) -> Result<Launch, String> {
     serde_json::from_slice(&data).map_err(|e| e.to_string())
 }
 
+pub(crate) fn try_runtime_lock(root: &Path, create: bool) -> std::io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .create(create)
+        .truncate(false)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(root.join("runtime.lock"))?;
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(lock)
+}
+
+/// Probe without creating anything or retaining the lock during launch.
+pub fn runtime_busy(root: &Path) -> bool {
+    try_runtime_lock(root, false).is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
+}
+
 pub async fn supervise(path: &Path) -> Result<(), String> {
     // The manager may run spawns on any thread, so lifetime is tied to the parent
     // process here rather than through a thread-bound parent-death signal.
@@ -307,19 +326,17 @@ pub async fn supervise(path: &Path) -> Result<(), String> {
     if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } != 0 {
         return Err("Cannot track application processes".into());
     }
-    let lock = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(launch.root.join("runtime.lock"))
-        .map_err(|e| e.to_string())?;
     let root = launch.root.clone();
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err(record_failure(
-            &root,
-            "Application runtime is already owned by another supervisor",
-        ));
-    }
+    let lock = try_runtime_lock(&root, true).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::WouldBlock {
+            record_failure(
+                &root,
+                "Application runtime is already owned by another supervisor",
+            )
+        } else {
+            e.to_string()
+        }
+    })?;
     // Unix socket paths are limited to 108 bytes, so the display and audio
     // sockets live in a short private directory.
     let runtime_dir = PathBuf::from(format!("/tmp/ivnc-{}", &launch.generation[..16]));
@@ -339,12 +356,12 @@ pub async fn supervise(path: &Path) -> Result<(), String> {
     let _ = fs::remove_file(root.join("endpoint.json"));
     let ended = end_process_group(matches!(stop, Stop::Signalled)).await;
     let _ = fs::remove_dir_all(&runtime_dir);
-    drop(lock);
     if !ended {
         eprintln!("Application processes did not exit after SIGTERM; killing them");
-        // The supervisor belongs to the group and has nothing left to do.
+        // Keep runtime.lock until SIGKILL takes the supervisor with the group.
         unsafe { libc::kill(0, libc::SIGKILL) };
     }
+    drop(lock);
     match stop {
         Stop::Signalled => Ok(()),
         Stop::Ended(result) => result,

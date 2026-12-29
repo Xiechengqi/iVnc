@@ -361,7 +361,10 @@ impl AppsState {
     }
 
     pub async fn initialize_running_apps(&self) {
-        if let Err(e) = self.restore_running_state().await {
+        if let Err(e) = self
+            .restore_running_state(|app| async move { self.start_app_processes(&app).await })
+            .await
+        {
             log::warn!("Failed to restore running apps: {e}");
         }
         let restored = Instant::now();
@@ -377,29 +380,53 @@ impl AppsState {
             && self.recovery.started_during_init(&app.id)
     }
 
-    async fn restore_running_state(&self) -> Result<(), String> {
+    async fn restore_running_state<F>(&self, start: impl Fn(ManagedApp) -> F) -> Result<(), String>
+    where
+        F: std::future::Future<Output = Result<Option<u32>, ApiError>>,
+    {
+        use tokio::time::{sleep, sleep_until, Duration, Instant};
+        let deadline = Instant::now() + Duration::from_secs(10);
         let recovery = self.recovery.clone();
         let store = self.store.clone();
-        let ids = tokio::task::spawn_blocking(move || recovery.prepare(&store))
+        let mut ids = tokio::task::spawn_blocking(move || recovery.prepare(&store))
             .await
             .map_err(|e| e.to_string())??;
-        for app_id in ids {
-            if self.recovery.frozen() {
+        let busy = |id: &str| {
+            Instant::now() < deadline
+                && crate::remote::worker::runtime_busy(&self.process.runtime_dir(id))
+        };
+        let mut waiting = Vec::<String>::new();
+        while !self.recovery.frozen() {
+            let retry_at = deadline.min(Instant::now() + Duration::from_millis(100));
+            // Poll only the locks. Read current settings and recheck manual starts on release.
+            ids.extend(
+                waiting.extract_if(.., |id| self.recovery.started_during_init(id) || !busy(id)),
+            );
+            for app_id in ids.drain(..) {
+                if self.recovery.frozen() {
+                    return Ok(());
+                }
+                match self.store.get(&app_id) {
+                    Ok(app) if self.already_started(&app) => continue,
+                    Ok(app) if app.app_type == AppType::DesktopApp && busy(&app_id) => {
+                        waiting.push(app_id)
+                    }
+                    Ok(app) => {
+                        log::info!("Restoring app: {} ({})", app.name, app_id);
+                        if let Err(e) = start(app).await {
+                            log::warn!("Failed to restore app {app_id}: {e}");
+                        } else {
+                            // Small delay between starts to avoid overwhelming the system
+                            sleep(Duration::from_millis(500)).await;
+                        }
+                    }
+                    Err(e) => log::warn!("App {app_id} not found in store: {e}"),
+                }
+            }
+            if waiting.is_empty() || self.recovery.frozen() {
                 break;
             }
-            match self.store.get(&app_id) {
-                Ok(app) if self.already_started(&app) => continue,
-                Ok(app) => {
-                    log::info!("Restoring app: {} ({})", app.name, app_id);
-                    if let Err(e) = self.start_app_processes(&app).await {
-                        log::warn!("Failed to restore app {app_id}: {e}");
-                    } else {
-                        // Small delay between starts to avoid overwhelming the system
-                        tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
-                    }
-                }
-                Err(e) => log::warn!("App {app_id} not found in store: {e}"),
-            }
+            sleep_until(retry_at).await;
         }
         Ok(())
     }
@@ -3099,6 +3126,117 @@ mod tests {
         drop(guard);
         assert_eq!(start.await.unwrap_err().1.code, "not_desktop");
         assert_eq!(state.app_status(&app), AppStatus::Stopped);
+    }
+
+    fn restore_pair() -> (Arc<AppsState>, std::path::PathBuf, std::fs::File) {
+        let state = state(None, None);
+        let root = state.test_entries.parent().unwrap().to_owned();
+        for id in ["first", "second"] {
+            let mut app = ManagedApp::for_test(id, AppType::DesktopApp);
+            app.name = id.into();
+            state.store.add(&app).unwrap();
+        }
+        let dir = state.process.runtime_dir("first");
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock = crate::remote::worker::try_runtime_lock(&dir, true).unwrap();
+        std::fs::write(
+            root.join("app_running_state.json"),
+            r#"{"app_ids":["first","second"],"timestamp":1}"#,
+        )
+        .unwrap();
+        (state, root, lock)
+    }
+
+    // Record the starts without spawning iVnc. Pause after the normal 500 ms
+    // stagger, while the first desktop is still waiting on its old supervisor.
+    async fn restore_with_busy_desktop(state: &AppsState, during_wait: impl FnOnce()) {
+        use tokio::time::{timeout, Duration, Instant};
+        let start = Instant::now();
+        let restore = state.restore_running_state(|app| {
+            if app.id == "second" {
+                assert_eq!(start.elapsed(), Duration::ZERO);
+            }
+            assert!(!state.recovery.started_during_init(&app.id));
+            assert!(state.recovery.started(&app.id));
+            std::future::ready(Ok(None))
+        });
+        tokio::pin!(restore);
+        assert!(timeout(Duration::from_millis(750), &mut restore)
+            .await
+            .is_err());
+        assert_eq!(state.recovery.ids(std::time::Instant::now()), ["second"]);
+        assert!(state.config_operations.try_lock().is_ok());
+        during_wait();
+        let limit = if state.recovery.started_during_init("first") || state.recovery.frozen() {
+            110
+        } else {
+            610 // one poll and the usual stagger
+        };
+        timeout(Duration::from_millis(limit), restore)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restore_starts_free_desktops_first_without_creating_locks() {
+        use std::os::fd::AsRawFd;
+        let (state, root, lock) = restore_pair();
+        let second = state.process.runtime_dir("second");
+        std::fs::create_dir(&second).unwrap();
+        restore_with_busy_desktop(&state, || {
+            assert!(!second.join("runtime.lock").exists());
+            // A concurrent fork in a reaper test may have inherited the descriptor.
+            assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) }, 0);
+        })
+        .await;
+        assert_eq!(state.recovery.ids(Instant::now()), ["first", "second"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn busy_desktops_share_one_restore_deadline() {
+        use tokio::time::{Duration, Instant};
+        let (state, root, _first) = restore_pair();
+        let second = state.process.runtime_dir("second");
+        std::fs::create_dir(&second).unwrap();
+        let _second = crate::remote::worker::try_runtime_lock(&second, true).unwrap();
+        let start = Instant::now();
+        state
+            .restore_running_state(|app| {
+                assert!(start.elapsed() >= Duration::from_secs(10));
+                state.recovery.started(&app.id);
+                std::future::ready(Ok(None))
+            })
+            .await
+            .unwrap();
+        assert!(start.elapsed() < Duration::from_secs(12));
+        assert_eq!(
+            state.recovery.ids(std::time::Instant::now()),
+            ["first", "second"]
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn manual_start_while_waiting_is_not_repeated() {
+        let (state, root, _lock) = restore_pair();
+        restore_with_busy_desktop(&state, || assert!(state.recovery.started("first"))).await;
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn freeze_while_waiting_keeps_the_whole_restore_list() {
+        let (state, root, _lock) = restore_pair();
+        restore_with_busy_desktop(&state, || state.begin_shutdown()).await;
+        assert!(!state.process.runtime_dir("second").exists());
+        state.save_running_state().await.unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join("app_running_state.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved["app_ids"], json!(["first", "second"]));
+        assert_eq!(saved["attempts"], 0);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
