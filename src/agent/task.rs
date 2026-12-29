@@ -1605,6 +1605,7 @@ struct ActiveCommand {
     sequence: u64,
     id: u64,
     command: Command,
+    single_click: Option<ClickPoint>,
     started_at: Instant,
     baseline_focus: Option<uuid::Uuid>,
     baseline_windows: usize,
@@ -2195,6 +2196,22 @@ enum SpotRetry {
     Zoomed,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ClickPoint {
+    x: u32,
+    y: u32,
+    scale: f64,
+}
+
+impl ClickPoint {
+    fn near(self, previous: Self) -> bool {
+        // Compare in desktop pixels so fractional scales keep both limits inclusive.
+        let ratio = self.scale / previous.scale;
+        (self.x as f64 - previous.x as f64 * ratio).abs() <= 120.0 * self.scale
+            && (self.y as f64 - previous.y as f64 * ratio).abs() <= 20.0 * self.scale
+    }
+}
+
 struct DeadSpot {
     point: (u32, u32),
     size: (u32, u32),
@@ -2654,6 +2671,7 @@ pub struct TaskMachine {
     no_valid_rounds: usize,
     repetition: Repetition,
     click_wait: ClickWait,
+    stale_clicks: [Option<ClickPoint>; 2],
     // A reaction in one application says nothing about a close in another.
     pending_closes: BTreeMap<String, PendingClose>,
     effort_override: Option<String>,
@@ -2756,6 +2774,7 @@ impl TaskMachine {
             no_valid_rounds: 0,
             repetition: Repetition::default(),
             click_wait: ClickWait::default(),
+            stale_clicks: [None; 2],
             pending_closes: BTreeMap::new(),
             effort_override: None,
             engine_failures: Vec::new(),
@@ -3232,6 +3251,7 @@ impl TaskMachine {
         self.note_app = None;
         self.retried_after_input = false;
         self.idle_rounds = None;
+        self.stale_clicks = [None; 2];
         self.click_wait.forget_spots();
         self.click_wait.parked.clear();
         self.click_wait.turned_at = Some(now);
@@ -3320,6 +3340,7 @@ impl TaskMachine {
         self.release_lease(effects);
         self.run_epoch += 1;
         self.state = TaskState::Paused;
+        self.stale_clicks = [None; 2];
         self.reason = Some(reason);
         if reason == PauseReason::Takeover {
             self.address_bar_possible = false;
@@ -4397,6 +4418,13 @@ impl TaskMachine {
         }
         let mut post: Option<(PauseReason, String)> = None;
         if let Some(round) = self.round.as_mut() {
+            if let Some(point) = active.single_click.filter(|_| {
+                outcome == CommandOutcome::Stale && !round.say_pending && !active.focus_changed
+            }) {
+                self.stale_clicks = [self.stale_clicks[1], Some(point)];
+            } else if outcome == CommandOutcome::Ok || matches!(command, Command::Click { .. }) {
+                self.stale_clicks = [None; 2];
+            }
             round.records.push(CommandRecord {
                 sequence,
                 command: command.clone(),
@@ -4869,6 +4897,7 @@ impl TaskMachine {
         }
         if self.latest_frame != 0 && self.latest_focus != scene.focused_window_key {
             self.address_bar_possible = false;
+            self.stale_clicks = [None; 2];
         }
         let same_window = self.same_window(scene);
         if self.latest_frame != 0 && (!same_window || self.latest_windows != scene.window_count) {
@@ -5786,6 +5815,7 @@ impl TaskMachine {
 
     fn replace_target(&mut self, replacement: Retarget, now: Instant, effects: &mut Vec<Effect>) {
         self.address_bar_possible = false;
+        self.stale_clicks = [None; 2];
         self.idle_rounds = None;
         self.done_check.progress.previous = None;
         self.clear_marks(effects);
@@ -6053,6 +6083,9 @@ impl TaskMachine {
                 .or_else(|| self.blocked_click(&command, now))
         };
         if let Some(outcome) = blocked {
+            if matches!(command, Command::Click { .. }) {
+                self.stale_clicks = [None; 2];
+            }
             if let Some(round) = self.round.as_mut() {
                 round.assistant_lines.push(command.source());
                 let record = CommandRecord {
@@ -6104,12 +6137,15 @@ impl TaskMachine {
         effects: &mut Vec<Effect>,
     ) {
         let closes_window = command.closes_window();
-        let Some(picture) = self.round.as_ref().and_then(|round| round.picture.as_ref()) else {
+        let Some(round) = self.round.as_ref() else {
+            return;
+        };
+        let Some(picture) = round.picture.as_ref() else {
             return;
         };
         let picture_frame = picture.frame;
         let picture_focus = picture.scene.focused_window_key;
-        let action = match to_agent_action(
+        let mut action = match to_agent_action(
             &command,
             self.settings.coordinate_space,
             (picture.image_width, picture.image_height),
@@ -6118,6 +6154,9 @@ impl TaskMachine {
             Ok(Some(action)) => action,
             Ok(None) => return,
             Err(reason) => {
+                if matches!(command, Command::Click { .. }) {
+                    self.stale_clicks = [None; 2];
+                }
                 if let Some(round) = self.round.as_mut() {
                     round.assistant_lines.push(command.source());
                     round.records.push(CommandRecord {
@@ -6135,6 +6174,31 @@ impl TaskMachine {
                 }
                 return;
             }
+        };
+        let single_click = match &mut action {
+            AgentAction::Click {
+                x,
+                y,
+                button: 0,
+                count: 1,
+                modifiers,
+                allow_line_change,
+            } if modifiers.is_empty()
+                && !round.automatic_tab_click()
+                && picture_focus == self.latest_focus =>
+            {
+                let point = ClickPoint {
+                    x: *x,
+                    y: *y,
+                    scale: picture.scale,
+                };
+                *allow_line_change = self
+                    .stale_clicks
+                    .iter()
+                    .all(|p| p.is_some_and(|p| point.near(p)));
+                Some(point)
+            }
+            _ => None,
         };
         let id = self.next_command;
         self.next_command += 1;
@@ -6193,7 +6257,10 @@ impl TaskMachine {
         self.click_wait.turned_at = None;
         let focus = if matches!(
             command,
-            Command::Type { .. } | Command::Key { .. } | Command::ReplaceTab
+            Command::Click { .. }
+                | Command::Type { .. }
+                | Command::Key { .. }
+                | Command::ReplaceTab
         ) {
             picture_focus
         } else {
@@ -6219,6 +6286,7 @@ impl TaskMachine {
                 sequence,
                 id,
                 command,
+                single_click,
                 started_at: now,
                 baseline_focus: self.latest_focus,
                 baseline_windows: self.latest_windows,
@@ -9823,6 +9891,185 @@ mod tests {
             .any(|effect| matches!(effect, Effect::Fetch { round: 2, .. })));
     }
 
+    fn allows_line_change(effects: &[Effect]) -> bool {
+        effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Act {
+                    action:
+                        AgentAction::Click {
+                            allow_line_change, ..
+                        },
+                    ..
+                } => Some(*allow_line_change),
+                _ => None,
+            })
+            .expect("missing click")
+    }
+
+    fn stale_click(h: &mut Harness, turn: u64, click: &str, retry: bool) {
+        let effects = h.reply(turn, click);
+        assert_eq!(allows_line_change(&effects), retry, "{turn}: {click}");
+        h.result(act_commands(&effects)[0], ActionResult::Stale);
+        assert_eq!(h.machine.steps.last().unwrap().result, StepResult::Stale);
+        h.tick(80);
+    }
+
+    fn two_stale_clicks() -> Harness {
+        let mut h = Harness::apps();
+        h.start_task();
+        stale_click(&mut h, 1, "click 200 200", false);
+        h.start_round(2, 2);
+        stale_click(&mut h, 2, "click 300 210", false);
+        h.start_round(3, 3);
+        h
+    }
+
+    #[test]
+    fn stale_clicks_allow_the_third_try_and_later_retries_until_success() {
+        let mut h = two_stale_clicks();
+        stale_click(&mut h, 3, "click 320 220", true);
+        h.start_round(4, 4);
+        assert!(allows_line_change(&h.reply(4, "click 320 220")));
+        h.result(4, ActionResult::Ok);
+        assert_eq!(h.machine.steps.last().unwrap().result, StepResult::Ok);
+        h.tick(400);
+        assert!(request_text(&h.start_round(5, 5)).contains("click 320 220 -> ok"));
+        assert!(!allows_line_change(&h.reply(5, "click 320 220")));
+    }
+
+    #[test]
+    fn both_stale_clicks_must_be_near_the_current_point_in_logical_pixels() {
+        for click in ["click 321 200", "click 200 221", "click 800 700"] {
+            let mut h = two_stale_clicks();
+            stale_click(&mut h, 3, click, false);
+            h.start_round(4, 4);
+            assert!(!allows_line_change(&h.reply(4, "click 200 200")), "{click}");
+        }
+        for (scale, edge, outside) in [
+            (1.5, "click 194 56", "click 195 56"),
+            (2.0, "click 254 66", "click 254 67"),
+        ] {
+            let mut h = Harness::new(TaskSettings::default());
+            h.input(Input::Start {
+                text: "search".into(),
+            });
+            let scaled = |frame| Picture {
+                width: 1001,
+                height: 1001,
+                scale,
+                ..picture(frame)
+            };
+            for turn in 1..=2 {
+                h.round_with_picture(turn, scaled(turn), None);
+                stale_click(&mut h, turn, "click 14 26", false);
+            }
+            h.round_with_picture(3, scaled(3), None);
+            stale_click(&mut h, 3, edge, true);
+            h.round_with_picture(4, scaled(4), None);
+            assert!(!allows_line_change(&h.reply(4, outside)));
+        }
+    }
+
+    #[test]
+    fn stale_click_retries_are_only_for_unmodified_single_left_clicks() {
+        for suffix in ["double", "triple", "right", "middle", "ctrl"] {
+            let mut h = two_stale_clicks();
+            stale_click(&mut h, 3, &format!("click 200 200 {suffix}"), false);
+            h.start_round(4, 4);
+            assert!(!allows_line_change(&h.reply(4, "click 200 200")));
+        }
+        let mut h = two_stale_clicks();
+        assert!(h.reply(3, "drag 200 200 400 400").iter().any(|e| matches!(
+            e,
+            Effect::Act {
+                action: AgentAction::Drag { .. },
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn successful_input_resets_stale_clicks_but_observation_and_drawing_do_not() {
+        for line in [
+            "key enter",
+            "type \"query\"",
+            "move 220 215",
+            "scroll 200 200 down 1",
+            "drag 200 200 300 300",
+        ] {
+            let mut h = two_stale_clicks();
+            assert_eq!(act_commands(&h.reply(3, line)), [3], "{line}");
+            h.result(3, ActionResult::Ok);
+            h.tick(400);
+            h.start_round(4, 4);
+            assert!(!allows_line_change(&h.reply(4, "click 200 200")), "{line}");
+        }
+        for line in [
+            "wait 50",
+            "look",
+            "note \"query\"",
+            "zoom 100 100 300 300",
+            "draw circle 200 200 20",
+        ] {
+            let mut h = two_stale_clicks();
+            h.reply(3, line);
+            h.tick(50);
+            let mut renamed = scene();
+            renamed.focused_window_title = Some("New title".into());
+            h.round_with_scene(4, 4, renamed);
+            assert!(allows_line_change(&h.reply(4, "click 200 200")), "{line}");
+        }
+    }
+
+    #[test]
+    fn stale_clicks_reset_on_correction_pause_takeover_or_a_different_app_or_window() {
+        for case in ["correction", "pause", "takeover", "app", "window"] {
+            let mut h = two_stale_clicks();
+            let mut next = scene();
+            match case {
+                "correction" => {
+                    h.input(Input::Say {
+                        text: "try again".into(),
+                    });
+                }
+                "pause" | "takeover" => {
+                    h.input(if case == "pause" {
+                        Input::Pause
+                    } else {
+                        Input::Port(AgentPortEvent::Preempted {
+                            lease: LEASE,
+                            command: None,
+                            escape: false,
+                        })
+                    });
+                    h.input(Input::Resume);
+                }
+                "app" => connect_switch(&mut h, 3, "switch Editor\n", "Editor"),
+                _ => {
+                    h.reply(3, "look");
+                    next.focused_window_key = Some(uuid::Uuid::from_u128(11));
+                }
+            }
+            h.round_with_scene(4, 4, next);
+            assert!(!allows_line_change(&h.reply(4, "click 200 200")), "{case}");
+        }
+    }
+
+    #[test]
+    fn a_stale_result_after_a_correction_cannot_start_a_new_run() {
+        let mut h = two_stale_clicks();
+        assert!(allows_line_change(&h.text(3, "click 200 200\n")));
+        h.input(Input::Say {
+            text: "new query".into(),
+        });
+        h.result(3, ActionResult::Stale);
+        h.start_round(4, 4);
+        stale_click(&mut h, 4, "click 200 200", false);
+        h.start_round(5, 5);
+        assert!(!allows_line_change(&h.reply(5, "click 200 200")));
+    }
+
     #[test]
     fn unknown_result_pauses_error_and_is_not_repeated() {
         let mut h = Harness::new(TaskSettings::default());
@@ -10461,7 +10708,7 @@ mod tests {
     fn assert_tab_click(effects: &[Effect], id: u64, frame: u64, x: u32, scale: f64) {
         assert_eq!(act_commands(effects), [id]);
         assert!(effects.iter().any(|e| matches!(e,
-            Effect::Act {frame: f, action: AgentAction::Click {x: cx, y, button: 0, count: 1, modifiers}, ..}
+            Effect::Act {frame: f, action: AgentAction::Click {x: cx, y, button: 0, count: 1, modifiers, allow_line_change: false}, ..}
             if *f == frame && modifiers.is_empty() && (*cx as f64 / scale - x as f64).abs() <= 1.0 && (*y as f64 / scale - 20.0).abs() <= 1.0
         )));
         assert!(effects.iter().any(

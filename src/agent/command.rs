@@ -1398,6 +1398,7 @@ pub fn to_agent_action(
                 },
                 count: *count,
                 modifiers: modifiers.keysyms(),
+                allow_line_change: false,
             }
         }
         Command::Drag { x1, y1, x2, y2, .. } => AgentAction::Drag {
@@ -2097,6 +2098,7 @@ mod tests {
                 button: 2,
                 count: 2,
                 modifiers: vec![CTRL_L],
+                allow_line_change: false,
             })
         );
         let scroll = command("scroll 500 500 down 1");
