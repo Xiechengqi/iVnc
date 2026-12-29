@@ -153,13 +153,15 @@ impl Compositor {
             return;
         }
         let local = (pointer.current_location() - origin).to_i32_floor();
-        with_pointer_constraint(&surface, &pointer, |constraint| {
-            if let Some(constraint) = constraint {
+        let active = with_pointer_constraint(&surface, &pointer, |constraint| {
+            constraint.is_some_and(|constraint| {
                 if constraint.region().is_none_or(|r| r.contains(local)) {
                     constraint.activate();
                 }
-            }
+                constraint.is_active()
+            })
         });
+        self.constraint_target = active.then_some((surface, pointer));
     }
 
     /// Apply active locks/confinement in surface coordinates. Relative motion
@@ -176,30 +178,27 @@ impl Compositor {
         if under != surface {
             return next;
         }
-        with_pointer_constraint(&surface, &pointer, |constraint| {
-            let Some(c) = constraint.filter(|c| c.is_active()) else {
-                return next;
-            };
-            match &*c {
-                PointerConstraint::Locked(_) => old,
-                PointerConstraint::Confined(_) => {
-                    let same_surface = self.surface_under(next).is_some_and(|(s, _)| s == surface);
-                    let in_region = c
-                        .region()
-                        .is_none_or(|r| r.contains((next - origin).to_i32_floor()));
-                    if same_surface && in_region {
-                        next
-                    } else {
-                        old
-                    }
-                }
-            }
-        })
+        let allowed = with_pointer_constraint(&surface, &pointer, |constraint| {
+            let c = constraint.filter(|c| c.is_active())?;
+            Some(
+                matches!(&*c, PointerConstraint::Confined(_))
+                    && c.region()
+                        .is_none_or(|r| r.contains((next - origin).to_i32_floor())),
+            )
+        });
+        // Hit testing can visit this surface again. with_pointer_constraint
+        // holds Smithay's surface state lock for the entire callback.
+        match allowed {
+            None => next,
+            Some(true) if self.surface_under(next).is_some_and(|(s, _)| s == surface) => next,
+            Some(_) => old,
+        }
     }
 
-    pub fn release_pointer_constraint(&self) {
-        let pointer = self.seat.get_pointer().unwrap();
-        if let Some(surface) = pointer.current_focus() {
+    pub fn release_pointer_constraint(&mut self) {
+        if let Some((surface, pointer)) = self.constraint_target.take() {
+            // The handle is only a map key here. Smithay may already have
+            // deactivated or removed the constraint on pointer leave.
             with_pointer_constraint(&surface, &pointer, |c| {
                 if let Some(c) = c {
                     c.deactivate();

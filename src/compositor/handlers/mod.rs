@@ -46,9 +46,11 @@ impl SeatHandler for Compositor {
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
         self.clipboard_paste
             .focus_changed(focused, std::time::Instant::now());
-        if let Some(pointer_surface) = self.seat.get_pointer().and_then(|p| p.current_focus()) {
+        // PopupPointerGrab::unset restores keyboard focus with the pointer
+        // mutex held. Even PointerHandle::current_focus would lock it again.
+        if let Some((pointer_surface, _)) = &self.constraint_target {
             if focused.is_none_or(|f| {
-                self.root_window_surface(f) != self.root_window_surface(&pointer_surface)
+                self.root_window_surface(f) != self.root_window_surface(pointer_surface)
             }) {
                 self.release_pointer_constraint();
             }

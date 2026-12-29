@@ -8,7 +8,7 @@ use std::{
 
 use smithay::{
     desktop::{PopupManager, Space, Window, WindowSurfaceType},
-    input::{Seat, SeatState},
+    input::{pointer::PointerHandle, Seat, SeatState},
     reexports::{
         calloop::{generic::Generic, EventLoop, Interest, LoopSignal, Mode, PostAction},
         wayland_server::{
@@ -56,6 +56,9 @@ pub struct Compositor {
     pub xdg_foreign: smithay::wayland::xdg_foreign::XdgForeignState,
     pub relative_pointer: smithay::wayland::relative_pointer::RelativePointerManagerState,
     pub pointer_constraints: smithay::wayland::pointer_constraints::PointerConstraintsState,
+    /// Remember the constraint we activated so a keyboard focus callback
+    /// can release it without querying the (possibly already locked) pointer.
+    pub(super) constraint_target: Option<(WlSurface, PointerHandle<Self>)>,
     pub last_user_serial: Option<(smithay::utils::Serial, std::time::Instant, WlSurface)>,
     pub cursor_dirty: bool,
 
@@ -111,9 +114,13 @@ pub struct Compositor {
 
 impl Compositor {
     pub fn new(event_loop: &mut EventLoop<Self>, display: Display<Self>) -> Self {
-        let start_time = std::time::Instant::now();
         let dh = display.handle();
+        let socket_name = Self::init_wayland_listener(display, event_loop);
+        Self::from_display(dh, socket_name, event_loop.get_signal())
+    }
 
+    fn from_display(dh: DisplayHandle, socket_name: OsString, loop_signal: LoopSignal) -> Self {
+        let start_time = std::time::Instant::now();
         let compositor_state = CompositorState::new::<Self>(&dh);
         let xdg_shell_state = XdgShellState::new::<Self>(&dh);
         let shm_state = ShmState::new::<Self>(&dh, vec![]);
@@ -141,8 +148,6 @@ impl Compositor {
         seat.add_pointer();
 
         let space = Space::default();
-        let socket_name = Self::init_wayland_listener(display, event_loop);
-        let loop_signal = event_loop.get_signal();
 
         log::info!("Native Wayland desktop: Pixman/SHM; text-input-v3, cursor-shape, viewporter, fractional-scale, xdg-activation/foreign, relative-pointer/constraints enabled");
 
@@ -168,6 +173,7 @@ impl Compositor {
             xdg_foreign,
             relative_pointer,
             pointer_constraints,
+            constraint_target: None,
             last_user_serial: None,
             cursor_dirty: true,
             popups,
@@ -251,4 +257,85 @@ pub struct ClientState {
 impl ClientData for ClientState {
     fn initialized(&self, _client_id: ClientId) {}
     fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smithay::{
+        backend::input::ButtonState,
+        input::pointer::ButtonEvent,
+        reexports::wayland_server::{protocol::wl_compositor::WlCompositor, Resource},
+        utils::SERIAL_COUNTER,
+    };
+    use std::{io::Write, os::unix::net::UnixStream, sync::mpsc, time::Duration};
+
+    #[test]
+    fn restoring_keyboard_focus_inside_a_pointer_grab_does_not_deadlock() {
+        let (done, result) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let events = EventLoop::<Compositor>::try_new().unwrap();
+            let mut display = Display::new().unwrap();
+            let mut dh = display.handle();
+            let mut state =
+                Compositor::from_display(dh.clone(), OsString::new(), events.get_signal());
+            let (server, mut peer) = UnixStream::pair().unwrap();
+            let client = dh
+                .insert_client(server, Arc::new(ClientState::default()))
+                .unwrap();
+            let compositor = client
+                .create_resource::<WlCompositor, _, Compositor>(&dh, 1, ())
+                .unwrap();
+            // wl_compositor.create_surface (opcode 0, 12 bytes) on a private socket pair.
+            for id in [2, 3] {
+                for word in [compositor.id().protocol_id(), 12 << 16, id] {
+                    peer.write_all(&word.to_ne_bytes()).unwrap();
+                }
+            }
+            display.dispatch_clients(&mut state).unwrap();
+            let surface = client.object_from_protocol_id::<WlSurface>(&dh, 2).unwrap();
+            let other = client.object_from_protocol_id::<WlSurface>(&dh, 3).unwrap();
+            let pointer = state.seat.get_pointer().unwrap();
+            let keyboard = state.seat.get_keyboard().unwrap();
+            pointer.button(
+                &mut state,
+                &ButtonEvent {
+                    button: 0x111,
+                    state: ButtonState::Pressed,
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time: 1,
+                },
+            );
+            // with_grab holds PointerHandle::inner just as PopupPointerGrab::unset
+            // does when it restores the keyboard focus to the popup's parent.
+            pointer
+                .with_grab(|_, _| {
+                    keyboard.set_focus(
+                        &mut state,
+                        Some(surface.clone()),
+                        SERIAL_COUNTER.next_serial(),
+                    );
+                    // A constraint may already have been removed by Smithay on leave.
+                    // Returning to the same root keeps it, changing roots releases it.
+                    state.constraint_target = Some((surface.clone(), pointer.clone()));
+                    keyboard.set_focus(&mut state, None, SERIAL_COUNTER.next_serial());
+                    keyboard.set_focus(&mut state, Some(surface), SERIAL_COUNTER.next_serial());
+                    assert!(state.constraint_target.is_some());
+                    keyboard.set_focus(
+                        &mut state,
+                        Some(other.clone()),
+                        SERIAL_COUNTER.next_serial(),
+                    );
+                    assert!(state.constraint_target.is_none());
+                })
+                .unwrap();
+            assert_eq!(keyboard.current_focus(), Some(other));
+            assert!(state.taskbar_dirty);
+            done.send(()).unwrap();
+        });
+        result
+            .recv_timeout(Duration::from_secs(3))
+            .expect("keyboard focus hung inside the pointer grab");
+        thread.join().unwrap();
+    }
 }

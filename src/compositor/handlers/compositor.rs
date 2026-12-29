@@ -31,6 +31,13 @@ impl CompositorHandler for Compositor {
 
     fn destroyed(&mut self, surface: &WlSurface) {
         self.fractional_surfaces.remove(&surface.id());
+        if self
+            .constraint_target
+            .as_ref()
+            .is_some_and(|(s, _)| s == surface)
+        {
+            self.constraint_target = None;
+        }
     }
 
     fn commit(&mut self, surface: &WlSurface) {

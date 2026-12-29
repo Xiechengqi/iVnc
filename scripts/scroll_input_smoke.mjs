@@ -86,6 +86,36 @@ async function gtk(base,page){
         distances.push(top);console.log(`PASS GTK: 120px at ${speed}× -> smooth delta=${delta}, moved=${top}`);
     }
     assert(Math.abs(distances[1]/distances[0]-2)<.1,JSON.stringify(distances));
+    // GTK grabs both pointer and keyboard for an xdg_popup. Closing it can
+    // leave the pointer grab installed until the next motion or button.
+    const view=await select(page,app);
+    const box=await view.locator('#overlayInput').boundingBox();
+    const x=box.x+box.width/3, y=box.y+box.height/3;
+    const display=await view.evaluate(()=>window.__ivncDisplayState);
+    const dx=box.width*display.scale/display.desktop.width, dy=box.height*display.scale/display.desktop.height;
+    for(const choice of ['mouse','keyboard','outside']){
+        const before=snapshot();
+        await page.mouse.click(x,y,{button:'right'});
+        await wait('GTK popup opens',()=>snapshot().menu);
+        if(choice==='mouse'){
+            await page.mouse.move(x+60*dx,y+24*dy,{steps:5});
+            await page.mouse.click(x+60*dx,y+24*dy);
+        }else if(choice==='keyboard'){
+            await page.keyboard.press('Home');
+            await page.keyboard.press('Enter');
+        }else{
+            await page.mouse.click(x+box.width/3,y+box.height/3);
+        }
+        const expected=before.activations+(choice==='outside'?0:1);
+        await wait('GTK popup closes via '+choice,()=>{
+            const current=snapshot();
+            return !current.menu && current.activations===expected;
+        });
+        const clicks=snapshot().clicks;
+        await page.mouse.click(x,y);
+        await wait('GTK answers click after '+choice,()=>snapshot().clicks>clicks);
+        console.log('PASS GTK responds after popup closed via '+choice);
+    }
 }
 async function exercise(page,app,label){
     let view;
