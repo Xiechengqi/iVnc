@@ -1108,9 +1108,7 @@ fn parse_zoom(mut scanner: Scanner<'_>) -> Result<Command, String> {
         return Err("invalid coordinates".into());
     }
     let (x2, y2) = parse_point(&mut scanner).map_err(|_| "invalid coordinates".to_string())?;
-    if !scanner.rest().trim().is_empty() {
-        return Err("unexpected trailing text".into());
-    }
+    parse_label(scanner.rest(), false)?;
     let (x1, x2) = if x1 <= x2 { (x1, x2) } else { (x2, x1) };
     let (y1, y2) = if y1 <= y2 { (y1, y2) } else { (y2, y1) };
     if x1 == x2 || y1 == y2 {
@@ -1788,6 +1786,30 @@ mod tests {
     }
 
     #[test]
+    fn zoom_ignores_quoted_labels() {
+        let plain = "zoom 340 470 700 510";
+        for label in [r#""list price""#, r#""指导价""#, r#""price\""#] {
+            let zoom = command(&format!("{plain} {label}"));
+            assert_eq!(zoom, command(plain));
+            assert_eq!(zoom.source(), plain);
+            assert_eq!(zoom.describe(), plain);
+        }
+    }
+
+    #[test]
+    fn zoom_waits_for_the_whole_line_across_chunks() {
+        let mut parser = LineParser::default();
+        for chunk in ["zoom 340 470", " 700 510", " \"指", "导价\""] {
+            assert!(parser.push(chunk).is_empty());
+        }
+        assert_eq!(
+            parser.push("\n"),
+            [Line::Command(command("zoom 340 470 700 510"))]
+        );
+        assert!(parser.finish(false).is_empty());
+    }
+
+    #[test]
     fn draw_uses_click_coordinates_and_keeps_arrow_direction() {
         let normalize = |line, space| {
             let Command::Draw(drawing) = command(line) else {
@@ -2259,6 +2281,10 @@ mod tests {
             "key ctrl+",
             "wait 1 extra",
             "zoom 1 1 1 2",
+            "zoom 1 2 3 4 5",
+            "zoom 1 2 3 4 list price",
+            "zoom 1 2 3 4 \"price\" extra",
+            "zoom 1 2 3 4 \"unclosed",
             "look extra",
             "apps extra",
             "replacetab extra",

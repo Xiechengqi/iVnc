@@ -154,36 +154,41 @@
 .chat-actions { margin-top: auto; padding-top: 6px; }
 .chat-shortcuts { display: flex; justify-content: flex-end; gap: 8px; padding: 4px 16px; border-bottom: 1px solid var(--chat-border); }
 .agent-chat .chat-stop, .chat-bad, .chat-error { color: var(--chat-danger); }
+.agent-chat .chat-tidying .chat-stop { color: inherit; }
+/* Keep shortcuts below the reading position when the answer is scrolled up. */
+.chat-shortcuts.chat-tidying { order: 1; border-width: 1px 0 0; border-style: solid; border-color: var(--chat-border); }
+.chat-compose { order: 2; }
 .chat-meta { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 0 18px; margin-top: -16px; }
 .chat-meta summary { width: fit-content; padding-block: 12px; }
 .chat-meta details[open] { width: 100%; }
 .chat-meta ol, .chat-details div { margin: 0; padding: 10px 14px; background: var(--chat-bg); border-radius: 7px; }
 .chat-meta ol { padding-left: 36px; }
 .chat-meta li { padding: 3px 0; }
-.chat-task:is([data-state="done"], [data-state="stopped"]) .chat-card {
+.chat-task.chat-result .chat-card {
     margin-top: -10px;
     border: 0;
     align-items: center;
     gap: 14px;
     overflow: visible;
 }
-:is([data-state="done"], [data-state="stopped"]) .chat-info {
+.chat-result .chat-info {
     padding: 0;
     flex-direction: row;
     flex-wrap: wrap;
     align-items: center;
     gap: 0 8px;
 }
-:is([data-state="done"], [data-state="stopped"]) .chat-state { color: var(--chat-muted); font-size: 13px; }
+.chat-result .chat-state { color: var(--chat-muted); font-size: 13px; }
 [data-state="done"] .chat-state { color: var(--chat-ok); }
-:is([data-state="done"], [data-state="stopped"]) .chat-state::before { display: none; }
-:is([data-state="done"], [data-state="stopped"]) .chat-actions {
+.chat-result .chat-state::before { display: none; }
+.chat-result .chat-actions {
     margin: 0 0 0 auto;
     padding: 0;
     font-size: 13px;
     color: var(--chat-accent);
     gap: 4px;
 }
+.chat-result .chat-time { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .agent-chat :is(.chat-copy, .chat-again) { border-color: transparent; padding: 6px; }
 .agent-chat .chat-shot {
     flex: 0 0 220px;
@@ -197,9 +202,9 @@
     border-radius: 0;
     cursor: zoom-in;
 }
-.agent-chat :is([data-state="done"], [data-state="stopped"]) .chat-shot { border-radius: 7px; }
-.agent-chat [data-state="done"] .chat-shot { background: transparent; gap: 5px; }
-[data-state="done"] .chat-shot img { width: auto; max-width: 100%; border-radius: 7px; }
+.agent-chat .chat-result .chat-shot { border-radius: 7px; }
+.agent-chat :is([data-state="done"], .chat-tidying) .chat-shot { background: transparent; gap: 5px; }
+:is([data-state="done"], .chat-tidying) .chat-shot img { width: auto; max-width: 100%; border-radius: 7px; }
 .chat-caption { color: var(--chat-muted); font-size: 13px; line-height: 1.4; }
 .chat-shot img { width: 100%; object-fit: contain; max-height: 210px; }
 .chat-zoom { position: fixed; padding: 0; background: #111a24; border: none; max-width: 98vw; max-height: 98dvh; }
@@ -253,7 +258,8 @@
     .chat-meta { margin-top: -12px; }
     .agent-chat .chat-shot { width: 100%; flex: none; }
     .chat-shot img { max-height: min(210px, 52vw); }
-    .chat-task:is([data-state="done"], [data-state="stopped"]) .chat-card { align-items: stretch; gap: 6px; }
+    .chat-task.chat-result .chat-card { align-items: stretch; gap: 6px; }
+    .chat-result .chat-actions { flex-basis: 100%; justify-content: flex-end; }
     .chat-info { padding: 10px 14px; }
     .chat-question + .chat-card .chat-actions { gap: 6px; }
     .chat-question + .chat-card .chat-actions button { padding-inline: 8px; font-size: 14px; }
@@ -266,7 +272,7 @@
 @container (max-width: 359px) {
     .agent-chat .chat-has-error .chat-actions > * { padding-inline: 4px; font-size: 13px; }
     /* Leave a short answer in view when the sheet's composer wraps. */
-    .agent-sidebar[data-sheet] [data-state="done"] .chat-shot img { max-height: min(52vw, 15dvh); }
+    .agent-sidebar[data-sheet] :is([data-state="done"], .chat-tidying) .chat-shot img { max-height: min(52vw, 13dvh); }
 }
 @media (prefers-reduced-motion: no-preference) {
     [data-state="running"] .chat-state::before { animation: chat-pulse 1.6s infinite; }

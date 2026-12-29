@@ -44,7 +44,7 @@ pub(super) struct Page {
     button: Button,
     columns: usize,
     means: Vec<f32>,
-    blank: bool,
+    pub(super) blank: bool,
 }
 
 impl Page {

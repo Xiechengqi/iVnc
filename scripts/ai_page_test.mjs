@@ -64,7 +64,7 @@ function agent(jpeg) {
         task(1, '标出所有逾期的账单'), task(2, '整理下载文件夹里的发票'),
         task(3, first, { summary: '最早的是 G102，06:26 从上海虹桥出发，二等座 ¥553，目前有票。' }),
     ];
-    let current = null, configured = true, fail = false, blocked = false, pictures = 0;
+    let current = null, configured = true, fail = false, blocked = false, pictures = 0, lists = 0;
     function send(socket, message) { socket.send(JSON.stringify(message)); }
     function broadcast(message) { for (const socket of sockets) send(socket, message); }
     function state(type = 'task') {
@@ -103,7 +103,8 @@ function agent(jpeg) {
                 if (msg.type === 'say') update({ state: 'running', reason: null, question: null, corrections: [...current.corrections, msg.text] });
                 if (msg.type === 'pause') update({ state: 'paused', reason: 'user' });
                 if (msg.type === 'resume') update({ state: 'running', reason: null });
-                if (msg.type === 'stop') update({ state: 'stopped', reason: null, question: null, ended_at: time(current.id) + 1000 });
+                // Tidying tests deliver the terminal update separately from the acknowledgement.
+                if (msg.type === 'stop' && !current.tidying) update({ state: 'stopped', reason: null, question: null, ended_at: time(current.id) + 1000 });
             }
         });
         send(socket, state('snapshot'));
@@ -119,6 +120,7 @@ function agent(jpeg) {
             return res.end(jpeg);
         }
         if (req.url === '/api/agent/conversations') {
+            lists++;
             const rows = new Map();
             for (const task of tasks) {
                 const row = rows.get(task.conversation);
@@ -149,6 +151,7 @@ function agent(jpeg) {
     return {
         api, connect, messages, deleted, update,
         count: () => pictures,
+        lists: () => lists,
         config(value) { configured = value; broadcast({ type: 'config', configured }); },
         fail(code = 'task_ended') { fail = code; },
         disconnect() { blocked = true; for (const socket of sockets) socket.close(); },
@@ -379,8 +382,10 @@ test('AI conversation page', async t => {
                 }
                 await run('model errors in Chinese', phone, 'light', modelErrors);
                 await run('model errors in English', desktop, 'dark', modelErrors, 'en-US');
+                await run('follow-ups while tidying, stop races and drafts', phone, 'light', tidyingFollowUp);
                 for (const viewport of [desktop, phone, { width: 320, height: 640 }]) {
                     for (const locale of ['zh-CN', 'en-US']) {
+                        await run(`tidying ${viewport.width} ${locale}`, viewport, 'light', tidying, locale);
                         await run(`answer picture ${viewport.width} ${locale}`, viewport, 'light', answerPicture, locale);
                     }
                 }
@@ -773,6 +778,154 @@ async function historyAndConnections(page, api, base) {
     assert.equal(peer.url(), base + '/ai');
     assert.equal(await peer.locator('.chat-task').count(), 0);
     await fit(page);
+}
+
+const finish = { state: 'done', reason: null, tidying: undefined, ended_at: time(4) + 39000 };
+
+async function tidying(page, api, base) {
+    await page.clock.install();
+    await page.addInitScript(() => {
+        Object.defineProperty(navigator, 'clipboard', { value: { writeText: async text => { window.copied = text; } } });
+    });
+    await page.goto(base + '/ai');
+    const en = await page.evaluate(() => document.documentElement.lang === 'en');
+    const input = page.locator('.chat-input'), answer = page.locator('.chat-answer');
+    const heading = en ? 'Tidying up' : '正在收尾', end = en ? 'Done' : '已完成';
+    const initial = en ? 'Train G102 departs at 06:26.' : 'G102 次列车 06:26 出发。';
+    const changed = initial + (en ? ' Second class costs ¥553.' : '二等座票价为 553 元。');
+    await input.fill(en ? 'Check the departure time and fare.' : '帮我核对一下报销单上的发车时间和票价');
+    await input.press('Enter');
+    await page.waitForURL('**/ai#4');
+    await hasText(page, '#talks li:first-child small', en ? 'Running' : '进行中');
+    const lists = api.lists();
+    await page.locator('.chat-live').evaluate(el => {
+        window.spoken = [];
+        new MutationObserver(() => spoken.push(el.textContent)).observe(el, { childList: true });
+    });
+    api.update({ tidying: true, picture: 4, summary: initial, activity: { kind: 'model' } });
+    await hasText(page, '.chat-state', heading);
+    await visible(page, '.chat-caption');
+    assert.equal(await page.locator('.chat-caption').innerText(), en ? 'Screen when the answer was given' : '给出答案时的画面');
+    assert.equal(await answer.innerText(), initial);
+    assert.equal(await input.getAttribute('placeholder'), en ? 'Continue the conversation…' : '接着说…');
+    assert.equal(await page.locator('.chat-recent, .chat-activity:visible').count(), 0);
+    assert.deepEqual(await page.locator('.chat-actions button:visible').allTextContents(),
+        en ? ['Pause', 'Stop', 'Copy'] : ['暂停', '停止', '复制']);
+    assert.equal(api.lists(), lists);
+    const pause = page.locator('.chat-actions .chat-pause');
+    await pause.click();
+    await hasText(page, '.chat-state', en ? 'Paused' : '已暂停');
+    assert.equal(await answer.innerText(), initial);
+    assert.equal(await input.getAttribute('placeholder'), en ? 'Continue the conversation…' : '接着说…');
+    await pause.click();
+    await hasText(page, '.chat-state', heading);
+    await hasText(page, '#talks li:first-child small', en ? 'Running' : '进行中');
+    api.update({ summary: changed });
+    await hasText(page, '.chat-text', changed);
+    await page.locator('.chat-copy').click();
+    assert.equal(await page.evaluate(() => window.copied), changed);
+    await page.clock.fastForward(11000);
+    assert(await page.locator('.chat-activity').isHidden());
+    const shot = async name => {
+        await fit(page);
+        if (page.viewportSize().width === 390 && page.context().browser().browserType().name() === 'chromium') {
+            await page.mouse.move(0, 0);
+            await page.screenshot({ path: path.join(shots, 'tidying-' + (en ? 'en-' : 'zh-') + name + '.png'), scale: 'css' });
+        }
+    };
+    await shot('running');
+    await page.locator('.chat-text').evaluate(el => {
+        window.selectedNode = el.firstChild;
+        getSelection().setBaseAndExtent(selectedNode, 0, selectedNode, 4);
+    });
+    api.update({ elapsed_running: 38 });
+    await hasText(page, '.chat-time', '38');
+    const beforeEnd = api.lists();
+    api.update(finish);
+    await hasText(page, '.chat-state', end);
+    await hasText(page, '#talks li:first-child small', end);
+    api.update({ last_round: {} });
+    await page.locator('.chat-details').waitFor({ state: 'attached' });
+    assert.equal(api.lists(), beforeEnd + 1);
+    assert.equal(api.count(), 1);
+    assert(await page.locator('.chat-text').evaluate(el => el.firstChild === selectedNode && getSelection().toString() === selectedNode.data.slice(0, 4)));
+    assert.deepEqual(await page.evaluate(() => spoken.map(t => t.split(' · ').at(-1))), [initial, changed]);
+    await page.evaluate(() => getSelection().removeAllRanges());
+    await shot('done');
+
+    // Read the same long answer at the bottom and partway up on a reloaded page.
+    await input.fill(en ? 'Show all the details' : '列出明细');
+    await input.press('Enter');
+    await visible(page, '[data-state=running]');
+    api.update({ tidying: true, summary: (changed + '\n').repeat(60), picture: 8 });
+    const peer = await page.context().newPage();
+    await peer.goto(page.url());
+    await hasText(peer, '.chat-state', heading);
+    await peer.reload();
+    for (const p of [page, peer]) {
+        await hasText(p, '.chat-state', heading);
+        await visible(p, '.chat-caption');
+        await fit(p);
+    }
+    const top = p => p.locator('.chat-answer').last().evaluate(async el => {
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        return el.getBoundingClientRect().top;
+    });
+    await peer.locator('.chat-scroll').evaluate(el => { el.scrollTop = el.querySelector('.chat-task:last-child .chat-answer').offsetTop - 80; });
+    await visible(peer, '.chat-shortcuts');
+    await page.locator('.chat-scroll').evaluate(el => { el.scrollTop = el.scrollHeight; });
+    const bottom = await top(page), up = await top(peer);
+    assert(bottom < 0 && up > bottom + 100);
+    api.update(finish);
+    for (const [p, y] of [[page, bottom], [peer, up]]) {
+        await p.locator('.chat-task:last-child[data-state=done]').waitFor();
+        const after = await top(p);
+        assert(Math.abs(y - after) <= 8, 'answer moved from ' + y + ' to ' + after);
+    }
+    await peer.close();
+}
+
+async function tidyingFollowUp(page, api, base) {
+    await page.clock.install();
+    await page.goto(base + '/ai');
+    const input = page.locator('.chat-input');
+    await input.fill(first);
+    await input.press('Enter');
+    await page.waitForURL('**/ai#4');
+    for (const mode of ['normal', 'race', 'failure', 'timeout']) {
+        const paused = mode === 'race';
+        api.update({ tidying: true, summary, state: paused ? 'paused' : 'running', reason: paused ? 'user' : null });
+        await visible(page, '.chat-task.chat-tidying');
+        const draft = second + ' ' + mode;
+        await input.fill(draft);
+        api.messages.length = 0;
+        if (paused) api.fail('task_ended');
+        await input.press('Enter');
+        await input.press('Enter');
+        await page.waitForTimeout(100);
+        assert.deepEqual(api.messages.map(m => m.type), ['stop']);
+        if (mode === 'timeout') {
+            await page.clock.fastForward(10001);
+            await hasText(page, '.chat-error', '已有另一个任务正在运行');
+            assert.equal(await input.inputValue(), draft);
+            api.update(finish);
+            await page.locator('.chat-task.chat-tidying').waitFor({ state: 'detached' });
+            assert.equal(api.messages.length, 1);
+            break;
+        }
+        if (mode === 'failure') api.fail('agent_engine_invalid');
+        api.update(finish);
+        if (mode === 'failure') {
+            await hasText(page, '.chat-error', '当前模型设置无法使用');
+            assert.equal(await input.inputValue(), draft);
+            await input.press('Enter');
+        }
+        await hasText(page, '.chat-task[data-state=running] .chat-said', draft);
+        assert.deepEqual(api.messages.map(m => m.type), mode === 'failure' ? ['stop', 'start', 'start'] : ['stop', 'start']);
+        assert.equal(api.messages.at(-1).conversation, 4);
+        assert(!('target' in api.messages.at(-1)));
+        assert.equal(await input.inputValue(), '');
+    }
 }
 
 async function answerPicture(page, api, base) {

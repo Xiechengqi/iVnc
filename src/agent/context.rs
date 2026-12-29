@@ -8,6 +8,7 @@ use std::{
     sync::{Arc, LazyLock},
     time::Duration,
 };
+use time::Date;
 
 const ASSISTANT_LIMIT: usize = 4 * 1024;
 const RECENT_ROUNDS: usize = 8;
@@ -59,16 +60,7 @@ enum Entry {
     Round(RoundRecord),
 }
 
-fn local_time(timestamp_ms: u64, offset: Option<i16>) -> Option<(String, String)> {
-    const DAYS: [&str; 7] = [
-        "Sunday",
-        "Monday",
-        "Tuesday",
-        "Wednesday",
-        "Thursday",
-        "Friday",
-        "Saturday",
-    ];
+fn local_time(timestamp_ms: u64, offset: Option<i16>) -> Option<(Date, String)> {
     let seconds = libc::time_t::try_from(timestamp_ms / 1000).ok()?;
     let mut tm = std::mem::MaybeUninit::uninit();
     // Both functions write to our own tm and return null on overflow.
@@ -88,13 +80,7 @@ fn local_time(timestamp_ms: u64, offset: Option<i16>) -> Option<(String, String)
     let sign = if minutes < 0 { '-' } else { '+' };
     let minutes = minutes.unsigned_abs();
     Some((
-        format!(
-            "{} {:04}-{:02}-{:02}",
-            DAYS[tm.tm_wday as usize],
-            tm.tm_year + 1900,
-            tm.tm_mon + 1,
-            tm.tm_mday
-        ),
+        Date::from_ordinal_date(tm.tm_year + 1900, (tm.tm_yday + 1) as u16).ok()?,
         format!(
             "{:02}:{:02}, UTC{sign}{:02}:{:02}",
             tm.tm_hour,
@@ -103,6 +89,73 @@ fn local_time(timestamp_ms: u64, offset: Option<i16>) -> Option<(String, String)
             minutes % 60
         ),
     ))
+}
+
+fn relative_day_at(lower: &str, start: usize) -> Option<(&'static str, i64)> {
+    // Check longer phrases before the shorter words they contain.
+    const DAYS: &[(i64, &[&str])] = &[
+        (-3, &["大前天"]),
+        (3, &["大后天", "大後天"]),
+        (-2, &["the day before yesterday", "前天"]),
+        (2, &["the day after tomorrow", "后天", "後天", "后日"]),
+        (-1, &["yesterday", "昨天", "昨日", "昨晚"]),
+        (1, &["tomorrow", "明天", "明日", "明早", "明晚"]),
+        (0, &["today", "今天", "今日", "今晚"]),
+    ];
+    let word_char = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let (before, rest) = lower.split_at(start);
+    for &(days, words) in DAYS {
+        let Some(&word) = words.iter().find(|&&word| rest.starts_with(word)) else {
+            continue;
+        };
+        let after = &rest[word.len()..];
+        if word.is_ascii() && (before.ends_with(word_char) || after.starts_with(word_char)) {
+            return None;
+        }
+        if matches!(word, "后天" | "後天")
+            && (before
+                .trim_end_matches(['和', '与', '與', '、'])
+                .ends_with("先天")
+                || after.starts_with('性'))
+        {
+            return None;
+        }
+        return Some((word, days));
+    }
+    None
+}
+
+fn relative_dates(text: &str, today: Date) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    let mut end = 0;
+    let mut seen = Vec::new();
+    let mut dates = String::new();
+    for (start, _) in text.char_indices() {
+        if start < end {
+            continue;
+        }
+        let Some((word, days)) = relative_day_at(&lower, start) else {
+            continue;
+        };
+        // Consume the whole phrase even when it appeared earlier.
+        end = start + word.len();
+        if seen.contains(&word) {
+            continue;
+        }
+        let date = today.checked_add(time::Duration::days(days))?;
+        let quoted = &text[start..end];
+        dates.push_str(&format!("\"{quoted}\" is {} {date}, ", date.weekday()));
+        seen.push(word);
+        if seen.len() == 3 {
+            break;
+        }
+    }
+    dates.push_str(match seen.len() {
+        0 => return None,
+        1 => "even if a page gives that name to another date",
+        _ => "even if a page gives these names to other dates",
+    });
+    Some(dates)
 }
 
 pub struct RoundPrompt<'a> {
@@ -127,22 +180,45 @@ pub(super) struct History {
 impl History {
     // Keep time separate from user input, including on a resume without text.
     pub(super) fn add_user_event(&mut self, text: Option<&str>, timestamp_ms: u64) {
-        if let Some((date, time)) = local_time(timestamp_ms, self.utc_offset) {
+        self.add_user_event_with_context(text, timestamp_ms, None);
+    }
+
+    pub(super) fn add_user_event_with_context(
+        &mut self,
+        text: Option<&str>,
+        timestamp_ms: u64,
+        prior: Option<&str>,
+    ) {
+        let message = text.map(|text| match prior {
+            Some(prior) => format!("{prior}\n\nCurrent request:\n{text}"),
+            None => text.to_owned(),
+        });
+        if let Some((day, mut time)) = local_time(timestamp_ms, self.utc_offset) {
+            let date = format!("{} {day}", day.weekday());
+            // Resolve only this event's words, once, so the prompt prefix stays stable.
+            let relative = self
+                .utc_offset
+                .and(text)
+                .and_then(|text| relative_dates(text, day));
             let last = self.entries.iter().rev().find_map(|entry| match entry {
                 Entry::Dated { date, .. } => Some(date),
                 _ => None,
             });
-            if last != Some(&date) {
+            if last != Some(&date) || relative.is_some() {
+                if let Some(relative) = relative {
+                    time.push_str("; ");
+                    time.push_str(&relative);
+                }
                 self.entries.push(Entry::Dated {
-                    text: text.map(str::to_owned),
+                    text: message,
                     date,
                     time,
                 });
                 return;
             }
         }
-        if let Some(text) = text {
-            self.add_user_text(text);
+        if let Some(text) = message {
+            self.entries.push(Entry::UserText(text));
         }
     }
 
@@ -628,6 +704,14 @@ mod tests {
             .join("\n")
     }
 
+    fn asked_on(text: &str, ms: u64, offset: i16) -> String {
+        let mut context = TaskContext::new(CoordinateSpace::Normalized, 6, None, false);
+        context.history.utc_offset = Some(offset);
+        context.history.add_user_event(Some(text), ms);
+        let request = context.build_request(prompt(&picture(1), &[]));
+        text_parts(&request.messages[0])
+    }
+
     #[test]
     fn asked_on_uses_the_local_weekday_and_signed_offset() {
         let ms = 1_798_549_500_000;
@@ -639,13 +723,9 @@ mod tests {
             (-840, "Monday 2026-12-28 at 23:05, UTC-14:00"),
             (840, "Wednesday 2026-12-30 at 03:05, UTC+14:00"),
         ] {
-            let mut context = TaskContext::new(CoordinateSpace::Normalized, 6, None, false);
-            context.history.utc_offset = Some(offset);
-            context.history.add_user_event(Some("tomorrow"), ms);
-            let request = context.build_request(prompt(&picture(1), &[]));
             assert_eq!(
-                text_parts(&request.messages[0]),
-                format!("tomorrow\n\n[asked on {expected}]")
+                asked_on("weather", ms, offset),
+                format!("weather\n\n[asked on {expected}]")
             );
         }
         // Use the server's offset for this particular instant, including DST.
@@ -654,6 +734,95 @@ mod tests {
         let local = unsafe { libc::localtime_r(&seconds, tm.as_mut_ptr()).as_ref() }.unwrap();
         let offset = local.tm_gmtoff / 60;
         assert_eq!(local_time(ms, None), local_time(ms, Some(offset as i16)));
+    }
+
+    #[test]
+    fn relative_days_preserve_spelling_and_use_the_local_date() {
+        for (date, words) in [
+            ("Sunday 2026-12-27", "大前天"),
+            ("Monday 2026-12-28", "前天|The day before YESTERDAY"),
+            ("Tuesday 2026-12-29", "昨天|昨日|昨晚|Yesterday"),
+            ("Wednesday 2026-12-30", "今天|今日|今晚|today"),
+            ("Thursday 2026-12-31", "明天|明日|明早|明晚|ToMoRrOw"),
+            ("Friday 2027-01-01", "后天|後天|后日|the day after tomorrow"),
+            ("Saturday 2027-01-02", "大后天|大後天"),
+        ] {
+            for word in words.split('|') {
+                assert_eq!(
+                    asked_on(word, 1_798_579_020_000, 480),
+                    format!(
+                        "{word}\n\n[asked on Wednesday 2026-12-30 at 05:17, UTC+08:00; \
+                        \"{word}\" is {date}, even if a page gives that name to another date]"
+                    )
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn relative_days_take_the_first_three_distinct_whole_matches() {
+        let text = "THE DAY AFTER tomorrow, the day after TOMORROW, 大后天大后天、前天、今天";
+        assert_eq!(
+            asked_on(text, 1_798_579_020_000, 480),
+            format!("{text}\n\n[asked on Wednesday 2026-12-30 at 05:17, UTC+08:00; \
+                \"THE DAY AFTER tomorrow\" is Friday 2027-01-01, \"大后天\" is Saturday 2027-01-02, \
+                \"前天\" is Monday 2026-12-28, even if a page gives these names to other dates]")
+        );
+        let text = "notToday yesterdays tomorrow2 _today tomorrow_ 先天后天 先天與後天 后天性";
+        assert_eq!(
+            asked_on(text, 1_798_579_020_000, 480),
+            format!("{text}\n\n[asked on Wednesday 2026-12-30 at 05:17, UTC+08:00]")
+        );
+    }
+
+    #[test]
+    fn relative_days_cross_leap_day_at_a_negative_offset() {
+        let ms = 1_709_251_500_000; // March 1, 00:05 UTC
+        assert_eq!(
+            asked_on("今天、明天", ms, -210),
+            "今天、明天\n\n[asked on Thursday 2024-02-29 at 20:35, UTC-03:30; \
+             \"今天\" is Thursday 2024-02-29, \"明天\" is Friday 2024-03-01, \
+             even if a page gives these names to other dates]"
+        );
+        assert!(asked_on("Yesterday?", ms, 0).contains("\"Yesterday\" is Thursday 2024-02-29,"));
+    }
+
+    #[test]
+    fn relative_days_without_a_user_offset_keep_the_server_stamp_only() {
+        let mut context = TaskContext::new(CoordinateSpace::Normalized, 6, None, false);
+        context.history.add_user_event(Some("明天"), 0);
+        context.history.add_user_event(Some("后天"), 0);
+        let request = context.build_request(prompt(&picture(1), &[]));
+        let first = text_parts(&request.messages[0]);
+        assert!(first.starts_with("明天\n\n[asked on "));
+        assert!(!first.contains(';'));
+        assert_eq!(text_parts(&request.messages[1]), "后天");
+    }
+
+    #[test]
+    fn saved_dates_are_not_rewritten_on_a_relative_day_follow_up() {
+        let mut context = TaskContext::new(CoordinateSpace::Normalized, 6, None, false);
+        context.history = serde_json::from_value(serde_json::json!({
+            "entries": [{"Dated": {
+                "text": "tomorrow", "date": "Wednesday 2026-12-30", "time": "05:17, UTC+08:00"
+            }}],
+            "notes": [], "utc_offset": 480
+        }))
+        .unwrap();
+        context
+            .history
+            .add_user_event(Some("明天、后天"), 1_798_579_080_000);
+        let request = context.build_request(prompt(&picture(1), &[]));
+        assert_eq!(
+            text_parts(&request.messages[0]),
+            "tomorrow\n\n[asked on Wednesday 2026-12-30 at 05:17, UTC+08:00]"
+        );
+        assert_eq!(
+            text_parts(&request.messages[1]),
+            "明天、后天\n\n[now Wednesday 2026-12-30, 05:18, UTC+08:00; \
+             \"明天\" is Thursday 2026-12-31, \"后天\" is Friday 2027-01-01, \
+             even if a page gives these names to other dates]"
+        );
     }
 
     #[test]
