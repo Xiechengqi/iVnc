@@ -17,6 +17,26 @@ pub struct Cli {
     pub run_args: RunArgs,
 }
 
+impl Cli {
+    pub fn parse_startup(mut argv: Vec<std::ffi::OsString>) -> Self {
+        if !argv.iter().skip(1).any(|arg| arg == "--self-test") {
+            return Self::parse_from(argv);
+        }
+        // The updater prefixes the original command line, including an optional `run`.
+        if matches!(argv.get(1..3), Some([flag, sub]) if flag == "--self-test" && sub == "run") {
+            argv.swap(1, 2);
+        }
+        Self::try_parse_from(argv).unwrap_or_else(|e| {
+            // Only the last stderr line reaches the upgrade dialog.
+            eprintln!(
+                "{}",
+                e.to_string().lines().next().unwrap_or("Invalid arguments")
+            );
+            std::process::exit(2);
+        })
+    }
+}
+
 #[derive(Subcommand, Debug)]
 pub enum Command {
     /// Start the compositor (default when no subcommand given)
@@ -27,6 +47,8 @@ pub enum Command {
 
 #[derive(Parser, Debug, Clone)]
 pub struct RunArgs {
+    #[arg(long, hide = true, conflicts_with_all = ["app_worker", "app_supervisor"])]
+    pub self_test: bool,
     #[arg(long, hide = true)]
     pub app_supervisor: Option<PathBuf>,
     #[arg(long, hide = true)]
@@ -129,6 +151,29 @@ impl RunArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn self_test_preserves_run_arguments_and_excludes_worker_modes() {
+        for sub in [None, Some("run")] {
+            let cli = Cli::parse_startup(
+                ["ivnc", "--self-test"]
+                    .into_iter()
+                    .chain(sub)
+                    .chain(["--config", "my config.toml", "--tls"])
+                    .map(Into::into)
+                    .collect(),
+            );
+            let args = match cli.command {
+                Some(Command::Run(run)) => run,
+                _ => cli.run_args,
+            };
+            assert!(args.self_test && args.tls);
+            assert_eq!(args.config, PathBuf::from("my config.toml"));
+        }
+        for mode in ["--app-worker", "--app-supervisor"] {
+            assert!(Cli::try_parse_from(["ivnc", "--self-test", mode, "plan"]).is_err());
+        }
+    }
 
     #[test]
     fn proxy_autostart_is_an_optional_boolean_in_both_run_forms() {
