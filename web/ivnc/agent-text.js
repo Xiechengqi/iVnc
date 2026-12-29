@@ -21,10 +21,22 @@ const STRINGS = {
         target_miao: '内置服务不能由 AI 操作', target_not_running: '应用未运行', target_not_worker: '应用未在独立工作进程中运行',
         target_unknown: '应用已经不存在', target_unavailable: '此实例不能操作应用', target_invalid: '无法识别操作目标',
         agent_not_configured: '尚未配置模型', task_running: '已有另一个任务正在运行', task_ended: '任务已结束',
+        agent_engine_invalid: '当前模型设置无法使用，请在设置里检查。',
         no_task: '当前没有任务', text_invalid: '指令需为 1–8000 个字符', invalid_message: '控制消息无效', disconnected: '连接未建立', conversation_unknown: '对话不存在或已删除',
         pause_takeover: '你接手了操作', pause_user: '已手动暂停', pause_question: '需要你的回答',
         pause_limit: '达到任务上限，继续会追加一份额度', pause_stuck: '操作连续没有进展', pause_error: '任务出错',
         pause_restarted: 'iVnc 重启过，点“继续”接着做',
+        openSettings: '打开设置', serviceMessage: '服务原话',
+        error_auth: 'Key、权限或接口地址不对，请在设置里检查，改好后点“继续”。',
+        error_not_found: '接口地址或模型名不存在，请在设置里检查，改好后点“继续”。',
+        error_rejected: '模型服务拒绝了请求，可能是模型不能看图或模型名不对。请在设置里点“测试模型”查看原因。',
+        error_config: '接口地址或 API 格式可能不对，请在设置里检查，改好后点“继续”。',
+        error_connect: '连不上模型服务。请检查网络和接口地址，然后点“继续”。',
+        error_rate_limited: '请求太多或额度用完了。稍后点“继续”，或检查账户额度。',
+        error_server: '模型服务暂时出错，稍后点“继续”再试。',
+        error_timeout: '模型服务太久没有回复，稍后点“继续”再试。',
+        error_interrupted: '模型的回复中途断开，稍后点“继续”再试。',
+        error_app_closed: '应用被关闭了。点“继续”，AI 会在需要时尝试重新打开应用。',
         recent: '最近的操作', looking: '正在看画面，准备下一步', waiting: '正在等画面变化',
         slowModel: time => `模型还没有回复，已等 ${time}`,
         cmd_switch: name => `切换到 ${name}`, cmd_start: name => `启动 ${name}`, cmd_apps: '查看应用列表',
@@ -64,10 +76,22 @@ const STRINGS = {
         target_miao: 'The built-in service cannot be operated by AI', target_not_running: 'The application is not running', target_not_worker: 'The application is not running in its own worker',
         target_unknown: 'The application no longer exists', target_unavailable: 'Applications cannot be operated on this instance', target_invalid: 'The operation target is invalid',
         agent_not_configured: 'No model is configured', task_running: 'Another task is already running', task_ended: 'The task has ended',
+        agent_engine_invalid: 'The model configuration is invalid. Check it in Settings.',
         no_task: 'There is no task', text_invalid: 'Instructions must be 1–8000 characters', invalid_message: 'Invalid control message', disconnected: 'Not connected', conversation_unknown: 'The conversation does not exist or was deleted',
         pause_takeover: 'You took over', pause_user: 'Paused manually', pause_question: 'Your answer is needed',
         pause_limit: 'A task limit was reached; resuming adds one more allowance', pause_stuck: 'The task is making no progress', pause_error: 'Task error',
         pause_restarted: 'iVnc restarted. Select Resume to continue.',
+        openSettings: 'Open settings', serviceMessage: 'Service message',
+        error_auth: 'The key, its permissions or the base URL is wrong. Check them in Settings, save your changes, then select Resume.',
+        error_not_found: 'The base URL or model name was not found. Check both in Settings, save your changes, then select Resume.',
+        error_rejected: 'The model service rejected the request. The model may not support images or its name may be wrong. Select Test model in Settings to find out why.',
+        error_config: 'The base URL or API format may be incorrect. Check both in Settings, save your changes, then select Resume.',
+        error_connect: 'Could not connect to the model service. Check your network and base URL, then select Resume.',
+        error_rate_limited: 'Too many requests or no quota left. Select Resume later or check your account quota.',
+        error_server: 'The model service has a temporary problem. Select Resume to try again later.',
+        error_timeout: 'The model took too long to reply. Select Resume to try again later.',
+        error_interrupted: 'The model’s reply was cut off. Select Resume to try again later.',
+        error_app_closed: 'The app was closed. Select Resume and the AI will try to reopen it if needed.',
         recent: 'Recent actions', looking: 'Looking at the screen for the next step', waiting: 'Waiting for the screen to change',
         slowModel: time => `No reply from the model yet, waited ${time}`,
         cmd_switch: name => `Switch to ${name}`, cmd_start: name => `Start ${name}`, cmd_apps: 'View the application list',
@@ -133,7 +157,12 @@ function commandText(kind, text) {
     return text || '';
 }
 
+export const taskError = task => task?.state === 'paused' && task.reason === 'error' && task.error?.kind;
+export const showSettings = task => ['auth', 'not_found', 'rejected', 'config', 'protocol', 'connect', 'rate_limited'].includes(taskError(task));
+
 function pauseText(task) {
+    const kind = taskError(task);
+    if (kind) return tr(`error_${kind === 'protocol' ? 'config' : kind}`) || tr('pause_error');
     if (task.reason === 'stuck' && task.detail === 'the button is only in a picture') return tr('reject_picture_button');
     const text = tr(`pause_${task.reason}`) || tr('taskPaused');
     return task.reason === 'error' && task.detail ? tr('pair')(text, task.detail) : text;

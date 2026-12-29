@@ -117,7 +117,7 @@ impl Compositor {
                 return;
             }
         }
-        if self.text_input.commit_text(text) {
+        if self.commit_text(text) {
             if let Some(commit) = commit {
                 commit.respond("dispatched");
             }

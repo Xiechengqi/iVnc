@@ -39,6 +39,9 @@ fn task_json(view: TaskView, detail: bool) -> Value {
     if let Some(picture) = view.picture {
         value["picture"] = picture.number.into();
     }
+    if let Some(error) = view.error {
+        value["error"] = serde_json::json!(error);
+    }
     if detail {
         value["steps"] = serde_json::json!(view.steps);
         value["last_round"] = serde_json::json!(view.last_round);
