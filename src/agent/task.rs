@@ -550,6 +550,8 @@ struct DoneCheck {
     closed_window: bool,
     changed_app: bool,
     strips_rejected: bool,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    kept_apps: BTreeSet<String>,
     first_windows: BTreeMap<String, WindowHistory>,
     /// Applications whose windows no longer look as at first.
     changed_windows: BTreeSet<String>,
@@ -574,6 +576,14 @@ impl CleanupProgress {
     }
 
     fn count(&mut self, round: &Round) {
+        if round.input_started == 0
+            && round
+                .records
+                .iter()
+                .any(|r| r.outcome == CommandOutcome::KeptOpen)
+        {
+            return;
+        }
         self.rounds += 1;
         if round
             .records
@@ -631,6 +641,7 @@ impl DoneCheck {
 
     /// A stopped application leaves no windows to clean up.
     fn forget_app(&mut self, id: &str) {
+        self.kept_apps.remove(id);
         self.first_windows.remove(id);
         self.changed_windows.remove(id);
     }
@@ -709,7 +720,7 @@ impl DoneCheck {
 struct CleanupCheck {
     remaining: Vec<RemainingApp>,
     had_input: bool,
-    after_close: bool,
+    recheck_tabs: bool,
     given: bool,
 }
 
@@ -777,6 +788,17 @@ fn mentions_closing(request: &str) -> bool {
 fn current_requests<'a>(request: &'a str, history: &'a History) -> impl Iterator<Item = &'a str> {
     // The first text in the history may also hold the earlier tasks of the conversation.
     std::iter::once(request).chain(history.user_texts().skip(1))
+}
+
+fn names_app(request: &str, name: &str) -> bool {
+    // Chinese text can border a name directly, as in 打开Mail.
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let name = name.to_lowercase();
+    !name.is_empty()
+        && request.match_indices(&name).any(|(i, _)| {
+            (!name.starts_with(word) || !request[..i].ends_with(word))
+                && (!name.ends_with(word) || !request[i + name.len()..].starts_with(word))
+        })
 }
 
 fn cleanup_notice(
@@ -1126,6 +1148,7 @@ enum CommandOutcome {
     Listed(String),
     Rejected(String),
     ProtectedClose(&'static str),
+    KeptOpen,
     WaitingForTabClose,
     Painted(usize),
     WaitedForClicks(Duration),
@@ -1163,6 +1186,7 @@ impl CommandOutcome {
             Self::Listed(list) => list.clone(),
             Self::Rejected(reason) => format!("rejected: {reason}"),
             Self::ProtectedClose(reason) => format!("not done: {reason}"),
+            Self::KeptOpen => "not closed: the user asked to open it, so leave it open. Go on with the task or write done. Only if the user also asked to close it, repeat the close.".into(),
             Self::WaitingForTabClose => "not pressed: the screen does not yet show that the last tab was closed. Reply wait 2000 then look.".into(),
             Self::Painted(_) => "not clicked: this spot did not react before and still looks the same, so scroll past the picture, open another page, or write done.".into(),
             Self::WaitedForClicks(_) => "not clicked: waited instead, an earlier click may still be working".into(),
@@ -1184,9 +1208,10 @@ impl CommandOutcome {
         match self {
             Self::Ok | Self::Listed(_) => StepResult::Ok,
             Self::Rejected(reason) => StepResult::Rejected(reason.clone()),
-            Self::ProtectedClose(_) | Self::WaitingForTabClose | Self::WaitedForClicks(_) => {
-                StepResult::Rejected(self.text())
-            }
+            Self::ProtectedClose(_)
+            | Self::KeptOpen
+            | Self::WaitingForTabClose
+            | Self::WaitedForClicks(_) => StepResult::Rejected(self.text()),
             Self::Painted(_) => StepResult::Rejected("picture_button".into()),
             Self::Stale => StepResult::Stale,
             Self::Preempted { partial } => StepResult::Preempted { partial: *partial },
@@ -1449,9 +1474,12 @@ const PICTURE_RETURN_NOTICE: &str = "You came back to the picture whose painted 
 const PICTURE_WORK_RETURN_NOTICE: &str = r#"You came back to the picture whose painted button you already clicked. That click did nothing: no file, no message and no other result of it exists anywhere, and searching longer will not find one. If you came back to read a value the task needs, start your reply with note "that value". Otherwise, unless you can see the real control outside the picture, your reply must be done, telling the user that the button is only in a picture."#;
 const BACK_AND_FORTH_NOTICE: &str = "You are alternating between the same two actions. Earlier pictures are gone: if this picture shows a value the task needs, write it down with note now, before you leave.";
 const BACK_AND_FORTH_NOTES_NOTICE: &str = "You are going back and forth between the same two places, but the values under Remembered notes are already saved. Do not go back to look at them again. Use them here: do the next step of the task in this picture now, for example type a noted value into its field or open the next page you have not read. If this picture shows a needed value that is not in the notes, write it down with note first.";
+const FIRST_VISIT_NOTICE: &str = r#"This is the first picture of this page, and you will not see it again after you leave. If it shows something the task needs, such as a price, number, name or date, put note "that value" in this reply before the command that leaves or closes the page. Otherwise go on without a note."#;
 const REVISIT_NOTICE: &str = r#"You were on this page before and left it without a note, so what it showed is lost. Compare this picture with the notes: if it shows a value the task needs that is missing there, your reply must start with note "that value". Do not close or leave this page before that. If the notes already hold everything this page needs, do not write a note: enter the noted value here now."#;
 const SWITCHING_NOTICE: &str = "You switched again without doing anything else. If this picture shows a value the task needs, write it down with note in this reply, before any switch.";
 const SWITCHING_NOTES_NOTICE: &str = "You switched again without doing anything else. The notes above already hold what you wrote down. Do the next step of the task in this application now, using the notes. Do not go back for something that is already noted.";
+const FIRST_NOTE_RETURN_REFUSAL: &str = "not switched: you have done nothing here yet, and the notes hold what you wrote down there. Do the next step here, using the notes. Only if a value you need is missing from the notes, repeat the switch.";
+const NOTE_RETURN_AFTER_INPUT: &str = "not switched: the notes hold what you wrote down there, and nothing there has changed since. If this picture shows that the task is finished, write done. If it shows a value the task needs, note it. Otherwise do the next step here. Only if you need something from there that is not in the notes, repeat the switch.";
 const NOTE_RETURN_REFUSAL: &str = "not switched: nothing was done since the last visit; the notes already hold the value; do the next step here.";
 const DRAWING_NOTICE: &str =
     "You keep drawing. Only the user sees the marks. Finish with done and explain in words.";
@@ -1495,10 +1523,53 @@ impl Repetition {
     }
 }
 
-#[derive(Clone, Debug)]
-enum NoteApp {
-    Single { id: String, returned: bool },
+struct NoteApp {
+    id: String,
+    sources: NoteSources,
+    state: NoteReturn,
+}
+
+#[derive(PartialEq, Eq)]
+enum NoteSources {
+    Single,
     Multiple,
+    // Input clears a mix of sources, but the newest note can still prevent a return.
+    Cleared,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoteReturn {
+    RefuseOnce,
+    AfterInput,
+    Retry { after_input: bool },
+    Allowed,
+    Returned,
+}
+
+impl NoteReturn {
+    fn needs_check(self, retried_after_input: bool) -> bool {
+        match self {
+            Self::RefuseOnce | Self::Returned => true,
+            Self::AfterInput => !retried_after_input,
+            Self::Retry { .. } | Self::Allowed => false,
+        }
+    }
+
+    fn refuse(&mut self) -> Option<&'static str> {
+        match self {
+            Self::RefuseOnce | Self::AfterInput => {
+                let after_input = *self == Self::AfterInput;
+                *self = Self::Retry { after_input };
+                Some(if after_input {
+                    NOTE_RETURN_AFTER_INPUT
+                } else {
+                    FIRST_NOTE_RETURN_REFUSAL
+                })
+            }
+            Self::Returned => Some(NOTE_RETURN_REFUSAL),
+            Self::Retry { .. } | Self::Allowed => None,
+        }
+    }
 }
 
 struct Page {
@@ -1554,6 +1625,7 @@ enum PictureVisit {
 }
 
 enum VisitReminder {
+    First,
     Revisit,
     Picture(String),
     Pause,
@@ -1646,10 +1718,24 @@ impl PageVisits {
                 _ => {}
             }
         }
-        self.recent
+        if let Some(visit) = self
+            .recent
             .iter()
-            .any(|visit| !visit.noted && visit.page.matches(id, &picture.scene))
-            .then_some(VisitReminder::Revisit)
+            .find(|visit| visit.page.matches(id, &picture.scene))
+        {
+            return (!visit.noted).then_some(VisitReminder::Revisit);
+        }
+        let title = page_title(&picture.scene)?;
+        let tab = title.strip_suffix(browser_suffix(title).unwrap_or_default())?;
+        if self.recent.is_empty()
+            || tab.trim().is_empty()
+            || blank_tab(title)
+            || matches!(tab, "Untitled" | "about:blank" | "无标题" | "未命名")
+            || image_file(title).is_some()
+        {
+            return None;
+        }
+        Some(VisitReminder::First)
     }
 
     // A reply and its notes belong to the picture sent, even if the live window has changed.
@@ -2137,12 +2223,14 @@ pub struct TaskMachine {
     pub(super) cleanup: AppCleanup,
     pub(super) initial_apps: Option<String>,
     pub(super) listed_apps: Vec<ListedApp>,
+    started_names: BTreeMap<String, String>,
     last_running_apps: Option<Vec<String>>,
     target_notice: Option<String>,
     missing: bool,
     window_deadline: Option<Instant>,
     switches: usize,
     note_app: Option<NoteApp>,
+    retried_after_input: bool,
     idle_rounds: Option<(IdleRound, usize)>,
     wait_run: Option<WaitRun>,
     has_marks: bool,
@@ -2240,12 +2328,14 @@ impl TaskMachine {
             apps_enabled,
             initial_apps: None,
             listed_apps: Vec::new(),
+            started_names: BTreeMap::new(),
             last_running_apps: None,
             target_notice: None,
             missing: false,
             window_deadline: None,
             switches: 0,
             note_app: None,
+            retried_after_input: false,
             idle_rounds: None,
             wait_run: None,
             has_marks: false,
@@ -2627,13 +2717,21 @@ impl TaskMachine {
                 }
             }
             Input::AppsChecked {
-                turn, remaining, ..
+                turn,
+                mut remaining,
+                ..
             } => {
                 if self
                     .round
                     .as_ref()
                     .is_some_and(|r| r.turn == turn && r.checking_apps)
                 {
+                    if !self.done_check.kept_apps.is_empty() {
+                        remaining.retain(|app| {
+                            self.started_app(&app.close_by)
+                                .is_none_or(|(id, _)| !self.done_check.kept_apps.contains(id))
+                        });
+                    }
                     self.check_done(remaining, now, effects);
                 }
             }
@@ -2642,15 +2740,16 @@ impl TaskMachine {
                 same_running_app,
             } => {
                 if let Some(Command::Switch { name } | Command::Start { name }) =
-                    self.pending_app(epoch, now)
+                    self.pending_app(epoch, now).cloned()
                 {
-                    if same_running_app {
-                        self.app_result(Err(NOTE_RETURN_REFUSAL.into()), None, now, effects);
+                    let refusal = match &mut self.note_app {
+                        Some(app) if same_running_app => app.state.refuse(),
+                        _ => None,
+                    };
+                    if let Some(reason) = refusal {
+                        self.app_result(Err(reason.into()), None, now, effects);
                     } else {
-                        effects.push(Effect::Retarget {
-                            epoch,
-                            name: name.clone(),
-                        });
+                        effects.push(Effect::Retarget { epoch, name });
                     }
                 }
             }
@@ -2719,10 +2818,14 @@ impl TaskMachine {
         self.done_check.answer = None;
         self.done_check.next_command_at_check = 0;
         self.done_check.progress = CleanupProgress::default();
+        if mentions_closing(&text) {
+            self.done_check.kept_apps.clear();
+        }
         self.wait_run = None;
         self.engine_failures.clear();
         self.switches = 0;
         self.note_app = None;
+        self.retried_after_input = false;
         self.idle_rounds = None;
         self.click_wait.forget_spots();
         self.click_wait.parked.clear();
@@ -2834,6 +2937,7 @@ impl TaskMachine {
         self.switches = 0;
         self.engine_failures.clear();
         self.note_app = None;
+        self.retried_after_input = false;
         self.idle_rounds = None;
         self.click_wait.visits.painted = None;
         self.click_wait.picture_watch = PictureWatch::default();
@@ -3249,8 +3353,8 @@ impl TaskMachine {
             self.save |= self.done_check.observe(id, &success.picture);
             // A retry needs fresh instructions for its picture, but counts as the same check.
             if let Some(check) = seed.done_check.as_mut().filter(|check| !check.given) {
-                // A final done after a shortcut belongs to this new picture.
-                if check.after_close {
+                // A close or a late window change can leave the old strip out of date.
+                if check.recheck_tabs {
                     self.check_tab_count(Some(&success.picture));
                     if !self
                         .done_check
@@ -3300,7 +3404,7 @@ impl TaskMachine {
                 None => {
                     (self.done_check.closed_window
                         || seed.click_y.is_some_and(|y| y < TAB_STRIP_HEIGHT))
-                        && self.cleanup.started.is_empty()
+                        && !self.has_apps_to_close()
                 }
             };
             if only_tabs && self.done_check.changed_windows.is_empty() {
@@ -3358,13 +3462,11 @@ impl TaskMachine {
                         notices.retain(|notice| !navigation_reminder(notice));
                         notices.push(notice);
                     }
-                    Some(VisitReminder::Revisit)
-                        if !self.click_wait.picture_watch.warning_due
-                            && !notices.iter().any(|notice| navigation_reminder(notice)) =>
-                    {
-                        notices.push(REVISIT_NOTICE.into());
-                    }
-                    _ => {}
+                    None => {}
+                    _ if self.click_wait.picture_watch.warning_due
+                        || notices.iter().any(|notice| navigation_reminder(notice)) => {}
+                    Some(VisitReminder::First) => notices.push(FIRST_VISIT_NOTICE.into()),
+                    Some(VisitReminder::Revisit) => notices.push(REVISIT_NOTICE.into()),
                 }
             }
         }
@@ -3708,6 +3810,7 @@ impl TaskMachine {
                 }
                 CommandOutcome::Skipped
                 | CommandOutcome::ProtectedClose(_)
+                | CommandOutcome::KeptOpen
                 | CommandOutcome::WaitingForTabClose
                 | CommandOutcome::Painted(_)
                 | CommandOutcome::WaitedForClicks(_)
@@ -4436,42 +4539,43 @@ impl TaskMachine {
                 let Some(round) = self.round.as_mut() else {
                     return;
                 };
+                round.assistant_lines.push(input.command.source());
+                round.app = Some(CommandRecord {
+                    sequence: input.sequence,
+                    command: input.command.clone(),
+                    outcome: CommandOutcome::Interrupted,
+                    started_at: now,
+                    result_at: now,
+                });
                 let epoch = self.run_epoch;
-                effects.push(match &input.command {
+                effects.push(match input.command {
                     Command::Apps => Effect::List { epoch },
-                    Command::Close { name } => Effect::Close {
-                        epoch,
-                        name: name.clone(),
-                    },
+                    Command::Close { name } => {
+                        if self.keep_open(&name) {
+                            self.app_result(Ok(CommandOutcome::KeptOpen), None, now, effects);
+                            return;
+                        }
+                        Effect::Close { epoch, name }
+                    }
                     // Models mix up the two. Either one opens the application.
                     Command::Switch { name } | Command::Start { name } => {
                         // Resolve the name first. It might be another app's ID,
                         // or the noted app may need to be started again.
                         match &self.note_app {
-                            Some(NoteApp::Single { id, returned: true })
-                                if self.target.app_id() != id =>
+                            Some(app)
+                                if self.target.app_id() != app.id
+                                    && app.state.needs_check(self.retried_after_input) =>
                             {
                                 Effect::CheckNoteReturn {
                                     epoch,
-                                    name: name.clone(),
-                                    id: id.clone(),
+                                    name,
+                                    id: app.id.clone(),
                                 }
                             }
-                            _ => Effect::Retarget {
-                                epoch,
-                                name: name.clone(),
-                            },
+                            _ => Effect::Retarget { epoch, name },
                         }
                     }
                     _ => return,
-                });
-                round.assistant_lines.push(input.command.source());
-                round.app = Some(CommandRecord {
-                    sequence: input.sequence,
-                    command: input.command,
-                    outcome: CommandOutcome::Interrupted,
-                    started_at: now,
-                    result_at: now,
                 });
                 self.touch();
             }
@@ -4519,6 +4623,7 @@ impl TaskMachine {
                 self.pause(PauseReason::Question, text, now, effects);
             }
             QueuedItem::Done { text } => {
+                let check_apps = self.has_apps_to_close();
                 if let Some(round) = self.round.as_mut() {
                     round
                         .assistant_lines
@@ -4529,7 +4634,7 @@ impl TaskMachine {
                         self.done_check.answer = Some(answer.clone());
                         self.save = true;
                     }
-                    if !self.cleanup.started.is_empty()
+                    if check_apps
                         && (self.done_check.can_check_cleanup()
                             || (round.seed.done_check.is_none()
                                 && self.done_check.can_retry_cleanup(round)))
@@ -4549,11 +4654,11 @@ impl TaskMachine {
 
     // Use the last picture before done or leaving this app. A background
     // tab can move the + without changing the focused window's title.
-    fn check_tab_count(&mut self, after_close: Option<&Picture>) {
+    fn check_tab_count(&mut self, fresh: Option<&Picture>) {
         if self.next_command == 1 {
             return;
         }
-        let picture = after_close.or_else(|| {
+        let picture = fresh.or_else(|| {
             let round = self.round.as_ref()?;
             if round.input_started > 0 || round.tab_protection.is_some() {
                 return None;
@@ -4572,6 +4677,25 @@ impl TaskMachine {
         }
     }
 
+    fn stale_tab_picture(&self) -> bool {
+        let Some(strip) = self.tab_strips.get(self.target.app_id()) else {
+            return false;
+        };
+        let Some(picture) = self.round.as_ref().and_then(|round| round.picture.as_ref()) else {
+            return false;
+        };
+        let scene = &picture.scene;
+        let title = page_title(scene);
+        let Some(tab) = title.and_then(|title| title.strip_suffix(strip.suffix)) else {
+            return false;
+        };
+        self.latest_focus != scene.focused_window_key
+            || self.latest_windows != scene.window_count
+            || self.latest_title.as_deref().map(without_unread_count) != title
+            || (self.latest_frame > picture.frame
+                && matches!(tab, "Untitled" | "about:blank" | "无标题" | "未命名"))
+    }
+
     fn check_done(
         &mut self,
         remaining: Vec<RemainingApp>,
@@ -4579,6 +4703,7 @@ impl TaskMachine {
         effects: &mut Vec<Effect>,
     ) {
         self.check_tab_count(None);
+        let stale = self.stale_tab_picture();
         let Some(round) = self.round.as_mut() else {
             return;
         };
@@ -4591,7 +4716,7 @@ impl TaskMachine {
             round.done_check_pending = Some(CleanupCheck {
                 remaining,
                 had_input: !after_close && round.input_started > 0,
-                after_close,
+                recheck_tabs: after_close,
                 given: false,
             });
         } else if self.done_check.can_retry_cleanup(round) {
@@ -4600,9 +4725,16 @@ impl TaskMachine {
             round.done_check_pending = Some(round.seed.done_check.take().unwrap_or(CleanupCheck {
                 remaining,
                 had_input: round.input_started > 0,
-                after_close: false,
+                recheck_tabs: false,
                 given: true,
             }));
+        } else if stale {
+            round.done_check_pending = Some(CleanupCheck {
+                remaining,
+                had_input: false,
+                recheck_tabs: true,
+                given: false,
+            });
         } else {
             self.finish_done(now, effects);
         }
@@ -4619,24 +4751,36 @@ impl TaskMachine {
             self.note_app = None;
             return;
         };
-        match &mut self.note_app {
-            None => {
-                self.note_app = Some(NoteApp::Single {
-                    id: current.clone(),
-                    returned: false,
-                });
+        let sources = match &self.note_app {
+            None => NoteSources::Single,
+            Some(app) if app.sources == NoteSources::Cleared => NoteSources::Single,
+            Some(app) if app.id == *current && app.sources == NoteSources::Single => {
+                NoteSources::Single
             }
-            Some(NoteApp::Single { id, returned }) if id == current => *returned = false,
-            // A value from either app may need to be entered in the other.
-            Some(_) => self.note_app = Some(NoteApp::Multiple),
-        }
+            _ => NoteSources::Multiple,
+        };
+        self.note_app = Some(NoteApp {
+            id: current.clone(),
+            sources,
+            state: NoteReturn::RefuseOnce,
+        });
     }
 
     fn note_input_sent(&mut self) {
-        match &mut self.note_app {
-            // The value may still belong elsewhere, so allow one more look.
-            Some(NoteApp::Single { returned, .. }) => *returned = false,
-            _ => self.note_app = None,
+        if let Some(app) = &mut self.note_app {
+            if app.sources == NoteSources::Multiple {
+                app.sources = NoteSources::Cleared;
+            }
+            // Going on with the work after a refusal shows that it was right.
+            app.state = if self.target.app_id() != app.id
+                && matches!(
+                    app.state,
+                    NoteReturn::RefuseOnce | NoteReturn::AfterInput | NoteReturn::Retry { .. }
+                ) {
+                NoteReturn::AfterInput
+            } else {
+                NoteReturn::Allowed
+            };
         }
     }
 
@@ -4653,6 +4797,65 @@ impl TaskMachine {
         }
     }
 
+    fn started_app(&self, name: &str) -> Option<(&str, &str)> {
+        let app_name = |id: &str| {
+            if let Target::App { id: current, name } = &self.target {
+                if current == id {
+                    return Some(name.as_str());
+                }
+            }
+            self.started_names.get(id).map(String::as_str).or_else(|| {
+                // After a restart only the initial list may still have the name.
+                let label = &self.listed_apps.iter().find(|app| app.id == id)?.label;
+                label
+                    .strip_prefix('"')?
+                    .rsplit_once('"')
+                    .map(|(name, _)| name)
+            })
+        };
+        let started = &self.cleanup.started;
+        if let Some((id, _)) = started.get_key_value(name) {
+            return Some((id, app_name(id).unwrap_or(id)));
+        }
+        if self.listed_apps.iter().any(|app| app.id == name) {
+            return None;
+        }
+        let key = name.to_lowercase();
+        let mut matches = started.keys().filter_map(|id| {
+            let app = app_name(id).unwrap_or(id);
+            (app.to_lowercase() == key || id.to_lowercase() == key).then_some((id.as_str(), app))
+        });
+        let found = matches.next()?;
+        matches.next().is_none().then_some(found)
+    }
+
+    fn keep_open(&mut self, name: &str) -> bool {
+        let Some((id, app)) = self.started_app(name) else {
+            return false;
+        };
+        if self.done_check.kept_apps.contains(id) {
+            return false;
+        }
+        let mut open = false;
+        let mut named = false;
+        for text in current_requests(&self.request_text, &self.context.history) {
+            if mentions_closing(text) {
+                return false;
+            }
+            open |= may_want_app_open(text);
+            let text = text.to_lowercase();
+            named |= names_app(&text, id) || names_app(&text, app);
+        }
+        open && named && self.done_check.kept_apps.insert(id.to_owned())
+    }
+
+    fn has_apps_to_close(&self) -> bool {
+        self.cleanup
+            .started
+            .keys()
+            .any(|id| !self.done_check.kept_apps.contains(id))
+    }
+
     fn forget_stopped_app(&mut self, id: &str) {
         if let Some(app) = self.listed_apps.iter_mut().find(|app| app.id == id) {
             app.state = "stopped";
@@ -4664,20 +4867,36 @@ impl TaskMachine {
 
     fn forget_app(&mut self, id: &str) {
         self.done_check.forget_app(id);
+        self.started_names.remove(id);
         self.pending_closes.remove(id);
         self.click_wait.forget_app(id, &self.target);
         self.tab_strips.remove(id);
-        if matches!(&self.note_app, Some(NoteApp::Single { id: noted, .. }) if noted == id) {
+        if self.note_app.as_ref().is_some_and(|app| app.id == id) {
             self.note_app = None;
         }
     }
 
-    fn note_returned_to(&mut self, target: &Target) {
-        if let Some(NoteApp::Single { id, returned }) = &mut self.note_app {
-            if self.target.app_id() != id && target.app_id() == id {
-                *returned = true;
+    // Return true if the refusal already counted this switch in the current streak.
+    fn note_switch(&mut self, target: &Target) -> bool {
+        if let Some(app) = &mut self.note_app {
+            if self.target.app_id() != app.id && target.app_id() == app.id {
+                let retry = app.state;
+                app.state = if app.sources == NoteSources::Single {
+                    NoteReturn::Returned
+                } else {
+                    NoteReturn::Allowed
+                };
+                if let NoteReturn::Retry { after_input } = retry {
+                    self.retried_after_input |= after_input;
+                    return self.switches > 0;
+                }
+            } else if matches!(app.state, NoteReturn::Retry { .. }) {
+                app.state = NoteReturn::Allowed;
+            } else if app.state == NoteReturn::AfterInput {
+                app.state = NoteReturn::RefuseOnce;
             }
         }
+        false
     }
 
     fn count_app_switch(&mut self, command: &Command, stayed: bool, alone: bool) {
@@ -4733,17 +4952,16 @@ impl TaskMachine {
         app.result_at = now;
         let switched = replacement.is_some() || round.close_after_switch.is_some();
         let switch_alone = round.non_note_commands == 1
-            || matches!(&outcome, CommandOutcome::Rejected(reason) if reason == NOTE_RETURN_REFUSAL);
+            || matches!(&outcome, CommandOutcome::Rejected(reason)
+                if matches!(reason.as_str(), FIRST_NOTE_RETURN_REFUSAL | NOTE_RETURN_AFTER_INPUT | NOTE_RETURN_REFUSAL));
         round.records.push(app);
         if switched && self.done_check.has_kept_answer() {
             self.done_check.progress.count(round);
         }
-        self.count_app_switch(&command, stayed, switch_alone);
-        if matches!(command, Command::Switch { .. } | Command::Start { .. }) {
-            if let Some(replacement) = &replacement {
-                self.note_returned_to(&replacement.target);
-            }
-        }
+        let counted = replacement
+            .as_ref()
+            .is_some_and(|to| self.note_switch(&to.target));
+        self.count_app_switch(&command, stayed, switch_alone && !counted);
         self.timing.first_command_result.get_or_insert(now);
         if switched {
             if replacement.is_some() {
@@ -4756,7 +4974,7 @@ impl TaskMachine {
         }
         if matches!(command, Command::Close { .. })
             && outcome == CommandOutcome::Ok
-            && self.cleanup.started.is_empty()
+            && !self.has_apps_to_close()
             && self.done_check.can_finish_after_close(self.next_command)
         {
             self.record_command_step(&command, &outcome, now);
@@ -4814,6 +5032,11 @@ impl TaskMachine {
             self.latest_focus.take(),
         );
         self.target = replacement.target;
+        if let Target::App { id, name } = &self.target {
+            if self.cleanup.started.contains_key(id) {
+                self.started_names.insert(id.clone(), name.clone());
+            }
+        }
         self.target_notice = Some(format!("Now operating {}. {reminder}", self.target.label()));
         self.window_deadline = replacement.wait_for_window.then_some(now + WINDOW_TIMEOUT);
         self.missing = false;
@@ -7078,17 +7301,29 @@ mod tests {
         h
     }
 
-    fn after_first_free_return() -> Harness {
+    fn refuse_first_return(h: &mut Harness, turn: u64) {
+        let effects = h.text(turn, "switch Postroom\n");
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Retarget { .. })));
+        assert_eq!(
+            h.machine.steps.last().unwrap().result,
+            StepResult::Rejected(FIRST_NOTE_RETURN_REFUSAL.into())
+        );
+        let text = request_text(&h.start_round(turn + 1, turn + 1));
+        assert!(text.contains(FIRST_NOTE_RETURN_REFUSAL));
+    }
+
+    fn after_first_return() -> Harness {
         let mut h = in_claims_after_order_note();
-        connect_switch(&mut h, 2, "switch Postroom\n", "Postroom");
-        h.start_round(3, 3);
+        refuse_first_return(&mut h, 2);
+        connect_switch(&mut h, 3, "switch Postroom\n", "Postroom");
+        h.start_round(4, 4);
         h
     }
 
     fn back_in_claims_after_return() -> Harness {
-        let mut h = after_first_free_return();
-        connect_switch(&mut h, 3, "switch Claims\n", "Claims");
-        h.start_round(4, 4);
+        let mut h = after_first_return();
+        connect_switch(&mut h, 4, "switch Claims\n", "Claims");
+        h.start_round(5, 5);
         h
     }
 
@@ -7866,33 +8101,62 @@ mod tests {
     }
 
     #[test]
+    fn first_return_without_input_keeps_the_model_in_claims_to_fill_the_form() {
+        let mut h = in_claims_after_order_note();
+        refuse_first_return(&mut h, 2);
+        assert_eq!(h.machine.target, target("Claims"));
+        assert_eq!(h.machine.steps.len(), 2);
+        assert_eq!(h.machine.switches, 2);
+        assert_eq!(h.machine.repetition.ineffective, 0);
+        assert_eq!(h.machine.repetition.alternating, 0);
+        assert!(matches!(h.machine.idle_rounds, Some((IdleRound::Apps, 1))));
+        assert_eq!(act_commands(&h.text(3, "type \"FS-294806\"\n")), [1]);
+    }
+
+    #[test]
     fn second_return_to_a_noted_app_is_refused_and_typing_continues() {
         let mut h = back_in_claims_after_return();
-        let effects = h.text(4, "switch Postroom\n");
+        let effects = h.text(5, "switch Postroom\n");
         assert!(effects
             .iter()
             .all(|effect| !matches!(effect, Effect::Retarget { .. })));
         assert!(effects
             .iter()
-            .any(|effect| matches!(effect, Effect::Fetch { round: 5, .. })));
+            .any(|effect| matches!(effect, Effect::Fetch { round: 6, .. })));
         assert_eq!(h.machine.target, target("Claims"));
 
-        let text = request_text(&h.start_round(5, 5));
+        let text = request_text(&h.start_round(6, 6));
         assert!(text.contains(NOTE_RETURN_REFUSAL));
-        let effects = h.text(5, "type \"FS-294806\"\n");
+        let effects = h.text(6, "type \"FS-294806\"\n");
         assert_eq!(act_commands(&effects).len(), 1);
     }
 
     #[test]
     fn repeating_the_same_note_does_not_allow_another_return() {
         let mut h = back_in_claims_after_return();
-        let effects = h.text(4, "note \"confirmed: FS-294806\"\nstart Postroom\n");
+        let effects = h.text(5, "note \"confirmed: FS-294806\"\nstart Postroom\n");
         assert!(effects
             .iter()
             .all(|effect| !matches!(effect, Effect::Retarget { .. })));
         assert_eq!(h.machine.target, target("Claims"));
-        let text = request_text(&h.start_round(5, 5));
+        let text = request_text(&h.start_round(6, 6));
         assert!(text.contains(NOTE_RETURN_REFUSAL));
+    }
+
+    #[test]
+    fn visiting_a_third_app_preserves_the_first_refusal_and_repeating_a_note_does_not_renew_it() {
+        let mut h = in_claims_after_order_note();
+        connect_switch(&mut h, 2, "start Editor\n", "Editor");
+        h.start_round(3, 3);
+        h.text(3, "start postroom\n");
+        assert!(request_text(&h.start_round(4, 4)).contains(FIRST_NOTE_RETURN_REFUSAL));
+        assert_eq!(h.machine.target, target("Editor"));
+        connect_switch(
+            &mut h,
+            4,
+            "note \"confirmed: FS-294806\"\nswitch Postroom\n",
+            "Postroom",
+        );
     }
 
     #[test]
@@ -7902,43 +8166,77 @@ mod tests {
             id: "postroom".into(),
             generation: "new".into(),
         });
-        connect_switch(&mut h, 4, "switch Postroom\n", "Postroom");
+        connect_switch(&mut h, 5, "switch Postroom\n", "Postroom");
     }
 
-    #[test]
-    fn a_possible_note_return_needs_the_app_id_and_running_state_before_refusal() {
-        let mut h = back_in_claims_after_return();
-        // A command can be an exact ID of another application, and the app
-        // called Postroom could have exited while Claims was in the foreground.
-        h.machine.handle(
+    fn pending_note_return(h: &mut Harness, turn: u64) -> u64 {
+        let epoch = h.machine.run_epoch;
+        let effects = h.machine.handle(
             Input::Engine {
-                epoch: h.machine.run_epoch,
-                turn: 4,
+                epoch,
+                turn,
                 event: EngineEvent::Text("start Postroom\n".into()),
                 timing: TurnTiming::default(),
             },
             h.now,
         );
+        assert!(
+            matches!(&effects[0], Effect::CheckNoteReturn { id, name, .. }
+            if id == "postroom" && name == "Postroom")
+        );
         assert!(h.machine.waiting_for_app());
-        assert_eq!(h.machine.steps.len(), 3);
-        let effects = h.input(Input::NoteReturnChecked {
-            epoch: h.machine.run_epoch,
-            same_running_app: false,
-        });
-        assert!(effects
-            .iter()
-            .any(|e| matches!(e, Effect::Retarget { name, .. } if name == "Postroom")));
+        assert_eq!(h.machine.steps.len(), turn as usize - 1);
+        epoch
     }
 
     #[test]
-    fn repeating_a_note_on_every_switch_still_pauses_on_the_eighth_attempt() {
+    fn a_possible_note_return_needs_the_app_id_and_running_state_before_refusal() {
+        // A command can be an exact ID of another application, and the app
+        // called Postroom could have exited while Claims was in the foreground.
+        for (mut h, turn) in [
+            (in_claims_after_order_note(), 2),
+            (back_in_claims_after_return(), 5),
+        ] {
+            let epoch = pending_note_return(&mut h, turn);
+            let effects = h.input(Input::NoteReturnChecked {
+                epoch,
+                same_running_app: false,
+            });
+            assert!(effects
+                .iter()
+                .any(|e| matches!(e, Effect::Retarget { name, .. } if name == "Postroom")));
+        }
+    }
+
+    #[test]
+    fn repeating_the_refused_switch_does_not_bring_the_pause_forward() {
+        let mut h = in_claims_after_order_note();
+        for turn in 2..=6 {
+            let next = if turn % 2 == 0 { "Editor" } else { "Claims" };
+            connect_switch(&mut h, turn, &format!("switch {next}\n"), next);
+            h.start_round(turn + 1, turn + 1);
+        }
+        refuse_first_return(&mut h, 7);
+        connect_switch(&mut h, 8, "switch Postroom\n", "Postroom");
+        assert_eq!(h.machine.state, TaskState::Running);
+        assert_eq!(h.machine.steps.len(), 8);
+        assert_eq!(h.machine.switches, 7);
+        h.start_round(9, 9);
+        connect_switch(&mut h, 9, "switch Claims\n", "Claims");
+        assert_eq!(h.machine.reason, Some(PauseReason::Stuck));
+    }
+
+    #[test]
+    fn repeating_a_note_on_every_switch_still_pauses_on_the_eighth_switch() {
         let mut h = back_in_claims_after_return();
-        for turn in 4..=8 {
+        assert_eq!(h.machine.switches, 3);
+        for turn in 5..=9 {
             h.text(turn, "note \"confirmed FS-294806\"\nswitch Postroom\n");
-            if turn < 8 {
+            if turn < 9 {
                 assert!(has_start_turn(&h.start_round(turn + 1, turn + 1), turn + 1));
             }
         }
+        assert_eq!(h.machine.switches, 8);
         assert_eq!(h.machine.reason, Some(PauseReason::Stuck));
         assert_eq!(
             h.machine.detail.as_deref(),
@@ -7947,26 +8245,32 @@ mod tests {
     }
 
     #[test]
-    fn a_note_with_a_new_value_allows_the_return() {
-        let mut h = after_first_free_return();
-        h.text(3, "note \"second value AB-1234\"\n");
-        h.text_done(3, false);
-        h.start_round(4, 4);
-        connect_switch(&mut h, 4, "switch Claims\n", "Claims");
+    fn a_note_with_a_new_value_refuses_once_then_allows_the_return() {
+        let mut h = after_first_return();
+        h.text(4, "note \"second value AB-1234\"\n");
+        h.text_done(4, false);
         h.start_round(5, 5);
-        connect_switch(&mut h, 5, "switch Postroom\n", "Postroom");
+        connect_switch(&mut h, 5, "start Claims\n", "Claims");
+        h.start_round(6, 6);
+        refuse_first_return(&mut h, 6);
+        connect_switch(&mut h, 7, "switch Postroom\n", "Postroom");
         assert_eq!(h.machine.target, target("Postroom"));
     }
 
     #[test]
-    fn notes_in_both_apps_allow_returns_but_still_warn_and_pause_on_the_eighth_switch() {
+    fn notes_in_both_apps_refuse_only_the_newest_once_and_pause_on_the_eighth_switch() {
         let mut h = after_notes_in_both_apps();
         // The switch back to Postroom was the first switch since the latest new note.
-        for turn in 3..=9 {
+        h.start_round(3, 3);
+        h.text(3, "switch Claims\n");
+        assert_eq!(h.machine.target, target("Postroom"));
+        assert!(request_text(&h.start_round(4, 4)).contains(FIRST_NOTE_RETURN_REFUSAL));
+        connect_switch(&mut h, 4, "switch Claims\n", "Claims");
+        for turn in 5..=10 {
             let text = request_text(&h.start_round(turn, turn));
             assert!(!text.contains(NOTE_RETURN_REFUSAL));
-            assert_eq!(text.contains(SWITCHING_NOTES_NOTICE), turn > 3);
-            let next = if turn % 2 == 1 { "Claims" } else { "Postroom" };
+            assert!(text.contains(SWITCHING_NOTES_NOTICE));
+            let next = if turn % 2 == 0 { "Claims" } else { "Postroom" };
             connect_switch(&mut h, turn, &format!("switch {next}\n"), next);
         }
         assert_eq!(h.machine.target, target("Claims"));
@@ -7997,30 +8301,177 @@ mod tests {
                 "Claims",
             );
             h.start_round(5, 5);
-            connect_switch(&mut h, 5, "switch Postroom\n", "Postroom");
-            h.start_round(6, 6);
-            connect_switch(&mut h, 6, "switch Claims\n", "Claims");
+            refuse_first_return(&mut h, 5);
+            connect_switch(&mut h, 6, "switch Postroom\n", "Postroom");
             h.start_round(7, 7);
-            h.text(7, "switch Postroom\n");
-            assert!(request_text(&h.start_round(8, 8)).contains(NOTE_RETURN_REFUSAL));
+            connect_switch(&mut h, 7, "switch Claims\n", "Claims");
+            h.start_round(8, 8);
+            h.text(8, "switch Postroom\n");
+            assert!(request_text(&h.start_round(9, 9)).contains(NOTE_RETURN_REFUSAL));
         }
     }
 
     #[test]
-    fn an_input_allows_one_more_return_to_the_noted_application_then_refuses() {
-        let mut h = in_claims_after_order_note();
-        click_cycle(&mut h, 2, 2, 1, 2);
-        h.start_round(3, 3);
-        connect_switch(&mut h, 3, "switch Postroom\n", "Postroom");
-        h.start_round(4, 4);
-        connect_switch(&mut h, 4, "switch Claims\n", "Claims");
-        h.start_round(5, 5);
-        h.text(5, "switch Postroom\n");
-        assert!(request_text(&h.start_round(6, 6)).contains(NOTE_RETURN_REFUSAL));
+    fn user_intervention_cancels_a_pending_return_check_and_only_new_notes_can_refuse_again() {
+        for input in [
+            Input::Pause,
+            Input::Port(AgentPortEvent::Preempted {
+                lease: LEASE,
+                command: None,
+                escape: false,
+            }),
+            Input::Say {
+                text: "Check the order again".into(),
+            },
+        ] {
+            let mut h = in_claims_after_order_note();
+            let epoch = pending_note_return(&mut h, 2);
+            h.input(input);
+            if h.machine.state == TaskState::Paused {
+                h.input(Input::Resume);
+            }
+            h.start_round(3, 3);
+            let effects = h.text(3, "switch Postroom\n");
+            assert!(matches!(effects[0], Effect::Retarget { .. }));
+            assert!(h
+                .input(Input::NoteReturnChecked {
+                    epoch,
+                    same_running_app: true,
+                })
+                .is_empty());
+            h.input(connected(h.machine.run_epoch, "Postroom", false));
+            h.start_round(4, 4);
+            connect_switch(
+                &mut h,
+                4,
+                "note \"order FS-294807\"\nswitch Claims\n",
+                "Claims",
+            );
+            h.start_round(5, 5);
+            refuse_first_return(&mut h, 5);
+            connect_switch(&mut h, 6, "switch Postroom\n", "Postroom");
+        }
     }
 
     #[test]
-    fn notes_in_three_applications_do_not_refuse_the_first_round_of_returns() {
+    fn input_in_the_noted_app_before_leaving_allows_the_first_return() {
+        let mut h = apps_in("Postroom");
+        h.start_task();
+        let effects = h.text(1, "note \"order FS-294806\"\nkey a\nswitch Claims\n");
+        assert_eq!(act_commands(&effects), [1]);
+        h.result(1, ActionResult::Ok);
+        let effects = h.tick(120);
+        assert!(matches!(effects[0], Effect::Retarget { .. }));
+        h.input(connected(h.machine.run_epoch, "Claims", false));
+        h.start_round(2, 2);
+        connect_switch(&mut h, 2, "switch Postroom\n", "Postroom");
+    }
+
+    #[test]
+    fn input_away_from_the_noted_app_changes_the_first_refusal_only() {
+        let mut h = in_claims_after_order_note();
+        click_cycle(&mut h, 2, 2, 1, 2);
+        h.start_round(3, 3);
+        h.text(3, "start Postroom\n");
+        assert!(request_text(&h.start_round(4, 4)).contains(NOTE_RETURN_AFTER_INPUT));
+        connect_switch(&mut h, 4, "switch Postroom\n", "Postroom");
+        assert_eq!(h.machine.switches, 1);
+        h.start_round(5, 5);
+        connect_switch(&mut h, 5, "switch Claims\n", "Claims");
+        h.start_round(6, 6);
+        h.text(6, "switch Postroom\n");
+        assert!(request_text(&h.start_round(7, 7)).contains(NOTE_RETURN_REFUSAL));
+    }
+
+    fn fill_order(h: &mut Harness, turn: u64, command: u64, item: &str) {
+        let effects = h.text(turn, &format!("type \"{item}\"\nlook\n"));
+        assert_eq!(act_commands(&effects), [command]);
+        h.result(command, ActionResult::Ok);
+        h.tick(400);
+        h.start_round(turn + 1, turn + 1);
+    }
+
+    #[test]
+    fn repeating_a_return_after_typing_allows_the_next_item_but_not_an_empty_return() {
+        let mut h = in_claims_after_order_note();
+        fill_order(&mut h, 2, 1, "FS-294806");
+        h.text(3, "switch Postroom\n");
+        assert_eq!(
+            h.machine.steps.last().unwrap().result,
+            StepResult::Rejected(NOTE_RETURN_AFTER_INPUT.into())
+        );
+        h.start_round(4, 4);
+        connect_switch(&mut h, 4, "switch Postroom\n", "Postroom");
+        h.start_round(5, 5);
+        connect_switch(
+            &mut h,
+            5,
+            "note \"order FS-294807\"\nswitch Claims\n",
+            "Claims",
+        );
+        h.start_round(6, 6);
+        fill_order(&mut h, 6, 2, "FS-294807");
+        connect_switch(&mut h, 7, "switch Postroom\n", "Postroom");
+        h.start_round(8, 8);
+        connect_switch(&mut h, 8, "note \"total 2\"\nswitch Claims\n", "Claims");
+        h.start_round(9, 9);
+        refuse_first_return(&mut h, 9);
+
+        h.input(Input::Say {
+            text: "Check the next order".into(),
+        });
+        h.start_round(11, 11);
+        connect_switch(&mut h, 11, "switch Postroom\n", "Postroom");
+        h.start_round(12, 12);
+        connect_switch(
+            &mut h,
+            12,
+            "note \"order FS-294808\"\nswitch Claims\n",
+            "Claims",
+        );
+        h.start_round(13, 13);
+        fill_order(&mut h, 13, 3, "FS-294808");
+        h.text(14, "switch Postroom\n");
+        assert_eq!(
+            h.machine.steps.last().unwrap().result,
+            StepResult::Rejected(NOTE_RETURN_AFTER_INPUT.into())
+        );
+    }
+
+    #[test]
+    fn working_on_after_a_refusal_keeps_checking_the_next_return() {
+        let mut h = in_claims_after_order_note();
+        refuse_first_return(&mut h, 2);
+        for (turn, command) in [(3, 1), (5, 2)] {
+            fill_order(&mut h, turn, command, "FS-294806");
+            h.text(turn + 1, "switch Postroom\n");
+            assert_eq!(h.machine.target, target("Claims"));
+            assert!(
+                request_text(&h.start_round(turn + 2, turn + 2)).contains(NOTE_RETURN_AFTER_INPUT)
+            );
+        }
+        connect_switch(&mut h, 7, "switch Postroom\n", "Postroom");
+    }
+
+    #[test]
+    fn typing_after_notes_in_both_apps_still_checks_the_newest_once() {
+        let mut h = after_notes_in_both_apps();
+        h.start_round(3, 3);
+        let effects = h.text(3, "type \"FS-294806\"\nswitch Claims\n");
+        assert_eq!(act_commands(&effects), [1]);
+        h.result(1, ActionResult::Ok);
+        h.tick(400);
+        assert!(request_text(&h.start_round(4, 4)).contains(NOTE_RETURN_AFTER_INPUT));
+        assert_eq!(h.machine.switches, 1);
+        connect_switch(&mut h, 4, "switch Claims\n", "Claims");
+        h.start_round(5, 5);
+        connect_switch(&mut h, 5, "switch Postroom\n", "Postroom");
+        h.start_round(6, 6);
+        connect_switch(&mut h, 6, "switch Claims\n", "Claims");
+    }
+
+    #[test]
+    fn notes_in_three_applications_allow_returns_to_the_two_older_ones() {
         let mut h = apps_in("Postroom");
         h.start_task();
         connect_switch(
@@ -8041,7 +8492,9 @@ mod tests {
         h.start_round(4, 4);
         connect_switch(&mut h, 4, "switch Claims\n", "Claims");
         h.start_round(5, 5);
-        connect_switch(&mut h, 5, "switch Editor\n", "Editor");
+        h.text(5, "switch Editor\n");
+        assert!(request_text(&h.start_round(6, 6)).contains(FIRST_NOTE_RETURN_REFUSAL));
+        connect_switch(&mut h, 6, "switch Editor\n", "Editor");
         assert_eq!(h.machine.target, target("Editor"));
         assert_eq!(h.machine.state, TaskState::Running);
     }
@@ -8063,18 +8516,18 @@ mod tests {
     #[test]
     fn an_input_between_returns_allows_the_next_return() {
         let mut h = back_in_claims_after_return();
-        let effects = h.text(4, "click 100 100\n");
+        let effects = h.text(5, "click 100 100\n");
         assert_eq!(act_commands(&effects), [1]);
-        h.text_done(4, false);
+        h.text_done(5, false);
         h.result(1, ActionResult::Ok);
         let at = h.now;
-        h.change(5, at, false, 0.1);
+        h.change(6, at, false, 0.1);
         let effects = h.tick(120);
         assert!(effects
             .iter()
-            .any(|effect| matches!(effect, Effect::Fetch { round: 5, .. })));
-        h.start_round(5, 5);
-        connect_switch(&mut h, 5, "switch Postroom\n", "Postroom");
+            .any(|effect| matches!(effect, Effect::Fetch { round: 6, .. })));
+        h.start_round(6, 6);
+        connect_switch(&mut h, 6, "switch Postroom\n", "Postroom");
         assert_eq!(h.machine.target, target("Postroom"));
     }
 
@@ -8100,7 +8553,7 @@ mod tests {
     #[test]
     fn repeated_refused_returns_end_in_the_switching_pause() {
         let mut h = back_in_claims_after_return();
-        for turn in 4..12 {
+        for turn in 5..13 {
             let effects = h.text(turn, "switch Postroom\n");
             assert!(effects
                 .iter()
@@ -8130,7 +8583,7 @@ mod tests {
             };
             connect_switch(&mut h, 1, reply, "Claims");
             h.start_round(2, 2);
-            connect_switch(&mut h, 2, "switch Postroom\n", "Postroom");
+            connect_switch(&mut h, 2, "switch Editor\n", "Editor");
             let text = request_text(&h.start_round(3, 3));
             assert_eq!(text.contains(SWITCHING_NOTES_NOTICE), with_notes);
             assert_eq!(text.contains(SWITCHING_NOTICE), !with_notes);
@@ -8862,6 +9315,154 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, Effect::Fetch { .. } | Effect::StartTurn { .. })));
         }
+    }
+
+    const UNTITLED: &str = "Untitled - Google Chrome";
+    const OFFER: &str = "Cedar • Northbank - Google Chrome";
+
+    fn after_offer_click(title: &str) -> Harness {
+        let mut h = browser_task("Which offer?", tab_picture(1, START_PAGE, 292, 2, false));
+        click_cycle(&mut h, 1, 1, 1, 1);
+        h.round_with_picture(2, tab_picture(2, title, 292, 2, false), None);
+        h
+    }
+
+    #[test]
+    fn done_recounts_tabs_when_the_title_arrives_before_the_new_strip() {
+        for (plus, extra) in [(530, true), (292, false)] {
+            let mut h = after_offer_click(UNTITLED);
+            h.input(Input::Port(AgentPortEvent::Changed(ObserverUpdate {
+                frame: 2,
+                scene: browser_picture(2, OFFER).scene,
+                ..ObserverUpdate::default()
+            })));
+            let effects = h.text(2, "done \"Cedar\"\n");
+            assert!(effects
+                .iter()
+                .any(|e| matches!(e, Effect::Fetch { round: 3, .. })));
+            assert_eq!(h.machine.state, TaskState::Running);
+            let next = h.round_with_picture(3, tab_picture(3, OFFER, plus, 2, false), None);
+            assert_eq!(has_start_turn(&next, 3), extra);
+            if extra {
+                assert_eq!(h.machine.state, TaskState::Running);
+                assert_eq!(request_images(&next).len(), 2);
+                assert!(request_text(&next).contains("Compare the two."));
+                h.text(3, "done\n");
+            }
+            assert_eq!(h.machine.state, TaskState::Done);
+            assert_eq!(h.machine.summary.as_deref(), Some("Cedar"));
+        }
+    }
+
+    #[test]
+    fn done_rechecks_a_loading_tab_when_only_the_pixels_changed() {
+        for title in [
+            UNTITLED,
+            "about:blank - Google Chrome",
+            "无标题 - Google Chrome",
+            "未命名 - Google Chrome",
+        ] {
+            let mut h = after_offer_click(title);
+            h.change_with_scene(3, h.now, 0.01, browser_picture(3, title).scene);
+            h.text(2, "done \"Cedar\"\n");
+            let next = h.round_with_picture(3, tab_picture(3, title, 530, 2, false), None);
+            assert!(request_text(&next).contains("Compare the two."), "{title}");
+        }
+    }
+
+    #[test]
+    fn done_refreshes_once_even_if_the_window_changes_again_during_fetch() {
+        for change in ["title", "focus", "count"] {
+            let mut h = after_offer_click(GUIDE);
+            let mut live = browser_picture(3, GUIDE).scene;
+            match change {
+                "title" => live.focused_window_title = Some(UNTITLED.into()),
+                "focus" => live.focused_window_key = Some(uuid::Uuid::from_u128(11)),
+                _ => live.window_count += 1,
+            }
+            h.change_with_scene(3, h.now, 0.01, live);
+            let mut effects = h.text(2, "done \"Cedar\"\n");
+            effects.extend(h.change_with_scene(
+                5,
+                h.now,
+                0.01,
+                browser_picture(5, START_PAGE).scene,
+            ));
+            effects.extend(h.round_with_picture(3, tab_picture(4, OFFER, 292, 2, false), None));
+            assert_eq!(
+                effects
+                    .iter()
+                    .filter(|e| matches!(e, Effect::Fetch { .. }))
+                    .count(),
+                1,
+                "{change}"
+            );
+            assert!(!has_start_turn(&effects, 3));
+            assert_eq!(h.machine.summary.as_deref(), Some("Cedar"));
+        }
+    }
+
+    #[test]
+    fn done_skips_a_refresh_for_an_unchanged_window_or_an_unread_count() {
+        for (title, update) in [
+            (UNTITLED, None),
+            (GUIDE, Some(GUIDE)),
+            (
+                "(1) Inbox - Google Chrome",
+                Some("(99+) Inbox - Google Chrome"),
+            ),
+        ] {
+            let mut h = after_offer_click(title);
+            if let Some(update) = update {
+                h.change_with_scene(3, h.now, 0.01, browser_picture(3, update).scene);
+            }
+            let effects = h.text(2, "done \"Cedar\"\n");
+            assert_eq!(h.machine.state, TaskState::Done);
+            assert!(!effects.iter().any(|e| matches!(e, Effect::Fetch { .. })));
+        }
+    }
+
+    #[test]
+    fn done_needs_both_a_browser_picture_and_a_recorded_strip_to_refresh() {
+        for (first, current) in [(START_PAGE, "Editor"), ("Editor", START_PAGE)] {
+            let mut h = browser_task("Read it", browser_picture(1, first));
+            h.text(1, "look\n");
+            h.round_with_picture(2, browser_picture(2, current), None);
+            h.change_with_scene(3, h.now, 0.01, browser_picture(3, GUIDE).scene);
+            let effects = h.text(2, "done \"Cedar\"\n");
+            assert_eq!(h.machine.state, TaskState::Done);
+            assert!(!effects.iter().any(|e| matches!(e, Effect::Fetch { .. })));
+        }
+    }
+
+    #[test]
+    fn done_keeps_the_answer_if_the_tab_refresh_fails_or_hits_a_limit() {
+        for reason in [PauseReason::Error, PauseReason::Limit] {
+            let mut h = after_offer_click(UNTITLED);
+            h.machine.settings.running_limit = Duration::from_millis(500);
+            h.change_with_scene(3, h.now, 0.01, browser_picture(3, OFFER).scene);
+            h.text(2, "done \"Cedar\"\n");
+            let effects = if reason == PauseReason::Error {
+                h.input(Input::Fetch {
+                    epoch: h.machine.run_epoch,
+                    round: 3,
+                    result: Err("no observed frame".into()),
+                })
+            } else {
+                h.tick(100)
+            };
+            assert_eq!(h.machine.state, TaskState::Paused);
+            assert_eq!(h.machine.reason, Some(reason));
+            let saved = saved(&effects).unwrap().continuation.as_ref().unwrap();
+            assert_eq!(saved.done_check.answer.as_deref(), Some("Cedar"));
+        }
+
+        let mut h = after_offer_click(UNTITLED);
+        h.machine.settings.step_limit = 2;
+        h.change_with_scene(3, h.now, 0.01, browser_picture(3, OFFER).scene);
+        let effects = h.text(2, "done \"Cedar\"\n");
+        assert_eq!(h.machine.summary.as_deref(), Some("Cedar"));
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Fetch { .. })));
     }
 
     #[test]
@@ -10656,6 +11257,163 @@ mod tests {
         let last = h.machine.steps.last().unwrap();
         assert_eq!(last.kind, "close");
         assert_eq!(last.result, StepResult::Ok);
+    }
+
+    fn inside_started_app(request: &str, id: &str, name: &str) -> Harness {
+        let mut h = Harness::apps();
+        h.input(Input::Start {
+            text: request.into(),
+        });
+        h.start_round(1, 1);
+        h.text(1, &format!("start {name:?}\n"));
+        h.input(Input::AppStarted {
+            id: id.into(),
+            generation: "started".into(),
+        });
+        h.input(Input::Retargeted {
+            epoch: h.machine.run_epoch,
+            result: Ok(Some(Retarget {
+                target: Target::App {
+                    id: id.into(),
+                    name: name.into(),
+                },
+                wait_for_window: false,
+            })),
+        });
+        h.start_round(2, 2);
+        h
+    }
+
+    #[test]
+    fn closing_an_app_the_user_asked_to_open_needs_one_retry_by_name_or_id() {
+        for (request, id, name, close_by, repeat) in [
+            (
+                "Open PARCEL desk and save the parcel",
+                "pd",
+                "Parcel Desk",
+                "pd",
+                "Parcel Desk",
+            ),
+            ("Keep PD running", "pd", "Parcel Desk", "parcel desk", "pd"),
+            (
+                "打开通讯录，查一下电话，不要关闭它",
+                "contacts",
+                "通讯录",
+                "通讯录",
+                "contacts",
+            ),
+        ] {
+            let mut h = inside_started_app(request, id, name);
+            let effects = h.text(2, &format!("close {close_by:?}\ndone \"ignored\"\n"));
+            assert!(!effects
+                .iter()
+                .any(|e| matches!(e, Effect::Close { .. } | Effect::CheckApps { .. })));
+            assert_eq!(h.machine.target.app_id(), id);
+            assert_eq!(h.machine.done_check.answer, None);
+            assert_eq!(h.machine.repetition.ineffective, 0);
+            assert!(h.machine.idle_rounds.is_none());
+            let reason = "not closed: the user asked to open it, so leave it open. Go on with the task or write done. Only if the user also asked to close it, repeat the close.";
+            assert_eq!(
+                h.machine.steps.last().unwrap().result,
+                StepResult::Rejected(reason.into())
+            );
+            assert!(request_text(&h.start_round(3, 3)).contains(reason));
+            let effects = h.text(3, &format!("close {repeat:?}\n"));
+            assert!(matches!(&effects[0], Effect::Close { name, .. } if name == repeat));
+        }
+    }
+
+    #[test]
+    fn closing_requires_no_retry_without_a_named_open_request_or_with_a_closing_word() {
+        for request in [
+            "Open Parcel Desk then close it",
+            "打开 Parcel Desk，保存后退出",
+            "Read the code in Parcel Desk",
+            "Open Mail and save the parcel",
+            "Open the Parcel Desktop",
+        ] {
+            let mut h = inside_started_app(request, "pd", "Parcel Desk");
+            assert!(
+                matches!(h.text(2, "close pd\n")[0], Effect::Close { .. }),
+                "{request}"
+            );
+        }
+        let mut h = Harness::apps();
+        h.machine.follow_up(
+            7,
+            Some("Open Editor".into()),
+            BTreeMap::from([("editor".into(), "old".into())]),
+        );
+        h.input(Input::Start {
+            text: "Open Editor".into(),
+        });
+        h.start_round(1, 1);
+        assert!(matches!(
+            h.text(1, "close Editor\n")[0],
+            Effect::Close { .. }
+        ));
+    }
+
+    #[test]
+    fn a_kept_app_is_omitted_from_done_while_other_started_apps_still_need_cleanup() {
+        let mut h = inside_started_app("Read the code in Parcel Desk", "pd", "Parcel Desk");
+        connect_switch(&mut h, 2, "switch Mail\n", "Mail");
+        h.input(Input::Say {
+            text: "Leave it open".into(),
+        });
+        h.start_round(3, 3);
+        h.input(Input::AppStarted {
+            id: "editor".into(),
+            generation: "started".into(),
+        });
+        h.text(3, "close Parcel Desk\n");
+        assert!(request_text(&h.start_round(4, 4)).contains("not closed:"));
+        assert!(matches!(
+            h.text(4, "done \"saved\"\n")[0],
+            Effect::CheckApps { .. }
+        ));
+        h.input(Input::AppsChecked {
+            turn: 4,
+            text: Some("saved".into()),
+            remaining: vec![
+                RemainingApp {
+                    label: r#""Parcel Desk" (pd)"#.into(),
+                    close_by: "Parcel Desk".into(),
+                },
+                RemainingApp {
+                    label: r#""Editor" (editor)"#.into(),
+                    close_by: "Editor".into(),
+                },
+            ],
+        });
+        let notice = request_text(&h.start_round(5, 5));
+        assert!(!notice.contains(r#"You started "Parcel Desk""#));
+        assert!(notice.contains(r#"You started "Editor""#));
+        close_other_app(&mut h, 5, "editor");
+        assert_eq!(h.machine.summary.as_deref(), Some("saved"));
+    }
+
+    #[test]
+    fn refusing_a_close_after_done_spends_no_cleanup_round_or_retry() {
+        let mut h = inside_started_app("Open Parcel Desk", "pd", "Parcel Desk");
+        h.text(2, "done \"saved\"\n");
+        h.input(Input::AppsChecked {
+            turn: 2,
+            text: Some("saved".into()),
+            remaining: vec![RemainingApp {
+                label: r#""Parcel Desk" (pd)"#.into(),
+                close_by: "Parcel Desk".into(),
+            }],
+        });
+        h.start_round(3, 3);
+        h.text(3, "close pd\n");
+        assert_eq!(h.machine.done_check.progress.rounds, 0);
+        assert_eq!(h.machine.done_check.progress.stalled, 0);
+        assert!(!h.machine.done_check.cleanup_failed);
+        assert!(request_text(&h.start_round(4, 4)).contains("not closed:"));
+        h.text(4, "done\n");
+        assert_eq!(h.machine.state, TaskState::Done);
+        assert_eq!(h.machine.summary.as_deref(), Some("saved"));
     }
 
     #[test]
@@ -13957,6 +14715,115 @@ mod tests {
         h.text(2, "done \"PN-402, Kite, 4\"\n");
         h.text_done(2, false);
         assert_eq!(h.machine.state, TaskState::Done);
+    }
+
+    #[test]
+    fn first_visit_reminds_on_each_offer_but_not_the_start_page_or_a_return() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.input(Input::Start {
+            text: "Compare prices at three shops".into(),
+        });
+        let start = h.round_with_picture(1, browser_picture(1, START_PAGE), None);
+        assert!(has_start_turn(&start, 1));
+        assert!(!request_text(&start).contains(FIRST_VISIT_NOTICE));
+
+        let maple = "Maple - Google Chrome";
+        let cedar = "Cedar - Google Chrome";
+        let birch = "Birch - Google Chrome";
+        let first = open_page(&mut h, 1, "click 40 80", maple, false);
+        assert_picture_reminder(&first, FIRST_VISIT_NOTICE);
+        let second = open_page(&mut h, 2, "note \"Maple 12\"\nclick 80 80", cedar, true);
+        assert_picture_reminder(&second, FIRST_VISIT_NOTICE);
+        let third = open_page(&mut h, 3, "note \"Cedar 15\"\nclick 120 80", birch, false);
+        assert_picture_reminder(&third, FIRST_VISIT_NOTICE);
+
+        let noted = request_text(&open_page(&mut h, 4, "key ctrl+2", maple, false));
+        assert!(!noted.contains(FIRST_VISIT_NOTICE) && !noted.contains(REVISIT_NOTICE));
+        let back = request_text(&open_page(&mut h, 5, "key ctrl+4", birch, false));
+        assert_eq!(back.matches(REVISIT_NOTICE).count(), 1);
+        assert!(!back.contains(FIRST_VISIT_NOTICE));
+    }
+
+    #[test]
+    fn first_visit_skips_blank_image_and_loading_tabs_until_a_real_title() {
+        for title in [
+            None,
+            Some(" "),
+            Some("New Tab - Google Chrome"),
+            Some(REPORT),
+            Some(UNTITLED),
+            Some("about:blank - Chromium"),
+            Some("无标题 — Mozilla Firefox"),
+            Some("未命名 - Google Chrome"),
+        ] {
+            let mut h = Harness::new(TaskSettings::default());
+            h.start_task();
+            h.text(1, "look\n");
+            let tab = SceneState {
+                focused_window_title: title.map(String::from),
+                ..scene()
+            };
+            let loading = h.round_with_scene(2, 2, tab);
+            assert!(has_start_turn(&loading, 2));
+            assert!(
+                !request_text(&loading).contains(FIRST_VISIT_NOTICE),
+                "{title:?}"
+            );
+            h.text(2, "look\n");
+            let loaded = h.round_with_picture(3, browser_picture(3, GUIDE), None);
+            assert_picture_reminder(&loaded, FIRST_VISIT_NOTICE);
+        }
+    }
+
+    #[test]
+    fn first_visit_repeats_on_retry_but_not_when_the_unread_count_changes() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        h.text(1, "look\n");
+        let inbox = "(1) Inbox - Chromium";
+        let first = h.round_with_picture(2, browser_picture(2, inbox), None);
+        assert_picture_reminder(&first, FIRST_VISIT_NOTICE);
+        let next = browser_picture(3, inbox);
+        assert!(has_cancel(
+            &h.change_with_scene(3, h.now, 0.4, next.scene.clone()),
+            2
+        ));
+        h.tick(80);
+        let retry = h.round_with_picture(2, next, None);
+        assert_picture_reminder(&retry, FIRST_VISIT_NOTICE);
+        h.text(3, "look\n");
+        let same = h.round_with_picture(3, browser_picture(4, "(99+) Inbox - Chromium"), None);
+        assert!(has_start_turn(&same, 4));
+        let text = request_text(&same);
+        assert!(!text.contains(FIRST_VISIT_NOTICE) && !text.contains(REVISIT_NOTICE));
+    }
+
+    #[test]
+    fn first_visit_to_an_app_yields_to_the_switching_reminder() {
+        for (command, starting) in [("switch Editor\n", false), ("start Editor\n", true)] {
+            let mut h = Harness::apps();
+            h.start_task();
+            h.text(1, command);
+            h.input(connected(h.machine.run_epoch, "Editor", starting));
+            assert_picture_reminder(&h.start_round(2, 1), FIRST_VISIT_NOTICE);
+            connect_switch(&mut h, 2, "switch Browser\n", "Browser");
+            let next = request_text(&h.start_round(3, 1));
+            assert!(next.contains(SWITCHING_NOTICE));
+            assert!(!next.contains(FIRST_VISIT_NOTICE));
+        }
+    }
+
+    #[test]
+    fn first_visit_during_the_done_check_and_cleanup_does_not_ask_for_notes() {
+        let mut h = browser_task("Read the guide", browser_picture(1, START_PAGE));
+        open_page(&mut h, 1, "key ctrl+2", GUIDE, false);
+        h.text(2, "done \"30\"\n");
+        let check = request_text(&h.round_with_picture(3, browser_picture(3, "Maple"), None));
+        assert!(check.contains("Before the user gets this answer, clean up"));
+        assert!(!check.contains(FIRST_VISIT_NOTICE));
+        let next = request_text(&open_page(&mut h, 3, "key ctrl+w", "Cedar", false));
+        assert!(next.contains("Your answer \"30\" is kept"));
+        assert!(!next.contains(FIRST_VISIT_NOTICE));
     }
 
     #[test]

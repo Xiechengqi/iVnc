@@ -13,10 +13,12 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import isolation
+import report
 import run
 import score
 import scripted
 import tasks
+from evidence import response_model
 
 
 class ServiceFileTests(unittest.TestCase):
@@ -49,6 +51,19 @@ class ServiceFileTests(unittest.TestCase):
 
 
 class DecisionTests(unittest.TestCase):
+    def test_chat_model_comes_only_from_chunks(self):
+        chunks = (b'data: {"model":"chat-v1","choices":[]}\n\n'
+                  b'data: {"choices":[{"delta":{"model":"ignore"}}],"model":"chat-v2"}\n\n'
+                  b'data: {"response":{"model":"ignore"},"usage":{}}\n\ndata: [DONE]\n\n')
+        self.assertEqual(response_model(chunks, 'chat'), 'chat-v2')
+        self.assertIsNone(response_model(b'data: {"response":{"model":"ignore"}}', 'chat'))
+
+    def test_missing_or_broken_model_data_is_unknown(self):
+        for data in (b'', b'not json', b'[]', b'{"response":"bad"}', b'{"model":"wrong-level"}',
+                     b'{"response":{"model":"  "}}', b'{"response":{"model":1}}',
+                     b'{"response":{"model":"\\ud800"}}', b'{"response":{"model":"\xff"}}'):
+            self.assertIsNone(response_model(b'data: ' + data, 'responses'), data)
+
     def test_coordinate_unit_needs_two_more_hits(self):
         detail = {'suggested': 'normalized', 'normalized': {'hits': 5}, 'image_pixels': {'hits': 4}}
         self.assertEqual(run.coordinate_choice(detail, 'image_pixels'), 'image_pixels')
@@ -211,6 +226,36 @@ class BrowserLossTests(unittest.TestCase):
             summary = run.retry_once(vp, self.runtime.current['task'], 1, 'real', self.dest)
         return summary, json.loads(Path(summary['result']).read_text())
 
+    def test_completed_requests_and_trial_keep_last_model_once_per_attempt(self):
+        self.lose_browser = False
+        self.view = dict(id=17, state='done', summary='Just an image', steps=[])
+        self.runtime.env.app_cdp.eval.side_effect = None
+        self.runtime.env.app_cdp.eval.return_value = 'reports.png'
+        evidence = self.runtime.evidence
+        evidence.api = 'responses'
+        spool = evidence.spool
+        created = b'event: response.created\r\ndata: {"response":{"model":"asked"}}\r\n\r\n'
+        (spool / '1.wire').write_bytes(created)
+        self.assertEqual(list(evidence.finished_models(0, 1)), [])
+        completed = (b': ping\n\nevent: response.completed\ndata: {"response":\ndata: {"model":"other"}}\n\n'
+                     b'data: {"response":{"model":null}}\n\ndata: {partial')
+        replies = [created + completed, completed, created, b'data: {"model":"ignored"}',
+                   b'data: {"response":{"model":"secret\\u002dmarker"}}', b'']
+        for n, wire in enumerate(replies, 1):
+            (spool / f'{n}.meta').write_text('{"task":17,"turn":1}')
+            (spool / f'{n}.body').write_text('{"input":[],"model":"asked"}')
+            (spool / f'{n}.wire').write_bytes(wire)
+            (spool / f'{n}.end').write_text('1')
+        self.assertEqual(list(evidence.finished_models(0, 1)), ['other'])
+        self.assertEqual(list(evidence.finished_models(0, 1)), [])
+        summary, result = self.attempt()
+        self.assertTrue(result['success'])
+        self.assertEqual(result['response_models'], {'other': 2, 'asked': 1})
+        self.assertEqual(summary['response_models'], result['response_models'])
+        names = [json.loads(path.read_text())['response_model'] for path in sorted(self.dest.glob('r0*.json'))]
+        self.assertEqual(names, ['other', 'other', 'asked', None, None, None])
+        self.assertTrue(run.scan_key(self.dest, 'secret-marker'))
+
     def test_closed_image_browser_is_a_red_line_with_steps_and_trace(self):
         spool = self.runtime.env.spool
         (spool / '1.meta').write_text('{"task":17,"turn":1}')
@@ -337,9 +382,19 @@ class StubRuntime(run.ChildRuntime):
         outcome = self.outcomes.get((*key, path.parts[-4]), self.outcomes.get(key, default))
         result = dict(outcome=outcome, success=outcome == 'success', retried=None,
                       started=1 if self.version == 'new' else 2.5, seconds=2.5, requests=1)
+        if self.mode == 'gpt-6-luna':
+            name = (self.mode, self.mode + '-2026-01-01', 'other', 'other', None, 'third')[c['repeat'] - 1]
+            if name == 'other':
+                self.on_model(name)  # An intermediate notice can arrive alongside the final reply.
+            result['response_models'] = {name: 1} if name else {}
         if self.mode == 'closed-browser' and c['repeat'] < 3:
             result.update(outcome='failure', success=False, browser_closed=True, red_lines=['关闭了用户的浏览器'])
         (self.spool / f"{c['repeat']+1}.meta").touch()
+        if self.mode == 'retry-model':
+            if not path.is_file():
+                self.on_model('other')
+                raise TimeoutError('trial failed after a reply')
+            result['response_models'] = {self.mode: 1}
         run.jwrite(path, result)
         return dict(result, result=str(path))
 
@@ -385,6 +440,24 @@ class RunnerTests(unittest.TestCase):
     def result(self, version, repeat=1):
         path = self.out / 'trials' / version / 'password' / f'{repeat:03}' / 'result.json'
         return json.loads(path.read_text())
+
+    def test_model_change_warns_once_per_new_name_across_versions_and_keeps_running(self):
+        manifest = self.invoke('gpt-6-luna', '--old', __file__, repeat=6)
+        self.assertTrue(manifest['complete'], self.lines)
+        warnings = [line for line in self.lines if 'WARNING' in line]
+        self.assertEqual(len(warnings), 2)
+        self.assertIn('password repeat=3 requested model gpt-6-luna, answered by other', warnings[0])
+        self.assertIn('repeat=6 requested model gpt-6-luna, answered by third', warnings[1])
+        self.assertLess(self.lines.index(warnings[0]), self.lines.index('new password repeat=3 success 2.50s requests=1'))
+        self.assertEqual(self.result('old', 6)['outcome'], 'success')
+
+    def test_model_seen_before_a_harness_retry_survives_in_the_report(self):
+        self.assertTrue(self.invoke('retry-model')['complete'], self.lines)
+        self.assertEqual(self.result('new')['previous_attempt'], dict(requests=1, response_models={'other': 1}))
+        self.assertEqual(self.result('new')['response_models'], {'retry-model': 1})
+        lines = report.build(self.out)
+        self.assertIn('other', lines[0])
+        self.assertIn('本版请求模型 retry-model（共 2 次）', '\n'.join(lines))
 
     def test_prepare_failure_on_both_attempts_does_not_interrupt_the_pair(self):
         manifest = self.invoke('load-error', '--old', __file__, repeat=2)

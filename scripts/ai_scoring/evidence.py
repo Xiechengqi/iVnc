@@ -10,6 +10,28 @@ FIELDS = ('picture_ready', 'request_sent', 'response_headers', 'first_text',
           'first_command_complete', 'first_command_result')
 
 
+def response_model(wire, api):
+    """Read the last reported name from the traced SSE body, even if it ended early."""
+    name = None
+    # Match the engine's SSE framing: join data fields, ignore event names and comments.
+    for event in wire.replace(b'\r\n', b'\n').split(b'\n\n'):
+        data = b'\n'.join(line[5:] for line in event.splitlines() if line.startswith(b'data:'))
+        if not data or data.strip() == b'[DONE]':
+            continue
+        try:
+            obj = json.loads(data)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(obj, dict):
+            continue
+        if api == 'responses':
+            obj = obj.get('response')
+        value = obj.get('model') if isinstance(obj, dict) else None
+        if isinstance(value, str) and value.strip() and value.isprintable():
+            name = value.strip()
+    return name
+
+
 def pictures(obj, dest, label):
     saved = []
     for message in obj.get('messages', obj.get('input', [])):
@@ -50,8 +72,10 @@ def correlate(rounds, events, end):
 
 
 class Evidence:
-    def __init__(self, env, key, model, folder, service_url=''):
+    def __init__(self, env, key, model, folder, service_url='', api=None):
         self.e, self.model, self.folder = env, model, folder
+        self.api = api
+        self.response_models = {}
         self.secrets = [key, env.password, env.endpoint['password']]
         if service_url:
             self.secrets.append(service_url)
@@ -111,6 +135,30 @@ class Evidence:
             return self.read(primary, 'status')
         return self.read(last, 'status')
 
+    def observe_model(self, index, raw, api):
+        if index not in self.response_models:
+            name = response_model(raw, api)
+            # Counts use names as dictionary keys, which write() does not scrub.
+            if name and ('[redacted]' in name or self.clean(name) != name):
+                name = None
+            self.response_models[index] = name
+        return self.response_models[index]
+
+    def finished_models(self, start, last):
+        # A later event can override response.created. Only announce finished replies.
+        for n in range(start + 1, last + 1):
+            if n in self.response_models or not (self.spool / f'{n}.end').is_file():
+                continue
+            try:
+                raw = (self.spool / f'{n}.wire').read_bytes()
+            except FileNotFoundError:
+                raw = b''
+            except OSError:
+                continue  # Archive can still read the trace at the end of the trial.
+            name = self.observe_model(n, raw, self.api)
+            if name:
+                yield name
+
     def capture(self, dest, label, index):
         record = json.loads(self.read(index, 'meta'))
         if self.read(index, 'selected'):
@@ -125,8 +173,9 @@ class Evidence:
                     self.redactions += 1
                     raw = raw.replace(value.encode(), b'[redacted]')
         (dest / (label + '.reply')).write_bytes(raw)
+        name = self.observe_model(index, raw, self.api or ('responses' if 'input' in body else 'chat'))
         record.update(pictures=saved, body=body, status=self.read(index, 'status') or None,
-                      reply=label + '.reply', text=self.read(index, 'text'),
+                      reply=label + '.reply', response_model=name, text=self.read(index, 'text'),
                       usage=json.loads(self.read(index, 'usage', 'null')),
                       ended=json.loads(self.read(index, 'end', 'null')))
         return record
