@@ -20,13 +20,21 @@
 .settings-dialog-bg .settings-dialog {
     display: flex; flex-direction: column; gap: 10px; box-sizing: border-box;
     width: min(480px, 100%); min-width: 0; max-width: 100%;
-    max-height: calc(var(--settings-dialog-height, 100dvh) - 24px); overflow: auto; margin: auto;
+    max-height: calc(var(--settings-dialog-height, 100dvh) - 24px); overflow: auto;
+    margin: auto auto var(--app-list-space, auto);
     padding: 22px; border: 1px solid #dfe6e9; border-radius: 8px;
     background: #fff; color: #2d3436; font: 14px/1.5 system-ui, sans-serif;
     box-shadow: 0 8px 32px #0003;
 }
 .settings-dialog h2 { margin: 0; font-size: 18px; }
 .settings-dialog .settings-hint { margin: 0; color: #636e72; font-size: 13px; overflow-wrap: anywhere; }
+.settings-dialog .settings-closing-apps {
+    min-height: 1.5em; max-height: min(13.5em, 1.5em + var(--app-list-space, 12em));
+    flex: none; overflow: auto; overflow-wrap: anywhere;
+    font-size: 13px; color: #983621;
+}
+#update-info .settings-closing-apps { margin-top: 8px; }
+.settings-closing-apps strong { display: block; color: #2d3436; text-wrap: pretty; }
 .settings-dialog label { font-size: 13px; }
 .settings-dialog input[type="password"] {
     width: 100%; min-width: 0; padding: 9px; box-sizing: border-box;
