@@ -1208,11 +1208,12 @@ export class Input {
         });
         this._imeTextarea = this.textInput.element;
         let doubleTapDown = null, doubleTapUp = null;
+        this._clearDoubleTap = () => { doubleTapDown = null; doubleTapUp = null; };
         this.element.addEventListener('pointerdown', event => {
             if (event.pointerType !== 'touch' || !event.isPrimary) return;
             doubleTapDown = { x: event.clientX, y: event.clientY, time: performance.now() };
         }, true);
-        this.element.addEventListener('pointercancel', () => { doubleTapDown = null; doubleTapUp = null; }, true);
+        this.element.addEventListener('pointercancel', this._clearDoubleTap, true);
         this.element.addEventListener('pointerup', event => {
             if (event.pointerType !== 'touch' || !event.isPrimary || !doubleTapDown) return;
             const now = performance.now();
@@ -1314,6 +1315,7 @@ export class Input {
         window.__ivncViewActive = !!active;
         if (this._viewActive === !!active) return;
         this._viewActive = !!active;
+        this.element.dispatchEvent(new Event('ivnc-view-active'));
         if (!active) {
             this.textInput.hide(false);
             this.send('kr');
@@ -1425,7 +1427,11 @@ export class Input {
 
     _handleOutsideClick(event) {
         if (!this._viewActive) return;
-        if (!this.element.contains(event.target)) this.resetScroll();
+        if (!this.element.contains(event.target)) {
+            this.resetScroll();
+            // A second contact in a black bar misses the overlay's touchstart.
+            if (event.touches?.length > 1 && this.element.parentElement?.contains(event.target)) clearTimeout(this._longPressTimer);
+        }
         if (this._localChrome(event.target)) {
             this.send('kr');
             this.resetKeyboard();
@@ -2030,9 +2036,12 @@ export class Input {
             }
             else if (touchCount === 2) {
                 this._beginTouchScroll(now);
+                if (this._trackpadGestureMode === 'dragging') {
+                    this.buttonMask &= ~1;
+                    this.send(`m2,0,0,${this.buttonMask},0`);
+                }
                 this._trackpadGestureMode = 'scrolling';
                 this._trackpadLastTapTime = 0;
-                for (const touch of this._trackpadTouches.values()) touch.moved = true;
                 const touches = Array.from(this._trackpadTouches.values());
                 this._trackpadLastScrollCentroid = {
                     x: (touches[0].lastX + touches[1].lastX) / 2,
@@ -2092,6 +2101,14 @@ export class Input {
                     touchData.lastY = changedTouch.clientY;
                 }
             } else if (this._trackpadGestureMode === 'scrolling') {
+                // Include positions held back while the viewport was deciding.
+                for (const point of event.touches) {
+                    const touch = this._trackpadTouches.get(point.identifier);
+                    if (touch) {
+                        touch.lastX = point.clientX; touch.lastY = point.clientY;
+                        touch.moved = true;
+                    }
+                }
                 const touches = Array.from(this._trackpadTouches.values());
                 if (touches.length === 2) {
                     const curr_avg_x = (touches[0].lastX + touches[1].lastX) / 2;
@@ -2113,13 +2130,13 @@ export class Input {
             const touchCountBeforeEnd = this._trackpadTouches.size;
             const wasTap = !Array.from(this._trackpadTouches.values()).some(t => t.moved);
 
-            if (touchCountBeforeEnd === 2 && wasTap) {
+            if (type === 'touchend' && touchCountBeforeEnd === 2 && wasTap) {
                 this.buttonMask |= (1 << 2); this.send(`m2,0,0,${this.buttonMask},0`);
                 this._releaseTap(1 << 2, 50, true);
                 this._trackpadGestureMode = 'completed';
                 this._trackpadLastTapTime = 0;
             }
-            else if (touchCountBeforeEnd === 1 && wasTap && this._trackpadGestureMode !== 'completed' && this._trackpadGestureMode !== 'dragging' && this._trackpadGestureMode !== 'finger-scroll') {
+            else if (type === 'touchend' && touchCountBeforeEnd === 1 && wasTap && this._trackpadGestureMode === 'pending') {
                 this._trackpadLastTapTime = now;
                 this._trackpadTapTimeout = setTimeout(() => {
                     this.buttonMask |= 1; this.send(`m2,0,0,${this.buttonMask},0`);
@@ -2255,8 +2272,20 @@ export class Input {
         this._touchReleases.add(timer);
     }
 
+    cancelTouch() {
+        this.resetScroll();
+        this._resetTouchState();
+        if (this.buttonMask) {
+            this.buttonMask = 0;
+            if (this._trackpadMode || this.mouseRelative || document.pointerLockElement === this.element) this.send('m2,0,0,0,0');
+            else this._sendMouseState();
+        }
+    }
+
     _resetTouchState() {
         // A delayed release must not reach a new view or connection.
+        this._clearDoubleTap();
+        if (this._isTwoFingerGesture && !this.use_browser_cursors) this.cursorDiv.style.visibility = 'visible';
         for (const timer of this._touchReleases) clearTimeout(timer);
         this._touchReleases.clear();
         this._activeTouches.clear();
@@ -2315,9 +2344,6 @@ export class Input {
                         startTime: now, identifier: touch.identifier,
                         longPressCompleted: false, oneFingerMode: null
                     });
-                    if (i === 0) {
-                        this._calculateTouchCoordinates(touch);
-                    }
                 }
             }
             const touchCount = this._activeTouches.size;
@@ -2372,7 +2398,10 @@ export class Input {
                     };
                     this._touchScrollStartSeparation = Math.hypot(touches[0].currentX - touches[1].currentX, touches[0].currentY - touches[1].currentY);
                     this._gestureTouchPinching = false;
-                    if ((this.buttonMask & 1) === 1) this.buttonMask &= ~1;
+                    if (this.buttonMask & 1) {
+                        this.buttonMask &= ~1;
+                        this._sendMouseState();
+                    }
                     preventDefault = true;
                 } else if (touchCount > 2) {
                     if (this._isTwoFingerGesture) this._isTwoFingerGesture = false;
@@ -2383,8 +2412,9 @@ export class Input {
                 if (touchCount !== 1) { this._longPressTouchIdentifier = null; }
             }
         } else if (type === 'touchmove') {
-            for (let i = 0; i < event.changedTouches.length; i++) {
-                const touch = event.changedTouches[i];
+            // The viewport may have withheld earlier moves of the other finger.
+            const points = this._isTwoFingerGesture ? event.touches : event.changedTouches;
+            for (const touch of points) {
                 const touchData = this._activeTouches.get(touch.identifier);
                 if (touchData) {
                     touchData.currentX = touch.clientX; touchData.currentY = touch.clientY;
@@ -2491,15 +2521,17 @@ export class Input {
             }
             if (!swipeDetected) {
                 const remainingTouchCount = this._activeTouches.size;
-                if (type === 'touchend' && this._isTwoFingerGesture && remainingTouchCount < 2) {
-                    this._releaseTouchScroll(now);
-                }
                 if (this._isTwoFingerGesture && remainingTouchCount < 2) {
+                    if (type === 'touchend') this._releaseTouchScroll(now);
+                    // A separate first lift must not start a new press or replay
+                    // the remaining finger's entire travel as a one-finger scroll.
+                    if (remainingTouchCount) {
+                        event.preventDefault();
+                        return;
+                    }
                     if (!this._trackpadMode && !this.use_browser_cursors) {
                         this.cursorDiv.style.visibility = 'visible';
                     }
-                    this._isTwoFingerGesture = false;
-                    this._touchScrollLastCentroid = null;
                 }
                 if (remainingTouchCount === 0) {
                     this._activeTouchIdentifier = null; this._isTwoFingerGesture = false;

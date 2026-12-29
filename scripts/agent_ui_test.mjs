@@ -76,6 +76,7 @@ const cursorOverlay=createAgentCursorOverlay({video,inputElement:overlayInput,co
  onDismiss:through=>cursorControl.dismissMarks(undefined,through)});
 window.fixtureCursorOverlay=cursorOverlay;
 viewport=createViewport({root:document.querySelector('#app'),container:desktop,video,overlay:overlayInput,
+ cancelTouch:()=>input.cancelTouch(),
  toolbar:bar,sidebar:panel.sidebar,isToolbarReserved:()=>visibility.isReserved(),onChange:({changed})=>{
   input.resize();streams.layout();cursorOverlay.layout();
   if(changed)resizes.push(input.getWindowResolution());
@@ -114,6 +115,7 @@ function layoutVideo(mode='fit',shift=0){
 const cursor=createAgentCursorOverlay({video,inputElement:overlayInput,container:document.querySelector('#view'),
  onDismiss:through=>parent.postMessage({type:'ivnc-agent-dismiss',through,view:location.pathname},location.origin)});
 const viewport=createViewport({root:document.querySelector('#app'),container:document.querySelector('#view'),video,
+ cancelTouch:()=>input.cancelTouch(),
  overlay:overlayInput,toolbar:document.createElement('div'),embedded:true,onChange:({changed})=>{
   input.resize();cursor.layout();if(changed)resizes.push(input.getWindowResolution());
  }});
@@ -434,6 +436,44 @@ const cases=[
  await input.click();
  await page.keyboard.press('z');
  assert.equal(await page.evaluate(()=>fixture.remote.filter(m=>m==='kd,122').length),1);
+}],
+['390 px desktop and application keep independent zoom, cursor and marks',async page=>{
+ const zoom=async(view,factor)=>view.evaluate(factor=>{
+  const el=document.querySelector('#overlayInput'),box=el.getBoundingClientRect();
+  const pair=d=>[-1,1].map(identifier=>({identifier,target:el,clientX:195+identifier*d/2,clientY:400}));
+  const send=(type,touches,changedTouches=touches)=>el.dispatchEvent(Object.assign(
+   new Event(type,{bubbles:true,cancelable:true}),{touches,changedTouches}));
+  send('touchstart',pair(100));send('touchmove',pair(100*factor));send('touchend',[],pair(100*factor));
+  return el.getBoundingClientRect().width/box.width;
+ },factor);
+ assert.equal(await zoom(page,2),2);
+ await noRemoteInput(page);
+ await page.evaluate(()=>fixture.streams.activate('shared'));
+ await activeFrame(page,'shared');
+ await page.evaluate(()=>{fixture.capture.length=0});
+ const frame=page.frames().find(f=>f.url().includes('/app-view/shared/'));
+ assert.equal(await zoom(frame,3),3);
+ await noRemoteInput(page);
+ await page.evaluate(()=>fixture.streams.activate(null));
+ await page.waitForFunction(()=>fixture.input._viewActive);
+ assert.equal((await page.locator('#stream').boundingBox()).width,780);
+ await moveTask(page,null,1);
+ for(const shape of shapes)mark(shape);
+ await checkMarks(page);
+ const cursor=await page.evaluate(()=>{
+  fixture.cursorOverlay.cursor({x:.6,y:.5,kind:'moving'});
+  return fixture.cursorState();
+ });
+ assert(Math.abs(cursor.x-273)<1);
+ await page.evaluate(()=>fixture.streams.activate('shared'));
+ await activeFrame(page,'shared');
+ assert.equal((await frame.locator('#stream').boundingBox()).width,1170);
+}],
+['390 px sidebar questions have no link to the desktop',async page=>{
+ await moveTask(page,null,1,{state:'paused',reason:'question',question:'请登录。'});
+ await page.locator('.agent-capsule-main').click();
+ await assertText(page,'.chat-question','请登录。');
+ assert.equal(await page.locator('.chat-question a').count(),0);
 }],
 ['another page, a question, a different conversation and a thumbnail only away from the target',async page=>{
  await moveTask(page,null,1,{picture:1});

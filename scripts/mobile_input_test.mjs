@@ -4,19 +4,19 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 const require = createRequire(new URL('../web/ivnc/package.json', import.meta.url));
 const { createServer } = require('vite'), engines = require('playwright');
 const root = fileURLToPath(new URL('../web/ivnc/', import.meta.url));
+const desktopStyles = readFileSync(path.join(root, 'ivnc-wr-core.js'), 'utf8')
+    .match(/function InitUI\(\) \{[\s\S]*?style\.textContent = `([\s\S]*?)`;/)[1];
 const fixture = `<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
-html,body{margin:0;overflow:hidden}#app{position:relative;top:var(--ivnc-visible-top,0px);height:calc(var(--ivnc-visible-height,100dvh) - var(--ivnc-toolbar-height,0px))}
-#area{position:relative;width:100%;height:100%;overflow:hidden}#stream,#overlayInput{position:absolute}#overlayInput{opacity:0;touch-action:none;border:0;padding:0}
-#toolbar{position:fixed;bottom:var(--ivnc-keyboard-inset,0px);height:36px;width:100%;background:#333}button{height:36px}
-.app-streams{position:fixed;z-index:5;pointer-events:none;inset:auto}.app-stream{position:absolute;inset:0;display:none}.app-stream.active{display:block;pointer-events:auto}.app-stream iframe{width:100%;height:100%;border:0}.app-stream-status{display:none}
-</style><div id="app"><div id="area"><video id="stream"></video><input id="overlayInput" readonly></div></div><div id="toolbar"><button id="keyboard-toggle">Keyboard</button></div>
+${desktopStyles}
+#toolbar{position:fixed;z-index:1000;bottom:var(--ivnc-keyboard-inset,0px);height:36px;width:100%;background:#333}#keyboard-toggle{height:36px}
+</style><div id="app"><div id="area" class="video-container"><video id="stream"></video><input id="overlayInput" readonly></div></div><div id="toolbar"><button id="keyboard-toggle">Keyboard</button></div>
 <script type="module">
 import {Input} from '/lib/input2.js';import {createViewport} from '/viewport.js';import {createAppStreams} from '/app-streams.js';
 const embedded=location.pathname.startsWith('/__mobile-frame/');
@@ -26,11 +26,12 @@ const messages=[],focusTrace=[],video=document.querySelector('video'),overlay=do
 Object.defineProperties(video,{videoWidth:{get:()=>1280},videoHeight:{get:()=>720}});
 const input=new Input(overlay,m=>messages.push(m));window.__ivncInput=input;input.attach();
 let streams=null;input.setViewActive(!embedded);
-const viewport=createViewport({root:document.querySelector('#app'),container:document.querySelector('#area'),video,overlay,toolbar:document.querySelector('#toolbar'),embedded,isPinned:()=>true,onChange:()=>{input.resize();streams?.layout()}});
+document.querySelector('#toolbar').hidden=embedded;
+const viewport=createViewport({root:document.querySelector('#app'),container:document.querySelector('#area'),video,overlay,toolbar:document.querySelector('#toolbar'),embedded,isPinned:()=>true,cancelTouch:()=>input.cancelTouch(),onChange:()=>{input.resize();streams?.layout()}});
 input._imeTextarea.addEventListener('focus',()=>focusTrace.push(navigator.userActivation?.isActive));
 input.onimetoggle=()=>button.setAttribute('aria-pressed',String(input.textInput.focused()));
 let wasActive;button.addEventListener('pointerdown',()=>{wasActive=streams?.imeState()??input.textInput.focused()});button.addEventListener('click',()=>{const desired=wasActive===undefined?undefined:!wasActive;wasActive=undefined;if(streams?.toggleIme(desired))return;input.toggleImeMode(desired)});
-if(!embedded){streams=createAppStreams({viewport:document.querySelector('#area'),onChange:()=>input.setViewActive(!streams?.activeId()),onEdgeHover:()=>{}});streams.update([{id:'a',name:'Stream A',kind:'shared',status:'running'}]);}
+if(!embedded){streams=createAppStreams({viewport:document.querySelector('#area'),onChange:()=>input.setViewActive(!streams?.coversDesktop()),onEdgeHover:()=>{}});streams.update(['a','b'].map(id=>({id,name:'Stream '+id.toUpperCase(),kind:'shared',status:'running'})));}
 else window.addEventListener('message',e=>{if(e.source===parent&&e.data?.type==='ivnc-view-active')input.setViewActive(e.data.active)});
 window.fixture={input,messages,focusTrace,viewport,visual,streams,clear(){messages.length=0},resize(height,top=0,scale=1){Object.assign(visual,{height,offsetTop:top,scale});visual.dispatchEvent(new Event('resize'));viewport.layout()},bounds(){return ['app','area','toolbar'].map(id=>{const r=document.getElementById(id).getBoundingClientRect();return {id,top:r.top,bottom:r.bottom,height:r.height}})}};
 </script>`;
@@ -50,6 +51,64 @@ const composition = (page, text) => page.evaluate(text => {
     el.value = '\u200b' + text;
     el.dispatchEvent(new InputEvent('input', { bubbles:true, data:text, inputType:'insertText' }));
 }, text);
+
+async function activate(page,id) {
+    await page.evaluate(id=>fixture.streams.activate(id),id);
+    await page.waitForFunction(id=>fixture.streams.frames().some(frame=>
+        frame.contentWindow.location.pathname==='/__mobile-frame/'+id+'/' && frame.contentWindow.__ivncViewActive),id);
+    return page.frames().find(frame=>frame.url().includes('/__mobile-frame/'+id+'/'));
+}
+
+async function rotate(page,width,height) {
+    await page.setViewportSize({width,height});
+    await page.evaluate(()=>{fixture.visual.width=innerWidth;fixture.resize(innerHeight)});
+}
+
+async function pinch(frame, distance, dx=0) {
+    const sent=await frame.evaluate(({distance,dx})=>{
+        const el=document.querySelector('#overlayInput'), factory=document.createTouch && document.createTouchList;
+        const list=items=>factory ? document.createTouchList(...items) : items;
+        const pair=(d,x)=>[-1,1].map((sign,identifier)=>{
+            const clientX=x+sign*d/2, clientY=innerHeight/2;
+            return factory ? document.createTouch(window,el,identifier,clientX,clientY,clientX,clientY)
+                : new Touch({identifier,target:el,clientX,clientY});
+        });
+        const send=(type,all,changed)=>el.dispatchEvent(new TouchEvent('touch'+type,{
+            bubbles:true,cancelable:true,touches:list(all),targetTouches:list(all),changedTouches:list(changed)}));
+        fixture.clear();
+        const start=pair(100,innerWidth/2), end=pair(distance,innerWidth/2+dx);
+        send('start',[start[0]],[start[0]]); send('start',start,[start[1]]);
+        send('move',end,end); send('end',[],end);
+        return fixture.messages;
+    },{distance,dx});
+    assert.deepEqual(sent,[]);
+}
+
+async function checkFrame(frame,scale,mode='fit') {
+    await frame.waitForFunction(({scale,mode})=>{
+        const box=document.querySelector('#stream').getBoundingClientRect();
+        const width=(mode==='fill'?innerWidth:Math.min(innerWidth,innerHeight*1280/720))*scale;
+        const height=mode==='fill'?innerHeight*scale:width*720/1280;
+        return width>0 && Math.abs(box.width-width)<1 && Math.abs(box.height-height)<1
+            && !!document.querySelector('#app button')===(scale>1);
+    },{scale,mode},{timeout:5000});
+    return frame.locator('#stream').boundingBox();
+}
+
+async function tapFrame(frame,x,y) {
+    const box=await frame.locator('#stream').boundingBox();
+    const px=(x-box.x)*1280/box.width, py=(y-box.y)*720/box.height;
+    await frame.evaluate(()=>fixture.clear());
+    await frame.page().touchscreen.tap(x,y);
+    await frame.waitForFunction(()=>fixture.messages.some(m=>m.startsWith('m,') && m.endsWith(',0,0')),null,{timeout:3000});
+    const sent=await frame.evaluate(()=>fixture.messages.filter(m=>m.startsWith('m,')));
+    assert.equal(sent.length,2);
+    for(const [i,message] of sent.entries()) {
+        const [,mx,my,mask]=message.split(',');
+        assert.equal(+mask,1-i);
+        assert(Math.abs(mx-px)<=2 && Math.abs(my-py)<=2,JSON.stringify({message,px,py}));
+    }
+}
 
 const cases = [
     ['button synchronously focuses the editable proxy and toggles closed', async page => {
@@ -229,6 +288,74 @@ const cases = [
         });
         assert.equal(await page.evaluate(()=>fixture.input.textInput.focused()),false);
     }],
+    ...['fit','fill'].map(mode=>['embedded pinch and pan map taps through keyboard shifts and rotation in '+mode, async page => {
+        const frame=await activate(page,'a');
+        await frame.evaluate(mode=>fixture.viewport.mode(mode),mode);
+        await tapFrame(frame,160,351);
+        await pinch(frame,250);
+        const before=await checkFrame(frame,2.5,mode);
+        await tapFrame(frame,275,450);
+        await pinch(frame,100,-65);
+        const moved=await checkFrame(frame,2.5,mode);
+        assert(Math.abs(moved.x-before.x+65)<.1);
+        await page.locator('#keyboard-toggle').tap();
+        assert(await frame.evaluate(()=>fixture.input.textInput.focused()));
+        const bottom=mode==='fit'?700:495;
+        await frame.evaluate(y=>fixture.viewport.caret([500,y-20,2,20],{width:1280,height:720},true),bottom);
+        await page.evaluate(()=>fixture.resize(486));
+        await frame.waitForFunction(()=>document.querySelector('#area').getBoundingClientRect().top<0,null,{timeout:3000});
+        const lifted=await checkFrame(frame,2.5,mode);
+        assert(lifted.y<moved.y && lifted.x===moved.x);
+        const toolbar=await page.locator('#toolbar').boundingBox();
+        assert(lifted.y+lifted.height*bottom/720<=toolbar.y-7);
+        await tapFrame(frame,246,287);
+        await page.evaluate(()=>fixture.resize(844));
+        await frame.waitForFunction(()=>document.querySelector('#area').getBoundingClientRect().top===0,null,{timeout:3000});
+        assert.deepEqual(await checkFrame(frame,2.5,mode),moved);
+        await rotate(page,844,390);
+        await frame.waitForFunction(()=>innerWidth===844 && innerHeight===354);
+        const rotated=await checkFrame(frame,2.5,mode);
+        assert(Math.abs((422-rotated.x)/rotated.width-(195-moved.x)/moved.width)<.001);
+        await tapFrame(frame,653,219);
+        await pinch(frame,200);
+        await checkFrame(frame,4,mode);
+        await tapFrame(frame,411,112);
+    }]),
+    ['application zoom survives switching, same-size hover preview and two inert tiles', async page => {
+        const a=await activate(page,'a');
+        await pinch(a,250,35);
+        const first=await checkFrame(a,2.5);
+        const b=await activate(page,'b');
+        await pinch(b,180,-50);
+        const second=await checkFrame(b,1.8);
+        await page.evaluate(()=>{fixture.peek=fixture.streams.peek('a')});
+        await page.locator('.app-stream.peek iframe').waitFor();
+        assert.equal((await checkFrame(a,1)).width,390);
+        await page.evaluate(()=>fixture.peek.release());
+        await activate(page,'a');
+        assert.deepEqual(await checkFrame(a,2.5),first);
+        await tapFrame(a,233,410);
+        await page.evaluate(()=>fixture.streams.multiAppButton.click());
+        await page.locator('.multi-app-row select').first().selectOption('a');
+        await page.locator('.multi-app-row select').last().selectOption('b');
+        await page.locator('.multi-app-actions .primary').click();
+        await page.waitForFunction(()=>document.querySelectorAll('.app-stream.preview iframe[inert]').length===2);
+        for(const frame of [a,b]) {
+            const box=await checkFrame(frame,1);
+            assert(box.width<390 && box.x>=0 && box.x+box.width<=390);
+        }
+        await rotate(page,844,390);
+        await a.waitForFunction(()=>innerWidth>390);
+        const left=await checkFrame(a,1), right=await checkFrame(b,1);
+        assert(left.x+left.width<=right.x && right.x+right.width<=844);
+        await rotate(page,390,844);
+        await b.waitForFunction(()=>innerWidth<390);
+        await page.locator('.app-stream.preview[data-slot="1"] .app-preview-open').tap();
+        assert.deepEqual(await checkFrame(b,1.8),second);
+        await tapFrame(b,179,398);
+        await activate(page,'a');
+        assert.deepEqual(await checkFrame(a,2.5),first);
+    }],
     ['embedded stream keyboard uses the original toolbar gesture', async page => {
         await page.evaluate(()=>fixture.streams.activate('a'));
         await page.waitForFunction(()=>fixture.streams.frames()[0]?.contentWindow?.fixture?.input._viewActive);
@@ -338,7 +465,8 @@ const cases = [
 await test('mobile keyboard input',async t=>{
     const work=mkdtempSync(path.join(tmpdir(),'ivnc-mobile-input-'));
     const server=await createServer({configFile:false,root,cacheDir:path.join(work,'vite'),logLevel:'error',optimizeDeps:{noDiscovery:true,include:[]},server:{host:'127.0.0.1',port:0,hmr:false},plugins:[{name:'mobile-input-fixture',configureServer(s){s.middlewares.use((req,res,next)=>{
-        if(req.url.startsWith('/api/apps/a/view')){res.setHeader('Content-Type','application/json');return res.end(JSON.stringify({url:'/__mobile-frame/a/'}));}
+        const app=req.url.match(/^\/api\/apps\/([ab])\/view/);
+        if(app){res.setHeader('Content-Type','application/json');return res.end(JSON.stringify({url:'/__mobile-frame/'+app[1]+'/'}));}
         if(!req.url.startsWith('/__mobile'))return next();res.setHeader('Content-Type','text/html; charset=utf-8');res.end(fixture);
     })}}]});
     try{

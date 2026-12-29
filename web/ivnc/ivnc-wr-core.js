@@ -3797,6 +3797,7 @@ export default function webrtc() {
 			viewportController?.destroy();
 			viewportController = createViewport({
 				root: appDiv, container: videoContainer, video: videoElement, overlay: overlayInput,
+				cancelTouch: () => input?.cancelTouch(),
 				toolbar: taskbar, isToolbarReserved: () => taskbarVisibility.isReserved(), embedded: !!window.__IVNC_EMBED__,
 				onChange: ({ changed }) => {
 					input?.resize();

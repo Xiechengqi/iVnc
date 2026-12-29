@@ -9,23 +9,26 @@ import { tr } from './agent-text.js';
 
 const strings = {
     zh: {
-        title: 'AI 对话', desktop: '打开桌面', skip: '跳到对话',
+        title: 'AI 对话', desktop: '打开桌面', screen: '去屏幕上处理', skip: '跳到对话',
     },
     en: {
-        title: 'AI chat', desktop: 'Open desktop', skip: 'Skip to conversation',
+        title: 'AI chat', desktop: 'Open desktop', screen: 'Go to the screen', skip: 'Skip to conversation',
     },
 };
 const t = () => strings[getLang()];
 const byId = id => document.getElementById(id);
 const shell = byId('ai-shell'), nav = byId('conversations'), list = byId('talks');
 const main = shell.querySelector('main'), title = byId('title'), desktop = byId('desktop');
+const screenLink = desktop.cloneNode();
+screenLink.removeAttribute('id');
+screenLink.className = 'chat-go-screen';
 const open = byId('open-list'), close = byId('close-list'), create = byId('new-talk');
 const mobile = matchMedia('(max-width: 760px)');
 const client = createAgentClient();
 const chat = createAgentChat(byId('chat'), {
-    client, onSelect: navigate, onMissing: missing,
+    client, screenLink, onSelect: navigate, onMissing: missing,
     onTarget(target) {
-        desktop.href = target?.app ? '/?app=' + encodeURIComponent(target.app) : '/';
+        desktop.href = screenLink.href = target?.app ? '/?app=' + encodeURIComponent(target.app) : '/';
     },
 });
 const conversations = createConversationList({ list, title, client, chat, choose, notice });
@@ -79,6 +82,7 @@ function translate() {
     close.textContent = tr('close');
     create.textContent = '＋ ' + tr('newTalk');
     desktop.textContent = t().desktop;
+    screenLink.textContent = t().screen;
     byId('skip').textContent = t().skip;
     open.title = tr('list');
 }

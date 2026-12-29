@@ -105,6 +105,7 @@
 .chat-additions:empty, .chat-answer:empty, .chat-activity:empty, .chat-service-message:empty { display: none; }
 .chat-question { background: var(--chat-ask); border-radius: 10px; padding: 12px 16px; }
 .chat-question strong { display: block; color: var(--chat-paused); font-size: 13px; margin-bottom: 2px; }
+.chat-go-screen { display: flex; align-items: center; width: fit-content; min-height: 44px; font-weight: 600; }
 .chat-card {
     display: flex;
     flex-direction: row-reverse;
