@@ -93,10 +93,9 @@ try {
     }
     const decoded = Buffer.from(process.env.MIAO_SMOKE_AUTH.replace(/^Basic /i, ''), 'base64').toString();
     const separator = decoded.indexOf(':');
-    assert(separator > 0, 'MIAO_SMOKE_AUTH must contain test credentials');
-    await waitFor('session login form', `location.pathname === '/auth/login' && !!document.getElementById('login-form') && !!window.__ivncAuthReady`);
+    assert(separator >= 0, 'MIAO_SMOKE_AUTH must contain test credentials');
+    await waitFor('session login form', `location.pathname === '/auth/login' && !!document.querySelector('#login-form:not([hidden])')`);
     await evaluate(`(() => {
-        document.getElementById('username').value = ${JSON.stringify(decoded.slice(0, separator))};
         document.getElementById('password').value = ${JSON.stringify(decoded.slice(separator + 1))};
         document.getElementById('login-form').requestSubmit();
         return true;

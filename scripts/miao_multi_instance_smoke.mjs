@@ -10,7 +10,7 @@ const origins = process.argv.slice(2);
 assert.equal(origins.length, 2);
 const credentials = Buffer.from(process.env.MIAO_SMOKE_AUTH.replace(/^Basic /i, ''), 'base64').toString();
 const separator = credentials.indexOf(':');
-assert(separator > 0);
+assert(separator >= 0);
 
 async function status(frame) {
     return frame.evaluate(async () => {
@@ -40,7 +40,6 @@ for (const name of (process.env.BROWSERS || 'chromium,webkit').split(',')) {
             });
             pages.push(page);
             await page.goto(origin + '/auth/login?next=%2Fconsole');
-            await page.locator('#username').fill(credentials.slice(0, separator));
             await page.locator('#password').fill(credentials.slice(separator + 1));
             await page.locator('#submit').click();
             await page.waitForURL(origin + '/console');

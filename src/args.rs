@@ -73,11 +73,10 @@ pub struct RunArgs {
     #[arg(long)]
     pub basic_auth_enabled: Option<bool>,
 
-    /// Basic authentication username
-    #[arg(long)]
+    #[arg(long, hide = true)]
     pub basic_auth_user: Option<String>,
 
-    /// Basic authentication password
+    /// Initial password for browser login and HTTP Basic
     #[arg(long)]
     pub basic_auth_password: Option<String>,
 
@@ -151,6 +150,13 @@ impl RunArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_auth_user_is_accepted_but_hidden() {
+        Cli::try_parse_from(["ivnc", "--basic-auth-user", "old"]).unwrap();
+        let help = Cli::try_parse_from(["ivnc", "--help"]).unwrap_err();
+        assert!(!help.to_string().contains("--basic-auth-user"));
+    }
 
     #[test]
     fn self_test_preserves_run_arguments_and_excludes_worker_modes() {

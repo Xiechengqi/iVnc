@@ -1,36 +1,58 @@
 import { getLang, setLang } from './lib/i18n.js?v=1';
 import { checkAuthentication, safeReturnPath, loginByIp, onAuthChange } from './auth-client.js';
+import { passwordText, passwordError } from './lib/password.js';
 
 const text = {
-    zh: { title: '登录 · iVnc', heading: '登录远程桌面', username: '用户名', password: '密码', submit: '登录', busy: '正在登录…', invalid_credentials: '用户名或密码不正确。', login_rate_limited: '尝试次数过多，请稍后重试。', cookies: '浏览器未保存登录状态，请允许此站点使用 Cookie 后重试。', network: '连接失败，请检查网络后重试。' },
-    en: { title: 'Sign in · iVnc', heading: 'Sign in to your desktop', username: 'Username', password: 'Password', submit: 'Sign in', busy: 'Signing in…', invalid_credentials: 'Incorrect username or password.', login_rate_limited: 'Too many attempts. Please try again later.', cookies: 'Your browser did not save the session. Allow cookies for this site and try again.', network: 'Connection failed. Check your network and try again.' }
+    zh: {
+        ...passwordText.zh,
+        title: '登录 · iVnc', heading: '登录远程桌面', password: '密码', submit: '登录', busy: '正在登录…',
+        change: '设置新密码', hint: '默认密码是公开的，请先设置新密码。', save: '保存并登录', saving: '正在保存…',
+        show: '显示密码', hide: '隐藏密码', checking: '正在检查登录状态…', ipLogin: '免密进入',
+        authentication_required: '登录已失效，请重新登录。', invalid_credentials: '密码不正确。', login_rate_limited: '尝试次数过多，请稍后重试。',
+        cookies: '浏览器未保存登录状态，请允许此站点使用 Cookie 后重试。', network: '连接失败，请检查网络后重试。',
+    },
+    en: {
+        ...passwordText.en,
+        title: 'Sign in · iVnc', heading: 'Sign in to your desktop', password: 'Password', submit: 'Sign in', busy: 'Signing in…',
+        change: 'Set a new password', hint: 'The default password is public. Set a new password to continue.', save: 'Save and sign in', saving: 'Saving…',
+        show: 'Show password', hide: 'Hide password', checking: 'Checking sign-in…', ipLogin: 'Continue without password',
+        authentication_required: 'Your session expired. Sign in again.', invalid_credentials: 'Incorrect password.', login_rate_limited: 'Too many attempts. Please try again later.',
+        cookies: 'Your browser did not save the session. Allow cookies for this site and try again.', network: 'Connection failed. Check your network and try again.',
+    },
 };
-const form = document.getElementById('login-form'), submit = document.getElementById('submit'), error = document.getElementById('error');
-const password = document.getElementById('password'), eye = document.getElementById('password-toggle');
-const ipLogin = document.getElementById('ip-login'), loginCheck = document.getElementById('login-check');
-const extraText = {
-    zh: { show: '显示密码', hide: '隐藏密码', checking: '正在检查登录状态…', ipLogin: '免密进入' },
-    en: { show: 'Show password', hide: 'Hide password', checking: 'Checking sign-in…', ipLogin: 'Continue without password' },
-};
-let busy = false, errorKey = '';
+const byId = id => document.getElementById(id);
+const form = byId('login-form'), submit = byId('submit'), error = byId('error');
+const changeForm = byId('change-form'), newPassword = byId('new-password'), save = byId('save');
+const password = byId('password'), eye = byId('password-toggle');
+const ipLogin = byId('ip-login'), loginCheck = byId('login-check');
+let busy = false, changing = false, errorKey = '';
 const returnPath = safeReturnPath(new URLSearchParams(location.search).get('next'));
 // A server redirect cannot read fragments; browsers inherit them on /auth/login.
 const next = returnPath.includes('#') ? returnPath : returnPath + location.hash;
-const labels = () => text[getLang()];
 function render() {
-    const t = labels(); document.documentElement.lang = getLang() === 'zh' ? 'zh-CN' : 'en'; document.title = t.title;
-    document.getElementById('heading').textContent = t.heading;
-    document.getElementById('username-label').textContent = t.username;
-    document.getElementById('password-label').textContent = t.password;
-    document.getElementById('language').textContent = getLang() === 'zh' ? 'English' : '中文';
-    submit.textContent = busy ? t.busy : t.submit; submit.disabled = busy;
+    const t = text[getLang()];
+    document.documentElement.lang = getLang() === 'zh' ? 'zh-CN' : 'en';
+    document.title = changing ? t.change + ' · iVnc' : t.title;
+    byId('heading').textContent = changing ? t.change : t.heading;
+    byId('password-label').textContent = t.password;
+    byId('language').textContent = getLang() === 'zh' ? 'English' : '中文';
+    byId('change-hint').textContent = t.hint;
+    byId('new-label').textContent = t.newPassword;
+    byId('confirm-label').textContent = t.confirmPassword;
+    newPassword.placeholder = t.passwordHint;
+    form.hidden = !loginCheck.hidden || changing;
+    changeForm.hidden = !changing;
+    submit.textContent = busy ? t.busy : t.submit;
+    save.textContent = busy ? t.saving : t.save;
+    submit.disabled = save.disabled = ipLogin.disabled = busy;
+    newPassword.readOnly = byId('confirm-password').readOnly = busy;
     error.textContent = errorKey ? (t[errorKey] || t.network) : '';
-    const extra = extraText[getLang()], visible = password.type === 'text';
-    eye.title = extra[visible ? 'hide' : 'show']; eye.setAttribute('aria-label', eye.title);
+    const visible = password.type === 'text';
+    eye.title = t[visible ? 'hide' : 'show']; eye.setAttribute('aria-label', eye.title);
     eye.setAttribute('aria-pressed', String(visible));
-    document.getElementById('password-eye-slash').toggleAttribute('hidden', !visible);
-    loginCheck.textContent = extra.checking;
-    ipLogin.textContent = busy ? t.busy : extra.ipLogin; ipLogin.disabled = busy;
+    byId('password-eye-slash').toggleAttribute('hidden', !visible);
+    loginCheck.textContent = t.checking;
+    ipLogin.textContent = busy ? t.busy : t.ipLogin;
 }
 eye.addEventListener('pointerdown', event => { if (document.activeElement === password) event.preventDefault(); });
 eye.addEventListener('click', () => {
@@ -50,36 +72,49 @@ const hidePassword = () => { password.type = 'password'; render(); };
 window.addEventListener('pageshow', hidePassword);
 window.addEventListener('pagehide', hidePassword);
 onAuthChange(state => {
-    ipLogin.hidden = !state.enabled || !state.auto_login_available;
-    if (state.auto_login_error) { errorKey = state.auto_login_error; render(); }
+    changing = state.authenticated && state.password_change_required;
+    ipLogin.hidden = changing || !state.enabled || !state.auto_login_available;
+    if (state.auto_login_error) errorKey = state.auto_login_error;
 });
-ipLogin.addEventListener('click', async () => {
+byId('language').addEventListener('click', () => { setLang(getLang() === 'zh' ? 'en' : 'zh'); render(); });
+
+function finish(authenticated) {
+    if (authenticated && !changing) { location.replace(next); return; }
+    if (busy && !changing && !errorKey) errorKey = authenticated === false ? 'cookies' : 'network';
+    busy = false; loginCheck.hidden = true; render();
+}
+
+async function post(url, body) {
+    const response = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    if (changing && (response.status === 401 || response.status === 403)) {
+        changing = false; errorKey = 'authentication_required';
+    } else if (!response.ok) errorKey = (await response.json()).error || 'network';
+    return response.ok;
+}
+
+async function signIn(event) {
+    event.preventDefault();
     if (busy) return;
-    busy = true; errorKey = ''; render();
+    const value = changing ? newPassword.value : password.value;
+    errorKey = changing ? passwordError(value, byId('confirm-password').value) : '';
+    if (errorKey) { render(); return; }
+    busy = true; render();
     try {
-        const authenticated = await loginByIp();
-        if (authenticated === true) { location.replace(next); return; }
-        errorKey = authenticated === false ? 'cookies' : 'network';
-    } catch { errorKey = 'network'; }
-    busy = false; render();
-});
-document.getElementById('language').addEventListener('click', () => { setLang(getLang() === 'zh' ? 'en' : 'zh'); render(); });
-form.addEventListener('submit', async event => {
-    event.preventDefault(); if (busy) return;
-    busy = true; errorKey = ''; render();
-    try {
-        await window.__ivncAuthReady;
-        const response = await fetch('/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: form.elements.username.value, password: form.elements.password.value }) });
-        const result = await response.json();
-        if (!response.ok) errorKey = result.error || 'network';
-        else {
-            const authenticated = await checkAuthentication({ redirect: false });
-            if (authenticated === true) { location.replace(next); return; }
-            errorKey = authenticated === false ? 'cookies' : 'network';
+        if (event.currentTarget === ipLogin) return finish(await loginByIp());
+        if (changing) {
+            if (!await post('/api/change-password', { new_password: value })) return finish(false);
+            changing = false;
+        }
+        if (await post('/auth/login', { password: value })) {
+            password.type = 'password';
+            return finish(await checkAuthentication({ redirect: false }));
         }
     } catch { errorKey = 'network'; }
-    busy = false; render();
-});
+    finish(false);
+}
+form.addEventListener('submit', signIn);
+changeForm.addEventListener('submit', signIn);
+ipLogin.addEventListener('click', signIn);
 render();
 // An expired iframe navigates the main page once, rather than displaying a
 // second login form inside the console or a remote application's view.
@@ -88,9 +123,6 @@ try {
         if (typeof window.top.__ivncRequireLogin === 'function') window.top.__ivncRequireLogin();
         else window.top.location.replace('/auth/login?next=' + encodeURIComponent(safeReturnPath(window.top.location.pathname + window.top.location.search)));
     } else {
-        checkAuthentication({ redirect: false }).then(authenticated => {
-            if (authenticated === true) { location.replace(next); return; }
-            form.hidden = false; loginCheck.hidden = true;
-        });
+        window.__ivncAuthReady.then(finish);
     }
-} catch { form.hidden = false; loginCheck.hidden = true; }
+} catch { finish(false); }

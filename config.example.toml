@@ -31,9 +31,7 @@ host = "0.0.0.0"
 port = 8008
 # Enable browser login (explicit Basic Auth remains available for API clients)
 basic_auth_enabled = true
-# Basic auth username
-basic_auth_user = "user"
-# Basic auth password
+# Set a private password before exposing this server. The public default requires a change at sign-in.
 basic_auth_password = "mypasswd"
 # Browser-session idle and absolute lifetime; service restart ends all sessions
 auth_session_idle_seconds = 86400

@@ -10,11 +10,10 @@ iVnc lets you use graphical apps on a Linux server from a browser on your comput
 
 The official image targets x86-64 Linux (`linux/amd64`). It is based on Ubuntu 24.04 and includes WebKitGTK, Google Chrome, GStreamer, and PulseAudio by default.
 
-Create `ivnc.toml` in an empty directory. Enter your login password between the empty quotes and change the username if you like.
+Create `ivnc.toml` in an empty directory. Enter a private password between the empty quotes before exposing the server. If you sign in with the public default `mypasswd`, you must change it before opening the desktop.
 
 ```toml
 [http]
-basic_auth_user = "ivnc"
 basic_auth_password = ""
 ```
 
@@ -30,7 +29,7 @@ docker run -d --name ivnc \
   ghcr.io/xiechengqi/ivnc:latest
 ```
 
-1. Open `http://<server-ip>:8008/` in your browser and sign in with the credentials you just set. [Authentication and sessions](docs/AUTHENTICATION.md)
+1. Open `http://<server-ip>:8008/` in your browser and sign in with the password you just set. [Authentication and sessions](docs/AUTHENTICATION.md)
 2. Click the toolbar gear, open **Settings → Apps**, and click **Start** next to **Chrome**. You can also open the app’s log here.
 3. Click the **Chrome** tab in the bottom toolbar to browse. Once you have several apps open, drag their tabs left or right to reorder them.
 

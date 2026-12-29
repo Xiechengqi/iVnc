@@ -2442,9 +2442,6 @@ fn apply_cli_overrides(config: &mut Config, args: &RunArgs) {
     if let Some(v) = args.basic_auth_enabled {
         config.http.basic_auth_enabled = v;
     }
-    if let Some(ref u) = args.basic_auth_user {
-        config.http.basic_auth_user = u.clone();
-    }
     if let Some(ref p) = args.basic_auth_password {
         config.http.basic_auth_password = p.clone();
     }
