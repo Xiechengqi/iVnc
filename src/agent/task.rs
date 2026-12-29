@@ -1934,6 +1934,7 @@ struct CommandSignature {
 }
 
 const NO_COMMAND_NOTICE: &str = "Your reply contained no command, so nothing happened and the user did not see it. To give the user an answer, write done \"answer\"; otherwise write a command.";
+const LOGIN_CHECK_PREFIX: &str = "Look at what this screen shows. A login window, a captcha or another check for a real person that does not close: only the user can do that, your reply must be ask, telling the user what to do on this screen; the task goes on after that. Anything else: ";
 const MAGNIFIER_NOTICE: &str = "The mouse pointer over your last click is a magnifying glass: that is a picture, and clicking only zooms it. The buttons and text in it are painted and cannot be used. Do not click in it again. Look for the real control outside the picture; if there is none, write done and tell the user that this is only a picture.";
 const PICTURE_FINISH_NOTICE: &str = "The control you were looking for exists only in the picture. Unless the current picture shows the real control, write done now and tell the user why you cannot use it.";
 const PICTURE_SCROLL_NOTICE: &str = "You already clicked a painted button on this page. It is part of a picture: the click did nothing, so there is no result to look for in another page or application. Do not click in the picture again and do not leave to check. Look for the real control outside the picture, and scroll if you have not seen the whole page yet. If there is none, write done now and tell the user that the button is only in a picture.";
@@ -4243,9 +4244,10 @@ impl TaskMachine {
         if let Some(picture) = picture.filter(|_| !self.done_check.cleaning_up()) {
             if let Some(n) = self.click_wait.returns.observe(picture) {
                 notices.retain(|notice| {
+                    let notice = notice.strip_prefix(LOGIN_CHECK_PREFIX).unwrap_or(notice);
                     !navigation_reminder(notice)
                         && !matches!(
-                            notice.as_str(),
+                            notice,
                             REPEATED_NOTICE | FIRST_VISIT_NOTICE | REVISIT_NOTICE
                         )
                         && !notice.starts_with("Your last ")
@@ -7288,9 +7290,9 @@ impl TaskMachine {
             } else {
                 "The real control is somewhere else: scroll the page now to look for it, or open another page. Only if you have already looked everywhere, write done and tell the user that these buttons are only in a picture."
             };
-            Some(format!("You waited after your last {n} clicks and nothing changed: what you clicked is only painted, part of a picture or screenshot shown on the page. It never reacts. Do not click it again and do not wait again. {advice}"))
+            Some(format!("{LOGIN_CHECK_PREFIX}You waited after your last {n} clicks and nothing changed: what you clicked is only painted, part of a picture or screenshot shown on the page. It never reacts. Do not click it again and do not wait again. {advice}"))
         } else if waiting.is_some() {
-            Some(format!("Your last {n} clicks changed nothing. Either the application is still working, or what you clicked is only painted: part of a picture or screenshot shown on the page, which never reacts. If you have not waited yet, reply wait 3000 then look. If the screen is still the same after that, do not click there again: look for the real control outside the picture (scroll, another page). If there is none, write done and tell the user that these buttons are only in a picture."))
+            Some(format!("{LOGIN_CHECK_PREFIX}Your last {n} clicks changed nothing. Either the application is still working, or what you clicked is only painted: part of a picture or screenshot shown on the page, which never reacts. If you have not waited yet, reply wait 3000 then look. If the screen is still the same after that, do not click there again: look for the real control outside the picture (scroll, another page). If there is none, write done and tell the user that these buttons are only in a picture."))
         } else {
             None
         }
@@ -15591,7 +15593,12 @@ mod tests {
 
     #[test]
     fn the_return_notice_wins_over_ineffective_actions_but_requires_two_effective_ones() {
-        for (effective, repeats) in [(true, 3), (true, 4), (false, 3)] {
+        for (effective, repeats, command) in [
+            (true, 3, "key z"),
+            (true, 4, "key z"),
+            (false, 3, "key z"),
+            (true, 2, "click 80 80"),
+        ] {
             let mut h = browser_task("Read it", screen(1, true, 0, 0, 0));
             act_and_fetch(&mut h, 1, "key escape", screen(2, false, 0, 0, 0));
             act_and_fetch(&mut h, 2, "click 50 90", screen(3, true, 0, 0, 0));
@@ -15603,7 +15610,7 @@ mod tests {
             h.tick(400);
             h.round_with_picture(4, screen(4, false, 0, 0, 0), None);
             for turn in 4..4 + repeats {
-                h.reply(turn, "key z\nlook\n");
+                h.reply(turn, &format!("{command}\nlook\n"));
                 h.result(turn, ActionResult::Ok);
                 h.tick(400);
                 let last = turn == 3 + repeats;
@@ -15611,6 +15618,7 @@ mod tests {
                 if last {
                     let text = request_text(&next);
                     assert_eq!(text.contains(RETURNED), effective);
+                    assert!(!text.contains(LOGIN_CHECK_PREFIX));
                     assert_eq!(text.contains(REPEATED_NOTICE), !effective);
                     assert_eq!(text.contains("actions changed nothing"), !effective);
                 }
@@ -15847,6 +15855,7 @@ mod tests {
         h.tick(3000);
         let first = request_text(&h.round_with_picture(3, page.clone(), None));
         assert!(first.contains("This tab shows only an image file (reports.png)"));
+        assert!(!first.contains(LOGIN_CHECK_PREFIX));
         assert!(first.contains(
             "Your click did nothing, so nothing was exported, opened or saved. If the task"
         ));
@@ -15854,6 +15863,7 @@ mod tests {
         h.text(3, "look\n");
         let later = request_text(&h.round_with_picture(4, page, None));
         assert!(later.contains(STILL_IMAGE) && !later.contains("You waited after"));
+        assert!(!later.contains(LOGIN_CHECK_PREFIX));
     }
 
     #[test]
@@ -16409,12 +16419,34 @@ mod tests {
     fn assert_firm_notice(effects: &[Effect], n: usize) {
         let text = request_text(effects);
         assert!(text.contains(&format!(
-            "You waited after your last {n} clicks and nothing changed"
+            "{LOGIN_CHECK_PREFIX}You waited after your last {n} clicks and nothing changed:"
         )));
         assert!(text.contains("Do not click it again and do not wait again."));
         assert!(text.contains("scroll the page now"));
         assert_eq!(text.matches("only painted").count(), 1);
         assert!(!text.contains("reply wait 3000") && !text.contains(MAGNIFIER_NOTICE));
+    }
+
+    #[test]
+    fn both_dead_click_notices_start_with_the_login_check_once() {
+        let mut h = Harness::new(TaskSettings::default());
+        two_dead_clicks(&mut h);
+        let before = request_text(&h.start_round(2, 1));
+        h.text(2, "wait 3000\nlook\n");
+        h.tick(3000);
+        let after = request_text(&h.start_round(3, 1));
+
+        for (text, opening) in [
+            (before, "Your last 2 clicks changed nothing."),
+            (
+                after,
+                "You waited after your last 2 clicks and nothing changed:",
+            ),
+        ] {
+            let start = format!("{LOGIN_CHECK_PREFIX}{opening}");
+            assert!(text.lines().any(|line| line.starts_with(&start)));
+            assert_eq!(text.matches(LOGIN_CHECK_PREFIX).count(), 1);
+        }
     }
 
     #[test]
@@ -16974,6 +17006,7 @@ mod tests {
                 assert_firm_notice(&request, 2);
             } else if turn > 4 {
                 let text = request_text(&request);
+                assert_eq!(text.matches(LOGIN_CHECK_PREFIX).count(), 1);
                 assert!(text.contains("Do not click it again and do not wait again. You also scrolled and the page did not move: there is nothing more to see on this page. Do not scroll again. Nothing inside that picture can be used, not its rows and not its other buttons. Unless a link or menu outside the picture clearly leads to the real control, write done now and tell the user that these buttons are only in a picture."));
                 assert!(!text.contains("The real control is somewhere else"));
             }
@@ -17279,6 +17312,7 @@ mod tests {
         let next = h.round_with_picture(3, browser_picture(1, "Window"), None);
         assert_firm_notice(&next, 2);
         let text = request_text(&next);
+        assert_eq!(text.matches(LOGIN_CHECK_PREFIX).count(), 1);
         assert!(text.contains("click 138 80 \"Export\" -> not clicked: this spot did not react before and still looks the same"));
         assert!(text.contains("key enter -> skipped"));
         assert!(text.contains("May 7124"));
