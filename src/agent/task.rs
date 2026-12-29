@@ -1,7 +1,7 @@
 use super::{
     command::{
         point_to_desktop, to_agent_action, CloseKey, Command, CoordinateSpace, Drawing, Line,
-        LineParser, Modifiers, MouseButton, Shape,
+        LineParser, Modifiers, MouseButton, ScrollDirection, Shape,
     },
     context::{
         sanitize_title, History, InvalidLine as ContextInvalidLine, RoundRecord, RoundResult,
@@ -25,8 +25,8 @@ use std::{
     time::{Duration, Instant},
 };
 use xkbcommon::xkb::keysyms::{
-    KEY_Alt_L as ALT_L, KEY_Control_L as CTRL_L, KEY_Return, KEY_d as LOWER_D, KEY_l as LOWER_L,
-    KEY_t as LOWER_T, KEY_F6,
+    KEY_Alt_L as ALT_L, KEY_Control_L as CTRL_L, KEY_Escape, KEY_Return, KEY_d as LOWER_D,
+    KEY_f as LOWER_F, KEY_l as LOWER_L, KEY_t as LOWER_T, KEY_F6,
 };
 
 mod page_loading;
@@ -2108,6 +2108,9 @@ struct Repetition {
     recent: Vec<CommandSignature>,
     /// Rounds in a row that continued such a pattern.
     alternating: usize,
+    // Scrolling can change the screen on every input and still cover the same ground.
+    #[serde(skip)]
+    scrolling: ScrollRun,
     /// Actions in a row, of any kind, that changed nothing on the screen.
     ineffective: usize,
     #[serde(default)]
@@ -2120,6 +2123,70 @@ impl Repetition {
         self.count = 0;
         self.warned = false;
         self.ineffective = 0;
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct ScrollRun {
+    rounds: usize,
+    direction: Option<ScrollDirection>,
+    changes: usize,
+    // In careful mode Ctrl+F, the query and Escape need separate replies.
+    find_open: bool,
+    just_searched: bool,
+}
+
+impl ScrollRun {
+    fn find_input(&mut self, command: &Command) -> bool {
+        match command {
+            Command::Key { keysyms } if keysyms.as_slice() == [CTRL_L, LOWER_F] => {
+                self.find_open = true;
+                true
+            }
+            Command::Type { .. } => self.find_open,
+            Command::Key { keysyms } if keysyms.as_slice() == [KEY_Escape] => {
+                std::mem::take(&mut self.find_open)
+            }
+            Command::Key { keysyms } => self.find_open && keysyms.as_slice() == [KEY_Return],
+            _ => false,
+        }
+    }
+
+    fn count(&mut self, round: &Round) {
+        // Notes are applied immediately and have no command record.
+        if round.valid_commands != round.non_note_commands {
+            *self = Self::default();
+            return;
+        }
+        let mut scrolled = false;
+        let mut searched = false;
+        for record in &round.records {
+            match (&record.outcome, &record.command) {
+                (CommandOutcome::Skipped, _) | (_, Command::Wait { .. }) => continue,
+                (CommandOutcome::Ok, Command::Scroll { direction, .. }) => {
+                    if self.direction.is_some_and(|last| last != *direction) {
+                        self.changes += 1;
+                    }
+                    self.direction = Some(*direction);
+                    scrolled = true;
+                }
+                (CommandOutcome::Ok, command) if self.find_input(command) => searched = true,
+                _ => {
+                    *self = Self::default();
+                    return;
+                }
+            }
+        }
+        if scrolled || searched {
+            self.rounds += 1;
+        }
+        if round.valid_commands > 0 {
+            self.just_searched = searched;
+        }
+    }
+
+    fn warning_due(&self) -> bool {
+        self.rounds >= 6 && self.changes >= 3 && !self.just_searched
     }
 }
 
@@ -3641,6 +3708,7 @@ impl TaskMachine {
         self.note_app = None;
         self.retried_after_input = false;
         self.idle_rounds = None;
+        self.repetition.scrolling = ScrollRun::default();
         self.stale_clicks = [None; 2];
         self.click_wait.forget_spots();
         self.click_wait.parked.clear();
@@ -3781,6 +3849,7 @@ impl TaskMachine {
         self.note_app = None;
         self.retried_after_input = false;
         self.idle_rounds = None;
+        self.repetition.scrolling = ScrollRun::default();
         self.click_wait.visits.painted = None;
         self.click_wait.picture_watch = PictureWatch::default();
         self.click_wait.returns = Default::default();
@@ -4599,6 +4668,10 @@ impl TaskMachine {
             }
         }
         if let Some(picture) = picture {
+            // The picture can be older than the latest window update.
+            if self.done_check.cleaning_up() || !self.same_page(&picture.scene) {
+                self.repetition.scrolling = ScrollRun::default();
+            }
             self.check_picture_reaction();
             self.check_delayed_reaction();
             if self.same_window(&picture.scene) {
@@ -4683,7 +4756,9 @@ impl TaskMachine {
             notices.extend(self.detail.clone());
         }
         if let Some(picture) = picture.filter(|_| !self.done_check.cleaning_up()) {
-            if let Some(n) = self.click_wait.returns.observe(picture) {
+            let returned = self.click_wait.returns.observe(picture);
+            let scrolling = self.repetition.scrolling.warning_due();
+            if scrolling || returned.is_some() {
                 notices.retain(|notice| {
                     let notice = notice.strip_prefix(LOGIN_CHECK_PREFIX).unwrap_or(notice);
                     !navigation_reminder(notice)
@@ -4693,6 +4768,11 @@ impl TaskMachine {
                         )
                         && !notice.starts_with("Your last ")
                 });
+            }
+            if scrolling {
+                let n = self.repetition.scrolling.rounds;
+                notices.push(format!("You have scrolled this page up and down for {n} rounds without noting anything. If what you look for were here, you would have passed it. Do not scroll this page again: use what you have seen, open another page, or finish and say what is missing."));
+            } else if let Some(n) = returned {
                 notices.push(format!("This screen came back {n} times after the same action. Look at what it shows. A login, a verification code or a captcha: only the user can do that, your reply must be ask, telling the user what to do on this screen; the task goes on after that. A value the task needs that is not under Remembered notes: your reply must start with note \"that value\". A field for a value you already noted: click it and type the value now. The task is already finished here: done."));
             }
         }
@@ -5539,6 +5619,12 @@ impl TaskMachine {
         before != self.usage_drains.len()
     }
 
+    // Replacing the application already resets Repetition.
+    fn same_page(&self, scene: &SceneState) -> bool {
+        self.latest_focus == scene.focused_window_key
+            && self.latest_title.as_deref().map(without_unread_count) == page_title(scene)
+    }
+
     fn same_window(&self, scene: &SceneState) -> bool {
         self.latest_focus == scene.focused_window_key
             && (self.latest_title == scene.focused_window_title
@@ -5559,6 +5645,9 @@ impl TaskMachine {
         if self.latest_frame != 0
             && (focus_changed || self.latest_title != scene.focused_window_title)
         {
+            if !self.same_page(scene) {
+                self.repetition.scrolling = ScrollRun::default();
+            }
             self.stale_clicks = [None; 2];
             // A stale result for the previous page must not count on this one.
             if let Some(active) = self.round.as_mut().and_then(|round| round.active.as_mut()) {
@@ -7963,12 +8052,14 @@ impl TaskMachine {
             Some(MAGNIFIER_NOTICE.into())
         } else if firm {
             let n = blocked.unwrap_or(n);
-            let advice = if self.click_wait.scroll_stalled {
-                "You also scrolled and the page did not move: there is nothing more to see on this page. Do not scroll again. Nothing inside that picture can be used, not its rows and not its other buttons. Unless a link or menu outside the picture clearly leads to the real control, write done now and tell the user that these buttons are only in a picture."
+            let advice = if self.repetition.scrolling.warning_due() {
+                ""
+            } else if self.click_wait.scroll_stalled {
+                " You also scrolled and the page did not move: there is nothing more to see on this page. Do not scroll again. Nothing inside that picture can be used, not its rows and not its other buttons. Unless a link or menu outside the picture clearly leads to the real control, write done now and tell the user that these buttons are only in a picture."
             } else {
-                "The real control is somewhere else: scroll the page now to look for it, or open another page. Only if you have already looked everywhere, write done and tell the user that these buttons are only in a picture."
+                " The real control is somewhere else: scroll the page now to look for it, or open another page. Only if you have already looked everywhere, write done and tell the user that these buttons are only in a picture."
             };
-            Some(format!("{LOGIN_CHECK_PREFIX}You waited after your last {n} clicks and nothing changed: what you clicked is only painted, part of a picture or screenshot shown on the page. It never reacts. Do not click it again and do not wait again. {advice}"))
+            Some(format!("{LOGIN_CHECK_PREFIX}You waited after your last {n} clicks and nothing changed: what you clicked is only painted, part of a picture or screenshot shown on the page. It never reacts. Do not click it again and do not wait again.{advice}"))
         } else if waiting.is_some() {
             Some(format!("{LOGIN_CHECK_PREFIX}Your last {n} clicks changed nothing. Either the application is still working, or what you clicked is only painted: part of a picture or screenshot shown on the page, which never reacts. If you have not waited yet, reply wait 3000 then look. If the screen is still the same after that, do not click there again: look for the real control outside the picture (scroll, another page). If there is none, write done and tell the user that these buttons are only in a picture."))
         } else {
@@ -7980,6 +8071,9 @@ impl TaskMachine {
         let Some(picture) = &round.picture else {
             return;
         };
+        if self.same_page(&picture.scene) {
+            self.repetition.scrolling.count(round);
+        }
         // Only the last successful input can be associated with the current cursor.
         let last = round.successful_inputs().next_back();
         let magnifier = last.filter(|r| {
@@ -20266,6 +20360,239 @@ mod tests {
         assert_eq!(h.machine.effort_override.as_deref(), Some("medium"));
         assert_eq!(h.machine.state, TaskState::Paused);
         assert_eq!(h.machine.reason, Some(PauseReason::Stuck));
+    }
+
+    const SCROLL_DOWN: &str = "scroll 100 100 down";
+    const SCROLL_UP: &str = "scroll 100 100 up";
+    const SCROLL_HINT: &str = "You have scrolled this page up and down for ";
+
+    fn alternating_scroll(turn: u64) -> &'static str {
+        if turn % 2 == 1 {
+            SCROLL_DOWN
+        } else {
+            SCROLL_UP
+        }
+    }
+
+    fn scroll_round(h: &mut Harness, turn: u64, command: &str) -> String {
+        let next = act_and_fetch(h, turn, command, picture(turn + 1));
+        assert!(has_start_turn(&next, turn + 1));
+        request_text(&next)
+    }
+
+    fn five_scrolls() -> Harness {
+        let mut h = Harness::apps();
+        h.start_task();
+        for turn in 1..=5 {
+            assert!(!scroll_round(&mut h, turn, alternating_scroll(turn)).contains(SCROLL_HINT));
+        }
+        h
+    }
+
+    #[test]
+    fn scroll_run_replaces_alternation_from_the_sixth_round_on() {
+        for noted in [false, true] {
+            let mut h = Harness::apps();
+            h.start_task();
+            if noted {
+                h.machine.context.add_note("another page");
+            }
+            for n in 1..=9 {
+                let text = scroll_round(&mut h, n, alternating_scroll(n));
+                assert_eq!(
+                    text.contains(BACK_AND_FORTH_NOTICE),
+                    !noted && (4..6).contains(&n)
+                );
+                assert_eq!(
+                    text.contains(BACK_AND_FORTH_NOTES_NOTICE),
+                    noted && (4..6).contains(&n)
+                );
+                assert_eq!(text.matches(SCROLL_HINT).count(), usize::from(n >= 6));
+                if n >= 6 {
+                    assert!(text.contains(&format!("{SCROLL_HINT}{n} rounds without noting anything. If what you look for were here, you would have passed it. Do not scroll this page again: use what you have seen, open another page, or finish and say what is missing.")));
+                }
+            }
+            let saved = serde_json::to_value(h.machine.record(h.now)).unwrap();
+            assert!(saved["continuation"]["repetition"]
+                .get("scrolling")
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn scroll_run_does_not_repeat_advice_for_an_unresponsive_picture() {
+        let mut h = painted_page();
+        for turn in 2..=7 {
+            h.text(turn, &format!("{}\nlook\n", alternating_scroll(turn)));
+            h.result(turn + 1, ActionResult::Ok);
+            h.tick(400);
+            let text = request_text(&h.start_round(turn + 1, turn));
+            assert!(text.contains("only painted"));
+            assert_eq!(text.contains("Do not scroll again."), turn < 7);
+            assert_eq!(text.contains(SCROLL_HINT), turn == 7);
+        }
+    }
+
+    #[test]
+    fn scroll_run_rechecks_the_page_on_retry_without_counting_twice() {
+        let mut h = five_scrolls();
+        let hint = format!("{SCROLL_HINT}6 rounds");
+        assert!(scroll_round(&mut h, 6, SCROLL_UP).contains(&hint));
+        interrupt_reply(&mut h, 7);
+        let retry = request_text(&h.start_round(8, 7));
+        assert_eq!(retry.matches(&hint).count(), 1);
+
+        // A different picture was already in flight when the observer saw Window.
+        h.text(8, "look\n");
+        h.change(9, h.now, false, 0.01);
+        let old = h.round_with_picture(9, browser_picture(8, "Other"), None);
+        assert!(has_start_turn(&old, 9));
+        assert!(!request_text(&old).contains(SCROLL_HINT));
+        h.text(9, "look\n");
+        assert!(!request_text(&h.start_round(10, 9)).contains(SCROLL_HINT));
+    }
+
+    #[test]
+    fn scroll_run_needs_three_direction_changes_even_on_a_long_page() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        for n in 1..=25 {
+            assert!(!scroll_round(&mut h, n, SCROLL_DOWN).contains(SCROLL_HINT));
+        }
+        assert!(!scroll_round(&mut h, 26, "scroll 200 300 up 1").contains(SCROLL_HINT));
+        assert!(!scroll_round(&mut h, 27, "scroll 300 200 down 2").contains(SCROLL_HINT));
+        assert!(!scroll_round(&mut h, 28, SCROLL_DOWN).contains(SCROLL_HINT));
+        let text = scroll_round(&mut h, 29, "scroll 400 400 up 0.3");
+        assert!(text.contains(&format!("{SCROLL_HINT}29 rounds")));
+    }
+
+    #[test]
+    fn scroll_run_ignores_unread_counts_zoom_and_waits_and_counts_batches_once() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        for turn in 1..=4 {
+            let mut page = picture(turn + 1);
+            page.scene.focused_window_title = Some(format!("({turn}) Window"));
+            act_and_fetch(&mut h, turn, alternating_scroll(turn), page);
+        }
+        h.text(5, "zoom 20 20 100 100\n");
+        assert!(has_start_turn(&h.start_round(6, 6), 6));
+        h.text(6, "wait 100\nlook\n");
+        h.tick(100);
+        assert!(has_start_turn(&h.start_round(7, 7), 7));
+
+        h.text(7, "scroll 10 10 down\nscroll 20 20 up\nwait 100\nlook\n");
+        assert_eq!(act_commands(&h.result(5, ActionResult::Ok)), [6]);
+        h.result(6, ActionResult::Ok);
+        h.tick(400);
+        let mut inbox = scene();
+        inbox.focused_window_title = Some("(99+) Window".into());
+        let next = h.round_with_scene(8, 8, inbox);
+        assert!(has_start_turn(&next, 8));
+        assert!(!request_text(&next).contains(SCROLL_HINT));
+        let text = scroll_round(&mut h, 8, SCROLL_DOWN);
+        assert!(text.contains(&format!("{SCROLL_HINT}6 rounds")));
+    }
+
+    #[test]
+    fn scroll_run_counts_a_find_but_lets_the_model_see_the_result_first() {
+        let mut h = five_scrolls();
+        h.text(
+            6,
+            "key ctrl+f\ntype \"fare\"\nkey enter\nkey escape\nlook\n",
+        );
+        h.result(6, ActionResult::Ok);
+        assert_eq!(act_commands(&h.tick(120)), [7]);
+        assert_eq!(act_commands(&h.result(7, ActionResult::Ok)), [8]);
+        h.result(8, ActionResult::Ok);
+        assert_eq!(act_commands(&h.tick(120)), [9]);
+        h.change(7, h.now, false, 0.1);
+        h.result(9, ActionResult::Ok);
+        h.tick(400);
+        let result = h.start_round(7, 7);
+        assert!(has_start_turn(&result, 7));
+        assert!(!request_text(&result).contains(SCROLL_HINT));
+        assert!(scroll_round(&mut h, 7, SCROLL_UP).contains(&format!("{SCROLL_HINT}7 rounds")));
+
+        for (turn, command) in [
+            (8, "key ctrl+f"),
+            (9, "type \"tax\""),
+            (10, "key enter"),
+            (11, "key esc"),
+        ] {
+            assert!(!scroll_round(&mut h, turn, command).contains(SCROLL_HINT));
+        }
+        assert!(scroll_round(&mut h, 12, SCROLL_DOWN).contains(&format!("{SCROLL_HINT}12 rounds")));
+        assert!(!scroll_round(&mut h, 13, "type \"ordinary text\"").contains(SCROLL_HINT));
+        assert!(!scroll_round(&mut h, 14, SCROLL_UP).contains(SCROLL_HINT));
+    }
+
+    #[test]
+    fn scroll_run_resets_on_notes_other_inputs_and_changes_of_task_or_page() {
+        for reset in [
+            "note \"fare 20\"\nscroll 100 100 up",
+            "click 100 100",
+            "move 300 300",
+            "type \"fare\"",
+            "key enter",
+            "key escape",
+            "key ctrl+l",
+            "title",
+            "window",
+            "application",
+            "message",
+            "resume",
+        ] {
+            let mut h = five_scrolls();
+            let effects = match reset {
+                "title" | "window" => {
+                    // Only the next picture reveals that the sixth scroll left the page.
+                    h.text(6, "scroll 100 100 up\nlook\n");
+                    h.result(6, ActionResult::Ok);
+                    h.tick(400);
+                    let mut other = scene();
+                    if reset == "title" {
+                        other.focused_window_title = Some("Other".into());
+                    } else {
+                        other.focused_window_key = Some(uuid::Uuid::from_u128(11));
+                    }
+                    h.round_with_scene(7, 7, other)
+                }
+                "application" => {
+                    connect_switch(&mut h, 6, "switch Editor\n", "Editor");
+                    h.start_round(7, 1)
+                }
+                "message" => {
+                    h.input(Input::Say {
+                        text: "Look for stops instead".into(),
+                    });
+                    h.start_round(7, 7)
+                }
+                "resume" => {
+                    h.input(Input::Pause);
+                    h.input(Input::Resume);
+                    h.start_round(7, 7)
+                }
+                command => act_and_fetch(&mut h, 6, command, picture(7)),
+            };
+            assert!(has_start_turn(&effects, 7), "{reset}");
+            assert!(!request_text(&effects).contains(SCROLL_HINT), "{reset}");
+            assert!(
+                !scroll_round(&mut h, 7, SCROLL_UP).contains(SCROLL_HINT),
+                "{reset}"
+            );
+        }
+    }
+
+    #[test]
+    fn scroll_run_does_not_prompt_while_tidying() {
+        let mut h = browser_task("Read it", picture(1));
+        request_cleanup(&mut h);
+        h.start_round(2, 2);
+        assert!(h.machine.done_check.has_kept_answer());
+        for turn in 2..=8 {
+            assert!(!scroll_round(&mut h, turn, alternating_scroll(turn)).contains(SCROLL_HINT));
+        }
     }
 
     #[test]
