@@ -417,6 +417,28 @@ test('hidden terminal acknowledges bounded arrival before parsing without moving
     await page.evaluate(() => delete document.hidden);
 });
 
+test('the terminal retries when a network change cancels its check without an outage', async t => {
+    const { page } = await terminalFixture(t);
+    const owner = await page.evaluate(() => {
+        ws.ready();
+        window.changes = [];
+        __ivncRecovery.onAvailability(up => changes.push(up));
+        return ws.sent[0].owner;
+    });
+    const checks = await page.evaluate(() => {
+        ws.close();
+        const pending = __ivncRecovery.check(); // Join the terminal's pending /clients request.
+        navigator.connection.dispatchEvent(new Event('change'));
+        return Promise.all([pending, __ivncRecovery.check()]);
+    });
+    assert.deepEqual(checks, [false, true]);
+    await page.waitForFunction(() => terminals.length === 2 && ws.sent.length, undefined, { timeout: 2000 });
+    assert.deepEqual(await page.evaluate(() => changes), []);
+    assert.equal(attachMessage(await page.evaluate(() => ws.sent[0]), {
+        type: 'attach', id: 'session-one', previous: 1, offset: 0,
+    }), owner);
+});
+
 test('same page keeps its owner across a retry after a lost ready message', async t => {
     const { page } = await terminalFixture(t);
     await page.evaluate(() => ws.ready());
@@ -623,7 +645,9 @@ test('parent resumes a pending view retry as soon as the shared check succeeds',
     });
     await page.locator('.taskbar-app-dot.ended').waitFor({ state: 'attached' });
     offline = true;
-    await page.evaluate(() => __ivncRecovery.check());
+    // Cancel any /clients request that already reached the online route.
+    await page.evaluate(() => window.dispatchEvent(new Event('offline')));
+    await page.waitForFunction(() => __ivncRecovery.offline);
     await page.waitForTimeout(1200);
     assert.equal(opens, 1);
     offline = false;

@@ -64,12 +64,19 @@ export function createTerminalSession({ term, tt, setStatus, retryButton }) {
         old?.close();
     }
 
+    function canConnect() {
+        return !destroyed && !paused && !window.__ivncAuthRedirecting && !document.hidden && !recovery.offline;
+    }
+
     async function disconnected(ws) {
         if (socket !== ws) return;
         close();
         status = 'terminalDisconnected';
         render();
-        if (document.hidden || recovery.offline || !await recovery.check() || destroyed || socket || paused) return;
+        if (!canConnect()) return;
+        // A network change can cancel this check without taking the page offline.
+        await recovery.check();
+        if (socket || !canConnect()) return;
         const delays = [300, 800, 1500, 3000, 5000, 8000];
         timer = setTimeout(connect, delays[Math.min(attempt++, delays.length - 1)]);
     }
@@ -152,7 +159,7 @@ export function createTerminalSession({ term, tt, setStatus, retryButton }) {
     }
 
     function connect() {
-        if (destroyed || paused || window.__ivncAuthRedirecting || document.hidden || recovery.offline) return;
+        if (!canConnect()) return;
         if (socket && Date.now() - lastSeen < (ready ? 40000 : 10000)) return;
         close();
         lastSeen = Date.now();
