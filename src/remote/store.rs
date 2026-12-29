@@ -433,7 +433,7 @@ pub fn invalid_credentials() -> ApiError {
     ApiError::new("auth_invalid", "Invalid application credentials")
 }
 
-fn verify_password(hash: &str, password: &str) -> bool {
+pub(crate) fn verify_password(hash: &str, password: &str) -> bool {
     PasswordHash::new(hash).is_ok_and(|parsed| {
         Argon2::default()
             .verify_password(password.as_bytes(), &parsed)

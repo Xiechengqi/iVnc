@@ -553,6 +553,7 @@ const cases = [
     ['password validation and failed submission keep native input and CSRF', async ({ page, frame, calls }) => {
         await page.route('**/api/change-password', route => route.fulfill({status:403,json:{error:'<img src=x onerror=alert(1)>'}}));
         await openPassword(frame);
+        assert.match(await frame.locator('.pwd-dialog .settings-hint').textContent(), /重启后仍有效。忘记密码.*配置文件/);
         await frame.locator('#pwd-new').fill('abc'); await frame.locator('#pwd-confirm').fill('abc');
         await frame.locator('#pwd-ok').click(); assert.match(await frame.locator('#pwd-msg').textContent(),/4/);
         await frame.locator('#pwd-new').fill('password'); await frame.locator('#pwd-confirm').fill('different');
@@ -581,10 +582,10 @@ const cases = [
             assert.equal(await page.evaluate(()=>document.documentElement.hasAttribute('data-ivnc-modal-blocked')),false);
         }
     }],
-    ['password request locks dismissal, minimizing and duplicate submission', async ({ page, frame, calls }) => {
+    ['password save failure explains storage errors and unlocks the form for retry', async ({ page, frame, calls }) => {
         let release;
         const gate=new Promise(resolve=>{release=resolve});
-        await page.route('**/api/change-password',async route=>{await gate;await route.fulfill({status:500,json:{error:'test failure'}})});
+        await page.route('**/api/change-password',async route=>{await gate;await route.fulfill({status:500,json:{error:'password_save_failed'}})});
         try {
             await openPassword(frame); await frame.locator('#pwd-new').fill('test-password'); await frame.locator('#pwd-confirm').fill('test-password');
             await frame.locator('#pwd-ok').click(); await locked(frame);
@@ -597,6 +598,9 @@ const cases = [
             assert(await frame.locator('#pwd-cancel').isDisabled());
             assert.equal(calls.filter(c=>c.url==='/api/change-password').length,1);
             release(); await unlocked(frame);
+            assert.match(await frame.locator('#pwd-msg').textContent(), /原密码仍有效.*磁盘空间.*写入权限/);
+            assert(await frame.locator('#pwd-new').isEditable());
+            assert(await frame.locator('#pwd-ok').isEnabled());
             assert.equal(await page.locator('#web-console-minimize').isDisabled(),false);
             await frame.locator('#pwd-cancel').click(); await closed(frame);
         } finally { release(); }
@@ -986,8 +990,10 @@ const cases = [
         const other=await context.newPage();
         await other.route('**/auth/session',route=>route.fulfill({json:{enabled:true,authenticated:true,kind:'session',csrf:'fixture-csrf'}}));
         await other.goto(new URL('/settings.html',url).href);await other.locator('#settings-password').waitFor();
+        await frame.locator('#lang-toggle').click();
         await page.route('**/api/change-password',route=>route.fulfill({json:{ok:true}}));
         await openPassword(frame); await frame.locator('#pwd-new').fill('new-password');await frame.locator('#pwd-confirm').fill('new-password');
+        assert.match(await frame.locator('.pwd-dialog .settings-hint').textContent(), /survives restarts.*server configuration file/);
         await frame.locator('#pwd-ok').click(); await page.waitForURL(/\/auth\/login/);await other.waitForURL(/\/auth\/login/);
     }],
     ['leaving a locked operation cleans up its socket and modal shield', async ({ page, frame, handleUpgrade }) => {
