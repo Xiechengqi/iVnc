@@ -203,6 +203,8 @@ const I18N = {
         cancel: 'Cancel',
         close: 'Close',
         logsTitle: 'App Logs',
+        runtimeLog: 'iVnc runtime log',
+        noOutput: 'The app produced no output on this start.',
         logLoading: 'Loading...',
         savePending: 'Saving...',
         fetchFailed: 'Failed to load: ',
@@ -444,6 +446,8 @@ const I18N = {
         cancel: '取消',
         close: '关闭',
         logsTitle: '应用日志',
+        runtimeLog: 'iVnc 运行日志',
+        noOutput: '应用本次启动没有输出。',
         logLoading: '加载中...',
         savePending: '保存中...',
         fetchFailed: '获取失败: ',
@@ -738,6 +742,7 @@ function applyTranslations() {
     if (notice?.dataset.key) setText('restart-notice-text', notice.dataset.key);
     setText('modal-cancel', editBuiltin || modalSaved ? 'close' : 'cancel');
     setText('log-close-btn', 'close');
+    setText('runtime-log-title', 'runtimeLog');
     [
         ['desktop-launch-advanced-label', 'launchAdvanced'],
         ['help-independent-runtime', 'independentRuntimeHelp'],
@@ -2198,6 +2203,7 @@ async function act(id, action) {
         const d = await r.json();
         if (d.error) {
             toast(serverErrorText(d), 'err');
+            if (action === 'start' || action === 'restart') load();
             return;
         }
         toast(action === 'start' ? t('started') : action === 'stop' ? t('stoppedToast') : t('restarted'), 'ok');
@@ -2365,12 +2371,28 @@ async function showLogs(id, name) {
     title.dataset.appName = name;
     title.textContent = t('logsFor')(name);
     const content = document.getElementById('log-content');
+    const runtime = document.getElementById('runtime-log');
+    const runtimeContent = runtime.querySelector('.log-content');
+    runtime.hidden = true;
+    runtime.open = false;
+    runtimeContent.textContent = '';
     content.textContent = t('logLoading');
     try {
         const d = await fetchJson(`${API}/${id}/logs`, { signal: session.abort.signal });
         if (!session.isCurrent()) return;
-        content.textContent = d.logs || '(empty)';
+        const empty = d.has_output === false || !d.logs?.trim() || d.logs === '(no app logs yet)';
+        const output = d.logs === '(no app logs yet)' ? '' : d.logs;
+        content.textContent = empty
+            ? [output, t('noOutput'), serverErrorText(d.launch_error)].filter(Boolean).join('\n')
+            : output;
         content.scrollTop = content.scrollHeight;
+        if (d.runtime_logs) {
+            runtimeContent.textContent = d.runtime_logs;
+            runtime.hidden = false;
+            runtime.ontoggle = () => {
+                if (runtime.open) runtimeContent.scrollTop = runtimeContent.scrollHeight;
+            };
+        }
     } catch (e) {
         if (session.isCurrent()) content.textContent = t('logLoadFailed') + e.message;
     }

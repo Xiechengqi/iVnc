@@ -82,7 +82,7 @@ Docker 运行镜像提供 `dbus-run-session`。它只创建应用自己的 sessi
 
 ## 验证和排障
 
-应用日志位于 `$IVNC_HOME/apps/<id>/app.log`，控制台“日志”可以查看。启动后无窗口时先检查 sandbox、程序路径、运行库、AppImage/FUSE 和 D-Bus 服务错误。设置该应用的 `WAYLAND_DEBUG=1` 可以在临时诊断中检查协议绑定、configure 和输入事件；协议日志可能包含键盘/剪贴板内容，排障后应关闭。
+在设置中点“日志”可查看应用输出（`$IVNC_HOME/apps/<id>/app.log`），展开“iVnc 运行日志”可查看合成器和音频诊断。启动后无窗口时先检查 sandbox、程序路径、运行库、AppImage/FUSE 和 D-Bus 服务错误。设置该应用的 `WAYLAND_DEBUG=1` 可以在临时诊断中检查协议绑定、configure 和输入事件；协议日志可能包含键盘/剪贴板内容，排障后应关闭。
 
 自动验证使用独立 HOME、runtime、端口和浏览器配置，不连接正在运行的 iVnc：
 

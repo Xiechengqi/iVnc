@@ -949,7 +949,7 @@ body.app-dialog-only > .console-shell { display: none; }
 .toast-info { background: #082237; color: #dbeafe; }
 .toast-info::before { background: var(--primary); }
 
-.log-modal { width: 800px; }
+.log-modal { width: 800px; overflow-wrap: anywhere; }
 .log-modal h2 {
   font-size: 1.25rem;
   margin-bottom: 24px;
@@ -962,8 +962,14 @@ body.app-dialog-only > .console-shell { display: none; }
   font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
   font-size: 13px;
   line-height: 1.6;
-  max-height: 500px;
+  white-space: pre-wrap;
+  max-height: min(500px, 50vh);
   overflow-y: auto;
+}
+#runtime-log summary { cursor: pointer; padding: 12px 0; }
+.log-modal:has(details[open]) .log-content { max-height: min(320px, 26vh); }
+@media (max-width: 520px) {
+  .log-modal { padding: 16px; }
 }
 
 /* Selective clear-data dialog */

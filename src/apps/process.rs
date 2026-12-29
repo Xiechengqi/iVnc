@@ -20,11 +20,32 @@ struct RunningApp {
     child: Child,
     pid: u32,
     started: Instant,
-    /// Runs in its own runtime rather than in the main desktop.
-    worker: bool,
+    /// Absent on the main desktop, unique for each private runtime.
+    generation: Option<String>,
     log: LogCursor,
     window_ready: bool,
     _chrome: Option<super::chrome::Lease>,
+}
+
+impl RunningApp {
+    fn outcome(&self, root: &std::path::Path, supervisor_ok: bool) -> (bool, Option<ApiError>) {
+        if let Some((status, seen)) = self
+            .generation
+            .as_deref()
+            .and_then(|generation| crate::remote::worker::application_exit(root, generation))
+        {
+            return (status.success(), self.log.exited(status, seen));
+        }
+        // A legacy runtime or a failure before the application was spawned.
+        (
+            supervisor_ok,
+            if supervisor_ok {
+                None
+            } else {
+                self.log.failure()
+            },
+        )
+    }
 }
 
 impl Drop for RunningApp {
@@ -175,7 +196,7 @@ impl ProcessManager {
         });
     }
 
-    fn watchdog_tick(&self, store: &super::store::AppStore) {
+    pub(super) fn watchdog_tick(&self, store: &super::store::AppStore) {
         if self.recovery.frozen() {
             return;
         }
@@ -195,25 +216,31 @@ impl ProcessManager {
                 Ok(Some(status)) => Some(status),
                 Err(_) => None,
             };
+            let (clean, failure) = running.outcome(
+                &self.runtime_dir(&app_id),
+                status.is_some_and(|s| s.success()),
+            );
+            if self.recovery.frozen() {
+                return;
+            }
+            // Publish the reason before removing the process. A list request
+            // triggered by the disappearing tab must see one or the other.
+            let permanent = failure.as_ref().is_some_and(launch::permanent);
+            if let Some(error) = failure {
+                self.failures.lock().unwrap().insert(app_id.clone(), error);
+            }
             let running = procs.remove(&app_id).unwrap();
             drop(procs);
-            if status.is_some_and(|status| status.success()) {
+            if clean {
                 self.restarts.lock().unwrap().remove(&app_id);
                 self.recovery.exited(&app_id, now);
                 continue;
             }
             let ran = running.started.elapsed();
-            let failure = running.log.failure();
             let mut restarts = self.restarts.lock().unwrap();
             let mut next = next_restart(restarts.get(&app_id).copied(), ran, now);
-            if let Some(failure) = failure {
-                if launch::permanent(&failure) {
-                    next.due = None;
-                }
-                self.failures
-                    .lock()
-                    .unwrap()
-                    .insert(app_id.clone(), failure);
+            if permanent {
+                next.due = None;
             }
             if let Some(due) = next.due {
                 info!(
@@ -265,6 +292,7 @@ impl ProcessManager {
                     }
                     self.processes.lock().unwrap().insert(app_id, running);
                 }
+                Err(_) if self.recovery.frozen() => return,
                 Err(e) => {
                     warn!("Watchdog: failed to restart {}: {}", app_id, e);
                     let mut restarts = self.restarts.lock().unwrap();
@@ -301,8 +329,8 @@ impl ProcessManager {
             }
         }
         let chrome = super::chrome::acquire(&mut app, &peers)?;
-        let worker = native::runs_in_worker(&app, &self.remote)?;
-        let mut command = native::build_command(&app, worker)?;
+        let generation = native::runs_in_worker(&app, &self.remote)?.then(crate::remote::token);
+        let mut command = native::build_command(&app, generation.as_deref())?;
         let log = LogCursor::new(native::log_path(&app.id));
         if !self.recovery.started(&app.id) {
             return Err("iVnc is shutting down".into());
@@ -315,7 +343,7 @@ impl ProcessManager {
             pid: child.id(),
             child,
             started: Instant::now(),
-            worker,
+            generation,
             log,
             window_ready: false,
             _chrome: chrome,
@@ -344,6 +372,9 @@ impl ProcessManager {
 
         let running = self.spawn(app).inspect_err(|e| {
             self.recovery.stopped(&app.id);
+            if self.recovery.frozen() {
+                return;
+            }
             self.failures
                 .lock()
                 .unwrap()
@@ -414,18 +445,19 @@ impl ProcessManager {
             .lock()
             .unwrap()
             .get_mut(app_id)
-            .map(|r| (matches!(r.child.try_wait(), Ok(None)), r.worker, r.pid));
-        if let Some((alive, worker, pid)) = running {
-            match (alive, worker) {
-                (false, _) => AppStatus::Crashed,
+            .map(|r| (r.child.try_wait(), r.generation.is_some(), r.pid));
+        if let Some((result, worker, pid)) = running {
+            match (result, worker) {
+                (Ok(Some(status)), _) if status.success() => AppStatus::Stopped,
+                (Ok(Some(_)) | Err(_), _) => AppStatus::Crashed,
                 // The supervisor publishes its endpoint once the runtime is ready.
-                (true, true)
+                (Ok(None), true)
                     if !crate::remote::worker::endpoint_in(&self.runtimes, app_id)
                         .is_ok_and(|e| e.supervisor == pid) =>
                 {
                     AppStatus::Starting
                 }
-                (true, _) => AppStatus::Running,
+                (Ok(None), _) => AppStatus::Running,
             }
         } else if self.restarts.lock().unwrap().contains_key(app_id)
             || self.failures.lock().unwrap().contains_key(app_id)
@@ -448,7 +480,7 @@ impl ProcessManager {
         let endpoint = crate::remote::worker::endpoint_in(&self.runtimes, id).ok()?;
         let mut processes = self.processes.lock().unwrap();
         let running = processes.get_mut(id)?;
-        (running.worker
+        (running.generation.is_some()
             && running.pid == endpoint.supervisor
             && !endpoint.generation.is_empty()
             && matches!(running.child.try_wait(), Ok(None)))
@@ -462,31 +494,40 @@ impl ProcessManager {
     }
 
     pub fn failure(&self, app_id: &str) -> Option<ApiError> {
-        if let Some(error) = self.failures.lock().unwrap().get(app_id).cloned() {
-            return Some(error);
+        let mut procs = self.processes.lock().unwrap();
+        let Some(running) = procs.get_mut(app_id) else {
+            return self.failures.lock().unwrap().get(app_id).cloned();
+        };
+        if self.recovery.frozen() {
+            return None;
         }
-        self.processes
-            .lock()
-            .unwrap()
-            .get_mut(app_id)
-            .and_then(|r| match r.child.try_wait() {
-                Ok(None) => launch::stopped_failure(r.pid),
-                Ok(Some(_)) => r.log.failure(),
-                Err(_) => None,
-            })
+        match running.child.try_wait() {
+            Ok(None) => launch::stopped_failure(running.pid),
+            Ok(Some(status)) => {
+                running
+                    .outcome(&self.runtime_dir(app_id), status.success())
+                    .1
+            }
+            Err(_) => None,
+        }
     }
 
     pub fn record_failure(&self, app_id: &str, error: ApiError) {
         let lock = self.operations.for_app(app_id);
         let _guard = lock.lock().unwrap();
         // An older HTTP startup request must not mark a newer live attempt failed.
-        if self.is_running(app_id) {
+        if self.recovery.frozen() || self.is_running(app_id) {
             return;
         }
+        // As before, a failed synchronous /start retires its retry. Keep the
+        // diagnosis visible throughout that transition, including to other tabs.
+        self.recovery.stopped(app_id);
+        self.restarts.lock().unwrap().remove(app_id);
         self.failures
             .lock()
             .unwrap()
             .insert(app_id.to_owned(), error);
+        self.processes.lock().unwrap().remove(app_id);
     }
 
     pub fn window_ready(&self, app_id: &str) -> Option<bool> {
@@ -495,7 +536,8 @@ impl ProcessManager {
             .unwrap()
             .get_mut(app_id)
             .and_then(|r| {
-                (!r.worker && matches!(r.child.try_wait(), Ok(None))).then_some(r.window_ready)
+                (r.generation.is_none() && matches!(r.child.try_wait(), Ok(None)))
+                    .then_some(r.window_ready)
             })
     }
 
@@ -509,7 +551,7 @@ impl ProcessManager {
             .unwrap()
             .iter_mut()
             .filter_map(|(id, r)| {
-                (!r.worker && matches!(r.child.try_wait(), Ok(None)))
+                (r.generation.is_none() && matches!(r.child.try_wait(), Ok(None)))
                     .then(|| (r.pid as i32, id.clone()))
             })
             .collect();
@@ -567,7 +609,8 @@ impl ProcessManager {
             .unwrap()
             .iter_mut()
             .filter_map(|(id, running)| {
-                (running.worker && matches!(running.child.try_wait(), Ok(None))).then(|| id.clone())
+                (running.generation.is_some() && matches!(running.child.try_wait(), Ok(None)))
+                    .then(|| id.clone())
             })
             .collect()
     }
@@ -582,7 +625,7 @@ impl ProcessManager {
     }
 
     #[cfg(test)]
-    fn testing_insert_child(&self, app_id: &str, worker: bool, child: Child) {
+    pub(super) fn testing_insert_child(&self, app_id: &str, worker: bool, child: Child) {
         self.recovery.started(app_id);
         self.processes.lock().unwrap().insert(
             app_id.to_string(),
@@ -590,7 +633,7 @@ impl ProcessManager {
                 pid: child.id(),
                 child,
                 started: Instant::now(),
-                worker,
+                generation: worker.then(|| "current".to_owned()),
                 log: LogCursor::new(self.runtime_dir(app_id).join("app.log")),
                 window_ready: false,
                 _chrome: None,
@@ -602,7 +645,7 @@ impl ProcessManager {
     pub fn in_worker(&self, app_id: &str) -> Option<bool> {
         let mut procs = self.processes.lock().unwrap();
         let running = procs.get_mut(app_id)?;
-        matches!(running.child.try_wait(), Ok(None)).then_some(running.worker)
+        matches!(running.child.try_wait(), Ok(None)).then_some(running.generation.is_some())
     }
 
     fn is_running(&self, app_id: &str) -> bool {
@@ -773,7 +816,7 @@ mod tests {
                 child,
                 pid,
                 started: Instant::now(),
-                worker: false,
+                generation: None,
                 log: LogCursor::new(PathBuf::new()),
                 window_ready: false,
                 _chrome: None,
@@ -826,7 +869,7 @@ mod tests {
                 pid: child.id(),
                 child,
                 started: Instant::now(),
-                worker: false,
+                generation: None,
                 log: LogCursor::new(PathBuf::new()),
                 window_ready: true,
                 _chrome: None,
@@ -931,7 +974,7 @@ mod tests {
             runtimes.clone(),
             Arc::new(Recovery::new(PathBuf::new())),
         );
-        let run = |id: &str, worker| {
+        let run = |id: &str, worker: bool| {
             let child = std::process::Command::new("sleep")
                 .arg("30")
                 .spawn()
@@ -940,7 +983,7 @@ mod tests {
                 pid: child.id(),
                 child,
                 started: Instant::now(),
-                worker,
+                generation: worker.then(|| "current".to_owned()),
                 log: LogCursor::new(runtimes.join(id).join("app.log")),
                 window_ready: false,
                 _chrome: None,

@@ -2433,6 +2433,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shared_viewers_never_receive_local_exit_details() {
+        let apps = AppsState::for_test(None, None);
+        let id = "shared";
+        apps.store
+            .add(&crate::apps::app::ManagedApp::for_test(
+                id,
+                AppType::DesktopApp,
+            ))
+            .unwrap();
+        apps.process.record_failure(
+            id,
+            ApiError::new("desktop_exit", "private line").param("detail", "private line"),
+        );
+        apps.remote
+            .set_policy(id, true, Some("password-one"))
+            .unwrap();
+        let token = apps.remote.authenticate(id, "password-one").unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        let response = remote_info(State(gateway(apps)), Path(id.into()), headers).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        assert!(!text.contains("private line") && !text.contains("launch_error"));
+        assert!(!data_path("api/apps/shared/logs"));
+    }
+
+    #[tokio::test]
     async fn view_status_distinguishes_a_new_worker_from_a_gone_view() {
         let g = gateway(AppsState::for_test(None, None));
         let status = || view_status(State(g.clone()), Path("test-view".into()));

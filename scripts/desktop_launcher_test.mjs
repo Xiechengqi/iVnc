@@ -177,11 +177,48 @@ for (const engine of ['chromium', 'webkit']) {
             fresh(t, browser, phone, engine === 'chromium'));
         await t.test('E2 E3 E9 – switching, restore, multi view, close, reconnect and end', t => transitions(t, browser, phone));
         await t.test('E4 – list retry, localized start failure, Settings log and retry', t => failures(t, browser, phone));
+        await t.test('F2 – a running app disappears, crashes, then closes normally', t => crash(t, browser, phone));
         await t.test('E5 – reach all apps and Add above the toolbar at 100% and 200%', t => many(t, browser, phone));
         await t.test('E7 – restricted desktop, app, embed and preview', t => permissions(t, browser, phone));
         await t.test('E8 E9 – remote input, superseded start and hidden requests', t => inputAndRequests(t, browser, phone));
         await t.test('E9 – late lists, empty catalog, Add and order updates', t => catalog(t, browser, phone));
     });
+}
+
+async function crash(t, browser, phone) {
+    const { page, api } = await device(t, browser, phone);
+    await play(page);
+    await push(page, [tab(chrome)]);
+    await launcher(page).getByText('Running').waitFor();
+    const launch_error = { code: 'desktop_exit', params: { exit_code: 4, detail: 'database is locked' } };
+    api.apps = [{ ...chrome, status: 'crashed', launch_error }];
+    await push(page);
+    const alert = launcher(page).getByRole('alert');
+    await alert.getByText('The app exited with code 4: database is locked').waitFor();
+    await language(page, 'zh');
+    assert.equal(await alert.textContent(), '应用已退出（退出码 4）：database is locked');
+    assert.equal(api.lists, 2);
+    await push(page, [tab(chrome, 'starting')]);
+    await push(page, [tab(chrome)]);
+    assert.equal(await alert.count(), 0);
+    api.apps = [chrome];
+    const response = page.waitForResponse(origin + '/api/apps');
+    await push(page);
+    await response;
+    await launcher(page).locator('[role="alert"]').waitFor({ state: 'hidden' });
+    assert.deepEqual(api.starts, []);
+
+    // The stream can disappear even before a successful POST reaches us.
+    const pending = new Promise(resolve => { api.start = resolve; });
+    await entry(page).click();
+    const route = await pending;
+    await push(page, [tab(chrome)]);
+    api.apps = [{ ...chrome, status: 'crashed', launch_error }];
+    await push(page);
+    await route.fulfill({ json: { ok: true } });
+    await alert.waitFor();
+    assert.match(await alert.textContent(), /database is locked/);
+    assert.deepEqual(api.views, []);
 }
 
 async function transitions(t, browser, phone) {

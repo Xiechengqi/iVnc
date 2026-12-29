@@ -48,13 +48,13 @@ const base=`http://127.0.0.1:${port}`,apps=[];
 let passed=0;
 const pass=name=>{passed++;console.log(`PASS ${name}`)};
 async function wait(name,fn,timeout=20000){const end=Date.now()+timeout;while(Date.now()<end){try{const value=await fn();if(value)return value;}catch{}await delay(80);}throw Error(`Timeout: ${name}`);}
-async function api(url,method='GET',body){const response=await fetch(base+url,{method,headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});const value=await response.json();assert(response.ok,JSON.stringify(value));return value;}
+async function api(url,method='GET',body,expectedError){const response=await fetch(base+url,{method,headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});const value=await response.json();assert(response.ok||(expectedError&&value.code===expectedError),JSON.stringify(value));return value;}
 const quote=s=>"'"+s.replaceAll("'","'\\''")+"'";
 const lines=file=>{try{return readFileSync(file,'utf8').trim().split('\n');}catch{return [];}};
-async function create(name,extra={},program=executable){
+async function create(name,extra={},program=executable,expectedError){
  const trace=path.join(work,name+'.trace');
  const result=await api('/api/apps','POST',{name,app_type:'desktop',exec_command:quote(program),env_vars:{FIXTURE_TRACE:trace,...extra}});
- const id=result.app.id;apps.push(id);await api(`/api/apps/${id}/start`,'POST');return {id,trace};
+ const id=result.app.id;apps.push(id);await api(`/api/apps/${id}/start`,'POST',undefined,expectedError);return {id,trace};
 }
 try{
  await wait('server',()=>api('/api/apps'));
@@ -85,18 +85,18 @@ try{
  assert.equal((await api(`/api/apps/${stopped.id}`)).status,'stopped');
  pass('a user stop cancels compatibility retry and ends the process tree');
 
- const failed=await create('second-failure',{FIXTURE_FAIL_SECOND:'1'});
+ const failed=await create('second-failure',{FIXTURE_FAIL_SECOND:'1'},executable,'desktop_sandbox_unavailable');
  await wait('second failure',async()=>(await api(`/api/apps/${failed.id}`)).launch_error?.code==='desktop_sandbox_unavailable');
  await delay(6500);
  assert.equal(lines(failed.trace).filter(l=>l.startsWith('attempt:')).length,2);
  pass('a failed corrected attempt reports its own error and cannot trigger a third launch');
 
- const opaque=await create('opaque-launcher',{},launcher);
+ const opaque=await create('opaque-launcher',{},launcher,'desktop_root_sandbox');
  await wait('opaque launcher exit',async()=>(await api(`/api/apps/${opaque.id}`)).launch_error?.code==='desktop_root_sandbox');
  assert(!lines(opaque.trace).includes('attempt:adapted'));
  pass('Electron errors inside an unconfirmed native launcher cannot add arguments to that launcher');
 
- const x11=await create('generic-x11',{FIXTURE_GENERIC_X11:'1'});
+ const x11=await create('generic-x11',{FIXTURE_GENERIC_X11:'1'},executable,'desktop_x11_backend');
  await wait('generic X11 exit',async()=>(await api(`/api/apps/${x11.id}`)).launch_error?.code==='desktop_x11_backend');
  assert.deepEqual(lines(x11.trace),['attempt:original']);
  pass('generic X11 errors do not identify an Electron application');

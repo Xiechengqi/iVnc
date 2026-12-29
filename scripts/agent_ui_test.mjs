@@ -598,6 +598,48 @@ const cases=[
   assert(await image.isHidden()&&await caption.isHidden());
  }
 }]),
+...[1280,390,320].map(width=>[width+' px tidying in the capsule and sidebar, then follow up from the current app',async page=>{
+ const tidying={id:'previous',conversation:7,tidying:true,summary:'G102，06:26 出发。',picture:4,steps:expenseSteps};
+ await moveTask(page,null,10,tidying);
+ await assertText(page,'.agent-capsule-activity',tidying.summary);
+ await assertText(page,'.agent-live',tidying.summary);
+ await moveTask(page,null,11,{...tidying,state:'paused',reason:'takeover'});
+ await assertText(page,'.agent-capsule-activity',tidying.summary);
+ await page.locator('.agent-capsule-main').click();
+ await assertText(page,'.chat-state','已暂停');
+ await assertText(page,'.chat-answer',tidying.summary);
+ await page.locator('.chat-actions .chat-pause').click();
+ await assertText(page,'.chat-state','正在收尾');
+ for(const lang of ['zh','en']){
+  await page.evaluate(lang=>fixture.setLang(lang),lang);
+  await assertText(page,'.chat-caption',lang==='en'?'Screen when the answer was given':'给出答案时的画面');
+  await assertText(page,'.chat-state',lang==='en'?'Tidying up':'正在收尾');
+  assert.equal(await page.locator('.chat-input').getAttribute('placeholder'),lang==='en'?'Continue the conversation…':'接着说…');
+  assert(await page.locator('.chat-copy').isVisible());
+  assert.equal(await page.locator('.chat-recent,.chat-activity:visible').count(),0);
+  assert(await page.evaluate(()=>[...document.querySelectorAll('.agent-sidebar,.chat-scroll,.chat-task,.chat-card,.chat-info,.chat-shot,.chat-actions')]
+   .every(el=>el.scrollWidth<=el.clientWidth+1)));
+ }
+ const text=page.locator('.chat-text');
+ await text.evaluate(el=>window.answerNode=el.firstChild);
+ const before=await text.boundingBox();
+ await moveTask(page,null,12,{...tidying,tidying:undefined,state:'done'});
+ assert(await text.evaluate(el=>el.firstChild===answerNode));
+ assert(Math.abs((await text.boundingBox()).y-before.y)<=8);
+ await moveTask(page,'shared',13,{...tidying,id:'next',state:'paused',reason:'user'});
+ await assertText(page,'.chat-target','Working in Chrome');
+ await page.locator('.chat-input').fill('Check again');
+ await page.keyboard.press('Enter');
+ const start=await waitMessage('start');
+ assert.deepEqual(messages.map(m=>m.type),['resume','stop','start']);
+ assert.deepEqual(start.target,{desktop:true});
+ assert.equal(start.conversation,7);
+ await page.waitForFunction(()=>fixture.client.state().task.request==='Check again');
+ if(width<900)await page.locator('.agent-sidebar').waitFor({state:'hidden'});
+ else assert(await page.locator('.agent-sidebar').isVisible());
+ await moveTask(page,'shared',14,{conversation:7,request:'Check again'});
+ await activeFrame(page,'shared');
+}]),
 ['390 px sheet follows the keyboard and folds to the capsule after a successful start',async page=>{
  await expenseForm(page);
  await openSidebar(page);
@@ -2060,7 +2102,8 @@ await test('agent UI browser behaviour',async t=>{
       }
      }else{
       reply(true);
-      const over={pause:{state:'paused',reason:'user'},resume:{state:'running',reason:null},stop:{state:'stopped',elapsed_running:12.5}}[incoming.type];
+      const over={pause:{state:'paused',reason:'user'},resume:{state:'running',reason:null},
+       stop:{state:last?.tidying?'done':'stopped',tidying:undefined,reason:null,elapsed_running:12.5}}[incoming.type];
       if(over)push({type:'task',task:{...last,revision:3,...over},target:lastTarget});
      }
     });

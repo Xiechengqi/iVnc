@@ -7,7 +7,9 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
+use std::process::ExitStatus;
 
 #[derive(Serialize)]
 pub struct Identity {
@@ -151,40 +153,293 @@ impl LogCursor {
         }
     }
 
+    // Older supervisors have no application status. In that case only the
+    // original, specific startup signatures are evidence of a failure.
     pub fn failure(&self) -> Option<ApiError> {
-        let log = self.read()?;
-        // A corrected attempt has its own diagnostics, even though both runs
-        // are supervised by the same reaper and append to the same log.
-        let log = log
-            .rsplit_once(super::compat::RETRY_MARKER)
-            .map_or(log.as_str(), |(_, tail)| tail);
-        diagnose(log)
+        diagnose(attempt(&self.read()?))
+    }
+
+    pub fn exited(&self, status: ExitStatus, window_seen: bool) -> Option<ApiError> {
+        if status.success() && window_seen {
+            return None;
+        }
+        let log = self.read().unwrap_or_default();
+        Some(exit_error(status, window_seen, attempt(&log)))
     }
 
     pub fn read(&self) -> Option<String> {
+        Self::tail(&self.path, Some(self))
+    }
+
+    fn tail(path: &Path, cursor: Option<&Self>) -> Option<String> {
         // The app can change its log path. Never follow a symlink or block on a FIFO.
         let mut file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&self.path)
+            .open(path)
             .ok()?;
         let metadata = file.metadata().ok()?;
         if !metadata.is_file() {
             return None;
         }
-        let offset = if self.identity == Some((metadata.dev(), metadata.ino()))
-            && metadata.len() >= self.offset
-        {
-            self.offset
-        } else {
-            0
-        };
+        let offset = cursor
+            .filter(|c| {
+                c.identity == Some((metadata.dev(), metadata.ino())) && metadata.len() >= c.offset
+            })
+            .map_or(0, |c| c.offset);
         let start = offset.max(metadata.len().saturating_sub(64 * 1024));
         file.seek(SeekFrom::Start(start)).ok()?;
         let mut bytes = Vec::new();
         file.take(64 * 1024).read_to_end(&mut bytes).ok()?;
         Some(String::from_utf8_lossy(&bytes).into_owned())
     }
+}
+
+pub fn read_tail(path: &Path) -> Option<String> {
+    LogCursor::tail(path, None)
+}
+
+fn attempt(log: &str) -> &str {
+    // The compatibility retry appends to the same file.
+    log.rsplit_once(super::compat::RETRY_MARKER)
+        .map_or(log, |(_, tail)| tail)
+}
+
+pub const START_MARKER: &str = "[iVnc] Starting application";
+
+/// Discard terminal control sequences including their parameters (CSI) and
+/// payloads (e.g. OSC hyperlinks). Input is already a bounded, lossy UTF-8 tail.
+fn plain(log: &str) -> String {
+    let mut out = String::with_capacity(log.len());
+    let mut chars = log.chars();
+    while let Some(c) = chars.next() {
+        let escape = match c {
+            '\x1b' => chars.next(),
+            '\u{9b}' => Some('['),
+            '\u{9d}' => Some(']'),
+            '\n' => {
+                out.push(c);
+                continue;
+            }
+            _ if c.is_control() => continue,
+            _ => {
+                out.push(c);
+                continue;
+            }
+        };
+        match escape {
+            Some('[') => {
+                chars.find(|c| ('@'..='~').contains(c));
+            }
+            Some(']' | 'P' | 'X' | '^' | '_') => {
+                let mut esc = false;
+                for ch in chars.by_ref() {
+                    if matches!(ch, '\x07' | '\u{9c}') || (esc && ch == '\\') {
+                        break;
+                    }
+                    esc = ch == '\x1b';
+                }
+            }
+            Some(' '..='/') => {
+                chars.find(|c| ('0'..='~').contains(c));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn shell_notice(line: &str) -> bool {
+    if let Some((job, message)) = line.strip_prefix('[').and_then(|s| s.split_once(']')) {
+        // Bash prints "[1] 1234" at launch and "[1]+ Done ..." on exit.
+        if job.parse::<u32>().is_ok()
+            && (message.starts_with(['+', '-']) || message.trim().parse::<u32>().is_ok())
+        {
+            return true;
+        }
+    }
+    matches!(line, "exit" | "logout") || no_terminal(line)
+}
+
+/// What an interactive shell without a terminal prints at every start.
+fn no_terminal(line: &str) -> bool {
+    line.contains("cannot set terminal process group")
+        || line.contains("no job control in this shell")
+        || line.contains("tcsetattr: Inappropriate ioctl")
+        || line.contains("无法设置终端进程组")
+        || line.contains("此 shell 中无任务控制")
+}
+
+/// The log as shown, without the shell's notices about a missing terminal.
+pub fn shown(log: &str) -> impl DoubleEndedIterator<Item = &str> {
+    log.lines().filter(|line| !no_terminal(line))
+}
+
+fn output_lines(log: &str) -> impl Iterator<Item = &str> {
+    log.lines().rev().map(str::trim).filter(|line| {
+        !line.is_empty()
+            && !shell_notice(line)
+            && !line.starts_with("[iVnc]")
+            && !line.contains("[pulseaudio]")
+            && !line.contains("pulseaudio[")
+            && !(line.starts_with('[') && (line.contains(" ivnc") || line.contains(" smithay")))
+    })
+}
+
+pub fn has_output(log: &str) -> bool {
+    // Keep historical, mixed logs readable, even when no new marker exists.
+    match log.rsplit_once(START_MARKER) {
+        Some((_, start)) => start
+            .split_once('\n')
+            .is_some_and(|(_, body)| output_lines(&plain(attempt(body))).next().is_some()),
+        None => !log.trim().is_empty(),
+    }
+}
+
+// Shell prefixes vary: "sh: 1:", "bash: line 2:", or even the entire
+// command including arguments. Only name the program in the diagnostic.
+fn command_in(line: &str, suffixes: &[&str]) -> Option<String> {
+    let prefix = suffixes
+        .iter()
+        .find_map(|suffix| line.strip_suffix(suffix))?;
+    let name = prefix
+        .rsplit(": ")
+        .next()?
+        .trim()
+        .trim_matches(['\'', '"', '‘', '’']);
+    (!name.is_empty()).then(|| name.chars().take(300).collect())
+}
+
+fn exit_error(status: ExitStatus, window_seen: bool, log: &str) -> ApiError {
+    let log = plain(log);
+    if let Some(error) = diagnose(&log) {
+        return error;
+    }
+    // Helpers can print these while the app itself works. Once it had a
+    // window they do not explain its exit, and must not prevent a restart.
+    if !window_seen {
+        if let Some(error) = startup_error(&log) {
+            return error;
+        }
+    }
+    if status.code().is_some_and(|code| code != 0) {
+        if let Some(name) = output_lines(&log).find_map(|line| {
+            let name = command_in(
+                line,
+                &[
+                    ": command not found",
+                    ": not found",
+                    ": No such file or directory",
+                    ": 未找到命令",
+                    ": 找不到命令",
+                    ": 没有那个文件或目录",
+                    ": 没有该文件或目录",
+                ],
+            )?;
+            // Wrappers may replace the shell's exit code. An explicit shell
+            // diagnostic for a missing path still identifies the executable.
+            let missing_path = name.starts_with('/') && line.contains(": exec: ");
+            (status.code() == Some(127) || missing_path).then_some(name)
+        }) {
+            return ApiError::new(
+                "desktop_command_not_found",
+                format!(
+                    "Command “{name}” not found. Check the launch command or install the program."
+                ),
+            )
+            .param("command", name);
+        }
+    }
+    if status.code() == Some(126) {
+        if let Some(name) = output_lines(&log).find_map(|line| {
+            command_in(
+                line,
+                &[
+                    ": Permission denied",
+                    ": 权限不够",
+                    ": 权限不足",
+                    ": 拒绝访问",
+                    ": cannot execute binary file: Exec format error",
+                ],
+            )
+        }) {
+            return ApiError::new(
+                "desktop_not_executable",
+                format!("“{name}” is not executable."),
+            )
+            .param("command", name);
+        }
+        return ApiError::new("desktop_not_executable", "The app is not executable.");
+    }
+    // A shell reports a crash of its command as 128 + the signal number.
+    let crash = status.code().map(|code| code - 128).filter(|signal| {
+        matches!(
+            *signal,
+            libc::SIGILL
+                | libc::SIGABRT
+                | libc::SIGBUS
+                | libc::SIGFPE
+                | libc::SIGKILL
+                | libc::SIGSEGV
+                | libc::SIGTERM
+        )
+    });
+    let mut error = if let Some(number) = status.signal().or(crash) {
+        let signal = nix::sys::signal::Signal::try_from(number)
+            .map_or_else(|_| number.to_string(), |s| s.to_string());
+        ApiError::new(
+            "desktop_signal",
+            format!("The app was terminated by {signal}."),
+        )
+        .param("signal", signal)
+    } else if status.success() {
+        ApiError::new(
+            "desktop_no_window",
+            "The app exited without opening a window.",
+        )
+    } else {
+        let code = status.code().unwrap();
+        ApiError::new("desktop_exit", format!("The app exited with code {code}."))
+            .param("exit_code", code)
+    };
+    if let Some(line) = output_lines(&log).next() {
+        let detail: String = line.chars().take(300).collect();
+        error.message = format!("{}: {detail}", error.message.trim_end_matches('.'));
+        error = error.param("detail", detail);
+    }
+    error
+}
+
+const X11_ONLY: &str = "This app selected X11, but iVnc only supports Wayland. Use its native Wayland backend (for Electron: --ozone-platform=wayland).";
+
+fn startup_error(log: &str) -> Option<ApiError> {
+    if let Some(lib) = log.lines().rev().find_map(|line| {
+        let (_, tail) = line.split_once("error while loading shared libraries:")?;
+        tail.trim()
+            .split([':', ' '])
+            .next()
+            .filter(|s| !s.is_empty())
+    }) {
+        let lib: String = lib.chars().take(300).collect();
+        return Some(
+            ApiError::new(
+                "desktop_library_missing",
+                format!("Missing shared library “{lib}”."),
+            )
+            .param("library", lib),
+        );
+    }
+    let log = log.to_ascii_lowercase();
+    [
+        "cannot open display",
+        "can't open display",
+        "could not connect to display",
+        "cannot connect to display",
+        "cannot connect to x server",
+    ]
+    .iter()
+    .any(|s| log.contains(s))
+    .then(|| ApiError::new("desktop_x11_backend", X11_ONLY))
 }
 
 fn diagnose(log: &str) -> Option<ApiError> {
@@ -200,7 +455,7 @@ fn diagnose(log: &str) -> Option<ApiError> {
     } else if log.contains("Failed to initialize Wayland platform") {
         ("desktop_wayland_connect", "The app cannot connect to iVnc's Wayland session. Avoid su/sudo login wrappers: they change the user or remove the display environment. Check the runtime directory and socket permissions.")
     } else if log.contains("Missing X server or $DISPLAY") {
-        ("desktop_x11_backend", "This app selected X11. Use its native Wayland backend (for Electron: --ozone-platform=wayland).")
+        ("desktop_x11_backend", X11_ONLY)
     } else if log.contains("No usable sandbox!")
         || log.contains("bwrap: Creating new namespace failed")
         || log.contains("bwrap: No permissions to create new namespace")
@@ -215,10 +470,15 @@ fn diagnose(log: &str) -> Option<ApiError> {
 
 /// A corrected configuration or explicit manual restart is needed. Unknown
 /// crashes and transient display failures retain the regular retry policy.
+/// Missing commands, permissions and libraries require a host/config change.
+/// A clean exit without a window is still a clean exit for the watchdog.
 pub fn permanent(error: &ApiError) -> bool {
     matches!(
         error.code,
         "desktop_root_sandbox"
+            | "desktop_command_not_found"
+            | "desktop_not_executable"
+            | "desktop_library_missing"
             | "desktop_x11_backend"
             | "desktop_sandbox_unavailable"
             | "desktop_runtime_invalid"
@@ -318,6 +578,119 @@ mod tests {
             assert_eq!(error.code, code);
             assert!(permanent(&error));
         }
+    }
+
+    #[test]
+    fn fatal_signatures_and_corrected_attempts_have_priority_over_exit_codes() {
+        for (line, code) in [
+            ("Running as root without --no-sandbox is not supported", "desktop_root_sandbox"),
+            ("[iVnc] WebKitGTK 4.1 unavailable: error while loading shared libraries: libtest", "webkitgtk_unavailable"),
+            ("No usable sandbox!", "desktop_sandbox_unavailable"),
+            ("Missing X server or $DISPLAY", "desktop_x11_backend"),
+            ("Gtk-WARNING **: cannot open display: :0", "desktop_x11_backend"),
+            ("qt.qpa.xcb: could not connect to display", "desktop_x11_backend"),
+            ("Error: Can't open display: localhost", "desktop_x11_backend"),
+            ("x: error while loading shared libraries: libfoo.so.1: cannot open shared object file: No such file or directory", "desktop_library_missing"),
+            ("sh: 1: exec: gedti: not found", "desktop_command_not_found"),
+        ] {
+            let error = exit_error(ExitStatus::from_raw(127 << 8), false, line);
+            assert_eq!(error.code, code, "{line}");
+            assert!(permanent(&error));
+            if code == "desktop_library_missing" {
+                assert_eq!(error.params["library"], "libfoo.so.1");
+            }
+        }
+        let log = format!(
+            "No usable sandbox!\n{}\nnew failure",
+            super::super::compat::RETRY_MARKER
+        );
+        let error = exit_error(ExitStatus::from_raw(3 << 8), false, attempt(&log));
+        assert_eq!(error.params["detail"], "new failure");
+        assert!(!permanent(&error));
+    }
+
+    #[test]
+    fn a_shell_reporting_a_crash_of_its_command_names_the_signal() {
+        for (code, signal) in [(139, "SIGSEGV"), (134, "SIGABRT"), (137, "SIGKILL")] {
+            let error = exit_error(ExitStatus::from_raw(code << 8), false, "");
+            assert_eq!(error.params["signal"], signal);
+        }
+        for code in [1, 128, 130, 200, 255] {
+            let error = exit_error(ExitStatus::from_raw(code << 8), false, "");
+            assert_eq!(error.params["exit_code"], code);
+        }
+    }
+
+    #[test]
+    fn a_helpers_startup_warning_does_not_explain_a_later_crash() {
+        for line in [
+            "xset: unable; cannot open display",
+            "helper: error while loading shared libraries: libfoo.so.1: cannot open",
+        ] {
+            let log = format!("{line}\ndatabase is locked");
+            let error = exit_error(ExitStatus::from_raw(4 << 8), true, &log);
+            assert_eq!(error.code, "desktop_exit");
+            assert_eq!(error.params["detail"], "database is locked");
+            assert!(!permanent(&error));
+            assert!(permanent(&exit_error(
+                ExitStatus::from_raw(4 << 8),
+                false,
+                &log
+            )));
+        }
+    }
+
+    #[test]
+    fn names_the_reported_executable_but_not_a_missing_data_file() {
+        let error = |code, line| exit_error(ExitStatus::from_raw(code << 8), false, line);
+        assert_eq!(
+            error(127, "bash: gedti: 未找到命令").params["command"],
+            "gedti"
+        );
+        assert_eq!(error(126, "bash: /x/y: 权限不够").params["command"], "/x/y");
+        assert_eq!(
+            error(1, "sh: 1: exec: /opt/none/app: not found").params["command"],
+            "/opt/none/app"
+        );
+        assert_eq!(
+            error(1, "cat: /data/file: No such file or directory").code,
+            "desktop_exit"
+        );
+    }
+
+    #[test]
+    fn detail_is_clean_bounded_and_only_from_the_current_start() {
+        let dir = Temp::new();
+        let log = dir.0.join("app.log");
+        fs::write(&log, "old: command not found\n").unwrap();
+        let cursor = LogCursor::new(log.clone());
+        let mut file = OpenOptions::new().append(true).open(&log).unwrap();
+        let fail = || {
+            cursor
+                .exited(ExitStatus::from_raw(127 << 8), false)
+                .unwrap()
+        };
+        assert_eq!(fail().code, "desktop_exit");
+        assert!(!fail().params.contains_key("detail"));
+        writeln!(
+            file,
+            "first\n \x1b[31m配置\x1b[0m\x00\x07\x1b]8;;secret\x1b\\错误\x1b]8;;\x07\r\n
+            [iVnc] warning\n[2026-12-01 INFO ivnc::web] Done
+            W: [pulseaudio] main.c: test
+            [1] 123
+            [1]+ Done  helper
+            bash: 此 shell 中无任务控制
+            bash: no job control in this shell
+            bash: cannot set terminal process group (-1): test\n  "
+        )
+        .unwrap();
+        assert_eq!(fail().params["detail"], "配置错误");
+        write!(file, "{}", "界".repeat(350)).unwrap();
+        assert_eq!(fail().params["detail"], "界".repeat(300));
+        assert!(has_output("old mixed log\n[INFO ivnc] runtime"));
+        assert!(!has_output(&format!(
+            "old mixed log\n{START_MARKER} at 10:00\nbash: no job control in this shell\n"
+        )));
     }
 
     #[test]
