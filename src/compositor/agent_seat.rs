@@ -53,7 +53,14 @@ pub trait AgentInjector {
     fn caps_lock(&self) -> bool;
     fn focused_window_key(&self) -> Option<uuid::Uuid>;
     fn focused_app_id(&self) -> Option<String>;
-    fn render_staleness(&mut self, frame: u64, x: u32, y: u32, now: Instant) -> Staleness;
+    fn render_staleness(
+        &mut self,
+        frame: u64,
+        x: u32,
+        y: u32,
+        allow_line_change: bool,
+        now: Instant,
+    ) -> Staleness;
 }
 
 pub struct AgentPasteHandle {
@@ -73,6 +80,8 @@ pub enum AgentAction {
         button: u8,
         count: u8,
         modifiers: Vec<u32>,
+        #[serde(default)]
+        allow_line_change: bool,
     },
     Drag {
         from: (u32, u32),
@@ -170,6 +179,7 @@ struct PasteWait {
 struct RunningAction {
     command: u64,
     focus: Option<uuid::Uuid>,
+    allow_line_change: bool,
     steps: VecDeque<TimedStep>,
     dispatched: bool,
     partial: bool,
@@ -620,7 +630,11 @@ impl AgentSeat {
                 }
             }
             Step::CheckStale { frame, x, y } => {
-                if injector.render_staleness(frame, x, y, now) != Staleness::Same {
+                // Focus can change while a click waits for the person's mouse to stop.
+                let retry = self.current_action_mut().is_some_and(|action| {
+                    action.allow_line_change && action.focus == injector.focused_window_key()
+                });
+                if injector.render_staleness(frame, x, y, retry, now) != Staleness::Same {
                     self.finish_action(injector, now, ActionResult::Stale);
                     return;
                 }
@@ -967,6 +981,7 @@ impl RunningAction {
         start: Instant,
     ) -> Result<Self, String> {
         let mut steps = VecDeque::new();
+        let mut allow_line_change = false;
         match action {
             AgentAction::Move { x, y } => {
                 valid_point(x, y, size)?;
@@ -984,6 +999,7 @@ impl RunningAction {
                 button,
                 count,
                 modifiers,
+                allow_line_change: retry,
             } => {
                 valid_point(x, y, size)?;
                 if button > 4 {
@@ -993,6 +1009,7 @@ impl RunningAction {
                     return Err("invalid_count".into());
                 }
                 validate_keysyms(&modifiers)?;
+                allow_line_change = retry && button == 0 && count == 1 && modifiers.is_empty();
                 let mut at = start;
                 steps.push_back(TimedStep {
                     at,
@@ -1229,6 +1246,7 @@ impl RunningAction {
         Ok(Self {
             command,
             focus,
+            allow_line_change,
             steps,
             dispatched: false,
             partial: false,
@@ -1339,7 +1357,7 @@ mod tests {
         Key(u32, bool),
         Commit(usize),
         Paste(Shortcut, usize),
-        Render,
+        Render(bool),
         Human,
     }
 
@@ -1430,8 +1448,15 @@ mod tests {
         fn focused_app_id(&self) -> Option<String> {
             self.app_id.clone()
         }
-        fn render_staleness(&mut self, _frame: u64, _x: u32, _y: u32, _now: Instant) -> Staleness {
-            self.records.push(Rec::Render);
+        fn render_staleness(
+            &mut self,
+            _frame: u64,
+            _x: u32,
+            _y: u32,
+            allow_line_change: bool,
+            _now: Instant,
+        ) -> Staleness {
+            self.records.push(Rec::Render(allow_line_change));
             self.staleness
         }
     }
@@ -1601,7 +1626,10 @@ mod tests {
             },
         );
         h.seat.service(&mut h.fake, t0);
-        assert_eq!(h.fake.records, vec![Rec::Render, Rec::Motion(10.0, 10.0)]);
+        assert_eq!(
+            h.fake.records,
+            vec![Rec::Render(false), Rec::Motion(10.0, 10.0)]
+        );
         h.seat.service(&mut h.fake, t0 + Duration::from_millis(4));
         assert!(h.fake.records.contains(&Rec::Button(0, true)));
 
@@ -1796,6 +1824,7 @@ mod tests {
                 button: 0,
                 count: 1,
                 modifiers: Vec::new(),
+                allow_line_change: false,
             },
         );
         h.seat.service(&mut h.fake, t0);
@@ -1806,7 +1835,7 @@ mod tests {
                 result: ActionResult::Stale
             }
         ));
-        assert_eq!(h.fake.records, vec![Rec::Render]);
+        assert_eq!(h.fake.records, vec![Rec::Render(false)]);
 
         h.act(
             lease,
@@ -1823,7 +1852,50 @@ mod tests {
                 result: ActionResult::Rejected(_)
             }
         ));
-        assert_eq!(h.fake.records, vec![Rec::Render]);
+        assert_eq!(h.fake.records, vec![Rec::Render(false)]);
+    }
+
+    #[test]
+    fn only_a_plain_retry_in_the_same_window_checks_the_surroundings() {
+        for (button, count, modifiers, changed_focus, retry) in [
+            (0, 1, vec![], false, true),
+            (0, 1, vec![], true, false),
+            (0, 2, vec![], false, false),
+            (2, 1, vec![], false, false),
+            (0, 1, vec![CTRL_L], false, false),
+        ] {
+            let mut h = Harness::new();
+            let lease = h.acquire(h.base);
+            h.fake.staleness = Staleness::Unknown;
+            h.requests
+                .send(AgentRequest::Act {
+                    lease,
+                    command: 1,
+                    frame: 7,
+                    focus: h.fake.focus,
+                    action: AgentAction::Click {
+                        x: 5,
+                        y: 5,
+                        button,
+                        count,
+                        modifiers,
+                        allow_line_change: true,
+                    },
+                })
+                .unwrap();
+            if changed_focus {
+                h.fake.focus = Some(uuid::Uuid::new_v4());
+            }
+            h.seat.service(&mut h.fake, h.base);
+            assert_eq!(h.fake.records, [Rec::Render(retry)]);
+            assert_eq!(
+                h.events.try_recv().unwrap(),
+                AgentEvent::Result {
+                    command: 1,
+                    result: ActionResult::Stale
+                }
+            );
+        }
     }
 
     #[test]
@@ -2052,6 +2124,7 @@ mod tests {
                 button: 0,
                 count: 3,
                 modifiers: vec![0xffe3],
+                allow_line_change: false,
             },
             AgentAction::Drag {
                 from: (5, 5),
@@ -2355,12 +2428,17 @@ mod tests {
                 button: 0,
                 count: 1,
                 modifiers: Vec::new(),
+                allow_line_change: false,
             },
         );
         h.seat.service(&mut h.fake, t0);
         assert_eq!(
             h.fake.records,
-            vec![Rec::Render, Rec::Motion(5.0, 5.0), Rec::Button(0, true)]
+            vec![
+                Rec::Render(false),
+                Rec::Motion(5.0, 5.0),
+                Rec::Button(0, true)
+            ]
         );
         let passing = InputEventData {
             event_type: InputEvent::MouseMove,

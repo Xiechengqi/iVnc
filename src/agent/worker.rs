@@ -1321,6 +1321,7 @@ mod tests {
         renewals: usize,
         releases: usize,
         acts: usize,
+        last_action: Option<AgentAction>,
         next_lease: u64,
     }
 
@@ -1439,6 +1440,7 @@ mod tests {
                         .is_some_and(|(current, _)| *current == lease)
                     {
                         inner.acts += 1;
+                        inner.last_action = Some(action);
                         fake.act_seen.notify_one();
                         if !fake.hold_acts.load(Ordering::Relaxed) {
                             if let Some((_, events)) = inner.lease.as_ref() {
@@ -1449,7 +1451,6 @@ mod tests {
                             }
                         }
                     }
-                    drop(action);
                 }
             }
         }
@@ -1885,7 +1886,15 @@ mod tests {
         assert_eq!(decoded.width(), 96);
         assert_eq!(decoded.height(), 60);
 
-        port.act(9, frame, None, AgentAction::Move { x: 10, y: 11 })
+        let click = AgentAction::Click {
+            x: 10,
+            y: 11,
+            button: 0,
+            count: 1,
+            modifiers: vec![],
+            allow_line_change: true,
+        };
+        port.act(9, frame, picture.scene.focused_window_key, click.clone())
             .await
             .unwrap();
         let mut saw_cursor = false;
@@ -1905,6 +1914,7 @@ mod tests {
             }
         }
         assert!(saw_cursor && saw_result);
+        assert_eq!(fixture.fake.inner.lock().unwrap().last_action, Some(click));
         port.release().await.unwrap();
         fixture.stop();
     }

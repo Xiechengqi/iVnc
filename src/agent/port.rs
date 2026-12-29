@@ -351,6 +351,18 @@ mod tests {
     use std::time::Instant;
 
     #[test]
+    fn older_click_messages_keep_the_strict_check() {
+        let json = r#"{"Click":{"x":10,"y":11,"button":0,"count":1,"modifiers":[]}}"#;
+        assert!(matches!(
+            serde_json::from_str::<AgentAction>(json).unwrap(),
+            AgentAction::Click {
+                allow_line_change: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn action_and_result_serde_round_trips() {
         let actions = vec![
             AgentAction::Move { x: 1, y: 2 },
@@ -360,6 +372,7 @@ mod tests {
                 button: 2,
                 count: 2,
                 modifiers: vec![0xffe3, 0xffe1],
+                allow_line_change: false,
             },
             AgentAction::Drag {
                 from: (5, 6),
