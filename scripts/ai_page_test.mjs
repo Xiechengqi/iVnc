@@ -227,7 +227,7 @@ async function conversation(page, api, base, label) {
     await input.fill(second);
     await input.press('Enter');
     await visible(page, '[data-state=running]');
-    assert.deepEqual(api.messages[0], { id: 'agent-1', type: 'start', conversation: 3, text: second });
+    assert.deepEqual(api.messages[0], { id: 'agent-1', type: 'start', conversation: 3, text: second, utc_offset: 480 });
     api.update({ picture: 1 });
     await picture(page);
     assert.equal(await page.locator('#desktop').getAttribute('href'), '/?app=form');
