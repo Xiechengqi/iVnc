@@ -3969,8 +3969,15 @@ impl TaskMachine {
                 return;
             };
             let scale = image_pixels_per_logical_pixel(&image, &picture);
+            let mut page = page_loading::Page::read(&image, scale);
+            // A new tab can still be drawing its logo when the address goes in.
+            page.blank |= picture
+                .scene
+                .focused_window_title
+                .as_deref()
+                .is_some_and(blank_tab);
             let mut result = PreparedPicture {
-                page: Some(page_loading::Page::read(&image, scale)),
+                page: Some(page),
                 ..Default::default()
             };
             if capture && picture.scene.window_count == 1 {
@@ -20158,6 +20165,22 @@ mod tests {
     }
 
     #[test]
+    fn chrome_loading_ignores_a_new_tab_that_finishes_drawing() {
+        let mut h = browser_task("Read", chrome_page(1, false, 255));
+        h.reply(1, r#"type "https://example.org\n""#);
+        h.ended(1, 10, 2);
+        assert_return(&h.result(1, ActionResult::Ok));
+        h.result(2, ActionResult::Ok);
+        assert_eq!(fetches(&h.tick(400)), [2]);
+        let drawn = chrome_page(2, true, 20);
+        assert!(!has_start_turn(&h.round_with_picture(2, drawn, None), 2));
+        assert_eq!(h.machine.phase, Phase::Loading);
+        let mut content = chrome_page(3, true, 110);
+        content.scene.focused_window_title = Some("Guide - Google Chrome".into());
+        assert!(has_start_turn(&changed_page(&mut h, content), 2));
+    }
+
+    #[test]
     fn chrome_loading_requires_input_a_cross_and_no_new_content() {
         let first = browser_task("Read", chrome_page(1, true, 255));
         assert_eq!(first.machine.phase, Phase::Round);
@@ -20269,7 +20292,9 @@ mod tests {
         let wait = h.round_with_picture(2, white, None);
         assert!(!has_start_turn(&wait, 3));
         assert_eq!(h.machine.phase, Phase::Loading);
-        let next = changed_page(&mut h, chrome_page(4, true, 110));
+        let mut content = chrome_page(4, true, 110);
+        content.scene.focused_window_title = Some("Guide - Google Chrome".into());
+        let next = changed_page(&mut h, content);
         assert!(has_start_turn(&next, 3));
         assert!(h.machine.round.as_ref().unwrap().change_restart_used);
         assert_eq!(h.machine.next_round, 3);
