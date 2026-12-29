@@ -5,19 +5,52 @@ use smithay::{
     backend::renderer::utils::RendererSurfaceStateUserData,
     input::pointer::{CursorImageStatus, CursorImageSurfaceData},
     reexports::wayland_server::{protocol::wl_shm::Format, Resource},
-    utils::Transform,
+    utils::{Logical, Point, Size, Transform},
     wayland::{compositor::with_states, shm::with_buffer_contents},
 };
 
-// A cursor's destination and hotspot are surface-local. Its SHM buffer
-// may be integer-scaled or mapped to that destination by wp_viewporter.
-fn cursor_axis(length: i32, hotspot: i32, scale: f64) -> Option<(usize, i32)> {
-    let pixels = (f64::from(length) * scale).round() as i32;
-    if !(1..=128).contains(&pixels) {
-        return None;
+const MAX_CURSOR_SIZE: i32 = 128;
+
+struct CursorGeometry {
+    width: usize,
+    height: usize,
+    hotx: i32,
+    hoty: i32,
+    scale: Option<f64>,
+}
+
+impl CursorGeometry {
+    // Use the surface destination even when wp_viewporter or an integer
+    // buffer scale makes the SHM buffer larger than the logical cursor.
+    fn new(size: Size<i32, Logical>, hotspot: Point<i32, Logical>, output: f64) -> Option<Self> {
+        let longest = size.w.max(size.h);
+        if size.w <= 0 || size.h <= 0 || longest > MAX_CURSOR_SIZE {
+            return None;
+        }
+        // Use the same density for both axes and the hotspot. Only send an
+        // override when the display density would exceed the bitmap limit.
+        let scale = output.min(f64::from(MAX_CURSOR_SIZE) / f64::from(longest));
+        let pixel = |v: i32| (f64::from(v) * scale).round() as i32;
+        let (width, height) = (pixel(size.w), pixel(size.h));
+        Some(Self {
+            width: width as usize,
+            height: height as usize,
+            hotx: pixel(hotspot.x).clamp(0, width - 1),
+            hoty: pixel(hotspot.y).clamp(0, height - 1),
+            scale: (scale < output).then_some(scale),
+        })
     }
-    let hot = (f64::from(hotspot) * scale).round() as i32;
-    Some((pixels as usize, hot.clamp(0, pixels - 1)))
+
+    fn message(&self, png: &[u8]) -> String {
+        let mut data = serde_json::json!({
+            "handle": 1, "curdata": base64::engine::general_purpose::STANDARD.encode(png),
+            "hotx": self.hotx, "hoty": self.hoty
+        });
+        if let Some(scale) = self.scale {
+            data["scale"] = scale.into();
+        }
+        format!("cursor,{data}")
+    }
 }
 
 impl Compositor {
@@ -30,7 +63,7 @@ impl Compositor {
             CursorImageStatus::Surface(s) if s.is_alive() => s,
             _ => return override_message("default"),
         };
-        let image = with_states(surface, |states| {
+        let message = with_states(surface, |states| {
             let hotspot = states
                 .data_map
                 .get::<CursorImageSurfaceData>()?
@@ -53,9 +86,8 @@ impl Compositor {
                 return None;
             }
             let buffer = data.buffer()?;
-            let scale = self.output_scale();
-            let (width, hotx) = cursor_axis(view.dst.w, hotspot.x, scale)?;
-            let (height, hoty) = cursor_axis(view.dst.h, hotspot.y, scale)?;
+            let geometry = CursorGeometry::new(view.dst, hotspot, self.output_scale())?;
+            let (width, height) = (geometry.width, geometry.height);
             let image = with_buffer_contents(buffer, |ptr, len, meta| {
                 if meta.width <= 0
                     || meta.height <= 0
@@ -112,18 +144,9 @@ impl Compositor {
                 Some(png)
             })
             .ok()??;
-            Some((image, hotx, hoty))
+            Some(geometry.message(&image))
         });
-        match image {
-            Some((png, hotx, hoty)) => format!(
-                "cursor,{}",
-                serde_json::json!({
-                    "handle": 1, "curdata": base64::engine::general_purpose::STANDARD.encode(png),
-                    "hotx": hotx, "hoty": hoty
-                })
-            ),
-            None => override_message("default"),
-        }
+        message.unwrap_or_else(|| override_message("default"))
     }
 }
 
@@ -133,12 +156,35 @@ mod tests {
 
     #[test]
     fn physical_cursor_size_and_hotspot_follow_surface_not_buffer() {
-        assert_eq!(cursor_axis(24, 7, 1.0), Some((24, 7)));
-        assert_eq!(cursor_axis(24, 7, 1.5), Some((36, 11)));
-        assert_eq!(cursor_axis(24, 7, 2.75), Some((66, 19)));
-        assert_eq!(cursor_axis(24, 24, 2.0), Some((48, 47)));
-        assert_eq!(cursor_axis(24, -1, 3.0), Some((72, 0)));
-        assert_eq!(cursor_axis(0, 0, 1.0), None);
-        assert_eq!(cursor_axis(64, 0, 3.0), None);
+        for (scale, width, hotx) in [(1., 24, 7), (1.5, 36, 11), (2.75, 66, 19)] {
+            let g = CursorGeometry::new((24, 24).into(), (7, -1).into(), scale).unwrap();
+            assert_eq!((g.width, g.hotx, g.hoty), (width, hotx, 0));
+            assert!(!g.message(&[]).contains("\"scale\""));
+        }
+        let g = CursorGeometry::new((24, 24).into(), (24, 24).into(), 2.).unwrap();
+        assert_eq!((g.hotx, g.hoty), (47, 47));
+        for size in [(0, 24), (24, 0), (129, 1)] {
+            assert!(CursorGeometry::new(size.into(), (0, 0).into(), 1.).is_none());
+        }
+    }
+
+    #[test]
+    fn capped_bitmap_reports_its_density_and_preserves_logical_size() {
+        let g = CursorGeometry::new((48, 24).into(), (9, 6).into(), 2.75).unwrap();
+        assert_eq!((g.width, g.height), (128, 64));
+        let message = g.message(&[1, 2, 3]);
+        let data: serde_json::Value =
+            serde_json::from_str(message.strip_prefix("cursor,").unwrap()).unwrap();
+        assert_eq!(
+            data,
+            serde_json::json!({
+                "handle": 1, "curdata": "AQID", "hotx": 24, "hoty": 16, "scale": 128.0 / 48.0
+            })
+        );
+        let g = CursorGeometry::new((32, 64).into(), (4, 5).into(), 3.).unwrap();
+        assert_eq!((g.width, g.height, g.hotx, g.hoty), (64, 128, 8, 10));
+        assert_eq!(g.scale, Some(2.));
+        let g = CursorGeometry::new((128, 128).into(), (0, 0).into(), 2.).unwrap();
+        assert_eq!(g.scale, Some(1.));
     }
 }

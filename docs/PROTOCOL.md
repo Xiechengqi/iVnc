@@ -185,7 +185,15 @@ cursor,{"override":"text"}
 cursor,{"override":"none"}
 ```
 
-常规 SHM 位图光标使用 `cursor,{"handle":1,"curdata":"<base64 PNG>","hotx":3,"hoty":4}`。PNG 尺寸及热点均为桌面物理像素，已计入界面缩放。客户端无需再次乘以缩放。无法读取的格式、变换、裁剪或超过 128×128 的光标回退为 default。命名光标也可由 cursor-shape 协议产生。
+常规 SHM 位图光标使用 `cursor,{"handle":1,"curdata":"<base64 PNG>","hotx":3,"hoty":4}`。`hotx` 和 `hoty` 是 PNG 内的像素坐标。可选的 `scale` 表示每个逻辑像素对应的位图像素数。省略时使用当前桌面缩放，旧服务端未提供桌面缩放时按 1 处理。
+
+PNG 每边最多 128 像素。按桌面缩放绘制会超限时，服务器按最长边计算能容纳的最大倍率，等比缩放位图和热点，并发送实际倍率。例如 48×24 逻辑像素的光标在 2.75 倍桌面上使用 128×64 的 PNG，逻辑热点 (9, 6) 对应以下报文。
+
+```text
+cursor,{"handle":1,"curdata":"<base64 PNG>","hotx":24,"hoty":16,"scale":2.6666666666666665}
+```
+
+浏览器按位图倍率将尺寸和热点还原为 CSS 像素。支持 `image-set` 或 `-webkit-image-set` 时保留 PNG 分辨率，否则用画布缩小后再设置光标。1 倍位图仍直接使用原 PNG。旧页面可忽略新增字段。逻辑尺寸本身超过 128×128、无法读取的格式、变换或裁剪仍回退为 `default`。命名光标也可由 cursor-shape 协议产生。
 
 ### 5.2 剪贴板消息 `clipboard`
 
@@ -407,6 +415,8 @@ w,0,120    # 向下滚动
 
 协商 `scroll_pixels` 后，使用 `w2,dx,dy` 发送可带小数的 CSS 像素增量。滚轮、触控板和触摸滚动都沿用原校准，120 CSS 像素对应 10 个 Wayland 连续轴单位。旧 `w` 仍使用原来的轴单位。两种消息均不乘除桌面缩放。
 
+AI 操作按桌面截图的物理像素指定滚动量。注入时先将两个分量各除以桌面缩放，再生成 Wayland 轴事件。纯水平滚动使用滚轮事件，非零的 `v120` 保留方向且绝对值至少为 1。
+
 ### 6.4 键盘事件 `k`、`kd`、`ku`、`krep`
 
 **格式:**
@@ -532,7 +542,7 @@ paste_ack,{"id":1,"status":"applied","revision":12}
 display,{"protocol":1,"revision":4,"desktop":{"width":1600,"height":1000},"scale":2.0,"encoded":{"width":1280,"height":800},"locked":false,"pending":null,"last_error":null}
 ```
 
-`desktop` 为物理像素，`scale` 为每个 Wayland 逻辑像素对应的物理像素数，旧服务端缺失时按 1 处理。更改期间 `pending` 为目标 `{width,height,scale}`，顶层字段仍是生效中的值。上例的逻辑桌面是 800×500，中心输入为 `i,4,m,800,500,0,0`。`text_input.data.cursor` 的 `[x,y,width,height]`、光标位图及热点与桌面使用同一物理坐标系。
+`desktop` 为物理像素，`scale` 为每个 Wayland 逻辑像素对应的物理像素数，旧服务端缺失时按 1 处理。更改期间 `pending` 为目标 `{width,height,scale}`，顶层字段仍是生效中的值。上例的逻辑桌面是 800×500，中心输入为 `i,4,m,800,500,0,0`。`text_input.data.cursor` 的 `[x,y,width,height]` 使用桌面物理像素。位图光标的实际倍率和热点见 [光标消息](#51-光标消息-cursor)。
 
 协商后，指针消息采用 `i,<revision>,<原 m/m2/b/w/w2 消息>`，位置和相对位移均使用桌面物理像素。服务端在入队和消费时拒绝过期版本。无包装的旧指针消息仍按当前视频像素换算为桌面坐标。客户端在版本变化时释放输入，等待新视频帧后恢复指针操作，即使编码尺寸相同也要等待。
 

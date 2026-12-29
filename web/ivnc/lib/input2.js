@@ -1399,20 +1399,27 @@ export class Input {
 
     static _nextGuacID = 0;
 
+    _cursorScale(legacy = 1) {
+        // A capped PNG can have a lower density than the desktop. At 1x
+        // preserve the drawn cursor's existing local scaling preference.
+        const scale = this.displayState?.scale;
+        return this.cursorScaleFactor ?? (scale > 1 ? scale : legacy);
+    }
+
     _drawAndScaleCursor() {
         if (!this._cursorImageBitmap) {
             return;
         }
-        const dpr = this.useCssScaling ? 1 : (window.devicePixelRatio || 1);
+        const scale = this._cursorScale(this.useCssScaling ? 1 : (window.devicePixelRatio || 1));
         const img = this._cursorImageBitmap;
         this.cursorDiv.width = img.width;
         this.cursorDiv.height = img.height;
-        this.cursorDiv.style.width = `${img.width / dpr}px`;
-        this.cursorDiv.style.height = `${img.height / dpr}px`;
+        this.cursorDiv.style.width = `${img.width / scale}px`;
+        this.cursorDiv.style.height = `${img.height / scale}px`;
         this.cursorImg.clearRect(0, 0, img.width, img.height);
         this.cursorImg.drawImage(img, 0, 0);
-        this.cursorHotspot.x = this._rawHotspotX / dpr;
-        this.cursorHotspot.y = this._rawHotspotY / dpr;
+        this.cursorHotspot.x = this._rawHotspotX / scale;
+        this.cursorHotspot.y = this._rawHotspotY / scale;
         this._updateCursorPosition(this._latestMouseX, this._latestMouseY);
     }
 
@@ -1449,7 +1456,7 @@ export class Input {
         }
     }
 
-    _updateBrowserCursor() {
+    async _updateBrowserCursor() {
         if (!this._cursorBase64Data) {
             if (this._useDefaultCursor) {
                 this._setCursor('default');
@@ -1458,8 +1465,38 @@ export class Input {
             }
             return;
         }
-        const cursorDataUrl = `data:image/png;base64,${this._cursorBase64Data}`;
-        this._setCursor(`url("${cursorDataUrl}") ${this._rawHotspotX} ${this._rawHotspotY}, default`);
+        const data = this._cursorBase64Data;
+        const url = `data:image/png;base64,${data}`;
+        const scale = this._cursorScale();
+        if (scale === 1) {
+            this._setCursor(`url("${url}") ${this._rawHotspotX} ${this._rawHotspotY}, default`);
+            return;
+        }
+        // Recover the integer Wayland hotspot. Chromium truncates fractional
+        // CSS hotspots, so e.g. 19 / 2.75 would land one pixel too far left.
+        const hotspot = () => `${Math.round(this._rawHotspotX / scale)} ${Math.round(this._rawHotspotY / scale)}`;
+        for (const name of ['image-set', '-webkit-image-set']) {
+            const value = `${name}(url("${url}") ${scale}x) ${hotspot()}, default`;
+            if (globalThis.CSS?.supports?.('cursor', value)) {
+                this._setCursor(value);
+                return;
+            }
+        }
+
+        // Avoid showing a physical-size bitmap while the fallback decodes.
+        this._setCursor('default');
+        const image = new Image();
+        image.src = url;
+        try { await image.decode(); } catch (_) { return; }
+        if (data !== this._cursorBase64Data || scale !== this._cursorScale()
+            || !this.inputAttached || !this.use_browser_cursors || this._trackpadMode) return;
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(image.naturalWidth / scale));
+        canvas.height = Math.max(1, Math.round(image.naturalHeight / scale));
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return;
+        ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
+        this._setCursor(`url("${canvas.toDataURL()}") ${hotspot()}, default`);
     }
 
     async updateServerCursor(cursorData) {
@@ -1498,6 +1535,8 @@ export class Input {
         }
         this._rawHotspotX = parseInt(cursorData.hotx) || 0;
         this._rawHotspotY = parseInt(cursorData.hoty) || 0;
+        this.cursorScaleFactor = Number.isFinite(cursorData.scale) && cursorData.scale >= 1 ? cursorData.scale : null;
+        if (this._cursorBase64Data !== cursorData.curdata) this._cursorImageBitmap = null;
         this._cursorBase64Data = cursorData.curdata;
         this._useDefaultCursor = false;
         if (!this.inputAttached) {
@@ -1507,7 +1546,7 @@ export class Input {
         }
         if (this.use_browser_cursors) {
             this.cursorDiv.style.display = 'none';
-            this._updateBrowserCursor();
+            return this._updateBrowserCursor();
         } else {
             const blob = await (await fetch(`data:image/png;base64,${this._cursorBase64Data}`)).blob();
             this._cursorImageBitmap = await createImageBitmap(blob);
@@ -2185,7 +2224,7 @@ export class Input {
             }
         } else if (this.use_browser_cursors) {
             this.cursorDiv.style.display = 'none';
-            this._updateBrowserCursor();
+            return this._updateBrowserCursor();
         } else {
             if (!this._useDefaultCursor) {
                 this._setCursor('none');
@@ -2666,7 +2705,12 @@ export class Input {
     setDisplayState(state) {
         const changed = this.displayState && state && this.displayState.revision !== state.revision;
         const first = !this.displayState && state;
+        const scaleChanged = this.displayState?.scale !== state?.scale;
         this.displayState = state;
+        if (scaleChanged && this._cursorBase64Data && this.inputAttached && !this._trackpadMode) {
+            if (this.use_browser_cursors) this._updateBrowserCursor();
+            else this._drawAndScaleCursor();
+        }
         if (!state || changed || first) this.resetScroll();
         if (!state) { this._geometryFrameReady = true; this._geometryMetadataPending = false; this._relativeRemainder = {x:0,y:0}; }
         if (first) this._geometryMetadataPending = true;

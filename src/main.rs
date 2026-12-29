@@ -1611,7 +1611,9 @@ impl AgentInjector for MainAgentInjector<'_> {
     }
 
     fn scroll(&mut self, dx: f64, dy: f64, now: Instant) {
-        let Some(scroll) = crate::input::scroll::ScrollDelta::from_pixels(dx, dy) else {
+        let Some(scroll) =
+            crate::input::scroll::ScrollDelta::from_agent_pixels(dx, dy, self.state.output_scale())
+        else {
             return;
         };
         let frame = scroll.agent_axis_frame(self.time_ms(now));
