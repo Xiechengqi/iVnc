@@ -9,7 +9,7 @@ use super::{
 };
 use crate::compositor::{
     agent_seat::{ActionResult, AgentAction, LeaseEndReason},
-    observer::{NormalizedRect, Picture, SceneState},
+    observer::{NormalizedRect, Picture, SceneState, TextFocus},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -314,9 +314,24 @@ fn browser_suffix(title: &str) -> Option<&'static str> {
         .find(|suffix| title.ends_with(suffix))
 }
 
-fn line_before_newline(text: &str) -> Option<&str> {
-    let line = text.strip_suffix('\n')?.trim_end_matches(' ');
-    (!line.is_empty() && !line.contains(char::is_control)).then_some(line)
+fn address_line<'a>(scene: &SceneState, command: &'a Command) -> Option<&'a str> {
+    let Command::Type { text } = command else {
+        return None;
+    };
+    let title = page_title(scene)?;
+    browser_suffix(title)?;
+    let line = text
+        .strip_suffix('\n')
+        .map_or(text.as_str(), |s| s.trim_end_matches(' '));
+    if line.trim_end_matches(' ').is_empty() || line.contains(char::is_control) {
+        return None;
+    }
+    // An empty tab only takes an address or a search.
+    if blank_tab(title) {
+        Some(line)
+    } else {
+        web_address(line)
+    }
 }
 
 fn web_address(address: &str) -> Option<&str> {
@@ -1632,6 +1647,7 @@ struct QueuedInput {
 enum QueuedItem {
     Input(QueuedInput),
     Address(QueuedInput),
+    AfterWait(Vec<Line>),
     Draw(QueuedInput),
     App(QueuedInput),
     Wait {
@@ -1800,6 +1816,7 @@ struct Round {
     pending_tab: bool,
     non_note_commands: usize,
     input_lines_seen: usize,
+    focus_address: Option<u64>,
     skip_next_enter: bool,
     input_started: usize,
     large_changes_after_input: usize,
@@ -1830,6 +1847,14 @@ enum IdleRound {
 }
 
 impl Round {
+    fn queue_close_answer(&mut self) {
+        if !self.ignore_rest {
+            if let Some(CloseTail::Done(text)) = &mut self.after_close {
+                self.items.push_back(QueuedItem::Done { text: text.take() });
+            }
+        }
+    }
+
     fn count_command(&mut self, command: &Command) -> u64 {
         self.valid_commands += 1;
         if !matches!(command, Command::Note { .. }) {
@@ -2816,6 +2841,7 @@ pub struct TaskMachine {
     latest_frame: u64,
     latest_title: Option<String>,
     latest_focus: Option<uuid::Uuid>,
+    latest_text_focus: TextFocus,
     latest_windows: usize,
     latest_blank: bool,
     latest_cursor_shape: Option<String>,
@@ -2922,6 +2948,7 @@ impl TaskMachine {
             latest_frame: 0,
             latest_title: None,
             latest_focus: None,
+            latest_text_focus: TextFocus::Unknown,
             latest_windows: 0,
             latest_blank: false,
             latest_cursor_shape: None,
@@ -4495,6 +4522,7 @@ impl TaskMachine {
                 }),
             non_note_commands: 0,
             input_lines_seen: 0,
+            focus_address: None,
             skip_next_enter: false,
             input_started: 0,
             large_changes_after_input: 0,
@@ -4660,27 +4688,18 @@ impl TaskMachine {
         if self.phase != Phase::Round {
             return;
         }
-        let Some(active) = ({
-            let round = self.round.as_mut();
-            match round {
-                Some(round)
-                    if round
-                        .active
-                        .as_ref()
-                        .is_some_and(|active| active.id == command_id) =>
-                {
-                    round.active.take()
-                }
-                _ => None,
-            }
-        }) else {
+        let Some(round) = self.round.as_mut() else {
+            return;
+        };
+        let Some(active) = round.active.take_if(|active| active.id == command_id) else {
             return;
         };
         let outcome = CommandOutcome::from_action(&result);
         let command = active.command.clone();
         let sequence = active.sequence;
-        let closing =
-            command.closes_window() || self.round.as_ref().is_some_and(Round::automatic_tab_close);
+        let focused_address =
+            round.focus_address.take() == Some(sequence) && outcome == CommandOutcome::Ok;
+        let closing = command.closes_window() || round.automatic_tab_close();
         let needs_watch = matches!(
             command,
             Command::Click { .. } | Command::Drag { .. } | Command::Key { .. }
@@ -4817,7 +4836,9 @@ impl TaskMachine {
                 self.last_picture.as_ref().map(|p| p.number)
             };
         }
-        if closing && outcome == CommandOutcome::Ok {
+        if focused_address {
+            self.touch();
+        } else if closing && outcome == CommandOutcome::Ok {
             // No further input can run. Apply the step limit in close_round_ready
             // after the rest of the reply has had a chance to supply its answer.
             self.record_command_step(&command, &outcome, now);
@@ -4922,13 +4943,7 @@ impl TaskMachine {
                     for line in round.parser.finish(truncated) {
                         self.process_model_line(&mut round, line, now, effects);
                     }
-                    if !round.ignore_rest {
-                        if let Some(CloseTail::Done(text)) = &mut round.after_close {
-                            round
-                                .items
-                                .push_back(QueuedItem::Done { text: text.take() });
-                        }
-                    }
+                    round.queue_close_answer();
                 }
                 // Only the terminal event distinguishes a length limit from a failed stream.
                 round.text_done = !truncated || round.valid_commands > 0;
@@ -4971,18 +4986,14 @@ impl TaskMachine {
     }
 
     fn address_to_submit<'a>(&self, round: &Round, command: &'a Command) -> Option<&'a str> {
-        let Command::Type { text } = command else {
+        if !matches!(command, Command::Type { text } if text.ends_with('\n')) {
             return None;
-        };
-        let line = line_before_newline(text)?;
-        let picture = round.picture.as_ref()?;
-        let title = page_title(&picture.scene)?;
-        browser_suffix(title)?;
-        // An empty tab only takes an address or a search.
-        if blank_tab(title) {
-            return Some(line);
         }
-        let address = web_address(line)?;
+        let picture = round.picture.as_ref()?;
+        let address = address_line(&picture.scene, command)?;
+        if page_title(&picture.scene).is_some_and(blank_tab) {
+            return Some(address);
+        }
         // An earlier input may still be queued or in flight. If it fails, the batch stops.
         round
             .items
@@ -4994,7 +5005,7 @@ impl TaskMachine {
             })
             .chain(round.active.iter().map(|active| &active.command))
             .find_map(|command| self.address_bar_after(command, picture))
-            .unwrap_or(self.address_bar_possible)
+            .unwrap_or(round.focus_address.is_some() || self.address_bar_possible)
             .then_some(address)
     }
 
@@ -5006,6 +5017,10 @@ impl TaskMachine {
         effects: &mut Vec<Effect>,
     ) {
         if round.ignore_rest {
+            return;
+        }
+        if let Some(QueuedItem::AfterWait(lines)) = round.items.back_mut() {
+            lines.push(line);
             return;
         }
         if let Some(tail) = &mut round.after_close {
@@ -5069,6 +5084,28 @@ impl TaskMachine {
         }
         if self.timing.first_command_complete.is_none() {
             self.timing.first_command_complete = Some(now);
+        }
+        if let Some(picture) = round.picture.as_ref().filter(|p| {
+            round.input_lines_seen == 0
+                && p.scene.text_focus == TextFocus::None
+                && address_line(&p.scene, &line).is_some()
+        }) {
+            // A field can gain focus during a leading wait. Defer the decision
+            // to split off Enter, including any following duplicate Enter.
+            if round.wait.is_some() || !round.items.is_empty() {
+                round
+                    .items
+                    .push_back(QueuedItem::AfterWait(vec![Line::Command(line)]));
+                return;
+            }
+            let browser = self.latest_title.as_deref().and_then(browser_suffix);
+            let focus = self.latest_text_focus;
+            if self.latest_focus == picture.scene.focused_window_key
+                && browser.is_some()
+                && !matches!(focus, TextFocus::Text | TextFocus::Password)
+            {
+                round.focus_address = Some(round.next_sequence);
+            }
         }
         let sequence = round.count_command(&line);
         match line {
@@ -5250,6 +5287,7 @@ impl TaskMachine {
         self.latest_frame = frame;
         self.latest_title.clone_from(&scene.focused_window_title);
         self.latest_focus = scene.focused_window_key;
+        self.latest_text_focus = scene.text_focus;
         self.latest_windows = scene.window_count;
         self.latest_blank = scene.blank;
         self.latest_cursor_shape.clone_from(&scene.cursor_shape);
@@ -5563,6 +5601,18 @@ impl TaskMachine {
                     self.step_limit_reached(now, effects);
                     return;
                 }
+                // Keep the type queued through the same watch as an explicit Ctrl+L.
+                if let Some(sequence) = self.round.as_ref().and_then(|r| r.focus_address) {
+                    self.start_input(
+                        sequence,
+                        Command::Key {
+                            keysyms: vec![CTRL_L, LOWER_L],
+                        },
+                        now,
+                        effects,
+                    );
+                    return;
+                }
                 let item = self
                     .round
                     .as_mut()
@@ -5665,6 +5715,18 @@ impl TaskMachine {
 
     fn start_queued_item(&mut self, item: QueuedItem, now: Instant, effects: &mut Vec<Effect>) {
         match item {
+            QueuedItem::AfterWait(lines) => {
+                let Some(mut round) = self.round.take() else {
+                    return;
+                };
+                for line in lines {
+                    self.process_model_line(&mut round, line, now, effects);
+                }
+                if round.text_done {
+                    round.queue_close_answer();
+                }
+                self.round = Some(round);
+            }
             QueuedItem::Input(input) | QueuedItem::Address(input) => {
                 self.start_input(input.sequence, input.command, now, effects)
             }
@@ -6242,6 +6304,7 @@ impl TaskMachine {
         self.released_leases.clear();
         self.lease_losses = 0;
         self.latest_frame = 0;
+        self.latest_text_focus = TextFocus::Unknown;
         self.latest_windows = 0;
         self.latest_blank = false;
         self.latest_cursor_shape = None;
@@ -6685,7 +6748,12 @@ impl TaskMachine {
         }
         if let Some(round) = self.round.as_mut() {
             round.input_started += 1;
-            if !round.automatic_tab_close() {
+            // Ctrl+L shares the type's sequence. Keep its result if interrupted
+            // before typing, otherwise report just the type.
+            if matches!(command, Command::Type { .. }) {
+                round.records.retain(|r| r.sequence != sequence);
+            }
+            if !round.automatic_tab_close() && round.focus_address.is_none() {
                 round.assistant_lines.push(command.source());
             }
             round.active = Some(ActiveCommand {
@@ -20116,7 +20184,9 @@ mod tests {
     }
 
     fn entered_address() -> Harness {
-        let mut h = browser_task("Read", chrome_page(1, false, 20));
+        let mut first = chrome_page(1, false, 20);
+        first.scene.text_focus = TextFocus::Text;
+        let mut h = browser_task("Read", first);
         h.reply(1, r#"type "https://example.org\n""#);
         h.ended(1, 10, 2);
         assert_return(&h.result(1, ActionResult::Ok));
@@ -20166,7 +20236,9 @@ mod tests {
 
     #[test]
     fn chrome_loading_ignores_a_new_tab_that_finishes_drawing() {
-        let mut h = browser_task("Read", chrome_page(1, false, 255));
+        let mut first = chrome_page(1, false, 255);
+        first.scene.text_focus = TextFocus::Text;
+        let mut h = browser_task("Read", first);
         h.reply(1, r#"type "https://example.org\n""#);
         h.ended(1, 10, 2);
         assert_return(&h.result(1, ActionResult::Ok));
@@ -20264,13 +20336,16 @@ mod tests {
     fn chrome_loading_gives_a_new_address_its_own_time() {
         let mut h = chrome_loading();
         assert_eq!(fetches(&h.loading_for(20)), [2]);
-        let page = chrome_page(h.machine.latest_frame, true, 20);
+        let mut page = chrome_page(h.machine.latest_frame, true, 20);
+        page.scene.focused_window_title = Some(GUIDE.into());
         let slow = h.round_with_picture(2, page.clone(), None);
         assert!(request_text(&slow).contains("The page has been loading for 20 seconds"));
-        h.reply(2, r#"type "https://example.com\n""#);
+        assert_ctrl_l(&h.reply(2, "type \"https://example.com\"\nkey enter"));
         h.ended(2, 10, 2);
-        assert_return(&h.result(3, ActionResult::Ok));
-        h.result(4, ActionResult::Ok);
+        h.result(3, ActionResult::Ok);
+        assert_eq!(typed_text(&h.tick(120)), "https://example.com");
+        assert_return(&h.result(4, ActionResult::Ok));
+        h.result(5, ActionResult::Ok);
         assert_eq!(fetches(&h.tick(400)), [3]);
         assert!(!has_start_turn(&h.round_with_picture(3, page, None), 3));
         assert_eq!(h.machine.phase, Phase::Loading);
@@ -20918,6 +20993,12 @@ mod tests {
 
     const NEW_TAB: &str = "New Tab - Google Chrome";
 
+    fn focused_browser_picture(frame: u64, title: &str) -> Picture {
+        let mut picture = browser_picture(frame, title);
+        picture.scene.text_focus = TextFocus::Text;
+        picture
+    }
+
     fn typed_text(effects: &[Effect]) -> &str {
         assert_eq!(act_commands(effects).len(), 1);
         effects
@@ -20930,6 +21011,13 @@ mod tests {
                 _ => None,
             })
             .expect("expected type")
+    }
+
+    fn assert_ctrl_l(effects: &[Effect]) {
+        assert_eq!(act_commands(effects).len(), 1);
+        assert!(effects.iter().any(|e| matches!(
+            e, Effect::Act { action: AgentAction::Key { keysyms }, .. } if keysyms.as_slice() == [CTRL_L, LOWER_L]
+        )));
     }
 
     fn assert_return(effects: &[Effect]) {
@@ -20970,9 +21058,11 @@ mod tests {
             ),
         ] {
             let mut h = browser_task("Visit", browser_picture(1, NEW_TAB));
-            assert_eq!(typed_text(&h.reply(1, reply)), address, "{reply}");
-            assert_return(&h.result(1, ActionResult::Ok));
-            assert!(act_commands(&h.result(2, ActionResult::Ok)).is_empty());
+            assert_ctrl_l(&h.reply(1, reply));
+            assert!(act_commands(&h.result(1, ActionResult::Ok)).is_empty());
+            assert_eq!(typed_text(&h.tick(120)), address, "{reply}");
+            assert_return(&h.result(2, ActionResult::Ok));
+            assert!(act_commands(&h.result(3, ActionResult::Ok)).is_empty());
             let round = h.machine.round.as_ref().unwrap();
             assert!(round.submitted_after_typing());
             assert_eq!(round.valid_commands, 2);
@@ -20986,12 +21076,131 @@ mod tests {
             h.tick(400);
             let history = request_text(&h.round_with_picture(2, browser_picture(2, GUIDE), None));
             assert!(history.contains(&format!("type \"{address}\"\nkey enter")));
+            assert!(!history.contains("key ctrl+l"));
+        }
+    }
+
+    #[test]
+    fn an_unfocused_browser_submits_the_first_address_once() {
+        for title in [
+            NEW_TAB,
+            "ERR_CONNECTION_TIMED_OUT - Google Chrome",
+            GUIDE,
+            "Site - Chromium",
+            "Site — Mozilla Firefox",
+        ] {
+            for reply in [
+                r#"type "https://x\n""#,
+                "type \"https://x\"\nkey enter",
+                "type \"https://x   \\n\"\nkey enter",
+            ] {
+                let mut h = browser_task("Visit", browser_picture(1, title));
+                assert_ctrl_l(&h.reply(1, reply));
+                assert!(act_commands(&h.result(1, ActionResult::Ok)).is_empty());
+                h.change_with_scene(2, h.now, 0.01, focused_browser_picture(2, title).scene);
+                assert!(act_commands(&h.tick(119)).is_empty());
+                assert_eq!(typed_text(&h.tick(1)), "https://x");
+                assert_return(&h.result(2, ActionResult::Ok));
+                assert!(act_commands(&h.result(3, ActionResult::Ok)).is_empty());
+                let round = h.machine.round.as_ref().unwrap();
+                assert!(round.submitted_after_typing());
+                assert_eq!(round.assistant_lines, [r#"type "https://x""#, "key enter"]);
+                assert_eq!(round.input_lines_seen, 2);
+                assert_eq!(h.machine.steps_in_quota, 2);
+                assert_eq!(h.machine.phase, Phase::Settling);
+            }
+        }
+    }
+
+    #[test]
+    fn focusing_the_address_bar_shares_the_type_step_and_does_not_submit_by_itself() {
+        for (title, text) in [(GUIDE, "example.org"), (NEW_TAB, "train times")] {
+            let mut h = browser_task("Visit", browser_picture(1, title));
+            h.machine.settings.mode = TaskMode::Careful;
+            h.machine.settings.step_limit = 1;
+            assert_ctrl_l(&h.reply(1, &format!("type \"{text}\"")));
+            assert_eq!(h.machine.round.as_ref().unwrap().input_lines_seen, 1);
+            h.result(1, ActionResult::Ok);
+            assert!(h.machine.steps.is_empty());
+            assert_eq!(typed_text(&h.tick(120)), text);
+            assert!(act_commands(&h.result(2, ActionResult::Ok)).is_empty());
+            assert_eq!(h.machine.reason, Some(PauseReason::Limit));
+            assert_eq!(h.machine.steps.len(), 1);
+            assert_eq!(h.machine.steps[0].kind, "type");
+        }
+        let mut h = browser_task("Visit", browser_picture(1, GUIDE));
+        h.machine.settings.mode = TaskMode::Careful;
+        h.machine.settings.step_limit = 2;
+        assert_ctrl_l(&h.reply(1, "type \"example.org\\n\"\nkey enter"));
+        h.result(1, ActionResult::Ok);
+        assert_eq!(typed_text(&h.tick(120)), "example.org");
+        assert_return(&h.result(2, ActionResult::Ok));
+        h.result(3, ActionResult::Ok);
+        assert_eq!(h.machine.reason, Some(PauseReason::Limit));
+        assert_eq!(h.machine.steps.len(), 2);
+    }
+
+    #[test]
+    fn automatic_address_focus_requires_no_field_in_the_picture_or_before_typing() {
+        for focus in [TextFocus::Text, TextFocus::Password, TextFocus::Unknown] {
+            let mut picture = browser_picture(1, GUIDE);
+            picture.scene.text_focus = focus;
+            let mut h = browser_task("Visit", picture);
+            h.change_with_scene(2, h.now, 0.01, browser_picture(2, GUIDE).scene);
+            assert_eq!(
+                typed_text(&h.reply(1, r#"type "example.org\n""#)),
+                "example.org\n"
+            );
+        }
+        for (waiting, focus) in [(false, TextFocus::Text), (true, TextFocus::Password)] {
+            let mut h = browser_task("Visit", browser_picture(1, GUIDE));
+            if waiting {
+                h.reply(1, "wait 50\ntype \"example.org\\n\"");
+            }
+            let mut latest = browser_picture(2, GUIDE).scene;
+            latest.text_focus = focus;
+            h.change_with_scene(2, h.now, 0.01, latest);
+            let effects = if waiting {
+                h.tick(50)
+            } else {
+                h.reply(1, r#"type "example.org\n""#)
+            };
+            assert_eq!(typed_text(&effects), "example.org\n");
+            assert!(act_commands(&h.result(1, ActionResult::Ok)).is_empty());
+        }
+    }
+
+    #[test]
+    fn only_non_input_commands_can_precede_automatic_address_focus() {
+        let mut h = browser_task("Visit", browser_picture(1, GUIDE));
+        h.reply(
+            1,
+            "note \"next site\"\nwait 50\ntype \"example.org\\n\"\nkey enter",
+        );
+        assert_ctrl_l(&h.tick(50));
+        h.result(1, ActionResult::Ok);
+        assert_eq!(typed_text(&h.tick(120)), "example.org");
+        assert_return(&h.result(2, ActionResult::Ok));
+        assert!(act_commands(&h.result(3, ActionResult::Ok)).is_empty());
+
+        for queued in [true, false] {
+            let mut h = browser_task("Visit", browser_picture(1, GUIDE));
+            let effects = if queued {
+                h.reply(1, "scroll 30 50 down\ntype \"example.org\\n\"");
+                h.result(1, ActionResult::Ok)
+            } else {
+                h.text(1, "scroll 30 50 down\n");
+                h.result(1, ActionResult::Ok);
+                h.reply(1, r#"type "example.org\n""#)
+            };
+            assert_eq!(typed_text(&effects), "example.org\n");
         }
     }
 
     #[test]
     fn other_text_and_other_windows_keep_the_entire_input() {
         for text in [
+            "train times",
             "上海\n",
             "find it   \n",
             "3.14\n",
@@ -21002,7 +21211,6 @@ mod tests {
             "example.org\nexample.com\n",
             "example.org\n\n",
             "example.org\n  \n",
-            "example.org",
             "example.org:bad\n",
             "bad..example.org\n",
             "word,example.org\n",
@@ -21015,12 +21223,12 @@ mod tests {
             assert!(act_commands(&h.result(1, ActionResult::Ok)).is_empty());
             assert_eq!(h.machine.phase, Phase::Settling);
         }
-        for text in ["one\ntwo\n", "one\n\n", " \n", "one"] {
+        for text in ["one\ntwo\n", "one\n\n", " \n", "one\t"] {
             let mut h = browser_task("Visit", browser_picture(1, NEW_TAB));
             let line = Command::Type { text: text.into() }.source();
             assert_eq!(typed_text(&h.reply(1, &line)), text);
         }
-        let mut h = browser_task("Visit", browser_picture(1, GUIDE));
+        let mut h = browser_task("Visit", focused_browser_picture(1, GUIDE));
         assert_eq!(
             typed_text(&h.reply(1, r#"type "example.org\n""#)),
             "example.org\n"
@@ -21040,7 +21248,7 @@ mod tests {
 
     #[test]
     fn only_the_next_input_can_duplicate_a_generated_return() {
-        let mut h = browser_task("Visit", browser_picture(1, NEW_TAB));
+        let mut h = browser_task("Visit", focused_browser_picture(1, NEW_TAB));
         h.text(1, "type \"example.org\\n\"\n");
         assert_return(&h.result(1, ActionResult::Ok));
         h.result(2, ActionResult::Ok);
@@ -21057,14 +21265,14 @@ mod tests {
         assert_eq!(round.input_lines_seen, 3);
         assert_eq!(round.valid_commands, 4);
 
-        let mut h = browser_task("Visit", browser_picture(1, NEW_TAB));
+        let mut h = browser_task("Visit", focused_browser_picture(1, NEW_TAB));
         h.reply(1, "type \"example.org\\n\"\nmove 40 70\nkey enter");
         h.result(1, ActionResult::Ok);
         h.result(2, ActionResult::Ok);
         assert_eq!(act_commands(&h.tick(120)), [3]);
         assert_return(&h.result(3, ActionResult::Ok));
 
-        let mut h = browser_task("Visit", browser_picture(1, NEW_TAB));
+        let mut h = browser_task("Visit", focused_browser_picture(1, NEW_TAB));
         h.reply(1, r#"type "example.org\n""#);
         h.result(1, ActionResult::Ok);
         h.result(2, ActionResult::Ok);
@@ -21146,7 +21354,7 @@ mod tests {
         h.tick(400);
         h.round_with_picture(4, browser_picture(4, GUIDE), None);
         assert!(act_commands(&h.reply(4, "key ctrl+w")).is_empty());
-        h.round_with_picture(5, browser_picture(5, GUIDE), None);
+        h.round_with_picture(5, focused_browser_picture(5, GUIDE), None);
         assert_eq!(
             typed_text(&h.reply(5, r#"type "example.org\n""#)),
             "example.org"
@@ -21160,7 +21368,7 @@ mod tests {
         h.reply(1, "key ctrl+l");
         h.result(1, ActionResult::Ok);
         h.tick(400);
-        let mut other = browser_picture(2, GUIDE);
+        let mut other = focused_browser_picture(2, GUIDE);
         other.scene.focused_window_key = Some(uuid::Uuid::from_u128(20));
         h.round_with_picture(2, other, None);
         assert_eq!(
@@ -21171,7 +21379,7 @@ mod tests {
         let mut h = Harness::apps();
         h.start_task();
         connect_switch(&mut h, 1, "switch Editor\n", "Editor");
-        h.round_with_picture(2, browser_picture(2, GUIDE), None);
+        h.round_with_picture(2, focused_browser_picture(2, GUIDE), None);
         assert_eq!(
             typed_text(&h.reply(2, r#"type "example.org\n""#)),
             "example.org\n"
@@ -21185,7 +21393,7 @@ mod tests {
             (TaskMode::Balanced, 4),
             (TaskMode::Balanced, 5),
         ] {
-            let mut h = browser_task("Visit", browser_picture(1, NEW_TAB));
+            let mut h = browser_task("Visit", focused_browser_picture(1, NEW_TAB));
             h.machine.settings.mode = mode;
             let mut reply = "move 40 50\n".repeat(moves);
             reply.push_str("type \"example.org\\n\"\nkey enter\nkey tab\n");
@@ -21211,8 +21419,63 @@ mod tests {
     }
 
     #[test]
+    fn interrupting_automatic_address_focus_discards_the_text_and_enter() {
+        for input in [
+            Input::Stop,
+            Input::Pause,
+            Input::Port(AgentPortEvent::Preempted {
+                lease: LEASE,
+                command: None,
+                escape: false,
+            }),
+        ] {
+            let mut h = browser_task("Visit", browser_picture(1, GUIDE));
+            assert_ctrl_l(&h.reply(1, r#"type "https://x\n""#));
+            assert!(act_commands(&h.result(1, ActionResult::Ok)).is_empty());
+            assert!(act_commands(&h.input(input)).is_empty());
+            assert!(act_commands(&h.tick(500)).is_empty());
+            assert_ne!(h.machine.state, TaskState::Running);
+            assert!(h.machine.steps.is_empty());
+        }
+        for change_focus in [false, true] {
+            let mut h = browser_task("Visit", browser_picture(1, GUIDE));
+            assert_ctrl_l(&h.reply(1, r#"type "https://x\n""#));
+            h.result(1, ActionResult::Ok);
+            let mut other = browser_picture(2, GUIDE).scene;
+            if change_focus {
+                other.focused_window_key = Some(uuid::Uuid::from_u128(20));
+            } else {
+                other.window_count += 1;
+            }
+            assert!(act_commands(&h.change_with_scene(2, h.now, 0.01, other)).is_empty());
+            assert!(act_commands(&h.tick(500)).is_empty());
+            assert_eq!(h.machine.next_command, 2);
+            let history = request_text(&h.round_with_picture(2, browser_picture(3, GUIDE), None));
+            assert!(history.contains("key ctrl+l -> ok"));
+            assert!(history.contains("type 9 characters -> skipped"));
+            assert!(!history.contains("https://x"));
+        }
+    }
+
+    #[test]
+    fn failed_automatic_address_focus_stops_the_batch() {
+        let mut h = browser_task("Visit", browser_picture(1, GUIDE));
+        assert_ctrl_l(&h.reply(1, "type \"https://x\"\nkey enter\nkey ctrl+w"));
+        let rejected = h.result(1, ActionResult::Rejected("focus_changed".into()));
+        assert!(act_commands(&rejected).is_empty());
+        assert!(act_commands(&h.tick(400)).is_empty());
+        assert_eq!(h.machine.steps.len(), 1);
+        assert_eq!(h.machine.steps[0].text, "key ctrl+l");
+        let history = request_text(&h.round_with_picture(2, browser_picture(2, GUIDE), None));
+        assert!(history.contains("key ctrl+l -> rejected: focus_changed"));
+        assert!(history.contains("type 9 characters -> skipped"));
+        assert!(history.contains("key enter -> skipped"));
+        assert!(!history.contains("https://x"));
+    }
+
+    #[test]
     fn takeover_after_typing_discards_the_pending_return() {
-        let mut h = browser_task("Visit", browser_picture(1, NEW_TAB));
+        let mut h = browser_task("Visit", focused_browser_picture(1, NEW_TAB));
         assert_eq!(
             typed_text(&h.reply(1, r#"type "example.org\n""#)),
             "example.org"
