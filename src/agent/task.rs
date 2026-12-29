@@ -23,6 +23,7 @@ use std::{
 };
 use xkbcommon::xkb::keysyms::KEY_Return;
 
+mod screen_returns;
 mod tab_title;
 
 // Until the lease is held, a person's Escape still goes to the application.
@@ -1596,6 +1597,7 @@ struct Round {
     non_note_commands: usize,
     input_lines_seen: usize,
     input_started: usize,
+    large_changes_after_input: usize,
     items: VecDeque<QueuedItem>,
     records: Vec<CommandRecord>,
     pending_click: Option<(Instant, Duration)>,
@@ -1611,7 +1613,7 @@ struct Round {
     checking_apps: bool,
     done_check_pending: Option<CleanupCheck>,
     say_pending: bool,
-    say_texts: Vec<String>,
+    say_texts: Vec<(String, u64)>,
     next_sequence: u64,
 }
 
@@ -1622,6 +1624,12 @@ enum IdleRound {
 }
 
 impl Round {
+    fn append_corrections(&self, history: &mut History) {
+        for (text, at) in &self.say_texts {
+            history.add_user_event(Some(text), *at);
+        }
+    }
+
     fn measure_tabs(&self) -> Option<&TabMeasurement> {
         let picture = self.picture.as_ref()?;
         Some(
@@ -1746,6 +1754,8 @@ const PICTURE_SCROLL_NOTICE: &str = "You already clicked a painted button on thi
 const PICTURE_RETURN_NOTICE: &str = "You came back to the picture whose painted button you already clicked. Nothing in it works. The click did nothing: no file, no message and no other result exists, here or in another page or application. Do not click in it and do not switch away again. Unless you can see the real control outside the picture, your reply must be done, telling the user that the button is only in a picture.";
 const PICTURE_WORK_RETURN_NOTICE: &str = r#"You came back to the picture whose painted button you already clicked. That click did nothing: no file, no message and no other result of it exists anywhere, and searching longer will not find one. If you came back to read a value the task needs, start your reply with note "that value". Otherwise, unless you can see the real control outside the picture, your reply must be done, telling the user that the button is only in a picture."#;
 const BACK_AND_FORTH_NOTICE: &str = "You are alternating between the same two actions. Earlier pictures are gone: if this picture shows a value the task needs, write it down with note now, before you leave.";
+const REPEATED_NOTICE: &str =
+    "The same action had no visible effect three times; try a different approach.";
 const BACK_AND_FORTH_NOTES_NOTICE: &str = "You are going back and forth between the same two places, but the values under Remembered notes are already saved. Do not go back to look at them again. Use them here: do the next step of the task in this picture now, for example type a noted value into its field or open the next page you have not read. If this picture shows a needed value that is not in the notes, write it down with note first.";
 const FIRST_VISIT_NOTICE: &str = r#"This is the first picture of this page, and you will not see it again after you leave. If it shows something the task needs, such as a price, number, name or date, put note "that value" in this reply before the command that leaves or closes the page. Otherwise go on without a note."#;
 const REVISIT_NOTICE: &str = r#"You were on this page before and left it without a note, so what it showed is lost. Compare this picture with the notes: if it shows a value the task needs that is missing there, your reply must start with note "that value". Do not close or leave this page before that. If the notes already hold everything this page needs, do not write a note: enter the noted value here now."#;
@@ -2186,16 +2196,20 @@ impl DeadSpot {
             return false;
         }
         let patch = spot_patch(image, self.point);
-        // Allow JPEG noise, but also check for small, high-contrast changes like a tick.
-        let mut total = 0;
-        let mut large = 0;
-        for (a, b) in self.patch.iter().zip(patch.iter()) {
-            let diff = a.abs_diff(*b);
-            total += diff as usize;
-            large += usize::from(diff > 24);
-        }
-        total <= 4 * patch.len() && large * 100 <= patch.len()
+        similar_pixels(&self.patch, &patch)
     }
+}
+
+// Allow JPEG noise, but also check for small, high-contrast changes like a tick.
+fn similar_pixels(a: &[u8], b: &[u8]) -> bool {
+    let mut total = 0;
+    let mut large = 0;
+    for (a, b) in a.iter().zip(b) {
+        let diff = a.abs_diff(*b);
+        total += diff as usize;
+        large += usize::from(diff > 24);
+    }
+    total <= 4 * a.len() && large * 100 <= a.len()
 }
 
 // Clicks put aside while another page or application is on the screen.
@@ -2241,6 +2255,7 @@ struct ClickWait {
     turned_at: Option<Instant>,
     visits: PageVisits,
     picture_watch: PictureWatch,
+    returns: screen_returns::ScreenReturns,
     // Start of the last input, and whether its reaction keeps confirmed spots.
     watch_reaction_from: Option<(Instant, bool)>,
 }
@@ -2273,6 +2288,7 @@ impl ClickWait {
     }
 
     fn leave_app(&mut self, id: &str, title: Option<String>, focus: Option<uuid::Uuid>) {
+        self.returns = Default::default();
         // Frame numbers belong to the application we just left.
         self.visits.first_frame = Some(0);
         self.watch_reaction_from = None;
@@ -2675,6 +2691,10 @@ impl TaskMachine {
         }
     }
 
+    pub(super) fn set_utc_offset(&mut self, offset: Option<i16>) {
+        self.context.history.utc_offset = offset;
+    }
+
     pub(super) fn follow_up(
         &mut self,
         conversation: u64,
@@ -2757,9 +2777,7 @@ impl TaskMachine {
             let mut history = self.context.history.clone();
             // A correction may still be waiting for the active command's result.
             if let Some(round) = &self.round {
-                for text in &round.say_texts {
-                    history.add_user_text(text);
-                }
+                round.append_corrections(&mut history);
             }
             record.continuation = Some(Continuation {
                 history,
@@ -2803,10 +2821,7 @@ impl TaskMachine {
         if self.state != previous.0 && terminal(self.state) {
             self.click_wait.visits.painted = None;
             self.pending_closes.clear();
-            let elapsed = self.started_at.map_or(0, |start| {
-                now.saturating_duration_since(start).as_millis() as u64
-            });
-            self.ended_at_ms = Some(self.started_at_ms.saturating_add(elapsed));
+            self.ended_at_ms = Some(self.timestamp_ms(now));
         }
         if self.save || (self.state, self.reason) != previous {
             self.save = false;
@@ -2885,7 +2900,7 @@ impl TaskMachine {
                 .chain(
                     self.round
                         .iter()
-                        .flat_map(|round| round.say_texts.iter().cloned()),
+                        .flat_map(|round| round.say_texts.iter().map(|(text, _)| text.clone())),
                 )
                 .collect(),
             picture: self.last_picture.clone(),
@@ -3059,12 +3074,14 @@ impl TaskMachine {
         }
         self.started = true;
         self.save = true;
-        if let Some(context) = self.prior_context.take() {
-            self.context
-                .add_user_text(&format!("{context}\n\nCurrent request:\n{text}"));
-        } else {
-            self.context.add_user_text(&text);
-        }
+        let request = self
+            .prior_context
+            .take()
+            .map(|context| format!("{context}\n\nCurrent request:\n{text}"));
+        self.context.history.add_user_event(
+            Some(request.as_deref().unwrap_or(&text)),
+            self.started_at_ms,
+        );
         self.request_text = text;
         self.started_at = Some(now);
         self.running_since = Some(now);
@@ -3099,8 +3116,10 @@ impl TaskMachine {
         self.click_wait.turned_at = Some(now);
         self.click_wait.visits = PageVisits::default();
         self.click_wait.picture_watch = PictureWatch::default();
+        self.click_wait.returns = Default::default();
+        let at = self.timestamp_ms(now);
         if self.state == TaskState::Paused {
-            self.context.add_user_text(&text);
+            self.context.history.add_user_event(Some(&text), at);
             self.touch();
             self.resume(now, effects);
             return;
@@ -3115,7 +3134,7 @@ impl TaskMachine {
                         return;
                     };
                     round.say_pending = true;
-                    round.say_texts.push(text.clone());
+                    round.say_texts.push((text, at));
                     round.ignore_rest = true;
                     skip_queued(round, now);
                     cancel_turn_effect(round, effects);
@@ -3129,9 +3148,9 @@ impl TaskMachine {
             }
             Phase::Settling => {
                 if let Some(round) = self.round.as_mut() {
-                    round.say_texts.push(text.clone());
+                    round.say_texts.push((text, at));
                 } else {
-                    self.context.add_user_text(&text);
+                    self.context.history.add_user_event(Some(&text), at);
                 }
                 self.close_interrupted_round(now, effects);
                 let seed = self.fresh_seed(Vec::new());
@@ -3149,11 +3168,11 @@ impl TaskMachine {
                     seed.done_check = None;
                     seed.closing_tabs = None;
                 }
-                self.context.add_user_text(&text);
+                self.context.history.add_user_event(Some(&text), at);
                 self.touch();
             }
             Phase::Idle => {
-                self.context.add_user_text(&text);
+                self.context.history.add_user_event(Some(&text), at);
                 self.touch();
                 let seed = self.fresh_seed(Vec::new());
                 self.begin_seed(seed, now, effects);
@@ -3199,6 +3218,9 @@ impl TaskMachine {
             self.limit_running_total = Duration::ZERO;
         }
         let restarted = self.reason == Some(PauseReason::Restarted);
+        self.context
+            .history
+            .add_user_event(None, self.timestamp_ms(now));
         if restarted {
             self.summary = None;
         }
@@ -3210,6 +3232,7 @@ impl TaskMachine {
         self.idle_rounds = None;
         self.click_wait.visits.painted = None;
         self.click_wait.picture_watch = PictureWatch::default();
+        self.click_wait.returns = Default::default();
         self.wait_run = None;
         self.missing = false;
         self.state = TaskState::Running;
@@ -3949,6 +3972,19 @@ impl TaskMachine {
         if self.missing {
             notices.extend(self.detail.clone());
         }
+        if let Some(picture) = picture.filter(|_| !self.done_check.cleaning_up()) {
+            if let Some(n) = self.click_wait.returns.observe(picture) {
+                notices.retain(|notice| {
+                    !navigation_reminder(notice)
+                        && !matches!(
+                            notice.as_str(),
+                            REPEATED_NOTICE | FIRST_VISIT_NOTICE | REVISIT_NOTICE
+                        )
+                        && !notice.starts_with("Your last ")
+                });
+                notices.push(format!("This screen came back {n} times after the same action, so that action does not help. Look at what it asks for. If it is a login, a verification code or a captcha, only the user can do that: your reply must be ask, telling the user what to do on this screen; the task goes on after that. If it is anything else, go on with the task in another way."));
+            }
+        }
         let has_full_list = notices
             .iter()
             .any(|notice| notice.starts_with("Local apps ("));
@@ -4028,6 +4064,7 @@ impl TaskMachine {
             non_note_commands: 0,
             input_lines_seen: 0,
             input_started: 0,
+            large_changes_after_input: 0,
             items: VecDeque::new(),
             records: Vec::new(),
             pending_click: None,
@@ -4743,7 +4780,13 @@ impl TaskMachine {
                     }
                 }
             }
-            if let Some((at, _, _)) = new_change {
+            if let Some((at, _, share)) = new_change {
+                if round.input_started == 1
+                    && share >= LARGE_CHANGE_SHARE
+                    && update.last_click_effect_at == Some(at)
+                {
+                    round.large_changes_after_input += 1;
+                }
                 if self.timing.next_change.is_none()
                     && self
                         .timing
@@ -6071,9 +6114,7 @@ impl TaskMachine {
             resolve_unfinished(&mut round, now);
             self.retire_turn(&round, now, effects);
             self.push_round_context(&round);
-            for text in &round.say_texts {
-                self.context.add_user_text(text);
-            }
+            round.append_corrections(&mut self.context.history);
             self.last_timing = self.timing;
         }
         self.round = None;
@@ -6156,9 +6197,7 @@ impl TaskMachine {
             SettleCompletion::Effective | SettleCompletion::Short => {}
         }
         self.push_round_context(&round);
-        for text in &round.say_texts {
-            self.context.add_user_text(text);
-        }
+        round.append_corrections(&mut self.context.history);
         self.last_timing = self.timing;
         self.lease_losses = 0;
 
@@ -6806,6 +6845,13 @@ impl TaskMachine {
                 self.click_wait.watch_reaction_from = Some((record.started_at, false));
             }
             if changed {
+                if !magnifying && round.input_started == 1 && !self.done_check.cleaning_up() {
+                    self.click_wait.returns.acted(
+                        &record.command,
+                        self.settings.coordinate_space,
+                        round.large_changes_after_input >= 2,
+                    );
+                }
                 self.repetition.reset_ineffective();
                 continue;
             }
@@ -6873,10 +6919,7 @@ impl TaskMachine {
             self.click_wait.pending = Some(ClickNotice::Ordinary);
         }
         if repeated {
-            notices.push(
-                "The same action had no visible effect three times; try a different approach."
-                    .into(),
-            );
+            notices.push(REPEATED_NOTICE.into());
         }
         if alternating {
             // Remind in every round: the value is only on one of the two pages.
@@ -6997,6 +7040,13 @@ impl TaskMachine {
             .checked_sub(self.limit_running_total)
             .unwrap_or(Duration::ZERO);
         since.checked_add(remaining)
+    }
+
+    fn timestamp_ms(&self, now: Instant) -> u64 {
+        let elapsed = self.started_at.map_or(0, |start| {
+            now.saturating_duration_since(start).as_millis() as u64
+        });
+        self.started_at_ms.saturating_add(elapsed)
     }
 
     fn task_offset(&self, now: Instant) -> f64 {
@@ -7782,6 +7832,116 @@ mod tests {
             Effect::Save(record) => Some(record.as_ref()),
             _ => None,
         })
+    }
+
+    #[test]
+    fn only_the_model_sees_dates_on_start_correction_and_resume() {
+        for (paused, say) in [(false, true), (true, true), (true, false)] {
+            let mut h = Harness::new(TaskSettings::default());
+            h.machine.started_at_ms = 1_798_741_500_000 - 11 * 60_000;
+            h.machine.set_utc_offset(Some(345));
+            h.machine
+                .follow_up(42, Some("Earlier tasks: read it".into()), BTreeMap::new());
+            h.input(Input::Start {
+                text: "Open Mail".into(),
+            });
+            let first = request_text(&h.start_round(1, 1));
+            let prefix = "Earlier tasks: read it\n\nCurrent request:\nOpen Mail\n\n[asked on Thursday 2026-12-31 at 23:59, UTC+05:45]";
+            assert!(first.starts_with(prefix));
+            assert!(asks_to_open(&h.machine.request_text));
+            for round in 2..=4 {
+                if paused {
+                    h.input(Input::Pause);
+                }
+                h.now += Duration::from_secs(30);
+                h.input(if say {
+                    Input::Say {
+                        text: "continue".into(),
+                    }
+                } else {
+                    Input::Resume
+                });
+                let text = request_text(&h.start_round(round, round));
+                assert!(text.starts_with(prefix));
+                assert_eq!(text.matches("[now ").count(), usize::from(round >= 3));
+                if round >= 3 {
+                    assert!(text.contains("[now Friday 2027-01-01, 00:00, UTC+05:45]"));
+                }
+            }
+            let requests = current_requests(&h.machine.request_text, &h.machine.context.history)
+                .collect::<Vec<_>>();
+            let corrections = if say { vec!["continue"; 3] } else { vec![] };
+            assert_eq!(requests[0], "Open Mail");
+            assert_eq!(requests[1..], corrections);
+            let view = h.machine.view(h.now);
+            assert_eq!(view.request, "Open Mail");
+            assert_eq!(view.corrections, corrections);
+            let end = h.input(Input::Stop);
+            let record = saved(&end).unwrap();
+            assert_eq!(record.corrections, corrections);
+            let later = crate::agent::conversation::context(std::slice::from_ref(record)).unwrap();
+            for text in [
+                serde_json::to_string(record).unwrap(),
+                serde_json::to_string(&view).unwrap(),
+                later,
+            ] {
+                assert!(!text.contains("UTC+05:45"));
+            }
+        }
+    }
+
+    #[test]
+    fn queued_correction_keeps_its_date_across_midnight_and_restart() {
+        let mut h = Harness::new(TaskSettings {
+            running_limit: Duration::from_secs(24 * 3600),
+            ..TaskSettings::default()
+        });
+        h.machine.started_at_ms = 1_798_549_500_000;
+        h.machine.set_utc_offset(Some(480));
+        h.start_task();
+        h.text(1, "click 300 200\n");
+        h.now += Duration::from_secs(11 * 3600 + 7 * 60);
+        let effects = h.input(Input::Say {
+            text: "try again".into(),
+        });
+        let bytes = serde_json::to_vec(saved(&effects).unwrap()).unwrap();
+        let mut record: TaskRecord = serde_json::from_slice(&bytes).unwrap();
+        h.now += Duration::from_secs(120);
+        h.result(1, ActionResult::Ok);
+        let stamp = "try again\n\n[now Wednesday 2026-12-30, 08:12, UTC+08:00]";
+        assert!(request_text(&h.start_round(2, 2)).contains(stamp));
+        record.restart();
+        assert_eq!(record.view.corrections, ["try again"]);
+        h.machine = TaskMachine::restore(
+            record,
+            h.machine.settings.clone(),
+            false,
+            h.now,
+            h.machine.timestamp_ms(h.now),
+        )
+        .unwrap();
+        h.input(Input::Resume);
+        let text = request_text(&h.start_round(2, 3));
+        assert!(text.contains(stamp));
+        assert_eq!(text.matches("[now ").count(), 1);
+    }
+
+    #[test]
+    fn tasks_saved_before_dates_still_resume_with_a_current_date() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        let mut old = serde_json::to_value(h.machine.record(h.now)).unwrap();
+        old["continuation"]["history"] = serde_json::json!({
+            "entries": [{"UserText":"fill the form"}, {"UserText":"blue"}], "notes":[]
+        });
+        let mut record: TaskRecord = serde_json::from_value(old).unwrap();
+        record.restart();
+        h.machine =
+            TaskMachine::restore(record, TaskSettings::default(), false, h.now, 1000).unwrap();
+        h.input(Input::Resume);
+        let text = request_text(&h.start_round(2, 2));
+        assert!(text.contains("fill the form\nblue\n[now "));
+        assert_eq!(h.machine.view(h.now).corrections, ["blue"]);
     }
 
     #[test]
@@ -14159,15 +14319,295 @@ mod tests {
     }
 
     fn zoom_click(h: &mut Harness, turn: u64, click: &str, next: Picture) -> Vec<Effect> {
+        act_and_fetch(h, turn, click, next)
+    }
+
+    fn act_and_fetch(h: &mut Harness, turn: u64, command: &str, next: Picture) -> Vec<Effect> {
         let id = h.machine.next_command;
         assert_eq!(
-            act_commands(&h.reply(turn, &format!("{click}\nlook\n"))),
+            act_commands(&h.reply(turn, &format!("{command}\nlook\n"))),
             [id]
         );
         h.change_with_scene(next.frame, h.now, 0.9, next.scene.clone());
         h.result(id, ActionResult::Ok);
         h.tick(400);
         h.round_with_picture(turn + 1, next, None)
+    }
+
+    // The same window title through a dialog, a changing list, a banner and a small control.
+    fn screen(frame: u64, dialog: bool, item: u32, banner: u8, tick: u8) -> Picture {
+        let image = image::RgbImage::from_fn(320, 192, |x, y| {
+            let value = if y < 16 {
+                banner
+            } else if (64..76).contains(&x) && (96..108).contains(&y) {
+                tick
+            } else if dialog && (96..224).contains(&x) && (48..144).contains(&y) {
+                240
+            } else if (y + item * 5) % 24 < 3 && x < 272 {
+                150
+            } else {
+                32
+            };
+            image::Rgb([value; 3])
+        });
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+            .encode_image(&image)
+            .unwrap();
+        Picture {
+            jpeg: jpeg.into(),
+            width: 320,
+            height: 192,
+            image_width: 320,
+            image_height: 192,
+            ..picture(frame)
+        }
+    }
+
+    const RETURNED: &str = "This screen came back";
+
+    #[test]
+    fn third_appearance_requests_help_then_the_person_answers_on_a_new_screen() {
+        let mut h = browser_task("Find a train", screen(1, true, 0, 20, 0));
+        for (turn, action) in [
+            (1, "click 210 60 \"Dismiss\""),
+            (3, "click 214 57 \"Close\""),
+        ] {
+            let away = act_and_fetch(&mut h, turn, action, screen(turn + 1, false, 0, 0, 0));
+            assert!(!request_text(&away).contains(RETURNED));
+            let back = act_and_fetch(
+                &mut h,
+                turn + 1,
+                "click 40 160",
+                screen(turn + 2, true, 0, turn as u8 * 80, 0),
+            );
+            let text = request_text(&back);
+            assert_eq!(text.matches(RETURNED).count(), usize::from(turn == 3));
+            if turn == 3 {
+                assert!(text.contains("This screen came back 2 times after the same action, so that action does not help. Look at what it asks for. If it is a login, a verification code or a captcha, only the user can do that: your reply must be ask, telling the user what to do on this screen; the task goes on after that. If it is anything else, go on with the task in another way.\n\n[frame 5 "));
+                assert!(!text.contains(BACK_AND_FORTH_NOTICE));
+            }
+        }
+        let ask = h.text(
+            5,
+            "ask \"Please sign in on this screen and tell me when ready.\"\n",
+        );
+        assert_eq!(view(&ask).unwrap().reason, Some(PauseReason::Question));
+        assert!(ask.iter().any(|e| matches!(e, Effect::Release { .. })));
+        h.input(Input::Say {
+            text: "Signed in".into(),
+        });
+        let results = screen(6, false, 1, 0, 0);
+        let next = h.round_with_picture(6, results.clone(), None);
+        assert_eq!(request_images(&next), [results.jpeg.as_ref()]);
+        let text = request_text(&next);
+        assert!(text.contains("Signed in") && !text.contains(RETURNED));
+        h.text(6, "done \"First train is G2\"\n");
+        assert_eq!(h.machine.state, TaskState::Done);
+    }
+
+    #[test]
+    fn a_screen_can_disappear_and_return_before_the_next_fetch() {
+        for changes in [1, 2] {
+            let first = screen(1, true, 0, 0, 0);
+            let mut h = browser_task("Check", first.clone());
+            let mut frame = 1;
+            for turn in 1..=2 {
+                h.reply(turn, "key escape\nlook\n");
+                h.result(turn, ActionResult::Ok);
+                for _ in 0..changes {
+                    h.tick(40);
+                    frame += 1;
+                    h.change(frame, h.now, false, 0.8);
+                }
+                h.tick(400);
+                let next = h.round_with_picture(
+                    turn + 1,
+                    Picture {
+                        frame,
+                        ..first.clone()
+                    },
+                    None,
+                );
+                let text = request_text(&next);
+                assert!(text.contains("[frame "));
+                assert_eq!(text.contains(RETURNED), changes == 2 && turn == 2);
+            }
+        }
+    }
+
+    #[test]
+    fn a_single_key_can_repeat_with_other_work_in_between_and_counts_real_returns() {
+        let mut h = browser_task("Read it", screen(1, true, 0, 0, 0));
+        for n in 1..=3 {
+            let turn = n * 3 - 2;
+            act_and_fetch(&mut h, turn, "key escape", screen(turn + 1, false, 0, 0, 0));
+            h.text(turn + 1, "look\n");
+            h.round_with_picture(turn + 2, screen(turn + 2, false, 1, 0, 0), None);
+            // The reopening action need not repeat.
+            let cmd = format!("click {} 150", n * 30);
+            let back = act_and_fetch(&mut h, turn + 2, &cmd, screen(turn + 3, true, 0, 0, 0));
+            let text = request_text(&back);
+            assert_eq!(text.contains(RETURNED), n >= 2);
+            if n >= 2 {
+                assert!(text.contains(&format!("{RETURNED} {n} times")));
+            }
+        }
+    }
+
+    #[test]
+    fn returning_screen_replaces_repetition_notices_and_keeps_the_stuck_limit() {
+        let mut h = browser_task("Compare", browser_picture(1, START_PAGE));
+        for turn in 1..=11 {
+            let out = turn % 2 == 1;
+            let action = if out { "key escape" } else { "click 40 90" };
+            let next = Picture {
+                frame: turn + 1,
+                ..browser_picture(
+                    if out { 2 } else { 1 },
+                    if out { GUIDE } else { START_PAGE },
+                )
+            };
+            if turn == 4 {
+                h.machine.context.add_note("a note");
+            }
+            let effects = act_and_fetch(&mut h, turn, action, next);
+            if turn == 4 {
+                let text = request_text(&effects);
+                assert!(text.contains(RETURNED) && !text.contains(BACK_AND_FORTH_NOTES_NOTICE));
+                assert!(!text.contains(REVISIT_NOTICE));
+            }
+        }
+        assert_eq!(h.machine.reason, Some(PauseReason::Stuck));
+        assert_eq!(
+            h.machine.detail.as_deref(),
+            Some("went back and forth between the same two actions")
+        );
+    }
+
+    #[test]
+    fn the_return_notice_wins_over_ineffective_actions_but_requires_two_effective_ones() {
+        for (effective, repeats) in [(true, 3), (true, 4), (false, 3)] {
+            let mut h = browser_task("Read it", screen(1, true, 0, 0, 0));
+            act_and_fetch(&mut h, 1, "key escape", screen(2, false, 0, 0, 0));
+            act_and_fetch(&mut h, 2, "click 50 90", screen(3, true, 0, 0, 0));
+            h.reply(3, "key escape\nlook\n");
+            if effective {
+                h.change(4, h.now, false, 0.3);
+            }
+            h.result(3, ActionResult::Ok);
+            h.tick(400);
+            h.round_with_picture(4, screen(4, false, 0, 0, 0), None);
+            for turn in 4..4 + repeats {
+                h.reply(turn, "key z\nlook\n");
+                h.result(turn, ActionResult::Ok);
+                h.tick(400);
+                let last = turn == 3 + repeats;
+                let next = h.round_with_picture(turn + 1, screen(turn + 1, last, 0, 0, 0), None);
+                if last {
+                    let text = request_text(&next);
+                    assert_eq!(text.contains(RETURNED), effective);
+                    assert_eq!(text.contains(REPEATED_NOTICE), !effective);
+                    assert_eq!(text.contains("actions changed nothing"), !effective);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn same_click_with_real_progress_or_only_a_small_control_change_is_not_a_return() {
+        for kind in [
+            "confirm",
+            "next",
+            "plus/minus",
+            "checkbox",
+            "tabs",
+            "shortcuts",
+            "windows",
+            "different",
+        ] {
+            let mut h = browser_task("Compare", screen(1, kind == "confirm", 0, 0, 0));
+            for turn in 1..=6 {
+                let odd = turn % 2 == 1;
+                let (command, dialog, item, tick) = match kind {
+                    "confirm" => (
+                        if odd { "click 160 110" } else { "click 30 80" },
+                        !odd,
+                        turn as u32 / 2,
+                        0,
+                    ),
+                    "next" => ("click 270 170", false, turn as u32, 0),
+                    "plus/minus" => (
+                        if odd { "click 80 100" } else { "click 50 100" },
+                        false,
+                        0,
+                        if odd { 190 } else { 0 },
+                    ),
+                    "checkbox" => ("click 70 100", false, 0, if odd { 255 } else { 0 }),
+                    "tabs" => (if odd { "click 110 20" } else { "click 40 20" }, odd, 0, 0),
+                    "shortcuts" => (if odd { "key ctrl+1" } else { "key ctrl+2" }, odd, 0, 0),
+                    "windows" => (if odd { "click 80 180" } else { "click 40 180" }, odd, 0, 0),
+                    _ => (
+                        [
+                            "click 160 60",
+                            "key escape",
+                            "click 190 60",
+                            "key enter",
+                            "click 90 80",
+                            "key a",
+                        ][turn as usize - 1],
+                        odd,
+                        0,
+                        0,
+                    ),
+                };
+                let mut next = screen(turn + 1, dialog, item, 0, tick);
+                if kind == "windows" && odd {
+                    next.scene.focused_window_key = Some(uuid::Uuid::from_u128(11));
+                }
+                let text = request_text(&act_and_fetch(&mut h, turn, command, next));
+                assert!(!text.contains(RETURNED), "{kind} turn {turn}");
+                if turn == 4 && matches!(kind, "tabs" | "shortcuts" | "windows") {
+                    assert!(text.contains(BACK_AND_FORTH_NOTICE));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_correction_resume_or_target_change_restarts_the_return_count() {
+        for reset in ["say", "resume", "switch"] {
+            let mut h = Harness::apps();
+            h.input(Input::Start {
+                text: "Search".into(),
+            });
+            h.round_with_picture(1, screen(1, true, 0, 0, 0), None);
+            act_and_fetch(&mut h, 1, "key escape", screen(2, false, 0, 0, 0));
+            act_and_fetch(&mut h, 2, "click 40 90", screen(3, true, 0, 0, 0));
+            match reset {
+                "say" => {
+                    h.input(Input::Say {
+                        text: "Try once more".into(),
+                    });
+                }
+                "resume" => {
+                    h.input(Input::Pause);
+                    h.input(Input::Resume);
+                }
+                _ => connect_switch(&mut h, 3, "switch Editor\n", "Editor"),
+            }
+            h.round_with_picture(4, screen(4, true, 0, 0, 0), None);
+            for turn in [4, 6] {
+                act_and_fetch(&mut h, turn, "key escape", screen(turn + 1, false, 0, 0, 0));
+                let back = act_and_fetch(
+                    &mut h,
+                    turn + 1,
+                    "click 40 90",
+                    screen(turn + 2, true, 0, 0, 0),
+                );
+                assert_eq!(request_text(&back).contains(RETURNED), turn == 6, "{reset}");
+            }
+        }
     }
 
     const REPORT: &str = "reports.png (2560×1440) - Google Chrome";

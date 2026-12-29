@@ -51,7 +51,58 @@ pub struct RoundRecord {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Entry {
     UserText(String),
+    Dated {
+        text: Option<String>,
+        date: String,
+        time: String,
+    },
     Round(RoundRecord),
+}
+
+fn local_time(timestamp_ms: u64, offset: Option<i16>) -> Option<(String, String)> {
+    const DAYS: [&str; 7] = [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ];
+    let seconds = libc::time_t::try_from(timestamp_ms / 1000).ok()?;
+    let mut tm = std::mem::MaybeUninit::uninit();
+    // Both functions write to our own tm and return null on overflow.
+    let tm = unsafe {
+        let result = if let Some(minutes) = offset {
+            let local = seconds.checked_add(libc::time_t::from(minutes) * 60)?;
+            libc::gmtime_r(&local, tm.as_mut_ptr())
+        } else {
+            libc::localtime_r(&seconds, tm.as_mut_ptr())
+        };
+        if result.is_null() {
+            return None;
+        }
+        tm.assume_init()
+    };
+    let minutes = offset.unwrap_or((tm.tm_gmtoff / 60) as i16);
+    let sign = if minutes < 0 { '-' } else { '+' };
+    let minutes = minutes.unsigned_abs();
+    Some((
+        format!(
+            "{} {:04}-{:02}-{:02}",
+            DAYS[tm.tm_wday as usize],
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday
+        ),
+        format!(
+            "{:02}:{:02}, UTC{sign}{:02}:{:02}",
+            tm.tm_hour,
+            tm.tm_min,
+            minutes / 60,
+            minutes % 60
+        ),
+    ))
 }
 
 pub struct RoundPrompt<'a> {
@@ -69,9 +120,32 @@ pub struct RoundPrompt<'a> {
 pub(super) struct History {
     entries: Vec<Entry>,
     notes: Vec<String>,
+    #[serde(default)]
+    pub(super) utc_offset: Option<i16>,
 }
 
 impl History {
+    // Keep time separate from user input, including on a resume without text.
+    pub(super) fn add_user_event(&mut self, text: Option<&str>, timestamp_ms: u64) {
+        if let Some((date, time)) = local_time(timestamp_ms, self.utc_offset) {
+            let last = self.entries.iter().rev().find_map(|entry| match entry {
+                Entry::Dated { date, .. } => Some(date),
+                _ => None,
+            });
+            if last != Some(&date) {
+                self.entries.push(Entry::Dated {
+                    text: text.map(str::to_owned),
+                    date,
+                    time,
+                });
+                return;
+            }
+        }
+        if let Some(text) = text {
+            self.add_user_text(text);
+        }
+    }
+
     pub(super) fn add_user_text(&mut self, text: &str) {
         self.entries.push(Entry::UserText(text.to_string()));
     }
@@ -79,6 +153,7 @@ impl History {
     pub(super) fn user_texts(&self) -> impl Iterator<Item = &str> {
         self.entries.iter().filter_map(|entry| match entry {
             Entry::UserText(text) => Some(text.as_str()),
+            Entry::Dated { text, .. } => text.as_deref(),
             Entry::Round(_) => None,
         })
     }
@@ -173,6 +248,20 @@ impl TaskContext {
                     role: Role::User,
                     parts: vec![Part::Text(text.clone())],
                 }),
+                Entry::Dated { text, date, time } => {
+                    let stamp = if index == 0 {
+                        format!("[asked on {date} at {time}]")
+                    } else {
+                        format!("[now {date}, {time}]")
+                    };
+                    messages.push(Message {
+                        role: Role::User,
+                        parts: vec![Part::Text(match text {
+                            Some(text) => format!("{text}\n\n{stamp}"),
+                            None => stamp,
+                        })],
+                    });
+                }
                 Entry::Round(round) if !folded_positions.contains(&index) => {
                     listed |= round.results.iter().any(lists_apps);
                     if !round.assistant_text.is_empty() {
@@ -526,6 +615,34 @@ mod tests {
             .map(text_parts)
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn asked_on_uses_the_local_weekday_and_signed_offset() {
+        let ms = 1_798_549_500_000;
+        for (offset, expected) in [
+            (480, "Tuesday 2026-12-29 at 21:05, UTC+08:00"),
+            (0, "Tuesday 2026-12-29 at 13:05, UTC+00:00"),
+            (-210, "Tuesday 2026-12-29 at 09:35, UTC-03:30"),
+            (345, "Tuesday 2026-12-29 at 18:50, UTC+05:45"),
+            (-840, "Monday 2026-12-28 at 23:05, UTC-14:00"),
+            (840, "Wednesday 2026-12-30 at 03:05, UTC+14:00"),
+        ] {
+            let mut context = TaskContext::new(CoordinateSpace::Normalized, 6, None, false);
+            context.history.utc_offset = Some(offset);
+            context.history.add_user_event(Some("tomorrow"), ms);
+            let request = context.build_request(prompt(&picture(1), &[]));
+            assert_eq!(
+                text_parts(&request.messages[0]),
+                format!("tomorrow\n\n[asked on {expected}]")
+            );
+        }
+        // Use the server's offset for this particular instant, including DST.
+        let seconds = (ms / 1000) as libc::time_t;
+        let mut tm = std::mem::MaybeUninit::uninit();
+        let local = unsafe { libc::localtime_r(&seconds, tm.as_mut_ptr()).as_ref() }.unwrap();
+        let offset = local.tm_gmtoff / 60;
+        assert_eq!(local_time(ms, None), local_time(ms, Some(offset as i16)));
     }
 
     #[test]

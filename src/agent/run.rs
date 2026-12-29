@@ -226,7 +226,13 @@ pub(super) fn spawn_task(
     target: Target,
     targets: Targets,
 ) -> TaskHandle {
-    let machine = TaskMachine::for_target(id, settings, target, targets.apps.is_some(), 0);
+    let machine = TaskMachine::for_target(
+        id,
+        settings,
+        target,
+        targets.apps.is_some(),
+        super::service::timestamp(),
+    );
     spawn_machine(machine, Input::Start { text }, engine, targets, None, None)
 }
 
