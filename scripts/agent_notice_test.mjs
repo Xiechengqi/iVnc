@@ -28,8 +28,10 @@ window.updateStatus = () => startDesktop();
 </script>`;
 
 function install({ hidden = true, focus = false, permission = 'granted', decision = 'granted',
-    insecure, noStorage, throws, noCanvas, initial = null }) {
+    insecure, untouched, noStorage, throws, noCanvas, initial = null }) {
     if (insecure) Object.defineProperty(window, 'isSecureContext', { value: false });
+    // Playwright's evaluate() counts as a click.
+    if (untouched) Object.defineProperty(navigator, 'userActivation', { value: { hasBeenActive: false } });
     if (noStorage) Object.defineProperty(window, 'localStorage', { get() { throw Error('Blocked'); } });
     if (noCanvas) HTMLCanvasElement.prototype.getContext = () => null;
     Object.defineProperty(document, 'hidden', { get: () => hidden });
@@ -348,6 +350,21 @@ async function scenarios(t, browser, base) {
             assert.deepEqual((await calls(page)).notes, []);
         });
     }
+
+    await check('the sound comes from a page that is allowed to play it', async load => {
+        const page = await load('/ai', { insecure: true });
+        await bell(page).click();
+        const quiet = await load('/ai', { insecure: true, untouched: true });
+        for (let i = 1; i <= 4; i++) {
+            const task = { ...ask, step_count: i };
+            await push(page, run, task);
+            await push(quiet, run, task);
+            await delay(1450);
+            assert.equal((await calls(page)).sounds.length, 2 + 2 * i);
+        }
+        await title(quiet, waiting + aiTitle);
+        assert.deepEqual((await calls(quiet)).sounds, []);
+    });
 
     await check('a phone hides both bells, while still marking its tab', async load => {
         for (const route of ['/', '/ai']) {

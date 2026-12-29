@@ -132,6 +132,8 @@ export function createAgentNotice({ client, notice, open }) {
     }
 
     function claim() {
+        // Browsers keep a page silent until it has been clicked; leave the sound to one that was.
+        if (!canNotify() && navigator.userActivation?.hasBeenActive === false) return;
         // Another page may have finished its timer before this socket caught up.
         const sent = key + ':sent', mine = key + ':' + id;
         if (read(CLAIM) === sent) return;
