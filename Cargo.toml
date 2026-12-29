@@ -87,6 +87,7 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 
 # Standard directories
 dirs = "5"
+tempfile = "3"
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-native-roots"] }
 portable-pty = "0.8"
 

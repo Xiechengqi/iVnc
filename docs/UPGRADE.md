@@ -41,17 +41,28 @@ https://httptunnel.top/gh/https://github.com/Xiechengqi/iVnc/releases/download/l
 - 下载日志显示当前来源、切换原因和进度；低速下载定期按已收数据刷新日志。切换来源时进度重新开始，已下载的半成品会清除，不续写其他来源的字节。
 - 候选来源全部失败才结束升级并汇总原因；自定义代理最多有四个候选来源。本地创建、写入或清理文件失败时直接报告具体错误，切换网络来源无法修复这些错误。
 
-下载成功前只写安装目录中的临时文件。候选程序必须满足原有最小大小要求，并通过 Linux ELF 64 位格式、当前 CPU 架构及可用 Content-Length 检查。之后沿用现有备份、权限、替换、`--version` 验证与重启流程。全部下载失败时清理临时文件，不进入备份、替换或重启。
+## 安装前试运行
+
+同一实例一次只执行一个升级。再次发起升级的连接会收到“已有升级正在进行，请稍后再试”并关闭。关闭升级页面不会取消已经开始的升级。
+
+下载文件暂存在安装目录下的私有临时目录中。通过 Linux 64 位 ELF 格式、CPU 架构、最小大小（1 MiB）和可用的 `Content-Length` 检查后，iVnc 给临时文件加上执行权限，依次运行 `--version` 和 `--self-test`。两项都通过后才保存应用状态、备份当前程序、替换文件并重启。重启会关闭运行中的本机应用，请提前保存工作。
+
+自检沿用当前启动参数、配置文件和 TLS 开关，使用独立的临时数据目录和 Wayland 运行目录。若证书或私钥位于真实的 `IVNC_HOME` 下，自检会生成临时证书。自检建立合成器和视频编码管线，只监听 `127.0.0.1` 的随机端口，确认自己的 `/version` 返回 HTTP 200 后退出。它不会启动应用、Miao 或音视频采集，也不会调整 PulseAudio 或 systemd。
+
+自检最多运行 20 秒。升级进程给两项检查合计 30 秒，超时会终止整个验证进程组。验证失败会清理临时文件，网页提示“新版本无法在这台机器上启动，已保留当前版本”并显示原因。当前服务和已打开的应用继续运行。试运行无法验证下载来源的真实性，请只选择可信代理。
 
 ## 本地验证
 
-代理回退测试通过本地 HTTP 服务注入错误、超时与中断，使用隔离临时文件，不调用运行实例的升级／重启接口：
+代理回退测试使用本地 HTTP 服务注入错误、超时与中断。安装测试在临时目录中运行小型假程序，覆盖启动失败、超时清理进程组和并发升级，不调用运行实例的升级或重启接口。维护者可将 `--self-test` 放在原启动参数之前单独检查，退出码 0 表示通过，失败原因见标准错误的最后一行。
 
 ```sh
 cargo test --lib --features tls --offline web::github_update::tests
 cargo test --lib --features tls --offline web::http_server::tests
 cargo test --lib --features tls --offline
+cargo test --bin ivnc --features tls --offline args::tests
 cargo build --features tls --bin ivnc --offline
+target/debug/ivnc --self-test run --config config.example.toml --tls
+cargo clippy --features tls --all-targets --offline
 CHROME_BIN=/usr/bin/google-chrome npm --prefix web/ivnc run test:settings
 npm --prefix web/ivnc run build
 cargo fmt --check
