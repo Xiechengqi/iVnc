@@ -22,17 +22,19 @@ const STRINGS = {
         pause_takeover: '你接手了操作', pause_user: '已手动暂停', pause_question: '需要你的回答',
         pause_limit: '达到任务上限，继续会追加一份额度', pause_stuck: '操作连续没有进展', pause_error: '任务出错',
         pause_restarted: 'iVnc 重启过，点“继续”接着做',
-        act_acquire: '正在取得控制权', act_fetch: '正在读取画面', act_model: '正在等待模型', act_wait: '正在等待', act_settle: '正在等待画面稳定',
-        act_switch: name => `正在切换到 ${name}`, act_start: name => `正在启动 ${name}`, act_apps: () => '正在查看应用列表',
+        recent: '最近的操作', looking: '正在看画面，准备下一步', waiting: '正在等画面变化',
+        slowModel: time => `模型还没有回复，已等 ${time}`,
         cmd_switch: name => `切换到 ${name}`, cmd_start: name => `启动 ${name}`, cmd_apps: '查看应用列表',
-        act_close: name => `正在关闭 ${name}`, cmd_close: name => `关闭 ${name}`,
+        cmd_close: name => `关闭 ${name}`,
         cmd_draw: label => `标注：${label}`, draw_circle: '圆圈', draw_box: '方框', draw_arrow: '箭头', draw_clear: '清除标注',
         cmd_click: label => label ? `点击 ${label}` : '点击', cmd_move: label => label ? `移动光标到 ${label}` : '移动光标',
-        cmd_drag: label => label ? `拖动 ${label}` : '拖动', cmd_scroll: label => label ? `滚动 ${label}` : '滚动',
-        cmd_type: '输入文字', cmd_key: '按键', cmd_replacetab: '新建空标签页并关闭当前页', cmd_wait: '等待', cmd_look: '查看画面', cmd_zoom: '放大查看', cmd_note: '记录',
-        cmd_ask: '提问', cmd_done: '完成', cmd_round: '模型未给出有效命令',
-        result_ok: '完成', result_stale: '画面已变化', result_unknown: '结果未知', result_skipped: '已跳过', result_interrupted: '已中断',
-        result_completed: '完成', result_preempted: partial => partial ? '被接管（部分输入）' : '被接管', result_rejected: '被拒绝',
+        cmd_drag: label => label ? `拖动 ${label}` : '拖动', cmd_scroll: '滚动',
+        cmd_scroll_down: '向下滚动', cmd_scroll_up: '向上滚动', cmd_scroll_left: '向左滚动', cmd_scroll_right: '向右滚动',
+        cmd_type: '输入文字', cmd_key: '按', cmd_replacetab: '新建空标签页并关闭当前页', cmd_wait: '等待', cmd_look: '查看画面', cmd_zoom: '放大查看', cmd_note: '记录',
+        cmd_ask: '提问', cmd_done: '完成', cmd_round: '看了画面，没有操作',
+        result_stale: '没有执行，画面刚变了', result_unknown: '结果未知', result_skipped: '已跳过', result_interrupted: '已中断',
+        result_preempted: partial => partial ? '被接管（部分输入）' : '被接管', result_rejected: '没有执行',
+        reject_unknown_app: '找不到这个应用', reject_close_current: '无法关闭当前应用',
         reject_busy: '应用正忙', reject_timeout: '操作超时', reject_delivery_failed: '输入未能送达', reject_focus_changed: '输入焦点已变化',
         reject_no_focus: '应用中没有输入焦点', reject_lease_ended: '控制权已结束', reject_invalid_button: '按键无效',
         reject_picture_button: '要点的按钮只在图片里，无法点击',
@@ -59,17 +61,19 @@ const STRINGS = {
         pause_takeover: 'You took over', pause_user: 'Paused manually', pause_question: 'Your answer is needed',
         pause_limit: 'A task limit was reached; resuming adds one more allowance', pause_stuck: 'The task is making no progress', pause_error: 'Task error',
         pause_restarted: 'iVnc restarted. Select Resume to continue.',
-        act_acquire: 'Taking control', act_fetch: 'Reading the screen', act_model: 'Waiting for the model', act_wait: 'Waiting', act_settle: 'Waiting for the screen to settle',
-        act_switch: name => `Switching to ${name}`, act_start: name => `Starting ${name}`, act_apps: () => 'Viewing the application list',
+        recent: 'Recent actions', looking: 'Looking at the screen for the next step', waiting: 'Waiting for the screen to change',
+        slowModel: time => `No reply from the model yet, waited ${time}`,
         cmd_switch: name => `Switch to ${name}`, cmd_start: name => `Start ${name}`, cmd_apps: 'View the application list',
-        act_close: name => `Closing ${name}`, cmd_close: name => `Close ${name}`,
+        cmd_close: name => `Close ${name}`,
         cmd_draw: label => `Mark: ${label}`, draw_circle: 'Circle', draw_box: 'Box', draw_arrow: 'Arrow', draw_clear: 'Clear marks',
         cmd_click: label => label ? `Click ${label}` : 'Click', cmd_move: label => label ? `Move to ${label}` : 'Move pointer',
-        cmd_drag: label => label ? `Drag ${label}` : 'Drag', cmd_scroll: label => label ? `Scroll ${label}` : 'Scroll',
-        cmd_type: 'Type text', cmd_key: 'Press keys', cmd_replacetab: 'Replace the tab with an empty tab', cmd_wait: 'Wait', cmd_look: 'Look at the screen', cmd_zoom: 'Zoom in', cmd_note: 'Note',
-        cmd_ask: 'Ask', cmd_done: 'Done', cmd_round: 'The model produced no valid command',
-        result_ok: 'ok', result_stale: 'screen changed', result_unknown: 'unknown', result_skipped: 'skipped', result_interrupted: 'interrupted',
-        result_completed: 'completed', result_preempted: partial => partial ? 'preempted after partial input' : 'preempted', result_rejected: 'rejected',
+        cmd_drag: label => label ? `Drag ${label}` : 'Drag', cmd_scroll: 'Scroll',
+        cmd_scroll_down: 'Scroll down', cmd_scroll_up: 'Scroll up', cmd_scroll_left: 'Scroll left', cmd_scroll_right: 'Scroll right',
+        cmd_type: 'Type text', cmd_key: 'Press', cmd_replacetab: 'Replace the tab with an empty tab', cmd_wait: 'Wait', cmd_look: 'Look at the screen', cmd_zoom: 'Zoom in', cmd_note: 'Note',
+        cmd_ask: 'Ask', cmd_done: 'Done', cmd_round: 'Looked at the screen, no action',
+        result_stale: 'Not done, the screen had just changed', result_unknown: 'unknown', result_skipped: 'skipped', result_interrupted: 'interrupted',
+        result_preempted: partial => partial ? 'preempted after partial input' : 'preempted', result_rejected: 'Not done',
+        reject_unknown_app: 'Unknown application', reject_close_current: 'Cannot close the current application',
         reject_busy: 'the application was busy', reject_timeout: 'the action timed out', reject_delivery_failed: 'input delivery failed', reject_focus_changed: 'the input focus changed',
         reject_no_focus: 'no input focus in the application', reject_lease_ended: 'control ended', reject_invalid_button: 'invalid button',
         reject_picture_button: 'The button is only part of a picture',
@@ -90,7 +94,7 @@ function durationText(seconds) {
 }
 
 function quotedLabel(text) {
-    const match = /"((?:\\.|[^"])*)"\s*$/.exec(text || '');
+    const match = /"(.*)"\s*$/s.exec(text || '');
     return match ? match[1].replace(/\\(["\\])/g, '$1') : '';
 }
 
@@ -101,29 +105,23 @@ function commandText(kind, text) {
     const key = `cmd_${name}`;
     const value = STRINGS[getLang()][key];
     if (name === 'draw') return value(label || tr(`draw_${text.split(/\s+/)[1]}`) || text);
+    if (name === 'scroll') {
+        const direction = /^scroll\s+(?:\S+\s+\S+\s+)?(down|up|left|right)\b/.exec(text)?.[1];
+        return [tr(`cmd_scroll_${direction}`) || value, label].filter(Boolean).join(' ');
+    }
     if (typeof value === 'function') return value(label);
     if (value) {
         if (name === 'type') {
             const count = /type\s+(\d+)\s+characters/.exec(text || '')?.[1];
             return count && getLang() === 'zh' ? `输入 ${count} 个字符` : count ? `Type ${count} characters` : value;
         }
-        if (name === 'key' && text) return `${value} ${text.replace(/^key\s+/, '')}`;
+        if (name === 'key' && text) {
+            const keys = text.replace(/^key\s+/, '').split('+').map(part => part.charAt(0).toUpperCase() + part.slice(1));
+            return `${value} ${keys.join('+')}`;
+        }
         return value;
     }
     return text || '';
-}
-
-function activityText(activity) {
-    if (!activity) return tr('taskRunning');
-    if (activity.kind === 'command') return commandText('', activity.label || '');
-    if (activity.kind === 'app') {
-        const label = activity.label || '';
-        const command = label.split(/\s+/, 1)[0];
-        const describe = tr(`act_${command}`);
-        if (typeof describe === 'function') return describe(quotedLabel(label));
-    }
-    const text = tr(`act_${activity.kind}`);
-    return typeof text === 'string' ? text : tr('taskRunning');
 }
 
 function pauseText(task) {
@@ -148,19 +146,89 @@ function resultParts(result) {
     return ['unknown', null];
 }
 
-function resultText(result) {
-    const [kind, detail] = resultParts(result);
+function stepFailure(step) {
+    const [kind, detail] = resultParts(step.result);
+    if (step.kind === 'round' || kind === 'ok' || kind === 'completed') return '';
     if (kind === 'preempted') return tr('result_preempted')(!!detail?.partial);
     if (kind === 'rejected') {
-        const translated = tr(`reject_${detail}`) || (detail?.startsWith('target_') && tr(detail));
-        return detail ? tr('pair')(tr('result_rejected'), translated || detail) : tr('result_rejected');
+        if (!detail || /^not (switched|closed|done):/.test(detail)) return tr('result_rejected');
+        const reason = detail.startsWith('Unknown application') ? tr('reject_unknown_app')
+            : detail.startsWith('Application is not running') ? tr('target_not_running')
+            : detail.startsWith('Cannot close the current application') ? tr('reject_close_current')
+            : tr(`reject_${detail}`) || (detail.startsWith('target_') && tr(detail)) || detail;
+        return tr('pair')(tr('result_rejected'), reason);
     }
     return tr(`result_${kind}`) || kind;
 }
 
-function resultBad(result) {
-    const [kind] = resultParts(result);
-    return !['ok', 'completed'].includes(kind);
+const acting = activity => activity?.kind === 'command' || activity?.kind === 'app';
+
+function recentActions({ state, steps = [], activity }) {
+    const rows = [];
+    if (state === 'running' && acting(activity) && activity.label && activity.label !== steps.at(-1)?.text) {
+        rows.push({ text: commandText('', activity.label), pending: true });
+    }
+    for (let i = steps.length - 1; i >= 0; i--) {
+        const step = steps[i];
+        if (step.kind === 'round') continue;
+        const text = commandText(step.kind, step.text), failure = stepFailure(step);
+        const last = rows[0];
+        if (last && !last.pending && last.text === text && !!last.failure === !!failure) {
+            last.count++;
+        } else {
+            if (rows.length === 3) break;
+            rows.unshift({ text, failure, count: 1 });
+        }
+    }
+    for (const row of rows) {
+        if (row.failure) row.text += ' · ' + row.failure;
+    }
+    return rows;
+}
+
+function createActivity(client, onTick) {
+    let phase, timer;
+    const elapsed = () => (phase.offline ?? performance.now()) - phase.start;
+    function schedule() {
+        const ms = elapsed();
+        timer = setTimeout(() => {
+            schedule();
+            onTick();
+        }, Math.ceil(ms < 10000 ? 10000 - ms : 1000 - ms % 1000));
+    }
+    const unstate = client.onState(({ task, connected }) => {
+        if (!connected) {
+            if (phase) phase.offline = performance.now();
+            clearTimeout(timer);
+            return;
+        }
+        const model = task?.state === 'running' && task.activity?.kind === 'model';
+        const step = task?.steps?.at(-1)?.number ?? task?.step_count ?? 0;
+        if (model && phase?.id === task.id && phase.step === step) {
+            if (phase.offline == null) return;
+            phase.start += performance.now() - phase.offline;
+            phase.offline = null;
+        } else {
+            clearTimeout(timer);
+            phase = model ? { id: task.id, step, start: performance.now() } : null;
+        }
+        if (phase) schedule();
+    });
+    function slowText() {
+        const seconds = phase && Math.floor(elapsed() / 1000);
+        return seconds >= 10 ? tr('slowModel')(durationText(seconds)) : '';
+    }
+    return {
+        status(task, previous) {
+            if (acting(task.activity)) return previous || tr('looking');
+            return slowText() || tr(task.activity?.kind === 'wait' ? 'waiting' : 'looking');
+        },
+        capsule: task => slowText() || recentActions(task).at(-1)?.text || tr('looking'),
+        destroy() {
+            clearTimeout(timer);
+            unstate();
+        },
+    };
 }
 
 function timingText(timing) {
@@ -176,4 +244,4 @@ function timingText(timing) {
     return present.map(([field, key]) => `${tr(key)} ${(timing[field] - base).toFixed(1)} s`).join(' · ');
 }
 
-export { tr, ended, live, fmtNumber, durationText, commandText, activityText, pauseText, errorText, resultText, resultBad, timingText };
+export { tr, ended, live, fmtNumber, durationText, commandText, recentActions, createActivity, pauseText, errorText, stepFailure, timingText };

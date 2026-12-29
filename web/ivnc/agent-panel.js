@@ -2,7 +2,7 @@ import agentStyles from './agent.css?inline';
 import { createAgentChat } from './agent-chat.js';
 import { createConversationList } from './agent-list.js';
 import { onLangChange } from './lib/i18n.js?v=1';
-import { tr, ended, live, activityText, pauseText, errorText } from './agent-text.js';
+import { tr, ended, live, createActivity, pauseText, errorText } from './agent-text.js';
 import { releaseOverlayInput } from './overlay-manager.js';
 
 // Task ids persist across restarts, so a dismissed result stays closed on reload.
@@ -145,6 +145,10 @@ export function createAgentPanel({
     let heldKey = '';
     let announced = '';
     const rememberedNames = new Map();
+    const progress = createActivity(client, () => {
+        if (expanded) chat?.refreshActivity();
+        else refreshCapsuleText();
+    });
 
     const targetInfo = () => getTarget?.() || {};
 
@@ -181,7 +185,7 @@ export function createAgentPanel({
                 notice.textContent = tr('missing');
             },
             desktop: {
-                getTarget: targetInfo, activateTarget, instructed, taskName,
+                getTarget: targetInfo, activateTarget, instructed, taskName, progress,
                 canView: (target, info) => !!targetKey(target) && targetKey(target) !== info.key,
                 started(id, text, info) {
                     rememberTarget(info.key, info.name);
@@ -263,9 +267,14 @@ export function createAgentPanel({
     function stateText() {
         if (!task) return '';
         if (!connected) return tr('connecting');
-        if (task.state === 'running') return activityText(task.activity);
+        if (task.state === 'running') return progress.capsule(task);
         if (task.state === 'paused') return pauseText(task);
         return task.summary || tr(task.state === 'done' ? 'taskDone' : 'taskStopped');
+    }
+
+    function refreshCapsuleText() {
+        capActivity.textContent = stateText();
+        capsuleMain.setAttribute('aria-label', `${capName.textContent} · ${capActivity.textContent}`);
     }
 
     function renderCapsule(info) {
@@ -273,11 +282,10 @@ export function createAgentPanel({
         capsule.hidden = !show;
         if (!show) return;
         capName.textContent = taskName();
-        capActivity.textContent = stateText();
+        refreshCapsuleText();
         const count = task.steps?.at(-1)?.number || task.steps?.length || 0;
         capCount.textContent = tr('stepCount')(count);
         capsuleMain.setAttribute('aria-expanded', String(expanded));
-        capsuleMain.setAttribute('aria-label', `${taskName()} · ${stateText()}`);
         viewButton.hidden = !taskKey() || taskMatchesView(info);
         pauseButton.hidden = !(task.state === 'running' || task.state === 'paused');
         stopButton.hidden = !live(task);
@@ -453,6 +461,7 @@ export function createAgentPanel({
             window.removeEventListener('blur', clearKey);
             conversations?.destroy();
             chat?.destroy();
+            progress.destroy();
             offState();
             untranslate();
             client.destroy();
