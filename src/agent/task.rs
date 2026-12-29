@@ -1,7 +1,7 @@
 use super::{
     command::{
-        point_to_desktop, to_agent_action, Command, CoordinateSpace, Drawing, Line, LineParser,
-        Modifiers, MouseButton, Shape,
+        point_to_desktop, to_agent_action, CloseKey, Command, CoordinateSpace, Drawing, Line,
+        LineParser, Modifiers, MouseButton, Shape,
     },
     context::{History, InvalidLine as ContextInvalidLine, RoundRecord, RoundResult, TaskContext},
     engine::{EngineError, EngineErrorKind, EngineEvent, TurnTiming, Usage},
@@ -20,7 +20,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use xkbcommon::xkb::keysyms::{KEY_Control_L, KEY_Return, KEY_F4};
+use xkbcommon::xkb::keysyms::KEY_Return;
 
 // Until the lease is held, a person's Escape still goes to the application.
 const ACQUIRE_RETRY: Duration = Duration::from_millis(100);
@@ -250,6 +250,13 @@ pub(super) struct AppCleanup {
     pub inherited: BTreeMap<String, String>,
 }
 
+impl AppCleanup {
+    fn owns_windows(&self, id: &str) -> bool {
+        self.started.contains_key(id)
+            || (self.original.app_id() != id && self.inherited.contains_key(id))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct RemainingApp {
     pub label: String,
@@ -260,11 +267,6 @@ fn browser_suffix(title: &str) -> Option<&'static str> {
     [" - Google Chrome", " - Chromium", " — Mozilla Firefox"]
         .into_iter()
         .find(|suffix| title.ends_with(suffix))
-}
-
-fn tab_close_key(command: &Command) -> bool {
-    command.is_ctrl_w()
-        || matches!(command, Command::Key { keysyms } if keysyms.as_slice() == [KEY_Control_L, KEY_F4])
 }
 
 fn blank_tab(title: &str) -> bool {
@@ -416,6 +418,16 @@ impl From<&SceneState> for WindowHistory {
             scene.window_count,
             scene.focused_window_key,
         )
+    }
+}
+
+impl WindowHistory {
+    fn protects_window(&self, focus: Option<uuid::Uuid>, count: usize) -> bool {
+        let Self(_, first_count, first_key) = self;
+        // Window keys do not survive a restart. Only an extra window can then be closed.
+        first_key
+            .zip(focus)
+            .map_or(count <= *first_count, |(a, b)| a == b)
     }
 }
 
@@ -584,6 +596,13 @@ struct CleanupCheck {
     given: bool,
 }
 
+fn mentions(request: &str, english: &[&str], chinese: &[&str]) -> bool {
+    request
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .any(|word| english.iter().any(|w| word.eq_ignore_ascii_case(w)))
+        || chinese.iter().any(|word| request.contains(word))
+}
+
 fn may_want_app_open(request: &str) -> bool {
     let english = [
         "open", "opened", "start", "launch", "run", "running", "keep", "leave",
@@ -600,10 +619,17 @@ fn may_want_app_open(request: &str) -> bool {
         "不要关",
         "不关",
     ];
-    request
-        .split(|c: char| !c.is_alphanumeric() && c != '_')
-        .any(|word| english.iter().any(|w| word.eq_ignore_ascii_case(w)))
-        || chinese.iter().any(|word| request.contains(word))
+    mentions(request, &english, &chinese)
+}
+
+fn mentions_closing(request: &str) -> bool {
+    mentions(
+        request,
+        &[
+            "close", "closed", "closing", "quit", "quitting", "exit", "exiting",
+        ],
+        &["关闭", "关掉", "关上", "退出"],
+    )
 }
 
 fn current_requests<'a>(request: &'a str, history: &'a History) -> impl Iterator<Item = &'a str> {
@@ -957,7 +983,7 @@ enum CommandOutcome {
     Ok,
     Listed(String),
     Rejected(String),
-    ProtectedTab(&'static str),
+    ProtectedClose(&'static str),
     WaitingForTabClose,
     Painted(usize),
     WaitedForClicks(Duration),
@@ -972,7 +998,7 @@ impl CommandOutcome {
     fn withheld(&self) -> bool {
         matches!(
             self,
-            Self::ProtectedTab(_)
+            Self::ProtectedClose(_)
                 | Self::WaitingForTabClose
                 | Self::Painted(_)
                 | Self::WaitedForClicks(_)
@@ -994,7 +1020,7 @@ impl CommandOutcome {
             Self::Ok => "ok".into(),
             Self::Listed(list) => list.clone(),
             Self::Rejected(reason) => format!("rejected: {reason}"),
-            Self::ProtectedTab(reason) => format!("not done: {reason}"),
+            Self::ProtectedClose(reason) => format!("not done: {reason}"),
             Self::WaitingForTabClose => "not pressed: the screen does not yet show that the last tab was closed. Reply wait 2000 then look.".into(),
             Self::Painted(_) => "not clicked: this spot did not react before and still looks the same, so scroll past the picture, open another page, or write done.".into(),
             Self::WaitedForClicks(_) => "not clicked: waited instead, an earlier click may still be working".into(),
@@ -1016,7 +1042,7 @@ impl CommandOutcome {
         match self {
             Self::Ok | Self::Listed(_) => StepResult::Ok,
             Self::Rejected(reason) => StepResult::Rejected(reason.clone()),
-            Self::ProtectedTab(_) | Self::WaitingForTabClose | Self::WaitedForClicks(_) => {
+            Self::ProtectedClose(_) | Self::WaitingForTabClose | Self::WaitedForClicks(_) => {
                 StepResult::Rejected(self.text())
             }
             Self::Painted(_) => StepResult::Rejected("picture_button".into()),
@@ -2419,9 +2445,7 @@ impl TaskMachine {
             Input::Closed { epoch, result } => {
                 if matches!(self.pending_app(epoch, now), Some(Command::Close { .. })) {
                     let outcome = result.map(|id| {
-                        self.cleanup.started.remove(&id);
-                        self.cleanup.inherited.remove(&id);
-                        self.forget_app(&id);
+                        self.forget_stopped_app(&id);
                         CommandOutcome::Ok
                     });
                     self.app_result(outcome, None, now, effects);
@@ -3450,7 +3474,7 @@ impl TaskMachine {
                     post = Some((PauseReason::Takeover, "the person took control".into()));
                 }
                 CommandOutcome::Skipped
-                | CommandOutcome::ProtectedTab(_)
+                | CommandOutcome::ProtectedClose(_)
                 | CommandOutcome::WaitingForTabClose
                 | CommandOutcome::Painted(_)
                 | CommandOutcome::WaitedForClicks(_)
@@ -4310,6 +4334,25 @@ impl TaskMachine {
         }
     }
 
+    // A new connection may be to a worker restarted by the user while we were away.
+    pub(super) fn check_app_generation(&mut self, generation: impl FnOnce(&str) -> Option<String>) {
+        let id = self.target.app_id();
+        let expected = self
+            .cleanup
+            .started
+            .get(id)
+            .or_else(|| self.cleanup.inherited.get(id));
+        if expected.is_some_and(|saved| generation(id).as_ref() != Some(saved)) {
+            self.forget_stopped_app(&id.to_owned());
+        }
+    }
+
+    fn forget_stopped_app(&mut self, id: &str) {
+        self.cleanup.started.remove(id);
+        self.cleanup.inherited.remove(id);
+        self.forget_app(id);
+    }
+
     fn forget_app(&mut self, id: &str) {
         self.done_check.forget_app(id);
         self.pending_closes.remove(id);
@@ -4531,15 +4574,16 @@ impl TaskMachine {
     }
 
     fn blocked_close(&self, command: &Command, now: Instant) -> Option<CommandOutcome> {
-        if tab_close_key(command) {
-            let round = self.round.as_ref()?;
+        let round = self.round.as_ref()?;
+        let id = self.target.app_id();
+        let scene = &round.picture.as_ref()?.scene;
+        let key = command.close_key();
+        if key == Some(CloseKey::Tab) {
             if let Some(reason) = round.tab_protection {
-                return Some(CommandOutcome::ProtectedTab(reason));
+                return Some(CommandOutcome::ProtectedClose(reason));
             }
             // An unread counter can change while the model is replying. Also
             // check the live title in case the starting tab just came back.
-            let id = self.target.app_id();
-            let scene = &round.picture.as_ref()?.scene;
             if self.done_check.protects_page(
                 id,
                 scene.focused_window_title.as_deref(),
@@ -4549,7 +4593,7 @@ impl TaskMachine {
                 self.latest_title.as_deref(),
                 self.latest_focus,
             ) {
-                return Some(CommandOutcome::ProtectedTab(
+                return Some(CommandOutcome::ProtectedClose(
                     if self.done_check.cleaning_up() {
                         "this page was open when the task began. To close another tab, click the x on it."
                     } else {
@@ -4557,14 +4601,29 @@ impl TaskMachine {
                     },
                 ));
             }
+        } else if matches!(key, Some(CloseKey::Window | CloseKey::Quit))
+            && !self.cleanup.owns_windows(id)
+            && !current_requests(&self.request_text, &self.context.history).any(mentions_closing)
+        {
+            // Quit can take the user's window with it even from a temporary dialog.
+            if key == Some(CloseKey::Quit)
+                || self.done_check.first_windows.get(id).is_none_or(|first| {
+                    first.protects_window(scene.focused_window_key, scene.window_count)
+                        || first.protects_window(self.latest_focus, self.latest_windows)
+                })
+            {
+                return Some(CommandOutcome::ProtectedClose(
+                    "this would close the user's window and everything in it. To leave a page or picture use key alt+left. To finish write done.",
+                ));
+            }
         }
-        let close = self.pending_closes.get(self.target.app_id())?;
+        let close = self.pending_closes.get(id)?;
         if !close.waiting(self.running_elapsed(now)) {
             return None;
         }
         Some(match close.watch {
             CloseWatch::Tab { .. } => CommandOutcome::WaitingForTabClose,
-            CloseWatch::AnyChangeSince(_) => CommandOutcome::ProtectedTab(
+            CloseWatch::AnyChangeSince(_) => CommandOutcome::ProtectedClose(
                 "The last close has had no visible effect yet. Reply wait 2000 then look.",
             ),
         })
@@ -4659,7 +4718,7 @@ impl TaskMachine {
             self.pending_closes
                 .retain(|_, close| close.waiting(elapsed));
             // ReplaceTab ends with Ctrl+W. Another close can shut the last blank tab.
-            let (watch, window) = if (tab_close_key(&command)
+            let (watch, window) = if (command.close_key() == Some(CloseKey::Tab)
                 || matches!(command, Command::ReplaceTab))
                 && page_title(&picture.scene)
                     .and_then(browser_suffix)
@@ -9168,6 +9227,199 @@ mod tests {
     }
 
     #[test]
+    fn zooming_the_march_report_and_pressing_minus_cannot_close_the_browser() {
+        let report = |frame| {
+            let mut page = image_tab(frame);
+            page.scene.focused_window_title = Some("reports.png - Google Chrome".into());
+            page
+        };
+        let mut h = browser_task(
+            "Export the March report and tell me the file name",
+            report(1),
+        );
+        let next = zoom_click(&mut h, 1, "click 712 127 \"Export\"", report(2));
+        assert!(request_text(&next).contains(MAGNIFIER_NOTICE));
+        let mut effects = h.text(
+            2,
+            "key minus\nkey minus\nkey minus\nkey minus\nkey alt+f4\nkey enter\n",
+        );
+        for id in 2..=5 {
+            assert_eq!(act_commands(&effects), [id]);
+            h.result(id, ActionResult::Ok);
+            assert_eq!(h.machine.steps.last().unwrap().text, "key -");
+            effects = h.tick(120);
+        }
+        assert!(act_commands(&effects).is_empty());
+        h.tick(400);
+        assert_eq!(h.machine.next_command, 6);
+        assert_eq!(h.machine.steps_in_quota, 6);
+        assert!(h.machine.pending_closes.is_empty());
+        let next = request_text(&h.round_with_picture(3, report(2), None));
+        assert!(next.contains("key alt+f4 -> not done: this would close the user's window"));
+        assert!(next.contains("key alt+left") && next.contains("write done"));
+        assert!(!next.contains("unknown key"));
+    }
+
+    #[test]
+    fn window_closes_check_both_focus_keys_even_after_a_title_change() {
+        let first = browser_picture(1, START_PAGE);
+        let mut original = browser_picture(2, GUIDE);
+        original.scene.window_count = 2;
+        let mut second = original.clone();
+        second.scene.focused_window_key = Some(uuid::Uuid::from_u128(11));
+        for key in ["alt+f4", "ctrl+shift+w", "control+W"] {
+            for (picture, live) in [
+                (&original, &original),
+                (&original, &second),
+                (&second, &original),
+            ] {
+                let mut h = browser_task("Read it", first.clone());
+                h.text(1, "look\n");
+                h.round_with_picture(2, picture.clone(), None);
+                h.change_with_scene(3, h.now, 0.01, live.scene.clone());
+                assert!(act_commands(&h.text(2, &format!("key {key}\n"))).is_empty());
+                assert!(matches!(
+                    h.machine.steps.last().unwrap().result,
+                    StepResult::Rejected(_)
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn a_temporary_window_can_be_closed_but_quit_would_also_close_the_original() {
+        for (key, allowed) in [
+            ("alt+f4", true),
+            ("ctrl+shift+w", true),
+            ("ctrl+q", false),
+            ("ctrl+shift+q", false),
+            ("control+Q", false),
+        ] {
+            let mut h = browser_task("Read it", browser_picture(1, START_PAGE));
+            h.text(1, "key ctrl+n\nlook\n");
+            h.result(1, ActionResult::Ok);
+            h.tick(400);
+            let mut second = browser_picture(2, START_PAGE);
+            second.scene.focused_window_key = Some(uuid::Uuid::from_u128(11));
+            second.scene.window_count = 2;
+            h.round_with_picture(2, second, None);
+            let actions = act_commands(&h.text(2, &format!("key {key}\n")));
+            assert_eq!(actions == [2], allowed, "{key}");
+        }
+    }
+
+    #[test]
+    fn after_restart_both_views_must_have_more_windows_than_at_first() {
+        let mut h = browser_task("Read it", browser_picture(1, START_PAGE));
+        h.input(Input::Pause);
+        let data = serde_json::to_value(h.machine.record(h.now)).unwrap();
+        let mut record: TaskRecord = serde_json::from_value(data).unwrap();
+        record.restart();
+        h.machine = TaskMachine::restore(record, TaskSettings::default(), false, h.now, 0).unwrap();
+        h.input(Input::Resume);
+        for (turn, count, live) in [(2, 1, 1), (3, 2, 1), (4, 1, 2), (5, 2, 2)] {
+            let mut page = browser_picture(turn * 2, GUIDE);
+            page.scene.focused_window_key = Some(uuid::Uuid::from_u128(11));
+            page.scene.window_count = count;
+            h.round_with_picture(turn, page.clone(), None);
+            page.scene.window_count = live;
+            h.change_with_scene(turn * 2 + 1, h.now, 0.01, page.scene);
+            let actions = act_commands(&h.text(turn, "key alt+f4\n"));
+            assert_eq!(actions == [1], turn == 5);
+        }
+    }
+
+    #[test]
+    fn editor_windows_are_protected_unless_the_task_or_conversation_owns_the_app() {
+        for owner in ["user", "task", "conversation", "restarted"] {
+            let mut h = Harness::apps();
+            let inherited = BTreeMap::from([("mail".into(), "first".into())]);
+            h.machine
+                .follow_up(7, Some("Earlier tasks: close Mail".into()), inherited);
+            h.start_task();
+            assert!(act_commands(&h.text(1, "key ctrl+q\n")).is_empty());
+            h.start_round(2, 1);
+            if owner == "task" {
+                h.text(2, "start Editor\n");
+                h.input(Input::AppStarted {
+                    id: "editor".into(),
+                    generation: "current".into(),
+                });
+            } else {
+                if owner != "user" {
+                    h.machine
+                        .cleanup
+                        .inherited
+                        .insert("editor".into(), "current".into());
+                }
+                h.text(2, "switch Editor\n");
+            }
+            h.input(connected(h.machine.run_epoch, "Editor", false));
+            let generation = if owner == "restarted" {
+                "new"
+            } else {
+                "current"
+            };
+            h.machine.check_app_generation(|_| Some(generation.into()));
+            h.round_with_picture(3, browser_picture(1, "Draft — Editor"), None);
+            let actions = act_commands(&h.text(3, "key alt+f4\n"));
+            assert_eq!(
+                actions == [1],
+                matches!(owner, "task" | "conversation"),
+                "{owner}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_current_user_close_words_allow_window_shortcuts() {
+        for request in [
+            "关闭浏览器",
+            "把窗口关掉",
+            "关上窗口",
+            "退出",
+            "Please CLOSE it",
+            "quit the editor",
+            "Exit!",
+        ] {
+            let mut h = browser_task(request, picture(1));
+            assert_eq!(act_commands(&h.text(1, "key ctrl+q\n")), [1], "{request}");
+        }
+        let mut h = browser_task("Find the closest exit_code", picture(1));
+        assert!(act_commands(&h.text(1, "note \"close it\"\nkey alt+f4\n")).is_empty());
+        h.input(Input::Say {
+            text: "现在关闭它".into(),
+        });
+        h.start_round(2, 1);
+        assert_eq!(act_commands(&h.text(2, "key alt+f4\n")), [1]);
+    }
+
+    #[test]
+    fn repeated_window_refusals_reach_the_step_limit_and_keep_the_cleanup_answer() {
+        let mut h = browser_task("Read it", browser_picture(1, START_PAGE));
+        request_cleanup(&mut h);
+        h.machine.settings.step_limit = 8;
+        let before = h.machine.repetition.ineffective;
+        for turn in 2..=8 {
+            h.round_with_picture(turn, browser_picture(2, GUIDE), None);
+            assert!(act_commands(&h.text(turn, "key alt+f4\n")).is_empty());
+            assert_eq!(h.machine.steps_in_quota, turn as usize);
+            assert_eq!(h.machine.repetition.ineffective, before);
+            assert_eq!(h.machine.next_command, 2);
+            assert!(!h.machine.done_check.input_since_check);
+            assert_eq!(h.machine.done_check.answer.as_deref(), Some("30"));
+        }
+        assert_eq!(h.machine.reason, Some(PauseReason::Limit));
+        h.input(Input::Resume);
+        for turn in 9..=10 {
+            h.round_with_picture(turn, browser_picture(2, GUIDE), None);
+            h.text(turn, "done\n");
+        }
+        assert_eq!(h.machine.state, TaskState::Done);
+        assert_eq!(h.machine.summary.as_deref(), Some("30"));
+    }
+
+    #[test]
     fn ctrl_w_can_close_a_new_browser_window_with_the_same_title() {
         let blank = "New Tab - Google Chrome";
         let mut h = browser_task("Read it", browser_picture(1, blank));
@@ -10113,11 +10365,11 @@ mod tests {
             "alt+f4",
             "F4+option",
             "ctrl+q",
+            "ctrl+shift+q",
             "control+Q",
             "replacetab",
         ] {
-            let mut h = Harness::new(TaskSettings::default());
-            h.start_task();
+            let mut h = browser_task("Close it", picture(1));
             let first = if combo == "replacetab" {
                 combo.into()
             } else {

@@ -1091,6 +1091,9 @@ impl Runner {
     }
 
     fn install_port(&mut self, port: AgentPort, mut events: AgentEvents) -> u64 {
+        if let Some(apps) = &self.targets.apps {
+            self.machine.check_app_generation(|id| apps.generation(id));
+        }
         let id = self.next_port;
         self.next_port += 1;
         let tx = self.port_tx.clone();
