@@ -168,8 +168,10 @@ impl AgentStore {
     ) -> Result<Self, String> {
         db.busy_timeout(Duration::from_secs(5))
             .map_err(|e| e.to_string())?;
+        // Clear old encrypted task data in SQLite's free space on updates and deletions.
         db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS settings (
+            "PRAGMA secure_delete=ON;
+             CREATE TABLE IF NOT EXISTS settings (
                id INTEGER PRIMARY KEY CHECK(id=1),
                data TEXT NOT NULL,
                key BLOB

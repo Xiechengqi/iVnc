@@ -3062,6 +3062,171 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn conversation_details_include_web_pages_after_restarting() {
+        let (base, _, model) = mock_server(|_, _| vec![chat_response("done \"OK\"\n", 1, 1)]).await;
+        let store = configured_store(&base);
+        let mut screen = super::super::run::tests::picture(1);
+        screen.scene.focused_window_title = Some("(2) News - Google Chrome".into());
+        let controls = ScriptControls::default();
+        controls.pictures.lock().unwrap().push_back(screen);
+        let factory = Arc::new(PortFactory::new(controls));
+        let service = service_with_connector(store.clone(), None, factory_connector(&factory));
+        let desktop = json!({"desktop":true});
+        let task = service.start("Read".into(), Some(&desktop), None).unwrap();
+        wait_task(&service, |v| v.state == TaskState::Done).await;
+        service
+            .start("Continue".into(), Some(&desktop), Some(task.conversation))
+            .unwrap();
+        wait_task(&service, |v| v.id != task.id && v.state == TaskState::Done).await;
+
+        let restored = service_with_connector(store, None, unused_connector());
+        let (url, server) = listen(browser_router(browser_state(true, &restored))).await;
+        let api = url.replace("ws://", "http://").replace("/ws", "");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let data: Value = client
+            .get(format!("{api}/conversations/{}", task.conversation))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(data["tasks"][0]["pages"], json!(["News"]));
+        assert!(data["tasks"][0]["last_round"].get("pages").is_none());
+        assert_eq!(data["tasks"].as_array().unwrap().len(), 2);
+        assert!(data["tasks"][1].get("pages").is_none());
+        for route in ["conversations", "tasks"] {
+            let list: Value = client
+                .get(format!("{api}/{route}"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let rows = list[route].as_array().unwrap();
+            assert!(!rows.is_empty() && rows.iter().all(|row| row.get("pages").is_none()));
+        }
+        server.abort();
+        model.abort();
+    }
+
+    #[tokio::test]
+    async fn deleting_a_conversation_removes_page_titles_and_sites_from_the_api_and_disk() {
+        use super::super::run::tests::picture;
+        use crate::compositor::agent_seat::ActionResult;
+        use std::fs;
+
+        const TITLE: &str = "Private timetable";
+        const SITE: &str = "remove-me.example";
+        let root = tempfile::tempdir().unwrap();
+        let store = Arc::new(AgentStore::open_at(root.path()).unwrap());
+        let (base, _, model) = mock_server(|_, turn| {
+            let reply = match turn {
+                1 => "type \"https://www.remove-me.example/\\n\"\n",
+                2 => "ask \"Continue?\"\n",
+                _ => "done \"OK\"\n",
+            };
+            vec![chat_response(reply, 1, 1)]
+        })
+        .await;
+        store
+            .save(&parse_patch(&json!({"base_url":base,"model":"test"})).unwrap())
+            .unwrap();
+        let mut blank = picture(1);
+        blank.scene.focused_window_title = Some("New Tab - Google Chrome".into());
+        let mut page = picture(2);
+        page.scene.focused_window_title = Some(format!("{TITLE} - Google Chrome"));
+        let controls = ScriptControls::default();
+        *controls.pictures.lock().unwrap() = [blank, page.clone(), page].into();
+        let factory = Arc::new(PortFactory::new(controls));
+        let service = service_with_connector(store.clone(), None, factory_connector(&factory));
+        let task = service
+            .start("Read".into(), Some(&json!({"desktop":true})), None)
+            .unwrap();
+        factory.wait_connects(1).await;
+        let port = factory.script(0);
+        for n in 1..=2 {
+            port.wait_actions(n).await;
+            port.result(n as u64, ActionResult::Ok);
+        }
+
+        // A plaintext scan alone would pass even before deleting the encrypted row.
+        // Track both versions, including the larger checkpoint used for resuming.
+        let path = root.path().join("agent.db");
+        let saved_version = |ended| {
+            let record = store.tasks(ended, Some(task.id)).unwrap().pop().unwrap();
+            assert_eq!(record.view.pages, [TITLE]);
+            assert_eq!(record.view.steps[0].site.as_deref(), Some(SITE));
+            let sealed: Vec<u8> = rusqlite::Connection::open(&path)
+                .unwrap()
+                .query_row("SELECT data FROM tasks WHERE id=?1", [task.id], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            let marker = sealed[..32].to_vec();
+            assert!(fs::read(&path)
+                .unwrap()
+                .windows(marker.len())
+                .any(|w| w == marker));
+            marker
+        };
+        wait_task(&service, |v| v.question.is_some()).await;
+        let paused = saved_version(false);
+        service.say("Yes".into()).unwrap();
+        wait_task(&service, |v| v.state == TaskState::Done).await;
+        let ended = saved_version(true);
+
+        let (url, server) = listen(browser_router(browser_state(true, &service))).await;
+        let api = url.replace("ws://", "http://").replace("/ws", "");
+        let item = format!("{api}/conversations/{}", task.conversation);
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let before: Value = client
+            .get(&item)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(before["tasks"][0]["pages"], json!([TITLE]));
+        assert_eq!(before["tasks"][0]["steps"][0]["site"], SITE);
+        assert!(client
+            .delete(&item)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success());
+        assert!(service.snapshot().task.is_none());
+        for (route, id) in [("conversations", task.conversation), ("tasks", task.id)] {
+            let list = format!("{api}/{route}");
+            let detail = client.get(format!("{list}/{id}")).send().await.unwrap();
+            assert_eq!(detail.status(), StatusCode::NOT_FOUND);
+            let body = detail.text().await.unwrap();
+            assert!(!body.contains(TITLE) && !body.contains(SITE));
+            let data: Value = client.get(list).send().await.unwrap().json().await.unwrap();
+            assert_eq!(data[route], json!([]));
+        }
+        // Include any temporary files, journals and backups in the data directory.
+        for entry in fs::read_dir(root.path()).unwrap() {
+            let file = entry.unwrap().path();
+            let data = fs::read(&file).unwrap();
+            for needle in [TITLE.as_bytes(), SITE.as_bytes(), &paused, &ended] {
+                assert!(
+                    !data.windows(needle.len()).any(|w| w == needle),
+                    "task data left in {file:?}"
+                );
+            }
+        }
+        let reopened = AgentStore::open_at(root.path()).unwrap();
+        assert!(reopened.tasks(true, None).unwrap().is_empty());
+        assert!(reopened.tasks(false, None).unwrap().is_empty());
+        server.abort();
+        model.abort();
+    }
+
+    #[tokio::test]
     async fn picture_tracks_model_rounds_and_never_enters_saved_history() {
         use super::super::run::tests::picture as screen;
         let (base, _, model) = mock_server(|_, index| {

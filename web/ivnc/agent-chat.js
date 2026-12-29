@@ -14,6 +14,7 @@ const strings = {
         copy: '复制', copied: '已复制', copyFailed: '复制失败，请选中文字复制。',
         otherQuestion: '另一个对话在等你回答。',
         working: name => name ? `正在操作 ${name}` : '正在操作', tidying: '正在收尾', ask: '需要你回答',
+        pages: '看过的网页', morePages: n => `另有 ${n} 个`,
         details: '详情', picture: '放大画面', screen: '模型上次看到的画面', user: '你',
         answerScreen: '给出答案时的画面', enlargeAnswer: label => label + '，放大画面',
         failed: '无法加载对话。', elapsed: time => '已用 ' + time,
@@ -26,6 +27,7 @@ const strings = {
         copy: 'Copy', copied: 'Copied', copyFailed: 'Could not copy. Select the text to copy it.',
         otherQuestion: 'Another conversation is waiting for your answer.',
         working: name => name ? `Working in ${name}` : 'Working', tidying: 'Tidying up', ask: 'Your answer is needed',
+        pages: 'Pages viewed', morePages: n => `${n} more`,
         details: 'Details', picture: 'Enlarge picture', screen: 'Last picture seen by the model', user: 'You',
         answerScreen: 'Screen when the answer was given', enlargeAnswer: label => label + ', enlarge picture',
         failed: 'Could not load conversation.', elapsed: time => time + ' elapsed',
@@ -71,12 +73,25 @@ function renderSteps(list, task) {
     list.replaceChildren();
     if (!task.steps?.length) return list.append(tr('noSteps'));
     for (const step of task.steps) {
-        const row = node('li', '', commandText(step.kind, step.text));
+        const row = node('li', '', commandText(step.kind, step.text, step.site));
         row.value = step.number;
         const failure = stepFailure(step);
         if (failure) row.append(node('span', 'chat-bad', ' · ' + failure));
         list.append(row);
     }
+}
+
+function renderPages(section, pages) {
+    const heading = node('strong', '', t().pages);
+    if (pages.length > 4) heading.append(node('span', '', ' · ' + t().morePages(pages.length - 4)));
+    const list = node('ul', '');
+    for (const title of pages.slice(-4)) {
+        const item = node('li', '', title);
+        item.dir = 'auto';
+        item.title = title;
+        list.append(item);
+    }
+    section.replaceChildren(heading, list);
 }
 
 function renderRecent(list, task) {
@@ -445,6 +460,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
         request.setAttribute('aria-label', t().user);
         const additions = node('div', 'chat-additions');
         const answer = node('div', 'chat-answer');
+        const pages = node('div', 'chat-pages');
         const body = node('section', 'chat-card');
         const info = node('div', 'chat-info'), heading = node('h2', 'chat-state');
         const recent = node('ol', 'chat-recent');
@@ -489,9 +505,21 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
                 else if (answerText(next)) answer.append(message('chat-text', next.summary));
                 answer.classList.toggle('chat-question', !!question);
             }
+            if (answerText(next) && (next.tidying || next.state === 'done') && next.pages?.length) {
+                if (!pages.parentElement || JSON.stringify(previous.pages) !== JSON.stringify(next.pages)) {
+                    renderPages(pages, next.pages);
+                    body.before(pages);
+                }
+            } else pages.remove();
             const name = next.target?.name || (next.target?.desktop && desktop?.taskName());
-            heading.textContent = next.state !== 'running' ? stateText(next)
+            const label = next.state !== 'running' ? stateText(next)
                 : next.tidying ? t().tidying : t().working(name);
+            const page = next.state === 'running' && !next.tidying ? next.page || '' : '';
+            if (heading.firstChild?.nodeValue !== label || (heading.firstElementChild?.textContent || '') !== page) {
+                heading.textContent = label;
+                if (page) heading.append(' · ', node('bdi', '', page));
+                heading.title = heading.textContent;
+            }
             if (hasResult(next) || question) {
                 recent.remove();
                 activity.textContent = '';
