@@ -1449,6 +1449,7 @@ const PICTURE_RETURN_NOTICE: &str = "You came back to the picture whose painted 
 const PICTURE_WORK_RETURN_NOTICE: &str = r#"You came back to the picture whose painted button you already clicked. That click did nothing: no file, no message and no other result of it exists anywhere, and searching longer will not find one. If you came back to read a value the task needs, start your reply with note "that value". Otherwise, unless you can see the real control outside the picture, your reply must be done, telling the user that the button is only in a picture."#;
 const BACK_AND_FORTH_NOTICE: &str = "You are alternating between the same two actions. Earlier pictures are gone: if this picture shows a value the task needs, write it down with note now, before you leave.";
 const BACK_AND_FORTH_NOTES_NOTICE: &str = "You are going back and forth between the same two places, but the values under Remembered notes are already saved. Do not go back to look at them again. Use them here: do the next step of the task in this picture now, for example type a noted value into its field or open the next page you have not read. If this picture shows a needed value that is not in the notes, write it down with note first.";
+const FIRST_VISIT_NOTICE: &str = r#"This is the first picture of this page, and you will not see it again after you leave. If it shows something the task needs, such as a price, number, name or date, put note "that value" in this reply before the command that leaves or closes the page. Otherwise go on without a note."#;
 const REVISIT_NOTICE: &str = r#"You were on this page before and left it without a note, so what it showed is lost. Compare this picture with the notes: if it shows a value the task needs that is missing there, your reply must start with note "that value". Do not close or leave this page before that. If the notes already hold everything this page needs, do not write a note: enter the noted value here now."#;
 const SWITCHING_NOTICE: &str = "You switched again without doing anything else. If this picture shows a value the task needs, write it down with note in this reply, before any switch.";
 const SWITCHING_NOTES_NOTICE: &str = "You switched again without doing anything else. The notes above already hold what you wrote down. Do the next step of the task in this application now, using the notes. Do not go back for something that is already noted.";
@@ -1577,6 +1578,7 @@ enum PictureVisit {
 }
 
 enum VisitReminder {
+    First,
     Revisit,
     Picture(String),
     Pause,
@@ -1669,10 +1671,24 @@ impl PageVisits {
                 _ => {}
             }
         }
-        self.recent
+        if let Some(visit) = self
+            .recent
             .iter()
-            .any(|visit| !visit.noted && visit.page.matches(id, &picture.scene))
-            .then_some(VisitReminder::Revisit)
+            .find(|visit| visit.page.matches(id, &picture.scene))
+        {
+            return (!visit.noted).then_some(VisitReminder::Revisit);
+        }
+        let title = page_title(&picture.scene)?;
+        let tab = title.strip_suffix(browser_suffix(title).unwrap_or_default())?;
+        if self.recent.is_empty()
+            || tab.trim().is_empty()
+            || blank_tab(title)
+            || matches!(tab, "Untitled" | "about:blank" | "无标题" | "未命名")
+            || image_file(title).is_some()
+        {
+            return None;
+        }
+        Some(VisitReminder::First)
     }
 
     // A reply and its notes belong to the picture sent, even if the live window has changed.
@@ -3382,13 +3398,11 @@ impl TaskMachine {
                         notices.retain(|notice| !navigation_reminder(notice));
                         notices.push(notice);
                     }
-                    Some(VisitReminder::Revisit)
-                        if !self.click_wait.picture_watch.warning_due
-                            && !notices.iter().any(|notice| navigation_reminder(notice)) =>
-                    {
-                        notices.push(REVISIT_NOTICE.into());
-                    }
-                    _ => {}
+                    None => {}
+                    _ if self.click_wait.picture_watch.warning_due
+                        || notices.iter().any(|notice| navigation_reminder(notice)) => {}
+                    Some(VisitReminder::First) => notices.push(FIRST_VISIT_NOTICE.into()),
+                    Some(VisitReminder::Revisit) => notices.push(REVISIT_NOTICE.into()),
                 }
             }
         }
@@ -14296,6 +14310,115 @@ mod tests {
         h.text(2, "done \"PN-402, Kite, 4\"\n");
         h.text_done(2, false);
         assert_eq!(h.machine.state, TaskState::Done);
+    }
+
+    #[test]
+    fn first_visit_reminds_on_each_offer_but_not_the_start_page_or_a_return() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.input(Input::Start {
+            text: "Compare prices at three shops".into(),
+        });
+        let start = h.round_with_picture(1, browser_picture(1, START_PAGE), None);
+        assert!(has_start_turn(&start, 1));
+        assert!(!request_text(&start).contains(FIRST_VISIT_NOTICE));
+
+        let maple = "Maple - Google Chrome";
+        let cedar = "Cedar - Google Chrome";
+        let birch = "Birch - Google Chrome";
+        let first = open_page(&mut h, 1, "click 40 80", maple, false);
+        assert_picture_reminder(&first, FIRST_VISIT_NOTICE);
+        let second = open_page(&mut h, 2, "note \"Maple 12\"\nclick 80 80", cedar, true);
+        assert_picture_reminder(&second, FIRST_VISIT_NOTICE);
+        let third = open_page(&mut h, 3, "note \"Cedar 15\"\nclick 120 80", birch, false);
+        assert_picture_reminder(&third, FIRST_VISIT_NOTICE);
+
+        let noted = request_text(&open_page(&mut h, 4, "key ctrl+2", maple, false));
+        assert!(!noted.contains(FIRST_VISIT_NOTICE) && !noted.contains(REVISIT_NOTICE));
+        let back = request_text(&open_page(&mut h, 5, "key ctrl+4", birch, false));
+        assert_eq!(back.matches(REVISIT_NOTICE).count(), 1);
+        assert!(!back.contains(FIRST_VISIT_NOTICE));
+    }
+
+    #[test]
+    fn first_visit_skips_blank_image_and_loading_tabs_until_a_real_title() {
+        for title in [
+            None,
+            Some(" "),
+            Some("New Tab - Google Chrome"),
+            Some(REPORT),
+            Some(UNTITLED),
+            Some("about:blank - Chromium"),
+            Some("无标题 — Mozilla Firefox"),
+            Some("未命名 - Google Chrome"),
+        ] {
+            let mut h = Harness::new(TaskSettings::default());
+            h.start_task();
+            h.text(1, "look\n");
+            let tab = SceneState {
+                focused_window_title: title.map(String::from),
+                ..scene()
+            };
+            let loading = h.round_with_scene(2, 2, tab);
+            assert!(has_start_turn(&loading, 2));
+            assert!(
+                !request_text(&loading).contains(FIRST_VISIT_NOTICE),
+                "{title:?}"
+            );
+            h.text(2, "look\n");
+            let loaded = h.round_with_picture(3, browser_picture(3, GUIDE), None);
+            assert_picture_reminder(&loaded, FIRST_VISIT_NOTICE);
+        }
+    }
+
+    #[test]
+    fn first_visit_repeats_on_retry_but_not_when_the_unread_count_changes() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        h.text(1, "look\n");
+        let inbox = "(1) Inbox - Chromium";
+        let first = h.round_with_picture(2, browser_picture(2, inbox), None);
+        assert_picture_reminder(&first, FIRST_VISIT_NOTICE);
+        let next = browser_picture(3, inbox);
+        assert!(has_cancel(
+            &h.change_with_scene(3, h.now, 0.4, next.scene.clone()),
+            2
+        ));
+        h.tick(80);
+        let retry = h.round_with_picture(2, next, None);
+        assert_picture_reminder(&retry, FIRST_VISIT_NOTICE);
+        h.text(3, "look\n");
+        let same = h.round_with_picture(3, browser_picture(4, "(99+) Inbox - Chromium"), None);
+        assert!(has_start_turn(&same, 4));
+        let text = request_text(&same);
+        assert!(!text.contains(FIRST_VISIT_NOTICE) && !text.contains(REVISIT_NOTICE));
+    }
+
+    #[test]
+    fn first_visit_to_an_app_yields_to_the_switching_reminder() {
+        for (command, starting) in [("switch Editor\n", false), ("start Editor\n", true)] {
+            let mut h = Harness::apps();
+            h.start_task();
+            h.text(1, command);
+            h.input(connected(h.machine.run_epoch, "Editor", starting));
+            assert_picture_reminder(&h.start_round(2, 1), FIRST_VISIT_NOTICE);
+            connect_switch(&mut h, 2, "switch Browser\n", "Browser");
+            let next = request_text(&h.start_round(3, 1));
+            assert!(next.contains(SWITCHING_NOTICE));
+            assert!(!next.contains(FIRST_VISIT_NOTICE));
+        }
+    }
+
+    #[test]
+    fn first_visit_during_the_done_check_and_cleanup_does_not_ask_for_notes() {
+        let mut h = browser_task("Read the guide", browser_picture(1, START_PAGE));
+        open_page(&mut h, 1, "key ctrl+2", GUIDE, false);
+        h.text(2, "done \"30\"\n");
+        let check = request_text(&h.round_with_picture(3, browser_picture(3, "Maple"), None));
+        assert!(check.contains("Before the user gets this answer, clean up"));
+        assert!(!check.contains(FIRST_VISIT_NOTICE));
+        let next = request_text(&open_page(&mut h, 3, "key ctrl+w", "Cedar", false));
+        assert!(next.contains("Your answer \"30\" is kept"));
+        assert!(!next.contains(FIRST_VISIT_NOTICE));
     }
 
     #[test]
