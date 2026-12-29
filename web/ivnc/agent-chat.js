@@ -1,5 +1,6 @@
 import chatStyles from './agent-chat.css?inline';
 import { getLang, onLangChange } from './lib/i18n.js?v=1';
+import { appendLinks, parseAnswer, renderAnswer, answerCopy, answerLine } from './agent-answer.js';
 import {
     tr, live, ended, asking, stateText, durationText, createActivity, pauseText, errorText, commandText,
     recentActions, stepFailure, timingText, fmtNumber, taskError, showSettings,
@@ -12,6 +13,7 @@ const strings = {
         other: '另一个对话的任务还没结束。', settings: '在设置中配置模型', retry: '再做一次',
         examples: ['看看有哪些应用可以使用', '总结当前打开的页面', '找出画面中的日期和金额'],
         copy: '复制', copied: '已复制', copyFailed: '复制失败，请选中文字复制。',
+        table: '表格，可左右滚动',
         otherQuestion: '另一个对话在等你回答。',
         working: name => name ? `正在操作 ${name}` : '正在操作', tidying: '正在收尾', ask: '需要你回答',
         pages: '看过的网页', morePages: n => `另有 ${n} 个`,
@@ -25,6 +27,7 @@ const strings = {
         other: 'A task in another conversation is still active.', settings: 'Configure a model in settings', retry: 'Do it again',
         examples: ['Show me which applications are available', 'Summarize the open page', 'Find dates and amounts on the screen'],
         copy: 'Copy', copied: 'Copied', copyFailed: 'Could not copy. Select the text to copy it.',
+        table: 'Table, scrolls sideways',
         otherQuestion: 'Another conversation is waiting for your answer.',
         working: name => name ? `Working in ${name}` : 'Working', tidying: 'Tidying up', ask: 'Your answer is needed',
         pages: 'Pages viewed', morePages: n => `${n} more`,
@@ -53,20 +56,30 @@ function button(className, label, action) {
 
 function message(className, text) {
     const body = node('div', className);
-    let offset = 0;
-    for (const match of text.matchAll(/\bhttps?:\/\/[^\s<>"'，。！？、（）【】]+/gi)) {
-        const address = match[0].replace(/[.,!?;:）)\]]+$/, '');
-        let url;
-        try { url = new URL(address); } catch { continue; }
-        const link = node('a', '', address);
-        link.href = url.href;
-        link.target = '_blank';
-        link.rel = 'noopener noreferrer';
-        body.append(text.slice(offset, match.index), link);
-        offset = match.index + address.length;
-    }
-    body.append(text.slice(offset));
+    appendLinks(body, text);
     return body;
+}
+
+function watchTable(box) {
+    function edges() {
+        box.classList.toggle('chat-left', box.scrollLeft > 0);
+        box.classList.toggle('chat-right', box.scrollLeft + box.clientWidth < box.scrollWidth - .5);
+    }
+    box.onscroll = edges;
+    const observer = new ResizeObserver(() => {
+        if (box.scrollWidth > box.clientWidth) {
+            box.tabIndex = 0;
+            box.setAttribute('role', 'region');
+            box.setAttribute('aria-label', t().table);
+        } else {
+            box.removeAttribute('tabindex');
+            box.removeAttribute('role');
+            box.removeAttribute('aria-label');
+        }
+        edges();
+    });
+    observer.observe(box);
+    observer.observe(box.firstElementChild);
 }
 
 function renderSteps(list, task) {
@@ -474,7 +487,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
         screen.onmousedown = event => { if (document.activeElement === input) event.preventDefault(); };
         const stop = button('chat-stop', tr('stop'), () => control('stop'));
         const again = button('chat-again', t().retry, () => fill(task.request));
-        const copyAnswer = button('chat-copy', t().copy, () => copy(card.task.summary, copyAnswer));
+        const copyAnswer = button('chat-copy', t().copy, () => copy(answerCopy(card.blocks), copyAnswer));
         // Copy stays in place when the buttons before it change at the end.
         actions.append(pause, screen, stop, again, copyAnswer);
         info.append(heading, activity, detail, time, actions);
@@ -502,7 +515,13 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
             if (answerText(previous) !== answerText(next) || asking(previous) !== question || (question && previous.question !== next.question)) {
                 answer.replaceChildren();
                 if (question) answer.append(node('strong', '', t().ask), message('chat-text', next.question || ''));
-                else if (answerText(next)) answer.append(message('chat-text', next.summary));
+                else if (answerText(next)) {
+                    card.blocks = parseAnswer(next.summary);
+                    const text = node('div', 'chat-text');
+                    renderAnswer(text, card.blocks);
+                    answer.append(text);
+                    for (const box of text.querySelectorAll('.chat-table')) watchTable(box);
+                }
                 answer.classList.toggle('chat-question', !!question);
             }
             if (answerText(next) && (next.tidying || next.state === 'done') && next.pages?.length) {
@@ -569,7 +588,8 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
         const key = answerText(task) ? JSON.stringify([task.id, task.summary])
             : [task.id, task.state, task.reason, taskError(task), task.corrections?.length || 0, task.question, task.summary].join('/');
         if (announced === key) return;
-        const text = asking(task) ? task.question : hasResult(task) ? task.summary
+        const text = asking(task) ? task.question : answerText(task) ? answerLine(cards.get(task.id)?.blocks || parseAnswer(task.summary))
+            : hasResult(task) ? ''
             : task.state === 'paused' ? pauseText(task) : task.corrections?.at(-1) || task.request;
         liveRegion.textContent = [task.tidying ? t().tidying : stateText(task), text].filter(Boolean).join(' · ');
         announced = key;
@@ -611,7 +631,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
         onTarget(last?.target);
         renderInput();
         announce(busy() ? current : last);
-        if (sticky) scroll.scrollTop = examples ? 0 : scroll.scrollHeight;
+        followLatest();
     }
 
     function refreshTarget() {
@@ -684,7 +704,11 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
     }
 
     scroll.onscroll = () => { sticky = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 32; };
-    const observer = new ResizeObserver(() => { if (sticky && !examples) scroll.scrollTop = scroll.scrollHeight; });
+    function followLatest() {
+        // Tabbing into a table can put its header just inside the 32px sticky threshold.
+        if (sticky && !document.activeElement?.closest('.chat-table')) scroll.scrollTop = examples ? 0 : scroll.scrollHeight;
+    }
+    const observer = new ResizeObserver(followLatest);
     observer.observe(flow);
     observer.observe(scroll);
     const clock = setInterval(() => {

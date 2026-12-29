@@ -363,6 +363,7 @@ test('AI conversation page', async t => {
                         } finally { await context.close(); }
                     });
                 }
+                await run('answer parser, literal text and size limits', desktop, 'light', answerParser);
                 for (const [device, viewport] of Object.entries({ desktop, phone })) {
                     for (const color of ['light', 'dark']) {
                         const label = device + '-' + color;
@@ -385,6 +386,9 @@ test('AI conversation page', async t => {
                 await run('follow-ups while tidying, stop races and drafts', phone, 'light', tidyingFollowUp);
                 for (const viewport of [desktop, phone, { width: 320, height: 640 }]) {
                     for (const locale of ['zh-CN', 'en-US']) {
+                        for (const color of ['light', 'dark']) {
+                            await run(['table', viewport.width, locale, color].join('-'), viewport, color, answerTable, locale);
+                        }
                         await run(`tidying ${viewport.width} ${locale}`, viewport, 'light', tidying, locale);
                         await run(`answer picture ${viewport.width} ${locale}`, viewport, 'light', answerPicture, locale);
                         await run(`pages viewed ${viewport.width} ${locale}`, viewport, 'light', webPages, locale);
@@ -398,6 +402,179 @@ test('AI conversation page', async t => {
         rmSync(work, { recursive: true, force: true });
     }
 });
+
+async function answerParser(page, api, base) {
+    await page.goto(base + '/app-view/test');
+    await page.evaluate(async () => {
+        const { parseAnswer, renderAnswer, answerCopy, answerLine } = await import('/agent-answer.js');
+        window.format = text => {
+            const blocks = parseAnswer(text), body = document.createElement('div');
+            renderAnswer(body, blocks);
+            document.body.replaceChildren(body);
+            return { copy: answerCopy(blocks), spoken: answerLine(blocks), capsule: answerLine(blocks, '  ') };
+        };
+    });
+    const format = text => page.evaluate(text => format(text), text);
+    const intro = '豆瓣电影 Top250 前 10 名：', last = '数据来自豆瓣电影 Top250 页面。';
+    const table = '| 排名 | 片名 | 上映年份 | 评分 |\n| --- | --- | --- | --- |\n| 1 | 肖申克的救赎 | 1994 | 9.7 |';
+    const values = ['排名', '片名', '上映年份', '评分', '1', '肖申克的救赎', '1994', '9.7'];
+    const tsv = '排名\t片名\t上映年份\t评分\n1\t肖申克的救赎\t1994\t9.7';
+    assert.deepEqual(await format(intro + '\n\n' + table + '\n\n' + last), {
+        copy: intro + '\n\n' + tsv + '\n\n' + last,
+        spoken: intro + ' ' + values.join(', ') + ' ' + last,
+        capsule: intro + ' ' + values.join('  ') + ' ' + last,
+    });
+    assert.deepEqual(await page.locator('th,td').allTextContents(), values);
+    const uneven = 'A|B|**C**\n:--|---|--:\n1|a\\|b\n2|a\tb|c|d|**e**';
+    const expected = 'A\tB\tC\n1\ta|b\t\n2\ta b\tc d e';
+    assert.equal((await format(intro + '\n' + uneven + '\n' + last)).copy, intro + '\n' + expected + '\n' + last);
+    assert.deepEqual(await page.locator('td').allTextContents(), ['1', 'a|b', '', '2', 'a\tb', 'c d e']);
+    assert.deepEqual(await page.locator('table strong').allTextContents(), ['C', 'e']);
+    assert.equal((await format(table + '\n' + uneven)).copy, tsv + '\n' + expected);
+    assert.equal(await page.locator('table').count(), 2);
+
+    const lists = '# One\n## Two\n### 三\n- **first**\n  * next\n• third\n\n07. A\n  - child\n3) B\n9、末尾\n**open\nunclosed**';
+    assert.equal((await format(lists)).copy, 'One\nTwo\n三\n- first\n  - next\n- third\n\n07. A\n  - child\n3) B\n9、末尾\n**open\nunclosed**');
+    assert.deepEqual(await page.locator('strong').allTextContents(), ['One', 'Two', '三', 'first']);
+    assert.deepEqual(await page.locator('ol > li').allTextContents(), ['07. Achild', '3) B', '9、末尾']);
+    assert.deepEqual(await page.locator('li > ul > li').allTextContents(), ['next', 'child']);
+
+    const requests = [];
+    page.on('request', request => requests.push(request.url()));
+    const unsafe = '<img src=x onerror=window.injected=1> <script>window.injected=2</script> javascript:alert(3) [x](javascript:alert(4))';
+    const columns = n => 'A|'.repeat(n) + '\n' + '---|'.repeat(n);
+    const rows = n => 'A|B\n---|---' + '\na|b'.repeat(n);
+    for (const literal of [unsafe, '  A | B\n\n2027. One\r\n#### Four\r*literal* _a_ \x60code\x60 ![alt](picture) **',
+        'A | B\n--- | --- | ---', '1. only\ntext\n2) only', columns(21), rows(501)]) {
+        assert.equal((await format(literal)).copy, literal);
+        assert.equal(await page.locator('body > div').textContent(), literal);
+        assert.equal(await page.locator('body > div *').count(), 0);
+    }
+    await format('A|B\n---|---\n' + unsafe + '|**https://example.org/a**\n- [text](http://example.org/b) ' + unsafe);
+    assert.equal(await page.locator('td').first().textContent(), unsafe);
+    assert.equal(await page.locator('li').textContent(), '[text](http://example.org/b) ' + unsafe);
+    assert.deepEqual(await page.locator('td a, li a').evaluateAll(links => links.map(a => [a.textContent, a.href, a.target, a.rel])),
+        ['https://example.org/a', 'http://example.org/b'].map(url => [url, url, '_blank', 'noopener noreferrer']));
+    assert.equal(await page.locator('img,script,[onerror]').count(), 0);
+    assert(!await page.evaluate(() => window.injected));
+    assert.deepEqual(requests, []);
+    await format(columns(20) + '\n\n' + rows(499));
+    assert.equal(await page.locator('table').first().locator('th').count(), 20);
+    assert.equal(await page.locator('table').last().locator('tr').count(), 500);
+    const times = await page.evaluate(() => ['|', '**', '- '].map(unit => {
+        const text = unit.repeat(16384 / unit.length);
+        const start = performance.now();
+        format(text);
+        return performance.now() - start;
+    }));
+    assert(times.every(ms => ms < 50), JSON.stringify(times));
+}
+
+async function answerTable(page, api, base, label) {
+    await page.addInitScript(useClipboard => {
+        const writeText = text => { window.copied = text; };
+        Object.defineProperty(navigator, 'clipboard', { value: useClipboard ? { writeText } : undefined });
+        if (!useClipboard) document.execCommand = command => {
+            const el = document.activeElement;
+            if (command !== 'copy' || el.tagName !== 'TEXTAREA') return false;
+            writeText(el.value.slice(el.selectionStart, el.selectionEnd));
+            return true;
+        };
+    }, label.endsWith('light'));
+    await page.goto(base + '/ai');
+    const en = label.includes('en-US'), input = page.locator('.chat-input');
+    const title = en ? 'Douban Top 250 movies · Top 10' : '豆瓣电影 Top250 前 10 名：';
+    const source = en ? 'Source: Douban Top 250.' : '数据来自豆瓣电影 Top250 页面。';
+    const header = en ? ['Rank', 'Title', 'Year', 'Rating'] : ['排名', '片名', '上映年份', '评分'];
+    const films = [
+        ['肖申克的救赎', 'The Shawshank Redemption', 1994, 9.7], ['霸王别姬', 'Farewell My Concubine', 1993, 9.6],
+        ['泰坦尼克号', 'Titanic', 1997, 9.5], ['阿甘正传', 'Forrest Gump', 1994, 9.5],
+        ['千与千寻', 'Spirited Away', 2001, 9.4], ['美丽人生', 'Life Is Beautiful', 1997, 9.5],
+        ['这个杀手不太冷', 'Léon: The Professional', 1994, 9.4], ['星际穿越', 'Interstellar', 2014, 9.4],
+        ['盗梦空间', 'Inception', 2010, 9.4], ['楚门的世界', 'The Truman Show', 1998, 9.4],
+    ];
+    const data = films.map(([zh, english, year, score], i) => [i + 1, en ? english : zh, year, score]);
+    const row = cells => '| ' + cells.join(' | ') + ' |';
+    const summary = ['## ' + title, '', row(header), row(header.map(() => '---')), ...data.map(row), '', source].join('\n');
+    const copy = [title, '', ...[header, ...data].map(r => r.join('\t')), '', source].join('\n');
+    const spoken = [title, [header, ...data].flat().join(', '), source].join(' ');
+    const question = '**A** | B\n--- | ---\n- item';
+    await input.fill(en ? 'Show the top 10 in a table' : '把前十名整理成表格');
+    await input.press('Enter');
+    await page.waitForURL('**/ai#4');
+    api.update({ state: 'paused', reason: 'question', question, corrections: [question] });
+    await hasText(page, '.chat-question .chat-text', question);
+    assert.equal(await page.locator('.chat-additions .chat-said').textContent(), question);
+    assert.equal(await page.locator('.chat-question .chat-text *, .chat-said *').count(), 0);
+    api.update({ state: 'running', reason: null, question: null, corrections: [], tidying: true, summary, pages: ['Douban'],
+        target: { app: 'browser', name: en ? 'Browser' : '浏览器' } });
+    await visible(page, '.chat-table');
+    await fit(page);
+    const box = page.locator('.chat-table');
+    assert.equal(await box.locator('tbody tr').count(), 10);
+    assert.deepEqual(await box.locator('th,td').allTextContents(), [header, ...data].flat().map(String));
+    assert((await page.locator('.chat-live').textContent()).endsWith(' · ' + spoken));
+    const wide = await box.evaluate(el => el.scrollWidth > el.clientWidth);
+    if (page.viewportSize().width !== 390) assert.equal(wide, page.viewportSize().width === 320);
+    api.update({ picture: 4 });
+    await visible(page, '.chat-caption');
+    assert.equal(await page.locator('.chat-answer + .chat-pages + .chat-card .chat-shot').count(), 1);
+    if (wide) {
+        await page.getByRole('region', { name: en ? 'Table, scrolls sideways' : '表格，可左右滚动' }).waitFor();
+        await page.locator('.chat-scroll').focus();
+        await page.keyboard.press('Tab');
+        assert(await box.evaluate(el => document.activeElement === el && el.classList.contains('chat-right')));
+        await page.keyboard.press('ArrowRight');
+        await page.waitForFunction(() => document.querySelector('.chat-table.chat-left')?.scrollLeft > 0);
+    } else {
+        assert.equal(await box.getAttribute('tabindex'), null);
+        assert.equal(await box.getAttribute('aria-label'), null);
+    }
+    await page.locator('.chat-copy').click();
+    assert.equal(await page.evaluate(() => window.copied), copy);
+    const position = () => box.evaluate(async el => {
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        return el.getBoundingClientRect().top;
+    });
+    await box.evaluate(el => {
+        window.selectedCell = el.querySelectorAll('td')[1].firstChild;
+        getSelection().setBaseAndExtent(selectedCell, 0, selectedCell, 2);
+    });
+    const top = await position();
+    api.update(finish);
+    await visible(page, '.chat-task[data-state=done]');
+    assert(Math.abs(await position() - top) <= 8);
+    assert(await box.evaluate(el => el.querySelectorAll('td')[1].firstChild === selectedCell && getSelection().toString() === selectedCell.data.slice(0, 2)));
+    assert.equal(api.count(), 1);
+    await page.evaluate(() => getSelection().removeAllRanges());
+    await input.fill('Continue');
+    await input.press('Enter');
+    await visible(page, '[data-state=running]');
+    const plain = '  A | B\n\n2027. **unpaired* \t\n';
+    api.update({ ...finish, summary: plain });
+    await hasText(page, '.chat-text', plain);
+    assert(await page.locator('.chat-text').last().evaluate(el => el.childNodes.length === 1 && el.firstChild.nodeType === 3));
+    await page.locator('.chat-copy').last().click();
+    assert.equal(await page.evaluate(() => window.copied), plain);
+    await page.reload();
+    await visible(page, '.chat-table');
+    assert.equal(await box.locator('tbody tr').count(), 10);
+    await page.locator('.chat-text').first().evaluate(el => {
+        el.scrollIntoView({ block: 'start' });
+        el.closest('.chat-scroll').scrollTop -= 10;
+    });
+    const browser = page.context().browser().browserType().name();
+    await page.screenshot({ path: path.join(shots, label + '-' + browser + '.png'), scale: 'css' });
+    await page.locator('.chat-copy').first().click();
+    assert.equal(await page.evaluate(() => window.copied), copy);
+    if (page.viewportSize().width === 1280) {
+        await page.setViewportSize({ width: 320, height: 640 });
+        await visible(page, '.chat-table[tabindex="0"][aria-label]');
+        await page.setViewportSize(desktop);
+        await visible(page, '.chat-table:not([tabindex]):not([aria-label])');
+    }
+    await fit(page);
+}
 
 async function webPages(page, api, base) {
     await page.addInitScript(() => {
