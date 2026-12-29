@@ -2,12 +2,11 @@
 //!
 //! Smithay's text-input manager forwards requests to an external input method.
 //! iVnc is itself the input method, so it owns enable/commit state directly.
-use super::observer::TextFocus;
-use super::Compositor;
+use super::{clipboard::PasteGate, observer::TextFocus, Compositor};
 use smithay::reexports::{
     wayland_protocols::wp::text_input::zv3::server::{
         zwp_text_input_manager_v3::{self, ZwpTextInputManagerV3},
-        zwp_text_input_v3::{self, ZwpTextInputV3},
+        zwp_text_input_v3::{self, ContentHint, ContentPurpose, ZwpTextInputV3},
     },
     wayland_server::{
         backend::{ClientId, ObjectId},
@@ -17,39 +16,97 @@ use smithay::reexports::{
 };
 use std::sync::Mutex;
 
-#[derive(Default, Debug)]
+struct SurroundingUpdate {
+    fingerprint: u64,
+    matched_revision: Option<u64>,
+}
+
+#[derive(Default)]
 pub struct InputState {
     serial: u32,
     enabled: bool,
     ever_enabled: bool,
     pending_enabled: Option<bool>,
     purpose: u32,
-    pending_purpose: Option<u32>,
+    sensitive: bool,
+    pending_content_type: Option<(u32, bool)>,
     cursor: Option<[i32; 4]>,
     pending_cursor: Option<[i32; 4]>,
-    pending_reset: bool,
+    surrounding_fingerprint: Option<u64>,
+    pending_surrounding: Option<SurroundingUpdate>,
 }
 
 impl InputState {
-    fn commit(&mut self) {
-        if std::mem::take(&mut self.pending_reset) {
-            self.purpose = 0;
-            self.cursor = None;
+    fn reset(&mut self) {
+        *self = Self {
+            serial: self.serial,
+            ever_enabled: self.ever_enabled,
+            ..Default::default()
+        };
+    }
+
+    pub(super) fn enable(&mut self) {
+        self.pending_enabled = Some(true);
+        self.pending_content_type = Some((0, false));
+        self.pending_cursor = None;
+        self.pending_surrounding = None;
+    }
+
+    fn set_content_type(&mut self, purpose: ContentPurpose, hint: WEnum<ContentHint>) {
+        let sensitive = matches!(purpose, ContentPurpose::Password | ContentPurpose::Pin)
+            || u32::from(hint) & (ContentHint::HiddenText | ContentHint::SensitiveData).bits() != 0;
+        self.pending_content_type = Some((purpose as u32, sensitive));
+        if sensitive {
+            self.pending_surrounding = None;
         }
+    }
+
+    pub(super) fn set_surrounding_text(&mut self, text: &str, cursor: i32, gate: &PasteGate) {
+        let sensitive = self
+            .pending_content_type
+            .map_or(self.sensitive, |(_, sensitive)| sensitive);
+        if sensitive {
+            return;
+        }
+        // Wayland cursor offsets are UTF-8 byte indices. Retain no editor
+        // text, and ignore cursor-only moves when checking for an insertion.
+        self.pending_surrounding = Some(SurroundingUpdate {
+            fingerprint: xxhash_rust::xxh64::xxh64(text.as_bytes(), 0),
+            matched_revision: text
+                .get(..cursor as usize)
+                .and_then(|s| gate.matching_revision(s)),
+        });
+    }
+
+    pub(super) fn commit(&mut self) -> Option<u64> {
         if let Some(enabled) = self.pending_enabled.take() {
             self.enabled = enabled;
+            self.ever_enabled |= enabled;
+            self.cursor = None;
+            self.surrounding_fingerprint = None;
         }
-        self.ever_enabled |= self.enabled;
-        if let Some(purpose) = self.pending_purpose.take() {
+        if !self.enabled {
+            self.reset();
+            return None;
+        }
+        if let Some((purpose, sensitive)) = self.pending_content_type.take() {
             self.purpose = purpose;
+            self.sensitive = sensitive;
         }
         if let Some(cursor) = self.pending_cursor.take() {
             self.cursor = Some(cursor);
         }
-        if !self.enabled {
-            self.purpose = 0;
-            self.cursor = None;
+        if self.sensitive {
+            self.surrounding_fingerprint = None;
+            return None;
         }
+        // The first update after enable establishes the editor's baseline.
+        let update = self.pending_surrounding.take()?;
+        let previous = self.surrounding_fingerprint.replace(update.fingerprint)?;
+        if previous == update.fingerprint {
+            return None;
+        }
+        update.matched_revision
     }
 }
 
@@ -83,11 +140,7 @@ impl TextInputState {
                     .unwrap()
                     .lock()
                     .unwrap();
-                state.enabled = false;
-                state.pending_enabled = None;
-                state.pending_purpose = None;
-                state.pending_cursor = None;
-                state.pending_reset = false;
+                state.reset();
             }
         }
         self.focus = surface.cloned();
@@ -102,13 +155,20 @@ impl TextInputState {
     /// False means the focused editor did not enable this protocol. Never infer
     /// support just from a client having bound the manager.
     pub fn commit_text(&self, text: &str) -> bool {
-        let Some(focus) = self.focus.as_ref().filter(|s| s.is_alive()) else {
-            return false;
-        };
         // Keep every event below Wayland's maximum message size.
         if text.len() > 48 * 1024 || text.contains('\0') {
             return false;
         }
+        let Some((instance, serial)) = self.enabled_instance() else {
+            return false;
+        };
+        instance.commit_string(Some(text.to_owned()));
+        instance.done(serial);
+        true
+    }
+
+    fn enabled_instance(&self) -> Option<(&ZwpTextInputV3, u32)> {
+        let focus = self.focus.as_ref().filter(|s| s.is_alive())?;
         for instance in self
             .instances
             .iter()
@@ -121,12 +181,10 @@ impl TextInputState {
                 .lock()
                 .unwrap();
             if state.enabled {
-                instance.commit_string(Some(text.to_owned()));
-                instance.done(state.serial);
-                return true;
+                return Some((instance, state.serial));
             }
         }
-        false
+        None
     }
 
     fn focused_client(&self, object: &ObjectId) -> bool {
@@ -282,19 +340,15 @@ impl Dispatch<ZwpTextInputV3, Mutex<InputState>> for Compositor {
             return;
         }
         match request {
-            zwp_text_input_v3::Request::Enable => {
-                data.pending_enabled = Some(true);
-                data.pending_reset = true;
-                data.pending_purpose = None;
-                data.pending_cursor = None;
-            }
+            zwp_text_input_v3::Request::Enable => data.enable(),
             zwp_text_input_v3::Request::Disable => data.pending_enabled = Some(false),
+            zwp_text_input_v3::Request::SetSurroundingText { text, cursor, .. } => {
+                data.set_surrounding_text(&text, cursor, &state.clipboard_paste);
+            }
             zwp_text_input_v3::Request::SetContentType {
                 purpose: WEnum::Value(purpose),
-                ..
-            } => {
-                data.pending_purpose = Some(purpose as u32);
-            }
+                hint,
+            } => data.set_content_type(purpose, hint),
             zwp_text_input_v3::Request::SetCursorRectangle {
                 x,
                 y,
@@ -304,11 +358,26 @@ impl Dispatch<ZwpTextInputV3, Mutex<InputState>> for Compositor {
                 data.pending_cursor = Some([x, y, width.max(0), height.max(0)]);
             }
             zwp_text_input_v3::Request::Commit => {
-                data.commit();
+                let matched_revision = data.commit();
                 state.text_input.dirty = true;
                 // Acknowledge the surrounding-text/cursor updates too: Chromium
                 // holds subsequent state changes until this exact serial arrives.
                 input.done(data.serial);
+                drop(data);
+                if state.clipboard_paste.busy()
+                    && state
+                        .text_input
+                        .enabled_instance()
+                        .is_some_and(|(active, _)| active == input)
+                {
+                    if let Some(focus) = &state.text_input.focus {
+                        state.clipboard_paste.text_commit(
+                            focus,
+                            matched_revision,
+                            std::time::Instant::now(),
+                        );
+                    }
+                }
             }
             _ => {}
         }
@@ -322,13 +391,66 @@ impl Dispatch<ZwpTextInputV3, Mutex<InputState>> for Compositor {
 
 #[cfg(test)]
 mod tests {
-    use super::InputState;
+    use super::*;
+
+    #[test]
+    fn only_new_surrounding_text_committed_in_the_same_editor_counts() {
+        let mut state = InputState::default();
+        let gate = PasteGate::default();
+        state.enable();
+        state.set_surrounding_text("before", 6, &gate);
+        assert!(state.surrounding_fingerprint.is_none());
+        assert_eq!(state.commit(), None);
+        let before = state.surrounding_fingerprint.unwrap();
+        state.pending_cursor = Some([1, 2, 3, 4]);
+        assert_eq!(state.commit(), None);
+        assert_eq!(state.surrounding_fingerprint, Some(before));
+
+        state.set_surrounding_text("after", 5, &gate);
+        state.enable();
+        assert!(state.pending_surrounding.is_none());
+        assert_eq!(state.surrounding_fingerprint, Some(before));
+        state.commit();
+        assert!(state.surrounding_fingerprint.is_none());
+        state.set_surrounding_text("other", 5, &gate);
+        state.commit();
+        state.set_surrounding_text("pending", 7, &gate);
+        state.reset(); // focus left with an uncommitted update
+        assert!(state.surrounding_fingerprint.is_none());
+        assert!(state.pending_surrounding.is_none());
+        assert!(state.ever_enabled);
+    }
+
+    #[test]
+    fn password_pin_and_sensitive_fields_discard_updates_in_either_request_order() {
+        let gate = PasteGate::default();
+        for (purpose, hint) in [
+            (ContentPurpose::Password, ContentHint::empty()),
+            (ContentPurpose::Pin, ContentHint::empty()),
+            (ContentPurpose::Normal, ContentHint::HiddenText),
+            (ContentPurpose::Normal, ContentHint::SensitiveData),
+        ] {
+            let mut state = InputState::default();
+            state.enable();
+            state.set_surrounding_text("", 0, &gate);
+            state.commit();
+            state.set_surrounding_text("x", 1, &gate);
+            state.set_content_type(purpose, WEnum::Value(hint));
+            assert!(state.pending_surrounding.is_none());
+            state.set_surrounding_text("xx", 2, &gate);
+            assert!(state.pending_surrounding.is_none());
+            assert_eq!(state.commit(), None);
+            assert!(state.surrounding_fingerprint.is_none());
+            state.set_surrounding_text("xxx", 3, &gate);
+            assert!(state.pending_surrounding.is_none());
+        }
+    }
 
     #[test]
     fn editor_attributes_are_double_buffered_and_disabled_state_is_empty() {
         let mut state = InputState {
             pending_enabled: Some(true),
-            pending_purpose: Some(6),
+            pending_content_type: Some((6, false)),
             pending_cursor: Some([20, 30, 1, 18]),
             ..Default::default()
         };

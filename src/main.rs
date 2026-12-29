@@ -639,7 +639,14 @@ fn run(
                 binary_clipboard_enabled,
             ));
         }
+        let now = Instant::now();
+        let dispatch_timeout = comp
+            .next_input_wakeup(now)
+            .map_or(dispatch_timeout, |until| {
+                dispatch_timeout.min(until.saturating_duration_since(now))
+            });
         event_loop.dispatch(Some(dispatch_timeout), &mut comp)?;
+        comp.clipboard_paste.poll(Instant::now());
         comp.space.refresh();
         comp.popups.cleanup();
         comp.display_handle.flush_clients().ok();
@@ -1000,11 +1007,31 @@ fn run(
             comp.display_handle.flush_clients().ok();
 
             let deadline = last_frame + frame_duration;
+            // During a paste the next read or editor commit may arrive well
+            // before the next video frame. Drain ready packets, then wait on
+            // Wayland, writer wakeups and the paste deadline instead of appsink.
+            if comp.clipboard_paste.busy() {
+                while let Some(until) = comp.next_input_wakeup(Instant::now()) {
+                    let until = deadline.min(until);
+                    if Instant::now() >= until {
+                        break;
+                    }
+                    rtp.pull_until(&pipeline, &shared_state, Instant::now(), debug_video);
+                    let wait = until.saturating_duration_since(Instant::now());
+                    event_loop.dispatch(Some(wait), &mut comp)?;
+                    comp.display_handle.flush_clients().ok();
+                }
+                if Instant::now() < deadline {
+                    // Service deferred input immediately, keeping the frame deadline.
+                    continue;
+                }
+            }
             rtp.pull_until(&pipeline, &shared_state, deadline, debug_video);
             last_frame = Instant::now();
 
             // Pick up commits that arrived during the wait.
             event_loop.dispatch(Some(Duration::ZERO), &mut comp)?;
+            comp.clipboard_paste.poll(Instant::now());
             comp.display_handle.flush_clients().ok();
 
             let plan = shared_state.video_plan(bitrate);
@@ -1214,9 +1241,8 @@ fn drain_input_events(
             let state = &mut *injector.state;
             state.ime_paste_pending = false;
             state
-                .deferred_input
-                .pop_front()
-                .or_else(|| input_rx.try_recv().ok())
+                .clipboard_paste
+                .next_input(&mut state.deferred_input, input_rx, Instant::now())
         };
         let Some(mut ev) = next else {
             break;
@@ -1338,10 +1364,6 @@ fn drain_input_events(
             }
             InputEvent::Clipboard | InputEvent::ClipboardBinary => {
                 if shared.config.input.enable_clipboard {
-                    if state.clipboard_paste.busy() {
-                        state.deferred_input.push_front(ev);
-                        break;
-                    }
                     let binary = ev.event_type == InputEvent::ClipboardBinary;
                     if binary && !shared.runtime_settings.binary_clipboard_enabled() {
                         continue;
@@ -1361,10 +1383,10 @@ fn drain_input_events(
                                     mime: std::mem::take(&mut ev.mime_type),
                                     size: bytes.len(),
                                 }];
-                                state.install_clipboard_formats(Arc::from(bytes), &formats, None);
+                                state.install_clipboard_formats(Arc::from(bytes), &formats);
                             }
                         } else if std::str::from_utf8(&bytes).is_ok() {
-                            let revision = state.install_clipboard(Arc::from(bytes), None);
+                            let revision = state.install_clipboard_formats(Arc::from(bytes), &[]);
                             shared.set_clipboard(std::mem::take(&mut ev.text), revision, "browser");
                         }
                     }
@@ -1398,22 +1420,13 @@ fn drain_input_events(
                 }
             }
             InputEvent::TextInput => {
-                if !ev.text.is_empty() && ev.paste.is_none() {
+                if !ev.text.is_empty() {
                     if let Some(surface) =
                         state.seat.get_keyboard().and_then(|kb| kb.current_focus())
                     {
                         state.last_user_serial = Some((serial, Instant::now(), surface));
                     }
-                }
-                if !ev.text.is_empty()
-                    && !state.inject_committed_text(
-                        &ev.text,
-                        &mut ev.paste,
-                        ev.text_commit.as_ref(),
-                    )
-                {
-                    state.deferred_input.push_front(ev);
-                    break;
+                    state.inject_committed_text(&ev.text, ev.paste.take(), ev.text_commit.as_ref());
                 }
             }
             InputEvent::WindowFocus => {
@@ -1446,6 +1459,9 @@ fn drain_input_events(
         agent_seat.after_human_event(&ev);
     }
     let state = &mut *injector.state;
+    if !state.deferred_input.is_empty() {
+        return had_input;
+    }
     let keyboard = state.seat.get_keyboard().unwrap();
     if let Some(code) = key_repeats.legacy(keyboard.last_enter(), Instant::now()) {
         let time = state.start_time.elapsed().as_millis() as u32;

@@ -66,12 +66,22 @@ impl PasteCommand {
     }
 
     pub fn is_valid(&self) -> bool {
-        self.valid.load(Ordering::Acquire) && self.started.elapsed() < TRANSFER_TIMEOUT
+        self.is_valid_at(Instant::now())
+    }
+
+    pub(crate) fn is_valid_at(&self, now: Instant) -> bool {
+        self.valid.load(Ordering::Acquire) && now < self.started + TRANSFER_TIMEOUT
     }
 
     pub fn respond(&self, status: &str, revision: Option<u64>) {
         if let Some(commit) = &self.text_commit {
-            commit.respond(status);
+            // An IME edit requires delivery. Keep its existing timeout error
+            // when the editor ignores the fallback paste shortcut.
+            commit.respond(if status == "unread" {
+                "timeout"
+            } else {
+                status
+            });
             return;
         }
         respond(&self.reply, self.id, status, revision);
