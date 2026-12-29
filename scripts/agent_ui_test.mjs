@@ -478,6 +478,86 @@ const cases=[
  await page.locator('.chat-examples').waitFor();
  await peer.close();
 }],
+...[1280,390,320].map(width=>[width+' px answer picture in the sidebar, including the visible app',async page=>{
+ await expenseForm(page);
+ const form=page.locator('#expense');
+ const screen=await form.screenshot({type:'jpeg',scale:'css'});
+ await form.locator('span').evaluateAll(fields=>fields.forEach(field=>field.textContent=''));
+ const image=page.locator('.chat-shot'),caption=page.locator('.chat-caption'),zoom=page.locator('.chat-zoom');
+ const request='帮我核对一下报销单上的车次和出发时间';
+ const done={state:'done',request,summary:'报销单上的车次是 G102，出发时间为 06:26。',steps:expenseSteps,picture:4};
+ await moveTask(page,'shared',1,{request,picture:9});
+ await page.locator('.agent-capsule-main').click();
+ await image.waitFor();
+ assert.equal(await image.locator('img').evaluate(el=>el.naturalWidth),320);
+ assert(await page.getByRole('button',{name:'放大画面',exact:true}).isVisible());
+ assert(await caption.isHidden());
+
+ let release;
+ const delayed=new Promise(resolve=>{release=resolve});
+ const url='**/api/agent/picture';
+ await page.route(url,async route=>{
+  await delayed;
+  await route.fulfill({contentType:'image/jpeg',body:screen});
+ },{times:1});
+ const pending=page.waitForRequest(url);
+ await moveTask(page,null,2,done);
+ await assertText(page,'.chat-answer',done.summary);
+ try{
+  assert(await image.isHidden());
+  await pending;
+  assert(await image.isHidden()&&await caption.isHidden());
+  assert.equal(await page.locator('.chat-shot img[src], .chat-zoom img[src]').count(),0);
+ }finally{release()}
+ await caption.waitFor();
+ assert.notEqual(await image.locator('img').evaluate(el=>el.naturalWidth),320);
+ assert(await page.locator('.chat-show-app').isHidden());
+ for(const [lang,label,name] of [
+  ['zh','给出答案时的画面','给出答案时的画面，放大画面'],
+  ['en','Screen when the answer was given','Screen when the answer was given, enlarge picture'],
+ ]){
+  await page.evaluate(lang=>fixture.setLang(lang),lang);
+  await caption.waitFor();
+  assert.equal(await caption.innerText(),label);
+  assert.equal(await image.locator('img').getAttribute('alt'),label);
+  const text=await page.locator('.chat-answer').boundingBox();
+  assert(text.y+text.height<=(await image.boundingBox()).y);
+  assert(text.y>=(await page.locator('.chat-scroll').boundingBox()).y);
+  assert(await page.evaluate(()=>[...document.querySelectorAll('html, body, .agent-sidebar, .chat-scroll, .chat-task, .chat-card, .chat-info, .chat-shot, .chat-caption')]
+   .every(el=>el.scrollWidth<=el.clientWidth+1)));
+  if(lang==='zh')await shot(page,'answer-'+width);
+  await page.getByRole('button',{name,exact:true}).press('Enter');
+  await page.getByRole('dialog',{name:label,exact:true}).waitFor();
+  assert.equal(await zoom.locator('img').getAttribute('alt'),label);
+  await page.keyboard.press('Escape');
+  await zoom.waitFor({state:'hidden'});
+  assert(await image.evaluate(el=>document.activeElement===el));
+  assert(await page.locator('.agent-sidebar').isVisible());
+ }
+ await page.locator('.chat-copy').click({trial:true});
+ await page.locator('.chat-again').click();
+ assert.equal(await page.locator('.chat-input').inputValue(),request);
+ await image.click();
+ await zoom.waitFor();
+ await moveTask(page,null,3,{...done,picture:undefined});
+ await image.waitFor({state:'detached'});
+ assert(await zoom.isHidden()&&await caption.isHidden());
+ await page.locator('.agent-sidebar .agent-close').click();
+ const before=api.pictures;
+ await moveTask(page,'shared',4,{...done,picture:5});
+ await page.waitForTimeout(1100);
+ assert.equal(api.pictures,before);
+ await page.evaluate(()=>fixture.streams.activate('shared'));
+ await activeFrame(page,'shared');
+ await page.locator('.agent-capsule-main').click();
+ await caption.waitFor();
+ assert.equal(api.pictures,before+1);
+ assert(await page.locator('.chat-show-app').isHidden());
+ for(const [i,state] of ['running','paused','stopped'].entries()){
+  await moveTask(page,'shared',5+i,{state,picture:6+i});
+  assert(await image.isHidden()&&await caption.isHidden());
+ }
+}]),
 ['390 px sheet follows the keyboard and folds to the capsule after a successful start',async page=>{
  await expenseForm(page);
  await openSidebar(page);

@@ -730,6 +730,14 @@ impl PendingClose {
     }
 }
 
+// Kept outside DoneCheck because a saved continuation copies it.
+#[derive(Default)]
+struct AnswerPicture {
+    kept: Option<TaskPicture>,
+    // Picture preceding the last successful input, cleared by closing.
+    last_work: Option<u64>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct DoneCheck {
@@ -863,8 +871,25 @@ impl DoneCheck {
         self.cleaning_up() && self.answer.is_some()
     }
 
-    fn keep_answer(&mut self, text: Option<&str>) -> bool {
-        if let Some(answer) = text.filter(|answer| !answer.trim().is_empty()) {
+    fn keep_answer(
+        &mut self,
+        text: Option<&str>,
+        picture: Option<&TaskPicture>,
+        answer_picture: &mut AnswerPicture,
+    ) -> bool {
+        let text = text.filter(|answer| !answer.trim().is_empty());
+        // An input in the same reply as done acts on that very picture.
+        let replace = if self.answer.is_none() {
+            text.is_some()
+        } else {
+            answer_picture
+                .last_work
+                .is_some_and(|n| answer_picture.kept.as_ref().is_none_or(|p| n >= p.number))
+        };
+        if replace {
+            answer_picture.kept = picture.cloned();
+        }
+        if let Some(answer) = text {
             self.answer = Some(answer.to_owned());
             return true;
         }
@@ -1425,6 +1450,7 @@ struct ClosingTabs {
     clicks: usize,
     deadline: Instant,
     done: Option<Option<String>>,
+    picture: Option<TaskPicture>,
 }
 
 #[derive(Clone, Debug)]
@@ -2710,6 +2736,7 @@ pub struct TaskMachine {
     summary: Option<String>,
     request_text: String,
     last_picture: Option<TaskPicture>,
+    answer_picture: AnswerPicture,
     prior_context: Option<String>,
     end_question: Option<String>,
     started: bool,
@@ -2814,6 +2841,7 @@ impl TaskMachine {
             summary: None,
             request_text: String::new(),
             last_picture: None,
+            answer_picture: AnswerPicture::default(),
             prior_context: None,
             end_question: None,
             started: false,
@@ -3116,7 +3144,11 @@ impl TaskMachine {
                         .flat_map(|round| round.say_texts.iter().map(|(text, _)| text.clone())),
                 )
                 .collect(),
-            picture: self.last_picture.clone(),
+            picture: if self.state == TaskState::Done {
+                self.answer_picture.kept.clone()
+            } else {
+                self.last_picture.clone()
+            },
             question: self.question.clone(),
             summary: self.summary.clone(),
             activity: self.activity(),
@@ -3202,6 +3234,7 @@ impl TaskMachine {
                 if matches!(self.pending_app(epoch, now), Some(Command::Close { .. })) {
                     let outcome = result.map(|id| {
                         self.forget_stopped_app(&id);
+                        self.answer_picture.last_work = None;
                         CommandOutcome::Ok
                     });
                     self.app_result(outcome, None, now, effects);
@@ -3309,6 +3342,7 @@ impl TaskMachine {
         }
         self.save = true;
         self.done_check.answer = None;
+        self.answer_picture = AnswerPicture::default();
         self.done_check.next_command_at_check = 0;
         self.done_check.progress = CleanupProgress::default();
         for strip in self.tab_strips.values_mut() {
@@ -3485,6 +3519,7 @@ impl TaskMachine {
         self.release_lease(effects);
         self.run_epoch += 1;
         self.state = TaskState::Stopped;
+        self.answer_picture = AnswerPicture::default();
         self.end_question = self.question.take();
         self.reason = None;
         self.detail = None;
@@ -4035,7 +4070,13 @@ impl TaskMachine {
                     ));
                     // A delivered click can time out before the last click,
                     // where the trailing done would normally be processed.
-                    if self.done_check.keep_answer(run.done.flatten().as_deref()) {
+                    if run.done.is_some_and(|text| {
+                        self.done_check.keep_answer(
+                            text.as_deref(),
+                            run.picture.as_ref(),
+                            &mut self.answer_picture,
+                        )
+                    }) {
                         self.done_check.closed_window = true;
                         if !self.done_check.cleaning_up()
                             && self.done_check.can_check_cleanup()
@@ -4585,6 +4626,19 @@ impl TaskMachine {
                 | CommandOutcome::Interrupted
                 | CommandOutcome::Listed(_) => {}
             }
+        }
+        if let (CommandOutcome::Ok, Some(round)) = (&outcome, &self.round) {
+            // A manual click on a tab's x still counts as input for cleanup checks.
+            let title = round.picture.as_ref().and_then(|p| page_title(&p.scene));
+            let tab_click = self
+                .last_click_y(round)
+                .is_some_and(|y| y < TAB_STRIP_HEIGHT)
+                && title.and_then(browser_suffix).is_some();
+            self.answer_picture.last_work = if closing || tab_click {
+                None
+            } else {
+                self.last_picture.as_ref().map(|p| p.number)
+            };
         }
         if closing && outcome == CommandOutcome::Ok {
             // No further input can run. Apply the step limit in close_round_ready
@@ -5528,7 +5582,15 @@ impl TaskMachine {
                         .push(Command::Done { text: text.clone() }.source());
                     // A pause or limit can interrupt either the app check or the
                     // picture fetch. Save the answer as soon as done is accepted.
-                    self.save |= self.done_check.keep_answer(text.as_deref());
+                    let picture = match &round.seed.closing_tabs {
+                        Some(run) => run.picture.as_ref(),
+                        None => round.picture.as_ref().and(self.last_picture.as_ref()),
+                    };
+                    self.save |= self.done_check.keep_answer(
+                        text.as_deref(),
+                        picture,
+                        &mut self.answer_picture,
+                    );
                     if check_apps
                         && (self.done_check.can_check_cleanup()
                             || (round.seed.done_check.is_none()
@@ -6203,6 +6265,7 @@ impl TaskMachine {
                         clicks: 0,
                         deadline: now + TAB_CLOSE_TIMEOUT,
                         done: None,
+                        picture: self.last_picture.clone(),
                     });
                 }
                 return;
@@ -8014,6 +8077,16 @@ mod tests {
     }
 
     impl Harness {
+        fn picture(&self) -> TaskPicture {
+            self.machine.view(self.now).picture.unwrap()
+        }
+
+        fn assert_picture(&self, expected: &TaskPicture) {
+            let actual = self.picture();
+            assert_eq!(actual.number, expected.number);
+            assert!(Arc::ptr_eq(&actual.jpeg, &expected.jpeg));
+        }
+
         fn apps() -> Self {
             let mut machine =
                 TaskMachine::for_target(1, TaskSettings::default(), target("Mail"), true, 0);
@@ -10554,6 +10627,7 @@ mod tests {
         h.text(3, "done\n");
         assert_eq!(h.machine.state, TaskState::Done);
         assert_eq!(h.machine.summary.as_deref(), Some("Task completed"));
+        assert!(h.machine.view(h.now).picture.is_none());
     }
 
     #[test]
@@ -10643,7 +10717,10 @@ mod tests {
         let mut guide = scene();
         guide.focused_window_title = Some("Harbor guide".into());
         h.round_with_scene(2, 2, guide);
+        let latest = h.machine.last_picture.clone().unwrap();
+        h.assert_picture(&latest);
         h.input(Input::Pause);
+        h.assert_picture(&latest);
         h.input(Input::Resume);
         h.start_round(3, 3);
         h.reply(3, "key ctrl+w\n");
@@ -10651,6 +10728,13 @@ mod tests {
         let effects = h.tick(400);
 
         let data = serde_json::to_vec(saved(&effects).unwrap()).unwrap();
+        assert!(saved(&effects).unwrap().view.picture.is_none());
+        let json = std::str::from_utf8(&data).unwrap();
+        assert!(
+            !json.contains("\"picture\":")
+                && !json.contains("jpeg")
+                && !json.contains("answer_picture")
+        );
         let mut record: TaskRecord = serde_json::from_slice(&data).unwrap();
         record.restart();
         h.machine = TaskMachine::restore(record, TaskSettings::default(), false, h.now, 0).unwrap();
@@ -10663,6 +10747,7 @@ mod tests {
         h.text(4, "done\n");
         assert_eq!(h.machine.state, TaskState::Done);
         assert_eq!(h.machine.summary, Some(answer));
+        assert!(h.machine.view(h.now).picture.is_none());
     }
 
     #[test]
@@ -10758,6 +10843,352 @@ mod tests {
         h.text(1, "click 100 100\ndone \"30\"\n");
         h.result(1, ActionResult::Ok);
         h.tick(400);
+    }
+
+    // Unlike request_cleanup, the input here precedes the answer's picture.
+    fn answer_in_new_window(h: &mut Harness) -> TaskPicture {
+        h.start_task();
+        click_cycle(h, 1, 1, 1, 1);
+        let mut guide = scene();
+        guide.focused_window_title = Some("Harbor guide".into());
+        h.round_with_scene(2, 2, guide);
+        let first = h.picture();
+        h.text(2, "done \"30\"\n");
+        assert!(has_start_turn(&h.start_round(3, 3), 3));
+        assert!(h.machine.done_check.cleaning_up());
+        first
+    }
+
+    #[test]
+    fn last_successful_input_decides_whether_done_replaces_the_answer_picture() {
+        for (command, result, text, replace) in [
+            ("key ctrl+w", ActionResult::Ok, Some("30 minutes"), false),
+            ("replacetab", ActionResult::Ok, Some("30 minutes"), false),
+            ("key enter", ActionResult::Stale, Some("30 minutes"), false),
+            (
+                "key enter",
+                ActionResult::Rejected("failed".into()),
+                None,
+                false,
+            ),
+            ("key enter", ActionResult::Ok, Some("30"), true),
+            ("key enter", ActionResult::Ok, None, true),
+            ("click 100 20", ActionResult::Ok, Some("45"), true), // Not a browser.
+            ("key enter", ActionResult::Ok, Some("45"), true),
+        ] {
+            let mut h = Harness::new(TaskSettings::default());
+            let first = answer_in_new_window(&mut h);
+            assert_eq!(act_commands(&h.reply(3, &format!("{command}\n"))), [2]);
+            let recheck = replace || result != ActionResult::Ok;
+            h.result(2, result);
+            h.tick(400);
+            h.start_round(4, 4);
+            let latest = h.picture();
+            let reply = text.map_or_else(|| "done\n".into(), |t| format!("done {t:?}\n"));
+            h.text(4, &reply);
+            if recheck {
+                assert!(has_start_turn(&h.start_round(5, 5), 5));
+                h.text(5, "done\n");
+            }
+            assert_eq!(h.machine.state, TaskState::Done, "{command}");
+            assert_eq!(
+                h.machine.summary.as_deref(),
+                Some(text.unwrap_or("30")),
+                "{command}"
+            );
+            h.assert_picture(if replace { &latest } else { &first });
+        }
+    }
+
+    #[test]
+    fn confirming_input_and_done_from_one_reply_uses_the_check_picture() {
+        for reply in ["done \"30\"\n", "done\n"] {
+            let mut h = Harness::new(TaskSettings::default());
+            h.start_task();
+            request_cleanup(&mut h);
+            h.start_round(2, 2);
+            let check = h.picture();
+            h.text(2, reply);
+            assert_eq!(h.machine.state, TaskState::Done);
+            assert_eq!(h.machine.summary.as_deref(), Some("30"));
+            h.assert_picture(&check);
+        }
+    }
+
+    #[test]
+    fn closing_after_work_keeps_the_first_answer_picture() {
+        for close in ["key ctrl+w", "replacetab", "close Editor"] {
+            let mut h = Harness::apps();
+            h.start_task();
+            let first = h.picture();
+            request_cleanup(&mut h);
+            h.start_round(2, 2);
+            h.text(2, "key enter\nlook\n");
+            h.result(2, ActionResult::Ok);
+            h.tick(400);
+            h.start_round(3, 3);
+            if close == "close Editor" {
+                h.input(Input::AppStarted {
+                    id: "editor".into(),
+                    generation: "started".into(),
+                });
+                close_other_app(&mut h, 3, "editor");
+            } else {
+                assert_eq!(act_commands(&h.reply(3, &format!("{close}\n"))), [3]);
+                h.result(3, ActionResult::Ok);
+                h.tick(400);
+            }
+            assert!(has_start_turn(&h.start_round(4, 4), 4), "{close}");
+            h.text(4, "done \"30 minutes\"\n");
+            assert_eq!(h.machine.summary.as_deref(), Some("30 minutes"), "{close}");
+            h.assert_picture(&first);
+        }
+    }
+
+    #[test]
+    fn switching_apps_alone_keeps_the_answer_picture() {
+        let mut h = Harness::apps();
+        let first = answer_in_new_window(&mut h);
+        connect_switch(&mut h, 3, "switch Editor\n", "Editor");
+        h.start_round(4, 4);
+        h.text(4, "done \"30 minutes\"\n");
+        assert_eq!(h.machine.summary.as_deref(), Some("30 minutes"));
+        h.assert_picture(&first);
+    }
+
+    #[test]
+    fn switching_apps_looking_and_waiting_do_not_cancel_work() {
+        let mut h = Harness::apps();
+        h.start_task();
+        request_cleanup(&mut h);
+        h.start_round(2, 2);
+        connect_switch(&mut h, 2, "switch Editor\n", "Editor");
+        h.start_round(3, 3);
+        h.text(3, "note \"saved\"\nwait 100\nlook\n");
+        h.tick(400);
+        assert!(has_start_turn(&h.start_round(4, 4), 4));
+        let check = h.picture();
+        h.text(4, "done\n");
+        assert_eq!(h.machine.summary.as_deref(), Some("30"));
+        h.assert_picture(&check);
+    }
+
+    #[test]
+    fn pausing_or_taking_over_during_cleanup_preserves_the_answer_picture() {
+        for reason in [PauseReason::User, PauseReason::Takeover] {
+            let mut h = Harness::new(TaskSettings::default());
+            let first = answer_in_new_window(&mut h);
+            let latest = h.picture();
+            h.input(if reason == PauseReason::User {
+                Input::Pause
+            } else {
+                Input::Port(AgentPortEvent::Preempted {
+                    lease: LEASE,
+                    command: None,
+                    escape: false,
+                })
+            });
+            assert_eq!(h.machine.state, TaskState::Paused);
+            assert_eq!(h.machine.reason, Some(reason));
+            h.assert_picture(&latest);
+            h.input(Input::Resume);
+            assert!(has_start_turn(&h.start_round(4, 4), 4));
+            h.text(4, "done\n");
+            assert_eq!(h.machine.summary.as_deref(), Some("30"));
+            h.assert_picture(&first);
+        }
+    }
+
+    #[test]
+    fn step_limit_during_cleanup_pauses_only_without_an_answer() {
+        for with_answer in [false, true] {
+            let mut h = Harness::new(TaskSettings {
+                step_limit: 2,
+                ..TaskSettings::default()
+            });
+            h.start_task();
+            let first = h.picture();
+            if with_answer {
+                request_cleanup(&mut h);
+            } else {
+                h.text(1, "click 100 100\ndone\n");
+                h.result(1, ActionResult::Ok);
+                h.tick(400);
+            }
+            h.start_round(2, 2);
+            assert!(h.machine.done_check.cleaning_up());
+            let latest = h.picture();
+            h.text(2, "look\n");
+            if with_answer {
+                assert_eq!(h.machine.state, TaskState::Done);
+                h.assert_picture(&first);
+            } else {
+                assert_eq!(h.machine.state, TaskState::Paused);
+                assert_eq!(h.machine.reason, Some(PauseReason::Limit));
+                h.assert_picture(&latest);
+                h.input(Input::Resume);
+                assert!(has_start_turn(&h.start_round(3, 3), 3));
+                let answer = h.picture();
+                h.text(3, "done \"30\"\n");
+                assert_eq!(h.machine.state, TaskState::Done);
+                h.assert_picture(&answer);
+            }
+            assert_eq!(h.machine.summary.as_deref(), Some("30"));
+        }
+    }
+
+    #[test]
+    fn a_restarted_answer_only_gets_a_picture_after_new_work() {
+        for work in [false, true] {
+            let mut h = Harness::new(TaskSettings::default());
+            h.start_task();
+            request_cleanup(&mut h);
+            h.start_round(2, 2);
+            let mut record = h.machine.record(h.now);
+            record.restart();
+            h.machine =
+                TaskMachine::restore(record, TaskSettings::default(), false, h.now, 0).unwrap();
+            assert!(h.machine.view(h.now).picture.is_none());
+            h.input(Input::Resume);
+            assert!(has_start_turn(&h.start_round(3, 3), 3));
+            if work {
+                h.text(3, "key enter\nlook\n");
+                h.result(2, ActionResult::Ok);
+                h.tick(400);
+                h.start_round(4, 4);
+                let answer = h.picture();
+                h.text(4, "done\n");
+                assert_eq!(h.machine.summary.as_deref(), Some("30"));
+                h.assert_picture(&answer);
+            } else {
+                h.text(3, "done \"30 minutes\"\n");
+                assert_eq!(h.machine.summary.as_deref(), Some("30 minutes"));
+                assert!(h.machine.view(h.now).picture.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn a_round_without_a_picture_cannot_attach_an_older_screen_to_an_answer() {
+        let mut h = Harness::apps();
+        h.start_task();
+        let previous = h.picture();
+        h.input(Input::Pause);
+        h.input(Input::Resume);
+        h.input(Input::Acquire {
+            epoch: h.machine.run_epoch,
+            result: AcquireInput::Unavailable("Mail is not running".into()),
+        });
+        assert!(has_start_turn(&h.running_apps(2, Ok(Vec::new())), 2));
+        assert!(h.machine.round.as_ref().unwrap().picture.is_none());
+        h.assert_picture(&previous);
+        // The parser currently rejects done without a picture. Exercise acceptance directly.
+        h.machine.start_queued_item(
+            QueuedItem::Done {
+                text: Some("No running apps".into()),
+            },
+            h.now,
+            &mut Vec::new(),
+        );
+        assert_eq!(h.machine.summary.as_deref(), Some("No running apps"));
+        assert!(h.machine.view(h.now).picture.is_none());
+    }
+
+    #[test]
+    fn stopping_or_correcting_cleanup_releases_the_answer_picture() {
+        for stop in [true, false] {
+            let mut h = Harness::new(TaskSettings::default());
+            assert!(h.machine.view(h.now).picture.is_none());
+            h.start_task();
+            let first = h.picture();
+            request_cleanup(&mut h);
+            h.start_round(2, 2);
+            let latest = h.picture();
+            let kept = h.machine.answer_picture.kept.as_ref().unwrap();
+            assert_eq!(kept.number, first.number);
+            assert!(Arc::ptr_eq(&kept.jpeg, &first.jpeg));
+            if stop {
+                h.input(Input::Stop);
+                assert_eq!(h.machine.state, TaskState::Stopped);
+                assert!(h.machine.answer_picture.kept.is_none());
+                h.assert_picture(&latest);
+            } else {
+                h.input(Input::Say {
+                    text: "Check again".into(),
+                });
+                assert!(h.machine.answer_picture.kept.is_none());
+                h.start_round(3, 3);
+                let corrected = h.picture();
+                h.text(3, "done \"30\"\n");
+                assert_eq!(h.machine.state, TaskState::Done);
+                h.assert_picture(&corrected);
+            }
+        }
+    }
+
+    #[test]
+    fn answer_with_cleanup_keeps_the_same_model_requests() {
+        use super::super::context::{instructions, FORMAT_REMINDER};
+        use super::super::engine::{Message, Part, Role, TurnRequest};
+
+        // The three requests before retaining answer pictures, with distinct JPEGs.
+        let unchanged = "No change was visible after the last command.";
+        let notices = [
+            String::new(),
+            format!("{unchanged}\nCheck the result in this new picture first. {PLAIN_CLEANUP}\n\n"),
+            format!("{unchanged}\n{PLAIN_ANSWER}\n\n"),
+        ];
+        let mut h = Harness::new(TaskSettings::default());
+        h.machine.set_utc_offset(Some(0));
+        h.input(Input::Start {
+            text: "Read it".into(),
+        });
+        let text = |role, s: &str| Message {
+            role,
+            parts: vec![Part::Text(s.into())],
+        };
+        let mut expected = TurnRequest {
+            instructions: instructions(CoordinateSpace::ImagePixels, 6, None),
+            messages: vec![text(
+                Role::User,
+                "Read it\n\n[asked on Thursday 1970-01-01 at 00:00, UTC+00:00]",
+            )],
+            effort: None,
+            has_tab_strip: false,
+        };
+        for (i, reply) in ["click 100 100\ndone \"30\"", "replacetab", "done"]
+            .iter()
+            .enumerate()
+        {
+            let turn = i as u64 + 1;
+            let mut screen = picture(turn);
+            screen.jpeg = Arc::from([turn as u8]);
+            let frame = format!("{}[frame {turn} t=0.{}s] window=\"Window\" windows=1 focus=none changed=none picture=1000x1000", notices[i], i * 4);
+            expected.messages.push(Message {
+                role: Role::User,
+                parts: vec![
+                    Part::Text(frame),
+                    Part::Jpeg(screen.jpeg.clone()),
+                    Part::Text(FORMAT_REMINDER.into()),
+                ],
+            });
+            assert_eq!(
+                request(&h.round_with_picture(turn, screen, None)),
+                &expected
+            );
+            h.reply(turn, &format!("{reply}\n"));
+            if turn < 3 {
+                h.result(turn, ActionResult::Ok);
+                h.tick(400);
+                expected.messages.pop();
+                expected.messages.push(text(Role::Assistant, reply));
+                expected.messages.push(text(
+                    Role::User,
+                    &format!("Results:\n- {} -> ok", reply.lines().next().unwrap()),
+                ));
+            }
+        }
+        assert_eq!(h.machine.state, TaskState::Done);
     }
 
     fn tab_picture(frame: u64, title: &str, plus: u32, downscale: u32, dark: bool) -> Picture {
@@ -10916,6 +11347,7 @@ mod tests {
                     ..pictures[extra].clone()
                 };
                 let offer = h.round_with_picture(2, current, None);
+                let answer = h.picture();
                 assert_finish_notice(&offer, Some(FINISH_CLOSE_TABS));
                 assert_eq!(request_images(&offer).len(), 1);
                 assert!(act_commands(&h.reply(2, "closetabs\ndone \"Maple\"\n")).is_empty());
@@ -10939,6 +11371,7 @@ mod tests {
                 assert_eq!(h.machine.next_turn, 3);
                 assert_eq!(h.machine.state, TaskState::Done);
                 assert_eq!(h.machine.summary.as_deref(), Some("Maple"));
+                h.assert_picture(&answer);
             }
         }
     }
@@ -10951,6 +11384,7 @@ mod tests {
             let mut h = browser_task("Read", page(1, blank));
             click_cycle(&mut h, 1, 1, 1, 1);
             let offer = h.round_with_picture(2, page(2, "Guide - Chromium"), None);
+            let answer = h.picture();
             assert_finish_notice(&offer, Some(FINISH_REPLACE_TAB));
             assert_eq!(request_images(&offer).len(), 1);
             assert_eq!(act_commands(&h.reply(2, "replacetab\ndone \"Maple\"")), [2]);
@@ -10962,6 +11396,7 @@ mod tests {
             assert_eq!(h.machine.next_turn, 3);
             assert_eq!(h.machine.state, TaskState::Done);
             assert_eq!(h.machine.summary.as_deref(), Some("Maple"));
+            h.assert_picture(&answer);
         }
     }
 
@@ -11103,7 +11538,7 @@ mod tests {
 
     #[test]
     fn unconfirmed_close_returns_to_the_model_with_the_combined_answer() {
-        for extra in 0..=3 {
+        for (extra, closed) in [(0, 0), (1, 0), (2, 0), (3, 0), (3, 1)] {
             let first = if extra == 0 {
                 "New Tab - Google Chrome"
             } else {
@@ -11113,6 +11548,7 @@ mod tests {
             click_cycle(&mut h, 1, 1, 1, 1);
             let page = strip_picture(2, GUIDE, &[6, 10, 14, 18][..=extra], 1.0);
             h.round_with_picture(2, page.clone(), None);
+            let answer = h.picture();
             let round = if extra == 0 {
                 h.reply(2, "replacetab\ndone \"Maple\"");
                 3
@@ -11125,7 +11561,15 @@ mod tests {
             h.result(2, ActionResult::Ok);
             h.tick(400);
             h.now += TAB_CLOSE_TIMEOUT;
-            let next = h.round_with_picture(round, page, None);
+            let after = if closed == 1 {
+                strip_picture(3, GUIDE, &[6, 10, 14], 1.0)
+            } else {
+                page
+            };
+            let next = h.round_with_picture(round, after, None);
+            if closed == 1 {
+                assert!(request_text(&next).contains("Closed 1 tab so far"));
+            }
             assert!(has_start_turn(&next, 3));
             assert_finish_notice(&next, None);
             assert!(act_commands(&next).is_empty());
@@ -11137,6 +11581,7 @@ mod tests {
             assert!(request_text(&next).contains("Maple"));
             h.text(3, "done\n");
             assert_eq!(h.machine.summary.as_deref(), Some("Maple"));
+            h.assert_picture(&answer);
         }
     }
 
@@ -12355,6 +12800,7 @@ mod tests {
             let mut h = browser_task(request, tab_picture(1, blank, 292, 1, false));
             click_cycle(&mut h, 1, 1, 1, 1);
             h.round_with_picture(2, tab_picture(2, GUIDE, 292, 1, false), None);
+            let answer = h.picture();
             h.text(2, "done \"30\"\n");
             assert_eq!(h.machine.state, TaskState::Running);
             let effects = h.round_with_picture(3, tab_picture(3, GUIDE, 292, 1, false), None);
@@ -12369,6 +12815,7 @@ mod tests {
             assert!(!has_start_turn(&effects, 4));
             assert_eq!(h.machine.state, TaskState::Done);
             assert_eq!(h.machine.summary.as_deref(), Some("30"));
+            h.assert_picture(&answer);
         }
     }
 
@@ -12647,15 +13094,18 @@ mod tests {
     #[test]
     fn checking_the_answer_by_switching_tabs_is_not_closing_a_tab() {
         let mut h = browser_task("Read it", tab_picture(1, START_PAGE, 520, 2, false));
+        let answer = h.picture();
         request_cleanup(&mut h);
         h.round_with_picture(2, tab_picture(2, GUIDE, 520, 2, false), None);
         h.text(2, "click 100 10 \"Check the other tab\"\nlook\n");
         h.result(2, ActionResult::Ok);
+        assert!(h.machine.done_check.input_since_check);
         h.tick(400);
         let next = h.round_with_picture(3, tab_picture(3, START_PAGE, 520, 2, false), None);
         assert!(has_start_turn(&next, 3));
         h.text(3, "done \"45\"\n");
         assert_eq!(h.machine.summary.as_deref(), Some("45"));
+        h.assert_picture(&answer);
     }
 
     #[test]
@@ -12701,6 +13151,7 @@ mod tests {
             let mut h = browser_task("How long?", tab_picture(1, START_PAGE, 520, 1, false));
             click_cycle(&mut h, 1, 1, 1, 1);
             h.round_with_picture(2, tab_picture(2, GUIDE, 758, 1, false), None);
+            let answer = h.picture();
             h.text(2, "done \"30\"\n");
             let effects = h.round_with_picture(3, tab_picture(3, GUIDE, 758, 1, false), None);
             assert_eq!(request_images(&effects).len(), 2);
@@ -12712,6 +13163,7 @@ mod tests {
             assert!(!has_start_turn(&effects, 4));
             assert_eq!(h.machine.state, TaskState::Done);
             assert_eq!(h.machine.summary.as_deref(), Some("30"));
+            h.assert_picture(&answer);
         }
     }
 
@@ -14011,6 +14463,7 @@ mod tests {
     fn more_work_rechecks_a_running_app_and_closing_it_finishes_with_the_latest_answer() {
         let mut h = Harness::apps();
         h.start_task();
+        let mut picture = h.picture();
         h.input(Input::AppStarted {
             id: "edit".into(),
             generation: "new".into(),
@@ -14035,6 +14488,7 @@ mod tests {
                 h.result(1, ActionResult::Ok);
                 h.tick(400);
                 assert!(!request_text(&h.start_round(3, 3)).contains("Your answer"));
+                picture = h.picture();
             }
         }
         h.text(4, "close Editor\n");
@@ -14050,6 +14504,7 @@ mod tests {
             .any(|e| matches!(e, Effect::Fetch { .. } | Effect::StartTurn { .. })));
         assert_eq!(h.machine.state, TaskState::Done);
         assert_eq!(h.machine.summary.as_deref(), Some("saved"));
+        h.assert_picture(&picture);
         let last = h.machine.steps.last().unwrap();
         assert_eq!(last.kind, "close");
         assert_eq!(last.result, StepResult::Ok);
@@ -14416,6 +14871,10 @@ mod tests {
             h.input(Input::Say {
                 text: "Use the new timetable".into(),
             });
+            assert!(
+                h.machine.answer_picture.kept.is_none()
+                    && h.machine.answer_picture.last_work.is_none()
+            );
             let turn = if pending { 2 } else { 3 };
             h.start_round(turn, turn);
             h.reply(turn, "key ctrl+w\n");
@@ -14426,6 +14885,7 @@ mod tests {
             assert!(!text.contains("Your answer"));
             h.text(turn + 1, "done\n");
             assert_eq!(h.machine.summary.as_deref(), Some("Task completed"));
+            assert!(h.machine.view(h.now).picture.is_none());
         }
     }
 
@@ -14669,6 +15129,7 @@ mod tests {
         for shortcut in ["key ctrl+w", "replacetab", "key alt+f4"] {
             for (tail, expected) in [("done", "30"), ("done \"Maple\"", "Maple")] {
                 let mut h = browser_task("Read then close it", browser_picture(1, START_PAGE));
+                let first = h.picture();
                 request_cleanup(&mut h);
                 h.round_with_picture(2, browser_picture(2, GUIDE), None);
                 assert_eq!(
@@ -14680,6 +15141,7 @@ mod tests {
                 assert_eq!(h.machine.state, TaskState::Running);
                 h.round_with_picture(3, browser_picture(3, START_PAGE), None);
                 assert_eq!(h.machine.summary.as_deref(), Some(expected));
+                h.assert_picture(&first);
             }
         }
         let mut h = Harness::new(TaskSettings::default());
@@ -14689,6 +15151,7 @@ mod tests {
         h.tick(400);
         h.start_round(2, 2);
         assert_eq!(h.machine.summary.as_deref(), Some("Task completed"));
+        assert!(h.machine.view(h.now).picture.is_none());
     }
 
     #[test]
