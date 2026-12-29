@@ -1,0 +1,94 @@
+use image::{DynamicImage, GenericImageView, Pixel};
+
+// One bit per desktop row, so sliding a title across the strip only compares columns.
+pub(super) fn marks(image: &DynamicImage, width: u32, scale: f64) -> Vec<u32> {
+    let rows: [u32; 24] = std::array::from_fn(|i| ((8.5 + i as f64) * scale) as u32);
+    if width == 0 || image.width() == 0 || rows[23] >= image.height() {
+        return Vec::new();
+    }
+    let scale_x = image.width() as f64 / width as f64;
+    (0..width)
+        .map(|x| {
+            let x = ((x as f64 + 0.5) * scale_x) as u32;
+            let column = rows.map(|y| image.get_pixel(x, y).to_luma()[0]);
+            // The blank edges follow the background even across a change of active tab.
+            let mut edges = [column[0], column[1], column[22], column[23]];
+            edges.sort_unstable();
+            let background = edges[1].midpoint(edges[2]);
+            let mut bits = 0;
+            for (i, value) in column.into_iter().enumerate() {
+                if value.abs_diff(background) > 60 {
+                    bits |= 1 << (8 + i);
+                }
+            }
+            bits
+        })
+        .collect()
+}
+
+fn close_buttons(strip: &[u32]) -> impl Iterator<Item = usize> + '_ {
+    (60..strip.len().saturating_sub(50)).filter_map(|left| {
+        if strip[left] == 0 || strip[left - 8..left].iter().any(|&c| c != 0) {
+            return None;
+        }
+        let width = strip[left..].iter().position(|&c| c == 0)?;
+        let end = left + width;
+        if !(6..=12).contains(&width) || strip[end..end + 8].iter().any(|&c| c != 0) {
+            return None;
+        }
+        let icon = &strip[left..end];
+        // A faded last letter such as N can also look isolated, but has a tall stem.
+        if icon.iter().any(|c| c.count_ones() > 8) {
+            return None;
+        }
+        // An isolated × has ink above and below the centre on both sides, unlike +.
+        let middle = icon[(width - 1) / 2] | icon[width / 2];
+        let arms = (icon[0] | icon[1]) & (icon[width - 2] | icon[width - 1]) & !middle;
+        let rows = |top: u32, bottom: u32| (1u32 << bottom) - (1u32 << top);
+        (arms & rows(14, 18) != 0 && middle & rows(18, 22) != 0 && arms & rows(22, 26) != 0)
+            .then_some(left + (width - 1) / 2)
+    })
+}
+
+fn clicked_title(strip: &[u32], x: usize, middle: bool) -> Option<&[u32]> {
+    let mut left = 66;
+    for close in close_buttons(strip) {
+        if x > close + 18 {
+            left = close + 34;
+            continue;
+        }
+        if x < 40 || x + 220 < close || (!middle && x.abs_diff(close) > 8) {
+            return None;
+        }
+        let title = strip.get(left.max(close.saturating_sub(186))..close - 14)?;
+        return (title.len() >= 30 && title.iter().map(|c| c.count_ones()).sum::<u32>() >= 32)
+            .then_some(title);
+    }
+    None
+}
+
+pub(super) fn best_match(
+    start: &[u32],
+    now: &[u32],
+    x: usize,
+    middle: bool,
+) -> Option<(usize, f32)> {
+    if start.len() != now.len() {
+        return None;
+    }
+    let title = clicked_title(now, x, middle)?;
+    start
+        .get(40..start.len().checked_sub(60)?)?
+        .windows(title.len())
+        .enumerate()
+        .map(|(offset, area)| {
+            let mut common = 0;
+            let mut all = 0;
+            for (a, b) in area.iter().zip(title) {
+                common += (a & b).count_ones();
+                all += (a | b).count_ones();
+            }
+            (offset + 40, common as f32 / all as f32)
+        })
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+}
