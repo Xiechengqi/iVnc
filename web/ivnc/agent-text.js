@@ -10,6 +10,9 @@ const STRINGS = {
         missing: '对话不存在或已删除，已打开新对话。', stopFirst: '请先停止任务，再删除对话。',
         startIn: name => name ? `在 ${name} 中操作` : '从应用列表开始', noApplicationYet: '尚未选择应用',
         pause: '暂停', resume: '继续', stop: '停止', view: '查看', desktop: '桌面',
+        running: '进行中', paused: '已暂停', done: '已完成', stopped: '已停止', question: '等你回答',
+        respond: '回答', screenDone: '已在屏幕上处理好，继续', screenReply: '我已在屏幕上处理好，请继续。',
+        notify: '有事时弹出通知', sound: '有事时响提示音', noPermission: '浏览器没有允许通知，改用提示音',
         connecting: '连接中断，正在重连…', stepCount: n => `${n} 步`, stepsTitle: '步骤',
         tokens: (input, cached, output) => `Token：输入 ${input} · 缓存 ${cached} · 输出 ${output}`,
         timingTitle: '最后一轮计时', noSteps: '还没有已完成的步骤。',
@@ -49,6 +52,10 @@ const STRINGS = {
         missing: 'Conversation not found. Opened a new conversation.', stopFirst: 'Stop the task before deleting this conversation.',
         startIn: name => name ? `Working in ${name}` : 'Starting from the application list', noApplicationYet: 'No application yet',
         pause: 'Pause', resume: 'Resume', stop: 'Stop', view: 'View', desktop: 'Desktop',
+        running: 'Running', paused: 'Paused', done: 'Done', stopped: 'Stopped', question: 'Waiting for you',
+        respond: 'Answer', screenDone: 'Done on the screen, go on', screenReply: 'I have done it on the screen. Please go on.',
+        notify: 'Show a notification when the AI needs you or is done', sound: 'Play a sound when the AI needs you or is done',
+        noPermission: 'The browser did not allow notifications. Using sound instead.',
         connecting: 'Connection lost; reconnecting…', stepCount: n => `${n} ${n === 1 ? 'step' : 'steps'}`, stepsTitle: 'Steps',
         tokens: (input, cached, output) => `Tokens: input ${input} · cached ${cached} · output ${output}`,
         timingTitle: 'Last round timing', noSteps: 'No completed steps yet.',
@@ -84,6 +91,8 @@ const STRINGS = {
 const tr = key => STRINGS[getLang()][key];
 const ended = task => task && (task.state === 'done' || task.state === 'stopped');
 const live = task => task && !ended(task);
+export const asking = task => task?.state === 'paused' && (task.reason === 'question' || !!task.question);
+export const stateText = task => tr(asking(task) ? 'question' : task.state);
 const fmtNumber = value => Number.isFinite(value) ? String(value) : '—';
 
 function durationText(seconds) {

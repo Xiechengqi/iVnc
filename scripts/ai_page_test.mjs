@@ -368,6 +368,8 @@ test('AI conversation page', async t => {
                         await run(label + ' login, settings, panel, reuse and desktop links', viewport, color, entryPoints, 'en-US');
                     }
                 }
+                await run('answer or confirm an action in Chinese', phone, 'light', questionReplies);
+                await run('answer or confirm an action in English', desktop, 'dark', questionReplies, 'en-US');
             } finally { await browser.close(); }
         });
     } finally {
@@ -376,6 +378,55 @@ test('AI conversation page', async t => {
         rmSync(work, { recursive: true, force: true });
     }
 });
+
+async function questionReplies(page, api, base) {
+    await page.goto(base + '/ai');
+    await ready(page);
+    const en = await page.evaluate(() => document.documentElement.lang === 'en');
+    const input = page.locator('.chat-input'), confirm = page.locator('.chat-screen-done');
+    const answer = en ? 'Answer' : '回答', stop = en ? 'Stop' : '停止';
+    const label = en ? 'Done on the screen, go on' : '已在屏幕上处理好，继续';
+    const reply = en ? 'I have done it on the screen. Please go on.' : '我已在屏幕上处理好，请继续。';
+    await page.locator('.chat-examples button').first().click();
+    await visible(page, '[data-state=running]');
+    for (const reason of ['user', 'stuck']) {
+        api.update({ state: 'paused', reason });
+        await hasText(page, '.chat-activity', en ? (reason === 'user' ? 'manually' : 'progress') : (reason === 'user' ? '手动' : '进展'));
+        assert(await confirm.isHidden());
+        assert.equal(await page.locator('.chat-actions .chat-pause').textContent(), en ? 'Resume' : '继续');
+    }
+    for (const question of ['要订哪一天的票？', '请在屏幕上登录小红书，登录后告诉我。']) {
+        await input.fill('明天');
+        api.update({ state: 'paused', reason: 'question', question });
+        await hasText(page, '.chat-question', question);
+        assert(await input.evaluate(el => document.activeElement === el));
+        assert.deepEqual(await page.locator('.chat-actions button:visible').allTextContents(), [answer, label, stop]);
+        assert.deepEqual(await page.locator('.chat-shortcuts button').allTextContents(), [answer, stop]);
+        assert(await page.locator('.chat-respond').evaluate(el =>
+            Number(getComputedStyle(el).fontWeight) > Number(getComputedStyle(el.nextElementSibling).fontWeight)
+            && getComputedStyle(el).backgroundColor !== getComputedStyle(el.nextElementSibling).backgroundColor));
+        await page.locator('.chat-respond').click();
+        assert(await input.evaluate(el => document.activeElement === el));
+        await fit(page);
+        const count = api.messages.length;
+        assert(await confirm.evaluate(el => { el.click(); el.click(); return el.disabled; }));
+        await visible(page, '[data-state=running]');
+        assert.deepEqual(api.messages.slice(count).map(m => [m.type, m.text]), [['say', reply]]);
+        assert.equal(await page.locator('.chat-additions .chat-said').last().textContent(), reply);
+        assert.equal(await input.inputValue(), '明天');
+    }
+    api.update({ state: 'paused', reason: 'question', question: '要订哪一天的票？' });
+    await visible(page, '.chat-question');
+    await input.press('Enter');
+    await hasText(page, '.chat-additions', '明天');
+    assert.equal(api.messages.at(-1).text, '明天');
+    api.update({ state: 'paused', reason: 'question', question: '<b>选哪一天？</b>' });
+    await hasText(page, '.chat-question', '<b>选哪一天？</b>');
+    assert.equal(await page.locator('.chat-question b').count(), 0);
+    api.disconnect();
+    await visible(page, '.chat-notice');
+    assert(await confirm.isDisabled());
+}
 
 async function recentActions(page, api, base) {
     await page.goto(base + '/ai');

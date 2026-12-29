@@ -60,6 +60,9 @@
     border-bottom: 1px solid var(--chat-border);
 }
 .ai-page h1 { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; margin: 0; font-size: 16px; font-weight: 650; }
+.ai-page .agent-bell { padding: 0; color: var(--chat-muted); border-color: transparent; }
+.ai-page .agent-bell svg { vertical-align: middle; }
+.ai-page .agent-bell:is(:hover, [aria-pressed=true]) { color: var(--chat-accent); background: var(--chat-bg); }
 #desktop { text-decoration: none; display: flex; align-items: center; }
 #notice:not(:empty) { padding: 6px 16px; font-size: 14px; color: var(--chat-muted); }
 #chat { flex: 1; min-height: 0; }
