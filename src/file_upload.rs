@@ -2,15 +2,17 @@
 
 use crate::config::Config;
 use log::warn;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::{Component, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use uuid::Uuid;
 
 #[derive(Debug, Clone)]
 pub struct FileUploadSettings {
@@ -38,7 +40,10 @@ impl FileUploadSettings {
     }
 }
 
-const MAX_UPLOAD_BYTES: u64 = 512 * 1024 * 1024;
+const LEGACY_LIMIT: u64 = 512 * 1024 * 1024;
+const RESERVE: u64 = 1024 * 1024 * 1024;
+const RESUME_TTL: Duration = Duration::from_secs(600);
+const MAX_PARKED: usize = 16;
 const ACK_INTERVAL: Duration = Duration::from_millis(5);
 
 // An upload can create the entire destination directory and publish before
@@ -65,31 +70,181 @@ struct Upload {
     last_write: Instant,
 }
 
+// Only start, handoff and teardown touch the registry. Data and acknowledgements
+// lock just this upload. Moving the state out of a slot permanently disarms its
+// previous owner, even if that session is still receiving ordered packets.
+#[derive(Default)]
+enum State {
+    Writing(Upload),
+    Done,
+    #[default]
+    Detached,
+}
+
+type Slot = Arc<Mutex<State>>;
+
+enum Resumed {
+    Writing(Slot, u64),
+    Done,
+    Failed(&'static str),
+}
+
+struct Record {
+    token: Uuid,
+    root: PathBuf,
+    directory: (u64, u64),
+    name: String,
+    size: u64,
+    slot: Slot,
+    expires: Option<Instant>,
+    completed: bool,
+}
+
+#[derive(Default)]
+pub struct UploadRegistry {
+    records: Vec<Record>,
+    stopped: bool,
+}
+
+impl UploadRegistry {
+    pub fn reap(&mut self, now: Instant) {
+        self.records.retain(|r| r.expires.is_none_or(|at| at > now));
+    }
+
+    pub fn shutdown(&mut self) {
+        self.stopped = true;
+        for record in self.records.drain(..) {
+            *record.slot.lock().unwrap() = State::Detached;
+        }
+    }
+
+    fn park(&mut self, slot: &Slot, now: Instant) {
+        let Some(index) = self.records.iter().position(|r| Arc::ptr_eq(&r.slot, slot)) else {
+            return;
+        };
+        let done = match &*slot.lock().unwrap() {
+            State::Done => true,
+            State::Writing(u) if u.written > 0 => false,
+            // Losing the very first accepted reply leaves the client without
+            // a token. There is no prefix to save or to retransmit yet.
+            _ => {
+                self.records.swap_remove(index);
+                return;
+            }
+        };
+        self.records[index].expires = Some(now + RESUME_TTL);
+        // Successful uploads only retain a receipt. They must not evict a
+        // paused transfer when other clients send many tiny files.
+        self.records[index].completed = done;
+        let parked = self.records.iter().enumerate().filter_map(|(i, r)| {
+            let at = r.expires?;
+            (r.completed == done).then_some((at, i))
+        });
+        let limit = if done { 256 } else { MAX_PARKED };
+        if parked.clone().count() > limit {
+            let (_, i) = parked.min().unwrap();
+            self.records.swap_remove(i);
+        }
+    }
+
+    fn resume(
+        &mut self,
+        token: Uuid,
+        root: &Path,
+        name: &str,
+        size: u64,
+        id: u32,
+    ) -> Option<Resumed> {
+        let now = Instant::now();
+        self.reap(now);
+        let i = self
+            .records
+            .iter()
+            .position(|r| r.token == token && r.root == root && r.name == name && r.size == size)?;
+        let record = &mut self.records[i];
+        let dir = root.symlink_metadata().ok()?;
+        if (dir.dev(), dir.ino()) != record.directory {
+            return None;
+        }
+        let mut state = record.slot.lock().unwrap();
+        let u = match &mut *state {
+            State::Done => return Some(Resumed::Done),
+            State::Detached => return None,
+            State::Writing(u) => u,
+        };
+        let intact = u
+            .output
+            .check_temporary()
+            .is_ok_and(|m| m.len() == u.written && m.nlink() == 1);
+        let space = check_space(size, u.written, || available(&u.output.parent));
+        if !intact || space.is_err() {
+            *state = State::Detached;
+            drop(state);
+            self.records.swap_remove(i);
+            return space.err().map(Resumed::Failed);
+        }
+        u.id = Some(id);
+        u.reported = u.written;
+        u.last_write = now;
+        u.next_ack = now;
+        let written = u.written;
+        let slot = Arc::new(Mutex::new(std::mem::take(&mut *state)));
+        drop(state);
+        record.slot = slot.clone();
+        record.expires = None;
+        Some(Resumed::Writing(slot, written))
+    }
+}
+
 pub struct FileUploadHandler {
     settings: FileUploadSettings,
-    active: Option<Upload>,
+    registry: Arc<Mutex<UploadRegistry>>,
+    active: Option<Slot>,
     replies: VecDeque<String>,
 }
 
+impl Drop for FileUploadHandler {
+    fn drop(&mut self) {
+        self.disconnect();
+    }
+}
+
 impl FileUploadHandler {
-    pub fn new(settings: FileUploadSettings) -> Self {
+    pub fn new(settings: FileUploadSettings, registry: Arc<Mutex<UploadRegistry>>) -> Self {
         Self {
             settings,
+            registry,
             active: None,
             replies: VecDeque::new(),
         }
     }
 
     pub fn disconnect(&mut self) {
-        self.abort("aborted");
+        if let Some(slot) = self.active.take() {
+            self.registry.lock().unwrap().park(&slot, Instant::now());
+        }
         self.replies.clear();
     }
 
+    fn active_id(&self) -> Option<u32> {
+        match &*self.active.as_ref()?.lock().unwrap() {
+            State::Writing(u) => u.id,
+            _ => None,
+        }
+    }
+
     pub fn expire(&mut self, now: Instant) {
-        if self.active.as_ref().is_some_and(|u| {
-            u.id.is_some() && now.duration_since(u.last_write) >= Duration::from_secs(30)
-        }) {
-            self.abort("stalled");
+        let Some(slot) = &self.active else { return };
+        let id = match &*slot.lock().unwrap() {
+            State::Writing(u) if now.duration_since(u.last_write) >= Duration::from_secs(30) => {
+                u.id
+            }
+            _ => None,
+        };
+        if let Some(id) = id {
+            self.registry.lock().unwrap().park(slot, now);
+            self.active = None;
+            self.failed(Some(id), "stalled");
         }
     }
 
@@ -100,7 +255,10 @@ impl FileUploadHandler {
     // Keep just the latest cumulative count. Wake even if the sender has
     // filled its entire window and no further chunks arrive.
     pub fn progress_at(&self) -> Option<Instant> {
-        let u = self.active.as_ref()?;
+        let state = self.active.as_ref()?.lock().unwrap();
+        let State::Writing(u) = &*state else {
+            return None;
+        };
         (u.id.is_some() && u.written > u.reported).then_some(u.next_ack)
     }
 
@@ -111,7 +269,10 @@ impl FileUploadHandler {
         if self.progress_at()? > now {
             return None;
         }
-        let u = self.active.as_mut()?;
+        let mut state = self.active.as_ref()?.lock().unwrap();
+        let State::Writing(u) = &mut *state else {
+            return None;
+        };
         u.reported = u.written;
         u.next_ack = now + ACK_INTERVAL;
         Some(format!(
@@ -132,13 +293,26 @@ impl FileUploadHandler {
     }
 
     fn abort(&mut self, reason: &str) {
-        if let Some(u) = self.active.take() {
+        let Some(slot) = self.active.take() else {
+            return;
+        };
+        let previous = std::mem::take(&mut *slot.lock().unwrap());
+        if let State::Writing(u) = previous {
+            self.forget(&slot);
             self.failed(u.id, reason);
         }
     }
 
+    fn forget(&self, slot: &Slot) {
+        self.registry
+            .lock()
+            .unwrap()
+            .records
+            .retain(|r| !Arc::ptr_eq(&r.slot, slot));
+    }
+
     pub fn control(&mut self, payload: &str) {
-        let msg: serde_json::Value = serde_json::from_str(payload).unwrap_or_default();
+        let msg: Value = serde_json::from_str(payload).unwrap_or_default();
         let Some(id) = msg["id"]
             .as_u64()
             .and_then(|v| u32::try_from(v).ok())
@@ -152,13 +326,12 @@ impl FileUploadHandler {
                 Some(id),
                 msg["name"].as_str().unwrap_or_default(),
                 msg["size"].as_u64(),
+                &msg["resume"],
             ),
-            Some("end" | "abort") if self.active.as_ref().and_then(|u| u.id) != Some(id) => {}
+            Some("end" | "abort") if self.active_id() != Some(id) => {}
             Some("end") => self.finish(),
             Some("abort") => self.abort("aborted"),
-            _ if self.active.as_ref().and_then(|u| u.id) == Some(id) => {
-                self.abort("invalid_request")
-            }
+            _ if self.active_id() == Some(id) => self.abort("invalid_request"),
             _ => self.failed(Some(id), "invalid_request"),
         }
     }
@@ -166,8 +339,8 @@ impl FileUploadHandler {
     pub fn legacy_control(&mut self, message: &str) {
         if let Some(payload) = message.strip_prefix("FILE_UPLOAD_START:") {
             let (name, size) = payload.rsplit_once(':').unwrap_or_default();
-            self.start(None, name, size.trim().parse().ok());
-        } else if self.active.as_ref().is_some_and(|u| u.id.is_none()) {
+            self.start(None, name, size.trim().parse().ok(), &Value::Null);
+        } else if self.active.is_some() && self.active_id().is_none() {
             if message.starts_with("FILE_UPLOAD_END:") {
                 self.finish();
             } else if message.starts_with("FILE_UPLOAD_ERROR:") {
@@ -176,26 +349,96 @@ impl FileUploadHandler {
         }
     }
 
-    fn start(&mut self, id: Option<u32>, name: &str, size: Option<u64>) {
-        self.abort("replaced");
-        match self.open(id, name, size) {
-            Ok(upload) => {
-                self.active = Some(upload);
-                if let Some(id) = id {
-                    self.replies
-                        .push_back(format!("upload,{}", json!({"id":id, "status":"accepted"})));
+    fn start(&mut self, id: Option<u32>, name: &str, size: Option<u64>, resume: &Value) {
+        // Try handoff before replacing the local upload: a brief interruption
+        // can recover on the same ordered channel.
+        if self.settings.allow_upload {
+            if let (Some(id), Some(size), Some(root), Some(token)) = (
+                id,
+                size,
+                self.settings.upload_dir.as_deref(),
+                resume.as_str().and_then(|t| Uuid::parse_str(t).ok()),
+            ) {
+                let found = self
+                    .registry
+                    .lock()
+                    .unwrap()
+                    .resume(token, root, name, size, id);
+                if let Some(found) = found {
+                    self.abort("replaced");
+                    match found {
+                        Resumed::Done => self.done(id, size),
+                        Resumed::Failed(reason) => self.failed(Some(id), reason),
+                        Resumed::Writing(slot, written) => {
+                            self.active = Some(slot);
+                            self.accepted(id, Some(token), written);
+                        }
+                    }
+                    return;
                 }
             }
-            Err(reason) => self.failed(id, reason),
+        }
+        self.abort("replaced");
+        let resumable = resume == true || resume.is_string();
+        let upload = match self.open(id, name, size, resumable) {
+            Ok(upload) => upload,
+            Err(reason) => return self.failed(id, reason),
+        };
+        let size = upload.size;
+        let directory = upload.output.directory;
+        let slot = Arc::new(Mutex::new(State::Writing(upload)));
+        let token = resumable.then(Uuid::new_v4);
+        if let Some(token) = token {
+            let mut registry = self.registry.lock().unwrap();
+            if registry.stopped {
+                drop(registry);
+                return self.failed(id, "disabled");
+            }
+            registry.records.push(Record {
+                token,
+                root: self.settings.upload_dir.clone().unwrap(),
+                directory,
+                name: name.into(),
+                size,
+                slot: slot.clone(),
+                expires: None,
+                completed: false,
+            });
+        }
+        self.active = Some(slot);
+        if let Some(id) = id {
+            self.accepted(id, token, 0);
         }
     }
 
-    fn open(&self, id: Option<u32>, name: &str, size: Option<u64>) -> Result<Upload, &'static str> {
+    fn accepted(&mut self, id: u32, token: Option<Uuid>, written: u64) {
+        let mut reply = json!({"id":id, "status":"accepted"});
+        if let Some(token) = token {
+            reply["resume"] = token.to_string().into();
+            reply["written"] = written.into();
+        }
+        self.replies.push_back(format!("upload,{reply}"));
+    }
+
+    fn done(&mut self, id: u32, written: u64) {
+        self.replies.push_back(format!(
+            "upload,{}",
+            json!({"id":id, "status":"done", "written":written})
+        ));
+    }
+
+    fn open(
+        &self,
+        id: Option<u32>,
+        name: &str,
+        size: Option<u64>,
+        resumable: bool,
+    ) -> Result<Upload, &'static str> {
         if !self.settings.allow_upload {
             return Err("disabled");
         }
         let size = size.ok_or("invalid_request")?;
-        if size > MAX_UPLOAD_BYTES {
+        if !resumable && size > LEGACY_LIMIT {
             return Err("too_large");
         }
         let root = self.settings.upload_dir.as_ref().ok_or("create_failed")?;
@@ -205,9 +448,10 @@ impl FileUploadHandler {
             if e.raw_os_error() == Some(libc::ENAMETOOLONG) {
                 "invalid_name"
             } else {
-                "create_failed"
+                io_reason(&e, "create_failed")
             }
         })?;
+        check_space(size, 0, || available(&output.parent))?;
         let now = Instant::now();
         Ok(Upload {
             id,
@@ -221,7 +465,9 @@ impl FileUploadHandler {
     }
 
     pub fn handle_binary(&mut self, data: &[u8]) {
-        let Some(u) = self.active.as_mut() else {
+        let Some(slot) = &self.active else { return };
+        let mut state = slot.lock().unwrap();
+        let State::Writing(u) = &mut *state else {
             return;
         };
         let bytes = match (u.id, data) {
@@ -236,36 +482,86 @@ impl FileUploadHandler {
         if bytes.is_empty() {
             return;
         }
-        if bytes.len() as u64 > u.size - u.written {
-            self.abort("size_mismatch");
+        let reason = if bytes.len() as u64 > u.size - u.written {
+            "size_mismatch"
         } else if let Err(err) = u.output.file.write_all(bytes) {
             warn!("File write error: {err}");
-            self.abort("write_failed");
+            io_reason(&err, "write_failed")
         } else {
             u.written += bytes.len() as u64;
             u.last_write = Instant::now();
             if u.written == u.size {
                 u.next_ack = u.last_write;
             }
-        }
+            return;
+        };
+        let id = u.id;
+        *state = State::Detached;
+        drop(state);
+        self.forget(slot);
+        self.active = None;
+        self.failed(id, reason);
     }
 
     fn finish(&mut self) {
-        let Some(u) = self.active.take() else {
+        let Some(slot) = self.active.take() else {
             return;
         };
-        if u.written != u.size {
-            self.failed(u.id, "size_mismatch");
+        let mut state = slot.lock().unwrap();
+        let State::Writing(u) = std::mem::take(&mut *state) else {
+            return;
+        };
+        let reason = if u.written != u.size {
+            "size_mismatch"
         } else if let Err(err) = u.output.publish(u.size) {
             warn!("Cannot finish file upload: {err}");
-            self.failed(u.id, "write_failed");
-        } else if let Some(id) = u.id {
-            self.replies.push_back(format!(
-                "upload,{}",
-                json!({"id":id, "status":"done", "written":u.written})
-            ));
+            io_reason(&err, "write_failed")
+        } else {
+            *state = State::Done;
+            drop(state);
+            self.registry.lock().unwrap().park(&slot, Instant::now());
+            if let Some(id) = u.id {
+                self.done(id, u.written);
+            }
+            return;
+        };
+        drop(state);
+        self.forget(&slot);
+        self.failed(u.id, reason);
+    }
+}
+
+fn io_reason(err: &io::Error, fallback: &'static str) -> &'static str {
+    if err.raw_os_error() == Some(libc::ENOSPC) {
+        "no_space"
+    } else {
+        fallback
+    }
+}
+
+fn check_space(
+    size: u64,
+    written: u64,
+    free: impl FnOnce() -> io::Result<u64>,
+) -> Result<(), &'static str> {
+    if size > LEGACY_LIMIT {
+        let available = free().map_err(|e| io_reason(&e, "create_failed"))?;
+        if available.saturating_sub(size - written) < RESERVE {
+            return Err("no_space");
         }
     }
+    Ok(())
+}
+
+fn available(parent: &File) -> io::Result<u64> {
+    let mut stat = std::mem::MaybeUninit::uninit();
+    if unsafe { libc::fstatvfs(parent.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fstatvfs initialized the result on success. Use the validated
+    // target parent (it may be a mount) and exclude privileged reserves.
+    let stat = unsafe { stat.assume_init() };
+    Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
 }
 
 pub(crate) fn resolve_upload_dir(raw: &str) -> Option<PathBuf> {
@@ -317,6 +613,7 @@ fn sanitize_relative_path(rel_path: &str) -> Option<PathBuf> {
 
 // Keep all operations relative to the validated parent, even if it is renamed.
 struct StagedFile {
+    directory: (u64, u64),
     parent: File,
     target: CString,
     temporary: CString,
@@ -416,6 +713,7 @@ fn open_upload(root: &std::path::Path, relative: &std::path::Path) -> io::Result
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(root)?;
+    let dir = parent.metadata()?;
     let parts: Vec<_> = relative.components().collect();
     for (index, part) in parts.iter().enumerate() {
         let Component::Normal(part) = part else {
@@ -443,6 +741,7 @@ fn open_upload(root: &std::path::Path, relative: &std::path::Path) -> io::Result
                 return Err(std::io::Error::last_os_error());
             }
             return Ok(StagedFile {
+                directory: (dir.dev(), dir.ino()),
                 parent,
                 target: name,
                 temporary,
@@ -477,14 +776,31 @@ mod tests {
 
     fn fixture() -> (PathBuf, FileUploadHandler) {
         let root = std::env::temp_dir().join(format!("ivnc-upload-{}", uuid::Uuid::new_v4()));
-        let handler = FileUploadHandler::new(FileUploadSettings {
-            upload_dir: Some(root.clone()),
-            allow_upload: true,
-        });
+        let handler = FileUploadHandler::new(
+            FileUploadSettings {
+                upload_dir: Some(root.clone()),
+                allow_upload: true,
+            },
+            Arc::default(),
+        );
         (root, handler)
     }
 
-    fn reply(handler: &mut FileUploadHandler, now: Instant) -> serde_json::Value {
+    fn temporary(handler: &FileUploadHandler) -> String {
+        let state = handler.active.as_ref().unwrap().lock().unwrap();
+        let State::Writing(u) = &*state else { panic!() };
+        u.output.temporary.to_str().unwrap().to_string()
+    }
+
+    fn set_writer(handler: &FileUploadHandler, file: File) {
+        let mut state = handler.active.as_ref().unwrap().lock().unwrap();
+        let State::Writing(u) = &mut *state else {
+            panic!()
+        };
+        u.output.file = file;
+    }
+
+    fn reply(handler: &mut FileUploadHandler, now: Instant) -> Value {
         let message = handler.next_reply(now).unwrap();
         serde_json::from_str(message.strip_prefix("upload,").unwrap()).unwrap()
     }
@@ -492,6 +808,249 @@ mod tests {
     fn assert_only_file(dir: &std::path::Path, name: &str, contents: &[u8]) {
         assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
         assert_eq!(fs::read(dir.join(name)).unwrap(), contents);
+    }
+
+    fn peer(h: &FileUploadHandler) -> FileUploadHandler {
+        FileUploadHandler::new(h.settings.clone(), h.registry.clone())
+    }
+
+    fn start(h: &mut FileUploadHandler, id: u32, name: &str, size: u64, resume: Value) -> Value {
+        h.control(
+            &json!({"action":"start","id":id,"name":name,"size":size,"resume":resume}).to_string(),
+        );
+        reply(h, Instant::now())
+    }
+
+    #[test]
+    fn handoff_keeps_unreported_writes_and_replays_lost_done() {
+        let (root, mut old) = fixture();
+        let mut next = peer(&old);
+        let accepted = start(&mut old, 1, "a", 4, json!(true));
+        let token = &accepted["resume"];
+        assert_eq!(
+            Uuid::parse_str(token.as_str().unwrap())
+                .unwrap()
+                .get_version_num(),
+            4
+        );
+        assert_eq!(accepted["written"], 0);
+        old.handle_binary(b"\x02\0\0\0\x01a");
+        assert_eq!(reply(&mut old, Instant::now())["written"], 1);
+        old.handle_binary(b"\x02\0\0\0\x01b");
+
+        // An address change can leave the old session running. Even reusing
+        // the same wire id on the new channel must not let it write or abort.
+        assert_eq!(
+            start(&mut next, 1, "a", 4, token.clone()),
+            json!({"id":1,"status":"accepted","written":2,"resume":token})
+        );
+        old.handle_binary(b"\x02\0\0\0\x01X");
+        old.control(r#"{"id":1,"action":"abort"}"#);
+        old.control(r#"{"id":1,"action":"end"}"#);
+        old.expire(Instant::now() + RESUME_TTL);
+        old.disconnect();
+        drop(old);
+        next.handle_binary(b"\x02\0\0\0\x01c");
+        // Same-channel recovery also replaces the old id.
+        assert_eq!(start(&mut next, 2, "a", 4, token.clone())["written"], 3);
+        next.handle_binary(b"\x02\0\0\0\x01X");
+        next.handle_binary(b"\x02\0\0\0\x02d");
+        next.disconnect();
+        let mut h = peer(&next);
+        assert_eq!(start(&mut h, 3, "a", 4, token.clone())["written"], 4);
+        assert!(!root.join("a").exists());
+        h.control(r#"{"id":3,"action":"end"}"#);
+        h.disconnect(); // Drop the done reply after publish.
+        assert_only_file(&root, "a", b"abcd");
+        fs::write(root.join("a"), b"newer").unwrap();
+        for id in 4..6 {
+            assert_eq!(
+                start(&mut h, id, "a", 4, token.clone()),
+                json!({"id":id,"status":"done","written":4})
+            );
+        }
+        assert_only_file(&root, "a", b"newer");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn resume_is_scoped_and_rechecks_the_target_at_publish() {
+        let (root, mut h) = fixture();
+        let token = start(&mut h, 1, "a", 2, json!(true))["resume"].clone();
+        let part = root.join(temporary(&h));
+        h.handle_binary(b"\x02\0\0\0\x01a");
+        h.disconnect();
+        let other = tempfile::tempdir().unwrap();
+        for wrong in [
+            "token",
+            "malformed",
+            "name",
+            "size",
+            "directory",
+            "disabled",
+        ] {
+            let mut p = peer(&h);
+            if wrong == "disabled" {
+                p.settings.allow_upload = false;
+            }
+            if wrong == "directory" {
+                p.settings.upload_dir = Some(other.path().to_owned());
+            }
+            let attempt = start(
+                &mut p,
+                1,
+                if wrong == "name" { "./a" } else { "a" },
+                if wrong == "size" { 3 } else { 2 },
+                match wrong {
+                    "token" => json!(Uuid::new_v4().to_string()),
+                    "malformed" => json!("bad"),
+                    _ => token.clone(),
+                },
+            );
+            if wrong == "disabled" {
+                assert_eq!(attempt["reason"], "disabled");
+            } else {
+                assert_eq!(attempt["written"], 0, "{wrong}");
+                assert_ne!(attempt["resume"], token);
+                p.control(r#"{"id":1,"action":"abort"}"#);
+            }
+            assert_eq!(fs::read(&part).unwrap(), b"a");
+        }
+        assert_eq!(start(&mut h, 2, "a", 2, token)["written"], 1);
+        h.handle_binary(b"\x02\0\0\0\x02b");
+        fs::write(root.join("secret"), b"secret").unwrap();
+        std::os::unix::fs::symlink("secret", root.join("a")).unwrap();
+        h.control(r#"{"id":2,"action":"end"}"#);
+        assert_eq!(reply(&mut h, Instant::now())["reason"], "write_failed");
+        assert_eq!(fs::read(root.join("secret")).unwrap(), b"secret");
+        assert!(!part.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cancel_stall_drop_eviction_expiry_and_shutdown_clean_only_the_owned_part() {
+        let (root, mut h) = fixture();
+        h.control(r#"{"action":"start","id":1,"name":"lost","size":4,"resume":true}"#);
+        h.disconnect();
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+        for reason in ["running", "paused", "stalled", "dropped"] {
+            let mut p = peer(&h);
+            let token = start(&mut p, 1, "a", 2, json!(true))["resume"].clone();
+            p.handle_binary(b"\x02\0\0\0\x01a");
+            match reason {
+                "running" => p.control(r#"{"id":1,"action":"abort"}"#),
+                "paused" => p.disconnect(),
+                "stalled" => p.expire(Instant::now() + Duration::from_secs(31)),
+                _ => drop(p),
+            }
+            if reason != "running" {
+                assert_eq!(start(&mut h, 2, "a", 2, token)["written"], 1, "{reason}");
+                h.control(r#"{"id":2,"action":"abort"}"#);
+                assert_eq!(reply(&mut h, Instant::now())["reason"], "aborted");
+            }
+            assert_eq!(fs::read_dir(&root).unwrap().count(), 0, "{reason}");
+        }
+
+        let before = Instant::now();
+        let mut partials = vec![];
+        for _ in 0..=MAX_PARKED {
+            start(&mut h, 1, "a", 2, json!(true));
+            partials.push(root.join(temporary(&h)));
+            h.handle_binary(b"\x02\0\0\0\x01a");
+            h.disconnect();
+        }
+        h.registry
+            .lock()
+            .unwrap()
+            .reap(before + RESUME_TTL - Duration::from_secs(1));
+        assert!(!partials[0].exists());
+        assert!(partials[1..].iter().all(|p| p.exists()));
+        h.registry.lock().unwrap().reap(Instant::now() + RESUME_TTL);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+
+        let token = start(&mut h, 1, "a", 2, json!(true))["resume"].clone();
+        h.handle_binary(b"\x02\0\0\0\x01a");
+        h.disconnect();
+        start(&mut h, 2, "b", 2, json!(true));
+        h.registry.lock().unwrap().shutdown();
+        h.disconnect();
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+        let mut restarted = FileUploadHandler::new(h.settings.clone(), Arc::default());
+        let fresh = start(&mut restarted, 1, "a", 2, token.clone());
+        assert_ne!(fresh["resume"], token);
+        assert_eq!(fresh["written"], 0);
+        restarted.handle_binary(b"\x02\0\0\0\x01ab");
+        restarted.control(r#"{"id":1,"action":"end"}"#);
+        assert_only_file(&root, "a", b"ab");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn space_check_reserves_only_for_large_files_and_reports_enospc() {
+        let (root, mut h) = fixture();
+        let size = LEGACY_LIMIT + 1;
+        assert_eq!(
+            check_space(LEGACY_LIMIT, 0, || panic!("no reserve for small files")),
+            Ok(())
+        );
+        assert_eq!(check_space(size, 0, || Ok(size + RESERVE)), Ok(()));
+        assert_eq!(check_space(size, 1, || Ok(size + RESERVE - 1)), Ok(()));
+        assert_eq!(
+            check_space(size, 0, || Ok(size + RESERVE - 1)),
+            Err("no_space")
+        );
+        assert_eq!(
+            start(&mut h, 1, "full", u64::MAX, json!(true))["reason"],
+            "no_space"
+        );
+        assert!(h.active.is_none());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+        h.legacy_control("FILE_UPLOAD_START:old:536870913");
+        assert!(h.active.is_none());
+        assert_eq!(start(&mut h, 1, "a", 1, json!(true))["status"], "accepted");
+        // /dev/full returns a real ENOSPC on write. The substituted fd no
+        // longer names the part, so the original inode guard leaves it alone.
+        set_writer(
+            &h,
+            fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/full")
+                .unwrap(),
+        );
+        h.handle_binary(b"\x02\0\0\0\x01x");
+        assert_eq!(reply(&mut h, Instant::now())["reason"], "no_space");
+        assert!(!root.join("a").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn receives_more_than_512_mib_and_publishes_only_after_end() {
+        use std::io::Read;
+        let (root, mut h) = fixture();
+        let size = LEGACY_LIMIT + 1;
+        let accepted = start(&mut h, 1, "large", size, json!(true));
+        assert_eq!(accepted["status"], "accepted", "{accepted}");
+        let mut chunk = vec![0x5a; 32 * 1024 + 5];
+        chunk[..5].copy_from_slice(b"\x02\0\0\0\x01");
+        for _ in 0..LEGACY_LIMIT / (32 * 1024) {
+            h.handle_binary(&chunk);
+        }
+        h.handle_binary(b"\x02\0\0\0\x01!");
+        assert_eq!(reply(&mut h, Instant::now())["written"], size);
+        assert!(!root.join("large").exists());
+        h.control(r#"{"id":1,"action":"end"}"#);
+        assert_eq!(reply(&mut h, Instant::now())["status"], "done");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        let mut file = File::open(root.join("large")).unwrap();
+        assert_eq!(file.metadata().unwrap().len(), size);
+        let mut data = [0; 32 * 1024];
+        for _ in 0..LEGACY_LIMIT / (32 * 1024) {
+            file.read_exact(&mut data).unwrap();
+            assert_eq!(data, chunk[5..]);
+        }
+        file.read_exact(&mut data[..1]).unwrap();
+        assert_eq!(data[0], b'!');
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -586,15 +1145,7 @@ mod tests {
             assert_eq!(reply(&mut h, Instant::now())["status"], "accepted");
             h.handle_binary(b"\x02\0\0\0\x01a");
             assert_eq!(fs::read(&path).unwrap(), b"original");
-            let tmp = root.join(
-                h.active
-                    .as_ref()
-                    .unwrap()
-                    .output
-                    .temporary
-                    .to_str()
-                    .unwrap(),
-            );
+            let tmp = root.join(temporary(&h));
             assert!(tmp
                 .file_name()
                 .unwrap()
@@ -612,7 +1163,7 @@ mod tests {
                     "size_mismatch"
                 }
                 "write_failed" => {
-                    h.active.as_mut().unwrap().output.file = File::open(&tmp).unwrap();
+                    set_writer(&h, File::open(&tmp).unwrap());
                     h.handle_binary(b"\x02\0\0\0\x01b");
                     reason
                 }
@@ -763,15 +1314,7 @@ mod tests {
         h.control(r#"{"action":"start","id":1,"name":"a","size":1}"#);
         assert_eq!(reply(&mut h, Instant::now())["status"], "accepted");
         h.handle_binary(b"\x02\0\0\0\x01x");
-        let tmp = root.join(
-            h.active
-                .as_ref()
-                .unwrap()
-                .output
-                .temporary
-                .to_str()
-                .unwrap(),
-        );
+        let tmp = root.join(temporary(&h));
         fs::remove_file(&tmp).unwrap();
         fs::write(&tmp, b"unrelated").unwrap();
         h.control(r#"{"id":1,"action":"end"}"#);

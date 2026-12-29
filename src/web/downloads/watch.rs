@@ -309,10 +309,13 @@ mod tests {
         monitor.folders.push(folder.clone());
         monitor.poll();
         std::thread::sleep(Duration::from_millis(20));
-        let mut upload = FileUploadHandler::new(FileUploadSettings {
-            upload_dir: Some(path.clone()),
-            allow_upload: true,
-        });
+        let mut upload = FileUploadHandler::new(
+            FileUploadSettings {
+                upload_dir: Some(path.clone()),
+                allow_upload: true,
+            },
+            Arc::default(),
+        );
         upload.legacy_control("FILE_UPLOAD_START:sent:1");
         upload.handle_binary(&[1, b'x']);
         upload.legacy_control("FILE_UPLOAD_END:sent");
