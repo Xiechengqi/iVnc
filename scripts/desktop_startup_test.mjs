@@ -17,8 +17,8 @@ function attachMessage(message, expected) {
     return owner;
 }
 
-async function fixture(t, { nativeView = false } = {}) {
-    const core = [], requests = [];
+async function fixture(t, { nativeView = false, holdSignal = false, hasTouch = false } = {}) {
+    const requests = [];
     const server = createServer((req, res) => {
         const path = new URL(req.url, 'http://localhost').pathname;
         requests.push(path);
@@ -29,15 +29,13 @@ async function fixture(t, { nativeView = false } = {}) {
         }
         if (path.endsWith('.js') && !path.startsWith('/app-view/')) {
             res.setHeader('Content-Type', 'text/javascript');
-            res.setHeader('Cache-Control', 'private, no-cache');
-            res.setHeader('ETag', '"fixture"');
-            if (req.headers['if-none-match'] === '"fixture"') res.statusCode = 304;
-            if (path === '/ivnc-core.js') core.push(res.statusCode);
-            return res.end(res.statusCode === 304 ? undefined : readFileSync(new URL(path.slice(1), dist)));
+            if (/-[\w-]{8}\.js$/.test(path)) res.setHeader('Cache-Control', 'private, max-age=31536000, immutable');
+            return res.end(readFileSync(new URL(path.slice(1), dist)));
         }
         res.setHeader('Content-Type', 'application/json');
         if (path === '/clients') return res.end('{"webrtc_sessions":1,"ui_version":"a"}');
         if (path === '/ws-config') return res.end('{"upload_ack":1,"version":"0.0.0","ui_version":"a"}');
+        if (holdSignal && path === '/ui-config') return res.end('{"features":{"agent":true}}');
         res.end(path === '/auth/session' ? '{"enabled":false}' : '{}');
     });
     // Leave the native view handshake unanswered until its frame goes away.
@@ -46,28 +44,38 @@ async function fixture(t, { nativeView = false } = {}) {
     t.after(() => server.close());
     const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN });
     t.after(() => browser.close());
-    const page = await browser.newPage({ serviceWorkers: 'block' });
-    await page.addInitScript(nativeView => {
+    const page = await browser.newPage({ serviceWorkers: 'block', hasTouch });
+    await page.addInitScript(({ nativeView, holdSignal }) => {
         if (nativeView && window !== top) return;
+        window.sockets = [];
         window.WebSocket = class extends EventTarget {
             static CONNECTING = 0;
+            static OPEN = 1;
             readyState = 0;
             constructor(url) {
                 super();
                 this.path = new URL(url).pathname;
+                sockets.push(this);
+                if (holdSignal && this.path === '/webrtc/signaling/') return;
                 queueMicrotask(() => {
                     const blocked = this.path === '/health' && !window.healthOnline;
                     this.readyState = blocked ? 3 : 1;
                     this.dispatchEvent(new Event(blocked ? 'error' : 'open'));
+                    if (this.path === '/api/agent/ws') {
+                        this.onopen();
+                        this.onmessage({ data: JSON.stringify({ type: 'snapshot', configured: true,
+                            task: { id: 1, state: 'running', request: 'Open a file', steps: [] } }) });
+                    }
                 });
             }
             send(data) {
+                if (this.path === '/api/agent/ws') window.agentCommand = JSON.parse(data).type;
                 if (data.startsWith('{') && JSON.parse(data).sdp?.type === 'offer') window.offer = this.path;
             }
             close() {}
         };
-    }, nativeView);
-    return { page, core, requests, origin: `http://127.0.0.1:${server.address().port}` };
+    }, { nativeView, holdSignal });
+    return { page, requests, origin: `http://127.0.0.1:${server.address().port}` };
 }
 
 async function restoreLink(page) {
@@ -78,9 +86,13 @@ async function restoreLink(page) {
 }
 
 test('desktop and embedded views share modules and keep configuration and signaling scoped', async t => {
-    const { page, core, requests, origin } = await fixture(t);
+    const { page, requests, origin } = await fixture(t);
     await page.goto(origin);
     await page.waitForFunction(() => window.offer === '/webrtc/signaling/');
+    const modules = () => requests.filter(path => path.endsWith('.js'));
+    const initial = modules();
+    assert(initial.some(path => path.startsWith('/ivnc-core-')));
+    assert(initial.every(path => /-[\w-]{8}\.js$/.test(path)));
     await page.evaluate(() => {
         const frame = document.createElement('iframe');
         frame.src = '/app-view/token/?embed=1';
@@ -91,9 +103,69 @@ test('desktop and embedded views share modules and keep configuration and signal
         assert(requests.includes('/' + path));
         assert(requests.includes('/app-view/token/' + path));
     }
-    assert(!requests.some(path => path.startsWith('/app-view/') && path.endsWith('.js')));
-    assert.deepEqual(core, [200, 304]);
+    assert.deepEqual(modules(), initial);
+    await page.goto(origin);
+    await page.waitForFunction(() => window.offer);
+    assert.deepEqual(modules(), initial);
+    const ready = await page.evaluate(async () => {
+        const ready = window.__ivncAuthReady;
+        const auth = await import('/auth-client.js');
+        return typeof auth.checkAuthentication === 'function' && ready === window.__ivncAuthReady;
+    });
+    assert(ready, 'the fixed proxy URL shares the existing auth module');
+    assert.equal(requests.filter(path => path === '/auth/session').length, 3);
 });
+
+for (const base of ['/', '/app-view/token/']) {
+    test(`startup requests each resource once before the desktop bundle arrives at ${base}`, async t => {
+        const { page, requests, origin } = await fixture(t);
+        let release;
+        const gate = new Promise(resolve => { release = resolve; });
+        await page.route('**/ivnc-core-*.js', async route => { await gate; await route.continue(); });
+        const paths = ['/auth/session', base + 'ws-config', base + 'ui-config'];
+        const received = paths.map(path => page.waitForResponse(origin + path, { timeout: 5000 }));
+        await page.goto(origin + base, { waitUntil: 'commit' });
+        try {
+            await Promise.all(received);
+            assert.equal(await page.evaluate(() => window.__ivncWebRTC), undefined);
+        } finally { release(); }
+        await page.waitForFunction(() => window.offer);
+        for (const path of paths) assert.equal(requests.filter(p => p === path).length, 1, path);
+    });
+}
+
+test('early config still honors a login challenge and tolerates a failed fetch', async t => {
+    const { page, origin } = await fixture(t);
+    await page.route('**/ws-config', route => route.abort());
+    await page.goto(origin);
+    await page.waitForFunction(() => window.offer);
+    await page.route('**/ui-config', route => route.fulfill({ status: 401, headers: { 'x-ivnc-auth': 'required' } }));
+    await page.route('**/auth/login?*', route => route.fulfill({ contentType: 'text/html', body: 'login' }));
+    await page.goto(origin + '/app-view/token/');
+    await page.waitForURL('**/auth/login?next=%2Fapp-view%2Ftoken%2F');
+});
+
+for (const result of ['open', 'error', 'timeout']) {
+    test(`signaling has priority and a running task stays stoppable on ${result}`, async t => {
+        const { page, origin } = await fixture(t, { holdSignal: true });
+        page.setDefaultTimeout(5000);
+        await page.clock.install();
+        await page.goto(origin);
+        await page.waitForFunction(() => window.sockets.length);
+        await page.evaluate(() => document.querySelector('#terminal-btn').click());
+        await page.clock.runFor(500);
+        const paths = () => page.evaluate(() => sockets.map(s => s.path));
+        assert.deepEqual(await paths(), ['/webrtc/signaling/']);
+        if (result === 'timeout') await page.clock.runFor(3000);
+        else await page.evaluate(result => {
+            sockets[0].readyState = result === 'open' ? 1 : 3;
+            sockets[0].dispatchEvent(new Event(result));
+        }, result);
+        assert.deepEqual((await paths()).slice(1).sort(), ['/api/agent/ws', '/terminal/ws']);
+        await page.locator('.agent-capsule-action').nth(2).click();
+        assert.equal(await page.evaluate(() => window.agentCommand), 'stop');
+    });
+}
 
 test('startup reads the UI identity from ws-config and reloads once across alternating servers', async t => {
     const { page, origin, requests } = await fixture(t);
@@ -509,6 +581,175 @@ test('terminal keeps an in-memory id, drops offline typing and waits for manual 
 
 // Supply only the transport. Input, recovery, playback status and toolbar
 // routing are the production bundle in the loaded desktop and its iframe.
+async function firstPicture(frame) {
+    await frame.waitForFunction(() => window.offer);
+    await frame.evaluate(() => {
+        const rtc = window.__ivncWebRTC;
+        window.sent = [];
+        window.now = 1000;
+        performance.now = () => window.now;
+        rtc.peerConnection.setRemoteDescription = async () => {};
+        rtc.signaling._ws_conn.dispatchEvent(new MessageEvent('message', {
+            data: JSON.stringify({ sdp: { type: 'answer', sdp: 'v=0\r\n' }, input_ms: 10000 }),
+        }));
+        const video = document.querySelector('#stream');
+        Object.defineProperties(video, { videoWidth: { value: 1280 }, videoHeight: { value: 720 } });
+        video.dispatchEvent(new Event('resize'));
+        rtc.onplaybackstatechange({ state: 'playing', firstFrame: true });
+        window.openInput = () => {
+            const channel = rtc._send_channel;
+            Object.defineProperty(channel, 'readyState', { value: 'open' });
+            channel.send = message => sent.push(message);
+            channel.dispatchEvent(new Event('open'));
+            channel.dispatchEvent(new Event('open'));
+            return sent.filter(m => /^(live,|kd,|ku,|m2?,|t,)/.test(m));
+        };
+    });
+}
+
+test('the first picture accepts one click, keys and text in order with their original age', async t => {
+    const { page, origin } = await fixture(t);
+    await page.goto(origin + '/app-view/token/');
+    await page.waitForFunction(() => window.offer);
+    await page.keyboard.press('z'); // No picture yet.
+    await firstPicture(page);
+    await page.mouse.move(150, 180);
+    await page.mouse.move(200, 180);
+    await page.evaluate(() => window.now += 100);
+    await page.mouse.click(240, 200);
+    await page.evaluate(() => window.now += 50);
+    await page.keyboard.press('a');
+    const messages = await page.evaluate(() => {
+        window.now += 10;
+        __ivncInput.virtualCommitText('早');
+        window.now += 1200;
+        return openInput();
+    });
+    assert.equal(messages.length, 6, messages.join(' '));
+    assert.match(messages[0], /^live,10100,m,\d+,\d+,0,0$/);
+    assert.equal(messages[1], messages[0].replace(/,0,0$/, ',1,0'));
+    assert.equal(messages[2], messages[0]);
+    assert.deepEqual(messages.slice(3), ['live,10150,kd,97', 'live,10150,ku,97', 'live,10160,t,早']);
+    await page.keyboard.press('b');
+    assert.deepEqual(await page.evaluate(() => sent.filter(m => m.startsWith('live,')).slice(6)),
+        ['live,11360,kd,98', 'live,11360,ku,98']);
+});
+
+test('a tap before the channel opens preserves both button transitions', async t => {
+    const { page, origin } = await fixture(t, { hasTouch: true });
+    await page.goto(origin);
+    await firstPicture(page);
+    await page.touchscreen.tap(200, 180);
+    await page.waitForFunction(() => !__ivncInput.buttonMask);
+    const messages = await page.evaluate(() => openInput());
+    assert.equal(messages.length, 2);
+    assert.match(messages[0], /^live,10000,m,\d+,\d+,1,0$/);
+    assert.equal(messages[1], messages[0].replace(/,1,0$/, ',0,0'));
+});
+
+test('relative moves keep the final position on each side of a button press', async t => {
+    const { page, origin } = await fixture(t);
+    await page.goto(origin);
+    await firstPicture(page);
+    const messages = await page.evaluate(() => {
+        for (const event of ['m2,5,0,0,0', 'm2,2,-4,0,0', 'm2,0,0,1,0',
+            'm2,1,3,1,0', 'm2,-2,3,1,0', 'm2,0,0,0,0']) {
+            __ivncInput.send(event);
+            window.now += 10;
+        }
+        return openInput();
+    });
+    assert.deepEqual(messages, ['live,10010,m2,7,-4,0,0', 'live,10020,m2,0,0,1,0',
+        'live,10040,m2,-1,6,1,0', 'live,10050,m2,0,0,0,0']);
+});
+
+test('a tap cancelled by blur cannot release a later button on the open channel', async t => {
+    const { page, origin } = await fixture(t, { hasTouch: true });
+    await page.clock.install();
+    await page.goto(origin);
+    await firstPicture(page);
+    await page.clock.pauseAt(new Date(await page.evaluate(() => Date.now() + 1000)));
+    await page.touchscreen.tap(200, 180);
+    assert.deepEqual(await page.evaluate(() => {
+        window.dispatchEvent(new Event('blur'));
+        window.dispatchEvent(new Event('focus'));
+        return openInput();
+    }), []);
+    await page.mouse.move(220, 180);
+    await page.mouse.down();
+    await page.clock.runFor(100);
+    assert.equal(await page.evaluate(() => __ivncInput.buttonMask), 1);
+    await page.mouse.up();
+});
+
+test('the startup queue expires at 3.5 seconds and never resumes on a replacement peer', async t => {
+    const { page, origin } = await fixture(t);
+    await page.goto(origin);
+    await firstPicture(page);
+    await page.keyboard.press('a');
+    await page.evaluate(() => window.now += 1);
+    await page.keyboard.press('b');
+    assert.deepEqual(await page.evaluate(() => { window.now += 3499; return openInput(); }),
+        ['live,10001,kd,98', 'live,10001,ku,98']);
+    await page.evaluate(() => { window.offer = null; __ivncWebRTC.reset(); });
+    await firstPicture(page);
+    await page.keyboard.press('c');
+    await page.mouse.click(200, 200);
+    assert.deepEqual(await page.evaluate(() => openInput()), []);
+});
+
+for (const kind of ['blur', 'hidden', 'offline', 'failure', 'channel error']) {
+    test(`first-frame input and held keys/buttons are discarded on ${kind}`, async t => {
+        const { page, origin } = await fixture(t);
+        await page.goto(origin);
+        await firstPicture(page);
+        await page.keyboard.down('a');
+        await page.mouse.move(180, 180);
+        await page.mouse.down();
+        const result = await page.evaluate(kind => {
+            const held = () => [Object.keys(__ivncInput._keyDownList).length, __ivncInput.buttonMask];
+            const before = held();
+            if (kind === 'failure') __ivncWebRTC.onconnectionstatechange('failed');
+            if (kind === 'channel error') __ivncWebRTC._send_channel.dispatchEvent(new Event('error'));
+            if (kind === 'blur') window.dispatchEvent(new Event('blur'));
+            if (kind === 'offline') window.dispatchEvent(new Event('offline'));
+            if (kind === 'hidden') {
+                Object.defineProperty(document, 'hidden', { value: true, configurable: true });
+                document.dispatchEvent(new Event('visibilitychange'));
+                delete document.hidden;
+                document.dispatchEvent(new Event('visibilitychange'));
+            }
+            return { before, after: held(), sent: openInput() };
+        }, kind);
+        assert.deepEqual(result, { before: [1, 1], after: [0, 0], sent: [] });
+    });
+}
+
+test('moving an embedded view to preview drops input and cannot queue new presses', async t => {
+    const { page, origin } = await fixture(t);
+    await page.goto(origin);
+    await page.evaluate(() => {
+        window.view = document.createElement('iframe');
+        view.src = '/app-view/token/?embed=1';
+        document.body.appendChild(view);
+        window.present = active => view.contentWindow.postMessage({
+            type: 'ivnc-view-active', active, preview: !active, visible: true,
+        }, location.origin);
+    });
+    await page.waitForFunction(() => view.contentWindow.offer);
+    const frame = page.frames().find(f => f !== page.mainFrame());
+    await page.evaluate(() => present(true));
+    await frame.waitForFunction(() => window.__ivncViewActive);
+    await firstPicture(frame);
+    assert(await frame.evaluate(() => __ivncInput.virtualKeyPress(97)));
+    await page.evaluate(() => present(false));
+    await frame.waitForFunction(() => !window.__ivncViewActive);
+    assert.equal(await frame.evaluate(() => __ivncInput.virtualKeyPress(98)), false);
+    await page.evaluate(() => present(true));
+    await frame.waitForFunction(() => window.__ivncViewActive);
+    assert.deepEqual(await frame.evaluate(() => openInput()), []);
+});
+
 async function openChannel(frame) {
     await frame.waitForFunction(() => window.offer);
     await frame.evaluate(() => {

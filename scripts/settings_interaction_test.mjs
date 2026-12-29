@@ -22,7 +22,7 @@ import {t,onLangChange} from '/lib/i18n.js?v=1';
 import {installOverlayGuard,minimizeOtherOverlays,createConsoleShield,releaseOverlayInput} from '/overlay-manager.js';
 import {computeOverlaySizes} from '/overlay-layout.js';
 ${slice('const MAIN_I18N =', 'function InitUI()')}
-${slice('function getBasePath()', 'function createWebTerminalController()')}
+${slice('function getBasePath()', 'function createWebTerminalController(')}
 ${slice('function createConsoleModalController(', 'function createProxyModalController()')}
 ${slice('function createProxyModalController()', 'export default function webrtc()')}
 const proxyController=createProxyModalController();

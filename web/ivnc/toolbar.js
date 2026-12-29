@@ -1113,9 +1113,9 @@ export function createToolbar({ element, canReorder = false, canRename = false, 
     };
     const untranslate = onLangChange(translate);
     translate();
-    function addTool(node, primary = false, available = null) {
+    function addTool(node, primary = false, available = null, index = toolEntries.length) {
         const label = make('span', 'toolbar-tool-label', node);
-        toolEntries.push({ node, label, primary, available });
+        toolEntries.splice(index, 0, { node, label, primary, available });
         node.setAttribute('role', 'button'); node.tabIndex = 0;
         listen(node, 'keydown', event => {
             if (['Enter', ' '].includes(event.key) && !node.classList.contains('disabled')) {

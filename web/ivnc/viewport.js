@@ -146,6 +146,7 @@ export function createViewport({ root, container, video, overlay, toolbar, sideb
     watchPixelRatio();
     layout();
     return {
+        setSidebar(element) { sidebar = element; schedule(); },
         layout,
         caret(rect, desktop, active = false) {
             caretRect = Array.isArray(rect) && rect.length >= 4 ? rect : null;

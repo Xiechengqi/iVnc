@@ -153,9 +153,9 @@ export class WebRTCDemoSignaling {
      * @private
      * @param {String} message
      */
-    _setSDP(sdp) {
+    _setSDP(sdp, inputMs) {
         if (this.onsdp !== null) {
-            this.onsdp(sdp);
+            this.onsdp(sdp, inputMs);
         }
     }
 
@@ -234,7 +234,7 @@ export class WebRTCDemoSignaling {
             window.__ivncViewEnded = msg.reason || "revoked";
             window.dispatchEvent(new CustomEvent("ivnc-view-ended", {detail: window.__ivncViewEnded}));
         } else if (msg.sdp != null) {
-            this._setSDP(new RTCSessionDescription(msg.sdp));
+            this._setSDP(new RTCSessionDescription(msg.sdp), msg.input_ms);
         } else if (msg.ice != null) {
             var icecandidate = new RTCIceCandidate(msg.ice);
             this._setICE(icecandidate);
