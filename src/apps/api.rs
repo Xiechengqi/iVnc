@@ -486,7 +486,9 @@ impl AppsState {
             Err(e) if e.code == "app_already_running" => Ok((self.app_pid(&app), None)),
             Err(e) => {
                 if app.app_type == AppType::DesktopApp {
-                    let _ = self.stop_app_processes(&app).await;
+                    if e.code == "app_runtime_timeout" {
+                        let _ = self.stop_app_processes(&app).await;
+                    }
                     self.process.record_failure(id, e.clone());
                 }
                 Err((StatusCode::INTERNAL_SERVER_ERROR, e.or("app_start_failed")))
@@ -542,27 +544,11 @@ impl AppsState {
                 let pid = tokio::task::spawn_blocking(move || process.start(&launch))
                     .await
                     .map_err(|e| e.to_string())??;
-                if self.process.in_worker(&app.id) != Some(true) {
-                    return Ok(Some(pid));
-                }
                 // Show the tab while the runtime starts.
                 self.refresh_stream_apps();
                 for _ in 0..900 {
-                    match self.process.status(&app.id) {
-                        AppStatus::Running => return Ok(Some(pid)),
-                        AppStatus::Starting => {}
-                        _ => {
-                            if let Some(error) = self.process.failure(&app.id) {
-                                return Err(error);
-                            }
-                            return Err(match crate::remote::worker::failure(&app.id) {
-                                Some(failure) => failure.message.into(),
-                                None => ApiError::new(
-                                    "app_runtime_failed",
-                                    "Application runtime failed to start; see the application log",
-                                ),
-                            });
-                        }
+                    if self.desktop_ready(&app.id)? {
+                        return Ok(Some(pid));
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }
@@ -603,6 +589,33 @@ impl AppsState {
                 "cli_not_startable",
                 "CLI apps are one-shot tools and cannot be started",
             )),
+        }
+    }
+
+    fn desktop_ready(&self, id: &str) -> Result<bool, ApiError> {
+        let status = self.process.status(id);
+        match status {
+            AppStatus::Running => Ok(true),
+            AppStatus::Starting => Ok(false),
+            _ => {
+                if let Some(error) = self.process.failure(id) {
+                    return Err(error);
+                }
+                // A window can already have opened and closed before the first
+                // health check. A clean close is still a successful launch.
+                if status == AppStatus::Stopped {
+                    return Ok(true);
+                }
+                Err(
+                    match crate::remote::worker::failure(&self.process.runtime_dir(id)) {
+                        Some(failure) => failure.message.into(),
+                        None => ApiError::new(
+                            "app_runtime_failed",
+                            "Application runtime failed to start; see the application log",
+                        ),
+                    },
+                )
+            }
         }
     }
 
@@ -2210,9 +2223,10 @@ async fn clear_data(
 
 async fn get_logs(State(state): State<Arc<AppsState>>, Path(id): Path<String>) -> Response {
     // Verify app exists
-    if let Err(e) = state.store.get(&id) {
-        return err_response(StatusCode::NOT_FOUND, e);
-    }
+    let app = match state.store.get(&id) {
+        Ok(app) => app,
+        Err(e) => return err_response(StatusCode::NOT_FOUND, e),
+    };
     if id == BUILTIN_MIAO_ID {
         let path = state.proxy_panel.log_path();
         return json_response(
@@ -2220,31 +2234,46 @@ async fn get_logs(State(state): State<Arc<AppsState>>, Path(id): Path<String>) -
             json!({"logs":crate::proxy_panel::read_log_tail(&path, 200), "path":path}),
         );
     }
-    let log_file = native::log_path(&id);
-    let service_log_file = service_process::service_log_path(&id);
-    let app_content =
-        std::fs::read_to_string(&log_file).unwrap_or_else(|_| "(no app logs yet)".into());
-    let service_content = std::fs::read_to_string(&service_log_file).ok();
-    let content = if let Some(service_content) = service_content {
-        format!(
-            "== service.log ==\n{}\n\n== app.log ==\n{}",
-            service_content, app_content
-        )
-    } else {
-        app_content
-    };
-    // Return last 200 lines
-    let lines: Vec<&str> = content.lines().collect();
-    let start = if lines.len() > 200 {
-        lines.len() - 200
-    } else {
-        0
-    };
-    let tail = lines[start..].join("\n");
     json_response(
         StatusCode::OK,
-        json!({"logs": tail, "path": log_file.display().to_string()}),
+        log_body(&state, &app, &native::log_path(&id)),
     )
+}
+
+fn log_body(state: &AppsState, app: &ManagedApp, log_file: &std::path::Path) -> serde_json::Value {
+    let id = &app.id;
+    let mut app_content = super::launch::read_tail(log_file).unwrap_or_else(|| {
+        if app.app_type == AppType::DesktopApp {
+            String::new()
+        } else {
+            "(no app logs yet)".into()
+        }
+    });
+    let mut body = json!({"path": log_file});
+    if app.app_type == AppType::DesktopApp {
+        if let Some(runtime) =
+            super::launch::read_tail(&state.process.runtime_dir(id).join("runtime.log"))
+        {
+            body["runtime_logs"] = json!(last_lines(&runtime));
+        }
+        if !super::launch::has_output(&app_content) {
+            body["has_output"] = json!(false);
+            body["launch_error"] = json!(state.process.failure(id).map(|e| e.body()));
+        }
+    } else if let Some(service_content) =
+        super::launch::read_tail(&service_process::service_log_path(id))
+    {
+        app_content =
+            format!("== service.log ==\n{service_content}\n\n== app.log ==\n{app_content}");
+    }
+    body["logs"] = json!(last_lines(&app_content));
+    body
+}
+
+fn last_lines(content: &str) -> String {
+    let mut lines: Vec<_> = content.lines().rev().take(200).collect();
+    lines.reverse();
+    lines.join("\n")
 }
 
 fn chrono_now() -> String {
@@ -3055,6 +3084,174 @@ mod tests {
                 assert_eq!(state.store.get(BUILTIN_MIAO_ID).unwrap().autostart, saved);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_late_crash_reaches_the_list_before_and_after_collection() {
+        let state = state(None, None);
+        let app = ManagedApp::for_test("late", AppType::DesktopApp);
+        state.store.add(&app).unwrap();
+        let id = &app.id;
+        let root = state.process.runtime_dir(id);
+        std::fs::create_dir_all(&root).unwrap();
+        // A supervisor exits with 1, but its application exited with 4.
+        let child = std::process::Command::new("sh").current_dir(&root)
+            .args(["-c", r#"sleep 5
+                echo 'database is locked' >> app.log
+                echo '{"generation":"current","window_seen":true,"status":1024}' > application-exit.json
+                exit 1"#]).spawn().unwrap();
+        let endpoint =
+            json!({"supervisor": child.id(), "generation":"current", "port":1, "password":""});
+        std::fs::write(root.join("endpoint.json"), endpoint.to_string()).unwrap();
+        state.process.testing_insert_child(id, true, child);
+        // Don't wait for an exit, a window or output on the successful path.
+        let started = Instant::now();
+        assert!(state.desktop_ready(id).unwrap());
+        assert!(state.process.failure(id).is_none());
+        assert!(started.elapsed() < std::time::Duration::from_millis(200));
+        while state.process.in_worker(id).is_some() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(10));
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        for collected in [false, true] {
+            if collected {
+                state.process.watchdog_tick(&state.store);
+            }
+            let started = Instant::now();
+            let error = state.desktop_ready(id).unwrap_err();
+            assert!(started.elapsed() < std::time::Duration::from_millis(200));
+            assert_eq!(error.code, "desktop_exit");
+            assert_eq!(error.params["exit_code"], 4);
+            assert_eq!(error.params["detail"], "database is locked");
+            let response = list_apps(State(state.clone())).await;
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let listed = body["apps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|a| a["id"] == "late")
+                .unwrap();
+            assert_eq!(listed["launch_error"], error.body());
+        }
+        state.process.stop(id).unwrap();
+        assert!(state.process.failure(id).is_none());
+        assert_eq!(state.process.status(id), AppStatus::Stopped);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn continuous_output_and_harmless_display_warnings_do_not_block_start_or_stop() {
+        let state = state(None, None);
+        let app = ManagedApp::for_test("writer", AppType::DesktopApp);
+        let id = &app.id;
+        let root = state.process.runtime_dir(id);
+        std::fs::create_dir_all(&root).unwrap();
+        let log = root.join("app.log");
+        for _ in 0..2 {
+            let mut cmd = std::process::Command::new("sh");
+            cmd.current_dir(&root).args(["-c",
+                "while :; do head -c 65536 /dev/zero; echo 'cannot open display'; sleep .02; done >> app.log"]);
+            native::configure_app_session(&mut cmd);
+            let child = cmd.spawn().unwrap();
+            let endpoint =
+                json!({"supervisor": child.id(), "generation":"current", "port":1, "password":""});
+            std::fs::write(root.join("endpoint.json"), endpoint.to_string()).unwrap();
+            state.process.testing_insert_child(id, true, child);
+            let started = Instant::now();
+            let initial = std::fs::metadata(&log).map_or(0, |m| m.len());
+            while std::fs::metadata(&log).map_or(0, |m| m.len()) < initial + 131072 {
+                assert!(started.elapsed() < std::time::Duration::from_secs(5));
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(state.desktop_ready(id).unwrap());
+            assert!(state.process.failure(id).is_none());
+            assert!(log_body(&state, &app, &log)["logs"].as_str().unwrap().len() <= 65536);
+            state.process.stop(id).unwrap();
+            state.process.watchdog_tick(&state.store);
+            assert!(state.process.failure(id).is_none());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn early_closes_legacy_supervisors_and_shutdown_do_not_invent_failures() {
+        let state = state(None, None);
+        let id = "early";
+        let root = state.process.runtime_dir(id);
+        std::fs::create_dir_all(&root).unwrap();
+        let ended = |program: &str, generation: &str, seen: bool| {
+            let mut child = std::process::Command::new(program).spawn().unwrap();
+            child.wait().unwrap();
+            state.process.testing_insert_child(id, true, child);
+            std::fs::write(
+                root.join("application-exit.json"),
+                json!({
+                    "generation":generation,"window_seen":seen,"status":0
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+        ended("true", "current", true);
+        assert!(state.desktop_ready(id).unwrap());
+        state.process.watchdog_tick(&state.store);
+        assert!(state.process.failure(id).is_none());
+        ended("true", "current", false);
+        assert_eq!(
+            state.desktop_ready(id).unwrap_err().code,
+            "desktop_no_window"
+        );
+        state.process.watchdog_tick(&state.store);
+        assert_eq!(state.process.failure(id).unwrap().code, "desktop_no_window");
+        state.process.stop(id).unwrap();
+        ended("false", "older", false);
+        std::fs::write(
+            root.join("failure.json"),
+            r#"{"message":"older supervisor error"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            state.desktop_ready(id).unwrap_err().message,
+            "older supervisor error"
+        );
+        state.process.stop(id).unwrap();
+        ended("true", "current", false);
+        state.begin_shutdown();
+        state.process.watchdog_tick(&state.store);
+        assert!(state.process.failure(id).is_none());
+        state.process.stop(id).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn log_response_bounds_both_streams_and_preserves_old_mixed_logs() {
+        let state = state(None, None);
+        let app = ManagedApp::for_test("logs", AppType::DesktopApp);
+        let root = state.process.runtime_dir(&app.id);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("app.log");
+        let read = || log_body(&state, &app, &path);
+        let mixed = "[INFO ivnc] old runtime\napplication";
+        std::fs::write(&path, mixed).unwrap();
+        assert_eq!(read(), json!({"logs":mixed, "path":path}));
+        std::fs::write(root.join("runtime.log"), "PulseAudio\n".repeat(500)).unwrap();
+        std::fs::write(&path, vec![0xff; 100_000]).unwrap();
+        let body = read();
+        assert_eq!(body["logs"].as_str().unwrap().chars().count(), 65536);
+        assert_eq!(body["runtime_logs"].as_str().unwrap().lines().count(), 200);
+        std::fs::write(&path, "[iVnc] Starting application at 12:00\n").unwrap();
+        state
+            .process
+            .record_failure(&app.id, ApiError::new("desktop_no_window", "silent"));
+        assert_eq!(read()["has_output"], false);
+        assert_eq!(read()["launch_error"]["code"], "desktop_no_window");
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(root.join("runtime.log"), &path).unwrap();
+        assert_eq!(read()["logs"], "");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

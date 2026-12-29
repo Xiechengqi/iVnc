@@ -53,6 +53,11 @@ async function api(url,method='GET',body,allowError=false){
 }
 async function wait(name,fn,ms=25000){const end=Date.now()+ms;let last;while(Date.now()<end){try{const v=await fn();if(v)return v;}catch(e){last=e;}await delay(100);}throw Error(`${name}: ${last||'timed out'}`);}
 const details=()=>api(`/api/apps/${appId}`);
+async function expectRootFailure(){
+ const result=await api(`/api/apps/${appId}/start`,'POST',undefined,true);
+ if(!result.ok)assert.equal(result.code,'desktop_root_sandbox');
+ await wait('root sandbox diagnostic',async()=>(await details()).launch_error?.code==='desktop_root_sandbox');
+}
 const control=()=>fetch(`http://127.0.0.1:${controlPort}/state`).then(r=>r.json());
 async function update(exec,desktop_launch){await api(`/api/apps/${appId}`,'PUT',{exec_command:exec,desktop_launch,env_vars:{ELECTRON_CONTROL_PORT:String(controlPort)}});}
 async function stop(){await api(`/api/apps/${appId}/stop`,'POST');}
@@ -61,8 +66,7 @@ try{
  const context=await api('/api/apps/launch-context');assert.equal(context.identity.uid,process.geteuid());assert.equal(context.identity.gid,process.getegid());pass('launch context reports actual UID/GID');
  const created=await api('/api/apps','POST',{name:'Launch diagnostic fixture',app_type:'desktop',exec_command:command,desktop_launch:{compatibility:'auto',sandbox:rootUser?'preserve':'auto'},env_vars:{ELECTRON_CONTROL_PORT:String(controlPort)}});appId=created.app.id;
  if(rootUser){
-  await api(`/api/apps/${appId}/start`,'POST');
-  await wait('root sandbox diagnostic',async()=>(await details()).launch_error?.code==='desktop_root_sandbox');
+  await expectRootFailure();
   await delay(8000);
   const log=readFileSync(path.join(env.IVNC_HOME,'apps',appId,'app.log'),'utf8');
   assert.equal(log.split('Running as root without --no-sandbox is not supported').length-1,1);pass('real Electron root sandbox failure is explained and not automatically retried');
@@ -70,7 +74,7 @@ try{
  }
  await api(`/api/apps/${appId}/start`,'POST');
  const state=await wait('Electron window',control);assert.equal(state.session,'wayland');
- await wait('window status',async()=>(await details()).window_ready===true);
+ await wait('window status',async()=>(await api(`/api/apps/${appId}/launch-info`)).launch_info?.window_seen);
  assert.equal((await details()).launch_error,null);
  const proc=await fetch(`http://127.0.0.1:${controlPort}/identity`).then(r=>r.json());
  assert.equal(proc.uid,process.geteuid());assert.equal(proc.cwd,proc.home);
@@ -118,8 +122,7 @@ try{
  pass('explicit backend conflicts and invalid compatibility settings are rejected without changing saved settings');
  if(rootUser){
   await update(command,{compatibility:'raw',sandbox:'auto'});
-  await api(`/api/apps/${appId}/start`,'POST');
-  await wait('raw root sandbox diagnostic',async()=>(await details()).launch_error?.code==='desktop_root_sandbox');
+  await expectRootFailure();
   const raw=(await api(`/api/apps/${appId}/launch-info`)).launch_info;
   assert.equal(raw.effective_command,command);assert.equal(raw.reason,'raw');
   await stop();await update(command,{compatibility:'auto',sandbox:'auto'});

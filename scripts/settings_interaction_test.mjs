@@ -62,6 +62,60 @@ function testResult(step, effort='') {
 }
 
 const cases = [
+    ['F1 F2 – Settings shows the translated exit reason, including literal application output', async ({page,frame}) => {
+        const reasons = [
+            ['desktop_command_not_found', {command:'gedti'}, '找不到命令“gedti”。请检查启动命令，或先安装该程序。', 'Command “gedti” not found'],
+            ['desktop_not_executable', {command:'/x/y'}, '“/x/y”没有执行权限。', '“/x/y” is not executable.'],
+            ['desktop_library_missing', {library:'libfoo.so.1'}, '缺少共享库“libfoo.so.1”。', 'Missing shared library “libfoo.so.1”.'],
+            ['desktop_exit', {exit_code:4,detail:'<b>database is locked</b>'}, '应用已退出（退出码 4）：<b>database is locked</b>', 'exited with code 4: <b>database is locked</b>'],
+            ['desktop_signal', {signal:'SIGKILL'}, '应用被信号 SIGKILL 终止。', 'terminated by SIGKILL.'],
+            ['desktop_no_window', {}, '应用没有打开窗口就结束了。', 'exited without opening a window.'],
+        ];
+        const apps = reasons.map(([code,params])=>({id:code,name:code,app_type:'desktop',status:'crashed',launch_error:{code,params}}));
+        await page.route('**/api/apps',route=>route.fulfill({json:{apps}}));
+        await frame.locator('#nav-apps').click();
+        const errors = frame.locator('#app-list .launch-error');
+        await errors.first().waitFor();
+        assert.deepEqual(await errors.allTextContents(),reasons.map(r=>r[2]));
+        await frame.locator('#lang-toggle').click();
+        await frame.getByText('“/x/y” is not executable.').waitFor();
+        (await errors.allTextContents()).forEach((text,i)=>assert(text.includes(reasons[i][3]),text));
+    }],
+    ['F3 – separate keyboard-accessible runtime log, silent launch and legacy mixed log on a phone', async ({page,frame}) => {
+        await page.setViewportSize({width:360,height:720});
+        const logs = 'application output\n' + '界'.repeat(400);
+        const runtime_logs = 'W: [pulseaudio] main.c\n[INFO ivnc] Worker';
+        let data = {logs,runtime_logs};
+        await page.route('**/api/apps/app/logs',route=>route.fulfill({json:data}));
+        const open = () => page.evaluate(()=>fixture.controller.openAppAction('logs',{appId:'app',label:'Demo'},document.getElementById('underlay')));
+        const content = frame.locator('#log-content'), summary = frame.locator('#runtime-log summary');
+        const runtime = frame.locator('#runtime-log .log-content');
+        await open();
+        await summary.waitFor();
+        assert.equal(await content.textContent(),logs);
+        assert.equal(await summary.textContent(),'iVnc 运行日志');
+        assert(await runtime.isHidden());
+        await content.focus();
+        await page.keyboard.press('Tab');
+        assert(await summary.evaluate(el=>document.activeElement===el));
+        await page.keyboard.press('Enter');
+        await runtime.waitFor();
+        assert.equal(await runtime.textContent(),runtime_logs);
+        for (const node of [content,runtime,frame.locator('.log-modal')]) assert(await node.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+        await page.keyboard.press('Escape');
+        await frame.locator('#log-modal.show').waitFor({state:'hidden'});
+        data = {logs:'[iVnc] Starting application at 2026-12-29 12:00:00',runtime_logs,has_output:false,launch_error:{code:'desktop_no_window'}};
+        await open();
+        await content.getByText('应用本次启动没有输出。').waitFor();
+        assert.match(await content.innerText(),/应用没有打开窗口就结束了/);
+        assert(await runtime.isHidden());
+        await frame.locator('#log-close-btn').click();
+        data = {logs:'[INFO ivnc] Old log\napplication text'};
+        await open();
+        await content.getByText('Old log').waitFor();
+        assert.equal(await content.textContent(),data.logs);
+        assert(await summary.isHidden());
+    }],
     ['desktop scope follows the active local app on open and keeps an explicit choice until closed', async ({page,frame}) => {
         const apps = [
             {id:'private',name:'Private',app_type:'desktop',sharing:{enabled:false},status:'running'},

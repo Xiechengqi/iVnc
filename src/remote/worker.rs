@@ -13,8 +13,9 @@ use std::{
     io::{Read, Write},
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
     os::unix::fs::{DirBuilderExt, PermissionsExt},
+    os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Command, ExitStatus, Stdio},
     sync::OnceLock,
     time::{Duration, Instant},
 };
@@ -46,6 +47,43 @@ const LOG_LIMIT: u64 = 8 * 1024 * 1024;
 /// Why the last start of a runtime failed before it became ready.
 const FAILURE_FILE: &str = "failure.json";
 const FAILURE_LENGTH: usize = 400;
+const EXIT_FILE: &str = "application-exit.json";
+
+/// Published before worker teardown, independent of whether the supervisor
+/// already advertised readiness. A previous runtime's result never applies.
+#[derive(Serialize, Deserialize)]
+struct ApplicationExit {
+    generation: String,
+    status: i32,
+    window_seen: bool,
+}
+
+fn save_exit(
+    root: &Path,
+    generation: &str,
+    mut report: impl Read,
+    window_seen: bool,
+) -> Result<(), String> {
+    let mut raw = [0; 4];
+    if report.read_exact(&mut raw).is_err() {
+        // Intentional group shutdown, or the reaper itself failed.
+        return Ok(());
+    }
+    let exit = ApplicationExit {
+        generation: generation.to_owned(),
+        status: i32::from_ne_bytes(raw),
+        window_seen,
+    };
+    private_write(&root.join(EXIT_FILE), &serde_json::to_vec(&exit).unwrap())
+}
+
+pub fn application_exit(root: &Path, generation: &str) -> Option<(ExitStatus, bool)> {
+    let data = crate::apps::launch::read_tail(&root.join(EXIT_FILE))?;
+    let exit: ApplicationExit = serde_json::from_str(&data).ok()?;
+    let status = ExitStatus::from_raw(exit.status);
+    (exit.generation == generation && (status.code().is_some() || status.signal().is_some()))
+        .then_some((status, exit.window_seen))
+}
 
 /// Why a runtime failed before it became ready, for the manager to report.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -53,11 +91,8 @@ pub struct Failure {
     pub message: String,
 }
 
-pub fn failure(id: &str) -> Option<Failure> {
-    if !super::valid_id(id) {
-        return None;
-    }
-    serde_json::from_slice(&fs::read(runtime_dir(id).join(FAILURE_FILE)).ok()?).ok()
+pub fn failure(root: &Path) -> Option<Failure> {
+    serde_json::from_str(&crate::apps::launch::read_tail(&root.join(FAILURE_FILE))?).ok()
 }
 
 pub fn set_parent_config(
@@ -119,7 +154,9 @@ pub fn endpoint_in(runtimes: &Path, id: &str) -> Result<Endpoint, String> {
             .map_err(|_| "Application runtime is not ready; check its log")?,
     )
     .map_err(|e| format!("Invalid runtime endpoint: {e}"))?;
-    if unsafe { libc::kill(endpoint.supervisor as i32, 0) } != 0 {
+    if unsafe { libc::kill(endpoint.supervisor as i32, 0) } != 0
+        || application_exit(&runtimes.join(id), &endpoint.generation).is_some()
+    {
         return Err("Application runtime has stopped".into());
     }
     Ok(endpoint)
@@ -136,7 +173,10 @@ fn session_env(key: &str) -> bool {
         || key.starts_with("IVNC_")
 }
 
-pub fn command(app: &ManagedApp) -> Result<Command, crate::apps::error::ApiError> {
+pub fn command(
+    app: &ManagedApp,
+    generation: &str,
+) -> Result<Command, crate::apps::error::ApiError> {
     if app.app_type != AppType::DesktopApp || !super::valid_id(&app.id) {
         return Err("Only managed desktop applications have a runtime".into());
     }
@@ -146,6 +186,7 @@ pub fn command(app: &ManagedApp) -> Result<Command, crate::apps::error::ApiError
     fs::create_dir_all(&root).map_err(|e| e.to_string())?;
     fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
     let _ = fs::remove_file(root.join(FAILURE_FILE));
+    let _ = fs::remove_file(root.join(EXIT_FILE));
     let mut config = PARENT_CONFIG.get().cloned().unwrap_or_default();
     if let Some(runtime) = PARENT_RUNTIME.get() {
         config.input.enable_binary_clipboard = runtime.binary_clipboard_enabled();
@@ -181,7 +222,7 @@ pub fn command(app: &ManagedApp) -> Result<Command, crate::apps::error::ApiError
         app: app.clone(),
         config,
         root: root.clone(),
-        generation: super::token(),
+        generation: generation.to_owned(),
         verbose: log::log_enabled!(log::Level::Debug),
         env: crate::apps::native::app_environment(app, &home, std::env::vars_os())
             .into_iter()
@@ -202,16 +243,42 @@ pub fn command(app: &ManagedApp) -> Result<Command, crate::apps::error::ApiError
     // The same HOME as in the main desktop, so both share the application's data.
     cmd.env("IVNC_HOME", crate::paths::ivnc_home())
         .env("HOME", &home);
-    let logfile = open_log(&crate::apps::native::log_path(&app.id))?;
+    start_log(&crate::apps::native::log_path(&app.id))?;
+    let logfile = open_log(&root.join("runtime.log"))?;
     cmd.stderr(Stdio::from(logfile.try_clone().map_err(|e| e.to_string())?))
         .stdout(Stdio::from(logfile));
     Ok(cmd)
 }
 
+fn start_log(path: &Path) -> Result<(), String> {
+    let mut log = open_log(path)?;
+    let mut time: libc::tm = unsafe { std::mem::zeroed() };
+    let now = unsafe { libc::time(std::ptr::null_mut()) };
+    unsafe { libc::localtime_r(&now, &mut time) };
+    // Neither argv nor environment values belong in this separator. A program
+    // may have left its last line unterminated.
+    let newline = if log.metadata().is_ok_and(|m| m.len() > 0) {
+        "\n"
+    } else {
+        ""
+    };
+    writeln!(
+        log,
+        "{newline}{} at {:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        crate::apps::launch::START_MARKER,
+        time.tm_year + 1900,
+        time.tm_mon + 1,
+        time.tm_mday,
+        time.tm_hour,
+        time.tm_min,
+        time.tm_sec
+    )
+    .map_err(|e| e.to_string())
+}
+
 /// Appends to the application log, keeping one previous generation. The log is
 /// inside the application's writable data, so a planted symlink is discarded.
 pub fn open_log(path: &Path) -> Result<fs::File, String> {
-    use std::os::unix::fs::OpenOptionsExt;
     if let Ok(meta) = fs::symlink_metadata(path) {
         if !meta.is_file() {
             let _ = fs::remove_file(path);
@@ -219,13 +286,21 @@ pub fn open_log(path: &Path) -> Result<fs::File, String> {
             let _ = fs::rename(path, path.with_extension("log.1"));
         }
     }
-    fs::OpenOptions::new()
+    append_log(path).map_err(|e| format!("Cannot open application log: {e}"))
+}
+
+fn append_log(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = fs::OpenOptions::new()
         .append(true)
         .create(true)
         .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-        .map_err(|e| format!("Cannot open application log: {e}"))
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("Not a regular log file"));
+    }
+    Ok(file)
 }
 
 /// Creates a close-on-exec pipe; the caller decides which end a child inherits.
@@ -490,6 +565,15 @@ async fn start_runtime(
                 .is_ok_and(|r| r.status().is_success());
         }
         if application_ready && healthy {
+            // A short-lived command can already have finished by the first
+            // health check, while the worker is still cleaning up.
+            if let Some((status, _)) = application_exit(&launch.root, &launch.generation) {
+                return if status.success() {
+                    Ok(None)
+                } else {
+                    Err(format!("Application exited: {status}"))
+                };
+            }
             break;
         }
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
@@ -727,11 +811,23 @@ fn start_application_inner() -> Result<(), String> {
         profile_homes,
     )
     .map_err(String::from)?;
+    // Only the reaper writes to this channel. The application writes directly
+    // to its own file, so its output cannot fill a pipe or delay readiness.
+    command.arg("--report-exit").stdout(Stdio::piped());
     let mut child = command
         .spawn()
         .map_err(|e| format!("Cannot launch application: {e}"))?;
     std::thread::spawn(move || {
-        if !child.wait().is_ok_and(|s| s.success()) {
+        let result = child.wait();
+        if let Err(error) = save_exit(
+            &launch.root,
+            &launch.generation,
+            child.stdout.take().unwrap(),
+            WINDOW_SEEN.load(std::sync::atomic::Ordering::Relaxed),
+        ) {
+            eprintln!("Cannot save application exit: {error}");
+        }
+        if !result.is_ok_and(|s| s.success()) {
             APPLICATION_FAILED.store(true, std::sync::atomic::Ordering::SeqCst);
         }
         unsafe {
@@ -765,13 +861,14 @@ pub fn reap(command: Vec<std::ffi::OsString>) -> i32 {
     let Some((program, args)) = command.split_first() else {
         return 2;
     };
+    let report = program == "--ivnc-launch-plan" && args.len() == 2 && args[1] == "--report-exit";
     let mut plan: Option<crate::apps::compat::Plan> = if program == "--ivnc-launch-plan" {
         match args
             .first()
             .and_then(|s| s.to_str())
             .and_then(|s| serde_json::from_str(s).ok())
         {
-            Some(plan) if args.len() == 1 => Some(plan),
+            Some(plan) if args.len() == 1 || report => Some(plan),
             _ => {
                 eprintln!("Invalid application launch plan");
                 return 2;
@@ -783,6 +880,20 @@ pub fn reap(command: Vec<std::ffi::OsString>) -> i32 {
     if let Some(plan) = &plan {
         plan.write_report();
     }
+    let output = if report {
+        let Some(path) = plan.as_ref().and_then(|p| p.diagnostic_log.as_deref()) else {
+            return 2;
+        };
+        match append_log(path) {
+            Ok(file) => Some(file),
+            Err(e) => {
+                eprintln!("Cannot open application log: {e}");
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
     let cursor = plan
         .as_ref()
         .and_then(|p| p.diagnostic_log.clone())
@@ -796,6 +907,9 @@ pub fn reap(command: Vec<std::ffi::OsString>) -> i32 {
                 c
             }
         };
+        if let Some(log) = &output {
+            command.stdout(log.try_clone()?).stderr(log.try_clone()?);
+        }
         unsafe {
             command.pre_exec(|| {
                 let mut empty: libc::sigset_t = std::mem::zeroed();
@@ -824,7 +938,7 @@ pub fn reap(command: Vec<std::ffi::OsString>) -> i32 {
             return 1;
         }
     };
-    let mut failed = false;
+    let mut leader_status = None;
     let group = unsafe { libc::getpgrp() };
     let termination_pending = || unsafe {
         let mut pending: libc::sigset_t = std::mem::zeroed();
@@ -849,7 +963,12 @@ pub fn reap(command: Vec<std::ffi::OsString>) -> i32 {
                                 if termination_pending() {
                                     return 0;
                                 }
-                                eprintln!("{}", crate::apps::compat::RETRY_MARKER);
+                                if let Some(mut log) = output.as_ref() {
+                                    let _ =
+                                        writeln!(log, "\n{}", crate::apps::compat::RETRY_MARKER);
+                                } else {
+                                    eprintln!("{}", crate::apps::compat::RETRY_MARKER);
+                                }
                                 plan.write_report();
                                 leader = match spawn(&Some(plan.clone())) {
                                     Ok(pid) => pid,
@@ -858,15 +977,24 @@ pub fn reap(command: Vec<std::ffi::OsString>) -> i32 {
                                         return 1;
                                     }
                                 };
-                                failed = false;
+                                leader_status = None;
                                 continue 'running;
                             }
                         }
+                        if let Some(raw) = leader_status {
+                            if report {
+                                let mut stdout = std::io::stdout().lock();
+                                let _ = stdout
+                                    .write_all(&i32::to_ne_bytes(raw))
+                                    .and_then(|_| stdout.flush());
+                            }
+                            return i32::from(raw != 0);
+                        }
                     }
-                    return i32::from(failed && !terminating);
+                    return 0;
                 }
                 // Helpers may exit with errors during a normal close.
-                pid if pid == leader => failed = status != 0,
+                pid if pid == leader => leader_status = Some(status),
                 _ => {}
             }
         }
@@ -930,19 +1058,146 @@ fn signal_descendants(group: libc::pid_t, signal: libc::c_int) {
 mod tests {
     use super::*;
 
+    // Re-exec the test binary. A fork of the parallel test runner can inherit
+    // locks held by other tests, including the lock on stdout.
+    fn reaper_process(home: &Path, args: &[&str]) -> std::process::Output {
+        use std::os::unix::process::CommandExt;
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "remote::worker::tests::reaper_child",
+            "--test-threads=1",
+        ])
+        .current_dir(home)
+        .env_clear()
+        .env("HOME", home)
+        .env("PATH", "/usr/bin:/bin")
+        .env("LC_ALL", "C")
+        .env("IVNC_TEST_REAPER", serde_json::to_string(args).unwrap())
+        .stdout(Stdio::null());
+        unsafe {
+            cmd.pre_exec(|| {
+                // Only the reaper's sigtimedwait may consume SIGCHLD, even if
+                // the test harness starts another thread.
+                let mut mask = std::mem::zeroed();
+                libc::sigemptyset(&mut mask);
+                libc::sigaddset(&mut mask, libc::SIGCHLD);
+                if libc::sigprocmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut()) != 0
+                    || libc::setsid() < 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        cmd.output().unwrap()
+    }
+
+    #[test]
+    fn reaper_child() {
+        if let Ok(args) = std::env::var("IVNC_TEST_REAPER") {
+            let args: Vec<String> = serde_json::from_str(&args).unwrap();
+            // Keep the test harness's stdout out of the binary report.
+            assert_eq!(unsafe { libc::dup2(2, 1) }, 1);
+            std::process::exit(reap(args.into_iter().map(Into::into).collect()));
+        }
+    }
+
+    // Run the real reaper and shell in isolation, with the same private status
+    // channel and log paths as the worker. No compositor or server is needed.
+    fn run_command(root: &Path, command: &str, seen: bool) -> Option<crate::apps::error::ApiError> {
+        use crate::apps::{compat, launch::LogCursor};
+        let log = root.join("app.log");
+        start_log(&log).unwrap();
+        let cursor = LogCursor::new(log.clone());
+        let mut app = ManagedApp::for_test("fixture", AppType::DesktopApp);
+        app.exec_command = Some(command.to_owned());
+        let mut plan = compat::plan(&app, &Default::default(), 1000).unwrap();
+        plan.diagnostic_log = Some(log);
+        plan.profile_homes = vec![root.to_owned()];
+        let result = reaper_process(
+            root,
+            &[
+                "--ivnc-launch-plan",
+                &serde_json::to_string(&plan).unwrap(),
+                "--report-exit",
+            ],
+        );
+        assert_eq!(result.stderr.len(), 4, "{result:?}");
+        save_exit(root, &plan.generation, &result.stderr[..], seen).unwrap();
+        let (status, window) = application_exit(root, &plan.generation).unwrap();
+        assert_eq!(status.success(), result.status.success());
+        assert!(application_exit(root, "previous").is_none());
+        cursor.exited(status, window)
+    }
+
+    #[test]
+    fn reaper_preserves_real_shell_failures_and_a_fast_window_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |s: &str| run_command(dir.path(), s, false).unwrap();
+        let expected = run("gedti");
+        assert_eq!(expected.code, "desktop_command_not_found");
+        assert_eq!(expected.params["command"], "gedti");
+        for _ in 1..20 {
+            assert_eq!(run("gedti").body(), expected.body());
+        }
+        let missing = run("/opt/none/app");
+        assert_eq!(missing.code, expected.code);
+        assert_eq!(missing.params["command"], "/opt/none/app");
+        let path = dir.path().join("no execute");
+        fs::write(&path, "exit 0").unwrap();
+        let denied = run(&format!("'{}'", path.display()));
+        assert_eq!(denied.code, "desktop_not_executable");
+        assert_eq!(denied.params["command"], path.to_str().unwrap());
+        let wrapped = run("sh -c 'missing-inner'");
+        assert_eq!(wrapped.params["command"], "missing-inner");
+        let opaque = run("sh -c 'exit 127'");
+        assert_eq!(opaque.code, "desktop_exit");
+        assert_eq!(opaque.params["exit_code"], 127);
+        assert!(!opaque.params.contains_key("detail"));
+        let failed = run("echo stdout; echo 'cannot read config.json' >&2; exit 3");
+        assert_eq!(failed.params["exit_code"], 3);
+        assert_eq!(failed.params["detail"], "cannot read config.json");
+        assert_eq!(run("kill -KILL $$").params["signal"], "SIGKILL");
+        assert_eq!(run("true").code, "desktop_no_window");
+        assert_eq!(run("echo 'finished'").params["detail"], "finished");
+        assert!(run_command(dir.path(), "echo 'cannot open display'", true).is_none());
+        let log = fs::read_to_string(dir.path().join("app.log")).unwrap();
+        assert!(log.contains("stdout\ncannot read config.json\n"));
+        assert_eq!(log.matches("gedti: command not found").count(), 20);
+    }
+
+    #[test]
+    fn large_binary_output_bypasses_the_status_pipe_and_rotates_next_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("app.log");
+        let error = run_command(
+            dir.path(),
+            "head -c 52428800 /dev/zero; printf '\\377done'; exec sh -c 'exit 4'",
+            true,
+        )
+        .unwrap();
+        assert_eq!(error.params["exit_code"], 4);
+        assert_eq!(error.params["detail"], "�done");
+        let size = fs::metadata(&log).unwrap().len();
+        assert!(size >= 50 * 1024 * 1024);
+        assert!(crate::apps::launch::read_tail(&log).unwrap().len() <= 65536 + 2);
+        start_log(&log).unwrap();
+        assert_eq!(
+            fs::metadata(dir.path().join("app.log.1")).unwrap().len(),
+            size
+        );
+        let marker = fs::read_to_string(&log).unwrap();
+        assert!(marker.starts_with(crate::apps::launch::START_MARKER));
+        assert_eq!(marker.lines().count(), 1);
+        assert!(!crate::apps::launch::has_output(&marker));
+    }
+
     #[test]
     fn reaper_distinguishes_a_normal_close_from_a_failed_command() {
         for (cmd, expected) in [("exit 0", 0), ("exit 3", 1), ("kill -KILL $$", 1)] {
-            let pid = unsafe { libc::fork() };
-            assert!(pid >= 0);
-            if pid == 0 {
-                let code = reap(vec!["sh".into(), "-c".into(), cmd.into()]);
-                unsafe { libc::_exit(code) };
-            }
-            let mut status = 0;
-            assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
-            assert!(libc::WIFEXITED(status));
-            assert_eq!(libc::WEXITSTATUS(status), expected);
+            let result = reaper_process(Path::new("/"), &["sh", "-c", cmd]);
+            assert_eq!(result.status.code(), Some(expected));
         }
     }
 

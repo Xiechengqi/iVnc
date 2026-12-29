@@ -47,7 +47,7 @@ terminal = false  # Web Terminal 不加载 rc
 
 ## 注意事项
 
-- 用户 rc 中的 `echo`/`printf` 会写入应用日志（`app.log`）；iVnc 的启动诊断仅匹配特定错误文本，普通输出不会造成误判。
+- 用户 rc 中的 `echo`/`printf` 会写入应用日志（`app.log`），应用异常退出时可能作为最后一行输出显示。请勿在 rc 中输出密码或令牌。
 - rc 中若执行 `exit` / `exec`、长时间等待或交互命令，可能导致应用启动中断或阻塞。请保持 rc 文件非交互且快速返回。
 - rc 中重设 `DISPLAY` / `XDG_SESSION_TYPE` 不会生效，见上文隔离红线。
 - worker 与 A 在同一主机、以同一用户运行；若两者 HOME 内容不同，则加载结果不同。

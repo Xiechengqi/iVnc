@@ -58,9 +58,11 @@ export function createDesktopLauncher(streams, settings, connected) {
         if (state(app) === 'running') return streams.selectStarted(id, wanted);
         starts.set(id, choice);
         errors.delete(id);
+        app.launch_error = null;
         paint();
         try {
             await requestApp('/api/apps/' + encodeURIComponent(id) + '/start', { method: 'POST' }, choice, 120000);
+            if (choice.ended) return;
             // Keep this button busy if the tab announcement follows the POST.
             const current = catalog?.get(id);
             if (current && !tabs.has(id)) current.status = 'starting';
@@ -205,19 +207,30 @@ export function createDesktopLauncher(streams, settings, connected) {
         snapshot = data;
         const oldTabs = tabs;
         tabs = new Map((data?.apps || []).filter(app => app?.id).map(app => [app.id, app]));
+        // The complete lifetime of a short-lived tab can precede the POST
+        // response. Don't put it back into "starting" when that reply arrives.
+        for (const [id, choice] of starts) {
+            if (oldTabs.has(id) && !tabs.has(id)) choice.ended = true;
+        }
+        for (const [id, tab] of tabs) {
+            if (oldTabs.get(id)?.status !== tab.status) {
+                errors.delete(id);
+                const app = catalog?.get(id);
+                if (app) app.launch_error = null;
+            }
+        }
         update();
         if (!enabled || !eligible() || showTimer) return;
         // Stream pushes cover runtime changes. Only the list has stopped
-        // apps, new definitions and the reason a starting stream disappeared.
+        // apps, new definitions and the reason a stream disappeared.
         let reload = false;
         for (const [id, tab] of oldTabs) {
             if (tabs.has(id)) continue;
             const app = catalog?.get(id);
-            if (app) { app.status = 'stopped'; app.launch_error = null; }
-            if (request || (tab.status === 'starting' && !errors.has(id))) reload = true;
+            if (app) app.status = 'stopped';
+            if (request || (tab.kind !== 'remote' && !errors.has(id))) reload = true;
         }
-        for (const [id, tab] of tabs) {
-            if (oldTabs.get(id)?.status !== tab.status) errors.delete(id);
+        for (const id of tabs.keys()) {
             if (catalog && !catalog.has(id) && !oldTabs.has(id)) reload = true;
         }
         if (data.order_revision !== previous?.order_revision) {
