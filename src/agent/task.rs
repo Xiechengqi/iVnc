@@ -285,9 +285,13 @@ fn browser_suffix(title: &str) -> Option<&'static str> {
         .find(|suffix| title.ends_with(suffix))
 }
 
-fn address_before_newline(text: &str) -> Option<&str> {
-    let address = text.strip_suffix('\n')?.trim_end_matches(' ');
-    if address.contains(char::is_whitespace) || address.contains(char::is_control) {
+fn line_before_newline(text: &str) -> Option<&str> {
+    let line = text.strip_suffix('\n')?.trim_end_matches(' ');
+    (!line.is_empty() && !line.contains(char::is_control)).then_some(line)
+}
+
+fn web_address(address: &str) -> Option<&str> {
+    if address.contains(char::is_whitespace) {
         return None;
     }
     let (http, rest) = match address.split_once("://") {
@@ -4569,14 +4573,15 @@ impl TaskMachine {
         let Command::Type { text } = command else {
             return None;
         };
-        let address = address_before_newline(text)?;
+        let line = line_before_newline(text)?;
         let picture = round.picture.as_ref()?;
         let title = page_title(&picture.scene)?;
         browser_suffix(title)?;
-        // Whatever takes text in an empty tab is an address field.
+        // An empty tab only takes an address or a search.
         if blank_tab(title) {
-            return Some(address);
+            return Some(line);
         }
+        let address = web_address(line)?;
         // An earlier input may still be queued or in flight. If it fails, the batch stops.
         round
             .items
@@ -18570,6 +18575,7 @@ mod tests {
                 "https://www.12306.cn/index/",
             ),
             (r#"type "www.example.test   \n""#, "www.example.test"),
+            (r#"type "三体 全集 价格\n""#, "三体 全集 价格"),
             (r#"type "map.baidu.com\n""#, "map.baidu.com"),
             (r#"type "example.org/a?b=c\n""#, "example.org/a?b=c"),
             (r#"type "EXAMPLE.NET:80/a\n""#, "EXAMPLE.NET:80/a"),
@@ -18619,11 +18625,16 @@ mod tests {
             "https://\n",
             "example.org\t\n",
         ] {
-            let mut h = browser_task("Visit", browser_picture(1, NEW_TAB));
+            let mut h = browser_task("Visit", browser_picture(1, GUIDE));
             let line = Command::Type { text: text.into() }.source();
             assert_eq!(typed_text(&h.reply(1, &line)), text);
             assert!(act_commands(&h.result(1, ActionResult::Ok)).is_empty());
             assert_eq!(h.machine.phase, Phase::Settling);
+        }
+        for text in ["one\ntwo\n", "one\n\n", " \n", "one"] {
+            let mut h = browser_task("Visit", browser_picture(1, NEW_TAB));
+            let line = Command::Type { text: text.into() }.source();
+            assert_eq!(typed_text(&h.reply(1, &line)), text);
         }
         let mut h = browser_task("Visit", browser_picture(1, GUIDE));
         assert_eq!(
