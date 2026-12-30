@@ -3469,6 +3469,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn readall_refuses_remote_targets_and_keeps_local_page_data_out_of_task_records() {
+        use crate::{agent::page::PageText, compositor::agent_seat::ActionResult};
+        let (base, mut requests, server) = mock_server(|_, turn| {
+            let reply = match turn {
+                1 => "readall\ntype \"ignored\"\n",
+                2 => "note \"the total is 9\"\nlook\n",
+                _ => "done \"9\"\n",
+            };
+            vec![chat_response(reply, 1, 1)]
+        })
+        .await;
+        let apps = FakeApps::new();
+        apps.store
+            .add(&ManagedApp::for_test("remote", AppType::RemoteApp))
+            .unwrap();
+        apps.set("remote", AppStatus::Running, Some(true));
+        apps.add("local", "Reader", AppStatus::Running);
+        let store = configured_store(&base);
+        let factory = Arc::new(PortFactory::new(ScriptControls::default()));
+        let service =
+            service_with_connector(store.clone(), Some(apps), factory_connector(&factory));
+        let start = |app| service.start("Read the total".into(), Some(&json!({"app":app})), None);
+        assert_eq!(start("remote").unwrap_err().code, "target_remote");
+        assert_eq!(factory.connect_count(), 0);
+        assert!(requests.is_empty());
+        let task = start("local").unwrap();
+        factory.wait_connects(1).await;
+        let port = factory.script(0);
+        port.wait_actions(1).await;
+        let text = format!("private-page-token\nTotal 9\n{}", "行".repeat(200));
+        port.result(1, ActionResult::Page(PageText::from_copy(&text, 1)));
+        let view = wait_task(&service, |v| v.state == TaskState::Done).await;
+        assert_eq!(view.summary.as_deref(), Some("9"));
+        assert_eq!(view.steps.iter().filter(|s| s.kind == "readall").count(), 1);
+        let stored = store.answer(task.id).unwrap();
+        for data in [
+            serde_json::to_string(&stored).unwrap(),
+            serde_json::to_string(&view).unwrap(),
+        ] {
+            assert!(!data.contains("private-page-token"));
+            assert!(!data.contains("ignored"));
+        }
+        assert_eq!(requests.len(), 3);
+        for turn in 1..=3 {
+            let data = requests.try_recv().unwrap().json().to_string();
+            assert_eq!(data.contains("private-page-token"), turn == 2);
+            assert!(data.contains("image_url"));
+            if turn == 3 {
+                assert!(data.contains("characters of") && data.contains("the total is 9"));
+            }
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn illustrated_answer_uses_its_own_profile_and_keeps_links_out_of_requests() {
         use crate::agent::run::tests::picture;
         use crate::apps::chrome::ChromeConfig;

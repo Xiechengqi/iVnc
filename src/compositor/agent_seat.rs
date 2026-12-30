@@ -3,14 +3,15 @@
 //! The seat owns no event sources and never waits. Every timed action step is
 //! examined only when the main loop calls `service` with the current time.
 use super::observer::{Observer, ObserverGuard, Staleness};
-use crate::clipboard::paste::Shortcut;
 use crate::input::{human::HumanInput, keysym::keysym_to_keycode, InputEvent, InputEventData};
+use crate::{agent::page::PageText, clipboard::paste::Shortcut};
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
+    task::Poll,
     time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
@@ -43,6 +44,8 @@ pub trait AgentInjector {
     fn scroll(&mut self, dx: f64, dy: f64, now: Instant);
     fn key(&mut self, keysym: u32, pressed: bool, now: Instant);
     fn commit_text(&mut self, text: &str) -> bool;
+    fn read_page(&mut self, part: u32, now: Instant) -> Poll<Option<PageText>>;
+    fn cancel_read_page(&mut self);
     fn begin_paste(
         &mut self,
         text: Arc<[u8]>,
@@ -97,6 +100,9 @@ pub enum AgentAction {
         keysyms: Vec<u32>,
     },
     ReplaceTab,
+    ReadAll {
+        part: u32,
+    },
     Type {
         text: String,
     },
@@ -105,6 +111,7 @@ pub enum AgentAction {
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub enum ActionResult {
     Ok,
+    Page(Option<PageText>),
     Rejected(String),
     Stale,
     Preempted {
@@ -163,6 +170,7 @@ enum Step {
     TypeChar { keysym: u32, shift: bool },
     BeginType { text: String },
     StartPaste { text: String },
+    ReadAll { part: u32 },
 }
 
 #[derive(Clone, Debug)]
@@ -588,7 +596,12 @@ impl AgentSeat {
                 }
                 if !action.dispatched {
                     // Freeze once, even for a chord, a drag or a long run of text.
-                    self.observer.before_input(now);
+                    if !matches!(
+                        action.steps.front().map(|s| &s.step),
+                        Some(Step::ReadAll { .. })
+                    ) {
+                        self.observer.before_input(now);
+                    }
                     action.dispatched = true;
                 }
                 action.steps.pop_front()
@@ -599,7 +612,13 @@ impl AgentSeat {
             if !self.check_lease(injector, now) {
                 return;
             }
+            let reading = matches!(step.step, Step::ReadAll { .. });
             self.execute_step(injector, now, step.step);
+            if reading {
+                // The compositor schedules pipe polling and the absolute
+                // deadline. A pending copy needs another event loop pass.
+                return;
+            }
         }
     }
 
@@ -702,6 +721,28 @@ impl AgentSeat {
                     }
                 }
             }
+            Step::ReadAll { part } => {
+                if self.focus_failure(injector).is_some()
+                    || injector
+                        .focused_app_id()
+                        .is_none_or(|app| app.trim().is_empty() || terminal_app_id(&app))
+                {
+                    injector.cancel_read_page();
+                    self.finish_action(injector, now, ActionResult::Page(None));
+                } else {
+                    match injector.read_page(part, now) {
+                        Poll::Ready(page) => {
+                            self.finish_action(injector, now, ActionResult::Page(page));
+                        }
+                        Poll::Pending => {
+                            if let Some(action) = self.current_action_mut() {
+                                action.steps.push_front(TimedStep { at: now, step });
+                            }
+                        }
+                    }
+                }
+                return;
+            }
             Step::StartPaste { text } => {
                 let shortcut = if injector
                     .focused_app_id()
@@ -799,6 +840,8 @@ impl AgentSeat {
         let Some(mut lease) = self.lease.take() else {
             return;
         };
+        // Includes release, resize, disconnect and takeover before human input.
+        injector.cancel_read_page();
         let action = lease.action.take();
         if let Some(action) = action.as_ref() {
             if let Some(wait) = action.paste.as_ref() {
@@ -1223,6 +1266,12 @@ impl RunningAction {
                     }
                 }
             }
+            AgentAction::ReadAll { part } => {
+                steps.push_back(TimedStep {
+                    at: start,
+                    step: Step::ReadAll { part },
+                });
+            }
             AgentAction::Type { text } => {
                 if text.is_empty() {
                     return Err("empty_text".into());
@@ -1320,9 +1369,11 @@ fn type_keys(text: &str) -> Option<Vec<(u32, bool)>> {
 
 fn terminal_app_id(app_id: &str) -> bool {
     let id = app_id.to_ascii_lowercase();
+    let id = id.trim().strip_suffix(".desktop").unwrap_or(id.trim());
     id.contains("terminal")
+        || id == "org.gnome.console"
         || matches!(
-            id.as_str(),
+            id.rsplit('.').next().unwrap_or_default(),
             "alacritty"
                 | "kitty"
                 | "wezterm"
@@ -1333,6 +1384,19 @@ fn terminal_app_id(app_id: &str) -> bool {
                 | "ghostty"
                 | "tilix"
                 | "terminator"
+                | "kgx"
+                | "ptyxis"
+                | "contour"
+                | "footclient"
+                | "xterm-256color"
+                | "rio"
+                | "wezterm-gui"
+                | "yakuake"
+                | "guake"
+                | "terminology"
+                | "st"
+                | "urxvt"
+                | "rxvt"
         )
 }
 
@@ -1358,6 +1422,8 @@ mod tests {
         Commit(usize),
         Paste(Shortcut, usize),
         Render(bool),
+        Read,
+        CancelRead,
         Human,
     }
 
@@ -1438,6 +1504,15 @@ mod tests {
             self.paste_replies.push(reply);
             self.paste_valids.push(valid.clone());
             Ok(AgentPasteHandle { valid, completion })
+        }
+        fn read_page(&mut self, _: u32, _: Instant) -> Poll<Option<PageText>> {
+            self.records.push(Rec::Read);
+            Poll::Pending
+        }
+        fn cancel_read_page(&mut self) {
+            if self.records.last() == Some(&Rec::Read) {
+                self.records.push(Rec::CancelRead);
+            }
         }
         fn caps_lock(&self) -> bool {
             self.caps_lock
@@ -1579,6 +1654,65 @@ mod tests {
             .map(|step| step.at)
             .collect::<std::collections::BTreeSet<_>>()
             .len()
+    }
+
+    #[test]
+    fn readall_never_sends_copy_to_terminals_or_an_unidentified_app() {
+        for id in [
+            None,
+            Some("org.gnome.Terminal"),
+            Some("org.gnome.Console"),
+            Some("org.kde.yakuake.desktop"),
+            Some("org.kde.konsole"),
+            Some("com.mitchellh.ghostty"),
+            Some("org.gnome.Ptyxis"),
+            Some("foot"),
+            Some("kitty"),
+        ] {
+            let mut h = Harness::new();
+            h.fake.app_id = id.map(str::to_owned);
+            let lease = h.acquire(h.base);
+            h.act(lease, 1, AgentAction::ReadAll { part: 1 });
+            h.seat.service(&mut h.fake, h.base);
+            assert!(h.fake.records.is_empty(), "{id:?}");
+            assert_eq!(
+                h.events.try_recv().unwrap(),
+                AgentEvent::Result {
+                    command: 1,
+                    result: ActionResult::Page(None)
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn readall_stops_before_releasing_the_lease_or_injecting_takeover_input() {
+        for takeover in [false, true] {
+            let mut h = Harness::new();
+            h.fake.app_id = Some("browser".into());
+            let lease = h.acquire(h.base);
+            h.act(lease, 1, AgentAction::ReadAll { part: 1 });
+            h.seat.service(&mut h.fake, h.base);
+            assert_eq!(h.fake.records, [Rec::Read]);
+            if takeover {
+                assert_eq!(
+                    h.takeover(keyboard(b'x' as u32, true), h.base),
+                    HumanEventDecision::Inject
+                );
+                assert_eq!(h.fake.records, [Rec::Read, Rec::CancelRead, Rec::Human]);
+            } else {
+                h.requests.send(AgentRequest::Release { lease }).unwrap();
+                h.seat.service(&mut h.fake, h.base);
+                assert_eq!(h.fake.records, [Rec::Read, Rec::CancelRead]);
+            }
+            assert_eq!(
+                h.events.try_recv().unwrap(),
+                AgentEvent::Result {
+                    command: 1,
+                    result: ActionResult::Preempted { partial: false }
+                }
+            );
+        }
     }
 
     #[test]

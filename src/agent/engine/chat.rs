@@ -31,13 +31,14 @@ fn message_json(message: &super::Message) -> Value {
         .iter()
         .map(|part| match part {
             Part::Text(text) => Some(text.as_str()),
-            Part::Jpeg(_) => None,
+            Part::Jpeg(_) | Part::Page(_) => None,
         })
         .collect();
     let parts = message
         .parts
         .iter()
         .map(|part| match part {
+            Part::Page(page) => json!({"type":"text","text":page.prompt()}),
             Part::Text(text) => json!({"type":"text","text":text}),
             Part::Jpeg(bytes) => json!({
                 "type":"image_url",

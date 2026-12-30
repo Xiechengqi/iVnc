@@ -340,7 +340,10 @@ pub(crate) fn cursor_position(action: &AgentAction) -> Option<(u32, u32)> {
         AgentAction::Move { x, y } | AgentAction::Click { x, y, .. } => Some((*x, *y)),
         AgentAction::Drag { from, .. } => Some(*from),
         AgentAction::Scroll { x, y, .. } => Some((*x, *y)),
-        AgentAction::Key { .. } | AgentAction::ReplaceTab | AgentAction::Type { .. } => None,
+        AgentAction::ReadAll { .. }
+        | AgentAction::Key { .. }
+        | AgentAction::ReplaceTab
+        | AgentAction::Type { .. } => None,
     }
 }
 
@@ -387,6 +390,7 @@ mod tests {
             AgentAction::Key {
                 keysyms: vec![0xff0d],
             },
+            AgentAction::ReadAll { part: 2 },
             AgentAction::ReplaceTab,
             AgentAction::Type {
                 text: "secret text".into(),

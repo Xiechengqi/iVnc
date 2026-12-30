@@ -1,6 +1,6 @@
 import chatStyles from './agent-chat.css?inline';
 import { getLang, onLangChange } from './lib/i18n.js?v=1';
-import { appendLinks, parseAnswer, renderAnswer, answerCopy, answerLine } from './agent-answer.js';
+import { appendLinks, sourceUrl, parseAnswer, renderAnswer, answerCopy, answerLine } from './agent-answer.js';
 import {
     tr, live, ended, asking, stateText, durationText, createEndTimeFormatter, createActivity, pauseText, errorText, commandText,
     recentActions, stepFailure, timingText, fmtNumber, taskError, showSettings,
@@ -102,14 +102,6 @@ function renderSteps(list, task) {
         if (failure) row.append(node('span', 'chat-bad', ' · ' + failure));
         list.append(row);
     }
-}
-
-function sourceUrl(address) {
-    if (!address) return;
-    try {
-        const url = new URL(address);
-        if (['http:', 'https:'].includes(url.protocol) && !url.username && !url.password) return url;
-    } catch { /* The title alone is enough. */ }
 }
 
 function sourceLink(title, address) {
@@ -578,7 +570,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
             const info = card.task.pictures?.find(p => p.number === n);
             const address = sourceUrl(card.task.links?.pictures?.[n]);
             return info ? [info.caption, address?.href].filter(Boolean).join(' ') : '';
-        }), copyAnswer));
+        }, card.task.links?.numbered), copyAnswer));
         // Copy stays in place when the buttons before it change at the end.
         actions.append(pause, screen, stop, again, copyAnswer);
         info.append(heading, activity, detail, time, actions);
@@ -605,6 +597,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
             }
             const media = illustrated(next) ? JSON.stringify([next.pictures, next.placements]) : undefined;
             const changed = answerText(previous) !== answerText(next) || card.media !== media
+                || JSON.stringify(previous?.links?.numbered) !== JSON.stringify(next.links?.numbered)
                 || asking(previous) !== question || (question && previous.question !== next.question);
             const linked = JSON.stringify(previous?.links) !== JSON.stringify(next.links);
             if (changed) {
@@ -615,7 +608,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
                 else if (hasAnswer(next)) {
                     card.blocks = parseAnswer(next.summary, media ? next.placements : []);
                     const text = node('div', 'chat-text');
-                    renderAnswer(text, card.blocks, (parent, numbers) => renderPictures(parent, numbers, card, picture));
+                    renderAnswer(text, card.blocks, (parent, numbers) => renderPictures(parent, numbers, card, picture), next.links?.numbered);
                     answer.append(text);
                     for (const box of text.querySelectorAll('.chat-table')) watchTable(box);
                 }

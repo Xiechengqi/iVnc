@@ -23,7 +23,7 @@ use smithay::wayland::shell::xdg::decoration::XdgDecorationHandler;
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::wayland::shell::xdg::ToplevelSurface;
-use smithay::{delegate_data_device, delegate_output, delegate_seat, delegate_xdg_decoration};
+use smithay::{delegate_output, delegate_seat, delegate_xdg_decoration};
 
 impl SeatHandler for Compositor {
     type KeyboardFocus = WlSurface;
@@ -209,7 +209,7 @@ impl WaylandDndGrabHandler for Compositor {
     }
 }
 
-delegate_data_device!(Compositor);
+// Data device dispatch, including private copies, is in clipboard/page.rs.
 
 impl OutputHandler for Compositor {}
 delegate_output!(Compositor);

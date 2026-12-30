@@ -17,6 +17,7 @@ const RECENT_ROUNDS: usize = 8;
 const FOLDED_LINE_LIMIT: usize = 60;
 const TITLE_CHARS: usize = 120;
 pub(super) const FORMAT_REMINDER: &str = "Never use tool calls. Write each command as plain text on its own line, starting with the command name.";
+const READ_COMMAND: &str = "readall ends the batch and shows page text next round only, for articles, posts, lists or tables over about two screens, never for buttons or short pages. Note what you need, use readall 2 to continue and cite (link N) in done.\n";
 const KEEP_COMMAND: &str = "keep X1 Y1 X2 Y2 \"caption\" crops like zoom. Batch with note while visible, only for helpful visuals (products, films, videos, places, charts or as requested). Most simple questions need none. Never keep passwords, codes, private messages or payment data. Put [picture N] in done, even at list item ends. N starts at 1.\n";
 const APP_COMMANDS: &str = "apps lists local apps and ends the batch\n\
     switch \"name or id\" changes apps and ends the batch\n\
@@ -172,6 +173,7 @@ fn relative_dates(text: &str, today: Date) -> Option<String> {
 }
 
 pub struct RoundPrompt<'a> {
+    pub page: Option<Arc<super::page::PageText>>,
     pub picture: Option<&'a Picture>,
     pub list_cleanup: bool,
     pub tab_strip: Option<Arc<[u8]>>,
@@ -354,7 +356,9 @@ impl TaskContext {
             let lines = results
                 .into_iter()
                 .map(|result| {
-                    if result.outcome == "ok" {
+                    if result.command.starts_with("readall") {
+                        result.outcome.clone()
+                    } else if result.outcome == "ok" {
                         result.command.clone()
                     } else {
                         format!("{} -> {}", result.command, result.outcome)
@@ -439,6 +443,9 @@ impl TaskContext {
             ));
             parts.push(Part::Jpeg(Arc::clone(&zoom.jpeg)));
         }
+        if let Some(page) = prompt.page {
+            parts.push(Part::Page(page));
+        }
         parts.push(Part::Text(FORMAT_REMINDER.into()));
         messages.push(Message {
             role: Role::User,
@@ -486,7 +493,7 @@ fn operator_instructions(
          key combo (example: key ctrl+l)\n\
          wait MS (example: wait 1000; ends early when the screen changes)\n\
          look (example: look) ends the batch and inspects a fresh picture\n\
-         {app_commands}zoom X1 Y1 X2 Y2 (example: zoom 100 100 500 400) attaches a detailed view next round; coordinates still refer to the full picture\n\
+         {READ_COMMAND}{app_commands}zoom X1 Y1 X2 Y2 (example: zoom 100 100 500 400) attaches a detailed view next round; coordinates still refer to the full picture\n\
          {KEEP_COMMAND}draw circle X Y R \"label\" (R in X units)\n\
          draw box X1 Y1 X2 Y2 \"label\"\n\
          draw arrow X1 Y1 X2 Y2 \"label\" (points at X2 Y2)\n\
@@ -538,6 +545,9 @@ fn round_prompt_text(context: &TaskContext, prompt: &RoundPrompt<'_>) -> String 
 }
 
 fn result_line(result: &RoundResult) -> String {
+    if result.command.starts_with("readall") {
+        return format!("- {}", result.outcome);
+    }
     let mut line = format!("- {} -> {}", result.command, result.outcome);
     if result.outcome == "ok"
         && result.command.starts_with("scroll ")
@@ -707,6 +717,7 @@ mod tests {
 
     fn prompt<'a>(picture: &'a Picture, notices: &'a [String]) -> RoundPrompt<'a> {
         RoundPrompt {
+            page: None,
             picture: Some(picture),
             list_cleanup: false,
             tab_strip: None,
@@ -1003,13 +1014,18 @@ mod tests {
         }
         assert_eq!(request.instructions.matches(KEEP_COMMAND).count(), 1);
         assert!(KEEP_COMMAND.len() <= 320);
-        assert!(request.instructions.len() < 3300 + KEEP_COMMAND.len());
+        assert_eq!(request.instructions.matches(READ_COMMAND).count(), 1);
+        assert!(READ_COMMAND.len() <= 240);
+        assert!(request.instructions.len() < 3300 + KEEP_COMMAND.len() + READ_COMMAND.len());
         let enabled = TaskContext::new(CoordinateSpace::Normalized, 6, Some("be careful"), true);
         assert_eq!(
             enabled.instructions.replace(APP_COMMANDS, ""),
             request.instructions
         );
-        assert!(enabled.instructions.len() < 3300 + KEEP_COMMAND.len() + APP_COMMANDS.len());
+        assert!(
+            enabled.instructions.len()
+                < 3300 + KEEP_COMMAND.len() + READ_COMMAND.len() + APP_COMMANDS.len()
+        );
     }
 
     #[test]

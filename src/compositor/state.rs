@@ -80,6 +80,7 @@ pub struct Compositor {
 
     /// Requests are deferred until Smithay has installed the client's source.
     pub clipboard_pending_mimes: Vec<String>,
+    pub(super) page_reader: super::clipboard::PageReader,
     pub clipboard_readback: Option<super::clipboard::Readback>,
     pub clipboard_notice: Option<(u64, &'static str, bool)>,
     pub binary_clipboard_enabled: bool,
@@ -181,6 +182,7 @@ impl Compositor {
             cursor_status: smithay::input::pointer::CursorImageStatus::default_named(),
             needs_redraw: false,
             clipboard_revision: 0,
+            page_reader: Default::default(),
             clipboard_paste: Default::default(),
             ime_paste_pending: false,
             deferred_input: Default::default(),

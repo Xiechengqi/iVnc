@@ -65,6 +65,7 @@ pub enum Role {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Part {
     Text(String),
+    Page(Arc<super::page::PageText>),
     Jpeg(Arc<[u8]>),
 }
 
@@ -391,6 +392,7 @@ pub(crate) struct Output {
     timing: Arc<Mutex<TurnTiming>>,
     key: Option<String>,
     trace: Option<trace::Attempt>,
+    private: bool,
 }
 
 impl Output {
@@ -408,6 +410,7 @@ impl Output {
             timing,
             key,
             trace: None,
+            private: false,
         }
     }
 
@@ -478,7 +481,11 @@ impl Output {
         let _ = self.events.send(event);
     }
 
-    fn scrubbed(&self, error: EngineError) -> EngineError {
+    fn scrubbed(&self, mut error: EngineError) -> EngineError {
+        // Some providers quote request text in both HTTP and streamed errors.
+        if self.private {
+            error.message = "Model request with page text failed".into();
+        }
         scrub_error(error, self.key.as_deref())
     }
 }
@@ -512,6 +519,11 @@ async fn run_turn(
     task_id: u64,
     turn_id: u64,
 ) {
+    output.private = request
+        .messages
+        .iter()
+        .flat_map(|m| &m.parts)
+        .any(|part| matches!(part, Part::Page(_)));
     let effort = request.effort.as_deref().or(inner.effort.as_deref());
     let mut backup_delay = history.as_ref().and_then(LatencyHistory::backup_delay);
     let mut retries = 0;
@@ -536,6 +548,7 @@ async fn run_turn(
             task_id,
             turn_id,
             &mut backup_delay,
+            inner.trace.as_ref().filter(|_| !output.private),
         )
         .await;
         output.trace = attempt.trace;
@@ -551,7 +564,7 @@ async fn run_turn(
             Err(failure) => failure,
         };
 
-        let error = output.scrubbed(failure.error);
+        let error = scrub_error(failure.error, output.key.as_deref());
         // The task retries rejected tab strips with a single picture.
         if !(request.has_tab_strip && error.request_rejected()) {
             if inner.api == ApiKind::Chat
@@ -594,9 +607,10 @@ async fn first_reply(
     task_id: u64,
     turn_id: u64,
     backup_delay: &mut Option<Duration>,
+    trace: Option<&Arc<trace::State>>,
 ) -> (Attempt, Result<StreamStep, AttemptFailure>) {
     let start = |backup_of| {
-        let trace = inner.trace.as_ref().and_then(|state| {
+        let trace = trace.and_then(|state| {
             state.begin(task_id, turn_id, &body, inner.key.as_deref(), backup_of)
         });
         let sent = Instant::now();
@@ -2173,6 +2187,39 @@ data: [DONE]
             collect_turn(test_engine(base, ApiKind::Chat, None).start(turn_request())).await;
         server.abort();
         assert!(matches!(events.last(), Some(EngineEvent::Ended { .. })));
+    }
+
+    #[tokio::test]
+    async fn readall_reaches_both_apis_but_never_traces_or_echoed_errors() {
+        for api in [ApiKind::Chat, ApiKind::Responses] {
+            let root = trace::test_dir();
+            let (base, mut requests, server) = mock_server(|_, _| {
+                vec![http_response(
+                    "400 Bad Request",
+                    "application/json",
+                    &[],
+                    br#"{"error":{"message":"invalid text PRIVATE-PAGE"}}"#,
+                )]
+            })
+            .await;
+            let mut engine = test_engine(base, api, None);
+            Arc::get_mut(&mut engine.inner).unwrap().trace = trace::State::open(root.clone());
+            let mut request = turn_request();
+            let page = crate::agent::page::PageText::from_copy("PRIVATE-PAGE", 1).unwrap();
+            request.messages[0].parts.push(Part::Page(Arc::new(page)));
+            let events = collect_turn(engine.start(request)).await;
+            assert!(requests
+                .try_recv()
+                .unwrap()
+                .json()
+                .to_string()
+                .contains("PRIVATE-PAGE"));
+            assert!(matches!(events.last(), Some(EngineEvent::Failed(_))));
+            assert!(!format!("{events:?}").contains("PRIVATE-PAGE"));
+            assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+            std::fs::remove_dir(root).unwrap();
+            server.abort();
+        }
     }
 
     #[tokio::test]

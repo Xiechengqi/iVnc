@@ -1983,6 +1983,7 @@ dependencies = [
  "png 0.17.16",
  "portable-pty",
  "pulldown-cmark",
+ "quick-xml",
  "rand_core 0.6.4",
  "rcgen 0.13.2",
  "reqwest",
