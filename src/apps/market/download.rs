@@ -47,12 +47,15 @@ pub(super) fn address(input: &str) -> Result<Url, ApiError> {
             let heads = if branch.is_some() { "refs/heads/" } else { "" };
             format!("https://codeload.github.com/{owner}/{repo}/tar.gz/{heads}{reference}")
         }
-        "gitee.com" => {
-            format!("https://gitee.com/{owner}/{repo}/repository/archive/{reference}.tar.gz")
-        }
         "gitlab.com" => {
             let slug = reference.replace('/', "-");
             format!("https://gitlab.com/{owner}/{repo}/-/archive/{reference}/{repo}-{slug}.tar.gz")
+        }
+        "gitee.com" => {
+            return Err(ApiError::new(
+                "market_gitee",
+                "Gitee only lets signed-in people download archives. Use GitHub, GitLab or a direct .tar.gz address.",
+            ))
         }
         _ => return Err(bad_url()),
     };
@@ -63,6 +66,13 @@ fn unreachable() -> ApiError {
     ApiError::new(
         "market_unreachable",
         "Could not reach the source. Check the address and try again.",
+    )
+}
+
+fn not_archive() -> ApiError {
+    ApiError::new(
+        "market_not_archive",
+        "This address returned a web page, not an archive.",
     )
 }
 
@@ -106,6 +116,15 @@ pub(super) async fn fetch(
         status => return Err(unreachable().param("status", status.as_u16())),
     }
     if response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/html"))
+    {
+        return Err(not_archive());
+    }
+    if response
         .content_length()
         .is_some_and(|n| n > archive::COMPRESSED)
     {
@@ -122,6 +141,9 @@ pub(super) async fn fetch(
             return Err(archive::too_large());
         }
         bytes.extend_from_slice(&chunk);
+    }
+    if bytes.trim_ascii_start().starts_with(b"<") {
+        return Err(not_archive());
     }
     tokio::task::spawn_blocking(move || {
         let catalog = archive::parse(&bytes)?;
@@ -150,14 +172,6 @@ mod tests {
                 "codeload.github.com/a/b/tar.gz/refs/heads/feat/one",
             ),
             (
-                "gitee.com/a/b",
-                "gitee.com/a/b/repository/archive/HEAD.tar.gz",
-            ),
-            (
-                "gitee.com/a/b/tree/stable",
-                "gitee.com/a/b/repository/archive/stable.tar.gz",
-            ),
-            (
                 "gitlab.com/a/b",
                 "gitlab.com/a/b/-/archive/HEAD/b-HEAD.tar.gz",
             ),
@@ -184,7 +198,7 @@ mod tests {
             "https://github.com",
             "https://host.test/",
             "https://gitlab.com///",
-            "https://gitee.com/a/..",
+            "https://github.com/a/..",
             "http://github.com/a/b",
             "https://a:b@github.com/a/b",
             "https://@host/a.tgz",
@@ -200,6 +214,45 @@ mod tests {
             "https://github.com.evil/a/b",
         ] {
             assert_eq!(address(input).unwrap_err().code, "market_url", "{input:?}");
+        }
+    }
+
+    #[test]
+    fn gitee_repositories_require_sign_in() {
+        for input in ["https://gitee.com/a/b", "https://gitee.com/a/b/tree/stable"] {
+            let error = address(input).unwrap_err();
+            assert_eq!(error.code, "market_gitee");
+            assert_eq!(
+                error.message,
+                "Gitee only lets signed-in people download archives. Use GitHub, GitLab or a direct .tar.gz address."
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn detects_web_pages_by_content_type_or_body() {
+        let server = Server::new().await;
+        for (headers, body) in [
+            (
+                "200 OK\r\nContent-Type: Text/HTML; charset=utf-8",
+                "Sign in",
+            ),
+            ("200 OK", "<!DOCTYPE html>"),
+            (
+                "200 OK\r\nContent-Type: application/octet-stream",
+                " \n<html>",
+            ),
+        ] {
+            server.reply(headers, body.as_bytes().to_vec());
+            let error = fetch(&server.client, &server.url, None)
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(error.code, "market_not_archive");
+            assert_eq!(
+                error.message,
+                "This address returned a web page, not an archive."
+            );
         }
     }
 

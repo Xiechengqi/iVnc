@@ -232,19 +232,29 @@ for (const engine of ['chromium', 'webkit']) test('App market / ' + engine, asyn
         } finally { release(); }
         assert.equal(await frame.locator('#modal-title').innerText(), '来源');
         assert.equal(await panel.locator('.market-remove').count(), 0);
+        assert.equal(await panel.locator('.market-examples').innerText(), '支持 GitHub、GitLab 仓库地址或 .tar.gz、.tgz 压缩包直链。');
         assert(await check.isDisabled());
         await input.fill(address);
-        for (const [code, text] of [
+        for (const [code, text, english] of [
             ['market_unreachable', /无法连接/], ['market_missing_json', /找不到 market.json/],
+            ['market_gitee', 'Gitee 只允许登录后下载压缩包。请改用 GitHub、GitLab 或可直接下载的 .tar.gz 地址。',
+                'Gitee only lets signed-in people download archives. Use GitHub, GitLab or a direct .tar.gz address.'],
+            ['market_not_archive', '这个地址返回的是网页，不是压缩包。', 'This address returned a web page, not an archive.'],
             ['market_too_large', /来源过大/], ['market_id_taken', /ID 已被占用/],
         ]) {
             error = code;
             await check.click();
-            await panel.getByRole('alert').getByText(text).waitFor();
+            await panel.getByRole('alert').getByText(text, { exact: true }).waitFor();
             assert.equal(await panel.locator('.market-confirm-add').count(), 0);
+            if (english) {
+                await language(frame, 'en');
+                assert.equal(await panel.getByRole('alert').innerText(), english);
+                await language(frame, 'zh');
+            }
         }
         await language(frame, 'en');
         assert.equal(await frame.locator('#modal-title').innerText(), 'Sources');
+        assert.equal(await panel.locator('.market-examples').innerText(), 'Use a GitHub or GitLab repository, or a direct link to a .tar.gz or .tgz archive.');
         assert.match(await panel.getByRole('alert').innerText(), /ID is already in use/);
         assert.equal(await input.inputValue(), address);
         error = null;
