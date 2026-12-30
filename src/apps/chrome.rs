@@ -426,8 +426,25 @@ pub fn check_singleton(profile: &Path) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// Publish a complete first-run preference without ever opening an existing one.
-fn seed_preferences(profile: &Path) -> std::io::Result<()> {
+fn is_local_app_url(value: &str) -> bool {
+    use std::net::IpAddr;
+
+    let Ok(url) = reqwest::Url::parse(value) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.trim_matches(['[', ']']).trim_end_matches('.');
+    match host.parse::<IpAddr>().map(|ip| ip.to_canonical()) {
+        Ok(IpAddr::V4(ip)) => ip.is_private() || ip.is_loopback(),
+        Ok(IpAddr::V6(ip)) => ip.is_unique_local() || ip.is_loopback(),
+        Err(_) => !host.is_empty() && (!host.contains('.') || host.ends_with(".localhost")),
+    }
+}
+
+/// Publish complete first-run preferences without ever opening an existing file.
+fn seed_preferences(profile: &Path, app_url: Option<&str>) -> std::io::Result<()> {
     use rustix::fs::{mkdirat, open, openat, Mode, OFlags};
     use rustix::io::Errno;
     use std::io::{ErrorKind, Write};
@@ -447,8 +464,19 @@ fn seed_preferences(profile: &Path) -> std::io::Result<()> {
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
+    const BLOCK: u8 = 2;
+    let mut settings = serde_json::json!({ "geolocation": BLOCK });
+    if !app_url.is_some_and(is_local_app_url) {
+        for key in ["local_network_access", "local_network", "loopback_network"] {
+            settings[key] = BLOCK.into();
+        }
+    }
+    let preferences = serde_json::json!({
+        "translate": { "enabled": false },
+        "profile": { "default_content_setting_values": settings },
+    });
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
-    file.write_all(br#"{"translate":{"enabled":false}}"#)?;
+    file.write_all(&serde_json::to_vec(&preferences)?)?;
     match file.persist_noclobber(prefs) {
         Ok(_) => Ok(()),
         Err(e) if e.error.kind() == ErrorKind::AlreadyExists => Ok(()),
@@ -510,7 +538,7 @@ pub fn acquire(app: &mut ManagedApp, peers: &[ManagedApp]) -> Result<Option<Leas
             &resolved.profile_dir,
         ));
     }
-    if let Err(e) = seed_preferences(&resolved.profile_dir) {
+    if let Err(e) = seed_preferences(&resolved.profile_dir, app.url.as_deref()) {
         log::warn!(
             "Could not seed Chrome preferences in {}: {e}",
             resolved.profile_dir.display()
@@ -939,6 +967,22 @@ mod tests {
         assert!(!first.exec_command.unwrap().contains("--remote-debugging"));
     }
 
+    fn read_preferences(path: &Path) -> serde_json::Value {
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    }
+
+    fn expected_default_preferences() -> serde_json::Value {
+        serde_json::json!({
+            "translate": { "enabled": false },
+            "profile": { "default_content_setting_values": {
+                "geolocation": 2,
+                "local_network_access": 2,
+                "local_network": 2,
+                "loopback_network": 2,
+            }},
+        })
+    }
+
     #[test]
     fn generated_chrome_launches_seed_private_preferences() {
         let Some(_) = fixture("generated_chrome_launches_seed_private_preferences") else {
@@ -961,10 +1005,7 @@ mod tests {
             let prefs = default.join("Preferences");
             assert!(!default.exists());
             let _lease = acquire(&mut browser, &[]).unwrap().unwrap();
-            assert_eq!(
-                fs::read(&prefs).unwrap(),
-                br#"{"translate":{"enabled":false}}"#
-            );
+            assert_eq!(read_preferences(&prefs), expected_default_preferences());
             assert_eq!(
                 default.metadata().unwrap().permissions().mode() & 0o777,
                 0o700
@@ -973,6 +1014,43 @@ mod tests {
                 prefs.metadata().unwrap().permissions().mode() & 0o777,
                 0o600
             );
+        }
+    }
+
+    #[test]
+    fn only_local_apps_keep_network_permission_prompts() {
+        let Some(_) = fixture("only_local_apps_keep_network_permission_prompts") else {
+            return;
+        };
+        let local = serde_json::json!({
+            "translate": { "enabled": false },
+            "profile": { "default_content_setting_values": { "geolocation": 2 } },
+        });
+        let public = expected_default_preferences();
+        for (index, (url, expected)) in [
+            ("http://printer:8080/status", &local),
+            ("http://localhost/", &local),
+            ("https://app.localhost./", &local),
+            ("http://127.0.0.2/", &local),
+            ("http://192.168.1.1/", &local),
+            ("http://[::1]:8000/", &local),
+            ("https://[fd00::1]/", &local),
+            ("http://[::ffff:10.0.0.1]/", &local),
+            ("https://localhost.example.org/?host=127.0.0.1", &public),
+            ("https://172.32.0.1/", &public),
+            ("https://[2606:4700:4700::1111]/", &public),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut browser = app(&format!("web-{index}"));
+            browser.url = Some(url.into());
+            let prefs = resolve(&browser)
+                .unwrap()
+                .profile_dir
+                .join("Default/Preferences");
+            let _lease = acquire(&mut browser, &[]).unwrap().unwrap();
+            assert_eq!(&read_preferences(&prefs), expected, "{url}");
         }
     }
 
@@ -986,7 +1064,12 @@ mod tests {
         let profile = resolve(&browser).unwrap().profile_dir;
         let prefs = profile.join("Default/Preferences");
         fs::create_dir_all(profile.join("Default")).unwrap();
-        let existing = b" { \"translate\": { \"enabled\": true }, \"other\": 42 }\n";
+        let existing = br#" {
+            "translate": { "enabled": true },
+            "profile": { "default_content_setting_values": { "geolocation": 1 } },
+            "other": 42
+        }
+"#;
         fs::write(&prefs, existing).unwrap();
         drop(acquire(&mut browser, &[]).unwrap().unwrap());
         assert_eq!(fs::read(&prefs).unwrap(), existing);
@@ -1001,10 +1084,7 @@ mod tests {
         .unwrap();
         assert!(!prefs.exists());
         let _lease = acquire(&mut browser, &[]).unwrap().unwrap();
-        assert_eq!(
-            fs::read(prefs).unwrap(),
-            br#"{"translate":{"enabled":false}}"#
-        );
+        assert_eq!(read_preferences(&prefs), expected_default_preferences());
     }
 
     #[test]
@@ -1044,8 +1124,8 @@ mod tests {
         drop(acquire(&mut linked, &[]).unwrap().unwrap());
         assert_eq!(fs::read_link(&link).unwrap(), outside);
         assert_eq!(
-            fs::read(outside.join("Default/Preferences")).unwrap(),
-            br#"{"translate":{"enabled":false}}"#
+            read_preferences(&outside.join("Default/Preferences")),
+            expected_default_preferences()
         );
 
         let mut browser = app("preset");
