@@ -101,6 +101,10 @@ impl Page {
         }
     }
 
+    pub(super) fn loading_or_blank(&self) -> bool {
+        self.blank || self.button == Button::Loading
+    }
+
     pub(super) fn still_loading(&self, before: Option<&Self>) -> bool {
         self.button == Button::Loading
             && (self.blank || before.is_some_and(|page| self.unchanged(page)))

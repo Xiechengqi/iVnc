@@ -289,7 +289,7 @@ fn load_slow_address(h: &mut Harness, turn: u64, address: &str) -> String {
 }
 
 #[test]
-fn blank_web_app_then_a_slow_browser_page_gets_no_more_wait_offers() {
+fn an_unidentified_blank_web_app_does_not_condemn_a_slow_browser_site() {
     let blank = SceneState {
         blank: true,
         ..scene()
@@ -299,25 +299,27 @@ fn blank_web_app_then_a_slow_browser_page_gets_no_more_wait_offers() {
     connect_switch(&mut h, 2, "start Browser\n", "Browser");
     let tab = h.round_with_picture(3, chrome_page(1, false, 20), running(AppWindow::Browser));
     assert!(!request_text(&tab).contains(SITE_UNREACHABLE));
-    assert_unreachable(&load_slow_address(&mut h, 3, "https://example.org"));
+    assert!(load_slow_address(&mut h, 3, "https://example.org").contains("reply wait 10000"));
 }
 
 #[test]
-fn slow_page_wait_offers_follow_the_address_until_content_appears() {
+fn slow_page_wait_offers_follow_the_site_until_content_appears() {
     let mut h = browser_task("Read", chrome_page(1, false, 20));
     let address = "https://example.org/path";
     assert!(load_slow_address(&mut h, 1, address).contains("reply wait 10000"));
     h.reply(2, "look\n");
     let page = loading_picture(h.machine.latest_frame, true);
-    assert!(request_text(&h.round_with_picture(3, page, None)).contains("reply wait 10000"));
-    assert_unreachable(&load_slow_address(&mut h, 3, address));
-    assert!(load_slow_address(&mut h, 4, "https://example.org/other").contains("reply wait 10000"));
-    assert_unreachable(&load_slow_address(&mut h, 5, address));
-    h.reply(6, "look\n");
+    let text = request_text(&h.round_with_picture(3, page, None));
+    assert!(text.contains("example.org does not answer from here (2 tries"));
+    assert!(!text.contains("reply wait 10000"));
+    let retry = h.reply(3, "type \"https://example.org/other\\n\"\n");
+    assert!(act_commands(&retry).is_empty());
     let loaded = loading_picture(h.machine.latest_frame + 1, false);
-    let content = request_text(&h.round_with_picture(7, loaded, None));
-    assert!(!content.contains(SITE_UNREACHABLE) && !content.contains("reply wait 10000"));
-    assert!(load_slow_address(&mut h, 7, address).contains("reply wait 10000"));
+    let content = request_text(&h.round_with_picture(4, loaded, None));
+    assert!(
+        !content.contains("does not answer from here") && !content.contains("reply wait 10000")
+    );
+    assert!(load_slow_address(&mut h, 4, address).contains("reply wait 10000"));
 }
 
 #[test]

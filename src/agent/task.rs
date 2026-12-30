@@ -19,7 +19,7 @@ use crate::compositor::{
 use serde::{Deserialize, Serialize};
 use std::{
     cell::OnceCell,
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, OnceLock,
@@ -31,9 +31,20 @@ use xkbcommon::xkb::keysyms::{
     KEY_f as LOWER_F, KEY_l as LOWER_L, KEY_t as LOWER_T, KEY_F6,
 };
 
+mod cleanup;
+mod own_window;
 mod page_loading;
+mod readall;
 mod screen_returns;
+mod sites;
 mod tab_title;
+
+use readall::{PageCopy, ReadDue, ReadOffer};
+pub(super) use sites::WebApp;
+
+pub(super) fn web_app_site(url: &str) -> Option<String> {
+    sites::host(url).map(|host| sites::site(&host).to_owned())
+}
 
 // Until the lease is held, a person's Escape still goes to the application.
 const ACQUIRE_RETRY: Duration = Duration::from_millis(100);
@@ -274,6 +285,78 @@ impl TaskView {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct DraggedWindows {
+    apps: BTreeMap<String, DraggedAppWindows>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct DraggedAppWindows {
+    all: bool,
+    keys: BTreeSet<String>,
+}
+
+impl DraggedWindows {
+    pub(super) fn is_empty(&self) -> bool {
+        self.apps.is_empty()
+    }
+
+    fn insert(&mut self, app: &str, window: Option<uuid::Uuid>) {
+        self.apps.entry(app.to_owned()).or_default().insert(window);
+    }
+
+    fn contains(&self, app: &str, window: Option<uuid::Uuid>) -> bool {
+        self.apps
+            .get(app)
+            .is_some_and(|windows| windows.contains(window))
+    }
+
+    pub(super) fn merge(&mut self, other: &Self) {
+        for (app, windows) in &other.apps {
+            if windows.all {
+                self.apps.entry(app.clone()).or_default().all();
+            } else {
+                let entry = self.apps.entry(app.clone()).or_default();
+                for key in windows.keys.iter().cloned().collect::<Vec<_>>() {
+                    entry.insert_key(key);
+                }
+            }
+        }
+    }
+}
+
+impl DraggedAppWindows {
+    fn all(&mut self) {
+        self.all = true;
+        self.keys.clear();
+    }
+
+    fn insert(&mut self, window: Option<uuid::Uuid>) {
+        let Some(window) = window else {
+            self.all();
+            return;
+        };
+        self.insert_key(window.to_string());
+    }
+
+    fn insert_key(&mut self, key: String) {
+        if self.all || self.keys.contains(&key) {
+            return;
+        }
+        if self.keys.len() >= DRAGGED_WINDOWS_PER_APP {
+            self.all();
+        } else {
+            self.keys.insert(key);
+        }
+    }
+
+    fn contains(&self, window: Option<uuid::Uuid>) -> bool {
+        self.all
+            || (window.is_none() && !self.keys.is_empty())
+            || window.is_some_and(|window| self.keys.contains(&window.to_string()))
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TaskRecord {
     pub(super) view: TaskView,
@@ -289,6 +372,8 @@ pub struct TaskRecord {
     pub(super) end_question: Option<String>,
     #[serde(default)]
     pub(super) started_apps: BTreeMap<String, String>,
+    #[serde(skip)]
+    pub(super) dragged_windows: DraggedWindows,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -391,7 +476,16 @@ fn web_address(address: &str) -> Option<reqwest::Url> {
     }
     let url = reqwest::Url::parse(&format!("http://{rest}")).ok()?;
     let host = url.host_str()?;
-    if http || host == "localhost" {
+    if http
+        || host == "localhost"
+        || host.starts_with('[')
+        || authority
+            .split(':')
+            .next()?
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok()
+        || !host.contains('.') && authority.contains(':')
+    {
         return Some(url);
     }
     let endings = [
@@ -567,6 +661,17 @@ struct TabLayout {
 }
 
 impl TabLayout {
+    fn single_tab(self) -> bool {
+        // Chrome's first full-width tab puts the + near 292, the second near 530.
+        self.count.map_or_else(
+            || {
+                self.plus_x
+                    .is_some_and(|x| (x - 292.0).abs() <= TAB_TOLERANCE)
+            },
+            |n| n == 1,
+        )
+    }
+
     fn readable(self) -> bool {
         self.count.is_some() || self.plus_x.is_some()
     }
@@ -742,7 +847,7 @@ impl TabStrip {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct WindowHistory(Option<String>, usize, #[serde(skip)] Option<uuid::Uuid>);
 
 impl From<&SceneState> for WindowHistory {
@@ -776,6 +881,20 @@ struct PendingClose {
     watch: CloseWatch,
     returned: Option<Duration>,
     window: WindowHistory,
+}
+
+// A worker can report a lost result or fetch just before the port closes.
+// Give that event a short chance to confirm a close we actually sent.
+struct AppExit {
+    command: u64,
+    until: Instant,
+    done: bool,
+    failure: Option<ExitFailure>,
+}
+
+enum ExitFailure {
+    Unknown,
+    Fetch(String),
 }
 
 impl PendingClose {
@@ -825,6 +944,7 @@ struct DoneCheck {
     cleanup_failed: bool,
     input_since_check: bool,
     next_command_at_check: u64,
+    confirmed: bool,
     answer: Option<String>,
     shown: bool,
     // A trailing done can be visible before a close yields control back
@@ -832,6 +952,10 @@ struct DoneCheck {
     #[serde(skip_serializing_if = "Option::is_none")]
     closing_answer: Option<String>,
     progress: CleanupProgress,
+    #[serde(skip)]
+    dialog: Option<cleanup::CloseDialog>,
+    #[serde(skip)]
+    to_close: Vec<String>,
     closed_window: bool,
     changed_app: bool,
     strips_rejected: bool,
@@ -844,6 +968,8 @@ struct DoneCheck {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct CleanupProgress {
+    #[serde(skip)]
+    missed: usize,
     rounds: usize,
     stalled: usize,
     blocked: usize,
@@ -890,7 +1016,10 @@ impl CleanupProgress {
     }
 
     fn exhausted(&self, awaiting_picture: bool) -> bool {
-        self.rounds >= 20 || self.blocked >= 3 || (!awaiting_picture && self.stalled >= 8)
+        self.missed >= 2
+            || self.rounds >= 20
+            || self.blocked >= 3
+            || (!awaiting_picture && self.stalled >= 8)
     }
 }
 
@@ -947,6 +1076,23 @@ impl DoneCheck {
         self.next_command_at_check != 0
     }
 
+    fn cleanup_only(&self) -> bool {
+        self.cleaning_up() && self.confirmed
+    }
+
+    fn count_progress(&mut self, round: &Round) {
+        if self.cleanup_only() {
+            if round.cleanup_action {
+                self.progress.missed = 0;
+            } else if round.engine_failure.is_none() {
+                self.progress.missed += 1;
+            }
+        }
+        if self.has_kept_answer() {
+            self.progress.count(round);
+        }
+    }
+
     fn has_kept_answer(&self) -> bool {
         self.cleaning_up() && self.answer.is_some()
     }
@@ -971,6 +1117,11 @@ impl DoneCheck {
         // Only the original reply can confirm a held answer. Automatic
         // closetabs clicks and their timeout belong to that same reply.
         if let Some(round) = reply {
+            // The model hasn't seen the result of input in this reply yet.
+            // Once confirmed, dialog input during cleanup can't reopen work.
+            if !self.cleanup_only() {
+                self.confirmed = !round.had_input();
+            }
             self.shown |= kept
                 || (text.is_some()
                     && !round.records.iter().any(|r| {
@@ -1490,6 +1641,7 @@ fn address_shortcut(keysyms: &[u32]) -> bool {
 #[derive(Clone, Debug, Default)]
 pub struct RunningApps {
     pub window: AppWindow,
+    pub(super) web_apps: Vec<WebApp>,
     pub others: Vec<String>,
     pub with_windows: Vec<String>,
     pub current_running: bool,
@@ -1672,7 +1824,6 @@ struct ClosingTabs {
 
 #[derive(Clone, Debug)]
 struct RoundSeed {
-    page_text: Option<Arc<PageText>>,
     after_read: bool,
     logical: u64,
     notices: Vec<String>,
@@ -1769,6 +1920,9 @@ enum CommandOutcome {
     WaitingForTabClose,
     Painted(usize),
     SameScreen,
+    OwnWindow,
+    Unreachable(String),
+    CleanupOnly(String),
     WebAppShortcut(String),
     ScrollBlocked,
     WaitedForClicks(Duration),
@@ -1788,6 +1942,9 @@ impl CommandOutcome {
                 | Self::WaitingForTabClose
                 | Self::Painted(_)
                 | Self::SameScreen
+                | Self::OwnWindow
+                | Self::Unreachable(_)
+                | Self::CleanupOnly(_)
                 | Self::WebAppShortcut(_)
                 | Self::ScrollBlocked
                 | Self::WaitedForClicks(_)
@@ -1816,6 +1973,9 @@ impl CommandOutcome {
             Self::WaitingForTabClose => "not pressed: the screen does not yet show that the last tab was closed. Reply wait 2000 then look.".into(),
             Self::Painted(_) => "not clicked: this spot did not react before and still looks the same, so scroll past the picture, open another page, or write done.".into(),
             Self::SameScreen => "not run: this already brought back the same screen".into(),
+            Self::OwnWindow => "not run: this page opened in its own window, so there is nothing to go back to".into(),
+            Self::Unreachable(site) => format!("not run: {site} does not answer"),
+            Self::CleanupOnly(reason) => reason.clone(),
             Self::WebAppShortcut(reason) => reason.clone(),
             Self::ScrollBlocked => "not run, see the notice above".into(),
             Self::WaitedForClicks(_) => "not clicked: waited instead, an earlier click may still be working".into(),
@@ -1842,6 +2002,9 @@ impl CommandOutcome {
             | Self::KeptTab
             | Self::WaitingForTabClose
             | Self::SameScreen
+            | Self::OwnWindow
+            | Self::Unreachable(_)
+            | Self::CleanupOnly(_)
             | Self::WebAppShortcut(_)
             | Self::ScrollBlocked
             | Self::WaitedForClicks(_) => StepResult::Rejected(self.text()),
@@ -1872,6 +2035,7 @@ struct QueuedInput {
 
 #[derive(Clone, Debug)]
 enum QueuedItem {
+    Refused(QueuedInput, CommandOutcome),
     Input(QueuedInput),
     Address(QueuedInput),
     AfterWait(Vec<Line>),
@@ -2081,6 +2245,7 @@ impl WaitRun {
         window: &AppWindow,
         id: &str,
         slow_pages: &mut SlowPages,
+        sites: &mut sites::Sites,
     ) -> Option<String> {
         let scene = &picture.scene;
         let seconds = now.saturating_duration_since(self.since).as_secs();
@@ -2094,8 +2259,16 @@ impl WaitRun {
             }
             self.blank_warned = true;
         }
-        if (blank || self.slow_page) && slow_pages.record_notice(id, picture) {
-            return Some(SITE_UNREACHABLE.into());
+        if blank || self.slow_page {
+            // Keep the old picture-based advice for unidentified windows only.
+            if sites.known_page() {
+                sites.failed();
+                if sites.blocked_page().is_some() {
+                    return None;
+                }
+            } else if slow_pages.record_notice(id, picture) {
+                return Some(SITE_UNREACHABLE.into());
+            }
         }
         if blank {
             let action = window.other_site().unwrap_or("try another app or site");
@@ -2207,6 +2380,8 @@ struct Round {
     valid_zooms: usize,
     other_valid_commands: usize,
     only_wait: bool,
+    inspection_only: bool,
+    cleanup_action: bool,
     first_window_warning: bool,
     unchanged: bool,
     pending_tab: bool,
@@ -2234,7 +2409,7 @@ struct Round {
     batch_notice: Option<String>,
     zoom_next: Option<NormalizedRect>,
     keeping: Option<CommandRecord>,
-    read: Option<Arc<PageText>>,
+    pending_request: Option<super::engine::TurnRequest>,
     checking_apps: bool,
     done_check_pending: Option<CleanupCheck>,
     say_pending: bool,
@@ -2246,9 +2421,23 @@ struct Round {
 enum IdleRound {
     Drawing,
     Apps,
+    Unreachable,
 }
 
 impl Round {
+    fn refuse(&mut self, command: Command, outcome: CommandOutcome, end_reply: bool) {
+        let sequence = self.count_command(&command);
+        self.items.push_back(QueuedItem::Refused(
+            QueuedInput { sequence, command },
+            outcome,
+        ));
+        self.only_wait = false;
+        if end_reply {
+            self.ignore_rest = true;
+            self.text_done = true;
+        }
+    }
+
     fn blocks_scroll(&self, command: &Command) -> bool {
         self.block_scroll && matches!(command, Command::Scroll { .. })
     }
@@ -2276,6 +2465,10 @@ impl Round {
 
     fn count_command(&mut self, command: &Command) -> u64 {
         self.valid_commands += 1;
+        self.inspection_only &= matches!(
+            command,
+            Command::Zoom { .. } | Command::Move { .. } | Command::Wait { .. } | Command::Look
+        );
         if !matches!(
             command,
             Command::Wait { .. }
@@ -2338,6 +2531,13 @@ impl Round {
             .filter(|r| r.outcome == CommandOutcome::Ok)
     }
 
+    fn had_input(&self) -> bool {
+        // A trailing close doesn't erase work earlier in the same reply.
+        self.input_started > 0
+            && !self.automatic_tab_close()
+            && self.input_records().any(|r| real_input(&r.command))
+    }
+
     fn submitted_after_typing(&self) -> bool {
         let mut inputs = self.successful_inputs().rev().map(|r| &r.command);
         let submit = match inputs.next() {
@@ -2394,7 +2594,19 @@ impl Round {
                     }))
     }
 
-    fn idle_kind(&self) -> Option<IdleRound> {
+    fn idle_kind(&self, task: &TaskMachine) -> Option<IdleRound> {
+        if self.refused_site().is_some()
+            && self.successful_inputs().all(|r| match &r.command {
+                Command::Key { keysyms } => address_shortcut(keysyms) || sites::field_edit(keysyms),
+                Command::Click { .. } => self
+                    .picture
+                    .as_ref()
+                    .is_some_and(|p| task.address_bar_after(&r.command, p) == Some(true)),
+                _ => false,
+            })
+        {
+            return Some(IdleRound::Unreachable);
+        }
         if self.input_lines_seen > 0 {
             return None;
         }
@@ -2418,6 +2630,15 @@ impl Round {
                         && matches!(record.outcome, CommandOutcome::Rejected(_))
             })
             .then_some(IdleRound::Apps)
+    }
+
+    fn refused_site(&self) -> Option<&str> {
+        self.records
+            .iter()
+            .find_map(|record| match &record.outcome {
+                CommandOutcome::Unreachable(site) => Some(site.as_str()),
+                _ => None,
+            })
     }
 }
 
@@ -2484,6 +2705,7 @@ const FIRM_SCROLL_ROUNDS: usize = 10;
 const PAGE_SCROLL_ROUNDS: usize = 12;
 const PAGE_SCROLL_CHANGES: usize = 5;
 const MAX_SCROLL_PAGES: usize = 4;
+const DRAGGED_WINDOWS_PER_APP: usize = 32;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Repetition {
@@ -2554,7 +2776,7 @@ struct ScrollPage {
     page: Page,
     firm_changes: usize,
     // Keep this through returns, large changes under the same title and block releases.
-    read_or_offered: bool,
+    read_offer: Option<ReadOffer>,
     total: ScrollTotal,
 }
 
@@ -2563,6 +2785,7 @@ struct ScrollTotal {
     rounds: usize,
     // Search and horizontal-only rounds count towards the offer, not the vertical limit.
     other_rounds: usize,
+    inspections: usize,
     direction: Option<ScrollDirection>,
     changes: usize,
     find_open: bool,
@@ -2598,7 +2821,7 @@ fn scroll_key(keysyms: &[u32]) -> bool {
 }
 
 impl ScrollTotal {
-    fn count(&mut self, round: &Round) {
+    fn count(&mut self, round: &Round) -> bool {
         let mut scrolled = false;
         let mut vertical = false;
         let mut searched = false;
@@ -2636,7 +2859,23 @@ impl ScrollTotal {
             self.allow_return_scroll = false;
         } else if scrolled || searched {
             self.other_rounds += 1;
+        } else if round.inspection_only
+            && round.valid_commands > 0
+            && round.invalid.is_empty()
+            && round.engine_failure.is_none()
+            && !round.pending_tab
+            && !round.wait_motion.loading()
+            && round
+                .records
+                .iter()
+                .all(|r| r.outcome == CommandOutcome::Ok)
+        {
+            // A single look or wait is common after navigation. Only repeated
+            // inspections count toward reading, never toward scroll limits.
+            self.inspections += 1;
+            return self.inspections > 1;
         }
+        scrolled || searched
     }
 
     fn on_picture(&mut self, last_page_change: Option<Instant>) -> Option<usize> {
@@ -2657,8 +2896,13 @@ impl ScrollTotal {
 }
 
 impl ScrollRun {
-    fn count(&mut self, round: &Round, total: &mut ScrollTotal) {
-        total.count(round);
+    fn count(&mut self, round: &Round, page: &mut ScrollPage) {
+        let total = &mut page.total;
+        if total.count(round) {
+            if let Some(offer) = &mut page.read_offer {
+                offer.rounds += 1;
+            }
+        }
         // Notes are applied immediately and have no command record.
         if !round.block_scroll && round.valid_commands != round.non_note_commands {
             *self = Self::default();
@@ -2786,7 +3030,7 @@ impl NoteReturn {
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct Page {
     id: String,
     title: Option<String>,
@@ -3656,6 +3900,7 @@ pub struct TaskMachine {
     started_names: BTreeMap<String, String>,
     last_running_apps: Option<Vec<String>>,
     app_window: AppWindow,
+    web_apps: Vec<WebApp>,
     target_notice: Option<String>,
     missing: bool,
     window_deadline: Option<Instant>,
@@ -3667,6 +3912,8 @@ pub struct TaskMachine {
     idle_rounds: Option<(IdleRound, usize)>,
     wait_run: Option<WaitRun>,
     slow_pages: SlowPages,
+    sites: sites::Sites,
+    own_windows: own_window::OwnWindows,
     loading: Option<LoadingWait>,
     // Page changes wake the wait, but the next picture can still be blank.
     loading_since: Option<Instant>,
@@ -3716,11 +3963,16 @@ pub struct TaskMachine {
     repetition: Repetition,
     // Most recently shown page last. Survives switching applications.
     scroll_pages: Vec<ScrollPage>,
+    // A read attempt outlives the four-page scroll cache, never the task.
+    read_attempts: HashSet<Page>,
+    dragged_windows: DraggedWindows,
+    page_copy: PageCopy,
     click_wait: ClickWait,
     stale_clicks: StaleClicks,
     pending_scroll: Option<Instant>,
     // A reaction in one application says nothing about a close in another.
     pending_closes: BTreeMap<String, PendingClose>,
+    app_exit: Option<AppExit>,
     effort_override: Option<String>,
     // Broken replies in a row that sent no input.
     engine_failures: Vec<EngineErrorKind>,
@@ -3776,6 +4028,7 @@ impl TaskMachine {
             started_names: BTreeMap::new(),
             last_running_apps: None,
             app_window: AppWindow::Other,
+            web_apps: Vec::new(),
             target_notice: None,
             missing: false,
             window_deadline: None,
@@ -3787,6 +4040,8 @@ impl TaskMachine {
             idle_rounds: None,
             wait_run: None,
             slow_pages: SlowPages::default(),
+            sites: Default::default(),
+            own_windows: Default::default(),
             loading: None,
             loading_since: None,
             input_pages: BTreeMap::new(),
@@ -3834,10 +4089,14 @@ impl TaskMachine {
             no_valid_rounds: 0,
             repetition: Repetition::default(),
             scroll_pages: Vec::new(),
+            read_attempts: HashSet::new(),
+            dragged_windows: DraggedWindows::default(),
+            page_copy: PageCopy::default(),
             click_wait: ClickWait::default(),
             stale_clicks: StaleClicks::default(),
             pending_scroll: None,
             pending_closes: BTreeMap::new(),
+            app_exit: None,
             effort_override: None,
             engine_failures: Vec::new(),
             lease_losses: 0,
@@ -3909,11 +4168,13 @@ impl TaskMachine {
         conversation: u64,
         context: Option<String>,
         inherited: BTreeMap<String, String>,
+        dragged_windows: DraggedWindows,
     ) {
         self.context.allow_conversation_close();
         self.conversation = conversation;
         self.prior_context = context;
         self.cleanup.inherited = inherited;
+        self.dragged_windows = dragged_windows;
     }
 
     pub(super) fn restore(
@@ -3984,6 +4245,7 @@ impl TaskMachine {
             notes: Vec::new(),
             end_question: self.end_question.clone(),
             started_apps: BTreeMap::new(),
+            dragged_windows: DraggedWindows::default(),
         };
         // The full screen stays in memory. User text is retained separately.
         record.view.picture = None;
@@ -3991,6 +4253,7 @@ impl TaskMachine {
         record.view.corrections.clear();
         if terminal(self.state) {
             record.remember(&self.context.history, Some(&self.cleanup));
+            record.dragged_windows = self.dragged_windows.clone();
         } else {
             let mut history = self.context.history.clone();
             // A correction may still be waiting for the active command's result.
@@ -4064,6 +4327,7 @@ impl TaskMachine {
                 .min();
         }
         let mut deadlines = Vec::new();
+        deadlines.extend(self.app_exit.as_ref().map(|exit| exit.until));
         if self.phase == Phase::Preflight {
             if let Some(preflight) = &self.preflight {
                 if preflight.stage == PreflightStage::AcquireWait {
@@ -4320,6 +4584,8 @@ impl TaskMachine {
                     .is_some_and(|r| r.turn == turn && r.checking_apps)
                 {
                     self.omit_kept_apps(&mut remaining);
+                    self.done_check.to_close =
+                        remaining.iter().map(|a| a.close_by.clone()).collect();
                     self.check_done(remaining, now, effects);
                 }
             }
@@ -4404,13 +4670,17 @@ impl TaskMachine {
             return;
         }
         self.save = true;
+        self.app_exit = None;
         self.done_check.answer = None;
         self.done_check.closing_answer = None;
         self.done_check.shown = false;
         self.answer_picture = AnswerPicture::default();
         self.pages.frozen = false;
         self.done_check.next_command_at_check = 0;
+        self.done_check.confirmed = false;
         self.done_check.progress = CleanupProgress::default();
+        self.done_check.dialog = None;
+        self.done_check.to_close.clear();
         for strip in self.tab_strips.values_mut() {
             strip.kept_tabs.clear();
             strip.kept_clicks.clear();
@@ -4422,6 +4692,8 @@ impl TaskMachine {
         self.loading_since = None;
         self.wait_run = None;
         self.slow_pages = SlowPages::default();
+        self.sites = Default::default();
+        self.own_windows = Default::default();
         if let Some(wait) = &mut self.first_window {
             wait.ignored = 0;
         }
@@ -4432,6 +4704,7 @@ impl TaskMachine {
         self.idle_rounds = None;
         self.repetition.scrolling = ScrollRun::default();
         self.scroll_pages.clear();
+        self.page_copy = PageCopy::default();
         self.repetition.zooming = ZoomRun::default();
         self.stale_clicks.recent.clear();
         self.click_wait.forget_spots();
@@ -4538,6 +4811,8 @@ impl TaskMachine {
         if reason == PauseReason::Takeover {
             self.address_bar_possible = false;
             self.slow_pages = SlowPages::default();
+            self.sites = Default::default();
+            self.own_windows = Default::default();
             self.repetition.same_screen = Default::default();
             self.repetition.parked_screens.clear();
         }
@@ -4585,6 +4860,8 @@ impl TaskMachine {
         self.click_wait.picture_watch = PictureWatch::default();
         self.click_wait.returns = Default::default();
         self.wait_run = None;
+        self.slow_pages = SlowPages::default();
+        self.sites = Default::default();
         if let Some(wait) = &mut self.first_window {
             wait.ignored = 0;
         }
@@ -4655,7 +4932,6 @@ impl TaskMachine {
         let logical = self.next_round;
         self.next_round += 1;
         RoundSeed {
-            page_text: None,
             after_read: false,
             logical,
             notices,
@@ -4686,11 +4962,6 @@ impl TaskMachine {
         let mut notices = round.seed.notices.clone();
         notices.extend(extra_notices);
         RoundSeed {
-            page_text: if same_logical_round {
-                round.seed.page_text.clone()
-            } else {
-                round.read.clone()
-            },
             after_read: same_logical_round && round.seed.after_read,
             logical,
             notices,
@@ -4880,6 +5151,7 @@ impl TaskMachine {
         if let Some(Ok(apps)) = result {
             self.last_running_apps = Some(apps.others.clone());
             self.app_window.clone_from(&apps.window);
+            self.web_apps.clone_from(&apps.web_apps);
             self.windows_seen.extend(apps.with_windows.iter().cloned());
             if !apps.current_running {
                 self.first_window = None;
@@ -4916,6 +5188,7 @@ impl TaskMachine {
         // the last one. A user correction can also have ended cleanup by now.
         if let Some(mut remaining) = remaining.filter(|_| self.cleaning_up_at_list()) {
             self.omit_kept_apps(&mut remaining);
+            self.done_check.to_close = remaining.iter().map(|a| a.close_by.clone()).collect();
             if remaining.is_empty() {
                 // Window changes from a previous generation no longer count.
                 // Windows in pre-existing or deliberately kept apps still do.
@@ -4968,10 +5241,18 @@ impl TaskMachine {
         let success = match result {
             Ok(success) => success,
             Err(error) => {
+                if let Some(exit) = self.app_exit.as_mut().filter(|exit| now < exit.until) {
+                    exit.failure = Some(ExitFailure::Fetch(error));
+                    exit.until = now + WATCH_AFTER_INPUT;
+                    return;
+                }
                 self.pause(PauseReason::Error, error, now, effects);
                 return;
             }
         };
+        if success.picture.scene.window_count > 0 {
+            self.app_exit = None;
+        }
         let running_apps = self.running_apps_for_prompt(success.running_apps.as_ref());
         self.observe_scene(success.picture.frame, &success.picture.scene, now);
         if (success.picture.scene.window_count == 0 || success.picture.scene.blank)
@@ -5017,9 +5298,11 @@ impl TaskMachine {
         now: Instant,
     ) -> Option<Instant> {
         let before = self.input_pages.get(self.target.app_id());
-        if !page
-            .zip(before)
-            .is_some_and(|(page, before)| page.still_loading(before.as_ref()))
+        if self.done_check.cleanup_only()
+            || self.sites.blocked_page().is_some()
+            || !page
+                .zip(before)
+                .is_some_and(|(page, before)| page.still_loading(before.as_ref()))
         {
             if self.loading_since.take().is_some() {
                 self.wait_run = None;
@@ -5240,6 +5523,11 @@ impl TaskMachine {
                 }
             }
             self.save |= self.done_check.observe(id, &success.picture);
+            self.done_check.dialog = self
+                .done_check
+                .dialog
+                .take()
+                .and_then(|dialog| dialog.observe(&success.picture.scene));
             if let Some(mut run) = seed.closing_tabs.take() {
                 self.check_time_limit(now, effects);
                 if self.state != TaskState::Running {
@@ -5450,15 +5738,25 @@ impl TaskMachine {
         }
         if let Some(picture) = picture {
             let id = self.target.app_id();
-            if !self.wait_run.as_ref().is_some_and(|run| run.slow_page)
-                && !prepared.page.as_ref().is_some_and(|page| page.blank)
-            {
+            notices.extend(self.own_windows.notice(picture));
+            let loading = self.wait_run.as_ref().is_some_and(|run| run.slow_page);
+            let blank = prepared.page.as_ref().is_some_and(|page| page.blank);
+            let app = self.web_apps.iter().find(|app| app.id == id);
+            self.sites.observe(
+                &picture.scene,
+                &self.app_window,
+                app.map(|a| a.site.as_str()),
+                loading,
+                blank,
+            );
+            if !loading && !blank {
                 self.slow_pages.content(id, picture);
             }
             if let Some(run) = self
                 .wait_run
                 .as_mut()
                 .filter(|run| !first_window_warning || run.slow_page)
+                .filter(|_| self.sites.blocked_page().is_none() && !self.done_check.cleanup_only())
             {
                 wait_notice = run.notice(
                     now,
@@ -5466,13 +5764,22 @@ impl TaskMachine {
                     self.app_window.focused(&picture.scene),
                     id,
                     &mut self.slow_pages,
+                    &mut self.sites,
+                );
+            }
+            if !self.done_check.cleanup_only() {
+                notices.extend(
+                    self.sites
+                        .blocked_page()
+                        .and_then(|site| self.sites.notice(site)),
                 );
             }
         }
         let waiting = wait_notice.is_some();
         notices.extend(wait_notice);
         let mut page_scroll_rounds = None;
-        let mut readall_due = false;
+        let mut readall_due = None;
+        let mut inspection_only = false;
         let mut picture_advice = self.click_wait.picture_watch.warning_due;
         if let Some(picture) = picture {
             // The picture can be older than the latest window update.
@@ -5481,7 +5788,10 @@ impl TaskMachine {
                 self.repetition.zooming = ZoomRun::default();
             } else {
                 page_scroll_rounds = self.visit_scroll_page(&picture.scene);
-                readall_due = !waiting && self.readall_due(&picture.scene);
+                inspection_only = self.readable_page(&picture.scene, prepared.page.as_ref());
+                if inspection_only {
+                    readall_due = self.readall_due(&picture.scene);
+                }
             }
             self.check_picture_reaction();
             self.check_delayed_reaction();
@@ -5598,15 +5908,15 @@ impl TaskMachine {
                 .observe(picture, same, seed.after_read);
             if same.rounds >= SAME_SCREEN_LIMIT {
                 *same = Default::default();
-                self.pause(
-                    PauseReason::Stuck,
-                    format!("the same screen kept coming back after {SAME_SCREEN_LIMIT} tries"),
-                    now,
-                    effects,
+                let detail = self.sites.blocked_page().map_or_else(
+                    || format!("the same screen kept coming back after {SAME_SCREEN_LIMIT} tries"),
+                    |site| format!("{site} cannot be reached"),
                 );
+                self.pause(PauseReason::Stuck, detail, now, effects);
                 return;
             }
             let return_notice = match returned {
+                _ if self.sites.blocked_page().is_some() => None,
                 Some(n) if !same.firm() => {
                     Some(screen_return_notice(n, self.context.history.notes()))
                 }
@@ -5617,13 +5927,19 @@ impl TaskMachine {
             };
             let scrolling = self.repetition.scrolling.warning_due();
             let zooming = self.repetition.zooming.warning_due();
-            let offer_readall =
-                readall_due && !picture_advice && !zooming && return_notice.is_none();
+            // Zoom and idle warnings can recur every round. They defer a
+            // new offer, but don't prevent an already due read on a ready page.
+            if picture_advice
+                || return_notice.is_some()
+                || ((zooming || waiting) && matches!(readall_due, Some(ReadDue::Offer(_))))
+            {
+                readall_due = None;
+            }
             if page_scroll_rounds.is_some()
                 || scrolling
                 || zooming
                 || return_notice.is_some()
-                || offer_readall
+                || matches!(readall_due, Some(ReadDue::Offer(_)))
             {
                 notices.retain(|notice| {
                     let notice = notice.strip_prefix(LOGIN_CHECK_PREFIX).unwrap_or(notice);
@@ -5638,12 +5954,15 @@ impl TaskMachine {
             if zooming {
                 let n = self.repetition.zooming.rounds;
                 notices.push(format!("You have zoomed into this same screen for {n} rounds. The full picture and the zoomed ones show all the detail there is; zooming again will not show more. Read the values now: write note with what you can read, then go on, or done \"answer\" if that is all the user asked for."));
-            } else if offer_readall {
+            } else if let Some(ReadDue::Offer(notice)) = readall_due {
                 // A delayed offer takes the place of either scroll warning for this reply only.
                 if let Some(page) = self.scroll_pages.last_mut() {
-                    page.read_or_offered = true;
+                    page.read_offer = Some(ReadOffer {
+                        windows: picture.scene.window_count,
+                        rounds: 0,
+                    });
                 }
-                notices.push(READALL_NOTICE.into());
+                notices.push(notice.into());
             } else if let Some(n) = page_scroll_rounds {
                 block_scroll = true;
                 notices.push(format!(r#"You have scrolled this page up and down for {n} rounds, and one value still cannot be read here. More scrolling, zooming or clicking on this page will not show it. Your reply must start with note "what is missing" (for example note "price of X: not readable on this page"), then go on with the next part of the task without it, on another page. If nothing else is left, write done and say what is missing. A scroll in this reply will not run."#));
@@ -5666,10 +5985,11 @@ impl TaskMachine {
             .iter()
             .any(|notice| notice.starts_with("Local apps ("));
         let other_apps = if has_full_list { None } else { running_apps };
+        if self.done_check.cleanup_only() {
+            self.page_copy = PageCopy::default();
+        }
         let prompt = super::context::RoundPrompt {
-            // A repaint or a rejected extra picture can restart this same
-            // round before the first word. Only that retry gets the same copy.
-            page: seed.page_text.clone().filter(|_| picture.is_some()),
+            page: picture.and_then(|_| self.page_copy.prompt(&mut notices)),
             picture,
             list_cleanup: self.cleaning_up_at_list(),
             tab_strip: match tabs {
@@ -5701,21 +6021,21 @@ impl TaskMachine {
             }
         }
         let sent_tab_strip = request.has_tab_strip;
-        let turn = self.next_turn;
-        self.next_turn += 1;
-        effects.push(Effect::StartTurn {
-            epoch: self.run_epoch,
-            turn,
-            request,
-        });
         self.prepare_round(seed, fetch.map(|success| success.picture), measurement, now);
         if let Some(round) = self.round.as_mut() {
             round.page = prepared.page;
+            round.inspection_only = inspection_only;
             round.first_window_warning = first_window_warning;
             round.sent_tab_strip = sent_tab_strip;
             round.block_scroll = block_scroll;
             round.tab_protection = tab_protection;
         }
+        self.send_or_read(
+            request,
+            readall_due == Some(ReadDue::Automatic),
+            now,
+            effects,
+        );
     }
 
     fn prepare_round(
@@ -5734,7 +6054,7 @@ impl TaskMachine {
         let automatic = seed.closing_tabs.is_some();
         self.round = Some(Round {
             logical: seed.logical,
-            turn: self.next_turn - 1,
+            turn: self.next_turn - u64::from(automatic),
             epoch: self.run_epoch,
             picture,
             page: None,
@@ -5757,6 +6077,8 @@ impl TaskMachine {
             valid_zooms: 0,
             other_valid_commands: 0,
             only_wait: true,
+            inspection_only: false,
+            cleanup_action: false,
             first_window_warning: false,
             unchanged,
             // The close may complete or time out while a requested wait is in progress.
@@ -5791,7 +6113,7 @@ impl TaskMachine {
             batch_notice: None,
             zoom_next: None,
             keeping: None,
-            read: None,
+            pending_request: None,
             checking_apps: false,
             done_check_pending: None,
             say_pending: false,
@@ -5806,6 +6128,15 @@ impl TaskMachine {
         match event {
             AgentPortEvent::Changed(update) => self.changed(update, now, effects),
             AgentPortEvent::Result { command, result } => {
+                if result == ActionResult::Unknown {
+                    if let Some(exit) = self.app_exit.as_mut().filter(|exit| {
+                        exit.command == command && now < exit.until && exit.failure.is_none()
+                    }) {
+                        exit.failure = Some(ExitFailure::Unknown);
+                        exit.until = now + WATCH_AFTER_INPUT;
+                        return;
+                    }
+                }
                 self.action_result(command, result, now, effects)
             }
             AgentPortEvent::Preempted { lease, .. } => {
@@ -5835,8 +6166,52 @@ impl TaskMachine {
 
     fn app_closed(&mut self, now: Instant, effects: &mut Vec<Effect>) {
         self.first_window = None;
+        let id = self.target.app_id().to_owned();
+        if let Some(exit) = self.app_exit.take().filter(|exit| {
+            self.state == TaskState::Running
+                && now < exit.until
+                && self.cleanup.started.contains_key(&id)
+        }) {
+            // Losing the app itself confirms the closing key, even if the
+            // worker never got a chance to acknowledge it.
+            self.action_result(exit.command, ActionResult::Ok, now, effects);
+            self.forget_stopped_app(&id);
+            if exit.done {
+                if let Some(round) = &self.round {
+                    if let Some(QueuedItem::Done { text }) = round.items.front() {
+                        self.done_check.keep_answer(
+                            text.as_deref(),
+                            round.picture.as_ref().and(self.last_picture.as_ref()),
+                            &mut self.answer_picture,
+                            &mut self.pages,
+                            Some(round),
+                        );
+                    }
+                }
+                self.finish_done(now, effects);
+            } else {
+                let notice = match &self.target {
+                    Target::App { name, .. } => format!("{name} was closed."),
+                    _ => "The application was closed.".into(),
+                };
+                self.abandon_work(now, effects);
+                self.run_epoch += 1;
+                self.replace_target(
+                    Retarget {
+                        target: Target::None,
+                        wait_for_window: false,
+                        skills: Default::default(),
+                    },
+                    now,
+                    effects,
+                );
+                let seed = self.fresh_seed(vec![notice]);
+                self.begin_seed(seed, now, effects);
+            }
+            return;
+        }
         self.pages.current = None;
-        self.forget_app(&self.target.app_id().to_owned());
+        self.forget_app(&id);
         if self.state != TaskState::Running {
             return;
         }
@@ -5955,18 +6330,32 @@ impl TaskMachine {
         let Some(active) = round.active.take_if(|active| active.id == command_id) else {
             return;
         };
+        if result != ActionResult::Ok {
+            self.app_exit = None;
+        }
         let outcome = match result {
-            ActionResult::Page(Some(mut page))
-                if matches!(active.command, Command::ReadAll { .. }) =>
+            ActionResult::Page(Some(page))
+                if matches!(active.command, Command::ReadAll { .. })
+                    && !round.say_pending
+                    && !active.focus_changed
+                    && round.picture.as_ref().is_some_and(|p| {
+                        p.scene.focused_window_key == self.latest_focus
+                            && p.scene.focused_window_title == self.latest_title
+                    }) =>
             {
-                let title = self.latest_title.as_deref().unwrap_or_default();
-                let summary = page.summary(&sanitize_title(title, 80));
-                page.number_links(&mut self.page_links);
-                round.read = Some(Arc::new(page));
-                CommandOutcome::Listed(summary)
+                self.page_copy.received(
+                    page,
+                    self.latest_title.as_deref().unwrap_or_default(),
+                    &mut self.page_links,
+                    round.pending_request.is_some(),
+                )
             }
             _ => CommandOutcome::from_action(&result),
         };
+        if let Some(request) = round.pending_request.take() {
+            self.finish_automatic_read(request, outcome, now, effects);
+            return;
+        }
         let command = active.command.clone();
         let sequence = active.sequence;
         let focused_address =
@@ -5987,6 +6376,11 @@ impl TaskMachine {
             }
         }
         let mut post: Option<(PauseReason, String)> = None;
+        let tab_click = self
+            .round
+            .as_ref()
+            .and_then(|r| self.click_y(r, &command))
+            .is_some_and(|y| y < TAB_STRIP_HEIGHT);
         if let Some(round) = self.round.as_mut() {
             if matches!(command, Command::Click { .. }) {
                 let single = active
@@ -6022,6 +6416,13 @@ impl TaskMachine {
             }
             match &outcome {
                 CommandOutcome::Ok => {
+                    if !round.say_pending {
+                        self.sites
+                            .acted(&command, active.site.as_deref(), tab_click);
+                        if let Some(picture) = &round.picture {
+                            self.own_windows.acted(&command, picture);
+                        }
+                    }
                     if active.site.is_some() {
                         self.slow_pages.address = screen_returns::address(&command);
                     }
@@ -6107,6 +6508,9 @@ impl TaskMachine {
                 | CommandOutcome::WaitingForTabClose
                 | CommandOutcome::Painted(_)
                 | CommandOutcome::SameScreen
+                | CommandOutcome::OwnWindow
+                | CommandOutcome::Unreachable(_)
+                | CommandOutcome::CleanupOnly(_)
                 | CommandOutcome::WebAppShortcut(_)
                 | CommandOutcome::ScrollBlocked
                 | CommandOutcome::WaitedForClicks(_)
@@ -6115,6 +6519,13 @@ impl TaskMachine {
             }
         }
         if let (CommandOutcome::Ok, Some(round)) = (&outcome, &self.round) {
+            if closing || (self.done_check.cleanup_only() && self.tab_close_click(round, &command))
+            {
+                self.done_check.dialog = round
+                    .picture
+                    .as_ref()
+                    .map(|p| cleanup::CloseDialog::Awaiting(WindowHistory::from(&p.scene)));
+            }
             // A manual click on a tab's x still counts as input for cleanup checks.
             let title = round.picture.as_ref().and_then(|p| page_title(&p.scene));
             let tab_click = self
@@ -6204,7 +6615,6 @@ impl TaskMachine {
                 };
                 if !round.text_started && text.chars().any(|c| !c.is_whitespace()) {
                     round.text_started = true;
-                    round.seed.page_text = None;
                     self.timing.first_text.get_or_insert(now);
                     if let Some(picture) = &round.picture {
                         self.click_wait
@@ -6276,6 +6686,7 @@ impl TaskMachine {
     fn address_bar_after(&self, command: &Command, picture: &Picture) -> Option<bool> {
         match command {
             Command::ReplaceTab => Some(true),
+            Command::Key { keysyms } if sites::field_edit(keysyms) => None,
             Command::Key { keysyms } => {
                 Some(address_shortcut(keysyms) || keysyms.as_slice() == [CTRL_L, LOWER_T])
             }
@@ -6288,11 +6699,13 @@ impl TaskMachine {
         }
     }
 
-    fn address_to_submit<'a>(&self, round: &Round, command: &'a Command) -> Option<&'a str> {
-        if !matches!(command, Command::Type { text } if text.ends_with('\n')) {
+    fn address_in_bar<'a>(&self, round: &Round, command: &'a Command) -> Option<&'a str> {
+        let picture = round.picture.as_ref()?;
+        if picture.scene.text_focus == TextFocus::Password
+            || self.latest_text_focus == TextFocus::Password
+        {
             return None;
         }
-        let picture = round.picture.as_ref()?;
         let address = address_line(&self.app_window, &picture.scene, command)?;
         if page_title(&picture.scene).is_some_and(blank_tab) {
             return Some(address);
@@ -6320,13 +6733,11 @@ impl TaskMachine {
         if !(self.address_bar_possible || page_title(scene).is_some_and(blank_tab))
             || scene.focused_window_key != self.latest_focus
             || scene.text_focus == TextFocus::Password
+            || self.latest_text_focus == TextFocus::Password
         {
             return None;
         }
-        let url = web_address(line)?;
-        let host = url.host_str()?;
-        let site = host.strip_prefix("www.").unwrap_or(host);
-        (!site.is_empty()).then(|| site.to_owned())
+        sites::host(line)
     }
 
     fn process_model_line(
@@ -6336,8 +6747,9 @@ impl TaskMachine {
         now: Instant,
         effects: &mut Vec<Effect>,
     ) {
+        let cleanup_only = self.done_check.cleanup_only();
         if let Line::Command(command @ Command::Keep { .. }) = &line {
-            if round.keep_after_input() {
+            if !cleanup_only && round.keep_after_input() {
                 round.invalid.push(ContextInvalidLine {
                     line: command.source(),
                     reason: "not kept: this reply changed the screen before keep. Since keep crops the picture you were shown, look at the new picture first, then keep with its coordinates.".into(),
@@ -6368,8 +6780,8 @@ impl TaskMachine {
             return;
         }
         if let Some(tail) = &mut round.after_close {
-            // Dispatch the shortcut immediately, but only accept a final done
-            // once the stream ends. Even look cannot hide intervening input.
+            // Only accept a final done once the stream ends. Even look
+            // cannot hide intervening input.
             match (&*tail, line) {
                 (CloseTail::Waiting, Line::Command(Command::Wait { .. } | Command::Look)) => {}
                 (CloseTail::Waiting, Line::Command(Command::Done { text })) => {
@@ -6395,6 +6807,25 @@ impl TaskMachine {
             }
             Line::Command(command) => command,
         };
+        // Never pass an Enter after a refused address. During cleanup a
+        // refused keep, skill or wait can still be followed by a close.
+        let end_on_refusal = !cleanup_only
+            || input_command(&line)
+            || matches!(
+                line,
+                Command::Start { .. }
+                    | Command::Switch { .. }
+                    | Command::Ask { .. }
+                    | Command::ReadAll { .. }
+            );
+        if cleanup_only && !self.allowed_during_cleanup(round, &line) {
+            round.refuse(
+                line,
+                CommandOutcome::CleanupOnly(self.cleanup_refusal()),
+                end_on_refusal,
+            );
+            return;
+        }
         if input_command(&line)
             && !round.blocks_scroll(&line)
             && std::mem::take(&mut round.skip_next_enter)
@@ -6415,6 +6846,11 @@ impl TaskMachine {
         }
         if round.picture.is_none()
             && !app_command
+            && !(cleanup_only
+                && matches!(
+                    line,
+                    Command::Done { .. } | Command::Look | Command::Wait { .. }
+                ))
             && !matches!(
                 line,
                 Command::Note { .. } | Command::Ask { .. } | Command::Skill { .. }
@@ -6460,12 +6896,30 @@ impl TaskMachine {
             if self.latest_focus == picture.scene.focused_window_key
                 && browser.is_some()
                 && !matches!(focus, TextFocus::Text | TextFocus::Password)
-                && (self.done_check.cleaning_up()
-                    || !self.repetition.same_screen.blocks_address(&line))
             {
                 round.focus_address = Some(round.next_sequence);
             }
         }
+        let refused_site = self.refused_site(round, &line);
+        if round.focus_address == Some(round.next_sequence)
+            && (refused_site.is_some()
+                || (!self.done_check.cleaning_up()
+                    && self.repetition.same_screen.blocks_address(&line)))
+        {
+            round.focus_address = None;
+        }
+        if let Some(site) = refused_site {
+            round.refuse(line, CommandOutcome::Unreachable(site), end_on_refusal);
+            return;
+        }
+        if self.done_check.cleaning_up()
+            && round.input_lines_seen == 0
+            && cleanup::starts_closing(&line)
+        {
+            self.done_check.confirmed = true;
+        }
+        round.cleanup_action |= !matches!(line, Command::Note { .. });
+        self.page_copy.command(&line);
         let sequence = round.count_command(&line);
         match line {
             Command::Keep { x1, y1, x2, y2, .. } => {
@@ -6581,7 +7035,10 @@ impl TaskMachine {
                     ));
                     round.ignore_rest = true;
                     cancel_turn_effect(round, effects);
-                } else if let Some(address) = self.address_to_submit(round, &command) {
+                } else if let Some(address) = self
+                    .address_in_bar(round, &command)
+                    .filter(|_| matches!(&command, Command::Type { text } if text.ends_with('\n')))
+                {
                     // Admit the pair together even in careful mode, which has one slot.
                     round.items.push_back(QueuedItem::Address(QueuedInput {
                         sequence,
@@ -6635,19 +7092,6 @@ impl TaskMachine {
             && self.latest_title.as_deref().map(without_unread_count) == page_title(scene)
     }
 
-    fn readall_due(&self, scene: &SceneState) -> bool {
-        self.scroll_pages.last().is_some_and(|page| {
-            !page.read_or_offered && page.total.rounds + page.total.other_rounds >= 2
-        }) && scene.can_read_page
-            && self.latest_can_read_page
-            && readall_focus(scene, self.latest_text_focus)
-            && scene.window_count > 0
-            && !scene.blank
-            && !self.latest_blank
-            && !page_title(scene)
-                .is_some_and(|title| blank_tab(title) || image_file(title).is_some())
-    }
-
     fn visit_scroll_page(&mut self, scene: &SceneState) -> Option<usize> {
         let page = Page::new(self.target.app_id(), scene);
         if let Some(last) = self
@@ -6671,7 +7115,7 @@ impl TaskMachine {
             ScrollPage {
                 page,
                 firm_changes: 0,
-                read_or_offered: false,
+                read_offer: None,
                 total: ScrollTotal::default(),
             }
         };
@@ -6704,16 +7148,20 @@ impl TaskMachine {
             self.first_window = None;
             self.windows_seen.insert(self.target.app_id().to_owned());
         }
+        let focus_changed = self.latest_focus != scene.focused_window_key;
+        let page_changed = focus_changed || self.latest_title != scene.focused_window_title;
+        // Never pair the copy with a different window or title, even on a stale fetch.
+        if page_changed {
+            self.page_copy = PageCopy::default();
+        }
         if frame < self.latest_frame {
             return;
         }
-        let focus_changed = self.latest_focus != scene.focused_window_key;
+        self.own_windows.observe(scene, &self.target);
         if self.latest_frame != 0 && focus_changed {
             self.address_bar_possible = false;
         }
-        if self.latest_frame != 0
-            && (focus_changed || self.latest_title != scene.focused_window_title)
-        {
+        if self.latest_frame != 0 && page_changed {
             if !self.same_page(scene) {
                 self.repetition.scrolling = ScrollRun::default();
                 self.repetition.zooming = ZoomRun::default();
@@ -6722,6 +7170,7 @@ impl TaskMachine {
             // A stale result for the previous page must not count on this one.
             if let Some(active) = self.round.as_mut().and_then(|round| round.active.as_mut()) {
                 active.single_click = None;
+                active.focus_changed |= matches!(active.command, Command::ReadAll { .. });
             }
         } else if self.latest_windows != scene.window_count
             || self.latest_text_focus != scene.text_focus
@@ -6956,6 +7405,17 @@ impl TaskMachine {
         if self.state != TaskState::Running {
             return;
         }
+        if let Some(exit) = self.app_exit.take_if(|exit| now >= exit.until) {
+            match exit.failure {
+                Some(ExitFailure::Unknown) => {
+                    self.action_result(exit.command, ActionResult::Unknown, now, effects)
+                }
+                Some(ExitFailure::Fetch(error)) => {
+                    self.pause(PauseReason::Error, error, now, effects)
+                }
+                None => {}
+            }
+        }
         self.service_acquire(now, effects);
         self.service_round(now, effects);
         if self.state != TaskState::Running {
@@ -7118,6 +7578,18 @@ impl TaskMachine {
                     );
                     return;
                 }
+                // Wait for a possible final done before risking the only tab
+                // or the app connection that would carry the acknowledgement.
+                if self.round.as_ref().is_some_and(|r| {
+                    !r.text_over()
+                        && matches!(r.items.front(), Some(QueuedItem::Input(i))
+                            if i.command.close_key().is_some()
+                            && (self.replace_last_tab(r)
+                                || (self.cleanup.started.contains_key(self.target.app_id())
+                                    && self.blocked_close(&i.command, now).is_none())))
+                }) {
+                    return;
+                }
                 let item = self
                     .round
                     .as_mut()
@@ -7221,6 +7693,19 @@ impl TaskMachine {
 
     fn start_queued_item(&mut self, item: QueuedItem, now: Instant, effects: &mut Vec<Effect>) {
         match item {
+            QueuedItem::Refused(input, outcome) => {
+                if let Some(round) = self.round.as_mut() {
+                    round.assistant_lines.push(input.command.source());
+                    round.records.push(CommandRecord {
+                        sequence: input.sequence,
+                        command: input.command.clone(),
+                        outcome: outcome.clone(),
+                        started_at: now,
+                        result_at: now,
+                    });
+                }
+                self.note_command_step(&input.command, &outcome, now, effects);
+            }
             QueuedItem::AfterWait(lines) => {
                 let Some(mut round) = self.round.take() else {
                     return;
@@ -7239,7 +7724,17 @@ impl TaskMachine {
                 self.round = Some(round);
             }
             QueuedItem::Input(input) | QueuedItem::Address(input) => {
-                self.start_input(input.sequence, input.command, now, effects)
+                let replace = input.command.close_key().is_some()
+                    && self.round.as_ref().is_some_and(|r| {
+                        matches!(r.items.front(), Some(QueuedItem::Done { .. }))
+                            && self.replace_last_tab(r)
+                    });
+                let command = if replace {
+                    Command::ReplaceTab
+                } else {
+                    input.command
+                };
+                self.start_input(input.sequence, command, now, effects)
             }
             QueuedItem::Read(input) => {
                 let Some(round) = self.round.as_mut() else {
@@ -7252,13 +7747,8 @@ impl TaskMachine {
                     return;
                 };
                 // A failed copy is still an attempt, including a local refusal below.
-                if let Some(page) = self
-                    .scroll_pages
-                    .last_mut()
-                    .filter(|entry| entry.page.matches(self.target.app_id(), &picture.scene))
-                {
-                    page.read_or_offered = true;
-                }
+                self.read_attempts
+                    .insert(Page::new(self.target.app_id(), &picture.scene));
                 // Share the lease and cancellation path, but none of the state
                 // for input limits, click reactions, navigation or cleanup.
                 let id = self.next_command;
@@ -7287,7 +7777,13 @@ impl TaskMachine {
                         command: id,
                         frame: picture.frame,
                         focus: picture.scene.focused_window_key,
-                        action: AgentAction::ReadAll { part },
+                        action: AgentAction::ReadAll {
+                            part,
+                            automatic: round
+                                .pending_request
+                                .as_ref()
+                                .map(|_| ClickWindow::from(&picture.scene)),
+                        },
                     });
                     self.touch();
                 }
@@ -7574,7 +8070,7 @@ impl TaskMachine {
         if after_close || needs_cleanup || (round.input_started > 0 && !self.done_check.used) {
             round.done_check_pending = Some(CleanupCheck {
                 remaining,
-                had_input: !after_close && round.input_started > 0,
+                had_input: round.had_input(),
                 recheck_tabs: after_close,
                 given: false,
             });
@@ -7583,7 +8079,7 @@ impl TaskMachine {
             self.done_check.retried_cleanup = true;
             round.done_check_pending = Some(round.seed.done_check.take().unwrap_or(CleanupCheck {
                 remaining,
-                had_input: round.input_started > 0,
+                had_input: round.had_input(),
                 recheck_tabs: false,
                 given: true,
             }));
@@ -7705,7 +8201,12 @@ impl TaskMachine {
             let text = text.to_lowercase();
             named |= names_app(&text, id) || names_app(&text, app);
         }
-        open && named && self.done_check.kept_apps.insert(id.to_owned())
+        if !open || !named {
+            return false;
+        }
+        let id = id.to_owned();
+        self.remove_cleanup_target(&id);
+        self.done_check.kept_apps.insert(id)
     }
 
     fn omit_kept_apps(&self, remaining: &mut Vec<RemainingApp>) {
@@ -7740,6 +8241,10 @@ impl TaskMachine {
         self.target == Target::None && self.done_check.cleaning_up()
     }
 
+    pub(super) fn may_launch(&self) -> bool {
+        !self.done_check.cleanup_only()
+    }
+
     fn finished_after_close(&self, outcome: &CommandOutcome) -> bool {
         // At the list there's no picture to check after the last close.
         // A failed stop stays in the steps and doesn't cost another turn.
@@ -7753,7 +8258,18 @@ impl TaskMachine {
         }
     }
 
+    fn remove_cleanup_target(&mut self, id: &str) {
+        if let Some(index) =
+            self.done_check.to_close.iter().position(|name| {
+                name == id || self.started_app(name).is_some_and(|(app, _)| app == id)
+            })
+        {
+            self.done_check.to_close.remove(index);
+        }
+    }
+
     fn forget_stopped_app(&mut self, id: &str) {
+        self.remove_cleanup_target(id);
         if let Some(app) = self.listed_apps.iter_mut().find(|app| app.id == id) {
             app.state = "stopped";
         }
@@ -7858,8 +8374,8 @@ impl TaskMachine {
             || matches!(&outcome, CommandOutcome::Rejected(reason)
                 if matches!(reason.as_str(), FIRST_NOTE_RETURN_REFUSAL | NOTE_RETURN_AFTER_INPUT | NOTE_RETURN_REFUSAL));
         round.records.push(app);
-        if switched && self.done_check.has_kept_answer() {
-            self.done_check.progress.count(round);
+        if switched {
+            self.done_check.count_progress(round);
         }
         let counted = replacement
             .as_ref()
@@ -7908,14 +8424,19 @@ impl TaskMachine {
     }
 
     fn replace_target(&mut self, replacement: Retarget, now: Instant, effects: &mut Vec<Effect>) {
+        self.app_exit = None;
+        self.page_copy = PageCopy::default();
         self.pages.current = None;
         self.app_window = AppWindow::Other;
         self.slow_pages.address = None;
+        self.sites.leave();
+        self.own_windows = Default::default();
         self.loading_since = None;
         self.address_bar_possible = false;
         self.stale_clicks = StaleClicks::default();
         self.idle_rounds = None;
         self.done_check.progress.previous = None;
+        self.done_check.dialog = None;
         self.clear_marks(effects);
         self.release_lease(effects);
         effects.push(Effect::ReplacePort {
@@ -8122,10 +8643,13 @@ impl TaskMachine {
             return None;
         };
         let scene = &self.round.as_ref()?.picture.as_ref()?.scene;
-        if !address_shortcut(keysyms)
-            || !self.same_window(scene)
-            || self.latest_windows != scene.window_count
-        {
+        if !self.same_window(scene) || self.latest_windows != scene.window_count {
+            return None;
+        }
+        if self.own_windows.blocks(command, scene) {
+            return Some(CommandOutcome::OwnWindow);
+        }
+        if !address_shortcut(keysyms) {
             return None;
         }
         let AppWindow::WebApp { chrome, other_site } = self.app_window.focused(scene) else {
@@ -8259,6 +8783,7 @@ impl TaskMachine {
                         outcome,
                         CommandOutcome::KeptTab
                             | CommandOutcome::SameScreen
+                            | CommandOutcome::OwnWindow
                             | CommandOutcome::WebAppShortcut(_)
                     )
                 {
@@ -8401,8 +8926,20 @@ impl TaskMachine {
                 single_click = Some(click);
             }
         }
+        if matches!(command, Command::Drag { .. }) {
+            self.dragged_windows
+                .insert(self.target.app_id(), picture.scene.focused_window_key);
+        }
         let id = self.next_command;
         self.next_command += 1;
+        self.app_exit = (closes_window && self.cleanup.started.contains_key(self.target.app_id()))
+            .then(|| AppExit {
+                command: id,
+                until: now + CLOSE_RETRY,
+                done: self.done_check.cleaning_up()
+                    || matches!(round.items.front(), Some(QueuedItem::Done { .. })),
+                failure: None,
+            });
         if closes_window {
             let elapsed = self.running_elapsed(now);
             self.pending_closes
@@ -8655,6 +9192,18 @@ impl TaskMachine {
 
     fn close_interrupted_round(&mut self, now: Instant, effects: &mut Vec<Effect>) {
         if let Some(mut round) = self.round.take() {
+            // An automatic read is a task step, even if interrupted before the
+            // seat replies. There is no assistant turn to put into history.
+            if round.pending_request.is_some() {
+                if let Some(active) = round.active.take() {
+                    self.record_command_step(
+                        &active.command,
+                        &CommandOutcome::Interrupted,
+                        None,
+                        now,
+                    );
+                }
+            }
             if let Some(mut app) = round.app.take() {
                 // A correction can abandon a request without releasing the lease.
                 self.run_epoch += 1;
@@ -8675,6 +9224,8 @@ impl TaskMachine {
     }
 
     fn abandon_work(&mut self, now: Instant, effects: &mut Vec<Effect>) {
+        self.app_exit = None;
+        self.page_copy = PageCopy::default();
         self.preflight = None;
         self.change_seed = None;
         self.loading = None;
@@ -8744,6 +9295,7 @@ impl TaskMachine {
             self.begin_seed(round.seed, now, effects);
             return;
         }
+        self.page_copy.after_reply(&round);
         let attempted_input = round.attempted_input();
         let valid_commands = round.valid_commands;
         let engine_failure = round.engine_failure.clone();
@@ -8787,8 +9339,8 @@ impl TaskMachine {
             }
         }
 
-        if self.done_check.has_kept_answer() {
-            self.done_check.progress.count(&round);
+        if self.done_check.cleaning_up() {
+            self.done_check.count_progress(&round);
             // The next picture can still prove a click or shortcut closed a tab.
             if self.done_check.progress.exhausted(
                 round.seed.closing_tabs.is_some() || round.successful_inputs().next().is_some(),
@@ -8833,7 +9385,7 @@ impl TaskMachine {
         }
 
         self.idle_rounds = round
-            .idle_kind()
+            .idle_kind(self)
             .filter(|_| !waiting_for_window)
             .map(|kind| {
                 let count = match self.idle_rounds {
@@ -8843,25 +9395,38 @@ impl TaskMachine {
                 (kind, count)
             });
         if let Some((kind, count)) = self.idle_rounds {
-            if count >= BACK_AND_FORTH_LIMIT {
+            let limit = if kind == IdleRound::Unreachable {
+                NO_COMMAND_LIMIT
+            } else {
+                BACK_AND_FORTH_LIMIT
+            };
+            if count >= limit {
                 let reason = match kind {
-                    IdleRound::Drawing => "kept drawing without doing anything else",
-                    IdleRound::Apps => "kept checking applications without making progress",
+                    IdleRound::Unreachable => {
+                        format!("{} cannot be reached", round.refused_site().unwrap())
+                    }
+                    IdleRound::Drawing => "kept drawing without doing anything else".into(),
+                    IdleRound::Apps => "kept checking applications without making progress".into(),
                 };
-                self.pause(PauseReason::Stuck, reason.into(), now, effects);
+                self.pause(PauseReason::Stuck, reason, now, effects);
                 return;
             }
-            if count > 1 {
-                notices.push(match kind {
-                    IdleRound::Drawing => DRAWING_NOTICE.into(),
-                    IdleRound::Apps if round.picture.is_none() => {
-                        "You already have the application list. Use start or switch to get a picture, or ask for help.".into()
+            match kind {
+                IdleRound::Unreachable => {
+                    let site = round.refused_site().unwrap();
+                    if self.sites.blocked_page() != Some(site) {
+                        notices.extend(self.sites.notice(site));
                     }
-                    IdleRound::Apps => format!(
-                        "You already have the application list and are in {}. Act in this picture, finish with done, or ask for missing information.",
-                        self.target.label()
-                    ),
-                });
+                }
+                _ if count == 1 => {}
+                IdleRound::Drawing => notices.push(DRAWING_NOTICE.into()),
+                IdleRound::Apps if round.picture.is_none() => {
+                    notices.push("You already have the application list. Use start or switch to get a picture, or ask for help.".into());
+                }
+                IdleRound::Apps => notices.push(format!(
+                    "You already have the application list and are in {}. Act in this picture, finish with done, or ask for missing information.",
+                    self.target.label()
+                )),
             }
         }
 
@@ -8975,11 +9540,11 @@ impl TaskMachine {
         self.engine_failures.clear();
 
         // The round is already in history and counted. Defer only the next picture.
-        if let Some(run) = self
-            .wait_run
-            .as_ref()
-            .filter(|_| round.wait_motion.loading())
-        {
+        if let Some(run) = self.wait_run.as_ref().filter(|_| {
+            round.wait_motion.loading()
+                && self.sites.blocked_page().is_none()
+                && !self.done_check.cleanup_only()
+        }) {
             let until = if run.slow_page { now } else { run.since } + LOADING_WAIT;
             self.loading = Some(LoadingWait {
                 until,
@@ -9004,7 +9569,6 @@ impl TaskMachine {
             seed.click_y = self.last_click_y(&round);
         }
         seed.done_check = round.done_check_pending;
-        seed.page_text = round.read;
         seed.after_read = after_read;
         seed.zoom = round.zoom_next;
         self.begin_seed(seed, now, effects);
@@ -9023,7 +9587,10 @@ impl TaskMachine {
                 (input_command(&record.command) || matches!(record.command, Command::Close { .. }))
                     && !matches!(
                         record.outcome,
-                        CommandOutcome::WaitingForTabClose | CommandOutcome::KeptTab
+                        CommandOutcome::WaitingForTabClose
+                            | CommandOutcome::KeptTab
+                            | CommandOutcome::CleanupOnly(_)
+                            | CommandOutcome::Unreachable(_)
                     )
                     && (record.outcome.withheld()
                         || matches!(
@@ -9056,7 +9623,13 @@ impl TaskMachine {
         now: Instant,
         effects: &mut Vec<Effect>,
     ) {
-        self.record_command_step(command, outcome, None, now);
+        let site = match (command, outcome) {
+            (Command::Type { text }, CommandOutcome::Unreachable(_)) => {
+                sites::host(text.trim_end())
+            }
+            _ => None,
+        };
+        self.record_command_step(command, outcome, site, now);
         self.check_step_limit(now, effects);
     }
 
@@ -9439,9 +10012,12 @@ impl TaskMachine {
         let Some(picture) = &round.picture else {
             return;
         };
+        if round.idle_kind(self) == Some(IdleRound::Unreachable) {
+            return;
+        }
         if !self.done_check.cleaning_up() && self.same_page(&picture.scene) {
             if let Some(page) = self.scroll_pages.last_mut() {
-                self.repetition.scrolling.count(round, &mut page.total);
+                self.repetition.scrolling.count(round, page);
             }
             self.repetition.zooming.count(round);
         } else {
@@ -10236,6 +10812,7 @@ mod tests {
     use crate::compositor::observer::{ObserverUpdate, SceneState, TextFocus};
     use std::sync::Arc;
 
+    mod dead_sites;
     mod firm_scroll;
     mod long_answer;
     mod moving_background;
@@ -10601,8 +11178,12 @@ mod tests {
             let mut h = Harness::new(TaskSettings::default());
             h.machine.started_at_ms = 1_798_741_500_000 - 11 * 60_000;
             h.machine.set_utc_offset(Some(345));
-            h.machine
-                .follow_up(42, Some("Earlier tasks: read it".into()), BTreeMap::new());
+            h.machine.follow_up(
+                42,
+                Some("Earlier tasks: read it".into()),
+                BTreeMap::new(),
+                DraggedWindows::default(),
+            );
             h.input(Input::Start {
                 text: "Open Mail".into(),
             });
@@ -10662,6 +11243,7 @@ mod tests {
             42,
             Some("Earlier tasks: 今天、昨天、前天".into()),
             BTreeMap::new(),
+            DraggedWindows::default(),
         );
         h.input(Input::Start {
             text: "明天天气如何？".into(),
@@ -11349,7 +11931,7 @@ mod tests {
     }
 
     #[test]
-    fn readall_ends_the_batch_and_only_the_next_picture_gets_the_page() {
+    fn readall_ends_the_batch_and_another_attempt_replaces_the_copy() {
         use super::super::engine::Part;
         let mut h = Harness::new(TaskSettings::default());
         let first = h.start_task();
@@ -11361,7 +11943,10 @@ mod tests {
         assert!(effects.iter().any(|effect| matches!(
             effect,
             Effect::Act {
-                action: AgentAction::ReadAll { part: 2 },
+                action: AgentAction::ReadAll {
+                    part: 2,
+                    automatic: None
+                },
                 focus: Some(_),
                 ..
             }
@@ -11415,9 +12000,16 @@ mod tests {
         assert!(request(&retry).messages.last().unwrap().parts.iter().any(
             |p| matches!(p, super::super::engine::Part::Page(p) if p.prompt().ends_with("private"))
         ));
-        h.text(3, "note \"retained fact\"\nlook\n");
-        let next = h.start_round(3, 4);
-        assert!(request(&next)
+        for (turn, reply) in [(3, "note \"retained fact\"\nlook\n"), (4, "look\n")] {
+            h.text(turn, reply);
+            let next = h.start_round(turn, turn + 1);
+            assert!(request(&next).messages.last().unwrap().parts.iter().any(
+                |p| matches!(p, super::super::engine::Part::Page(p) if p.prompt().ends_with("private"))
+            ));
+        }
+        h.text(5, "look\n");
+        let expired = h.start_round(5, 6);
+        assert!(request(&expired)
             .messages
             .iter()
             .flat_map(|m| &m.parts)
@@ -13464,13 +14056,20 @@ mod tests {
     }
 
     #[test]
-    fn reopening_a_closed_tab_checks_again_and_keeps_the_latest_answer() {
+    fn dismissing_a_dialog_checks_again_and_keeps_the_latest_answer() {
         let mut h = Harness::new(TaskSettings::default());
         h.start_task();
         let mut guide = scene();
         guide.focused_window_title = Some("Harbor guide".into());
         for (turn, command, answer) in [(1, 1, "60"), (4, 3, "30")] {
-            h.text(turn, "click 100 100\nlook\n");
+            h.text(
+                turn,
+                if turn == 1 {
+                    "click 100 100\nlook\n"
+                } else {
+                    "key escape\nlook\n"
+                },
+            );
             h.result(command, ActionResult::Ok);
             h.tick(400);
             let text = request_text(&h.round_with_scene(turn + 1, turn + 1, guide.clone()));
@@ -13544,8 +14143,12 @@ mod tests {
 
     fn browser_task(text: &str, first: Picture) -> Harness {
         let mut h = Harness::new(TaskSettings::default());
-        h.machine
-            .follow_up(0, Some("Earlier tasks: open Mail".into()), BTreeMap::new());
+        h.machine.follow_up(
+            0,
+            Some("Earlier tasks: open Mail".into()),
+            BTreeMap::new(),
+            DraggedWindows::default(),
+        );
         h.input(Input::Start { text: text.into() });
         let effects = h.round_with_picture(1, first, None);
         assert_eq!(request_images(&effects).len(), 1);
@@ -13773,7 +14376,7 @@ mod tests {
     }
 
     #[test]
-    fn pausing_keeps_the_visible_answer_but_a_question_or_correction_hides_it() {
+    fn pausing_keeps_the_visible_answer_until_a_user_correction() {
         for takeover in [false, true] {
             let mut h = Harness::new(TaskSettings::default());
             let first = answer_in_new_window(&mut h);
@@ -13794,10 +14397,8 @@ mod tests {
             assert_tidying(&h, "30", &first);
             if takeover {
                 h.text(4, "ask \"Which date?\"\n");
-                let question = h.machine.view(h.now);
-                assert!(!question.tidying && question.summary.is_none());
-                assert_eq!(question.question.as_deref(), Some("Which date?"));
-                assert_eq!(question.reason, Some(PauseReason::Question));
+                assert_tidying(&h, "30", &first);
+                assert!(h.machine.question.is_none());
             }
             h.input(Input::Say {
                 text: "Today".into(),
@@ -13862,6 +14463,9 @@ mod tests {
         ] {
             let mut h = Harness::new(TaskSettings::default());
             let first = answer_in_new_window(&mut h);
+            // Enter and clicks are cleanup input only inside a close dialog.
+            h.machine.done_check.dialog =
+                Some(cleanup::CloseDialog::Open(WindowHistory::from(&scene())));
             assert_eq!(act_commands(&h.reply(3, &format!("{command}\n"))), [2]);
             let recheck = replace || result != ActionResult::Ok;
             h.result(2, result);
@@ -13933,6 +14537,7 @@ mod tests {
     fn switching_apps_alone_keeps_the_answer_picture() {
         let mut h = Harness::apps();
         let first = answer_in_new_window(&mut h);
+        h.machine.done_check.to_close.push("Editor".into());
         connect_switch(&mut h, 3, "switch Editor\n", "Editor");
         h.start_round(4, 4);
         h.text(4, "done \"30 minutes\"\n");
@@ -15879,7 +16484,7 @@ mod tests {
         h.round_with_picture(2, first, None);
         assert!(act_commands(&h.text(2, "key ctrl+f4\n")).is_empty());
         h.round_with_picture(3, guide, None);
-        assert_eq!(act_commands(&h.text(3, "key ctrl+f4\n")), [1]);
+        assert_eq!(act_commands(&h.reply(3, "key ctrl+f4\n")), [1]);
     }
 
     #[test]
@@ -16249,7 +16854,7 @@ mod tests {
         let mut h = browser_task("How long?", tab_picture(1, blank, 292, 2, false));
         request_cleanup(&mut h);
         h.round_with_picture(2, tab_picture(2, GUIDE, 292, 2, false), None);
-        assert!(act_commands(&h.text(2, "key ctrl+w\n")).is_empty());
+        assert!(act_commands(&h.reply(2, "key ctrl+w\n")).is_empty());
         let next = h.round_with_picture(3, tab_picture(3, GUIDE, 292, 2, false), None);
         let text = request_text(&next);
         assert!(text.contains(
@@ -16295,7 +16900,7 @@ mod tests {
         request_cleanup(&mut h);
         let page = tab_picture(2, GUIDE, 292, 2, false);
         h.round_with_picture(2, page.clone(), None);
-        assert!(act_commands(&h.text(2, "key ctrl+w\n")).is_empty());
+        assert!(act_commands(&h.reply(2, "key ctrl+w\n")).is_empty());
         let again = h.round_with_picture(3, page.clone(), None);
         assert!(request_text(&again).contains(FILLED_BLANK));
         h.text(3, "replatab\ndone \"30\"\n");
@@ -16762,8 +17367,24 @@ mod tests {
         let editor = h.round_with_picture(3, browser_picture(2, "Draft — Mozilla Firefox"), None);
         assert_eq!(request_images(&editor).len(), 2);
         assert_ne!(request_images(&mail)[0], request_images(&editor)[0]);
-        h.text(3, "switch Mail\n");
-        h.input(connected(h.machine.run_epoch, "Mail", false));
+        // Closing the temporary app returns to the original browser.
+        h.text(3, "close Editor\n");
+        h.input(Input::ReturningForClose {
+            epoch: h.machine.run_epoch,
+            replacement: Retarget {
+                target: target("Mail"),
+                wait_for_window: false,
+                skills: Default::default(),
+            },
+            app: CloseApp {
+                id: "editor".into(),
+                generation: "new".into(),
+            },
+        });
+        h.input(Input::Closed {
+            epoch: h.machine.run_epoch,
+            result: Ok("editor".into()),
+        });
         let back = h.round_with_picture(4, browser_picture(3, "Mail - Chromium"), None);
         assert_eq!(request_images(&back).len(), 2);
         assert_eq!(request_images(&mail)[0], request_images(&back)[0]);
@@ -16893,7 +17514,10 @@ mod tests {
             ));
             // Vary the commands so the alternating-action guard doesn't fire first.
             if turn % 2 == 0 {
-                h.text(turn, &format!("click {} 100\nlook\n", 20 * turn));
+                // The first click still checks a tentative answer. After
+                // Ctrl+W, subsequent clicks must be tab closes.
+                let click = if turn == 2 { "100" } else { "10 middle" };
+                h.text(turn, &format!("click {} {click}\nlook\n", 20 * turn));
                 page = tab_picture(turn + 1, "Birch - Google Chrome", 758, 2, false);
             } else {
                 h.reply(turn, "key ctrl+w\n");
@@ -17280,8 +17904,12 @@ mod tests {
         for owner in ["user", "task", "conversation", "restarted"] {
             let mut h = Harness::apps();
             let inherited = BTreeMap::from([("mail".into(), "first".into())]);
-            h.machine
-                .follow_up(7, Some("Earlier tasks: close Mail".into()), inherited);
+            h.machine.follow_up(
+                7,
+                Some("Earlier tasks: close Mail".into()),
+                inherited,
+                DraggedWindows::default(),
+            );
             h.start_task();
             assert!(act_commands(&h.text(1, "key ctrl+q\n")).is_empty());
             h.start_round(2, 1);
@@ -17308,7 +17936,7 @@ mod tests {
             };
             h.machine.check_app_generation(|_| Some(generation.into()));
             h.round_with_picture(3, browser_picture(1, "Draft — Editor"), None);
-            let actions = act_commands(&h.text(3, "key alt+f4\n"));
+            let actions = act_commands(&h.reply(3, "key alt+f4\n"));
             assert_eq!(
                 actions == [1],
                 matches!(owner, "task" | "conversation"),
@@ -17909,7 +18537,7 @@ mod tests {
                 text.contains(r#"You started "Editor" (edit) for this task and it still runs."#)
             );
             if turn == 1 {
-                h.text(2, "key enter\nlook\n");
+                h.text(2, "key escape\nlook\n");
                 h.result(1, ActionResult::Ok);
                 h.tick(400);
                 assert!(!request_text(&h.start_round(3, 3)).contains("Your answer"));
@@ -18274,6 +18902,7 @@ mod tests {
             7,
             Some("Open Editor".into()),
             BTreeMap::from([("editor".into(), "old".into())]),
+            DraggedWindows::default(),
         );
         h.input(Input::Start {
             text: "Open Editor".into(),
@@ -18435,9 +19064,9 @@ mod tests {
         expect_next_turn(h, 3);
 
         for (key, result) in [
-            ("enter", ActionResult::Ok),
+            ("escape", ActionResult::Ok),
             ("ctrl+w", ActionResult::Ok),
-            ("enter", ActionResult::Stale),
+            ("escape", ActionResult::Stale),
         ] {
             let mut h = app_cleanup_round(&["Editor"], done, scene());
             h.reply(2, &format!("key {key}\nlook\n"));
@@ -18648,8 +19277,12 @@ mod tests {
     #[test]
     fn cleanup_quotes_user_messages_once_and_names_each_app() {
         let mut h = Harness::apps();
-        h.machine
-            .follow_up(7, Some("Earlier tasks".into()), BTreeMap::new());
+        h.machine.follow_up(
+            7,
+            Some("Earlier tasks".into()),
+            BTreeMap::new(),
+            DraggedWindows::default(),
+        );
         h.input(Input::Start {
             text: "打开文档".into(),
         });
@@ -19836,6 +20469,7 @@ mod tests {
     fn scrolling_the_image_and_reopening_chrome_warns_once_then_pauses() {
         let mut h = Harness::apps();
         h.start_task();
+        already_read(&mut h);
         h.text(1, EXPORT);
         h.change_with_scene(2, h.now, 0.9, cursor("zoom-out"));
         h.result(1, ActionResult::Ok);
@@ -20418,13 +21052,13 @@ mod tests {
         assert!(check.contains("Before the user gets this answer, clean up"));
         assert!(!check.contains(PICTURE_RETURN_NOTICE));
         for turn in [4, 6] {
-            let away = open_page(&mut h, turn, "key ctrl+j", "Downloads", false);
+            let away = open_page(&mut h, turn, "key escape", "Downloads", false);
             assert!(!request_text(&away).contains("only painted"));
             let back = open_page(&mut h, turn + 1, "key ctrl+w", "Window", false);
             assert!(!request_text(&back).contains(PICTURE_RETURN_NOTICE));
         }
         h.text(8, "done\n");
-        // Opening Downloads during cleanup warrants one more check.
+        // An Escape during cleanup warrants one more check.
         assert!(request_text(&h.start_round(9, 9)).contains(PLAIN_CLEANUP));
         h.text(9, "done\n");
         assert_eq!(h.machine.summary.as_deref(), Some("Only a picture"));
@@ -20434,6 +21068,7 @@ mod tests {
     fn done_in_the_fourteenth_picture_round_finishes_with_or_without_cleanup() {
         for cleanup in [false, true] {
             let mut h = magnifier_page();
+            already_read(&mut h);
             let mut next = scene();
             if cleanup {
                 next.window_count += 1;
@@ -20519,6 +21154,7 @@ mod tests {
     fn finding_the_real_button_after_a_long_scroll_ends_the_picture_watch() {
         for scrolls in [7, 13] {
             let mut h = painted_page();
+            already_read(&mut h);
             for n in 1..=scrolls {
                 let turn = n + 1;
                 h.text(turn, "scroll 100 80 down 3\nlook\n");
@@ -22333,7 +22969,7 @@ mod tests {
         let check = request_text(&h.round_with_picture(3, browser_picture(3, START_PAGE), None));
         assert!(check.contains("Before the user gets this answer, clean up"));
         assert!(!check.contains(REVISIT_NOTICE));
-        let next = open_page(&mut h, 3, "key ctrl+2", GUIDE, false);
+        let next = open_page(&mut h, 3, "key escape", GUIDE, false);
         assert!(!request_text(&next).contains(REVISIT_NOTICE));
     }
 
@@ -22430,9 +23066,17 @@ mod tests {
         request_text(&next)
     }
 
+    // Exercise the independent scroll and picture guards without inserting
+    // an extra seat command in tests that prescribe every command number.
+    fn already_read(h: &mut Harness) {
+        let page = h.machine.scroll_pages.last().unwrap().page.clone();
+        h.machine.read_attempts.insert(page);
+    }
+
     fn five_scrolls() -> Harness {
         let mut h = Harness::apps();
         h.start_task();
+        already_read(&mut h);
         for turn in 1..=5 {
             assert!(!scroll_round(&mut h, turn, alternating_scroll(turn)).contains(SCROLL_HINT));
         }
@@ -22444,6 +23088,7 @@ mod tests {
         for noted in [false, true] {
             let mut h = Harness::apps();
             h.start_task();
+            already_read(&mut h);
             if noted {
                 h.machine.context.add_note("another page");
             }
@@ -22506,6 +23151,7 @@ mod tests {
     fn scroll_run_needs_three_direction_changes_even_on_a_long_page() {
         let mut h = Harness::new(TaskSettings::default());
         h.start_task();
+        already_read(&mut h);
         for n in 1..=25 {
             assert!(!scroll_round(&mut h, n, SCROLL_DOWN).contains(SCROLL_HINT));
         }
@@ -22520,6 +23166,7 @@ mod tests {
     fn scroll_run_ignores_unread_counts_zoom_and_waits_and_counts_batches_once() {
         let mut h = Harness::new(TaskSettings::default());
         h.start_task();
+        already_read(&mut h);
         for turn in 1..=4 {
             let mut page = picture(turn + 1);
             page.scene.focused_window_title = Some(format!("({turn}) Window"));
@@ -22777,8 +23424,12 @@ mod tests {
                 coordinate_space: from,
                 ..Default::default()
             });
-            h.machine
-                .follow_up(42, Some("prior task".into()), BTreeMap::new());
+            h.machine.follow_up(
+                42,
+                Some("prior task".into()),
+                BTreeMap::new(),
+                DraggedWindows::default(),
+            );
             h.start_task();
             let effects = h.reply(1, "note \"saved\"\nclick 123 234\nkey x\n");
             assert_eq!(act_commands(&effects), [1]);
@@ -23860,6 +24511,7 @@ mod tests {
         for (delay, warning, pause) in [(5000, 4, 12), (2000, 5, 30), (10000, 4, 12)] {
             let mut h = Harness::new(TaskSettings::default());
             h.start_task();
+            already_read(&mut h);
             for turn in 1..=pause {
                 h.text(turn, "wait 1000\nwait 1000\nlook\n");
                 h.tick(1000);
@@ -24160,30 +24812,37 @@ mod tests {
         h.frames(759, 15);
         assert_eq!(h.machine.next_deadline(), Some(start + LOADING_WAIT));
         assert_eq!(fetches(&h.tick(1)), [2]);
-        for (turn, seconds) in [(2, 20), (3, 50), (4, 80), (5, 110)] {
+        for (turn, seconds) in [(2, 20), (3, 50)] {
             let prompt =
                 h.round_with_picture(turn, chrome_page(h.machine.latest_frame, true, 255), None);
             assert!(has_start_turn(&prompt, turn));
             let text = request_text(&prompt);
             assert_eq!(
                 text.contains(&format!("The page has been loading for {seconds} seconds")),
-                turn <= 3
+                turn == 2
             );
-            assert_eq!(text.contains("reply wait 10000"), turn <= 3);
-            assert_eq!(text.contains(SITE_UNREACHABLE), turn >= 4);
+            assert_eq!(text.contains("reply wait 10000"), turn == 2);
+            assert_eq!(
+                text.contains("example.org does not answer from here (2 tries"),
+                turn == 3
+            );
             assert_eq!(
                 h.machine.wait_run.as_ref().unwrap().rounds,
                 turn as usize - 2
             );
             h.reply(turn, "wait 10000\nlook\n");
             h.ended(turn, 10, 2);
-            if turn < 5 {
+            if turn == 2 {
                 assert_eq!(fetches(&h.loading_for(30)), [turn + 1]);
             }
         }
-        assert!(fetches(&h.loading_for(10)).is_empty());
-        assert_eq!(h.machine.reason, Some(PauseReason::Stuck));
-        assert_eq!(h.now - start, SLOW_PAGE_LIMIT);
+        // Refusing a further wait must not start another automatic loading wait.
+        assert_eq!(h.machine.phase, Phase::Preflight);
+        assert_eq!(h.now - start, Duration::from_secs(50));
+        assert_eq!(
+            h.machine.steps.last().unwrap().result,
+            StepResult::Rejected("not run: example.org does not answer".into())
+        );
     }
 
     #[test]
@@ -25080,19 +25739,20 @@ mod tests {
                 assert_eq!(h.machine.view(h.now).pages, tidying.pages);
                 continue;
             }
-            if follow == "scroll" {
-                h.reply(3, "scroll 50 70 down 1");
-                h.result(2, ActionResult::Ok);
-                h.tick(400);
-            } else {
-                if follow == "ask" {
-                    h.text(3, "ask \"More?\"\n");
-                    assert_eq!(h.machine.reason, Some(PauseReason::Question));
-                }
-                h.input(Input::Say {
-                    text: "More".into(),
-                });
+            if follow != "say" {
+                let command = if follow == "ask" {
+                    "ask \"More?\""
+                } else {
+                    "scroll 50 70 down 1"
+                };
+                assert!(act_commands(&h.reply(3, command)).is_empty());
+                assert!(h.machine.pages.frozen);
+                assert_eq!(h.machine.view(h.now).pages, tidying.pages);
+                continue;
             }
+            h.input(Input::Say {
+                text: "More".into(),
+            });
             h.round_with_picture(4, browser_picture(4, "New results - Chromium"), None);
             assert_eq!(
                 h.machine.view(h.now).pages.last().unwrap(),

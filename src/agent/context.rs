@@ -17,7 +17,7 @@ const RECENT_ROUNDS: usize = 8;
 const FOLDED_LINE_LIMIT: usize = 60;
 const TITLE_CHARS: usize = 120;
 pub(super) const FORMAT_REMINDER: &str = "Never use tool calls. Write each command as plain text on its own line, starting with the command name.";
-const READ_COMMAND: &str = "readall ends the batch and shows page text next round only, for articles, posts, lists or tables over about two screens, never for buttons or short pages. Note what you need, use readall 2 to continue and cite (link N) in done.\n";
+const READ_COMMAND: &str = "readall ends the batch and shows page text for up to 3 rounds, for articles, posts, lists or tables over about two screens, never for buttons or short pages. Use note to save values, readall 2 to continue and (link N) in done.\n";
 const KEEP_COMMAND: &str = "keep X1 Y1 X2 Y2 \"caption\" crops like zoom. Batch with note before input for helpful or requested visuals (products, films, videos, places, charts). Never keep passwords, codes, private messages or payment data. In done, put [picture N] right after its text. N starts at 1. The user sees the picture there, so don't mention kept pictures or screenshots.\n";
 const APP_COMMANDS: &str = "apps lists local apps and ends the batch\n\
     switch \"name or id\" changes apps and ends the batch\n\

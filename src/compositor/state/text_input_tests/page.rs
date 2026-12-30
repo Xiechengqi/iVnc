@@ -315,6 +315,54 @@ fn readall_accepts_a_long_retry_without_extending_the_original_deadline() {
 }
 
 #[test]
+fn readall_treats_excalidraw_program_data_as_no_text_but_keeps_articles() {
+    let json = serde_json::json!({
+        "type": "excalidraw/clipboard",
+        "elements": [],
+        "appState": {},
+        "files": {},
+        "padding": "x".repeat(220),
+    })
+    .to_string();
+    for program_data in [true, false] {
+        let mut e = Editor::page();
+        let now = Instant::now();
+        assert!(e.state.read_page(1, now).is_pending());
+        let serial = e.copy_serial();
+        let text = if program_data {
+            json.clone()
+        } else {
+            format!("An article about drawing exports.\n{json}\nThe article continues.")
+        };
+        e.copy_reply(SOURCE, serial, &text);
+        if !program_data {
+            let Poll::Ready(Some(page)) = e.state.read_page(1, now) else {
+                panic!()
+            };
+            assert!(page.prompt().contains(&json));
+            continue;
+        }
+        assert!(e.state.read_page(1, now).is_pending());
+        assert_eq!(
+            e.events(),
+            [
+                Press(42),
+                Modifiers,
+                Press(15),
+                Release(15),
+                Release(42),
+                Modifiers
+            ]
+        );
+        let retry = now + Duration::from_millis(110);
+        assert!(e.state.read_page(1, retry).is_pending());
+        let serial = e.copy_serial();
+        e.copy_reply(SOURCE + 1, serial, &text);
+        assert_eq!(e.state.read_page(1, retry), Poll::Ready(None));
+    }
+}
+
+#[test]
 fn readall_leaves_the_field_and_retries_a_short_or_identical_copy_just_once() {
     for short in [true, false] {
         let mut e = Editor::page();
@@ -397,6 +445,9 @@ fn readall_availability_follows_the_focused_app_and_input_type() {
         });
         assert_eq!(e.state.observer_scene().can_read_page, available);
     }
+    e.state.dialog_surfaces.insert(focus.id());
+    assert!(!e.state.observer_scene().can_read_page);
+    e.state.dialog_surfaces.remove(&focus.id());
     e.enable(true);
     assert!(e.state.observer_scene().can_read_page);
     e.request(INPUT, 5, &[0x200, 0]); // Multiline, even before commit.

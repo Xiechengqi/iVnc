@@ -5,8 +5,9 @@ use super::{
     run::{spawn_machine, CursorUpdate, TaskHandle},
     store::AgentStore,
     task::{
-        Annotation, AppCleanup, AppWindow, CloseApp, Input, ListedApp, RemainingApp, Retarget,
-        RunningApps, Target, TaskMachine, TaskRecord, TaskSettings, TaskState, TaskView,
+        web_app_site, Annotation, AppCleanup, AppWindow, CloseApp, Input, ListedApp, RemainingApp,
+        Retarget, RunningApps, Target, TaskMachine, TaskRecord, TaskSettings, TaskState, TaskView,
+        WebApp,
     },
 };
 use crate::apps::{
@@ -352,6 +353,27 @@ impl Targets {
         };
         Ok(RunningApps {
             window: app_window(&entries, current),
+            web_apps: entries
+                .iter()
+                .filter_map(|(app, ..)| {
+                    let url = if chrome::generated(app) {
+                        app.url.as_deref()
+                    } else {
+                        app.webkit_url()
+                    }?;
+                    let site = web_app_site(url)?;
+                    // As in resolve(), exact IDs win and ambiguous names don't select an app.
+                    let key = app.name.to_lowercase();
+                    let unique = !entries
+                        .iter()
+                        .any(|(other, ..)| other.id != app.id && other.name.to_lowercase() == key);
+                    Some(WebApp {
+                        id: app.id.clone(),
+                        name: unique.then_some(key),
+                        site,
+                    })
+                })
+                .collect(),
             others,
             with_windows,
             current_running,
@@ -889,8 +911,9 @@ impl AgentService {
         machine.set_utc_offset(utc_offset);
         if let Some(conversation) = conversation {
             let mut inherited = BTreeMap::new();
-            if let Some(apps) = &self.inner.targets.apps {
-                for record in &prior {
+            let dragged_windows = self.inner.store.dragged_windows(conversation);
+            for record in &prior {
+                if let Some(apps) = &self.inner.targets.apps {
                     for (id, generation) in &record.started_apps {
                         if apps.generation(id).as_ref() == Some(generation) {
                             inherited.insert(id.clone(), generation.clone());
@@ -902,6 +925,7 @@ impl AgentService {
                 conversation,
                 conversation_context(&prior, utc_offset),
                 inherited,
+                dragged_windows,
             );
         }
         let mut state = self.inner.state.lock().unwrap();
@@ -3186,6 +3210,31 @@ mod tests {
     }
 
     #[test]
+    fn web_app_sites_use_the_configured_url_across_apps_and_omit_ambiguous_names() {
+        let apps = FakeApps::new();
+        let targets = Targets {
+            apps: Some(apps.clone()),
+            connector: unused_connector(),
+        };
+        for (id, chrome) in [("wiki-chrome", true), ("wiki-webkit", false)] {
+            let mut web = ManagedApp::for_test(id, AppType::DesktopApp);
+            web.name = if chrome { "Wiki" } else { "wiki" }.into();
+            web.url = Some("https://zh.m.wikipedia.org/wiki/Example?query=private".into());
+            web.chrome = chrome.then(Default::default);
+            apps.store.add(&web).unwrap();
+            apps.set(id, AppStatus::Stopped, None);
+        }
+        apps.add("browser", "Browser", AppStatus::Running);
+        let sites = targets.running_apps(&Target::None).unwrap().web_apps;
+        assert_eq!(sites.len(), 2);
+        for app in sites {
+            assert!(app.id.starts_with("wiki-"));
+            assert_eq!(app.name, None);
+            assert_eq!(app.site, "wikipedia.org");
+        }
+    }
+
+    #[test]
     fn web_apps_use_the_launcher_and_suggest_an_unambiguous_local_browser() {
         let apps = FakeApps::new();
         let targets = Targets {
@@ -3599,7 +3648,7 @@ mod tests {
         assert_eq!(requests.len(), 3);
         for turn in 1..=3 {
             let data = requests.try_recv().unwrap().json().to_string();
-            assert_eq!(data.contains("private-page-token"), turn == 2);
+            assert_eq!(data.contains("private-page-token"), turn >= 2);
             assert!(data.contains("image_url"));
             if turn == 3 {
                 assert!(data.contains("characters of") && data.contains("the total is 9"));
@@ -4124,6 +4173,76 @@ mod tests {
         assert!(service.snapshot().task.is_none());
         server.abort();
         model.abort();
+    }
+
+    #[tokio::test]
+    async fn conversation_follow_up_keeps_drag_suppression() {
+        use super::super::run::tests::picture;
+        use crate::compositor::{agent_seat::ActionResult, observer::TextFocus};
+
+        let (base, mut requests, server) = mock_server(|_, turn| {
+            let reply = match turn {
+                1 => "drag 100 100 200 200\n",
+                2 => "done \"drawn\"\n",
+                _ => "zoom 20 20 100 100\n",
+            };
+            vec![chat_response(reply, 1, 1)]
+        })
+        .await;
+        let store = configured_store(&base);
+        let controls = ScriptControls::default();
+        for frame in 1..30 {
+            let mut browser = picture(frame);
+            browser.scene.focused_window_title = Some("Drawing - Google Chrome".into());
+            browser.scene.text_focus = TextFocus::None;
+            controls.pictures.lock().unwrap().push_back(browser);
+        }
+        let factory = Arc::new(PortFactory::new(controls));
+        let service = service_with_connector(store, None, factory_connector(&factory));
+        let first = service
+            .start("draw".into(), Some(&json!({"desktop":true})), None)
+            .unwrap();
+        factory.wait_connects(1).await;
+        factory.script(0).wait_actions(1).await;
+        factory.script(0).result(1, ActionResult::Ok);
+        let first = wait_task(&service, |view| {
+            view.id == first.id && view.state == TaskState::Done
+        })
+        .await;
+        while requests.try_recv().is_ok() {}
+
+        service
+            .start(
+                "make it red".into(),
+                Some(&json!({"desktop":true})),
+                Some(first.conversation),
+            )
+            .unwrap();
+        let mut follow_up = Vec::new();
+        for _ in 0..4 {
+            follow_up.push(soon(requests.recv()).await.unwrap().json().to_string());
+        }
+        let offer = "Zooming does not show text that is cut off or too small";
+        assert!(!follow_up[3].contains(offer));
+        service.stop().unwrap();
+        wait_task(&service, |view| view.ended_at.is_some()).await;
+        while requests.try_recv().is_ok() {}
+
+        service
+            .start(
+                "read a fresh drawing".into(),
+                Some(&json!({"desktop":true})),
+                None,
+            )
+            .unwrap();
+        let mut control = Vec::new();
+        for _ in 0..4 {
+            control.push(soon(requests.recv()).await.unwrap().json().to_string());
+        }
+        assert!(control[3].contains(offer));
+        service.stop().unwrap();
+        wait_task(&service, |view| view.ended_at.is_some()).await;
+        server.abort();
     }
 
     #[tokio::test]
