@@ -1893,6 +1893,7 @@ mod tests {
             count: 1,
             modifiers: vec![],
             allow_line_change: true,
+            confirmed_window: Some((&picture.scene).into()),
         };
         port.act(9, frame, picture.scene.focused_window_key, click.clone())
             .await

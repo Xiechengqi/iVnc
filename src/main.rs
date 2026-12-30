@@ -41,7 +41,7 @@ use compositor::{
         AgentInjector, AgentPasteHandle, AgentSeat, HumanEventDecision, AGENT_PASTE_TIMEOUT,
     },
     coordinates::PointerPosition,
-    observer::Staleness,
+    observer::{SceneState, Staleness},
     Compositor, HeadlessBackend,
 };
 use config::Config;
@@ -1671,8 +1671,8 @@ impl AgentInjector for MainAgentInjector<'_> {
             .is_some_and(|keyboard| keyboard.modifier_state().caps_lock)
     }
 
-    fn focused_window_key(&self) -> Option<uuid::Uuid> {
-        self.state.observer_scene().focused_window_key
+    fn scene(&self) -> SceneState {
+        self.state.observer_scene()
     }
 
     fn focused_app_id(&self) -> Option<String> {

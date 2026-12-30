@@ -2,7 +2,7 @@
 //!
 //! The seat owns no event sources and never waits. Every timed action step is
 //! examined only when the main loop calls `service` with the current time.
-use super::observer::{Observer, ObserverGuard, Staleness};
+use super::observer::{Observer, ObserverGuard, SceneState, Staleness, TextFocus};
 use crate::clipboard::paste::Shortcut;
 use crate::input::{human::HumanInput, keysym::keysym_to_keycode, InputEvent, InputEventData};
 use std::{
@@ -51,7 +51,7 @@ pub trait AgentInjector {
     ) -> Result<AgentPasteHandle, &'static str>;
     /// Whether Caps Lock would swap the case of typed letters.
     fn caps_lock(&self) -> bool;
-    fn focused_window_key(&self) -> Option<uuid::Uuid>;
+    fn scene(&self) -> SceneState;
     fn focused_app_id(&self) -> Option<String>;
     fn render_staleness(
         &mut self,
@@ -68,6 +68,25 @@ pub struct AgentPasteHandle {
     pub completion: mpsc::UnboundedReceiver<String>,
 }
 
+/// The window key travels with the request. These must also still match
+/// before a click confirmed on fresh pictures can skip the pixel check.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct ClickWindow {
+    title: Option<String>,
+    window_count: usize,
+    text_focus: TextFocus,
+}
+
+impl From<&SceneState> for ClickWindow {
+    fn from(scene: &SceneState) -> Self {
+        Self {
+            title: scene.focused_window_title.clone(),
+            window_count: scene.window_count,
+            text_focus: scene.text_focus,
+        }
+    }
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub enum AgentAction {
     Move {
@@ -82,6 +101,8 @@ pub enum AgentAction {
         modifiers: Vec<u32>,
         #[serde(default)]
         allow_line_change: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmed_window: Option<ClickWindow>,
     },
     Drag {
         from: (u32, u32),
@@ -155,6 +176,7 @@ pub enum AgentRequest {
 #[derive(Clone, Debug)]
 enum Step {
     CheckFocus,
+    CheckWindow(ClickWindow),
     CheckStale { frame: u64, x: u32, y: u32 },
     Motion { x: f64, y: f64 },
     Button { button: u8, pressed: bool },
@@ -624,15 +646,25 @@ impl AgentSeat {
                     self.finish_action(injector, now, result);
                     return;
                 }
-                let focus = injector.focused_window_key();
+                let focus = injector.scene().focused_window_key;
                 if let Some(action) = self.current_action_mut() {
                     action.focus = focus;
+                }
+            }
+            Step::CheckWindow(expected) => {
+                // Recheck after yielding to the person's mouse, just before motion.
+                let scene = injector.scene();
+                if self.current_action_mut().and_then(|a| a.focus) != scene.focused_window_key
+                    || ClickWindow::from(&scene) != expected
+                {
+                    self.finish_action(injector, now, ActionResult::Stale);
+                    return;
                 }
             }
             Step::CheckStale { frame, x, y } => {
                 // Focus can change while a click waits for the person's mouse to stop.
                 let retry = self.current_action_mut().is_some_and(|action| {
-                    action.allow_line_change && action.focus == injector.focused_window_key()
+                    action.allow_line_change && action.focus == injector.scene().focused_window_key
                 });
                 if injector.render_staleness(frame, x, y, retry, now) != Staleness::Same {
                     self.finish_action(injector, now, ActionResult::Stale);
@@ -744,7 +776,7 @@ impl AgentSeat {
             .as_ref()
             .and_then(|lease| lease.action.as_ref())
             .and_then(|action| action.focus);
-        let current = injector.focused_window_key();
+        let current = injector.scene().focused_window_key;
         if current.is_none() {
             return Some(ActionResult::Rejected("no_focus".into()));
         }
@@ -1000,6 +1032,7 @@ impl RunningAction {
                 count,
                 modifiers,
                 allow_line_change: retry,
+                confirmed_window,
             } => {
                 valid_point(x, y, size)?;
                 if button > 4 {
@@ -1009,11 +1042,15 @@ impl RunningAction {
                     return Err("invalid_count".into());
                 }
                 validate_keysyms(&modifiers)?;
-                allow_line_change = retry && button == 0 && count == 1 && modifiers.is_empty();
+                let single = button == 0 && count == 1 && modifiers.is_empty();
+                allow_line_change = retry && single;
                 let mut at = start;
                 steps.push_back(TimedStep {
                     at,
-                    step: Step::CheckStale { frame, x, y },
+                    step: match confirmed_window {
+                        Some(window) if single && focus.is_some() => Step::CheckWindow(window),
+                        _ => Step::CheckStale { frame, x, y },
+                    },
                 });
                 push_step(
                     &mut steps,
@@ -1366,7 +1403,7 @@ mod tests {
         records: Vec<Rec>,
         commit_enabled: bool,
         caps_lock: bool,
-        focus: Option<uuid::Uuid>,
+        scene: SceneState,
         app_id: Option<String>,
         staleness: Staleness,
         paste_replies: Vec<mpsc::UnboundedSender<String>>,
@@ -1380,7 +1417,12 @@ mod tests {
                 records: Vec::new(),
                 commit_enabled: false,
                 caps_lock: false,
-                focus: Some(uuid::Uuid::new_v4()),
+                scene: SceneState {
+                    focused_window_key: Some(uuid::Uuid::new_v4()),
+                    focused_window_title: Some("Window".into()),
+                    window_count: 1,
+                    ..SceneState::default()
+                },
                 app_id: None,
                 staleness: Staleness::Same,
                 paste_replies: Vec::new(),
@@ -1442,8 +1484,8 @@ mod tests {
         fn caps_lock(&self) -> bool {
             self.caps_lock
         }
-        fn focused_window_key(&self) -> Option<uuid::Uuid> {
-            self.focus
+        fn scene(&self) -> SceneState {
+            self.scene.clone()
         }
         fn focused_app_id(&self) -> Option<String> {
             self.app_id.clone()
@@ -1825,6 +1867,7 @@ mod tests {
                 count: 1,
                 modifiers: Vec::new(),
                 allow_line_change: false,
+                confirmed_window: None,
             },
         );
         h.seat.service(&mut h.fake, t0);
@@ -1872,19 +1915,22 @@ mod tests {
                     lease,
                     command: 1,
                     frame: 7,
-                    focus: h.fake.focus,
+                    focus: h.fake.scene.focused_window_key,
                     action: AgentAction::Click {
                         x: 5,
                         y: 5,
                         button,
                         count,
-                        modifiers,
                         allow_line_change: true,
+                        // Even an explicit confirmation cannot relax a modified click.
+                        confirmed_window: (button != 0 || count != 1 || !modifiers.is_empty())
+                            .then(|| ClickWindow::from(&h.fake.scene)),
+                        modifiers,
                     },
                 })
                 .unwrap();
             if changed_focus {
-                h.fake.focus = Some(uuid::Uuid::new_v4());
+                h.fake.scene.focused_window_key = Some(uuid::Uuid::new_v4());
             }
             h.seat.service(&mut h.fake, h.base);
             assert_eq!(h.fake.records, [Rec::Render(retry)]);
@@ -1894,6 +1940,78 @@ mod tests {
                     command: 1,
                     result: ActionResult::Stale
                 }
+            );
+        }
+    }
+
+    #[test]
+    fn confirmed_click_skips_pixels_but_waits_for_the_mouse_and_rechecks_the_window() {
+        for change in [
+            "none",
+            "title",
+            "window",
+            "lost focus",
+            "text focus",
+            "dialog",
+        ] {
+            let mut h = Harness::new();
+            let lease = h.acquire(h.base);
+            h.fake.staleness = Staleness::Changed;
+            let moving = h.base + Duration::from_millis(100);
+            let event = InputEventData {
+                event_type: InputEvent::MouseMove,
+                ..Default::default()
+            };
+            assert_eq!(h.takeover(event, moving), HumanEventDecision::Inject);
+            h.requests
+                .send(AgentRequest::Act {
+                    lease,
+                    command: 1,
+                    frame: 7,
+                    focus: h.fake.scene.focused_window_key,
+                    action: AgentAction::Click {
+                        x: 5,
+                        y: 5,
+                        button: 0,
+                        count: 1,
+                        modifiers: vec![],
+                        allow_line_change: false,
+                        confirmed_window: Some((&h.fake.scene).into()),
+                    },
+                })
+                .unwrap();
+            h.seat
+                .service(&mut h.fake, moving + Duration::from_millis(1));
+            assert_eq!(h.fake.records, [Rec::Human]);
+            match change {
+                "title" => h.fake.scene.focused_window_title = Some("Another page".into()),
+                "window" => h.fake.scene.focused_window_key = Some(uuid::Uuid::new_v4()),
+                "lost focus" => h.fake.scene.focused_window_key = None,
+                "text focus" => h.fake.scene.text_focus = TextFocus::Text,
+                "dialog" => h.fake.scene.window_count += 1,
+                _ => {}
+            }
+            h.seat.service(&mut h.fake, moving + YIELD_QUIET);
+            h.seat
+                .service(&mut h.fake, moving + YIELD_QUIET + CLICK_HOLD);
+            let result = if change == "none" {
+                assert_eq!(
+                    h.fake.records,
+                    [
+                        Rec::Human,
+                        Rec::Motion(5.0, 5.0),
+                        Rec::Button(0, true),
+                        Rec::Button(0, false),
+                    ]
+                );
+                ActionResult::Ok
+            } else {
+                assert_eq!(h.fake.records, [Rec::Human], "{change}");
+                ActionResult::Stale
+            };
+            assert_eq!(
+                h.events.try_recv().unwrap(),
+                AgentEvent::Result { command: 1, result }
             );
         }
     }
@@ -1922,7 +2040,7 @@ mod tests {
                 result: ActionResult::Stale
             }
         ));
-        h.fake.focus = None;
+        h.fake.scene.focused_window_key = None;
         h.act(
             lease,
             9,
@@ -2125,6 +2243,7 @@ mod tests {
                 count: 3,
                 modifiers: vec![0xffe3],
                 allow_line_change: false,
+                confirmed_window: None,
             },
             AgentAction::Drag {
                 from: (5, 5),
@@ -2429,6 +2548,7 @@ mod tests {
                 count: 1,
                 modifiers: Vec::new(),
                 allow_line_change: false,
+                confirmed_window: None,
             },
         );
         h.seat.service(&mut h.fake, t0);
@@ -2503,7 +2623,7 @@ mod tests {
         h.act(lease, 51, AgentAction::Type { text: "ab".into() });
         h.seat.service(&mut h.fake, t0);
         assert!(h.fake.records.contains(&Rec::Key(0x61, true)));
-        h.fake.focus = Some(uuid::Uuid::new_v4());
+        h.fake.scene.focused_window_key = Some(uuid::Uuid::new_v4());
         h.seat.service(&mut h.fake, t0 + Duration::from_millis(100));
         assert!(!h.fake.records.contains(&Rec::Key(0x62, true)));
         assert_eq!(
