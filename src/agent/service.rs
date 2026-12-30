@@ -3599,7 +3599,7 @@ mod tests {
         assert_eq!(requests.len(), 3);
         for turn in 1..=3 {
             let data = requests.try_recv().unwrap().json().to_string();
-            assert_eq!(data.contains("private-page-token"), turn == 2);
+            assert_eq!(data.contains("private-page-token"), turn >= 2);
             assert!(data.contains("image_url"));
             if turn == 3 {
                 assert!(data.contains("characters of") && data.contains("the total is 9"));

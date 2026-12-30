@@ -17,6 +17,7 @@ fn next_text(h: &mut Harness, turn: u64) -> String {
 fn noted_scrolls(rounds: u64) -> Harness {
     let mut h = Harness::apps();
     h.start_task();
+    already_read(&mut h);
     for turn in 1..=rounds {
         let scroll = alternating_scroll(turn.div_ceil(2));
         let text = scroll_round(&mut h, turn, &format!("note \"covered\"\n{scroll} 0.2"));
@@ -33,6 +34,7 @@ fn noted_scrolls(rounds: u64) -> Harness {
 fn covered_row_gets_one_notice_after_twelve_actual_scroll_rounds() {
     let mut h = Harness::apps();
     h.start_task();
+    already_read(&mut h);
     for (turn, command) in [
         (1, "scroll 100 100 down 0.05"),
         (2, "scroll 100 100 up 0.2"),
@@ -314,6 +316,7 @@ fn find_and_scroll_keys_preserve_the_total_but_navigation_restarts_it() {
 fn reading_with_notes_needs_five_vertical_reversals_even_on_a_long_page() {
     let mut h = Harness::apps();
     h.start_task();
+    already_read(&mut h);
     for turn in 1..=25 {
         let reply = format!("note \"row {turn}\"\n{SCROLL_DOWN}");
         assert!(!scroll_round(&mut h, turn, &reply).contains(SCROLL_HINT));
