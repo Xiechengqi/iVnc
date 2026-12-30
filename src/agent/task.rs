@@ -251,6 +251,7 @@ pub struct TaskView {
     pub steps: Vec<StepView>,
     pub usage: Usage,
     pub elapsed_running: f64,
+    #[serde(default)]
     pub started_at: u64,
     pub ended_at: Option<u64>,
     pub last_round: RoundTimingView,
@@ -267,6 +268,8 @@ pub struct TaskRecord {
     pub(super) view: TaskView,
     #[serde(skip_serializing_if = "Option::is_none")]
     continuation: Option<Continuation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) utc_offset: Option<i16>,
     #[serde(default)]
     pub(super) corrections: Vec<String>,
     #[serde(default)]
@@ -1331,6 +1334,7 @@ impl TaskRecord {
     }
 
     fn remember(&mut self, history: &History, cleanup: Option<&AppCleanup>) {
+        self.utc_offset = history.utc_offset;
         self.corrections = history.user_texts().skip(1).map(str::to_owned).collect();
         self.notes = history.notes().to_vec();
         if let Some(cleanup) = cleanup {
@@ -3321,6 +3325,7 @@ impl TaskMachine {
         let mut record = TaskRecord {
             view: self.view(now),
             continuation: None,
+            utc_offset: None,
             corrections: Vec::new(),
             notes: Vec::new(),
             end_question: self.end_question.clone(),
@@ -9220,7 +9225,9 @@ mod tests {
             let end = h.input(Input::Stop);
             let record = saved(&end).unwrap();
             assert_eq!(record.corrections, corrections);
-            let later = crate::agent::conversation::context(std::slice::from_ref(record)).unwrap();
+            let later =
+                crate::agent::conversation::context(std::slice::from_ref(record), Some(0)).unwrap();
+            assert!(later.contains("(asked on Thursday 2026-12-31 at 23:59):"));
             for text in [
                 serde_json::to_string(record).unwrap(),
                 serde_json::to_string(&view).unwrap(),
@@ -12006,6 +12013,7 @@ mod tests {
     #[test]
     fn restart_and_restored_stop_keep_only_an_answer_that_was_shown() {
         let mut h = Harness::new(TaskSettings::default());
+        h.machine.set_utc_offset(Some(-210));
         answer_in_new_window(&mut h);
         let mut data = serde_json::to_value(h.machine.record(h.now)).unwrap();
         for restart in [true, false] {
@@ -12019,7 +12027,8 @@ mod tests {
             assert!(!record.view.tidying);
             assert_eq!(record.view.state, TaskState::Done);
             assert_eq!(record.view.summary.as_deref(), Some("30"));
-            assert!(super::super::conversation::context(&[record])
+            assert_eq!(record.utc_offset, Some(-210));
+            assert!(super::super::conversation::context(&[record], None)
                 .unwrap()
                 .contains("Result: 30"));
         }
@@ -22733,7 +22742,7 @@ mod tests {
         hidden(json);
         assert_eq!(record.view.pages, done.pages);
         assert_eq!(record.view.steps, done.steps);
-        let later = super::super::conversation::context(&[record]).unwrap();
+        let later = super::super::conversation::context(&[record], None).unwrap();
         assert!(!later.contains("News") && !later.contains("example.com"));
         hidden(later);
     }

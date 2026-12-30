@@ -60,7 +60,7 @@ enum Entry {
     Round(RoundRecord),
 }
 
-fn local_time(timestamp_ms: u64, offset: Option<i16>) -> Option<(Date, String)> {
+fn local_time(timestamp_ms: u64, offset: Option<i16>) -> Option<(Date, String, i16)> {
     let seconds = libc::time_t::try_from(timestamp_ms / 1000).ok()?;
     let mut tm = std::mem::MaybeUninit::uninit();
     // Both functions write to our own tm and return null on overflow.
@@ -76,19 +76,29 @@ fn local_time(timestamp_ms: u64, offset: Option<i16>) -> Option<(Date, String)> 
         }
         tm.assume_init()
     };
-    let minutes = offset.unwrap_or((tm.tm_gmtoff / 60) as i16);
-    let sign = if minutes < 0 { '-' } else { '+' };
-    let minutes = minutes.unsigned_abs();
     Some((
         Date::from_ordinal_date(tm.tm_year + 1900, (tm.tm_yday + 1) as u16).ok()?,
-        format!(
-            "{:02}:{:02}, UTC{sign}{:02}:{:02}",
-            tm.tm_hour,
-            tm.tm_min,
-            minutes / 60,
-            minutes % 60
-        ),
+        format!("{:02}:{:02}", tm.tm_hour, tm.tm_min),
+        offset.unwrap_or((tm.tm_gmtoff / 60) as i16),
     ))
+}
+
+fn weekday_and_date(day: Date) -> String {
+    format!("{} {day}", day.weekday())
+}
+
+fn time_with_offset(clock: &str, minutes: i16) -> String {
+    let sign = if minutes < 0 { '-' } else { '+' };
+    let minutes = minutes.unsigned_abs();
+    format!("{clock}, UTC{sign}{:02}:{:02}", minutes / 60, minutes % 60)
+}
+
+pub(super) fn task_start_time(timestamp_ms: u64, offset: Option<i16>) -> Option<String> {
+    if timestamp_ms == 0 {
+        return None;
+    }
+    let (day, clock, _) = local_time(timestamp_ms, offset)?;
+    Some(format!("{} at {clock}", weekday_and_date(day)))
 }
 
 fn relative_day_at(lower: &str, start: usize) -> Option<(&'static str, i64)> {
@@ -193,8 +203,8 @@ impl History {
             Some(prior) => format!("{prior}\n\nCurrent request:\n{text}"),
             None => text.to_owned(),
         });
-        if let Some((day, mut time)) = local_time(timestamp_ms, self.utc_offset) {
-            let date = format!("{} {day}", day.weekday());
+        if let Some((day, clock, minutes)) = local_time(timestamp_ms, self.utc_offset) {
+            let date = weekday_and_date(day);
             // Resolve only this event's words, once, so the prompt prefix stays stable.
             let relative = self
                 .utc_offset
@@ -205,6 +215,7 @@ impl History {
                 _ => None,
             });
             if last != Some(&date) || relative.is_some() {
+                let mut time = time_with_offset(&clock, minutes);
                 if let Some(relative) = relative {
                     time.push_str("; ");
                     time.push_str(&relative);

@@ -1,5 +1,5 @@
 use super::{
-    context::note_list,
+    context::{note_list, task_start_time},
     task::{TaskRecord, TaskState},
 };
 use serde::Serialize;
@@ -19,7 +19,7 @@ pub(super) struct Conversation {
     pub task_count: usize,
 }
 
-fn block(record: &TaskRecord, limit: Option<usize>) -> String {
+fn block(record: &TaskRecord, request_offset: Option<i16>, limit: Option<usize>) -> String {
     let view = &record.view;
     let result = match view.state {
         TaskState::Done => view
@@ -44,7 +44,10 @@ fn block(record: &TaskRecord, limit: Option<usize>) -> String {
     }
     fields.push(("Application at the end: ", view.target.label()));
 
-    let mut text = format!("Task {}:", view.id);
+    let mut text = match task_start_time(view.started_at, record.utc_offset.or(request_offset)) {
+        Some(start) => format!("Task {} (asked on {start}):", view.id),
+        None => format!("Task {}:", view.id),
+    };
     if let Some(limit) = limit {
         // Short fields keep their full text. Share the rest among long fields.
         let fixed = text.len()
@@ -77,15 +80,15 @@ fn block(record: &TaskRecord, limit: Option<usize>) -> String {
 }
 
 // The store returns the most recent task first.
-pub(super) fn context(records: &[TaskRecord]) -> Option<String> {
+pub(super) fn context(records: &[TaskRecord], request_offset: Option<i16>) -> Option<String> {
     let mut space = CHAR_LIMIT - HEADER.len() - FOOTER.len() - 3;
     let mut blocks = Vec::new();
     for record in records.iter().take(TASK_LIMIT) {
-        let text = block(record, None);
+        let text = block(record, request_offset, None);
         let size = text.chars().count();
         if size > space {
             if blocks.is_empty() {
-                blocks.push(block(record, Some(space)));
+                blocks.push(block(record, request_offset, Some(space)));
             }
             break;
         }
@@ -102,9 +105,17 @@ mod tests {
     use crate::agent::task::{Effect, Input, Target, TaskMachine, TaskSettings};
     use std::time::Instant;
 
+    const START_MS: u64 = 1_798_078_320_000; // 2026-12-24 02:12 UTC
+
     fn record(id: u64, request: &str, answer: &str) -> TaskRecord {
         let now = Instant::now();
-        let mut task = TaskMachine::new(id, TaskSettings::default());
+        let mut task = TaskMachine::for_target(
+            id,
+            TaskSettings::default(),
+            Target::Desktop,
+            false,
+            START_MS,
+        );
         task.handle(
             Input::Start {
                 text: request.into(),
@@ -132,15 +143,47 @@ mod tests {
     }
 
     #[test]
+    fn block_dates_the_request_in_the_saved_offset_or_the_new_requests_offset() {
+        let mut task = record(7, "weather in Beijing tomorrow", "light rain");
+        for (saved, expected) in [
+            (Some(480), "Thursday 2026-12-24 at 10:12"),
+            (Some(-210), "Wednesday 2026-12-23 at 22:42"),
+            (Some(0), "Thursday 2026-12-24 at 02:12"),
+            (None, "Thursday 2026-12-24 at 07:42"),
+        ] {
+            task.utc_offset = saved;
+            assert!(block(&task, Some(330), None).starts_with(&format!(
+                "Task 7 (asked on {expected}):\nRequest: weather in Beijing tomorrow\n"
+            )));
+        }
+    }
+
+    #[test]
+    fn missing_or_unusable_start_time_keeps_the_undated_heading() {
+        let mut old = serde_json::to_value(record(3, "weather", "rain")).unwrap();
+        old["view"].as_object_mut().unwrap().remove("started_at");
+        let mut task: TaskRecord = serde_json::from_value(old).unwrap();
+        assert!(block(&task, Some(480), None).starts_with("Task 3:\nRequest: weather\n"));
+        task.view.started_at = u64::MAX;
+        assert!(block(&task, Some(480), None).starts_with("Task 3:\nRequest: weather\n"));
+    }
+
+    #[test]
     fn context_is_compact_chronological_capped_and_marks_cut_text() {
         let mut records: Vec<_> = (1..=8)
             .rev()
             .map(|id| record(id, &format!("request {id}"), "answer"))
             .collect();
-        let text = context(&records).unwrap();
+        records[0].view.started_at += 86_400_000;
+        let text = context(&records, Some(480)).unwrap();
         assert!(!text.contains("request 2"));
         assert!(text.contains("request 3"));
         assert!(text.find("request 3").unwrap() < text.find("request 8").unwrap());
+        assert_eq!(text.matches("(asked on ").count(), TASK_LIMIT);
+        assert!(
+            text.contains("Task 7 (asked on Thursday 2026-12-24 at 10:12):\nRequest: request 7")
+        );
+        assert!(text.contains("Task 8 (asked on Friday 2026-12-25 at 10:12):\nRequest: request 8"));
         assert!(text.contains("User added while it ran:\n- use the second one"));
         assert!(text.contains("Notes:\n- train G2 leaves at 06:30"));
         assert!(text.contains("Application at the end: \"Mail\" (mail)"));
@@ -150,19 +193,20 @@ mod tests {
         assert!(text.chars().count() <= CHAR_LIMIT);
 
         records[1].view.summary = Some("长".repeat(3200));
-        let text = context(&records).unwrap();
+        let text = context(&records, Some(480)).unwrap();
         assert!(text.contains("request 8") && text.contains("request 7"));
         assert!(!text.contains("request 5") && !text.contains(CUT));
         records[0].view.summary = Some("长".repeat(7000));
-        let text = context(&records).unwrap();
+        let text = context(&records, Some(480)).unwrap();
         assert_eq!(text.chars().count(), CHAR_LIMIT);
+        assert!(text.contains("Task 8 (asked on Friday 2026-12-25 at 10:12):\nRequest: request 8"));
         assert!(!text.contains("request 7"));
         assert!(text.contains("长… [cut]\nNotes:"));
         assert!(text.contains("Application at the end: \"Mail\" (mail)"));
 
         records[0].corrections.push("长".repeat(8000));
         records[0].view.request = "长".repeat(8000);
-        let text = context(&records).unwrap();
+        let text = context(&records, Some(480)).unwrap();
         assert_eq!(text.chars().count(), CHAR_LIMIT);
         assert_eq!(text.matches(CUT).count(), 3);
         assert!(text.contains("train G2 leaves at 06:30"));
