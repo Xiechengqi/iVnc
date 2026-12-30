@@ -281,3 +281,5 @@ fn different_keyboard_surface_of_the_same_client_gets_no_tap() {
     assert!(editor.state.commit_text("上海"));
     assert_eq!(editor.events(), [Commit("上海".into()), Done(2)]);
 }
+
+mod page;

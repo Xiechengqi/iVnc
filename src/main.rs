@@ -1015,6 +1015,13 @@ fn run(
             comp.display_handle.flush_clients().ok();
 
             let deadline = last_frame + frame_duration;
+            if let Some(until) = comp
+                .page_read_wakeup(Instant::now())
+                .filter(|t| *t < deadline)
+            {
+                rtp.pull_until(&pipeline, &shared_state, until, debug_video);
+                continue;
+            }
             // During a paste the next read or editor commit may arrive well
             // before the next video frame. Drain ready packets, then wait on
             // Wayland, writer wakeups and the paste deadline instead of appsink.
@@ -1631,6 +1638,18 @@ impl AgentInjector for MainAgentInjector<'_> {
 
     fn commit_text(&mut self, text: &str) -> bool {
         self.state.commit_text(text)
+    }
+
+    fn read_page(
+        &mut self,
+        part: u32,
+        now: Instant,
+    ) -> std::task::Poll<Option<agent::page::PageText>> {
+        self.state.read_page(part, now)
+    }
+
+    fn cancel_read_page(&mut self) {
+        self.state.cancel_read_page();
     }
 
     fn begin_paste(

@@ -304,6 +304,35 @@ fn mixed_retries_count_once_and_leave_another_address_and_control_available() {
 }
 
 #[test]
+fn readall_neither_spends_a_try_nor_resets_the_clicks_around_it() {
+    for moved_to_top in [false, true] {
+        let mut h = browser_task("Read it", page(1));
+        blink(&mut h, 1, RELOAD, page(2));
+        assert_eq!(h.machine.repetition.same_screen.rounds, 1);
+        assert_eq!(act_commands(&h.reply(2, "readall\n")), [2]);
+        h.result(
+            2,
+            ActionResult::Page(PageText::from_copy(&"x".repeat(250), 1)),
+        );
+        let top = |frame| screen(frame, false, u32::from(moved_to_top), 0, 0);
+        let after_read = request_text(&h.round_with_picture(3, top(3), None));
+        assert!(!after_read.contains(SAME) && !after_read.contains(FIRM));
+        assert_eq!(h.machine.repetition.same_screen.rounds, 1);
+        let after_click = blink(&mut h, 3, RELOAD, top(4));
+        assert!(after_click.contains(&format!("{SAME}2 tries")));
+
+        assert_eq!(act_commands(&h.reply(4, "readall 2\n")), [4]);
+        h.result(4, ActionResult::Page(None));
+        let no_text = request_text(&h.round_with_picture(5, top(5), None));
+        assert!(no_text.contains(NO_TEXT) && !no_text.contains(SAME));
+        assert_eq!(h.machine.repetition.same_screen.rounds, 2);
+        assert!(blink(&mut h, 5, RELOAD, top(6)).contains(&format!("{SAME}3 tries")));
+        assert!(blink(&mut h, 6, RELOAD, top(7)).contains(&format!("{FIRM}4 tries")));
+        refused(&mut h, 7, RELOAD);
+    }
+}
+
+#[test]
 fn waiting_looking_notes_prose_apps_and_copying_do_not_spend_tries() {
     let mut h = Harness::apps();
     h.input(Input::Start {

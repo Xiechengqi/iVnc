@@ -1515,6 +1515,7 @@ const cases=[
   ['scroll','scroll 10 20 up 0.5 "列表"','ok','向上滚动 列表','Scroll up 列表'],
   ['scroll','scroll 10 20 left 0.5','ok','向左滚动','Scroll left'],
   ['scroll','scroll 10 20 right 1','ok','向右滚动','Scroll right'],
+  ['readall','readall 2','ok','读取整页文字','Read full page text'],
   ['skill','skill "send-mail"','ok','查看技能 “send-mail”','Read skill “send-mail”'],
   ['key','key ctrl+w','ok','按 Ctrl+W','Press Ctrl+W'],
   ['key','key ctrl+shift+-','ok','按 Ctrl+Shift+-','Press Ctrl+Shift+-'],

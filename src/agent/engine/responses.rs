@@ -26,6 +26,7 @@ fn message_json(message: &super::Message) -> Value {
         .parts
         .iter()
         .filter_map(|part| match (message.role, part) {
+            (_, Part::Page(page)) => Some(json!({"type":"input_text","text":page.prompt()})),
             (_, Part::Text(text)) => Some(json!({
                 "type": if message.role == Role::Assistant { "output_text" } else { "input_text" },
                 "text": text,
