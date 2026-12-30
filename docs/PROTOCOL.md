@@ -557,8 +557,10 @@ paste_ack,{"id":1,"status":"applied","revision":12}
 客户端发送 `_display,1` 请求协议 1 的权威状态，服务端返回 `display,{json}`。物理桌面尺寸或界面缩放改变时，`revision` 递增一次并广播状态。编码降级只改变 `encoded`，不影响版本或应用窗口。示例报文如下。
 
 ```text
-display,{"protocol":1,"revision":4,"desktop":{"width":1600,"height":1000},"scale":2.0,"encoded":{"width":1280,"height":800},"locked":false,"pending":null,"last_error":null}
+display,{"protocol":1,"runtime":"e423cbee-a19e-4d66-9b84-aea19d0ac71f","revision":4,"base":{"width":1920,"height":1080,"scale":1.0},"fit":"phone_01","desktop":{"width":1600,"height":1000},"scale":2.0,"encoded":{"width":1280,"height":800},"locked":false,"pending":null,"last_error":null}
 ```
+
+`runtime` 是本次运行的标识，重连保持不变，应用重新启动会更换。`base` 为启动时选定或由控制台保存的基础设置。`fit` 为当前临时适配的设备标识，使用基础设置时为 `null`。仅 `fit` 或 `base` 发生变化也会广播，不递增指针使用的 `revision`。旧服务端缺少 `base` 时，浏览器沿用旧版手动修改行为，不自动调整。
 
 `desktop` 为物理像素，`scale` 为每个 Wayland 逻辑像素对应的物理像素数，旧服务端缺失时按 1 处理。更改期间 `pending` 为目标 `{width,height,scale}`，顶层字段仍是生效中的值。上例的逻辑桌面是 800×500，中心输入为 `i,4,m,800,500,0,0`。`text_input.data.cursor` 的 `[x,y,width,height]` 使用桌面物理像素。位图光标的实际倍率和热点见 [光标消息](#51-光标消息-cursor)。
 
@@ -566,7 +568,15 @@ display,{"protocol":1,"revision":4,"desktop":{"width":1600,"height":1000},"scale
 
 客户端发送 `_viewport,{"width":1280,"height":764,"dpr":2,"mode":"fit"}` 仅报告本地工作区。客户端独立选择 `fit`（完整等比居中）或 `fill`（完整画面横纵分别拉伸），两者均在 toolbar 上方显示，无需查看区域滚动。历史 `native` 偏好与模式控制消息迁移为 `fill`；旧 `r,1920x1080` 等消息被忽略，不再改变共享桌面。
 
-桌面尺寸和缩放通过现有控制台认证及访问策略保护的 `GET/PUT /api/console/display` 管理。PUT 提交 `{width,height,revision,scale?}`，省略缩放保留当前值。缩放范围 1–3，四舍五入至 1/120，逻辑尺寸至少 320×200。版本冲突或请求待处理返回 409，锁定返回 423，范围错误返回 400。附加 `?app_id=<id>` 可选择本机正在运行的任一桌面应用，无需开启共享。管理器只向当前应用进程发布的端点转发请求，未运行或端点未就绪时返回 409。远程应用、后台应用和未知 ID 返回 400。应用视图和共享页面无此管理权限。完整参数、管理范围、启动优先级、事务及兼容行为见 [显示适配](DISPLAY_ADAPTATION.md)。
+桌面尺寸和缩放通过现有控制台认证及访问策略保护的 `GET/PUT /api/console/display` 管理。PUT 支持以下三种操作。
+
+| 请求体 | 操作 |
+| --- | --- |
+| `{"width":1600,"height":1000,"revision":4,"scale":2}` | 保存基础设置，清除当前适配。兼容旧请求，省略缩放保留当前值。 |
+| `{"width":780,"height":1448,"scale":2,"fit":"phone_01","revision":5}` | 临时适配，基础设置和配置文件保持不变。 |
+| `{"base":true,"revision":6}` | 直接应用服务端的当前基础设置，清除适配，不写配置文件。 |
+
+`fit` 只接受 8–64 个 ASCII 字母、数字、下划线或连字符。设备标识由浏览器随机生成，保存在本地存储中，存储受限时只在本页使用。它不授予权限。缩放范围 1–3，四舍五入至 1/120，逻辑尺寸至少 320×200。版本冲突或请求待处理返回 409，锁定返回 423，范围错误返回 400。附加 `?app_id=<id>` 可选择本机正在运行的任一桌面应用，无需开启共享。管理器只向当前应用进程发布的端点转发请求，未运行或端点未就绪时返回 409。远程应用、后台应用和未知 ID 返回 400。应用视图和共享页面无此管理权限。完整参数、管理范围、启动优先级、事务及兼容行为见 [显示适配](DISPLAY_ADAPTATION.md)。
 
 ### 6.8 键盘重置 `kr`
 

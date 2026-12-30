@@ -163,7 +163,8 @@ try {
     const nativeChrome=launch(process.env.CHROME_BIN || 'google-chrome',[
         '--ozone-platform=wayland','--test-type','--no-first-run','--no-default-browser-check',
         '--disable-dev-shm-usage','--disable-background-networking',...(process.getuid()===0?['--no-sandbox']:[]),
-        '--user-data-dir='+path.join(work,'native'),'--remote-debugging-port='+remotePort,'about:blank',
+        // A tab strip imposes a 500px minimum content width in recent Chrome.
+        '--user-data-dir='+path.join(work,'native'),'--remote-debugging-port='+remotePort,'--app='+base+'/clients',
     ],'native',{env:chromeEnv});
     remote = await cdp(remotePort);
     const html='<html><body style="margin:0;background:#eef"><div>Independent viewport regression</div><button id="bottom" style="position:fixed;bottom:4px;left:calc(50% - 60px);width:120px;height:24px" onclick="window.clicks++">Bottom button</button><script>window.clicks=0;window.moves=[];addEventListener("mousemove",e=>window.moves.push([e.clientX,e.clientY]));window.ups=0;addEventListener("mouseup",()=>window.ups++);window.wheels=0;addEventListener("wheel",()=>window.wheels++)</script></body></html>';
@@ -294,6 +295,15 @@ try {
     pass('explicit global resize updates both viewers and native window; stale revisions and excessive resource requests fail');
     const configPath=path.join(env.IVNC_HOME,'console.json'), savedConfig=readFileSync(configPath,'utf8');
     renameSync(configPath,configPath+'.saved'); mkdirSync(configPath);
+    // With persistence unavailable, both temporary operations still succeed.
+    // Even with no geometry change, both peers must learn the new ownership.
+    for (const [body, fit] of [[{ ...changed.desktop, fit: 'test-phone' }, 'test-phone'], [{ base: true }, null]]) {
+        const state = await api('/api/console/display', 'PUT', { ...body, revision: changed.revision });
+        assert.equal(state.revision, changed.revision);
+        for (const peer of [local, viewer2]) await waitFor('fit metadata broadcast', () => peer.evaluate(
+            `__ivncDisplayState.fit===${JSON.stringify(fit)} && __ivncDisplayState.revision===${changed.revision}`));
+    }
+    pass('same-size temporary changes broadcast without a settings write or pointer revision change');
     const failed=await fetch(base+'/api/console/display',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({width:1280,height:720,scale:2,revision:changed.revision})});assert.equal(failed.status,500);
     rmSync(configPath,{recursive:true});renameSync(configPath+'.saved',configPath);
     assert.deepEqual((await display()).desktop,changed.desktop);assert.equal((await display()).revision,changed.revision);
@@ -337,9 +347,7 @@ try {
     await waitFor('native select accepts selection',()=>remote.evaluate("document.getElementById('list').selectedIndex===1"));
     pass('scale-only revision at 2x, 6px right-edge target on two connections and native popup');
 
-    // Chrome can report a minimum outerWidth of 500 even if the web content
-    // fits. Exercise the last few pixels and retain the browser frame for
-    // visual inspection of native controls (outside the page's CDP target).
+    // Exercise the last few pixels of a phone-sized Chrome application window.
     const narrow = await api('/api/console/display','PUT',{width:786,height:1440,revision:scaled.revision});
     assert.equal(narrow.scale,2,'old resize requests preserve scale');
     await local.call('Emulation.setDeviceMetricsOverride',{width:393,height:756,deviceScaleFactor:2,mobile:false});
@@ -361,6 +369,7 @@ try {
     pass('narrow portrait content remains reachable at the right edge');
     await workerSmoke(changed,false);
     await workerSmoke(changed,true);
+    await deviceFitSmoke();
     nativeChrome.kill('SIGTERM');
     server.kill('SIGTERM');await waitFor('server stops',()=>server.exitCode!==null || !!server.signalCode);
     server=launch(binary,args,'server-restarted',{env,cwd:root});await waitFor('restarted server',()=>display());
@@ -482,4 +491,68 @@ async function workerSmoke(changed,shared) {
     assert.equal((await api(workerUrl)).scale,2);
     await api(`/api/apps/${app.id}/stop`,'POST');
     await waitFor('stopped worker removed',()=>local.evaluate(`!document.querySelector('[data-key="app:${app.id}"]')`));
+}
+
+async function deviceFitSmoke() {
+    const debug = await freePort();
+    const { app } = await api('/api/apps', 'POST', { name: 'Device fit', app_type: 'desktop',
+        desktop_preset: 'web', web_engine: 'chrome', url: base + '/clients', chrome_config: { debug_port: debug } });
+    const url = `/api/console/display?app_id=${app.id}`;
+    const config = path.join(env.IVNC_HOME, 'apps', app.id, 'worker-state', 'console.json');
+    const start = () => api(`/api/apps/${app.id}/start`, 'POST');
+    const stop = () => api(`/api/apps/${app.id}/stop`, 'POST');
+    await start();
+    const surface = await cdp(debug);
+    await surface.call('Page.navigate', { url: 'data:text/html,Device%20fit' });
+    const saved = { width: 1600, height: 900, scale: 1 };
+    const initial = await api(url, 'PUT', { ...saved, revision: (await api(url)).revision });
+    const before = readFileSync(config, 'utf8');
+    assert.deepEqual(JSON.parse(before).display, saved);
+    const windowSize = () => surface.evaluate('[innerWidth, innerHeight, screen.width, screen.height, devicePixelRatio]');
+    await waitFor('worker content at base size', () => surface.evaluate('innerWidth===1600 && screen.height===900'));
+    const original = await windowSize();
+
+    // Use separate storage and actual viewer pages. Measure the native app's
+    // content as well as the compositor, independent of the encoded stream.
+    const { chromium } = createRequire(new URL('../web/ivnc/package.json', import.meta.url))('playwright');
+    const viewers = await chromium.launch({ executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
+        args: ['--autoplay-policy=no-user-gesture-required'] });
+    try {
+        const phone = await viewers.newPage({ viewport: { width: 390, height: 760 }, deviceScaleFactor: 2, hasTouch: true });
+        const desktop = await viewers.newPage({ viewport: { width: 1280, height: 800 } });
+        const open = async page => {
+            await page.goto(base + '/?app=' + app.id);
+            await page.waitForFunction(id => window.__ivncLocalDisplayId?.() === id, app.id);
+        };
+        await open(phone);
+        await phone.locator('.display-notice-action').click();
+        const fitted = await waitFor('phone fit in the native window', async () => {
+            const state = await api(url);
+            return state.fit && state.scale === 2 && state.desktop.width === 780
+                && await surface.evaluate('innerWidth===390 && devicePixelRatio===2') && state;
+        });
+        const portrait = await windowSize();
+        assert.deepEqual(fitted.base, saved);
+        assert.equal(readFileSync(config, 'utf8'), before);
+        await phone.goto('about:blank');
+        await open(desktop);
+        await waitFor('desktop restores the native window', async () =>
+            !(await api(url)).fit && (await windowSize()).every((v, i) => v === original[i]));
+        await open(phone);
+        await waitFor('returning phone restores the fitted window', async () =>
+            (await api(url)).fit === fitted.fit && (await windowSize()).every((v, i) => v === portrait[i]));
+        assert.equal(readFileSync(config, 'utf8'), before);
+    } finally {
+        await viewers.close();
+    }
+    await stop();
+    await start();
+    const restarted = await api(url);
+    assert.notEqual(restarted.runtime, initial.runtime);
+    assert.equal(restarted.fit, null);
+    assert.deepEqual(restarted.base, saved);
+    assert.deepEqual({ ...restarted.desktop, scale: restarted.scale }, saved);
+    assert.equal(readFileSync(config, 'utf8'), before);
+    await stop();
+    pass('phone fit, desktop base and phone return resize the worker window without changing its saved base across restart');
 }

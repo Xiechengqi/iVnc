@@ -3616,7 +3616,9 @@ mod tests {
             get(|| async { Json(json!({"revision":7})) }).put(
                 |headers: super::HeaderMap, Json(body): Json<crate::display::Resize>| async move {
                     assert_eq!(headers["authorization"], "Basic d29ya2VyOnRlc3Q=");
-                    assert_eq!((body.revision, body.scale), (7, Some(1.25)));
+                    assert_eq!(serde_json::to_value(body).unwrap(), json!({
+                        "width":1600, "height":1000, "revision":7, "scale":1.25, "fit":"phone-012"
+                    }));
                     Json(json!({"revision":8}))
                 },
             ),
@@ -3637,7 +3639,8 @@ mod tests {
         let stale = worker_display_request(&state, "local", None).await;
         assert_eq!(stale.status(), StatusCode::CONFLICT);
         publish(apps.process.pid("local").unwrap());
-        let resize = crate::display::Resize {
+        let resize = crate::display::Resize::Set {
+            fit: Some("phone-012".into()),
             width: 1600,
             height: 1000,
             revision: 7,
