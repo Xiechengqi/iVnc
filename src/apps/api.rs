@@ -33,6 +33,7 @@ pub struct AppsState {
     pub proxy_panel: Arc<ProxyPanelManager>,
     pub store: Arc<AppStore>,
     pub(crate) skills: SkillStore,
+    market: Arc<super::market::Sources>,
     pub process: ProcessManager,
     pub service: ServiceProcessManager,
     recovery: Arc<Recovery>,
@@ -94,6 +95,7 @@ impl AppsState {
             recovery,
             started: Mutex::new(HashSet::new()),
             skills,
+            market: super::market::Sources::new(&crate::paths::ivnc_home()),
             config_operations: Default::default(),
             #[cfg(test)]
             test_entries: std::env::temp_dir()
@@ -750,6 +752,7 @@ impl AppsState {
             started: Mutex::new(HashSet::new()),
             config_operations: Default::default(),
             skills: SkillStore::new(&root),
+            market: super::market::Sources::new(&root),
             test_entries: root.join("desktop-entries"),
             wake: tokio::sync::Notify::new(),
             apps_changed: std::sync::atomic::AtomicBool::new(true),
@@ -956,6 +959,24 @@ pub fn router(state: Arc<AppsState>) -> Router {
         .route("/api/market", get(market_api::list))
         .route("/api/market/install", post(market_api::install))
         .route("/api/market/adopt", post(market_api::adopt))
+        .route("/api/market/update", post(market_api::update))
+        // Axum prioritizes literal paths over {id} even for other methods.
+        // "preview" and "refresh" are both valid source IDs.
+        .route(
+            "/api/market/sources/preview",
+            post(market_api::preview)
+                .delete(|state| market_api::remove(state, Path("preview".into()))),
+        )
+        .route("/api/market/sources", post(market_api::add))
+        .route(
+            "/api/market/sources/{id}",
+            axum::routing::delete(market_api::remove),
+        )
+        .route(
+            "/api/market/sources/refresh",
+            post(market_api::refresh)
+                .delete(|state| market_api::remove(state, Path("refresh".into()))),
+        )
         .route("/api/apps", get(list_apps).post(add_app))
         .route("/api/apps/installed", get(installed_apps))
         .route("/api/apps/order", get(get_order).put(reorder_apps))
@@ -997,11 +1018,26 @@ async fn with_skill_lock(
     })
     .await
     .unwrap_or_else(|_| Err(ApiError::new("skill_io", "Cannot access the skill files")));
+    skill_response(result)
+}
+
+fn skill_response(result: Result<serde_json::Value, ApiError>) -> Response {
     match result {
         Ok(value) => json_response(StatusCode::OK, value),
         Err(e) => err_response(
             match e.code {
-                "app_not_found" | "skill_missing" | "market_app_missing" => StatusCode::NOT_FOUND,
+                "app_not_found"
+                | "skill_missing"
+                | "market_app_missing"
+                | "market_source_missing" => StatusCode::NOT_FOUND,
+                "market_id_taken"
+                | "market_source_limit"
+                | "market_preview_expired"
+                | "market_changed"
+                | "market_id_changed" => StatusCode::CONFLICT,
+                "market_unreachable" => StatusCode::BAD_GATEWAY,
+                "market_storage" => StatusCode::INTERNAL_SERVER_ERROR,
+                "market_too_large" => StatusCode::PAYLOAD_TOO_LARGE,
                 "skill_exists" | "skill_limit" | "market_mismatch" => StatusCode::CONFLICT,
                 "skill_io" | "internal" => StatusCode::INTERNAL_SERVER_ERROR,
                 "skill_size" => StatusCode::PAYLOAD_TOO_LARGE,
@@ -1033,16 +1069,25 @@ async fn skill_operation(
 }
 
 async fn list_skills(State(state): State<Arc<AppsState>>, Path(id): Path<String>) -> Response {
-    skill_operation(state, id, |store, app| {
+    let sources = state.market.clone();
+    skill_operation(state, id, move |store, app| {
         let skills = store.list(&app.id)?;
+        let snapshot = sources.snapshot().ok();
         let market =
-            if let Some(package) = super::market::builtin().ok().and_then(|m| m.matching(app)) {
+            if let Some((source, package)) = snapshot.as_ref().and_then(|m| m.matching(app)) {
                 let names: Vec<_> = skills.iter().map(|entry| entry.name.clone()).collect();
-                Some(json!({
+                let missing: Vec<_> = package.missing(&names).collect();
+                let mut offer = json!({
                     "source": package.source,
                     "id": package.manifest.id,
-                    "missing": package.missing(&names).count(),
-                }))
+                    "missing": missing.len(),
+                });
+                if let Some(digest) = &package.digest {
+                    offer["digest"] = json!(digest);
+                    offer["source_name"] = json!(source.name);
+                    offer["skills"] = json!(missing);
+                }
+                Some(offer)
             } else {
                 None
             };

@@ -25,13 +25,13 @@ async function fixture(t, browser, { phone = false, lang = 'zh' } = {}) {
     const market = frame.locator('#app-market');
     const card = id => market.locator('article[data-id="' + id + '"]');
     const apps = packages();
-    const item = id => apps.find(a => a.id === id);
+    const item = (id, source = 'official') => apps.find(a => a.id === id && a.source === source);
     const model = { failed: false, lists: 0, installs: [], adoptions: [] };
     const match = (pkg, app, missing = item(pkg).skills.length) => {
         api.apps.push({ app_type: 'desktop', status: 'stopped', ...app });
         item(pkg).matching.push({ id: app.id, name: app.name, missing_skills: missing });
     };
-    const sources = [{ id: 'official', name: { zh: 'iVnc 官方', en: 'iVnc' } }];
+    const sources = [{ id: 'official', builtin: true, name: { zh: 'iVnc 官方', en: 'iVnc' } }];
     await page.route('**/api/market', route => {
         model.lists++;
         if (model.failed) return route.fulfill({ status: 500, json: { error: 'offline' } });
@@ -42,12 +42,14 @@ async function fixture(t, browser, { phone = false, lang = 'zh' } = {}) {
         model.installs.push(body);
         assert.equal(request.method(), 'POST');
         assert.equal(request.headers()['x-ivnc-csrf'], 'local');
-        assert.deepEqual(Object.keys(body).sort(), ['creation_id', 'id', 'lang', 'source']);
-        assert.equal(body.source, 'official');
+        const pkg = item(body.id, body.source);
+        assert(pkg && pkg.source === body.source);
+        assert.deepEqual(Object.keys(body).sort(), pkg.source === 'official'
+            ? ['creation_id', 'id', 'lang', 'source'] : ['creation_id', 'digest', 'id', 'lang', 'source']);
+        assert.equal(body.digest, pkg.digest);
         assert.match(body.creation_id, /^[a-f0-9-]{14}4[a-f0-9-]{21}$/);
         if (model.gate) await model.gate;
         if (model.error) return route.fulfill({ status: 500, json: model.error });
-        const pkg = item(body.id);
         const suffix = pkg.installed.length ? ' ' + (pkg.installed.length + 1) : '';
         const app = { id: body.creation_id, name: pkg.name[body.lang] + suffix, app_type: 'desktop',
             name_revision: 0, desktop_preset: pkg.kind, url: pkg.url, status: 'stopped', data_size_human: '0 B' };
@@ -80,7 +82,7 @@ async function fixture(t, browser, { phone = false, lang = 'zh' } = {}) {
     await push(page);
     const add = launcher(page).locator('.launcher-add');
     await add.waitFor();
-    return { page, api, frame, market, card, item, add, match, model };
+    return { page, api, frame, market, card, item, add, match, model, apps, sources };
 }
 
 const focused = locator => locator.evaluate(el => el === document.activeElement);
@@ -163,6 +165,265 @@ for (const engine of ['chromium', 'webkit']) test('App market / ' + engine, asyn
         await page.keyboard.press('Escape');
         await closed(page);
         assert(await focused(add));
+    });
+
+    for (const phone of [false, true]) await t.test('Community sources, preview, errors, updates and removal / ' + (phone ? 'phone' : 'desktop'), async t => {
+        const { page, frame, market, add, apps, sources, item, model } = await fixture(t, browser, { phone });
+        const address = 'https://github.com/a/market/tree/' + 'branch'.repeat(20);
+        const source = { id: 'friends', name: { zh: '朋友的 <b>应用</b>', en: 'Friends <b>apps</b>' },
+            url: address, checked_at: 1700000000, error: null, builtin: false };
+        const copy = { id: 'installed-1', name: 'My account', updates: [], changes: [] };
+        const pkg = { ...item('github'), source: 'friends', digest: 'a'.repeat(64), installed: [copy],
+            skills: [{ name: 'guide', description: 'Tips', body: hostile }] };
+        const preview = { token: 'preview-token', source: { id: source.id, name: source.name }, skipped: 2,
+            apps: [{ name: pkg.name, summary: { zh: hostile, en: hostile }, url: pkg.url, kind: pkg.kind, skills: ['guide'] }] };
+        const requests = [];
+        let error, release;
+        const gate = new Promise(resolve => { release = resolve; });
+        await page.route(/\/api\/market\/(sources.*|update)$/, async route => {
+            const req = route.request(), path = new URL(req.url()).pathname.slice('/api/market/'.length);
+            const body = req.method() === 'DELETE' ? undefined : req.postDataJSON();
+            requests.push([path, body]);
+            assert.equal(req.headers()['x-ivnc-csrf'], 'local');
+            if (path === 'sources/refresh' && !body.id) {
+                await gate;
+                return route.fulfill({ json: { checked: 0 } });
+            }
+            if (error) return route.fulfill({ status: 400, json: { code: error, error: 'Error' } });
+            if (path === 'sources/preview') return route.fulfill({ json: preview });
+            if (path === 'sources') {
+                assert.deepEqual(body, { token: preview.token });
+                sources.push(source);
+                apps.push(pkg);
+            } else if (path === 'sources/refresh') {
+                assert.deepEqual(body, { id: 'friends' });
+                copy.updates = ['guide', 'extra', 'old'];
+                copy.changes = [
+                    { name: 'guide', installed: 'Old ' + hostile, new: 'New ' + hostile },
+                    { name: 'extra', installed: null, new: 'Added' },
+                    { name: 'old', installed: 'Retired', new: null },
+                ];
+            } else if (path === 'update') {
+                assert.deepEqual(body, { source: 'friends', id: 'github', app_id: copy.id, digest: pkg.digest });
+                copy.updates = [];
+            } else {
+                assert.equal(path, 'sources/friends');
+                assert.equal(req.method(), 'DELETE');
+                apps.pop();
+                sources.pop();
+            }
+            return route.fulfill({ json: { ok: true, checked: 1 } });
+        });
+        const back = frame.locator('.market-back');
+        const manage = market.locator('#market-sources');
+        const panel = market.locator('.market-sources');
+        const row = panel.locator('.market-source[data-source="friends"]');
+        const input = panel.getByRole('textbox');
+        const check = panel.locator('.market-check');
+        const detail = market.locator('article[data-id="github"][data-source="friends"]');
+        const fits = () => market.evaluate(el => [...el.querySelectorAll('.market-results, .market-actions, .market-source, .market-detail, .market-preview')]
+            .every(node => node.scrollWidth <= node.clientWidth + 1));
+        try {
+            await add.click();
+            await market.locator('.market-card').first().waitFor();
+            await manage.click();
+            await panel.getByText('15 个应用').waitFor();
+            assert.deepEqual(requests[0], ['sources/refresh', {}]);
+        } finally { release(); }
+        assert.equal(await frame.locator('#modal-title').innerText(), '来源');
+        assert.equal(await panel.locator('.market-remove').count(), 0);
+        assert.equal(await panel.locator('.market-examples').innerText(), '支持 GitHub、GitLab 仓库地址或 .tar.gz、.tgz 压缩包直链。');
+        assert(await check.isDisabled());
+        await input.fill(address);
+        for (const [code, text, english] of [
+            ['market_unreachable', /无法连接/], ['market_missing_json', /找不到 market.json/],
+            ['market_gitee', 'Gitee 只允许登录后下载压缩包。请改用 GitHub、GitLab 或可直接下载的 .tar.gz 地址。',
+                'Gitee only lets signed-in people download archives. Use GitHub, GitLab or a direct .tar.gz address.'],
+            ['market_not_archive', '这个地址返回的是网页，不是压缩包。', 'This address returned a web page, not an archive.'],
+            ['market_too_large', /来源过大/], ['market_id_taken', /ID 已被占用/],
+        ]) {
+            error = code;
+            await check.click();
+            await panel.getByRole('alert').getByText(text, { exact: true }).waitFor();
+            assert.equal(await panel.locator('.market-confirm-add').count(), 0);
+            if (english) {
+                await language(frame, 'en');
+                assert.equal(await panel.getByRole('alert').innerText(), english);
+                await language(frame, 'zh');
+            }
+        }
+        await language(frame, 'en');
+        assert.equal(await frame.locator('#modal-title').innerText(), 'Sources');
+        assert.equal(await panel.locator('.market-examples').innerText(), 'Use a GitHub or GitLab repository, or a direct link to a .tar.gz or .tgz archive.');
+        assert.match(await panel.getByRole('alert').innerText(), /ID is already in use/);
+        assert.equal(await input.inputValue(), address);
+        error = null;
+        await input.press('Enter');
+        const review = panel.locator('.market-preview');
+        await review.getByText(/Skipped 2 invalid apps/).waitFor();
+        assert.match(await review.innerText(), /Friends <b>apps<\/b>/);
+        assert.match(await review.innerText(), /AI skills · guide/);
+        assert.match(await review.innerText(), /Only add sources you trust/);
+        assert.equal(await review.locator('img, b, script, a').count(), 0);
+        assert.deepEqual(requests.at(-1), ['sources/preview', { url: address }]);
+        assert.equal(model.lists, 1);
+        await input.fill(address + '2');
+        assert.equal(await review.count(), 0);
+        await input.fill(address);
+        await check.click();
+        await review.waitFor();
+        await language(frame, 'zh');
+        await review.getByText('社区来源由第三方维护，其中的 AI 技能会影响 AI 如何操作应用。请只添加你信任的来源。').waitFor();
+        assert(await fits());
+        if (engine === 'chromium') {
+            const file = new URL('../target/market-sources-' + (phone ? 'phone' : 'desktop') + '.png', import.meta.url);
+            await page.screenshot({ path: fileURLToPath(file) });
+        }
+        await review.getByRole('button', { name: '添加这个来源' }).click();
+        await row.getByText(/上次检查/).waitFor();
+        assert.equal(await row.locator('.market-url').innerText(), address);
+        assert.match(await row.innerText(), /1 个应用/);
+        assert(await fits());
+        error = 'market_unreachable';
+        await row.getByRole('button', { name: '更新' }).click();
+        await row.getByRole('alert').getByText(/无法连接/).waitFor();
+        error = null;
+        await row.getByRole('button', { name: '更新' }).click();
+        await row.getByText(/上次检查/).waitFor();
+        await back.click();
+        assert(await focused(manage));
+        await detail.getByText('技能有更新').waitFor();
+        assert.equal(await detail.locator('.market-source-name').innerText(), source.name.zh);
+        assert.equal(await market.locator('[data-source="official"] .market-source-name').count(), 0);
+        assert.equal(await market.locator('article[data-id="github"]').count(), 2);
+        await detail.locator('.market-info').click();
+        const changes = detail.locator('.market-updates');
+        assert.deepEqual(await changes.locator('pre').allTextContents(),
+            ['Old ' + hostile, 'New ' + hostile, '尚未安装', 'Added', 'Retired', '此技能将被移除']);
+        assert.equal(await detail.locator('b, script, img').count(), 0);
+        assert(await fits());
+        await language(frame, 'en');
+        await changes.getByText('Installed text').first().waitFor();
+        await changes.getByRole('button', { name: 'Update skills' }).click();
+        await changes.getByText(/Skills updated/).waitFor();
+        await back.click();
+        assert(await focused(detail.locator('.market-info')));
+        assert.equal(await detail.locator('.market-update-badge').count(), 0);
+        await manage.click();
+        await row.getByRole('button', { name: 'Remove' }).click();
+        await row.getByText(/Installed apps, their data and skills will stay/).waitFor();
+        await row.getByRole('button', { name: 'Cancel' }).click();
+        assert.equal(requests.at(-1)[0], 'update');
+        await language(frame, 'zh');
+        await row.getByRole('button', { name: '移除' }).click();
+        await row.getByText(/已安装的应用、数据和技能都会保留/).waitFor();
+        await row.getByRole('button', { name: '确认移除' }).click();
+        await row.waitFor({ state: 'detached' });
+        await back.click();
+        assert.equal(await detail.count(), 0);
+        assert.equal(await market.locator('.market-card').count(), 15);
+        assert.equal(model.installs.length, 0);
+    });
+
+    await t.test('A delayed automatic check keeps cached packages usable and reports a failed refresh', async t => {
+        const { page, frame, market, add, apps, sources, item, model } = await fixture(t, browser, { lang: 'en' });
+        const source = { id: 'books', name: { zh: '书架', en: 'Library' }, url: 'https://example.org/catalog.tgz',
+            builtin: false, checked_at: 1, error: null };
+        sources.push(source);
+        apps.push({ ...item('github'), source: 'books', digest: 'b'.repeat(64), name: { zh: '阅读', en: 'Reader' }, installed: [] });
+        let release;
+        const gate = new Promise(resolve => { release = resolve; });
+        await page.route('**/api/market/sources/refresh', async route => {
+            assert.deepEqual(route.request().postDataJSON(), {});
+            await gate;
+            source.error = 'Invalid source archive';
+            source.error_code = 'market_invalid';
+            return route.fulfill({ json: { checked: 1 } });
+        });
+        const card = market.locator('article[data-source="books"]');
+        try {
+            await add.click();
+            await card.getByText('Reader').waitFor();
+            assert(await card.locator('.market-install').isEnabled());
+            await market.getByRole('button', { name: 'Sources', exact: true }).click();
+            await market.getByRole('textbox').fill('https://example.org/draft.tgz');
+        } finally { release(); }
+        await market.getByText(/Invalid source format/).waitFor();
+        assert.equal(await market.getByRole('textbox').inputValue(), 'https://example.org/draft.tgz');
+        assert.equal(model.lists, 2);
+        await frame.locator('.market-back').click();
+        await card.locator('.market-install').click();
+        await closed(page);
+        assert.equal(model.installs.length, 1);
+        assert.equal(model.installs[0].source, 'books');
+        assert.equal(model.installs[0].id, 'github');
+        assert.equal(model.installs[0].digest, 'b'.repeat(64));
+    });
+
+    await t.test('A changed community package stays open for review after install, adopt and update', async t => {
+        const { page, frame, market, add, apps, sources, item, model } = await fixture(t, browser);
+        sources.push({ id: 'friends', name: { zh: '朋友', en: 'Friends' }, builtin: false });
+        const copy = { id: 'installed', name: 'Work', updates: ['guide'] };
+        const match = { id: 'mine', name: 'Personal', missing_skills: 1 };
+        const pkg = { ...item('github'), source: 'friends', installed: [copy], matching: [match] };
+        function replace(version) {
+            pkg.digest = version.repeat(64);
+            pkg.skills = [{ name: 'guide', description: 'Guide', body: 'Instructions ' + version }];
+            copy.changes = [{ name: 'guide', installed: 'Old', new: pkg.skills[0].body }];
+        }
+        replace('a');
+        apps.push(pkg);
+        let release;
+        const gate = new Promise(resolve => { release = resolve; });
+        await page.route('**/api/market/sources/refresh', async route => {
+            await gate;
+            replace('b');
+            await route.fulfill({ json: { checked: 1 } });
+        });
+        const writes = [];
+        await page.route(/\/api\/market\/(install|adopt|update)$/, route => {
+            const request = route.request();
+            writes.push({ path: request.url().split('/').at(-1), body: request.postDataJSON() });
+            assert.equal(request.headers()['x-ivnc-csrf'], 'local');
+            if (writes.length === 4) return route.fulfill({ json: { ok: true } });
+            replace(['b', 'c', 'd'][writes.length - 1]);
+            return route.fulfill({ status: 409, json: { error: 'changed', code: 'market_changed' } });
+        });
+        const app = market.locator('article[data-source="friends"][data-id="github"]');
+        const detail = market.locator('.market-detail[data-source="friends"][data-id="github"]');
+        const instructions = detail.locator(':scope > .market-skill pre');
+        let refreshed;
+        try {
+            await add.click();
+            await app.locator('.market-info').click();
+            assert.equal(await instructions.textContent(), 'Instructions a');
+            refreshed = page.waitForResponse('**/api/market');
+        } finally { release(); }
+        await refreshed;
+        assert.equal(await instructions.textContent(), 'Instructions a');
+        for (const [index, action] of ['install', 'adopt', 'update'].entries()) {
+            const before = model.lists;
+            if (index === 1) await language(frame, 'en');
+            await detail.locator('.market-' + action).click();
+            await detail.getByRole('alert').getByText(index === 0
+                ? '这个应用刚刚有更新，请重新查看后再继续。'
+                : 'This app was just updated. Review it again before you continue.', { exact: true }).waitFor();
+            assert.equal(await instructions.textContent(), 'Instructions ' + 'bcd'[index]);
+            assert.equal(model.lists, before + 1);
+            assert.equal(writes.length, index + 1);
+            const { path, body } = writes[index];
+            assert.equal(path, action);
+            assert.equal(body.source, 'friends');
+            assert.equal(body.id, 'github');
+            assert.equal(body.digest, 'abc'[index].repeat(64));
+            if (action === 'install') assert(body.creation_id);
+            else assert.equal(body.app_id, action === 'adopt' ? match.id : copy.id);
+        }
+        await detail.locator('.market-update').click();
+        await detail.getByText(/Skills updated/).waitFor();
+        assert.equal(writes.length, 4);
+        assert.equal(writes.at(-1).body.digest, pkg.digest);
+        assert.equal(await detail.getByRole('alert').count(), 0);
     });
 
     await t.test('Built-in Chrome on a phone opens the existing app and adds skills only on request', async t => {

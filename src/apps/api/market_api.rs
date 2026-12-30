@@ -1,10 +1,18 @@
-use super::{create_app, desktop_draft, detect_browsers, err_response, with_skill_lock, AppsState};
+use super::{
+    create_app, desktop_draft, detect_browsers, err_response, skill_response, with_skill_lock,
+    AppsState,
+};
 use crate::apps::{
     error::ApiError,
     market::{self, Kind, Package},
 };
-use axum::{extract::State, http::StatusCode, response::Response, Json};
-use serde::Serialize;
+use axum::{
+    extract::{Path, State},
+    http::StatusCode,
+    response::Response,
+    Json,
+};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -48,44 +56,146 @@ struct Listing<'a> {
 }
 
 fn catalog(state: &AppsState, engines: Engines) -> Result<Value, ApiError> {
-    let market = market::builtin()?;
-    let mut apps = BTreeMap::new();
-    for package in &market.apps {
-        apps.insert(
-            &package.manifest.id,
-            Listing {
-                package,
-                installed: Vec::new(),
-                matching: Vec::new(),
-                unavailable: engines.unavailable(package),
-            },
+    let market = state.market.snapshot()?;
+    let mut apps = Vec::new();
+    let mut index = BTreeMap::new();
+    for package in market.catalogs().flat_map(|c| &c.apps) {
+        index.insert(
+            (package.source.as_str(), package.manifest.id.as_str()),
+            apps.len(),
         );
+        apps.push(Listing {
+            package,
+            installed: Vec::new(),
+            matching: Vec::new(),
+            unavailable: engines.unavailable(package),
+        });
     }
     for app in state.store.list()? {
         if let Some(origin) = &app.market {
-            if let Some(item) = apps
-                .get_mut(&origin.id)
-                .filter(|item| item.package.source == origin.source)
-            {
-                item.installed.push(json!({"id": app.id, "name": app.name}));
+            if let Some(&i) = index.get(&(origin.source.as_str(), origin.id.as_str())) {
+                let mut installed = json!({"id":app.id,"name":app.name});
+                if origin.source != "official" {
+                    installed["updates"] = json!([]);
+                    match apps[i].package.plan(&state.skills, &app.id, origin) {
+                        Ok(plan) if !plan.changes.is_empty() => {
+                            installed["updates"] =
+                                json!(plan.changes.iter().map(|c| &c.name).collect::<Vec<_>>());
+                            installed["changes"] = json!(plan.changes);
+                        }
+                        Err(e) => log::warn!("Cannot check skills for {}: {e}", app.id),
+                        _ => {}
+                    }
+                }
+                apps[i].installed.push(installed);
             }
-        } else if let Some(package) = market.matching(&app) {
+        } else if let Some((_, package)) = market.matching(&app) {
             let missing = package.missing(&state.skills.names(&app.id)?).count();
-            let item = apps.get_mut(&package.manifest.id).unwrap();
-            item.matching
-                .push(json!({"id": app.id, "name": app.name, "missing_skills": missing}));
+            let i = index[&(package.source.as_str(), package.manifest.id.as_str())];
+            apps[i]
+                .matching
+                .push(json!({"id":app.id,"name":app.name,"missing_skills":missing}));
         }
     }
-    let apps: Vec<_> = apps.into_values().collect();
-    Ok(json!({"sources": [market.source], "apps": apps}))
+    Ok(json!({"sources":market.list(),"apps":apps}))
 }
 
-fn requested<'a>(market: &'a market::Catalog, input: &Value) -> Result<&'a Package, ApiError> {
-    market
-        .apps
-        .iter()
-        .find(|p| input["source"] == p.source && input["id"] == p.manifest.id)
-        .ok_or_else(|| ApiError::new("market_app_missing", "Application not found in the market"))
+fn requested<'a>(market: &'a market::Snapshot, input: &Value) -> Result<&'a Package, ApiError> {
+    // Install, adopt and update all write from this same immutable snapshot,
+    // even if a refresh publishes a different package during the operation.
+    let package = market
+        .catalogs()
+        .find(|c| input["source"] == c.source.id)
+        .and_then(|c| c.apps.iter().find(|p| input["id"] == p.manifest.id))
+        .ok_or_else(|| {
+            ApiError::new("market_app_missing", "Application not found in the market")
+        })?;
+    if package
+        .digest
+        .as_deref()
+        .is_some_and(|digest| input["digest"].as_str() != Some(digest))
+    {
+        return Err(ApiError::new(
+            "market_changed",
+            "This app was just updated. Review it again before you continue.",
+        ));
+    }
+    Ok(package)
+}
+
+#[derive(Deserialize)]
+pub(super) struct PreviewInput {
+    url: String,
+}
+
+pub(super) async fn preview(
+    State(state): State<Arc<AppsState>>,
+    Json(input): Json<PreviewInput>,
+) -> Response {
+    skill_response(state.market.preview(input.url.trim().to_owned()).await)
+}
+
+#[derive(Deserialize)]
+pub(super) struct AddInput {
+    token: String,
+}
+
+pub(super) async fn add(
+    State(state): State<Arc<AppsState>>,
+    Json(input): Json<AddInput>,
+) -> Response {
+    with_skill_lock(state, move |state| state.market.add(&input.token)).await
+}
+
+pub(super) async fn remove(
+    State(state): State<Arc<AppsState>>,
+    Path(id): Path<String>,
+) -> Response {
+    with_skill_lock(state, move |state| state.market.remove(&id)).await
+}
+
+#[derive(Deserialize)]
+pub(super) struct RefreshInput {
+    id: Option<String>,
+}
+
+pub(super) async fn refresh(
+    State(state): State<Arc<AppsState>>,
+    Json(input): Json<RefreshInput>,
+) -> Response {
+    skill_response(state.market.refresh(input.id.as_deref()).await)
+}
+
+pub(super) async fn update(
+    State(state): State<Arc<AppsState>>,
+    Json(input): Json<Value>,
+) -> Response {
+    with_skill_lock(state, move |state| {
+        let market = state.market.snapshot()?;
+        let package = requested(&market, &input)?;
+        let app = state.store.get(
+            input["app_id"]
+                .as_str()
+                .ok_or_else(|| ApiError::new("app_id_required", "Expected app_id"))?,
+        )?;
+        let origin = app
+            .market
+            .as_ref()
+            .filter(|origin| {
+                origin.source != "official"
+                    && origin.source == package.source
+                    && origin.id == package.manifest.id
+            })
+            .ok_or_else(|| {
+                ApiError::new(
+                    "market_mismatch",
+                    "Application does not belong to this package",
+                )
+            })?;
+        package.update(&state.store, &state.skills, &app.id, origin)?;
+        Ok(json!({"ok":true}))
+    })
+    .await
 }
 
 pub(super) async fn adopt(
@@ -93,15 +203,15 @@ pub(super) async fn adopt(
     Json(input): Json<Value>,
 ) -> Response {
     with_skill_lock(state, move |state| {
-        let market = market::builtin()?;
-        let package = requested(market, &input)?;
+        let market = state.market.snapshot()?;
+        let package = requested(&market, &input)?;
         let id = input["app_id"]
             .as_str()
             .ok_or_else(|| ApiError::new("app_id_required", "Expected app_id"))?;
         let app = state.store.get(id)?;
         if market
             .matching(&app)
-            .is_none_or(|p| p.manifest.id != package.manifest.id)
+            .is_none_or(|(_, p)| p.source != package.source || p.manifest.id != package.manifest.id)
         {
             return Err(ApiError::new(
                 "market_mismatch",
@@ -123,13 +233,13 @@ pub(super) async fn install(
 }
 
 async fn install_with(state: Arc<AppsState>, input: Value, engines: Engines) -> Response {
-    let market = match market::builtin() {
+    let market = match state.market.snapshot() {
         Ok(market) => market,
         Err(e) => return err_response(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
-    let package = match requested(market, &input) {
+    let package = match requested(&market, &input) {
         Ok(package) => package,
-        Err(e) => return err_response(StatusCode::NOT_FOUND, e),
+        Err(e) => return skill_response(Err(e)),
     };
     if let Some(code) = engines.unavailable(package) {
         return err_response(

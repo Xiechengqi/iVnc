@@ -31,6 +31,19 @@ impl Catalog {
     }
 }
 
+#[derive(serde::Serialize)]
+pub(in crate::apps) struct Change<'a> {
+    pub name: String,
+    installed: Option<String>,
+    new: Option<&'a str>,
+}
+
+pub(in crate::apps) struct Plan<'a> {
+    pub changes: Vec<Change<'a>>,
+    next: Origin,
+    count: usize,
+}
+
 impl Package {
     pub(in crate::apps) fn adopt(
         &self,
@@ -46,14 +59,16 @@ impl Package {
         skills.add_batch(id, documents, || store.set_market(id, &origin))
     }
 
-    fn update(
+    // Both the review screen and the write path compute this from the
+    // current documents. Never trust a client-supplied list of changes.
+    pub(in crate::apps) fn plan(
         &self,
-        store: &AppStore,
         skills: &SkillStore,
         id: &str,
         origin: &Origin,
-    ) -> Result<(), ApiError> {
+    ) -> Result<Plan<'_>, ApiError> {
         let mut next = origin.clone();
+        let mut changes = Vec::new();
         // A new, unrecorded file could also be the user's own copy, even
         // when byte-identical. Recover only additions we started ourselves.
         for (name, expected) in std::mem::take(&mut next.pending) {
@@ -74,21 +89,27 @@ impl Package {
             .collect();
         for name in retired {
             let old = next.skills.remove(&name).unwrap();
-            if skills
-                .document(id, &name)?
-                .is_some_and(|raw| hash(&raw) == old)
-            {
-                skills.remove_document(id, &name, true)?;
+            if let Some(raw) = skills.document(id, &name)?.filter(|raw| hash(raw) == old) {
+                changes.push(Change {
+                    name,
+                    installed: Some(raw),
+                    new: None,
+                });
             }
         }
 
         let names = skills.names(id)?;
-        let mut additions = Vec::new();
+        let mut count = names.len().saturating_sub(changes.len());
         for skill in &self.skills {
             let name = &skill.name;
             let Some(old) = next.skills.get_mut(name) else {
                 if !names.contains(name) {
-                    additions.push(skill);
+                    count += 1;
+                    changes.push(Change {
+                        name: name.clone(),
+                        installed: None,
+                        new: Some(&skill.raw),
+                    });
                     next.pending.insert(name.clone(), hash(&skill.raw));
                 }
                 continue;
@@ -103,18 +124,54 @@ impl Package {
                 // Also repairs a crash after the atomic replacement.
                 *old = new;
             } else if mine == *old {
-                skills.save(id, name, &skill.raw, false)?;
+                changes.push(Change {
+                    name: name.clone(),
+                    installed: Some(raw),
+                    new: Some(&skill.raw),
+                });
                 *old = new;
             }
         }
 
-        if !additions.is_empty() {
-            skills::check_count(names.len() + additions.len())?;
+        Ok(Plan {
+            changes,
+            next,
+            count,
+        })
+    }
+
+    pub(in crate::apps) fn update(
+        &self,
+        store: &AppStore,
+        skills: &SkillStore,
+        id: &str,
+        origin: &Origin,
+    ) -> Result<(), ApiError> {
+        let Plan {
+            changes,
+            mut next,
+            count,
+        } = self.plan(skills, id, origin)?;
+        if !next.pending.is_empty() {
+            skills::check_count(count)?;
+        }
+        for change in &changes {
+            match (change.installed.as_ref(), change.new) {
+                (_, None) => skills.remove_document(id, &change.name, true)?,
+                (Some(_), Some(raw)) => {
+                    skills.save(id, &change.name, raw, false)?;
+                }
+                (None, Some(_)) => {} // Publish additions after recording pending hashes.
+            }
+        }
+        if !next.pending.is_empty() {
             if next != *origin {
                 store.set_market(id, &next)?;
             }
-            for skill in additions {
-                skills.add_document(id, &skill.name, &skill.raw)?;
+            for change in changes {
+                if let (None, Some(raw)) = (change.installed, change.new) {
+                    skills.add_document(id, &change.name, raw)?;
+                }
             }
             next.skills.append(&mut next.pending);
         }
