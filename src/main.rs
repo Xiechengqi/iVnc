@@ -946,7 +946,7 @@ fn run(
                 } else {
                     None
                 };
-                if let Some(request) = &resize {
+                if let Some(request) = resize.as_ref().filter(|r| r.persist) {
                     if let Err(e) = console_config::update(|c| c.display = Some(request.target)) {
                         if let Some(new_pipeline) = replacement {
                             let _ = new_pipeline.stop();

@@ -6,7 +6,7 @@ import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 
 const require = createRequire(new URL('../web/ivnc/package.json', import.meta.url));
-const { chromium } = require('playwright');
+const { chromium, webkit } = require('playwright');
 const dist = new URL('../web/ivnc/dist/', import.meta.url);
 
 function attachMessage(message, expected) {
@@ -17,7 +17,7 @@ function attachMessage(message, expected) {
     return owner;
 }
 
-async function fixture(t, { nativeView = false, holdSignal = false, hasTouch = false } = {}) {
+async function fixture(t, { nativeView = false, holdSignal = false, hasTouch = false, engine = chromium } = {}) {
     const requests = [];
     const server = createServer((req, res) => {
         const path = new URL(req.url, 'http://localhost').pathname;
@@ -42,10 +42,9 @@ async function fixture(t, { nativeView = false, holdSignal = false, hasTouch = f
     if (nativeView) server.on('upgrade', (_, socket) => t.after(() => socket.destroy()));
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
     t.after(() => server.close());
-    const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN });
+    const browser = await engine.launch(engine === chromium ? { executablePath: process.env.CHROME_BIN } : {});
     t.after(() => browser.close());
-    const page = await browser.newPage({ serviceWorkers: 'block', hasTouch });
-    await page.addInitScript(({ nativeView, holdSignal }) => {
+    const mockSockets = ({ nativeView, holdSignal }) => {
         if (nativeView && window !== top) return;
         window.sockets = [];
         window.WebSocket = class extends EventTarget {
@@ -74,8 +73,13 @@ async function fixture(t, { nativeView = false, holdSignal = false, hasTouch = f
             }
             close() {}
         };
-    }, { nativeView, holdSignal });
-    return { page, requests, origin: `http://127.0.0.1:${server.address().port}` };
+    };
+    async function newPage() {
+        const page = await browser.newPage({ serviceWorkers: 'block', hasTouch });
+        await page.addInitScript(mockSockets, { nativeView, holdSignal });
+        return page;
+    }
+    return { page: await newPage(), newPage, requests, origin: `http://127.0.0.1:${server.address().port}` };
 }
 
 async function restoreLink(page) {
@@ -1030,7 +1034,7 @@ async function mainWindows(page, visible = true) {
     }), visible);
 }
 
-test('desktop fit notice respects logical size and lock, applies only on click, undoes once and stays dismissed', async t => {
+test('legacy desktop fit respects logical size and lock, applies and undoes only on click', async t => {
     const { page, origin } = await fixture(t);
     page.setDefaultTimeout(6000);
     await page.route('**/auth/session', route => route.fulfill({json:{
@@ -1042,7 +1046,7 @@ test('desktop fit notice respects logical size and lock, applies only on click, 
         assert.equal(route.request().method(), 'PUT');
         assert.equal(route.request().headers()['x-ivnc-csrf'], 'fit-csrf');
         const { width, height, scale, revision } = route.request().postDataJSON();
-        writes.push({ width, height, scale, revision });
+        writes.push(route.request().postDataJSON());
         return route.fulfill({json:{desktop:{width,height},scale,revision:revision+1}});
     });
     await page.setViewportSize({width:640,height:740});
@@ -1075,7 +1079,7 @@ test('desktop fit notice respects logical size and lock, applies only on click, 
     await openChannel(page);
     await mainWindows(page);
     await showDesktop(page);
-    assert.equal(await box.count(), 0);
+    await box.waitFor();
     assert.equal(writes.length, 2);
 });
 
@@ -1091,7 +1095,7 @@ test('desktop fit notice waits for a window and only times out Undo while idle',
     await showDesktop(page);
     const box = page.locator('.display-notice');
     assert.equal(await box.count(), 0);
-    assert.equal(await page.evaluate(() => localStorage.getItem('ivnc.display-fit.v1:main')), null);
+    assert.equal(await page.evaluate(() => localStorage.getItem('ivnc.display-fit.v2:main')), null);
     await mainWindows(page);
     await box.waitFor();
     await page.clock.install();
@@ -1135,7 +1139,7 @@ test('desktop fit notice targets only an active local worker, reports conflicts 
         ] }), kind);
         const frame = await (await page.locator('.app-stream.active iframe').elementHandle()).contentFrame();
         await openChannel(frame);
-        await showDesktop(frame);
+        await showDesktop(frame, kind === 'remote' ? selectionState(baseSelection, 'other-phone') : {});
         await frame.evaluate(() => parent.postMessage({type:'ivnc-view-state',view:location.pathname,state:'connected'},location.origin));
         await page.locator('.taskbar-app-dot.connected').waitFor({state:'attached'});
         assert.equal(await page.evaluate(() => window.__ivncLocalDisplayId()), kind === 'shared' ? kind : '');
@@ -1144,7 +1148,7 @@ test('desktop fit notice targets only an active local worker, reports conflicts 
             assert.equal(await box.count(), 0);
         } else {
             assert.equal(await box.count(), 0, 'nothing to fit before the first window');
-            assert.equal(await page.evaluate(() => localStorage.getItem('ivnc.display-fit.v1:app:shared')), null);
+            assert.equal(await page.evaluate(() => localStorage.getItem('ivnc.display-fit.v2:app:shared')), null);
             await mainWindows(frame);
             await box.getByRole('button', {name:'适配此屏幕'}).waitFor();
             await frame.evaluate(() => parent.postMessage({type:'ivnc-view-state',view:location.pathname,state:'connected',playback:'playing'},location.origin));
@@ -1162,13 +1166,13 @@ test('desktop fit notice targets only an active local worker, reports conflicts 
     await page.goto(origin + '/app-view/token/');
     await openChannel(page);
     await mainWindows(page);
-    await showDesktop(page);
+    await showDesktop(page, selectionState(baseSelection, 'other-phone'));
     assert.equal(await box.count(), 0);
     assert.equal(writes.length, 1);
 });
 
 test('desktop fit notice tolerates blocked storage and disabled management', async t => {
-    const { page, origin } = await fixture(t);
+    const { page, origin, requests } = await fixture(t);
     page.setDefaultTimeout(6000);
     let enabled = false;
     await page.route('**/ui-config', route => route.fulfill({json:{features:{console:enabled}}}));
@@ -1178,12 +1182,245 @@ test('desktop fit notice tolerates blocked storage and disabled management', asy
         await page.setViewportSize({width:390,height:760});
         await page.evaluate(() => Object.defineProperty(window,'localStorage',{get(){throw new Error('denied')}}));
         await mainWindows(page);
-        await showDesktop(page);
+        await showDesktop(page, selectionState(baseSelection, enabled ? null : 'other-phone'));
         const box = page.locator('.display-notice');
         if (enabled) {
             await box.getByRole('button', {name:'Close'}).click();
             await showDesktop(page);
         }
         assert.equal(await box.count(), 0);
+        assert(!requests.includes('/api/console/display'));
     }
 });
+
+const baseSelection = { width: 1920, height: 1080, scale: 1 };
+function selectionState(selection = baseSelection, fit = null, revision = 1) {
+    const { width, height, scale } = selection;
+    return { runtime: 'one', base: baseSelection, fit, revision, scale, locked: false,
+        desktop: { width, height }, encoded: { width, height } };
+}
+
+// Contexts share a compositor but have independent preferences. Explicitly
+// deliver broadcasts so we can interleave focus, input and channel recovery.
+async function fitClients(t, engine) {
+    const { page: phone, newPage, origin } = await fixture(t, { engine });
+    const computer = await newPage();
+    const writes = [], errors = [];
+    let state = selectionState();
+    for (const page of [phone, computer]) {
+        page.setDefaultTimeout(6000);
+        page.on('pageerror', error => errors.push(error.message));
+        await page.route('**/ui-config', route => route.fulfill({ json: { features: { console: true } } }));
+        await page.route('**/api/console/display**', route => {
+            const request = route.request();
+            if (request.method() === 'PUT') {
+                const body = request.postDataJSON();
+                writes.push(body);
+                const revision = body.revision + 1;
+                state = selectionState(body.base ? state.base : body, body.fit || null, revision);
+            }
+            return route.fulfill({ json: state });
+        });
+    }
+    t.after(() => assert.deepEqual(errors, []));
+    await phone.setViewportSize({ width: 390, height: 760 });
+    async function open(page, initial = state) {
+        await page.goto(origin);
+        await openChannel(page);
+        await mainWindows(page);
+        await showDesktop(page, initial);
+    }
+    const broadcast = () => Promise.all([phone, computer].map(page => showDesktop(page, state)));
+    return { phone, computer, origin, writes, open, broadcast, state: () => state };
+}
+
+const refocus = page => page.evaluate(() => window.dispatchEvent(new Event('focus')));
+const nextWrite = page => page.waitForResponse(r => r.request().method() === 'PUT' && r.url().includes('/api/console/display'));
+
+for (const engine of [chromium, webkit]) {
+    test(`device fit follows arrivals without alternating across broadcasts or reconnects in ${engine.name()}`, async t => {
+        const { phone, computer, open, writes, broadcast, state } = await fitClients(t, engine);
+        await open(phone);
+        const notice = phone.locator('.display-notice');
+        assert.match(await notice.innerText(), /For this device\. Other devices return to their own size when they open it\./);
+        await notice.getByRole('button', { name: 'Fit to this screen' }).click();
+        await notice.getByRole('button', { name: 'Undo' }).waitFor();
+        const { fit, width, height } = writes[0];
+        assert.match(fit, /^[A-Za-z0-9_-]{8,64}$/);
+        assert.equal(width, 390);
+        assert.equal(height, await phone.evaluate(() => Math.floor((innerHeight -
+            parseFloat(getComputedStyle(document.getElementById('app')).getPropertyValue('--ivnc-toolbar-height'))) / 2) * 2));
+        await showDesktop(phone, state());
+        await Promise.all([nextWrite(computer), open(computer)]);
+        assert.deepEqual(writes[1], { base: true, revision: 2 });
+        await broadcast();
+        await Promise.all([nextWrite(phone), refocus(phone)]);
+        assert.deepEqual(writes[2], { ...writes[0], revision: 3 });
+        await broadcast();
+        for (const page of [computer, phone]) {
+            await openChannel(page);
+            await showDesktop(page, state());
+            await page.evaluate(() => document.dispatchEvent(new PointerEvent('pointermove', { bubbles: true })));
+        }
+        await broadcast();
+        await phone.waitForTimeout(2200);
+        assert.equal(writes.length, 3);
+        assert.equal(await notice.count(), 0);
+        await Promise.all([nextWrite(computer), computer.mouse.move(123, 150)]);
+        assert.deepEqual(writes[3], { base: true, revision: 4 });
+        await broadcast();
+        await Promise.all([nextWrite(phone), phone.keyboard.press('a')]);
+        assert.deepEqual(writes[4], { ...writes[0], revision: 5 });
+        await broadcast();
+        await phone.setViewportSize({ width: 390, height: 720 });
+        await refocus(phone);
+        await phone.setViewportSize({ width: 760, height: 390 });
+        await phone.evaluate(() => visualViewport.dispatchEvent(new Event('resize')));
+        await phone.keyboard.press('b');
+        await phone.waitForTimeout(250);
+        assert.equal(writes.length, 5, 'address bar, rotation, keyboard and own input');
+        await Promise.all([nextWrite(phone), refocus(phone)]);
+        assert.equal(writes[5].width, 760);
+        assert.equal(writes[5].fit, fit);
+        await broadcast();
+        await computer.evaluate(() => {
+            Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+            document.dispatchEvent(new Event('visibilitychange'));
+        });
+        await refocus(computer);
+        await computer.mouse.move(133, 150);
+        await computer.waitForTimeout(150);
+        assert.equal(writes.length, 6);
+        await Promise.all([nextWrite(computer), computer.evaluate(() => {
+            delete document.hidden;
+            document.dispatchEvent(new Event('visibilitychange'));
+        })]);
+        assert.deepEqual(writes[6], { base: true, revision: 7 });
+        await Promise.all([nextWrite(phone), open(phone)]);
+        assert.equal(writes[7].fit, fit, 'reload remembers the browser and its preference');
+        assert.equal(await notice.count(), 0);
+        const doubled = { width: writes[7].width * 2, height: writes[7].height * 2, scale: 2 };
+        await showDesktop(phone, selectionState(doubled, fit, 10));
+        await Promise.all([nextWrite(phone), refocus(phone)]);
+        assert.equal(writes[8].scale, 1, 'equal logical dimensions with a different scale still need a fit');
+    });
+
+    test(`device fit offers legacy portrait recovery and persists only dismissal in ${engine.name()}`, async t => {
+        const { computer, open, writes } = await fitClients(t, engine);
+        const portrait = { width: 780, height: 1448, scale: 2 };
+        const saved = { ...selectionState(portrait), base: portrait };
+        const zh = engine === webkit;
+        await computer.addInitScript(zh => {
+            localStorage.setItem('ivnc.lang', zh ? 'zh' : 'en');
+            localStorage.setItem('ivnc.display-fit.v1:main', '1');
+        }, zh);
+        const notice = computer.locator('.display-notice');
+        await open(computer, saved);
+        assert.match(await notice.innerText(), zh ? /画面与此屏幕的形状不符/ : /The picture does not match this screen/);
+        const close = notice.getByRole('button', { name: zh ? '关闭' : 'Close' });
+        await close.press('Escape');
+        await showDesktop(computer, saved);
+        assert.equal(await notice.count(), 0);
+        assert.equal(await computer.evaluate(() => localStorage.getItem('ivnc.display-fit.v2:main')), null);
+        await open(computer, saved);
+        await close.click();
+        await showDesktop(computer, saved);
+        await open(computer, saved);
+        assert.equal(await notice.count(), 0);
+        assert.deepEqual(writes, []);
+    });
+
+    test(`device fit undo, blocked storage and runtime replacement in ${engine.name()}`, async t => {
+        const { phone, open, writes, state } = await fitClients(t, engine);
+        await open(phone);
+        const notice = phone.locator('.display-notice');
+        await notice.getByRole('button', { name: 'Fit to this screen' }).click();
+        await notice.getByRole('button', { name: 'Undo' }).click();
+        await notice.waitFor({ state: 'detached' });
+        assert.deepEqual(writes[1], { base: true, revision: 2 });
+        await showDesktop(phone, state());
+        await refocus(phone);
+        assert.equal(await notice.count(), 0, 'one prompt per page');
+        await open(phone);
+        await notice.waitFor();
+        assert.equal(writes.length, 2);
+        await phone.evaluate(() => Object.defineProperty(window, 'localStorage', { get() { throw Error('denied'); } }));
+        await notice.getByRole('button', { name: 'Fit to this screen' }).click();
+        await notice.getByRole('button', { name: 'Undo' }).waitFor();
+        await showDesktop(phone, state());
+        await Promise.all([nextWrite(phone), showDesktop(phone, { ...selectionState(), runtime: 'two' })]);
+        assert.match(writes[2].fit, /^[A-Za-z0-9_-]{8,64}$/);
+        assert.equal(writes[3].fit, writes[2].fit);
+        assert.equal(writes.length, 4);
+    });
+
+    test(`device fit waits for pending transactions and retries failures only once in ${engine.name()}`, async t => {
+        const { computer, open } = await fitClients(t, engine);
+        const foreign = selectionState({ width: 780, height: 1448, scale: 2 }, 'other-phone', 7);
+        const requests = [];
+        await computer.route('**/api/console/display', route => {
+            const req = route.request();
+            requests.push(req.method() === 'GET' ? 'GET' : req.postDataJSON());
+            if (req.method() === 'GET') return route.fulfill({ json: { ...foreign, revision: 8 } });
+            if (requests.length === 1) return route.fulfill({ status: 409, json: { error: 'pending' } });
+            return route.abort();
+        });
+        await open(computer, { ...foreign, locked: true });
+        await refocus(computer);
+        await open(computer, { ...foreign, pending: baseSelection });
+        await refocus(computer);
+        assert.deepEqual(requests, []);
+        const failed = () => computer.waitForEvent('requestfailed', r => r.url().endsWith('/api/console/display'));
+        await Promise.all([failed(), showDesktop(computer, foreign)]);
+        await showDesktop(computer, foreign);
+        await computer.mouse.move(100, 150);
+        await computer.waitForTimeout(200);
+        const pair = [{ base: true, revision: 7 }, 'GET', { base: true, revision: 8 }];
+        assert.deepEqual(requests, pair);
+        await refocus(computer);
+        await computer.waitForTimeout(500);
+        assert.deepEqual(requests, [...pair, ...pair]);
+        assert.equal(await computer.locator('.display-notice').count(), 0);
+    });
+
+    test(`device fit is scoped to the active local worker and sees trusted input inside it in ${engine.name()}`, async t => {
+        const { phone, origin, writes, state } = await fitClients(t, engine);
+        const scopes = [];
+        phone.on('request', r => {
+            if (r.method() === 'PUT') scopes.push(new URL(r.url()).searchParams.get('app_id'));
+        });
+        await phone.route('**/api/apps/*/view', route => route.fulfill({ json: { url: '/app-view/token/' } }));
+        await phone.goto(origin + '/?app=local');
+        await openChannel(phone);
+        await phone.evaluate(() => __ivncWebRTC.ontaskbarupdate({
+            windows: [{ id: 0, title: 'Editor', focused: true }],
+            apps: [{ id: 'local', name: 'Local', kind: 'shared', status: 'running' }],
+        }));
+        await showDesktop(phone, selectionState());
+        const frame = await (await phone.locator('.app-stream.active iframe').elementHandle()).contentFrame();
+        await openChannel(frame);
+        await mainWindows(frame);
+        await showDesktop(frame, selectionState());
+        const connected = () => frame.evaluate(() =>
+            parent.postMessage({ type: 'ivnc-view-state', view: location.pathname, state: 'connected' }, location.origin));
+        await connected();
+        const notice = phone.locator('.display-notice');
+        await notice.getByRole('button', { name: 'Fit to this screen' }).click();
+        await notice.getByRole('button', { name: 'Undo' }).waitFor();
+        await showDesktop(frame, state());
+        await phone.evaluate(() => document.querySelector('.toolbar-list [data-key^="window:"]').click());
+        await phone.waitForFunction(() => !window.__ivncLocalDisplayId());
+        await showDesktop(frame, selectionState(baseSelection, null, 3));
+        await Promise.all([nextWrite(phone), phone.evaluate(() => document.querySelector('[data-key="app:local"]').click())]);
+        assert.deepEqual(writes[1], { ...writes[0], revision: 3 });
+        await showDesktop(frame, state());
+        await openChannel(frame);
+        await showDesktop(frame, selectionState(baseSelection, null, 5));
+        await connected();
+        await phone.waitForTimeout(300);
+        assert.equal(writes.length, 2, 'channel recovery is not an arrival');
+        await Promise.all([nextWrite(phone), phone.mouse.move(133, 330)]);
+        assert.deepEqual(writes[2], { ...writes[0], revision: 5 });
+        assert.deepEqual(scopes, ['local', 'local', 'local']);
+    });
+}

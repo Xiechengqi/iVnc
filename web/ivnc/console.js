@@ -2,7 +2,7 @@ import { getLang, onLangChange, APP_STRINGS, remoteStateText, serverErrorText } 
 import { notifyAppStarted } from './app-streams.js';
 import { createOrderNotifications } from './app-order.js';
 import { createConsoleDialogs } from './console-dialogs.js';
-import { applyDesktop, desktopSelection, displayUrl, fitViewer } from './display-fit.mjs';
+import { changeDesktop, desktopSelection, displayUrl } from './display-fit.mjs';
 import { enhanceSelect } from './select-control.js';
 import { createChromePreset } from './chrome-preset.js';
 import { createSettingsActions } from './settings-actions.js';
@@ -53,8 +53,10 @@ let lastOverviewAt = 0;
 
 const I18N = {
     en: {
-        displayTitle: 'Desktop resolution', displayHint: 'Choose the main desktop or any running local desktop app. Changes affect every connection to that desktop. Fit window and fill screen affect only this browser.',
+        displayTitle: 'Desktop resolution', displayHint: 'Fit to this screen is for this device. Other devices return to their own size when they open it. Apply and Restore default save the base for everyone.',
         displayScale: 'Interface scale', displayFit: 'Fit to this screen', displayReset: 'Restore default', displayUndo: 'Undo',
+        displayFitActive: 'Device fit', displayBase: 'Base', displayChanged: 'Desktop updated',
+        displayLegacy: 'Changes affect every connection and are saved on the server.',
         displayConflict: 'Another viewer changed this desktop. Review the current settings and try again.',
         displayInvalid: 'Use even dimensions and at least 320 × 200 logical pixels at the selected scale.',
         displayScope: 'Desktop', displayMain: 'Main desktop', displayWidth: 'Width', displayHeight: 'Height', displayApply: 'Apply to selected desktop',
@@ -293,8 +295,10 @@ const I18N = {
         // runs
     },
     zh: {
-        displayTitle: '桌面分辨率', displayHint: '可选择主桌面或本机正在运行的任一桌面应用。修改会影响所选桌面的所有连接。适应窗口和铺满屏幕仅影响当前浏览器。',
+        displayTitle: '桌面分辨率', displayHint: '“适配此屏幕”只影响此设备的使用，其他设备打开时会恢复各自的大小。应用或恢复默认会保存所有设备的基础设置。',
         displayScale: '界面缩放', displayFit: '适配此屏幕', displayReset: '恢复默认', displayUndo: '撤销',
+        displayFitActive: '设备适配中', displayBase: '基础设置', displayChanged: '桌面已更新',
+        displayLegacy: '更改会影响所有连接，并保存在服务器上。',
         displayConflict: '其他连接正在修改或已修改此桌面。请核对当前设置后重试。',
         displayInvalid: '请使用偶数宽高，并确保缩放后的逻辑尺寸至少为 320 × 200。',
         displayScope: '桌面', displayMain: '主桌面', displayWidth: '宽度', displayHeight: '高度', displayApply: '应用到所选桌面',
@@ -1219,7 +1223,12 @@ function paintDisplayState(resetInputs = true) {
     if (resetInputs) fillDisplay(desktopSelection(s));
     disableDisplay(s.locked || !!s.pending);
     document.getElementById('display-undo').hidden = !displayUndo || s.locked || !!s.pending;
-    setTextById('display-status', s.locked ? t('displayLocked') : s.pending ? t('displayBusy') : t('displayDimensions')(s));
+    setTextById('display-hint', t(s.base ? 'displayHint' : 'displayLegacy'));
+    let status = t('displayDimensions')(s);
+    if (s.base && s.fit) {
+        status = `${t('displayFitActive')} · ${status} · ${t('displayBase')} ${s.base.width}×${s.base.height} @ ${scaleLabel(s.base.scale)}`;
+    }
+    setTextById('display-status', s.locked ? t('displayLocked') : s.pending ? t('displayBusy') : status);
     clearTimeout(displayPollTimer);
     if (s.pending && activeSection === 'settings') displayPollTimer = setTimeout(() => loadDisplay(), 300);
 }
@@ -1247,20 +1256,21 @@ async function saveDisplay(action) {
     disableDisplay(true);
     setTextById('display-status', t('displayBusy'));
     try {
-        if (action === 'fit') fillDisplay(fitViewer());
-        if (action === 'undo') fillDisplay(displayUndo);
         if (action === 'reset') {
             const { display } = await fetchJson(CONSOLE_API + '/overview');
             if (generation !== displayLoading) return;
             fillDisplay({ width: display.configured_width, height: display.configured_height,
                 scale: Math.round((display.configured_scale ?? 1) * 120) / 120 });
         }
-        const selection = { width: numberValue('display-width'), height: numberValue('display-height'), scale: numberValue('display-scale') };
-        const s = await applyDesktop(scope, selection, previous.revision);
+        const selection = action === 'undo' ? displayUndo : {
+            width: numberValue('display-width'), height: numberValue('display-height'), scale: numberValue('display-scale'),
+        };
+        const { state, undo } = await changeDesktop(scope, previous, action, selection);
         if (generation !== displayLoading) return;
-        displayUndo = action !== 'undo' && s.revision !== previous.revision ? desktopSelection(previous) : null;
-        displaySnapshot = s; paintDisplayState();
-        toast(t('displaySaved'), 'ok'); loadOverview();
+        displayUndo = undo;
+        displaySnapshot = state; paintDisplayState();
+        toast(t(action === 'fit' || action === 'undo' ? 'displayChanged' : 'displaySaved'), 'ok');
+        loadOverview();
     } catch(e) {
         if (generation !== displayLoading) return;
         // Never resubmit an old selection automatically after a conflict.

@@ -3661,7 +3661,7 @@ export default function webrtc() {
 					},
 				});
 				window.__ivncLocalDisplayId = () => appStreams?.localDisplay()?.id || '';
-				fitNotice = createFitNotice(appStreams, () => !!lastTaskbarData.windows?.length);
+				fitNotice = createFitNotice(appStreams, () => lastTaskbarData.windows?.length);
 				desktopLauncher = createDesktopLauncher(appStreams, consoleController, playing, {
 					refocus: focusApplication, onToggle: open => open ? showTaskbar() : hideTaskbar(),
 				});

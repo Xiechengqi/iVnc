@@ -302,7 +302,8 @@ const cases = [
     ['desktop resolution uses the viewer, honors locks and reloads concurrent changes without retry', async ({page,frame,calls}) => {
         const writes = [];
         const main = {desktop:{width:1920,height:1080},scale:1,revision:7,locked:true};
-        let worker = {desktop:{width:1600,height:1000},scale:163/120,revision:2,locked:false};
+        const base = {width:1600,height:1000,scale:163/120};
+        let worker = {desktop:{width:1600,height:1000},scale:base.scale,revision:2,locked:false,base,fit:null};
         let conflict = false;
         await page.route('**/api/apps',route=>route.fulfill({json:{apps:[
             {id:'local',name:'Local',app_type:'desktop',sharing:{enabled:false},status:'running'},
@@ -320,7 +321,9 @@ const cases = [
                     worker = {...worker,revision:worker.revision+1,scale:2};
                     return route.fulfill({status:409,json:{error:'stale'}});
                 }
-                worker = {...worker,desktop:{width:body.width,height:body.height},scale:body.scale,revision:body.revision+1};
+                const {width,height,scale} = body.base ? worker.base : body;
+                worker = {...worker,desktop:{width,height},scale,revision:body.revision+1,fit:body.fit || null,
+                    base:body.fit ? worker.base : {width,height,scale}};
             }
             return route.fulfill({json:{...(app ? worker : main),encoded:{width:1280,height:720}}});
         });
@@ -351,20 +354,35 @@ const cases = [
         assert(await frame.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
         await frame.getByRole('button',{name:'Fit to this screen'}).click();
         await frame.locator('#display-undo:enabled').waitFor();
-        assert.deepEqual(writes[0],{app:'local',width:640,height:1448,scale:2,revision:2});
+        const fit = writes[0].fit;
+        assert.match(fit,/^[A-Za-z0-9_-]{8,64}$/);
+        const wantsFit = () => page.evaluate(()=>localStorage.getItem('ivnc.display-auto-fit.v1:app:local'));
+        assert.deepEqual(writes[0],{app:'local',width:640,height:1448,scale:2,fit,revision:2});
+        assert.equal(await wantsFit(),'1');
+        assert.match(await frame.locator('#display-status').innerText(),/Device fit.*Base 1600×1000 @ 135.83%/);
+        assert.equal(await page.evaluate(()=>localStorage.getItem('ivnc.display-auto-fit.v1:main')),null);
         assert.equal(await frame.locator('#display-height').inputValue(),'1448');
         await frame.locator('#display-undo').click();
         await frame.locator('#display-reset:enabled').waitFor();
-        assert.deepEqual(writes[1],{app:'local',width:1600,height:1000,scale:163/120,revision:3});
+        assert.deepEqual(writes[1],{app:'local',base:true,revision:3});
+        assert.equal(await wantsFit(),null);
+        await frame.locator('#display-fit').click();
         await frame.getByRole('button',{name:'Restore default'}).click();
         await frame.locator('#display-apply:enabled').waitFor();
-        assert.deepEqual(writes[2],{app:'local',width:1280,height:800,scale:1.25,revision:4});
+        assert.deepEqual(writes[3],{app:'local',width:1280,height:800,scale:1.25,revision:5});
+        assert.equal(await wantsFit(),null);
+        await frame.locator('#display-fit').click();
+        await frame.locator('#display-apply').click();
+        await frame.locator('#display-apply:enabled').waitFor();
+        assert.deepEqual(writes[5],{app:'local',width:640,height:1448,scale:2,revision:7});
+        assert.equal(await wantsFit(),null);
+        assert.doesNotMatch(await frame.locator('#display-status').innerText(),/Device fit/);
         conflict = true;
         await scale.press('End'); await scale.press('Enter');
         await frame.locator('#display-apply').click();
         await frame.locator('#display-apply:enabled').waitFor();
-        assert.equal(writes[3].scale,3);
-        assert.equal(writes.length,4);
+        assert.equal(writes[6].scale,3);
+        assert.equal(writes.length,7);
         assert.equal(await frame.locator('#display-scale').inputValue(),'2');
         assert(await frame.locator('#display-undo').isHidden());
         assert(calls.filter(c=>c.url==='/api/console/display' && c.method==='PUT').every(c=>c.csrf==='fixture-csrf'));
