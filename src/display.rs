@@ -1,4 +1,4 @@
-//! Authoritative desktop geometry. Viewer viewports never change this state.
+//! Authoritative desktop geometry. Only console requests can change the selection.
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
 use tokio::sync::oneshot;
@@ -37,7 +37,7 @@ pub fn default_scale() -> f64 {
     1.0
 }
 
-/// One persistent selection. Physical dimensions also describe the encoder
+/// One desktop selection. Physical dimensions also describe the encoder
 /// source, while scale only affects the compositor's logical coordinate space.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Desktop {
@@ -73,6 +73,10 @@ impl Desktop {
 #[derive(Clone, Debug, Serialize)]
 pub struct DisplayState {
     pub protocol: u8,
+    /// Stable across reconnects, unique to this compositor lifetime.
+    pub runtime: String,
+    pub base: Desktop,
+    pub fit: Option<String>,
     /// Changes only when desktop size or interface scale changes, never for an encoder rebuild.
     pub revision: u64,
     pub desktop: Size,
@@ -86,16 +90,36 @@ pub struct DisplayState {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-pub struct Resize {
-    pub width: u32,
-    pub height: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scale: Option<f64>,
-    pub revision: u64,
+#[serde(untagged, deny_unknown_fields)]
+pub enum Resize {
+    Set {
+        width: u32,
+        height: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scale: Option<f64>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "present_fit"
+        )]
+        fit: Option<String>,
+        revision: u64,
+    },
+    Restore {
+        base: bool,
+        revision: u64,
+    },
+}
+
+// Only omission means "save". Never turn an explicit null into a base write.
+fn present_fit<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
 }
 
 pub struct ResizeRequest {
     pub target: Desktop,
+    pub persist: bool,
+    fit: Option<String>,
     reply: oneshot::Sender<Result<DisplayState, String>>,
 }
 
@@ -111,6 +135,9 @@ impl DisplayController {
         Self(Mutex::new(Inner {
             state: DisplayState {
                 protocol: 1,
+                runtime: uuid::Uuid::new_v4().to_string(),
+                base: initial,
+                fit: None,
                 revision: 1,
                 desktop: initial.size,
                 scale: initial.scale,
@@ -136,23 +163,49 @@ impl DisplayController {
         if inner.state.locked {
             return Err((423, "Desktop size is locked by server configuration".into()));
         }
-        if resize.revision != inner.state.revision || inner.state.pending.is_some() {
+        let revision = match resize {
+            Resize::Set { revision, .. } | Resize::Restore { revision, .. } => revision,
+        };
+        if revision != inner.state.revision || inner.state.pending.is_some() {
             return Err((
                 409,
                 "Desktop size changed or another change is pending; reload before applying".into(),
             ));
         }
-        let target = Desktop::new(
-            resize.width,
-            resize.height,
-            resize.scale.unwrap_or(inner.state.scale),
-        )
-        .validate()
-        .map_err(|e| (400, e))?;
+        let (target, persist, fit) = match resize {
+            Resize::Restore { base: true, .. } => (inner.state.base, false, None),
+            Resize::Restore { base: false, .. } => return Err((400, "Expected base: true".into())),
+            Resize::Set {
+                width,
+                height,
+                scale,
+                fit,
+                ..
+            } => {
+                if let Some(id) = &fit {
+                    if !(8..=64).contains(&id.len())
+                        || !id
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                    {
+                        return Err((400, "Invalid fit device id".into()));
+                    }
+                }
+                let target = Desktop::new(width, height, scale.unwrap_or(inner.state.scale))
+                    .validate()
+                    .map_err(|e| (400, e))?;
+                (target, fit.is_none(), fit)
+            }
+        };
         let (reply, rx) = oneshot::channel();
         inner.state.pending = Some(target);
         inner.state.last_error = None;
-        inner.queued = Some(ResizeRequest { target, reply });
+        inner.queued = Some(ResizeRequest {
+            target,
+            persist,
+            fit,
+            reply,
+        });
         Ok(rx)
     }
 
@@ -171,6 +224,11 @@ impl DisplayController {
         let mut inner = self.0.lock().unwrap();
         inner.state.pending = None;
         if result.is_ok() {
+            if request.persist {
+                inner.state.base = request.target;
+            }
+            inner.state.fit = request.fit;
+            // Metadata is broadcast too, but existing pointer coordinates remain valid.
             inner.state.encoded = encoded;
             if inner.state.desktop != request.target.size
                 || inner.state.scale != request.target.scale
@@ -286,7 +344,8 @@ mod tests {
         let c = DisplayController::new(Desktop::new(1920, 1080, 1.0), false);
         for (scale, revision) in [(2.001, 1), (2.0, 2)] {
             let mut rx = c
-                .request(Resize {
+                .request(Resize::Set {
+                    fit: None,
                     width: 1920,
                     height: 1080,
                     scale: Some(scale),
@@ -306,7 +365,8 @@ mod tests {
         let s = rx.try_recv().unwrap().unwrap();
         assert_eq!((s.revision, s.scale), (3, 2.0));
         assert_eq!(
-            c.request(Resize {
+            c.request(Resize::Set {
+                fit: None,
                 width: 320,
                 height: 200,
                 revision: 3,
@@ -316,6 +376,124 @@ mod tests {
             .0,
             400
         );
+    }
+
+    #[test]
+    fn fit_restore_and_save_are_transactional_even_at_the_same_size() {
+        let base = Desktop::new(1920, 1080, 1.5);
+        let phone = Desktop::new(780, 1448, 2.0);
+        let c = DisplayController::new(base, false);
+        let fit = |revision| Resize::Set {
+            width: phone.size.width,
+            height: phone.size.height,
+            scale: Some(phone.scale),
+            fit: Some("phone_01".into()),
+            revision,
+        };
+        let restore = || serde_json::from_str(r#"{"base":true,"revision":2}"#).unwrap();
+        let save = || serde_json::from_str(r#"{"width":780,"height":1448,"revision":2}"#).unwrap();
+        let finish = |change, persist, result: Result<(), String>| {
+            let mut reply = c.request(change).unwrap();
+            let request = c.take_request().unwrap();
+            assert_eq!(request.persist, persist);
+            assert_eq!(c.snapshot().pending, Some(request.target));
+            let size = request.target.size;
+            c.complete(request, result, size);
+            reply.try_recv().unwrap()
+        };
+
+        assert_eq!(
+            DisplayController::new(base, true)
+                .request(fit(1))
+                .unwrap_err()
+                .0,
+            423
+        );
+        assert!(finish(fit(1), false, Err("pipeline".into())).is_err());
+        assert_eq!((c.snapshot().fit, c.snapshot().base), (None, base));
+        let fitted = finish(fit(1), false, Ok(())).unwrap();
+        assert_eq!(fitted.fit.as_deref(), Some("phone_01"));
+        assert_eq!(
+            (fitted.desktop, fitted.scale, fitted.base),
+            (phone.size, phone.scale, base)
+        );
+        assert_eq!(c.request(fit(1)).unwrap_err().0, 409);
+        assert!(finish(restore(), false, Err("allocation".into())).is_err());
+        assert!(finish(save(), true, Err("write".into())).is_err());
+        assert_eq!(c.snapshot().fit, fitted.fit);
+        assert_eq!(c.snapshot().base, base);
+        assert_eq!(c.snapshot().revision, 2);
+
+        let restored = finish(restore(), false, Ok(())).unwrap();
+        assert_eq!(
+            (restored.desktop, restored.scale, restored.fit),
+            (base.size, base.scale, None)
+        );
+        assert_eq!(restored.base, base);
+        assert_eq!(restored.revision, 3);
+        finish(fit(3), false, Ok(())).unwrap();
+        let saved = finish(
+            Resize::Set {
+                width: 780,
+                height: 1448,
+                scale: None,
+                fit: None,
+                revision: 4,
+            },
+            true,
+            Ok(()),
+        )
+        .unwrap();
+        assert_eq!((saved.revision, saved.base, saved.fit), (4, phone, None));
+        let same = finish(fit(4), false, Ok(())).unwrap();
+        assert_eq!(same.fit.as_deref(), Some("phone_01"));
+        assert_eq!(same.revision, 4);
+        assert_eq!(same.runtime, fitted.runtime);
+        let restarted = DisplayController::new(saved.base, false).snapshot();
+        assert_eq!((restarted.desktop, restarted.fit), (phone.size, None));
+        assert_ne!(restarted.runtime, same.runtime);
+    }
+
+    #[test]
+    fn temporary_requests_require_an_unambiguous_action_and_valid_device_id() {
+        let c = DisplayController::new(Desktop::new(800, 600, 1.0), false);
+        for id in [
+            "",
+            "1234567",
+            "a.bcd0123",
+            "abcd efgh",
+            "无效字符",
+            &"A".repeat(65),
+        ] {
+            let change = serde_json::from_value(serde_json::json!({
+                "width":800,"height":600,"fit":id,"revision":1
+            }))
+            .unwrap();
+            assert_eq!(c.request(change).unwrap_err().0, 400);
+        }
+        for body in [
+            r#"{"width":800,"height":600,"fit":null,"revision":1}"#,
+            r#"{"width":800,"height":600,"base":true,"revision":1}"#,
+            r#"{"fit":"a-B_cDEF","base":true,"revision":1}"#,
+        ] {
+            assert!(serde_json::from_str::<Resize>(body).is_err());
+        }
+        let id = "a-B_cD09".repeat(8);
+        let change = serde_json::from_value(serde_json::json!({
+            "width":800,"height":600,"fit":id,"revision":1
+        }))
+        .unwrap();
+        let _reply = c.request(change).unwrap();
+        assert_eq!(
+            c.request(Resize::Restore {
+                base: true,
+                revision: 1
+            })
+            .unwrap_err()
+            .0,
+            409
+        );
+        assert_eq!(c.take_request().unwrap().fit.as_deref(), Some(id.as_str()));
     }
 
     #[test]
@@ -329,7 +507,8 @@ mod tests {
     fn changes_are_transactional_and_revisioned() {
         let c = DisplayController::new(Desktop::new(1920, 1080, 1.5), false);
         let mut rx = c
-            .request(Resize {
+            .request(Resize::Set {
+                fit: None,
                 width: 1280,
                 height: 720,
                 scale: Some(2.0),
@@ -337,7 +516,8 @@ mod tests {
             })
             .unwrap();
         assert!(c
-            .request(Resize {
+            .request(Resize::Set {
+                fit: None,
                 width: 800,
                 height: 600,
                 scale: None,
@@ -361,7 +541,8 @@ mod tests {
         assert_eq!(snapshot["last_error"], "allocation failed");
         assert!(snapshot.get("error").is_none());
         let mut rx = c
-            .request(Resize {
+            .request(Resize::Set {
+                fit: None,
                 width: 1280,
                 height: 720,
                 scale: Some(2.0),
@@ -373,7 +554,8 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap().unwrap().revision, 2);
         assert!(c.snapshot().last_error.is_none());
         assert!(c
-            .request(Resize {
+            .request(Resize::Set {
+                fit: None,
                 width: 800,
                 height: 600,
                 scale: None,
@@ -389,7 +571,8 @@ mod tests {
     fn locked_and_cancelled_requests() {
         let c = DisplayController::new(Desktop::new(800, 600, 1.0), true);
         assert_eq!(
-            c.request(Resize {
+            c.request(Resize::Set {
+                fit: None,
                 width: 1280,
                 height: 720,
                 scale: None,
@@ -401,7 +584,8 @@ mod tests {
         );
         let c = DisplayController::new(Desktop::new(800, 600, 2.0), false);
         drop(
-            c.request(Resize {
+            c.request(Resize::Set {
+                fit: None,
                 width: 1280,
                 height: 720,
                 scale: Some(2.0),
