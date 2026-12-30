@@ -82,7 +82,8 @@ const clickTab = async selector => {
     await mouse('mousePressed',point.x,point.y); await mouse('mouseReleased',point.x,point.y);
 };
 const key = async (name, code = name, modifiers = 0) => {
-    await call('Input.dispatchKeyEvent', { type: 'keyDown', key: name, code, modifiers });
+    await call('Input.dispatchKeyEvent', { type: 'keyDown', key: name, code, modifiers,
+        ...(name === 'Enter' ? { text: '\r' } : {}) });
     await call('Input.dispatchKeyEvent', { type: 'keyUp', key: name, code, modifiers });
 };
 const openAppMenu = async (id, keyboard = false) => {

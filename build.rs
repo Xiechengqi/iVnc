@@ -18,6 +18,7 @@ fn main() {
     println!("cargo:rerun-if-changed=market");
 
     emit_build_metadata();
+    build_startup_check();
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR is not set"));
     let out_file = out_dir.join(MIAO_BIN);
@@ -46,6 +47,38 @@ fn main() {
         download_binary(&cache_file, &url);
     }
     copy_binary(&cache_file, &out_file);
+}
+
+fn build_startup_check() {
+    println!("cargo:rustc-check-cfg=cfg(ivnc_startup)");
+    if env::var("TARGET").as_deref() != Ok("x86_64-unknown-linux-gnu") {
+        return;
+    }
+    println!("cargo:rustc-cfg=ivnc_startup");
+    println!("cargo:rerun-if-changed=src/startup");
+    // No relocations, TLS, compiler-generated libc calls or stack canary before ld.so.
+    let objects = cc::Build::new()
+        .cargo_metadata(false)
+        .files([
+            "src/startup/entry.c",
+            "src/startup/probe.c",
+            "src/startup/diagnostic.c",
+        ])
+        .opt_level(2)
+        .flag("-ffreestanding")
+        .flag("-fno-builtin")
+        .flag("-fno-stack-protector")
+        .flag("-fcf-protection=none")
+        .flag_if_supported("-fno-tree-loop-distribute-patterns")
+        .flag("-fno-jump-tables")
+        .flag("-fno-lto")
+        .flag("-fPIE")
+        .flag("-fvisibility=hidden")
+        .compile_intermediates();
+    for object in objects {
+        println!("cargo:rustc-link-arg-bins={}", object.display());
+    }
+    println!("cargo:rustc-link-arg-bins=-Wl,-e,ivnc_pre_start,--no-dynamic-linker");
 }
 
 fn emit_build_metadata() {
