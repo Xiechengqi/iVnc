@@ -581,8 +581,12 @@ impl Runner {
                     self.leases.remove(&lease);
                 }
                 self.keep_early_event(&event);
+                let target_before = self.machine.target.clone();
                 let effects = self.machine.handle(Input::Port(event), now());
-                if closed {
+                // A closed lease can return the task to the application list
+                // before this port's final Closed event arrives.
+                if closed || (target_before != Target::None && self.machine.target == Target::None)
+                {
                     self.close_port(port);
                 }
                 self.execute_effects(effects);

@@ -711,3 +711,442 @@ fn confirmed_cleanup_can_close_the_extra_browser_but_cannot_quit_the_users_web_a
         }
     }
 }
+
+#[test]
+fn selecting_the_address_before_typing_cannot_bypass_the_wikipedia_block() {
+    let wiki = |turn| Picture {
+        scene: SceneState {
+            focused_window_title: Some("zh.wikipedia.org - Google Chrome".into()),
+            ..scene()
+        },
+        ..picture(turn)
+    };
+    let mut h = browser_task("Read", wiki(1));
+    for (turn, host) in [(1, "zh"), (2, "zh"), (3, "zh"), (4, "en")] {
+        let id = h.machine.next_command;
+        let reply = format!("click 400 62 \"地址栏\"\nkey ctrl+a\ntype \"https://{host}.wikipedia.org/wiki/Art?private\"\nkey enter\n");
+        assert_eq!(act_commands(&h.reply(turn, &reply)), [id]);
+        h.result(id, ActionResult::Ok);
+        assert_eq!(act_commands(&h.tick(120)), [id + 1]);
+        h.result(id + 1, ActionResult::Ok);
+        let typing = h.tick(120);
+        let site = format!("{host}.wikipedia.org");
+        if turn <= 2 {
+            assert_eq!(
+                typed_text(&typing),
+                format!("https://{site}/wiki/Art?private")
+            );
+            assert_eq!(h.machine.activity().unwrap().site.as_ref(), Some(&site));
+            assert_return(&h.result(id + 2, ActionResult::Ok));
+        } else {
+            assert!(act_commands(&typing).is_empty());
+            assert_eq!(h.machine.next_command, id + 2);
+        }
+        let step = h.machine.steps.last().unwrap();
+        assert_eq!(step.kind, "type");
+        assert_eq!(step.site.as_ref(), Some(&site));
+        assert!(!step.text.contains("private"));
+        if turn <= 2 {
+            assert_eq!(step.result, StepResult::Ok);
+            h.result(id + 3, ActionResult::Ok);
+        } else {
+            assert_eq!(
+                step.result,
+                StepResult::Rejected("not run: wikipedia.org does not answer".into())
+            );
+        }
+        assert!(act_commands(&h.tick(400)).is_empty());
+        let next = h.round_with_picture(turn + 1, wiki(turn + 1), None);
+        assert!(has_start_turn(&next, turn + 1));
+        assert_eq!(h.machine.sites.blocked("wikipedia.org"), turn >= 2);
+    }
+}
+
+#[test]
+fn field_edits_preserve_focus_without_identifying_text_or_password_fields_as_addresses() {
+    for key in [
+        "ctrl+a",
+        "ctrl+v",
+        "ctrl+c",
+        "ctrl+x",
+        "ctrl+z",
+        "backspace",
+        "delete",
+        "home",
+        "end",
+        "left",
+        "right",
+        "shift+backspace",
+        "shift+delete",
+        "shift+home",
+        "shift+end",
+        "shift+left",
+        "shift+right",
+    ] {
+        let mut h = browser_task("Read", browser_picture(1, GUIDE));
+        h.reply(
+            1,
+            &format!("key ctrl+l\nkey {key}\ntype \"example.org\\n\"\n"),
+        );
+        h.result(1, ActionResult::Ok);
+        assert_eq!(act_commands(&h.tick(120)), [2], "{key}");
+        h.result(2, ActionResult::Ok);
+        assert_eq!(typed_text(&h.tick(120)), "example.org", "{key}");
+        assert_eq!(
+            h.machine.activity().unwrap().site.as_deref(),
+            Some("example.org"),
+            "{key}"
+        );
+        assert_return(&h.result(3, ActionResult::Ok));
+    }
+
+    for focus in [TextFocus::Text, TextFocus::Password] {
+        let mut p = browser_picture(1, GUIDE);
+        p.scene.text_focus = focus;
+        let mut h = browser_task("Fill in", p);
+        h.text(1, "key ctrl+a\n");
+        h.result(1, ActionResult::Ok);
+        h.tick(120);
+        assert_eq!(
+            typed_text(&h.reply(1, "type \"example.org\\n\"\n")),
+            "example.org\n"
+        );
+        assert!(h.machine.activity().unwrap().site.is_none());
+        assert!(act_commands(&h.result(2, ActionResult::Ok)).is_empty());
+        assert!(h.machine.steps.last().unwrap().site.is_none());
+    }
+}
+
+#[test]
+fn x_still_loading_under_new_tab_stays_blocked_across_looks_and_waits() {
+    let mut h = browser_task("Read X", page(1, "New Tab"));
+    submit(&mut h, 1, "https://x.com/", "x.com");
+    act_and_fetch(&mut h, 2, "key ctrl+t", page(3, "New Tab"));
+    assert_ctrl_l(&h.reply(3, "type \"https://x.com/home\"\nkey enter\n"));
+    h.result(5, ActionResult::Ok);
+    assert_eq!(typed_text(&h.tick(120)), "https://x.com/home");
+    assert_return(&h.result(6, ActionResult::Ok));
+    h.result(7, ActionResult::Ok);
+    assert_eq!(fetches(&h.tick(400)), [4]);
+    let loading = |frame| chrome_page(frame, true, 255);
+    assert!(!has_start_turn(
+        &h.round_with_picture(4, loading(4), None),
+        4
+    ));
+    assert_eq!(fetches(&h.loading_for(20)), [4]);
+    for (turn, wait) in [(4, 0), (5, 3000), (6, 10000), (7, 10000)] {
+        let p = loading(h.machine.latest_frame + 1);
+        let text = request_text(&h.round_with_picture(turn, p, None));
+        assert!(
+            text.contains("x.com does not answer from here (2 tries"),
+            "{turn}: {text}"
+        );
+        assert!(!text.contains("reply wait 10000"));
+        if wait == 0 {
+            h.reply(turn, "look\n");
+        } else {
+            refused(
+                &mut h,
+                turn,
+                &format!("wait {wait}\n"),
+                "not run: x.com does not answer",
+            );
+        }
+    }
+    assert_eq!(h.machine.reason, Some(PauseReason::Stuck));
+    assert_eq!(h.machine.detail.as_deref(), Some("x.com cannot be reached"));
+}
+
+#[test]
+fn a_wait_or_reload_after_queued_input_does_not_apply_to_the_old_site() {
+    for tail in ["wait 2000", "key ctrl+r"] {
+        let mut h = browser_task("Read", page(1, "New Tab"));
+        submit(&mut h, 1, "https://zh.wikipedia.org/", "Error");
+        submit(&mut h, 2, "https://en.wikipedia.org/", "en.wikipedia.org");
+        assert!(h.machine.sites.blocked("wikipedia.org"));
+        let actions = h.reply(
+            3,
+            &format!("type \"https://www.bing.com/search?q=wikipedia.org\"\nkey enter\n{tail}\n"),
+        );
+        assert_ctrl_l(&actions);
+        h.result(7, ActionResult::Ok);
+        assert_eq!(
+            typed_text(&h.tick(120)),
+            "https://www.bing.com/search?q=wikipedia.org"
+        );
+        assert_return(&h.result(8, ActionResult::Ok));
+        h.result(9, ActionResult::Ok);
+        assert_eq!(h.machine.sites.blocked_page(), None);
+        let actions = h.tick(120);
+        if tail.starts_with("wait") {
+            assert!(h.machine.round.as_ref().unwrap().wait.is_some());
+            assert_eq!(fetches(&h.tick(2000)), [4]);
+        } else {
+            assert_eq!(act_commands(&actions), [10]);
+            h.result(10, ActionResult::Ok);
+            assert_eq!(fetches(&h.tick(400)), [4]);
+        }
+        let text =
+            request_text(&h.round_with_picture(4, page(4, "wikipedia.org - Search - Bing"), None));
+        assert!(!text.contains("not run: wikipedia.org does not answer"));
+        assert!(h.machine.sites.blocked("wikipedia.org"));
+    }
+}
+
+#[test]
+fn a_final_answer_after_a_closing_key_restores_the_only_blank_tab() {
+    for key in ["ctrl+w", "ctrl+f4", "alt+f4", "ctrl+shift+w", "ctrl+q"] {
+        let mut h = browser_task("Read X", strip_picture(1, NEW_TAB, &[6], 1.0));
+        let error = strip_picture(2, "x.com - Google Chrome", &[10], 1.0);
+        act_and_fetch(&mut h, 1, "key enter", error);
+        let picture = h.picture();
+        assert!(act_commands(&h.text(2, &format!("key {key}\n"))).is_empty());
+        assert!(act_commands(&h.text(2, "wait 100\nlook\ndone \"无法打开 X。\"\n")).is_empty());
+        assert_replace_tab(&h.text_done(2, false), 2, 2);
+        h.result(2, ActionResult::Ok);
+        h.tick(400);
+        let next = h.round_with_picture(3, strip_picture(3, NEW_TAB, &[6], 1.0), None);
+        assert!(!has_start_turn(&next, 3));
+        assert_eq!(h.machine.state, TaskState::Done);
+        assert_eq!(h.machine.summary.as_deref(), Some("无法打开 X。"));
+        h.assert_picture(&picture);
+    }
+}
+
+#[test]
+fn a_replacement_still_requires_a_final_done_and_a_temporary_tab() {
+    for (first, reply) in [
+        (START_PAGE, "key ctrl+w\ndone \"wrong\"\n"),
+        (NEW_TAB, "key ctrl+w\ndone \"wrong\"\nkey enter\n"),
+        (NEW_TAB, "key ctrl+w\ninvalid line\ndone \"wrong\"\n"),
+    ] {
+        let mut h = browser_task("Read", strip_picture(1, first, &[6], 1.0));
+        act_and_fetch(&mut h, 1, "key enter", strip_picture(2, GUIDE, &[10], 1.0));
+        assert!(act_commands(&h.reply(2, reply)).is_empty());
+        assert!(h.machine.done_check.answer.is_none());
+        assert_eq!(h.machine.next_command, 2);
+    }
+}
+
+#[test]
+fn closing_a_started_app_delivers_the_final_answer_even_if_the_port_exits_first() {
+    for case in [
+        "before result",
+        "after result",
+        "lost result",
+        "lost fetch",
+        "lease ended",
+    ] {
+        let mut h = inside_started_app("Read X", "chrome", "Chrome");
+        let before = h.picture();
+        assert!(act_commands(&h.text(2, "key ctrl+w\n")).is_empty());
+        assert_eq!(act_commands(&h.reply(2, "done \"无法打开 X。\"\n")), [1]);
+        match case {
+            "after result" | "lost fetch" => {
+                h.result(1, ActionResult::Ok);
+                if case == "lost fetch" {
+                    h.input(Input::AppsChecked {
+                        turn: 2,
+                        text: Some("无法打开 X。".into()),
+                        remaining: vec![],
+                    });
+                    assert_eq!(fetches(&h.tick(400)), [3]);
+                    h.input(Input::Fetch {
+                        epoch: h.machine.run_epoch,
+                        round: 3,
+                        result: Err("connection lost".into()),
+                    });
+                }
+            }
+            "lost result" => {
+                h.result(1, ActionResult::Unknown);
+            }
+            _ => {}
+        }
+        let event = if case == "lease ended" {
+            AgentPortEvent::LeaseEnded {
+                lease: LEASE,
+                reason: LeaseEndReason::Closed,
+            }
+        } else {
+            AgentPortEvent::Closed
+        };
+        h.input(Input::Port(event));
+        assert_eq!(h.machine.state, TaskState::Done, "{case}");
+        assert_eq!(h.machine.summary.as_deref(), Some("无法打开 X。"), "{case}");
+        assert_eq!(h.machine.steps.last().unwrap().result, StepResult::Ok);
+        assert!(h.machine.error.is_none());
+        assert!(h.machine.record(h.now).started_apps.is_empty());
+        h.assert_picture(&before);
+    }
+}
+
+#[test]
+fn closing_a_started_app_without_an_answer_returns_to_the_list() {
+    for reply in ["key alt+f4\n", "key ctrl+q\ndone \"wrong\"\nkey enter\n"] {
+        let mut h = inside_started_app("Read X", "chrome", "Chrome");
+        assert_eq!(act_commands(&h.reply(2, reply)), [1]);
+        h.result(1, ActionResult::Ok);
+        h.change_with_scene(3, h.now, 1.0, SceneState::default());
+        let effects = h.input(Input::Port(AgentPortEvent::Closed));
+        assert!(effects
+            .iter()
+            .any(|e| matches!(e, Effect::RunningApps { round: 3, .. })));
+        assert_eq!(h.machine.state, TaskState::Running);
+        assert_eq!(h.machine.target, Target::None);
+        assert!(h.machine.lease.is_none());
+        assert!(h.machine.record(h.now).started_apps.is_empty());
+        let next = h.running_apps(
+            3,
+            Ok(RunningApps {
+                others: vec!["Mail".into()],
+                ..Default::default()
+            }),
+        );
+        let text = request_text(&next);
+        assert_eq!(text.matches("Chrome was closed.").count(), 1, "{text}");
+        assert!(!text.contains("wrong"));
+        assert_eq!(request_images(&next).len(), 1);
+        let effects = h.reply(3, "switch Mail\n");
+        assert!(effects.iter().any(|e| matches!(e, Effect::Retarget { .. })));
+        assert_eq!(h.machine.state, TaskState::Running);
+    }
+}
+
+#[test]
+fn only_an_immediate_exit_after_our_own_close_is_expected() {
+    for case in [
+        "preexisting",
+        "click",
+        "rejected",
+        "delayed",
+        "still running",
+        "unknown",
+    ] {
+        let mut h = inside_started_app("Read X", "chrome", "Chrome");
+        if case == "preexisting" {
+            h.machine.cleanup.inherited = std::mem::take(&mut h.machine.cleanup.started);
+        }
+        let reply = if case == "click" {
+            "click 100 100\n"
+        } else {
+            "key ctrl+w\n"
+        };
+        assert_eq!(act_commands(&h.reply(2, reply)), [1]);
+        match case {
+            "rejected" => {
+                h.result(1, ActionResult::Rejected("failed".into()));
+            }
+            "unknown" => {
+                h.result(1, ActionResult::Unknown);
+                h.tick(500);
+                assert_eq!(h.machine.reason, Some(PauseReason::Error));
+                assert!(h.machine.detail.as_ref().unwrap().contains("unknown"));
+                continue;
+            }
+            _ => {
+                h.result(1, ActionResult::Ok);
+                if case == "delayed" {
+                    h.tick(10_000);
+                }
+                if case == "still running" {
+                    h.tick(400);
+                    h.start_round(3, 3);
+                }
+            }
+        }
+        h.input(Input::Port(AgentPortEvent::Closed));
+        assert_eq!(h.machine.error, Some(TaskError::AppClosed), "{case}");
+        assert_eq!(h.machine.reason, Some(PauseReason::Error), "{case}");
+    }
+}
+
+fn weibo_login(frame: u64) -> Picture {
+    let mut login = browser_picture(frame, "登录 - 微博 - Google Chrome");
+    login.scene.window_count = 2;
+    login.scene.focused_window_key = Some(uuid::Uuid::from_u128(11));
+    login
+}
+
+#[test]
+fn weibo_back_in_a_new_window_explains_once_and_only_blocks_that_window() {
+    let mut results = browser_picture(1, "微\n博 \"首页\" - Google Chrome");
+    let mut h = browser_task("Find a post", results.clone());
+    let opened = act_and_fetch(&mut h, 1, "click 120 80", weibo_login(2));
+    assert!(!request_text(&opened).contains("opened in its own window"));
+    let back = act_and_fetch(&mut h, 2, "key alt+left", weibo_login(3));
+    let hint = r#"This page opened in its own window, so there is nothing to go back to. key ctrl+w closes it and returns to "微博 \"首页\" - Google Chrome"."#;
+    assert_eq!(request_text(&back).matches(hint).count(), 1);
+    results.frame = 4;
+    results.scene.window_count = 2;
+    act_and_fetch(&mut h, 3, "key alt+tab", results.clone());
+    results.frame = 5;
+    let original = act_and_fetch(&mut h, 4, "key alt+left", results.clone());
+    assert!(!request_text(&original).contains(hint));
+    let again = act_and_fetch(&mut h, 5, "key alt+tab", weibo_login(6));
+    assert!(!request_text(&again).contains(hint));
+    refused(
+        &mut h,
+        6,
+        "key alt+left\nkey alt+right\n",
+        "not run: this page opened in its own window, so there is nothing to go back to",
+    );
+    let next = h.round_with_picture(7, weibo_login(7), None);
+    assert!(!request_text(&next).contains(hint));
+    results.frame = 8;
+    results.scene.window_count = 1;
+    act_and_fetch(&mut h, 7, "key ctrl+w", results);
+    assert!(act_commands(&h.reply(8, "key ctrl+w\n")).is_empty());
+}
+
+#[test]
+fn a_new_window_needs_a_click_and_no_evidence_of_history() {
+    for case in [
+        "same count",
+        "same focus",
+        "unknown",
+        "two added",
+        "other app",
+        "key",
+        "title",
+        "pixels",
+    ] {
+        let mut h = browser_task("Find a post", browser_picture(1, START_PAGE));
+        let mut p = weibo_login(2);
+        match case {
+            "same count" => p.scene.window_count = 1,
+            "same focus" => p.scene.focused_window_key = scene().focused_window_key,
+            "unknown" => p.scene.focused_window_key = None,
+            "two added" => p.scene.window_count = 3,
+            "other app" => p.scene.focused_window_title = Some("Editor".into()),
+            _ => {}
+        }
+        let input = if case == "key" {
+            "key ctrl+n"
+        } else {
+            "click 120 80"
+        };
+        act_and_fetch(&mut h, 1, input, p.clone());
+        p.frame = 3;
+        if case == "title" {
+            let mut changed = p.scene.clone();
+            changed.focused_window_title = Some(GUIDE.into());
+            h.change_with_scene(3, h.now, 0.01, changed);
+            p.frame = 4;
+        }
+        if case == "pixels" {
+            p.jpeg = browser_picture(1, GUIDE).jpeg;
+        }
+        let next = act_and_fetch(&mut h, 2, "key alt+left", p.clone());
+        assert!(
+            !request_text(&next).contains("nothing to go back to"),
+            "{case}"
+        );
+        p.frame += 1;
+        let again = act_and_fetch(&mut h, 3, "key alt+left", p);
+        assert!(
+            !request_text(&again).contains("nothing to go back to"),
+            "{case}"
+        );
+    }
+}

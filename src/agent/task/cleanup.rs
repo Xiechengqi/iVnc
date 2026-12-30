@@ -34,6 +34,32 @@ impl CloseDialog {
 }
 
 impl TaskMachine {
+    // The closing key can arrive before the final line of a streamed reply.
+    // Only replace a known lone temporary tab, never a separate window.
+    pub(super) fn replace_last_tab(&self, round: &Round) -> bool {
+        let id = self.target.app_id();
+        let Some((strip, picture)) = self.tab_strips.get(id).zip(round.picture.as_ref()) else {
+            return false;
+        };
+        if round.input_started != 0 || !strip.matches(picture) || self.stale_tab_picture(picture) {
+            return false;
+        }
+        let scene = &picture.scene;
+        let blocked_blank = strip.single_blank && self.sites.blocked_page().is_some();
+        if !blocked_blank
+            && (self.done_check.protects_page(
+                id,
+                scene.focused_window_title.as_deref(),
+                scene.focused_window_key,
+            ) || (!strip.filled_blank_tab(picture) && !self.cleanup.started.contains_key(id)))
+        {
+            return false;
+        }
+        round
+            .measure_tabs()
+            .is_some_and(|tabs| tabs.layout.single_tab())
+    }
+
     fn cleanup_switch(&self, name: &str) -> bool {
         self.done_check.to_close.iter().any(|remaining| {
             remaining.eq_ignore_ascii_case(name)

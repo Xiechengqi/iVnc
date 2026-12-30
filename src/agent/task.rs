@@ -32,6 +32,7 @@ use xkbcommon::xkb::keysyms::{
 };
 
 mod cleanup;
+mod own_window;
 mod page_loading;
 mod screen_returns;
 mod sites;
@@ -584,6 +585,17 @@ struct TabLayout {
 }
 
 impl TabLayout {
+    fn single_tab(self) -> bool {
+        // Chrome's first full-width tab puts the + near 292, the second near 530.
+        self.count.map_or_else(
+            || {
+                self.plus_x
+                    .is_some_and(|x| (x - 292.0).abs() <= TAB_TOLERANCE)
+            },
+            |n| n == 1,
+        )
+    }
+
     fn readable(self) -> bool {
         self.count.is_some() || self.plus_x.is_some()
     }
@@ -793,6 +805,20 @@ struct PendingClose {
     watch: CloseWatch,
     returned: Option<Duration>,
     window: WindowHistory,
+}
+
+// A worker can report a lost result or fetch just before the port closes.
+// Give that event a short chance to confirm a close we actually sent.
+struct AppExit {
+    command: u64,
+    until: Instant,
+    done: bool,
+    failure: Option<ExitFailure>,
+}
+
+enum ExitFailure {
+    Unknown,
+    Fetch(String),
 }
 
 impl PendingClose {
@@ -1819,6 +1845,7 @@ enum CommandOutcome {
     WaitingForTabClose,
     Painted(usize),
     SameScreen,
+    OwnWindow,
     Unreachable(String),
     CleanupOnly(String),
     WebAppShortcut(String),
@@ -1840,6 +1867,7 @@ impl CommandOutcome {
                 | Self::WaitingForTabClose
                 | Self::Painted(_)
                 | Self::SameScreen
+                | Self::OwnWindow
                 | Self::Unreachable(_)
                 | Self::CleanupOnly(_)
                 | Self::WebAppShortcut(_)
@@ -1870,6 +1898,7 @@ impl CommandOutcome {
             Self::WaitingForTabClose => "not pressed: the screen does not yet show that the last tab was closed. Reply wait 2000 then look.".into(),
             Self::Painted(_) => "not clicked: this spot did not react before and still looks the same, so scroll past the picture, open another page, or write done.".into(),
             Self::SameScreen => "not run: this already brought back the same screen".into(),
+            Self::OwnWindow => "not run: this page opened in its own window, so there is nothing to go back to".into(),
             Self::Unreachable(site) => format!("not run: {site} does not answer"),
             Self::CleanupOnly(reason) => reason.clone(),
             Self::WebAppShortcut(reason) => reason.clone(),
@@ -1898,6 +1927,7 @@ impl CommandOutcome {
             | Self::KeptTab
             | Self::WaitingForTabClose
             | Self::SameScreen
+            | Self::OwnWindow
             | Self::Unreachable(_)
             | Self::CleanupOnly(_)
             | Self::WebAppShortcut(_)
@@ -2484,11 +2514,16 @@ impl Round {
                     }))
     }
 
-    fn idle_kind(&self) -> Option<IdleRound> {
+    fn idle_kind(&self, task: &TaskMachine) -> Option<IdleRound> {
         if self.refused_site().is_some()
-            && self.successful_inputs().all(
-                |r| matches!(&r.command, Command::Key { keysyms } if address_shortcut(keysyms)),
-            )
+            && self.successful_inputs().all(|r| match &r.command {
+                Command::Key { keysyms } => address_shortcut(keysyms) || sites::field_edit(keysyms),
+                Command::Click { .. } => self
+                    .picture
+                    .as_ref()
+                    .is_some_and(|p| task.address_bar_after(&r.command, p) == Some(true)),
+                _ => false,
+            })
         {
             return Some(IdleRound::Unreachable);
         }
@@ -3775,6 +3810,7 @@ pub struct TaskMachine {
     wait_run: Option<WaitRun>,
     slow_pages: SlowPages,
     sites: sites::Sites,
+    own_windows: own_window::OwnWindows,
     loading: Option<LoadingWait>,
     // Page changes wake the wait, but the next picture can still be blank.
     loading_since: Option<Instant>,
@@ -3829,6 +3865,7 @@ pub struct TaskMachine {
     pending_scroll: Option<Instant>,
     // A reaction in one application says nothing about a close in another.
     pending_closes: BTreeMap<String, PendingClose>,
+    app_exit: Option<AppExit>,
     effort_override: Option<String>,
     // Broken replies in a row that sent no input.
     engine_failures: Vec<EngineErrorKind>,
@@ -3897,6 +3934,7 @@ impl TaskMachine {
             wait_run: None,
             slow_pages: SlowPages::default(),
             sites: Default::default(),
+            own_windows: Default::default(),
             loading: None,
             loading_since: None,
             input_pages: BTreeMap::new(),
@@ -3948,6 +3986,7 @@ impl TaskMachine {
             stale_clicks: StaleClicks::default(),
             pending_scroll: None,
             pending_closes: BTreeMap::new(),
+            app_exit: None,
             effort_override: None,
             engine_failures: Vec::new(),
             lease_losses: 0,
@@ -4174,6 +4213,7 @@ impl TaskMachine {
                 .min();
         }
         let mut deadlines = Vec::new();
+        deadlines.extend(self.app_exit.as_ref().map(|exit| exit.until));
         if self.phase == Phase::Preflight {
             if let Some(preflight) = &self.preflight {
                 if preflight.stage == PreflightStage::AcquireWait {
@@ -4516,6 +4556,7 @@ impl TaskMachine {
             return;
         }
         self.save = true;
+        self.app_exit = None;
         self.done_check.answer = None;
         self.done_check.closing_answer = None;
         self.done_check.shown = false;
@@ -4538,6 +4579,7 @@ impl TaskMachine {
         self.wait_run = None;
         self.slow_pages = SlowPages::default();
         self.sites = Default::default();
+        self.own_windows = Default::default();
         if let Some(wait) = &mut self.first_window {
             wait.ignored = 0;
         }
@@ -4655,6 +4697,7 @@ impl TaskMachine {
             self.address_bar_possible = false;
             self.slow_pages = SlowPages::default();
             self.sites = Default::default();
+            self.own_windows = Default::default();
             self.repetition.same_screen = Default::default();
             self.repetition.parked_screens.clear();
         }
@@ -5089,10 +5132,18 @@ impl TaskMachine {
         let success = match result {
             Ok(success) => success,
             Err(error) => {
+                if let Some(exit) = self.app_exit.as_mut().filter(|exit| now < exit.until) {
+                    exit.failure = Some(ExitFailure::Fetch(error));
+                    exit.until = now + WATCH_AFTER_INPUT;
+                    return;
+                }
                 self.pause(PauseReason::Error, error, now, effects);
                 return;
             }
         };
+        if success.picture.scene.window_count > 0 {
+            self.app_exit = None;
+        }
         let running_apps = self.running_apps_for_prompt(success.running_apps.as_ref());
         self.observe_scene(success.picture.frame, &success.picture.scene, now);
         if (success.picture.scene.window_count == 0 || success.picture.scene.blank)
@@ -5578,6 +5629,7 @@ impl TaskMachine {
         }
         if let Some(picture) = picture {
             let id = self.target.app_id();
+            notices.extend(self.own_windows.notice(picture));
             let loading = self.wait_run.as_ref().is_some_and(|run| run.slow_page);
             let blank = prepared.page.as_ref().is_some_and(|page| page.blank);
             let app = self.web_apps.iter().find(|app| app.id == id);
@@ -5952,6 +6004,15 @@ impl TaskMachine {
         match event {
             AgentPortEvent::Changed(update) => self.changed(update, now, effects),
             AgentPortEvent::Result { command, result } => {
+                if result == ActionResult::Unknown {
+                    if let Some(exit) = self.app_exit.as_mut().filter(|exit| {
+                        exit.command == command && now < exit.until && exit.failure.is_none()
+                    }) {
+                        exit.failure = Some(ExitFailure::Unknown);
+                        exit.until = now + WATCH_AFTER_INPUT;
+                        return;
+                    }
+                }
                 self.action_result(command, result, now, effects)
             }
             AgentPortEvent::Preempted { lease, .. } => {
@@ -5981,8 +6042,52 @@ impl TaskMachine {
 
     fn app_closed(&mut self, now: Instant, effects: &mut Vec<Effect>) {
         self.first_window = None;
+        let id = self.target.app_id().to_owned();
+        if let Some(exit) = self.app_exit.take().filter(|exit| {
+            self.state == TaskState::Running
+                && now < exit.until
+                && self.cleanup.started.contains_key(&id)
+        }) {
+            // Losing the app itself confirms the closing key, even if the
+            // worker never got a chance to acknowledge it.
+            self.action_result(exit.command, ActionResult::Ok, now, effects);
+            self.forget_stopped_app(&id);
+            if exit.done {
+                if let Some(round) = &self.round {
+                    if let Some(QueuedItem::Done { text }) = round.items.front() {
+                        self.done_check.keep_answer(
+                            text.as_deref(),
+                            round.picture.as_ref().and(self.last_picture.as_ref()),
+                            &mut self.answer_picture,
+                            &mut self.pages,
+                            Some(round),
+                        );
+                    }
+                }
+                self.finish_done(now, effects);
+            } else {
+                let notice = match &self.target {
+                    Target::App { name, .. } => format!("{name} was closed."),
+                    _ => "The application was closed.".into(),
+                };
+                self.abandon_work(now, effects);
+                self.run_epoch += 1;
+                self.replace_target(
+                    Retarget {
+                        target: Target::None,
+                        wait_for_window: false,
+                        skills: Default::default(),
+                    },
+                    now,
+                    effects,
+                );
+                let seed = self.fresh_seed(vec![notice]);
+                self.begin_seed(seed, now, effects);
+            }
+            return;
+        }
         self.pages.current = None;
-        self.forget_app(&self.target.app_id().to_owned());
+        self.forget_app(&id);
         if self.state != TaskState::Running {
             return;
         }
@@ -6101,6 +6206,9 @@ impl TaskMachine {
         let Some(active) = round.active.take_if(|active| active.id == command_id) else {
             return;
         };
+        if result != ActionResult::Ok {
+            self.app_exit = None;
+        }
         let outcome = match result {
             ActionResult::Page(Some(mut page))
                 if matches!(active.command, Command::ReadAll { .. }) =>
@@ -6133,6 +6241,11 @@ impl TaskMachine {
             }
         }
         let mut post: Option<(PauseReason, String)> = None;
+        let tab_click = self
+            .round
+            .as_ref()
+            .and_then(|r| self.click_y(r, &command))
+            .is_some_and(|y| y < TAB_STRIP_HEIGHT);
         if let Some(round) = self.round.as_mut() {
             if matches!(command, Command::Click { .. }) {
                 let single = active
@@ -6169,7 +6282,11 @@ impl TaskMachine {
             match &outcome {
                 CommandOutcome::Ok => {
                     if !round.say_pending {
-                        self.sites.acted(&command, active.site.as_deref());
+                        self.sites
+                            .acted(&command, active.site.as_deref(), tab_click);
+                        if let Some(picture) = &round.picture {
+                            self.own_windows.acted(&command, picture);
+                        }
                     }
                     if active.site.is_some() {
                         self.slow_pages.address = screen_returns::address(&command);
@@ -6256,6 +6373,7 @@ impl TaskMachine {
                 | CommandOutcome::WaitingForTabClose
                 | CommandOutcome::Painted(_)
                 | CommandOutcome::SameScreen
+                | CommandOutcome::OwnWindow
                 | CommandOutcome::Unreachable(_)
                 | CommandOutcome::CleanupOnly(_)
                 | CommandOutcome::WebAppShortcut(_)
@@ -6434,6 +6552,7 @@ impl TaskMachine {
     fn address_bar_after(&self, command: &Command, picture: &Picture) -> Option<bool> {
         match command {
             Command::ReplaceTab => Some(true),
+            Command::Key { keysyms } if sites::field_edit(keysyms) => None,
             Command::Key { keysyms } => {
                 Some(address_shortcut(keysyms) || keysyms.as_slice() == [CTRL_L, LOWER_T])
             }
@@ -6448,6 +6567,11 @@ impl TaskMachine {
 
     fn address_in_bar<'a>(&self, round: &Round, command: &'a Command) -> Option<&'a str> {
         let picture = round.picture.as_ref()?;
+        if picture.scene.text_focus == TextFocus::Password
+            || self.latest_text_focus == TextFocus::Password
+        {
+            return None;
+        }
         let address = address_line(&self.app_window, &picture.scene, command)?;
         if page_title(&picture.scene).is_some_and(blank_tab) {
             return Some(address);
@@ -6475,6 +6599,7 @@ impl TaskMachine {
         if !(self.address_bar_possible || page_title(scene).is_some_and(blank_tab))
             || scene.focused_window_key != self.latest_focus
             || scene.text_focus == TextFocus::Password
+            || self.latest_text_focus == TextFocus::Password
         {
             return None;
         }
@@ -6521,8 +6646,8 @@ impl TaskMachine {
             return;
         }
         if let Some(tail) = &mut round.after_close {
-            // Dispatch the shortcut immediately, but only accept a final done
-            // once the stream ends. Even look cannot hide intervening input.
+            // Only accept a final done once the stream ends. Even look
+            // cannot hide intervening input.
             match (&*tail, line) {
                 (CloseTail::Waiting, Line::Command(Command::Wait { .. } | Command::Look)) => {}
                 (CloseTail::Waiting, Line::Command(Command::Done { text })) => {
@@ -6904,6 +7029,7 @@ impl TaskMachine {
         if frame < self.latest_frame {
             return;
         }
+        self.own_windows.observe(scene, &self.target);
         let focus_changed = self.latest_focus != scene.focused_window_key;
         if self.latest_frame != 0 && focus_changed {
             self.address_bar_possible = false;
@@ -7153,6 +7279,17 @@ impl TaskMachine {
         if self.state != TaskState::Running {
             return;
         }
+        if let Some(exit) = self.app_exit.take_if(|exit| now >= exit.until) {
+            match exit.failure {
+                Some(ExitFailure::Unknown) => {
+                    self.action_result(exit.command, ActionResult::Unknown, now, effects)
+                }
+                Some(ExitFailure::Fetch(error)) => {
+                    self.pause(PauseReason::Error, error, now, effects)
+                }
+                None => {}
+            }
+        }
         self.service_acquire(now, effects);
         self.service_round(now, effects);
         if self.state != TaskState::Running {
@@ -7315,6 +7452,18 @@ impl TaskMachine {
                     );
                     return;
                 }
+                // Wait for a possible final done before risking the only tab
+                // or the app connection that would carry the acknowledgement.
+                if self.round.as_ref().is_some_and(|r| {
+                    !r.text_over()
+                        && matches!(r.items.front(), Some(QueuedItem::Input(i))
+                            if i.command.close_key().is_some()
+                            && (self.replace_last_tab(r)
+                                || (self.cleanup.started.contains_key(self.target.app_id())
+                                    && self.blocked_close(&i.command, now).is_none())))
+                }) {
+                    return;
+                }
                 let item = self
                     .round
                     .as_mut()
@@ -7449,7 +7598,17 @@ impl TaskMachine {
                 self.round = Some(round);
             }
             QueuedItem::Input(input) | QueuedItem::Address(input) => {
-                self.start_input(input.sequence, input.command, now, effects)
+                let replace = input.command.close_key().is_some()
+                    && self.round.as_ref().is_some_and(|r| {
+                        matches!(r.items.front(), Some(QueuedItem::Done { .. }))
+                            && self.replace_last_tab(r)
+                    });
+                let command = if replace {
+                    Command::ReplaceTab
+                } else {
+                    input.command
+                };
+                self.start_input(input.sequence, command, now, effects)
             }
             QueuedItem::Read(input) => {
                 let Some(round) = self.round.as_mut() else {
@@ -8138,10 +8297,12 @@ impl TaskMachine {
     }
 
     fn replace_target(&mut self, replacement: Retarget, now: Instant, effects: &mut Vec<Effect>) {
+        self.app_exit = None;
         self.pages.current = None;
         self.app_window = AppWindow::Other;
         self.slow_pages.address = None;
         self.sites.leave();
+        self.own_windows = Default::default();
         self.loading_since = None;
         self.address_bar_possible = false;
         self.stale_clicks = StaleClicks::default();
@@ -8354,10 +8515,13 @@ impl TaskMachine {
             return None;
         };
         let scene = &self.round.as_ref()?.picture.as_ref()?.scene;
-        if !address_shortcut(keysyms)
-            || !self.same_window(scene)
-            || self.latest_windows != scene.window_count
-        {
+        if !self.same_window(scene) || self.latest_windows != scene.window_count {
+            return None;
+        }
+        if self.own_windows.blocks(command, scene) {
+            return Some(CommandOutcome::OwnWindow);
+        }
+        if !address_shortcut(keysyms) {
             return None;
         }
         let AppWindow::WebApp { chrome, other_site } = self.app_window.focused(scene) else {
@@ -8491,6 +8655,7 @@ impl TaskMachine {
                         outcome,
                         CommandOutcome::KeptTab
                             | CommandOutcome::SameScreen
+                            | CommandOutcome::OwnWindow
                             | CommandOutcome::WebAppShortcut(_)
                     )
                 {
@@ -8635,6 +8800,14 @@ impl TaskMachine {
         }
         let id = self.next_command;
         self.next_command += 1;
+        self.app_exit = (closes_window && self.cleanup.started.contains_key(self.target.app_id()))
+            .then(|| AppExit {
+                command: id,
+                until: now + CLOSE_RETRY,
+                done: self.done_check.cleaning_up()
+                    || matches!(round.items.front(), Some(QueuedItem::Done { .. })),
+                failure: None,
+            });
         if closes_window {
             let elapsed = self.running_elapsed(now);
             self.pending_closes
@@ -8907,6 +9080,7 @@ impl TaskMachine {
     }
 
     fn abandon_work(&mut self, now: Instant, effects: &mut Vec<Effect>) {
+        self.app_exit = None;
         self.preflight = None;
         self.change_seed = None;
         self.loading = None;
@@ -9065,7 +9239,7 @@ impl TaskMachine {
         }
 
         self.idle_rounds = round
-            .idle_kind()
+            .idle_kind(self)
             .filter(|_| !waiting_for_window)
             .map(|kind| {
                 let count = match self.idle_rounds {
@@ -9304,7 +9478,13 @@ impl TaskMachine {
         now: Instant,
         effects: &mut Vec<Effect>,
     ) {
-        self.record_command_step(command, outcome, None, now);
+        let site = match (command, outcome) {
+            (Command::Type { text }, CommandOutcome::Unreachable(_)) => {
+                sites::host(text.trim_end())
+            }
+            _ => None,
+        };
+        self.record_command_step(command, outcome, site, now);
         self.check_step_limit(now, effects);
     }
 
@@ -9687,6 +9867,9 @@ impl TaskMachine {
         let Some(picture) = &round.picture else {
             return;
         };
+        if round.idle_kind(self) == Some(IdleRound::Unreachable) {
+            return;
+        }
         if !self.done_check.cleaning_up() && self.same_page(&picture.scene) {
             if let Some(page) = self.scroll_pages.last_mut() {
                 self.repetition.scrolling.count(round, &mut page.total);
@@ -16137,7 +16320,7 @@ mod tests {
         h.round_with_picture(2, first, None);
         assert!(act_commands(&h.text(2, "key ctrl+f4\n")).is_empty());
         h.round_with_picture(3, guide, None);
-        assert_eq!(act_commands(&h.text(3, "key ctrl+f4\n")), [1]);
+        assert_eq!(act_commands(&h.reply(3, "key ctrl+f4\n")), [1]);
     }
 
     #[test]
@@ -16507,7 +16690,7 @@ mod tests {
         let mut h = browser_task("How long?", tab_picture(1, blank, 292, 2, false));
         request_cleanup(&mut h);
         h.round_with_picture(2, tab_picture(2, GUIDE, 292, 2, false), None);
-        assert!(act_commands(&h.text(2, "key ctrl+w\n")).is_empty());
+        assert!(act_commands(&h.reply(2, "key ctrl+w\n")).is_empty());
         let next = h.round_with_picture(3, tab_picture(3, GUIDE, 292, 2, false), None);
         let text = request_text(&next);
         assert!(text.contains(
@@ -16553,7 +16736,7 @@ mod tests {
         request_cleanup(&mut h);
         let page = tab_picture(2, GUIDE, 292, 2, false);
         h.round_with_picture(2, page.clone(), None);
-        assert!(act_commands(&h.text(2, "key ctrl+w\n")).is_empty());
+        assert!(act_commands(&h.reply(2, "key ctrl+w\n")).is_empty());
         let again = h.round_with_picture(3, page.clone(), None);
         assert!(request_text(&again).contains(FILLED_BLANK));
         h.text(3, "replatab\ndone \"30\"\n");
@@ -17585,7 +17768,7 @@ mod tests {
             };
             h.machine.check_app_generation(|_| Some(generation.into()));
             h.round_with_picture(3, browser_picture(1, "Draft — Editor"), None);
-            let actions = act_commands(&h.text(3, "key alt+f4\n"));
+            let actions = act_commands(&h.reply(3, "key alt+f4\n"));
             assert_eq!(
                 actions == [1],
                 matches!(owner, "task" | "conversation"),

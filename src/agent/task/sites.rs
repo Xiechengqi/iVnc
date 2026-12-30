@@ -1,13 +1,41 @@
 // Only remember hosts. In particular, neither a tab's prose nor a URL's
 // path, user information or query is an identifier for the requested site.
 use super::{
-    address_shortcut, blank_tab, browser_suffix, clean_page_title, page_title, plain_left_click,
-    screen_returns::reload, web_address, web_error_title, AppWindow, Command, KEY_Return, Round,
-    SceneState, TaskMachine, TextFocus,
+    browser_suffix, clean_page_title, page_title, plain_left_click, screen_returns::reload,
+    web_address, web_error_title, AppWindow, Command, KEY_Return, Round, SceneState, TaskMachine,
+    TextFocus, ALT_L, CTRL_L,
 };
 use std::collections::VecDeque;
 
 const CAPACITY: usize = 8;
+
+// These edit the focused field without establishing which field it is.
+// In particular, don't treat Alt+Left or Ctrl+Shift+A as field edits.
+pub(super) fn field_edit(keys: &[u32]) -> bool {
+    use xkbcommon::xkb::keysyms::{
+        KEY_BackSpace as BACK, KEY_Delete as DELETE, KEY_End as END, KEY_Home as HOME,
+        KEY_Left as LEFT, KEY_Right as RIGHT, KEY_Shift_L as SHIFT, KEY_a as A, KEY_c as C,
+        KEY_v as V, KEY_x as X, KEY_z as Z,
+    };
+    matches!(keys, [CTRL_L, A | C | V | X | Z])
+        || matches!(
+            keys.strip_prefix(&[SHIFT]).unwrap_or(keys),
+            [BACK | DELETE | HOME | END | LEFT | RIGHT]
+        )
+}
+
+fn changes_tab(keys: &[u32]) -> bool {
+    use xkbcommon::xkb::keysyms::{
+        KEY_Page_Down as DOWN, KEY_Page_Up as UP, KEY_Shift_L as SHIFT, KEY_Tab as TAB, KEY_t as T,
+        KEY_1 as ONE, KEY_9 as NINE, KEY_T as UPPER_T,
+    };
+    matches!(
+        keys,
+        [ALT_L | CTRL_L, ONE..=NINE]
+            | [CTRL_L, T | TAB | UP | DOWN]
+            | [CTRL_L, SHIFT, T | UPPER_T | TAB | UP | DOWN]
+    )
+}
 
 pub(super) fn host(address: &str) -> Option<String> {
     let url = web_address(address)?;
@@ -71,7 +99,9 @@ pub(in crate::agent) struct WebApp {
 pub(super) struct Sites {
     failures: VecDeque<(String, usize)>,
     current: Option<String>,
-    typed: Option<String>,
+    // A search submission leaves the site too. A bare Enter without any
+    // typing does not establish a change of address.
+    typed: Option<Option<String>>,
     focus: Option<uuid::Uuid>,
     // Consume a successful submission or reload at most once, even when
     // the resulting picture is fetched repeatedly.
@@ -117,16 +147,15 @@ impl Sites {
         self.failures.push_back((site.clone(), n + 1));
     }
 
-    pub(super) fn acted(&mut self, command: &Command, address: Option<&str>) {
+    pub(super) fn acted(&mut self, command: &Command, address: Option<&str>, tab_click: bool) {
         match command {
             Command::Type { text } => {
-                self.typed = address.map(|host| site(host).to_owned());
+                self.typed = Some(address.map(|host| site(host).to_owned()));
                 if text.ends_with('\n') {
                     self.submit();
                 }
             }
             Command::Key { keysyms } if keysyms.as_slice() == [KEY_Return] => self.submit(),
-            Command::Key { keysyms } if address_shortcut(keysyms) => self.typed = None,
             Command::Key { keysyms } if reload(keysyms) => self.reload(),
             Command::Click {
                 label: Some(label), ..
@@ -136,17 +165,18 @@ impl Sites {
             {
                 self.reload()
             }
-            Command::Key { .. }
-            | Command::Click { .. }
-            | Command::ReplaceTab
-            | Command::Drag { .. } => self.leave(),
+            Command::Key { keysyms } if changes_tab(keysyms) => self.leave(),
+            _ if command.closes_window() || tab_click => self.leave(),
+            Command::Key { .. } | Command::Click { .. } | Command::Drag { .. } => self.typed = None,
             _ => {}
         }
     }
 
     fn submit(&mut self) {
-        self.current = self.typed.take();
-        self.pending = self.current.is_some();
+        if let Some(site) = self.typed.take() {
+            self.current = site;
+            self.pending = self.current.is_some();
+        }
     }
 
     fn reload(&mut self) {
@@ -179,9 +209,9 @@ impl Sites {
                 && suffix.is_none());
         if web_app {
             self.current = app.map(str::to_owned);
-        } else if blank_tab(title) && !loading && !self.pending {
-            self.current = None;
         }
+        // Chrome can keep "New Tab" throughout a failed navigation, even
+        // after the loading indicator stops. A title alone isn't a tab switch.
         let tab = suffix
             .map_or(title, |s| &title[..title.len() - s.len()])
             .trim();
@@ -223,6 +253,9 @@ impl Sites {
         } else if !blank && address.is_none() && clean_page_title(tab).is_some() {
             self.failures.retain(|(s, _)| s != current);
             self.pending = false;
+            if !web_app {
+                self.current = None;
+            }
         }
     }
 }
@@ -252,6 +285,7 @@ impl TaskMachine {
             Command::Type { .. } => {
                 let scene = &round.picture.as_ref()?.scene;
                 if scene.text_focus == TextFocus::Password
+                    || self.latest_text_focus == TextFocus::Password
                     || self.latest_focus != scene.focused_window_key
                 {
                     return None;
@@ -260,8 +294,12 @@ impl TaskMachine {
                 let site = site(&host);
                 self.sites.blocked(site).then(|| site.to_owned())
             }
-            Command::Wait { ms } if *ms > 1000 => self.sites.blocked_page().map(str::to_owned),
-            Command::Key { keysyms } if reload(keysyms) => {
+            // The picture describes the page *before* this reply's inputs.
+            // An earlier queued Enter or click may already be taking us away.
+            Command::Wait { ms } if *ms > 1000 && round.input_lines_seen == 0 => {
+                self.sites.blocked_page().map(str::to_owned)
+            }
+            Command::Key { keysyms } if reload(keysyms) && round.input_lines_seen == 0 => {
                 self.sites.blocked_page().map(str::to_owned)
             }
             _ => None,
