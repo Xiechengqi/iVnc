@@ -7,7 +7,7 @@ use smithay::{
     input::{
         dnd::Source,
         keyboard::{
-            keysyms::{KEY_Control_L, KEY_Left, KEY_Shift_L, KEY_Tab, KEY_a, KEY_c},
+            keysyms::{KEY_Control_L, KEY_Home, KEY_Shift_L, KEY_Tab, KEY_a, KEY_c},
             FilterResult, Keycode, Keysym,
         },
     },
@@ -170,8 +170,8 @@ impl Compositor {
 
     // Resolve every key before the first press. The US position of 'a'
     // would send Ctrl+Q on AZERTY. Dispatch the complete sequence
-    // synchronously, including the unmodified Left which collapses an editor
-    // selection. No lease release, focus change or user key can interleave.
+    // synchronously, including Ctrl+Shift+Home to collapse the selection at
+    // the top. No lease release, focus change or user key can interleave.
     fn page_keys(&mut self, focus: &WlSurface, keys: &[(u32, bool)]) -> Option<Serial> {
         let client = focus.client()?;
         let keyboard = self.seat.get_keyboard()?;
@@ -420,9 +420,11 @@ impl Read {
                 (KEY_a, false),
                 (KEY_c, true),
                 (KEY_c, false),
+                (KEY_Shift_L, true),
+                (KEY_Home, true),
+                (KEY_Home, false),
+                (KEY_Shift_L, false),
                 (KEY_Control_L, false),
-                (KEY_Left, true),
-                (KEY_Left, false),
             ],
         ) else {
             return Poll::Ready(None);

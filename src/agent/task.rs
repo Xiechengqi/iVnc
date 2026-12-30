@@ -1623,6 +1623,7 @@ struct ClosingTabs {
 #[derive(Clone, Debug)]
 struct RoundSeed {
     page_text: Option<Arc<PageText>>,
+    after_read: bool,
     logical: u64,
     notices: Vec<String>,
     done_check: Option<CleanupCheck>,
@@ -4368,6 +4369,7 @@ impl TaskMachine {
         self.next_round += 1;
         RoundSeed {
             page_text: None,
+            after_read: false,
             logical,
             notices,
             done_check: None,
@@ -4402,6 +4404,7 @@ impl TaskMachine {
             } else {
                 round.read.clone()
             },
+            after_read: same_logical_round && round.seed.after_read,
             logical,
             notices,
             done_check: round.seed.done_check.clone(),
@@ -5286,7 +5289,10 @@ impl TaskMachine {
             if picture_advice {
                 *same = Default::default();
             }
-            let returned = self.click_wait.returns.observe(picture, same);
+            let returned = self
+                .click_wait
+                .returns
+                .observe(picture, same, seed.after_read);
             if same.rounds >= SAME_SCREEN_LIMIT {
                 *same = Default::default();
                 self.pause(
@@ -5301,7 +5307,7 @@ impl TaskMachine {
                 Some(n) if !same.firm() => {
                     Some(screen_return_notice(n, self.context.history.notes()))
                 }
-                _ if self.wait_run.is_none() => same.notice(),
+                _ if self.wait_run.is_none() && !seed.after_read => same.notice(),
                 _ => None,
             };
             let scrolling = self.repetition.scrolling.warning_due();
@@ -8503,6 +8509,13 @@ impl TaskMachine {
 
         let after_submit =
             completion == SettleCompletion::Effective && round.submitted_after_typing();
+        // Even a short or timed-out copy can have moved the page to the top.
+        // A click batched before readall still counts as a real attempt.
+        let after_read = attempted_input == 0
+            && round.records.iter().any(|record| {
+                matches!(record.command, Command::ReadAll { .. })
+                    && matches!(record.outcome, CommandOutcome::Listed(_))
+            });
         if let Some(error) = engine_failure {
             // A reply that already sent input made progress.
             if attempted_input == 0 {
@@ -8526,6 +8539,7 @@ impl TaskMachine {
             }
             let mut seed = self.continued_seed(&round, notices, false);
             seed.after_submit = after_submit;
+            seed.after_read = after_read;
             self.begin_seed(seed, now, effects);
             return;
         }
@@ -8562,6 +8576,7 @@ impl TaskMachine {
         }
         seed.done_check = round.done_check_pending;
         seed.page_text = round.read;
+        seed.after_read = after_read;
         seed.zoom = round.zoom_next;
         self.begin_seed(seed, now, effects);
     }

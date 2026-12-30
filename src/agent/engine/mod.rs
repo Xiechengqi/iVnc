@@ -548,7 +548,6 @@ async fn run_turn(
             task_id,
             turn_id,
             &mut backup_delay,
-            inner.trace.as_ref().filter(|_| !output.private),
         )
         .await;
         output.trace = attempt.trace;
@@ -607,10 +606,9 @@ async fn first_reply(
     task_id: u64,
     turn_id: u64,
     backup_delay: &mut Option<Duration>,
-    trace: Option<&Arc<trace::State>>,
 ) -> (Attempt, Result<StreamStep, AttemptFailure>) {
     let start = |backup_of| {
-        let trace = trace.and_then(|state| {
+        let trace = inner.trace.as_ref().and_then(|state| {
             state.begin(task_id, turn_id, &body, inner.key.as_deref(), backup_of)
         });
         let sent = Instant::now();
@@ -2190,10 +2188,19 @@ data: [DONE]
     }
 
     #[tokio::test]
-    async fn readall_reaches_both_apis_but_never_traces_or_echoed_errors() {
+    async fn readall_traces_requests_and_replies_for_both_apis_but_hides_echoed_errors() {
         for api in [ApiKind::Chat, ApiKind::Responses] {
             let root = trace::test_dir();
-            let (base, mut requests, server) = mock_server(|_, _| {
+            let (base, mut requests, server) = mock_server(|request, attempt| {
+                if attempt == 1 {
+                    return vec![json_response(
+                        if request.path.ends_with("chat/completions") {
+                            r#"{"choices":[{"message":{"content":"look"},"finish_reason":"stop"}]}"#
+                        } else {
+                            r#"{"output_text":"look"}"#
+                        },
+                    )];
+                }
                 vec![http_response(
                     "400 Bad Request",
                     "application/json",
@@ -2207,17 +2214,30 @@ data: [DONE]
             let mut request = turn_request();
             let page = crate::agent::page::PageText::from_copy("PRIVATE-PAGE", 1).unwrap();
             request.messages[0].parts.push(Part::Page(Arc::new(page)));
-            let events = collect_turn(engine.start(request)).await;
-            assert!(requests
-                .try_recv()
+            let events = collect_turn(engine.start(request.clone())).await;
+            assert_eq!(response_text(&events), "look");
+            let sent = requests.try_recv().unwrap();
+            assert!(sent.json().to_string().contains("PRIVATE-PAGE"));
+            assert_eq!(std::fs::read(root.join("1.body")).unwrap(), sent.body);
+            assert!(std::fs::read_to_string(root.join("1.wire"))
                 .unwrap()
-                .json()
-                .to_string()
-                .contains("PRIVATE-PAGE"));
-            assert!(matches!(events.last(), Some(EngineEvent::Failed(_))));
+                .contains("look"));
+            assert_eq!(
+                std::fs::read_to_string(root.join("1.text")).unwrap(),
+                "look"
+            );
+
+            let events = collect_turn(engine.start(request)).await;
+            assert_eq!(
+                failure(&events).message,
+                "Model request with page text failed"
+            );
             assert!(!format!("{events:?}").contains("PRIVATE-PAGE"));
-            assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
-            std::fs::remove_dir(root).unwrap();
+            assert_eq!(std::fs::read(root.join("2.body")).unwrap(), sent.body);
+            assert!(std::fs::read_to_string(root.join("2.wire"))
+                .unwrap()
+                .contains("invalid text PRIVATE-PAGE"));
+            std::fs::remove_dir_all(root).unwrap();
             server.abort();
         }
     }

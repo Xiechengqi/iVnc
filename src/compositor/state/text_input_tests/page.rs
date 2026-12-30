@@ -102,9 +102,11 @@ impl Editor {
                 (30, 0),
                 (46, 1),
                 (46, 0),
+                (42, 1),
+                (102, 1),
+                (102, 0),
+                (42, 0),
                 (29, 0),
-                (105, 1),
-                (105, 0)
             ]
         );
         assert!(self
@@ -151,6 +153,24 @@ fn readall_uses_the_active_layout_and_never_sends_ctrl_q_on_azerty() {
     assert!(!keys.iter().any(|&(_, code, _)| code == 30)); // Q on AZERTY
     e.state.cancel_read_page();
     e.set_layout("ru"); // no plain Latin a or c
+    assert_eq!(e.state.read_page(1, Instant::now()), Poll::Ready(None));
+    assert!(e.keys().is_empty());
+}
+
+#[test]
+fn readall_checks_for_home_before_sending_any_keys() {
+    let mut e = Editor::page();
+    let keyboard = e.state.seat.get_keyboard().unwrap();
+    let map = r#"xkb_keymap {
+        xkb_keycodes { include "evdev" };
+        xkb_types { include "complete" };
+        xkb_compatibility { include "complete" };
+        xkb_symbols { include "pc+us" replace key <HOME> { [ NoSymbol ] }; };
+    };"#;
+    keyboard
+        .set_keymap_from_string(&mut e.state, map.into())
+        .unwrap();
+    e.messages();
     assert_eq!(e.state.read_page(1, Instant::now()), Poll::Ready(None));
     assert!(e.keys().is_empty());
 }
