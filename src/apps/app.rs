@@ -65,6 +65,10 @@ pub struct ManagedApp {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub launch_wait_timeout_secs: Option<u64>,
 
+    // Installed by the server and immutable across configuration edits.
+    #[serde(skip)]
+    pub(crate) market: Option<super::market::Origin>,
+
     // DesktopApp fields
     pub exec_command: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -149,6 +153,7 @@ impl ManagedApp {
             env_vars: None,
             desktop_launch: Default::default(),
             independent_runtime: app_type == AppType::DesktopApp,
+            market: None,
             web: None,
             chrome: None,
             proxy_url: None,

@@ -151,6 +151,7 @@ try {
             await wait(() => !modal.classList.contains('show'));
 
             document.querySelector('#add-app-btn').click();
+            document.querySelector('#market-custom').click();
             await wait(() => modal.classList.contains('show'));
             const assertEditable = () => {
                 for (const field of modal.querySelectorAll('input,textarea')) {

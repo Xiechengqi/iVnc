@@ -115,7 +115,7 @@ async function drag(selector, dx, dy, cancel = false, remeasure = false) {
 async function screenshot(name) {
     const r=await call('Page.captureScreenshot',{format:'png'});writeFileSync(path.join(work,name),Buffer.from(r.data,'base64'));
 }
-async function openAdd() { await click('#add-app-btn',true); await waitFor('add dialog',childOpen); }
+async function openAdd() { await click('#add-app-btn',true); await waitFor('add dialog',childOpen); await click('#market-custom',true); }
 async function edit(id) {
     await click(`#app-list tr[data-app-id="${id}"] .btn-edit`,true);
     await waitFor('editor data',()=>con(`document.querySelector('#modal').classList.contains('show')&&!document.querySelector('#modal').classList.contains('loading')`));
@@ -517,14 +517,14 @@ try {
     pass('blocked window storage still permits restore, pinning and reopening using in-memory state');
 
     await call('Page.navigate',{url:base+'/console'});await waitFor('standalone console',()=>evaluate(`!!document.querySelector('#f-app-type + .console-select')`));
-    await click('#nav-apps');await click('#add-app-btn');await click('#f-app-type + .console-select');
+    await click('#nav-apps');await click('#add-app-btn');await click('#market-custom');await click('#f-app-type + .console-select');
     const popup=await evaluate(rectCode(`document.querySelector('#f-app-type-listbox')`));assert(popup.top>=0&&popup.bottom<=800&&popup.width>100);
     await key('Escape','Escape',27);assert(await evaluate(`document.querySelector('#modal').classList.contains('show')`));
     await clickPoint(3,3);assert(!await evaluate(`document.querySelector('#modal').classList.contains('show')`));
     await call('Emulation.setDeviceMetricsOverride',{width:375,height:600,deviceScaleFactor:2,mobile:false});await delay(100);
     assert(await evaluate(`document.documentElement.scrollWidth<=innerWidth&&document.querySelector('#lang-toggle').getBoundingClientRect().right<=innerWidth`));
     await screenshot('console-narrow.png');
-    await click('#add-app-btn');await click('#f-app-type + .console-select');
+    await click('#add-app-btn');await click('#market-custom');await click('#f-app-type + .console-select');
     await key('Home','Home',36);await key('ArrowDown','ArrowDown',40);await key('Enter','Enter',13);
     await click('#app-more-label');
     await click('#desktop-launch-advanced > summary');

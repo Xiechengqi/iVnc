@@ -58,6 +58,8 @@ time = { version = "0.3", features = ["parsing"] }
 rust-embed = "8.5"
 mime_guess = "2.0"
 flate2 = "1"
+tar = { version = "0.4.47", default-features = false }
+walkdir = "2"
 
 # UUID for session tracking
 uuid = { version = "1.0", features = ["v4"] }
@@ -123,4 +125,6 @@ panic = "abort"
 
 [dev-dependencies]
 criterion = "0.5"
+rcgen = "0.13"
+tokio-rustls = "0.26"
 tokio = { version = "1.0", features = ["test-util"] }

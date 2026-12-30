@@ -1,0 +1,17 @@
+{
+  "id": "x",
+  "name": {
+    "zh": "X (推特)",
+    "en": "X (Twitter)"
+  },
+  "summary": {
+    "zh": "关注动态，参与讨论。",
+    "en": "Follow updates and join conversations."
+  },
+  "category": "social",
+  "version": "1.0.0",
+  "homepage": "https://x.com/home",
+  "kind": "web",
+  "url": "https://x.com/home",
+  "color": "#222b3a"
+}

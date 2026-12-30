@@ -1,0 +1,17 @@
+{
+  "id": "github",
+  "name": {
+    "zh": "GitHub",
+    "en": "GitHub"
+  },
+  "summary": {
+    "zh": "查找开源项目，与他人协作开发。",
+    "en": "Explore projects and collaborate on code."
+  },
+  "category": "work",
+  "version": "1.0.0",
+  "homepage": "https://github.com/",
+  "kind": "web",
+  "url": "https://github.com/",
+  "color": "#343447"
+}

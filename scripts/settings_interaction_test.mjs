@@ -1,6 +1,7 @@
 // Production settings controller, console, actions and modal input guard in
 // Chromium/WebKit. Privileged operations are intercepted; no service restarts or shutdowns.
 import test from 'node:test';
+import { openCustomApp } from './custom_app_form.mjs';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
@@ -66,7 +67,7 @@ const cases = [
         await frame.locator('#nav-apps').click();
         for (const viewport of [{ width: 1280, height: 720 }, { width: 390, height: 844 }]) {
             await page.setViewportSize(viewport);
-            await frame.locator('#add-app-btn').click();
+            await openCustomApp(frame);
             assert.equal(await frame.locator('#f-app-type').inputValue(), 'desktop');
             assert(await frame.locator('#app-skills').isHidden());
             assert(await frame.locator('#f-desktop-preset + button').evaluate(el => el === document.activeElement));
@@ -145,6 +146,119 @@ const cases = [
         await edit();
         await list.getByText('imported').waitFor();
         await frame.locator('#modal-cancel').click();
+    }],
+    ['Market skills in Edit preserve a draft through failure, adoption and language changes on a phone', async ({page,frame,calls}) => {
+        const app = {id:'builtin-chrome',name:'Chrome',app_type:'desktop',status:'running',
+            desktop_preset:'chrome',chrome_config:{mode:'generated'},exec_command:'google-chrome'};
+        const market = {source:'official',id:'chrome',missing:2};
+        const skills = [];
+        let reads=0, attempts=0;
+        await page.route('**/api/apps',r=>r.fulfill({json:{apps:[app]}}));
+        await page.route('**/api/apps/builtin-chrome',r=>r.fulfill({json:app}));
+        await page.route('**/api/apps/builtin-chrome/skills',r=>{
+            reads++;
+            return r.fulfill({json:{skills,market:skills.length?null:market}});
+        });
+        await page.route('**/api/market/adopt',r=>{
+            if (++attempts===1) return r.fulfill({status:500,json:{code:'skill_io',error:'disk'}});
+            skills.push({name:'first',description:'First guide'},{name:'second',description:'Second guide'});
+            return r.fulfill({json:{ok:true}});
+        });
+        await page.setViewportSize({width:390,height:844});
+        await frame.locator('#nav-apps').click();
+        await frame.locator('tr[data-app-id="builtin-chrome"] .btn-edit').click();
+        const offer=frame.locator('#skill-market'), text=frame.locator('#skill-text');
+        await offer.getByText('应用市场为这个应用准备了 2 个技能。',{exact:true}).waitFor();
+        assert.equal(await offer.locator('details').count(),0);
+        assert(await frame.locator('#app-more').evaluate(el=>el.open));
+        assert(await frame.locator('.app-modal').evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+        assert.equal(attempts,0);
+        assert(!calls.some(c=>c.url==='/api/market'));
+        await frame.locator('#skill-add').click();
+        const draft='---\nname: draft\ndescription: Mine\n---\nUnfinished draft';
+        await text.fill(draft);
+        await offer.getByRole('button',{name:'添加',exact:true}).click();
+        await frame.locator('#skill-error').getByText('无法访问技能文件，请重试。').waitFor();
+        assert.equal(await text.inputValue(),draft);
+        await frame.evaluate(()=>window.dispatchEvent(new StorageEvent('storage',{key:'ivnc.lang',newValue:'en'})));
+        await offer.getByText('The app market has 2 skills for this app.').waitFor();
+        await offer.getByRole('button',{name:'Add',exact:true}).click();
+        await unlocked(frame);
+        await offer.waitFor({state:'hidden'});
+        assert.equal(reads,2);
+        assert.equal(await text.inputValue(),draft);
+        assert.equal(await frame.locator('#skill-error').textContent(),'');
+        const writes=calls.filter(c=>c.url==='/api/market/adopt');
+        assert.equal(writes.length,2);
+        for (const write of writes) {
+            assert.equal(write.method,'POST');
+            assert.equal(write.csrf,'fixture-csrf');
+            assert.deepEqual(write.body,{source:'official',id:'chrome',app_id:app.id});
+        }
+        assert(!calls.some(c=>c.method==='PUT'));
+        await frame.locator('#skill-cancel').click();
+        await frame.locator('#skill-question').getByText(/unsaved/).waitFor();
+        await frame.locator('#skill-accept').click();
+        await frame.locator('#skill-list').getByText('Second guide').waitFor();
+        assert.equal(await frame.locator('#skill-list .skill-item').count(),2);
+        assert(await offer.isHidden());
+    }],
+    ['Edit names the community source and shows collapsed plain text again after a changed offer', async ({page,frame,calls}) => {
+        const app={id:'desk',name:'Desktop',app_type:'desktop',status:'stopped',exec_command:'desk'};
+        const raw='<img src=x onerror="alert(1)">\n**plain text** <script>bad()</script>\n'+'x'.repeat(100);
+        const market={source:'friends',source_name:{zh:'朋友的 <b>应用</b>',en:'Friends <b>apps</b>'},
+            id:'github',missing:2,digest:'a'.repeat(64),skills:[
+                {name:'first',description:'<b>First guide</b>',body:raw},
+                {name:'second',description:'Second guide',body:'Other text'},
+            ]};
+        let reads=0, added=false;
+        await page.route('**/api/apps',r=>r.fulfill({json:{apps:[app]}}));
+        await page.route('**/api/apps/desk',r=>r.fulfill({json:app}));
+        await page.route('**/api/apps/desk/skills',r=>{
+            reads++;
+            return r.fulfill({json:added?{skills:market.skills,market:null}:{skills:[],market}});
+        });
+        await page.route('**/api/market/adopt',r=>{
+            if (market.digest==='a'.repeat(64)) {
+                market.digest='b'.repeat(64);
+                market.skills[0].body='Revised instructions';
+                return r.fulfill({status:409,json:{code:'market_changed',error:'changed'}});
+            }
+            added=true;
+            return r.fulfill({json:{ok:true}});
+        });
+        await page.setViewportSize({width:390,height:844});
+        await frame.locator('#nav-apps').click();
+        await frame.locator('tr[data-app-id="desk"] .btn-edit').click();
+        const offer=frame.locator('#skill-market'), first=offer.locator('details').first();
+        await offer.getByText('社区来源“朋友的 <b>应用</b>”为这个应用准备了 2 个技能。',{exact:true}).waitFor();
+        assert.deepEqual(await offer.locator('summary').allTextContents(),['first','second']);
+        assert.equal(await offer.locator('details[open]').count(),0);
+        await first.locator('summary').click();
+        assert.equal(await first.locator('p').innerText(),'<b>First guide</b>');
+        assert.equal(await first.locator('pre').textContent(),raw);
+        assert.equal(await offer.locator('b, img, script').count(),0);
+        assert(await offer.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+        await frame.evaluate(()=>window.dispatchEvent(new StorageEvent('storage',{key:'ivnc.lang',newValue:'en'})));
+        await offer.getByText('Community source “Friends <b>apps</b>” has 2 skills for this app.',{exact:true}).waitFor();
+        assert(await first.locator('pre').isVisible());
+        const writes=()=>calls.filter(c=>c.url==='/api/market/adopt');
+        assert.equal(writes().length,0);
+        await offer.getByRole('button',{name:'Add',exact:true}).click();
+        await frame.locator('#skill-error').getByText('This app was just updated. Review it again before you continue.').waitFor();
+        assert.equal(writes().length,1);
+        assert.equal(reads,2);
+        assert.equal(await offer.locator('details[open]').count(),0);
+        await first.locator('summary').click();
+        assert.equal(await first.locator('pre').innerText(),'Revised instructions');
+        await offer.getByRole('button',{name:'Add',exact:true}).click();
+        await offer.waitFor({state:'hidden'});
+        await frame.locator('#skill-list').getByText('Second guide').waitFor();
+        assert.equal(await frame.locator('#skill-error').textContent(),'');
+        assert.deepEqual(writes().map(w=>w.body),['a','b'].map(c=>({
+            source:'friends',id:'github',app_id:app.id,digest:c.repeat(64),
+        })));
+        assert(writes().every(w=>w.method==='POST' && w.csrf==='fixture-csrf'));
     }],
     ['Phone skills editor, both languages and discard guard on Escape and dialog close', async ({page,frame,calls}) => {
         const app = {id:'desk',name:'Desktop',app_type:'desktop',status:'stopped',exec_command:'desk'};

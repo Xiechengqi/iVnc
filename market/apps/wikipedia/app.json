@@ -1,0 +1,17 @@
+{
+  "id": "wikipedia",
+  "name": {
+    "zh": "维基百科",
+    "en": "Wikipedia"
+  },
+  "summary": {
+    "zh": "查阅多种语言的百科词条。",
+    "en": "Read encyclopedia articles in many languages."
+  },
+  "category": "search",
+  "version": "1.0.0",
+  "homepage": "https://www.wikipedia.org/",
+  "kind": "web",
+  "url": "https://www.wikipedia.org/",
+  "color": "#506075"
+}

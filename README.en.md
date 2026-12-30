@@ -33,13 +33,15 @@ docker run -d --name ivnc \
 2. Select **Chrome** under **Open an app** on the desktop to start browsing.
 3. Use the bottom tabs to switch apps. Drag tabs to reorder them.
 
-Choose **Add an app** on the desktop or **Settings → Apps → Add App**. The form defaults to **Desktop App**. Pick an installed program under **Application**, review the suggested name and command, then click **Add** and launch it from the desktop. Editing the command keeps the program selected until you save. Reopening it shows **Custom command**. Find environment variables, remote access and advanced launch options under **More settings**.
+Choose **Add an app** on the desktop to install and open an app from the [app market](docs/APP_MARKET.md) with its AI skills. **Settings → Apps → Add App** installs the app and leaves it stopped.
+
+To enter your own URL or command, choose **Advanced: Custom app**. Pick an installed program under **Application**, review the suggested name and command, then click **Add** and launch it from the desktop. Editing the command keeps the program selected until you save. Reopening it shows **Custom command**. Find environment variables, remote access and advanced launch options under **More settings**.
 
 <!-- ![The Apps page in Settings with the start and log controls for Chrome](docs/screenshots/apps.png) -->
 
 ## Watch several apps at once
 
-To keep two chat accounts in view, for example, open **Settings → Apps → Add App**, choose **Desktop App → Chrome**, and give the second instance a name. Save and start it. Each instance has its own profile, so you can sign in to different accounts, install separate extensions, and set a proxy for each one. [Chrome app settings](docs/CHROME_APPS.md) · [Selective data cleanup](docs/CLEAR_DATA.md)
+To keep two chat accounts in view, for example, add **Chrome** from the market. Reopen the market, select the **Chrome** tile and choose **Add another**. Each instance has its own profile, so you can sign in to different accounts, install separate extensions, and set a proxy for each one. [Chrome app settings](docs/CHROME_APPS.md) · [Selective data cleanup](docs/CLEAR_DATA.md)
 
 Click the four-square icon in the bottom toolbar, select **2–4 running apps**, and choose **Open group**. Each tile shows a live, muted preview. Click a tile to interact with that app, then click the four-square icon to return to the group. On narrow screens, the first app gets the larger preview and the others appear as live thumbnails. [Multi-app view and toolbar](docs/TOOLBAR.md#多应用视图)
 
@@ -49,9 +51,9 @@ Click the four-square icon in the bottom toolbar, select **2–4 running apps**,
 
 | Task | How it works |
 | --- | --- |
-| Open a website as a desktop app | Add a desktop app and paste an HTTP or HTTPS URL into **Launch command or URL**. The form switches to **Web app**. Save and start it to open a standalone WebKitGTK window. New-tab links open in the same view. Use Back on the toolbar to return. Chrome is optional. [Web apps](docs/WEB_APPS.md) |
+| Open a website as a desktop app | Choose **Advanced: Custom app** and paste an HTTP or HTTPS URL into **Launch command or URL**. The form switches to **Web app**. Save and start it to open a standalone WebKitGTK window. New-tab links open in the same view. Use Back on the toolbar to return. Chrome is optional. [Web apps](docs/WEB_APPS.md) |
 | Use a web app | Go back, forward or reload from the toolbar. In **Browser settings**, change the icon, proxy or User-Agent, limit navigation, block common ads or add site-specific CSS and JavaScript. Confirmed downloads go to the app’s `Downloads` folder on the server. |
-| Run an Electron app | Add a desktop app and enter its executable name or path. iVnc adds the Wayland launch flags for Electron apps it recognizes. The app must support native Wayland. [Electron support](docs/ELECTRON.md) |
+| Run an Electron app | Choose **Advanced: Custom app** and enter its executable name or path. iVnc adds the Wayland launch flags for Electron apps it recognizes. The app must support native Wayland. [Electron support](docs/ELECTRON.md) |
 | Open an app from another server | Enable remote access for the app on its source iVnc instance. Use the connection URL and app password to add it to your instance, then start the connection to open it from the same toolbar. [Remote apps](docs/REMOTE_APPS.md) |
 | Fit different screens | If text is too small, go to **Settings → Connection → Desktop resolution** and choose **Fit to this screen** or set **Interface scale** to 100–300%. Each local desktop app has its own settings, even with sharing off. The picker defaults to the local app in view or to the main desktop. Changes affect all viewers of the selected desktop and can be undone. **Fit window** and **Fill window** apply only to this browser. [Display sizing](docs/DISPLAY_ADAPTATION.md) |
 | Use your local input method | On a computer, enable the IME control to type Chinese with your local input method. On a phone or tablet, tap the toolbar’s keyboard button to bring up the on-screen keyboard. [Chinese input](docs/IME_INPUT.md) · [Mobile input](docs/MOBILE_INPUT.md) |
@@ -86,7 +88,7 @@ sudo apt-get install -y \
     libpulse0 libopus0 pulseaudio pulseaudio-utils
 ```
 
-[Web apps](docs/WEB_APPS.md) use WebKitGTK 4.1 by default and work without Chrome. On an existing iVnc host, run `sudo apt install libwebkit2gtk-4.1-0` to install just the web engine. To build an image without Chrome, run `docker build --build-arg INSTALL_CHROME=0 -t ivnc-webkit .`. WebKitGTK needs user namespaces for its sandbox. Some Docker defaults block them even when the library is installed. See the [deployment guide](docs/DEPLOYMENT.md).
+Custom [web apps](docs/WEB_APPS.md) use WebKitGTK 4.1 by default and work without Chrome. On an existing iVnc host, run `sudo apt install libwebkit2gtk-4.1-0` to install just the web engine. To build an image without Chrome, run `docker build --build-arg INSTALL_CHROME=0 -t ivnc-webkit .`. WebKitGTK needs user namespaces for its sandbox. Some Docker defaults block them even when the library is installed. See the [deployment guide](docs/DEPLOYMENT.md).
 
 Microphone and camera input stay disabled for WebKitGTK apps because the permission request does not reliably identify the requesting frame.
 

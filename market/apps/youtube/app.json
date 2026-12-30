@@ -1,0 +1,17 @@
+{
+  "id": "youtube",
+  "name": {
+    "zh": "YouTube",
+    "en": "YouTube"
+  },
+  "summary": {
+    "zh": "观看视频，订阅喜欢的频道。",
+    "en": "Watch videos and follow channels."
+  },
+  "category": "video",
+  "version": "1.0.0",
+  "homepage": "https://www.youtube.com/",
+  "kind": "web",
+  "url": "https://www.youtube.com/",
+  "color": "#d02121"
+}

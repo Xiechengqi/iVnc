@@ -100,6 +100,7 @@ impl AppStore {
         Self::ensure_column(&conn, "proxy_url", "TEXT")?;
         Self::ensure_column(&conn, "chrome_config", "TEXT")?;
         Self::ensure_column(&conn, "web_config", "TEXT")?;
+        Self::ensure_column(&conn, "market", "TEXT")?;
         Self::ensure_column(&conn, "independent_runtime", "INTEGER NOT NULL DEFAULT 0")?;
 
         // Desktop apps always use their own runtime. Backfill once, and only
@@ -218,8 +219,8 @@ impl AppStore {
             .unwrap_or_default();
 
         conn.execute(
-            "INSERT INTO apps (id, name, app_type, url, autostart, exec_command, env_vars, created_at, launch_command, launch_env_vars, launch_cwd, launch_wait_timeout_secs, cli_binary_path, cli_env_vars, desktop_launch, sort_order, proxy_url, chrome_config, independent_runtime, web_config)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, (SELECT COALESCE(MAX(sort_order), -1)+1 FROM apps), ?16, ?17, ?18, ?19)",
+            "INSERT INTO apps (id, name, app_type, url, autostart, exec_command, env_vars, created_at, launch_command, launch_env_vars, launch_cwd, launch_wait_timeout_secs, cli_binary_path, cli_env_vars, desktop_launch, sort_order, proxy_url, chrome_config, independent_runtime, web_config, market)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, (SELECT COALESCE(MAX(sort_order), -1)+1 FROM apps), ?16, ?17, ?18, ?19, ?20)",
             params![
                 app.id, app.name, app.app_type.as_str(), url,
                 app.autostart as i32, exec_command, env_vars_json, app.created_at,
@@ -228,6 +229,7 @@ impl AppStore {
                 app.cli_binary_path.as_deref(), cli_env_vars_json, serde_json::to_string(&app.desktop_launch).unwrap(),
                 app.proxy_url.as_deref(), app.chrome.as_ref().map(|c| serde_json::to_string(c).unwrap()),
                 app.independent_runtime, app.web.as_ref().map(|w| serde_json::to_string(w).unwrap()),
+                app.market.as_ref().map(super::market::Origin::storage_json),
             ],
         ).map_err(|e| {
             if e.to_string().contains("UNIQUE") {
@@ -240,6 +242,27 @@ impl AppStore {
                 format!("Failed to add app: {}", e).into()
             }
         })?;
+        Ok(())
+    }
+
+    /// Market operations never change launch settings, name or display order.
+    pub(super) fn set_market(
+        &self,
+        id: &str,
+        origin: &super::market::Origin,
+    ) -> Result<(), ApiError> {
+        let changed = self
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE apps SET market=?1 WHERE id=?2",
+                params![origin.storage_json(), id],
+            )
+            .map_err(|e| format!("Failed to save market origin: {e}"))?;
+        if changed != 1 {
+            return Err(ApiError::new("app_not_found", "Application not found"));
+        }
         Ok(())
     }
 
@@ -392,7 +415,7 @@ impl AppStore {
     pub fn get_optional(&self, id: &str) -> Result<Option<ManagedApp>, String> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
-            "SELECT id, name, app_type, url, autostart, exec_command, env_vars, created_at, launch_command, launch_env_vars, launch_cwd, launch_wait_timeout_secs, cli_binary_path, cli_env_vars, sort_order, name_revision, desktop_launch, proxy_url, chrome_config, independent_runtime, web_config FROM apps WHERE id=?1",
+            "SELECT id, name, app_type, url, autostart, exec_command, env_vars, created_at, launch_command, launch_env_vars, launch_cwd, launch_wait_timeout_secs, cli_binary_path, cli_env_vars, sort_order, name_revision, desktop_launch, proxy_url, chrome_config, independent_runtime, web_config, market FROM apps WHERE id=?1",
             params![id],
             Self::row_to_app,
         ).optional().map_err(|e| format!("Failed to read app: {}", e))
@@ -405,7 +428,7 @@ impl AppStore {
 
     fn read_apps(conn: &Connection, order: &str) -> Result<Vec<ManagedApp>, String> {
         let mut stmt = conn.prepare(&format!(
-            "SELECT id, name, app_type, url, autostart, exec_command, env_vars, created_at, launch_command, launch_env_vars, launch_cwd, launch_wait_timeout_secs, cli_binary_path, cli_env_vars, sort_order, name_revision, desktop_launch, proxy_url, chrome_config, independent_runtime, web_config FROM apps ORDER BY {order}"
+            "SELECT id, name, app_type, url, autostart, exec_command, env_vars, created_at, launch_command, launch_env_vars, launch_cwd, launch_wait_timeout_secs, cli_binary_path, cli_env_vars, sort_order, name_revision, desktop_launch, proxy_url, chrome_config, independent_runtime, web_config, market FROM apps ORDER BY {order}"
         )).map_err(|e| format!("Failed to list apps: {}", e))?;
 
         let apps = stmt
@@ -545,6 +568,9 @@ impl AppStore {
             })
             .transpose()?;
         Ok(ManagedApp {
+            market: row
+                .get::<_, Option<String>>(21)?
+                .and_then(|m| serde_json::from_str(&m).ok()),
             web,
             id: row.get(0).unwrap_or_default(),
             name: row.get(1).unwrap_or_default(),
@@ -581,6 +607,101 @@ impl AppStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::apps::{market, skills::SkillStore};
+
+    #[test]
+    fn market_adoption_rolls_back_on_database_error() {
+        let store = AppStore::in_memory();
+        let root = tempfile::tempdir().unwrap();
+        let skills = SkillStore::new(root.path());
+        let app = ManagedApp::for_test("builtin-chrome", AppType::DesktopApp);
+        store.add(&app).unwrap();
+        let package = market::builtin().unwrap().matching(&app).unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch("PRAGMA query_only=ON")
+            .unwrap();
+        assert!(package.adopt(&store, &skills, &app.id).is_err());
+        assert!(skills.names(&app.id).unwrap().is_empty());
+        assert!(!root.path().join("app-skills").join(&app.id).exists());
+        assert!(store.get(&app.id).unwrap().market.is_none());
+    }
+
+    #[test]
+    fn market_recovers_interrupted_additions_and_second_start_writes_nothing() {
+        use std::os::unix::fs::MetadataExt;
+        let store = AppStore::in_memory();
+        let root = tempfile::tempdir().unwrap();
+        let skills = SkillStore::new(root.path());
+        let id = "builtin-chrome";
+        let mut app = ManagedApp::for_test(id, AppType::DesktopApp);
+        let package = market::builtin().unwrap().matching(&app).unwrap();
+        let mut old = package.origin();
+        old.version = "old".into();
+        old.skills.clear();
+        app.market = Some(old);
+        store.add(&app).unwrap();
+        // Fail the final SQL write, after every new file has been published.
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TEMP TRIGGER interrupt BEFORE UPDATE OF market ON apps
+             WHEN NEW.market NOT LIKE '%pending%' BEGIN SELECT RAISE(ABORT, 'interrupted'); END;",
+            )
+            .unwrap();
+        market::update_official_skills(&store, &skills);
+        let interrupted = store.get(id).unwrap().market.unwrap();
+        assert!(interrupted.skills.is_empty());
+        assert!(serde_json::json!(interrupted).get("pending").is_none());
+        assert_eq!(skills.names(id).unwrap().len(), package.skills.len());
+        let path = root
+            .path()
+            .join("app-skills/builtin-chrome/github/SKILL.md");
+        let previous = std::fs::File::open(&path).unwrap();
+        let store = AppStore::from_connection(store.conn.into_inner().unwrap()).unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER interrupt")
+            .unwrap();
+        market::update_official_skills(&store, &skills);
+        assert_eq!(store.get(id).unwrap().market.unwrap(), package.origin());
+        let changes = || store.conn.lock().unwrap().total_changes();
+        let before = changes();
+        market::update_official_skills(&store, &skills);
+        assert_eq!(changes(), before);
+        assert_eq!(
+            previous.metadata().unwrap().ino(),
+            std::fs::metadata(path).unwrap().ino()
+        );
+    }
+
+    #[test]
+    fn market_migrates_as_null_and_survives_reopening_and_stale_edits() {
+        let store = AppStore::in_memory();
+        let old = ManagedApp::for_test("old", AppType::DesktopApp);
+        store.add(&old).unwrap();
+        let conn = store.conn.into_inner().unwrap();
+        conn.execute_batch("ALTER TABLE apps DROP COLUMN market")
+            .unwrap();
+        let store = AppStore::from_connection(conn).unwrap();
+        assert!(store.get("old").unwrap().market.is_none());
+        let mut app = ManagedApp::for_test("new", AppType::DesktopApp);
+        app.name = "New".into();
+        let origin = crate::apps::market::builtin().unwrap().apps[0].origin();
+        app.market = Some(origin.clone());
+        store.add(&app).unwrap();
+        app.market = None;
+        store.update(&app).unwrap();
+        let store = AppStore::from_connection(store.conn.into_inner().unwrap()).unwrap();
+        assert_eq!(store.get("new").unwrap().market, Some(origin));
+        assert!(store.get("old").unwrap().market.is_none());
+    }
 
     #[test]
     fn web_config_is_optional_for_old_databases_and_survives_updates() {

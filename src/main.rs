@@ -219,6 +219,14 @@ fn main() {
     }
     let cli = Cli::parse_startup(env::args_os().collect());
 
+    if let Some(Command::Market(args::MarketCommand::Check { path })) = &cli.command {
+        if let Err(error) = apps::check_market(path) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     // Handle `ivnc env` subcommand early (no compositor needed)
     if let Some(Command::Env) = &cli.command {
         handle_env_command();

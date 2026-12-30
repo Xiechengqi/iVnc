@@ -1,0 +1,17 @@
+{
+  "id": "train-12306",
+  "name": {
+    "zh": "铁路 12306",
+    "en": "Railway 12306"
+  },
+  "summary": {
+    "zh": "查询列车时刻、票价和余票。",
+    "en": "Check train times, fares and available seats."
+  },
+  "category": "life",
+  "version": "1.0.0",
+  "homepage": "https://www.12306.cn/index/",
+  "kind": "web",
+  "url": "https://www.12306.cn/index/",
+  "color": "#175c9f"
+}

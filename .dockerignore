@@ -3,6 +3,7 @@ target/
 .github/
 *.md
 !README.md
+!market/apps/*/skills/*/SKILL.md
 .gitignore
 .dockerignore
 Dockerfile

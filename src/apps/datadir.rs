@@ -542,6 +542,7 @@ mod tests {
             env_vars: None,
             desktop_launch: Default::default(),
             independent_runtime: true,
+            market: None,
             web: None,
             chrome: Some(super::super::chrome::ChromeConfig::builtin()),
             proxy_url: None,

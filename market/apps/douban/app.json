@@ -1,0 +1,17 @@
+{
+  "id": "douban",
+  "name": {
+    "zh": "豆瓣",
+    "en": "Douban"
+  },
+  "summary": {
+    "zh": "查找电影和图书，阅读评论。",
+    "en": "Find films and books and read reviews."
+  },
+  "category": "life",
+  "version": "1.0.0",
+  "homepage": "https://www.douban.com/",
+  "kind": "web",
+  "url": "https://www.douban.com/",
+  "color": "#228448"
+}

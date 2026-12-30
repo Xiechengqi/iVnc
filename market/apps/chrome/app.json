@@ -1,0 +1,16 @@
+{
+  "id": "chrome",
+  "name": {
+    "zh": "Chrome",
+    "en": "Chrome"
+  },
+  "summary": {
+    "zh": "浏览网页，使用地址栏和标签页。",
+    "en": "Browse the web with an address bar and tabs."
+  },
+  "category": "search",
+  "version": "1.0.0",
+  "homepage": "https://www.google.com/chrome/",
+  "kind": "chrome",
+  "color": "#2563eb"
+}

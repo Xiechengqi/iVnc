@@ -40,6 +40,7 @@ WORKDIR /build
 
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY src ./src
+COPY market ./market
 COPY extension ./extension
 COPY web/ivnc ./web/ivnc
 COPY --from=web-builder /build/web/ivnc/dist ./web/ivnc/dist
