@@ -1565,6 +1565,7 @@ struct RoundSeed {
     click_y: Option<f64>,
     only_tidied: bool,
     zoom: Option<NormalizedRect>,
+    zoom_counted_in_reply: bool,
     after_submit: bool,
     change_restart_used: bool,
 }
@@ -1883,6 +1884,8 @@ struct Round {
     assistant_lines: Vec<String>,
     invalid: Vec<ContextInvalidLine>,
     valid_commands: usize,
+    valid_zooms: usize,
+    other_valid_commands: usize,
     only_wait: bool,
     unchanged: bool,
     pending_tab: bool,
@@ -1903,6 +1906,8 @@ struct Round {
     wait_motion: WaitMotion,
     after_close: Option<CloseTail>,
     ignore_rest: bool,
+    zoom_tail: bool,
+    zoom_large_change: bool,
     batch_notice: Option<String>,
     zoom_next: Option<NormalizedRect>,
     checking_apps: bool,
@@ -1929,6 +1934,16 @@ impl Round {
 
     fn count_command(&mut self, command: &Command) -> u64 {
         self.valid_commands += 1;
+        if !matches!(
+            command,
+            Command::Wait { .. }
+                | Command::Look
+                | Command::Zoom { .. }
+                | Command::Ask { .. }
+                | Command::Done { .. }
+        ) {
+            self.other_valid_commands += 1;
+        }
         if !matches!(command, Command::Note { .. }) {
             self.non_note_commands += 1;
         }
@@ -1938,6 +1953,10 @@ impl Round {
         let sequence = self.next_sequence;
         self.next_sequence += 1;
         sequence
+    }
+
+    fn counts_zoom(&self) -> bool {
+        self.valid_zooms > 0 && self.other_valid_commands == 0
     }
 
     fn append_corrections(&self, history: &mut History) {
@@ -2111,6 +2130,9 @@ struct Repetition {
     // Scrolling can change the screen on every input and still cover the same ground.
     #[serde(skip)]
     scrolling: ScrollRun,
+    // Zooming never changes the screen, but repeating it cannot reveal more detail.
+    #[serde(skip)]
+    zooming: ZoomRun,
     /// Actions in a row, of any kind, that changed nothing on the screen.
     ineffective: usize,
     #[serde(default)]
@@ -2187,6 +2209,28 @@ impl ScrollRun {
 
     fn warning_due(&self) -> bool {
         self.rounds >= 6 && self.changes >= 3 && !self.just_searched
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct ZoomRun {
+    rounds: usize,
+}
+
+impl ZoomRun {
+    fn count(&mut self, round: &Round) {
+        if round.other_valid_commands > 0 {
+            *self = Self::default();
+        } else if round.counts_zoom()
+            && !round.zoom_large_change
+            && !round.seed.zoom_counted_in_reply
+        {
+            self.rounds += 1;
+        }
+    }
+
+    fn warning_due(&self) -> bool {
+        self.rounds >= 4
     }
 }
 
@@ -3709,6 +3753,7 @@ impl TaskMachine {
         self.retried_after_input = false;
         self.idle_rounds = None;
         self.repetition.scrolling = ScrollRun::default();
+        self.repetition.zooming = ZoomRun::default();
         self.stale_clicks = [None; 2];
         self.click_wait.forget_spots();
         self.click_wait.parked.clear();
@@ -3850,6 +3895,7 @@ impl TaskMachine {
         self.retried_after_input = false;
         self.idle_rounds = None;
         self.repetition.scrolling = ScrollRun::default();
+        self.repetition.zooming = ZoomRun::default();
         self.click_wait.visits.painted = None;
         self.click_wait.picture_watch = PictureWatch::default();
         self.click_wait.returns = Default::default();
@@ -3928,6 +3974,7 @@ impl TaskMachine {
             click_y: None,
             only_tidied: false,
             zoom: None,
+            zoom_counted_in_reply: false,
             after_submit: false,
             change_restart_used: false,
         }
@@ -3956,6 +4003,7 @@ impl TaskMachine {
             click_y: round.seed.click_y,
             only_tidied: same_logical_round && round.seed.only_tidied,
             zoom: round.zoom_next.or(round.seed.zoom),
+            zoom_counted_in_reply: round.seed.zoom_counted_in_reply || round.counts_zoom(),
             after_submit: round.seed.after_submit,
             change_restart_used: round.change_restart_used,
         }
@@ -4671,6 +4719,7 @@ impl TaskMachine {
             // The picture can be older than the latest window update.
             if self.done_check.cleaning_up() || !self.same_page(&picture.scene) {
                 self.repetition.scrolling = ScrollRun::default();
+                self.repetition.zooming = ZoomRun::default();
             }
             self.check_picture_reaction();
             self.check_delayed_reaction();
@@ -4758,7 +4807,8 @@ impl TaskMachine {
         if let Some(picture) = picture.filter(|_| !self.done_check.cleaning_up()) {
             let returned = self.click_wait.returns.observe(picture);
             let scrolling = self.repetition.scrolling.warning_due();
-            if scrolling || returned.is_some() {
+            let zooming = self.repetition.zooming.warning_due();
+            if scrolling || zooming || returned.is_some() {
                 notices.retain(|notice| {
                     let notice = notice.strip_prefix(LOGIN_CHECK_PREFIX).unwrap_or(notice);
                     !navigation_reminder(notice)
@@ -4769,7 +4819,10 @@ impl TaskMachine {
                         && !notice.starts_with("Your last ")
                 });
             }
-            if scrolling {
+            if zooming {
+                let n = self.repetition.zooming.rounds;
+                notices.push(format!("You have zoomed into this same screen for {n} rounds. The full picture and the zoomed ones show all the detail there is; zooming again will not show more. Read the values now: write note with what you can read, then go on, or done \"answer\" if that is all the user asked for."));
+            } else if scrolling {
                 let n = self.repetition.scrolling.rounds;
                 notices.push(format!("You have scrolled this page up and down for {n} rounds without noting anything. If what you look for were here, you would have passed it. Do not scroll this page again: use what you have seen, open another page, or finish and say what is missing."));
             } else if let Some(n) = returned {
@@ -4859,6 +4912,8 @@ impl TaskMachine {
             assistant_lines: Vec::new(),
             invalid: Vec::new(),
             valid_commands: 0,
+            valid_zooms: 0,
+            other_valid_commands: 0,
             only_wait: true,
             unchanged,
             // The close may complete or time out while a requested wait is in progress.
@@ -4886,6 +4941,8 @@ impl TaskMachine {
             wait_motion: WaitMotion::default(),
             after_close: None,
             ignore_rest: false,
+            zoom_tail: false,
+            zoom_large_change: false,
             batch_notice: None,
             zoom_next: None,
             checking_apps: false,
@@ -5398,6 +5455,18 @@ impl TaskMachine {
         if round.ignore_rest {
             return;
         }
+        if round.zoom_tail {
+            let zoom_line = match &line {
+                Line::Command(Command::Zoom { .. }) => true,
+                Line::Invalid { line, .. } => line.split_whitespace().next() == Some("zoom"),
+                _ => false,
+            };
+            if !zoom_line {
+                round.text_done = true;
+                round.ignore_rest = true;
+                return;
+            }
+        }
         if let Some(QueuedItem::AfterWait(lines)) = round.items.back_mut() {
             lines.push(line);
             return;
@@ -5533,12 +5602,12 @@ impl TaskMachine {
                 };
                 match zoom_rect((x1, y1, x2, y2), self.settings.coordinate_space, picture) {
                     Ok(rect) => {
-                        round.text_done = true;
+                        round.zoom_tail = true;
+                        round.valid_zooms += 1;
                         round.items.push_back(QueuedItem::Zoom {
                             rect,
                             source: Command::Zoom { x1, y1, x2, y2 }.source(),
                         });
-                        round.ignore_rest = true;
                     }
                     Err(reason) => round.invalid.push(ContextInvalidLine {
                         line: Command::Zoom { x1, y1, x2, y2 }.source(),
@@ -5647,6 +5716,7 @@ impl TaskMachine {
         {
             if !self.same_page(scene) {
                 self.repetition.scrolling = ScrollRun::default();
+                self.repetition.zooming = ZoomRun::default();
             }
             self.stale_clicks = [None; 2];
             // A stale result for the previous page must not count on this one.
@@ -5724,6 +5794,13 @@ impl TaskMachine {
                     self.last_non_small_change_at = Some(at);
                 }
                 new_change = Some((at, update.last_change_small, update.last_change_share));
+            }
+        }
+
+        if new_change.is_some_and(|(_, _, share)| share >= LARGE_CHANGE_SHARE) {
+            self.repetition.zooming = ZoomRun::default();
+            if let Some(round) = self.round.as_mut() {
+                round.zoom_large_change = true;
             }
         }
 
@@ -6214,7 +6291,10 @@ impl TaskMachine {
             QueuedItem::Zoom { rect, source } => {
                 self.pages.visit();
                 if let Some(round) = self.round.as_mut() {
-                    round.zoom_next = Some(rect);
+                    round.zoom_next = Some(match round.zoom_next {
+                        Some(existing) => union_rect(existing, rect),
+                        None => rect,
+                    });
                     round.assistant_lines.push(source);
                 }
             }
@@ -8073,6 +8153,13 @@ impl TaskMachine {
         };
         if self.same_page(&picture.scene) {
             self.repetition.scrolling.count(round);
+            if self.done_check.cleaning_up() {
+                self.repetition.zooming = ZoomRun::default();
+            } else {
+                self.repetition.zooming.count(round);
+            }
+        } else {
+            self.repetition.zooming = ZoomRun::default();
         }
         // Only the last successful input can be associated with the current cursor.
         let last = round.successful_inputs().next_back();
@@ -8689,6 +8776,15 @@ fn add_usage(total: &mut Usage, usage: &Usage) {
     }
     if let Some(output) = usage.output {
         *total.output.get_or_insert(0) += output;
+    }
+}
+
+fn union_rect(a: NormalizedRect, b: NormalizedRect) -> NormalizedRect {
+    NormalizedRect {
+        x1: a.x1.min(b.x1),
+        y1: a.y1.min(b.y1),
+        x2: a.x2.max(b.x2),
+        y2: a.y2.max(b.y2),
     }
 }
 
@@ -9917,7 +10013,7 @@ mod tests {
     fn switch_orders_effects_keeps_notes_and_forgets_the_old_scene() {
         let mut h = Harness::apps();
         let first = h.start_task();
-        h.text(1, "note \"order 42\"\nzoom 0 0 500 500\n");
+        h.reply(1, "note \"order 42\"\nzoom 0 0 500 500\n");
         h.start_round(2, 99);
         h.change_with_scene(100, h.now, 0.1, cursor("zoom-in"));
         let effects = h.text(2, "key a\nswitch Editor\ndone \"too early\"\n");
@@ -20482,7 +20578,7 @@ mod tests {
             page.scene.focused_window_title = Some(format!("({turn}) Window"));
             act_and_fetch(&mut h, turn, alternating_scroll(turn), page);
         }
-        h.text(5, "zoom 20 20 100 100\n");
+        h.reply(5, "zoom 20 20 100 100\n");
         assert!(has_start_turn(&h.start_round(6, 6), 6));
         h.text(6, "wait 100\nlook\n");
         h.tick(100);
@@ -21234,7 +21330,7 @@ mod tests {
     fn zoom_is_attached_to_next_round() {
         let mut h = Harness::new(TaskSettings::default());
         h.start_task();
-        let effects = h.text(1, "zoom 100 100 200 200\n");
+        let effects = h.reply(1, "zoom 100 100 200 200\n");
         let zoom = effects.iter().find_map(|effect| match effect {
             Effect::Fetch { zoom, .. } => *zoom,
             _ => None,
@@ -21273,6 +21369,284 @@ mod tests {
             .filter(|part| matches!(part, super::super::engine::Part::Jpeg(_)))
             .count();
         assert_eq!(jpegs, 2);
+    }
+
+    const ZOOM_HINT: &str = "You have zoomed into this same screen for ";
+
+    fn zoom_reply(h: &mut Harness, turn: u64, reply: &str) -> String {
+        h.reply(turn, reply);
+        let next = h.start_round(turn + 1, turn + 1);
+        assert!(has_start_turn(&next, turn + 1));
+        request_text(&next)
+    }
+
+    #[test]
+    fn several_zooms_are_united_and_all_lines_stay_in_history() {
+        for (lines, expected) in [
+            (
+                "zoom 100 100 200 200\nzoom 300 150 400 260\n",
+                NormalizedRect {
+                    x1: 100,
+                    y1: 100,
+                    x2: 400,
+                    y2: 260,
+                },
+            ),
+            (
+                "zoom 100 100 200 200\nzoom 300 150 400 260\nzoom 150 120 180 180\n",
+                NormalizedRect {
+                    x1: 100,
+                    y1: 100,
+                    x2: 400,
+                    y2: 260,
+                },
+            ),
+        ] {
+            let mut h = Harness::new(TaskSettings::default());
+            h.start_task();
+            let effects = h.reply(1, lines);
+            let zoom = effects.iter().find_map(|effect| match effect {
+                Effect::Fetch { zoom, .. } => *zoom,
+                _ => None,
+            });
+            assert_eq!(zoom, Some(expected));
+            let request = request_text(&h.start_round(2, 2));
+            for line in lines.lines().take(2) {
+                assert!(request.contains(line), "{line} missing from history");
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_zooms_beside_valid_ones_are_reported_and_not_united() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        let effects = h.reply(
+            1,
+            "zoom 100 100 200 200\nzoom 1 2 3\nzoom 300 150 400 260\nzoom 100 100 5000 400\n",
+        );
+        let zoom = effects.iter().find_map(|effect| match effect {
+            Effect::Fetch { zoom, .. } => *zoom,
+            _ => None,
+        });
+        assert_eq!(
+            zoom,
+            Some(NormalizedRect {
+                x1: 100,
+                y1: 100,
+                x2: 400,
+                y2: 260,
+            })
+        );
+        let request = request_text(&h.start_round(2, 2));
+        assert!(request.contains("zoom 1 2 3"));
+        assert!(request.contains("zoom 100 100 5000 400"));
+        assert!(request.contains("zoom 300 150 400 260"));
+    }
+
+    #[test]
+    fn zoom_notice_starts_after_exactly_the_fourth_zoom_round() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        for turn in 1..=3 {
+            let text = zoom_reply(&mut h, turn, "zoom 20 20 100 100\n");
+            assert!(!text.contains(ZOOM_HINT), "round {turn}");
+        }
+        let text = zoom_reply(&mut h, 4, "zoom 20 20 100 100\n");
+        assert!(text.contains(
+            "You have zoomed into this same screen for 4 rounds. The full picture and the zoomed ones show all the detail there is; zooming again will not show more. Read the values now: write note with what you can read, then go on, or done \"answer\" if that is all the user asked for."
+        ));
+        let text = zoom_reply(&mut h, 5, "zoom 20 20 100 100\n");
+        assert!(text.contains(&format!("{ZOOM_HINT}5 rounds")));
+    }
+
+    #[test]
+    fn waits_looks_empty_and_invalid_zooms_neither_count_nor_reset() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        for turn in 1..=3 {
+            zoom_reply(&mut h, turn, "zoom 20 20 100 100\n");
+        }
+        h.reply(4, "wait 1\nlook\n");
+        h.tick(2);
+        let next = h.start_round(5, 5);
+        assert!(!request_text(&next).contains(ZOOM_HINT));
+        let text = zoom_reply(&mut h, 5, "zoom 100 100 5000 400\n");
+        assert!(!text.contains(ZOOM_HINT));
+        let text = zoom_reply(&mut h, 6, "  \n");
+        assert!(!text.contains(ZOOM_HINT));
+        let text = zoom_reply(&mut h, 7, "zoom 20 20 100 100\n");
+        assert!(text.contains(&format!("{ZOOM_HINT}4 rounds")));
+    }
+
+    #[test]
+    fn a_zoom_retry_after_an_interrupted_reply_does_not_count_twice() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        for turn in 1..=3 {
+            zoom_reply(&mut h, turn, "zoom 20 20 100 100\n");
+        }
+        h.text(4, "zoom 20 20 100 100\n");
+        interrupt_reply(&mut h, 4);
+        let retry = h.start_round(5, 5);
+        assert!(request_text(&retry).contains(&format!("{ZOOM_HINT}4 rounds")));
+        let text = zoom_reply(&mut h, 5, "zoom 30 30 120 120\n");
+        assert!(text.contains(&format!("{ZOOM_HINT}4 rounds")));
+        assert!(!text.contains(&format!("{ZOOM_HINT}5 rounds")));
+    }
+
+    fn four_zooms(h: &mut Harness) {
+        for turn in 1..=4 {
+            zoom_reply(h, turn, "zoom 20 20 100 100\n");
+        }
+    }
+
+    fn input_reset_round(h: &mut Harness, command: &str) -> String {
+        let id = h.machine.next_command;
+        let effects = h.reply(5, &format!("{command}\nlook\n"));
+        assert_eq!(act_commands(&effects), [id], "{command}");
+        h.result(id, ActionResult::Ok);
+        h.tick(400);
+        let next = h.start_round(6, 6);
+        assert!(has_start_turn(&next, 6), "{command}");
+        request_text(&next)
+    }
+
+    #[test]
+    fn notes_and_other_inputs_reset_the_zoom_run() {
+        for command in [
+            "click 100 100",
+            "move 100 100",
+            "key enter",
+            "type \"abc\"",
+            "scroll 100 100 down",
+        ] {
+            let mut h = Harness::new(TaskSettings::default());
+            h.start_task();
+            four_zooms(&mut h);
+            assert!(
+                !input_reset_round(&mut h, command).contains(ZOOM_HINT),
+                "{command}"
+            );
+        }
+
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        four_zooms(&mut h);
+        h.reply(5, "note \"partial value\"\n");
+        let next = h.start_round(6, 6);
+        assert!(!request_text(&next).contains(ZOOM_HINT));
+    }
+
+    #[test]
+    fn another_page_or_window_resets_but_unread_counts_do_not() {
+        for other in [
+            SceneState {
+                focused_window_title: Some("Other".into()),
+                ..scene()
+            },
+            SceneState {
+                focused_window_key: Some(uuid::Uuid::from_u128(19)),
+                ..scene()
+            },
+        ] {
+            let mut h = Harness::new(TaskSettings::default());
+            h.start_task();
+            for turn in 1..=3 {
+                zoom_reply(&mut h, turn, "zoom 20 20 100 100\n");
+            }
+            h.reply(4, "zoom 20 20 100 100\n");
+            let next = h.round_with_scene(5, 5, other);
+            assert!(!request_text(&next).contains(ZOOM_HINT));
+        }
+
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        for turn in 1..=3 {
+            h.reply(turn, "zoom 20 20 100 100\n");
+            let unread = SceneState {
+                focused_window_title: Some(format!("({turn}) Window")),
+                ..scene()
+            };
+            h.change_with_scene(turn + 1, h.now, 0.01, unread.clone());
+            let next = h.round_with_scene(turn + 1, turn + 1, unread);
+            assert!(!request_text(&next).contains(ZOOM_HINT));
+        }
+        h.reply(4, "zoom 20 20 100 100\n");
+        let unread = SceneState {
+            focused_window_title: Some("(4) Window".into()),
+            ..scene()
+        };
+        h.change_with_scene(5, h.now, 0.01, unread.clone());
+        let next = h.round_with_scene(5, 5, unread);
+        assert!(request_text(&next).contains(&format!("{ZOOM_HINT}4 rounds")));
+    }
+
+    #[test]
+    fn user_messages_resume_and_large_picture_changes_reset_the_zoom_run() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        four_zooms(&mut h);
+        h.input(Input::Say {
+            text: "read another value".into(),
+        });
+        let next = h.start_round(6, 6);
+        assert!(!request_text(&next).contains(ZOOM_HINT));
+
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        four_zooms(&mut h);
+        h.input(Input::Pause);
+        h.input(Input::Resume);
+        let next = h.start_round(6, 6);
+        assert!(!request_text(&next).contains(ZOOM_HINT));
+
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        four_zooms(&mut h);
+        h.text(5, "wait 100\n");
+        h.text_done(5, false);
+        h.change(6, h.now, false, LARGE_CHANGE_SHARE);
+        h.tick(120);
+        let next = h.start_round(6, 6);
+        assert!(!request_text(&next).contains(ZOOM_HINT));
+    }
+
+    #[test]
+    fn a_large_change_before_a_zoom_reply_finishes_keeps_it_from_counting() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        for turn in 1..=3 {
+            zoom_reply(&mut h, turn, "zoom 20 20 100 100\n");
+        }
+        h.text(4, "zoom 20 20 100 100\n");
+        h.change(5, h.now, false, LARGE_CHANGE_SHARE);
+        h.text_done(4, false);
+        let next = h.start_round(5, 5);
+        assert!(!request_text(&next).contains(ZOOM_HINT));
+    }
+
+    #[test]
+    fn switching_applications_resets_the_zoom_run() {
+        let mut h = Harness::apps();
+        h.start_task();
+        four_zooms(&mut h);
+        connect_switch(&mut h, 5, "switch Editor\n", "Editor");
+        let next = h.start_round(6, 6);
+        assert!(!request_text(&next).contains(ZOOM_HINT));
+    }
+
+    #[test]
+    fn zoom_notices_do_not_appear_during_cleanup() {
+        let mut h = browser_task("Read the guide", browser_picture(1, START_PAGE));
+        open_page(&mut h, 1, "key ctrl+2", GUIDE, false);
+        for turn in 2..=5 {
+            zoom_reply(&mut h, turn, "zoom 20 20 100 100\n");
+        }
+        h.text(6, "done \"Every half hour\"\n");
+        let check = request_text(&h.round_with_picture(7, browser_picture(7, START_PAGE), None));
+        assert!(check.contains("Before the user gets this answer, clean up"));
+        assert!(!check.contains(ZOOM_HINT));
     }
 
     #[test]
@@ -21992,7 +22366,7 @@ mod tests {
                     h.text(5, "note \"42\"\nlook\n");
                 }
                 "zoom" => {
-                    h.text(5, "zoom 20 20 100 100\n");
+                    h.reply(5, "zoom 20 20 100 100\n");
                 }
                 "empty" => {
                     h.text_done(5, false);
@@ -23534,7 +23908,7 @@ mod tests {
     fn big_change_restart_preserves_the_requested_zoom_seed() {
         let mut h = Harness::new(TaskSettings::default());
         h.start_task();
-        let effects = h.text(1, "zoom 100 100 200 200\n");
+        let effects = h.reply(1, "zoom 100 100 200 200\n");
         assert!(effects
             .iter()
             .any(|effect| matches!(effect, Effect::Fetch { zoom: Some(_), .. })));

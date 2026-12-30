@@ -394,7 +394,10 @@ async fn fetch_pair(
             .map_err(|error| error.to_string());
     };
 
-    let first = tokio::join!(port.fetch(max_side, None), port.fetch(1280, Some(region)));
+    let first = tokio::join!(
+        port.fetch(max_side, None),
+        port.fetch(max_side, Some(region))
+    );
     match combine_pictures(first) {
         Ok((picture, zoom_picture)) if picture.frame == zoom_picture.frame => {
             return Ok(FetchSuccess {
@@ -407,7 +410,10 @@ async fn fetch_pair(
         Err(error) => return Err(error),
     }
 
-    let second = tokio::join!(port.fetch(max_side, None), port.fetch(1280, Some(region)));
+    let second = tokio::join!(
+        port.fetch(max_side, None),
+        port.fetch(max_side, Some(region))
+    );
     let (picture, zoom_picture) = combine_pictures(second)?;
     Ok(FetchSuccess {
         picture,

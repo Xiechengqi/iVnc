@@ -866,11 +866,13 @@ impl Observer {
         region: Option<NormalizedRect>,
     ) -> Result<Picture, String> {
         let (_, _, crop_width, crop_height) = pixel_region(frame.width, frame.height, region)?;
-        let (image_width, image_height, _) = crate::web::window_preview::fit(
-            crop_width as i32,
-            crop_height as i32,
+        let (image_width, image_height) = encoded_size(
+            frame.width,
+            frame.height,
+            crop_width,
+            crop_height,
             max_side,
-            max_side,
+            region,
         )
         .ok_or_else(|| "invalid frame size".to_string())?;
         Ok(Picture {
@@ -1185,6 +1187,64 @@ fn pixel_region(
     Ok((x1, y1, (x2 - x1) as u32, (y2 - y1) as u32))
 }
 
+fn encoded_size(
+    frame_width: u32,
+    frame_height: u32,
+    crop_width: u32,
+    crop_height: u32,
+    max_side: u32,
+    region: Option<NormalizedRect>,
+) -> Option<(u32, u32)> {
+    if region.is_none() {
+        let (width, height, _) = crate::web::window_preview::fit(
+            crop_width as i32,
+            crop_height as i32,
+            max_side,
+            max_side,
+        )?;
+        return Some((width, height));
+    }
+    zoom_size(frame_width, frame_height, crop_width, crop_height, max_side)
+}
+
+/// Output size of a zoom crop. The size of the crop in the full picture is the
+/// base of the at-most-four-times enlargement; the physical crop is the input,
+/// so interface scaling and the full-picture reduction contribute real pixels
+/// before interpolation. The result stays within the full picture's longest
+/// side and pixel count unless those limits are already exceeded today.
+fn zoom_size(
+    frame_width: u32,
+    frame_height: u32,
+    crop_width: u32,
+    crop_height: u32,
+    max_side: u32,
+) -> Option<(u32, u32)> {
+    let (full_width, full_height, full_scale) = crate::web::window_preview::fit(
+        frame_width as i32,
+        frame_height as i32,
+        max_side,
+        max_side,
+    )?;
+    let (today_width, today_height, today_scale) =
+        crate::web::window_preview::fit(crop_width as i32, crop_height as i32, max_side, max_side)?;
+    let shown_width = crop_width as f64 * full_scale;
+    let shown_height = crop_height as f64 * full_scale;
+    if shown_width <= 0.0 || shown_height <= 0.0 {
+        return None;
+    }
+    let full_pixels = f64::from(full_width) * f64::from(full_height);
+    let magnification = 4.0_f64
+        .min(max_side as f64 / shown_width.max(shown_height))
+        .min((full_pixels / (shown_width * shown_height)).sqrt());
+    let output_scale = magnification * full_scale;
+    if output_scale <= today_scale {
+        return Some((today_width, today_height));
+    }
+    let width = (crop_width as f64 * output_scale + 1e-9).floor() as u32;
+    let height = (crop_height as f64 * output_scale + 1e-9).floor() as u32;
+    Some((width.max(1), height.max(1)))
+}
+
 fn encode_picture(
     pixels: &[u8],
     width: u32,
@@ -1193,9 +1253,22 @@ fn encode_picture(
     region: Option<NormalizedRect>,
 ) -> Result<(Vec<u8>, u32, u32), String> {
     let (crop_x, crop_y, crop_width, crop_height) = pixel_region(width, height, region)?;
-    let (out_width, out_height, _) =
-        crate::web::window_preview::fit(crop_width as i32, crop_height as i32, max_side, max_side)
+    let (out_width, out_height) =
+        encoded_size(width, height, crop_width, crop_height, max_side, region)
             .ok_or_else(|| "invalid frame size".to_string())?;
+    if region.is_some() && (out_width, out_height) != (crop_width, crop_height) {
+        let input = crop_rgb(
+            pixels,
+            width as usize,
+            crop_x,
+            crop_y,
+            crop_width as usize,
+            crop_height as usize,
+        );
+        let resized = resize_rgb_smooth(&input, out_width, out_height);
+        let jpeg = encode_rgb_jpeg(out_width, out_height, resized.as_raw(), 80)?;
+        return Ok((jpeg, out_width, out_height));
+    }
     let scaled;
     let encoded_input = if crop_x == 0
         && crop_y == 0
@@ -1225,6 +1298,215 @@ fn encode_picture(
         80,
     )?;
     Ok((jpeg, out_width, out_height))
+}
+
+fn crop_rgb(
+    pixels: &[u8],
+    source_stride: usize,
+    crop_x: usize,
+    crop_y: usize,
+    crop_width: usize,
+    crop_height: usize,
+) -> image::RgbImage {
+    let mut out = Vec::with_capacity(crop_width * crop_height * 3);
+    for y in crop_y..crop_y + crop_height {
+        let row = y * source_stride * 4;
+        for x in crop_x..crop_x + crop_width {
+            let offset = row + x * 4;
+            out.extend_from_slice(&[pixels[offset + 2], pixels[offset + 1], pixels[offset]]);
+        }
+    }
+    image::RgbImage::from_raw(crop_width as u32, crop_height as u32, out)
+        .expect("crop dimensions match the buffer")
+}
+
+fn encode_rgb_jpeg(width: u32, height: u32, rgb: &[u8], quality: u8) -> Result<Vec<u8>, String> {
+    let pixels = (width as usize) * (height as usize);
+    if width == 0 || height == 0 || rgb.len() != pixels * 3 {
+        return Err("unexpected frame size".into());
+    }
+    let mut out = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality)
+        .encode(rgb, width, height, image::ExtendedColorType::Rgb8)
+        .map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+// Leave room in i16 for an exact 1.0 and for edge taps that exceed 1.0.
+const RESIZE_COEFFICIENT_BITS: u32 = 14;
+const RESIZE_COEFFICIENT_ONE: i32 = 1 << RESIZE_COEFFICIENT_BITS;
+const RESIZE_INTERMEDIATE_BITS: u32 = 6;
+const RESIZE_TAPS: usize = 4;
+
+#[derive(Clone, Copy)]
+struct ResizeTapSet {
+    indices: [usize; RESIZE_TAPS],
+    coefficients: [i16; RESIZE_TAPS],
+}
+
+fn catmullrom_kernel(x: f32) -> f32 {
+    let x = x.abs();
+    if x < 1.0 {
+        (1.5 * x - 2.5) * x * x + 1.0
+    } else if x < 2.0 {
+        ((-0.5 * x + 2.5) * x - 4.0) * x + 2.0
+    } else {
+        0.0
+    }
+}
+
+/// Coefficients of the Catmull-Rom filter used by `image` for enlargement.
+/// Taps outside the picture are omitted, as they are in that implementation;
+/// zero coefficients are kept only to make the inner loops fixed-width.
+fn resize_axis_weights(input_len: u32, output_len: u32) -> Vec<ResizeTapSet> {
+    debug_assert!(input_len > 0);
+    debug_assert!(output_len >= input_len);
+    let ratio = input_len as f32 / output_len as f32;
+    let mut out = Vec::with_capacity(output_len as usize);
+    for output_position in 0..output_len {
+        let input_position = (output_position as f32 + 0.5) * ratio;
+        let left = (input_position - 2.0).floor().max(0.0) as u32;
+        let right = (input_position + 2.0).ceil().min(input_len as f32) as u32;
+        let center = input_position - 0.5;
+        let mut indices = [0usize; RESIZE_TAPS];
+        let mut weights = [0.0f32; RESIZE_TAPS];
+        let mut count = 0usize;
+        let mut sum = 0.0f32;
+        for source in left..right.max(left + 1).min(input_len) {
+            let weight = catmullrom_kernel(source as f32 - center);
+            if weight == 0.0 {
+                continue;
+            }
+            assert!(
+                count < RESIZE_TAPS,
+                "Catmull-Rom enlargement uses at most four nonzero taps"
+            );
+            indices[count] = source as usize;
+            weights[count] = weight;
+            sum += weight;
+            count += 1;
+        }
+        assert!(count > 0, "resize filter has no source pixels");
+        let mut coefficients = [0i32; RESIZE_TAPS];
+        let mut coefficient_sum = 0i32;
+        let mut largest = 0usize;
+        for index in 0..count {
+            let coefficient = (weights[index] / sum * RESIZE_COEFFICIENT_ONE as f32).round() as i32;
+            coefficients[index] = coefficient;
+            coefficient_sum += coefficient;
+            if weights[index].abs() > weights[largest].abs() {
+                largest = index;
+            }
+        }
+        coefficients[largest] += RESIZE_COEFFICIENT_ONE - coefficient_sum;
+        // Even at the edge the nearest tap is >= 9/16. Each of the two
+        // negative lobes has magnitude <= 2/27, so after normalisation their
+        // combined magnitude is <= (4/27)/(9/16 - 4/27) < 0.36. The absolute
+        // sum is thus < 1.72 before quantisation. Rounding four taps and
+        // correcting their sum adds at most four units, still below 2.0.
+        debug_assert!(
+            coefficients.iter().map(|c| c.abs()).sum::<i32>() < 2 * RESIZE_COEFFICIENT_ONE
+        );
+        out.push(ResizeTapSet {
+            indices,
+            coefficients: coefficients.map(|c| i16::try_from(c).expect("Catmull-Rom tap fits i16")),
+        });
+    }
+    out
+}
+
+#[inline]
+fn rounded_shift(value: i32, shift: u32) -> i32 {
+    let half = 1i32 << (shift - 1);
+    // A signed shift rounds down. For negative ties round away from zero.
+    (value + half - i32::from(value < 0)) >> shift
+}
+
+/// Enlarge RGB pixels with a separable fixed-point Catmull-Rom filter.
+///
+/// The horizontal pass keeps six fractional bits in `i16`; the vertical pass
+/// rounds once at the end. Each axis' coefficients sum exactly to one in
+/// fixed point, so a flat input stays bit-exact.
+///
+/// The absolute coefficient sum is below 2 * 16384 on each axis. Hence the
+/// horizontal sum is bounded by 255 * 32768 = 8,355,840, or 32,640 after the
+/// 8-bit shift (fits i16). Even including the final rounding bias, the vertical
+/// sum is bounded by 32,640 * 32,768 + 2^19 = 1,070,071,808 < i32::MAX.
+fn resize_rgb_catmullrom_fast(
+    input: &image::RgbImage,
+    out_width: u32,
+    out_height: u32,
+) -> image::RgbImage {
+    let in_width = input.width() as usize;
+    let in_height = input.height() as usize;
+    let out_width_usize = out_width as usize;
+    let out_height_usize = out_height as usize;
+    assert!(out_width_usize >= in_width && out_height_usize >= in_height);
+
+    let x_weights = resize_axis_weights(input.width(), out_width);
+    let y_weights = resize_axis_weights(input.height(), out_height);
+    let input_row_len = in_width * 3;
+    let row_len = out_width_usize * 3;
+    let mut horizontal = vec![0i16; row_len * in_height];
+
+    for y in 0..in_height {
+        let source = &input.as_raw()[y * input_row_len..(y + 1) * input_row_len];
+        let target = &mut horizontal[y * row_len..(y + 1) * row_len];
+        for (out_x, taps) in x_weights.iter().enumerate() {
+            let i0 = taps.indices[0] * 3;
+            let i1 = taps.indices[1] * 3;
+            let i2 = taps.indices[2] * 3;
+            let i3 = taps.indices[3] * 3;
+            let [c0, c1, c2, c3] = taps.coefficients.map(i32::from);
+            let out = out_x * 3;
+            for channel in 0..3 {
+                let value = i32::from(source[i0 + channel]) * c0
+                    + i32::from(source[i1 + channel]) * c1
+                    + i32::from(source[i2 + channel]) * c2
+                    + i32::from(source[i3 + channel]) * c3;
+                target[out + channel] =
+                    rounded_shift(value, RESIZE_COEFFICIENT_BITS - RESIZE_INTERMEDIATE_BITS) as i16;
+            }
+        }
+    }
+
+    let mut output = vec![0u8; row_len * out_height_usize];
+    let final_shift = RESIZE_COEFFICIENT_BITS + RESIZE_INTERMEDIATE_BITS;
+    for out_y in 0..out_height_usize {
+        let taps = y_weights[out_y];
+        let r0 = taps.indices[0] * row_len;
+        let r1 = taps.indices[1] * row_len;
+        let r2 = taps.indices[2] * row_len;
+        let r3 = taps.indices[3] * row_len;
+        let row0 = &horizontal[r0..r0 + row_len];
+        let row1 = &horizontal[r1..r1 + row_len];
+        let row2 = &horizontal[r2..r2 + row_len];
+        let row3 = &horizontal[r3..r3 + row_len];
+        let [c0, c1, c2, c3] = taps.coefficients.map(i32::from);
+        let target = &mut output[out_y * row_len..(out_y + 1) * row_len];
+        for x in 0..row_len {
+            let value = i32::from(row0[x]) * c0
+                + i32::from(row1[x]) * c1
+                + i32::from(row2[x]) * c2
+                + i32::from(row3[x]) * c3;
+            target[x] = rounded_shift(value, final_shift).clamp(0, 255) as u8;
+        }
+    }
+    image::RgbImage::from_raw(out_width, out_height, output)
+        .expect("resize dimensions match the buffer")
+}
+
+fn resize_rgb_smooth(input: &image::RgbImage, out_width: u32, out_height: u32) -> image::RgbImage {
+    if out_width >= input.width() && out_height >= input.height() {
+        resize_rgb_catmullrom_fast(input, out_width, out_height)
+    } else {
+        image::imageops::resize(
+            input,
+            out_width,
+            out_height,
+            image::imageops::FilterType::CatmullRom,
+        )
+    }
 }
 
 fn resize_xrgb_box(
@@ -1798,6 +2080,337 @@ mod tests {
         let small = observer.fetch(1280, None).unwrap();
         assert_eq!(small.frame, 8);
         assert_eq!((small.image_width, small.image_height), (320, 180));
+    }
+
+    #[test]
+    fn zoom_size_enlarges_small_wide_tall_and_limited_crops() {
+        assert_eq!(zoom_size(1000, 1000, 240, 106, 1000), Some((960, 424)));
+        assert_eq!(zoom_size(1000, 1000, 500, 100, 1000), Some((1000, 200)));
+        assert_eq!(zoom_size(1000, 1000, 100, 500, 1000), Some((200, 1000)));
+        // A crop closer to square than the screen is limited to the full picture's pixels.
+        assert_eq!(zoom_size(1600, 900, 400, 400, 1280), Some((960, 960)));
+        // A crop of the whole screen cannot grow beyond the full picture.
+        assert_eq!(zoom_size(1600, 900, 1600, 900, 1280), Some((1280, 720)));
+    }
+
+    #[test]
+    fn zoom_size_uses_real_high_resolution_pixels_before_interpolating() {
+        // The high-resolution crop is twice as large, but both are enlarged to
+        // four times the size the crop has in the scaled full picture.
+        assert_eq!(zoom_size(1280, 720, 240, 120, 1280), Some((960, 480)));
+        assert_eq!(zoom_size(2560, 1440, 480, 240, 1280), Some((960, 480)));
+    }
+
+    #[test]
+    fn zoom_filter_rounds_negative_lobes_symmetrically() {
+        for (value, rounded) in [(0, 0), (3, 0), (4, 1), (8, 1), (11, 1), (12, 2)] {
+            assert_eq!(rounded_shift(value, 3), rounded);
+            assert_eq!(rounded_shift(-value, 3), -rounded);
+        }
+    }
+
+    #[test]
+    fn zoom_filter_preserves_flat_colours_exactly() {
+        for (w, h, out_w, out_h) in [
+            (100, 7, 300, 21),
+            (100, 7, 400, 28),
+            (240, 3, 960, 12),
+            (100, 5, 100, 20),
+            (5, 100, 20, 100),
+            (1, 7, 3, 21),
+            (7, 1, 21, 3),
+            (1, 1, 4, 4),
+        ] {
+            for colour in [
+                [0; 3],
+                [255; 3],
+                [255, 0, 0],
+                [0, 255, 0],
+                [0, 0, 255],
+                [37, 128, 219],
+            ] {
+                let input = image::RgbImage::from_pixel(w, h, image::Rgb(colour));
+                let output = resize_rgb_catmullrom_fast(&input, out_w, out_h);
+                assert_eq!(output.dimensions(), (out_w, out_h));
+                for (x, y, pixel) in output.enumerate_pixels() {
+                    assert_eq!(pixel.0, colour, "{w}x{h} -> {out_w}x{out_h} at ({x}, {y})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn zoom_filter_keeps_edge_and_corner_pixels_on_their_own_side() {
+        // Isolated saturated pixels should reach the outside of the enlarged
+        // picture without picking up colour from the opposite edge.
+        let mut input = image::RgbImage::new(5, 5);
+        for (x, y, colour) in [
+            (0, 0, [255, 0, 0]),
+            (4, 0, [0, 255, 0]),
+            (0, 4, [0, 0, 255]),
+            (4, 4, [255; 3]),
+            (2, 0, [0, 255, 255]),
+            (2, 4, [255, 0, 255]),
+            (0, 2, [255, 255, 0]),
+        ] {
+            input.put_pixel(x, y, image::Rgb(colour));
+        }
+        let output = resize_rgb_catmullrom_fast(&input, 15, 15);
+        for (src_y, y) in [(0, 0), (2, 7), (4, 14)] {
+            for (src_x, x) in [(0, 0), (2, 7), (4, 14)] {
+                assert_eq!(output.get_pixel(x, y), input.get_pixel(src_x, src_y));
+            }
+        }
+    }
+
+    #[test]
+    fn zoom_filter_matches_image_catmullrom_across_glyphs_and_borders() {
+        let glyphs = [
+            b"#...#.#####",
+            b"#...#...#..",
+            b"#...#...#..",
+            b"#####...#..",
+            b"#...#...#..",
+            b"#...#...#..",
+            b"#...#.#####",
+        ];
+        let input = image::RgbImage::from_fn(11, 7, |x, y| {
+            if glyphs[y as usize][x as usize] == b'#' {
+                image::Rgb([0, 42, 255])
+            } else {
+                image::Rgb([255, 238, 0])
+            }
+        });
+        for (w, h) in [(33, 21), (44, 28), (28, 18), (11, 21), (33, 7)] {
+            let expected =
+                image::imageops::resize(&input, w, h, image::imageops::FilterType::CatmullRom);
+            let output = resize_rgb_catmullrom_fast(&input, w, h);
+            for (x, y, pixel) in expected.enumerate_pixels() {
+                let actual = output.get_pixel(x, y);
+                for channel in 0..3 {
+                    assert!(
+                        actual[channel].abs_diff(pixel[channel]) <= 1,
+                        "{w}x{h} at ({x}, {y}): {actual:?} vs {pixel:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    fn noise_frame(width: usize, height: usize) -> Vec<u8> {
+        let mut seed = 0x1234_5678u32;
+        (0..width * height)
+            .flat_map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                [0, seed as u8, (seed >> 8) as u8, (seed >> 16) as u8]
+            })
+            .collect()
+    }
+
+    fn screen_like_frame(width: usize, height: usize) -> Vec<u8> {
+        let mut frame = solid_frame(width, height, [238, 238, 238, 255]);
+        fill_rect(&mut frame, width, 0, 0, width, 36, [226, 226, 226, 255]);
+        fill_rect(
+            &mut frame,
+            width,
+            0,
+            36,
+            128,
+            height - 36,
+            [232, 232, 232, 255],
+        );
+        fill_rect(&mut frame, width, 0, 35, width, 1, [180, 180, 180, 255]);
+        fill_rect(
+            &mut frame,
+            width,
+            127,
+            36,
+            1,
+            height - 36,
+            [190, 190, 190, 255],
+        );
+        fill_rect(
+            &mut frame,
+            width,
+            150,
+            58,
+            width - 180,
+            height - 88,
+            [248, 248, 248, 255],
+        );
+        fill_rect(
+            &mut frame,
+            width,
+            150,
+            58,
+            width - 180,
+            1,
+            [190, 190, 190, 255],
+        );
+        fill_rect(
+            &mut frame,
+            width,
+            150,
+            height - 31,
+            width - 180,
+            1,
+            [190, 190, 190, 255],
+        );
+        for y in (82..height.saturating_sub(48)).step_by(18) {
+            fill_rect(
+                &mut frame,
+                width,
+                166,
+                y + 14,
+                width - 196,
+                1,
+                [224, 224, 224, 255],
+            );
+            let mut x = 174 + (y * 7) % 29;
+            while x + 12 < width - 30 {
+                let glyph_width = 4 + (x / 3 + y) % 6;
+                for column in 0..glyph_width {
+                    if (column * 5 + x + y / 18) % 4 != 0 {
+                        fill_rect(
+                            &mut frame,
+                            width,
+                            x + column,
+                            y + 2 + (column + x) % 3,
+                            1,
+                            8,
+                            [42, 42, 42, 255],
+                        );
+                    }
+                }
+                x += glyph_width + 8 + (x + y) % 5;
+            }
+        }
+        frame
+    }
+
+    fn time_mean<R>(iterations: u32, mut run: impl FnMut() -> R) -> Duration {
+        let started = Instant::now();
+        for _ in 0..iterations {
+            std::hint::black_box(run());
+        }
+        started.elapsed() / iterations
+    }
+
+    #[test]
+    #[ignore]
+    fn measure_largest_zoom_encode_performance() {
+        const ITERATIONS: u32 = 10;
+        for kind in ["noise", "screen-like"] {
+            for (frame_width, frame_height, crop_width, crop_height) in
+                [(2048, 1152, 512, 288), (2048, 2048, 512, 512)]
+            {
+                let pixels = if kind == "noise" {
+                    noise_frame(frame_width as usize, frame_height as usize)
+                } else {
+                    screen_like_frame(frame_width as usize, frame_height as usize)
+                };
+                let region = Some(NormalizedRect {
+                    x1: (crop_width * 1000 / frame_width) as u16,
+                    y1: (crop_height * 1000 / frame_height) as u16,
+                    x2: (crop_width * 2000 / frame_width) as u16,
+                    y2: (crop_height * 2000 / frame_height) as u16,
+                });
+                let (crop_x, crop_y, region_width, region_height) =
+                    pixel_region(frame_width, frame_height, region).unwrap();
+                assert_eq!((region_width, region_height), (crop_width, crop_height));
+                for max_side in [1280, 2048] {
+                    let (out_width, out_height) = encoded_size(
+                        frame_width,
+                        frame_height,
+                        crop_width,
+                        crop_height,
+                        max_side,
+                        region,
+                    )
+                    .unwrap();
+                    let crop = || {
+                        crop_rgb(
+                            &pixels,
+                            frame_width as usize,
+                            crop_x,
+                            crop_y,
+                            crop_width as usize,
+                            crop_height as usize,
+                        )
+                    };
+                    let jpeg = |image: &image::RgbImage| {
+                        encode_rgb_jpeg(out_width, out_height, image.as_raw(), 80).unwrap()
+                    };
+                    let cropped = crop();
+                    let resized = resize_rgb_smooth(&cropped, out_width, out_height);
+                    let first_zoom =
+                        encode_picture(&pixels, frame_width, frame_height, max_side, region)
+                            .unwrap();
+                    let first_full =
+                        encode_picture(&pixels, frame_width, frame_height, max_side, None).unwrap();
+                    assert_eq!((first_zoom.1, first_zoom.2), (out_width, out_height));
+
+                    let crop_time = time_mean(ITERATIONS, crop);
+                    let resize_time = time_mean(ITERATIONS, || {
+                        resize_rgb_smooth(&cropped, out_width, out_height)
+                    });
+                    let jpeg_time = time_mean(ITERATIONS, || jpeg(&resized));
+                    let zoom_total = time_mean(ITERATIONS, || {
+                        encode_picture(&pixels, frame_width, frame_height, max_side, region)
+                            .unwrap()
+                    });
+                    let full_total = time_mean(ITERATIONS, || {
+                        encode_picture(&pixels, frame_width, frame_height, max_side, None).unwrap()
+                    });
+                    println!(
+                        "{kind} max {max_side}: frame {frame_width}x{frame_height}, crop {crop_width}x{crop_height} -> {out_width}x{out_height}; crop {crop_time:?}, resize {resize_time:?}, jpeg {jpeg_time:?}, parts {:?}, zoom total {zoom_total:?}; full {}x{} total {full_total:?}",
+                        crop_time + resize_time + jpeg_time,
+                        first_full.1,
+                        first_full.2,
+                    );
+
+                    // Compare with the original crop, image Catmull-Rom and JPEG pipeline
+                    // on the same pixels in the same release build.
+                    let reference_resize = |input: &image::RgbImage| {
+                        image::imageops::resize(
+                            input,
+                            out_width,
+                            out_height,
+                            image::imageops::FilterType::CatmullRom,
+                        )
+                    };
+                    let reference = reference_resize(&cropped);
+                    let resize_time = time_mean(ITERATIONS, || reference_resize(&cropped));
+                    let jpeg_time = time_mean(ITERATIONS, || jpeg(&reference));
+                    let total = time_mean(ITERATIONS, || jpeg(&reference_resize(&crop())));
+                    println!(
+                        "  image Catmull-Rom: crop {crop_time:?}, resize {resize_time:?}, jpeg {jpeg_time:?}, total {total:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fetch_enlarges_a_small_zoom_crop() {
+        let observer = Observer::new();
+        install(&observer, solid_frame(1000, 1000, RED), 1000, 1000, 3);
+        let zoom = observer
+            .fetch(
+                1000,
+                Some(NormalizedRect {
+                    x1: 100,
+                    y1: 100,
+                    x2: 340,
+                    y2: 206,
+                }),
+            )
+            .unwrap();
+        assert_eq!((zoom.image_width, zoom.image_height), (960, 424));
+        let decoded = image::load_from_memory(&zoom.jpeg).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (960, 424));
     }
 
     #[test]
