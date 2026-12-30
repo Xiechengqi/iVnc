@@ -386,6 +386,12 @@ const cases = [
         assert.equal(await message.textContent(),'已保存。 开始使用 AI');
         assert.equal(await link.evaluate(el => el.href),new URL('/ai',url).href);
         assert.equal(await link.getAttribute('target'),null);
+        for (const width of [320,390,1280]) {
+            await page.setViewportSize({width,height:800});
+            await link.scrollIntoViewIfNeeded();
+            assert((await link.boundingBox()).height >= 44);
+            assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+        }
         await page.locator('#lang-toggle').click();
         await link.filter({hasText:'Start using AI'}).waitFor();
         // A failed test start shows its reason instead; a test alone keeps the link.
