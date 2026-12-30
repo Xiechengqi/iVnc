@@ -949,8 +949,11 @@ impl DoneCheck {
         // Only the original reply can confirm a held answer. Automatic
         // closetabs clicks and their timeout belong to that same reply.
         if let Some(round) = reply {
-            self.shown |=
-                kept || (text.is_some() && !round.records.iter().any(|r| real_input(&r.command)));
+            self.shown |= kept
+                || (text.is_some()
+                    && !round.records.iter().any(|r| {
+                        r.outcome != CommandOutcome::ScrollBlocked && real_input(&r.command)
+                    }));
         }
         // An input in the same reply as done acts on that very picture.
         let replace = if !kept {
@@ -1640,6 +1643,7 @@ enum CommandOutcome {
     KeptTab,
     WaitingForTabClose,
     Painted(usize),
+    ScrollBlocked,
     WaitedForClicks(Duration),
     Stale,
     Preempted { partial: bool },
@@ -1656,6 +1660,7 @@ impl CommandOutcome {
                 | Self::KeptTab
                 | Self::WaitingForTabClose
                 | Self::Painted(_)
+                | Self::ScrollBlocked
                 | Self::WaitedForClicks(_)
         )
     }
@@ -1680,6 +1685,7 @@ impl CommandOutcome {
             Self::KeptTab => "not clicked: this tab was open before the task, so leave it open. Close only tabs you opened. Only if the user asked to close this one, repeat the click.".into(),
             Self::WaitingForTabClose => "not pressed: the screen does not yet show that the last tab was closed. Reply wait 2000 then look.".into(),
             Self::Painted(_) => "not clicked: this spot did not react before and still looks the same, so scroll past the picture, open another page, or write done.".into(),
+            Self::ScrollBlocked => "not run, see the notice above".into(),
             Self::WaitedForClicks(_) => "not clicked: waited instead, an earlier click may still be working".into(),
             Self::Stale => "stale".into(),
             Self::Preempted { partial } => {
@@ -1703,6 +1709,7 @@ impl CommandOutcome {
             | Self::KeptOpen
             | Self::KeptTab
             | Self::WaitingForTabClose
+            | Self::ScrollBlocked
             | Self::WaitedForClicks(_) => StepResult::Rejected(self.text()),
             Self::Painted(_) => StepResult::Rejected("picture_button".into()),
             Self::Stale => StepResult::Stale,
@@ -1887,6 +1894,8 @@ struct Round {
     page: Option<page_loading::Page>,
     tab_measurement: OnceCell<TabMeasurement>,
     sent_tab_strip: bool,
+    // Applies to this whole reply, even if an earlier command leaves the page.
+    block_scroll: bool,
     tab_protection: Option<&'static str>,
     parser: LineParser,
     quiet_at_picture: bool,
@@ -1939,6 +1948,10 @@ enum IdleRound {
 }
 
 impl Round {
+    fn blocks_scroll(&self, command: &Command) -> bool {
+        self.block_scroll && matches!(command, Command::Scroll { .. })
+    }
+
     fn queue_close_answer(&mut self) {
         if !self.ignore_rest {
             if let Some(CloseTail::Done(text)) = &mut self.after_close {
@@ -1962,7 +1975,7 @@ impl Round {
         if !matches!(command, Command::Note { .. }) {
             self.non_note_commands += 1;
         }
-        if input_command(command) {
+        if input_command(command) && !self.blocks_scroll(command) {
             self.input_lines_seen += 1;
         }
         let sequence = self.next_sequence;
@@ -2132,6 +2145,9 @@ const SPOT_RADIUS: u32 = 24;
 const MAX_SPOTS: usize = 8;
 const MAX_SPOT_PAGES: usize = 4;
 const MAX_VISITED_PAGES: usize = 16;
+const SCROLL_WARNING_ROUNDS: usize = 6;
+const FIRM_SCROLL_ROUNDS: usize = 10;
+const MAX_SCROLL_PAGES: usize = 4;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Repetition {
@@ -2168,6 +2184,7 @@ struct ScrollRun {
     rounds: usize,
     direction: Option<ScrollDirection>,
     changes: usize,
+    blocked_replies: usize,
     // In careful mode Ctrl+F, the query and Escape need separate replies.
     find_open: bool,
     just_searched: bool,
@@ -2191,15 +2208,17 @@ impl ScrollRun {
 
     fn count(&mut self, round: &Round) {
         // Notes are applied immediately and have no command record.
-        if round.valid_commands != round.non_note_commands {
+        if !round.block_scroll && round.valid_commands != round.non_note_commands {
             *self = Self::default();
             return;
         }
         let mut scrolled = false;
+        let mut blocked = false;
         let mut searched = false;
         for record in &round.records {
             match (&record.outcome, &record.command) {
                 (CommandOutcome::Skipped, _) | (_, Command::Wait { .. }) => continue,
+                (CommandOutcome::ScrollBlocked, _) => blocked = true,
                 (CommandOutcome::Ok, Command::Scroll { direction, .. }) => {
                     if self.direction.is_some_and(|last| last != *direction) {
                         self.changes += 1;
@@ -2214,7 +2233,21 @@ impl ScrollRun {
                 }
             }
         }
-        if scrolled || searched {
+        // An interrupted reply with no input is asked again. Count only the
+        // completed reply, even if a full scroll line arrived before the error.
+        if round.engine_failure.is_some() && !scrolled && !searched {
+            return;
+        }
+        if blocked && !searched {
+            self.blocked_replies += 1;
+            if self.blocked_replies == 4 {
+                *self = Self::default();
+                return;
+            }
+        } else {
+            self.blocked_replies = 0;
+        }
+        if scrolled || blocked || searched {
             self.rounds += 1;
         }
         if round.valid_commands > 0 {
@@ -2223,7 +2256,7 @@ impl ScrollRun {
     }
 
     fn warning_due(&self) -> bool {
-        self.rounds >= 6 && self.changes >= 3 && !self.just_searched
+        self.rounds >= SCROLL_WARNING_ROUNDS && self.changes >= 3 && !self.just_searched
     }
 }
 
@@ -2298,6 +2331,7 @@ impl NoteReturn {
     }
 }
 
+#[derive(PartialEq, Eq)]
 struct Page {
     id: String,
     title: Option<String>,
@@ -3137,6 +3171,9 @@ pub struct TaskMachine {
     limit_running_total: Duration,
     no_valid_rounds: usize,
     repetition: Repetition,
+    // Recent pages shown to the model, with direction changes saved only
+    // for pages that reached the firm notice. Survives switching applications.
+    scroll_pages: Vec<(Page, usize)>,
     click_wait: ClickWait,
     stale_clicks: [Option<ClickPoint>; 2],
     pending_scroll: Option<Instant>,
@@ -3247,6 +3284,7 @@ impl TaskMachine {
             limit_running_total: Duration::ZERO,
             no_valid_rounds: 0,
             repetition: Repetition::default(),
+            scroll_pages: Vec::new(),
             click_wait: ClickWait::default(),
             stale_clicks: [None; 2],
             pending_scroll: None,
@@ -3774,6 +3812,7 @@ impl TaskMachine {
         self.retried_after_input = false;
         self.idle_rounds = None;
         self.repetition.scrolling = ScrollRun::default();
+        self.scroll_pages.clear();
         self.repetition.zooming = ZoomRun::default();
         self.stale_clicks = [None; 2];
         self.click_wait.forget_spots();
@@ -3916,6 +3955,7 @@ impl TaskMachine {
         self.retried_after_input = false;
         self.idle_rounds = None;
         self.repetition.scrolling = ScrollRun::default();
+        self.scroll_pages.clear();
         self.repetition.zooming = ZoomRun::default();
         self.click_wait.visits.painted = None;
         self.click_wait.picture_watch = PictureWatch::default();
@@ -4764,6 +4804,8 @@ impl TaskMachine {
             if self.done_check.cleaning_up() || !self.same_page(&picture.scene) {
                 self.repetition.scrolling = ScrollRun::default();
                 self.repetition.zooming = ZoomRun::default();
+            } else {
+                self.visit_scroll_page(&picture.scene);
             }
             self.check_picture_reaction();
             self.check_delayed_reaction();
@@ -4862,6 +4904,7 @@ impl TaskMachine {
         if self.missing {
             notices.extend(self.detail.clone());
         }
+        let mut block_scroll = false;
         if let Some(picture) = picture.filter(|_| !self.done_check.cleaning_up()) {
             let returned = self.click_wait.returns.observe(picture);
             let scrolling = self.repetition.scrolling.warning_due();
@@ -4882,7 +4925,15 @@ impl TaskMachine {
                 notices.push(format!("You have zoomed into this same screen for {n} rounds. The full picture and the zoomed ones show all the detail there is; zooming again will not show more. Read the values now: write note with what you can read, then go on, or done \"answer\" if that is all the user asked for."));
             } else if scrolling {
                 let n = self.repetition.scrolling.rounds;
-                notices.push(format!("You have scrolled this page up and down for {n} rounds without noting anything. If what you look for were here, you would have passed it. Do not scroll this page again: use what you have seen, open another page, or finish and say what is missing."));
+                if n >= FIRM_SCROLL_ROUNDS {
+                    block_scroll = true;
+                    if let Some((_, changes)) = self.scroll_pages.last_mut() {
+                        *changes = self.repetition.scrolling.changes;
+                    }
+                    notices.push(format!(r#"You have scrolled this page up and down for {n} rounds. What you look for is not on this page. Your reply must start with note "what is missing" (for example note "price of X: not on this page"), then go on with the next part of the task without it, on another page. If nothing else is left, write done and say what is missing. A scroll in this reply will not run."#));
+                } else {
+                    notices.push(format!("You have scrolled this page up and down for {n} rounds without noting anything. If what you look for were here, you would have passed it. Do not scroll this page again: use what you have seen, open another page, or finish and say what is missing."));
+                }
             } else if let Some(n) = returned {
                 notices.push(format!("This screen came back {n} times after the same action. Look at what it shows. A login, a verification code or a captcha: only the user can do that, your reply must be ask, telling the user what to do on this screen; the task goes on after that. A value the task needs that is not under Remembered notes: your reply must start with note \"that value\". A field for a value you already noted: click it and type the value now. The task is already finished here: done."));
             }
@@ -4932,6 +4983,7 @@ impl TaskMachine {
         if let Some(round) = self.round.as_mut() {
             round.page = prepared.page;
             round.sent_tab_strip = sent_tab_strip;
+            round.block_scroll = block_scroll;
             round.tab_protection = tab_protection;
         }
     }
@@ -4958,6 +5010,7 @@ impl TaskMachine {
             page: None,
             tab_measurement: measurement,
             sent_tab_strip: false,
+            block_scroll: false,
             tab_protection: None,
             parser: LineParser::default(),
             quiet_at_picture,
@@ -5290,6 +5343,7 @@ impl TaskMachine {
                 | CommandOutcome::KeptTab
                 | CommandOutcome::WaitingForTabClose
                 | CommandOutcome::Painted(_)
+                | CommandOutcome::ScrollBlocked
                 | CommandOutcome::WaitedForClicks(_)
                 | CommandOutcome::Interrupted
                 | CommandOutcome::Listed(_) => {}
@@ -5565,6 +5619,7 @@ impl TaskMachine {
             Line::Command(command) => command,
         };
         if input_command(&line)
+            && !round.blocks_scroll(&line)
             && std::mem::take(&mut round.skip_next_enter)
             && matches!(&line, Command::Key { keysyms } if keysyms.as_slice() == [KEY_Return])
         {
@@ -5757,6 +5812,35 @@ impl TaskMachine {
     fn same_page(&self, scene: &SceneState) -> bool {
         self.latest_focus == scene.focused_window_key
             && self.latest_title.as_deref().map(without_unread_count) == page_title(scene)
+    }
+
+    fn visit_scroll_page(&mut self, scene: &SceneState) {
+        let page = Page::new(self.target.app_id(), scene);
+        // A click or the four-reply release can reset the run on this very
+        // page. Only a return from a different page restores the warning.
+        if self
+            .scroll_pages
+            .last()
+            .is_some_and(|(last, _)| *last == page)
+        {
+            return;
+        }
+        let changes = if let Some(index) = self.scroll_pages.iter().position(|(p, _)| *p == page) {
+            self.scroll_pages.remove(index).1
+        } else {
+            if self.scroll_pages.len() == MAX_SCROLL_PAGES {
+                self.scroll_pages.remove(0);
+            }
+            0
+        };
+        self.scroll_pages.push((page, changes));
+        if changes > 0 {
+            self.repetition.scrolling = ScrollRun {
+                rounds: SCROLL_WARNING_ROUNDS,
+                changes,
+                ..ScrollRun::default()
+            };
+        }
     }
 
     fn same_window(&self, scene: &SceneState) -> bool {
@@ -7100,7 +7184,13 @@ impl TaskMachine {
         self.check_delayed_reaction();
         self.capture_pending_click();
         let closes_window = command.closes_window();
-        let blocked = if command == Command::CloseTabs {
+        let blocked = if self
+            .round
+            .as_ref()
+            .is_some_and(|r| r.blocks_scroll(&command))
+        {
+            Some(CommandOutcome::ScrollBlocked)
+        } else if command == Command::CloseTabs {
             if current_requests(&self.request_text, &self.context.history).any(may_want_app_open) {
                 Some(CommandOutcome::ProtectedClose(KEEP_TABS))
             } else if self.done_check.strips_rejected
@@ -7143,7 +7233,10 @@ impl TaskMachine {
                     started_at: now,
                     result_at: now,
                 };
-                if closes_window
+                if outcome == CommandOutcome::ScrollBlocked {
+                    // Nothing was sent, so later commands can still use this picture.
+                    self.timing.first_command_result.get_or_insert(now);
+                } else if closes_window
                     || command == Command::CloseTabs
                     || outcome == CommandOutcome::KeptTab
                 {
@@ -8255,13 +8348,9 @@ impl TaskMachine {
         let Some(picture) = &round.picture else {
             return;
         };
-        if self.same_page(&picture.scene) {
+        if !self.done_check.cleaning_up() && self.same_page(&picture.scene) {
             self.repetition.scrolling.count(round);
-            if self.done_check.cleaning_up() {
-                self.repetition.zooming = ZoomRun::default();
-            } else {
-                self.repetition.zooming.count(round);
-            }
+            self.repetition.zooming.count(round);
         } else {
             self.repetition.zooming = ZoomRun::default();
         }
@@ -8807,10 +8896,18 @@ fn skip_queued(round: &mut Round, now: Instant) {
         | QueuedItem::App(input)
         | QueuedItem::Draw(input) = item
         {
+            // A click may have changed the screen before the scroll reached
+            // the front of the queue. The same refusal still applies.
+            let outcome = if round.blocks_scroll(&input.command) {
+                round.assistant_lines.push(input.command.source());
+                CommandOutcome::ScrollBlocked
+            } else {
+                CommandOutcome::Skipped
+            };
             round.records.push(CommandRecord {
                 sequence: input.sequence,
                 command: input.command,
-                outcome: CommandOutcome::Skipped,
+                outcome,
                 started_at: now,
                 result_at: now,
             });
@@ -9024,6 +9121,7 @@ mod tests {
     use crate::compositor::observer::{ObserverUpdate, SceneState, TextFocus};
     use std::sync::Arc;
 
+    mod firm_scroll;
     mod long_answer;
 
     const LEASE: u64 = 77;
