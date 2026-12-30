@@ -479,8 +479,9 @@ impl Runner {
                 }
                 result = &mut initial_apps, if listing => {
                     self.machine.initial_apps = Some(match result {
-                        Ok((text, apps)) => {
+                        Ok((text, apps, with_windows)) => {
                             self.machine.listed_apps = apps;
+                            self.machine.windows_seen.extend(with_windows);
                             text
                         }
                         Err(error) => format!("Cannot list applications: {error}"),
@@ -1380,6 +1381,8 @@ pub(crate) mod tests {
         pub skills: Mutex<HashMap<String, crate::apps::skills::Snapshot>>,
         pub store: AppStore,
         runtimes: Mutex<HashMap<String, (AppStatus, Option<bool>)>>,
+        pub windows: Mutex<HashMap<String, bool>>,
+        pub launch_errors: Mutex<HashMap<String, String>>,
         pub endpoints: Mutex<HashMap<String, crate::remote::worker::Endpoint>>,
         pub title_requests: Mutex<Vec<String>>,
         generations: Mutex<HashMap<String, String>>,
@@ -1394,6 +1397,8 @@ pub(crate) mod tests {
                 store: AppStore::in_memory(),
                 skills: Mutex::default(),
                 runtimes: Mutex::default(),
+                windows: Mutex::default(),
+                launch_errors: Mutex::default(),
                 endpoints: Mutex::default(),
                 title_requests: Mutex::default(),
                 generations: Mutex::default(),
@@ -1449,6 +1454,14 @@ pub(crate) mod tests {
                 .get(id)
                 .copied()
                 .unwrap_or((AppStatus::Stopped, None))
+        }
+
+        fn window_ready(&self, id: &str) -> Option<bool> {
+            self.windows.lock().unwrap().get(id).copied()
+        }
+
+        fn launch_error(&self, id: &str) -> Option<String> {
+            self.launch_errors.lock().unwrap().get(id).cloned()
         }
 
         fn generation(&self, id: &str) -> Option<String> {
