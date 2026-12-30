@@ -2175,6 +2175,8 @@ const MAX_SPOT_PAGES: usize = 4;
 const MAX_VISITED_PAGES: usize = 16;
 const SCROLL_WARNING_ROUNDS: usize = 6;
 const FIRM_SCROLL_ROUNDS: usize = 10;
+const PAGE_SCROLL_ROUNDS: usize = 12;
+const PAGE_SCROLL_CHANGES: usize = 5;
 const MAX_SCROLL_PAGES: usize = 4;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -2218,23 +2220,108 @@ struct ScrollRun {
     just_searched: bool,
 }
 
-impl ScrollRun {
-    fn find_input(&mut self, command: &Command) -> bool {
-        match command {
-            Command::Key { keysyms } if keysyms.as_slice() == [CTRL_L, LOWER_F] => {
-                self.find_open = true;
-                true
+struct ScrollPage {
+    page: Page,
+    firm_changes: usize,
+    total: ScrollTotal,
+}
+
+#[derive(Default)]
+struct ScrollTotal {
+    rounds: usize,
+    direction: Option<ScrollDirection>,
+    changes: usize,
+    find_open: bool,
+    check_change_since: Option<Instant>,
+    allow_return_scroll: bool,
+}
+
+fn find_input(open: &mut bool, command: &Command) -> bool {
+    match command {
+        Command::Key { keysyms } if keysyms.as_slice() == [CTRL_L, LOWER_F] => {
+            *open = true;
+            true
+        }
+        Command::Type { .. } => *open,
+        Command::Key { keysyms } if keysyms.as_slice() == [KEY_Escape] => std::mem::take(open),
+        Command::Key { keysyms } => *open && keysyms.as_slice() == [KEY_Return],
+        _ => false,
+    }
+}
+
+fn scroll_key(keysyms: &[u32]) -> bool {
+    use xkbcommon::xkb::keysyms::{
+        KEY_Down as DOWN, KEY_End as END, KEY_Home as HOME, KEY_Left as LEFT,
+        KEY_Page_Down as PAGE_DOWN, KEY_Page_Up as PAGE_UP, KEY_Right as RIGHT,
+        KEY_Shift_L as SHIFT_L, KEY_Up as UP, KEY_space as SPACE,
+    };
+    matches!(
+        keysyms,
+        [UP | DOWN | LEFT | RIGHT | PAGE_UP | PAGE_DOWN | HOME | END | SPACE]
+            | [SHIFT_L, SPACE]
+            | [CTRL_L, HOME | END]
+    )
+}
+
+impl ScrollTotal {
+    fn count(&mut self, round: &Round) {
+        let mut scrolled = false;
+        let mut vertical = false;
+        for input in round.successful_inputs() {
+            self.check_change_since = None;
+            match &input.command {
+                Command::Scroll { direction, .. } => {
+                    scrolled = true;
+                    if matches!(direction, ScrollDirection::Up | ScrollDirection::Down) {
+                        if self.direction.is_some_and(|last| last != *direction) {
+                            self.changes += 1;
+                        }
+                        self.direction = Some(*direction);
+                        vertical = true;
+                    }
+                }
+                command if find_input(&mut self.find_open, command) => {}
+                Command::Key { keysyms } if scroll_key(keysyms) => {}
+                Command::Click { .. }
+                | Command::Drag { .. }
+                | Command::Key { .. }
+                | Command::Type { .. } => {
+                    self.find_open = false;
+                    // Even after acknowledgement, a scroll earlier in this
+                    // reply can still be moving the screen under the click.
+                    if !scrolled {
+                        self.check_change_since = Some(input.started_at);
+                    }
+                }
+                _ => {}
             }
-            Command::Type { .. } => self.find_open,
-            Command::Key { keysyms } if keysyms.as_slice() == [KEY_Escape] => {
-                std::mem::take(&mut self.find_open)
-            }
-            Command::Key { keysyms } => self.find_open && keysyms.as_slice() == [KEY_Return],
-            _ => false,
+        }
+        if vertical {
+            self.rounds += 1;
+            self.allow_return_scroll = false;
         }
     }
 
-    fn count(&mut self, round: &Round) {
+    fn on_picture(&mut self, last_page_change: Option<Instant>) -> Option<usize> {
+        // Only the next picture can confirm that the title stayed the same.
+        if self
+            .check_change_since
+            .take()
+            .zip(last_page_change)
+            .is_some_and(|(start, at)| at >= start)
+        {
+            *self = Self::default();
+        }
+        (!self.allow_return_scroll
+            && self.rounds >= PAGE_SCROLL_ROUNDS
+            && self.changes >= PAGE_SCROLL_CHANGES)
+            .then_some(self.rounds)
+    }
+}
+
+impl ScrollRun {
+    fn count(&mut self, round: &Round, total: &mut ScrollTotal) {
+        total.count(round);
         // Notes are applied immediately and have no command record.
         if !round.block_scroll && round.valid_commands != round.non_note_commands {
             *self = Self::default();
@@ -2254,7 +2341,9 @@ impl ScrollRun {
                     self.direction = Some(*direction);
                     scrolled = true;
                 }
-                (CommandOutcome::Ok, command) if self.find_input(command) => searched = true,
+                (CommandOutcome::Ok, command) if find_input(&mut self.find_open, command) => {
+                    searched = true
+                }
                 _ => {
                     *self = Self::default();
                     return;
@@ -2270,6 +2359,7 @@ impl ScrollRun {
             self.blocked_replies += 1;
             if self.blocked_replies == 4 {
                 *self = Self::default();
+                *total = ScrollTotal::default();
                 return;
             }
         } else {
@@ -3199,9 +3289,8 @@ pub struct TaskMachine {
     limit_running_total: Duration,
     no_valid_rounds: usize,
     repetition: Repetition,
-    // Recent pages shown to the model, with direction changes saved only
-    // for pages that reached the firm notice. Survives switching applications.
-    scroll_pages: Vec<(Page, usize)>,
+    // Most recently shown page last. Survives switching applications.
+    scroll_pages: Vec<ScrollPage>,
     click_wait: ClickWait,
     stale_clicks: [Option<ClickPoint>; 2],
     pending_scroll: Option<Instant>,
@@ -3225,7 +3314,7 @@ pub struct TaskMachine {
     last_click_reaction_at: Option<Instant>,
     last_click_effect_at: Option<Instant>,
     last_non_small_change_at: Option<Instant>,
-    last_change_share: f32,
+    last_page_change_at: Option<Instant>,
     timing: TimingInstants,
     last_timing: TimingInstants,
     revision: u64,
@@ -3334,7 +3423,7 @@ impl TaskMachine {
             last_click_reaction_at: None,
             last_click_effect_at: None,
             last_non_small_change_at: None,
-            last_change_share: 0.0,
+            last_page_change_at: None,
             timing: TimingInstants::default(),
             last_timing: TimingInstants::default(),
             revision: 0,
@@ -4835,13 +4924,14 @@ impl TaskMachine {
                 notices.push(format!("The picture has not changed for {seconds} s. Waiting longer will not help unless something on the screen says it is still working. Take the next step, or write done and say what is missing."));
             }
         }
+        let mut page_scroll_rounds = None;
         if let Some(picture) = picture {
             // The picture can be older than the latest window update.
             if self.done_check.cleaning_up() || !self.same_page(&picture.scene) {
                 self.repetition.scrolling = ScrollRun::default();
                 self.repetition.zooming = ZoomRun::default();
             } else {
-                self.visit_scroll_page(&picture.scene);
+                page_scroll_rounds = self.visit_scroll_page(&picture.scene);
             }
             self.check_picture_reaction();
             self.check_delayed_reaction();
@@ -4870,7 +4960,11 @@ impl TaskMachine {
             if self.click_wait.pending.is_none() && visiting_picture {
                 self.end_click_run();
             }
-            if let Some(notice) = self.picture_notice(now, picture, visiting_picture) {
+            // Only suppress the picture's usual advice for a page total
+            // if its notice will actually be shown.
+            let scrolling = self.repetition.scrolling.warning_due()
+                || (page_scroll_rounds.is_some() && !self.repetition.zooming.warning_due());
+            if let Some(notice) = self.picture_notice(now, picture, visiting_picture, scrolling) {
                 notices.push(notice);
             } else {
                 match reminder {
@@ -4945,7 +5039,7 @@ impl TaskMachine {
             let returned = self.click_wait.returns.observe(picture);
             let scrolling = self.repetition.scrolling.warning_due();
             let zooming = self.repetition.zooming.warning_due();
-            if scrolling || zooming || returned.is_some() {
+            if page_scroll_rounds.is_some() || scrolling || zooming || returned.is_some() {
                 notices.retain(|notice| {
                     let notice = notice.strip_prefix(LOGIN_CHECK_PREFIX).unwrap_or(notice);
                     !navigation_reminder(notice)
@@ -4959,12 +5053,15 @@ impl TaskMachine {
             if zooming {
                 let n = self.repetition.zooming.rounds;
                 notices.push(format!("You have zoomed into this same screen for {n} rounds. The full picture and the zoomed ones show all the detail there is; zooming again will not show more. Read the values now: write note with what you can read, then go on, or done \"answer\" if that is all the user asked for."));
+            } else if let Some(n) = page_scroll_rounds {
+                block_scroll = true;
+                notices.push(format!(r#"You have scrolled this page up and down for {n} rounds, and one value still cannot be read here. More scrolling, zooming or clicking on this page will not show it. Your reply must start with note "what is missing" (for example note "price of X: not readable on this page"), then go on with the next part of the task without it, on another page. If nothing else is left, write done and say what is missing. A scroll in this reply will not run."#));
             } else if scrolling {
                 let n = self.repetition.scrolling.rounds;
                 if n >= FIRM_SCROLL_ROUNDS {
                     block_scroll = true;
-                    if let Some((_, changes)) = self.scroll_pages.last_mut() {
-                        *changes = self.repetition.scrolling.changes;
+                    if let Some(page) = self.scroll_pages.last_mut() {
+                        page.firm_changes = self.repetition.scrolling.changes;
                     }
                     notices.push(format!(r#"You have scrolled this page up and down for {n} rounds. What you look for is not on this page. Your reply must start with note "what is missing" (for example note "price of X: not on this page"), then go on with the next part of the task without it, on another page. If nothing else is left, write done and say what is missing. A scroll in this reply will not run."#));
                 } else {
@@ -5854,33 +5951,41 @@ impl TaskMachine {
             && self.latest_title.as_deref().map(without_unread_count) == page_title(scene)
     }
 
-    fn visit_scroll_page(&mut self, scene: &SceneState) {
+    fn visit_scroll_page(&mut self, scene: &SceneState) -> Option<usize> {
         let page = Page::new(self.target.app_id(), scene);
-        // A click or the four-reply release can reset the run on this very
-        // page. Only a return from a different page restores the warning.
-        if self
+        if let Some(last) = self
             .scroll_pages
-            .last()
-            .is_some_and(|(last, _)| *last == page)
+            .last_mut()
+            .filter(|last| last.page == page)
         {
-            return;
+            return last.total.on_picture(self.last_page_change_at);
         }
-        let changes = if let Some(index) = self.scroll_pages.iter().position(|(p, _)| *p == page) {
-            self.scroll_pages.remove(index).1
+        let entry = if let Some(index) = self.scroll_pages.iter().position(|p| p.page == page) {
+            let mut entry = self.scroll_pages.remove(index);
+            // On a return, allow one actual scroll before blocking again.
+            entry.total.allow_return_scroll = true;
+            entry.total.find_open = false;
+            entry.total.check_change_since = None;
+            entry
         } else {
             if self.scroll_pages.len() == MAX_SCROLL_PAGES {
                 self.scroll_pages.remove(0);
             }
-            0
+            ScrollPage {
+                page,
+                firm_changes: 0,
+                total: ScrollTotal::default(),
+            }
         };
-        self.scroll_pages.push((page, changes));
-        if changes > 0 {
+        if entry.firm_changes > 0 {
             self.repetition.scrolling = ScrollRun {
                 rounds: SCROLL_WARNING_ROUNDS,
-                changes,
+                changes: entry.firm_changes,
                 ..ScrollRun::default()
             };
         }
+        self.scroll_pages.push(entry);
+        None
     }
 
     fn same_window(&self, scene: &SceneState) -> bool {
@@ -5978,9 +6083,12 @@ impl TaskMachine {
             let is_new = self.last_change_at.is_none_or(|last| at > last);
             if is_new {
                 self.last_change_at = Some(at);
-                self.last_change_share = update.last_change_share;
                 if !update.last_change_small {
                     self.last_non_small_change_at = Some(at);
+                    // Keep a majority repaint even if a caret blinks before the fetch.
+                    if update.last_change_share > 0.5 && update.last_click_effect_at == Some(at) {
+                        self.last_page_change_at = Some(at);
+                    }
                 }
                 new_change = Some((at, update.last_change_small, update.last_change_share));
             }
@@ -7044,7 +7152,7 @@ impl TaskMachine {
         self.last_click_reaction_at = None;
         self.last_click_effect_at = None;
         self.last_non_small_change_at = None;
-        self.last_change_share = 0.0;
+        self.last_page_change_at = None;
         self.repetition = Repetition::default();
         self.no_valid_rounds = 0;
         self.engine_failures.clear();
@@ -8340,6 +8448,7 @@ impl TaskMachine {
         now: Instant,
         picture: &Picture,
         visiting: bool,
+        scrolling: bool,
     ) -> Option<String> {
         let pending = self.click_wait.pending.take();
         let magnifier = matches!(pending, Some(ClickNotice::Magnifier));
@@ -8389,7 +8498,7 @@ impl TaskMachine {
             Some(MAGNIFIER_NOTICE.into())
         } else if firm {
             let n = blocked.unwrap_or(n);
-            let advice = if self.repetition.scrolling.warning_due() {
+            let advice = if scrolling {
                 ""
             } else if self.click_wait.scroll_stalled {
                 " You also scrolled and the page did not move: there is nothing more to see on this page. Do not scroll again. Nothing inside that picture can be used, not its rows and not its other buttons. Unless a link or menu outside the picture clearly leads to the real control, write done now and tell the user that these buttons are only in a picture."
@@ -8409,7 +8518,9 @@ impl TaskMachine {
             return;
         };
         if !self.done_check.cleaning_up() && self.same_page(&picture.scene) {
-            self.repetition.scrolling.count(round);
+            if let Some(page) = self.scroll_pages.last_mut() {
+                self.repetition.scrolling.count(round, &mut page.total);
+            }
             self.repetition.zooming.count(round);
         } else {
             self.repetition.zooming = ZoomRun::default();
@@ -9184,6 +9295,7 @@ mod tests {
 
     mod firm_scroll;
     mod long_answer;
+    mod page_scroll;
 
     const LEASE: u64 = 77;
 
