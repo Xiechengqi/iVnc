@@ -1680,6 +1680,7 @@ enum CommandOutcome {
     KeptTab,
     WaitingForTabClose,
     Painted(usize),
+    SameScreen,
     ScrollBlocked,
     WaitedForClicks(Duration),
     Stale,
@@ -1697,6 +1698,7 @@ impl CommandOutcome {
                 | Self::KeptTab
                 | Self::WaitingForTabClose
                 | Self::Painted(_)
+                | Self::SameScreen
                 | Self::ScrollBlocked
                 | Self::WaitedForClicks(_)
         )
@@ -1722,6 +1724,7 @@ impl CommandOutcome {
             Self::KeptTab => "not clicked: this tab was open before the task, so leave it open. Close only tabs you opened. Only if the user asked to close this one, repeat the click.".into(),
             Self::WaitingForTabClose => "not pressed: the screen does not yet show that the last tab was closed. Reply wait 2000 then look.".into(),
             Self::Painted(_) => "not clicked: this spot did not react before and still looks the same, so scroll past the picture, open another page, or write done.".into(),
+            Self::SameScreen => "not run: this already brought back the same screen".into(),
             Self::ScrollBlocked => "not run, see the notice above".into(),
             Self::WaitedForClicks(_) => "not clicked: waited instead, an earlier click may still be working".into(),
             Self::Stale => "stale".into(),
@@ -1746,6 +1749,7 @@ impl CommandOutcome {
             | Self::KeptOpen
             | Self::KeptTab
             | Self::WaitingForTabClose
+            | Self::SameScreen
             | Self::ScrollBlocked
             | Self::WaitedForClicks(_) => StepResult::Rejected(self.text()),
             Self::Painted(_) => StepResult::Rejected("picture_button".into()),
@@ -2225,6 +2229,7 @@ const BACK_AND_FORTH_LIMIT: usize = 8;
 /// Ineffective actions in a row before a warning and before the task pauses.
 const INEFFECTIVE_WARNING: usize = 4;
 const INEFFECTIVE_LIMIT: usize = 12;
+const SAME_SCREEN_LIMIT: usize = 8;
 const PICTURE_ROUND_WARNING: usize = 8;
 const PICTURE_ROUND_LIMIT: usize = 14;
 const PICTURE_RETURN_LIMIT: usize = 3;
@@ -2258,6 +2263,8 @@ struct Repetition {
     ineffective: usize,
     #[serde(default)]
     ineffective_clicks: usize,
+    #[serde(default)]
+    same_screen: screen_returns::SameScreen,
 }
 
 impl Repetition {
@@ -4017,6 +4024,7 @@ impl TaskMachine {
         self.click_wait.visits = PageVisits::default();
         self.click_wait.picture_watch = PictureWatch::default();
         self.click_wait.returns = Default::default();
+        self.repetition.same_screen = Default::default();
         let at = self.timestamp_ms(now);
         if self.state == TaskState::Paused {
             self.context.history.add_user_event(Some(&text), at);
@@ -4112,6 +4120,7 @@ impl TaskMachine {
         self.reason = Some(reason);
         if reason == PauseReason::Takeover {
             self.address_bar_possible = false;
+            self.repetition.same_screen = Default::default();
         }
         self.detail = Some(detail.clone());
         if reason == PauseReason::Question {
@@ -5022,6 +5031,7 @@ impl TaskMachine {
             }
         }
         let mut page_scroll_rounds = None;
+        let mut picture_advice = self.click_wait.picture_watch.warning_due;
         if let Some(picture) = picture {
             // The picture can be older than the latest window update.
             if self.done_check.cleaning_up() || !self.same_page(&picture.scene) {
@@ -5062,6 +5072,7 @@ impl TaskMachine {
             let scrolling = self.repetition.scrolling.warning_due()
                 || (page_scroll_rounds.is_some() && !self.repetition.zooming.warning_due());
             if let Some(notice) = self.picture_notice(now, picture, visiting_picture, scrolling) {
+                picture_advice = true;
                 notices.push(notice);
             } else {
                 match reminder {
@@ -5070,6 +5081,7 @@ impl TaskMachine {
                         return;
                     }
                     Some(VisitReminder::Picture(notice)) => {
+                        picture_advice = true;
                         notices.retain(|notice| !navigation_reminder(notice));
                         notices.push(notice);
                     }
@@ -5133,10 +5145,31 @@ impl TaskMachine {
         }
         let mut block_scroll = false;
         if let Some(picture) = picture.filter(|_| !self.done_check.cleaning_up()) {
-            let returned = self.click_wait.returns.observe(picture);
+            let same = &mut self.repetition.same_screen;
+            if picture_advice {
+                *same = Default::default();
+            }
+            let returned = self.click_wait.returns.observe(picture, same);
+            if same.rounds >= SAME_SCREEN_LIMIT {
+                *same = Default::default();
+                self.pause(
+                    PauseReason::Stuck,
+                    format!("the same screen kept coming back after {SAME_SCREEN_LIMIT} tries"),
+                    now,
+                    effects,
+                );
+                return;
+            }
+            let return_notice = match returned {
+                Some(n) if !same.firm() => {
+                    Some(screen_return_notice(n, self.context.history.notes()))
+                }
+                _ if self.wait_run.is_none() => same.notice(),
+                _ => None,
+            };
             let scrolling = self.repetition.scrolling.warning_due();
             let zooming = self.repetition.zooming.warning_due();
-            if page_scroll_rounds.is_some() || scrolling || zooming || returned.is_some() {
+            if page_scroll_rounds.is_some() || scrolling || zooming || return_notice.is_some() {
                 notices.retain(|notice| {
                     let notice = notice.strip_prefix(LOGIN_CHECK_PREFIX).unwrap_or(notice);
                     !navigation_reminder(notice)
@@ -5164,8 +5197,8 @@ impl TaskMachine {
                 } else {
                     notices.push(format!("You have scrolled this page up and down for {n} rounds without noting anything. If what you look for were here, you would have passed it. Do not scroll this page again: use what you have seen, open another page, or finish and say what is missing."));
                 }
-            } else if let Some(n) = returned {
-                notices.push(screen_return_notice(n, self.context.history.notes()));
+            } else if let Some(notice) = return_notice {
+                notices.push(notice);
             }
         }
         let has_full_list = notices
@@ -5577,6 +5610,7 @@ impl TaskMachine {
                 | CommandOutcome::KeptTab
                 | CommandOutcome::WaitingForTabClose
                 | CommandOutcome::Painted(_)
+                | CommandOutcome::SameScreen
                 | CommandOutcome::ScrollBlocked
                 | CommandOutcome::WaitedForClicks(_)
                 | CommandOutcome::Interrupted
@@ -5914,6 +5948,8 @@ impl TaskMachine {
             if self.latest_focus == picture.scene.focused_window_key
                 && browser.is_some()
                 && !matches!(focus, TextFocus::Text | TextFocus::Password)
+                && (self.done_check.cleaning_up()
+                    || !self.repetition.same_screen.blocks_address(&line))
             {
                 round.focus_address = Some(round.next_sequence);
             }
@@ -7496,6 +7532,15 @@ impl TaskMachine {
         } else {
             self.blocked_tab_click(&command)
                 .or_else(|| self.blocked_click(&command, now))
+                .or_else(|| {
+                    (!self.done_check.cleaning_up()
+                        && self.repetition.same_screen.blocks(
+                            &command,
+                            self.settings.coordinate_space,
+                            self.round.as_ref()?,
+                        ))
+                    .then_some(CommandOutcome::SameScreen)
+                })
         };
         if let Some(outcome) = blocked {
             if matches!(command, Command::Click { .. }) {
@@ -7515,7 +7560,10 @@ impl TaskMachine {
                     self.timing.first_command_result.get_or_insert(now);
                 } else if closes_window
                     || command == Command::CloseTabs
-                    || outcome == CommandOutcome::KeptTab
+                    || matches!(
+                        outcome,
+                        CommandOutcome::KeptTab | CommandOutcome::SameScreen
+                    )
                 {
                     round.ignore_rest = true;
                     round.text_done = true;
@@ -8761,11 +8809,25 @@ impl TaskMachine {
             self.click_wait.pending = Some(ClickNotice::Blocked(n));
             return;
         }
+        let alternating = last.is_some() && self.going_back_and_forth(round);
+        let n = self.repetition.ineffective_clicks;
+        if !self.done_check.cleaning_up() && round.done_check_pending.is_none() {
+            // Leave magnification, unanswered clicks and navigation between
+            // two different controls to their existing guards.
+            if magnifier.is_some()
+                || (last.is_some_and(|r| matches!(r.command, Command::Click { .. })) && n >= 2)
+                || (alternating && self.repetition.recent.iter().all(|s| s.kind == "click"))
+            {
+                self.repetition.same_screen = Default::default();
+            } else {
+                self.repetition
+                    .same_screen
+                    .acted(round, self.settings.coordinate_space, picture);
+            }
+        }
         if last.is_none() {
             return;
         }
-        let alternating = self.going_back_and_forth(round);
-        let n = self.repetition.ineffective_clicks;
         if let Some(click) = magnifier {
             if n == 0 {
                 return;
@@ -9438,6 +9500,7 @@ mod tests {
     mod firm_scroll;
     mod long_answer;
     mod page_scroll;
+    mod same_screen;
 
     const LEASE: u64 = 77;
 
