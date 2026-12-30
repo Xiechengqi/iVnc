@@ -83,6 +83,33 @@ const gone = page => page.waitForFunction(() => document.querySelector('.toolbar
 const pixel = page => popup(page).locator('canvas').evaluate(canvas => [...canvas.getContext('2d').getImageData(canvas.width / 2, canvas.height / 2, 1, 1).data]);
 
 const cases = [
+    ['status and tab previews hand off without overlap or stealing focus', async page => {
+        const button = page.locator('#network-quality'), info = page.locator('.toolbar-info');
+        await page.evaluate(() => {
+            window.overlap = false;
+            new MutationObserver(() => {
+                if (document.querySelectorAll('.toolbar-hover-preview:not([hidden]), .toolbar-info:not([hidden])').length > 1) window.overlap = true;
+            }).observe(document.querySelector('#taskbar'), { attributes: true, subtree: true, attributeFilter: ['hidden'] });
+        });
+        await button.hover();
+        await info.waitFor();
+        await hover(page, 'remote');
+        await info.hover();
+        await page.waitForTimeout(500);
+        assert(await info.isVisible() && await popup(page).isHidden(), 'crossing a tab on the way to the panel keeps it open');
+        await hover(page, 'beta'); await shown(page);
+        await button.hover();
+        await info.waitFor({ timeout: 500 });
+        assert(await popup(page).isHidden());
+        await hover(page, 'gamma'); await shown(page);
+        assert(await info.isHidden());
+        await button.click();
+        await hover(page, 'beta');
+        await page.waitForTimeout(550);
+        assert(await info.isVisible() && await popup(page).isHidden());
+        await page.keyboard.press('Escape');
+        assert.equal(await page.evaluate(() => window.overlap), false);
+    }],
     ['an inactive desktop window shows a live server thumbnail after the hover delay', async (page, api) => {
         await page.evaluate(() => {
             window.__hoverTimes = {};

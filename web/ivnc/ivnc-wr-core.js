@@ -36,6 +36,7 @@ import { createTerminalSession } from "./terminal-session.js";
 import { FitAddon } from "@xterm/addon-fit";
 import terminalStyles from "@xterm/xterm/css/xterm.css?inline";
 import { t, onLangChange, getLang } from "./lib/i18n.js?v=1";
+import { createAppNotice } from "./app-notice.js";
 import { createFitNotice } from "./display-notice.js";
 import { createWindowNotice, watchWindows } from "./window-notice.js";
 import { createDesktopLauncher } from "./desktop-launcher.js";
@@ -71,8 +72,6 @@ const MAIN_I18N = {
 		videoPlay: '播放画面',
 		videoRetry: '重试',
 		// toolbar tooltips
-		connectionsCount: n => `连接数: ${n}`,
-		connectionMode: '连接模式',
 		unpinTaskbar: '取消固定',
 		pinTaskbar: '固定任务栏',
 		imeOn: '中文输入 (Ctrl+Shift+Space)',
@@ -144,19 +143,11 @@ const MAIN_I18N = {
 		clientFeatureOnline: '在线',
 		clientFeatureWebgl: 'WebGL',
 		clientFeatureUnknown: '未知',
-		networkPictureDelay: delay => `画面延迟: ${delay}`,
-		networkReduced: '网速较慢，已自动降低画质',
-		networkQualityGood: '网络：优',
-		networkQualityFair: '网络：良',
-		networkQualityPoor: '网络：差',
-		networkQualityOffline: '离线',
 		offline: '网络已断开，正在重新连接…',
 		reconnecting: '正在重新连接…',
 		restored: '连接已恢复。',
 		accessEnded: '访问已结束。',
 		administrator: '您已被管理员断开连接，请刷新页面重新连接。',
-		networkQualityUnknown: '网络：检测中',
-		networkQualityTooltip: (rtt, loss, fps, bitrate, jitter, type) => `RTT: ${rtt}\n丢包: ${loss}\nFPS: ${fps}\n码率: ${bitrate}\n抖动: ${jitter}\n类型: ${type}`,
 		currentConnectionsCount: n => `当前连接数: ${n}`,
 		connTime: '连接时间',
 		connDuration: '持续',
@@ -196,8 +187,6 @@ const MAIN_I18N = {
 		videoUnsupported: 'This browser cannot receive the video format or establish a video connection.',
 		videoPlay: 'Play video',
 		videoRetry: 'Retry',
-		connectionsCount: n => `Connections: ${n}`,
-		connectionMode: 'Connection mode',
 		unpinTaskbar: 'Unpin taskbar',
 		pinTaskbar: 'Pin taskbar',
 		imeOn: 'Chinese IME (Ctrl+Shift+Space)',
@@ -267,19 +256,11 @@ const MAIN_I18N = {
 		clientFeatureOnline: 'Online',
 		clientFeatureWebgl: 'WebGL',
 		clientFeatureUnknown: 'Unknown',
-		networkPictureDelay: delay => `Picture delay: ${delay}`,
-		networkReduced: 'Slow network: picture quality reduced',
-		networkQualityGood: 'Network: Good',
-		networkQualityFair: 'Network: Fair',
-		networkQualityPoor: 'Network: Poor',
-		networkQualityOffline: 'Offline',
 		offline: 'Connection lost. Reconnecting…',
 		reconnecting: 'Reconnecting…',
 		restored: 'Connection restored.',
 		accessEnded: 'Access ended.',
 		administrator: 'You have been disconnected by an administrator. Please refresh to reconnect.',
-		networkQualityUnknown: 'Network: Checking',
-		networkQualityTooltip: (rtt, loss, fps, bitrate, jitter, type) => `RTT: ${rtt}\nLoss: ${loss}\nFPS: ${fps}\nBitrate: ${bitrate}\nJitter: ${jitter}\nType: ${type}`,
 		currentConnectionsCount: n => `Current connections: ${n}`,
 		connTime: 'Connected at',
 		connDuration: 'Duration',
@@ -616,57 +597,6 @@ function InitUI() {
 		color: #f44336;
 		margin-top: 8px;
 	}
-	.taskbar-conn {
-		position: absolute;
-		right: 8px;
-		top: 0;
-		padding: 0 4px;
-		font-size: 11px;
-		line-height: 36px;
-		color: rgba(255, 255, 255, 0.7);
-		white-space: nowrap;
-		user-select: none;
-		pointer-events: none;
-	}
-	.taskbar-network-quality {
-		position: absolute;
-		right: 42px;
-		top: 6px;
-		height: 24px;
-		padding: 0 8px;
-		border-radius: 4px;
-		font-size: 11px;
-		line-height: 24px;
-		font-family: system-ui, sans-serif;
-		font-weight: 600;
-		white-space: nowrap;
-		user-select: none;
-		pointer-events: auto;
-		cursor: default;
-		color: rgba(255, 255, 255, 0.86);
-		background: rgba(148, 163, 184, 0.22);
-		border: 1px solid rgba(148, 163, 184, 0.35);
-	}
-	.taskbar-network-quality.good {
-		background: rgba(34, 197, 94, 0.22);
-		border-color: rgba(34, 197, 94, 0.45);
-		color: #bbf7d0;
-	}
-	.taskbar-network-quality.fair {
-		background: rgba(234, 179, 8, 0.22);
-		border-color: rgba(234, 179, 8, 0.45);
-		color: #fef3c7;
-	}
-	.taskbar-network-quality.poor {
-		background: rgba(239, 68, 68, 0.24);
-		border-color: rgba(239, 68, 68, 0.52);
-		color: #fecaca;
-	}
-	.taskbar-network-quality.offline {
-		background: rgba(107, 114, 128, 0.22);
-		border-color: rgba(107, 114, 128, 0.35);
-		color: rgba(255, 255, 255, 0.58);
-	}
 	.taskbar-trigger {
 		position: fixed;
 		bottom: 0;
@@ -890,11 +820,12 @@ function InitUI() {
 	.window-notice button:focus-visible { outline: 2px solid #7dd3fc; outline-offset: 2px; }
 	.app-stream.preview .window-notice.shown { top: calc(50% + 14px); padding: 3px 5px; font-size: 12px; max-width: 100%; }
 	/* Without a window there is nothing to fit; the advice returns with it. */
-	body:has(.window-notice.shown) .display-notice { display: none; }
+	body:has(.window-notice.shown, .app-notice) .display-notice:not(.app-notice),
+	body:has(.app-notice) .window-notice { display: none; }
 	body:has(.web-terminal-modal:not(.minimized), dialog[open], .download-panel, .upload-toast,
 		:is(.toolbar-app-menu, .toolbar-rename, .toolbar-notice, .toolbar-info, .toolbar-more-menu,
 			.toolbar-hover-preview, .clipboard-assist, #capture-notice):not([hidden]),
-		.pwd-overlay, .update-overlay, .force-update-modal) .window-notice { display: none; }
+		.pwd-overlay, .update-overlay, .force-update-modal) :is(.window-notice, .app-notice) { display: none; }
 	.display-notice {
         position: fixed; z-index: 995; top: max(10px, env(safe-area-inset-top));
         left: calc((100% - var(--ivnc-sidebar-width, 0px)) / 2); transform: translateX(-50%);
@@ -915,6 +846,27 @@ function InitUI() {
         .display-notice-action { grid-row: 3; justify-self: start; }
         .display-notice-close { grid-column: 2; grid-row: 1; }
     }
+	.display-notice.app-notice {
+		transform: none; max-width: none; grid-template-columns: minmax(0, 1fr) auto;
+		align-items: start; padding: 4px; gap: 0; text-align: left;
+	}
+	.app-notice .app-notice-open {
+		background: transparent; color: inherit; text-align: inherit;
+		display: grid; align-items: center; gap: 2px 9px;
+		grid-template-columns: 32px minmax(0, 1fr) auto;
+	}
+	.app-notice .app-notice-open:hover { background: #ffffff0d; }
+	.app-notice-icon {
+		grid-row: 1 / 4; display: grid; place-items: center; align-self: start;
+		height: 32px; border-radius: 8px; overflow: hidden;
+		background: #354861; color: #c3ddff; font-weight: 600; font-size: 18px;
+	}
+	.app-notice-name, .app-notice strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+	.app-notice-name, .app-notice-more { color: #cbd5e1; font-size: 12px; }
+	.app-notice strong, .app-notice-body { grid-column: 2 / -1; }
+	.app-notice-body { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+		overflow-wrap: anywhere; overflow: hidden; color: #e2e8f0; }
+	.app-notice-body:empty, .app-notice strong:empty { display: none; }
 	#capture-notice { position: fixed; z-index: 10005; top: max(8px, env(safe-area-inset-top)); left: calc((100% - var(--ivnc-sidebar-width, 0px)) / 2); transform: translateX(-50%);
 		max-width: calc((100vw - var(--ivnc-sidebar-width, 0px)) * .92); width: max-content; padding: 6px 8px 6px 12px; color: #fff; background: #522024; border: 1px solid #bd636a;
 		border-radius: 10px; font: 13px/1.5 system-ui,sans-serif; box-shadow: 0 2px 12px #0004; overflow-wrap: anywhere; }
@@ -1033,19 +985,6 @@ function InitUI() {
 		padding: 16px;
 		margin-bottom: 12px;
 	}
-	.ipv4-display {
-		display: inline-flex;
-		align-items: center;
-		margin-right: 4px;
-		padding: 5px 10px;
-		border-radius: 4px;
-		background: rgba(255, 255, 255, 0.08);
-		color: #888;
-		font-size: 12px;
-		cursor: pointer;
-		font-family: monospace;
-		flex-shrink: 0;
-	}
 	.conn-ip {
 		font-size: 16px;
 		font-weight: 600;
@@ -1090,27 +1029,6 @@ function InitUI() {
   document.head.appendChild(style);
 }
 
-function updateIPv4Display(ip) {
-	let el = window._ipv4Element;
-	if (!el) {
-		const connEl = document.getElementById('conn-indicator');
-		if (!connEl || !connEl.parentNode) return;
-		el = document.createElement('div');
-		el.className = 'ipv4-display';
-		connEl.parentNode.insertBefore(el, connEl);
-		window._ipv4Element = el;
-	}
-	if (ip && ip !== '--' && ip !== 'null') {
-		el.textContent = ip;
-		el.style.display = 'inline-flex';
-		el.onclick = () => window.open(`https://ping.pe/${ip}`, '_blank');
-		window._currentIPv4 = ip;
-		console.log('[IPv4] Display updated:', ip);
-	} else {
-		el.style.display = 'none';
-	}
-}
-
 async function fetchInitialIPv4() {
 	try {
 		const resp = await fetch('/api/ipv4');
@@ -1120,7 +1038,7 @@ async function fetchInitialIPv4() {
 		}
 		const data = await resp.json();
 		console.log('[IPv4] API response:', data);
-		if (data.ipv4) updateIPv4Display(data.ipv4);
+		if (data.ipv4) window.updateIPv4Display?.(data.ipv4);
 	} catch (e) {
 		console.warn('[IPv4] Failed to fetch:', e);
 	}
@@ -2111,7 +2029,7 @@ export default function webrtc() {
 	let agentCursorControl = null;
 	let gestureController = null;
 	let cleanupGestureEvents = () => {};
-	let viewportController = null, fitNotice = null, desktopLauncher = null, appWindows = null;
+	let viewportController = null, fitNotice = null, appNotice = null, desktopLauncher = null, appWindows = null;
 	let virtualKeyboard = null;
 	let virtualKeyboardSettingsBridge = null;
 	let lastVirtualTargetInput = null;
@@ -2142,7 +2060,6 @@ export default function webrtc() {
 	var input = null;
 	let startupInput;
 	let useCssScaling = true;
-	let networkQualityBadge = null;
 	let networkQualityLevel = 'unknown';
 	let networkQualityMetrics = null;
 	let networkQualityPendingLevel = null;
@@ -2203,13 +2120,8 @@ export default function webrtc() {
 		}
 	};
 
-	function formatNetworkMetric(value, suffix, digits = 0) {
-		if (value === null || value === undefined || !Number.isFinite(Number(value))) return 'NA';
-		return `${Number(value).toFixed(digits)}${suffix}`;
-	}
-
 	function renderNetworkQualityBadge() {
-		if (!networkQualityBadge) return;
+		if (!toolbarController) return;
 		const local = recoveryState || ended || ['connection-error', 'unsupported'].includes(videoPlaybackState) ?
 			{ level: 'offline', recovery: recoveryState } :
 			{ level: networkQualityLevel, metrics: networkQualityMetrics };
@@ -2223,33 +2135,7 @@ export default function webrtc() {
 			if (loss) virtualKeyboard?.cancelComposition();
 			announcement.textContent = loss ? tt(loss) : level === 'offline' ? '' : tt('restored');
 		}
-		const key = {
-			good: 'networkQualityGood',
-			fair: 'networkQualityFair',
-			poor: 'networkQualityPoor',
-			offline: 'networkQualityOffline',
-			unknown: 'networkQualityUnknown'
-		}[level] || 'networkQualityUnknown';
-		networkQualityBadge.className = `taskbar-network-quality ${level}`;
-		networkQualityBadge.textContent = tt(key);
-		if (metrics) {
-			networkQualityBadge.title = tt(
-				'networkQualityTooltip',
-				formatNetworkMetric(metrics.rttMs, 'ms'),
-				formatNetworkMetric(metrics.lossRatePct, '%', 1),
-				formatNetworkMetric(metrics.fps, ''),
-				formatNetworkMetric(metrics.bitrateMbps, 'Mbps', 2),
-				formatNetworkMetric(metrics.jitterMs, 'ms'),
-				metrics.connectionType || 'NA'
-			);
-			if (Number.isFinite(metrics.network?.delay_ms)) {
-				networkQualityBadge.title += '\n' + tt('networkPictureDelay', formatNetworkMetric(metrics.network.delay_ms, 'ms'));
-			}
-			if (metrics.network?.reduced) networkQualityBadge.title += '\n' + tt('networkReduced');
-		} else {
-			networkQualityBadge.title = tt(key);
-		}
-		networkQualityBadge.setAttribute('aria-label', `${tt(key)}: ${networkQualityBadge.title}`);
+		toolbarController.updateNetwork(level, metrics, recovery.sessions);
 	}
 
 	function setNetworkQuality(level, metrics = null) {
@@ -2364,8 +2250,6 @@ export default function webrtc() {
 			resetNetworkQuality('unknown');
 		}
 	}
-
-	onLangChange(renderNetworkQualityBadge);
 
 	// Function to add timestamp to logs.
 	var applyTimestamp = (msg) => {
@@ -2964,7 +2848,6 @@ export default function webrtc() {
 			statsLoopId = setInterval(async () => {
 				const peer = webrtc?.peerConnection;
 				if (!peer || recoveryState || document.hidden) return;
-				const lastSessionCount = recovery.sessions;
 				webrtc.getConnectionStats().then((stats) => {
 					if (peer !== webrtc?.peerConnection || recoveryState) return;
 					statWatchEnabled = true;
@@ -2979,18 +2862,6 @@ export default function webrtc() {
 				connectionStat.connectionPacketsReceived = stats.general.packetsReceived;
 				connectionStat.connectionPacketsLost = stats.general.packetsLost;
 				connectionStat.connectionStatType = stats.general.connectionType
-
-				var connEl = document.getElementById('conn-indicator');
-					if (connEl) {
-						if (lastSessionCount && lastSessionCount > 0) {
-							connEl.textContent = String(lastSessionCount);
-							connEl.style.display = 'block';
-							connEl.style.color = '#4caf50';
-							setLiveTitle(connEl, 'connectionsCount', lastSessionCount);
-						} else {
-							connEl.style.display = 'none';
-						}
-					}
 
 				connectionStat.connectionBytesReceived = (stats.general.bytesReceived * 1e-6).toFixed(2) + " MBytes";
 				connectionStat.connectionBytesSent = (stats.general.bytesSent * 1e-6).toFixed(2) + " MBytes";
@@ -3271,10 +3142,10 @@ export default function webrtc() {
 					openSettings: () => consoleController.openSection('agent'),
 					onInteraction: () => viewportController?.layout(),
 				});
-				toolbarController.addTool(agentPanel.button, false, null, 0);
+				toolbarController.addTool(agentPanel.button, { place: 'bar', index: 0 });
 				viewportController.setSidebar(agentPanel.sidebar);
 			}
-			// Pin button (first element in taskbar)
+			// Pin button
 			let taskbarPinned = getBoolParam('taskbar_pinned', true);
 			taskbarVisibility?.destroy();
 			taskbarVisibility = createToolbarVisibility({ element: taskbar, pinned: taskbarPinned,
@@ -3286,6 +3157,8 @@ export default function webrtc() {
 			const pinSvgPinned = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M9 11V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v7"/><path d="M5 15h14"/><path d="M9 11l-2 4h10l-2-4"/></svg>`;
 
 			const pinBtn = document.createElement('div');
+			pinBtn.id = 'pin-toggle';
+			pinBtn.setAttribute('aria-pressed', String(taskbarPinned));
 			pinBtn.className = 'taskbar-pin' + (taskbarPinned ? ' active' : '');
 			pinBtn.innerHTML = taskbarPinned ? pinSvgPinned : pinSvgUnpinned;
 			setLiveTitle(pinBtn, taskbarPinned ? 'unpinTaskbar' : 'pinTaskbar');
@@ -3294,12 +3167,13 @@ export default function webrtc() {
 				taskbarPinned = !taskbarPinned;
 				pinBtn.classList.toggle('active', taskbarPinned);
 				taskbarVisibility.setPinned(taskbarPinned);
-				pinBtn.innerHTML = taskbarPinned ? pinSvgPinned : pinSvgUnpinned;
+				pinBtn.setAttribute('aria-pressed', String(taskbarPinned));
+				pinBtn.firstElementChild.outerHTML = taskbarPinned ? pinSvgPinned : pinSvgUnpinned;
 				setLiveTitle(pinBtn, taskbarPinned ? 'unpinTaskbar' : 'pinTaskbar');
 				setBoolParam('taskbar_pinned', taskbarPinned);
 				viewportController?.layout();
 			});
-			toolbarController.addTool(pinBtn, true);
+			toolbarController.addTool(pinBtn, { place: 'more', toggle: true });
 			if (!window.__IVNC_EMBED__) {
 				gestureController = createGestureNavigation({
 					navigate: direction => toolbarController?.navigate(direction),
@@ -3327,7 +3201,7 @@ export default function webrtc() {
                 setDisplayMode(displayMode === 'fit' ? 'fill' : 'fit');
             });
             syncDisplayModeButton();
-            toolbarController.addTool(displayModeButton, true);
+            toolbarController.addTool(displayModeButton, { place: 'more', toggle: true });
 
 
             let mobileKeyboardMode = getStringParam('mobile_keyboard_mode', 'ivnc');
@@ -3482,7 +3356,7 @@ export default function webrtc() {
                 syncImeButton();
             });
             syncImeButton();
-			toolbarController.addTool(imeBtn, true);
+			toolbarController.addTool(imeBtn, { place: 'bar' });
 
             let navigationTarget = null;
             if (!window.__IVNC_APP_VIEW__) {
@@ -3501,7 +3375,7 @@ export default function webrtc() {
                         if (navigationTarget && appStreams?.webNavigationTarget() === navigationTarget)
                             navigationTarget.webNavigate(action);
                     });
-                    toolbarController.addTool(button, false, () => !!navigationTarget);
+                    toolbarController.addTool(button, { place: 'navigation', available: () => !!navigationTarget, toggle: true });
                 }
             }
 
@@ -3526,7 +3400,7 @@ export default function webrtc() {
 					hiddenInput.click();
 				}
 			});
-			toolbarController.addTool(uploadBtn, true);
+			toolbarController.addTool(uploadBtn, { place: 'bar' });
 
 			function routeDownloads() {
 				const local = window.__IVNC_DOWNLOAD__ ? getBasePath() : null;
@@ -3604,6 +3478,7 @@ export default function webrtc() {
 						btn.setAttribute('aria-label', btn.title);
 						if (active || failed) messages.push(tt(key) + ' ' + tt('captureReason', state));
 					}
+					toolbarController?.refreshTools();
 					notice.hidden = messages.length === 0;
 					label.textContent = [name, ...messages].join(' · ');
 					stop.textContent = tt('captureStop');
@@ -3627,8 +3502,8 @@ export default function webrtc() {
 					notice.remove();
 				};
 				syncCaptureButtons();
-				toolbarController.addTool(micBtn, true);
-				toolbarController.addTool(camBtn, true);
+				toolbarController.addTool(micBtn, { place: 'more', toggle: true, inUse: () => mediaCapture?.active('audio') });
+				toolbarController.addTool(camBtn, { place: 'more', toggle: true, inUse: () => mediaCapture?.active('video') });
 			}
 
 			if (!window.__IVNC_APP_VIEW__ && toolbarFeatureEnabled('proxy')) {
@@ -3645,7 +3520,7 @@ export default function webrtc() {
 					proxyController.toggle();
 				});
 				proxyController.setButton(proxyBtn);
-				toolbarController.addTool(proxyBtn);
+				toolbarController.addTool(proxyBtn, { place: 'more' });
 			}
 
 			if (!window.__IVNC_APP_VIEW__ && toolbarFeatureEnabled('terminal')) {
@@ -3679,28 +3554,11 @@ export default function webrtc() {
 					consoleController.toggle();
 				});
 				consoleController.setButton(consoleBtn);
-				toolbarController.addTool(consoleBtn, true);
+				toolbarController.addTool(consoleBtn, { place: 'bar' });
 			}
 
-			const connIndicator = document.createElement('div');
-			connIndicator.className = 'taskbar-conn';
-			connIndicator.id = 'conn-indicator';
-			connIndicator.textContent = '—';
-			setLiveTitle(connIndicator, 'connectionMode');
-			connIndicator.style.cursor = 'pointer';
-			connIndicator.style.pointerEvents = 'auto';
-			connIndicator.addEventListener('click', (e) => {
-				e.stopPropagation();
-				window.open('/connect', '_blank');
-			});
-			networkQualityBadge = document.createElement('div');
-			networkQualityBadge.className = 'taskbar-network-quality unknown';
-			networkQualityBadge.id = 'network-quality';
-			toolbarController.status.appendChild(networkQualityBadge);
-			networkQualityBadge.tabIndex = 0;
-			networkQualityBadge.setAttribute('role', 'button');
+			window.updateIPv4Display = toolbarController.updateIPv4Display;
 			resetNetworkQuality('unknown');
-			toolbarController.status.appendChild(connIndicator);
 
 			// Embedded stream tabs use the parent page's toolbar.
 			if (!window.__IVNC_EMBED__) {
@@ -3764,6 +3622,7 @@ export default function webrtc() {
 					onFrameReady: doc => doc?.documentElement?.classList.toggle('ivnc-gesture-navigation', !!gestureController?.enabled()),
 					onChange: () => {
 						fitNotice?.update();
+						appNotice?.sync();
 						routeDownloads();
 						renderNetworkQualityBadge();
 						agentCursorControl?.sync();
@@ -3870,6 +3729,7 @@ export default function webrtc() {
 			var protocol = (location.protocol == "http:" ? "ws://" : "wss://");
 			var signaling = new WebRTCDemoSignaling(new URL(protocol + window.location.host + pathname + (window.__IVNC_APP_VIEW__ ? "webrtc" : appName + "/signaling/")));
 			webrtc = new WebRTCDemo(signaling, videoElement, 1);
+			if (appStreams) appNotice = createAppNotice(appStreams, webrtc);
 			webrtc.onuploadmessage = uploads.message;
 			if (embeddedPreview) {
 				webrtc.playback.setActive(false);
@@ -3891,6 +3751,7 @@ export default function webrtc() {
 				agentCursorControl?.destroy(); agentCursorControl = null;
 				agentCursorOverlay?.destroy(); agentCursorOverlay = null;
 				agentPanel?.destroy(); agentPanel = null;
+				appNotice?.destroy(); appNotice = null;
 				fitNotice?.destroy(); fitNotice = null;
 				desktopLauncher?.destroy(); desktopLauncher = null;
 				appWindows?.destroy(); appWindows = null;
@@ -4138,6 +3999,7 @@ export default function webrtc() {
 				postToParent({ type: 'ivnc-view-display' });
 			};
 			webrtc.ondatachannelopen = () => {
+				appNotice?.sync(true);
 				appWindows?.taskbar(null);
 				webrtc.recovery.alive();
 				uploads.reconnect();
@@ -4278,6 +4140,7 @@ export default function webrtc() {
 				}
 				desktopLauncher?.taskbar(data);
 				if (appStreams) appStreams.update(lastTaskbarData.apps || []);
+				appNotice?.taskbar(lastTaskbarData.apps || []);
 				fitNotice?.update();
 				renderTaskbar(true);
 			}
@@ -4429,7 +4292,7 @@ export default function webrtc() {
 			if (statsLoopId) { clearInterval(statsLoopId); statsLoopId = null; }
 			if (metricsLoopId) { clearInterval(metricsLoopId); metricsLoopId = null; }
 			resetNetworkQuality('unknown');
-			networkQualityBadge = null;
+			appNotice?.destroy(); appNotice = null;
 			fitNotice?.destroy(); fitNotice = null;
 			desktopLauncher?.destroy(); desktopLauncher = null;
 			appWindows?.destroy(); appWindows = null;
@@ -4439,7 +4302,7 @@ export default function webrtc() {
 			if (!window.__IVNC_EMBED__) window.__ivncGestureNavigation = null;
 			document.documentElement.classList.remove('ivnc-gesture-navigation');
 			toolbarController?.destroy(); toolbarController = null;
-			window._ipv4Element = null;
+			delete window.updateIPv4Display;
 			terminalController.destroy();
 			proxyController.destroy();
 			consoleController.destroy();

@@ -70,13 +70,15 @@ Electron 自身也有平台限制。以实测 Electron 45.3.1 为例，`BrowserW
 
 ## 按应用需求配置桌面服务
 
-需要独立 D-Bus session 的应用可以使用：
+iVnc 用 `dbus-daemon` 为每个本机桌面应用创建私有会话总线，只提供[应用通知](REMOTE_APPS.md#应用通知)，不加载服务目录，不启动密钥环、dconf 或 portal。缺少 `dbus-daemon` 或创建失败时，运行日志会提示，应用照常启动。
+
+需要自行管理会话总线时，可设置应用的 `DBUS_SESSION_BUS_ADDRESS`，或在启动命令中使用：
 
 ```sh
 dbus-run-session -- /path/to/electron-app
 ```
 
-Docker 运行镜像提供 `dbus-run-session`。它只创建应用自己的 session bus，不自动安装或启动 Secret Service、通知服务或 xdg-desktop-portal。依赖这些服务的应用需要单独部署；iVnc 不借用主机的桌面 bus。
+Docker 运行镜像提供 `dbus-run-session`。自定义总线优先，iVnc 不在其上接收通知，也不借用主机的会话总线。
 
 当前合成器使用 Pixman/SHM 软件渲染。Chromium 可回退到软件出图，原生 Electron 的普通桌面界面不需要 GPU；遇到应用强制初始化 GPU 的问题，可在该应用命令中使用 `--disable-gpu` 排查。未宣称支持 DMA-BUF/EGL 零拷贝、硬件 WebGL 或通过 portal 的屏幕共享。
 

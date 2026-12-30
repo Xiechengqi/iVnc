@@ -178,7 +178,7 @@ try {
         const app = document.querySelector('.app-stream.active iframe')?.contentWindow;
         const report = app?.__ivncWebRTC?.networkReport;
         return app?.__ivncWebRTC?.playback.state() === 'playing' && report?.kbps > 0 &&
-            Number.isFinite(report?.delay_ms) && /Picture delay|画面延迟/.test(document.querySelector('#network-quality')?.title);
+            Number.isFinite(report?.delay_ms) && /Picture delay|画面延迟/.test(document.querySelector('#network-quality')?.getAttribute('aria-label'));
     })()`));
     const litPixels = await high.evaluate(`(() => {const c=document.createElement('canvas');c.width=160;c.height=90;
         const x=c.getContext('2d');x.drawImage(document.querySelector('.app-stream.active iframe').contentDocument.getElementById('stream'),0,0,160,90);

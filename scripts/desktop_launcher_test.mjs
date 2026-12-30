@@ -33,6 +33,7 @@ async function connect(page) {
         const rtc = window.__ivncWebRTC;
         // This fixture has no negotiated media receivers or ICE transport.
         rtc.peerConnection.getReceivers = () => [];
+        window.originalLabel = rtc._send_channel?.label;
         window.sent = [];
         const channel = rtc._send_channel = {
             readyState: 'open', bufferedAmount: 0,
@@ -57,7 +58,7 @@ async function connect(page) {
     });
 }
 
-async function device(t, browser, phone, { apps = [chrome], path = '/', enabled = true, lang = 'en', clock = false } = {}) {
+async function device(t, browser, phone, { apps = [chrome], path = '/', enabled = true, lang = 'en', clock = false, allTools = false } = {}) {
     const page = await browser.newPage({
         serviceWorkers: 'block', hasTouch: phone, isMobile: phone, deviceScaleFactor: phone ? 2 : 1,
         viewport: phone ? { width: 390, height: 844 } : { width: 1280, height: 800 },
@@ -74,7 +75,9 @@ async function device(t, browser, phone, { apps = [chrome], path = '/', enabled 
         if (path === '/console') return file('console.html');
         if (/\.(js|css|html|svg|png|json)$/.test(path)) return file(path.slice(1));
         const respond = (json, status = 200) => route.fulfill({ json, status });
-        if (path.endsWith('/ui-config')) return respond({ features: { console: enabled } });
+        if (path.endsWith('/ui-config')) return respond({ features: { console: enabled, agent: allTools } });
+        if (allTools && path.endsWith('/ws-config')) return respond({ download: 1, web_navigation: 1 });
+        if (allTools && path === '/api/ipv4') return respond({ ipv4: '183.193.180.6' });
         if (path === '/auth/session') return respond({ enabled: true, authenticated: true, kind: 'session', csrf: 'local' });
         if (path === '/clients') return respond({ webrtc_sessions: 1 });
         if (path === '/api/apps') {
@@ -98,6 +101,10 @@ async function device(t, browser, phone, { apps = [chrome], path = '/', enabled 
         if (phone && !navigator.maxTouchPoints) Object.defineProperty(navigator, 'maxTouchPoints', { value: 5 });
         localStorage.setItem('ivnc.lang', lang);
         window.WebSocket = class extends EventTarget {
+            constructor(url) {
+                super();
+                if (new URL(url).pathname === '/api/agent/ws') window.agentSocket = this;
+            }
             static CONNECTING = 0;
             readyState = 0;
             close() {}
@@ -872,6 +879,320 @@ async function catalog(t, browser, phone) {
     assert.equal(api.lists, count + 1, 'a late answer does not trigger a hidden refresh');
 }
 
+for (const engine of ['chromium', 'webkit']) test(engine + ' / toolbar tray', async t => {
+    const browser = await engines[engine].launch(engine === 'chromium' ? { executablePath: process.env.CHROME_BIN } : {});
+    t.after(() => browser.close());
+    const setup = async (t, phone = false) => {
+        const { page } = await device(t, browser, phone, { allTools: true, clock: true, lang: 'zh' });
+        await play(page);
+        await push(page, [tab(chrome), tab(web)], windowList);
+        await page.evaluate(() => setInterval(() => receive('probe,1'), 500));
+        await page.clock.runFor(3100);
+        await page.locator('#agent-toggle').waitFor({ state: 'attached' });
+        return page;
+    };
+
+    await t.test('B1 B5 all tools enabled, three tabs and AI in every state', async t => {
+        const page = await setup(t);
+        await page.clock.resume();
+        const tools = page.locator('.toolbar-tools > .taskbar-pin');
+        const more = page.locator('.toolbar-more');
+        const wide = ['agent-toggle', 'keyboard-toggle', 'upload-btn', 'download-btn', 'terminal-btn', 'console-btn'];
+        for (const width of [1280, 1440, 1920, 320, 390, 700, 701]) {
+            await page.setViewportSize({ width, height: 800 });
+            await page.waitForFunction(width => document.querySelector('#taskbar').clientWidth === width
+                && document.querySelector('.toolbar-tools').childElementCount === (width > 700 ? 6 : 4), width);
+            assert.deepEqual(await tools.evaluateAll(nodes => nodes.map(n => n.id)),
+                width > 700 ? wide : ['agent-toggle', 'keyboard-toggle', 'upload-btn', 'console-btn']);
+            assert.equal(await page.locator('.toolbar-status > button:visible').count(), 2);
+            assert(await page.locator('.toolbar-status > .toolbar-more ~ #network-quality').isVisible());
+            assert.equal(await page.locator('#taskbar').getByText('⋯').count(), 0);
+            assert.equal((await more.boundingBox()).height, 28);
+            assert.equal((await page.locator('#network-quality').boundingBox()).height, 28);
+            const viewport = await page.locator('.toolbar-viewport').boundingBox();
+            assert(viewport.width >= 90, JSON.stringify(viewport));
+            if (width === 1280) assert(viewport.width >= 628 + 200, JSON.stringify(viewport));
+            for (const state of ['idle', 'running', 'paused', 'done']) {
+                await page.evaluate(state => agentSocket.onmessage({ data: JSON.stringify({
+                    type: 'snapshot', configured: true, task: state === 'idle' ? null : {
+                        id: 1, state, request: 'Open file', steps: [], reason: 'question', question: 'Continue?',
+                    },
+                }) }), state);
+                assert(await page.locator('.toolbar-tools > #agent-toggle').isVisible());
+                if (state !== 'idle') assert(await page.locator(`.agent-panel[data-state="${state}"] .agent-state-dot`).isVisible());
+            }
+        }
+        await more.click();
+        const tiles = await page.locator('.toolbar-more-menu .taskbar-pin').evaluateAll(nodes => nodes.map(n => {
+            const r = n.getBoundingClientRect();
+            return [n.id || n.classList[1], r.width, r.height, r.top];
+        }));
+        assert.deepEqual(tiles.map(t => t[0]), ['pin-toggle', 'toolbar-display-mode', 'mic-toggle', 'camera-toggle', 'proxy-btn']);
+        assert(tiles.every(([, w, h]) => w === 40 && h === 40));
+        assert(tiles[0][3] === tiles[3][3] && tiles[4][3] > tiles[0][3]);
+        await page.locator('#proxy-btn').click();
+        assert(await page.locator('.toolbar-more-menu').isHidden());
+    });
+
+    await t.test('B1 hover opens both flyouts above the empty desktop app list', async t => {
+        const { page } = await device(t, browser, false, { apps: [chrome, web] });
+        // Both flyouts overlap the second app at this size.
+        await page.setViewportSize({ width: 390, height: 300 });
+        await play(page);
+        await push(page);
+        const app = await entry(page, web.id).boundingBox();
+        assert.equal(await page.locator('.toolbar-more').getAttribute('aria-label'), 'More tools');
+        for (const [trigger, panel] of [['.toolbar-more', '.toolbar-more-menu'], ['#network-quality', '.toolbar-info']]) {
+            const button = page.locator(trigger), flyout = page.locator(panel);
+            await button.hover();
+            await flyout.waitFor();
+            assert.equal(await button.getAttribute('title'), null);
+            assert(await flyout.evaluate((node, { x, y, width, height }) =>
+                node.contains(document.elementFromPoint(x + width / 2, y + height / 2)), app), panel);
+            await page.mouse.move(5, 5);
+            await flyout.waitFor({ state: 'hidden' });
+        }
+    });
+
+    await t.test('B1 B6 hovering keeps remote keys down, pinning, auto-hide and keyboard navigation', async t => {
+        const page = await setup(t);
+        await page.clock.resume();
+        const more = page.locator('.toolbar-more'), menu = page.locator('.toolbar-more-menu');
+        const status = page.locator('#network-quality'), info = page.locator('.toolbar-info');
+        const pin = page.locator('#pin-toggle'), mode = page.locator('.toolbar-display-mode');
+        const focused = node => node.evaluate(n => n === document.activeElement);
+        const keys = () => page.evaluate(() => sent.filter(m => /^(kd,|ku,|kr$)/.test(m)));
+        await page.mouse.move(100, 100);
+        await page.evaluate(() => { document.querySelector('#overlayInput').focus(); sent.length = 0; });
+        await page.keyboard.down('a');
+        await more.hover();
+        await menu.waitFor({ timeout: 300 });
+        assert.deepEqual(await keys(), ['kd,97']);
+        assert(await focused(page.locator('#overlayInput')));
+        await page.keyboard.up('a');
+        await page.keyboard.press('b');
+        assert.deepEqual(await keys(), ['kd,97', 'ku,97', 'kd,98', 'ku,98']);
+        const rect = await more.boundingBox();
+        await page.mouse.move(rect.x + 14, rect.y - 3);
+        await page.waitForTimeout(380);
+        assert(await menu.isVisible(), 'the gap is part of the trigger');
+        await pin.hover();
+        await page.waitForTimeout(380);
+        assert(await menu.isVisible());
+        await status.hover();
+        await info.waitFor({ timeout: 110 });
+        assert(await menu.isHidden());
+        await page.mouse.move(300, 300);
+        await page.waitForTimeout(150);
+        assert(await info.isVisible());
+        await info.waitFor({ state: 'hidden', timeout: 350 });
+
+        await more.hover();
+        await menu.waitFor();
+        await more.click();
+        await pin.click();
+        assert.equal(await pin.getAttribute('aria-pressed'), 'false');
+        await page.mouse.move(300, 300);
+        await page.waitForTimeout(850);
+        assert(await page.locator('#taskbar.visible').count());
+        assert(await menu.isVisible());
+        await more.click();
+        assert(await menu.isHidden());
+        await page.mouse.move(300, 300);
+        await page.locator('#taskbar.visible').waitFor({ state: 'detached' });
+        await page.waitForTimeout(200);
+        await page.mouse.move(rect.x + 14, 795);
+        await page.waitForTimeout(400);
+        // Chromium can defer :hover until the next pointer movement.
+        assert(await more.evaluate((n, x) => n.contains(document.elementFromPoint(x, 795)), rect.x + 14));
+        assert(await menu.isHidden(), 'a stationary pointer does not open a sliding bar');
+        await more.focus();
+        await page.evaluate(() => sent.length = 0);
+        await page.keyboard.press('Enter');
+        assert(await focused(pin));
+        await page.keyboard.press('ArrowDown');
+        assert(await focused(page.locator('#proxy-btn')));
+        await page.keyboard.press('ArrowUp');
+        assert(await focused(pin));
+        await page.keyboard.press('Space');
+        assert.equal(await pin.getAttribute('aria-pressed'), 'true');
+        await page.keyboard.press('ArrowRight');
+        assert(await focused(mode));
+        await page.keyboard.press('Enter');
+        assert.equal(await mode.getAttribute('aria-pressed'), 'true');
+        await page.keyboard.press('Shift+Tab');
+        assert(await focused(pin));
+        await page.keyboard.press('Escape');
+        assert(await focused(more) && await menu.isHidden());
+        await page.keyboard.press('Tab');
+        assert(await focused(status));
+        await page.keyboard.press('Space');
+        assert(await focused(info.getByRole('button')));
+        await page.keyboard.press('Tab');
+        assert(await focused(info.locator('a').first()));
+        await page.keyboard.press('ArrowDown');
+        assert(await focused(info.locator('a').last()));
+        await page.keyboard.press('Escape');
+        assert(await focused(status) && await info.isHidden());
+        // Focus changes cancel pending clipboard transfers with kr. No
+        // keyboard navigation event should be forwarded to the application.
+        assert.deepEqual((await keys()).filter(m => m !== 'kr'), []);
+    });
+
+    await t.test('B2 B3 B7 live metrics, debounce, recovery and session changes', async t => {
+        const page = await setup(t);
+        const button = page.locator('#network-quality'), info = page.locator('.toolbar-info');
+        await page.evaluate(async () => {
+            await __ivncRecovery.check();
+            window.rtt = 45;
+            let packets = 0;
+            __ivncWebRTC.getConnectionStats = async () => ({
+                general: { currentRoundTripTime: rtt / 1000, packetsReceived: ++packets, packetsLost: 0, connectionType: 'direct' },
+                video: { bytesReceived: packets * 125000, framesPerSecond: 30, jitterBufferEmittedCount: packets, jitterBufferDelay: packets * .005 },
+                audio: {},
+            });
+            receive('network,{"delay_ms":42,"reduced":true}');
+            __ivncWebRTC.onconnectionstatechange('connected');
+        });
+        await button.click();
+        assert.equal(await info.locator('.ipv4-display').innerText(), '183.193.180.6');
+        const width = (await info.boundingBox()).width;
+        const shapes = new Set(), colors = new Set();
+        const check = async (level, text = '') => {
+            assert(await page.locator('#network-quality.' + level).count(), await button.getAttribute('aria-label'));
+            assert.equal((await button.innerText()).trim(), text);
+            shapes.add(await button.locator('path').last().getAttribute('d'));
+            colors.add(await button.evaluate(n => getComputedStyle(n).color));
+            assert.equal((await info.boundingBox()).width, width);
+        };
+        await check('unknown');
+        await page.clock.runFor(4000);
+        await check('good');
+        assert.deepEqual(await info.locator('dd').allTextContents(), ['45ms', '0.0%', '30', '1.00Mbps', '5ms', 'direct', '42ms']);
+        await language(page, 'en');
+        assert.match(await button.getAttribute('aria-label'), /Network: Good.*RTT: 45ms.*Picture delay: 42ms.*quality reduced.*Public IP: 183.193.180.6.*Connections: 1/s);
+        assert.equal(await button.getAttribute('title'), null);
+        await page.evaluate(() => receive('ipv4,203.0.113.10'));
+        assert.equal(await info.locator('.ipv4-display').innerText(), '203.0.113.10');
+        assert.equal(await info.getByRole('link', { name: 'Test reachability' }).getAttribute('href'), 'https://ping.pe/203.0.113.10');
+        assert.match(await button.getAttribute('aria-label'), /Public IP: 203\.0\.113\.10/);
+        await page.evaluate(() => window.rtt = 149);
+        await page.clock.runFor(2000);
+        await check('fair');
+        await language(page, 'zh');
+        await page.evaluate(() => window.rtt = 1234);
+        await page.clock.runFor(1000);
+        await check('fair');
+        assert.equal(await info.locator('dd').first().innerText(), '1234ms');
+        await page.clock.runFor(1000);
+        await check('poor', '网络：差');
+        await page.evaluate(() => window.rtt = 60);
+        await page.clock.runFor(2000);
+        await check('poor', '网络：差');
+        await page.clock.runFor(1000);
+        await check('good');
+        for (const count of [2, 1]) {
+            await page.route('**/clients', route => route.fulfill({ json: { webrtc_sessions: count } }));
+            await page.evaluate(() => __ivncRecovery.check());
+            await page.clock.runFor(1000);
+            await check('good', count === 2 ? '2' : '');
+            assert.equal(await button.locator('#conn-indicator').isVisible(), count > 1);
+            assert.match(await info.innerText(), new RegExp('连接数: ' + count));
+        }
+        await play(page, 'connection-error');
+        await check('offline', '已断开');
+        assert.equal(shapes.size, 5);
+        assert.equal(colors.size, 5);
+        await play(page);
+        await page.evaluate(() => __ivncWebRTC.onconnectionstatechange('connected'));
+        await check('unknown');
+    });
+
+    await t.test('B1 B3 the active embedded web view supplies navigation and its network level', async t => {
+        const page = await setup(t);
+        await page.clock.resume();
+        await page.locator('.taskbar-item[data-app-id="web"]').click();
+        const frame = await (await active(page, web.id).elementHandle()).contentFrame();
+        await connect(frame);
+        await play(frame);
+        await page.locator('.toolbar-tools > #web-reload').waitFor();
+        assert.deepEqual(await page.locator('.toolbar-tools > *').evaluateAll(nodes => nodes.slice(-4).map(n => n.id)),
+            ['console-btn', 'web-back', 'web-forward', 'web-reload']);
+        await page.locator('#network-quality').click();
+        await frame.locator('#overlayInput').click();
+        await page.locator('.toolbar-info').waitFor({ state: 'hidden' });
+        await play(frame, 'connection-error');
+        await page.locator('#network-quality.offline').waitFor();
+        assert.equal(await frame.evaluate(() => __ivncWebRTC.networkQuality.level), 'offline');
+        assert.equal(await page.locator('#web-back').count(), 0);
+        await page.locator('.taskbar-item[data-key^="window:"]').click();
+        await page.locator('#network-quality.offline').waitFor({ state: 'detached' });
+    });
+
+    await t.test('B4 starting, active and stopped devices use the original button, errors mark More', async t => {
+        const page = await setup(t);
+        await page.evaluate(() => {
+            Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: {
+                getUserMedia: ({ audio }) => new Promise(resolve => {
+                    const track = { kind: audio ? 'audio' : 'video', readyState: 'live', stop() { this.readyState = 'ended'; } };
+                    window.grant = () => resolve({ getTracks: () => [track] });
+                }),
+            } });
+            __ivncWebRTC.uplink = {
+                available: () => true,
+                request(kind, track, report) {
+                    window.writing = report;
+                    return { stop: async () => track.readyState === 'ended' };
+                },
+            };
+            __ivncWebRTC.onuplinkchange();
+        });
+        const more = page.locator('.toolbar-more');
+        const dot = () => more.evaluate(n => getComputedStyle(n, '::after').content !== 'none');
+        await more.click();
+        assert(!await dot());
+        for (const id of ['mic-toggle', 'camera-toggle']) {
+            const tile = page.locator('.toolbar-more-menu #' + id);
+            const live = page.locator('.toolbar-status > #' + id);
+            await tile.click();
+            assert.equal(await live.getAttribute('data-state'), 'starting');
+            await page.evaluate(() => grant());
+            assert.equal(await live.getAttribute('data-state'), 'sending');
+            await page.evaluate(() => writing('on'));
+            assert.equal(await live.getAttribute('aria-pressed'), 'true');
+            assert(await live.evaluate(n => n.nextElementSibling.matches('.toolbar-more')));
+            await live.click();
+            assert.equal(await tile.getAttribute('data-state'), 'off');
+            await more.click();
+        }
+        await page.locator('#mic-toggle').click();
+        await page.evaluate(() => grant());
+        await page.evaluate(() => writing('denied'));
+        assert(await dot());
+        await page.evaluate(() => __ivncMediaCapture.stopAll());
+        assert(!await dot());
+    });
+
+    await t.test('B5 touch opens only once and preserves the round tool in both orientations and on tablets', async t => {
+        const page = await setup(t, true);
+        for (const [width, height] of [[390, 844], [844, 390], [1024, 768]]) {
+            await page.setViewportSize({ width, height });
+            await page.clock.runFor(100);
+            assert(await page.locator('.toolbar-assist').isVisible());
+            assert(await page.locator('.toolbar-more').isHidden());
+            assert.equal(await page.locator('.toolbar-assist-menu #agent-toggle').count(), 1);
+            const button = page.locator('.toolbar-status > #network-quality');
+            assert.equal((await button.boundingBox()).height, 44);
+            await button.tap();
+            await page.clock.runFor(450);
+            const rect = await page.locator('.toolbar-info').boundingBox();
+            assert(rect && rect.y >= 0 && rect.x >= 0 && rect.x + rect.width <= width && rect.y + rect.height <= height - 44);
+            await button.tap();
+            assert(await page.locator('.toolbar-info').isHidden());
+        }
+    });
+});
+
 // Application views receive their own taskbar, separate from the desktop's tabs.
 const windows = (view, list, seen) => view.evaluate(data =>
     receive('taskbar,' + JSON.stringify(data)), { windows: list, window_seen: seen });
@@ -1156,5 +1477,219 @@ for (const engine of ['chromium', 'webkit']) test(engine + ' / application windo
         assert.deepEqual(requests, [['GET', 'logs'], ['POST', 'restart'], ['POST', 'stop']]);
         await push(page);
         assert.equal(await notice.count(), 0);
+    });
+});
+
+const notification = (page, id, count = 1, title = 'Message') => page.evaluate(data =>
+    receive('notification,' + JSON.stringify(data)), {
+    app: chrome.id, key: 'launch', count, closed: [],
+    latest: { id, title, body: '<img src=x onerror=alert(1)>' + '长'.repeat(460) },
+});
+const responses = page => page.evaluate(() => sent.filter(m => m.startsWith('notification,'))
+    .map(m => JSON.parse(m.slice('notification,'.length))));
+const hidePage = (page, hidden) => page.evaluate(value => {
+    Object.defineProperty(document, 'hidden', { configurable: true, value });
+    document.dispatchEvent(new Event('visibilitychange'));
+}, hidden);
+
+for (const engine of ['chromium', 'webkit']) test(engine + ' / desktop notifications', async t => {
+    const browser = await engines[engine].launch(engine === 'chromium' ? { executablePath: process.env.CHROME_BIN } : {});
+    t.after(() => browser.close());
+    const unread = n => ({ ...tab(chrome), unread: n });
+    const other = { ...tab(web), unread: 2 };
+    const selector = '.taskbar-item[data-app-id="builtin-chrome"]';
+
+    await t.test('unopened tab, escaped content, replacement, click and no replay', async t => {
+        const { page, api } = await device(t, browser, false);
+        assert.equal(await page.evaluate(() => originalLabel), 'desktop');
+        await play(page);
+        await push(page, [tab(chrome), other], windowList);
+        const width = async () => (await page.locator(selector).boundingBox()).width;
+        const original = await width();
+        const notice = page.locator('.app-notice');
+        await page.locator('#overlayInput').focus();
+        await push(page, [unread(10), other], windowList);
+        await notification(page, 1, 10);
+        await notification(page, 1, 0, '<b>new</b>');
+        await notice.waitFor();
+        assert.equal(await width(), original);
+        assert.equal(await page.locator(selector + ' .toolbar-unread').innerText(), '9+');
+        assert.match(await page.locator(selector).getAttribute('aria-label'), /10 unread/);
+        assert.match(await page.title(), /^\(12\) /);
+        assert.equal(await notice.locator('b,img').count(), 0);
+        assert.match(await notice.innerText(), /9 more/);
+        assert.equal(await notice.locator('strong').textContent(), '<b>new</b>');
+        assert.equal(await page.evaluate(() => document.activeElement.id), 'overlayInput');
+        assert.deepEqual(api.views, []);
+        for (const button of ['.toolbar-more', '#network-quality']) {
+            await page.locator(button).click();
+            assert(await notice.isHidden());
+            assert.equal(await page.locator(selector + ' .toolbar-unread').innerText(), '9+');
+            await page.keyboard.press('Escape');
+            await notice.waitFor();
+        }
+        await notice.locator('.app-notice-open').click();
+        await active(page, chrome.id).waitFor();
+        const sent = await responses(page);
+        assert.deepEqual(sent.find(m => m.action), { app: chrome.id, id: 1, key: 'launch', action: 'open' });
+        assert.deepEqual(sent.at(-1), { visible: [chrome.id] });
+        await push(page, [tab(chrome), other], windowList);
+        assert.match(await page.title(), /^\(2\) /);
+        assert.equal(await notice.count(), 0);
+        await page.reload();
+        await connect(page);
+        await push(page, [tab(chrome), other], windowList);
+        assert.match(await page.title(), /^\(2\) /);
+        assert.equal(await notice.count(), 0);
+    });
+
+    await t.test('front, hidden, visible, hover, dialogs, keyboard and dismiss', async t => {
+        const { page } = await device(t, browser, false, { path: '/?app=builtin-chrome', clock: true });
+        await play(page);
+        await push(page, [tab(chrome)]);
+        const notice = page.locator('.app-notice');
+        const frame = await (await active(page, chrome.id).elementHandle()).contentFrame();
+        await connect(frame);
+        assert.equal(await frame.evaluate(() => originalLabel), 'input');
+        assert.deepEqual(await responses(frame), []);
+        await play(frame);
+        await windows(frame, windowList, true);
+        await notification(page, 1);
+        await notice.waitFor();
+        assert.doesNotMatch(await page.title(), /^\(/);
+        assert.equal(await page.locator(selector + ' .toolbar-unread').innerText(), '');
+        await page.keyboard.press('a');
+        assert(await frame.evaluate(() => sent.includes('kd,97')));
+        await page.keyboard.press('Tab');
+        assert(await notice.locator('.app-notice-open').evaluate(el => document.activeElement === el));
+        await page.keyboard.press('Escape');
+        assert.equal((await responses(page)).at(-1).action, 'dismiss');
+        assert(await active(page, chrome.id).evaluate(el => document.activeElement === el));
+        await notification(page, 1);
+        await frame.locator('.clipboard-assist').evaluate(el => el.hidden = false);
+        await notice.waitFor({ state: 'hidden' });
+        await page.clock.fastForward(7000);
+        await frame.locator('.clipboard-assist').evaluate(el => el.hidden = true);
+        await notice.waitFor();
+        await notice.hover();
+        await page.clock.fastForward(7000);
+        assert(await notice.isVisible());
+        await notice.getByRole('button', { name: 'Dismiss notification' }).click();
+        assert.equal((await responses(page)).at(-1).action, 'dismiss');
+        await hidePage(page, true);
+        assert.deepEqual((await responses(page)).at(-1), { visible: [] });
+        await push(page, [unread(2)]);
+        await notification(page, 2);
+        await notification(page, 3, 1, 'Newest');
+        await page.clock.fastForward(8000);
+        assert.match(await page.title(), /^\(2\) /);
+        assert.equal(await notice.count(), 0);
+        await page.evaluate(() => document.body.appendChild(document.createElement('dialog')).showModal());
+        await hidePage(page, false);
+        assert.deepEqual((await responses(page)).at(-1), { visible: [chrome.id] });
+        await push(page, [tab(chrome)]);
+        await page.clock.fastForward(7000);
+        assert(await notice.isHidden());
+        await page.evaluate(() => document.querySelector('dialog[open]').close());
+        await notice.waitFor();
+        await language(page, 'zh');
+        assert.match(await notice.innerText(), /另有 1 条/);
+        assert.equal(await notice.locator('strong').textContent(), 'Newest');
+        await notice.locator('.app-notice-open').focus();
+        await page.keyboard.press('Enter');
+        assert.equal((await responses(page)).at(-1).id, 3);
+        await page.mouse.move(5, 300);
+        await notification(page, 4);
+        await page.clock.runFor(6100);
+        assert(await notice.isHidden());
+        assert.equal((await responses(page)).at(-1).action, 'expire');
+    });
+
+    await t.test('burst leaves input in the other app, menus show its unread total', async t => {
+        const { page } = await device(t, browser, false, { path: '/?app=web', apps: [web, chrome] });
+        await play(page);
+        await push(page, [tab(web), tab(chrome)]);
+        const frame = await (await active(page, web.id).elementHandle()).contentFrame();
+        await connect(frame);
+        await play(frame);
+        await windows(frame, windowList, true);
+        // A burst comes over the wire in batches, each carrying one text.
+        for (let i = 1; i <= 40; i++) {
+            await push(page, [tab(web), unread(i * 250)]);
+            await notification(page, i * 250, 250, 'Newest ' + i);
+            if (i % 10 === 0) await page.keyboard.press('a');
+        }
+        const notice = page.locator('.app-notice');
+        assert.equal(await notice.count(), 1);
+        assert.match(await notice.innerText(), /9999 more/);
+        assert.equal(await notice.locator('strong').innerText(), 'Newest 40');
+        assert.equal(await frame.evaluate(() => sent.filter(m => m === 'kd,97').length), 4);
+        assert.deepEqual(await responses(frame), []);
+        await page.locator(selector).click({ button: 'right' });
+        await page.locator('.toolbar-app-menu').getByText('10000 unread').waitFor();
+        assert(await notice.isHidden());
+        await page.keyboard.press('Escape');
+        await plus(page).click();
+        await entry(page).getByText('10000 unread').waitFor();
+        assert(await notice.isHidden());
+        await page.keyboard.press('Escape');
+        await notice.waitFor();
+    });
+
+    await t.test('phone touch, overflow, floating shortcut, portrait and landscape', async t => {
+        const { page } = await device(t, browser, true);
+        await play(page);
+        const many = Array.from({ length: 10 }, (_, i) => ({ ...tab(web), id: 'app' + i }));
+        await push(page, [...many, unread(3)], windowList);
+        await notification(page, 5, 3);
+        const notice = page.locator('.app-notice');
+        await notice.waitFor();
+        assert.equal(await page.locator('.toolbar-scroll').last().getAttribute('data-unread'), '3');
+        const tool = page.locator('.toolbar-assist');
+        await tool.waitFor();
+        for (const [width, height] of [[390, 844], [844, 390]]) {
+            await page.setViewportSize({ width, height });
+            await page.waitForTimeout(150);
+            const rect = await notice.boundingBox();
+            assert(rect.x >= 0 && rect.y >= 0 && rect.x + rect.width <= width && rect.y + rect.height < height - 36);
+            const c = await tool.boundingBox();
+            assert(rect.y + rect.height < c.y || c.y + c.height < rect.y || rect.x + rect.width < c.x || c.x + c.width < rect.x);
+            assert((await notice.locator('.app-notice-body').boundingBox()).height <= 41);
+        }
+        await notice.locator('.app-notice-open').tap();
+        await active(page, chrome.id).waitFor();
+        assert.equal((await responses(page)).find(m => m.action).action, 'open');
+    });
+
+    await t.test('multi-app tiles are visible, close and termination withdraw notices', async t => {
+        const { page } = await device(t, browser, false);
+        await page.evaluate(members => localStorage.setItem('ivnc.multiAppView', JSON.stringify(members)),
+            [chrome, web].map(({ id, name }) => ({ id, name })));
+        await page.reload();
+        await connect(page);
+        await play(page);
+        await push(page, [tab(chrome), tab(web)], windowList);
+        await page.locator('.toolbar-multi-app').click();
+        assert.deepEqual((await responses(page)).at(-1), { visible: [chrome.id, web.id] });
+        await notification(page, 6);
+        const notice = page.locator('.app-notice');
+        await notice.waitFor();
+        assert.doesNotMatch(await page.title(), /^\(/);
+        await page.evaluate(() => receive('notification,{"app":"builtin-chrome","key":"launch","closed":[6]}'));
+        assert.equal(await notice.count(), 0);
+        await notification(page, 7);
+        await push(page, [tab(web)], windowList);
+        assert.equal(await notice.count(), 0);
+        assert.deepEqual((await responses(page)).at(-1), { visible: [web.id] });
+    });
+
+    await t.test('standalone application, preview and embed never opt in', async t => {
+        for (const path of ['/app-view/test/', '/?preview=1', '/?embed=1']) {
+            const { page } = await device(t, browser, false, { path });
+            assert.equal(await page.evaluate(() => originalLabel), 'input');
+            await notification(page, 1);
+            assert.deepEqual(await responses(page), []);
+            assert.equal(await page.locator('.app-notice').count(), 0);
+        }
     });
 });

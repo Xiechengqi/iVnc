@@ -1,6 +1,7 @@
 //! Application-scoped desktop sharing. Web and CLI applications are never exported.
 pub mod gateway;
 pub mod media;
+pub(crate) mod notifications;
 pub mod store;
 pub mod worker;
 

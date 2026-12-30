@@ -186,6 +186,25 @@ async function scenarios(t, browser, base) {
         assert.deepEqual((await calls(page)).sounds, []);
     });
 
+    await check('desktop unread total and an outstanding question clear independently', async load => {
+        const page = await load('/');
+        const unread = count => page.evaluate(async count => (await import('/page-mark.js')).setPageUnread(count), count);
+        await unread(3);
+        await push(page, run, ask);
+        await title(page, '(3) ' + waiting + desktopTitle);
+        await markedIcon(page);
+        const before = await icon(page);
+        await unread(0);
+        await title(page, waiting + desktopTitle);
+        assert.equal(await icon(page), before);
+        await unread(5);
+        await push(page, run);
+        await title(page, '(5) ' + desktopTitle);
+        assert.notEqual(await icon(page), before);
+        await unread(0);
+        await title(page, desktopTitle);
+    });
+
     await check('desktop status refresh preserves the mark and restores the latest icon and CPU', async load => {
         const page = await load('/');
         await push(page, run, ask);

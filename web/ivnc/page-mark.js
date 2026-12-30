@@ -1,6 +1,15 @@
 let link = document.querySelector('link[rel="icon"]');
 let title = document.title, icon = link?.getAttribute('href') || '/icons/icon.svg';
-let prefix = '', dot, loading;
+let prefix = '', unread = '', dot, loading;
+
+function updateTitle() {
+    document.title = unread + prefix + title;
+}
+
+export function setPageUnread(count) {
+    unread = count ? `(${count}) ` : '';
+    updateTitle();
+}
 
 function writeIcon(href) {
     if (!link) {
@@ -38,7 +47,7 @@ function updateIcon() {
 
 export function setPageStatus(nextTitle, nextIcon = icon) {
     title = nextTitle;
-    document.title = prefix + title;
+    updateTitle();
     if (nextIcon === icon) return;
     icon = nextIcon;
     updateIcon();
@@ -46,7 +55,7 @@ export function setPageStatus(nextTitle, nextIcon = icon) {
 
 export function setPageMark(label, done = false) {
     prefix = label ? (done ? '✓ ' : '● ') + label + ' - ' : '';
-    document.title = prefix + title;
+    updateTitle();
     const color = label && (done ? '#22c55e' : '#fbbf24');
     if (dot === color) return;
     dot = color;

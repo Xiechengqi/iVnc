@@ -30,7 +30,7 @@ import {createViewport,normalizeDisplayMode} from '/viewport.js';import {createA
 window.__IVNC_APP_VIEW__=location.pathname.startsWith('/app-view/');window.__IVNC_EMBED__=window.__IVNC_APP_VIEW__&&parent!==window;
 window.__ivncViewActive=!window.__IVNC_EMBED__;
 const visual=Object.assign(new EventTarget(),{width:innerWidth,height:innerHeight,offsetTop:0,offsetLeft:0,scale:1});Object.defineProperty(window,'visualViewport',{configurable:true,value:visual});
-${slice('const urlForKey =', 'function formatNetworkMetric(')}
+${slice('const urlForKey =', 'function renderNetworkQualityBadge(')}
 let virtualKeyboardSettingsBridge=null;
 let input=null,appStreams=null,displayMode='fit',displayModeButton=null,scaleLocal=true,viewportController=null;
 const messages=[],errors=[],postToParent=message=>{if(window.__IVNC_EMBED__)parent.postMessage({...message,view:location.pathname},location.origin)};
@@ -38,13 +38,13 @@ const setLiveTitle=(node,key)=>{node.title=key};
 const video=document.getElementById('stream'),overlay=document.getElementById('overlayInput'),area=document.getElementById('area');
 Object.defineProperties(video,{videoWidth:{get:()=>1280},videoHeight:{get:()=>720}});
 const toolbarController=createToolbar({element:document.getElementById('taskbar'),activateWindow:()=>true});
-const pin=document.createElement('button');pin.id='pin';pin.className='taskbar-pin';pin.title='Pin';toolbarController.addTool(pin,true);
+const pin=document.createElement('button');pin.id='pin';pin.className='taskbar-pin';pin.title='Pin';toolbarController.addTool(pin,{place:'more',toggle:true});
 ${slice('function setDisplayMode(', 'function reportViewport()')}
 ${slice("displayModeButton = document.createElement('button');", '// IME toggle button')}
 ${slice('// IME toggle button', '// File upload button')}
 displayModeButton.id='mode';setDisplayMode(normalizeDisplayMode(getStringParam('display_mode','fit'))||'fit',false);
 const secondary=document.createElement('button');secondary.id='secondary';secondary.className='taskbar-pin';secondary.title='Secondary';toolbarController.addTool(secondary);
-const late=document.createElement('button');late.id='late-primary';late.className='taskbar-pin';late.title='Primary';toolbarController.addTool(late,true);
+const late=document.createElement('button');late.id='late-primary';late.className='taskbar-pin';late.title='Primary';toolbarController.addTool(late,{place:'bar'});
 viewportController=createViewport({root:document.getElementById('app'),container:area,video,overlay,toolbar:document.getElementById('taskbar'),isPinned:()=>true,embedded:window.__IVNC_EMBED__,onChange:()=>{input?.resize();appStreams?.layout()}});
 input=new Input(overlay,m=>{messages.push(m);return true});window.__ivncInput=input;
 input.onimepreferencechange=enabled=>setImePreference(enabled,true);input.ontextinputerror=reason=>errors.push(reason);
@@ -78,7 +78,9 @@ const activate = async (page, id) => {
 const cases = [
     ['default fit, fill highlight and primary tool order survive compact/wide layout', async page => {
         assert.equal(await page.locator('#mode').getAttribute('aria-pressed'), 'false');
+        await page.locator('.toolbar-more').click();
         await page.locator('#mode').click();
+        assert(await page.locator('.toolbar-more-menu').isVisible());
         assert.equal(await page.locator('#mode').getAttribute('aria-pressed'), 'true');
         await page.waitForTimeout(200);
         const normal = await page.locator('#mode').evaluate(el => getComputedStyle(el).backgroundColor);
@@ -87,7 +89,8 @@ const cases = [
         assert.notEqual(normal, 'rgba(0, 0, 0, 0)');
         for (const width of [390, 960, 600, 960]) {
             await page.setViewportSize({width,height:720});await settled(page);
-            assert.deepEqual(await page.locator('.toolbar-tools > [id]').evaluateAll(nodes => nodes.map(n => n.id)), width<=700?['pin','mode','keyboard-toggle','late-primary']:['pin','mode','keyboard-toggle','secondary','late-primary']);
+            assert.equal(await page.locator('.toolbar-more-menu > :is(#pin, #mode)').count(),2);
+            assert.deepEqual(await page.locator('.toolbar-tools > [id]').evaluateAll(nodes => nodes.map(n => n.id)), width<=700?['keyboard-toggle','late-primary']:['keyboard-toggle','secondary','late-primary']);
         }
         await page.reload();await page.waitForFunction(()=>!!window.fixture);
         assert.equal(await page.locator('#mode').getAttribute('aria-pressed'),'true');

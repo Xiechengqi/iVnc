@@ -550,6 +550,7 @@ async fn all_exited(within: Duration) -> bool {
 struct Runtime {
     root: PathBuf,
     child: tokio::process::Child,
+    _bus: Option<super::notifications::Bus>,
 }
 
 async fn start_runtime(
@@ -564,6 +565,7 @@ async fn start_runtime(
         .create(runtime_dir)
         .map_err(|e| format!("Cannot create application runtime directory: {e}"))?;
     launch.config.http.port = free_port()?;
+    let bus = super::notifications::attach(&mut launch, runtime_dir).await;
     // The launch description, including the worker password, travels through a
     // pipe and is never written where the application can read it.
     let (launch_read, launch_write) = pipe()?;
@@ -573,6 +575,7 @@ async fn start_runtime(
         worker.arg("--verbose");
     }
     worker
+        .stdin(Stdio::null())
         .arg("--app-worker")
         .arg(format!("/proc/self/fd/{}", launch_read.as_raw_fd()))
         .env("XDG_RUNTIME_DIR", runtime_dir)
@@ -668,6 +671,7 @@ async fn start_runtime(
     Ok(Some(Runtime {
         root: launch.root,
         child,
+        _bus: bus,
     }))
 }
 
@@ -1264,6 +1268,54 @@ mod tests {
         assert!(session_env("PULSE_SERVER") && session_env("DBUS_SESSION_BUS_ADDRESS"));
         assert!(session_env("IVNC_HOME") && session_env("IVNC_PROXY_PANEL_ENABLED"));
         assert!(!session_env("http_proxy") && !session_env("LANG") && !session_env("PATH"));
+    }
+
+    #[tokio::test]
+    async fn bus_lifetime_follows_worker_exit_and_failed_start() {
+        if Command::new("dbus-daemon")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut term =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
+        for script in [None, Some("exit 0"), Some("exit 1"), Some("kill -KILL $$")] {
+            let (manager, _peer) = tokio::net::UnixStream::pair().unwrap();
+            let (bus, _) = super::super::notifications::start(dir.path(), manager, "dbus-daemon")
+                .await
+                .unwrap();
+            let pid = bus.daemon.id().unwrap() as i32;
+            assert!(dir.path().join("bus").exists());
+            if let Some(script) = script {
+                // Exercise the real supervisor wait path with a disposable
+                // child instead of starting iVnc or a compositor.
+                let runtime = Runtime {
+                    root: dir.path().into(),
+                    child: tokio::process::Command::new("sh")
+                        .args(["-c", script])
+                        .spawn()
+                        .unwrap(),
+                    _bus: Some(bus),
+                };
+                let stop = runtime.run(unsafe { libc::getppid() }, &mut term).await;
+                assert_eq!(matches!(stop, Stop::Ended(Ok(()))), script == "exit 0");
+            } else {
+                drop(bus);
+            }
+            assert!(!dir.path().join("bus").exists());
+            // The supervisor reaps the group. Here only wait for our own child.
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) } == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
+        }
     }
 
     #[test]

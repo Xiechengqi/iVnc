@@ -53,7 +53,7 @@ export function createDownloads(toolbar, formatSize) {
     };
     label();
     // On a narrow window the tabs need the room: the button is under More tools.
-    toolbar.addTool(button, false, () => !!base);
+    toolbar.addTool(button, { available: () => !!base });
     button.onclick = () => panel ? close(true) : open();
 
     function link(file) {
