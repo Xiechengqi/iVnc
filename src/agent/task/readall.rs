@@ -158,16 +158,21 @@ impl TaskMachine {
         if self.read_attempts.contains(&page.page) {
             return None;
         }
+        let dragged = self
+            .dragged_windows
+            .contains(self.target.app_id(), scene.focused_window_key);
         let scrolling = page.total.rounds + page.total.other_rounds;
         match &page.read_offer {
             None if scrolling >= 2 => Some(ReadDue::Offer(READALL_NOTICE)),
-            None if scrolling + page.total.inspections.saturating_sub(1) >= 2
+            None if !dragged
+                && scrolling + page.total.inspections.saturating_sub(1) >= 2
                 && self.readall_web_page(scene) =>
             {
                 Some(ReadDue::Offer(ZOOM_OFFER))
             }
             Some(offer)
                 if offer.rounds >= 3
+                    && !dragged
                     && self.sites.blocked_page().is_none()
                     && !page.total.find_open
                     && !self.address_bar_possible
