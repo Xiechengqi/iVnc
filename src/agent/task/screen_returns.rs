@@ -163,14 +163,21 @@ impl SameScreen {
         self.addresses.extend(self.submitted.take());
     }
 
-    pub(super) fn notice(&self) -> Option<String> {
+    pub(super) fn notice(&self, other_site: Option<&str>) -> Option<String> {
         let n = self.rounds;
-        if self.firm() {
+        if n < 2 {
+            return None;
+        }
+        if let Some(action) = other_site {
+            Some(if self.firm() {
+                format!("The same screen is back after {n} tries. Repeated clicks and reloads will be skipped. Your reply must be a different action, {action} for another site, or done saying what is missing.")
+            } else {
+                format!("The same screen is back after {n} tries. Trying again will not help. Use a different control, {action} for another site, or reply done and say what is missing.")
+            })
+        } else if self.firm() {
             Some(format!("The same screen is back after {n} tries. Your reply must be another site's address, a different action elsewhere, or done saying what is missing. Clicks in the same place, reloads and the same address will be skipped."))
-        } else if n >= 2 {
-            Some(format!("The screen is exactly the same as before your last {n} tries. Trying again will not help. If the page says the site cannot be reached, it cannot be reached from here. If another site can answer the request, open it and name it in your answer. Otherwise write done now and tell the user what the page says. On any other screen, use a different control."))
         } else {
-            None
+            Some(format!("The screen is exactly the same as before your last {n} tries. Trying again will not help. If the page says the site cannot be reached, it cannot be reached from here. If another site can answer the request, open it and name it in your answer. Otherwise write done now and tell the user what the page says. On any other screen, use a different control."))
         }
     }
 }

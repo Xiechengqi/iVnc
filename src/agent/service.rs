@@ -5,13 +5,14 @@ use super::{
     run::{spawn_machine, CursorUpdate, TaskHandle},
     store::AgentStore,
     task::{
-        Annotation, AppCleanup, CloseApp, Input, ListedApp, RemainingApp, Retarget, RunningApps,
-        Target, TaskMachine, TaskRecord, TaskSettings, TaskState, TaskView,
+        Annotation, AppCleanup, AppWindow, CloseApp, Input, ListedApp, RemainingApp, Retarget,
+        RunningApps, Target, TaskMachine, TaskRecord, TaskSettings, TaskState, TaskView,
     },
 };
 use crate::apps::{
     api::AppsState,
     app::{AppStatus, AppType, ManagedApp},
+    chrome,
     error::ApiError,
     skills::Snapshot,
     store::AppStore,
@@ -204,19 +205,47 @@ fn target_entries(
     Ok((entries, with_windows))
 }
 
-fn display_name(app: &ManagedApp, entries: &TargetEntries) -> String {
+fn app_label(app: &ManagedApp, entries: &TargetEntries) -> (String, Option<String>) {
     let name = short_name(&app.name);
     let key = app.name.to_lowercase();
     let needs_id = name != app.name
         || entries.iter().any(|(other, ..)| {
             other.id != app.id && (other.name.to_lowercase() == key || other.id == name)
         });
-    let id = if needs_id {
-        format!(" ({})", clean(&app.id))
-    } else {
-        String::new()
+    (name, needs_id.then(|| clean(&app.id)))
+}
+
+fn display_name(app: &ManagedApp, entries: &TargetEntries) -> String {
+    let (name, id) = app_label(app, entries);
+    match id {
+        Some(id) => format!("{name:?} ({id})"),
+        None => format!("{name:?}"),
+    }
+}
+
+fn app_window(entries: &TargetEntries, current: &Target) -> AppWindow {
+    let Some((app, ..)) = entries.iter().find(|(app, ..)| is_current(app, current)) else {
+        return AppWindow::Other;
     };
-    format!("{name:?}{id}")
+    // Generated Chrome adds --app only for a URL. WebKitGTK also has a
+    // single web view. Manual launch commands make no such guarantees.
+    let chrome = chrome::generated(app);
+    if chrome && app.url.is_none() {
+        return AppWindow::Browser;
+    }
+    if !chrome && app.webkit_url().is_none() {
+        return AppWindow::Other;
+    }
+    let other_site = entries
+        .iter()
+        .filter(|(app, ..)| chrome::generated(app) && app.url.is_none())
+        .min_by_key(|(_, status, _)| *status != AppStatus::Running)
+        .map(|(app, ..)| {
+            let (name, id) = app_label(app, entries);
+            format!("start {:?}", id.unwrap_or(name))
+        })
+        .unwrap_or_else(|| "use a browser app".into());
+    AppWindow::WebApp { chrome, other_site }
 }
 
 impl Targets {
@@ -322,9 +351,7 @@ impl Targets {
             _ => None,
         };
         Ok(RunningApps {
-            chrome_app: entries.iter().any(|(app, ..)| {
-                is_current(app, current) && app.url.is_some() && crate::apps::chrome::generated(app)
-            }),
+            window: app_window(&entries, current),
             others,
             with_windows,
             current_running,
@@ -3156,6 +3183,64 @@ mod tests {
             connector: unused_connector(),
         };
         assert!(targets.running_apps(&current).unwrap().others.is_empty());
+    }
+
+    #[test]
+    fn web_apps_use_the_launcher_and_suggest_an_unambiguous_local_browser() {
+        let apps = FakeApps::new();
+        let targets = Targets {
+            apps: Some(apps.clone()),
+            connector: unused_connector(),
+        };
+        let window = |id: &str| {
+            targets
+                .running_apps(&Target::App {
+                    id: id.into(),
+                    name: "Chrome".into(),
+                })
+                .unwrap()
+                .window
+        };
+        let mut web = ManagedApp::for_test("wiki", AppType::DesktopApp);
+        web.name = "Wiki".into();
+        web.url = Some("https://example.org".into());
+        web.chrome = Some(Default::default());
+        apps.store.add(&web).unwrap();
+        apps.set("wiki", AppStatus::Running, Some(true));
+        let mut manual = ManagedApp::for_test("manual", AppType::DesktopApp);
+        manual.name = "Chrome".into();
+        manual.chrome = Some(chrome::ChromeConfig {
+            mode: chrome::CommandMode::Manual,
+            ..Default::default()
+        });
+        apps.store.add(&manual).unwrap();
+        assert!(matches!(window("manual"), AppWindow::Other));
+        assert!(
+            matches!(window("wiki"), AppWindow::WebApp { chrome: true, other_site }
+            if other_site == "use a browser app")
+        );
+
+        let mut browser = ManagedApp::for_test("work", AppType::DesktopApp);
+        browser.name = "Work Browser".into();
+        browser.chrome = Some(Default::default());
+        apps.store.add(&browser).unwrap();
+        assert!(matches!(window("work"), AppWindow::Browser));
+        assert!(
+            matches!(window("wiki"), AppWindow::WebApp { other_site, .. }
+            if other_site == r#"start "Work Browser""#)
+        );
+        apps.add("duplicate", "work browser", AppStatus::Running);
+        assert!(
+            matches!(window("wiki"), AppWindow::WebApp { other_site, .. }
+            if other_site == r#"start "work""#)
+        );
+        web.chrome = None;
+        apps.store.update(&web).unwrap();
+        assert!(matches!(
+            window("wiki"),
+            AppWindow::WebApp { chrome: false, .. }
+        ));
+        assert!(apps.title_requests.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

@@ -343,10 +343,17 @@ fn browser_suffix(title: &str) -> Option<&'static str> {
         .find(|suffix| title.ends_with(suffix))
 }
 
-fn address_line<'a>(scene: &SceneState, command: &'a Command) -> Option<&'a str> {
+fn address_line<'a>(
+    window: &AppWindow,
+    scene: &SceneState,
+    command: &'a Command,
+) -> Option<&'a str> {
     let Command::Type { text } = command else {
         return None;
     };
+    if matches!(window, AppWindow::WebApp { .. }) {
+        return None;
+    }
     let title = page_title(scene)?;
     browser_suffix(title)?;
     let line = text
@@ -1435,8 +1442,38 @@ pub struct CloseApp {
 }
 
 #[derive(Clone, Debug, Default)]
+pub enum AppWindow {
+    #[default]
+    Other,
+    Browser,
+    WebApp {
+        chrome: bool,
+        other_site: String,
+    },
+}
+
+impl AppWindow {
+    fn other_site(&self) -> Option<&str> {
+        match self {
+            Self::WebApp { other_site, .. } => Some(other_site),
+            _ => None,
+        }
+    }
+
+    fn blocked_shortcut(&self, command: &Command) -> Option<CommandOutcome> {
+        let other_site = self.other_site()?;
+        let Command::Key { keysyms } = command else {
+            return None;
+        };
+        // Ctrl+T can open a separate Chrome window in the web app's profile.
+        matches!(keysyms.as_slice(), [CTRL_L, LOWER_L | LOWER_T] | [KEY_F6])
+            .then(|| CommandOutcome::WebAppShortcut(other_site.into()))
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct RunningApps {
-    pub chrome_app: bool,
+    pub window: AppWindow,
     pub others: Vec<String>,
     pub with_windows: Vec<String>,
     pub current_running: bool,
@@ -1714,6 +1751,7 @@ enum CommandOutcome {
     WaitingForTabClose,
     Painted(usize),
     SameScreen,
+    WebAppShortcut(String),
     ScrollBlocked,
     WaitedForClicks(Duration),
     Stale,
@@ -1732,6 +1770,7 @@ impl CommandOutcome {
                 | Self::WaitingForTabClose
                 | Self::Painted(_)
                 | Self::SameScreen
+                | Self::WebAppShortcut(_)
                 | Self::ScrollBlocked
                 | Self::WaitedForClicks(_)
         )
@@ -1758,6 +1797,7 @@ impl CommandOutcome {
             Self::WaitingForTabClose => "not pressed: the screen does not yet show that the last tab was closed. Reply wait 2000 then look.".into(),
             Self::Painted(_) => "not clicked: this spot did not react before and still looks the same, so scroll past the picture, open another page, or write done.".into(),
             Self::SameScreen => "not run: this already brought back the same screen".into(),
+            Self::WebAppShortcut(action) => format!("No address bar or tabs here. For other sites, {action}."),
             Self::ScrollBlocked => "not run, see the notice above".into(),
             Self::WaitedForClicks(_) => "not clicked: waited instead, an earlier click may still be working".into(),
             Self::Stale => "stale".into(),
@@ -1783,6 +1823,7 @@ impl CommandOutcome {
             | Self::KeptTab
             | Self::WaitingForTabClose
             | Self::SameScreen
+            | Self::WebAppShortcut(_)
             | Self::ScrollBlocked
             | Self::WaitedForClicks(_) => StepResult::Rejected(self.text()),
             Self::Painted(_) => StepResult::Rejected("picture_button".into()),
@@ -1920,9 +1961,41 @@ struct WaitRun {
     since: Instant,
     rounds: usize,
     slow_page: bool,
+    blank_warned: bool,
 }
 
 impl WaitRun {
+    fn new(since: Instant) -> Self {
+        Self {
+            since,
+            rounds: 0,
+            slow_page: false,
+            blank_warned: false,
+        }
+    }
+
+    fn notice(&mut self, now: Instant, scene: &SceneState, window: &AppWindow) -> Option<String> {
+        let seconds = now.saturating_duration_since(self.since).as_secs();
+        let reminder_due = self.rounds >= 4 && seconds >= 10;
+        if scene.blank && scene.window_count > 0 && !matches!(window, AppWindow::Other) {
+            // Long waits can reach 12 seconds in fewer than four replies.
+            // Only repeat when the ordinary unchanged-picture hint would run.
+            if seconds < 12 || (self.blank_warned && !reminder_due) {
+                return None;
+            }
+            self.blank_warned = true;
+            let action = window.other_site().unwrap_or("try another app or site");
+            return Some(format!("The page is still blank after {seconds} s. This site probably cannot be reached from here. You can {action} or reply done and say so."));
+        }
+        if self.slow_page {
+            if let Some(action) = window.other_site() {
+                return Some(format!("The page has been loading for {seconds} s. For another site, {action}. If only this site can help, reply wait 10000."));
+            }
+            return Some(format!("The page has been loading for {seconds} seconds and shows nothing new, so this site cannot be reached well from here. Do not enter the same address again and do not reload: that starts from the beginning. If another site can answer the request, open its address now and name that site in your answer. If only this site can, reply wait 10000."));
+        }
+        reminder_due.then(|| format!("The picture has not changed for {seconds} s. Waiting longer will not help unless something on the screen says it is still working. Take the next step, or write done and say what is missing."))
+    }
+
     fn pause_at(&self) -> Option<Instant> {
         if self.rounds >= 12 {
             Some(self.since + Duration::from_secs(60))
@@ -3430,6 +3503,7 @@ pub struct TaskMachine {
     pub(super) listed_apps: Vec<ListedApp>,
     started_names: BTreeMap<String, String>,
     last_running_apps: Option<Vec<String>>,
+    app_window: AppWindow,
     target_notice: Option<String>,
     missing: bool,
     window_deadline: Option<Instant>,
@@ -3546,6 +3620,7 @@ impl TaskMachine {
             listed_apps: Vec::new(),
             started_names: BTreeMap::new(),
             last_running_apps: None,
+            app_window: AppWindow::Other,
             target_notice: None,
             missing: false,
             window_deadline: None,
@@ -4630,6 +4705,7 @@ impl TaskMachine {
         }
         if let Some(Ok(apps)) = result {
             self.last_running_apps = Some(apps.others.clone());
+            self.app_window.clone_from(&apps.window);
             self.windows_seen.extend(apps.with_windows.iter().cloned());
             if !apps.current_running {
                 self.first_window = None;
@@ -4783,11 +4859,7 @@ impl TaskMachine {
         }
         let since = *self.loading_since.get_or_insert(now);
         let until = since + LOADING_WAIT;
-        let run = self.wait_run.get_or_insert(WaitRun {
-            since,
-            rounds: 0,
-            slow_page: false,
-        });
+        let run = self.wait_run.get_or_insert_with(|| WaitRun::new(since));
         run.slow_page |= now >= until;
         (now < until).then_some(until)
     }
@@ -5134,7 +5206,10 @@ impl TaskMachine {
                 check.given = true;
                 self.save = true;
             }
-            if let Some(target) = self.target_notice.take() {
+            if let Some(mut target) = self.target_notice.take() {
+                if let Some(action) = self.app_window.other_site() {
+                    target.push_str(&format!(" This window shows only its own site (no address bar or tabs), so {action} for other sites."));
+                }
                 seed.notices.push(target);
                 if self.switches > 1 {
                     let reminder = if self.context.history.notes().is_empty() {
@@ -5200,12 +5275,9 @@ impl TaskMachine {
             && (self.latest_changed_since_fetch.is_none() || self.loading_since.is_some());
         if !unchanged {
             self.wait_run = None;
-        } else if let Some(run) = &self.wait_run {
-            let seconds = now.saturating_duration_since(run.since).as_secs();
-            if run.slow_page {
-                notices.push(format!("The page has been loading for {seconds} seconds and shows nothing new, so this site cannot be reached well from here. Do not enter the same address again and do not reload: that starts from the beginning. If another site can answer the request, open its address now and name that site in your answer. If only this site can, reply wait 10000."));
-            } else if !first_window_warning && run.rounds >= 4 && seconds >= 10 {
-                notices.push(format!("The picture has not changed for {seconds} s. Waiting longer will not help unless something on the screen says it is still working. Take the next step, or write done and say what is missing."));
+        } else if let (Some(run), Some(picture)) = (&mut self.wait_run, picture) {
+            if !first_window_warning || run.slow_page {
+                notices.extend(run.notice(now, &picture.scene, &self.app_window));
             }
         }
         let mut page_scroll_rounds = None;
@@ -5342,7 +5414,7 @@ impl TaskMachine {
                 Some(n) if !same.firm() => {
                     Some(screen_return_notice(n, self.context.history.notes()))
                 }
-                _ if self.wait_run.is_none() => same.notice(),
+                _ if self.wait_run.is_none() => same.notice(self.app_window.other_site()),
                 _ => None,
             };
             let scrolling = self.repetition.scrolling.warning_due();
@@ -5402,10 +5474,7 @@ impl TaskMachine {
         };
         let request = self.context.build_request(prompt);
         self.pages.app = self.target.app_id().to_owned();
-        let chrome_app = fetch
-            .as_ref()
-            .and_then(|f| f.running_apps.as_ref()?.as_ref().ok())
-            .is_some_and(|apps| apps.chrome_app);
+        let chrome_app = matches!(self.app_window, AppWindow::WebApp { chrome: true, .. });
         self.pages.current = picture.and_then(|p| web_page_title(&p.scene, chrome_app));
         if let Some(scene) = picture.map(|p| &p.scene) {
             // Don't put the user's own tab in history just for passing through it.
@@ -5809,6 +5878,7 @@ impl TaskMachine {
                 | CommandOutcome::WaitingForTabClose
                 | CommandOutcome::Painted(_)
                 | CommandOutcome::SameScreen
+                | CommandOutcome::WebAppShortcut(_)
                 | CommandOutcome::ScrollBlocked
                 | CommandOutcome::WaitedForClicks(_)
                 | CommandOutcome::Interrupted
@@ -5994,7 +6064,7 @@ impl TaskMachine {
             return None;
         }
         let picture = round.picture.as_ref()?;
-        let address = address_line(&picture.scene, command)?;
+        let address = address_line(&self.app_window, &picture.scene, command)?;
         if page_title(&picture.scene).is_some_and(blank_tab) {
             return Some(address);
         }
@@ -6015,7 +6085,7 @@ impl TaskMachine {
 
     fn typed_site(&self, picture: &Picture, command: &Command) -> Option<String> {
         let scene = &picture.scene;
-        let line = address_line(scene, command)?;
+        let line = address_line(&self.app_window, scene, command)?;
         // At dispatch only the results of earlier inputs count. The queue now
         // contains *later* commands, often the Enter that leaves the address bar.
         if !(self.address_bar_possible || page_title(scene).is_some_and(blank_tab))
@@ -6146,7 +6216,7 @@ impl TaskMachine {
         if let Some(picture) = round.picture.as_ref().filter(|p| {
             round.input_lines_seen == 0
                 && p.scene.text_focus == TextFocus::None
-                && address_line(&p.scene, &line).is_some()
+                && address_line(&self.app_window, &p.scene, &line).is_some()
         }) {
             // A field can gain focus during a leading wait. Defer the decision
             // to split off Enter, including any following duplicate Enter.
@@ -6419,7 +6489,11 @@ impl TaskMachine {
             }
         }
         let same_window = self.same_window(scene);
-        if self.latest_frame != 0 && (!same_window || self.latest_windows != scene.window_count) {
+        if self.latest_frame != 0
+            && (!same_window
+                || self.latest_windows != scene.window_count
+                || self.latest_blank != scene.blank)
+        {
             self.reset_wait_run();
         }
         let id = self.target.app_id();
@@ -7528,6 +7602,7 @@ impl TaskMachine {
 
     fn replace_target(&mut self, replacement: Retarget, now: Instant, effects: &mut Vec<Effect>) {
         self.pages.current = None;
+        self.app_window = AppWindow::Other;
         self.loading_since = None;
         self.address_bar_possible = false;
         self.stale_clicks = StaleClicks::default();
@@ -7814,7 +7889,9 @@ impl TaskMachine {
         } else if closes_window {
             self.blocked_close(&command, now)
         } else {
-            self.blocked_tab_click(&command)
+            self.app_window
+                .blocked_shortcut(&command)
+                .or_else(|| self.blocked_tab_click(&command))
                 .or_else(|| self.blocked_click(&command, now))
                 .or_else(|| {
                     (!self.done_check.cleaning_up()
@@ -7846,7 +7923,9 @@ impl TaskMachine {
                     || command == Command::CloseTabs
                     || matches!(
                         outcome,
-                        CommandOutcome::KeptTab | CommandOutcome::SameScreen
+                        CommandOutcome::KeptTab
+                            | CommandOutcome::SameScreen
+                            | CommandOutcome::WebAppShortcut(_)
                     )
                 {
                     round.ignore_rest = true;
@@ -8407,11 +8486,9 @@ impl TaskMachine {
         }
 
         if !waiting_for_window && round.wait_only() && round.unchanged && !round.pending_tab {
-            let run = self.wait_run.get_or_insert(WaitRun {
-                since: self.timing.picture_ready.unwrap_or(now),
-                rounds: 0,
-                slow_page: false,
-            });
+            let run = self
+                .wait_run
+                .get_or_insert_with(|| WaitRun::new(self.timing.picture_ready.unwrap_or(now)));
             run.rounds += 1;
             if self.pause_if_still_waiting(now, effects) {
                 return;
@@ -9815,6 +9892,7 @@ mod tests {
     mod moving_background;
     mod page_scroll;
     mod same_screen;
+    mod web_apps;
 
     const LEASE: u64 = 77;
 
@@ -22913,6 +22991,74 @@ mod tests {
             .pictures
             .iter()
             .all(|p| p.page.as_deref() == Some("Harbor guide")));
+    }
+
+    #[test]
+    fn keep_and_done_without_a_marker_finish_in_one_turn() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        h.reply(1, "keep 0 0 100 80 \"Panda\"\ndone \"A giant panda\"\n");
+        let end = h.input(Input::Kept {
+            turn: 1,
+            result: Ok(Kept::default()),
+        });
+        let answer = view(&end).unwrap();
+        assert_eq!(answer.state, TaskState::Done);
+        assert_eq!(answer.summary.as_deref(), Some("A giant panda"));
+        assert_eq!(answer.placements, [(13, 1)]);
+        assert_eq!(answer.pictures[0].caption, "Panda");
+        assert!(!has_start_turn(&end, 2) && fetches(&end).is_empty());
+    }
+
+    #[tokio::test]
+    async fn unmarked_pictures_survive_cleanup_and_history_recovery() {
+        use crate::agent::store::AgentStore;
+
+        let root = tempfile::tempdir().unwrap();
+        let store = Arc::new(AgentStore::open_at(root.path()).unwrap());
+        let id = store.reserve_task().unwrap();
+        let mut h = Harness::apps();
+        h.start_task();
+        h.input(Input::AppStarted {
+            id: "editor".into(),
+            generation: "new".into(),
+        });
+        let mut effects = h.reply(
+            1,
+            "keep 0 0 100 80 \"Cub\"\nkeep 100 0 200 80 \"Den\"\nkeep 0 0 90 90 \"CUB\"\ndone \"🐼[1]\"\n",
+        );
+        for n in 1..=3 {
+            assert!(effects.iter().any(|e| matches!(e, Effect::Keep { .. })));
+            effects = h.input(Input::Kept {
+                turn: 1,
+                result: Ok(Kept {
+                    jpeg: screen(1, false, n, 0, 0).jpeg,
+                    ..Default::default()
+                }),
+            });
+        }
+        let live = view(&effects).unwrap();
+        assert!(live.tidying);
+        assert_eq!(live.placements, [(5, 2), (5, 3)]);
+        store.enqueue(Box::new(saved(&effects).unwrap().clone()));
+        assert!(store.picture(id, 1).is_none());
+        assert!(store.picture(id, 2).is_some());
+        let end = h.input(Input::Stop);
+        assert_eq!(view(&end).unwrap().placements, live.placements);
+
+        // A restart during cleanup must finish the same answer.
+        let restored = AgentStore::open_at(root.path()).unwrap();
+        restored.recover(1234).unwrap();
+        let history = restored.tasks(true, Some(id)).unwrap().pop().unwrap();
+        assert_eq!(history.view.summary.as_deref(), Some("🐼[1]"));
+        assert_eq!(history.view.placements, live.placements);
+        assert_eq!(history.view.pictures[0].caption, "Den");
+        assert_eq!(history.view.pictures[1].caption, "CUB");
+        assert!(restored.picture(id, 3).is_some());
+        assert!(!root
+            .path()
+            .join(format!("agent-pictures/{id}-1.jpg"))
+            .exists());
     }
 
     #[test]
