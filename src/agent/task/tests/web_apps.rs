@@ -310,10 +310,9 @@ fn slow_page_wait_offers_follow_the_site_until_content_appears() {
     h.reply(2, "look\n");
     let page = loading_picture(h.machine.latest_frame, true);
     let text = request_text(&h.round_with_picture(3, page, None));
-    assert!(text.contains("example.org does not answer from here (2 tries"));
-    assert!(!text.contains("reply wait 10000"));
-    let retry = h.reply(3, "type \"https://example.org/other\\n\"\n");
-    assert!(act_commands(&retry).is_empty());
+    assert!(!text.contains("example.org does not answer from here"));
+    assert!(text.contains("reply wait 10000"));
+    h.reply(3, "look\n");
     let loaded = loading_picture(h.machine.latest_frame + 1, false);
     let content = request_text(&h.round_with_picture(4, loaded, None));
     assert!(

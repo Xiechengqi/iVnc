@@ -27,8 +27,8 @@ use std::{
     time::{Duration, Instant},
 };
 use xkbcommon::xkb::keysyms::{
-    KEY_Alt_L as ALT_L, KEY_Control_L as CTRL_L, KEY_Escape, KEY_Return, KEY_d as LOWER_D,
-    KEY_f as LOWER_F, KEY_l as LOWER_L, KEY_t as LOWER_T, KEY_F6,
+    KEY_Alt_L as ALT_L, KEY_Control_L as CTRL_L, KEY_Escape, KEY_Return, KEY_a as LOWER_A,
+    KEY_d as LOWER_D, KEY_f as LOWER_F, KEY_l as LOWER_L, KEY_t as LOWER_T, KEY_F6,
 };
 
 mod cleanup;
@@ -388,6 +388,10 @@ struct Continuation {
     next_command: u64,
     #[serde(default)]
     address_bar_possible: bool,
+    #[serde(default)]
+    blank_page_click: bool,
+    #[serde(default)]
+    page_box_focus: bool,
     steps_in_quota: usize,
     limit_running: Duration,
     no_valid_rounds: usize,
@@ -431,11 +435,7 @@ fn browser_suffix(title: &str) -> Option<&'static str> {
         .find(|suffix| title.ends_with(suffix))
 }
 
-fn address_line<'a>(
-    window: &AppWindow,
-    scene: &SceneState,
-    command: &'a Command,
-) -> Option<&'a str> {
+fn typed_line<'a>(window: &AppWindow, scene: &SceneState, command: &'a Command) -> Option<&'a str> {
     let Command::Type { text } = command else {
         return None;
     };
@@ -450,6 +450,16 @@ fn address_line<'a>(
     if line.trim_end_matches(' ').is_empty() || line.contains(char::is_control) {
         return None;
     }
+    Some(line)
+}
+
+fn address_line<'a>(
+    window: &AppWindow,
+    scene: &SceneState,
+    command: &'a Command,
+) -> Option<&'a str> {
+    let line = typed_line(window, scene, command)?;
+    let title = page_title(scene)?;
     // An empty tab only takes an address or a search.
     if blank_tab(title) {
         Some(line)
@@ -511,6 +521,18 @@ fn blank_tab(title: &str) -> bool {
         browser_suffix(title).and_then(|suffix| title.strip_suffix(suffix)),
         Some("New Tab" | "新标签页" | "新分頁")
     )
+}
+
+fn browser_window(window: &AppWindow, scene: &SceneState) -> bool {
+    page_title(scene).is_some_and(|title| browser_suffix(title).is_some())
+        && !matches!(window.focused(scene), AppWindow::WebApp { .. })
+}
+
+fn page_box_label(label: &str) -> bool {
+    let label = label.to_lowercase();
+    ["address", "url", "search", "google", "地址", "网址", "搜索"]
+        .iter()
+        .any(|word| label.contains(word))
 }
 
 fn without_unread_count(title: &str) -> &str {
@@ -1638,6 +1660,10 @@ fn address_shortcut(keysyms: &[u32]) -> bool {
     matches!(keysyms, [CTRL_L, LOWER_L] | [ALT_L, LOWER_D] | [KEY_F6])
 }
 
+fn ctrl_a(command: &Command) -> bool {
+    matches!(command, Command::Key { keysyms } if keysyms.as_slice() == [CTRL_L, LOWER_A])
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RunningApps {
     pub window: AppWindow,
@@ -1915,6 +1941,7 @@ enum CommandOutcome {
     Listed(String),
     Rejected(String),
     ProtectedClose(&'static str),
+    UnwrittenClose,
     KeptOpen,
     KeptTab,
     WaitingForTabClose,
@@ -1922,6 +1949,7 @@ enum CommandOutcome {
     SameScreen,
     OwnWindow,
     Unreachable(String),
+    SearchUnavailable(&'static str),
     CleanupOnly(String),
     WebAppShortcut(String),
     ScrollBlocked,
@@ -1938,12 +1966,14 @@ impl CommandOutcome {
         matches!(
             self,
             Self::ProtectedClose(_)
+                | Self::UnwrittenClose
                 | Self::KeptTab
                 | Self::WaitingForTabClose
                 | Self::Painted(_)
                 | Self::SameScreen
                 | Self::OwnWindow
                 | Self::Unreachable(_)
+                | Self::SearchUnavailable(_)
                 | Self::CleanupOnly(_)
                 | Self::WebAppShortcut(_)
                 | Self::ScrollBlocked
@@ -1968,6 +1998,7 @@ impl CommandOutcome {
             Self::Listed(list) => list.clone(),
             Self::Rejected(reason) => format!("rejected: {reason}"),
             Self::ProtectedClose(reason) => format!("not done: {reason}"),
+            Self::UnwrittenClose => cleanup::UNWRITTEN_CLOSE.into(),
             Self::KeptOpen => "not closed: the user asked to open it, so leave it open. Go on with the task or write done. Only if the user also asked to close it, repeat the close.".into(),
             Self::KeptTab => "not clicked: this tab was open before the task, so leave it open. Close only tabs you opened. Only if the user asked to close this one, repeat the click.".into(),
             Self::WaitingForTabClose => "not pressed: the screen does not yet show that the last tab was closed. Reply wait 2000 then look.".into(),
@@ -1975,6 +2006,7 @@ impl CommandOutcome {
             Self::SameScreen => "not run: this already brought back the same screen".into(),
             Self::OwnWindow => "not run: this page opened in its own window, so there is nothing to go back to".into(),
             Self::Unreachable(site) => format!("not run: {site} does not answer"),
+            Self::SearchUnavailable(reason) => format!("not typed: {reason}"),
             Self::CleanupOnly(reason) => reason.clone(),
             Self::WebAppShortcut(reason) => reason.clone(),
             Self::ScrollBlocked => "not run, see the notice above".into(),
@@ -1998,12 +2030,14 @@ impl CommandOutcome {
             Self::Ok | Self::Listed(_) => StepResult::Ok,
             Self::Rejected(reason) => StepResult::Rejected(reason.clone()),
             Self::ProtectedClose(_)
+            | Self::UnwrittenClose
             | Self::KeptOpen
             | Self::KeptTab
             | Self::WaitingForTabClose
             | Self::SameScreen
             | Self::OwnWindow
             | Self::Unreachable(_)
+            | Self::SearchUnavailable(_)
             | Self::CleanupOnly(_)
             | Self::WebAppShortcut(_)
             | Self::ScrollBlocked
@@ -2072,6 +2106,7 @@ struct ActiveCommand {
     id: u64,
     command: Command,
     site: Option<String>,
+    search_submission: bool,
     single_click: Option<SingleClick>,
     near_stale_click: bool,
     forced_click: bool,
@@ -2389,6 +2424,12 @@ struct Round {
     input_lines_seen: usize,
     screen_input_seen: bool,
     focus_address: Option<u64>,
+    // The sequence of a type that still needs its automatic Ctrl+L. Earlier
+    // inputs in the same reply must finish first.
+    planned_focus_address: Option<u64>,
+    // The sequence of a type confirmed into the address bar in this reply,
+    // waiting for the Enter that completes the address entry.
+    bar_type: Option<u64>,
     skip_next_enter: bool,
     input_started: usize,
     large_changes_after_input: usize,
@@ -2595,14 +2636,11 @@ impl Round {
     }
 
     fn idle_kind(&self, task: &TaskMachine) -> Option<IdleRound> {
-        if self.refused_site().is_some()
-            && self.successful_inputs().all(|r| match &r.command {
-                Command::Key { keysyms } => address_shortcut(keysyms) || sites::field_edit(keysyms),
-                Command::Click { .. } => self
-                    .picture
+        if (self.refused_site().is_some() || self.refused_search())
+            && self.successful_inputs().all(|r| {
+                self.picture
                     .as_ref()
-                    .is_some_and(|p| task.address_bar_after(&r.command, p) == Some(true)),
-                _ => false,
+                    .is_some_and(|p| task.prepares_address(&r.command, p))
             })
         {
             return Some(IdleRound::Unreachable);
@@ -2640,6 +2678,24 @@ impl Round {
                 _ => None,
             })
     }
+
+    fn refused_search(&self) -> bool {
+        self.records
+            .iter()
+            .any(|record| matches!(record.outcome, CommandOutcome::SearchUnavailable(_)))
+    }
+}
+
+fn queued_input_commands(round: &Round) -> impl Iterator<Item = &Command> {
+    round
+        .items
+        .iter()
+        .rev()
+        .filter_map(|item| match item {
+            QueuedItem::Input(input) | QueuedItem::Address(input) => Some(&input.command),
+            _ => None,
+        })
+        .chain(round.active.iter().map(|active| &active.command))
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -3948,6 +4004,11 @@ pub struct TaskMachine {
     next_turn: u64,
     next_command: u64,
     address_bar_possible: bool,
+    // A plain click in the page area ends the blank tab's initial assumption
+    // that typing goes to its address bar. The second bool marks the matching
+    // search/address box click that can be redirected back to the bar.
+    blank_page_click: bool,
+    page_box_focus: bool,
     usage: Usage,
     usage_drains: Vec<UsageDrain>,
     steps: Vec<StepView>,
@@ -3965,6 +4026,7 @@ pub struct TaskMachine {
     scroll_pages: Vec<ScrollPage>,
     // A read attempt outlives the four-page scroll cache, never the task.
     read_attempts: HashSet<Page>,
+    read_close: cleanup::ReadCloseGuard,
     dragged_windows: DraggedWindows,
     page_copy: PageCopy,
     click_wait: ClickWait,
@@ -4075,6 +4137,8 @@ impl TaskMachine {
             next_turn: 1,
             next_command: 1,
             address_bar_possible: false,
+            blank_page_click: false,
+            page_box_focus: false,
             usage: Usage::default(),
             usage_drains: Vec::new(),
             steps: Vec::new(),
@@ -4090,6 +4154,7 @@ impl TaskMachine {
             repetition: Repetition::default(),
             scroll_pages: Vec::new(),
             read_attempts: HashSet::new(),
+            read_close: cleanup::ReadCloseGuard::default(),
             dragged_windows: DraggedWindows::default(),
             page_copy: PageCopy::default(),
             click_wait: ClickWait::default(),
@@ -4225,6 +4290,8 @@ impl TaskMachine {
         task.next_turn = saved.next_turn;
         task.next_command = saved.next_command;
         task.address_bar_possible = saved.address_bar_possible;
+        task.blank_page_click = saved.blank_page_click;
+        task.page_box_focus = saved.page_box_focus;
         task.steps_in_quota = saved.steps_in_quota;
         task.limit_running_total = saved.limit_running;
         task.no_valid_rounds = saved.no_valid_rounds;
@@ -4268,6 +4335,8 @@ impl TaskMachine {
                 next_turn: self.next_turn,
                 next_command: self.next_command,
                 address_bar_possible: self.address_bar_possible,
+                blank_page_click: self.blank_page_click,
+                page_box_focus: self.page_box_focus,
                 steps_in_quota: self.steps_in_quota,
                 limit_running: self.limit_running_elapsed(now),
                 no_valid_rounds: self.no_valid_rounds,
@@ -4810,6 +4879,8 @@ impl TaskMachine {
         self.reason = Some(reason);
         if reason == PauseReason::Takeover {
             self.address_bar_possible = false;
+            self.blank_page_click = false;
+            self.page_box_focus = false;
             self.slow_pages = SlowPages::default();
             self.sites = Default::default();
             self.own_windows = Default::default();
@@ -5773,6 +5844,7 @@ impl TaskMachine {
                         .blocked_page()
                         .and_then(|site| self.sites.notice(site)),
                 );
+                notices.extend(self.sites.search_notice().map(str::to_owned));
             }
         }
         let waiting = wait_notice.is_some();
@@ -6093,6 +6165,8 @@ impl TaskMachine {
             input_lines_seen: 0,
             screen_input_seen: false,
             focus_address: None,
+            planned_focus_address: None,
+            bar_type: None,
             skip_next_enter: false,
             input_started: 0,
             large_changes_after_input: 0,
@@ -6352,6 +6426,13 @@ impl TaskMachine {
             }
             _ => CommandOutcome::from_action(&result),
         };
+        if matches!(active.command, Command::ReadAll { .. })
+            && matches!(outcome, CommandOutcome::Listed(_))
+        {
+            if let Some(picture) = round.picture.as_ref() {
+                self.read_close.read(self.target.app_id(), &picture.scene);
+            }
+        }
         if let Some(request) = round.pending_request.take() {
             self.finish_automatic_read(request, outcome, now, effects);
             return;
@@ -6366,21 +6447,41 @@ impl TaskMachine {
             Command::Click { .. } | Command::Drag { .. } | Command::Key { .. }
         ) && outcome == CommandOutcome::Ok
             && !closing;
-        if outcome == CommandOutcome::Ok {
-            if let Some(focus) = self
-                .round
-                .as_ref()
-                .and_then(|round| self.address_bar_after(&command, round.picture.as_ref()?))
-            {
-                self.address_bar_possible = focus && !active.focus_changed;
-            }
-        }
-        let mut post: Option<(PauseReason, String)> = None;
         let tab_click = self
             .round
             .as_ref()
             .and_then(|r| self.click_y(r, &command))
             .is_some_and(|y| y < TAB_STRIP_HEIGHT);
+        if outcome == CommandOutcome::Ok {
+            if let Some(picture) = self.round.as_ref().and_then(|round| round.picture.as_ref()) {
+                let focus = self.address_bar_after(&command, picture);
+                if let Some(focus) = focus {
+                    self.address_bar_possible = focus && !active.focus_changed;
+                }
+                let changes_tab = tab_click
+                    || matches!(command, Command::ReplaceTab)
+                    || matches!(&command, Command::Key { keysyms } if sites::changes_tab(keysyms))
+                    || command.closes_window();
+                if changes_tab || active.focus_changed {
+                    self.blank_page_click = false;
+                    self.page_box_focus = false;
+                } else if input_command(&command) {
+                    if self.page_click(&command, picture) {
+                        let blank = page_title(&picture.scene).is_some_and(blank_tab);
+                        self.blank_page_click = blank;
+                        self.page_box_focus = blank && self.page_box_click(&command, picture);
+                    } else {
+                        if focus == Some(true) {
+                            self.blank_page_click = false;
+                        }
+                        if !ctrl_a(&command) {
+                            self.page_box_focus = false;
+                        }
+                    }
+                }
+            }
+        }
+        let mut post: Option<(PauseReason, String)> = None;
         if let Some(round) = self.round.as_mut() {
             if matches!(command, Command::Click { .. }) {
                 let single = active
@@ -6417,8 +6518,12 @@ impl TaskMachine {
             match &outcome {
                 CommandOutcome::Ok => {
                     if !round.say_pending {
-                        self.sites
-                            .acted(&command, active.site.as_deref(), tab_click);
+                        self.sites.acted(
+                            &command,
+                            active.site.as_deref(),
+                            tab_click,
+                            active.search_submission,
+                        );
                         if let Some(picture) = &round.picture {
                             self.own_windows.acted(&command, picture);
                         }
@@ -6503,6 +6608,7 @@ impl TaskMachine {
                 }
                 CommandOutcome::Skipped
                 | CommandOutcome::ProtectedClose(_)
+                | CommandOutcome::UnwrittenClose
                 | CommandOutcome::KeptOpen
                 | CommandOutcome::KeptTab
                 | CommandOutcome::WaitingForTabClose
@@ -6510,6 +6616,7 @@ impl TaskMachine {
                 | CommandOutcome::SameScreen
                 | CommandOutcome::OwnWindow
                 | CommandOutcome::Unreachable(_)
+                | CommandOutcome::SearchUnavailable(_)
                 | CommandOutcome::CleanupOnly(_)
                 | CommandOutcome::WebAppShortcut(_)
                 | CommandOutcome::ScrollBlocked
@@ -6699,45 +6806,107 @@ impl TaskMachine {
         }
     }
 
-    fn address_in_bar<'a>(&self, round: &Round, command: &'a Command) -> Option<&'a str> {
-        let picture = round.picture.as_ref()?;
-        if picture.scene.text_focus == TextFocus::Password
-            || self.latest_text_focus == TextFocus::Password
-        {
-            return None;
-        }
-        let address = address_line(&self.app_window, &picture.scene, command)?;
-        if page_title(&picture.scene).is_some_and(blank_tab) {
-            return Some(address);
-        }
-        // An earlier input may still be queued or in flight. If it fails, the batch stops.
-        round
-            .items
-            .iter()
-            .rev()
-            .filter_map(|item| match item {
-                QueuedItem::Input(input) => Some(&input.command),
-                _ => None,
-            })
-            .chain(round.active.iter().map(|active| &active.command))
-            .find_map(|command| self.address_bar_after(command, picture))
-            .unwrap_or(round.focus_address.is_some() || self.address_bar_possible)
-            .then_some(address)
+    fn page_click(&self, command: &Command, picture: &Picture) -> bool {
+        matches!(command, Command::Click { count: 1, .. } if plain_left_click(command))
+            && self.address_bar_after(command, picture) == Some(false)
     }
 
-    fn typed_site(&self, picture: &Picture, command: &Command) -> Option<String> {
+    fn page_box_click(&self, command: &Command, picture: &Picture) -> bool {
+        self.page_click(command, picture) && command.label().is_some_and(page_box_label)
+    }
+
+    fn blank_page_click_before(&self, round: &Round, picture: &Picture) -> bool {
+        for command in queued_input_commands(round) {
+            if self.address_bar_after(command, picture) == Some(true) {
+                return false;
+            }
+            if self.page_click(command, picture) {
+                return true;
+            }
+        }
+        self.blank_page_click
+    }
+
+    fn page_box_focus_before(&self, round: &Round, picture: &Picture) -> bool {
+        for command in queued_input_commands(round) {
+            if ctrl_a(command) {
+                continue;
+            }
+            return self.page_box_click(command, picture);
+        }
+        self.page_box_focus
+    }
+
+    fn page_box_redirect(&self, round: &Round, command: &Command) -> bool {
+        let Some(picture) = round.picture.as_ref() else {
+            return false;
+        };
         let scene = &picture.scene;
-        let line = address_line(&self.app_window, scene, command)?;
-        // At dispatch only the results of earlier inputs count. The queue now
-        // contains *later* commands, often the Enter that leaves the address bar.
-        if !(self.address_bar_possible || page_title(scene).is_some_and(blank_tab))
-            || scene.focused_window_key != self.latest_focus
+        if !page_title(scene).is_some_and(blank_tab) || !browser_window(&self.app_window, scene) {
+            return false;
+        }
+        let Some(line) = typed_line(&self.app_window, scene, command) else {
+            return false;
+        };
+        (sites::host(line).is_some() || sites::search_words(line))
+            && self.page_box_focus_before(round, picture)
+    }
+
+    fn prepares_address(&self, command: &Command, picture: &Picture) -> bool {
+        match command {
+            Command::Key { keysyms } => {
+                keysyms.as_slice() == [KEY_Escape]
+                    || address_shortcut(keysyms)
+                    || sites::field_edit(keysyms)
+            }
+            Command::Click { .. } => {
+                self.address_bar_after(command, picture) == Some(true)
+                    || (page_title(&picture.scene).is_some_and(blank_tab)
+                        && browser_window(&self.app_window, &picture.scene)
+                        && self.page_box_click(command, picture))
+            }
+            _ => false,
+        }
+    }
+
+    fn bar_line<'a>(
+        &self,
+        picture: &Picture,
+        command: &'a Command,
+        focused: bool,
+        blank_page_click: bool,
+    ) -> Option<&'a str> {
+        let scene = &picture.scene;
+        if scene.focused_window_key != self.latest_focus
             || scene.text_focus == TextFocus::Password
             || self.latest_text_focus == TextFocus::Password
         {
             return None;
         }
-        sites::host(line)
+        let line = typed_line(&self.app_window, scene, command)?;
+        let blank = page_title(scene).is_some_and(blank_tab)
+            && !blank_page_click
+            && scene.text_focus != TextFocus::Unknown
+            && self.latest_text_focus != TextFocus::Unknown;
+        (focused || blank).then_some(line)
+    }
+
+    fn address_in_bar<'a>(
+        &self,
+        round: &Round,
+        command: &'a Command,
+        sequence: u64,
+    ) -> Option<&'a str> {
+        let picture = round.picture.as_ref()?;
+        if round.planned_focus_address == Some(sequence) {
+            return self.bar_line(picture, command, true, false);
+        }
+        // An earlier input may still be queued or in flight. If it fails, the batch stops.
+        let focused = queued_input_commands(round)
+            .find_map(|command| self.address_bar_after(command, picture))
+            .unwrap_or(round.focus_address.is_some() || self.address_bar_possible);
+        let blank_page_click = self.blank_page_click_before(round, picture);
+        self.bar_line(picture, command, focused, blank_page_click)
     }
 
     fn process_model_line(
@@ -6784,7 +6953,19 @@ impl TaskMachine {
             // cannot hide intervening input.
             match (&*tail, line) {
                 (CloseTail::Waiting, Line::Command(Command::Wait { .. } | Command::Look)) => {}
+                (CloseTail::Waiting, Line::Command(Command::Note { text })) => {
+                    // The note counts as written down for the close guard, but
+                    // like any other command after the close it ends the reply.
+                    self.pages.visit();
+                    self.remember_note(&text, round.picture.as_ref());
+                    self.context.add_note(&text);
+                    self.read_close.written();
+                    round.assistant_lines.push(Command::Note { text }.source());
+                    round.text_done = true;
+                    round.ignore_rest = true;
+                }
                 (CloseTail::Waiting, Line::Command(Command::Done { text })) => {
+                    self.read_close.written();
                     *tail = CloseTail::Done(text);
                 }
                 (_, Line::Invalid { line, reason }) => {
@@ -6893,23 +7074,28 @@ impl TaskMachine {
             }
             let browser = self.latest_title.as_deref().and_then(browser_suffix);
             let focus = self.latest_text_focus;
+            let blank_page = page_title(&picture.scene).is_some_and(blank_tab);
             if self.latest_focus == picture.scene.focused_window_key
                 && browser.is_some()
                 && !matches!(focus, TextFocus::Text | TextFocus::Password)
+                && !(blank_page && self.blank_page_click_before(round, picture))
             {
-                round.focus_address = Some(round.next_sequence);
+                round.planned_focus_address = Some(round.next_sequence);
             }
         }
-        let refused_site = self.refused_site(round, &line);
-        if round.focus_address == Some(round.next_sequence)
-            && (refused_site.is_some()
+        if self.page_box_redirect(round, &line) {
+            round.planned_focus_address = Some(round.next_sequence);
+        }
+        let refusal = self.site_refusal(round, &line);
+        if round.planned_focus_address == Some(round.next_sequence)
+            && (refusal.is_some()
                 || (!self.done_check.cleaning_up()
                     && self.repetition.same_screen.blocks_address(&line)))
         {
-            round.focus_address = None;
+            round.planned_focus_address = None;
         }
-        if let Some(site) = refused_site {
-            round.refuse(line, CommandOutcome::Unreachable(site), end_on_refusal);
+        if let Some(outcome) = refusal {
+            round.refuse(line, outcome, end_on_refusal);
             return;
         }
         if self.done_check.cleaning_up()
@@ -6953,6 +7139,7 @@ impl TaskMachine {
                 self.pages.visit();
                 self.remember_note(&text, round.picture.as_ref());
                 self.context.add_note(&text);
+                self.read_close.written();
                 round.assistant_lines.push(Command::Note { text }.source());
             }
             Command::Wait { ms } => round.items.push_back(QueuedItem::Wait { sequence, ms }),
@@ -7016,6 +7203,7 @@ impl TaskMachine {
                 round.ignore_rest = true;
             }
             Command::Done { text } => {
+                self.read_close.written();
                 round.text_done = true;
                 round.items.push_back(QueuedItem::Done { text });
                 round.ignore_rest = true;
@@ -7034,9 +7222,12 @@ impl TaskMachine {
                         self.settings.mode.command_limit()
                     ));
                     round.ignore_rest = true;
+                    if round.planned_focus_address == Some(sequence) {
+                        round.planned_focus_address = None;
+                    }
                     cancel_turn_effect(round, effects);
                 } else if let Some(address) = self
-                    .address_in_bar(round, &command)
+                    .address_in_bar(round, &command, sequence)
                     .filter(|_| matches!(&command, Command::Type { text } if text.ends_with('\n')))
                 {
                     // Admit the pair together even in careful mode, which has one slot.
@@ -7162,6 +7353,8 @@ impl TaskMachine {
             self.address_bar_possible = false;
         }
         if self.latest_frame != 0 && page_changed {
+            self.blank_page_click = false;
+            self.page_box_focus = false;
             if !self.same_page(scene) {
                 self.repetition.scrolling = ScrollRun::default();
                 self.repetition.zooming = ZoomRun::default();
@@ -7567,7 +7760,21 @@ impl TaskMachine {
                     return;
                 }
                 // Keep the type queued through the same watch as an explicit Ctrl+L.
-                if let Some(sequence) = self.round.as_ref().and_then(|r| r.focus_address) {
+                // Earlier commands in its reply keep their order; focus the bar only
+                // immediately before that type.
+                let focus_sequence = self.round.as_ref().and_then(|round| {
+                    let sequence = round.planned_focus_address?;
+                    let input = match round.items.front() {
+                        Some(QueuedItem::Input(input) | QueuedItem::Address(input)) => input,
+                        _ => return None,
+                    };
+                    (input.sequence == sequence).then_some(sequence)
+                });
+                if let Some(sequence) = focus_sequence {
+                    if let Some(round) = self.round.as_mut() {
+                        round.planned_focus_address = None;
+                        round.focus_address = Some(sequence);
+                    }
                     self.start_input(
                         sequence,
                         Command::Key {
@@ -7576,6 +7783,23 @@ impl TaskMachine {
                         now,
                         effects,
                     );
+                    return;
+                }
+                // A note or done later in the same streamed reply can make this
+                // close safe. Wait for the end before using the one refusal.
+                if self.round.as_ref().is_some_and(|r| {
+                    !r.text_over()
+                        && match r.items.front() {
+                            Some(QueuedItem::Input(i)) => {
+                                i.command.closes_window() && self.unwritten_close(r, &i.command)
+                            }
+                            Some(QueuedItem::App(i)) => {
+                                matches!(i.command, Command::Close { .. })
+                                    && self.unwritten_close(r, &i.command)
+                            }
+                            _ => false,
+                        }
+                }) {
                     return;
                 }
                 // Wait for a possible final done before risking the only tab
@@ -7758,6 +7982,7 @@ impl TaskMachine {
                     id,
                     command: input.command,
                     site: None,
+                    search_submission: false,
                     single_click: None,
                     near_stale_click: false,
                     forced_click: false,
@@ -7826,7 +8051,7 @@ impl TaskMachine {
                     result_at: now,
                 });
                 let epoch = self.run_epoch;
-                effects.push(match input.command {
+                effects.push(match input.command.clone() {
                     Command::Apps => Effect::List { epoch },
                     Command::Skill { name } => {
                         let result = self.context.read_skill(&name).map(|added| {
@@ -7842,6 +8067,19 @@ impl TaskMachine {
                     Command::Close { name } => {
                         if self.keep_open(&name) {
                             self.app_result(Ok(CommandOutcome::KeptOpen), None, now, effects);
+                            return;
+                        }
+                        if self
+                            .round
+                            .as_ref()
+                            .is_some_and(|round| self.unwritten_close(round, &input.command))
+                        {
+                            if let Some(round) = self.round.as_mut() {
+                                if let Some(picture) = round.picture.as_ref() {
+                                    self.read_close.refuse(self.target.app_id(), &picture.scene);
+                                }
+                            }
+                            self.app_result(Ok(CommandOutcome::UnwrittenClose), None, now, effects);
                             return;
                         }
                         Effect::Close { epoch, name }
@@ -7901,6 +8139,9 @@ impl TaskMachine {
             QueuedItem::Zoom { rect, source } => {
                 self.pages.visit();
                 if let Some(round) = self.round.as_mut() {
+                    if let Some(picture) = round.picture.as_ref() {
+                        self.read_close.read(self.target.app_id(), &picture.scene);
+                    }
                     round.zoom_next = Some(match round.zoom_next {
                         Some(existing) => union_rect(existing, rect),
                         None => rect,
@@ -8289,6 +8530,7 @@ impl TaskMachine {
         self.click_wait.forget_app(id, &self.target);
         self.tab_strips.remove(id);
         self.input_pages.remove(id);
+        self.read_close.forget_app(id);
         if self.note_app.as_ref().is_some_and(|app| app.id == id) {
             self.note_app = None;
         }
@@ -8433,6 +8675,8 @@ impl TaskMachine {
         self.own_windows = Default::default();
         self.loading_since = None;
         self.address_bar_possible = false;
+        self.blank_page_click = false;
+        self.page_box_focus = false;
         self.stale_clicks = StaleClicks::default();
         self.idle_rounds = None;
         self.done_check.progress.previous = None;
@@ -8622,7 +8866,11 @@ impl TaskMachine {
                 ));
             }
         }
-        self.pending_close(now)
+        if let Some(outcome) = self.pending_close(now) {
+            return Some(outcome);
+        }
+        self.unwritten_close(round, command)
+            .then_some(CommandOutcome::UnwrittenClose)
     }
 
     fn pending_close(&self, now: Instant) -> Option<CommandOutcome> {
@@ -8762,6 +9010,12 @@ impl TaskMachine {
                 })
         };
         if let Some(outcome) = blocked {
+            if outcome == CommandOutcome::UnwrittenClose {
+                if let Some(picture) = self.round.as_ref().and_then(|round| round.picture.as_ref())
+                {
+                    self.read_close.refuse(self.target.app_id(), &picture.scene);
+                }
+            }
             if matches!(command, Command::Click { .. }) {
                 self.stale_clicks.recent.clear();
             }
@@ -8834,7 +9088,16 @@ impl TaskMachine {
         };
         let picture_frame = picture.frame;
         let picture_focus = picture.scene.focused_window_key;
-        let site = self.typed_site(picture, &command);
+        // At dispatch the queue holds *later* inputs. Only completed inputs establish focus.
+        let bar_line = self.bar_line(
+            picture,
+            &command,
+            self.address_bar_possible,
+            self.blank_page_click,
+        );
+        let site = bar_line.and_then(sites::host);
+        let in_bar = bar_line.is_some();
+        let search_submission = in_bar && bar_line.is_some_and(sites::search_words);
         let mut action = match to_agent_action(
             &command,
             self.settings.coordinate_space,
@@ -9019,6 +9282,9 @@ impl TaskMachine {
         self.dirty |= site.is_some();
         if let Some(round) = self.round.as_mut() {
             round.input_started += 1;
+            if in_bar {
+                round.bar_type = Some(sequence);
+            }
             // Ctrl+L shares the type's sequence. Keep its result if interrupted
             // before typing, otherwise report just the type.
             if matches!(command, Command::Type { .. }) {
@@ -9032,6 +9298,7 @@ impl TaskMachine {
                 id,
                 command,
                 site,
+                search_submission,
                 single_click,
                 near_stale_click,
                 forced_click,
@@ -9402,9 +9669,10 @@ impl TaskMachine {
             };
             if count >= limit {
                 let reason = match kind {
-                    IdleRound::Unreachable => {
-                        format!("{} cannot be reached", round.refused_site().unwrap())
-                    }
+                    IdleRound::Unreachable => round.refused_site().map_or_else(
+                        || "searching in the address bar does not work here".into(),
+                        |site| format!("{site} cannot be reached"),
+                    ),
                     IdleRound::Drawing => "kept drawing without doing anything else".into(),
                     IdleRound::Apps => "kept checking applications without making progress".into(),
                 };
@@ -9413,9 +9681,10 @@ impl TaskMachine {
             }
             match kind {
                 IdleRound::Unreachable => {
-                    let site = round.refused_site().unwrap();
-                    if self.sites.blocked_page() != Some(site) {
-                        notices.extend(self.sites.notice(site));
+                    if let Some(site) = round.refused_site() {
+                        if self.sites.blocked_page() != Some(site) {
+                            notices.extend(self.sites.notice(site));
+                        }
                     }
                 }
                 _ if count == 1 => {}
@@ -9591,6 +9860,7 @@ impl TaskMachine {
                             | CommandOutcome::KeptTab
                             | CommandOutcome::CleanupOnly(_)
                             | CommandOutcome::Unreachable(_)
+                            | CommandOutcome::SearchUnavailable(_)
                     )
                     && (record.outcome.withheld()
                         || matches!(
@@ -9653,6 +9923,91 @@ impl TaskMachine {
         );
     }
 
+    // Looking, waiting, reading and the engine's own additions don't use up
+    // the step quota. Neither does the Enter or the bar focusing of an
+    // address entry, which as a whole counts one step for its type.
+    fn counts_step(&mut self, command: &Command, outcome: &CommandOutcome) -> bool {
+        if *outcome == CommandOutcome::WaitingForTabClose {
+            return false;
+        }
+        if matches!(
+            command,
+            Command::Wait { .. } | Command::Skill { .. } | Command::ReadAll { .. }
+        ) {
+            return false;
+        }
+        if matches!(command, Command::Key { keysyms } if keysyms.as_slice() == [KEY_Return])
+            && self.enter_in_address_entry()
+        {
+            return false;
+        }
+        true
+    }
+
+    // The Enter is part of the entry when the type in the address bar is the
+    // input right before it. Consume the mark so only one Enter is free.
+    fn enter_in_address_entry(&mut self) -> bool {
+        let Some(round) = self.round.as_mut() else {
+            return false;
+        };
+        let Some(sequence) = round.bar_type.take() else {
+            return false;
+        };
+        round
+            .records
+            .iter()
+            .rev()
+            .filter(|record| input_command(&record.command) && !record.outcome.withheld())
+            .find(|record| {
+                !matches!(&record.command, Command::Key { keysyms } if keysyms.as_slice() == [KEY_Return])
+            })
+            .is_some_and(|record| {
+                record.sequence == sequence && matches!(record.command, Command::Type { .. })
+            })
+    }
+
+    // Selecting the bar and the typed text in it are one address entry. The
+    // focus keys and bar clicks right before the type in the same reply were
+    // counted when their results arrived; take that back once the type they
+    // led to is confirmed into the bar.
+    fn refund_address_prefix(&mut self) {
+        let refund = {
+            let Some(round) = self.round.as_ref() else {
+                return;
+            };
+            let Some(picture) = round.picture.as_ref() else {
+                return;
+            };
+            let Some(type_record) = round.records.last() else {
+                return;
+            };
+            if round.bar_type != Some(type_record.sequence)
+                || !matches!(type_record.command, Command::Type { .. })
+            {
+                return;
+            }
+            let mut refund = 0;
+            for record in round.records[..round.records.len() - 1].iter().rev() {
+                let prefix = match &record.command {
+                    Command::Key { keysyms } => {
+                        sites::field_edit(keysyms)
+                            || self.address_bar_after(&record.command, picture) == Some(true)
+                    }
+                    Command::Click { .. } => {
+                        self.address_bar_after(&record.command, picture) == Some(true)
+                    }
+                    _ => false,
+                };
+                if !prefix {
+                    break;
+                }
+                refund += 1;
+            }
+            refund
+        };
+        self.steps_in_quota = self.steps_in_quota.saturating_sub(refund);
+    }
+
     fn record_command_step(
         &mut self,
         command: &Command,
@@ -9661,8 +10016,11 @@ impl TaskMachine {
         now: Instant,
     ) {
         self.step_views_total += 1;
-        if *outcome != CommandOutcome::WaitingForTabClose {
+        if self.counts_step(command, outcome) {
             self.steps_in_quota += 1;
+        }
+        if matches!(command, Command::Type { .. }) {
+            self.refund_address_prefix();
         }
         self.steps.push(StepView {
             number: self.step_views_total,
@@ -10584,6 +10942,9 @@ fn skip_queued(round: &mut Round, now: Instant) {
         | QueuedItem::Keep(input, _)
         | QueuedItem::Draw(input) = item
         {
+            if round.planned_focus_address == Some(input.sequence) {
+                round.planned_focus_address = None;
+            }
             // A click may have changed the screen before the scroll reached
             // the front of the queue. The same refusal still applies.
             let outcome = if round.blocks_scroll(&input.command) {
@@ -10816,9 +11177,11 @@ mod tests {
     mod firm_scroll;
     mod long_answer;
     mod moving_background;
+    mod page_box;
     mod page_scroll;
     mod readall;
     mod same_screen;
+    mod unwritten_close;
     mod web_apps;
 
     const LEASE: u64 = 77;
@@ -24635,7 +24998,7 @@ mod tests {
         assert_eq!(request_images(&request), [&*content.jpeg]);
         assert_eq!(h.machine.next_turn, 3);
         assert_eq!(h.machine.next_round, 3);
-        assert_eq!(h.machine.steps_in_quota, 2);
+        assert_eq!(h.machine.steps_in_quota, 1);
         assert_eq!(h.machine.steps.len(), 2);
         assert!(h.machine.wait_run.is_none());
         assert!(h.tick(20_000).is_empty());
@@ -24817,15 +25180,9 @@ mod tests {
                 h.round_with_picture(turn, chrome_page(h.machine.latest_frame, true, 255), None);
             assert!(has_start_turn(&prompt, turn));
             let text = request_text(&prompt);
-            assert_eq!(
-                text.contains(&format!("The page has been loading for {seconds} seconds")),
-                turn == 2
-            );
-            assert_eq!(text.contains("reply wait 10000"), turn == 2);
-            assert_eq!(
-                text.contains("example.org does not answer from here (2 tries"),
-                turn == 3
-            );
+            assert!(text.contains(&format!("The page has been loading for {seconds} seconds")));
+            assert!(text.contains("reply wait 10000"));
+            assert!(!text.contains("example.org does not answer from here"));
             assert_eq!(
                 h.machine.wait_run.as_ref().unwrap().rounds,
                 turn as usize - 2
@@ -24836,13 +25193,13 @@ mod tests {
                 assert_eq!(fetches(&h.loading_for(30)), [turn + 1]);
             }
         }
-        // Refusing a further wait must not start another automatic loading wait.
-        assert_eq!(h.machine.phase, Phase::Preflight);
+        // Waiting longer is still allowed: the repeated slow-page notices are
+        // one failure of the same submission rather than new failures.
+        assert_eq!(h.machine.phase, Phase::Round);
         assert_eq!(h.now - start, Duration::from_secs(50));
-        assert_eq!(
-            h.machine.steps.last().unwrap().result,
-            StepResult::Rejected("not run: example.org does not answer".into())
-        );
+        assert!(h.machine.steps.iter().all(|step| {
+            !matches!(&step.result, StepResult::Rejected(reason) if reason.contains("does not answer"))
+        }));
     }
 
     #[test]
@@ -26072,7 +26429,7 @@ mod tests {
                 assert!(round.submitted_after_typing());
                 assert_eq!(round.assistant_lines, [r#"type "https://x""#, "key enter"]);
                 assert_eq!(round.input_lines_seen, 2);
-                assert_eq!(h.machine.steps_in_quota, 2);
+                assert_eq!(h.machine.steps_in_quota, 1);
                 assert_eq!(h.machine.phase, Phase::Settling);
             }
         }
@@ -26102,8 +26459,9 @@ mod tests {
         assert_eq!(typed_text(&h.tick(120)), "example.org");
         assert_return(&h.result(2, ActionResult::Ok));
         h.result(3, ActionResult::Ok);
-        assert_eq!(h.machine.reason, Some(PauseReason::Limit));
+        assert_eq!(h.machine.reason, None);
         assert_eq!(h.machine.steps.len(), 2);
+        assert_eq!(h.machine.steps_in_quota, 1);
     }
 
     #[test]
@@ -26202,7 +26560,7 @@ mod tests {
         let mut h = browser_task("Visit", browser_picture(1, NEW_TAB));
         h.reply(1, "click 50 40\ntype \"example.org\\n\"");
         h.result(1, ActionResult::Ok);
-        assert_eq!(typed_text(&h.tick(120)), "example.org");
+        assert_eq!(typed_text(&h.tick(120)), "example.org\n");
         let mut h = Harness::new(TaskSettings::default());
         h.start_task();
         assert_eq!(
