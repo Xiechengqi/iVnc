@@ -351,7 +351,7 @@ fn address_line<'a>(
     let Command::Type { text } = command else {
         return None;
     };
-    if matches!(window, AppWindow::WebApp { .. }) {
+    if matches!(window.focused(scene), AppWindow::WebApp { .. }) {
         return None;
     }
     let title = page_title(scene)?;
@@ -1453,22 +1453,35 @@ pub enum AppWindow {
 }
 
 impl AppWindow {
+    // Ctrl+T in a Chrome app opens a regular browser in the same profile.
+    // Only assume the app window is focused when the scene is unambiguous.
+    fn focused(&self, scene: &SceneState) -> &Self {
+        if let Self::WebApp { chrome, .. } = self {
+            if scene.window_count == 0 {
+                return &Self::Other;
+            }
+            if *chrome
+                && (scene.window_count > 1
+                    || page_title(scene).is_none_or(|title| {
+                        title.trim().is_empty() || browser_suffix(title).is_some()
+                    }))
+            {
+                return &Self::Browser;
+            }
+        }
+        self
+    }
+
     fn other_site(&self) -> Option<&str> {
         match self {
             Self::WebApp { other_site, .. } => Some(other_site),
             _ => None,
         }
     }
+}
 
-    fn blocked_shortcut(&self, command: &Command) -> Option<CommandOutcome> {
-        let other_site = self.other_site()?;
-        let Command::Key { keysyms } = command else {
-            return None;
-        };
-        // Ctrl+T can open a separate Chrome window in the web app's profile.
-        matches!(keysyms.as_slice(), [CTRL_L, LOWER_L | LOWER_T] | [KEY_F6])
-            .then(|| CommandOutcome::WebAppShortcut(other_site.into()))
-    }
+fn address_shortcut(keysyms: &[u32]) -> bool {
+    matches!(keysyms, [CTRL_L, LOWER_L] | [ALT_L, LOWER_D] | [KEY_F6])
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1797,7 +1810,7 @@ impl CommandOutcome {
             Self::WaitingForTabClose => "not pressed: the screen does not yet show that the last tab was closed. Reply wait 2000 then look.".into(),
             Self::Painted(_) => "not clicked: this spot did not react before and still looks the same, so scroll past the picture, open another page, or write done.".into(),
             Self::SameScreen => "not run: this already brought back the same screen".into(),
-            Self::WebAppShortcut(action) => format!("No address bar or tabs here. For other sites, {action}."),
+            Self::WebAppShortcut(reason) => reason.clone(),
             Self::ScrollBlocked => "not run, see the notice above".into(),
             Self::WaitedForClicks(_) => "not clicked: waited instead, an earlier click may still be working".into(),
             Self::Stale => "stale".into(),
@@ -1957,6 +1970,86 @@ impl FirstWindowWait {
     }
 }
 
+const MAX_SLOW_PAGES: usize = 4;
+const MAX_WAIT_OFFERS: u8 = 2;
+const SITE_UNREACHABLE: &str = "This site does not answer from here. Open another site that can answer and name it, or reply done and say that the site cannot be reached.";
+
+// Reloads and app switches end a WaitRun, but they don't make a slow site
+// reachable. Keep only the most recent unresolved pages and address hashes.
+#[derive(Default)]
+struct SlowPages {
+    address: Option<u64>,
+    recent: VecDeque<SlowPage>,
+}
+
+struct SlowPage {
+    page: Page,
+    address: Option<u64>,
+    fingerprint: u64,
+    blank: bool,
+    notices: u8,
+}
+
+impl SlowPages {
+    // Return whether we should stop suggesting more time for this page.
+    fn record_notice(&mut self, id: &str, picture: &Picture) -> bool {
+        let scene = &picture.scene;
+        let another_window = self.recent.iter().any(|old| {
+            old.page.id != id
+                || old
+                    .page
+                    .focus
+                    .zip(scene.focused_window_key)
+                    .is_some_and(|(a, b)| a != b)
+        });
+        let previous = self
+            .recent
+            .iter()
+            .rposition(|old| {
+                old.page.id == id
+                    && match (old.address, self.address) {
+                        (Some(a), Some(b)) => a == b,
+                        _ => old.page.matches(id, scene),
+                    }
+            })
+            .and_then(|index| self.recent.remove(index));
+        let notices = previous.as_ref().map_or(0, |old| old.notices);
+        let stop = another_window || notices >= MAX_WAIT_OFFERS;
+        if self.recent.len() == MAX_SLOW_PAGES {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(SlowPage {
+            page: Page::new(id, scene),
+            address: self
+                .address
+                .or_else(|| previous.and_then(|old| old.address)),
+            fingerprint: screen_returns::fingerprint(picture),
+            blank: scene.blank,
+            notices: if stop { MAX_WAIT_OFFERS } else { notices + 1 },
+        });
+        stop
+    }
+
+    fn content(&mut self, id: &str, picture: &Picture) {
+        let scene = &picture.scene;
+        if scene.blank || scene.window_count == 0 || page_title(scene).is_some_and(blank_tab) {
+            return;
+        }
+        // A browser's initial window and an unchanged picture after a reload
+        // don't establish that the requested page appeared.
+        let last = self
+            .recent
+            .iter()
+            .rev()
+            .find(|old| old.page.id == id && old.page.focus == scene.focused_window_key);
+        if last.map_or(self.address.is_some(), |old| {
+            old.blank || old.fingerprint != screen_returns::fingerprint(picture)
+        }) {
+            *self = Self::default();
+        }
+    }
+}
+
 struct WaitRun {
     since: Instant,
     rounds: usize,
@@ -1974,16 +2067,30 @@ impl WaitRun {
         }
     }
 
-    fn notice(&mut self, now: Instant, scene: &SceneState, window: &AppWindow) -> Option<String> {
+    fn notice(
+        &mut self,
+        now: Instant,
+        picture: &Picture,
+        window: &AppWindow,
+        id: &str,
+        slow_pages: &mut SlowPages,
+    ) -> Option<String> {
+        let scene = &picture.scene;
         let seconds = now.saturating_duration_since(self.since).as_secs();
         let reminder_due = self.rounds >= 4 && seconds >= 10;
-        if scene.blank && scene.window_count > 0 && !matches!(window, AppWindow::Other) {
+        let blank = scene.blank && scene.window_count > 0 && !matches!(window, AppWindow::Other);
+        if blank {
             // Long waits can reach 12 seconds in fewer than four replies.
             // Only repeat when the ordinary unchanged-picture hint would run.
             if seconds < 12 || (self.blank_warned && !reminder_due) {
                 return None;
             }
             self.blank_warned = true;
+        }
+        if (blank || self.slow_page) && slow_pages.record_notice(id, picture) {
+            return Some(SITE_UNREACHABLE.into());
+        }
+        if blank {
             let action = window.other_site().unwrap_or("try another app or site");
             return Some(format!("The page is still blank after {seconds} s. This site probably cannot be reached from here. You can {action} or reply done and say so."));
         }
@@ -2362,6 +2469,7 @@ const SPOT_RADIUS: u32 = 24;
 const MAX_SPOTS: usize = 8;
 const MAX_SPOT_PAGES: usize = 4;
 const MAX_VISITED_PAGES: usize = 16;
+const MAX_RETRY_APPS: usize = 4;
 const SCROLL_WARNING_ROUNDS: usize = 6;
 const FIRM_SCROLL_ROUNDS: usize = 10;
 const PAGE_SCROLL_ROUNDS: usize = 12;
@@ -2389,9 +2497,31 @@ struct Repetition {
     ineffective_clicks: usize,
     #[serde(default)]
     same_screen: screen_returns::SameScreen,
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    parked_screens: VecDeque<(String, screen_returns::SameScreen)>,
 }
 
 impl Repetition {
+    fn switch_app(&mut self, from: &str, to: &str, launched: bool) {
+        // Keep only the retry fingerprints and actions. The first settled
+        // picture on return will check whether the old screen is still there.
+        let previous = std::mem::take(self);
+        self.parked_screens = previous.parked_screens;
+        if let Some(index) = self.parked_screens.iter().position(|(id, _)| id == to) {
+            let (_, saved) = self.parked_screens.remove(index).unwrap();
+            if !launched {
+                self.same_screen = saved;
+            }
+        }
+        if !from.is_empty() && from != to {
+            self.parked_screens
+                .push_back((from.to_owned(), previous.same_screen));
+            if self.parked_screens.len() > MAX_RETRY_APPS {
+                self.parked_screens.pop_front();
+            }
+        }
+    }
+
     fn reset_ineffective(&mut self) {
         self.signature = None;
         self.count = 0;
@@ -3514,6 +3644,7 @@ pub struct TaskMachine {
     retried_after_input: bool,
     idle_rounds: Option<(IdleRound, usize)>,
     wait_run: Option<WaitRun>,
+    slow_pages: SlowPages,
     loading: Option<LoadingWait>,
     // Page changes wake the wait, but the next picture can still be blank.
     loading_since: Option<Instant>,
@@ -3631,6 +3762,7 @@ impl TaskMachine {
             retried_after_input: false,
             idle_rounds: None,
             wait_run: None,
+            slow_pages: SlowPages::default(),
             loading: None,
             loading_since: None,
             input_pages: BTreeMap::new(),
@@ -4259,6 +4391,7 @@ impl TaskMachine {
         self.input_pages.clear();
         self.loading_since = None;
         self.wait_run = None;
+        self.slow_pages = SlowPages::default();
         if let Some(wait) = &mut self.first_window {
             wait.ignored = 0;
         }
@@ -4278,6 +4411,7 @@ impl TaskMachine {
         self.click_wait.picture_watch = PictureWatch::default();
         self.click_wait.returns = Default::default();
         self.repetition.same_screen = Default::default();
+        self.repetition.parked_screens.clear();
         let at = self.timestamp_ms(now);
         if self.state == TaskState::Paused {
             self.context.history.add_user_event(Some(&text), at);
@@ -4373,7 +4507,9 @@ impl TaskMachine {
         self.reason = Some(reason);
         if reason == PauseReason::Takeover {
             self.address_bar_possible = false;
+            self.slow_pages = SlowPages::default();
             self.repetition.same_screen = Default::default();
+            self.repetition.parked_screens.clear();
         }
         self.detail = Some(detail.clone());
         if reason == PauseReason::Question {
@@ -5206,10 +5342,7 @@ impl TaskMachine {
                 check.given = true;
                 self.save = true;
             }
-            if let Some(mut target) = self.target_notice.take() {
-                if let Some(action) = self.app_window.other_site() {
-                    target.push_str(&format!(" This window shows only its own site (no address bar or tabs), so {action} for other sites."));
-                }
+            if let Some(target) = self.target_notice.take() {
                 seed.notices.push(target);
                 if self.switches > 1 {
                     let reminder = if self.context.history.notes().is_empty() {
@@ -5275,9 +5408,26 @@ impl TaskMachine {
             && (self.latest_changed_since_fetch.is_none() || self.loading_since.is_some());
         if !unchanged {
             self.wait_run = None;
-        } else if let (Some(run), Some(picture)) = (&mut self.wait_run, picture) {
-            if !first_window_warning || run.slow_page {
-                notices.extend(run.notice(now, &picture.scene, &self.app_window));
+        }
+        if let Some(picture) = picture {
+            let id = self.target.app_id();
+            if !self.wait_run.as_ref().is_some_and(|run| run.slow_page)
+                && !prepared.page.as_ref().is_some_and(|page| page.blank)
+            {
+                self.slow_pages.content(id, picture);
+            }
+            if let Some(run) = self
+                .wait_run
+                .as_mut()
+                .filter(|run| !first_window_warning || run.slow_page)
+            {
+                notices.extend(run.notice(
+                    now,
+                    picture,
+                    self.app_window.focused(&picture.scene),
+                    id,
+                    &mut self.slow_pages,
+                ));
             }
         }
         let mut page_scroll_rounds = None;
@@ -5414,7 +5564,9 @@ impl TaskMachine {
                 Some(n) if !same.firm() => {
                     Some(screen_return_notice(n, self.context.history.notes()))
                 }
-                _ if self.wait_run.is_none() => same.notice(self.app_window.other_site()),
+                _ if self.wait_run.is_none() => {
+                    same.notice(self.app_window.focused(&picture.scene).other_site())
+                }
                 _ => None,
             };
             let scrolling = self.repetition.scrolling.warning_due();
@@ -5796,6 +5948,9 @@ impl TaskMachine {
             }
             match &outcome {
                 CommandOutcome::Ok => {
+                    if active.site.is_some() {
+                        self.slow_pages.address = screen_returns::address(&command);
+                    }
                     if round.input_started == 1
                         && !round.say_pending
                         && !round.automatic_tab_close()
@@ -6046,10 +6201,9 @@ impl TaskMachine {
     fn address_bar_after(&self, command: &Command, picture: &Picture) -> Option<bool> {
         match command {
             Command::ReplaceTab => Some(true),
-            Command::Key { keysyms } => Some(matches!(
-                keysyms.as_slice(),
-                [CTRL_L, LOWER_L | LOWER_T] | [ALT_L, LOWER_D] | [KEY_F6]
-            )),
+            Command::Key { keysyms } => {
+                Some(address_shortcut(keysyms) || keysyms.as_slice() == [CTRL_L, LOWER_T])
+            }
             Command::Click { x, y, count: 1, .. } if plain_left_click(command) => Some(
                 self.normalized_point((*x, *y), picture)
                     .is_some_and(|(_, y)| y < 0.125),
@@ -7461,6 +7615,10 @@ impl TaskMachine {
 
     fn forget_app(&mut self, id: &str) {
         self.done_check.forget_app(id);
+        self.repetition.parked_screens.retain(|(app, _)| app != id);
+        if self.target.app_id() == id {
+            self.repetition.same_screen = Default::default();
+        }
         self.started_names.remove(id);
         self.pending_closes.remove(id);
         self.click_wait.forget_app(id, &self.target);
@@ -7603,6 +7761,7 @@ impl TaskMachine {
     fn replace_target(&mut self, replacement: Retarget, now: Instant, effects: &mut Vec<Effect>) {
         self.pages.current = None;
         self.app_window = AppWindow::Other;
+        self.slow_pages.address = None;
         self.loading_since = None;
         self.address_bar_possible = false;
         self.stale_clicks = StaleClicks::default();
@@ -7633,6 +7792,11 @@ impl TaskMachine {
             self.latest_focus.take(),
         );
         let changed = self.target.app_id() != replacement.target.app_id();
+        self.repetition.switch_app(
+            self.target.app_id(),
+            replacement.target.app_id(),
+            replacement.wait_for_window,
+        );
         self.target = replacement.target;
         if changed || self.missing {
             self.wait_for_first_window(now);
@@ -7665,7 +7829,6 @@ impl TaskMachine {
         self.last_click_effect_at = None;
         self.last_non_small_change_at = None;
         self.last_page_change_at = None;
-        self.repetition = Repetition::default();
         self.no_valid_rounds = 0;
         self.engine_failures.clear();
     }
@@ -7804,6 +7967,28 @@ impl TaskMachine {
         })
     }
 
+    fn blocked_shortcut(&self, command: &Command) -> Option<CommandOutcome> {
+        let Command::Key { keysyms } = command else {
+            return None;
+        };
+        let scene = &self.round.as_ref()?.picture.as_ref()?.scene;
+        if !address_shortcut(keysyms)
+            || !self.same_window(scene)
+            || self.latest_windows != scene.window_count
+        {
+            return None;
+        }
+        let AppWindow::WebApp { chrome, other_site } = self.app_window.focused(scene) else {
+            return None;
+        };
+        let reason = if *chrome {
+            "No address bar in this window. key ctrl+t opens one with it.".into()
+        } else {
+            format!("No address bar here. For other sites, {other_site}.")
+        };
+        Some(CommandOutcome::WebAppShortcut(reason))
+    }
+
     fn blocked_tab_click(&mut self, command: &Command) -> Option<CommandOutcome> {
         let Command::Click { x, y, button, .. } = *command else {
             return None;
@@ -7889,8 +8074,7 @@ impl TaskMachine {
         } else if closes_window {
             self.blocked_close(&command, now)
         } else {
-            self.app_window
-                .blocked_shortcut(&command)
+            self.blocked_shortcut(&command)
                 .or_else(|| self.blocked_tab_click(&command))
                 .or_else(|| self.blocked_click(&command, now))
                 .or_else(|| {
@@ -23693,8 +23877,13 @@ mod tests {
             let prompt =
                 h.round_with_picture(turn, chrome_page(h.machine.latest_frame, true, 255), None);
             assert!(has_start_turn(&prompt, turn));
-            assert!(request_text(&prompt)
-                .contains(&format!("The page has been loading for {seconds} seconds")));
+            let text = request_text(&prompt);
+            assert_eq!(
+                text.contains(&format!("The page has been loading for {seconds} seconds")),
+                turn <= 3
+            );
+            assert_eq!(text.contains("reply wait 10000"), turn <= 3);
+            assert_eq!(text.contains(SITE_UNREACHABLE), turn >= 4);
             assert_eq!(
                 h.machine.wait_run.as_ref().unwrap().rounds,
                 turn as usize - 2
@@ -23864,8 +24053,16 @@ mod tests {
             assert_eq!(fetches(&h.tick(1)), [turn + 1]);
             let next = h.start_round(turn + 1, h.machine.latest_frame);
             let text = request_text(&next);
-            assert!(text.contains(&format!("The page has been loading for {seconds} seconds and shows nothing new, so this site cannot be reached well from here. Do not enter the same address again and do not reload: that starts from the beginning. If another site can answer the request, open its address now and name that site in your answer. If only this site can, reply wait 10000.")));
-            assert_eq!(text.matches("The page has been loading").count(), 1);
+            if turn <= 2 {
+                assert!(text.contains(&format!("The page has been loading for {seconds} seconds and shows nothing new, so this site cannot be reached well from here. Do not enter the same address again and do not reload: that starts from the beginning. If another site can answer the request, open its address now and name that site in your answer. If only this site can, reply wait 10000.")));
+                assert_eq!(text.matches("The page has been loading").count(), 1);
+            } else {
+                assert_eq!(text.matches(SITE_UNREACHABLE).count(), 1);
+                assert!(
+                    !text.contains("The page has been loading")
+                        && !text.contains("reply wait 10000")
+                );
+            }
             assert!(!text.contains("Waiting longer will not help"));
             assert_eq!(h.machine.steps_in_quota, turn as usize);
             assert_eq!(h.machine.wait_run.as_ref().unwrap().rounds, turn as usize);

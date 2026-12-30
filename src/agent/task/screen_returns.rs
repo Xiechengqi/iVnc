@@ -28,14 +28,14 @@ fn same_point((x, y): (u32, u32), (u, v): (u32, u32)) -> bool {
     x.abs_diff(u) <= 6 && y.abs_diff(v) <= 6
 }
 
-fn address(command: &Command) -> Option<u64> {
+pub(super) fn address(command: &Command) -> Option<u64> {
     let Command::Type { text } = command else {
         return None;
     };
     Some(xxh64(web_address(text.trim())?.as_str().as_bytes(), 0))
 }
 
-fn fingerprint(picture: &Picture) -> u64 {
+pub(super) fn fingerprint(picture: &Picture) -> u64 {
     let size = (u64::from(picture.image_width) << 32) | u64::from(picture.image_height);
     let title = picture
         .scene
@@ -168,16 +168,24 @@ impl SameScreen {
         if n < 2 {
             return None;
         }
-        if let Some(action) = other_site {
-            Some(if self.firm() {
-                format!("The same screen is back after {n} tries. Repeated clicks and reloads will be skipped. Your reply must be a different action, {action} for another site, or done saying what is missing.")
-            } else {
-                format!("The same screen is back after {n} tries. Trying again will not help. Use a different control, {action} for another site, or reply done and say what is missing.")
-            })
-        } else if self.firm() {
-            Some(format!("The same screen is back after {n} tries. Your reply must be another site's address, a different action elsewhere, or done saying what is missing. Clicks in the same place, reloads and the same address will be skipped."))
+        let unreachable =
+            "If the page says the site cannot be reached, it cannot be reached from here";
+        let elsewhere = if other_site.is_some() {
+            ", in no other app or browser either"
         } else {
-            Some(format!("The screen is exactly the same as before your last {n} tries. Trying again will not help. If the page says the site cannot be reached, it cannot be reached from here. If another site can answer the request, open it and name it in your answer. Otherwise write done now and tell the user what the page says. On any other screen, use a different control."))
+            ""
+        };
+        if self.firm() {
+            let warning =
+                other_site.map_or_else(String::new, |_| format!(" {unreachable}{elsewhere}."));
+            let alternative = other_site.map_or_else(
+                || "another site's address".to_owned(),
+                |action| format!("{action} for another site"),
+            );
+            Some(format!("The same screen is back after {n} tries.{warning} Your reply must be {alternative}, a different action elsewhere, or done saying what is missing. Clicks in the same place, reloads and the same address will be skipped."))
+        } else {
+            let how = other_site.map_or_else(String::new, |action| format!("{action} to "));
+            Some(format!("The screen is exactly the same as before your last {n} tries. Trying again will not help. {unreachable}{elsewhere}. If another site can answer the request, {how}open it and name it in your answer. Otherwise write done now and tell the user what the page says. On any other screen, use a different control."))
         }
     }
 }
