@@ -64,7 +64,7 @@ function agent(jpeg) {
         task(1, '标出所有逾期的账单'), task(2, '整理下载文件夹里的发票'),
         task(3, first, { summary: '最早的是 G102，06:26 从上海虹桥出发，二等座 ¥553，目前有票。' }),
     ];
-    let current = null, configured = true, fail = false, blocked = false, pictures = 0, lists = 0;
+    let current = null, configured = true, fail = false, blocked = false, pictures = 0, lists = 0, held = null;
     function send(socket, message) { socket.send(JSON.stringify(message)); }
     function broadcast(message) { for (const socket of sockets) send(socket, message); }
     function state(type = 'task') {
@@ -107,7 +107,8 @@ function agent(jpeg) {
                 if (msg.type === 'stop' && !current.tidying) update({ state: 'stopped', reason: null, question: null, ended_at: time(current.id) + 1000 });
             }
         });
-        send(socket, state('snapshot'));
+        if (held) held.push(socket);
+        else send(socket, state('snapshot'));
     }
     function api(req, res) {
         const json = data => { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(data)); };
@@ -153,9 +154,16 @@ function agent(jpeg) {
         count: () => pictures,
         lists: () => lists,
         config(value) { configured = value; broadcast({ type: 'config', configured }); },
+        hold() { held = []; },
+        release() {
+            const waiting = held || [];
+            held = null;
+            for (const socket of waiting) if (socket.readyState === 1) send(socket, state('snapshot'));
+        },
         fail(code = 'task_ended') { fail = code; },
         disconnect() { blocked = true; for (const socket of sockets) socket.close(); },
         reconnect() { blocked = false; },
+        history(records) { tasks = records; },
         many() { tasks = Array.from({ length: 200 }, (_, i) => task(i + 1, '对话 ' + (i + 1))); },
     };
 }
@@ -326,11 +334,11 @@ test('AI conversation page', async t => {
             const browser = await engines[name].launch({ headless: true, ...(name === 'chromium' && process.env.CHROME_BIN ? { executablePath: process.env.CHROME_BIN } : {}) });
             try {
                 const jpeg = await samplePicture(browser);
-                async function run(label, viewport, colorScheme, scenario, locale = 'zh-CN') {
+                async function run(label, viewport, colorScheme, scenario, locale = 'zh-CN', timezoneId = 'Asia/Shanghai') {
                     await t.test(label, async () => {
                         api = agent(jpeg);
                         const context = await browser.newContext({ viewport, hasTouch: viewport.width <= 390, isMobile: viewport.width <= 390,
-                            locale, colorScheme, reducedMotion: 'reduce', timezoneId: 'Asia/Shanghai' });
+                            locale, colorScheme, reducedMotion: 'reduce', timezoneId });
                         const errors = [], requests = new Set();
                         context.on('page', page => {
                             page.setDefaultTimeout(5000);
@@ -364,6 +372,12 @@ test('AI conversation page', async t => {
                     });
                 }
                 await run('answer parser, literal text and size limits', desktop, 'light', answerParser);
+                await run('answer times across calendar and daylight saving boundaries', desktop, 'light', answerCalendar, 'en-US', 'America/New_York');
+                await run('answer times at midnight and on wake', phone, 'light', answerMidnight);
+                for (const locale of ['zh-CN', 'en-US']) {
+                    await run(`application list examples and one-tap starts ${locale}`, { width: 320, height: 568 }, 'light', pageExamples, locale);
+                    await run(`answer times only for finished tasks with valid timestamps ${locale}`, phone, 'dark', answerStates, locale);
+                }
                 for (const [device, viewport] of Object.entries({ desktop, phone })) {
                     for (const color of ['light', 'dark']) {
                         const label = device + '-' + color;
@@ -376,6 +390,12 @@ test('AI conversation page', async t => {
                         await run(label + ' login, settings, panel, reuse and desktop links', viewport, color, entryPoints, 'en-US');
                     }
                 }
+                for (const width of [320, 390, 1280]) {
+                    const viewport = { width, height: width === 1280 ? 800 : 568 };
+                    for (const locale of ['zh-CN', 'en-US']) for (const color of ['light', 'dark']) {
+                        await run(`first-${width}-${locale}-${color}`, viewport, color, firstScreen, locale);
+                    }
+                }
                 await run('answer or confirm an action in Chinese', phone, 'light', questionReplies);
                 await run('answer or confirm an action in English', desktop, 'dark', questionReplies, 'en-US');
                 for (const width of [320, 390]) for (const locale of ['zh-CN', 'en-US']) {
@@ -385,6 +405,9 @@ test('AI conversation page', async t => {
                 await run('model errors in English', desktop, 'dark', modelErrors, 'en-US');
                 await run('follow-ups while tidying, stop races and drafts', phone, 'light', tidyingFollowUp);
                 for (const viewport of [desktop, phone, { width: 320, height: 640 }]) {
+                    for (const color of ['light', 'dark']) {
+                        await run(`answer times ${viewport.width} ${color}`, viewport, color, answerTimes);
+                    }
                     for (const locale of ['zh-CN', 'en-US']) {
                         for (const color of ['light', 'dark']) {
                             await run(['table', viewport.width, locale, color].join('-'), viewport, color, answerTable, locale);
@@ -402,6 +425,131 @@ test('AI conversation page', async t => {
         rmSync(work, { recursive: true, force: true });
     }
 });
+
+async function answerCalendar(page, api, base) {
+    await page.goto(base + '/app-view/test');
+    // In New York the spring Sunday lasts 23 hours and the autumn Sunday lasts 25.
+    const cases = [
+        ['2026-12-28T00:01-05:00', '2026-12-28T00:00-05:00', '00:00', '00:00'],
+        ['2026-12-28T00:01-05:00', '2026-12-27T23:59-05:00', '昨天 23:59', 'Yesterday 23:59'],
+        ['2026-12-28T00:01-05:00', '2026-12-26T14:32-05:00', '12月26日 14:32', 'Dec 26, 14:32'],
+        ['2026-12-28T00:01-05:00', '2025-12-26T14:32-05:00', '2025年12月26日 14:32', 'Dec 26, 2025, 14:32'],
+        ['2027-01-01T00:01-05:00', '2026-12-31T23:59-05:00', '昨天 23:59', 'Yesterday 23:59'],
+        ['2026-03-09T00:01-04:00', '2026-03-07T23:59-05:00', '3月7日 23:59', 'Mar 7, 23:59'],
+        ['2026-11-01T23:59-05:00', '2026-11-01T00:01-04:00', '00:01', '00:01'],
+        ['2026-11-02T00:01-05:00', '2026-11-01T00:01-04:00', '昨天 00:01', 'Yesterday 00:01'],
+    ];
+    for (const [index, lang] of ['zh', 'en'].entries()) {
+        const results = await page.evaluate(async ({ cases, lang }) => {
+            const { createEndTimeFormatter } = await import('/agent-text.js');
+            const { setLang } = await import('/lib/i18n.js?v=1');
+            setLang(lang);
+            return cases.map(([now, end]) => createEndTimeFormatter(new Date(now)).format(Date.parse(end)).text);
+        }, { cases, lang });
+        assert.deepEqual(results, cases.map(row => row[index + 2]));
+    }
+}
+
+async function answerTimes(page, api, base) {
+    await page.clock.setFixedTime(new Date('2026-12-28T16:00:00+08:00'));
+    await page.addInitScript(() => {
+        Object.defineProperty(navigator, 'clipboard', { value: { writeText: text => { window.copied = text; } } });
+    });
+    const dates = ['2025-12-26T09:05:00+08:00', '2026-12-27T23:59:00+08:00', '2026-12-28T14:32:17+08:00'];
+    const name = 'Chrome'.repeat(40);
+    api.history(dates.map((date, i) => task(i + 1, first, {
+        conversation: 1, started_at: Date.parse(date) - 97000, ended_at: Date.parse(date),
+        state: i === 1 ? 'stopped' : 'done', summary, step_count: 36, elapsed_running: 97, target: { app: 'browser', name },
+    })));
+    const stamps = page.locator('.chat-time time');
+    async function check(en) {
+        await stamps.nth(2).waitFor();
+        const labels = en ? ['Dec 26, 2025, 09:05', 'Yesterday 23:59', '14:32'] : ['2025年12月26日 09:05', '昨天 23:59', '14:32'];
+        assert.deepEqual(await stamps.allTextContents(), labels);
+        assert.deepEqual(await stamps.evaluateAll(nodes => nodes.map(el => el.dateTime)), dates.map(d => new Date(d).toISOString()));
+        assert.match(await stamps.last().getAttribute('title'), en ? /Monday, December 28, 2026.*14:32:17/ : /2026年12月28日星期一.*14:32:17/);
+        const suffix = (en ? ' · 36 steps · 1 min 37 s · ' : ' · 36 步 · 1 分 37 秒 · ') + name;
+        assert.deepEqual(await page.locator('.chat-time').allTextContents(), labels.map(label => label + suffix));
+        assert(await stamps.evaluateAll(nodes => nodes.every(el => {
+            const line = el.parentElement.getBoundingClientRect(), range = document.createRange();
+            range.selectNodeContents(el);
+            const text = range.getBoundingClientRect();
+            return text.width > 0 && text.left >= line.left - 1 && text.right <= line.right + 1 && range.getClientRects().length === 1;
+        })));
+        await fit(page);
+        assert.equal(await page.locator('#talks small').textContent(), en ? 'Done · Dec 28, 14:32' : '已完成 · 12月28日 14:32');
+        assert.equal(await page.locator('.chat-live').textContent(), (en ? 'Done · ' : '已完成 · ') + summary);
+        await page.locator('.chat-copy').last().click();
+        assert.equal(await page.evaluate(() => window.copied), summary);
+    }
+    await page.goto(base + '/ai#1');
+    await check(false);
+    await page.reload();
+    await check(false);
+    await page.evaluate(() => window.dispatchEvent(new StorageEvent('storage', { key: 'ivnc.lang', newValue: 'en' })));
+    await check(true);
+}
+
+async function answerMidnight(page, api, base) {
+    await page.clock.install({ time: new Date('2026-12-28T23:58:00+08:00') });
+    await page.clock.pauseAt(new Date('2026-12-28T23:59:58+08:00'));
+    api.history([
+        task(1, first, { ended_at: Date.parse('2026-12-26T10:00:00+08:00') }),
+        task(2, second, { conversation: 1, ended_at: Date.parse('2026-12-28T14:32:00+08:00'), summary }),
+    ]);
+    await page.goto(base + '/ai#1');
+    const stamps = page.locator('.chat-time time');
+    await stamps.nth(1).waitFor();
+    assert.deepEqual(await stamps.allTextContents(), ['12月26日 10:00', '14:32']);
+    await page.evaluate(() => {
+        window.changed = [];
+        new MutationObserver(records => changed.push(...records.map(r => r.target.nodeName)))
+            .observe(document.querySelector('.chat-flow'), { subtree: true, attributes: true, childList: true, characterData: true });
+    });
+    await page.clock.fastForward(3000);
+    assert.deepEqual(await stamps.allTextContents(), ['12月26日 10:00', '昨天 14:32']);
+    assert.deepEqual(await page.evaluate(() => changed.splice(0)), ['TIME']);
+    const wake = () => page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    await wake();
+    await page.clock.fastForward(5000);
+    assert.deepEqual(await page.evaluate(() => changed.splice(0)), []);
+    await page.clock.setSystemTime(new Date('2027-01-01T08:00:00+08:00'));
+    await wake();
+    assert.deepEqual(await stamps.allTextContents(), ['2026年12月26日 10:00', '2026年12月28日 14:32']);
+    assert.equal(await page.locator('.chat-live').textContent(), '已完成 · ' + summary);
+}
+
+async function answerStates(page, api, base) {
+    await page.clock.setFixedTime(new Date('2026-12-28T16:00:00+08:00'));
+    const invalid = [Number.MAX_SAFE_INTEGER, 'bad', 1798250400, -1, 0, null, undefined];
+    api.history(invalid.map((ended_at, i) => task(i + 1, first, { conversation: 1, ended_at })));
+    await page.goto(base + '/ai#1');
+    await page.locator('.chat-time').nth(invalid.length - 1).waitFor();
+    const en = await page.evaluate(() => document.documentElement.lang === 'en');
+    const plain = en ? '6 steps · 38 s · 浏览器' : '6 步 · 38 秒 · 浏览器';
+    assert.deepEqual(await page.locator('.chat-time').allTextContents(), invalid.map(() => plain));
+    assert.equal(await page.locator('time').count(), 0);
+    const input = page.locator('.chat-input');
+    await input.fill(second);
+    await input.press('Enter');
+    await visible(page, '[data-state=running]');
+    const ended_at = Date.parse('2026-12-28T14:32:00+08:00');
+    api.update({ elapsed_running: 35, ended_at });
+    await hasText(page, '.chat-task:last-child .chat-time', en ? '35 s elapsed' : '已用 35 秒');
+    assert.equal(await page.locator('time').count(), 0);
+    for (const [update, selector] of [
+        [{ state: 'paused', reason: 'user' }, '[data-state=paused]'],
+        [{ reason: 'question', question }, '.chat-question'],
+        [{ state: 'running', reason: null, question: null, tidying: true, summary }, '.chat-task.chat-tidying'],
+    ]) {
+        api.update(update);
+        await visible(page, selector);
+        assert.equal(await page.locator('time').count(), 0);
+    }
+    api.update({ ...finish, ended_at });
+    await visible(page, '.chat-task:last-child time');
+    assert.equal(await page.locator('time').textContent(), '14:32');
+}
 
 async function answerParser(page, api, base) {
     await page.goto(base + '/app-view/test');
@@ -1343,6 +1491,145 @@ async function pictureAndViewport(page, api, base) {
     await fit(page);
 }
 
+async function pageExamples(page, api, base) {
+    const texts = {
+        zh: ['查一下北京明天的天气', '把豆瓣电影 Top250 的前 10 名整理成表格', '查一下故宫有多少年历史'],
+        en: ["Look up tomorrow's weather in London", 'Put the first 10 films of the IMDb Top 250 in a table', 'Find the latest VS Code release on GitHub'],
+    };
+    api.config(false);
+    await page.goto(base + '/ai');
+    const lang = await page.evaluate(() => navigator.language.split('-')[0]);
+    const buttons = page.locator('.chat-examples > button');
+    for (const configured of [false, true]) {
+        if (configured) api.config(true);
+        const rows = configured ? buttons : page.locator('.chat-example');
+        await rows.first().waitFor();
+        assert.deepEqual(await rows.allTextContents(), texts[lang]);
+        await fit(page);
+        assert(await rows.evaluateAll(items => {
+            const scroll = document.querySelector('.chat-scroll').getBoundingClientRect();
+            const heading = document.querySelector('.chat-examples h2').getBoundingClientRect();
+            return heading.height > 0 && heading.top >= Math.max(0, scroll.top)
+                && items[0].getBoundingClientRect().bottom <= Math.min(innerHeight, scroll.bottom)
+                && items.every(el => el.offsetHeight >= 44 && el.scrollWidth <= el.clientWidth + 1 && el.scrollHeight <= el.clientHeight + 1);
+        }));
+        if (lang === 'en') assert((await rows.nth(1).boundingBox()).height > 44);
+        for (const next of [lang === 'zh' ? 'en' : 'zh', lang]) {
+            await page.evaluate(newValue => window.dispatchEvent(new StorageEvent('storage', { key: 'ivnc.lang', newValue })), next);
+            assert.deepEqual(await rows.allTextContents(), texts[next]);
+        }
+        if (!configured) {
+            await rows.nth(1).tap();
+            assert.deepEqual(api.messages, []);
+        }
+    }
+    for (const [i, text] of texts[lang].entries()) {
+        if (i) {
+            api.update(finish);
+            await visible(page, '[data-state=done]');
+            await menu(page);
+            await page.locator('#new-talk').click();
+        }
+        await buttons.nth(i).tap();
+        await visible(page, '[data-state=running]');
+        assert.equal(api.messages.length, i + 1);
+        assert.deepEqual(api.messages[i], { id: 'agent-' + (i + 1), type: 'start', text, utc_offset: 480 });
+    }
+}
+
+async function firstScreen(page, api, base, label) {
+    api.config(false);
+    api.hold();
+    const socket = page.waitForEvent('websocket');
+    await page.goto(base + '/ai');
+    await socket;
+    await page.waitForTimeout(50);
+    assert.equal(await page.locator('.chat-examples').count(), 0);
+    assert.equal(await page.locator('.chat-settings').count(), 0);
+    await page.evaluate(() => { window.firstScreenMarker = true; });
+    api.release();
+    await visible(page, '.chat-examples[data-mode=setup] .chat-settings');
+    const en = await page.evaluate(() => document.documentElement.lang === 'en');
+    const input = page.locator('.chat-input'), action = page.locator('.chat-setup .chat-settings');
+    assert.equal(await page.locator('.chat-examples h2').textContent(), en ? 'What should I do on the desktop?' : '要我在桌面上做什么？');
+    assert.equal(await page.locator('.chat-setup p').textContent(), en ? 'One step left: set up an AI model' : '还差一步：配置 AI 模型');
+    assert.equal(await action.textContent(), en ? 'Set up model' : '配置模型');
+    assert.equal(await page.locator('.chat-examples > button').count(), 0);
+    assert.equal(await page.locator('.chat-example').count(), 3);
+    assert.equal(await page.locator('.chat-examples').evaluate(el => el.childElementCount), 5);
+    assert.equal(await action.evaluate(el => el.tagName), 'A');
+    assert.equal(await action.getAttribute('href'), '/console#agent');
+    assert.equal(await action.getAttribute('target'), '_blank');
+    assert.match(await action.getAttribute('rel'), /noopener/);
+    const style = await action.evaluate(el => ({ backgroundColor: getComputedStyle(el).backgroundColor }));
+    assert.notEqual(style.backgroundColor, 'rgba(0, 0, 0, 0)');
+    assert.notEqual(style.backgroundColor, 'transparent');
+    const actionBox = await action.boundingBox();
+    assert(actionBox.height >= 44);
+    assert(actionBox.y >= 0 && actionBox.y + actionBox.height <= page.viewportSize().height);
+    await fit(page);
+    if (page.context().browser().browserType().name() === 'chromium') {
+        await page.screenshot({ path: path.join(shots, label + '.png'), animations: 'disabled', scale: 'css' });
+    }
+
+    const measure = () => page.evaluate(() => {
+        const examples = document.querySelector('.chat-examples');
+        const setup = document.querySelector('.chat-setup');
+        return {
+            heading: examples.querySelector('h2').getBoundingClientRect().y,
+            setup: setup?.getBoundingClientRect().height || 0,
+            gap: parseFloat(getComputedStyle(examples).rowGap) || 0,
+            rows: [...examples.querySelectorAll('.chat-example, .chat-examples > button')].map(row => {
+                const box = row.getBoundingClientRect();
+                return { y: box.y, height: box.height };
+            }),
+        };
+    });
+    const before = await measure();
+    await page.locator('#desktop').evaluate(el => el.focus());
+    api.config(true);
+    await page.locator('.chat-examples[data-mode=configured] > button').first().waitFor();
+    const after = await measure();
+    assert(Math.abs(before.heading - after.heading) <= 8);
+    assert.equal(before.rows.length, after.rows.length);
+    const removed = before.setup + before.gap;
+    for (const [index, row] of before.rows.entries()) {
+        assert(Math.abs(row.y - removed - after.rows[index].y) <= 8, JSON.stringify({ before, after, index }));
+        assert(Math.abs(row.height - after.rows[index].height) <= 1, JSON.stringify({ before, after, index }));
+    }
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'desktop');
+
+    const draft = en ? 'Keep this draft' : '保留这份草稿';
+    await input.fill(draft);
+    api.config(false);
+    await visible(page, '.chat-examples[data-mode=setup] .chat-settings');
+    assert(await input.isHidden());
+    assert.equal(await input.inputValue(), draft);
+    await page.evaluate(() => document.activeElement?.blur());
+    api.config(true);
+    await page.locator('.chat-examples[data-mode=configured] > button').first().waitFor();
+    assert(await input.isVisible());
+    assert.equal(await input.inputValue(), draft);
+    assert.equal(await input.evaluate(el => el === document.activeElement), page.viewportSize().width === 1280);
+
+    api.config(false);
+    await visible(page, '.chat-examples[data-mode=setup] .chat-settings');
+    await choose(page, 0);
+    await hasText(page, '.chat-said', first);
+    assert.equal(await page.locator('.chat-setup').count(), 0);
+    await visible(page, '.chat-setup-composer .chat-settings');
+    assert(await input.isHidden());
+    assert((await page.locator('.chat-setup-composer .chat-settings').boundingBox()).height >= 44);
+    await fit(page);
+    api.config(true);
+    await visible(page, '.chat-input');
+    await hasText(page, '.chat-said', first);
+    api.config(false);
+    await visible(page, '.chat-setup-composer .chat-settings');
+    await hasText(page, '.chat-said', first);
+    assert(await page.evaluate(() => window.firstScreenMarker));
+}
+
 async function entryPoints(page, api, base) {
     api.config(false);
     await page.goto(base + '/auth/login?next=%2Fai#3');
@@ -1357,14 +1644,16 @@ async function entryPoints(page, api, base) {
     const chat = await popup;
     await chat.waitForURL('**/ai');
     await visible(chat, '.chat-settings');
-    api.config(true);
-    await ready(chat);
-    assert.equal(await chat.locator('h1').textContent(), 'New conversation');
     await chat.keyboard.press('Tab');
     assert.equal(await chat.evaluate(() => document.activeElement.id), 'skip');
     assert.notEqual(await chat.locator('#skip').evaluate(el => getComputedStyle(el).outlineStyle), 'none');
     await chat.keyboard.press('Enter');
     assert.equal(await chat.evaluate(() => document.activeElement.id), 'title');
+    await chat.locator('#title').evaluate(el => el.blur());
+    api.config(true);
+    await ready(chat);
+    assert.equal(await chat.locator('h1').textContent(), 'New conversation');
+    assert.equal(await chat.locator('.chat-input').evaluate(el => el === document.activeElement), chat.viewportSize().width === 1280);
     await chat.locator('.chat-examples button').last().click();
     await chat.waitForURL('**/ai#4');
     await chat.close();

@@ -14,7 +14,7 @@ const STRINGS = {
         more: '更多设置', proxy: '代理', effort: '思考强度', effortHint: '留空则不发送这个参数',
         coordinates: '坐标方式', normalized: '0–1000 网格', pixels: '图片像素', maxSide: '图片最长边（768–2048）',
         instructions: '每次任务都附带的说明', maxSteps: '单次任务最多步数（1–1000）', maxMinutes: '单次任务最长分钟数（1–240）',
-        save: '保存', saving: '正在保存…', saved: '已保存。', loading: '正在加载…', dirty: '有未保存的改动',
+        save: '保存', saving: '正在保存…', saved: '已保存。', startAI: '开始使用 AI', loading: '正在加载…', dirty: '有未保存的改动',
         test: '测试模型', stopTest: '停止测试', testTitle: '测试结果', testing: '正在测试…', testStopped: '测试已停止。', testBroken: '连接中断，测试没有完成。',
         network: '请求失败，请检查网络后重试。', unavailable: '控制台已禁用，不能在这里修改 AI 操作的设置。',
         test_running: '已有一个测试正在运行。', key_required: '接口地址变了，请重新填写 Key。', required: '请先填写接口地址和模型。',
@@ -41,7 +41,7 @@ const STRINGS = {
         more: 'More settings', proxy: 'Proxy', effort: 'Reasoning effort', effortHint: 'Empty: the parameter is not sent',
         coordinates: 'Coordinates', normalized: '0–1000 grid', pixels: 'Picture pixels', maxSide: 'Longest picture side (768–2048)',
         instructions: 'Instructions added to every task', maxSteps: 'Steps per task (1–1000)', maxMinutes: 'Minutes per task (1–240)',
-        save: 'Save', saving: 'Saving…', saved: 'Saved.', loading: 'Loading…', dirty: 'Unsaved changes',
+        save: 'Save', saving: 'Saving…', saved: 'Saved.', startAI: 'Start using AI', loading: 'Loading…', dirty: 'Unsaved changes',
         test: 'Test model', stopTest: 'Stop test', testTitle: 'Test result', testing: 'Testing…', testStopped: 'The test was stopped.', testBroken: 'The connection broke before the test finished.',
         network: 'Request failed. Check your connection and retry.', unavailable: 'The console is disabled, so the AI settings cannot be changed here.',
         test_running: 'Another test is already running.', key_required: 'The base URL changed. Enter the key again.', required: 'Enter the base URL and the model first.',
@@ -154,6 +154,9 @@ export function createAgentSettings(element) {
     const find = id => element.querySelector(`#agent-${id}`);
     const form = element.querySelector('form'), more = element.querySelector('details'), key = find('key'), recommend = find('recommend');
     const message = find('settings-message'), save = find('save'), testButton = find('test'), removeKey = find('key-remove');
+    const startAI = document.createElement('a');
+    startAI.id = 'agent-start-ai';
+    startAI.href = '/ai';
     const results = element.querySelector('.agent-settings-test'), list = results.querySelector('ol'), testStatus = find('test-status'), suggestion = find('suggestion');
     const controls = Object.fromEntries(Object.entries(FIELDS).map(([field, id]) => [field, find(id)]));
     const events = new AbortController();
@@ -192,7 +195,11 @@ export function createAgentSettings(element) {
         testButton.disabled = busy;
         testButton.textContent = agentText(testRequest ? 'stopTest' : 'test');
         const shown = status || (loading ? { key: 'loading' } : dirty ? { key: 'dirty' } : null);
-        message.textContent = shown ? agentText(shown.key) + (shown.detail ? ` ${shown.detail}` : '') : '';
+        message.replaceChildren(shown ? agentText(shown.key) + (shown.detail ? ` ${shown.detail}` : '') : '');
+        if (shown?.start) {
+            startAI.textContent = agentText('startAI');
+            message.append(' ', startAI);
+        }
         message.className = shown?.kind || '';
         renderTest();
     }
@@ -251,7 +258,7 @@ export function createAgentSettings(element) {
     async function load() {
         if (loading) return loading;
         if (saving || isDirty()) return true;
-        status = null;
+        if (!status?.start) status = null;
         loading = request('GET').then(data => { unavailable = false; accept(data); return true; }, error => {
             unavailable = error.code === 'unavailable';
             showError(error); return !unavailable;
@@ -259,13 +266,17 @@ export function createAgentSettings(element) {
         render();
         return loading;
     }
+    // On the desktop page these settings are embedded: there the AI button opens the
+    // sidebar, and a link to /ai would replace the desktop.
     async function store(patch, keepEdits) {
         saving = true; status = null; render();
+        const wasConfigured = snapshot?.configured;
         try {
             const data = await request('PUT', patch);
+            const becameConfigured = wasConfigured === false && data.configured;
             if (keepEdits) snapshot = { ...snapshot, key_set: data.key_set, configured: data.configured };
             else accept(data);
-            status = { key: 'saved', kind: 'success' };
+            status = { key: 'saved', kind: 'success', start: becameConfigured && window.top === window };
         } catch (error) { showError(error); }
         finally { saving = false; render(); }
     }
@@ -281,7 +292,7 @@ export function createAgentSettings(element) {
         if (!patch) return;
         if (!value('base_url') || !value('model')) { showError({ code: 'required' }); render(); return; }
         const controller = new AbortController(), run = { events: [], state: 'testing', coordinatesEdited: false };
-        testRequest = controller; test = run; status = null; render();
+        testRequest = controller; test = run; if (!status?.start) status = null; render();
         let ended = false;
         const receive = line => {
             if (ended || controller.signal.aborted || !line.trim()) return;
