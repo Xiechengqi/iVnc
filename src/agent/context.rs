@@ -18,7 +18,7 @@ const FOLDED_LINE_LIMIT: usize = 60;
 const TITLE_CHARS: usize = 120;
 pub(super) const FORMAT_REMINDER: &str = "Never use tool calls. Write each command as plain text on its own line, starting with the command name.";
 const READ_COMMAND: &str = "readall ends the batch and shows page text next round only, for articles, posts, lists or tables over about two screens, never for buttons or short pages. Note what you need, use readall 2 to continue and cite (link N) in done.\n";
-const KEEP_COMMAND: &str = "keep X1 Y1 X2 Y2 \"caption\" crops like zoom. Batch with note while visible, only for helpful visuals (products, films, videos, places, charts or as requested). Most simple questions need none. Never keep passwords, codes, private messages or payment data. Put [picture N] in done, even at list item ends. N starts at 1.\n";
+const KEEP_COMMAND: &str = "keep X1 Y1 X2 Y2 \"caption\" crops like zoom. Batch with note before input for helpful or requested visuals (products, films, videos, places, charts). Never keep passwords, codes, private messages or payment data. In done, put [picture N] right after its text. N starts at 1. The user sees the picture there, so don't mention kept pictures or screenshots.\n";
 const APP_COMMANDS: &str = "apps lists local apps and ends the batch\n\
     switch \"name or id\" changes apps and ends the batch\n\
     start \"name or id\" launches or switches to an app and ends the batch\n\
@@ -1013,7 +1013,11 @@ mod tests {
             assert!(request.instructions.contains(line));
         }
         assert_eq!(request.instructions.matches(KEEP_COMMAND).count(), 1);
-        assert!(KEEP_COMMAND.len() <= 320);
+        assert!(KEEP_COMMAND.len() <= 359);
+        assert!(KEEP_COMMAND.contains("put [picture N] right after its text"));
+        assert!(KEEP_COMMAND.contains(
+            "The user sees the picture there, so don't mention kept pictures or screenshots"
+        ));
         assert_eq!(request.instructions.matches(READ_COMMAND).count(), 1);
         assert!(READ_COMMAND.len() <= 240);
         assert!(request.instructions.len() < 3300 + KEEP_COMMAND.len() + READ_COMMAND.len());

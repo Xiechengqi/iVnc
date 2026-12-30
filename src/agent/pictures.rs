@@ -22,6 +22,27 @@ pub struct Kept {
     pub jpeg: Arc<[u8]>,
 }
 
+fn marker(text: &str) -> Option<(&str, &str)> {
+    let rest = text.strip_prefix("[picture ")?;
+    let n = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if n == 0 {
+        return None;
+    }
+    Some((&rest[..n], rest[n..].strip_prefix(']')?))
+}
+
+fn strip_marker_brackets<'a>(before: &'a str, mut after: &'a str) -> Option<(&'a str, &'a str)> {
+    let before = before.trim_end_matches(' ');
+    let (open, close) = [('(', ')'), ('（', '）'), ('[', ']'), ('【', '】')]
+        .into_iter()
+        .find(|(open, _)| before.ends_with(*open))?;
+    while let Some((_, rest)) = marker(after.trim_start_matches([' ', ',', '，', '、'])) {
+        after = rest;
+    }
+    let after = after.trim_start_matches(' ').strip_prefix(close)?;
+    Some((before.strip_suffix(open)?.trim_end_matches(' '), after))
+}
+
 // Offsets index the plain summary in JavaScript UTF-16 code units. Keep the
 // occurrence order even for repeated or adjacent markers at the same offset.
 pub(super) fn plain(text: &str, kept: &[Kept]) -> (String, Vec<(usize, u8)>) {
@@ -29,21 +50,23 @@ pub(super) fn plain(text: &str, kept: &[Kept]) -> (String, Vec<(usize, u8)>) {
     let mut positions = Vec::new();
     let mut offset = 0;
     let mut start = 0;
-    for (i, _) in text.match_indices("[picture ") {
-        let rest = &text[i + "[picture ".len()..];
-        let n = rest.bytes().take_while(u8::is_ascii_digit).count();
-        if n == 0 || rest.as_bytes().get(n) != Some(&b']') {
+    for (i, _) in text.match_indices('[') {
+        let Some((digits, after)) = marker(&text[i..]) else {
             continue;
+        };
+        // A bracketed group shares one offset, even when some numbers are missing.
+        if i >= start {
+            let before = &text[start..i];
+            let (before, after) = strip_marker_brackets(before, after).unwrap_or((before, after));
+            out.push_str(before);
+            offset += before.encode_utf16().count();
+            start = text.len() - after.len();
         }
-        let before = &text[start..i];
-        out.push_str(before);
-        offset += before.encode_utf16().count();
-        if let Ok(number) = rest[..n].parse::<u8>() {
+        if let Ok(number) = digits.parse::<u8>() {
             if kept.iter().any(|p| p.number == number) {
                 positions.push((offset, number));
             }
         }
-        start = text.len() - rest.len() + n + 1;
     }
     out.push_str(&text[start..]);
     (out, positions)
@@ -317,5 +340,27 @@ mod tests {
         );
         assert_eq!(plain(text, &[]), ("图😀和".into(), vec![]));
         assert_eq!(plain("[picture x]", &kept).0, "[picture x]");
+    }
+
+    #[test]
+    fn brackets_around_only_markers_disappear_before_counting_positions() {
+        let kept = [Kept {
+            number: 1,
+            ..Default::default()
+        }];
+        let text = "已保留（[picture 1]）。😀 ( [picture 2], [picture 1]、[picture 1] )\
+                    甲 [[picture 99999]]乙【[picture 1][picture 2]】[picture 1]";
+        assert_eq!(
+            plain(text, &kept),
+            (
+                "已保留。😀甲乙".into(),
+                vec![(3, 1), (6, 1), (6, 1), (8, 1), (8, 1)]
+            )
+        );
+        assert_eq!(plain(text, &[]), ("已保留。😀甲乙".into(), vec![]));
+        assert_eq!(
+            plain("A ([picture 1], text) [] 【[picture 1])", &kept),
+            ("A (, text) [] 【)".into(), vec![(3, 1), (15, 1)])
+        );
     }
 }
