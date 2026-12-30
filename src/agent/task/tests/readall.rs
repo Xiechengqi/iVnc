@@ -1,18 +1,37 @@
 use super::*;
 
+fn guide_scene() -> SceneState {
+    SceneState {
+        focused_window_title: Some(GUIDE.into()),
+        ..scene()
+    }
+}
+
+fn guide_picture(frame: u64) -> Picture {
+    Picture {
+        scene: guide_scene(),
+        ..picture(frame)
+    }
+}
+
+fn guide_scroll(h: &mut Harness, turn: u64, command: &str) -> String {
+    let next = act_and_fetch(h, turn, command, guide_picture(turn + 1));
+    assert!(has_start_turn(&next, turn + 1));
+    request_text(&next)
+}
+
 #[test]
 fn offer_once_after_two_rounds_even_with_notes_and_on_return() {
-    let mut h = Harness::apps();
-    h.start_task();
+    let mut h = browser_task("Read", guide_picture(1));
     for turn in 1..=4 {
-        let text = scroll_round(&mut h, turn, &format!("note \"row {turn}\"\n{SCROLL_DOWN}"));
+        let text = guide_scroll(&mut h, turn, &format!("note \"row {turn}\"\n{SCROLL_DOWN}"));
         assert_eq!(text.matches(READALL_NOTICE).count(), usize::from(turn == 2));
     }
     let pending = act_and_fetch(
         &mut h,
         5,
         &format!("note \"row 5\"\n{SCROLL_DOWN}"),
-        picture(6),
+        guide_picture(6),
     );
     assert_auto_read(&pending, 6);
     let next = h.result(6, ActionResult::Page(None));
@@ -23,7 +42,7 @@ fn offer_once_after_two_rounds_even_with_notes_and_on_return() {
         (7, SCROLL_UP),
         (8, SCROLL_DOWN),
     ] {
-        assert!(!scroll_round(&mut h, turn, command).contains(READALL_NOTICE));
+        assert!(!guide_scroll(&mut h, turn, command).contains(READALL_NOTICE));
     }
     let mut other = scene();
     other.focused_window_title = Some("Other".into());
@@ -37,10 +56,10 @@ fn offer_once_after_two_rounds_even_with_notes_and_on_return() {
     }
     h.text(12, "look\n");
     let mut back = scene();
-    back.focused_window_title = Some("(99+) Window".into());
+    back.focused_window_title = Some(format!("(99+) {GUIDE}"));
     assert!(!request_text(&h.round_with_scene(13, 13, back)).contains(READALL_NOTICE));
     for turn in 13..=14 {
-        assert!(!scroll_round(&mut h, turn, SCROLL_DOWN).contains(READALL_NOTICE));
+        assert!(!guide_scroll(&mut h, turn, SCROLL_DOWN).contains(READALL_NOTICE));
     }
 }
 
@@ -292,10 +311,9 @@ fn assert_auto_read(effects: &[Effect], id: u64) {
 }
 
 fn after_four_scrolls() -> Harness {
-    let mut h = Harness::apps();
-    h.start_task();
+    let mut h = browser_task("Read", guide_picture(1));
     for turn in 1..=4 {
-        let text = scroll_round(&mut h, turn, SCROLL_DOWN);
+        let text = guide_scroll(&mut h, turn, SCROLL_DOWN);
         assert_eq!(text.contains(READALL_NOTICE), turn == 2);
     }
     h
@@ -303,9 +321,94 @@ fn after_four_scrolls() -> Harness {
 
 fn pending_auto_read() -> Harness {
     let mut h = after_four_scrolls();
-    assert_auto_read(&act_and_fetch(&mut h, 5, SCROLL_DOWN, picture(6)), 6);
+    assert_auto_read(&act_and_fetch(&mut h, 5, SCROLL_DOWN, guide_picture(6)), 6);
     assert_eq!(h.machine.next_turn, 6);
     h
+}
+
+#[test]
+fn file_managers_and_document_editors_only_get_the_ordinary_scroll_offer() {
+    for (app, title) in [
+        ("Files", "Downloads — Files"),
+        ("Writer", "Report.odt - LibreOffice Writer"),
+    ] {
+        let mut h = apps_in(app);
+        let mut page = picture(1);
+        page.scene.focused_window_title = Some(title.into());
+        h.input(Input::Start {
+            text: "Read".into(),
+        });
+        h.round_with_picture(1, page.clone(), None);
+        for turn in 1..=3 {
+            h.reply(turn, "zoom 20 20 100 100\n");
+            let next = h.round_with_picture(turn + 1, page.clone(), None);
+            assert!(!request_text(&next).contains(ZOOM_OFFER), "{title}");
+        }
+        for turn in 4..=8 {
+            page.frame = turn + 1;
+            let next = act_and_fetch(&mut h, turn, SCROLL_DOWN, page.clone());
+            assert!(
+                has_start_turn(&next, turn + 1) && act_commands(&next).is_empty(),
+                "{title}"
+            );
+            let text = request_text(&next);
+            assert!(!text.contains(ZOOM_OFFER), "{title}");
+            assert_eq!(text.contains(READALL_NOTICE), turn == 5, "{title}");
+        }
+        assert!(h.machine.read_attempts.is_empty());
+        assert!(h.text(9, "readall\n").iter().any(|e| matches!(
+            e,
+            Effect::Act {
+                action: AgentAction::ReadAll {
+                    automatic: None,
+                    ..
+                },
+                ..
+            }
+        )));
+    }
+}
+
+#[test]
+fn one_window_needs_a_browser_title_or_a_known_web_app_or_browser_for_zoom_offer_and_auto_read() {
+    let web_app = |chrome| AppWindow::WebApp {
+        chrome,
+        other_site: "start Browser".into(),
+    };
+    for (title, window) in [
+        ("Results - Google Chrome", AppWindow::Other),
+        ("Results", web_app(true)),
+        ("Results", web_app(false)),
+        ("Results", AppWindow::Browser),
+    ] {
+        let mut h = Harness::apps();
+        let page = SceneState {
+            focused_window_title: Some(title.into()),
+            ..scene()
+        };
+        h.input(Input::Start {
+            text: "Read".into(),
+        });
+        h.round_with_scene_apps(
+            1,
+            1,
+            page.clone(),
+            Some(Ok(RunningApps {
+                window,
+                current_running: true,
+                ..Default::default()
+            })),
+        );
+        for turn in 1..=6 {
+            h.reply(turn, "zoom 20 20 100 100\n");
+            let next = h.round_with_scene(turn + 1, 1, page.clone());
+            if turn == 6 {
+                assert_auto_read(&next, 1);
+            } else {
+                assert_eq!(request_text(&next).contains(ZOOM_OFFER), turn == 3);
+            }
+        }
+    }
 }
 
 #[test]
@@ -375,35 +478,35 @@ fn bilibili_clipped_title_is_read_after_repeated_inspections_and_clicks_use_the_
 
 #[test]
 fn only_repeated_inspections_count_and_they_share_the_scroll_and_search_thresholds() {
-    let mut h = Harness::apps();
-    h.start_task();
+    let mut h = browser_task("Read", guide_picture(1));
     for (turn, reply) in [
         (1, "note \"ticket\"\nlook\n"),
         (2, "zoom 1 2 3\nlook\n"),
         (3, "look\n"),
     ] {
         h.reply(turn, reply);
-        assert!(!request_text(&h.start_round(turn + 1, 1)).contains(ZOOM_OFFER));
+        assert!(
+            !request_text(&h.round_with_scene(turn + 1, 1, guide_scene())).contains(ZOOM_OFFER)
+        );
     }
-    assert!(!scroll_round(&mut h, 4, SCROLL_DOWN).contains(ZOOM_OFFER));
+    assert!(!guide_scroll(&mut h, 4, SCROLL_DOWN).contains(ZOOM_OFFER));
     h.reply(5, "wait 100\nlook\n");
     h.tick(100);
-    let text = request_text(&h.start_round(6, 5));
+    let text = request_text(&h.round_with_scene(6, 5, guide_scene()));
     assert!(text.contains(ZOOM_OFFER) && !text.contains(READALL_NOTICE));
-    scroll_round(&mut h, 6, "key ctrl+f");
-    scroll_round(&mut h, 7, "key escape");
+    guide_scroll(&mut h, 6, "key ctrl+f");
+    guide_scroll(&mut h, 7, "key escape");
     h.reply(8, "look\n");
-    assert_auto_read(&h.start_round(9, 8), 4);
+    assert_auto_read(&h.round_with_scene(9, 8, guide_scene()), 4);
 }
 
 #[test]
 fn waits_on_a_loaded_page_still_lead_to_a_read_after_the_idle_reminder() {
-    let mut h = Harness::apps();
-    h.start_task();
+    let mut h = browser_task("Read", guide_picture(1));
     for turn in 1..=6 {
         h.reply(turn, "wait 3000\nlook\n");
         h.tick(3000);
-        let next = h.start_round(turn + 1, 1);
+        let next = h.round_with_scene(turn + 1, 1, guide_scene());
         if turn == 6 {
             assert_auto_read(&next, 1);
         } else {
@@ -451,7 +554,7 @@ fn ignored_offer_reads_once_before_turn_six_and_keeps_the_same_numbered_part_for
     assert_eq!(h.machine.next_turn, 6);
     assert_eq!(h.machine.steps.last().unwrap().kind, "readall");
     check_private(&h);
-    let first = h.start_round(6, 7);
+    let first = h.round_with_scene(6, 7, guide_scene());
     assert!(has_start_turn(&first, 6));
     assert_eq!(request_text(&first).matches(FIRST_PART).count(), 1);
     assert!(!request_text(&first).contains(AUTO_NOTICE));
@@ -461,18 +564,18 @@ fn ignored_offer_reads_once_before_turn_six_and_keeps_the_same_numbered_part_for
     assert!(prompt.contains(PRIVATE) && !prompt.contains("museum.example"));
     assert!(prompt.split_once('\n').unwrap().1.chars().count() <= 24_000);
 
-    let second = act_and_fetch(&mut h, 6, SCROLL_DOWN, picture(8));
+    let second = act_and_fetch(&mut h, 6, SCROLL_DOWN, guide_picture(8));
     assert!(!request_text(&second).contains(FIRST_PART));
     assert_eq!(page_prompt(&second).unwrap(), prompt);
     check_private(&h);
     h.reply(7, "note \"row\"\nzoom 20 20 100 100\n");
-    let third = h.start_round(8, 9);
+    let third = h.round_with_scene(8, 9, guide_scene());
     assert_eq!(page_prompt(&third).unwrap(), prompt);
     check_private(&h);
     h.text(8, "look\n");
-    assert!(page_prompt(&h.start_round(9, 10)).is_none());
+    assert!(page_prompt(&h.round_with_scene(9, 10, guide_scene())).is_none());
     for turn in 9..=14 {
-        let next = act_and_fetch(&mut h, turn, SCROLL_DOWN, picture(turn + 2));
+        let next = act_and_fetch(&mut h, turn, SCROLL_DOWN, guide_picture(turn + 2));
         assert!(!request_text(&next).contains(READALL_NOTICE));
         assert!(page_prompt(&next).is_none());
     }
@@ -506,7 +609,7 @@ fn automatic_failure_sends_the_pending_request_immediately_and_is_not_retried() 
         let text = request_text(&next);
         assert!(!text.contains(AUTO_NOTICE) && !text.contains(NO_TEXT));
         for turn in 6..=10 {
-            assert!(!scroll_round(&mut h, turn, SCROLL_DOWN).contains(READALL_NOTICE));
+            assert!(!guide_scroll(&mut h, turn, SCROLL_DOWN).contains(READALL_NOTICE));
         }
         assert_eq!(
             h.machine
@@ -552,7 +655,7 @@ fn takeover_and_lease_loss_discard_an_automatic_read_and_its_late_result() {
         if takeover {
             h.input(Input::Resume);
         }
-        let next = h.start_round(7, 7);
+        let next = h.round_with_scene(7, 7, guide_scene());
         assert!(has_start_turn(&next, 6));
         assert!(page_prompt(&next).is_none() && !request_text(&next).contains(AUTO_NOTICE));
         check_private(&h);
@@ -564,23 +667,23 @@ fn automatic_read_waits_for_a_safe_picture_and_a_closed_find_field() {
     for scene in [
         SceneState {
             text_focus: TextFocus::Password,
-            ..scene()
+            ..guide_scene()
         },
         SceneState {
             text_focus: TextFocus::Text,
-            ..scene()
+            ..guide_scene()
         },
         SceneState {
             window_count: 2,
-            ..scene()
+            ..guide_scene()
         },
         SceneState {
             can_read_page: false,
-            ..scene()
+            ..guide_scene()
         },
         SceneState {
             blank: true,
-            ..scene()
+            ..guide_scene()
         },
     ] {
         let mut h = after_four_scrolls();
@@ -594,12 +697,12 @@ fn automatic_read_waits_for_a_safe_picture_and_a_closed_find_field() {
             },
         );
         assert!(act_commands(&next).is_empty() && has_start_turn(&next, 6));
-        assert_auto_read(&act_and_fetch(&mut h, 6, SCROLL_DOWN, picture(7)), 7);
+        assert_auto_read(&act_and_fetch(&mut h, 6, SCROLL_DOWN, guide_picture(7)), 7);
     }
     let mut h = after_four_scrolls();
-    scroll_round(&mut h, 5, "key ctrl+f");
-    scroll_round(&mut h, 6, "type \"tickets\"");
-    assert_auto_read(&act_and_fetch(&mut h, 7, "key escape", picture(8)), 8);
+    guide_scroll(&mut h, 5, "key ctrl+f");
+    guide_scroll(&mut h, 6, "type \"tickets\"");
+    assert_auto_read(&act_and_fetch(&mut h, 7, "key escape", guide_picture(8)), 8);
 }
 
 #[test]
@@ -656,10 +759,9 @@ fn automatic_read_with_a_browser_beside_the_original_web_app_requires_a_known_st
 #[test]
 fn confirmed_cleanup_suppresses_due_offers_automatic_reads_and_retained_page_text() {
     for count in [2, 5] {
-        let mut h = Harness::apps();
-        h.start_task();
+        let mut h = browser_task("Read", guide_picture(1));
         for turn in 1..count {
-            scroll_round(&mut h, turn, SCROLL_DOWN);
+            guide_scroll(&mut h, turn, SCROLL_DOWN);
         }
         h.reply(count, &format!("{SCROLL_DOWN}\nlook\n"));
         h.result(count, ActionResult::Ok);
@@ -667,7 +769,7 @@ fn confirmed_cleanup_suppresses_due_offers_automatic_reads_and_retained_page_tex
         // Cleanup starts with work already due on the next picture.
         h.machine.done_check.given(h.machine.next_command);
         h.machine.done_check.confirmed = true;
-        let next = h.start_round(count + 1, count + 1);
+        let next = h.round_with_scene(count + 1, count + 1, guide_scene());
         assert!(has_start_turn(&next, count + 1) && act_commands(&next).is_empty());
         assert!(!request_text(&next).contains(READALL_NOTICE));
     }
@@ -683,19 +785,18 @@ fn confirmed_cleanup_suppresses_due_offers_automatic_reads_and_retained_page_tex
 
 #[test]
 fn count_three_more_rounds_from_the_actual_offer_including_search_but_not_look() {
-    let mut h = Harness::apps();
-    h.start_task();
+    let mut h = browser_task("Read", guide_picture(1));
     for turn in 1..=4 {
-        let mut next = picture(turn + 1);
+        let mut next = guide_picture(turn + 1);
         next.scene.can_read_page = turn == 4;
         let effects = act_and_fetch(&mut h, turn, SCROLL_DOWN, next);
         assert_eq!(request_text(&effects).contains(READALL_NOTICE), turn == 4);
     }
-    scroll_round(&mut h, 5, "key ctrl+f");
-    scroll_round(&mut h, 6, "key escape");
+    guide_scroll(&mut h, 5, "key ctrl+f");
+    guide_scroll(&mut h, 6, "key escape");
     h.text(7, "look\n");
-    assert!(has_start_turn(&h.start_round(8, 8), 8));
-    assert_auto_read(&act_and_fetch(&mut h, 8, SCROLL_DOWN, picture(9)), 8);
+    assert!(has_start_turn(&h.round_with_scene(8, 8, guide_scene()), 8));
+    assert_auto_read(&act_and_fetch(&mut h, 8, SCROLL_DOWN, guide_picture(9)), 8);
 }
 
 fn read_page() -> Harness {
@@ -807,7 +908,7 @@ fn a_stale_picture_or_a_changed_title_during_a_copy_cannot_receive_private_text(
             ..scene()
         },
     );
-    h.change(8, h.now, false, 0.9);
+    h.change_with_scene(8, h.now, 0.9, guide_scene());
     let next = h.result(6, ActionResult::Page(PageText::from_copy(PRIVATE, 1)));
     assert!(page_prompt(&next).is_none() && !request_text(&next).contains(AUTO_NOTICE));
     check_private(&h);
@@ -846,9 +947,12 @@ fn an_attempt_is_remembered_even_after_its_scroll_counters_are_evicted() {
     }
     h.text(turn, "look\n");
     turn += 1;
-    assert!(has_start_turn(&h.start_round(turn, turn), turn));
+    assert!(has_start_turn(
+        &h.round_with_scene(turn, turn, guide_scene()),
+        turn
+    ));
     for n in turn..turn + 6 {
-        assert!(!scroll_round(&mut h, n, SCROLL_DOWN).contains(READALL_NOTICE));
+        assert!(!guide_scroll(&mut h, n, SCROLL_DOWN).contains(READALL_NOTICE));
     }
     assert_eq!(
         h.machine

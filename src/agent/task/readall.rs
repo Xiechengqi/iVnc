@@ -100,32 +100,35 @@ impl PageCopy {
 }
 
 impl TaskMachine {
-    fn automatic_read_window(&self, scene: &SceneState, offer: &ReadOffer) -> bool {
-        if !scene.can_auto_read()
-            || scene.window_count != offer.windows
-            || self.latest_windows != offer.windows
-            || self.latest_title != scene.focused_window_title
-            || matches!(
-                self.latest_text_focus,
-                TextFocus::Text | TextFocus::Password
-            )
-            || matches!(self.done_check.dialog, Some(cleanup::CloseDialog::Open(_)))
+    fn readall_web_page(&self, scene: &SceneState) -> bool {
+        // Check the registered browser directly. focused() also returns Browser
+        // for an unidentified window alongside a Chrome web app.
+        if page_title(scene).and_then(browser_suffix).is_some()
+            || matches!(self.app_window, AppWindow::Browser)
+            || matches!(self.app_window.focused(scene), AppWindow::WebApp { .. })
         {
-            return false;
-        }
-        if scene.window_count == 1 || page_title(scene).and_then(browser_suffix).is_some() {
             return true;
         }
         // Chrome's Ctrl+T creates a second window. The original app can be
         // identified by its key even while the browser is still open.
-        if matches!(self.app_window.focused(scene), AppWindow::WebApp { .. }) {
-            return true;
-        }
         let first = self.done_check.first_windows.get(self.target.app_id());
         matches!(self.app_window, AppWindow::WebApp { chrome: true, .. })
             && matches!(first, Some(WindowHistory(Some(title), 1, key))
                 if *key == scene.focused_window_key
                     && !title.trim().is_empty() && browser_suffix(title).is_none())
+    }
+
+    fn automatic_read_window(&self, scene: &SceneState, offer: &ReadOffer) -> bool {
+        scene.can_auto_read()
+            && scene.window_count == offer.windows
+            && self.latest_windows == offer.windows
+            && self.latest_title == scene.focused_window_title
+            && !matches!(
+                self.latest_text_focus,
+                TextFocus::Text | TextFocus::Password
+            )
+            && !matches!(self.done_check.dialog, Some(cleanup::CloseDialog::Open(_)))
+            && self.readall_web_page(scene)
     }
 
     pub(super) fn readable_page(
@@ -158,7 +161,9 @@ impl TaskMachine {
         let scrolling = page.total.rounds + page.total.other_rounds;
         match &page.read_offer {
             None if scrolling >= 2 => Some(ReadDue::Offer(READALL_NOTICE)),
-            None if scrolling + page.total.inspections.saturating_sub(1) >= 2 => {
+            None if scrolling + page.total.inspections.saturating_sub(1) >= 2
+                && self.readall_web_page(scene) =>
+            {
                 Some(ReadDue::Offer(ZOOM_OFFER))
             }
             Some(offer)
