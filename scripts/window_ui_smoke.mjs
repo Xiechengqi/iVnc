@@ -89,6 +89,15 @@ async function point(selector, inside = false) {
     })()`);
 }
 async function click(selector, inside = false) { const p = await point(selector,inside); await clickPoint(p.x,p.y); }
+// The toolbar moves while a reloaded page adds its tools and tabs.
+let settled='';
+async function terminalButtonSettled() {
+    const before=settled;
+    settled=await evaluate(`window.__windowUiReloading?'':JSON.stringify(document.querySelector('#terminal-btn')?.getBoundingClientRect())||''`);
+    if(!settled||settled!==before) return false;
+    await delay(300);
+    return settled===await evaluate(`JSON.stringify(document.querySelector('#terminal-btn')?.getBoundingClientRect())`);
+}
 async function key(name, code = name, keyCode, modifiers = 0, text) {
     const params={key:name,code,modifiers,...(keyCode?{windowsVirtualKeyCode:keyCode}:{}),...(text?{text}:{})};
     await call('Input.dispatchKeyEvent',{type:'keyDown',...params}); await call('Input.dispatchKeyEvent',{type:'keyUp',...params});
@@ -477,14 +486,14 @@ try {
 
     const stored=await evaluate(`JSON.parse(sessionStorage.getItem(${JSON.stringify(stateKey)}))`);
     await evaluate('window.__windowUiReloading=true');await call('Page.reload');
-    await waitFor('reloaded desktop',()=>evaluate(`!window.__windowUiReloading&&!!document.querySelector('#terminal-btn')`));await click('#terminal-btn');
+    await waitFor('reloaded desktop',terminalButtonSettled);await click('#terminal-btn');
     await waitFor('restored terminal',()=>evaluate(`__terminalSent.some(m=>m.type==='resize')`));await assertBounds();
     assert.equal(await evaluate(`document.querySelector('[data-terminal-background]').dataset.terminalPinned`),'true');
     await assertDefaultGeometry();
     assert.equal(await evaluate(`document.querySelector('[data-terminal-background]').dataset.terminalBackground`),'opaque');
     assert.deepEqual(await evaluate(`JSON.parse(sessionStorage.getItem(${JSON.stringify(stateKey)}))`),stored);
     await evaluate(`sessionStorage.setItem(${JSON.stringify(stateKey)},'invalid-json');window.__windowUiReloading=true`);await call('Page.reload');
-    await waitFor('default desktop',()=>evaluate(`!window.__windowUiReloading&&!!document.querySelector('#terminal-btn')`));await click('#terminal-btn');
+    await waitFor('default desktop',terminalButtonSettled);await click('#terminal-btn');
     await waitFor('default terminal',()=>evaluate(`__terminalSent.some(m=>m.type==='resize')`));await assertBounds();
     assert.equal(await evaluate(`document.querySelector('[data-terminal-background]').dataset.terminalPinned`),'false');
     pass('tab-local window preferences survive refresh and invalid storage falls back to usable defaults');
@@ -498,7 +507,7 @@ try {
         }
     })()`});
     await evaluate('window.__windowUiReloading=true');await call('Page.reload');
-    await waitFor('storage-blocked desktop',()=>evaluate(`!window.__windowUiReloading&&!!document.querySelector('#terminal-btn')`));await click('#terminal-btn');
+    await waitFor('storage-blocked desktop',terminalButtonSettled);await click('#terminal-btn');
     await waitFor('storage-blocked terminal',()=>evaluate(`__terminalSent.some(m=>m.type==='resize')`));
     await drag('.resize-se',-90,-60);await drag('.web-terminal-floating .web-terminal-title',25,20);
     await click('#web-terminal-pin');await click('#web-terminal-restore');await assertDefaultGeometry();
