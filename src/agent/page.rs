@@ -10,6 +10,15 @@ use std::{
 const PART_CHARS: usize = 24_000;
 pub(crate) const NO_TEXT: &str = "no text; scroll instead";
 
+pub(crate) fn excalidraw_copy(text: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(text.trim())
+        .ok()
+        .as_ref()
+        .and_then(|value| value.get("type"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|kind| kind.starts_with("excalidraw"))
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PageText {
     part: u32,
@@ -382,6 +391,25 @@ pub(crate) fn rich_copy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn excalidraw_detection_requires_one_object_with_a_matching_type() {
+        for text in [
+            r#"{"type":"excalidraw"}"#,
+            " \n{\"type\":\"excalidraw/clipboard\",\"elements\":[]}\n",
+        ] {
+            assert!(excalidraw_copy(text));
+        }
+        for text in [
+            r#"{"type":"drawing"}"#,
+            r#"{"type":1}"#,
+            r#"[{"type":"excalidraw"}]"#,
+            r#"{"type":"excalidraw"} trailing"#,
+            "article {\"type\":\"excalidraw\"}",
+        ] {
+            assert!(!excalidraw_copy(text));
+        }
+    }
 
     #[test]
     fn readall_search_compares_the_full_query_and_ignores_link_markers() {

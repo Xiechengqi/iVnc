@@ -911,8 +911,9 @@ impl AgentService {
         machine.set_utc_offset(utc_offset);
         if let Some(conversation) = conversation {
             let mut inherited = BTreeMap::new();
-            if let Some(apps) = &self.inner.targets.apps {
-                for record in &prior {
+            let dragged_windows = self.inner.store.dragged_windows(conversation);
+            for record in &prior {
+                if let Some(apps) = &self.inner.targets.apps {
                     for (id, generation) in &record.started_apps {
                         if apps.generation(id).as_ref() == Some(generation) {
                             inherited.insert(id.clone(), generation.clone());
@@ -924,6 +925,7 @@ impl AgentService {
                 conversation,
                 conversation_context(&prior, utc_offset),
                 inherited,
+                dragged_windows,
             );
         }
         let mut state = self.inner.state.lock().unwrap();
@@ -4171,6 +4173,76 @@ mod tests {
         assert!(service.snapshot().task.is_none());
         server.abort();
         model.abort();
+    }
+
+    #[tokio::test]
+    async fn conversation_follow_up_keeps_drag_suppression() {
+        use super::super::run::tests::picture;
+        use crate::compositor::{agent_seat::ActionResult, observer::TextFocus};
+
+        let (base, mut requests, server) = mock_server(|_, turn| {
+            let reply = match turn {
+                1 => "drag 100 100 200 200\n",
+                2 => "done \"drawn\"\n",
+                _ => "zoom 20 20 100 100\n",
+            };
+            vec![chat_response(reply, 1, 1)]
+        })
+        .await;
+        let store = configured_store(&base);
+        let controls = ScriptControls::default();
+        for frame in 1..30 {
+            let mut browser = picture(frame);
+            browser.scene.focused_window_title = Some("Drawing - Google Chrome".into());
+            browser.scene.text_focus = TextFocus::None;
+            controls.pictures.lock().unwrap().push_back(browser);
+        }
+        let factory = Arc::new(PortFactory::new(controls));
+        let service = service_with_connector(store, None, factory_connector(&factory));
+        let first = service
+            .start("draw".into(), Some(&json!({"desktop":true})), None)
+            .unwrap();
+        factory.wait_connects(1).await;
+        factory.script(0).wait_actions(1).await;
+        factory.script(0).result(1, ActionResult::Ok);
+        let first = wait_task(&service, |view| {
+            view.id == first.id && view.state == TaskState::Done
+        })
+        .await;
+        while requests.try_recv().is_ok() {}
+
+        service
+            .start(
+                "make it red".into(),
+                Some(&json!({"desktop":true})),
+                Some(first.conversation),
+            )
+            .unwrap();
+        let mut follow_up = Vec::new();
+        for _ in 0..4 {
+            follow_up.push(soon(requests.recv()).await.unwrap().json().to_string());
+        }
+        let offer = "Zooming does not show text that is cut off or too small";
+        assert!(!follow_up[3].contains(offer));
+        service.stop().unwrap();
+        wait_task(&service, |view| view.ended_at.is_some()).await;
+        while requests.try_recv().is_ok() {}
+
+        service
+            .start(
+                "read a fresh drawing".into(),
+                Some(&json!({"desktop":true})),
+                None,
+            )
+            .unwrap();
+        let mut control = Vec::new();
+        for _ in 0..4 {
+            control.push(soon(requests.recv()).await.unwrap().json().to_string());
+        }
+        assert!(control[3].contains(offer));
+        service.stop().unwrap();
+        wait_task(&service, |view| view.ended_at.is_some()).await;
+        server.abort();
     }
 
     #[tokio::test]

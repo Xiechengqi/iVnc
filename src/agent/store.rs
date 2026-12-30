@@ -3,7 +3,7 @@ use super::{
     engine::{ApiKind, EngineConfig},
     pictures::{Kept, LIMIT, MAX_BYTES},
     sources::Links,
-    task::{Target, TaskMode, TaskRecord, TaskSettings, TaskView},
+    task::{DraggedWindows, Target, TaskMode, TaskRecord, TaskSettings, TaskView},
 };
 use crate::apps::error::ApiError;
 use rusqlite::{params, Connection, TransactionBehavior};
@@ -11,7 +11,7 @@ use rustix::fs::{openat, unlinkat, AtFlags, Dir, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     io::{Read, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
@@ -148,6 +148,7 @@ pub struct AgentStore {
     pictures: Option<fs::File>,
     // Late model usage and cleanup saves must preserve asynchronously resolved links.
     links: Mutex<HashMap<u64, Links>>,
+    dragged_windows: Mutex<(VecDeque<u64>, HashMap<u64, DraggedWindows>)>,
 }
 
 impl AgentStore {
@@ -222,6 +223,7 @@ impl AgentStore {
             warned: Mutex::default(),
             pictures: None,
             links: Mutex::default(),
+            dragged_windows: Mutex::default(),
         })
     }
 
@@ -291,6 +293,23 @@ impl AgentStore {
     }
 
     pub(super) fn enqueue(self: &Arc<Self>, record: Box<TaskRecord>) {
+        if !record.dragged_windows.is_empty() {
+            let mut dragged = self.dragged_windows.lock().unwrap();
+            let (order, windows) = &mut *dragged;
+            if let Some(position) = order.iter().position(|id| *id == record.view.conversation) {
+                order.remove(position);
+            }
+            order.push_back(record.view.conversation);
+            windows
+                .entry(record.view.conversation)
+                .or_default()
+                .merge(&record.dragged_windows);
+            while order.len() > HISTORY_LIMIT + 1 {
+                if let Some(old) = order.pop_front() {
+                    windows.remove(&old);
+                }
+            }
+        }
         let mut pending = self.pending.lock().unwrap();
         let idle = pending.is_empty();
         pending.insert(record.view.id, record);
@@ -553,7 +572,21 @@ impl AgentStore {
         Ok(())
     }
 
+    pub(super) fn dragged_windows(&self, conversation: u64) -> DraggedWindows {
+        self.dragged_windows
+            .lock()
+            .unwrap()
+            .1
+            .get(&conversation)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     pub(super) fn delete_conversation(&self, conversation: u64) -> Result<Vec<u64>, String> {
+        let mut dragged = self.dragged_windows.lock().unwrap();
+        dragged.1.remove(&conversation);
+        dragged.0.retain(|id| *id != conversation);
+        drop(dragged);
         let mut db = self.db.lock().unwrap();
         self.flush(&mut db);
         let tx = db.transaction().map_err(|e| e.to_string())?;
