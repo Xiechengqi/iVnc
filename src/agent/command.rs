@@ -84,6 +84,13 @@ pub enum Command {
         x2: f64,
         y2: f64,
     },
+    Keep {
+        x1: f64,
+        y1: f64,
+        x2: f64,
+        y2: f64,
+        caption: String,
+    },
     Draw(Drawing),
     Note {
         text: String,
@@ -224,6 +231,7 @@ impl Command {
             | Self::Switch { .. }
             | Self::Start { .. }
             | Self::Close { .. }
+            | Self::Keep { .. }
             | Self::Draw(_) => self.source(),
             Self::Zoom { x1, y1, x2, y2 } => format!(
                 "zoom {} {} {} {}",
@@ -346,6 +354,20 @@ impl Command {
                 number_text(*y1),
                 number_text(*x2),
                 number_text(*y2)
+            ),
+            Self::Keep {
+                x1,
+                y1,
+                x2,
+                y2,
+                caption,
+            } => format!(
+                "keep {} {} {} {} \"{}\"",
+                number_text(*x1),
+                number_text(*y1),
+                number_text(*x2),
+                number_text(*y2),
+                escape_quoted(caption)
             ),
             Self::Note { text } => format!("note \"{}\"", escape_quoted(text)),
             Self::Ask { text } => format!("ask \"{}\"", escape_quoted(text)),
@@ -932,7 +954,7 @@ pub(super) fn parse_command(line: &str) -> Result<Command, String> {
                 Ok(Command::Start { name: app })
             }
         }
-        "zoom" => parse_zoom(scanner),
+        "zoom" | "keep" => parse_area(scanner, name.eq_ignore_ascii_case("keep")),
         "draw" => parse_draw(scanner),
         "note" => parse_text_command(scanner, false).and_then(|text| {
             text.ok_or_else(|| "empty text".to_string())
@@ -980,6 +1002,7 @@ fn known_command(name: &str) -> bool {
             | "start"
             | "close"
             | "zoom"
+            | "keep"
             | "draw"
             | "note"
             | "ask"
@@ -1352,17 +1375,34 @@ fn parse_draw(mut scanner: Scanner<'_>) -> Result<Command, String> {
     Ok(Command::Draw(Drawing { shape, label }))
 }
 
-fn parse_zoom(mut scanner: Scanner<'_>) -> Result<Command, String> {
+fn parse_area(mut scanner: Scanner<'_>, keep: bool) -> Result<Command, String> {
     let (x1, y1) = parse_point(&mut scanner).map_err(|_| "invalid coordinates".to_string())?;
     if !scanner.skip_ws() {
         return Err("invalid coordinates".into());
     }
     let (x2, y2) = parse_point(&mut scanner).map_err(|_| "invalid coordinates".to_string())?;
-    parse_label(scanner.rest(), false)?;
+    let label = parse_label(scanner.rest(), false)?;
     let (x1, x2) = if x1 <= x2 { (x1, x2) } else { (x2, x1) };
     let (y1, y2) = if y1 <= y2 { (y1, y2) } else { (y2, y1) };
     if x1 == x2 || y1 == y2 {
-        return Err("zoom area is empty".into());
+        return Err(if keep {
+            "keep area is empty"
+        } else {
+            "zoom area is empty"
+        }
+        .into());
+    }
+    if keep {
+        let caption = label
+            .filter(|s| !s.trim().is_empty())
+            .ok_or("missing picture caption")?;
+        return Ok(Command::Keep {
+            x1,
+            y1,
+            x2,
+            y2,
+            caption,
+        });
     }
     Ok(Command::Zoom { x1, y1, x2, y2 })
 }
@@ -1691,6 +1731,7 @@ pub fn to_agent_action(
         | Command::Start { .. }
         | Command::Close { .. }
         | Command::Zoom { .. }
+        | Command::Keep { .. }
         | Command::Draw(_)
         | Command::Note { .. }
         | Command::Ask { .. }
@@ -2465,6 +2506,33 @@ mod tests {
             assert_eq!(zoom, command(plain));
             assert_eq!(zoom.source(), plain);
             assert_eq!(zoom.describe(), plain);
+        }
+    }
+
+    #[test]
+    fn keep_streams_quoted_captions_and_uses_zoom_coordinates() {
+        let mut parser = LineParser::default();
+        for chunk in ["- keep (340,", " 470) 200 510 ", "\"指", "导价 \\\"A\\\"\""] {
+            assert!(parser.push(chunk).is_empty());
+        }
+        let kept = command("keep 200 470 340 510 “指导价 \"A\"”");
+        assert_eq!(
+            parser.push("\nnote \"ok\"\n"),
+            [
+                Line::Command(kept.clone()),
+                Line::Command(command("note \"ok\""))
+            ]
+        );
+        assert_eq!(kept.source(), r#"keep 200 470 340 510 "指导价 \"A\"""#);
+        assert_eq!(command(&kept.source()), kept);
+        for bad in [
+            "keep 1 2 3 4",
+            "keep 1 2 3 4 \" \"",
+            "keep 1 2 3 4 caption",
+            "keep 1 2 1 4 \"x\"",
+            "keep 1 2 3 4 \"open",
+        ] {
+            assert!(parse_command(bad).is_err(), "{bad}");
         }
     }
 

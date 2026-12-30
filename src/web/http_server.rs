@@ -106,6 +106,19 @@ pub async fn run_http_server_with_webrtc(
     apps_state: Option<Arc<AppsState>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let listener = TcpListener::bind((state.config.http.host.as_str(), port)).await?;
+    // Opening an existing picture store sweeps orphaned crops even before
+    // anyone opens the chat. Keep agent storage lazy on a fresh installation.
+    if state.config.agent.enabled && !crate::remote::worker::is_worker() {
+        let shared = state.clone();
+        tokio::task::spawn_blocking(move || {
+            if crate::paths::ivnc_home()
+                .join(crate::agent::store::PICTURE_DIR)
+                .is_dir()
+            {
+                let _ = shared.agent_store();
+            }
+        });
+    }
     let app = http_router(state.clone(), session_manager.as_ref(), apps_state);
     // Start IPv4 fetching task
     let ipv4_state = state.clone();
@@ -253,6 +266,10 @@ fn http_router(
         )
         .route("/api/agent/ws", get(crate::agent::service::ws_handler))
         .route("/api/agent/picture", get(crate::agent::api::picture))
+        .route(
+            "/api/agent/picture/{task}/{number}",
+            get(crate::agent::api::picture),
+        )
         .route(
             "/api/agent/tasks",
             get(crate::agent::api::tasks).delete(crate::agent::api::tasks),
@@ -3163,6 +3180,10 @@ mod tests {
                 .route("/ai", get(super::ai_handler))
                 .route("/ai.html", get(super::ai_handler))
                 .route("/api/agent/picture", get(crate::agent::api::picture))
+                .route(
+                    "/api/agent/picture/{task}/{number}",
+                    get(crate::agent::api::picture),
+                )
                 .layer(middleware::from_fn_with_state(
                     state.clone(),
                     auth::middleware,
@@ -3199,13 +3220,13 @@ mod tests {
                 }
             }
             if login && enabled {
-                let req = Request::get("/api/agent/picture")
-                    .body(Body::empty())
-                    .unwrap();
-                assert_eq!(
-                    app.call(req).await.unwrap().status(),
-                    StatusCode::UNAUTHORIZED
-                );
+                for uri in ["/api/agent/picture", "/api/agent/picture/1/2"] {
+                    let req = Request::get(uri).body(Body::empty()).unwrap();
+                    assert_eq!(
+                        app.call(req).await.unwrap().status(),
+                        StatusCode::UNAUTHORIZED
+                    );
+                }
             }
         }
     }

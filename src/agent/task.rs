@@ -8,6 +8,7 @@ use super::{
         TaskContext,
     },
     engine::{EngineError, EngineErrorKind, EngineEvent, TurnTiming, Usage},
+    pictures::{self, Kept},
     port::AgentPortEvent,
 };
 use crate::compositor::{
@@ -244,6 +245,14 @@ pub struct TaskView {
     pub page: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pages: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) pictures: Vec<Kept>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) placements: Vec<(usize, u8)>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) page_apps: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "super::sources::Links::is_empty")]
+    pub(super) links: super::sources::Links,
     pub question: Option<String>,
     pub summary: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -283,6 +292,8 @@ pub struct TaskRecord {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Continuation {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    kept: Vec<Kept>,
     history: History,
     next_round: u64,
     next_turn: u64,
@@ -1307,6 +1318,12 @@ fn cleanup_notice(
 }
 
 impl TaskRecord {
+    pub(super) fn pictures(&self) -> &[Kept] {
+        self.continuation
+            .as_ref()
+            .map_or(&self.view.pictures, |saved| &saved.kept)
+    }
+
     pub(super) fn valid(&self, id: u64, ended: bool) -> bool {
         self.view.id == id
             && terminal(self.view.state) == ended
@@ -1350,7 +1367,11 @@ impl TaskRecord {
     fn remember(&mut self, history: &History, cleanup: Option<&AppCleanup>) {
         self.utc_offset = history.utc_offset;
         self.corrections = history.user_texts().skip(1).map(str::to_owned).collect();
-        self.notes = history.notes().to_vec();
+        self.notes = history
+            .notes()
+            .iter()
+            .map(|note| pictures::plain(note, &[]).0)
+            .collect();
         if let Some(cleanup) = cleanup {
             self.started_apps.clone_from(&cleanup.started);
         }
@@ -1361,7 +1382,9 @@ impl TaskRecord {
         if let Some(saved) = self.continuation.take() {
             if let Some(answer) = saved.done_check.shown_answer() {
                 self.view.state = TaskState::Done;
-                self.view.summary = Some(answer.clone());
+                if !self.view.tidying {
+                    self.view.summary = Some(pictures::plain(answer, &saved.kept).0);
+                }
             }
             self.remember(&saved.history, saved.cleanup.as_ref());
         }
@@ -1413,6 +1436,7 @@ pub struct CloseApp {
 
 #[derive(Clone, Debug, Default)]
 pub struct RunningApps {
+    pub chrome_app: bool,
     pub others: Vec<String>,
     pub with_windows: Vec<String>,
     pub current_running: bool,
@@ -1441,6 +1465,10 @@ pub enum Input {
     Listed {
         epoch: u64,
         result: Result<String, String>,
+    },
+    Kept {
+        turn: u64,
+        result: Result<Kept, String>,
     },
     AppStarted {
         id: String,
@@ -1500,6 +1528,11 @@ pub enum Input {
 
 #[derive(Clone, Debug)]
 pub enum Effect {
+    Keep {
+        turn: u64,
+        picture: Picture,
+        rect: NormalizedRect,
+    },
     List {
         epoch: u64,
     },
@@ -1557,7 +1590,7 @@ pub enum Effect {
         action: AgentAction,
     },
     Save(Box<TaskRecord>),
-    PublishView(TaskView),
+    PublishView(Box<TaskView>),
     Annotate(Annotation),
     PublishCursor {
         x: f64,
@@ -1779,6 +1812,7 @@ enum QueuedItem {
     Address(QueuedInput),
     AfterWait(Vec<Line>),
     Draw(QueuedInput),
+    Keep(QueuedInput, NormalizedRect),
     App(QueuedInput),
     Wait {
         sequence: u64,
@@ -2006,6 +2040,7 @@ struct Round {
     zoom_large_change: bool,
     batch_notice: Option<String>,
     zoom_next: Option<NormalizedRect>,
+    keeping: Option<CommandRecord>,
     checking_apps: bool,
     done_check_pending: Option<CleanupCheck>,
     say_pending: bool,
@@ -2563,13 +2598,22 @@ fn loading_address(title: &str) -> bool {
     }
 }
 
-fn web_page_title(scene: &SceneState) -> Option<String> {
-    let title = page_title(scene)?;
-    let tab = sanitize_title(title.strip_suffix(browser_suffix(title)?)?, 80);
+fn web_page_title(scene: &SceneState, chrome_app: bool) -> Option<String> {
+    let title = scene.focused_window_title.as_deref()?;
+    match browser_suffix(title) {
+        Some(suffix) => clean_page_title(title.strip_suffix(suffix)?),
+        None if chrome_app => clean_page_title(title),
+        None => None,
+    }
+}
+
+pub(super) fn clean_page_title(title: &str) -> Option<String> {
+    let tab = sanitize_title(without_unread_count(title), 80);
     let tab = tab.trim();
-    if blank_tab(title)
-        || matches!(tab, "" | "Untitled" | "about:blank" | "无标题" | "未命名")
-        || web_error_title(tab)
+    if matches!(
+        tab,
+        "New Tab" | "新标签页" | "新分頁" | "" | "Untitled" | "about:blank" | "无标题" | "未命名"
+    ) || web_error_title(tab)
         || loading_address(tab)
     {
         return None;
@@ -2580,6 +2624,8 @@ fn web_page_title(scene: &SceneState) -> Option<String> {
 // Separate from PageVisits, which drives reminders sent to the model.
 #[derive(Default)]
 struct WebPages {
+    app: String,
+    apps: BTreeMap<String, String>,
     current: Option<String>,
     titles: Vec<String>,
     frozen: bool,
@@ -2630,6 +2676,12 @@ impl WebPages {
         self.titles.push(title.clone());
         if self.titles.len() > 8 {
             self.titles.remove(0);
+        }
+        self.apps.retain(|old, _| self.titles.contains(old));
+        if !self.app.is_empty() {
+            self.apps.insert(title.clone(), self.app.clone());
+        } else {
+            self.apps.remove(title);
         }
     }
 }
@@ -3323,6 +3375,7 @@ pub struct TaskMachine {
     last_picture: Option<TaskPicture>,
     answer_picture: AnswerPicture,
     pages: WebPages,
+    kept: Vec<Kept>,
     prior_context: Option<String>,
     end_question: Option<String>,
     started: bool,
@@ -3437,6 +3490,7 @@ impl TaskMachine {
             last_picture: None,
             answer_picture: AnswerPicture::default(),
             pages: WebPages::default(),
+            kept: Vec::new(),
             prior_context: None,
             end_question: None,
             started: false,
@@ -3584,6 +3638,8 @@ impl TaskMachine {
         task.summary = view.summary;
         task.steps = view.steps;
         task.pages.titles = view.pages;
+        task.pages.apps = view.page_apps;
+        task.kept = saved.kept;
         task.pages.frozen =
             saved.done_check.answer.is_some() || saved.done_check.closing_answer.is_some();
         task.usage = view.usage;
@@ -3613,7 +3669,7 @@ impl TaskMachine {
             end_question: self.end_question.clone(),
             started_apps: BTreeMap::new(),
         };
-        // Pictures only live in memory. The record already retains user text separately.
+        // The full screen stays in memory. User text is retained separately.
         record.view.picture = None;
         record.view.page = None;
         record.view.corrections.clear();
@@ -3626,6 +3682,7 @@ impl TaskMachine {
                 round.append_corrections(&mut history);
             }
             record.continuation = Some(Continuation {
+                kept: self.kept.clone(),
                 history,
                 next_round: self.next_round,
                 next_turn: self.next_turn,
@@ -3676,7 +3733,7 @@ impl TaskMachine {
         }
         if self.dirty {
             self.dirty = false;
-            effects.push(Effect::PublishView(self.view(now)));
+            effects.push(Effect::PublishView(Box::new(self.view(now))));
         }
         effects
     }
@@ -3737,6 +3794,21 @@ impl TaskMachine {
             .done_check
             .shown_answer()
             .filter(|_| !terminal(self.state));
+        let mut summary = answer.or(self.summary.as_ref()).cloned();
+        let mut placements = Vec::new();
+        let mut pictures = Vec::new();
+        if let Some(text) = summary
+            .as_mut()
+            .filter(|_| answer.is_some() || self.state == TaskState::Done)
+        {
+            (*text, placements) = pictures::plain(text, &self.kept);
+            pictures.extend(
+                self.kept
+                    .iter()
+                    .filter(|p| placements.iter().any(|&(_, n)| n == p.number))
+                    .cloned(),
+            );
+        }
         TaskView {
             target: self.target.clone(),
             id: self.id,
@@ -3772,7 +3844,11 @@ impl TaskMachine {
             },
             pages: self.pages.titles.clone(),
             question: self.question.clone(),
-            summary: answer.or(self.summary.as_ref()).cloned(),
+            summary,
+            pictures,
+            placements,
+            page_apps: self.pages.apps.clone(),
+            links: Default::default(),
             tidying: answer.is_some(),
             activity: self.activity(),
             steps: self.steps.clone(),
@@ -3830,6 +3906,33 @@ impl TaskMachine {
                 {
                     self.app_result(result.map(CommandOutcome::Listed), None, now, effects);
                 }
+            }
+            Input::Kept { turn, result } => {
+                let Some(round) = self.round.as_mut().filter(|r| r.turn == turn) else {
+                    return;
+                };
+                let Some(mut record) = round.keeping.take() else {
+                    return;
+                };
+                let Command::Keep { caption, .. } = &record.command else {
+                    return;
+                };
+                record.result_at = now;
+                record.outcome = match result {
+                    Ok(mut kept) => {
+                        let number = self.kept.len() as u8 + 1;
+                        kept.number = number;
+                        kept.caption.clone_from(caption);
+                        kept.page.clone_from(&self.pages.current);
+                        kept.app.clone_from(&self.pages.app);
+                        self.kept.push(kept);
+                        self.pages.visit();
+                        self.save = true;
+                        CommandOutcome::Listed(format!("kept as picture {number}"))
+                    }
+                    Err(reason) => CommandOutcome::Rejected(reason),
+                };
+                round.records.push(record);
             }
             Input::AppStarted { id, generation } => {
                 self.dirty |= self.pages.current.take().is_some();
@@ -5190,7 +5293,12 @@ impl TaskMachine {
                 .or_else(|| self.settings.effort.clone()),
         };
         let request = self.context.build_request(prompt);
-        self.pages.current = picture.and_then(|p| web_page_title(&p.scene));
+        self.pages.app = self.target.app_id().to_owned();
+        let chrome_app = fetch
+            .as_ref()
+            .and_then(|f| f.running_apps.as_ref()?.as_ref().ok())
+            .is_some_and(|apps| apps.chrome_app);
+        self.pages.current = picture.and_then(|p| web_page_title(&p.scene, chrome_app));
         if let Some(scene) = picture.map(|p| &p.scene) {
             // Don't put the user's own tab in history just for passing through it.
             if !self.done_check.protects_page(
@@ -5290,6 +5398,7 @@ impl TaskMachine {
             zoom_large_change: false,
             batch_notice: None,
             zoom_next: None,
+            keeping: None,
             checking_apps: false,
             done_check_pending: None,
             say_pending: false,
@@ -5885,7 +5994,10 @@ impl TaskMachine {
         }
         if !matches!(
             line,
-            Command::Switch { .. } | Command::Start { .. } | Command::Note { .. }
+            Command::Switch { .. }
+                | Command::Start { .. }
+                | Command::Note { .. }
+                | Command::Keep { .. }
         ) {
             self.switches = 0;
         }
@@ -5920,6 +6032,33 @@ impl TaskMachine {
         }
         let sequence = round.count_command(&line);
         match line {
+            Command::Keep { x1, y1, x2, y2, .. } => {
+                let Some(picture) = &round.picture else {
+                    return;
+                };
+                let rect = zoom_rect((x1, y1, x2, y2), self.settings.coordinate_space, picture)
+                    .map_err(|reason| reason.replace("zoom", "keep"))
+                    .and_then(|rect| {
+                        pictures::check_size(picture.image_width, picture.image_height, rect)?;
+                        Ok(rect)
+                    });
+                match rect {
+                    Ok(rect) => {
+                        round.assistant_lines.push(line.source());
+                        round.items.push_back(QueuedItem::Keep(
+                            QueuedInput {
+                                sequence,
+                                command: line,
+                            },
+                            rect,
+                        ));
+                    }
+                    Err(reason) => round.invalid.push(ContextInvalidLine {
+                        line: line.source(),
+                        reason,
+                    }),
+                }
+            }
             Command::Note { text } => {
                 self.pages.visit();
                 self.remember_note(&text, round.picture.as_ref());
@@ -6409,7 +6548,11 @@ impl TaskMachine {
             if self.phase != Phase::Round || self.state != TaskState::Running {
                 return;
             }
-            if self.round.as_ref().is_some_and(|r| r.checking_apps) {
+            if self
+                .round
+                .as_ref()
+                .is_some_and(|r| r.checking_apps || r.keeping.is_some())
+            {
                 return;
             }
             if let Some(app) = self.round.as_ref().and_then(|round| round.app.as_ref()) {
@@ -6513,6 +6656,7 @@ impl TaskMachine {
             let ready = self.round.as_ref().is_some_and(|round| {
                 round.text_over()
                     && !round.checking_apps
+                    && round.keeping.is_none()
                     && round.active.is_none()
                     && round.app.is_none()
                     && round.wait.is_none()
@@ -6618,6 +6762,30 @@ impl TaskMachine {
             }
             QueuedItem::Input(input) | QueuedItem::Address(input) => {
                 self.start_input(input.sequence, input.command, now, effects)
+            }
+            QueuedItem::Keep(input, rect) => {
+                let Some(round) = self.round.as_mut() else {
+                    return;
+                };
+                let mut record = CommandRecord {
+                    sequence: input.sequence,
+                    command: input.command,
+                    outcome: CommandOutcome::Interrupted,
+                    started_at: now,
+                    result_at: now,
+                };
+                if self.kept.len() >= pictures::LIMIT {
+                    record.outcome =
+                        CommandOutcome::Rejected("at most 12 pictures per task".into());
+                    round.records.push(record);
+                } else if let Some(picture) = &round.picture {
+                    round.keeping = Some(record);
+                    effects.push(Effect::Keep {
+                        turn: round.turn,
+                        picture: picture.clone(),
+                        rect,
+                    });
+                }
             }
             QueuedItem::Draw(input) => self.draw(input, now, effects),
             QueuedItem::App(input) => {
@@ -9195,6 +9363,7 @@ fn command_kind(command: &Command) -> &'static str {
         Command::Start { .. } => "start",
         Command::Close { .. } => "close",
         Command::Zoom { .. } => "zoom",
+        Command::Keep { .. } => "keep",
         Command::Draw(_) => "draw",
         Command::Note { .. } => "note",
         Command::Ask { .. } => "ask",
@@ -9208,6 +9377,7 @@ fn skip_queued(round: &mut Round, now: Instant) {
         if let QueuedItem::Input(input)
         | QueuedItem::Address(input)
         | QueuedItem::App(input)
+        | QueuedItem::Keep(input, _)
         | QueuedItem::Draw(input) = item
         {
             // A click may have changed the screen before the scroll reached
@@ -9230,6 +9400,9 @@ fn skip_queued(round: &mut Round, now: Instant) {
 }
 
 fn resolve_unfinished(round: &mut Round, now: Instant) {
+    if let Some(record) = round.keeping.take() {
+        round.records.push(record);
+    }
     if let Some(active) = round.active.take() {
         round.records.push(CommandRecord {
             sequence: active.sequence,
@@ -9777,7 +9950,7 @@ mod tests {
 
     fn view(effects: &[Effect]) -> Option<&TaskView> {
         effects.iter().find_map(|effect| match effect {
-            Effect::PublishView(view) => Some(view),
+            Effect::PublishView(view) => Some(view.as_ref()),
             _ => None,
         })
     }
@@ -11148,7 +11321,10 @@ mod tests {
         assert!(text.contains("The picture is blank.") && !text.contains("The list is above"));
         assert!(h.machine.timing.picture_ready.is_none());
         assert!(h.machine.round.as_ref().unwrap().picture.is_none());
-        let effects = h.text(2, "click 1 2\nzoom 1 2 3 4\ndone\napps\n");
+        let effects = h.text(
+            2,
+            "click 1 2\nzoom 1 2 3 4\nkeep 0 0 100 100 \"x\"\ndone\napps\n",
+        );
         assert!(matches!(effects[0], Effect::List { .. }));
         assert!(act_commands(&effects).is_empty());
         let effects = h.input(Input::Listed {
@@ -11160,7 +11336,7 @@ mod tests {
             .any(|effect| matches!(effect, Effect::RunningApps { round: 3, .. })));
         let effects = h.running_apps(3, Ok(RunningApps::default()));
         let text = request_text(&effects);
-        assert_eq!(text.matches("a picture is required").count(), 3);
+        assert_eq!(text.matches("a picture is required").count(), 4);
         assert!(text.contains("The list is above; you need not call apps."));
         h.text(3, "start Mail\n");
         let effects = h.input(connected(h.machine.run_epoch, "Mail", true));
@@ -22345,6 +22521,117 @@ mod tests {
     }
 
     #[test]
+    fn keep_before_note_and_click_costs_no_input_or_extra_turn() {
+        let mut h = Harness::new(TaskSettings {
+            mode: TaskMode::Careful,
+            ..Default::default()
+        });
+        h.start_task();
+        let effects = h.reply(1, "keep 5 10 105 90 \"train\"\nnote \"G1\"\nclick 50 40\n");
+        assert!(effects
+            .iter()
+            .any(|e| matches!(e, Effect::Keep{turn:1,rect,..} if rect.x1==5 && rect.y2==90)));
+        assert!(act_commands(&effects).is_empty());
+        let click = h.input(Input::Kept {
+            turn: 1,
+            result: Ok(Kept::default()),
+        });
+        assert_eq!(act_commands(&click), [1]);
+        assert!(!click
+            .iter()
+            .any(|e| matches!(e, Effect::Fetch { .. } | Effect::StartTurn { .. })));
+        h.result(1, ActionResult::Ok);
+        h.tick(400);
+        let prompt = request_text(&h.start_round(2, 2));
+        assert!(
+            prompt.contains("kept as picture 1") && prompt.contains("G1"),
+            "{prompt}"
+        );
+        assert!(h.machine.view(h.now).pictures.is_empty());
+        let stop = h.input(Input::Stop);
+        assert!(saved(&stop).unwrap().pictures().is_empty());
+    }
+
+    #[test]
+    fn keep_survives_resume_and_is_shown_while_tidying_and_after_restart() {
+        let mut h = Harness::apps();
+        h.start_task();
+        h.reply(
+            1,
+            "keep 40 40 140 140 \"Cat\"\nnote \"Cat [picture 1]\"\nask \"More?\"\n",
+        );
+        let paused = h.input(Input::Kept {
+            turn: 1,
+            result: Ok(Kept::default()),
+        });
+        let data = serde_json::to_vec(saved(&paused).unwrap()).unwrap();
+        let mut record: TaskRecord = serde_json::from_slice(&data).unwrap();
+        assert!(record.view.pictures.is_empty());
+        assert_eq!(record.pictures()[0].caption, "Cat");
+        record.restart();
+        h.machine = TaskMachine::restore(record, TaskSettings::default(), true, h.now, 0).unwrap();
+        h.input(Input::Resume);
+        h.start_round(2, 2);
+        h.input(Input::AppStarted {
+            id: "editor".into(),
+            generation: "new".into(),
+        });
+        let effects = h.text(2, "done \"🐈[picture 1]\"\n");
+        let answer = view(&effects).unwrap();
+        assert!(answer.tidying);
+        assert_eq!(answer.placements, [(2, 1)]);
+        assert_eq!(answer.pictures[0].caption, "Cat");
+        let data = serde_json::to_vec(saved(&effects).unwrap()).unwrap();
+        let mut record: TaskRecord = serde_json::from_slice(&data).unwrap();
+        record.restart();
+        assert_eq!(record.view.state, TaskState::Done);
+        assert_eq!(record.view.summary.as_deref(), Some("🐈"));
+        assert_eq!(record.view.placements, [(2, 1)]);
+        assert_eq!(record.pictures()[0].caption, "Cat");
+        assert!(!super::super::conversation::context(&[record], None)
+            .unwrap()
+            .contains("[picture "));
+    }
+
+    #[test]
+    fn keep_limits_and_multiple_pictures_in_one_answer() {
+        let mut h = browser_task("Show trains", browser_picture(1, GUIDE));
+        let mut effects = h.reply(
+            1,
+            &format!(
+                "keep 0 0 39 70 \"tiny\"\n{}look\n",
+                "keep 0 0 100 70 \"train\"\n".repeat(13)
+            ),
+        );
+        for _ in 1..=12 {
+            assert!(effects.iter().any(|e| matches!(e, Effect::Keep { .. })));
+            effects = h.input(Input::Kept {
+                turn: 1,
+                result: Ok(Kept::default()),
+            });
+        }
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Keep { .. })));
+        let prompt = request_text(&h.round_with_picture(2, browser_picture(2, START_PAGE), None));
+        for text in [
+            "at least 40 pixels",
+            "at most 12 pictures",
+            "kept as picture 12",
+        ] {
+            assert!(prompt.contains(text), "{prompt}");
+        }
+        let end = h.reply(2, "done \"A[picture 12][picture 1][picture 13]\"");
+        let record = saved(&end).unwrap();
+        assert_eq!(record.view.summary.as_deref(), Some("A"));
+        assert_eq!(record.view.placements, [(1, 12), (1, 1)]);
+        assert_eq!(record.view.pictures.len(), 2);
+        assert!(record
+            .view
+            .pictures
+            .iter()
+            .all(|p| p.page.as_deref() == Some("Harbor guide")));
+    }
+
+    #[test]
     fn zoom_is_attached_to_next_round() {
         let mut h = Harness::new(TaskSettings::default());
         h.start_task();
@@ -23629,7 +23916,7 @@ mod tests {
             "Re:Zero",
         ] {
             let page = browser_picture(1, &format!("{title} - Chromium"));
-            assert_eq!(web_page_title(&page.scene).as_deref(), Some(title));
+            assert_eq!(web_page_title(&page.scene, false).as_deref(), Some(title));
         }
     }
 
@@ -23726,7 +24013,7 @@ mod tests {
         assert_eq!(view(&end).unwrap().pages, ["AB"]);
         let long = format!("{} - Chromium", "长".repeat(100));
         assert_eq!(
-            web_page_title(&browser_picture(1, &long).scene),
+            web_page_title(&browser_picture(1, &long).scene, false),
             Some("长".repeat(80))
         );
     }

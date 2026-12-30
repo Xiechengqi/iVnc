@@ -527,6 +527,37 @@ const cases=[
  await page.locator('.chat-examples').waitFor();
  await peer.close();
 }],
+['390 px illustrated list, source links, caption fallback and dialog in the sidebar',async page=>{
+ const foreign=[];
+ page.on('request',r=>{if(r.resourceType()==='image'&&r.url().includes('leak.invalid'))foreign.push(r.url())});
+ await page.evaluate(()=>Object.defineProperty(navigator,'clipboard',{value:{writeText:s=>{window.copied=s}}}));
+ const line='- **展览** ',url='https://gallery.example/p/1';
+ const answer={id:7,conversation:7,summary:line+'\n![不要加载](https://leak.invalid/a)',
+  pictures:[1,2,3].map(number=>({number,width:320,height:180,caption:'展品 '+number,page:'图册',src:'https://leak.invalid/b'})),
+  placements:[1,2,3].map(n=>[line.length,n]),pages:['图册'],links:{pictures:{1:url},pages:{图册:url}}};
+ await moveTask(page,null,1,{...answer,tidying:true});
+ await page.locator('.agent-capsule-main').click();
+ const grid=page.locator('.chat-tidying li > .chat-pictures');
+ await grid.waitFor();
+ await page.waitForFunction(()=>document.querySelectorAll('.chat-enlarge img').length===2&&document.querySelector('.chat-enlarge img')?.naturalWidth);
+ const images=grid.locator('img');
+ assert.deepEqual(await images.evaluateAll(nodes=>nodes.map(i=>[i.alt,i.loading])),[['展品 1','lazy'],['展品 2','lazy']]);
+ assert.equal((await images.first().boundingBox()).y,(await images.last().boundingBox()).y);
+ assert.equal(await grid.locator('figure').last().textContent(),'展品 3');
+ await grid.locator('button').first().click();
+ await page.getByRole('dialog',{name:'展品 1'}).waitFor();
+ await page.keyboard.press('Escape');
+ await page.locator('.chat-zoom').waitFor({state:'hidden'});
+ assert(await page.locator('.agent-sidebar').isVisible());
+ await page.locator('.chat-copy').click();
+ assert((await page.evaluate(()=>window.copied)).includes('展品 1 '+url));
+ assert.equal(await page.locator('.chat-source').count(),2);
+ await moveTask(page,null,2,{...answer,state:'done'});
+ await assertText(page,'.chat-pages a','gallery.example');
+ await moveTask(page,null,3,{...answer,state:'stopped'});
+ await page.locator('.chat-pictures').waitFor({state:'detached'});
+ assert.deepEqual(foreign,[]);
+}],
 ...[1280,390,320].map(width=>[width+' px answer picture in the sidebar, including the visible app',async page=>{
  await expenseForm(page);
  const form=page.locator('#expense');
@@ -2228,7 +2259,8 @@ async function serveApi(req,res){
  const send=(status,body)=>{res.statusCode=status;res.setHeader('Content-Type','application/json');res.end(JSON.stringify(body))};
  if(api.missing){res.statusCode=404;return res.end('Not found')}
  if(req.url==='/auth/session')return send(200,{authenticated:true,enabled:true,kind:'session',csrf:'test-token'});
- if(req.url==='/api/agent/picture'){
+ if(req.url==='/api/agent/picture/7/3')return send(404,{});
+ if(req.url==='/api/agent/picture'||/^\/api\/agent\/picture\/7\/[12]$/.test(req.url)){
   api.pictures++;
   res.setHeader('Content-Type','image/svg+xml');
   return res.end('<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180"><rect width="320" height="180" fill="#37566d"/></svg>');

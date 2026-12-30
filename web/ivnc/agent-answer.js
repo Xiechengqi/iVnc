@@ -52,7 +52,23 @@ function inline(text) {
     return parts.concat(text.slice(start));
 }
 
-export function parseAnswer(text) {
+// Only the server's placements can introduce a picture. Use private delimiters
+// during formatting so links, brackets and Markdown in the text stay literal.
+const group = /\0\d+\0(?:\s*\0\d+\0)*/g;
+const numbers = sequence => sequence.match(/\d+/g).map(Number);
+
+export function parseAnswer(text, placements = []) {
+    text = text.replaceAll('\0', '�');
+    if (placements.length) {
+        const chunks = [];
+        let start = 0;
+        for (const [at, n] of placements) {
+            if (!Number.isInteger(n) || !Number.isInteger(at) || at < start || at > text.length) continue;
+            chunks.push(text.slice(start, at), '\0' + n + '\0');
+            start = at;
+        }
+        text = chunks.join('') + text.slice(start);
+    }
     const siblings = [];
     const lines = Array.from(text.matchAll(/([^\r\n]*)(\r\n?|\n|$)/g), ([raw, line, end]) => {
         const row = cells(line);
@@ -118,8 +134,14 @@ function serialize(blocks, separator) {
     }).join('');
 }
 
-export const answerCopy = blocks => serialize(blocks, '\t');
-export const answerLine = (blocks, separator = ', ') => serialize(blocks, separator).replace(/[\r\n]+/g, ' ');
+export const answerCopy = (blocks, describe = () => '') => serialize(blocks, '\t')
+    .replace(group, (sequence, at, text) => {
+        const captions = numbers(sequence).map(describe).filter(Boolean).join('\n');
+        if (!captions) return '';
+        const before = text[at - 1], after = text[at + sequence.length];
+        return (before && /\S/.test(before) ? '\n' : '') + captions + (after && /\S/.test(after) ? '\n' : '');
+    });
+export const answerLine = (blocks, separator = ', ') => serialize(blocks, separator).replace(group, '').replace(/[\r\n]+/g, ' ');
 
 function child(parent, tag) {
     const element = document.createElement(tag);
@@ -127,11 +149,20 @@ function child(parent, tag) {
     return element;
 }
 
-function renderInline(parent, parts) {
-    parts.forEach((text, i) => appendLinks(i % 2 ? child(parent, 'strong') : parent, text));
+function renderInline(parent, parts, pictures) {
+    parts.forEach((text, i) => {
+        const label = () => i % 2 ? child(parent, 'strong') : parent;
+        let start = 0;
+        for (const match of text.matchAll(group)) {
+            if (match.index > start) appendLinks(label(), text.slice(start, match.index));
+            pictures?.(parent, numbers(match[0]));
+            start = match.index + match[0].length;
+        }
+        if (start < text.length) appendLinks(label(), text.slice(start));
+    });
 }
 
-function renderTable(parent, rows) {
+function renderTable(parent, rows, pictures) {
     const box = child(parent, 'div');
     box.className = 'chat-table';
     const table = child(box, 'table');
@@ -141,12 +172,12 @@ function renderTable(parent, rows) {
         for (const parts of row) {
             const cell = child(tr, i ? 'td' : 'th');
             if (/^[+\-¥$€£]?\d[\d.,:%/ -]*$/.test(parts.join(''))) cell.className = 'chat-number';
-            renderInline(cell, parts);
+            renderInline(cell, parts, pictures);
         }
     });
 }
 
-export function renderAnswer(parent, blocks) {
+export function renderAnswer(parent, blocks, pictures) {
     const lists = [];
     for (const block of blocks) {
         const { list, indent, marker, parts, rows, heading, end } = block;
@@ -160,13 +191,13 @@ export function renderAnswer(parent, blocks) {
             }
             const li = child(lists[depth].element, 'li');
             if (list === 'ol') li.append(marker);
-            renderInline(li, parts);
+            renderInline(li, parts, pictures);
             continue;
         }
         lists.length = 0;
-        if (rows) renderTable(parent, rows);
+        if (rows) renderTable(parent, rows, pictures);
         else {
-            renderInline(heading ? child(parent, 'strong') : parent, parts);
+            renderInline(heading ? child(parent, 'strong') : parent, parts, pictures);
             if (end) parent.append(end);
         }
     }

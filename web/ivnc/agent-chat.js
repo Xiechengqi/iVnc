@@ -20,7 +20,7 @@ const strings = {
         table: '表格，可左右滚动',
         otherQuestion: '另一个对话在等你回答。',
         working: name => name ? `正在操作 ${name}` : '正在操作', tidying: '正在收尾', ask: '需要你回答',
-        pages: '看过的网页', morePages: n => `另有 ${n} 个`,
+        source: '来源：', pages: '看过的网页', morePages: n => `另有 ${n} 个`,
         details: '详情', picture: '放大画面', screen: '模型上次看到的画面', user: '你',
         answerScreen: '给出答案时的画面', enlargeAnswer: label => label + '，放大画面',
         failed: '无法加载对话。', elapsed: time => '已用 ' + time,
@@ -38,7 +38,7 @@ const strings = {
         table: 'Table, scrolls sideways',
         otherQuestion: 'Another conversation is waiting for your answer.',
         working: name => name ? `Working in ${name}` : 'Working', tidying: 'Tidying up', ask: 'Your answer is needed',
-        pages: 'Pages viewed', morePages: n => `${n} more`,
+        source: 'Source: ', pages: 'Pages viewed', morePages: n => `${n} more`,
         details: 'Details', picture: 'Enlarge picture', screen: 'Last picture seen by the model', user: 'You',
         answerScreen: 'Screen when the answer was given', enlargeAnswer: label => label + ', enlarge picture',
         failed: 'Could not load conversation.', elapsed: time => time + ' elapsed',
@@ -46,7 +46,9 @@ const strings = {
 };
 const t = () => strings[getLang()];
 const hasResult = task => task?.tidying || ended(task);
+const illustrated = task => task?.state !== 'stopped' && (task?.tidying || task?.state === 'done') && task.placements?.length;
 const answerText = task => hasResult(task) ? task.summary : null;
+const hasAnswer = task => answerText(task) || illustrated(task);
 
 function node(tag, className, text) {
     const element = document.createElement(tag);
@@ -102,12 +104,32 @@ function renderSteps(list, task) {
     }
 }
 
-function renderPages(section, pages) {
+function sourceUrl(address) {
+    if (!address) return;
+    try {
+        const url = new URL(address);
+        if (['http:', 'https:'].includes(url.protocol) && !url.username && !url.password) return url;
+    } catch { /* The title alone is enough. */ }
+}
+
+function sourceLink(title, address) {
+    const url = sourceUrl(address);
+    if (!url) return document.createTextNode(title);
+    const link = node('a', 'chat-source');
+    link.href = url.href;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.append(node('bdi', '', title), node('bdi', '', url.hostname));
+    return link;
+}
+
+function renderPages(section, { pages, links }) {
     const heading = node('strong', '', t().pages);
     if (pages.length > 4) heading.append(node('span', '', ' · ' + t().morePages(pages.length - 4)));
     const list = node('ul', '');
     for (const title of pages.slice(-4)) {
-        const item = node('li', '', title);
+        const item = node('li', '');
+        item.append(sourceLink(title, links?.pages?.[title]));
         item.dir = 'auto';
         item.title = title;
         list.append(item);
@@ -148,7 +170,13 @@ function createPicture(root) {
     dialog.append(close, full);
     dialog.onclick = event => { if (event.target === dialog) dialog.close(); };
     root.append(dialog);
-    let id, wanted, loaded, timer, url, request;
+    let id, wanted, loaded, timer, url, request, enlarged;
+    dialog.onclose = () => {
+        if (!enlarged) return;
+        dialog.replaceChildren(close, full);
+        dialog.setAttribute('aria-label', full.alt);
+        enlarged = null;
+    };
     let last = -Infinity;
 
     function clear() {
@@ -156,7 +184,7 @@ function createPicture(root) {
         timer = null;
         request?.controller.abort();
         request = null;
-        dialog.close();
+        if (!enlarged) dialog.close();
         shot.hidden = true;
         shot.remove();
         thumbnail.removeAttribute('src');
@@ -201,7 +229,20 @@ function createPicture(root) {
     }
 
     return {
+        enlarge(trigger, img) {
+            trigger.focus({ preventScroll: true });
+            enlarged = trigger;
+            const detail = node('img', '');
+            detail.alt = img.alt;
+            detail.src = img.src;
+            dialog.replaceChildren(close, detail);
+            dialog.setAttribute('aria-label', img.alt);
+            close.setAttribute('aria-label', tr('close'));
+            close.title = tr('close');
+            dialog.showModal();
+        },
         show(task, card) {
+            if (enlarged && !enlarged.getClientRects().length) dialog.close();
             const answer = task?.tidying || task?.state === 'done';
             // The answer can precede both the displayed and the in-flight cleanup picture.
             const stale = answer && [loaded, request?.number].some(n => n && n !== task.picture);
@@ -210,7 +251,7 @@ function createPicture(root) {
                 id = task?.id;
             }
             if (!card || !task?.picture) {
-                dialog.close();
+                if (!enlarged) dialog.close();
                 shot.remove();
                 return;
             }
@@ -218,7 +259,7 @@ function createPicture(root) {
             caption.hidden = !answer;
             caption.textContent = answer ? label : '';
             shot.setAttribute('aria-label', answer ? t().enlargeAnswer(label) : t().picture);
-            dialog.setAttribute('aria-label', label);
+            if (!enlarged) dialog.setAttribute('aria-label', label);
             close.setAttribute('aria-label', tr('close'));
             close.title = tr('close');
             thumbnail.alt = full.alt = label;
@@ -226,8 +267,38 @@ function createPicture(root) {
             wanted = task.picture;
             schedule();
         },
-        destroy: clear,
+        destroy() { dialog.close(); clear(); },
     };
+}
+
+function renderPictures(parent, numbers, card, picture) {
+    const { id, pictures } = card.task;
+    if (!Number.isSafeInteger(id) || id < 1) return;
+    const grid = node('div', 'chat-pictures');
+    for (const n of numbers) {
+        const info = pictures?.find(p => p.number === n);
+        if (!info || !Number.isInteger(n) || n < 1 || n > 12) continue;
+        const figure = node('figure', '');
+        const img = node('img', '');
+        img.alt = info.caption;
+        img.loading = 'lazy';
+        img.width = info.width;
+        img.height = info.height;
+        const enlarge = button('chat-enlarge', '', () => picture.enlarge(enlarge, img));
+        enlarge.setAttribute('aria-label', t().enlargeAnswer(info.caption));
+        enlarge.append(img);
+        const caption = node('figcaption', '', info.caption);
+        figure.append(enlarge, caption);
+        if (info.page) {
+            const source = node('div', 'chat-origin');
+            card.sources.push(() => source.replaceChildren(t().source, sourceLink(info.page, card.task.links?.pictures?.[n])));
+            figure.append(source);
+        }
+        img.onerror = () => figure.replaceChildren(caption);
+        img.src = `/api/agent/picture/${id}/${n}`;
+        grid.append(figure);
+    }
+    if (grid.childElementCount) parent.append(grid);
 }
 
 export function createAgentChat(host, { client, onSelect, onMissing, onTarget = () => {}, desktop, screenLink } = {}) {
@@ -503,7 +574,11 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
         screen.onmousedown = event => { if (document.activeElement === input) event.preventDefault(); };
         const stop = button('chat-stop', tr('stop'), () => control('stop'));
         const again = button('chat-again', t().retry, () => fill(task.request));
-        const copyAnswer = button('chat-copy', t().copy, () => copy(answerCopy(card.blocks), copyAnswer));
+        const copyAnswer = button('chat-copy', t().copy, () => copy(answerCopy(card.blocks, n => {
+            const info = card.task.pictures?.find(p => p.number === n);
+            const address = sourceUrl(card.task.links?.pictures?.[n]);
+            return info ? [info.caption, address?.href].filter(Boolean).join(' ') : '';
+        }), copyAnswer));
         // Copy stays in place when the buttons before it change at the end.
         actions.append(pause, screen, stop, again, copyAnswer);
         info.append(heading, activity, detail, time, actions);
@@ -528,21 +603,28 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
             if (next.corrections?.length !== previous?.corrections?.length) {
                 additions.replaceChildren(...(next.corrections || []).map(text => message('chat-said', text)));
             }
-            if (answerText(previous) !== answerText(next) || asking(previous) !== question || (question && previous.question !== next.question)) {
+            const media = illustrated(next) ? JSON.stringify([next.pictures, next.placements]) : undefined;
+            const changed = answerText(previous) !== answerText(next) || card.media !== media
+                || asking(previous) !== question || (question && previous.question !== next.question);
+            const linked = JSON.stringify(previous?.links) !== JSON.stringify(next.links);
+            if (changed) {
+                card.media = media;
+                card.sources = [];
                 answer.replaceChildren();
                 if (question) answer.append(node('strong', '', t().ask), message('chat-text', next.question || ''));
-                else if (answerText(next)) {
-                    card.blocks = parseAnswer(next.summary);
+                else if (hasAnswer(next)) {
+                    card.blocks = parseAnswer(next.summary, media ? next.placements : []);
                     const text = node('div', 'chat-text');
-                    renderAnswer(text, card.blocks);
+                    renderAnswer(text, card.blocks, (parent, numbers) => renderPictures(parent, numbers, card, picture));
                     answer.append(text);
                     for (const box of text.querySelectorAll('.chat-table')) watchTable(box);
                 }
                 answer.classList.toggle('chat-question', !!question);
             }
-            if (answerText(next) && (next.tidying || next.state === 'done') && next.pages?.length) {
-                if (!pages.parentElement || JSON.stringify(previous.pages) !== JSON.stringify(next.pages)) {
-                    renderPages(pages, next.pages);
+            if (changed || linked) card.sources?.forEach(update => update());
+            if (hasAnswer(next) && (next.tidying || next.state === 'done') && next.pages?.length) {
+                if (!pages.parentElement || linked || JSON.stringify(previous.pages) !== JSON.stringify(next.pages)) {
+                    renderPages(pages, next);
                     body.before(pages);
                 }
             } else pages.remove();
@@ -575,7 +657,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
             screen.hidden = !question;
             screen.disabled = true;
             pause.disabled = stop.disabled = !connected;
-            copyAnswer.hidden = !answerText(next);
+            copyAnswer.hidden = !hasAnswer(next);
             again.hidden = !done;
             const count = next.step_count ?? next.steps?.at(-1)?.number ?? 0;
             card.count = tr('stepCount')(count);
@@ -610,10 +692,10 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
 
     function announce(task) {
         if (!task) return;
-        const key = answerText(task) ? JSON.stringify([task.id, task.summary])
+        const key = hasAnswer(task) ? JSON.stringify([task.id, task.summary])
             : [task.id, task.state, task.reason, taskError(task), task.corrections?.length || 0, task.question, task.summary].join('/');
         if (announced === key) return;
-        const text = asking(task) ? task.question : answerText(task) ? answerLine(cards.get(task.id)?.blocks || parseAnswer(task.summary))
+        const text = asking(task) ? task.question : hasAnswer(task) ? answerLine(cards.get(task.id)?.blocks || parseAnswer(task.summary))
             : hasResult(task) ? ''
             : task.state === 'paused' ? pauseText(task) : task.corrections?.at(-1) || task.request;
         liveRegion.textContent = [task.tidying ? t().tidying : stateText(task), text].filter(Boolean).join(' · ');
