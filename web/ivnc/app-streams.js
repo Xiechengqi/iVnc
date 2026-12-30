@@ -492,8 +492,9 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onWindowActi
 	}
 
 	// The start response and the taskbar announcement can arrive in either order.
+	// Only an explicit, still wanted choice may leave the multi-app view.
 	function selectStarted(id, wanted) {
-		if (disposed || previews.length) return;
+		if (disposed || (previews.length && !wanted?.())) return;
 		restoreSelect = null;
 		if (streams.has(id)) activate(id);
 		else pendingSelect = { id, wanted, until: Date.now() + STARTED_SELECT_MS };

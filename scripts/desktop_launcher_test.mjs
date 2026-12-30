@@ -185,6 +185,8 @@ for (const engine of ['chromium', 'webkit']) {
         await t.test('E4 – list retry, localized start failure, Settings log and retry', t => failures(t, browser, phone));
         await t.test('F2 – a running app disappears, crashes, then closes normally', t => crash(t, browser, phone));
         await t.test('E5 – reach all apps and Add above the toolbar at 100% and 200%', t => many(t, browser, phone));
+        await t.test('P1 P3–P7 – open another application from the toolbar', t => another(t, browser, phone));
+        await t.test('P2 – the popup fits, scrolls and stays above the toolbar', t => anotherLayout(t, browser, phone));
         await t.test('E7 – restricted desktop, app, embed and preview', t => permissions(t, browser, phone));
         await t.test('E8 E9 – remote input, superseded start and hidden requests', t => inputAndRequests(t, browser, phone));
         await t.test('E9 – late lists, empty catalog, Add and order updates', t => catalog(t, browser, phone));
@@ -395,6 +397,173 @@ async function failures(t, browser, phone) {
     assert.equal(api.lists, 2);
 }
 
+const plus = page => page.locator('.toolbar-open-app');
+const popup = page => page.locator('.launcher-popup');
+const focusInside = page => page.evaluate(() => document.activeElement.closest('.launcher-popup, .app-stream, .toolbar-open-app')?.className);
+
+async function another(t, browser, phone) {
+    const { page, api } = await device(t, browser, phone, { apps: [chrome, web, remote] });
+    const press = target => phone ? target.tap() : target.click();
+    const outside = () => phone ? page.touchscreen.tap(380, 20) : page.mouse.click(1200, 20);
+    await play(page);
+    await push(page, [tab(web), tab(remote)]);
+    await press(entry(page, web.id));
+    await active(page, web.id).waitFor();
+    await launcher(page).waitFor({ state: 'detached' });
+    const before = api.lists;
+    await page.waitForTimeout(150);
+    assert.equal(api.lists, before, 'nothing is loaded in advance');
+
+    // Leaving without a choice changes nothing. The first click outside only closes.
+    for (const leave of [() => page.keyboard.press('Escape'), outside, () => plus(page).click({ force: true, position: { x: 5, y: 5 } })]) {
+        await press(plus(page));
+        await popup(page).waitFor();
+        assert.equal(await plus(page).getAttribute('aria-expanded'), 'true');
+        await entry(page).waitFor();
+        await page.evaluate(() => { window.sent.length = 0; });
+        await leave();
+        await popup(page).waitFor({ state: 'hidden' });
+        assert.equal(await plus(page).getAttribute('aria-expanded'), 'false');
+        assert(await active(page, web.id).isVisible());
+        assert.match(await focusInside(page), /app-stream/, 'back to the application');
+        assert.deepEqual((await page.evaluate(() => sent)).filter(x => /^(kd|ku|m)/.test(x)), []);
+    }
+    assert.deepEqual(api.starts, []);
+
+    // A failure stays in the popup, with the reason, and the picture behind it.
+    api.start = route => route.fulfill({ status: 500, json: { code: 'app_start_failed', error: 'x', params: { detail: 'no display' } } });
+    await press(plus(page));
+    await press(entry(page));
+    await popup(page).getByText('Failed to start (no display)').waitFor();
+    assert(await active(page, web.id).isVisible());
+    await language(page, 'zh');
+    await popup(page).getByText('启动失败（no display）').waitFor();
+    assert.equal(await plus(page).getAttribute('aria-label'), '打开应用');
+    await press(popup(page).getByRole('button', { name: '查看日志' }));
+    await popup(page).waitFor({ state: 'hidden' });
+    const settings = page.frameLocator('#settings-frame');
+    await settings.locator('#log-content').getByText('Launcher test log').waitFor();
+    await settings.locator('#log-close-btn').click();
+    await language(page, 'en');
+
+    // Start: the popup waits for the answer, the application then comes to the front.
+    let answer = new Promise(resolve => { api.start = resolve; });
+    await press(plus(page));
+    await press(popup(page).getByRole('button', { name: 'Try again' }));
+    await popup(page).getByText('Starting…').waitFor();
+    await push(page, [tab(web), tab(remote), tab(chrome, 'starting')]);
+    await (await answer).fulfill({ json: { ok: true } });
+    await popup(page).waitFor({ state: 'hidden' });
+    await push(page, [tab(web), tab(remote), tab(chrome)]);
+    await active(page, chrome.id).waitFor();
+    assert.equal(api.starts.length, 2);
+
+    // Switching to a running one starts nothing; also from the multi-app view.
+    await press(plus(page));
+    await press(entry(page, remote.id));
+    await active(page, remote.id).waitFor();
+    await popup(page).waitFor({ state: 'hidden' });
+    await page.evaluate(members => localStorage.setItem('ivnc.multiAppView', JSON.stringify(members)), [web, chrome]);
+    await page.reload();
+    await connect(page);
+    await play(page);
+    await push(page, [tab(web), tab(chrome)]);
+    await page.locator('.toolbar-multi-app').click();
+    await page.locator('.app-streams[data-preview-count]').waitFor({ state: 'attached' });
+    api.start = null;
+    await press(plus(page));
+    await press(entry(page, remote.id)); // Not announced yet, so it is "connected" by the list only.
+    await popup(page).waitFor({ state: 'hidden' });
+    await push(page, [tab(web), tab(chrome), tab(remote)]);
+    await active(page, remote.id).waitFor();
+    assert.equal(await page.locator('.app-streams[data-preview-count]').count(), 0);
+
+    // Dismissed while starting: the application does not come to the front later.
+    await push(page, [tab(web), tab(remote)]);
+    answer = new Promise(resolve => { api.start = resolve; });
+    await press(plus(page));
+    await press(entry(page));
+    const late = await answer;
+    await page.keyboard.press('Escape');
+    await popup(page).waitFor({ state: 'hidden' });
+    await late.fulfill({ json: { ok: true } });
+    await push(page, [tab(web), tab(remote), tab(chrome)]);
+    await page.waitForTimeout(150);
+    assert(await active(page, remote.id).isVisible());
+
+    // Keyboard only: first row, arrows, and back to the button.
+    await plus(page).focus();
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => document.activeElement.classList.contains('launcher-open'));
+    const row = () => page.evaluate(() => document.activeElement.closest('[data-app-id]')?.dataset.appId ?? document.activeElement.className);
+    const first = await row();
+    await page.keyboard.press('ArrowDown');
+    assert.notEqual(await row(), first);
+    await page.keyboard.press('ArrowUp');
+    assert.equal(await row(), first);
+    await page.keyboard.press('ArrowUp');
+    assert.equal(await row(), 'launcher-add');
+    await page.keyboard.press('Escape');
+    assert.equal(await focusInside(page), 'toolbar-open-app');
+
+    // Add opens the present dialog. A window on the main desktop is covered as well.
+    await press(plus(page));
+    await press(popup(page).getByRole('button', { name: 'Add an app' }));
+    await settings.locator('#modal-title').waitFor();
+    assert(await popup(page).isHidden());
+    await page.reload();
+    await connect(page);
+    await play(page);
+    await page.evaluate(() => sessionStorage.clear());
+    await push(page, [tab(web)], windowList);
+    await press(plus(page));
+    await press(entry(page, web.id));
+    await active(page, web.id).waitFor();
+
+    // On the empty desktop the list is there already.
+    await page.evaluate(() => sessionStorage.clear());
+    await page.reload();
+    await connect(page);
+    await play(page);
+    await push(page);
+    await launcher(page).waitFor();
+    await plus(page).click();
+    assert(await popup(page).isHidden());
+    assert.equal(await page.evaluate(() => document.activeElement.className), 'launcher-open');
+    assert.equal(await launcher(page).count(), 1);
+}
+
+async function anotherLayout(t, browser, phone) {
+    const apps = [web, ...Array.from({ length: 16 }, (_, i) => ({ ...chrome, id: 'a' + i, name: i === 7 ? 'A very long application name that needs several lines '.repeat(2) : 'App ' + i }))];
+    const { page } = await device(t, browser, phone, { apps });
+    await play(page);
+    await push(page, [tab(web)]);
+    await entry(page, web.id).click();
+    await active(page, web.id).waitFor();
+    for (const [width, height] of phone ? [[390, 844], [844, 390], [320, 568]] : [[1280, 800], [640, 400]]) {
+        await page.setViewportSize({ width, height });
+        await page.waitForTimeout(100);
+        const bounds = await plus(page).boundingBox();
+        assert(bounds.width >= (phone && browser.browserType().name() === 'chromium' ? 36 : 28) && bounds.x >= 0 && bounds.x + bounds.width <= width, JSON.stringify(bounds));
+        await plus(page).click();
+        await entry(page, 'a15').waitFor();
+        const result = await page.evaluate(() => {
+            const panel = document.querySelector('.launcher-panel'), box = panel.getBoundingClientRect();
+            const bar = document.querySelector('#taskbar').getBoundingClientRect();
+            const inside = box.x >= 0 && box.right <= innerWidth && box.y >= 0 && box.bottom <= bar.top;
+            const reached = [...panel.querySelectorAll('.launcher-open, .launcher-add')].every(node => {
+                node.scrollIntoView({ block: 'center' });
+                const { x, y, width, height } = node.getBoundingClientRect();
+                return height >= 44 && node.contains(document.elementFromPoint(x + width / 2, y + height / 2));
+            });
+            return [inside, reached, panel.scrollTop > 0, window.scrollY, panel.scrollWidth - panel.clientWidth];
+        });
+        assert.deepEqual(result, [true, true, true, 0, 0], `${width}x${height}`);
+        await page.keyboard.press('Escape');
+        await popup(page).waitFor({ state: 'hidden' });
+    }
+}
+
 async function permissions(t, browser, phone) {
     const { page, api } = await device(t, browser, phone, { enabled: false });
     await play(page);
@@ -405,6 +574,7 @@ async function permissions(t, browser, phone) {
     assert.equal((await launcher(page).innerText()).trim(), '桌面上没有打开的应用。');
     assert.equal(await launcher(page).getByRole('button').count(), 0);
     assert.equal(api.lists, 0);
+    assert.equal(await plus(page).count(), 0);
     const scope = await device(t, browser, phone, { path: '/app-view/view/' });
     await Promise.all(['/app-view/child/?embed=1', '/app-view/preview/?embed=1&preview=1', '/'].map(async path => {
         await scope.page.evaluate(path => {
