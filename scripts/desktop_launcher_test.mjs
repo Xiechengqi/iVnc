@@ -33,6 +33,7 @@ async function connect(page) {
         const rtc = window.__ivncWebRTC;
         // This fixture has no negotiated media receivers or ICE transport.
         rtc.peerConnection.getReceivers = () => [];
+        window.originalLabel = rtc._send_channel?.label;
         window.sent = [];
         const channel = rtc._send_channel = {
             readyState: 'open', bufferedAmount: 0,
@@ -1156,5 +1157,212 @@ for (const engine of ['chromium', 'webkit']) test(engine + ' / application windo
         assert.deepEqual(requests, [['GET', 'logs'], ['POST', 'restart'], ['POST', 'stop']]);
         await push(page);
         assert.equal(await notice.count(), 0);
+    });
+});
+
+const notification = (page, id, count = 1, title = 'Message') => page.evaluate(data =>
+    receive('notification,' + JSON.stringify(data)), {
+    app: chrome.id, key: 'launch', count, closed: [],
+    latest: { id, title, body: '<img src=x onerror=alert(1)>' + '长'.repeat(460) },
+});
+const responses = page => page.evaluate(() => sent.filter(m => m.startsWith('notification,'))
+    .map(m => JSON.parse(m.slice('notification,'.length))));
+const hidePage = (page, hidden) => page.evaluate(value => {
+    Object.defineProperty(document, 'hidden', { configurable: true, value });
+    document.dispatchEvent(new Event('visibilitychange'));
+}, hidden);
+
+for (const engine of ['chromium', 'webkit']) test(engine + ' / desktop notifications', async t => {
+    const browser = await engines[engine].launch(engine === 'chromium' ? { executablePath: process.env.CHROME_BIN } : {});
+    t.after(() => browser.close());
+    const unread = n => ({ ...tab(chrome), unread: n });
+    const other = { ...tab(web), unread: 2 };
+    const selector = '.taskbar-item[data-app-id="builtin-chrome"]';
+
+    await t.test('unopened tab, escaped content, replacement, click and no replay', async t => {
+        const { page, api } = await device(t, browser, false);
+        assert.equal(await page.evaluate(() => originalLabel), 'desktop');
+        await play(page);
+        await push(page, [tab(chrome), other], windowList);
+        const width = async () => (await page.locator(selector).boundingBox()).width;
+        const original = await width();
+        const notice = page.locator('.app-notice');
+        await page.locator('#overlayInput').focus();
+        await push(page, [unread(10), other], windowList);
+        await notification(page, 1, 10);
+        await notification(page, 1, 0, '<b>new</b>');
+        await notice.waitFor();
+        assert.equal(await width(), original);
+        assert.equal(await page.locator(selector + ' .toolbar-unread').innerText(), '9+');
+        assert.match(await page.locator(selector).getAttribute('aria-label'), /10 unread/);
+        assert.match(await page.title(), /^\(12\) /);
+        assert.equal(await notice.locator('b,img').count(), 0);
+        assert.match(await notice.innerText(), /9 more/);
+        assert.equal(await notice.locator('strong').textContent(), '<b>new</b>');
+        assert.equal(await page.evaluate(() => document.activeElement.id), 'overlayInput');
+        assert.deepEqual(api.views, []);
+        await notice.locator('.app-notice-open').click();
+        await active(page, chrome.id).waitFor();
+        const sent = await responses(page);
+        assert.deepEqual(sent.find(m => m.action), { app: chrome.id, id: 1, key: 'launch', action: 'open' });
+        assert.deepEqual(sent.at(-1), { visible: [chrome.id] });
+        await push(page, [tab(chrome), other], windowList);
+        assert.match(await page.title(), /^\(2\) /);
+        assert.equal(await notice.count(), 0);
+        await page.reload();
+        await connect(page);
+        await push(page, [tab(chrome), other], windowList);
+        assert.match(await page.title(), /^\(2\) /);
+        assert.equal(await notice.count(), 0);
+    });
+
+    await t.test('front, hidden, visible, hover, dialogs, keyboard and dismiss', async t => {
+        const { page } = await device(t, browser, false, { path: '/?app=builtin-chrome', clock: true });
+        await play(page);
+        await push(page, [tab(chrome)]);
+        const notice = page.locator('.app-notice');
+        const frame = await (await active(page, chrome.id).elementHandle()).contentFrame();
+        await connect(frame);
+        assert.equal(await frame.evaluate(() => originalLabel), 'input');
+        assert.deepEqual(await responses(frame), []);
+        await play(frame);
+        await windows(frame, windowList, true);
+        await notification(page, 1);
+        await notice.waitFor();
+        assert.doesNotMatch(await page.title(), /^\(/);
+        assert.equal(await page.locator(selector + ' .toolbar-unread').innerText(), '');
+        await page.keyboard.press('a');
+        assert(await frame.evaluate(() => sent.includes('kd,97')));
+        await page.keyboard.press('Tab');
+        assert(await notice.locator('.app-notice-open').evaluate(el => document.activeElement === el));
+        await page.keyboard.press('Escape');
+        assert.equal((await responses(page)).at(-1).action, 'dismiss');
+        assert(await active(page, chrome.id).evaluate(el => document.activeElement === el));
+        await notification(page, 1);
+        await frame.locator('.clipboard-assist').evaluate(el => el.hidden = false);
+        await notice.waitFor({ state: 'hidden' });
+        await page.clock.fastForward(7000);
+        await frame.locator('.clipboard-assist').evaluate(el => el.hidden = true);
+        await notice.waitFor();
+        await notice.hover();
+        await page.clock.fastForward(7000);
+        assert(await notice.isVisible());
+        await notice.getByRole('button', { name: 'Dismiss notification' }).click();
+        assert.equal((await responses(page)).at(-1).action, 'dismiss');
+        await hidePage(page, true);
+        assert.deepEqual((await responses(page)).at(-1), { visible: [] });
+        await push(page, [unread(2)]);
+        await notification(page, 2);
+        await notification(page, 3, 1, 'Newest');
+        await page.clock.fastForward(8000);
+        assert.match(await page.title(), /^\(2\) /);
+        assert.equal(await notice.count(), 0);
+        await page.evaluate(() => document.body.appendChild(document.createElement('dialog')).showModal());
+        await hidePage(page, false);
+        assert.deepEqual((await responses(page)).at(-1), { visible: [chrome.id] });
+        await push(page, [tab(chrome)]);
+        await page.clock.fastForward(7000);
+        assert(await notice.isHidden());
+        await page.evaluate(() => document.querySelector('dialog[open]').close());
+        await notice.waitFor();
+        await language(page, 'zh');
+        assert.match(await notice.innerText(), /另有 1 条/);
+        assert.equal(await notice.locator('strong').textContent(), 'Newest');
+        await notice.locator('.app-notice-open').focus();
+        await page.keyboard.press('Enter');
+        assert.equal((await responses(page)).at(-1).id, 3);
+        await page.mouse.move(5, 300);
+        await notification(page, 4);
+        await page.clock.runFor(6100);
+        assert(await notice.isHidden());
+        assert.equal((await responses(page)).at(-1).action, 'expire');
+    });
+
+    await t.test('burst leaves input in the other app, menus show its unread total', async t => {
+        const { page } = await device(t, browser, false, { path: '/?app=web', apps: [web, chrome] });
+        await play(page);
+        await push(page, [tab(web), tab(chrome)]);
+        const frame = await (await active(page, web.id).elementHandle()).contentFrame();
+        await connect(frame);
+        await play(frame);
+        await windows(frame, windowList, true);
+        // A burst comes over the wire in batches, each carrying one text.
+        for (let i = 1; i <= 40; i++) {
+            await push(page, [tab(web), unread(i * 250)]);
+            await notification(page, i * 250, 250, 'Newest ' + i);
+            if (i % 10 === 0) await page.keyboard.press('a');
+        }
+        const notice = page.locator('.app-notice');
+        assert.equal(await notice.count(), 1);
+        assert.match(await notice.innerText(), /9999 more/);
+        assert.equal(await notice.locator('strong').innerText(), 'Newest 40');
+        assert.equal(await frame.evaluate(() => sent.filter(m => m === 'kd,97').length), 4);
+        assert.deepEqual(await responses(frame), []);
+        await page.locator(selector).click({ button: 'right' });
+        await page.locator('.toolbar-app-menu').getByText('10000 unread').waitFor();
+        assert(await notice.isHidden());
+        await page.keyboard.press('Escape');
+        await plus(page).click();
+        await entry(page).getByText('10000 unread').waitFor();
+        assert(await notice.isHidden());
+        await page.keyboard.press('Escape');
+        await notice.waitFor();
+    });
+
+    await t.test('phone touch, overflow, floating shortcut, portrait and landscape', async t => {
+        const { page } = await device(t, browser, true);
+        await play(page);
+        const many = Array.from({ length: 10 }, (_, i) => ({ ...tab(web), id: 'app' + i }));
+        await push(page, [...many, unread(3)], windowList);
+        await notification(page, 5, 3);
+        const notice = page.locator('.app-notice');
+        await notice.waitFor();
+        assert.equal(await page.locator('.toolbar-scroll').last().getAttribute('data-unread'), '3');
+        const tool = page.locator('.toolbar-assist');
+        await tool.waitFor();
+        for (const [width, height] of [[390, 844], [844, 390]]) {
+            await page.setViewportSize({ width, height });
+            await page.waitForTimeout(150);
+            const rect = await notice.boundingBox();
+            assert(rect.x >= 0 && rect.y >= 0 && rect.x + rect.width <= width && rect.y + rect.height < height - 36);
+            const c = await tool.boundingBox();
+            assert(rect.y + rect.height < c.y || c.y + c.height < rect.y || rect.x + rect.width < c.x || c.x + c.width < rect.x);
+            assert((await notice.locator('.app-notice-body').boundingBox()).height <= 41);
+        }
+        await notice.locator('.app-notice-open').tap();
+        await active(page, chrome.id).waitFor();
+        assert.equal((await responses(page)).find(m => m.action).action, 'open');
+    });
+
+    await t.test('multi-app tiles are visible, close and termination withdraw notices', async t => {
+        const { page } = await device(t, browser, false);
+        await page.evaluate(members => localStorage.setItem('ivnc.multiAppView', JSON.stringify(members)),
+            [chrome, web].map(({ id, name }) => ({ id, name })));
+        await page.reload();
+        await connect(page);
+        await play(page);
+        await push(page, [tab(chrome), tab(web)], windowList);
+        await page.locator('.toolbar-multi-app').click();
+        assert.deepEqual((await responses(page)).at(-1), { visible: [chrome.id, web.id] });
+        await notification(page, 6);
+        const notice = page.locator('.app-notice');
+        await notice.waitFor();
+        assert.doesNotMatch(await page.title(), /^\(/);
+        await page.evaluate(() => receive('notification,{"app":"builtin-chrome","key":"launch","closed":[6]}'));
+        assert.equal(await notice.count(), 0);
+        await notification(page, 7);
+        await push(page, [tab(web)], windowList);
+        assert.equal(await notice.count(), 0);
+        assert.deepEqual((await responses(page)).at(-1), { visible: [web.id] });
+    });
+
+    await t.test('standalone application, preview and embed never opt in', async t => {
+        for (const path of ['/app-view/test/', '/?preview=1', '/?embed=1']) {
+            const { page } = await device(t, browser, false, { path });
+            assert.equal(await page.evaluate(() => originalLabel), 'input');
+            await notification(page, 1);
+            assert.deepEqual(await responses(page), []);
+            assert.equal(await page.locator('.app-notice').count(), 0);
+        }
     });
 });

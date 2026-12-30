@@ -125,6 +125,7 @@ impl AppsState {
                 // A start or stop must not wait on clipboard HTTP timeouts.
                 tokio::select! {
                     _ = apps.recovery.changed(since) => {}
+                    _ = apps.publish_unread() => {}
                     _ = async {
                         apps.sync_worker_clipboards().await;
                         tokio::select! {
@@ -135,6 +136,21 @@ impl AppsState {
                 }
             }
         });
+    }
+
+    // While the monitor waits, update counts on its existing snapshot.
+    // A burst must not re-read runtime files or restart clipboard sync.
+    async fn publish_unread(&self) {
+        loop {
+            self.process.notifications.changed.notified().await;
+            if let Some(shared) = self.shared.get().and_then(std::sync::Weak::upgrade) {
+                let mut snapshot = shared.taskbar_apps();
+                for tab in &mut snapshot.apps {
+                    tab.unread = self.process.notifications.unread(&tab.id);
+                }
+                shared.set_taskbar_apps(snapshot);
+            }
+        }
     }
 
     /// Asks the monitor to publish the taskbar's application tabs again, e.g.
@@ -293,6 +309,7 @@ impl AppsState {
                     kind,
                     status,
                     preview_supported,
+                    unread: self.process.notifications.unread(&app.id),
                 })
             })
             .collect()
@@ -3100,6 +3117,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn notification_counts_reach_tabs_but_not_the_application_api() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::time::{sleep, timeout, Duration};
+
+        let state = state(None, None);
+        let config = crate::config::Config::default();
+        let shared = Arc::new(crate::web::SharedState::new(
+            config.clone(),
+            crate::config::ui::UiConfig::from_env(&config),
+            tokio::sync::mpsc::unbounded_channel().0,
+            Arc::new(crate::runtime_settings::RuntimeSettings::new(&config)),
+            None,
+            None,
+        ));
+        state.shared.set(Arc::downgrade(&shared)).unwrap();
+        shared.set_apps_state(state.clone());
+        let app = ManagedApp::for_test("chat", AppType::DesktopApp);
+        state.store.add(&app).unwrap();
+        state.process.testing_insert(&app.id, true);
+        state.publish_stream_apps(OrderedApps::default());
+        let mut worker =
+            tokio::net::UnixStream::from_std(state.process.notifications.connect(&app.id).unwrap())
+                .unwrap();
+        let wait_count = async |count| {
+            tokio::select! {
+                _ = state.publish_unread() => unreachable!(),
+                result = timeout(Duration::from_secs(1), async {
+                    while shared.taskbar_apps().apps[0].unread != count {
+                        sleep(Duration::from_millis(5)).await;
+                    }
+                }) => result.unwrap(),
+            }
+        };
+        worker.write_all(b"{\"count\":3,\"closed\":[],\"latest\":{\"id\":3,\"title\":\"private-marker\",\"body\":\"\"}}\n").await.unwrap();
+        wait_count(3).await;
+        let tabs = crate::web::shared::taskbar_json(vec![], &shared.taskbar_apps(), None);
+        assert!(tabs.contains("\"unread\":3"));
+        assert!(!tabs.contains("private-marker"));
+        let list = list_apps(State(state.clone())).await;
+        let bytes = axum::body::to_bytes(list.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json = std::str::from_utf8(&bytes).unwrap();
+        assert!(!json.contains("private-marker") && !json.contains("\"unread\""));
+        let desktop =
+            crate::web::notifications::Subscription::open(&shared, "one", "desktop").unwrap();
+        desktop.control(r#"{"visible":["chat"]}"#);
+        wait_count(0).await;
+        state.process.stop(&app.id).unwrap();
+    }
+
+    #[tokio::test]
     async fn application_list_tracks_only_the_live_workers_windows() {
         use crate::remote::worker;
         use tokio::time::{sleep, timeout, Duration};
@@ -3598,6 +3667,7 @@ mod tests {
                 kind: "remote",
                 status: "connecting",
                 preview_supported: false,
+                unread: 0,
             }]
         );
 

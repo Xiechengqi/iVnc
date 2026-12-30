@@ -36,6 +36,7 @@ import { createTerminalSession } from "./terminal-session.js";
 import { FitAddon } from "@xterm/addon-fit";
 import terminalStyles from "@xterm/xterm/css/xterm.css?inline";
 import { t, onLangChange, getLang } from "./lib/i18n.js?v=1";
+import { createAppNotice } from "./app-notice.js";
 import { createFitNotice } from "./display-notice.js";
 import { createWindowNotice, watchWindows } from "./window-notice.js";
 import { createDesktopLauncher } from "./desktop-launcher.js";
@@ -890,11 +891,12 @@ function InitUI() {
 	.window-notice button:focus-visible { outline: 2px solid #7dd3fc; outline-offset: 2px; }
 	.app-stream.preview .window-notice.shown { top: calc(50% + 14px); padding: 3px 5px; font-size: 12px; max-width: 100%; }
 	/* Without a window there is nothing to fit; the advice returns with it. */
-	body:has(.window-notice.shown) .display-notice { display: none; }
+	body:has(.window-notice.shown, .app-notice) .display-notice:not(.app-notice),
+	body:has(.app-notice) .window-notice { display: none; }
 	body:has(.web-terminal-modal:not(.minimized), dialog[open], .download-panel, .upload-toast,
 		:is(.toolbar-app-menu, .toolbar-rename, .toolbar-notice, .toolbar-info, .toolbar-more-menu,
 			.toolbar-hover-preview, .clipboard-assist, #capture-notice):not([hidden]),
-		.pwd-overlay, .update-overlay, .force-update-modal) .window-notice { display: none; }
+		.pwd-overlay, .update-overlay, .force-update-modal) :is(.window-notice, .app-notice) { display: none; }
 	.display-notice {
         position: fixed; z-index: 995; top: max(10px, env(safe-area-inset-top));
         left: calc((100% - var(--ivnc-sidebar-width, 0px)) / 2); transform: translateX(-50%);
@@ -915,6 +917,27 @@ function InitUI() {
         .display-notice-action { grid-row: 3; justify-self: start; }
         .display-notice-close { grid-column: 2; grid-row: 1; }
     }
+	.display-notice.app-notice {
+		transform: none; max-width: none; grid-template-columns: minmax(0, 1fr) auto;
+		align-items: start; padding: 4px; gap: 0; text-align: left;
+	}
+	.app-notice .app-notice-open {
+		background: transparent; color: inherit; text-align: inherit;
+		display: grid; align-items: center; gap: 2px 9px;
+		grid-template-columns: 32px minmax(0, 1fr) auto;
+	}
+	.app-notice .app-notice-open:hover { background: #ffffff0d; }
+	.app-notice-icon {
+		grid-row: 1 / 4; display: grid; place-items: center; align-self: start;
+		height: 32px; border-radius: 8px; overflow: hidden;
+		background: #354861; color: #c3ddff; font-weight: 600; font-size: 18px;
+	}
+	.app-notice-name, .app-notice strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+	.app-notice-name, .app-notice-more { color: #cbd5e1; font-size: 12px; }
+	.app-notice strong, .app-notice-body { grid-column: 2 / -1; }
+	.app-notice-body { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+		overflow-wrap: anywhere; overflow: hidden; color: #e2e8f0; }
+	.app-notice-body:empty, .app-notice strong:empty { display: none; }
 	#capture-notice { position: fixed; z-index: 10005; top: max(8px, env(safe-area-inset-top)); left: calc((100% - var(--ivnc-sidebar-width, 0px)) / 2); transform: translateX(-50%);
 		max-width: calc((100vw - var(--ivnc-sidebar-width, 0px)) * .92); width: max-content; padding: 6px 8px 6px 12px; color: #fff; background: #522024; border: 1px solid #bd636a;
 		border-radius: 10px; font: 13px/1.5 system-ui,sans-serif; box-shadow: 0 2px 12px #0004; overflow-wrap: anywhere; }
@@ -2111,7 +2134,7 @@ export default function webrtc() {
 	let agentCursorControl = null;
 	let gestureController = null;
 	let cleanupGestureEvents = () => {};
-	let viewportController = null, fitNotice = null, desktopLauncher = null, appWindows = null;
+	let viewportController = null, fitNotice = null, appNotice = null, desktopLauncher = null, appWindows = null;
 	let virtualKeyboard = null;
 	let virtualKeyboardSettingsBridge = null;
 	let lastVirtualTargetInput = null;
@@ -3764,6 +3787,7 @@ export default function webrtc() {
 					onFrameReady: doc => doc?.documentElement?.classList.toggle('ivnc-gesture-navigation', !!gestureController?.enabled()),
 					onChange: () => {
 						fitNotice?.update();
+						appNotice?.sync();
 						routeDownloads();
 						renderNetworkQualityBadge();
 						agentCursorControl?.sync();
@@ -3870,6 +3894,7 @@ export default function webrtc() {
 			var protocol = (location.protocol == "http:" ? "ws://" : "wss://");
 			var signaling = new WebRTCDemoSignaling(new URL(protocol + window.location.host + pathname + (window.__IVNC_APP_VIEW__ ? "webrtc" : appName + "/signaling/")));
 			webrtc = new WebRTCDemo(signaling, videoElement, 1);
+			if (appStreams) appNotice = createAppNotice(appStreams, webrtc);
 			webrtc.onuploadmessage = uploads.message;
 			if (embeddedPreview) {
 				webrtc.playback.setActive(false);
@@ -3891,6 +3916,7 @@ export default function webrtc() {
 				agentCursorControl?.destroy(); agentCursorControl = null;
 				agentCursorOverlay?.destroy(); agentCursorOverlay = null;
 				agentPanel?.destroy(); agentPanel = null;
+				appNotice?.destroy(); appNotice = null;
 				fitNotice?.destroy(); fitNotice = null;
 				desktopLauncher?.destroy(); desktopLauncher = null;
 				appWindows?.destroy(); appWindows = null;
@@ -4138,6 +4164,7 @@ export default function webrtc() {
 				postToParent({ type: 'ivnc-view-display' });
 			};
 			webrtc.ondatachannelopen = () => {
+				appNotice?.sync(true);
 				appWindows?.taskbar(null);
 				webrtc.recovery.alive();
 				uploads.reconnect();
@@ -4278,6 +4305,7 @@ export default function webrtc() {
 				}
 				desktopLauncher?.taskbar(data);
 				if (appStreams) appStreams.update(lastTaskbarData.apps || []);
+				appNotice?.taskbar(lastTaskbarData.apps || []);
 				fitNotice?.update();
 				renderTaskbar(true);
 			}
@@ -4430,6 +4458,7 @@ export default function webrtc() {
 			if (metricsLoopId) { clearInterval(metricsLoopId); metricsLoopId = null; }
 			resetNetworkQuality('unknown');
 			networkQualityBadge = null;
+			appNotice?.destroy(); appNotice = null;
 			fitNotice?.destroy(); fitNotice = null;
 			desktopLauncher?.destroy(); desktopLauncher = null;
 			appWindows?.destroy(); appWindows = null;

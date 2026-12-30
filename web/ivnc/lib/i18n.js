@@ -22,6 +22,10 @@ export function getLang() {
     return _lang;
 }
 
+export function unreadText(count) {
+    return _lang === 'zh' ? `${count} 条未读` : `${count} unread`;
+}
+
 export function setLang(lang) {
     if (lang !== 'zh' && lang !== 'en') return;
     if (lang === _lang) return;

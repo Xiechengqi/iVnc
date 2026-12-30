@@ -374,3 +374,27 @@
 @media (prefers-reduced-motion: reduce) {
     .ivnc-toolbar .toolbar-hover-preview { animation: none; }
 }
+
+/* Keep the same slot when cleared so that no other tab moves. */
+.ivnc-toolbar .toolbar-unread,
+.ivnc-toolbar .toolbar-scroll[data-unread]:not([data-unread=""])::after {
+    flex: 0 0 21px;
+    margin-left: auto;
+    border-radius: 10px;
+    background: #be123c;
+    color: white;
+    font: 700 11px/17px system-ui, sans-serif;
+    text-align: center;
+    pointer-events: none;
+}
+.ivnc-toolbar .toolbar-unread:empty { visibility: hidden; }
+.ivnc-toolbar .toolbar-scroll { position: relative; }
+.ivnc-toolbar .toolbar-scroll[data-unread]:not([data-unread=""])::after {
+    content: attr(data-unread);
+    position: absolute;
+    width: 19px;
+    line-height: 14px;
+    top: -3px;
+    right: 0;
+}
+.ivnc-toolbar .toolbar-menu-unread { padding: 4px 10px; color: #fda4af; }

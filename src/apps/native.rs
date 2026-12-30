@@ -13,7 +13,8 @@ use std::process::{Command, Stdio};
 pub const SESSION_ENV: [&str; 3] = ["WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "PULSE_SERVER"];
 
 /// Variables an application never takes from the manager or from its own
-/// settings: its home, the manager's session and bus, and preloaded libraries.
+/// settings (except an explicit session bus address): its home, the manager's
+/// session and bus, and preloaded libraries.
 fn reserved_env(key: &str) -> bool {
     SESSION_ENV.contains(&key)
         || crate::paths::APP_ENV_REMOVE.contains(&key)
@@ -39,7 +40,7 @@ pub fn app_environment(
         })
         .collect();
     for (key, value) in app.env_vars.iter().flatten() {
-        if !reserved_env(key) {
+        if key == "DBUS_SESSION_BUS_ADDRESS" || !reserved_env(key) {
             env.insert(key.into(), value.into());
         }
     }

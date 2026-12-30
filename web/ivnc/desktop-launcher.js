@@ -1,7 +1,7 @@
 import styles from './desktop-launcher.css?inline';
 import { appIcon, requestApp } from './app-api.js';
 import { isDesktopPage } from './display-notice.js';
-import { getLang, onLangChange, serverErrorText } from './lib/i18n.js?v=1';
+import { unreadText, getLang, onLangChange, serverErrorText } from './lib/i18n.js?v=1';
 import { releaseOverlayInput } from './overlay-manager.js';
 
 const copy = {
@@ -132,7 +132,7 @@ export function createDesktopLauncher(streams, settings, connected, { refocus = 
             name.textContent = app.name;
             const status = row.dataset.state = state(app);
             button.setAttribute('aria-disabled', String(status === 'starting'));
-            const text = strings[status] || '';
+            const text = tab?.unread ? unreadText(tab.unread) : strings[status] || '';
             if (label.textContent !== text) label.textContent = text;
             const error = status === 'stopped' && (errors.get(id) || app.launch_error);
             failure.hidden = !error;

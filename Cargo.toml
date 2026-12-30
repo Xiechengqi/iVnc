@@ -9,6 +9,7 @@ build = "build.rs"
 [dependencies]
 # Async runtime
 tokio = { version = "1.0", features = ["full"] }
+zbus = { version = "5", default-features = false, features = ["tokio"] }
 
 # Wayland compositor
 smithay = { git = "https://github.com/Smithay/smithay.git", rev = "3d3f9e359352d95cffd1e53287d57df427fcbd34", default-features = false, features = ["wayland_frontend", "desktop", "renderer_pixman"] }

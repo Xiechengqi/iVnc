@@ -1022,6 +1022,7 @@ pub async fn drive_session(
         key_repeat: None,
         upload_handler,
         downloads: None,
+        notifications: None,
         clipboard: &clipboard,
         runtime_settings: &runtime_settings,
         shared_state: &shared_state,
@@ -1242,6 +1243,17 @@ pub async fn drive_session(
 
             _ = tokio::time::sleep_until(text_retry_at.into()),
                 if can_send_text => {
+                // The selected channel may have closed and been replaced
+                // while a write was pending under backpressure.
+                if ctx.notifications.is_none() {
+                    if pending_reply.as_deref().is_some_and(|m| m.starts_with("notification,")) {
+                        pending_reply = None;
+                        continue;
+                    }
+                    if let Some((batch, 0)) = &mut pending_text {
+                        crate::web::notifications::without_counts(&mut batch.messages);
+                    }
+                }
                 let message = pending_reply.as_deref().or_else(|| {
                     pending_text.as_ref().map(|(batch, index)| batch.messages[*index].as_str())
                 }).unwrap();
@@ -1263,6 +1275,10 @@ pub async fn drive_session(
             }
 
             Some(reply) = uplink_rx.recv(), if pending_reply.is_none() => {
+                pending_reply = Some(reply);
+            }
+
+            reply = crate::web::notifications::notice(&mut ctx.notifications), if pending_reply.is_none() && ctx.notifications.is_some() => {
                 pending_reply = Some(reply);
             }
 
@@ -1432,6 +1448,7 @@ struct EventContext<'a> {
     key_repeat: Option<RepeatClock>,
     upload_handler: FileUploadHandler,
     downloads: Option<crate::web::downloads::Notices>,
+    notifications: Option<crate::web::notifications::Subscription>,
     clipboard: &'a Arc<Mutex<ClipboardReceiver>>,
     runtime_settings: &'a Arc<RuntimeSettings>,
     shared_state: &'a Arc<SharedState>,
@@ -1472,6 +1489,7 @@ fn handle_event(session: &mut RtcSession, event: Event, ctx: &mut EventContext) 
             info!("Session {} ICE state: {:?}", session.id, state);
             if state == IceConnectionState::Disconnected {
                 session.connected = false;
+                ctx.notifications = None;
                 ctx.upload_handler.disconnect();
                 session.uplink.cancel();
             }
@@ -1482,6 +1500,11 @@ fn handle_event(session: &mut RtcSession, event: Event, ctx: &mut EventContext) 
             if label != "data" && session.dc_id.is_none() {
                 session.dc_id = Some(id);
                 ctx.downloads = ctx.shared_state.downloads.subscribe(ctx.shared_state);
+                ctx.notifications = crate::web::notifications::Subscription::open(
+                    ctx.shared_state,
+                    &session.id,
+                    &label,
+                );
                 session.startup = Startup::Opened(Instant::now());
             }
             info!(
@@ -1510,6 +1533,7 @@ fn handle_event(session: &mut RtcSession, event: Event, ctx: &mut EventContext) 
                 session.uplink.cancel();
                 session.dc_id = None;
                 ctx.downloads = None;
+                ctx.notifications = None;
                 session.pacer = None;
                 session.startup = Startup::Local;
             }
@@ -1611,6 +1635,15 @@ fn handle_datachannel_data(session: &mut RtcSession, data: ChannelData, ctx: &mu
                     rate,
                     ctx.shared_state.config.webrtc.video_bitrate_min,
                 );
+            }
+        }
+        return;
+    }
+
+    if let Some(payload) = text.strip_prefix("notification,") {
+        if session.connected && session.dc_id == Some(data.id) {
+            if let Some(sub) = &ctx.notifications {
+                sub.control(payload);
             }
         }
         return;

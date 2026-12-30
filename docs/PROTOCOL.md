@@ -6,6 +6,8 @@
 
 传输层基于 str0m Sans-I/O WebRTC 库，所有媒体和数据通道均通过 ICE-TCP 传输（RFC 4571 帧格式），HTTP/WebSocket 信令/ICE-TCP 共享同一端口。
 
+下文的有序 `input` 通道在完整桌面页使用 `desktop` 标签，以接收[本机应用通知](REMOTE_APPS.md#应用通知)。旧客户端、内嵌视图和预览仍用 `input`。应用 worker 不提供通知，无论通道标签为何。
+
 ## 2. 连接建立
 
 ### 2.1 信令端点
@@ -290,6 +292,9 @@ taskbar,{json_data}
 | `kind` | `shared` 为本实例在独立运行环境中运行的桌面应用，包括未开启共享的应用。`remote` 为本实例已启动的远程应用 |
 | `status` | `shared` 为 `starting` 或 `running`；`remote` 为 `/api/apps` 的 `remote_state`（`connecting`、`connected`、`starting`、`stopped`、`not_ready`、`auth_required`、`incompatible`、`unreachable`） |
 | `preview_supported` | 来源支持多应用预览。对远程应用取自已鉴权的 `/remote/v1/apps/{id}/info`，省略字段的旧来源继续使用单窗口 |
+| `unread` | 本机应用的未读通知数。只发给完整桌面页，为零时省略 |
+
+通知正文通过独立消息 `notification,{"app":"a1b2c3","key":"…","count":1,"latest":{"id":1,"title":"…","body":"…"},"closed":[]}` 一次性发送。`key` 标识本次运行，`count` 为本批新增条数，`latest` 可为空，`closed` 列出已关闭的通知 ID。页面用 `notification,{"visible":["a1b2c3"]}` 报告可见的本机应用，隐藏时发空数组。操作回传 `app`、`key`、`id` 及 `action`（`open`、`dismiss` 或 `expire`）。
 
 任务栏消息另含 `ordered_ids`（本实例完整应用展示顺序）和 `order_revision`（持久化排序版本）。`windows` 中的 `managed_app_id` 为关联的应用 ID，无法关联时为 `null`；它与 Wayland `app_id` 的桌面类名不同。客户端将普通窗口与 `apps` 按同一应用顺序合并。同一应用的多个窗口保留组内顺序。`id` 是当前窗口列表下标，其他窗口关闭后可能变化；`window_key` 是窗口生命周期内不变的 UUID，窗口关闭后失效。新客户端应使用 `focus-key` 聚焦，旧客户端仍可使用 `focus`。排序 API 和合并规则见 [工具栏与排序](TOOLBAR.md)。
 

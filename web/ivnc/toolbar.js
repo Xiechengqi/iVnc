@@ -1,7 +1,7 @@
 // Owns toolbar DOM, display order and gestures. Stream views remain owned by
 // app-streams.js; moving tabs never moves or recreates an application's iframe.
 import toolbarStyles from './toolbar.css?inline';
-import { appText, getLang, onLangChange, remoteStateText } from './lib/i18n.js?v=1';
+import { unreadText, appText, getLang, onLangChange, remoteStateText } from './lib/i18n.js?v=1';
 import { appIcon, requestApp } from './app-api.js';
 import { createOrderNotifications } from './app-order.js';
 import { releaseOverlayInput } from './overlay-manager.js';
@@ -93,6 +93,7 @@ export function createToolbar({ element, canReorder = false, canRename = false, 
     appMenuShield.hidden = true;
     appMenuPanel.hidden = true;
     appMenuPanel.setAttribute('role', 'menu');
+    const menuUnread = make('span', 'toolbar-menu-unread', appMenuPanel);
     const appMenuActions = ['stop', 'restart', 'logs', 'edit', 'rename'];
     const appMenuButtons = new Map(appMenuActions.map(action => {
         const button = make('button', 'toolbar-app-menu-item', appMenuPanel);
@@ -293,6 +294,8 @@ export function createToolbar({ element, canReorder = false, canRename = false, 
         const entry = entries.find(e => e.key === appMenu.key && e.appId === appMenu.id);
         if (!entry?.canManage) { closeAppMenu(); return; }
         appMenu.entry = entry;
+        menuUnread.hidden = !entry.unread;
+        menuUnread.textContent = entry.unread ? unreadText(entry.unread) : '';
         const actionBusy = pendingAppActions.has(entry.appId);
         const available = new Set(menuActions(entry));
         for (const [action, button] of appMenuButtons) {
@@ -528,7 +531,9 @@ export function createToolbar({ element, canReorder = false, canRename = false, 
                 const label = make('span', 'toolbar-label', node);
                 const text = document.createTextNode('');
                 label.appendChild(text);
-                node._parts = { dot, label, text };
+                const badge = make('span', 'toolbar-unread', node);
+                badge.setAttribute('aria-hidden', 'true');
+                node._parts = { dot, label, text, badge };
                 node.onclick = (event) => {
                     event.stopPropagation();
                     try {
@@ -570,7 +575,10 @@ export function createToolbar({ element, canReorder = false, canRename = false, 
             const sortable = canReorder && confirmed.ordered_ids.includes(entry.appId);
             node.classList.toggle('sortable', sortable && !saving);
             node.title = hoverPreview?.isShowing(entry.key) ? '' : tabTitle(entry);
-            node.setAttribute('aria-label', entry.title);
+            const badge = node._parts.badge;
+            badge.hidden = entry.kind !== 'shared';
+            badge.textContent = shortCount(entry.unread);
+            node.setAttribute('aria-label', accessibleTitle(entry));
             node.setAttribute('aria-pressed', String(!!entry.active));
             const shortcuts = ['Enter', 'Space'];
             if (sortable) shortcuts.push('ArrowLeft', 'ArrowRight');
@@ -612,12 +620,28 @@ export function createToolbar({ element, canReorder = false, canRename = false, 
         else if (b.right > a.right) viewport.scrollLeft += b.right - a.right;
     }
 
+    function shortCount(count) {
+        return count > 9 ? '9+' : count ? String(count) : '';
+    }
+
     function updateOverflow() {
         // Measure without arrows first, so arrow visibility has no feedback loop.
         const overflow = list.scrollWidth > apps.clientWidth + 1;
         previous.hidden = next.hidden = !overflow;
         previous.disabled = viewport.scrollLeft < 1;
         next.disabled = viewport.scrollLeft >= viewport.scrollWidth - viewport.clientWidth - 1;
+        let left = 0, right = 0;
+        const bounds = viewport.getBoundingClientRect();
+        for (const node of nodes.values()) {
+            if (!node._entry.unread) continue;
+            const rect = node._parts.badge.getBoundingClientRect();
+            if (rect.left < bounds.left) left += node._entry.unread;
+            else if (rect.right > bounds.right) right += node._entry.unread;
+        }
+        for (const [button, count] of [[previous, left], [next, right]]) {
+            button.dataset.unread = shortCount(count);
+            button.setAttribute('aria-label', count ? `${button.title} · ${unreadText(count)}` : button.title);
+        }
     }
 
     function layout() {
@@ -839,7 +863,8 @@ export function createToolbar({ element, canReorder = false, canRename = false, 
     }
 
     // Hover previews: mouse only. Inactive tabs show a live view after a delay.
-    const tabTitle = entry => canReorder && confirmed.ordered_ids.includes(entry.appId) ? `${entry.title}\n${tr('move')}` : entry.title;
+    const accessibleTitle = entry => entry.unread ? `${entry.title} · ${unreadText(entry.unread)}` : entry.title;
+    const tabTitle = entry => accessibleTitle(entry) + (canReorder && confirmed.ordered_ids.includes(entry.appId) ? `\n${tr('move')}` : '');
     const previewable = entry => !!entry && !entry.active && !!previewSource;
     const hoverPreview = previewSource ? createHoverPreview({
         host: element,
