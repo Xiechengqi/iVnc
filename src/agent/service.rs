@@ -5,8 +5,8 @@ use super::{
     run::{spawn_machine, CursorUpdate, TaskHandle},
     store::AgentStore,
     task::{
-        Annotation, AppCleanup, CloseApp, Input, ListedApp, RemainingApp, Retarget, Target,
-        TaskMachine, TaskRecord, TaskSettings, TaskState, TaskView,
+        Annotation, AppCleanup, CloseApp, Input, ListedApp, RemainingApp, Retarget, RunningApps,
+        Target, TaskMachine, TaskRecord, TaskSettings, TaskState, TaskView,
     },
 };
 use crate::apps::{
@@ -82,6 +82,8 @@ pub(super) trait Applications: Send + Sync {
     fn store(&self) -> &AppStore;
     fn skills(&self, id: &str) -> Snapshot;
     fn runtime(&self, id: &str) -> (AppStatus, Option<bool>);
+    fn window_ready(&self, id: &str) -> Option<bool>;
+    fn launch_error(&self, id: &str) -> Option<String>;
     fn worker_endpoint(&self, id: &str) -> Option<Endpoint>;
     fn generation(&self, id: &str) -> Option<String>;
     fn start(self: Arc<Self>, id: String) -> BoxFuture<'static, Result<Option<String>, String>>;
@@ -103,6 +105,14 @@ impl Applications for AppsState {
 
     fn runtime(&self, id: &str) -> (AppStatus, Option<bool>) {
         (self.process.status(id), self.process.in_worker(id))
+    }
+
+    fn window_ready(&self, id: &str) -> Option<bool> {
+        self.process.window_ready(id)
+    }
+
+    fn launch_error(&self, id: &str) -> Option<String> {
+        self.process.failure(id).map(|error| error.message)
     }
 
     fn worker_endpoint(&self, id: &str) -> Option<Endpoint> {
@@ -172,16 +182,26 @@ fn is_current(app: &ManagedApp, current: &Target) -> bool {
     matches!(current, Target::App { id, .. } if id == &app.id)
 }
 
-fn target_entries(apps: &dyn Applications, current: &Target) -> Result<TargetEntries, String> {
+fn target_entries(
+    apps: &dyn Applications,
+    current: &Target,
+) -> Result<(TargetEntries, Vec<String>), String> {
     let mut entries = Vec::new();
+    let mut with_windows = Vec::new();
     for app in apps.store().list()? {
         let (status, worker) = apps.runtime(&app.id);
         if eligible(&app, worker).is_ok() {
+            if status == AppStatus::Running
+                && worker == Some(true)
+                && apps.window_ready(&app.id) == Some(true)
+            {
+                with_windows.push(app.id.clone());
+            }
             entries.push((app, status, worker == Some(true)));
         }
     }
     entries.sort_by_key(|(app, ..)| !is_current(app, current));
-    Ok(entries)
+    Ok((entries, with_windows))
 }
 
 fn display_name(app: &ManagedApp, entries: &TargetEntries) -> String {
@@ -213,14 +233,14 @@ impl Targets {
     pub async fn list(&self, current: &Target, initial: bool) -> Result<String, String> {
         self.list_with_apps(current, initial)
             .await
-            .map(|(text, _)| text)
+            .map(|(text, ..)| text)
     }
 
     pub async fn list_with_apps(
         &self,
         current: &Target,
         initial: bool,
-    ) -> Result<(String, Vec<ListedApp>), String> {
+    ) -> Result<(String, Vec<ListedApp>, Vec<String>), String> {
         let deadline = tokio::time::Instant::now() + TITLE_TIMEOUT;
         let apps = self
             .apps
@@ -228,7 +248,7 @@ impl Targets {
             .ok_or("Application management is unavailable")?;
         let source = Arc::clone(&apps);
         let current_entries = current.clone();
-        let entries =
+        let (entries, with_windows) =
             tokio::task::spawn_blocking(move || target_entries(source.as_ref(), &current_entries))
                 .await
                 .map_err(|error| error.to_string())??;
@@ -275,23 +295,38 @@ impl Targets {
                     })
                 });
         let _ = tokio::time::timeout_at(deadline, futures::future::join_all(titles)).await;
-        Ok((lines.join("\n"), listed))
+        Ok((lines.join("\n"), listed, with_windows))
     }
 
-    pub fn running_apps(&self, current: &Target) -> Result<Vec<String>, String> {
+    pub fn running_apps(&self, current: &Target) -> Result<RunningApps, String> {
         let apps = self
             .apps
             .as_ref()
             .ok_or("Application management is unavailable")?;
-        let entries = target_entries(apps.as_ref(), current)?;
-        Ok(entries
+        let (entries, with_windows) = target_entries(apps.as_ref(), current)?;
+        let others = entries
             .iter()
             .filter(|(app, status, in_worker)| {
                 *status == AppStatus::Running && *in_worker && !is_current(app, current)
             })
             .take(10)
             .map(|(app, ..)| display_name(app, &entries))
-            .collect())
+            .collect();
+        let current_running = entries.iter().any(|(app, status, worker)| {
+            *status == AppStatus::Running && *worker && is_current(app, current)
+        });
+        let launch_error = match current {
+            Target::App { id, .. } if current_running && !with_windows.contains(id) => {
+                apps.launch_error(id)
+            }
+            _ => None,
+        };
+        Ok(RunningApps {
+            others,
+            with_windows,
+            current_running,
+            launch_error,
+        })
     }
 
     pub(super) fn is_running_app(&self, name: &str, id: &str) -> bool {
@@ -2934,7 +2969,7 @@ mod tests {
             id: "id-32".into(),
             name: "App 32".into(),
         };
-        let (list, labels) = targets.list_with_apps(&current, false).await.unwrap();
+        let (list, labels, _) = targets.list_with_apps(&current, false).await.unwrap();
         assert_eq!(list.lines().count(), 31);
         assert_eq!(labels.len(), 30);
         assert_eq!(labels[0].id, "id-32");
@@ -2977,6 +3012,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn first_window_checks_only_running_desktop_apps_and_the_current_launch_error() {
+        let apps = FakeApps::new();
+        apps.add("mail", "Mail", AppStatus::Running);
+        apps.add("edit", "Editor", AppStatus::Running);
+        apps.windows.lock().unwrap().insert("edit".into(), true);
+        apps.launch_errors
+            .lock()
+            .unwrap()
+            .insert("mail".into(), "Suspended".into());
+        let targets = Targets {
+            apps: Some(apps.clone()),
+            connector: unused_connector(),
+        };
+        let current = Target::App {
+            id: "mail".into(),
+            name: "Mail".into(),
+        };
+        let (_, _, windows) = targets.list_with_apps(&Target::None, true).await.unwrap();
+        assert_eq!(windows, ["edit"]);
+        let running = targets.running_apps(&current).unwrap();
+        assert!(running.current_running);
+        assert_eq!(running.launch_error.as_deref(), Some("Suspended"));
+        for status in [AppStatus::Stopped, AppStatus::Crashed] {
+            apps.set("mail", status, None);
+            let stopped = targets.running_apps(&current).unwrap();
+            assert!(!stopped.current_running);
+            assert!(stopped.launch_error.is_none());
+        }
+    }
+
+    #[tokio::test]
     async fn running_apps_for_prompts_are_current_named_and_bounded() {
         let apps = FakeApps::new();
         apps.add("current", "Current", AppStatus::Running);
@@ -2993,7 +3059,7 @@ mod tests {
             name: "Current".into(),
         };
         assert_eq!(
-            targets.running_apps(&current).unwrap(),
+            targets.running_apps(&current).unwrap().others,
             ["\"Shop\" (one)", "\"shop\" (two)"]
         );
         assert!(apps.title_requests.lock().unwrap().is_empty());
@@ -3001,7 +3067,7 @@ mod tests {
         apps.set("two", AppStatus::Crashed, None);
         apps.set("notes", AppStatus::Running, Some(true));
         assert_eq!(
-            targets.running_apps(&current).unwrap(),
+            targets.running_apps(&current).unwrap().others,
             ["\"Shop\" (one)", "\"Notes\""]
         );
         assert!(targets
@@ -3010,6 +3076,7 @@ mod tests {
                 name: "Shop".into()
             })
             .unwrap()
+            .others
             .contains(&"\"Notes\"".to_string()));
 
         let crowded = FakeApps::new();
@@ -3024,7 +3091,7 @@ mod tests {
             apps: Some(crowded),
             connector: unused_connector(),
         };
-        let names = targets.running_apps(&Target::Desktop).unwrap();
+        let names = targets.running_apps(&Target::Desktop).unwrap().others;
         assert_eq!(names.len(), 10);
         assert_eq!(names[0], "\"App 0\"");
         assert_eq!(names[9], "\"App 9\"");
@@ -3035,7 +3102,7 @@ mod tests {
             apps: Some(empty),
             connector: unused_connector(),
         };
-        assert!(targets.running_apps(&current).unwrap().is_empty());
+        assert!(targets.running_apps(&current).unwrap().others.is_empty());
     }
 
     #[tokio::test]

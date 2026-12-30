@@ -930,6 +930,8 @@ async function questionReplies(page, api, base) {
         assert(await confirm.isHidden());
         assert.equal(await page.locator('.chat-actions .chat-pause').textContent(), en ? 'Resume' : '继续');
     }
+    api.update({ detail: 'Mail started but never showed a window' });
+    await hasText(page, '.chat-activity', en ? 'Mail started but never showed a window' : 'Mail 已启动，但一直没有显示窗口');
     for (const question of ['要订哪一天的票？', '请在屏幕上登录小红书，登录后告诉我。']) {
         await input.fill('明天');
         api.update({ state: 'paused', reason: 'question', question });

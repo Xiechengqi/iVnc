@@ -38,6 +38,7 @@ const ACQUIRE_RETRY: Duration = Duration::from_millis(100);
 const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 const APP_TIMEOUT: Duration = Duration::from_secs(100);
 const WINDOW_TIMEOUT: Duration = Duration::from_secs(15);
+const FIRST_WINDOW_LIMIT: u64 = 60;
 const FIRST_DRAWING_TIMEOUT: Duration = Duration::from_secs(5);
 const WATCH_AFTER_INPUT: Duration = Duration::from_millis(120);
 const CLOSE_RETRY: Duration = Duration::from_secs(5);
@@ -1410,11 +1411,19 @@ pub struct CloseApp {
     pub(super) generation: String,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct RunningApps {
+    pub others: Vec<String>,
+    pub with_windows: Vec<String>,
+    pub current_running: bool,
+    pub launch_error: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 pub struct FetchSuccess {
     pub picture: Picture,
     pub zoom: Option<Picture>,
-    pub running_apps: Option<Result<Vec<String>, String>>,
+    pub running_apps: Option<Result<RunningApps, String>>,
 }
 
 #[derive(Clone, Debug)]
@@ -1471,7 +1480,7 @@ pub enum Input {
     RunningApps {
         epoch: u64,
         round: u64,
-        result: Result<Vec<String>, String>,
+        result: Result<RunningApps, String>,
         remaining: Option<Vec<RemainingApp>>,
     },
     ActSend {
@@ -1835,6 +1844,39 @@ struct WaitState {
     quiet_since: Option<Instant>,
 }
 
+struct FirstWindowWait {
+    since: Instant,
+    ignored: usize,
+}
+
+impl FirstWindowWait {
+    fn seconds(&self, now: Instant) -> u64 {
+        now.saturating_duration_since(self.since).as_secs()
+    }
+
+    fn notice(&self, now: Instant, name: &str, fetch: &FetchSuccess) -> Option<String> {
+        let seconds = self.seconds(now);
+        if seconds < 20 {
+            return None;
+        }
+        let name = sanitize_title(name, 80);
+        if seconds < FIRST_WINDOW_LIMIT {
+            return Some(format!("{name:?} has been running for {seconds} s and has not opened a window. Wait at most until 60 s; some applications need long for their first start."));
+        }
+        let mut notice = format!("{name:?} has been running for {seconds} s without opening a window. It will not open one by waiting or by switching to it again. If another application can do the task, use that one. Otherwise reply done and tell the user that {name} started but never showed a window, and that its log is under Settings → Apps.");
+        if let Some(error) = fetch
+            .running_apps
+            .as_ref()
+            .and_then(|apps| apps.as_ref().ok())
+            .and_then(|apps| apps.launch_error.as_deref())
+        {
+            let error = sanitize_title(error, 200);
+            notice.push_str(&format!(" The launch error reads {error:?}."));
+        }
+        Some(notice)
+    }
+}
+
 struct WaitRun {
     since: Instant,
     rounds: usize,
@@ -1939,6 +1981,7 @@ struct Round {
     valid_zooms: usize,
     other_valid_commands: usize,
     only_wait: bool,
+    first_window_warning: bool,
     unchanged: bool,
     pending_tab: bool,
     non_note_commands: usize,
@@ -1952,6 +1995,7 @@ struct Round {
     pending_click: Option<(Instant, Duration)>,
     active: Option<ActiveCommand>,
     app: Option<CommandRecord>,
+    launched: Option<(String, Instant)>,
     close_after_switch: Option<CloseApp>,
     watch: Option<WatchState>,
     wait: Option<WaitState>,
@@ -2089,6 +2133,22 @@ impl Round {
 
     fn wait_only(&self) -> bool {
         self.only_wait && self.valid_commands > 0 && self.engine_failure.is_none()
+    }
+
+    fn waited_for_window(&self) -> bool {
+        // A different application ends the round in app_result. Only a successful
+        // selection of the current app can reach complete_round with this result.
+        self.engine_failure.is_none()
+            && self.invalid.is_empty()
+            && (self.wait_only()
+                || self.other_valid_commands == 1
+                    && self.records.iter().any(|record| match record.command {
+                        Command::Apps => true,
+                        Command::Switch { .. } | Command::Start { .. } => {
+                            record.outcome == CommandOutcome::Ok
+                        }
+                        _ => false,
+                    }))
     }
 
     fn idle_kind(&self) -> Option<IdleRound> {
@@ -3239,6 +3299,8 @@ pub struct TaskMachine {
     target_notice: Option<String>,
     missing: bool,
     window_deadline: Option<Instant>,
+    pub(super) windows_seen: BTreeSet<String>,
+    first_window: Option<FirstWindowWait>,
     switches: usize,
     note_app: Option<NoteApp>,
     retried_after_input: bool,
@@ -3352,6 +3414,8 @@ impl TaskMachine {
             target_notice: None,
             missing: false,
             window_deadline: None,
+            windows_seen: BTreeSet::new(),
+            first_window: None,
             switches: 0,
             note_app: None,
             retried_after_input: false,
@@ -3769,6 +3833,9 @@ impl TaskMachine {
             }
             Input::AppStarted { id, generation } => {
                 self.dirty |= self.pages.current.take().is_some();
+                if let Some(round) = &mut self.round {
+                    round.launched = Some((id.clone(), now));
+                }
                 self.forget_app(&id);
                 if let Some(app) = self.listed_apps.iter_mut().find(|app| app.id == id) {
                     app.state = "running";
@@ -3904,6 +3971,7 @@ impl TaskMachine {
         self.request_text = text;
         self.started_at = Some(now);
         self.running_since = Some(now);
+        self.wait_for_first_window(now);
         self.touch();
         let seed = self.fresh_seed(Vec::new());
         self.begin_seed(seed, now, effects);
@@ -3931,6 +3999,9 @@ impl TaskMachine {
         self.input_pages.clear();
         self.loading_since = None;
         self.wait_run = None;
+        if let Some(wait) = &mut self.first_window {
+            wait.ignored = 0;
+        }
         self.engine_failures.clear();
         self.switches = 0;
         self.note_app = None;
@@ -4086,6 +4157,9 @@ impl TaskMachine {
         self.click_wait.picture_watch = PictureWatch::default();
         self.click_wait.returns = Default::default();
         self.wait_run = None;
+        if let Some(wait) = &mut self.first_window {
+            wait.ignored = 0;
+        }
         self.missing = false;
         self.state = TaskState::Running;
         self.reason = None;
@@ -4308,6 +4382,7 @@ impl TaskMachine {
                 self.pause(PauseReason::Error, error, now, effects);
             }
             AcquireInput::Unavailable(error) => {
+                self.first_window = None;
                 self.click_wait
                     .forget_app(self.target.app_id(), &self.target);
                 if let Some(mut preflight) = self.preflight.take() {
@@ -4350,15 +4425,31 @@ impl TaskMachine {
         }
     }
 
+    fn wait_for_first_window(&mut self, since: Instant) {
+        self.first_window = match &self.target {
+            Target::App { id, .. } if !self.windows_seen.contains(id) => {
+                Some(FirstWindowWait { since, ignored: 0 })
+            }
+            _ => None,
+        };
+    }
+
     fn running_apps_for_prompt(
         &mut self,
-        result: Option<&Result<Vec<String>, String>>,
+        result: Option<&Result<RunningApps, String>>,
     ) -> Option<Vec<String>> {
         if !self.apps_enabled {
             return None;
         }
-        if let Some(Ok(names)) = result {
-            self.last_running_apps = Some(names.clone());
+        if let Some(Ok(apps)) = result {
+            self.last_running_apps = Some(apps.others.clone());
+            self.windows_seen.extend(apps.with_windows.iter().cloned());
+            if !apps.current_running {
+                self.first_window = None;
+            }
+        }
+        if self.windows_seen.contains(self.target.app_id()) {
+            self.first_window = None;
         }
         self.last_running_apps.clone()
     }
@@ -4367,7 +4458,7 @@ impl TaskMachine {
         &mut self,
         epoch: u64,
         round_id: u64,
-        result: Result<Vec<String>, String>,
+        result: Result<RunningApps, String>,
         remaining: Option<Vec<RemainingApp>>,
         now: Instant,
         effects: &mut Vec<Effect>,
@@ -4455,12 +4546,6 @@ impl TaskMachine {
             self.phase = Phase::Preflight;
             self.touch();
             return;
-        }
-        if self.window_deadline.take().is_some() && success.picture.scene.window_count == 0 {
-            preflight
-                .seed
-                .notices
-                .push("The application is running but has not opened a window yet.".into());
         }
         let prepared = preflight
             .prepared
@@ -4912,6 +4997,18 @@ impl TaskMachine {
             }
         }
         let mut notices = seed.notices.clone();
+        let launched = self.window_deadline.take().is_some();
+        let mut first_window_warning = false;
+        if let (Some(wait), Target::App { name, .. }, Some(success)) =
+            (&self.first_window, &self.target, &fetch)
+        {
+            if let Some(notice) = wait.notice(now, name, success) {
+                notices.push(notice);
+            } else if launched {
+                notices.push("The application is running but has not opened a window yet.".into());
+            }
+            first_window_warning = wait.seconds(now) >= FIRST_WINDOW_LIMIT;
+        }
         let unchanged = picture.is_some()
             && (self.latest_changed_since_fetch.is_none() || self.loading_since.is_some());
         if !unchanged {
@@ -4920,7 +5017,7 @@ impl TaskMachine {
             let seconds = now.saturating_duration_since(run.since).as_secs();
             if run.slow_page {
                 notices.push(format!("The page has been loading for {seconds} seconds and shows nothing new, so this site cannot be reached well from here. Do not enter the same address again and do not reload: that starts from the beginning. If another site can answer the request, open its address now and name that site in your answer. If only this site can, reply wait 10000."));
-            } else if run.rounds >= 4 && seconds >= 10 {
+            } else if !first_window_warning && run.rounds >= 4 && seconds >= 10 {
                 notices.push(format!("The picture has not changed for {seconds} s. Waiting longer will not help unless something on the screen says it is still working. Take the next step, or write done and say what is missing."));
             }
         }
@@ -5115,6 +5212,7 @@ impl TaskMachine {
         self.prepare_round(seed, fetch.map(|success| success.picture), measurement, now);
         if let Some(round) = self.round.as_mut() {
             round.page = prepared.page;
+            round.first_window_warning = first_window_warning;
             round.sent_tab_strip = sent_tab_strip;
             round.block_scroll = block_scroll;
             round.tab_protection = tab_protection;
@@ -5160,6 +5258,7 @@ impl TaskMachine {
             valid_zooms: 0,
             other_valid_commands: 0,
             only_wait: true,
+            first_window_warning: false,
             unchanged,
             // The close may complete or time out while a requested wait is in progress.
             pending_tab: self
@@ -5180,6 +5279,7 @@ impl TaskMachine {
             pending_click: None,
             active: None,
             app: None,
+            launched: None,
             close_after_switch: None,
             watch: None,
             wait: None,
@@ -5232,6 +5332,7 @@ impl TaskMachine {
     }
 
     fn app_closed(&mut self, now: Instant, effects: &mut Vec<Effect>) {
+        self.first_window = None;
         self.pages.current = None;
         self.forget_app(&self.target.app_id().to_owned());
         if self.state != TaskState::Running {
@@ -5998,6 +6099,14 @@ impl TaskMachine {
     }
 
     fn observe_scene(&mut self, frame: u64, scene: &SceneState, now: Instant) {
+        // Even an older picture or a short-lived window between pictures counts.
+        if scene.window_count > 0
+            && self.latest_windows == 0
+            && matches!(self.target, Target::App { .. })
+        {
+            self.first_window = None;
+            self.windows_seen.insert(self.target.app_id().to_owned());
+        }
         if frame < self.latest_frame {
             return;
         }
@@ -7036,6 +7145,7 @@ impl TaskMachine {
         let Some(mut app) = round.app.take() else {
             return;
         };
+        let launched = round.launched.take();
         self.run_epoch += 1;
         let command = app.command.clone();
         let stayed = result.is_ok() && replacement.is_none();
@@ -7063,6 +7173,9 @@ impl TaskMachine {
         }
         if let Some(replacement) = replacement {
             self.replace_target(replacement, now, effects);
+            if let Some((_, since)) = launched.filter(|(id, _)| self.target.app_id() == id) {
+                self.wait_for_first_window(since);
+            }
         }
         if matches!(command, Command::Close { .. }) && self.finished_after_close(&outcome) {
             self.record_command_step(&command, &outcome, None, now);
@@ -7124,7 +7237,11 @@ impl TaskMachine {
             self.latest_title.take(),
             self.latest_focus.take(),
         );
+        let changed = self.target.app_id() != replacement.target.app_id();
         self.target = replacement.target;
+        if changed || self.missing {
+            self.wait_for_first_window(now);
+        }
         self.set_skills(replacement.skills);
         if let Target::App { id, name } = &self.target {
             if self.cleanup.started.contains_key(id) {
@@ -7911,7 +8028,29 @@ impl TaskMachine {
             }
         }
 
-        if round.wait_only() && round.unchanged && !round.pending_tab {
+        // Count replies to the warning, not requests that were retried or a
+        // wait that happened to cross the deadline while it was running.
+        let mut waiting_for_window = false;
+        if let (Some(wait), Target::App { name, .. }) = (&mut self.first_window, &self.target) {
+            waiting_for_window =
+                wait.seconds(now) >= FIRST_WINDOW_LIMIT && round.waited_for_window();
+            if waiting_for_window && round.first_window_warning {
+                wait.ignored += 1;
+                if wait.ignored >= 3 {
+                    self.pause(
+                        PauseReason::Stuck,
+                        format!("{name} started but never showed a window"),
+                        now,
+                        effects,
+                    );
+                    return;
+                }
+            } else {
+                wait.ignored = 0;
+            }
+        }
+
+        if !waiting_for_window && round.wait_only() && round.unchanged && !round.pending_tab {
             let run = self.wait_run.get_or_insert(WaitRun {
                 since: self.timing.picture_ready.unwrap_or(now),
                 rounds: 0,
@@ -7925,13 +8064,16 @@ impl TaskMachine {
             self.wait_run = None;
         }
 
-        self.idle_rounds = round.idle_kind().map(|kind| {
-            let count = match self.idle_rounds {
-                Some((previous, count)) if previous == kind => count + 1,
-                _ => 1,
-            };
-            (kind, count)
-        });
+        self.idle_rounds = round
+            .idle_kind()
+            .filter(|_| !waiting_for_window)
+            .map(|kind| {
+                let count = match self.idle_rounds {
+                    Some((previous, count)) if previous == kind => count + 1,
+                    _ => 1,
+                };
+                (kind, count)
+            });
         if let Some((kind, count)) = self.idle_rounds {
             if count >= BACK_AND_FORTH_LIMIT {
                 let reason = match kind {
@@ -9382,7 +9524,7 @@ mod tests {
             effects
         }
 
-        fn running_apps(&mut self, round: u64, result: Result<Vec<String>, String>) -> Vec<Effect> {
+        fn running_apps(&mut self, round: u64, result: Result<RunningApps, String>) -> Vec<Effect> {
             self.input(Input::RunningApps {
                 epoch: self.machine.run_epoch,
                 round,
@@ -9420,7 +9562,7 @@ mod tests {
 
         fn start_task_with_apps(
             &mut self,
-            running_apps: Option<Result<Vec<String>, String>>,
+            running_apps: Option<Result<RunningApps, String>>,
         ) -> Vec<Effect> {
             let effects = self.input(Input::Start {
                 text: "fill the form".into(),
@@ -9458,7 +9600,7 @@ mod tests {
             &mut self,
             round: u64,
             frame: u64,
-            running_apps: Option<Result<Vec<String>, String>>,
+            running_apps: Option<Result<RunningApps, String>>,
         ) -> Vec<Effect> {
             self.round_with_scene_apps(round, frame, scene(), running_apps)
         }
@@ -9468,7 +9610,7 @@ mod tests {
             round: u64,
             frame: u64,
             scene: SceneState,
-            running_apps: Option<Result<Vec<String>, String>>,
+            running_apps: Option<Result<RunningApps, String>>,
         ) -> Vec<Effect> {
             self.round_with_picture(
                 round,
@@ -9484,7 +9626,7 @@ mod tests {
             &mut self,
             round: u64,
             picture: Picture,
-            running_apps: Option<Result<Vec<String>, String>>,
+            running_apps: Option<Result<RunningApps, String>>,
         ) -> Vec<Effect> {
             if self.machine.phase == Phase::Preflight
                 && self.machine.lease.is_none()
@@ -9792,7 +9934,11 @@ mod tests {
 
     #[test]
     fn running_apps_skip_the_full_list_round_and_survive_query_failure() {
-        let names = || vec!["\"Editor\"".to_string()];
+        let names = || RunningApps {
+            others: vec!["\"Editor\"".to_string()],
+            current_running: true,
+            ..Default::default()
+        };
         let line = "Other running apps: \"Editor\". They are separate applications; switch \"name\" opens one.";
         let mut h = Harness::apps();
         let first = h.start_task_with_apps(Some(Ok(names())));
@@ -9805,14 +9951,17 @@ mod tests {
         let third = h.round_with_apps(3, 3, Some(Err("store failed".into())));
         assert!(request_text(&third).contains(line));
         h.text(3, "look\n");
-        let fourth = h.round_with_apps(4, 4, Some(Ok(Vec::new())));
+        let fourth = h.round_with_apps(4, 4, Some(Ok(RunningApps::default())));
         assert!(!request_text(&fourth).contains("Other running apps"));
     }
 
     #[test]
     fn running_apps_need_app_commands_and_blank_rounds_query_them() {
         let mut h = Harness::new(TaskSettings::default());
-        let first = h.start_task_with_apps(Some(Ok(vec!["\"Editor\"".to_string()])));
+        let first = h.start_task_with_apps(Some(Ok(RunningApps {
+            others: vec!["\"Editor\"".to_string()],
+            ..Default::default()
+        })));
         assert!(!request_text(&first).contains("Other running apps"));
 
         let mut h = Harness::apps();
@@ -9822,7 +9971,10 @@ mod tests {
         let effects = h.input(Input::RunningApps {
             epoch: h.machine.run_epoch,
             round: 2,
-            result: Ok(vec!["\"Editor\"".to_string()]),
+            result: Ok(RunningApps {
+                others: vec!["\"Editor\"".to_string()],
+                ..Default::default()
+            }),
             remaining: None,
         });
         assert!(request_text(&effects).contains("Other running apps: \"Editor\""));
@@ -10749,6 +10901,183 @@ mod tests {
         }
     }
 
+    fn empty_screen(h: &mut Harness, turn: u64) -> String {
+        let text = request_text(&h.round_with_scene(turn, turn, SceneState::default()));
+        assert!(text.contains("windows=0"), "turn {turn}");
+        text
+    }
+
+    fn stay_in_app(h: &mut Harness, turn: u64, reply: &str) {
+        for effect in h.text(turn, reply) {
+            match effect {
+                Effect::List { epoch } => h.input(Input::Listed {
+                    epoch,
+                    result: Ok("Local apps (* current)".into()),
+                }),
+                Effect::Retarget { epoch, .. } => h.input(Input::Retargeted {
+                    epoch,
+                    result: Ok(None),
+                }),
+                _ => continue,
+            };
+        }
+    }
+
+    #[test]
+    fn first_window_clock_includes_launch_and_survives_reselecting_the_app() {
+        let mut h = Harness::apps();
+        h.start_task();
+        h.text(1, "start Editor\n");
+        h.input(Input::AppStarted {
+            id: "editor".into(),
+            generation: "g".into(),
+        });
+        h.tick(4_999);
+        h.input(connected(h.machine.run_epoch, "Editor", true));
+        h.tick(15_000);
+        let first = empty_screen(&mut h, 2);
+        assert!(first.contains("The application is running but has not opened a window yet."));
+        assert!(!first.contains("has been running for"));
+        for (turn, ms, reply) in [(2, 1, "switch editor\n"), (3, 39_999, "start Editor\n")] {
+            stay_in_app(&mut h, turn, reply);
+            h.tick(ms);
+            let text = empty_screen(&mut h, turn + 1);
+            let seconds = if turn == 2 { 20 } else { 59 };
+            assert!(text.contains(&format!("\"Editor\" has been running for {seconds} s and has not opened a window. Wait at most until 60 s; some applications need long for their first start.")));
+        }
+        stay_in_app(&mut h, 4, "apps\n");
+        h.tick(1);
+        let text = empty_screen(&mut h, 5);
+        assert!(text.contains("\"Editor\" has been running for 60 s without opening a window. It will not open one by waiting or by switching to it again. If another application can do the task, use that one. Otherwise reply done and tell the user that Editor started but never showed a window, and that its log is under Settings → Apps."));
+        assert!(!text.contains("Wait at most"));
+        connect_switch(&mut h, 5, "switch Notes\n", "Notes");
+        assert!(!empty_screen(&mut h, 6).contains("has been running for"));
+        h.text(6, "look\n");
+        h.tick(20_000);
+        assert!(empty_screen(&mut h, 7).contains("\"Notes\" has been running for 20 s"));
+    }
+
+    #[test]
+    fn a_first_window_even_between_pictures_rules_out_the_warning_for_the_task() {
+        let mut h = Harness::apps();
+        h.start_task_with_apps(Some(Ok(RunningApps {
+            with_windows: vec!["notes".into()],
+            current_running: true,
+            ..Default::default()
+        })));
+        connect_switch(&mut h, 1, "switch Editor\n", "Editor");
+        h.tick(20_000);
+        assert!(empty_screen(&mut h, 2).contains("Wait at most"));
+        h.tick(25_000);
+        h.change(3, h.now, false, 0.1);
+        h.change_with_scene(4, h.now, 0.1, SceneState::default());
+        h.text(2, "look\n");
+        h.tick(15_000);
+        assert!(!empty_screen(&mut h, 3).contains("has been running for"));
+        for (turn, name) in [(3, "Mail"), (4, "Notes"), (5, "Editor")] {
+            connect_switch(&mut h, turn, &format!("switch {name}\n"), name);
+            h.tick(70_000);
+            assert!(!empty_screen(&mut h, turn + 1).contains("has been running for"));
+        }
+    }
+
+    #[test]
+    fn first_window_warning_quotes_only_the_first_200_characters_of_the_launch_error() {
+        let mut h = Harness::apps();
+        h.input(Input::Start {
+            text: "Read mail".into(),
+        });
+        for turn in 1..=2 {
+            h.tick(30_000);
+            let apps = RunningApps {
+                current_running: true,
+                launch_error: Some(format!("a\"\r\n{}end", "字".repeat(205))),
+                ..Default::default()
+            };
+            let text = request_text(&h.round_with_scene_apps(
+                turn,
+                turn,
+                SceneState::default(),
+                Some(Ok(apps)),
+            ));
+            if turn == 1 {
+                assert!(!text.contains("launch error"));
+                h.text(turn, "look\n");
+            } else {
+                assert!(text.contains(&format!(
+                    "Settings → Apps. The launch error reads \"a\\\"{}\".",
+                    "字".repeat(198)
+                )));
+            }
+        }
+    }
+
+    fn third_window_warning() -> Harness {
+        let mut h = Harness::apps();
+        h.input(Input::Start {
+            text: "Read mail".into(),
+        });
+        for turn in 1..=13 {
+            let text = empty_screen(&mut h, turn);
+            assert_eq!(
+                text.contains("The picture has not changed"),
+                (5..13).contains(&turn)
+            );
+            if turn == 13 {
+                assert!(text.contains("60 s without opening a window"));
+            }
+            h.text(turn, "wait 5000\nlook\n");
+            h.tick(5000);
+        }
+        assert!(empty_screen(&mut h, 14).contains("65 s without opening a window"));
+        stay_in_app(&mut h, 14, "apps\n");
+        assert!(empty_screen(&mut h, 15).contains("65 s without opening a window"));
+        h
+    }
+
+    #[test]
+    fn ignoring_the_third_first_window_warning_pauses() {
+        for command in [
+            "look\n",
+            "wait 500\nlook\n",
+            "apps\n",
+            "switch mail\n",
+            "start Mail\n",
+        ] {
+            let mut h = third_window_warning();
+            stay_in_app(&mut h, 15, command);
+            h.tick(500);
+            assert_eq!(h.machine.reason, Some(PauseReason::Stuck), "{command}");
+            assert_eq!(
+                h.machine.detail.as_deref(),
+                Some("Mail started but never showed a window")
+            );
+        }
+    }
+
+    #[test]
+    fn real_work_or_done_after_the_third_first_window_warning_does_not_pause() {
+        let mut h = third_window_warning();
+        stay_in_app(&mut h, 15, "note \"Mail has no window\"\napps\n");
+        assert!(empty_screen(&mut h, 16).contains("65 s without opening a window"));
+        h.text(16, "look\n");
+        assert_eq!(h.machine.state, TaskState::Running);
+
+        let mut h = third_window_warning();
+        let actions = h.reply(15, "key Enter\nlook\n");
+        h.result(act_commands(&actions)[0], ActionResult::Ok);
+        h.tick(400);
+        assert!(empty_screen(&mut h, 16).contains("without opening a window"));
+
+        let mut h = third_window_warning();
+        connect_switch(&mut h, 15, "switch Notes\n", "Notes");
+        assert!(!empty_screen(&mut h, 16).contains("without opening a window"));
+
+        let mut h = third_window_warning();
+        h.text(15, "done \"Mail never showed a window\"\n");
+        assert_eq!(h.machine.state, TaskState::Done);
+    }
+
     #[test]
     fn start_waits_for_the_first_drawing_but_not_for_an_app_that_stays_empty() {
         for draws in [true, false] {
@@ -10813,7 +11142,7 @@ mod tests {
         assert!(effects
             .iter()
             .any(|effect| matches!(effect, Effect::RunningApps { round: 2, .. })));
-        let effects = h.running_apps(2, Ok(Vec::new()));
+        let effects = h.running_apps(2, Ok(RunningApps::default()));
         let text = request_text(&effects);
         assert!(text.contains("start it again") && text.contains("Mail is not running"));
         assert!(text.contains("The picture is blank.") && !text.contains("The list is above"));
@@ -10829,7 +11158,7 @@ mod tests {
         assert!(effects
             .iter()
             .any(|effect| matches!(effect, Effect::RunningApps { round: 3, .. })));
-        let effects = h.running_apps(3, Ok(Vec::new()));
+        let effects = h.running_apps(3, Ok(RunningApps::default()));
         let text = request_text(&effects);
         assert_eq!(text.matches("a picture is required").count(), 3);
         assert!(text.contains("The list is above; you need not call apps."));
@@ -12805,7 +13134,10 @@ mod tests {
             epoch: h.machine.run_epoch,
             result: AcquireInput::Unavailable("Mail is not running".into()),
         });
-        assert!(has_start_turn(&h.running_apps(2, Ok(Vec::new())), 2));
+        assert!(has_start_turn(
+            &h.running_apps(2, Ok(RunningApps::default())),
+            2
+        ));
         assert!(h.machine.round.as_ref().unwrap().picture.is_none());
         h.assert_picture(&previous);
         // The parser currently rejects done without a picture. Exercise acceptance directly.
@@ -16766,7 +17098,7 @@ mod tests {
             epoch: 1,
             result: AcquireInput::Unavailable("No application is selected yet.".into()),
         });
-        h.running_apps(1, Ok(Vec::new()));
+        h.running_apps(1, Ok(RunningApps::default()));
         h.text(1, "start Chrome\n");
         h.input(Input::AppStarted {
             id: "chrome".into(),
