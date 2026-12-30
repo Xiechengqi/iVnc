@@ -123,6 +123,12 @@ pub struct StreamApp {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub icon_version: Option<String>,
     pub preview_supported: bool,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub unread: u32,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1226,6 +1232,7 @@ mod tests {
                 kind: "shared",
                 status: "starting",
                 icon_version: None,
+                unread: 0,
                 preview_supported: true,
             },
             StreamApp {
@@ -1236,6 +1243,7 @@ mod tests {
                 kind: "remote",
                 status: "auth_required",
                 icon_version: None,
+                unread: 0,
                 preview_supported: false,
             },
         ];
@@ -1278,6 +1286,7 @@ mod tests {
             kind: "remote",
             status: "connecting",
             icon_version: None,
+            unread: 0,
             preview_supported: false,
         };
         state.set_taskbar_apps(TaskbarApps {

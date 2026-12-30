@@ -1,16 +1,17 @@
 // Owns toolbar DOM, display order and gestures. Stream views remain owned by
 // app-streams.js; moving tabs never moves or recreates an application's iframe.
 import toolbarStyles from './toolbar.css?inline';
-import { appText, getLang, onLangChange, remoteStateText } from './lib/i18n.js?v=1';
+import { unreadText, appText, getLang, onLangChange, remoteStateText } from './lib/i18n.js?v=1';
 import { appIcon, requestApp } from './app-api.js';
 import { createOrderNotifications } from './app-order.js';
 import { releaseOverlayInput } from './overlay-manager.js';
+import { createToolbarStatus } from './toolbar-status.js';
 import { createHoverPreview } from './hover-preview.js';
 
 const STRINGS = {
     zh: { apps: '应用', previous: '向左滚动应用', next: '向右滚动应用', more: '更多工具',
         morePage: '更多', backPage: '返回', assist: '辅助功能',
-        move: '按住标签左右拖动排序，或使用左右方向键移动', saved: '应用顺序已保存', failed: '无法保存应用顺序', network: '网络状态',
+        move: '按住标签左右拖动排序，或使用左右方向键移动', saved: '应用顺序已保存', failed: '无法保存应用顺序',
         rename: '修改应用名', save: '保存', cancel: '取消', pending: '保存中…', nameFailed: '无法保存应用名',
         latest: '当前名称：', changed: '应用名已发生变化。请核对当前名称，再次保存以使用你的输入。',
         invalid: '名称不能为空、不能包含换行或控制字符，且不能超过 256 个 UTF-8 字节。',
@@ -20,7 +21,7 @@ const STRINGS = {
         stopped: '应用已停止', restarted: '应用已重启', actionFailed: '操作失败：', manageUnavailable: '无法打开应用弹窗，请重试。' },
     en: { apps: 'Applications', previous: 'Scroll apps left', next: 'Scroll apps right', more: 'More tools',
         morePage: 'More', backPage: 'Back', assist: 'Accessibility shortcut',
-        move: 'Hold and drag the tab left or right to reorder, or use left/right arrow keys', saved: 'Application order saved', failed: 'Could not save application order', network: 'Network status',
+        move: 'Hold and drag the tab left or right to reorder, or use left/right arrow keys', saved: 'Application order saved', failed: 'Could not save application order',
         rename: 'Rename application', save: 'Save', cancel: 'Cancel', pending: 'Saving…', nameFailed: 'Could not save application name',
         latest: 'Current name: ', changed: 'The application name changed. Review the current name, then save again to use your draft.',
         invalid: 'Enter a name without line breaks or control characters, up to 256 UTF-8 bytes.',
@@ -64,15 +65,16 @@ export function createToolbar({ element, canReorder = false, canRename = false, 
     const list = make('div', 'toolbar-list', viewport);
     const next = make('button', 'toolbar-scroll', apps);
     next.type = 'button'; next.textContent = '›';
-    const more = make('button', 'toolbar-more', tools);
-    more.type = 'button'; more.textContent = '⋯'; more.hidden = true;
-    more.setAttribute('aria-expanded', 'false');
-    const menu = make('div', 'toolbar-more-menu', tools);
+    const more = make('button', 'taskbar-pin toolbar-more', status);
+    more.type = 'button'; more.hidden = true;
+    more.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 15 7-7 7 7"/></svg>';
+    const menu = make('div', 'toolbar-more-menu', status);
     menu.hidden = true;
     const assistPager = make('button', 'toolbar-assist-pager', menu);
     assistPager.type = 'button'; assistPager.hidden = true;
-    const info = make('div', 'toolbar-info', status);
-    info.hidden = true;
+    const network = createToolbarStatus(status);
+    const { info } = network;
+    let flyout = null, hoverTimer, leaveTimer;
     const notice = make('div', 'toolbar-notice', element);
     notice.hidden = true; notice.setAttribute('role', 'status');
     const renamePanel = make('form', 'toolbar-rename allow-native-input', element);
@@ -93,6 +95,7 @@ export function createToolbar({ element, canReorder = false, canRename = false, 
     appMenuShield.hidden = true;
     appMenuPanel.hidden = true;
     appMenuPanel.setAttribute('role', 'menu');
+    const menuUnread = make('span', 'toolbar-menu-unread', appMenuPanel);
     const appMenuActions = ['stop', 'restart', 'logs', 'edit', 'rename'];
     const appMenuButtons = new Map(appMenuActions.map(action => {
         const button = make('button', 'toolbar-app-menu-item', appMenuPanel);
@@ -260,7 +263,7 @@ export function createToolbar({ element, canReorder = false, canRename = false, 
     function openEditor(node) {
         const entry = node._entry, app = names.get(entry.appId);
         if (!canRename || !entry.canRename || !app || destroyed) return;
-        closeEditor(); closeAppMenu(false); cancelDrag(); closeMenu(); closeInfo();
+        closeEditor(); closeAppMenu(false); cancelDrag(); closePanels();
         editor = { id: entry.appId, key: entry.key, revision: app.name_revision, saving: false };
         renameInput.value = app.name; renameError.textContent = '';
         renamePanel.hidden = false; paintEditor(); onInteraction(true);
@@ -293,6 +296,8 @@ export function createToolbar({ element, canReorder = false, canRename = false, 
         const entry = entries.find(e => e.key === appMenu.key && e.appId === appMenu.id);
         if (!entry?.canManage) { closeAppMenu(); return; }
         appMenu.entry = entry;
+        menuUnread.hidden = !entry.unread;
+        menuUnread.textContent = entry.unread ? unreadText(entry.unread) : '';
         const actionBusy = pendingAppActions.has(entry.appId);
         const available = new Set(menuActions(entry));
         for (const [action, button] of appMenuButtons) {
@@ -308,7 +313,7 @@ export function createToolbar({ element, canReorder = false, canRename = false, 
     function openAppMenu(node) {
         const entry = node?._entry;
         if (!canRename || !entry?.canManage || !entry.appId || destroyed) return false;
-        closeEditor(); closeAppMenu(false); cancelDrag(); closeMenu(); closeInfo();
+        closeEditor(); closeAppMenu(false); cancelDrag(); closePanels();
         appMenu = { id: entry.appId, key: entry.key, entry };
         appMenuPanel.hidden = appMenuShield.hidden = false;
         element.classList.add('app-menu-open');
@@ -528,7 +533,9 @@ export function createToolbar({ element, canReorder = false, canRename = false, 
                 const label = make('span', 'toolbar-label', node);
                 const text = document.createTextNode('');
                 label.appendChild(text);
-                node._parts = { dot, label, text };
+                const badge = make('span', 'toolbar-unread', node);
+                badge.setAttribute('aria-hidden', 'true');
+                node._parts = { dot, label, text, badge };
                 node.onclick = (event) => {
                     event.stopPropagation();
                     try {
@@ -570,7 +577,10 @@ export function createToolbar({ element, canReorder = false, canRename = false, 
             const sortable = canReorder && confirmed.ordered_ids.includes(entry.appId);
             node.classList.toggle('sortable', sortable && !saving);
             node.title = hoverPreview?.isShowing(entry.key) ? '' : tabTitle(entry);
-            node.setAttribute('aria-label', entry.title);
+            const badge = node._parts.badge;
+            badge.hidden = entry.kind !== 'shared';
+            badge.textContent = shortCount(entry.unread);
+            node.setAttribute('aria-label', accessibleTitle(entry));
             node.setAttribute('aria-pressed', String(!!entry.active));
             const shortcuts = ['Enter', 'Space'];
             if (sortable) shortcuts.push('ArrowLeft', 'ArrowRight');
@@ -612,44 +622,74 @@ export function createToolbar({ element, canReorder = false, canRename = false, 
         else if (b.right > a.right) viewport.scrollLeft += b.right - a.right;
     }
 
+    function shortCount(count) {
+        return count > 9 ? '9+' : count ? String(count) : '';
+    }
+
     function updateOverflow() {
         // Measure without arrows first, so arrow visibility has no feedback loop.
         const overflow = list.scrollWidth > apps.clientWidth + 1;
         previous.hidden = next.hidden = !overflow;
         previous.disabled = viewport.scrollLeft < 1;
         next.disabled = viewport.scrollLeft >= viewport.scrollWidth - viewport.clientWidth - 1;
+        let left = 0, right = 0;
+        const bounds = viewport.getBoundingClientRect();
+        for (const node of nodes.values()) {
+            if (!node._entry.unread) continue;
+            const rect = node._parts.badge.getBoundingClientRect();
+            if (rect.left < bounds.left) left += node._entry.unread;
+            else if (rect.right > bounds.right) right += node._entry.unread;
+        }
+        for (const [button, count] of [[previous, left], [next, right]]) {
+            button.dataset.unread = shortCount(count);
+            button.setAttribute('aria-label', count ? `${button.title} · ${unreadText(count)}` : button.title);
+        }
     }
 
     function layout() {
         const floating = assistActive();
-        element.classList.toggle('toolbar-assistive', floating);
-        menu.classList.toggle('toolbar-assist-menu', floating);
-        const compact = !floating && element.clientWidth <= 700;
-        let toolCursor = more, menuCursor = assistPager;
-        for (const tool of [...toolEntries].reverse()) {
-            if (tool.available && !tool.available()) {
-                tool.node.remove();
-                continue;
+        if (floating !== menu.classList.contains('toolbar-assist-menu')) {
+            closeFlyout();
+            if (!menu.hidden) finishCloseMenu();
+            menu.classList.toggle('toolbar-assist-menu', floating);
+            element.classList.toggle('toolbar-assistive', floating);
+            if (floating) document.body.append(menu);
+            else {
+                status.insertBefore(menu, network.button);
+                menu.style.left = menu.style.top = menu.style.width = menu.style.height = '';
+                assistPager.hidden = true;
             }
-            const parent = (floating || (compact && !tool.primary)) ? menu : tools;
-            const cursor = parent === tools ? toolCursor : menuCursor;
-            if (tool.node.parentNode !== parent || tool.node.nextElementSibling !== cursor) parent.insertBefore(tool.node, cursor);
-            if (parent === tools) toolCursor = tool.node;
-            else menuCursor = tool.node;
-            tool.label.textContent = tool.node.dataset.toolLabel || tool.node.title;
-            tool.label.hidden = parent === tools;
-            if (!floating) { tool.node.hidden = false; tool.node.style.left = tool.node.style.top = ''; }
         }
-        const menuParent = floating ? document.body : tools;
-        if (menu.parentNode !== menuParent) menuParent.appendChild(menu);
-        more.hidden = floating || toolEntries.every(tool => tool.node.parentNode !== menu);
+        const compact = element.clientWidth <= 700;
+        const cursors = new Map([[tools, null], [menu, assistPager], [status, more]]);
+        // Preserve registration order in the round menu. Web navigation comes
+        // after settings on the wide bar, even when it appears mid-session.
+        const ordered = floating || compact ? toolEntries : [
+            ...toolEntries.filter(tool => tool.place !== 'navigation'),
+            ...toolEntries.filter(tool => tool.place === 'navigation'),
+        ];
+        for (let index = ordered.length - 1; index >= 0; index--) {
+            const { node, label, place, available, inUse } = ordered[index];
+            if (available && !available()) { node.remove(); continue; }
+            let parent = tools;
+            if (floating) parent = menu;
+            else if (inUse?.()) parent = status;
+            else if (place === 'more' || (compact && place !== 'bar')) parent = menu;
+            const cursor = cursors.get(parent);
+            if (node.parentNode !== parent || node.nextElementSibling !== cursor) {
+                const focused = node === document.activeElement;
+                parent.insertBefore(node, cursor);
+                if (focused) (parent === menu && menu.hidden ? more : node).focus({ preventScroll: true });
+            }
+            cursors.set(parent, node);
+            label.textContent = node.dataset.toolLabel || node.title;
+            label.hidden = !floating;
+            if (!floating) { node.hidden = false; node.style.left = node.style.top = ''; }
+        }
+        more.hidden = floating || cursors.get(menu) === assistPager;
+        if (!more.hidden) menu.style.setProperty('--columns', Math.min(4, menu.childElementCount - 1));
         assist.hidden = !floating;
-        if (!compact && !floating) closeMenu();
-        if (!floating) {
-            assist.setAttribute('aria-expanded', 'false');
-            menu.style.left = menu.style.top = menu.style.width = menu.style.height = '';
-            assistPage = 0;
-        }
+        if (more.hidden && flyout?.button === more) closeFlyout();
         placeAssist();
         placeAssistMenu();
         updateOverflow();
@@ -725,15 +765,14 @@ export function createToolbar({ element, canReorder = false, canRename = false, 
     function finishCloseMenu() {
         assistOpen++;
         menu.hidden = true;
-        menu.classList.remove('closing');
-        more.setAttribute('aria-expanded', 'false');
+        menu.classList.remove('opening', 'closing');
         assist.setAttribute('aria-expanded', 'false');
         assistPage = 0;
         onInteraction(false);
     }
 
-    function closeMenu() {
-        if (menu.hidden || menu.classList.contains('closing')) return;
+    function closeAssist() {
+        if (assist.hidden || menu.hidden || menu.classList.contains('closing')) return;
         clearTimeout(assistHideTimer);
         assistOpen++;
         if (!assistActive() || assistReducedMotion()) { finishCloseMenu(); return; }
@@ -754,10 +793,9 @@ export function createToolbar({ element, canReorder = false, canRename = false, 
         assist.setAttribute('aria-expanded', 'false');
     }
 
-    function closeInfo() {
-        const open = !info.hidden;
-        info.hidden = true;
-        if (open) onInteraction(false);
+    function closePanels() {
+        closeFlyout();
+        closeAssist();
     }
 
     async function request(url, options = {}, controller = new AbortController(), timeout = 10000) {
@@ -839,18 +877,24 @@ export function createToolbar({ element, canReorder = false, canRename = false, 
     }
 
     // Hover previews: mouse only. Inactive tabs show a live view after a delay.
-    const tabTitle = entry => canReorder && confirmed.ordered_ids.includes(entry.appId) ? `${entry.title}\n${tr('move')}` : entry.title;
+    const accessibleTitle = entry => entry.unread ? `${entry.title} · ${unreadText(entry.unread)}` : entry.title;
+    const tabTitle = entry => accessibleTitle(entry) + (canReorder && confirmed.ordered_ids.includes(entry.appId) ? `\n${tr('move')}` : '');
     const previewable = entry => !!entry && !entry.active && !!previewSource;
     const hoverPreview = previewSource ? createHoverPreview({
         host: element,
-        sourceFor: entry => previewable(entry) ? previewSource(entry) : null,
+        sourceFor: entry => {
+            if (!previewable(entry)) return null;
+            // A diagonal path to the tray may briefly cross a tab. Hand off
+            // only when its preview is actually about to open.
+            if (flyout) closeFlyout();
+            return previewSource(entry);
+        },
         onActivate: node => { if (!press && !drag) activateNode(node); },
-        blocked: () => !!editor || !!appMenu || !!press || !!drag || !menu.hidden || !info.hidden || assistActive()
+        blocked: () => !!editor || !!appMenu || !!press || !!drag || flyout?.pinned || assistActive()
             || appStrip.querySelector('[aria-expanded="true"]'),
         titleFor: tabTitle,
     }) : null;
     if (hoverPreview) {
-        listen(window, 'ivnc-overlay-interaction', () => hoverPreview.hide());
         listen(list, 'pointerover', event => {
             if (event.pointerType !== 'mouse') return;
             const node = event.target.closest('.taskbar-item');
@@ -942,20 +986,20 @@ export function createToolbar({ element, canReorder = false, canRename = false, 
     listen(viewport, 'lostpointercapture', (event) => {
         if (event.target === viewport && drag?.started) cancelDrag();
     });
-    listen(window, 'blur', () => { closeAppMenu(); cancelAssistDrag({ pointerId: assistDrag?.pointerId }); cancelInteraction(); });
-    listen(assistQuery, 'change', () => { closeMenu(); layout(); });
+    listen(window, 'blur', () => { closeFlyout(); closeAppMenu(); cancelAssistDrag({ pointerId: assistDrag?.pointerId }); cancelInteraction(); });
+    listen(assistQuery, 'change', layout);
     if (window.visualViewport) {
         listen(window.visualViewport, 'resize', () => { placeAssist(); placeAssistMenu(); });
         listen(window.visualViewport, 'scroll', () => { placeAssist(); placeAssistMenu(); });
     }
-    listen(document, 'visibilitychange', () => { if (document.hidden) { closeAppMenu(); cancelAssistDrag({ pointerId: assistDrag?.pointerId }); cancelInteraction(); closeMenu(); resetNavigation(); } });
+    listen(document, 'visibilitychange', () => { if (document.hidden) { closeAppMenu(); cancelAssistDrag({ pointerId: assistDrag?.pointerId }); cancelInteraction(); closePanels(); resetNavigation(); } });
     listen(document, 'keydown', (event) => {
         if (event.key !== 'Escape') return;
         if (event.isComposing || event.keyCode === 229) return;
         if (editor) { event.preventDefault(); event.stopPropagation(); closeEditor(true); }
         else if (appMenu) { event.preventDefault(); event.stopPropagation(); closeAppMenu(true); }
         if (drag?.started) { event.preventDefault(); event.stopPropagation(); }
-        cancelInteraction(); closeMenu(); closeInfo();
+        cancelInteraction(); closeAssist();
     }, { capture: true });
     listen(list, 'dragstart', event => event.preventDefault());
     listen(viewport, 'wheel', (event) => {
@@ -979,7 +1023,6 @@ export function createToolbar({ element, canReorder = false, canRename = false, 
             const generation = ++assistOpen;
             menu.hidden = false;
             assist.setAttribute('aria-expanded', 'true');
-            more.setAttribute('aria-expanded', 'false');
             placeAssistMenu();
             if (!assistReducedMotion()) {
                 const box = assist.getBoundingClientRect();
@@ -999,11 +1042,8 @@ export function createToolbar({ element, canReorder = false, canRename = false, 
             onInteraction(true);
             return;
         }
-        closeMenu();
+        closeAssist();
     }
-    listen(more, 'click', () => {
-        menu.hidden = !menu.hidden; more.setAttribute('aria-expanded', String(!menu.hidden)); onInteraction(!menu.hidden);
-    });
     listen(assist, 'pointerdown', (event) => {
         if (event.button !== 0 || !assistActive()) return;
         assistIgnoreClick = false;
@@ -1015,7 +1055,7 @@ export function createToolbar({ element, canReorder = false, canRename = false, 
         if (!assistDrag || assistDrag.pointerId !== event.pointerId) return;
         const dx = event.clientX - assistDrag.x, dy = event.clientY - assistDrag.y;
         if (!assistDrag.moved && Math.hypot(dx, dy) < 8) return;
-        if (!assistDrag.moved) closeMenu();
+        if (!assistDrag.moved) closeAssist();
         assistDrag.moved = true;
         event.preventDefault();
         const size = ASSIST_SIZE, margin = 8, frame = assistFrame();
@@ -1042,7 +1082,7 @@ export function createToolbar({ element, canReorder = false, canRename = false, 
         if (!assistActive()) return;
         if (assistIgnoreClick) { assistIgnoreClick = false; event.preventDefault(); event.stopPropagation(); return; }
         event.stopPropagation();
-        toggleAssist();
+        closeFlyout(); toggleAssist();
     });
     listen(assistPager, 'click', (event) => {
         event.preventDefault();
@@ -1053,10 +1093,14 @@ export function createToolbar({ element, canReorder = false, canRename = false, 
         placeAssistMenu();
     });
 
-    // Tool handlers stop propagation; close before they open their own panels.
-    const closeMenuFromTool = (event) => { if (event.target.closest('.taskbar-pin')) closeMenu(); };
-    listen(tools, 'click', closeMenuFromTool, { capture: true });
-    listen(menu, 'click', closeMenuFromTool, { capture: true });
+    // Tool handlers stop propagation. Close before opening another window,
+    // but leave switches visible so their new state can be inspected.
+    listen(menu, 'click', event => {
+        const node = event.target.closest('.taskbar-pin');
+        if (!node) return;
+        if (!assist.hidden) closeAssist();
+        else if (!toolEntries.find(tool => tool.node === node)?.toggle) closeFlyout();
+    }, { capture: true });
     // Keep the shield through release so an iframe never receives half a click.
     listen(appMenuShield, 'pointerdown', event => {
         event.preventDefault(); event.stopPropagation();
@@ -1074,21 +1118,107 @@ export function createToolbar({ element, canReorder = false, canRename = false, 
     }, { capture: true });
     listen(document, 'pointerdown', (event) => {
         if (!renamePanel.contains(event.target)) closeEditor();
-        if (!tools.contains(event.target) && !assist.contains(event.target) && !menu.contains(event.target)) closeMenu();
-        if (!status.contains(event.target)) closeInfo();
+        if (!assist.contains(event.target) && !menu.contains(event.target)) closeAssist();
     });
-    function showNetworkInfo(event) {
-        const badge = event.target.closest('.taskbar-network-quality');
-        if (!badge) return;
-        info.textContent = `${badge.textContent}\n${badge.title}`;
-        info.hidden = !info.hidden; onInteraction(!info.hidden);
+    // The two right-hand popups share a single hover delay and a single owner.
+    // A pointerenter alone can be caused by the auto-hidden bar sliding up.
+    function closeFlyout(restore = false) {
+        clearTimeout(hoverTimer); hoverTimer = 0;
+        clearTimeout(leaveTimer);
+        if (!flyout) return;
+        const { button, panel } = flyout;
+        flyout = null;
+        panel.hidden = true;
+        button.setAttribute('aria-expanded', 'false');
+        if (restore) button.focus({ preventScroll: true });
+        onInteraction(false);
     }
-    listen(status, 'click', showNetworkInfo);
-    listen(status, 'keydown', (event) => {
-        if (['Enter', ' '].includes(event.key) && event.target.closest('.taskbar-network-quality')) {
-            event.preventDefault(); showNetworkInfo(event);
+
+    function hoverBlocked() {
+        return document.hidden || press || drag || editor || appMenu || (!assist.hidden && !menu.hidden)
+            || appStrip.querySelector('[aria-expanded="true"]')
+            || document.querySelector(`dialog[open], [data-ivnc-modal-blocked],
+                .web-terminal-modal:not(.minimized), .pwd-overlay, .update-overlay, .force-update-modal,
+                [role="dialog"]:not([hidden]), [role="menu"]:not([hidden])`);
+    }
+
+    function flyoutItems(panel) {
+        return [...panel.querySelectorAll('button, [role="button"], a[href]')]
+            .filter(node => !node.disabled && !node.classList.contains('disabled') && node.getClientRects().length);
+    }
+
+    function setupFlyout(button, panel) {
+        panel.id = panel.className;
+        panel.setAttribute('role', 'group');
+        button.setAttribute('aria-expanded', 'false');
+        button.setAttribute('aria-controls', panel.id);
+
+        function show(pinned) {
+            if (flyout?.button !== button) closeFlyout();
+            clearTimeout(leaveTimer);
+            if (!assist.hidden && !menu.hidden) finishCloseMenu();
+            hoverPreview?.hide();
+            flyout = { button, panel, pinned };
+            panel.hidden = false;
+            button.setAttribute('aria-expanded', 'true');
+            onInteraction(true);
         }
-    });
+        listen(button, 'pointermove', event => {
+            if (event.buttons || !['mouse', 'pen'].includes(event.pointerType) || flyout?.pinned
+                || hoverTimer || flyout?.button === button || hoverBlocked()) return;
+            if (flyout) return show(false);
+            hoverTimer = setTimeout(() => {
+                hoverTimer = 0;
+                if (!button.hidden && !hoverBlocked()) show(false);
+            }, 120);
+        });
+        for (const target of [button, panel]) {
+            listen(target, 'pointerenter', () => {
+                if (flyout?.button === button) clearTimeout(leaveTimer);
+            });
+            listen(target, 'pointerleave', () => {
+                clearTimeout(hoverTimer); hoverTimer = 0;
+                if (flyout?.button !== button || flyout.pinned) return;
+                clearTimeout(leaveTimer);
+                leaveTimer = setTimeout(closeFlyout, 300);
+            });
+        }
+        listen(button, 'click', event => {
+            if (flyout?.button === button && flyout.pinned) return closeFlyout();
+            show(true);
+            if (event.detail === 0) flyoutItems(panel)[0]?.focus({ preventScroll: true });
+        });
+        listen(panel, 'keydown', event => {
+            if (flyout?.panel !== panel || event.isComposing) return;
+            const step = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -1, ArrowDown: 1, Tab: event.shiftKey ? -1 : 1 }[event.key];
+            if (!step) return;
+            let items = flyoutItems(panel);
+            if (panel === menu && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
+                // Disabled tools still occupy their grid cells.
+                const column = items.filter(node => node.offsetLeft === document.activeElement.offsetLeft);
+                if (column.length > 1) items = column;
+            }
+            const index = items.indexOf(document.activeElement);
+            if (index < 0 || (event.key === 'Tab' && !items[index + step])) return;
+            event.preventDefault();
+            items[(index + step + items.length) % items.length].focus();
+        });
+    }
+
+    function dismissOutside(event) {
+        clearTimeout(hoverTimer); hoverTimer = 0;
+        if (flyout && !flyout.button.contains(event.target) && !flyout.panel.contains(event.target)) closeFlyout();
+    }
+    listen(document, 'pointerdown', dismissOutside, { capture: true });
+    listen(document, 'click', dismissOutside, { capture: true });
+    listen(window, 'ivnc-overlay-interaction', () => { closeFlyout(); hoverPreview?.hide(); });
+    listen(window, 'keydown', event => {
+        if (event.key !== 'Escape' || event.isComposing || event.keyCode === 229) return;
+        if (flyout) { event.preventDefault(); event.stopImmediatePropagation(); }
+        closeFlyout(flyout?.pinned || flyout?.panel.contains(document.activeElement));
+    }, { capture: true });
+    setupFlyout(more, menu);
+    setupFlyout(network.button, info);
     let resizeFrame = 0;
     const resize = new ResizeObserver(() => {
         if (resizeFrame) return;
@@ -1097,9 +1227,12 @@ export function createToolbar({ element, canReorder = false, canRename = false, 
     });
     resize.observe(element); resize.observe(viewport); resize.observe(list); resize.observe(status);
     const translate = () => {
-        previous.title = tr('previous'); next.title = tr('next'); more.title = tr('more'); assist.title = tr('assist');
-        [previous, next, more, assist].forEach(n => n.setAttribute('aria-label', n.title));
+        previous.title = tr('previous'); next.title = tr('next'); assist.title = tr('assist');
+        [previous, next, assist].forEach(n => n.setAttribute('aria-label', n.title));
         apps.setAttribute('aria-label', tr('apps'));
+        more.setAttribute('aria-label', tr('more'));
+        menu.setAttribute('aria-label', tr('more'));
+        network.translate();
         renameCaption.textContent = tr('rename'); renamePanel.setAttribute('aria-label', tr('rename'));
         renameInput.setAttribute('aria-label', tr('rename')); renameCancel.textContent = tr('cancel');
         appMenuPanel.setAttribute('aria-label', tr('menu'));
@@ -1108,9 +1241,9 @@ export function createToolbar({ element, canReorder = false, canRename = false, 
     };
     const untranslate = onLangChange(translate);
     translate();
-    function addTool(node, primary = false, available = null, index = toolEntries.length) {
+    function addTool(node, { place = 'wide', available, index = toolEntries.length, toggle = false, inUse } = {}) {
         const label = make('span', 'toolbar-tool-label', node);
-        toolEntries.splice(index, 0, { node, label, primary, available });
+        toolEntries.splice(index, 0, { node, label, place, available, toggle, inUse });
         node.setAttribute('role', 'button'); node.tabIndex = 0;
         listen(node, 'keydown', event => {
             if (['Enter', ' '].includes(event.key) && !node.classList.contains('disabled')) {
@@ -1134,7 +1267,7 @@ export function createToolbar({ element, canReorder = false, canRename = false, 
         return null;
     }
     return {
-        status,
+        updateNetwork: network.updateNetwork, updateIPv4Display: network.updateIPv4Display,
         addTool, refreshTools: layout,
         addAppControl(node) { appStrip.prepend(node); layout(); },
         windowAction(id, action, opener) {
@@ -1189,7 +1322,8 @@ export function createToolbar({ element, canReorder = false, canRename = false, 
             destroyed = true;
             clearTimeout(navigationTimer);
             cancelAnimationFrame(resizeFrame);
-            hoverPreview?.destroy();
+            clearTimeout(hoverTimer); clearTimeout(leaveTimer);
+            network.destroy(); hoverPreview?.destroy();
             closeEditor(); closeAppMenu(); cancelInteraction(); requests.forEach(controller => controller.abort()); events.abort(); resize.disconnect();
             appMenuShield.remove();
             clearTimeout(noticeTimer); untranslate(); notifications.destroy();

@@ -564,6 +564,8 @@ export class WebRTCDemo {
 			}
 		} else if (msg.type === 'network') {
 			this.networkReport = msg.data;
+		} else if (msg.type === 'notification') {
+			this.onnotificationmessage?.(msg.data);
 		} else if (msg.type === 'download') {
 			this.ondownloadmessage?.(msg.data);
 		} else if (msg.type === 'upload') {
@@ -1113,7 +1115,7 @@ export class WebRTCDemo {
 		// Create the data channel from the browser side so it appears in the offer.
 		// Leave IDs to DCEP on every attempt. The browser picks odd streams
 		// for an active answer and even streams for a passive answer.
-		this._send_channel = this.peerConnection.createDataChannel("input", { ordered: true });
+		this._send_channel = this.peerConnection.createDataChannel(this.onnotificationmessage ? "desktop" : "input", { ordered: true });
 		this._send_channel.onmessage = this._onPeerDataChannelMessage.bind(this);
 		const channel = this._send_channel;
 		this.uplink = createUplink(this, channel, this._uplinkSenders);

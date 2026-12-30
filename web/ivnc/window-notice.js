@@ -19,12 +19,20 @@ const strings = {
     },
 };
 
+// The parent's CSS cannot see popups inside application frames. Watch
+// just the two places a view puts them, and only while a notice is due.
+export function watchViewPopups(doc, observer) {
+    if (!doc?.body) return false;
+    const clipboard = doc.querySelector('.clipboard-assist');
+    observer.observe(doc.body, { childList: true });
+    if (clipboard) observer.observe(clipboard, { attributeFilter: ['hidden'] });
+    return !!((clipboard && !clipboard.hidden) || doc.querySelector('.upload-toast'));
+}
+
 // Only the application view receives its compositor's taskbar. Silence before
 // the first snapshot (or after losing the channel) says nothing about windows.
 export function watchWindows(playing, changed) {
     let since = null, seen, timer, state, lang;
-    // The parent's popup styles cannot see inside an iframe. Observe only
-    // while a notice is due, and only the two places the view puts popups.
     const popups = window.__IVNC_EMBED__ && new MutationObserver(update);
 
     function update() {
@@ -42,12 +50,7 @@ export function watchWindows(playing, changed) {
                 next = 'waiting';
                 if (seen === false) timer = setTimeout(update, Math.ceil(15000 - elapsed));
             }
-            if (next && popups) {
-                const clipboard = document.querySelector('.clipboard-assist');
-                popups.observe(document.body, { childList: true });
-                if (clipboard) popups.observe(clipboard, { attributeFilter: ['hidden'] });
-                if ((clipboard && !clipboard.hidden) || document.querySelector('.upload-toast')) next = null;
-            }
+            if (next && popups && watchViewPopups(document, popups)) next = null;
         }
         if (next !== state || (next && lang !== getLang())) {
             state = next;

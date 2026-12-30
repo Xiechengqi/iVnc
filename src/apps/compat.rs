@@ -110,6 +110,30 @@ fn words(command: &str) -> Option<Vec<Word>> {
     (!result.is_empty()).then_some(result)
 }
 
+/// A supplied session takes precedence even in raw launch mode or if the
+/// executable is not installed yet. Leave shell evaluation to the application.
+pub(crate) fn own_session_bus(app: &ManagedApp) -> bool {
+    const ADDRESS: &str = "DBUS_SESSION_BUS_ADDRESS";
+    if app
+        .env_vars
+        .as_ref()
+        .is_some_and(|vars| vars.contains_key(ADDRESS))
+    {
+        return true;
+    }
+    let command = app.exec_command.as_deref().unwrap_or_default();
+    let wrapper = |word: &str| {
+        word.rsplit('/').next() == Some("dbus-run-session")
+            || assignment(word).is_some_and(|(key, _)| key == ADDRESS)
+    };
+    match words(command) {
+        Some(words) => words.iter().any(|w| wrapper(&w.value)),
+        None => command
+            .split_whitespace()
+            .any(|w| wrapper(w.trim_matches(['\'', '"']))),
+    }
+}
+
 fn assignment(word: &str) -> Option<(&str, &str)> {
     let (key, value) = word.split_once('=')?;
     let mut bytes = key.bytes();
@@ -556,7 +580,7 @@ impl Plan {
             // Source the user's profile files in a bash that is interactive
             // enough to honour a guarded .bashrc, then run the unchanged
             // original command in that same bash with the bootstrapped environment.
-            crate::shell_profile::app_command(&self.effective_command, &self.profile_homes)
+            crate::shell_profile::desktop_command(&self.effective_command, &self.profile_homes)
         }
     }
 

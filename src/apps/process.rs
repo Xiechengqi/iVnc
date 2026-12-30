@@ -144,6 +144,7 @@ impl Operations {
 
 #[derive(Clone)]
 pub struct ProcessManager {
+    pub(crate) notifications: Arc<crate::web::notifications::Hub>,
     operations: Operations,
     recovery: Arc<Recovery>,
     processes: Arc<Mutex<HashMap<String, RunningApp>>>,
@@ -164,6 +165,7 @@ impl ProcessManager {
         recovery: Arc<Recovery>,
     ) -> Self {
         Self {
+            notifications: Arc::default(),
             operations: Default::default(),
             recovery,
             processes: Arc::new(Mutex::new(HashMap::new())),
@@ -334,6 +336,12 @@ impl ProcessManager {
         let log = LogCursor::new(native::log_path(&app.id));
         if !self.recovery.started(&app.id) {
             return Err("iVnc is shutting down".into());
+        }
+        if generation.is_some() && crate::remote::notifications::enabled(&app) {
+            // With no socket, the supervisor falls back to the original session.
+            if let Ok(socket) = self.notifications.connect(&app.id) {
+                command.stdin(std::os::fd::OwnedFd::from(socket));
+            }
         }
         let child = command
             .spawn()

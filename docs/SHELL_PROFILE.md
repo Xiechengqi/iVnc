@@ -12,7 +12,7 @@ iVnc 默认在启动应用命令和 Web Terminal 时自动加载用户 HOME 下�
 
 由于 `.bashrc` 的 guard（`case $- in *i*) ;; *) return;; esac`）在非交互 shell 中会直接返回，应用启动使用一个**交互式 bash** 来 source 文件（`--noprofile --norc -i`），保证带 guard 的 `.bashrc` 真正执行。
 
-桌面应用、后台应用和独立应用会话的最外层管理进程通过 `setsid()` 创建独立会话，并将标准输入设为 `/dev/null`。因此从 SSH、tmux 或本机终端前台启动 iVnc 时，应用不会继承该终端的控制权，交互式 Bash 也不会因处于后台进程组而用 `SIGTTIN` 暂停整组进程。会话创建仍保持管理进程 `PID == PGID`，停止、重启和后代进程回收沿用原逻辑。独立会话内部的 runtime、reaper 和应用继续共享 supervisor 的进程组。
+桌面应用和后台应用的最外层管理进程通过 `setsid()` 创建独立会话，应用的标准输入为 `/dev/null`。启用[应用通知](REMOTE_APPS.md#应用通知)时，只有 supervisor 通过标准输入继承与 manager 通信的私有套接字。因此从 SSH、tmux 或本机终端前台启动 iVnc 时，应用不会继承该终端的控制权，交互式 Bash 也不会因处于后台进程组而用 `SIGTTIN` 暂停整组进程。会话创建仍保持管理进程 `PID == PGID`，停止、重启和后代进程回收沿用原逻辑。独立会话内部的 runtime、reaper 和应用继续共享 supervisor 的进程组。
 
 source 每个文件时会**临时把 `HOME` 设为该文件所属的 HOME**，因此 rc 中类似 `export NVM_DIR="$HOME/.nvm"` 的写法会正确展开为真实 HOME（而非应用的隔离 HOME）；source 完成后 `HOME` 恢复为隔离 HOME。
 
@@ -29,6 +29,7 @@ source 完成后，iVnc 会重新导出它负责的变量，防止用户 rc 意�
 - `HOME` 恢复为应用的隔离 HOME；
 - `XDG_SESSION_TYPE`、`GDK_BACKEND`、`QT_QPA_PLATFORM` 固定为 `wayland`；
 - `XDG_RUNTIME_DIR`、`WAYLAND_DISPLAY`、`PULSE_SERVER` 恢复为 source 前的值；
+- 桌面应用的 `DBUS_SESSION_BUS_ADDRESS` 恢复为加载前的地址或未设置状态，后台应用沿用启动文件的设置。
 - `DISPLAY`、`WAYLAND_SOCKET`、`LD_PRELOAD` 被清除。
 
 PATH 等普通变量保留 rc 修改后的值——这正是加载 rc 的目的（如 nvm、conda）。`NVM_DIR` 等基于 `$HOME` 的变量按真实 HOME 展开，不指向隔离目录。

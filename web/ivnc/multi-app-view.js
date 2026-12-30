@@ -1,5 +1,5 @@
 import styles from './multi-app-view.css?inline';
-import { getLang, onLangChange } from './lib/i18n.js?v=1';
+import { unreadText, getLang, onLangChange } from './lib/i18n.js?v=1';
 import { minimizeOtherOverlays, releaseOverlayInput } from './overlay-manager.js';
 
 const STORAGE_KEY = 'ivnc.multiAppView';
@@ -107,7 +107,8 @@ export function createMultiAppView({ layer, onShow, onExit, onSingle, beforeEdit
             if (id && !catalog.has(id)) select.add(new Option(label(id), id));
             for (const candidate of catalog.values()) {
                 if (candidate.id !== id && (!candidate.available || draft.includes(candidate.id))) continue;
-                select.add(new Option(candidate.name, candidate.id));
+                const suffix = candidate.unread ? ` · ${unreadText(candidate.unread)}` : '';
+                select.add(new Option(candidate.name + suffix, candidate.id));
             }
             select.value = id;
         });

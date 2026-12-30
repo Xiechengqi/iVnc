@@ -90,8 +90,8 @@ try {
     const gone = Date.now();
     await wait('loss is shown', async () => /lost|断开/.test((await frames())[2].text), 5000);
     const shown = Date.now() - gone;
-    const badge = await page.locator('.taskbar-network, [class*="network-quality"]').first().textContent();
-    assert(/Offline|离线/.test(badge), badge);
+    const badge = await page.locator('#network-quality .toolbar-network-warning').textContent();
+    assert(/Offline|已断开/.test(badge), badge);
     while (Date.now() - gone < outage * 1000) { await page.keyboard.press('b'); await delay(400); }
     ['0', '1', '2'].forEach((id, n) => channels.get(id).write(`data: ${secondColors[n]}\n\n`));
     const attempts = checks.length + sockets.length;
