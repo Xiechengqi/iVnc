@@ -78,13 +78,13 @@
     min-height: 44px;
     min-width: 44px;
 }
-.agent-chat :is(button, .chat-open-settings) {
+.agent-chat :is(button, .chat-open-settings, .chat-settings) {
     background: var(--chat-surface);
     padding: 6px 12px;
     border: 1px solid var(--chat-border);
     border-radius: 7px;
 }
-.agent-chat :is(button, .chat-open-settings):is(:hover, :focus-visible) { border-color: var(--chat-accent); }
+.agent-chat :is(button, .chat-open-settings, .chat-settings):is(:hover, :focus-visible) { border-color: var(--chat-accent); }
 .chat-open-settings { display: inline-flex; align-items: center; justify-content: center; text-decoration: none; }
 .agent-chat button:disabled { opacity: .6; cursor: default; }
 .agent-chat a { color: var(--chat-accent); }
@@ -250,7 +250,11 @@
 .chat-notice { text-align: center; }
 .chat-examples { display: grid; gap: 8px; }
 .chat-examples h2 { font-size: 21px; margin: 8vh 0 6px; font-weight: 650; }
-.chat-examples button { text-align: left; padding: 10px 14px; }
+.chat-examples button, .chat-example { text-align: left; padding: 6px 12px; }
+.chat-example { min-height: 44px; border: 1px solid transparent; color: var(--chat-muted); }
+.chat-setup { display: grid; justify-items: start; gap: 8px; }
+.chat-setup .chat-settings { padding-inline: 28px; }
+.chat-setup p { margin: 0; color: var(--chat-muted); }
 .chat-compose { padding: 10px 0 max(14px, env(safe-area-inset-bottom)); width: calc(100% - 32px); }
 .chat-box, .chat-blocked {
     display: flex;
@@ -282,9 +286,20 @@
 .chat-input::placeholder { color: var(--chat-muted); }
 .agent-chat :is(.chat-send, .chat-respond) { color: #fff; background: #316fca; border-color: #316fca; font-weight: 600; }
 .agent-chat :is(.chat-send, .chat-respond):hover { background: #075fa8; }
-.chat-settings { display: flex; justify-content: center; align-items: center; }
+.agent-chat .chat-settings {
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    color: #fff;
+    background: #316fca;
+    border-color: #316fca;
+    font-weight: 600;
+    text-decoration: none;
+}
+.agent-chat .chat-settings:hover { background: #075fa8; }
 .chat-live { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; }
 @container (max-width: 600px) {
+    .chat-setup { justify-items: stretch; }
     .chat-flow { gap: 8px; }
     .chat-task { gap: 12px; }
     .chat-card { flex-direction: column; }

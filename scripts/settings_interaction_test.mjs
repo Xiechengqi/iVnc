@@ -343,6 +343,86 @@ const cases = [
         await frame.locator('#settings-password').waitFor();
         assert(await frame.locator('#nav-agent').isHidden());
     }],
+    ['model settings link to AI only after the first successful configuration', async ({page,frame,url}) => {
+        let config = {...agentConfig}, fail = false;
+        await page.route('**/api/agent/config', route => {
+            if (route.request().method() === 'PUT') {
+                if (fail) {
+                    fail = false;
+                    return route.fulfill({status:400,json:{code:'config',error:'not configured'}});
+                }
+                const {key,...fields} = route.request().postDataJSON();
+                Object.assign(config,fields);
+                if (key !== undefined) config.key_set = !!key;
+                config.configured = !!(config.base_url && config.model && config.key_set);
+            }
+            return route.fulfill({json:config});
+        });
+        await page.route('**/api/agent/test', route => route.fulfill({status:409,json:{code:'test_running',error:'busy'}}), {times:1});
+        const fill = async root => {
+            await root.locator('#nav-agent').click();
+            await root.locator('#agent-model:enabled').waitFor();
+            await root.locator('#agent-base-url').fill('https://models.example/v1');
+            await root.locator('#agent-model').fill('vision');
+            await root.locator('#agent-key').fill('sk-test');
+        };
+        const link = page.locator('#agent-start-ai'), message = page.locator('#agent-settings-message');
+
+        // Embedded in the desktop: a link to /ai would replace the desktop.
+        await fill(frame);
+        await frame.locator('#agent-save').click();
+        await frame.locator('#agent-settings-message').filter({hasText:'已保存'}).waitFor();
+        assert.equal(await frame.locator('#agent-start-ai').count(),0);
+
+        config = {...agentConfig};
+        await page.goto(new URL('/console#agent',url).href);
+        await fill(page);
+        fail = true;
+        await page.locator('#agent-save').click();
+        await message.and(page.locator('.error')).waitFor();
+        assert.equal(await link.count(),0);
+        await page.locator('#agent-save').click();
+        await link.waitFor();
+        assert.equal(await message.textContent(),'已保存。 开始使用 AI');
+        assert.equal(await link.evaluate(el => el.href),new URL('/ai',url).href);
+        assert.equal(await link.getAttribute('target'),null);
+        await page.locator('#lang-toggle').click();
+        await link.filter({hasText:'Start using AI'}).waitFor();
+        // A failed test start shows its reason instead; a test alone keeps the link.
+        await page.locator('#agent-test').click();
+        await message.and(page.locator('.error')).waitFor();
+        assert.equal(await link.count(),0);
+
+        await page.locator('#agent-model').fill('other-vision');
+        await page.locator('#agent-save').click();
+        await message.filter({hasText:'Saved.'}).waitFor();
+        assert.equal(await link.count(),0);
+    }],
+    ['a model test after the first save keeps the link to AI', async ({page,url}) => {
+        const config = {...agentConfig};
+        await page.route('**/api/agent/config', route => {
+            if (route.request().method() === 'PUT') Object.assign(config,{base_url:'https://models.example/v1',model:'vision',key_set:true,configured:true});
+            return route.fulfill({json:config});
+        });
+        await page.route('**/api/agent/test', route => route.fulfill({contentType:'application/x-ndjson',
+            body:JSON.stringify({step:'end',ok:true,suggested:{}})+'\n'}));
+        await page.goto(new URL('/console#agent',url).href);
+        await page.locator('#nav-agent').click();
+        await page.locator('#agent-model:enabled').waitFor();
+        await page.locator('#agent-base-url').fill('https://models.example/v1');
+        await page.locator('#agent-model').fill('vision');
+        await page.locator('#agent-key').fill('sk-test');
+        await page.locator('#agent-save').click();
+        const link = page.locator('#agent-start-ai');
+        await link.waitFor();
+        await page.locator('#agent-test').click();
+        await page.locator('.agent-settings-test').waitFor();
+        await page.locator('#agent-test').filter({hasText:'测试模型'}).waitFor();
+        assert(await link.isVisible());
+        await page.route('**/ai', route => route.fulfill({contentType:'text/html',body:'AI page'}));
+        await link.click();
+        await page.waitForURL('**/ai');
+    }],
     ['model test fills the better coordinates without saving and suggests only effort', async ({page,frame,calls}) => {
         await openModelSettings(page,frame,'image_pixels');
         const unit=frame.locator('#agent-coordinates'), status=frame.locator('#agent-test-status');

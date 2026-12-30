@@ -1916,6 +1916,33 @@ const cases=[
  await page.locator('#agent-toggle').click();
  assert.equal(await page.evaluate(()=>fixture.settings),1); assert(!(await page.locator('.agent-sidebar').isVisible()));
 }],
+...[1280,390,320].flatMap(width=>['zh','en'].flatMap(lang=>['light','dark'].map(color=>[`${width} px sidebar first screen switches configuration both ways ${lang} ${color}`,async page=>{
+ if(width===320)await page.setViewportSize({width,height:568});
+ await page.emulateMedia({colorScheme:color});
+ await page.evaluate(lang=>fixture.setLang(lang),lang);
+ await openSidebar(page);
+ await page.locator('.chat-examples[data-mode=configured]').waitFor();
+ push({type:'config',configured:false});
+ const action=page.locator('.chat-setup .chat-settings');
+ await action.waitFor();
+ assert.equal(await action.evaluate(el=>el.tagName),'BUTTON');
+ assert.equal(await action.textContent(),lang==='en'?'Set up model':'配置模型');
+ assert.equal(await page.locator('.chat-examples > button').count(),0);
+ assert.equal(await page.locator('.chat-example').count(),3);
+ const box=await action.boundingBox(),sidebar=await page.locator('.agent-sidebar').boundingBox();
+ assert(box.height>=44&&box.y>=0&&box.y+box.height<=page.viewportSize().height);
+ assert(box.x>=sidebar.x&&box.x+box.width<=sidebar.x+sidebar.width+1);
+ assert(await page.evaluate(()=>document.querySelector('.chat-flow').scrollWidth<=document.querySelector('.chat-flow').clientWidth+1));
+ const opened=await page.evaluate(()=>fixture.settings||0);
+ await action.click();
+ assert.equal(await page.evaluate(()=>fixture.settings),opened+1);
+ push({type:'config',configured:true});
+ await page.locator('.chat-examples[data-mode=configured] > button').first().waitFor();
+ assert.equal(await page.locator('.chat-input').isVisible(),true);
+ push({type:'config',configured:false});
+ await page.locator('.chat-examples[data-mode=setup] .chat-settings').waitFor();
+ assert.equal(await page.locator('.chat-input').isVisible(),false);
+}]))),
 ['settings load, send only changes and never keep the key',async page=>{
  const logs=[],urls=[];
  page.on('console',message=>logs.push(message.text())); page.on('request',request=>urls.push(request.url()));
