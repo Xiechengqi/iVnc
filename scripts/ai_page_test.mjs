@@ -163,6 +163,7 @@ function agent(jpeg) {
         fail(code = 'task_ended') { fail = code; },
         disconnect() { blocked = true; for (const socket of sockets) socket.close(); },
         reconnect() { blocked = false; },
+        history(records) { tasks = records; },
         many() { tasks = Array.from({ length: 200 }, (_, i) => task(i + 1, '对话 ' + (i + 1))); },
     };
 }
@@ -333,11 +334,11 @@ test('AI conversation page', async t => {
             const browser = await engines[name].launch({ headless: true, ...(name === 'chromium' && process.env.CHROME_BIN ? { executablePath: process.env.CHROME_BIN } : {}) });
             try {
                 const jpeg = await samplePicture(browser);
-                async function run(label, viewport, colorScheme, scenario, locale = 'zh-CN') {
+                async function run(label, viewport, colorScheme, scenario, locale = 'zh-CN', timezoneId = 'Asia/Shanghai') {
                     await t.test(label, async () => {
                         api = agent(jpeg);
                         const context = await browser.newContext({ viewport, hasTouch: viewport.width <= 390, isMobile: viewport.width <= 390,
-                            locale, colorScheme, reducedMotion: 'reduce', timezoneId: 'Asia/Shanghai' });
+                            locale, colorScheme, reducedMotion: 'reduce', timezoneId });
                         const errors = [], requests = new Set();
                         context.on('page', page => {
                             page.setDefaultTimeout(5000);
@@ -371,6 +372,11 @@ test('AI conversation page', async t => {
                     });
                 }
                 await run('answer parser, literal text and size limits', desktop, 'light', answerParser);
+                await run('answer times across calendar and daylight saving boundaries', desktop, 'light', answerCalendar, 'en-US', 'America/New_York');
+                await run('answer times at midnight and on wake', phone, 'light', answerMidnight);
+                for (const locale of ['zh-CN', 'en-US']) {
+                    await run(`answer times only for finished tasks with valid timestamps ${locale}`, phone, 'dark', answerStates, locale);
+                }
                 for (const [device, viewport] of Object.entries({ desktop, phone })) {
                     for (const color of ['light', 'dark']) {
                         const label = device + '-' + color;
@@ -398,6 +404,9 @@ test('AI conversation page', async t => {
                 await run('model errors in English', desktop, 'dark', modelErrors, 'en-US');
                 await run('follow-ups while tidying, stop races and drafts', phone, 'light', tidyingFollowUp);
                 for (const viewport of [desktop, phone, { width: 320, height: 640 }]) {
+                    for (const color of ['light', 'dark']) {
+                        await run(`answer times ${viewport.width} ${color}`, viewport, color, answerTimes);
+                    }
                     for (const locale of ['zh-CN', 'en-US']) {
                         for (const color of ['light', 'dark']) {
                             await run(['table', viewport.width, locale, color].join('-'), viewport, color, answerTable, locale);
@@ -415,6 +424,131 @@ test('AI conversation page', async t => {
         rmSync(work, { recursive: true, force: true });
     }
 });
+
+async function answerCalendar(page, api, base) {
+    await page.goto(base + '/app-view/test');
+    // In New York the spring Sunday lasts 23 hours and the autumn Sunday lasts 25.
+    const cases = [
+        ['2026-12-28T00:01-05:00', '2026-12-28T00:00-05:00', '00:00', '00:00'],
+        ['2026-12-28T00:01-05:00', '2026-12-27T23:59-05:00', '昨天 23:59', 'Yesterday 23:59'],
+        ['2026-12-28T00:01-05:00', '2026-12-26T14:32-05:00', '12月26日 14:32', 'Dec 26, 14:32'],
+        ['2026-12-28T00:01-05:00', '2025-12-26T14:32-05:00', '2025年12月26日 14:32', 'Dec 26, 2025, 14:32'],
+        ['2027-01-01T00:01-05:00', '2026-12-31T23:59-05:00', '昨天 23:59', 'Yesterday 23:59'],
+        ['2026-03-09T00:01-04:00', '2026-03-07T23:59-05:00', '3月7日 23:59', 'Mar 7, 23:59'],
+        ['2026-11-01T23:59-05:00', '2026-11-01T00:01-04:00', '00:01', '00:01'],
+        ['2026-11-02T00:01-05:00', '2026-11-01T00:01-04:00', '昨天 00:01', 'Yesterday 00:01'],
+    ];
+    for (const [index, lang] of ['zh', 'en'].entries()) {
+        const results = await page.evaluate(async ({ cases, lang }) => {
+            const { createEndTimeFormatter } = await import('/agent-text.js');
+            const { setLang } = await import('/lib/i18n.js?v=1');
+            setLang(lang);
+            return cases.map(([now, end]) => createEndTimeFormatter(new Date(now)).format(Date.parse(end)).text);
+        }, { cases, lang });
+        assert.deepEqual(results, cases.map(row => row[index + 2]));
+    }
+}
+
+async function answerTimes(page, api, base) {
+    await page.clock.setFixedTime(new Date('2026-12-28T16:00:00+08:00'));
+    await page.addInitScript(() => {
+        Object.defineProperty(navigator, 'clipboard', { value: { writeText: text => { window.copied = text; } } });
+    });
+    const dates = ['2025-12-26T09:05:00+08:00', '2026-12-27T23:59:00+08:00', '2026-12-28T14:32:17+08:00'];
+    const name = 'Chrome'.repeat(40);
+    api.history(dates.map((date, i) => task(i + 1, first, {
+        conversation: 1, started_at: Date.parse(date) - 97000, ended_at: Date.parse(date),
+        state: i === 1 ? 'stopped' : 'done', summary, step_count: 36, elapsed_running: 97, target: { app: 'browser', name },
+    })));
+    const stamps = page.locator('.chat-time time');
+    async function check(en) {
+        await stamps.nth(2).waitFor();
+        const labels = en ? ['Dec 26, 2025, 09:05', 'Yesterday 23:59', '14:32'] : ['2025年12月26日 09:05', '昨天 23:59', '14:32'];
+        assert.deepEqual(await stamps.allTextContents(), labels);
+        assert.deepEqual(await stamps.evaluateAll(nodes => nodes.map(el => el.dateTime)), dates.map(d => new Date(d).toISOString()));
+        assert.match(await stamps.last().getAttribute('title'), en ? /Monday, December 28, 2026.*14:32:17/ : /2026年12月28日星期一.*14:32:17/);
+        const suffix = (en ? ' · 36 steps · 1 min 37 s · ' : ' · 36 步 · 1 分 37 秒 · ') + name;
+        assert.deepEqual(await page.locator('.chat-time').allTextContents(), labels.map(label => label + suffix));
+        assert(await stamps.evaluateAll(nodes => nodes.every(el => {
+            const line = el.parentElement.getBoundingClientRect(), range = document.createRange();
+            range.selectNodeContents(el);
+            const text = range.getBoundingClientRect();
+            return text.width > 0 && text.left >= line.left - 1 && text.right <= line.right + 1 && range.getClientRects().length === 1;
+        })));
+        await fit(page);
+        assert.equal(await page.locator('#talks small').textContent(), en ? 'Done · Dec 28, 14:32' : '已完成 · 12月28日 14:32');
+        assert.equal(await page.locator('.chat-live').textContent(), (en ? 'Done · ' : '已完成 · ') + summary);
+        await page.locator('.chat-copy').last().click();
+        assert.equal(await page.evaluate(() => window.copied), summary);
+    }
+    await page.goto(base + '/ai#1');
+    await check(false);
+    await page.reload();
+    await check(false);
+    await page.evaluate(() => window.dispatchEvent(new StorageEvent('storage', { key: 'ivnc.lang', newValue: 'en' })));
+    await check(true);
+}
+
+async function answerMidnight(page, api, base) {
+    await page.clock.install({ time: new Date('2026-12-28T23:58:00+08:00') });
+    await page.clock.pauseAt(new Date('2026-12-28T23:59:58+08:00'));
+    api.history([
+        task(1, first, { ended_at: Date.parse('2026-12-26T10:00:00+08:00') }),
+        task(2, second, { conversation: 1, ended_at: Date.parse('2026-12-28T14:32:00+08:00'), summary }),
+    ]);
+    await page.goto(base + '/ai#1');
+    const stamps = page.locator('.chat-time time');
+    await stamps.nth(1).waitFor();
+    assert.deepEqual(await stamps.allTextContents(), ['12月26日 10:00', '14:32']);
+    await page.evaluate(() => {
+        window.changed = [];
+        new MutationObserver(records => changed.push(...records.map(r => r.target.nodeName)))
+            .observe(document.querySelector('.chat-flow'), { subtree: true, attributes: true, childList: true, characterData: true });
+    });
+    await page.clock.fastForward(3000);
+    assert.deepEqual(await stamps.allTextContents(), ['12月26日 10:00', '昨天 14:32']);
+    assert.deepEqual(await page.evaluate(() => changed.splice(0)), ['TIME']);
+    const wake = () => page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    await wake();
+    await page.clock.fastForward(5000);
+    assert.deepEqual(await page.evaluate(() => changed.splice(0)), []);
+    await page.clock.setSystemTime(new Date('2027-01-01T08:00:00+08:00'));
+    await wake();
+    assert.deepEqual(await stamps.allTextContents(), ['2026年12月26日 10:00', '2026年12月28日 14:32']);
+    assert.equal(await page.locator('.chat-live').textContent(), '已完成 · ' + summary);
+}
+
+async function answerStates(page, api, base) {
+    await page.clock.setFixedTime(new Date('2026-12-28T16:00:00+08:00'));
+    const invalid = [Number.MAX_SAFE_INTEGER, 'bad', 1798250400, -1, 0, null, undefined];
+    api.history(invalid.map((ended_at, i) => task(i + 1, first, { conversation: 1, ended_at })));
+    await page.goto(base + '/ai#1');
+    await page.locator('.chat-time').nth(invalid.length - 1).waitFor();
+    const en = await page.evaluate(() => document.documentElement.lang === 'en');
+    const plain = en ? '6 steps · 38 s · 浏览器' : '6 步 · 38 秒 · 浏览器';
+    assert.deepEqual(await page.locator('.chat-time').allTextContents(), invalid.map(() => plain));
+    assert.equal(await page.locator('time').count(), 0);
+    const input = page.locator('.chat-input');
+    await input.fill(second);
+    await input.press('Enter');
+    await visible(page, '[data-state=running]');
+    const ended_at = Date.parse('2026-12-28T14:32:00+08:00');
+    api.update({ elapsed_running: 35, ended_at });
+    await hasText(page, '.chat-task:last-child .chat-time', en ? '35 s elapsed' : '已用 35 秒');
+    assert.equal(await page.locator('time').count(), 0);
+    for (const [update, selector] of [
+        [{ state: 'paused', reason: 'user' }, '[data-state=paused]'],
+        [{ reason: 'question', question }, '.chat-question'],
+        [{ state: 'running', reason: null, question: null, tidying: true, summary }, '.chat-task.chat-tidying'],
+    ]) {
+        api.update(update);
+        await visible(page, selector);
+        assert.equal(await page.locator('time').count(), 0);
+    }
+    api.update({ ...finish, ended_at });
+    await visible(page, '.chat-task:last-child time');
+    assert.equal(await page.locator('time').textContent(), '14:32');
+}
 
 async function answerParser(page, api, base) {
     await page.goto(base + '/app-view/test');

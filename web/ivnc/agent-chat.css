@@ -223,7 +223,10 @@
     color: var(--chat-accent);
     gap: 4px;
 }
-.chat-result .chat-time { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.chat-result .chat-time { display: flex; flex: 1; white-space: nowrap; }
+.chat-result .chat-time time { margin-right: .25em; }
+/* Only the steps, duration and app name may be truncated. */
+.chat-result .chat-time span { flex: 1; width: 0; overflow: hidden; text-overflow: ellipsis; }
 .agent-chat :is(.chat-copy, .chat-again) { border-color: transparent; padding: 6px; }
 .agent-chat .chat-shot {
     flex: 0 0 220px;
