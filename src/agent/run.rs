@@ -1023,18 +1023,25 @@ impl Runner {
                 Effect::Retarget { epoch, name } => {
                     let targets = self.targets.clone();
                     let current = self.machine.target.clone();
+                    let may_launch = self.machine.may_launch();
                     let connected = self.port.is_some();
                     let tx = self.op_tx.clone();
                     self.app_task = Some(tokio::spawn(async move {
                         let mut port = None;
                         let launched = tx.clone();
                         let result = targets
-                            .retarget(&current, connected, &name, true, move |id, generation| {
-                                let _ = launched.send(OpMessage::App {
-                                    input: Input::AppStarted { id, generation },
-                                    port: None,
-                                });
-                            })
+                            .retarget(
+                                &current,
+                                connected,
+                                &name,
+                                may_launch,
+                                move |id, generation| {
+                                    let _ = launched.send(OpMessage::App {
+                                        input: Input::AppStarted { id, generation },
+                                        port: None,
+                                    });
+                                },
+                            )
                             .await
                             .map(|new| {
                                 new.map(|(target, connection, events)| {

@@ -28,7 +28,7 @@ pub(super) fn marks(image: &DynamicImage, picture: &Picture, scale: f64) -> Vec<
         .collect()
 }
 
-fn close_buttons(strip: &[u32]) -> impl DoubleEndedIterator<Item = usize> + '_ {
+pub(super) fn close_buttons(strip: &[u32]) -> impl DoubleEndedIterator<Item = usize> + '_ {
     (60..strip.len().saturating_sub(50)).filter_map(|left| {
         if strip[left] == 0 || strip[left - 8..left].iter().any(|&c| c != 0) {
             return None;

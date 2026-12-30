@@ -5,8 +5,9 @@ use super::{
     run::{spawn_machine, CursorUpdate, TaskHandle},
     store::AgentStore,
     task::{
-        Annotation, AppCleanup, AppWindow, CloseApp, Input, ListedApp, RemainingApp, Retarget,
-        RunningApps, Target, TaskMachine, TaskRecord, TaskSettings, TaskState, TaskView,
+        web_app_site, Annotation, AppCleanup, AppWindow, CloseApp, Input, ListedApp, RemainingApp,
+        Retarget, RunningApps, Target, TaskMachine, TaskRecord, TaskSettings, TaskState, TaskView,
+        WebApp,
     },
 };
 use crate::apps::{
@@ -352,6 +353,27 @@ impl Targets {
         };
         Ok(RunningApps {
             window: app_window(&entries, current),
+            web_apps: entries
+                .iter()
+                .filter_map(|(app, ..)| {
+                    let url = if chrome::generated(app) {
+                        app.url.as_deref()
+                    } else {
+                        app.webkit_url()
+                    }?;
+                    let site = web_app_site(url)?;
+                    // As in resolve(), exact IDs win and ambiguous names don't select an app.
+                    let key = app.name.to_lowercase();
+                    let unique = !entries
+                        .iter()
+                        .any(|(other, ..)| other.id != app.id && other.name.to_lowercase() == key);
+                    Some(WebApp {
+                        id: app.id.clone(),
+                        name: unique.then_some(key),
+                        site,
+                    })
+                })
+                .collect(),
             others,
             with_windows,
             current_running,
@@ -3183,6 +3205,31 @@ mod tests {
             connector: unused_connector(),
         };
         assert!(targets.running_apps(&current).unwrap().others.is_empty());
+    }
+
+    #[test]
+    fn web_app_sites_use_the_configured_url_across_apps_and_omit_ambiguous_names() {
+        let apps = FakeApps::new();
+        let targets = Targets {
+            apps: Some(apps.clone()),
+            connector: unused_connector(),
+        };
+        for (id, chrome) in [("wiki-chrome", true), ("wiki-webkit", false)] {
+            let mut web = ManagedApp::for_test(id, AppType::DesktopApp);
+            web.name = if chrome { "Wiki" } else { "wiki" }.into();
+            web.url = Some("https://zh.m.wikipedia.org/wiki/Example?query=private".into());
+            web.chrome = chrome.then(Default::default);
+            apps.store.add(&web).unwrap();
+            apps.set(id, AppStatus::Stopped, None);
+        }
+        apps.add("browser", "Browser", AppStatus::Running);
+        let sites = targets.running_apps(&Target::None).unwrap().web_apps;
+        assert_eq!(sites.len(), 2);
+        for app in sites {
+            assert!(app.id.starts_with("wiki-"));
+            assert_eq!(app.name, None);
+            assert_eq!(app.site, "wikipedia.org");
+        }
     }
 
     #[test]

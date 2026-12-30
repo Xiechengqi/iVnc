@@ -602,13 +602,40 @@ impl CurlyQuotes {
     }
 }
 
+// Accept a mismatched final delimiter only when it isn't the end of an
+// inner quotation. Ordinary pairs, including “yes” inside "...", win.
+fn mixed_quoted(tail: &str) -> Option<&str> {
+    if let Some(body) = tail.strip_prefix('“') {
+        let inner = before_closing_quote(body, "\"")?;
+        let mut curly = CurlyQuotes::default();
+        if curly.split(inner).is_some() || curly.nested != 0 {
+            return None;
+        }
+        return even_quotes(inner).then_some(inner);
+    }
+    let body = tail.strip_prefix('"')?;
+    let inner = before_closing_quote(body, "”")?;
+    let (_, suffix) = CurlyQuotes::default().split(body)?;
+    (suffix.trim().is_empty() && even_quotes(inner)).then_some(inner)
+}
+
+fn even_quotes(text: &str) -> bool {
+    text.match_indices('"')
+        .filter(|(i, _)| !escaped(&text[..*i]))
+        .count()
+        % 2
+        == 0
+}
+
 // Keep the original command so quoted escapes are decoded just once, and so an
 // unterminated done can still be read line by line if it contains commands.
 struct OpenText {
     raw: String,
     limit: usize,
     done: bool,
-    curly: Option<CurlyQuotes>,
+    curly: bool,
+    quotes: CurlyQuotes,
+    straight_open: bool,
     last_close: Option<usize>,
     rejected: bool,
 }
@@ -622,36 +649,32 @@ impl OpenText {
             return None;
         }
         let tail = scanner.rest().trim_start();
-        let (body, curly) = if let Some(body) = tail.strip_prefix('“') {
-            let mut quotes = CurlyQuotes::default();
-            if quotes.split(body).is_some() {
-                return None;
-            }
-            (body, Some(quotes))
-        } else {
-            let body = tail.strip_prefix('"')?;
-            // Quotes in pairs belong to the text, as in `done "About "May Day":`.
-            // An odd one closes it, even if other text follows on the line.
-            let quotes = body
-                .match_indices('"')
-                .filter(|(i, _)| !escaped(&body[..*i]));
-            if quotes.count() % 2 == 1 {
-                return None;
-            }
-            (body, None)
-        };
+        if mixed_quoted(tail).is_some() {
+            return None;
+        }
+        let curly = tail.starts_with('“');
+        let body = tail.strip_prefix(['“', '"'])?;
+        let mut quotes = CurlyQuotes::default();
+        let curly_close = quotes.split(body).is_some();
+        let straight_open = !even_quotes(body);
+        // Quotes in pairs belong to the text, as in `done "About "May Day":`.
+        if (curly && curly_close) || (!curly && straight_open) {
+            return None;
+        }
         Some(Self {
             raw: raw.into(),
             limit: raw.len() - body.len() + MAX_TEXT_BYTES,
             done,
             curly,
+            quotes,
+            straight_open,
             last_close: None,
             rejected: false,
         })
     }
 
     fn closing_quote(&self) -> &'static str {
-        if self.curly.is_some() {
+        if self.curly {
             "”"
         } else {
             "\""
@@ -676,12 +699,19 @@ impl OpenText {
             // Keep the bounded prefix as an overlong line in the suffix. Its
             // actual ending is still being read, so the prefix cannot close done.
             None
-        } else if let Some(quotes) = &mut self.curly {
-            quotes
-                .split(raw.trim_end())
-                .and_then(|(body, suffix)| suffix.is_empty().then_some(body))
         } else {
-            before_closing_quote(raw, "\"")
+            // Keep quote balance across lines without rescanning the accumulated text.
+            self.straight_open ^= !even_quotes(raw);
+            let curly = self
+                .quotes
+                .split(raw.trim_end())
+                .and_then(|(body, suffix)| suffix.is_empty().then_some(body));
+            let straight = before_closing_quote(raw, "\"");
+            if self.curly {
+                curly.or(straight.filter(|_| self.straight_open && self.quotes.nested == 0))
+            } else {
+                straight.or(curly.filter(|_| !self.straight_open))
+            }
         };
         // Lines after a possible closing quote are a separate, bounded suffix
         // until a later quote makes them part of the answer.
@@ -1162,6 +1192,9 @@ fn parse_type(scanner: Scanner<'_>) -> Result<Command, String> {
 }
 
 fn parse_app_name(tail: &str) -> Result<String, String> {
+    if let Some(name) = mixed_quoted(tail) {
+        return Ok(unescape(name));
+    }
     let (name, suffix) = if let Some(quoted) = tail.strip_prefix('"') {
         let (i, _) = quoted
             .match_indices('"')
@@ -1434,6 +1467,9 @@ fn parse_area(mut scanner: Scanner<'_>, keep: bool) -> Result<Command, String> {
 }
 
 fn split_quoted(tail: &str) -> Option<(&str, &str)> {
+    if let Some(body) = mixed_quoted(tail) {
+        return Some((body, ""));
+    }
     if let Some(body) = tail.strip_prefix('"') {
         body.rsplit_once('"')
     } else {
@@ -1994,6 +2030,33 @@ mod tests {
         lines.extend(parser.finish(false));
         assert_eq!(lines, reply(text));
         lines
+    }
+
+    #[test]
+    fn mixed_outer_quotes_leave_inner_quotations_intact() {
+        for name in ["done", "ask", "note", "type", "close", "skill", "click 1 2"] {
+            for mixed in ["“你好。\"", "\"你好。”"] {
+                assert_eq!(
+                    streamed_reply(&format!("{name} {mixed}\n")),
+                    [Line::Command(command(&format!("{name} \"你好。\"")))]
+                );
+            }
+        }
+        for line in [
+            r#"done "He said “yes”""#,
+            r#"done “He said “yes”""#,
+            r#"done "He said “yes””"#,
+            r#"done "He said “yes”"#,
+        ] {
+            assert_eq!(streamed_reply(line), [answer("He said “yes”")], "{line}");
+        }
+        assert_eq!(
+            streamed_reply("done “He said \"yes\""),
+            [answer("He said \"yes\"")]
+        );
+        for line in ["done “first\nsecond\"", "done \"first\nsecond”"] {
+            assert_eq!(streamed_reply(line), [answer("first\nsecond")]);
+        }
     }
 
     #[test]
