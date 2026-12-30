@@ -298,7 +298,7 @@ fn firm_scroll_notice_yields_to_zoom_and_does_not_block_that_reply() {
 }
 
 #[test]
-fn firm_scroll_refusal_does_not_hide_done_or_block_cleanup() {
+fn firm_scroll_refusal_does_not_hide_done_and_cleanup_refuses_more_scrolls() {
     let mut h = firm_scroll_run();
     let mut more_windows = scene();
     more_windows.window_count = 2;
@@ -314,5 +314,8 @@ fn firm_scroll_refusal_does_not_hide_done_or_block_cleanup() {
         h.machine.done_check.shown_answer().unwrap(),
         "No price here"
     );
-    assert!(!scroll_round(&mut h, 13, SCROLL_UP).contains(SCROLL_HINT));
+    assert!(act_commands(&h.reply(13, SCROLL_UP)).is_empty());
+    let text = request_text(&h.start_round(14, 14));
+    assert!(text.contains("not run: the answer is saved"));
+    assert!(!text.contains(SCROLL_HINT));
 }

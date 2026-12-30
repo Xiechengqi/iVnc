@@ -14,7 +14,7 @@ use xxhash_rust::xxh64::xxh64;
 const MAX_ATTEMPTS: usize = 8;
 const FIRM: usize = 4;
 
-fn reload(keys: &[u32]) -> bool {
+pub(super) fn reload(keys: &[u32]) -> bool {
     matches!(
         keys,
         [CTRL_L, LOWER_R | KEY_R | KEY_F5]

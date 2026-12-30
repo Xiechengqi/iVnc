@@ -26,6 +26,7 @@ const STRINGS = {
         pause_takeover: '你接手了操作', pause_user: '已手动暂停', pause_question: '需要你的回答',
         pause_limit: '达到任务上限，继续会追加一份额度', pause_stuck: '操作连续没有进展', pause_error: '任务出错',
         pause_no_window: name => `${name} 已启动，但一直没有显示窗口`,
+        pause_unreachable: site => `无法访问 ${site}`,
         pause_restarted: 'iVnc 重启过，点“继续”接着做',
         openSettings: '打开设置', serviceMessage: '服务原话',
         error_auth: 'Key、权限或接口地址不对，请在设置里检查，改好后点“继续”。',
@@ -84,6 +85,7 @@ const STRINGS = {
         pause_takeover: 'You took over', pause_user: 'Paused manually', pause_question: 'Your answer is needed',
         pause_limit: 'A task limit was reached; resuming adds one more allowance', pause_stuck: 'The task is making no progress', pause_error: 'Task error',
         pause_no_window: name => `${name} started but never showed a window`,
+        pause_unreachable: site => `${site} cannot be reached`,
         pause_restarted: 'iVnc restarted. Select Resume to continue.',
         openSettings: 'Open settings', serviceMessage: 'Service message',
         error_auth: 'The key, its permissions or the base URL is wrong. Check them in Settings, save your changes, then select Resume.',
@@ -200,6 +202,8 @@ function pauseText(task) {
         if (task.detail === 'the button is only in a picture') return tr('reject_picture_button');
         const match = /^(.+) started but never showed a window$/s.exec(task.detail);
         if (match) return tr('pause_no_window')(match[1]);
+        const unreachable = /^(\S+) cannot be reached$/.exec(task.detail);
+        if (unreachable) return tr('pause_unreachable')(unreachable[1]);
     }
     const text = tr(`pause_${task.reason}`) || tr('taskPaused');
     return task.reason === 'error' && task.detail ? tr('pair')(text, task.detail) : text;

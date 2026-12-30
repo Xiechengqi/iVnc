@@ -372,7 +372,7 @@ fn takeover_correction_and_changing_apps_allow_fresh_attempts() {
 }
 
 #[test]
-fn cleanup_neither_blocks_nor_counts_retries() {
+fn cleanup_blocks_reloads_without_counting_screen_retries() {
     let mut h = browser_task("Read it", browser_picture(1, START_PAGE));
     open_page(&mut h, 1, "click 20 90", GUIDE, false);
     let next = |frame| browser_picture(frame, GUIDE);
@@ -383,10 +383,11 @@ fn cleanup_neither_blocks_nor_counts_retries() {
     let check = request_text(&h.round_with_picture(7, next(7), None));
     assert!(check.contains("Before the user gets this answer"));
     assert!(!check.contains(FIRM));
-    for turn in 7..=10 {
-        let text = blink(&mut h, turn, "key ctrl+r", next(turn + 1));
-        assert!(!text.contains(SAME) && !text.contains(FIRM));
-    }
+    assert!(act_commands(&h.reply(7, "key ctrl+r\n")).is_empty());
+    let text = request_text(&h.round_with_picture(8, next(8), None));
+    assert!(text.contains("not run: the answer is saved"));
+    assert!(!text.contains(SAME) && !text.contains(FIRM));
+    assert_eq!(h.machine.repetition.same_screen.rounds, 4);
 }
 
 #[test]
