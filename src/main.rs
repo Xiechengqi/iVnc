@@ -22,6 +22,7 @@ mod remote;
 mod runtime_settings;
 mod secrets;
 mod shell_profile;
+mod startup;
 mod terminal;
 mod transport;
 mod uplink;
@@ -100,88 +101,25 @@ fn resolve_display_name(app_id: &str) -> Option<String> {
     None
 }
 
-/// Check that required shared libraries are present on the system.
-/// Print install instructions for missing dependencies.
-fn check_runtime_deps() -> Result<(), Box<dyn std::error::Error>> {
-    let deps: &[(&str, &str)] = &[
-        ("libgstreamer-1.0.so.0", "libgstreamer1.0-0"),
-        ("libgstapp-1.0.so.0", "libgstreamer-plugins-base1.0-0"),
-        ("libpixman-1.so.0", "libpixman-1-0"),
-        ("libxkbcommon.so.0", "libxkbcommon0"),
-        #[cfg(feature = "pulseaudio")]
-        ("libpulse-simple.so.0", "libpulse0"),
-        #[cfg(any(feature = "pulseaudio", feature = "audio"))]
-        ("libopus.so.0", "libopus0"),
-    ];
-
-    let mut missing = Vec::new();
-    for &(soname, pkg) in deps {
-        let cstr = std::ffi::CString::new(soname).unwrap();
-        let handle = unsafe { libc::dlopen(cstr.as_ptr(), libc::RTLD_LAZY) };
-        if handle.is_null() {
-            missing.push((soname, pkg));
-        } else {
-            unsafe {
-                libc::dlclose(handle);
-            }
-        }
-    }
-
-    if !missing.is_empty() {
-        eprintln!("ERROR: Missing runtime libraries:");
-        for (soname, pkg) in &missing {
-            eprintln!("  {} (package: {})", soname, pkg);
-        }
-        let pkgs: Vec<&str> = missing.iter().map(|(_, p)| *p).collect();
-        eprintln!("\nInstall with:\n  apt-get install {}", pkgs.join(" "));
-        return Err(format!("Missing runtime libraries: {}", pkgs.join(" ")).into());
-    }
-
-    // Check GStreamer plugins
-    gst::init().map_err(|e| format!("Failed to initialize GStreamer: {e}"))?;
-
-    let gst_plugins: &[(&str, &str)] = &[
-        ("videoconvert", "gstreamer1.0-plugins-base"),
-        ("appsrc", "gstreamer1.0-plugins-base"),
-        ("rtph264pay", "gstreamer1.0-plugins-good"),
-        ("rtpvp8pay", "gstreamer1.0-plugins-good"),
-        ("x264enc", "gstreamer1.0-plugins-ugly"),
-        ("ximagesrc", "gstreamer1.0-x"),
-    ];
-
-    let mut missing_plugins = Vec::new();
-    for &(element, pkg) in gst_plugins {
-        if gst::ElementFactory::find(element).is_none() {
-            missing_plugins.push((element, pkg));
-        }
-    }
-
-    if !missing_plugins.is_empty() {
-        eprintln!("WARNING: Missing GStreamer plugins:");
-        for (element, pkg) in &missing_plugins {
-            eprintln!("  {} (package: {})", element, pkg);
-        }
-        let mut pkgs: Vec<&str> = missing_plugins.iter().map(|(_, p)| *p).collect();
-        pkgs.sort_unstable();
-        pkgs.dedup();
-        eprintln!("\nInstall with:\n  apt-get install {}", pkgs.join(" "));
-    }
-    Ok(())
-}
-
 /// Ensure PulseAudio daemon is running so audio capture can connect.
 /// If not running, starts it with `--exit-idle-time=-1` to keep it alive.
 #[cfg(feature = "pulseaudio")]
 fn ensure_pulseaudio() {
     use std::process::Command;
 
-    // Check if already running
-    let status = Command::new("pulseaudio").arg("--check").status();
-    if let Ok(s) = status {
-        if s.success() {
+    // Independent apps need the executable even when the desktop connects
+    // to an existing server (including PipeWire-Pulse).
+    match Command::new("pulseaudio").arg("--check").status() {
+        Ok(s) if s.success() => {
             info!("PulseAudio already running");
             return;
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            warn!("{}", startup::message(None, None, false));
+            return;
+        }
+        _ if std::env::var_os("PULSE_SERVER").is_some() => return,
+        _ => {}
     }
 
     info!("PulseAudio not running, starting daemon...");
@@ -262,7 +200,11 @@ fn main() {
         .init();
 
     if let Err(e) = start(args, worker_config) {
-        eprintln!("Fatal error: {}", e.to_string().trim_end());
+        if e.is::<startup::Diagnostic>() {
+            eprintln!("{e}");
+        } else {
+            eprintln!("Fatal error: {}", e.to_string().trim_end());
+        }
         std::process::exit(1);
     }
     if remote::worker::application_failed() {
@@ -296,7 +238,6 @@ fn self_test_dir() -> std::io::Result<tempfile::TempDir> {
 
 fn start(args: RunArgs, worker_config: Option<Config>) -> Result<(), Box<dyn std::error::Error>> {
     let _isolation = args.self_test.then(self_test_dir).transpose()?;
-    info!("ivnc v{} starting", env!("CARGO_PKG_VERSION"));
     if worker_config.is_none() {
         agent::trace::init();
     }
@@ -309,11 +250,12 @@ fn start(args: RunArgs, worker_config: Option<Config>) -> Result<(), Box<dyn std
 
     if worker_config.is_none() {
         apply_cli_overrides(&mut config, &args);
-        if !args.self_test {
-            uplink::devices::configure(&mut config.uplink);
-        }
     }
-    check_runtime_deps()?;
+    startup::check_runtime_deps(config.webrtc.video_codec, args.self_test)?;
+    info!("ivnc v{} starting", env!("CARGO_PKG_VERSION"));
+    if worker_config.is_none() && !args.self_test {
+        uplink::devices::configure(&mut config.uplink);
+    }
     shell_profile::configure(&config);
 
     config
@@ -517,7 +459,13 @@ fn run(
         keyframe_interval: runtime_settings.keyframe_interval(),
         latency_ms: config.webrtc.pipeline_latency_ms,
     };
-    let mut pipeline = gstreamer::VideoPipeline::new(pipeline_config)?;
+    let mut pipeline = gstreamer::VideoPipeline::new(pipeline_config).map_err(|error| {
+        if matches!(error, gstreamer::GstError::EncoderNotFound(_)) {
+            startup::message(Some(""), Some(config.webrtc.video_codec), self_test)
+        } else {
+            Box::new(error) as Box<dyn std::error::Error>
+        }
+    })?;
     pipeline.start()?;
     info!(
         "GStreamer pipeline started (encoder: {})",
@@ -567,10 +515,7 @@ fn run(
 
     // Ensure PulseAudio is running (needed for audio capture)
     #[cfg(feature = "pulseaudio")]
-    if config.audio.enabled
-        && !remote::worker::is_worker()
-        && std::env::var_os("PULSE_SERVER").is_none()
-    {
+    if config.audio.enabled && !remote::worker::is_worker() {
         ensure_pulseaudio();
     }
 

@@ -724,6 +724,29 @@ mod video_tests {
     }
 
     #[test]
+    fn legacy_openh264_sps_passes_the_negotiated_profile_and_level_check() {
+        let (sdp, _) = offer(0x42e01f, true);
+        let mut session = RtcSession::new("openh264".into(), VideoCodec::H264, &sdp);
+        let answer = session.accept_offer(&sdp).unwrap();
+        assert!(answer.contains("profile-level-id=42e01f"));
+
+        // RTP carries the EL 9 SPS without its Annex B start code.
+        let mut rtp = vec![0x80, 96, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1];
+        rtp.extend_from_slice(&[0x67, 0x42, 0xc0, 0x1e, 0x8c, 0x8d, 0x40, 0x50]);
+        session.write_video_rtp(&rtp).unwrap();
+        assert!(session.h264_ready);
+        assert_eq!(session.video_seq, 1);
+
+        for (flags, level) in [(0x80, 0x1e), (0xc0, 0x20)] {
+            rtp[14] = flags;
+            rtp[15] = level;
+            session.write_video_rtp(&rtp).unwrap();
+            assert!(!session.h264_ready);
+            assert_eq!(session.video_seq, 1);
+        }
+    }
+
+    #[test]
     fn uplink_sendonly_media_is_answered_receive_only() {
         // A browser offering camera/microphone uplink transceivers in addition
         // to the downstream screen lines: the answer must keep the downstream

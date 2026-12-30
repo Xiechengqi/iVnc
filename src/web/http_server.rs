@@ -2472,7 +2472,10 @@ fn upgrade_close_on_exec(limit: i32) -> std::io::Result<()> {
     Ok(())
 }
 
-// Keep draining noisy candidates, but store at most 300 UTF-8 characters' worth of bytes.
+// Keep draining noisy candidates. A single iVnc dependency diagnostic includes
+// every missing soname and a complete shell command, often over 300 characters.
+const UPGRADE_LINE_BYTES: usize = 4096;
+
 async fn read_upgrade_stderr(
     mut stderr: tokio::process::ChildStderr,
     line: &mut Vec<u8>,
@@ -2493,7 +2496,7 @@ async fn read_upgrade_stderr(
                     line.clear();
                     newline = false;
                 }
-                if line.len() < 4 * 300 {
+                if line.len() < UPGRADE_LINE_BYTES {
                     line.push(byte);
                 }
             }
@@ -2517,7 +2520,8 @@ async fn check_upgrade(candidate: &StdPath, timeout: Duration) -> Result<(), Str
             }
         })
         .map_err(|e| format!("创建自检目录失败: {e}"))?;
-        command.arg(flag);
+        // --version can fail in the pre-loader before we reach --self-test.
+        command.env("IVNC_UPGRADE_CHECK", "1").arg(flag);
         if flag == "--self-test" {
             command.args(std::env::args_os().skip(1));
         }
@@ -2549,10 +2553,15 @@ async fn check_upgrade(candidate: &StdPath, timeout: Duration) -> Result<(), Str
                 format!("验证超时（{} 秒）", timeout.as_secs_f32())
             }
         };
+        let limit = if line.starts_with(b"iVnc ") {
+            UPGRADE_LINE_BYTES
+        } else {
+            300
+        };
         let reason: String = String::from_utf8_lossy(&line)
             .trim()
             .chars()
-            .take(300)
+            .take(limit)
             .collect();
         return Err(format!("{flag} {failure} {reason}").trim_end().to_owned());
     }
@@ -3435,6 +3444,24 @@ mod tests {
         let dir = crate::paths::private_temp_dir(root.path()).unwrap();
         std::fs::write(dir.path().join("ivnc"), format!("#!/bin/sh\n{script}\n")).unwrap();
         (root, installed, dir)
+    }
+
+    #[tokio::test]
+    async fn upgrade_keeps_the_entire_install_command_even_for_version() {
+        let reason = format!(
+            "iVnc Missing: {} ; apt-get install -y dbus",
+            "libexample.so.0 ".repeat(20)
+        );
+        let (_root, _installed, dir) = fake_upgrade(&format!(
+            "test \"$1\" = --version && test \"$IVNC_UPGRADE_CHECK\" = 1 && echo '{reason}' >&2\nexit 1"
+        ));
+        use std::os::unix::fs::PermissionsExt;
+        let candidate = dir.path().join("ivnc");
+        std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let error = super::check_upgrade(&candidate, super::Duration::from_secs(2))
+            .await
+            .unwrap_err();
+        assert!(error.ends_with(&reason), "{error}");
     }
 
     #[tokio::test]
