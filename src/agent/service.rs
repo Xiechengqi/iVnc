@@ -5,13 +5,14 @@ use super::{
     run::{spawn_machine, CursorUpdate, TaskHandle},
     store::AgentStore,
     task::{
-        Annotation, AppCleanup, CloseApp, Input, ListedApp, RemainingApp, Retarget, RunningApps,
-        Target, TaskMachine, TaskRecord, TaskSettings, TaskState, TaskView,
+        Annotation, AppCleanup, AppWindow, CloseApp, Input, ListedApp, RemainingApp, Retarget,
+        RunningApps, Target, TaskMachine, TaskRecord, TaskSettings, TaskState, TaskView,
     },
 };
 use crate::apps::{
     api::AppsState,
     app::{AppStatus, AppType, ManagedApp},
+    chrome,
     error::ApiError,
     skills::Snapshot,
     store::AppStore,
@@ -204,19 +205,47 @@ fn target_entries(
     Ok((entries, with_windows))
 }
 
-fn display_name(app: &ManagedApp, entries: &TargetEntries) -> String {
+fn app_label(app: &ManagedApp, entries: &TargetEntries) -> (String, Option<String>) {
     let name = short_name(&app.name);
     let key = app.name.to_lowercase();
     let needs_id = name != app.name
         || entries.iter().any(|(other, ..)| {
             other.id != app.id && (other.name.to_lowercase() == key || other.id == name)
         });
-    let id = if needs_id {
-        format!(" ({})", clean(&app.id))
-    } else {
-        String::new()
+    (name, needs_id.then(|| clean(&app.id)))
+}
+
+fn display_name(app: &ManagedApp, entries: &TargetEntries) -> String {
+    let (name, id) = app_label(app, entries);
+    match id {
+        Some(id) => format!("{name:?} ({id})"),
+        None => format!("{name:?}"),
+    }
+}
+
+fn app_window(entries: &TargetEntries, current: &Target) -> AppWindow {
+    let Some((app, ..)) = entries.iter().find(|(app, ..)| is_current(app, current)) else {
+        return AppWindow::Other;
     };
-    format!("{name:?}{id}")
+    // Generated Chrome adds --app only for a URL. WebKitGTK also has a
+    // single web view. Manual launch commands make no such guarantees.
+    let chrome = chrome::generated(app);
+    if chrome && app.url.is_none() {
+        return AppWindow::Browser;
+    }
+    if !chrome && app.webkit_url().is_none() {
+        return AppWindow::Other;
+    }
+    let other_site = entries
+        .iter()
+        .filter(|(app, ..)| chrome::generated(app) && app.url.is_none())
+        .min_by_key(|(_, status, _)| *status != AppStatus::Running)
+        .map(|(app, ..)| {
+            let (name, id) = app_label(app, entries);
+            format!("start {:?}", id.unwrap_or(name))
+        })
+        .unwrap_or_else(|| "use a browser app".into());
+    AppWindow::WebApp { chrome, other_site }
 }
 
 impl Targets {
@@ -322,6 +351,7 @@ impl Targets {
             _ => None,
         };
         Ok(RunningApps {
+            window: app_window(&entries, current),
             others,
             with_windows,
             current_running,
@@ -735,11 +765,14 @@ impl AgentService {
     fn snapshot(&self) -> ServiceSnapshot {
         let configured = *self.inner.configured.borrow();
         let state = self.inner.state.lock().unwrap();
-        let (task, target) = state
+        let (mut task, target) = state
             .task
             .as_ref()
             .map(|entry| entry.read(|view| (Some(view.clone()), Some(view.target.json()))))
             .unwrap_or((None, None));
+        if let Some(view) = &mut task {
+            self.inner.store.attach_links(view);
+        }
         ServiceSnapshot {
             configured,
             task,
@@ -1252,31 +1285,31 @@ fn worker_connector(id: String) -> TaskConnect {
 
 fn spawn_forwarder(inner: Weak<ServiceInner>, id: u64, handle: Arc<TaskHandle>) {
     tokio::spawn(async move {
+        let mut answered = false;
         let mut views = handle.view.clone();
         let mut cursors = handle.cursor();
         loop {
-            tokio::select! {
-                changed = views.changed() => {
-                    if changed.is_err() {
-                        break;
-                    }
-                    let view = views.borrow_and_update().clone();
-                    let Some(inner) = inner.upgrade() else { break };
-                    publish_view(&inner, id, view);
-                }
+            let finished = tokio::select! {
+                changed = views.changed() => changed.is_err(),
                 cursor = cursors.recv() => {
                     if let Ok(cursor) = cursor {
                         let Some(inner) = inner.upgrade() else { break };
                         publish_cursor(&inner, id, cursor);
                     }
+                    continue;
                 }
-                _ = handle.wait() => {
-                    let view = views.borrow().clone();
-                    if let Some(inner) = inner.upgrade() {
-                        publish_view(&inner, id, view);
-                    }
-                    break;
-                }
+                _ = handle.wait() => true,
+            };
+            let view = views.borrow_and_update().clone();
+            let Some(inner) = inner.upgrade() else { break };
+            let showing = view.tidying || view.state == TaskState::Done;
+            if showing && !answered {
+                resolve_sources(&inner, &view);
+            }
+            answered = showing;
+            publish_view(&inner, id, view);
+            if finished {
+                break;
             }
         }
     });
@@ -1291,8 +1324,55 @@ fn with_task(inner: &ServiceInner, id: u64, publish: impl FnOnce()) {
     }
 }
 
-fn publish_view(inner: &ServiceInner, id: u64, view: TaskView) {
+// A task can finish (and the next task can start) before Chrome flushes History.
+// Read the saved answer on both attempts. Never put the result in the runner.
+fn resolve_sources(inner: &Arc<ServiceInner>, view: &TaskView) {
+    if inner.targets.apps.is_none()
+        || (view.page_apps.is_empty()
+            && !view
+                .pictures
+                .iter()
+                .any(|p| p.page.is_some() && !p.app.is_empty()))
+    {
+        return;
+    }
+    let id = view.id;
+    let weak = Arc::downgrade(inner);
+    tokio::spawn(async move {
+        for delay in [0, 12] {
+            if delay != 0 {
+                tokio::time::sleep(Duration::from_secs(delay)).await;
+            }
+            let Some(inner) = weak.upgrade() else { break };
+            let _ = tokio::task::spawn_blocking(move || {
+                let Some(record) = inner.store.answer(id) else {
+                    return;
+                };
+                let Some(apps) = &inner.targets.apps else {
+                    return;
+                };
+                let links = super::sources::resolve(apps.store(), &record.view);
+                if !inner.store.save_links(id, links) {
+                    return;
+                }
+                let state = inner.state.lock().unwrap();
+                if let Some(entry) = state.task.as_ref().filter(|t| t.id() == id) {
+                    let mut view = entry.read(Clone::clone);
+                    inner.store.attach_links(&mut view);
+                    let target = view.target.json();
+                    inner.views.send_replace(Some((view, target)));
+                } else {
+                    inner.history.send_replace(());
+                }
+            })
+            .await;
+        }
+    });
+}
+
+fn publish_view(inner: &ServiceInner, id: u64, mut view: TaskView) {
     with_task(inner, id, || {
+        inner.store.attach_links(&mut view);
         let target = view.target.json();
         inner.views.send_replace(Some((view, target)));
     });
@@ -3105,6 +3185,64 @@ mod tests {
         assert!(targets.running_apps(&current).unwrap().others.is_empty());
     }
 
+    #[test]
+    fn web_apps_use_the_launcher_and_suggest_an_unambiguous_local_browser() {
+        let apps = FakeApps::new();
+        let targets = Targets {
+            apps: Some(apps.clone()),
+            connector: unused_connector(),
+        };
+        let window = |id: &str| {
+            targets
+                .running_apps(&Target::App {
+                    id: id.into(),
+                    name: "Chrome".into(),
+                })
+                .unwrap()
+                .window
+        };
+        let mut web = ManagedApp::for_test("wiki", AppType::DesktopApp);
+        web.name = "Wiki".into();
+        web.url = Some("https://example.org".into());
+        web.chrome = Some(Default::default());
+        apps.store.add(&web).unwrap();
+        apps.set("wiki", AppStatus::Running, Some(true));
+        let mut manual = ManagedApp::for_test("manual", AppType::DesktopApp);
+        manual.name = "Chrome".into();
+        manual.chrome = Some(chrome::ChromeConfig {
+            mode: chrome::CommandMode::Manual,
+            ..Default::default()
+        });
+        apps.store.add(&manual).unwrap();
+        assert!(matches!(window("manual"), AppWindow::Other));
+        assert!(
+            matches!(window("wiki"), AppWindow::WebApp { chrome: true, other_site }
+            if other_site == "use a browser app")
+        );
+
+        let mut browser = ManagedApp::for_test("work", AppType::DesktopApp);
+        browser.name = "Work Browser".into();
+        browser.chrome = Some(Default::default());
+        apps.store.add(&browser).unwrap();
+        assert!(matches!(window("work"), AppWindow::Browser));
+        assert!(
+            matches!(window("wiki"), AppWindow::WebApp { other_site, .. }
+            if other_site == r#"start "Work Browser""#)
+        );
+        apps.add("duplicate", "work browser", AppStatus::Running);
+        assert!(
+            matches!(window("wiki"), AppWindow::WebApp { other_site, .. }
+            if other_site == r#"start "work""#)
+        );
+        web.chrome = None;
+        apps.store.update(&web).unwrap();
+        assert!(matches!(
+            window("wiki"),
+            AppWindow::WebApp { chrome: false, .. }
+        ));
+        assert!(apps.title_requests.lock().unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn published_views_and_queued_cursors_keep_their_own_targets() {
         let (base, mut requests, server) = mock_server(|_, index| {
@@ -3330,6 +3468,10 @@ mod tests {
         axum::Router::new()
             .route("/api/agent/ws", get(ws_handler))
             .route("/api/agent/picture", get(crate::agent::api::picture))
+            .route(
+                "/api/agent/picture/{task}/{number}",
+                get(crate::agent::api::picture),
+            )
             .route("/api/agent/tasks", get(tasks).delete(tasks))
             .route("/api/agent/tasks/{id}", get(tasks).delete(tasks))
             .route("/api/agent/conversations", get(conversations))
@@ -3409,6 +3551,151 @@ mod tests {
             request = request.header("origin", origin);
         }
         request.send().await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn illustrated_answer_uses_its_own_profile_and_keeps_links_out_of_requests() {
+        use crate::agent::run::tests::picture;
+        use crate::apps::chrome::ChromeConfig;
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("Chrome");
+        fs::create_dir_all(profile.join("Default")).unwrap();
+        let history = rusqlite::Connection::open(profile.join("Default/History")).unwrap();
+        history.execute_batch("CREATE TABLE urls(title,url,last_visit_time);
+            INSERT INTO urls VALUES ('Art','https://user:pass@museum.example/one',13000000000000000);").unwrap();
+        let apps = FakeApps::new();
+        let mut app = ManagedApp::for_test("art", AppType::DesktopApp);
+        app.chrome = Some(ChromeConfig {
+            profile_dir: Some(profile.display().to_string()),
+            ..Default::default()
+        });
+        app.url = Some("https://museum.example".into());
+        apps.store.add(&app).unwrap();
+        apps.set("art", AppStatus::Running, Some(true));
+        let (base,mut requests,model) = mock_server(|_, turn| {
+            let reply = if turn == 1 {
+                "keep 0 0 100 80 \"Painting\"\nkeep 0 0 90 90 \"Unused\"\nnote \"Blue\"\ndone \"Blue [picture 1][picture 3]\"\n"
+            } else { "done \"OK\"\n" };
+            vec![chat_response(reply,1,1)]
+        }).await;
+        let store = Arc::new(AgentStore::open_at(root.path()).unwrap());
+        store
+            .save(&parse_patch(&json!({"base_url":base,"model":"test"})).unwrap())
+            .unwrap();
+        let controls = ScriptControls::default();
+        let mut screen = picture(1);
+        screen.scene.focused_window_title = Some("(5) Art".into());
+        screen.width = 160;
+        screen.height = 100;
+        screen.image_width = screen.width;
+        screen.image_height = screen.height;
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+            .encode_image(&image::RgbImage::new(160, 100))
+            .unwrap();
+        screen.jpeg = jpeg.into();
+        controls.pictures.lock().unwrap().push_back(screen);
+        let factory = Arc::new(PortFactory::new(controls));
+        let service = service_with_connector(
+            store.clone(),
+            Some(apps.clone()),
+            factory_connector(&factory),
+        );
+        let target = json!({"app":"art"});
+        let id = service
+            .start("Show art".into(), Some(&target), None)
+            .unwrap()
+            .id;
+        let when = (timestamp() as i64 + 11_644_473_600_000) * 1000;
+        history
+            .execute("UPDATE urls SET last_visit_time=?1", [when + 1_000_000])
+            .unwrap();
+        let view = wait_task(&service, |v| {
+            v.state == TaskState::Done && !v.links.is_empty()
+        })
+        .await;
+        assert_eq!(view.pages, ["Art"]);
+        assert_eq!(view.summary.as_deref(), Some("Blue "));
+        assert_eq!(view.placements, [(5, 1)]);
+        assert_eq!(view.pictures.len(), 1);
+        assert_eq!(view.links.pages["Art"], "https://museum.example/one");
+        assert_eq!(view.links.pictures[&1], view.links.pages["Art"]);
+        assert!(!format!("{:?}", view.links).contains("museum.example"));
+        let mut other = view.clone();
+        other.links = Default::default();
+        apps.add("other", "Other", AppStatus::Running);
+        other.page_apps.insert("Art".into(), "other".into());
+        other.pictures[0].app = "other".into();
+        assert!(super::super::sources::resolve(&apps.store, &other).is_empty());
+
+        let dir = root.path().join("agent-pictures");
+        let path = dir.join(format!("{id}-1.jpg"));
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        let (ws, server) = listen(browser_router(browser_state(true, &service))).await;
+        let url = ws.replace("ws://", "http://").replace("/ws", "/picture");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let response = client.get(format!("{url}/{id}/1")).send().await.unwrap();
+        assert_eq!(response.headers()["content-type"], "image/jpeg");
+        assert!(response.headers()["cache-control"]
+            .to_str()
+            .unwrap()
+            .contains("no-store"));
+        assert_eq!(
+            response.bytes().await.unwrap().as_ref(),
+            fs::read(&path).unwrap()
+        );
+        for suffix in ["1/2", "2/1", "1/0", "1/name.jpg"] {
+            assert!(client
+                .get(format!("{url}/{suffix}"))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .is_client_error());
+        }
+        service
+            .start("Continue".into(), Some(&target), Some(id))
+            .unwrap();
+        wait_task(&service, |v| v.id != id && v.state == TaskState::Done).await;
+        for _ in 0..2 {
+            let req = requests.recv().await.unwrap().json().to_string();
+            assert!(
+                !req.contains("/one") && !req.contains("[picture 1]") && !req.contains("Painting")
+            );
+        }
+        assert!(requests.try_recv().is_err());
+
+        history
+            .execute("UPDATE urls SET url='https://museum.example/late'", [])
+            .unwrap();
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(13)).await;
+        tokio::time::resume();
+        soon(async {
+            while store.answer(id).unwrap().view.links.pictures[&1] != "https://museum.example/late"
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        fs::write(dir.join("999-3.jpg"), b"leftover").unwrap();
+        let restored = AgentStore::open_at(root.path()).unwrap();
+        assert!(!dir.join("999-3.jpg").exists());
+        assert!(restored.picture(id, 1).is_some());
+        assert_eq!(
+            restored.answer(id).unwrap().view.links.pages["Art"],
+            "https://museum.example/late"
+        );
+        assert!(service.delete_conversation(id).unwrap());
+        assert!(!path.exists() && store.picture(id, 1).is_none());
+        server.abort();
+        model.abort();
     }
 
     #[tokio::test]
@@ -3561,6 +3848,11 @@ mod tests {
         // Include any temporary files, journals and backups in the data directory.
         for entry in fs::read_dir(root.path()).unwrap() {
             let file = entry.unwrap().path();
+            if file.is_dir() {
+                assert_eq!(file, root.path().join("agent-pictures"));
+                assert!(fs::read_dir(&file).unwrap().next().is_none());
+                continue;
+            }
             let data = fs::read(&file).unwrap();
             for needle in [TITLE.as_bytes(), SITE.as_bytes(), &paused, &ended] {
                 assert!(

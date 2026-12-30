@@ -114,7 +114,8 @@ function agent(jpeg) {
         const json = data => { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(data)); };
         if (req.url === '/auth/session') return json({ enabled: true, authenticated: true, kind: 'session', csrf: 'test-token' });
         if (req.url === '/api/agent/config') return json({ base_url: '', configured, key_set: false });
-        if (req.url === '/api/agent/picture') {
+        if (req.url === '/api/agent/picture/4/4') { res.statusCode = 404; return res.end(); }
+        if (req.url === '/api/agent/picture' || /^\/api\/agent\/picture\/4\/[1-3]$/.test(req.url)) {
             pictures++;
             res.setHeader('content-type', 'image/jpeg');
             res.setHeader('cache-control', 'no-store');
@@ -372,6 +373,8 @@ test('AI conversation page', async t => {
                     });
                 }
                 await run('answer parser, literal text and size limits', desktop, 'light', answerParser);
+                await run('illustrated list at 390 px', phone, 'dark', illustratedAnswer);
+                await run('illustrated list on desktop', desktop, 'light', illustratedAnswer);
                 await run('answer times across calendar and daylight saving boundaries', desktop, 'light', answerCalendar, 'en-US', 'America/New_York');
                 await run('answer times at midnight and on wake', phone, 'light', answerMidnight);
                 for (const locale of ['zh-CN', 'en-US']) {
@@ -563,6 +566,11 @@ async function answerParser(page, api, base) {
         };
     });
     const format = text => page.evaluate(text => format(text), text);
+    assert.deepEqual(await page.evaluate(async () => {
+        const { parseAnswer, answerCopy, answerLine } = await import('/agent-answer.js');
+        const blocks = parseAnswer('🚆AB', [[2, 1], [2, 2], [3, 1]]);
+        return [answerLine(blocks), answerCopy(blocks, n => '图' + n)];
+    }), ['🚆AB', '🚆\n图1\n图2\nA\n图1\nB']);
     const intro = '豆瓣电影 Top250 前 10 名：', last = '数据来自豆瓣电影 Top250 页面。';
     const table = '| 排名 | 片名 | 上映年份 | 评分 |\n| --- | --- | --- | --- |\n| 1 | 肖申克的救赎 | 1994 | 9.7 |';
     const values = ['排名', '片名', '上映年份', '评分', '1', '肖申克的救赎', '1994', '9.7'];
@@ -1363,6 +1371,64 @@ async function tidyingFollowUp(page, api, base) {
     }
 }
 
+async function illustratedAnswer(page, api, base) {
+    const foreign = [];
+    page.on('request', r => { if (r.resourceType() === 'image' && new URL(r.url()).origin !== base) foreign.push(r.url()); });
+    await page.addInitScript(() => Object.defineProperty(navigator, 'clipboard', { value: { writeText: s => { window.copied = s; } } }));
+    await page.goto(base + '/ai');
+    await ready(page);
+    await page.locator('.chat-input').fill('查一下车次，附图');
+    await page.keyboard.press('Enter');
+    await visible(page, '[data-state=running]');
+    const line = '1. **上海 🚆** ', next = '\n2. 北京 ', hostile = '\n![alt](https://leak.invalid/x) <img src=https://leak.invalid/y>';
+    const pictures = [1, 2, 3, 4].map(number => ({ number, caption: '列车 ' + number, width: 800, height: 450,
+        page: '行程', src: 'https://leak.invalid/photo' }));
+    const url = 'https://rail.example/trips?a=1&b=2';
+    const answer = { summary: line + next + hostile, pictures, pages: ['行程', '未知'],
+        placements: [[line.length, 1], [line.length, 2], [line.length, 3], [line.length + next.length, 4]] };
+    let release;
+    const delayed = new Promise(resolve => { release = resolve; });
+    await page.route('**/api/agent/picture/4/1', async route => { await delayed; await route.continue(); }, { times: 1 });
+    api.update({ tidying: true, ...answer });
+    const grid = page.locator('.chat-tidying ol > li:first-child > .chat-pictures');
+    await grid.waitFor();
+    const images = grid.locator('img');
+    const reserved = await images.first().boundingBox();
+    release();
+    await page.waitForFunction(() => document.querySelectorAll('.chat-enlarge img').length === 3 && document.querySelector('.chat-enlarge img')?.naturalWidth);
+    assert.deepEqual(await images.evaluateAll(nodes => nodes.map(i => [i.alt, i.loading, i.width/i.height > 1.7, i.getAttribute('src')])),
+        [1, 2, 3].map(n => ['列车 ' + n, 'lazy', true, '/api/agent/picture/4/' + n]));
+    assert.equal(await page.locator('.chat-answer li:last-child figure').textContent(), '列车 4');
+    const boxes = await images.evaluateAll(nodes => nodes.map(i => i.getBoundingClientRect().toJSON()));
+    assert(reserved.height > 0 && Math.abs(reserved.height - boxes[0].height) < 1);
+    const text = await page.locator('.chat-answer strong').boundingBox();
+    assert(boxes[0].y > text.y && boxes[0].x < boxes[1].x && boxes[0].y === boxes[1].y);
+    assert.equal(boxes[0].y < boxes[2].y, page.viewportSize().width === 390);
+    await grid.locator('button').first().click();
+    const zoom = page.getByRole('dialog', { name: '列车 1' });
+    await zoom.waitFor();
+    api.update({ links: { pictures: { 1: url, 2: 'javascript:alert(1)' }, pages: { 行程: url, 未知: 'file:///etc/hosts' } } });
+    await page.locator('.chat-pages a').waitFor();
+    assert(await zoom.isVisible());
+    await page.keyboard.press('Escape');
+    await zoom.waitFor({ state: 'hidden' });
+    assert.deepEqual(await page.locator('.chat-source').evaluateAll(nodes => nodes.map(a => [a.href, a.target, a.rel, a.innerText.includes('rail.example')])),
+        Array(2).fill([url, '_blank', 'noopener noreferrer', true]));
+    await fit(page);
+    await page.locator('.chat-copy').click();
+    const copied = await page.evaluate(() => window.copied);
+    assert(copied.includes('上海 🚆') && copied.includes('列车 1 ' + url) && copied.includes('列车 4'));
+    assert.doesNotMatch(copied + await page.locator('.chat-live').textContent(), /\[picture |\0|javascript:/);
+    api.update(finish);
+    await visible(page, '[data-state=done] li:first-child > .chat-pictures');
+    await page.reload();
+    await visible(page, '[data-state=done] li:first-child > .chat-pictures');
+    if (page.context().browser().browserType().name() === 'chromium') {
+        await page.screenshot({ path: path.join(shots, 'illustrated-' + page.viewportSize().width + '.png'), scale: 'css' });
+    }
+    assert.deepEqual(foreign, []);
+}
+
 async function answerPicture(page, api, base) {
     const url = '**/api/agent/picture';
     const thumbnail = page.locator('.chat-shot'), caption = page.locator('.chat-caption');
@@ -1483,8 +1549,12 @@ async function pictureAndViewport(page, api, base) {
     await page.locator('.chat-scroll').evaluate(el => { el.scrollTop = el.scrollHeight; });
     await page.clock.runFor(100);
     await visible(page, '.chat-shortcuts');
+    const lastScreen = await page.locator('.chat-shot img').getAttribute('src');
+    api.update({ summary, pictures: [{ number: 1, caption: '列车', width: 800, height: 450 }], placements: [[summary.length, 1]] });
     await page.locator('.chat-shortcuts .chat-stop').evaluate(el => el.click());
-    await visible(page, '[data-state=stopped]');
+    await visible(page, '[data-state=stopped] .chat-shot img');
+    assert.equal(await page.locator('.chat-shot img').getAttribute('src'), lastScreen);
+    assert.equal(await page.locator('.chat-pictures').count(), 0);
     assert(await page.locator('.chat-caption').isHidden());
     await page.locator('.chat-input').fill('再来一次');
     await page.locator('.chat-input').press('Enter');

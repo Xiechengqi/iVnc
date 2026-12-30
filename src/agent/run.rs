@@ -920,6 +920,43 @@ impl Runner {
     fn execute_effects(&mut self, effects: Vec<Effect>) {
         for effect in effects {
             match effect {
+                Effect::Keep {
+                    turn,
+                    picture,
+                    rect,
+                } => {
+                    let port = self.port.as_ref().map(|p| p.port.clone());
+                    let tx = self.op_tx.clone();
+                    tokio::spawn(async move {
+                        // A region fetch leaves the change detector's full-screen reference alone.
+                        let full = match port {
+                            Some(port)
+                                if picture.width > picture.image_width
+                                    || picture.height > picture.image_height =>
+                            {
+                                let screen = NormalizedRect {
+                                    x1: 0,
+                                    y1: 0,
+                                    x2: 1000,
+                                    y2: 1000,
+                                };
+                                port.fetch(picture.width.max(picture.height), Some(screen))
+                                    .await
+                                    .ok()
+                            }
+                            _ => None,
+                        };
+                        let result = tokio::task::spawn_blocking(move || {
+                            super::pictures::crop(&picture, full.as_ref(), rect)
+                        })
+                        .await
+                        .unwrap_or_else(|_| Err("cannot crop picture".into()));
+                        let _ = tx.send(OpMessage::App {
+                            input: Input::Kept { turn, result },
+                            port: None,
+                        });
+                    });
+                }
                 Effect::List { epoch } => {
                     let targets = self.targets.clone();
                     let current = self.machine.target.clone();
@@ -1072,7 +1109,7 @@ impl Runner {
                         store.enqueue(record);
                     }
                 }
-                Effect::PublishView(view) => self.publish_view(view),
+                Effect::PublishView(view) => self.publish_view(*view),
                 Effect::Annotate(mark) => {
                     if let Some(annotations) = &self.annotations {
                         let _ = annotations.send(mark);

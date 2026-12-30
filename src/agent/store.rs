@@ -1,16 +1,20 @@
 use super::{
     command::CoordinateSpace,
     engine::{ApiKind, EngineConfig},
-    task::{Target, TaskMode, TaskRecord, TaskSettings},
+    pictures::{Kept, LIMIT, MAX_BYTES},
+    sources::Links,
+    task::{Target, TaskMode, TaskRecord, TaskSettings, TaskView},
 };
 use crate::apps::error::ApiError;
 use rusqlite::{params, Connection, TransactionBehavior};
+use rustix::fs::{openat, unlinkat, AtFlags, Dir, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    io::{Read, Write},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::Path,
     sync::{Arc, Mutex},
     time::Duration,
@@ -19,6 +23,7 @@ use std::{
 const KEY_AAD: &str = "agent.settings.key";
 const TASK_VERSION: u8 = 1;
 const HISTORY_LIMIT: usize = 200;
+pub(crate) const PICTURE_DIR: &str = "agent-pictures";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -140,6 +145,9 @@ pub struct AgentStore {
     secrets: crate::secrets::SecretBox,
     pending: Mutex<HashMap<u64, Box<TaskRecord>>>,
     warned: Mutex<HashSet<u64>>,
+    pictures: Option<fs::File>,
+    // Late model usage and cleanup saves must preserve asynchronously resolved links.
+    links: Mutex<HashMap<u64, Links>>,
 }
 
 impl AgentStore {
@@ -159,7 +167,23 @@ impl AgentStore {
             .open(&path)
             .map_err(|e| e.to_string())?;
         fs::set_permissions(&path, PermissionsExt::from_mode(0o600)).map_err(|e| e.to_string())?;
-        Self::open_connection(Connection::open(path).map_err(|e| e.to_string())?, secrets)
+        let mut store =
+            Self::open_connection(Connection::open(path).map_err(|e| e.to_string())?, secrets)?;
+        let dir = root.join(PICTURE_DIR);
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|e| e.to_string())?;
+        let fd = rustix::fs::open(
+            &dir,
+            OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| e.to_string())?;
+        store.pictures = Some(fd.into());
+        store.sweep_pictures()?;
+        Ok(store)
     }
 
     fn open_connection(
@@ -196,6 +220,8 @@ impl AgentStore {
             secrets,
             pending: Mutex::default(),
             warned: Mutex::default(),
+            pictures: None,
+            links: Mutex::default(),
         })
     }
 
@@ -280,9 +306,48 @@ impl AgentStore {
     // history read can then never overtake a write already in progress.
     fn flush(&self, db: &mut Connection) {
         let pending = std::mem::take(&mut *self.pending.lock().unwrap());
-        for record in pending.into_values() {
+        for mut record in pending.into_values() {
+            self.attach_links(&mut record.view);
             self.save_task(db, &record);
         }
+    }
+
+    pub(super) fn attach_links(&self, view: &mut TaskView) {
+        if !view.tidying && view.state != super::task::TaskState::Done {
+            return;
+        }
+        if let Some(links) = self.links.lock().unwrap().get(&view.id) {
+            view.links = links.for_answer(view);
+        }
+    }
+
+    pub(super) fn answer(&self, id: u64) -> Option<TaskRecord> {
+        let mut db = self.db.lock().unwrap();
+        self.flush(&mut db);
+        self.read_answer(&db, id)
+    }
+
+    fn read_answer(&self, db: &Connection, id: u64) -> Option<TaskRecord> {
+        [true, false]
+            .into_iter()
+            .find_map(|ended| self.read_tasks(db, ended, Some(id)).ok()?.pop())
+            .filter(|r| r.view.tidying || r.view.state == super::task::TaskState::Done)
+    }
+
+    pub(super) fn save_links(&self, id: u64, links: Links) -> bool {
+        let mut db = self.db.lock().unwrap();
+        self.flush(&mut db);
+        let Some(mut record) = self.read_answer(&db, id) else {
+            return false;
+        };
+        let links = links.for_answer(&record.view);
+        if record.view.links == links {
+            return false;
+        }
+        record.view.links = links.clone();
+        self.links.lock().unwrap().insert(id, links);
+        self.save_task(&mut db, &record);
+        true
     }
 
     fn save_task(&self, db: &mut Connection, record: &TaskRecord) {
@@ -304,15 +369,48 @@ impl AgentStore {
             .map_err(|_| ())?;
         let tx = db.transaction().map_err(|_| ())?;
         // Never insert here. Usage may arrive after deletion or pruning.
-        tx.execute(
-            "UPDATE tasks SET ended=?2,data=?3 WHERE id=?1 AND ended<=?2",
-            params![id, ended, sealed],
-        )
-        .map_err(|_| ())?;
-        if ended {
-            self.prune_ended_tx(&tx).map_err(|_| ())?;
+        let changed = tx
+            .execute(
+                "UPDATE tasks SET ended=?2,data=?3 WHERE id=?1 AND ended<=?2",
+                params![id, ended, sealed],
+            )
+            .map_err(|_| ())?;
+        if changed == 0 {
+            return Ok(());
         }
-        tx.commit().map_err(|_| ())
+        let mut pruned = Vec::new();
+        if ended {
+            self.prune_ended_tx(&tx, &mut pruned).map_err(|_| ())?;
+        }
+        tx.commit().map_err(|_| ())?;
+        self.remove_tasks(&pruned);
+        if pruned.contains(&id) {
+            return Ok(());
+        }
+        if let Some(dir) = &self.pictures {
+            for p in record.pictures().iter().filter(|p| !p.jpeg.is_empty()) {
+                let name = picture_name(id, p.number);
+                let flags = OFlags::CREATE
+                    | OFlags::EXCL
+                    | OFlags::WRONLY
+                    | OFlags::NOFOLLOW
+                    | OFlags::CLOEXEC;
+                match openat(dir, name.as_str(), flags, Mode::RUSR | Mode::WUSR) {
+                    Ok(fd) => {
+                        if fs::File::from(fd).write_all(&p.jpeg).is_err() {
+                            let _ = unlinkat(dir, name.as_str(), AtFlags::empty());
+                            return Err(());
+                        }
+                    }
+                    Err(rustix::io::Errno::EXIST) => (),
+                    Err(_) => return Err(()),
+                }
+            }
+            if ended {
+                self.discard_unused(id, record.pictures());
+            }
+        }
+        Ok(())
     }
 
     fn decode_task(&self, id: u64, ended: bool, data: &[u8]) -> Option<TaskRecord> {
@@ -331,7 +429,80 @@ impl AgentStore {
         Some(record)
     }
 
-    fn prune_ended_tx(&self, tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+    fn discard_unused(&self, id: u64, keep: &[Kept]) {
+        if let Some(dir) = &self.pictures {
+            for n in 1..=LIMIT as u8 {
+                if !keep.iter().any(|p| p.number == n) {
+                    let _ = unlinkat(dir, picture_name(id, n).as_str(), AtFlags::empty());
+                }
+            }
+        }
+    }
+
+    fn remove_tasks(&self, ids: &[u64]) {
+        for &id in ids {
+            self.links.lock().unwrap().remove(&id);
+            self.discard_unused(id, &[]);
+        }
+    }
+
+    fn sweep_pictures(&self) -> Result<(), String> {
+        let Some(dir) = &self.pictures else {
+            return Ok(());
+        };
+        let files = Dir::read_from(dir).map_err(|e| e.to_string())?;
+        let mut names = HashSet::new();
+        for file in files {
+            let file = file.map_err(|e| e.to_string())?;
+            if let Ok(name) = file.file_name().to_str() {
+                if name.ends_with(".jpg") {
+                    names.insert(name.to_owned());
+                }
+            }
+        }
+        if names.is_empty() {
+            return Ok(());
+        }
+        for ended in [true, false] {
+            for task in self.tasks(ended, None)? {
+                for p in task.pictures() {
+                    names.remove(&picture_name(task.view.id, p.number));
+                }
+            }
+        }
+        for name in names {
+            let _ = unlinkat(dir, name.as_str(), AtFlags::empty());
+        }
+        Ok(())
+    }
+
+    pub(super) fn picture(&self, id: u64, number: u8) -> Option<Vec<u8>> {
+        let dir = self.pictures.as_ref()?;
+        let mut db = self.db.lock().unwrap();
+        self.flush(&mut db);
+        let record = self.read_answer(&db, id)?;
+        // Pending crops are private even if the number can be guessed.
+        record.view.pictures.iter().find(|p| p.number == number)?;
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+        let file = fs::File::from(
+            openat(dir, picture_name(id, number).as_str(), flags, Mode::empty()).ok()?,
+        );
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.len() > MAX_BYTES as u64 {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        (bytes.len() <= MAX_BYTES && bytes.starts_with(&[0xff, 0xd8])).then_some(bytes)
+    }
+
+    fn prune_ended_tx(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        pruned: &mut Vec<u64>,
+    ) -> rusqlite::Result<()> {
         let mut count: usize =
             tx.query_row("SELECT COUNT(*) FROM tasks WHERE ended=1", [], |row| {
                 row.get(0)
@@ -369,6 +540,7 @@ impl AgentStore {
             }
             Self::delete_ids(tx, &ids)?;
             count -= ids.len();
+            pruned.extend(ids);
         }
         Ok(())
     }
@@ -393,6 +565,7 @@ impl AgentStore {
             .collect();
         Self::delete_ids(&tx, &ids).map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
+        self.remove_tasks(&ids);
         Ok(ids)
     }
 
@@ -457,8 +630,16 @@ impl AgentStore {
         let rows = stmt
             .query_map([id], |row| row.get(0))
             .map_err(|e| e.to_string())?;
-        rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
+        let ids = rows
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        self.remove_tasks(&ids);
+        Ok(ids)
     }
+}
+
+fn picture_name(id: u64, number: u8) -> String {
+    format!("{id}-{number}.jpg")
 }
 
 fn migrate_coordinates(db: &mut Connection) -> rusqlite::Result<()> {
@@ -851,16 +1032,23 @@ mod tests {
 
     #[test]
     fn pruning_and_deletion_keep_unfinished_tasks_and_never_reuse_ids() {
-        let store = AgentStore::in_memory();
+        let root = tempfile::tempdir().unwrap();
+        let store = AgentStore::open_at(root.path()).unwrap();
+        let pictures = root.path().join("agent-pictures");
         let paused = write(&store, Input::Pause);
-        for _ in 0..202 {
+        write(&store, Input::Stop);
+        fs::write(pictures.join("2-1.jpg"), b"old").unwrap();
+        for _ in 1..202 {
             write(&store, Input::Stop);
         }
+        assert!(!pictures.join("2-1.jpg").exists());
         let ended = store.tasks(true, None).unwrap();
         assert_eq!(ended.len(), 200);
         assert_eq!(ended[0].view.id, 203);
         assert_eq!(ended[199].view.id, 4);
+        fs::write(pictures.join("203-12.jpg"), b"new").unwrap();
         assert_eq!(store.delete_tasks(None).unwrap().len(), 200);
+        assert!(!pictures.join("203-12.jpg").exists());
         assert_eq!(store.tasks(false, None).unwrap()[0].view.id, paused.view.id);
         assert!(store.reserve_task().unwrap() > 203);
     }

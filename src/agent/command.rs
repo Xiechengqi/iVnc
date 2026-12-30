@@ -1,5 +1,6 @@
 use crate::{compositor::agent_seat::AgentAction, input::keysym::keysym_to_keycode};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use xkbcommon::xkb::keysyms::{
     KEY_q as LOWER_Q, KEY_w as LOWER_W, KEY_F4, KEY_Q as UPPER_Q, KEY_W as UPPER_W,
 };
@@ -33,6 +34,9 @@ pub enum Command {
         count: u8,
         modifiers: Modifiers,
         label: Option<String>,
+        // Only explicit quotes identify a target. Compare the full label even
+        // when the one shown in history is shortened.
+        quoted_target: Option<Arc<str>>,
     },
     Move {
         x: f64,
@@ -83,6 +87,13 @@ pub enum Command {
         y1: f64,
         x2: f64,
         y2: f64,
+    },
+    Keep {
+        x1: f64,
+        y1: f64,
+        x2: f64,
+        y2: f64,
+        caption: String,
     },
     Draw(Drawing),
     Note {
@@ -150,6 +161,7 @@ impl Command {
                 count,
                 modifiers,
                 label,
+                ..
             } => {
                 let mut text = format!("click {} {}", number_text(*x), number_text(*y));
                 if *button != MouseButton::Left {
@@ -224,6 +236,7 @@ impl Command {
             | Self::Switch { .. }
             | Self::Start { .. }
             | Self::Close { .. }
+            | Self::Keep { .. }
             | Self::Draw(_) => self.source(),
             Self::Zoom { x1, y1, x2, y2 } => format!(
                 "zoom {} {} {} {}",
@@ -259,6 +272,7 @@ impl Command {
                 count,
                 modifiers,
                 label,
+                ..
             } => {
                 let mut text = format!("click {} {}", number_text(*x), number_text(*y));
                 match button {
@@ -346,6 +360,20 @@ impl Command {
                 number_text(*y1),
                 number_text(*x2),
                 number_text(*y2)
+            ),
+            Self::Keep {
+                x1,
+                y1,
+                x2,
+                y2,
+                caption,
+            } => format!(
+                "keep {} {} {} {} \"{}\"",
+                number_text(*x1),
+                number_text(*y1),
+                number_text(*x2),
+                number_text(*y2),
+                escape_quoted(caption)
             ),
             Self::Note { text } => format!("note \"{}\"", escape_quoted(text)),
             Self::Ask { text } => format!("ask \"{}\"", escape_quoted(text)),
@@ -932,7 +960,7 @@ pub(super) fn parse_command(line: &str) -> Result<Command, String> {
                 Ok(Command::Start { name: app })
             }
         }
-        "zoom" => parse_zoom(scanner),
+        "zoom" | "keep" => parse_area(scanner, name.eq_ignore_ascii_case("keep")),
         "draw" => parse_draw(scanner),
         "note" => parse_text_command(scanner, false).and_then(|text| {
             text.ok_or_else(|| "empty text".to_string())
@@ -980,6 +1008,7 @@ fn known_command(name: &str) -> bool {
             | "start"
             | "close"
             | "zoom"
+            | "keep"
             | "draw"
             | "note"
             | "ask"
@@ -993,18 +1022,13 @@ fn parse_click(mut scanner: Scanner<'_>) -> Result<Command, String> {
     let mut button = None;
     let mut count = None;
     let mut modifiers = Modifiers::default();
-    let quoted = tail.find(['"', '“']).and_then(|open| {
-        let (_, after) = split_quoted(&tail[open..])?;
-        Some((open, after))
-    });
-    let (before, label, after) = match quoted {
-        Some((open, after)) => (
-            &tail[..open],
-            parse_label(&tail[open..tail.len() - after.len()], false)?,
-            after,
-        ),
-        _ => (tail, None, ""),
-    };
+    let (before, label, after) = tail
+        .find(['"', '“'])
+        .and_then(|open| {
+            let (body, after) = split_quoted(&tail[open..])?;
+            Some((&tail[..open], Some(unescape(body)), after))
+        })
+        .unwrap_or((tail, None, ""));
     let mut options = 0;
     let mut other = false;
     for word in before.split_whitespace().chain(after.split_whitespace()) {
@@ -1026,6 +1050,7 @@ fn parse_click(mut scanner: Scanner<'_>) -> Result<Command, String> {
             count: 1,
             modifiers: Modifiers::default(),
             label: parse_label(tail, true)?,
+            quoted_target: None,
         });
     }
     Ok(Command::Click {
@@ -1034,7 +1059,12 @@ fn parse_click(mut scanner: Scanner<'_>) -> Result<Command, String> {
         button: button.unwrap_or(MouseButton::Left),
         count: count.unwrap_or(1),
         modifiers,
-        label,
+        label: label.as_deref().map(label_text),
+        quoted_target: label
+            .as_deref()
+            .map(compact_text)
+            .filter(|s| !s.is_empty())
+            .map(Arc::from),
     })
 }
 
@@ -1352,17 +1382,34 @@ fn parse_draw(mut scanner: Scanner<'_>) -> Result<Command, String> {
     Ok(Command::Draw(Drawing { shape, label }))
 }
 
-fn parse_zoom(mut scanner: Scanner<'_>) -> Result<Command, String> {
+fn parse_area(mut scanner: Scanner<'_>, keep: bool) -> Result<Command, String> {
     let (x1, y1) = parse_point(&mut scanner).map_err(|_| "invalid coordinates".to_string())?;
     if !scanner.skip_ws() {
         return Err("invalid coordinates".into());
     }
     let (x2, y2) = parse_point(&mut scanner).map_err(|_| "invalid coordinates".to_string())?;
-    parse_label(scanner.rest(), false)?;
+    let label = parse_label(scanner.rest(), false)?;
     let (x1, x2) = if x1 <= x2 { (x1, x2) } else { (x2, x1) };
     let (y1, y2) = if y1 <= y2 { (y1, y2) } else { (y2, y1) };
     if x1 == x2 || y1 == y2 {
-        return Err("zoom area is empty".into());
+        return Err(if keep {
+            "keep area is empty"
+        } else {
+            "zoom area is empty"
+        }
+        .into());
+    }
+    if keep {
+        let caption = label
+            .filter(|s| !s.trim().is_empty())
+            .ok_or("missing picture caption")?;
+        return Ok(Command::Keep {
+            x1,
+            y1,
+            x2,
+            y2,
+            caption,
+        });
     }
     Ok(Command::Zoom { x1, y1, x2, y2 })
 }
@@ -1426,6 +1473,13 @@ fn label_text(label: &str) -> String {
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .take(LABEL_CHARS)
+        .collect()
+}
+
+pub(super) fn compact_text(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(char::to_lowercase)
         .collect()
 }
 
@@ -1650,6 +1704,7 @@ pub fn to_agent_action(
                 count: *count,
                 modifiers: modifiers.keysyms(),
                 allow_line_change: false,
+                confirmed_window: None,
             }
         }
         Command::Drag { x1, y1, x2, y2, .. } => AgentAction::Drag {
@@ -1691,6 +1746,7 @@ pub fn to_agent_action(
         | Command::Start { .. }
         | Command::Close { .. }
         | Command::Zoom { .. }
+        | Command::Keep { .. }
         | Command::Draw(_)
         | Command::Note { .. }
         | Command::Ask { .. }
@@ -1769,6 +1825,7 @@ mod tests {
                 count: 1,
                 modifiers: Modifiers::default(),
                 label: Some("Login button".into()),
+                quoted_target: Some("loginbutton".into()),
             }
         );
         assert_eq!(
@@ -2381,6 +2438,7 @@ mod tests {
                     super_key: false,
                 },
                 label: Some("Save".into()),
+                quoted_target: Some("save".into()),
             }
         );
         assert_eq!(
@@ -2397,6 +2455,7 @@ mod tests {
                     super_key: false,
                 },
                 label: Some("Save now".into()),
+                quoted_target: Some("savenow".into()),
             }
         );
     }
@@ -2405,7 +2464,7 @@ mod tests {
     fn a_label_never_turns_into_a_click_option() {
         assert!(matches!(
             command("12. click 5 5 Login button"),
-            Command::Click { button: MouseButton::Left, label: Some(label), .. } if label == "Login button"
+            Command::Click { button: MouseButton::Left, label: Some(label), quoted_target: None, .. } if label == "Login button"
         ));
         assert!(matches!(
             command("click 5 5 \"turn right\""),
@@ -2465,6 +2524,33 @@ mod tests {
             assert_eq!(zoom, command(plain));
             assert_eq!(zoom.source(), plain);
             assert_eq!(zoom.describe(), plain);
+        }
+    }
+
+    #[test]
+    fn keep_streams_quoted_captions_and_uses_zoom_coordinates() {
+        let mut parser = LineParser::default();
+        for chunk in ["- keep (340,", " 470) 200 510 ", "\"指", "导价 \\\"A\\\"\""] {
+            assert!(parser.push(chunk).is_empty());
+        }
+        let kept = command("keep 200 470 340 510 “指导价 \"A\"”");
+        assert_eq!(
+            parser.push("\nnote \"ok\"\n"),
+            [
+                Line::Command(kept.clone()),
+                Line::Command(command("note \"ok\""))
+            ]
+        );
+        assert_eq!(kept.source(), r#"keep 200 470 340 510 "指导价 \"A\"""#);
+        assert_eq!(command(&kept.source()), kept);
+        for bad in [
+            "keep 1 2 3 4",
+            "keep 1 2 3 4 \" \"",
+            "keep 1 2 3 4 caption",
+            "keep 1 2 1 4 \"x\"",
+            "keep 1 2 3 4 \"open",
+        ] {
+            assert!(parse_command(bad).is_err(), "{bad}");
         }
     }
 
@@ -2797,6 +2883,7 @@ mod tests {
                 count: 2,
                 modifiers: vec![CTRL_L],
                 allow_line_change: false,
+                confirmed_window: None,
             })
         );
         let scroll = command("scroll 500 500 down 1");

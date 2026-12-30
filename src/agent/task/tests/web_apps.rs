@@ -1,0 +1,366 @@
+use super::*;
+
+const BROWSER: &str = r#"start "Work Browser""#;
+const BLANK: &str = "The page is still blank after ";
+const GENERAL: &str = "The picture has not changed";
+
+fn web_app() -> AppWindow {
+    AppWindow::WebApp {
+        chrome: true,
+        other_site: BROWSER.into(),
+    }
+}
+
+fn running(window: AppWindow) -> Option<Result<RunningApps, String>> {
+    Some(Ok(RunningApps {
+        window,
+        current_running: true,
+        ..Default::default()
+    }))
+}
+
+#[test]
+fn switching_or_starting_a_web_app_needs_no_extra_instructions() {
+    for (command, launched) in [("switch Wiki\n", false), ("start Wiki\n", true)] {
+        let mut h = Harness::apps();
+        assert!(!request_text(&h.start_task()).contains("no address bar"));
+        h.text(1, command);
+        h.input(connected(h.machine.run_epoch, "Wiki", launched));
+        let first = request_text(&h.round_with_apps(2, 1, running(web_app())));
+        assert!(first.contains(r#"Now operating "Wiki""#), "{first}");
+        assert!(!first.contains("only its own site") && !first.contains(BROWSER));
+        h.reply(2, "look\n");
+        let next = request_text(&h.round_with_apps(3, 2, running(web_app())));
+        assert!(!next.contains("no address bar") && !next.contains(BROWSER));
+
+        connect_switch(&mut h, 3, "switch Mail\n", "Mail");
+        let other = request_text(&h.round_with_apps(4, 1, Some(Err("store failed".into()))));
+        assert!(!other.contains("no address bar"));
+        assert_eq!(act_commands(&h.reply(4, "key ctrl+l\n")), [1]);
+    }
+}
+
+#[test]
+fn web_app_shortcuts_stop_the_batch_before_typing() {
+    let refusal = "No address bar in this window. key ctrl+t opens one with it.";
+    for key in ["ctrl+l", "alt+d", "F6"] {
+        let mut h = apps_in("Wiki");
+        h.start_task_with_apps(running(web_app()));
+        let batch = format!("key {key}\ntype \"example.org\"\nkey enter\n");
+        let result = h.reply(1, &batch);
+        assert!(act_commands(&result).is_empty());
+        assert_eq!(
+            h.machine.steps.last().unwrap().result,
+            StepResult::Rejected(refusal.into())
+        );
+        let text = request_text(&h.round_with_apps(2, 2, Some(Err("store failed".into()))));
+        assert!(text.contains(refusal), "{text}");
+        assert!(act_commands(&h.text(2, "key ctrl+l\n")).is_empty());
+        assert!(act_commands(&h.text(2, "type \"example.org\"\n")).is_empty());
+        assert_eq!(h.machine.next_command, 1);
+
+        for window in [AppWindow::Browser, AppWindow::Other] {
+            let mut h = Harness::apps();
+            h.start_task_with_apps(running(window));
+            assert_eq!(act_commands(&h.reply(1, &batch)), [1]);
+        }
+    }
+}
+
+#[test]
+fn webkit_refers_to_the_browser_for_other_sites() {
+    let mut h = waiting(
+        AppWindow::WebApp {
+            chrome: false,
+            other_site: BROWSER.into(),
+        },
+        scene(),
+    );
+    assert!(act_commands(&h.reply(1, "key ctrl+l\n")).is_empty());
+    assert_eq!(
+        h.machine.steps.last().unwrap().result,
+        StepResult::Rejected(format!("No address bar here. For other sites, {BROWSER}."))
+    );
+}
+
+#[test]
+fn a_browser_title_allows_automatic_ctrl_l_even_with_one_window() {
+    let mut h = waiting(web_app(), browser_picture(1, GUIDE).scene);
+    assert_ctrl_l(&h.reply(1, "type \"example.org\"\n"));
+    for uncertain in [
+        SceneState {
+            window_count: 2,
+            ..scene()
+        },
+        SceneState {
+            focused_window_title: None,
+            ..scene()
+        },
+    ] {
+        let mut h = waiting(web_app(), uncertain);
+        assert_ctrl_l(&h.reply(1, "key ctrl+l\n"));
+    }
+    let mut h = waiting(web_app(), scene());
+    assert_eq!(
+        typed_text(&h.reply(1, "type \"example.org\"\n")),
+        "example.org"
+    );
+}
+
+#[test]
+fn ctrl_t_opens_a_normal_browser_window_in_the_web_app() {
+    let open = || {
+        let mut h = waiting(web_app(), scene());
+        let actions = h.reply(1, "key ctrl+t\nlook\n");
+        assert!(actions.iter().any(|effect| matches!(effect,
+            Effect::Act { action: AgentAction::Key { keysyms }, .. }
+                if keysyms.as_slice() == [CTRL_L, LOWER_T])));
+        h.result(1, ActionResult::Ok);
+        h.tick(400);
+        let mut browser = browser_picture(2, GUIDE);
+        browser.scene.window_count = 2;
+        browser.scene.focused_window_key = Some(uuid::Uuid::from_u128(11));
+        assert!(has_start_turn(
+            &h.round_with_picture(2, browser, running(web_app())),
+            2
+        ));
+        h
+    };
+    for key in ["ctrl+l", "ctrl+t", "F6", "alt+d", "ctrl+w"] {
+        assert_eq!(
+            act_commands(&open().reply(2, &format!("key {key}\n"))),
+            [2],
+            "{key}"
+        );
+    }
+    let mut h = open();
+    assert_ctrl_l(&h.reply(2, "type \"https://example.org/path\\n\"\n"));
+    h.result(2, ActionResult::Ok);
+    assert_eq!(typed_text(&h.tick(120)), "https://example.org/path");
+    assert_return(&h.result(3, ActionResult::Ok));
+}
+
+#[test]
+fn shortcuts_in_shipped_skills_are_allowed_in_a_web_app() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("market/apps");
+    let mut checked = BTreeSet::new();
+    for entry in walkdir::WalkDir::new(root).min_depth(4).max_depth(4) {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        if entry.file_name() != "SKILL.md" || !path.ancestors().nth(2).unwrap().ends_with("skills")
+        {
+            continue;
+        }
+        let text = std::fs::read_to_string(path).unwrap().to_ascii_lowercase();
+        for key in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '+') {
+            if !matches!(
+                key.split_once('+'),
+                Some(("ctrl" | "control" | "alt" | "shift" | "super", _))
+            ) && !key
+                .strip_prefix('f')
+                .is_some_and(|n| n.parse::<u8>().is_ok())
+            {
+                continue;
+            }
+            let mut h = waiting(web_app(), scene());
+            assert_eq!(
+                act_commands(&h.reply(1, &format!("key {key}\n"))),
+                [1],
+                "{path:?} {key}"
+            );
+            checked.insert(key.to_owned());
+        }
+    }
+    assert!(checked.contains("ctrl+t"));
+}
+
+fn waiting(window: AppWindow, scene: SceneState) -> Harness {
+    let mut h = Harness::apps();
+    h.input(Input::Start {
+        text: "Read".into(),
+    });
+    h.round_with_scene_apps(1, 1, scene, running(window));
+    h
+}
+
+#[track_caller]
+fn wait(h: &mut Harness, turn: u64, ms: u64, scene: &SceneState) -> String {
+    h.reply(turn, &format!("wait {ms}\nlook\n"));
+    h.tick(ms);
+    let effects = h.round_with_scene(turn + 1, turn + 1, scene.clone());
+    assert!(has_start_turn(&effects, turn + 1));
+    request_text(&effects)
+}
+
+#[test]
+fn blank_page_notice_counts_elapsed_waits_without_requiring_four_rounds() {
+    let blank = SceneState {
+        blank: true,
+        ..scene()
+    };
+    for window in [AppWindow::Browser, web_app()] {
+        let web = window.other_site().is_some();
+        let mut h = waiting(window, blank.clone());
+        let first = wait(&mut h, 1, 10_000, &blank);
+        assert!(!first.contains(BLANK) && !first.contains(GENERAL));
+        let text = wait(&mut h, 2, 2_000, &blank);
+        assert_eq!(text.matches(BLANK).count(), 1);
+        assert!(text.contains("after 12 s. This site probably cannot be reached from here."));
+        assert!(text.contains("reply done") && !text.contains(GENERAL));
+        assert_eq!(text.contains(BROWSER), web);
+        // The hint does not refuse a further wait or a real action.
+        assert!(!wait(&mut h, 3, 5_000, &blank).contains(BLANK));
+        assert!(wait(&mut h, 4, 1_000, &blank).contains("still blank after 18 s"));
+        assert_eq!(act_commands(&h.reply(5, "click 100 100\n")), [1]);
+    }
+}
+
+#[test]
+fn slow_web_apps_never_prompt_for_an_address() {
+    let mut h = Harness::apps();
+    h.start_task_with_apps(running(web_app()));
+    h.reply(1, "wait 3000\nlook\n");
+    h.ended(1, 10, 2);
+    assert_eq!(fetches(&h.loading_for(20)), [2]);
+    let text = request_text(&h.start_round(2, h.machine.latest_frame));
+    assert!(
+        text.contains(BROWSER) && text.contains("wait 10000"),
+        "{text}"
+    );
+    assert!(!text.contains("address") && !text.contains(BLANK));
+}
+
+#[track_caller]
+fn assert_unreachable(text: &str) {
+    assert_eq!(text.matches("This site does not answer from here. Open another site that can answer and name it, or reply done and say that the site cannot be reached.").count(), 1, "{text}");
+    assert!(!text.contains("reply wait 10000") && !text.contains(BLANK) && !text.contains(GENERAL));
+}
+
+#[test]
+fn blank_pages_remember_warnings_across_reload_and_switch() {
+    let blank = SceneState {
+        blank: true,
+        ..scene()
+    };
+    let mut h = waiting(web_app(), blank.clone());
+    assert!(wait(&mut h, 1, 12_000, &blank).contains(BLANK));
+    for turn in [2, 4] {
+        assert_eq!(act_commands(&h.reply(turn, "key ctrl+r\nlook\n")).len(), 1);
+        h.result(h.machine.next_command - 1, ActionResult::Ok);
+        h.tick(400);
+        h.round_with_scene(turn + 1, turn + 1, blank.clone());
+        let text = wait(&mut h, turn + 1, 12_000, &blank);
+        if turn == 2 {
+            assert!(text.contains(BLANK));
+        } else {
+            assert_unreachable(&text);
+        }
+    }
+    let mut h = waiting(web_app(), blank.clone());
+    assert!(wait(&mut h, 1, 12_000, &blank).contains(BLANK));
+    connect_switch(&mut h, 2, "switch Browser\n", "Browser");
+    h.round_with_scene_apps(3, 1, blank.clone(), running(AppWindow::Browser));
+    assert_unreachable(&wait(&mut h, 3, 12_000, &blank));
+}
+
+fn loading_picture(frame: u64, loading: bool) -> Picture {
+    let mut page = chrome_page(frame, loading, if loading { 255 } else { 50 });
+    page.scene.focused_window_title = Some(GUIDE.into());
+    page
+}
+
+#[track_caller]
+fn load_slow_address(h: &mut Harness, turn: u64, address: &str) -> String {
+    let id = h.machine.next_command;
+    assert_ctrl_l(&h.reply(turn, &format!("type \"{address}\\n\"\nlook\n")));
+    h.result(id, ActionResult::Ok);
+    assert_eq!(typed_text(&h.tick(120)), address);
+    assert_return(&h.result(id + 1, ActionResult::Ok));
+    h.result(id + 2, ActionResult::Ok);
+    assert_eq!(fetches(&h.tick(400)), [turn + 1]);
+    let page = loading_picture(h.machine.latest_frame + 1, true);
+    assert!(!has_start_turn(
+        &h.round_with_picture(turn + 1, page, None),
+        turn + 1
+    ));
+    assert_eq!(fetches(&h.loading_for(20)), [turn + 1]);
+    let page = loading_picture(h.machine.latest_frame, true);
+    request_text(&h.round_with_picture(turn + 1, page, None))
+}
+
+#[test]
+fn blank_web_app_then_a_slow_browser_page_gets_no_more_wait_offers() {
+    let blank = SceneState {
+        blank: true,
+        ..scene()
+    };
+    let mut h = waiting(web_app(), blank.clone());
+    assert!(wait(&mut h, 1, 12_000, &blank).contains(BLANK));
+    connect_switch(&mut h, 2, "start Browser\n", "Browser");
+    let tab = h.round_with_picture(3, chrome_page(1, false, 20), running(AppWindow::Browser));
+    assert!(!request_text(&tab).contains(SITE_UNREACHABLE));
+    assert_unreachable(&load_slow_address(&mut h, 3, "https://example.org"));
+}
+
+#[test]
+fn slow_page_wait_offers_follow_the_address_until_content_appears() {
+    let mut h = browser_task("Read", chrome_page(1, false, 20));
+    let address = "https://example.org/path";
+    assert!(load_slow_address(&mut h, 1, address).contains("reply wait 10000"));
+    h.reply(2, "look\n");
+    let page = loading_picture(h.machine.latest_frame, true);
+    assert!(request_text(&h.round_with_picture(3, page, None)).contains("reply wait 10000"));
+    assert_unreachable(&load_slow_address(&mut h, 3, address));
+    assert!(load_slow_address(&mut h, 4, "https://example.org/other").contains("reply wait 10000"));
+    assert_unreachable(&load_slow_address(&mut h, 5, address));
+    h.reply(6, "look\n");
+    let loaded = loading_picture(h.machine.latest_frame + 1, false);
+    let content = request_text(&h.round_with_picture(7, loaded, None));
+    assert!(!content.contains(SITE_UNREACHABLE) && !content.contains("reply wait 10000"));
+    assert!(load_slow_address(&mut h, 7, address).contains("reply wait 10000"));
+}
+
+#[test]
+fn blank_page_replaces_the_general_hint_only_for_a_still_blank_web_window() {
+    let blank = SceneState {
+        blank: true,
+        ..scene()
+    };
+    let mut h = waiting(web_app(), blank.clone());
+    for turn in 1..=4 {
+        let early = wait(&mut h, turn, 2_999, &blank);
+        assert!(!early.contains(BLANK) && !early.contains(GENERAL));
+    }
+    for turn in 5..=6 {
+        let text = wait(&mut h, turn, 1_000, &blank);
+        assert_eq!(text.matches(BLANK).count(), 1);
+        assert!(!text.contains(GENERAL));
+    }
+    assert!(!wait(&mut h, 7, 1_000, &scene()).contains(BLANK));
+    assert!(!wait(&mut h, 8, 1_000, &blank).contains(BLANK));
+
+    for (window, other) in [
+        (
+            AppWindow::Other,
+            SceneState {
+                focused_window_title: Some(GUIDE.into()),
+                ..blank
+            },
+        ),
+        (AppWindow::Browser, scene()),
+        (
+            web_app(),
+            SceneState {
+                blank: true,
+                ..SceneState::default()
+            },
+        ),
+    ] {
+        let mut h = waiting(window, other.clone());
+        for turn in 1..=4 {
+            let text = wait(&mut h, turn, 3_000, &other);
+            assert!(!text.contains(BLANK));
+            assert_eq!(text.contains(GENERAL), turn == 4);
+        }
+    }
+}

@@ -43,6 +43,16 @@ fn task_json(view: TaskView, detail: bool) -> Value {
         value["error"] = serde_json::json!(error);
     }
     if detail {
+        if view.tidying {
+            value["tidying"] = true.into();
+        }
+        if !view.pictures.is_empty() {
+            value["pictures"] = serde_json::json!(view.pictures);
+            value["placements"] = serde_json::json!(view.placements);
+        }
+        if !view.links.is_empty() {
+            value["links"] = serde_json::json!(view.links);
+        }
         if !view.pages.is_empty() {
             value["pages"] = view.pages.into();
         }
@@ -54,17 +64,28 @@ fn task_json(view: TaskView, detail: bool) -> Value {
     value
 }
 
-pub async fn picture(State(state): State<Arc<SharedState>>) -> Response {
+pub async fn picture(
+    State(state): State<Arc<SharedState>>,
+    path: Option<Path<(u64, u8)>>,
+) -> Response {
     if !state.config.agent.enabled || crate::remote::worker::is_worker() {
         return not_found();
     }
-    match blocking(move || Ok(state.agent_service()?.picture())).await {
+    match blocking(move || match path {
+        Some(Path((id, n))) => Ok(state.agent_store()?.picture(id, n).map(Bytes::from)),
+        None => Ok(state
+            .agent_service()?
+            .picture()
+            .map(|p| Bytes::from_owner(p.jpeg))),
+    })
+    .await
+    {
         Ok(Some(picture)) => (
             [
                 (header::CONTENT_TYPE, "image/jpeg"),
                 (header::CACHE_CONTROL, "no-store"),
             ],
-            Bytes::from_owner(picture.jpeg),
+            picture,
         )
             .into_response(),
         Ok(None) => not_found(),
