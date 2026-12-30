@@ -105,7 +105,7 @@ impl SceneState {
     pub(crate) fn can_auto_read(&self) -> bool {
         self.can_read_page
             && self.focused_window_key.is_some()
-            && self.window_count == 1
+            && self.window_count > 0
             && !matches!(self.text_focus, TextFocus::Text | TextFocus::Password)
             && !self.blank
     }

@@ -1743,6 +1743,26 @@ mod tests {
     }
 
     #[test]
+    fn readall_automatic_can_start_in_a_stable_second_browser_window() {
+        let mut h = Harness::new();
+        h.fake.app_id = Some("browser".into());
+        h.fake.scene.can_read_page = true;
+        h.fake.scene.focused_window_title = Some("Results - Google Chrome".into());
+        h.fake.scene.window_count = 2;
+        let lease = h.acquire(h.base);
+        h.act(
+            lease,
+            1,
+            AgentAction::ReadAll {
+                part: 1,
+                automatic: Some(ClickWindow::from(&h.fake.scene)),
+            },
+        );
+        h.seat.service(&mut h.fake, h.base);
+        assert_eq!(h.fake.records, [Rec::Read]);
+    }
+
+    #[test]
     fn readall_automatic_checks_the_live_window_before_and_during_the_copy() {
         for change in ["input", "password", "dialog", "title", "blocked"] {
             for started in [false, true] {

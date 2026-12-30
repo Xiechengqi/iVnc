@@ -38,7 +38,7 @@ mod screen_returns;
 mod sites;
 mod tab_title;
 
-use readall::{PageCopy, ReadDue};
+use readall::{PageCopy, ReadDue, ReadOffer};
 pub(super) use sites::WebApp;
 
 pub(super) fn web_app_site(url: &str) -> Option<String> {
@@ -2276,6 +2276,7 @@ struct Round {
     valid_zooms: usize,
     other_valid_commands: usize,
     only_wait: bool,
+    inspection_only: bool,
     cleanup_action: bool,
     first_window_warning: bool,
     unchanged: bool,
@@ -2360,6 +2361,10 @@ impl Round {
 
     fn count_command(&mut self, command: &Command) -> u64 {
         self.valid_commands += 1;
+        self.inspection_only &= matches!(
+            command,
+            Command::Zoom { .. } | Command::Move { .. } | Command::Wait { .. } | Command::Look
+        );
         if !matches!(
             command,
             Command::Wait { .. }
@@ -2661,7 +2666,7 @@ struct ScrollPage {
     page: Page,
     firm_changes: usize,
     // Keep this through returns, large changes under the same title and block releases.
-    rounds_after_offer: Option<usize>,
+    read_offer: Option<ReadOffer>,
     total: ScrollTotal,
 }
 
@@ -2670,6 +2675,7 @@ struct ScrollTotal {
     rounds: usize,
     // Search and horizontal-only rounds count towards the offer, not the vertical limit.
     other_rounds: usize,
+    inspections: usize,
     direction: Option<ScrollDirection>,
     changes: usize,
     find_open: bool,
@@ -2743,6 +2749,21 @@ impl ScrollTotal {
             self.allow_return_scroll = false;
         } else if scrolled || searched {
             self.other_rounds += 1;
+        } else if round.inspection_only
+            && round.valid_commands > 0
+            && round.invalid.is_empty()
+            && round.engine_failure.is_none()
+            && !round.pending_tab
+            && !round.wait_motion.loading()
+            && round
+                .records
+                .iter()
+                .all(|r| r.outcome == CommandOutcome::Ok)
+        {
+            // A single look or wait is common after navigation. Only repeated
+            // inspections count toward reading, never toward scroll limits.
+            self.inspections += 1;
+            return self.inspections > 1;
         }
         scrolled || searched
     }
@@ -2768,8 +2789,8 @@ impl ScrollRun {
     fn count(&mut self, round: &Round, page: &mut ScrollPage) {
         let total = &mut page.total;
         if total.count(round) {
-            if let Some(n) = &mut page.rounds_after_offer {
-                *n += 1;
+            if let Some(offer) = &mut page.read_offer {
+                offer.rounds += 1;
             }
         }
         // Notes are applied immediately and have no command record.
@@ -5625,6 +5646,7 @@ impl TaskMachine {
         notices.extend(wait_notice);
         let mut page_scroll_rounds = None;
         let mut readall_due = None;
+        let mut inspection_only = false;
         let mut picture_advice = self.click_wait.picture_watch.warning_due;
         if let Some(picture) = picture {
             // The picture can be older than the latest window update.
@@ -5633,7 +5655,8 @@ impl TaskMachine {
                 self.repetition.zooming = ZoomRun::default();
             } else {
                 page_scroll_rounds = self.visit_scroll_page(&picture.scene);
-                if !waiting {
+                inspection_only = self.readable_page(&picture.scene, prepared.page.as_ref());
+                if inspection_only {
                     readall_due = self.readall_due(&picture.scene);
                 }
             }
@@ -5771,15 +5794,19 @@ impl TaskMachine {
             };
             let scrolling = self.repetition.scrolling.warning_due();
             let zooming = self.repetition.zooming.warning_due();
-            if picture_advice || zooming || return_notice.is_some() {
+            // Zoom and idle warnings can recur every round. They defer a
+            // new offer, but don't prevent an already due read on a ready page.
+            if picture_advice
+                || return_notice.is_some()
+                || ((zooming || waiting) && matches!(readall_due, Some(ReadDue::Offer(_))))
+            {
                 readall_due = None;
             }
-            let offer_readall = readall_due == Some(ReadDue::Offer);
             if page_scroll_rounds.is_some()
                 || scrolling
                 || zooming
                 || return_notice.is_some()
-                || offer_readall
+                || matches!(readall_due, Some(ReadDue::Offer(_)))
             {
                 notices.retain(|notice| {
                     let notice = notice.strip_prefix(LOGIN_CHECK_PREFIX).unwrap_or(notice);
@@ -5794,12 +5821,15 @@ impl TaskMachine {
             if zooming {
                 let n = self.repetition.zooming.rounds;
                 notices.push(format!("You have zoomed into this same screen for {n} rounds. The full picture and the zoomed ones show all the detail there is; zooming again will not show more. Read the values now: write note with what you can read, then go on, or done \"answer\" if that is all the user asked for."));
-            } else if offer_readall {
+            } else if let Some(ReadDue::Offer(notice)) = readall_due {
                 // A delayed offer takes the place of either scroll warning for this reply only.
                 if let Some(page) = self.scroll_pages.last_mut() {
-                    page.rounds_after_offer = Some(0);
+                    page.read_offer = Some(ReadOffer {
+                        windows: picture.scene.window_count,
+                        rounds: 0,
+                    });
                 }
-                notices.push(READALL_NOTICE.into());
+                notices.push(notice.into());
             } else if let Some(n) = page_scroll_rounds {
                 block_scroll = true;
                 notices.push(format!(r#"You have scrolled this page up and down for {n} rounds, and one value still cannot be read here. More scrolling, zooming or clicking on this page will not show it. Your reply must start with note "what is missing" (for example note "price of X: not readable on this page"), then go on with the next part of the task without it, on another page. If nothing else is left, write done and say what is missing. A scroll in this reply will not run."#));
@@ -5822,6 +5852,9 @@ impl TaskMachine {
             .iter()
             .any(|notice| notice.starts_with("Local apps ("));
         let other_apps = if has_full_list { None } else { running_apps };
+        if self.done_check.cleanup_only() {
+            self.page_copy = PageCopy::default();
+        }
         let prompt = super::context::RoundPrompt {
             page: picture.and_then(|_| self.page_copy.prompt(&mut notices)),
             picture,
@@ -5858,6 +5891,7 @@ impl TaskMachine {
         self.prepare_round(seed, fetch.map(|success| success.picture), measurement, now);
         if let Some(round) = self.round.as_mut() {
             round.page = prepared.page;
+            round.inspection_only = inspection_only;
             round.first_window_warning = first_window_warning;
             round.sent_tab_strip = sent_tab_strip;
             round.block_scroll = block_scroll;
@@ -5910,6 +5944,7 @@ impl TaskMachine {
             valid_zooms: 0,
             other_valid_commands: 0,
             only_wait: true,
+            inspection_only: false,
             cleanup_action: false,
             first_window_warning: false,
             unchanged,
@@ -6874,7 +6909,7 @@ impl TaskMachine {
             ScrollPage {
                 page,
                 firm_changes: 0,
-                rounds_after_offer: None,
+                read_offer: None,
                 total: ScrollTotal::default(),
             }
         };
@@ -20747,6 +20782,7 @@ mod tests {
     fn done_in_the_fourteenth_picture_round_finishes_with_or_without_cleanup() {
         for cleanup in [false, true] {
             let mut h = magnifier_page();
+            already_read(&mut h);
             let mut next = scene();
             if cleanup {
                 next.window_count += 1;
@@ -24185,6 +24221,7 @@ mod tests {
         for (delay, warning, pause) in [(5000, 4, 12), (2000, 5, 30), (10000, 4, 12)] {
             let mut h = Harness::new(TaskSettings::default());
             h.start_task();
+            already_read(&mut h);
             for turn in 1..=pause {
                 h.text(turn, "wait 1000\nwait 1000\nlook\n");
                 h.tick(1000);

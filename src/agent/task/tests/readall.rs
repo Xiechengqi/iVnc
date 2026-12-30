@@ -240,7 +240,9 @@ fn deferred_offer_replaces_either_firm_warning_and_allows_one_more_scroll() {
     }
 }
 
-const AUTO_NOTICE: &str = "You kept going through this page, so its text is below. If the value is not in it, it is not on this page.";
+const AUTO_NOTICE: &str = "You kept going through this page, so its text is below. If the value is not in it, it is in a picture or on another page: stop scrolling here.";
+const FIRST_PART: &str = "You kept going through this page, so the first part of its text is below. If the value is not in it, reply readall 2.";
+const ZOOM_OFFER: &str = "Zooming does not show text that is cut off or too small. readall shows this page's whole text at once. Reply readall now, unless you need a button or a picture.";
 const PRIVATE: &str = "private-copy-token";
 
 fn page_prompt(effects: &[Effect]) -> Option<String> {
@@ -266,7 +268,8 @@ fn check_private(h: &Harness) {
         assert!(!data.contains(PRIVATE));
         assert!(!data.contains("The page text has"));
         assert!(!data.contains("The page text does not contain"));
-        assert!(!data.contains(AUTO_NOTICE));
+        assert!(!data.contains("This part of the page text"));
+        assert!(!data.contains("You kept going through this page"));
     }
 }
 
@@ -306,6 +309,138 @@ fn pending_auto_read() -> Harness {
 }
 
 #[test]
+fn bilibili_clipped_title_is_read_after_repeated_inspections_and_clicks_use_the_new_picture() {
+    let results = |frame, ink| {
+        let mut p = chrome_page(frame, false, ink);
+        p.scene.focused_window_title = Some("哔哩哔哩搜索 - Google Chrome".into());
+        p
+    };
+    let mut h = Harness::apps();
+    h.start_task();
+    let card = results(2, 20);
+    let opened = act_and_fetch(&mut h, 1, "click 500 500", card.clone());
+    assert!(!request_text(&opened).contains(ZOOM_OFFER));
+    for turn in 2..=7 {
+        if turn == 3 {
+            h.reply(turn, "move 100 100\nwait 100\nlook\n");
+            h.result(2, ActionResult::Ok);
+            h.tick(100);
+            h.tick(400);
+        } else {
+            h.reply(turn, "zoom 20 20 100 100\n");
+        }
+        let next = h.round_with_picture(turn + 1, card.clone(), None);
+        if turn == 7 {
+            assert_auto_read(&next, 3);
+        } else {
+            let text = request_text(&next);
+            assert_eq!(text.matches(ZOOM_OFFER).count(), usize::from(turn == 4));
+            assert!(!text.contains(READALL_NOTICE) && !text.contains(ZOOM_HINT));
+        }
+    }
+    // The pending request for turn 8 must never go to the model. Neither
+    // late text from turn 7 nor a click during the refetch may reach the seat.
+    let click = "click 100 100\n";
+    assert!(act_commands(&h.text(7, click)).is_empty());
+    assert!(act_commands(&h.text(8, click)).is_empty());
+    let full_title = format!("搜索卡片中被截断的完整视频标题 {PRIVATE}");
+    let copy = format!("{full_title}\n{}", "视频介绍".repeat(50));
+    let read = h.result(3, ActionResult::Page(PageText::from_copy(&copy, 1)));
+    assert_eq!(fetches(&read), [8]);
+    assert!(!has_start_turn(&read, 8));
+    assert!(act_commands(&h.text(8, click)).is_empty());
+    let top = results(3, 110);
+    let fresh = h.round_with_picture(8, top.clone(), None);
+    assert!(has_start_turn(&fresh, 8));
+    assert_eq!(request_images(&fresh), [top.jpeg.as_ref()]);
+    let text = request_text(&fresh);
+    assert_eq!(text.matches(AUTO_NOTICE).count(), 1);
+    assert!(!text.contains(FIRST_PART));
+    assert!(text.contains("You have zoomed into this same screen for 4 rounds"));
+    let prompt = page_prompt(&fresh).unwrap();
+    assert!(prompt.contains("Reading moved the page to the top") && prompt.contains(&full_title));
+    check_private(&h);
+    assert!(act_commands(&h.text(7, click)).is_empty());
+    let sent = h.text(8, click);
+    assert_eq!(act_commands(&sent), [4]);
+    assert!(sent.iter().any(|e| matches!(
+        e,
+        Effect::Act {
+            action: AgentAction::Click { .. },
+            frame: 3,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn only_repeated_inspections_count_and_they_share_the_scroll_and_search_thresholds() {
+    let mut h = Harness::apps();
+    h.start_task();
+    for (turn, reply) in [
+        (1, "note \"ticket\"\nlook\n"),
+        (2, "zoom 1 2 3\nlook\n"),
+        (3, "look\n"),
+    ] {
+        h.reply(turn, reply);
+        assert!(!request_text(&h.start_round(turn + 1, 1)).contains(ZOOM_OFFER));
+    }
+    assert!(!scroll_round(&mut h, 4, SCROLL_DOWN).contains(ZOOM_OFFER));
+    h.reply(5, "wait 100\nlook\n");
+    h.tick(100);
+    let text = request_text(&h.start_round(6, 5));
+    assert!(text.contains(ZOOM_OFFER) && !text.contains(READALL_NOTICE));
+    scroll_round(&mut h, 6, "key ctrl+f");
+    scroll_round(&mut h, 7, "key escape");
+    h.reply(8, "look\n");
+    assert_auto_read(&h.start_round(9, 8), 4);
+}
+
+#[test]
+fn waits_on_a_loaded_page_still_lead_to_a_read_after_the_idle_reminder() {
+    let mut h = Harness::apps();
+    h.start_task();
+    for turn in 1..=6 {
+        h.reply(turn, "wait 3000\nlook\n");
+        h.tick(3000);
+        let next = h.start_round(turn + 1, 1);
+        if turn == 6 {
+            assert_auto_read(&next, 1);
+        } else {
+            let text = request_text(&next);
+            assert_eq!(text.contains(ZOOM_OFFER), turn == 3);
+            assert_eq!(text.contains("Waiting longer will not help"), turn >= 4);
+        }
+    }
+}
+
+#[test]
+fn inspections_of_images_blank_and_loading_pages_do_not_count_even_after_loading_finishes() {
+    for (title, loading, ink) in [
+        ("map.png (640x480) - Chromium", false, 20),
+        ("New Tab - Google Chrome", false, 20),
+        ("about:blank — Mozilla Firefox", false, 20),
+        ("Results - Google Chrome", false, 255),
+        ("Results - Google Chrome", true, 20),
+    ] {
+        let mut page = chrome_page(1, loading, ink);
+        page.scene.focused_window_title = Some(title.into());
+        let mut h = browser_task("Read", page.clone());
+        for turn in 1..=3 {
+            h.reply(turn, "look\n");
+            let next = h.round_with_picture(turn + 1, page.clone(), None);
+            assert!(!request_text(&next).contains(ZOOM_OFFER), "{title}");
+        }
+        h.reply(4, "look\n");
+        let mut ready = chrome_page(2, false, 20);
+        ready.scene.focused_window_title = Some("Results - Google Chrome".into());
+        let next = h.round_with_picture(5, ready, None);
+        assert!(!request_text(&next).contains(ZOOM_OFFER), "{title}");
+        assert_eq!(h.machine.scroll_pages.last().unwrap().total.inspections, 0);
+    }
+}
+
+#[test]
 fn ignored_offer_reads_once_before_turn_six_and_keeps_the_same_numbered_part_for_three_rounds() {
     let mut h = pending_auto_read();
     let html = br#"<a href="https://museum.example/visit">Tickets</a>"#;
@@ -318,7 +453,8 @@ fn ignored_offer_reads_once_before_turn_six_and_keeps_the_same_numbered_part_for
     check_private(&h);
     let first = h.start_round(6, 7);
     assert!(has_start_turn(&first, 6));
-    assert_eq!(request_text(&first).matches(AUTO_NOTICE).count(), 1);
+    assert_eq!(request_text(&first).matches(FIRST_PART).count(), 1);
+    assert!(!request_text(&first).contains(AUTO_NOTICE));
     let prompt = page_prompt(&first).unwrap();
     assert!(prompt.contains("save needed values with note"));
     assert!(prompt.contains("[Tickets](link 1)") && prompt.contains("readall 2 continues"));
@@ -326,7 +462,7 @@ fn ignored_offer_reads_once_before_turn_six_and_keeps_the_same_numbered_part_for
     assert!(prompt.split_once('\n').unwrap().1.chars().count() <= 24_000);
 
     let second = act_and_fetch(&mut h, 6, SCROLL_DOWN, picture(8));
-    assert!(!request_text(&second).contains(AUTO_NOTICE));
+    assert!(!request_text(&second).contains(FIRST_PART));
     assert_eq!(page_prompt(&second).unwrap(), prompt);
     check_private(&h);
     h.reply(7, "note \"row\"\nzoom 20 20 100 100\n");
@@ -464,6 +600,85 @@ fn automatic_read_waits_for_a_safe_picture_and_a_closed_find_field() {
     scroll_round(&mut h, 5, "key ctrl+f");
     scroll_round(&mut h, 6, "type \"tickets\"");
     assert_auto_read(&act_and_fetch(&mut h, 7, "key escape", picture(8)), 8);
+}
+
+#[test]
+fn automatic_read_with_a_browser_beside_the_original_web_app_requires_a_known_stable_window() {
+    for (title, key, windows, dialog, allowed) in [
+        ("Results - Google Chrome", 11, 2, false, true),
+        ("Article", 10, 2, false, true),
+        ("Article", 11, 2, false, false),
+        ("Results - Chromium", 11, 1, false, false),
+        ("Results — Mozilla Firefox", 11, 3, false, false),
+        ("Results - Google Chrome", 11, 2, true, false),
+    ] {
+        let mut h = apps_in("Wiki");
+        h.start_task_with_apps(Some(Ok(RunningApps {
+            window: AppWindow::WebApp {
+                chrome: true,
+                other_site: "start Browser".into(),
+            },
+            current_running: true,
+            ..Default::default()
+        })));
+        let mut second = picture(2);
+        second.scene.window_count = 2;
+        second.scene.focused_window_key = Some(uuid::Uuid::from_u128(11));
+        second.scene.focused_window_title = Some(NEW_TAB.into());
+        act_and_fetch(&mut h, 1, "key ctrl+t", second);
+        let mut page = picture(3);
+        page.scene.window_count = 2;
+        page.scene.focused_window_key = Some(uuid::Uuid::from_u128(key));
+        page.scene.focused_window_title = Some(title.into());
+        act_and_fetch(&mut h, 2, "key enter", page.clone());
+        for turn in 3..=6 {
+            page.frame = turn + 1;
+            let next = act_and_fetch(&mut h, turn, SCROLL_DOWN, page.clone());
+            assert_eq!(request_text(&next).contains(READALL_NOTICE), turn == 4);
+        }
+        page.frame = 8;
+        page.scene.window_count = windows;
+        if dialog {
+            h.machine.done_check.dialog = Some(cleanup::CloseDialog::Open((&page.scene).into()));
+        }
+        let next = act_and_fetch(&mut h, 7, SCROLL_DOWN, page);
+        if allowed {
+            assert_auto_read(&next, 8);
+        } else {
+            assert!(
+                has_start_turn(&next, 8) && act_commands(&next).is_empty(),
+                "{title}"
+            );
+        }
+    }
+}
+
+#[test]
+fn confirmed_cleanup_suppresses_due_offers_automatic_reads_and_retained_page_text() {
+    for count in [2, 5] {
+        let mut h = Harness::apps();
+        h.start_task();
+        for turn in 1..count {
+            scroll_round(&mut h, turn, SCROLL_DOWN);
+        }
+        h.reply(count, &format!("{SCROLL_DOWN}\nlook\n"));
+        h.result(count, ActionResult::Ok);
+        h.tick(400);
+        // Cleanup starts with work already due on the next picture.
+        h.machine.done_check.given(h.machine.next_command);
+        h.machine.done_check.confirmed = true;
+        let next = h.start_round(count + 1, count + 1);
+        assert!(has_start_turn(&next, count + 1) && act_commands(&next).is_empty());
+        assert!(!request_text(&next).contains(READALL_NOTICE));
+    }
+    for confirmed in [false, true] {
+        let mut h = read_page();
+        h.text(2, "look\n");
+        h.machine.done_check.given(h.machine.next_command);
+        h.machine.done_check.confirmed = confirmed;
+        let next = h.start_round(3, 3);
+        assert_eq!(page_prompt(&next).is_some(), !confirmed);
+    }
 }
 
 #[test]

@@ -144,6 +144,10 @@ impl PageText {
         format!("read {} characters of {title:?}", self.text.chars().count())
     }
 
+    pub(super) fn has_more(&self) -> bool {
+        self.remaining > 0
+    }
+
     pub(super) fn find_notice(&self, query: &str) -> Option<String> {
         let words = query.split_whitespace().collect::<Vec<_>>().join(" ");
         if words.is_empty() {
@@ -163,10 +167,15 @@ impl PageText {
             .flat_map(char::escape_debug)
             .take(80)
             .collect();
-        Some(if count == 0 {
-            format!(r#"The page text does not contain "{echo}""#)
+        let subject = if self.part > 1 || self.has_more() {
+            "This part of the page text"
         } else {
-            format!(r#"The page text has {count} places with "{echo}""#)
+            "The page text"
+        };
+        Some(if count == 0 {
+            format!(r#"{subject} does not contain "{echo}""#)
+        } else {
+            format!(r#"{subject} has {count} places with "{echo}""#)
         })
     }
 
@@ -393,6 +402,33 @@ mod tests {
             format!(r#"The page text does not contain "{prefix}""#)
         );
         assert!(page.find_notice("  \t").is_none());
+    }
+
+    #[test]
+    fn readall_find_reports_only_the_searched_part_even_at_the_end() {
+        let head = "a".repeat(PART_CHARS);
+        let text = format!("{head}Last");
+        assert_eq!(
+            PageText::from_copy(&text, 1)
+                .unwrap()
+                .find_notice("Last")
+                .unwrap(),
+            r#"This part of the page text does not contain "Last""#
+        );
+        for part in [2, 3] {
+            let tail = PageText::from_copy(&text, part).unwrap();
+            assert_eq!(
+                tail.find_notice("LAST").unwrap(),
+                r#"This part of the page text has 1 places with "LAST""#
+            );
+        }
+        assert_eq!(
+            PageText::from_copy(&head, 2)
+                .unwrap()
+                .find_notice("Last")
+                .unwrap(),
+            r#"The page text does not contain "Last""#
+        );
     }
 
     #[test]

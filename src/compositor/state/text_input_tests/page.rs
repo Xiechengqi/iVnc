@@ -397,6 +397,9 @@ fn readall_availability_follows_the_focused_app_and_input_type() {
         });
         assert_eq!(e.state.observer_scene().can_read_page, available);
     }
+    e.state.dialog_surfaces.insert(focus.id());
+    assert!(!e.state.observer_scene().can_read_page);
+    e.state.dialog_surfaces.remove(&focus.id());
     e.enable(true);
     assert!(e.state.observer_scene().can_read_page);
     e.request(INPUT, 5, &[0x200, 0]); // Multiline, even before commit.

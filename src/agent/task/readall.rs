@@ -3,12 +3,19 @@
 use super::*;
 use crate::agent::engine::TurnRequest;
 
-const AUTOMATIC_NOTICE: &str = "You kept going through this page, so its text is below. If the value is not in it, it is not on this page.";
+const AUTOMATIC_NOTICE: &str = "You kept going through this page, so its text is below. If the value is not in it, it is in a picture or on another page: stop scrolling here.";
+const FIRST_PART_NOTICE: &str = "You kept going through this page, so the first part of its text is below. If the value is not in it, reply readall 2.";
+const ZOOM_OFFER: &str = "Zooming does not show text that is cut off or too small. readall shows this page's whole text at once. Reply readall now, unless you need a button or a picture.";
 
 #[derive(PartialEq, Eq)]
 pub(super) enum ReadDue {
-    Offer,
+    Offer(&'static str),
     Automatic,
+}
+
+pub(super) struct ReadOffer {
+    pub(super) windows: usize,
+    pub(super) rounds: usize,
 }
 
 #[derive(Default)]
@@ -28,12 +35,17 @@ impl PageCopy {
         automatic: bool,
     ) -> CommandOutcome {
         let summary = page.summary(&sanitize_title(title, 80));
+        let notice = if page.has_more() {
+            FIRST_PART_NOTICE
+        } else {
+            AUTOMATIC_NOTICE
+        };
         page.number_links(links);
         *self = Self {
             text: Some(Arc::new(page)),
             rounds_left: 3,
             find_open: false,
-            notice: automatic.then(|| AUTOMATIC_NOTICE.into()),
+            notice: automatic.then(|| notice.into()),
         };
         CommandOutcome::Listed(summary)
     }
@@ -88,34 +100,74 @@ impl PageCopy {
 }
 
 impl TaskMachine {
+    fn automatic_read_window(&self, scene: &SceneState, offer: &ReadOffer) -> bool {
+        if !scene.can_auto_read()
+            || scene.window_count != offer.windows
+            || self.latest_windows != offer.windows
+            || self.latest_title != scene.focused_window_title
+            || matches!(
+                self.latest_text_focus,
+                TextFocus::Text | TextFocus::Password
+            )
+            || matches!(self.done_check.dialog, Some(cleanup::CloseDialog::Open(_)))
+        {
+            return false;
+        }
+        if scene.window_count == 1 || page_title(scene).and_then(browser_suffix).is_some() {
+            return true;
+        }
+        // Chrome's Ctrl+T creates a second window. The original app can be
+        // identified by its key even while the browser is still open.
+        if matches!(self.app_window.focused(scene), AppWindow::WebApp { .. }) {
+            return true;
+        }
+        let first = self.done_check.first_windows.get(self.target.app_id());
+        matches!(self.app_window, AppWindow::WebApp { chrome: true, .. })
+            && matches!(first, Some(WindowHistory(Some(title), 1, key))
+                if *key == scene.focused_window_key
+                    && !title.trim().is_empty() && browser_suffix(title).is_none())
+    }
+
+    pub(super) fn readable_page(
+        &self,
+        scene: &SceneState,
+        page: Option<&page_loading::Page>,
+    ) -> bool {
+        scene.can_read_page
+            && self.latest_can_read_page
+            && readall_focus(scene, self.latest_text_focus)
+            && scene.window_count > 0
+            && !scene.blank
+            && !self.latest_blank
+            && self.loading_since.is_none()
+            && !self.wait_run.as_ref().is_some_and(|run| run.slow_page)
+            && !page.is_some_and(page_loading::Page::loading_or_blank)
+            && !page_title(scene).is_some_and(|title| {
+                blank_tab(title)
+                    || title.strip_suffix(browser_suffix(title).unwrap_or_default())
+                        == Some("about:blank")
+                    || image_file(title).is_some()
+            })
+    }
+
     pub(super) fn readall_due(&self, scene: &SceneState) -> Option<ReadDue> {
         let page = self.scroll_pages.last()?;
-        if self.read_attempts.contains(&page.page)
-            || !scene.can_read_page
-            || !self.latest_can_read_page
-            || !readall_focus(scene, self.latest_text_focus)
-            || scene.window_count == 0
-            || scene.blank
-            || self.latest_blank
-            || page_title(scene)
-                .is_some_and(|title| blank_tab(title) || image_file(title).is_some())
-        {
+        if self.read_attempts.contains(&page.page) {
             return None;
         }
-        match page.rounds_after_offer {
-            None if page.total.rounds + page.total.other_rounds >= 2 => Some(ReadDue::Offer),
-            Some(n)
-                if n >= 3
+        let scrolling = page.total.rounds + page.total.other_rounds;
+        match &page.read_offer {
+            None if scrolling >= 2 => Some(ReadDue::Offer(READALL_NOTICE)),
+            None if scrolling + page.total.inspections.saturating_sub(1) >= 2 => {
+                Some(ReadDue::Offer(ZOOM_OFFER))
+            }
+            Some(offer)
+                if offer.rounds >= 3
+                    && self.sites.blocked_page().is_none()
                     && !page.total.find_open
                     && !self.address_bar_possible
                     && self.lease.is_some()
-                    && scene.can_auto_read()
-                    && self.latest_windows == 1
-                    && !matches!(
-                        self.latest_text_focus,
-                        TextFocus::Text | TextFocus::Password
-                    )
-                    && self.latest_title == scene.focused_window_title =>
+                    && self.automatic_read_window(scene, offer) =>
             {
                 Some(ReadDue::Automatic)
             }
