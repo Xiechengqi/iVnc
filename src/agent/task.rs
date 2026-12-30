@@ -251,6 +251,7 @@ pub struct TaskView {
     pub steps: Vec<StepView>,
     pub usage: Usage,
     pub elapsed_running: f64,
+    #[serde(default)]
     pub started_at: u64,
     pub ended_at: Option<u64>,
     pub last_round: RoundTimingView,
@@ -267,6 +268,8 @@ pub struct TaskRecord {
     pub(super) view: TaskView,
     #[serde(skip_serializing_if = "Option::is_none")]
     continuation: Option<Continuation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) utc_offset: Option<i16>,
     #[serde(default)]
     pub(super) corrections: Vec<String>,
     #[serde(default)]
@@ -946,8 +949,11 @@ impl DoneCheck {
         // Only the original reply can confirm a held answer. Automatic
         // closetabs clicks and their timeout belong to that same reply.
         if let Some(round) = reply {
-            self.shown |=
-                kept || (text.is_some() && !round.records.iter().any(|r| real_input(&r.command)));
+            self.shown |= kept
+                || (text.is_some()
+                    && !round.records.iter().any(|r| {
+                        r.outcome != CommandOutcome::ScrollBlocked && real_input(&r.command)
+                    }));
         }
         // An input in the same reply as done acts on that very picture.
         let replace = if !kept {
@@ -1228,12 +1234,11 @@ fn names_app(request: &str, name: &str) -> bool {
         })
 }
 
-fn cleanup_notice(
+fn app_cleanup_notice(
     request: &str,
     history: &History,
     remaining: &[RemainingApp],
     had_input: bool,
-    tabs: Option<&TabCleanup>,
 ) -> String {
     let mut text = String::new();
     if had_input {
@@ -1261,6 +1266,17 @@ fn cleanup_notice(
             }
         }
     }
+    text
+}
+
+fn cleanup_notice(
+    request: &str,
+    history: &History,
+    remaining: &[RemainingApp],
+    had_input: bool,
+    tabs: Option<&TabCleanup>,
+) -> String {
+    let mut text = app_cleanup_notice(request, history, remaining, had_input);
     if let Some(TabCleanup::FilledBlank) = tabs {
         text.push(' ');
         text.push_str(FILLED_BLANK);
@@ -1331,6 +1347,7 @@ impl TaskRecord {
     }
 
     fn remember(&mut self, history: &History, cleanup: Option<&AppCleanup>) {
+        self.utc_offset = history.utc_offset;
         self.corrections = history.user_texts().skip(1).map(str::to_owned).collect();
         self.notes = history.notes().to_vec();
         if let Some(cleanup) = cleanup {
@@ -1454,6 +1471,7 @@ pub enum Input {
         epoch: u64,
         round: u64,
         result: Result<Vec<String>, String>,
+        remaining: Option<Vec<RemainingApp>>,
     },
     ActSend {
         epoch: u64,
@@ -1565,6 +1583,7 @@ struct RoundSeed {
     click_y: Option<f64>,
     only_tidied: bool,
     zoom: Option<NormalizedRect>,
+    zoom_counted_in_reply: bool,
     after_submit: bool,
     change_restart_used: bool,
 }
@@ -1577,6 +1596,33 @@ fn navigation_reminder(notice: &str) -> bool {
             | SWITCHING_NOTICE
             | SWITCHING_NOTES_NOTICE
     )
+}
+
+fn screen_return_notice(n: usize, notes: &[String]) -> String {
+    if notes.is_empty() {
+        return format!("This screen came back {n} times after the same action. Look at what it shows. A login, a verification code or a captcha: only the user can do that, your reply must be ask, telling the user what to do on this screen; the task goes on after that. A value the task needs that is not under Remembered notes: your reply must start with note \"that value\". A field for a value you already noted: click it and type the value now. The task is already finished here: done.");
+    }
+
+    const NOTE_CHARS: usize = 120;
+    let notes = notes[notes.len().saturating_sub(3)..]
+        .iter()
+        .map(|note| {
+            let line = note.replace("\r\n", " ").replace(['\r', '\n'], " ");
+            if line.chars().count() > NOTE_CHARS {
+                format!("{}…", line.chars().take(NOTE_CHARS - 1).collect::<String>())
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    let notes = notes.trim_end();
+    let stop = if notes.ends_with(['.', '。']) {
+        ""
+    } else {
+        "."
+    };
+    format!("You keep switching between the same screens and came back to this one {n} times. You already noted: {notes}{stop} Going back shows nothing new. Your reply must not switch again: if this screen has an empty field for that value, click the field and type it now; otherwise do the next step of the task here, or done. Only if this screen asks for a login, a verification code or a captcha: reply ask and tell the user what to do on it.")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1624,6 +1670,7 @@ enum CommandOutcome {
     KeptTab,
     WaitingForTabClose,
     Painted(usize),
+    ScrollBlocked,
     WaitedForClicks(Duration),
     Stale,
     Preempted { partial: bool },
@@ -1640,6 +1687,7 @@ impl CommandOutcome {
                 | Self::KeptTab
                 | Self::WaitingForTabClose
                 | Self::Painted(_)
+                | Self::ScrollBlocked
                 | Self::WaitedForClicks(_)
         )
     }
@@ -1664,6 +1712,7 @@ impl CommandOutcome {
             Self::KeptTab => "not clicked: this tab was open before the task, so leave it open. Close only tabs you opened. Only if the user asked to close this one, repeat the click.".into(),
             Self::WaitingForTabClose => "not pressed: the screen does not yet show that the last tab was closed. Reply wait 2000 then look.".into(),
             Self::Painted(_) => "not clicked: this spot did not react before and still looks the same, so scroll past the picture, open another page, or write done.".into(),
+            Self::ScrollBlocked => "not run, see the notice above".into(),
             Self::WaitedForClicks(_) => "not clicked: waited instead, an earlier click may still be working".into(),
             Self::Stale => "stale".into(),
             Self::Preempted { partial } => {
@@ -1687,6 +1736,7 @@ impl CommandOutcome {
             | Self::KeptOpen
             | Self::KeptTab
             | Self::WaitingForTabClose
+            | Self::ScrollBlocked
             | Self::WaitedForClicks(_) => StepResult::Rejected(self.text()),
             Self::Painted(_) => StepResult::Rejected("picture_button".into()),
             Self::Stale => StepResult::Stale,
@@ -1871,6 +1921,8 @@ struct Round {
     page: Option<page_loading::Page>,
     tab_measurement: OnceCell<TabMeasurement>,
     sent_tab_strip: bool,
+    // Applies to this whole reply, even if an earlier command leaves the page.
+    block_scroll: bool,
     tab_protection: Option<&'static str>,
     parser: LineParser,
     quiet_at_picture: bool,
@@ -1883,6 +1935,8 @@ struct Round {
     assistant_lines: Vec<String>,
     invalid: Vec<ContextInvalidLine>,
     valid_commands: usize,
+    valid_zooms: usize,
+    other_valid_commands: usize,
     only_wait: bool,
     unchanged: bool,
     pending_tab: bool,
@@ -1903,6 +1957,8 @@ struct Round {
     wait_motion: WaitMotion,
     after_close: Option<CloseTail>,
     ignore_rest: bool,
+    zoom_tail: bool,
+    zoom_large_change: bool,
     batch_notice: Option<String>,
     zoom_next: Option<NormalizedRect>,
     checking_apps: bool,
@@ -1919,6 +1975,10 @@ enum IdleRound {
 }
 
 impl Round {
+    fn blocks_scroll(&self, command: &Command) -> bool {
+        self.block_scroll && matches!(command, Command::Scroll { .. })
+    }
+
     fn queue_close_answer(&mut self) {
         if !self.ignore_rest {
             if let Some(CloseTail::Done(text)) = &mut self.after_close {
@@ -1929,15 +1989,29 @@ impl Round {
 
     fn count_command(&mut self, command: &Command) -> u64 {
         self.valid_commands += 1;
+        if !matches!(
+            command,
+            Command::Wait { .. }
+                | Command::Look
+                | Command::Zoom { .. }
+                | Command::Ask { .. }
+                | Command::Done { .. }
+        ) {
+            self.other_valid_commands += 1;
+        }
         if !matches!(command, Command::Note { .. }) {
             self.non_note_commands += 1;
         }
-        if input_command(command) {
+        if input_command(command) && !self.blocks_scroll(command) {
             self.input_lines_seen += 1;
         }
         let sequence = self.next_sequence;
         self.next_sequence += 1;
         sequence
+    }
+
+    fn counts_zoom(&self) -> bool {
+        self.valid_zooms > 0 && self.other_valid_commands == 0
     }
 
     fn append_corrections(&self, history: &mut History) {
@@ -2098,6 +2172,9 @@ const SPOT_RADIUS: u32 = 24;
 const MAX_SPOTS: usize = 8;
 const MAX_SPOT_PAGES: usize = 4;
 const MAX_VISITED_PAGES: usize = 16;
+const SCROLL_WARNING_ROUNDS: usize = 6;
+const FIRM_SCROLL_ROUNDS: usize = 10;
+const MAX_SCROLL_PAGES: usize = 4;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Repetition {
@@ -2111,6 +2188,9 @@ struct Repetition {
     // Scrolling can change the screen on every input and still cover the same ground.
     #[serde(skip)]
     scrolling: ScrollRun,
+    // Zooming never changes the screen, but repeating it cannot reveal more detail.
+    #[serde(skip)]
+    zooming: ZoomRun,
     /// Actions in a row, of any kind, that changed nothing on the screen.
     ineffective: usize,
     #[serde(default)]
@@ -2131,6 +2211,7 @@ struct ScrollRun {
     rounds: usize,
     direction: Option<ScrollDirection>,
     changes: usize,
+    blocked_replies: usize,
     // In careful mode Ctrl+F, the query and Escape need separate replies.
     find_open: bool,
     just_searched: bool,
@@ -2154,15 +2235,17 @@ impl ScrollRun {
 
     fn count(&mut self, round: &Round) {
         // Notes are applied immediately and have no command record.
-        if round.valid_commands != round.non_note_commands {
+        if !round.block_scroll && round.valid_commands != round.non_note_commands {
             *self = Self::default();
             return;
         }
         let mut scrolled = false;
+        let mut blocked = false;
         let mut searched = false;
         for record in &round.records {
             match (&record.outcome, &record.command) {
                 (CommandOutcome::Skipped, _) | (_, Command::Wait { .. }) => continue,
+                (CommandOutcome::ScrollBlocked, _) => blocked = true,
                 (CommandOutcome::Ok, Command::Scroll { direction, .. }) => {
                     if self.direction.is_some_and(|last| last != *direction) {
                         self.changes += 1;
@@ -2177,7 +2260,21 @@ impl ScrollRun {
                 }
             }
         }
-        if scrolled || searched {
+        // An interrupted reply with no input is asked again. Count only the
+        // completed reply, even if a full scroll line arrived before the error.
+        if round.engine_failure.is_some() && !scrolled && !searched {
+            return;
+        }
+        if blocked && !searched {
+            self.blocked_replies += 1;
+            if self.blocked_replies == 4 {
+                *self = Self::default();
+                return;
+            }
+        } else {
+            self.blocked_replies = 0;
+        }
+        if scrolled || blocked || searched {
             self.rounds += 1;
         }
         if round.valid_commands > 0 {
@@ -2186,7 +2283,29 @@ impl ScrollRun {
     }
 
     fn warning_due(&self) -> bool {
-        self.rounds >= 6 && self.changes >= 3 && !self.just_searched
+        self.rounds >= SCROLL_WARNING_ROUNDS && self.changes >= 3 && !self.just_searched
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct ZoomRun {
+    rounds: usize,
+}
+
+impl ZoomRun {
+    fn count(&mut self, round: &Round) {
+        if round.other_valid_commands > 0 {
+            *self = Self::default();
+        } else if round.counts_zoom()
+            && !round.zoom_large_change
+            && !round.seed.zoom_counted_in_reply
+        {
+            self.rounds += 1;
+        }
+    }
+
+    fn warning_due(&self) -> bool {
+        self.rounds >= 4
     }
 }
 
@@ -2239,6 +2358,7 @@ impl NoteReturn {
     }
 }
 
+#[derive(PartialEq, Eq)]
 struct Page {
     id: String,
     title: Option<String>,
@@ -3078,6 +3198,9 @@ pub struct TaskMachine {
     limit_running_total: Duration,
     no_valid_rounds: usize,
     repetition: Repetition,
+    // Recent pages shown to the model, with direction changes saved only
+    // for pages that reached the firm notice. Survives switching applications.
+    scroll_pages: Vec<(Page, usize)>,
     click_wait: ClickWait,
     stale_clicks: [Option<ClickPoint>; 2],
     pending_scroll: Option<Instant>,
@@ -3188,6 +3311,7 @@ impl TaskMachine {
             limit_running_total: Duration::ZERO,
             no_valid_rounds: 0,
             repetition: Repetition::default(),
+            scroll_pages: Vec::new(),
             click_wait: ClickWait::default(),
             stale_clicks: [None; 2],
             pending_scroll: None,
@@ -3321,6 +3445,7 @@ impl TaskMachine {
         let mut record = TaskRecord {
             view: self.view(now),
             continuation: None,
+            utc_offset: None,
             corrections: Vec::new(),
             notes: Vec::new(),
             end_question: self.end_question.clone(),
@@ -3559,6 +3684,15 @@ impl TaskMachine {
                 app,
             } => {
                 if matches!(self.pending_app(epoch, now), Some(Command::Close { .. })) {
+                    if replacement.target == Target::None && !self.done_check.cleaning_up() {
+                        self.app_result(
+                            Err(super::service::SWITCH_FIRST.into()),
+                            None,
+                            now,
+                            effects,
+                        );
+                        return;
+                    }
                     // Keep the original command and deadline until the stop finishes.
                     self.round.as_mut().unwrap().close_after_switch = Some(app);
                     self.run_epoch += 1;
@@ -3598,12 +3732,7 @@ impl TaskMachine {
                     .as_ref()
                     .is_some_and(|r| r.turn == turn && r.checking_apps)
                 {
-                    if !self.done_check.kept_apps.is_empty() {
-                        remaining.retain(|app| {
-                            self.started_app(&app.close_by)
-                                .is_none_or(|(id, _)| !self.done_check.kept_apps.contains(id))
-                        });
-                    }
+                    self.omit_kept_apps(&mut remaining);
                     self.check_done(remaining, now, effects);
                 }
             }
@@ -3645,7 +3774,8 @@ impl TaskMachine {
                 epoch,
                 round,
                 result,
-            } => self.running_apps_result(epoch, round, result, now, effects),
+                remaining,
+            } => self.running_apps_result(epoch, round, result, remaining, now, effects),
             Input::ActSend {
                 epoch,
                 turn,
@@ -3709,6 +3839,8 @@ impl TaskMachine {
         self.retried_after_input = false;
         self.idle_rounds = None;
         self.repetition.scrolling = ScrollRun::default();
+        self.scroll_pages.clear();
+        self.repetition.zooming = ZoomRun::default();
         self.stale_clicks = [None; 2];
         self.click_wait.forget_spots();
         self.click_wait.parked.clear();
@@ -3850,6 +3982,8 @@ impl TaskMachine {
         self.retried_after_input = false;
         self.idle_rounds = None;
         self.repetition.scrolling = ScrollRun::default();
+        self.scroll_pages.clear();
+        self.repetition.zooming = ZoomRun::default();
         self.click_wait.visits.painted = None;
         self.click_wait.picture_watch = PictureWatch::default();
         self.click_wait.returns = Default::default();
@@ -3928,6 +4062,7 @@ impl TaskMachine {
             click_y: None,
             only_tidied: false,
             zoom: None,
+            zoom_counted_in_reply: false,
             after_submit: false,
             change_restart_used: false,
         }
@@ -3956,6 +4091,7 @@ impl TaskMachine {
             click_y: round.seed.click_y,
             only_tidied: same_logical_round && round.seed.only_tidied,
             zoom: round.zoom_next.or(round.seed.zoom),
+            zoom_counted_in_reply: round.seed.zoom_counted_in_reply || round.counts_zoom(),
             after_submit: round.seed.after_submit,
             change_restart_used: round.change_restart_used,
         }
@@ -4134,6 +4270,7 @@ impl TaskMachine {
         epoch: u64,
         round_id: u64,
         result: Result<Vec<String>, String>,
+        remaining: Option<Vec<RemainingApp>>,
         now: Instant,
         effects: &mut Vec<Effect>,
     ) {
@@ -4145,10 +4282,32 @@ impl TaskMachine {
         if !valid {
             return;
         }
-        let Some(preflight) = self.preflight.take() else {
+        let Some(mut preflight) = self.preflight.take() else {
             return;
         };
         self.phase = Phase::Idle;
+        // A different application may have stopped or restarted while we left
+        // the last one. A user correction can also have ended cleanup by now.
+        if let Some(mut remaining) = remaining.filter(|_| self.cleaning_up_at_list()) {
+            self.omit_kept_apps(&mut remaining);
+            if remaining.is_empty() {
+                // Window changes from a previous generation no longer count.
+                // Windows in pre-existing or deliberately kept apps still do.
+                if self.done_check.changed_windows.iter().all(|id| {
+                    self.cleanup.started.contains_key(id) && !self.done_check.kept_apps.contains(id)
+                }) {
+                    self.finish_done(now, effects);
+                    return;
+                }
+            } else {
+                preflight.seed.notices.push(app_cleanup_notice(
+                    &self.request_text,
+                    &self.context.history,
+                    &remaining,
+                    false,
+                ));
+            }
+        }
         let running_apps = self.running_apps_for_prompt(Some(&result));
         self.start_round(
             preflight.seed,
@@ -4618,7 +4777,7 @@ impl TaskMachine {
             }
         }
         let picture = fetch.as_ref().map(|success| &success.picture);
-        let tabs = picture
+        let mut tabs = picture
             .and_then(|picture| self.observe_tabs(&seed, picture, &measurement, !close_failed));
         if self.done_check.progress.exhausted(false) {
             self.finish_done(now, effects);
@@ -4671,6 +4830,9 @@ impl TaskMachine {
             // The picture can be older than the latest window update.
             if self.done_check.cleaning_up() || !self.same_page(&picture.scene) {
                 self.repetition.scrolling = ScrollRun::default();
+                self.repetition.zooming = ZoomRun::default();
+            } else {
+                self.visit_scroll_page(&picture.scene);
             }
             self.check_picture_reaction();
             self.check_delayed_reaction();
@@ -4722,14 +4884,28 @@ impl TaskMachine {
         if std::mem::take(&mut self.click_wait.picture_watch.warning_due) {
             notices.push(PICTURE_FINISH_NOTICE.into());
         }
+        // Keep local tab protections, but don't ask for tab work or send the
+        // old strip when closing this application will remove all of its tabs.
         if let Some(check) = &seed.done_check {
-            notices.push(cleanup_notice(
-                &self.request_text,
-                &self.context.history,
-                &check.remaining,
-                check.had_input,
-                tabs.as_ref(),
-            ));
+            if let Some(app) = self.close_first(&check.remaining) {
+                tabs = None;
+                let mut notice = app_cleanup_notice(
+                    &self.request_text,
+                    &self.context.history,
+                    std::slice::from_ref(app),
+                    check.had_input,
+                );
+                notice.push_str(" Close this application first. Leave unsaved work open.");
+                notices.push(notice);
+            } else {
+                notices.push(cleanup_notice(
+                    &self.request_text,
+                    &self.context.history,
+                    &check.remaining,
+                    check.had_input,
+                    tabs.as_ref(),
+                ));
+            }
         }
         if seed.done_check.is_none() || matches!(tabs, Some(TabCleanup::NoExtra)) {
             notices.extend(self.done_check.answer_notice(tabs.as_ref()));
@@ -4755,10 +4931,12 @@ impl TaskMachine {
         if self.missing {
             notices.extend(self.detail.clone());
         }
+        let mut block_scroll = false;
         if let Some(picture) = picture.filter(|_| !self.done_check.cleaning_up()) {
             let returned = self.click_wait.returns.observe(picture);
             let scrolling = self.repetition.scrolling.warning_due();
-            if scrolling || returned.is_some() {
+            let zooming = self.repetition.zooming.warning_due();
+            if scrolling || zooming || returned.is_some() {
                 notices.retain(|notice| {
                     let notice = notice.strip_prefix(LOGIN_CHECK_PREFIX).unwrap_or(notice);
                     !navigation_reminder(notice)
@@ -4769,11 +4947,22 @@ impl TaskMachine {
                         && !notice.starts_with("Your last ")
                 });
             }
-            if scrolling {
+            if zooming {
+                let n = self.repetition.zooming.rounds;
+                notices.push(format!("You have zoomed into this same screen for {n} rounds. The full picture and the zoomed ones show all the detail there is; zooming again will not show more. Read the values now: write note with what you can read, then go on, or done \"answer\" if that is all the user asked for."));
+            } else if scrolling {
                 let n = self.repetition.scrolling.rounds;
-                notices.push(format!("You have scrolled this page up and down for {n} rounds without noting anything. If what you look for were here, you would have passed it. Do not scroll this page again: use what you have seen, open another page, or finish and say what is missing."));
+                if n >= FIRM_SCROLL_ROUNDS {
+                    block_scroll = true;
+                    if let Some((_, changes)) = self.scroll_pages.last_mut() {
+                        *changes = self.repetition.scrolling.changes;
+                    }
+                    notices.push(format!(r#"You have scrolled this page up and down for {n} rounds. What you look for is not on this page. Your reply must start with note "what is missing" (for example note "price of X: not on this page"), then go on with the next part of the task without it, on another page. If nothing else is left, write done and say what is missing. A scroll in this reply will not run."#));
+                } else {
+                    notices.push(format!("You have scrolled this page up and down for {n} rounds without noting anything. If what you look for were here, you would have passed it. Do not scroll this page again: use what you have seen, open another page, or finish and say what is missing."));
+                }
             } else if let Some(n) = returned {
-                notices.push(format!("This screen came back {n} times after the same action. Look at what it shows. A login, a verification code or a captcha: only the user can do that, your reply must be ask, telling the user what to do on this screen; the task goes on after that. A value the task needs that is not under Remembered notes: your reply must start with note \"that value\". A field for a value you already noted: click it and type the value now. The task is already finished here: done."));
+                notices.push(screen_return_notice(n, self.context.history.notes()));
             }
         }
         let has_full_list = notices
@@ -4782,6 +4971,7 @@ impl TaskMachine {
         let other_apps = if has_full_list { None } else { running_apps };
         let prompt = super::context::RoundPrompt {
             picture,
+            list_cleanup: self.cleaning_up_at_list(),
             tab_strip: match tabs {
                 Some(TabCleanup::Compare(jpeg) | TabCleanup::ExtraBehind(jpeg)) => Some(jpeg),
                 _ => None,
@@ -4820,6 +5010,7 @@ impl TaskMachine {
         if let Some(round) = self.round.as_mut() {
             round.page = prepared.page;
             round.sent_tab_strip = sent_tab_strip;
+            round.block_scroll = block_scroll;
             round.tab_protection = tab_protection;
         }
     }
@@ -4846,6 +5037,7 @@ impl TaskMachine {
             page: None,
             tab_measurement: measurement,
             sent_tab_strip: false,
+            block_scroll: false,
             tab_protection: None,
             parser: LineParser::default(),
             quiet_at_picture,
@@ -4859,6 +5051,8 @@ impl TaskMachine {
             assistant_lines: Vec::new(),
             invalid: Vec::new(),
             valid_commands: 0,
+            valid_zooms: 0,
+            other_valid_commands: 0,
             only_wait: true,
             unchanged,
             // The close may complete or time out while a requested wait is in progress.
@@ -4886,6 +5080,8 @@ impl TaskMachine {
             wait_motion: WaitMotion::default(),
             after_close: None,
             ignore_rest: false,
+            zoom_tail: false,
+            zoom_large_change: false,
             batch_notice: None,
             zoom_next: None,
             checking_apps: false,
@@ -4905,7 +5101,13 @@ impl TaskMachine {
                 self.action_result(command, result, now, effects)
             }
             AgentPortEvent::Preempted { lease, .. } => {
-                if self.lease == Some(lease) {
+                let leaving_for_list = self.cleaning_up_at_list()
+                    && self.released_leases.last() == Some(&lease)
+                    && self
+                        .round
+                        .as_ref()
+                        .is_some_and(|r| r.close_after_switch.is_some());
+                if self.lease == Some(lease) || leaving_for_list {
                     self.pause(
                         PauseReason::Takeover,
                         "the person took control".into(),
@@ -5168,6 +5370,7 @@ impl TaskMachine {
                 | CommandOutcome::KeptTab
                 | CommandOutcome::WaitingForTabClose
                 | CommandOutcome::Painted(_)
+                | CommandOutcome::ScrollBlocked
                 | CommandOutcome::WaitedForClicks(_)
                 | CommandOutcome::Interrupted
                 | CommandOutcome::Listed(_) => {}
@@ -5398,6 +5601,18 @@ impl TaskMachine {
         if round.ignore_rest {
             return;
         }
+        if round.zoom_tail {
+            let zoom_line = match &line {
+                Line::Command(Command::Zoom { .. }) => true,
+                Line::Invalid { line, .. } => line.split_whitespace().next() == Some("zoom"),
+                _ => false,
+            };
+            if !zoom_line {
+                round.text_done = true;
+                round.ignore_rest = true;
+                return;
+            }
+        }
         if let Some(QueuedItem::AfterWait(lines)) = round.items.back_mut() {
             lines.push(line);
             return;
@@ -5431,6 +5646,7 @@ impl TaskMachine {
             Line::Command(command) => command,
         };
         if input_command(&line)
+            && !round.blocks_scroll(&line)
             && std::mem::take(&mut round.skip_next_enter)
             && matches!(&line, Command::Key { keysyms } if keysyms.as_slice() == [KEY_Return])
         {
@@ -5533,12 +5749,12 @@ impl TaskMachine {
                 };
                 match zoom_rect((x1, y1, x2, y2), self.settings.coordinate_space, picture) {
                     Ok(rect) => {
-                        round.text_done = true;
+                        round.zoom_tail = true;
+                        round.valid_zooms += 1;
                         round.items.push_back(QueuedItem::Zoom {
                             rect,
                             source: Command::Zoom { x1, y1, x2, y2 }.source(),
                         });
-                        round.ignore_rest = true;
                     }
                     Err(reason) => round.invalid.push(ContextInvalidLine {
                         line: Command::Zoom { x1, y1, x2, y2 }.source(),
@@ -5625,6 +5841,35 @@ impl TaskMachine {
             && self.latest_title.as_deref().map(without_unread_count) == page_title(scene)
     }
 
+    fn visit_scroll_page(&mut self, scene: &SceneState) {
+        let page = Page::new(self.target.app_id(), scene);
+        // A click or the four-reply release can reset the run on this very
+        // page. Only a return from a different page restores the warning.
+        if self
+            .scroll_pages
+            .last()
+            .is_some_and(|(last, _)| *last == page)
+        {
+            return;
+        }
+        let changes = if let Some(index) = self.scroll_pages.iter().position(|(p, _)| *p == page) {
+            self.scroll_pages.remove(index).1
+        } else {
+            if self.scroll_pages.len() == MAX_SCROLL_PAGES {
+                self.scroll_pages.remove(0);
+            }
+            0
+        };
+        self.scroll_pages.push((page, changes));
+        if changes > 0 {
+            self.repetition.scrolling = ScrollRun {
+                rounds: SCROLL_WARNING_ROUNDS,
+                changes,
+                ..ScrollRun::default()
+            };
+        }
+    }
+
     fn same_window(&self, scene: &SceneState) -> bool {
         self.latest_focus == scene.focused_window_key
             && (self.latest_title == scene.focused_window_title
@@ -5647,6 +5892,7 @@ impl TaskMachine {
         {
             if !self.same_page(scene) {
                 self.repetition.scrolling = ScrollRun::default();
+                self.repetition.zooming = ZoomRun::default();
             }
             self.stale_clicks = [None; 2];
             // A stale result for the previous page must not count on this one.
@@ -5724,6 +5970,13 @@ impl TaskMachine {
                     self.last_non_small_change_at = Some(at);
                 }
                 new_change = Some((at, update.last_change_small, update.last_change_share));
+            }
+        }
+
+        if new_change.is_some_and(|(_, _, share)| share >= LARGE_CHANGE_SHARE) {
+            self.repetition.zooming = ZoomRun::default();
+            if let Some(round) = self.round.as_mut() {
+                round.zoom_large_change = true;
             }
         }
 
@@ -6214,7 +6467,10 @@ impl TaskMachine {
             QueuedItem::Zoom { rect, source } => {
                 self.pages.visit();
                 if let Some(round) = self.round.as_mut() {
-                    round.zoom_next = Some(rect);
+                    round.zoom_next = Some(match round.zoom_next {
+                        Some(existing) => union_rect(existing, rect),
+                        None => rect,
+                    });
                     round.assistant_lines.push(source);
                 }
             }
@@ -6514,11 +6770,49 @@ impl TaskMachine {
         open && named && self.done_check.kept_apps.insert(id.to_owned())
     }
 
+    fn omit_kept_apps(&self, remaining: &mut Vec<RemainingApp>) {
+        if !self.done_check.kept_apps.is_empty() {
+            remaining.retain(|app| {
+                self.started_app(&app.close_by)
+                    .is_none_or(|(id, _)| !self.done_check.kept_apps.contains(id))
+            });
+        }
+    }
+
     fn has_apps_to_close(&self) -> bool {
         self.cleanup
             .started
             .keys()
             .any(|id| !self.done_check.kept_apps.contains(id))
+    }
+
+    fn close_first<'a>(&self, remaining: &'a [RemainingApp]) -> Option<&'a RemainingApp> {
+        if self.cleanup.original != Target::None
+            || current_requests(&self.request_text, &self.context.history).any(may_want_app_open)
+        {
+            return None;
+        }
+        remaining.iter().find(|app| {
+            self.started_app(&app.close_by)
+                .is_some_and(|(id, _)| id == self.target.app_id())
+        })
+    }
+
+    pub(super) fn cleaning_up_at_list(&self) -> bool {
+        self.target == Target::None && self.done_check.cleaning_up()
+    }
+
+    fn finished_after_close(&self, outcome: &CommandOutcome) -> bool {
+        // At the list there's no picture to check after the last close.
+        // A failed stop stays in the steps and doesn't cost another turn.
+        match outcome {
+            CommandOutcome::Rejected(_) => self.cleaning_up_at_list(),
+            CommandOutcome::Ok if !self.has_apps_to_close() => {
+                self.done_check.can_finish_after_close(self.next_command)
+                    || (self.cleaning_up_at_list() && self.done_check.changed_windows.is_empty())
+            }
+            _ => false,
+        }
     }
 
     fn forget_stopped_app(&mut self, id: &str) {
@@ -6638,11 +6932,7 @@ impl TaskMachine {
         if let Some(replacement) = replacement {
             self.replace_target(replacement, now, effects);
         }
-        if matches!(command, Command::Close { .. })
-            && outcome == CommandOutcome::Ok
-            && !self.has_apps_to_close()
-            && self.done_check.can_finish_after_close(self.next_command)
-        {
+        if matches!(command, Command::Close { .. }) && self.finished_after_close(&outcome) {
             self.record_command_step(&command, &outcome, None, now);
             self.finish_done(now, effects);
             return;
@@ -6708,11 +6998,16 @@ impl TaskMachine {
                 self.started_names.insert(id.clone(), name.clone());
             }
         }
-        self.target_notice = Some(format!("Now operating {}. {reminder}", self.target.label()));
+        self.missing = self.target == Target::None;
+        if self.missing {
+            self.last_picture = None;
+            self.target_notice = None;
+        } else {
+            self.target_notice = Some(format!("Now operating {}. {reminder}", self.target.label()));
+            self.released_leases.clear();
+        }
         self.window_deadline = replacement.wait_for_window.then_some(now + WINDOW_TIMEOUT);
-        self.missing = false;
         self.detail = None;
-        self.released_leases.clear();
         self.lease_losses = 0;
         self.latest_frame = 0;
         self.latest_text_focus = TextFocus::Unknown;
@@ -6916,7 +7211,13 @@ impl TaskMachine {
         self.check_delayed_reaction();
         self.capture_pending_click();
         let closes_window = command.closes_window();
-        let blocked = if command == Command::CloseTabs {
+        let blocked = if self
+            .round
+            .as_ref()
+            .is_some_and(|r| r.blocks_scroll(&command))
+        {
+            Some(CommandOutcome::ScrollBlocked)
+        } else if command == Command::CloseTabs {
             if current_requests(&self.request_text, &self.context.history).any(may_want_app_open) {
                 Some(CommandOutcome::ProtectedClose(KEEP_TABS))
             } else if self.done_check.strips_rejected
@@ -6959,7 +7260,10 @@ impl TaskMachine {
                     started_at: now,
                     result_at: now,
                 };
-                if closes_window
+                if outcome == CommandOutcome::ScrollBlocked {
+                    // Nothing was sent, so later commands can still use this picture.
+                    self.timing.first_command_result.get_or_insert(now);
+                } else if closes_window
                     || command == Command::CloseTabs
                     || outcome == CommandOutcome::KeptTab
                 {
@@ -8071,8 +8375,11 @@ impl TaskMachine {
         let Some(picture) = &round.picture else {
             return;
         };
-        if self.same_page(&picture.scene) {
+        if !self.done_check.cleaning_up() && self.same_page(&picture.scene) {
             self.repetition.scrolling.count(round);
+            self.repetition.zooming.count(round);
+        } else {
+            self.repetition.zooming = ZoomRun::default();
         }
         // Only the last successful input can be associated with the current cursor.
         let last = round.successful_inputs().next_back();
@@ -8616,10 +8923,18 @@ fn skip_queued(round: &mut Round, now: Instant) {
         | QueuedItem::App(input)
         | QueuedItem::Draw(input) = item
         {
+            // A click may have changed the screen before the scroll reached
+            // the front of the queue. The same refusal still applies.
+            let outcome = if round.blocks_scroll(&input.command) {
+                round.assistant_lines.push(input.command.source());
+                CommandOutcome::ScrollBlocked
+            } else {
+                CommandOutcome::Skipped
+            };
             round.records.push(CommandRecord {
                 sequence: input.sequence,
                 command: input.command,
-                outcome: CommandOutcome::Skipped,
+                outcome,
                 started_at: now,
                 result_at: now,
             });
@@ -8689,6 +9004,15 @@ fn add_usage(total: &mut Usage, usage: &Usage) {
     }
     if let Some(output) = usage.output {
         *total.output.get_or_insert(0) += output;
+    }
+}
+
+fn union_rect(a: NormalizedRect, b: NormalizedRect) -> NormalizedRect {
+    NormalizedRect {
+        x1: a.x1.min(b.x1),
+        y1: a.y1.min(b.y1),
+        x2: a.x2.max(b.x2),
+        y2: a.y2.max(b.y2),
     }
 }
 
@@ -8824,6 +9148,7 @@ mod tests {
     use crate::compositor::observer::{ObserverUpdate, SceneState, TextFocus};
     use std::sync::Arc;
 
+    mod firm_scroll;
     mod long_answer;
 
     const LEASE: u64 = 77;
@@ -8916,6 +9241,7 @@ mod tests {
                 epoch: self.machine.run_epoch,
                 round,
                 result,
+                remaining: None,
             })
         }
 
@@ -9220,7 +9546,9 @@ mod tests {
             let end = h.input(Input::Stop);
             let record = saved(&end).unwrap();
             assert_eq!(record.corrections, corrections);
-            let later = crate::agent::conversation::context(std::slice::from_ref(record)).unwrap();
+            let later =
+                crate::agent::conversation::context(std::slice::from_ref(record), Some(0)).unwrap();
+            assert!(later.contains("(asked on Thursday 2026-12-31 at 23:59):"));
             for text in [
                 serde_json::to_string(record).unwrap(),
                 serde_json::to_string(&view).unwrap(),
@@ -9349,6 +9677,7 @@ mod tests {
             epoch: h.machine.run_epoch,
             round: 2,
             result: Ok(vec!["\"Editor\"".to_string()]),
+            remaining: None,
         });
         assert!(request_text(&effects).contains("Other running apps: \"Editor\""));
     }
@@ -9917,7 +10246,7 @@ mod tests {
     fn switch_orders_effects_keeps_notes_and_forgets_the_old_scene() {
         let mut h = Harness::apps();
         let first = h.start_task();
-        h.text(1, "note \"order 42\"\nzoom 0 0 500 500\n");
+        h.reply(1, "note \"order 42\"\nzoom 0 0 500 500\n");
         h.start_round(2, 99);
         h.change_with_scene(100, h.now, 0.1, cursor("zoom-in"));
         let effects = h.text(2, "key a\nswitch Editor\ndone \"too early\"\n");
@@ -12006,6 +12335,7 @@ mod tests {
     #[test]
     fn restart_and_restored_stop_keep_only_an_answer_that_was_shown() {
         let mut h = Harness::new(TaskSettings::default());
+        h.machine.set_utc_offset(Some(-210));
         answer_in_new_window(&mut h);
         let mut data = serde_json::to_value(h.machine.record(h.now)).unwrap();
         for restart in [true, false] {
@@ -12019,7 +12349,8 @@ mod tests {
             assert!(!record.view.tidying);
             assert_eq!(record.view.state, TaskState::Done);
             assert_eq!(record.view.summary.as_deref(), Some("30"));
-            assert!(super::super::conversation::context(&[record])
+            assert_eq!(record.utc_offset, Some(-210));
+            assert!(super::super::conversation::context(&[record], None)
                 .unwrap()
                 .contains("Result: 30"));
         }
@@ -16125,6 +16456,171 @@ mod tests {
     }
 
     #[test]
+    fn list_cleanup_finishes_on_the_last_close_even_after_a_failed_or_timed_out_stop() {
+        for failure in [
+            None,
+            Some("stop failed"),
+            Some("timed out waiting for the application"),
+        ] {
+            let (mut h, picture, check) = chrome_cleanup_from_list("Read the timetable");
+            let text = request_text(&check);
+            assert!(text.contains(r#"Reply close "Chrome" now"#));
+            for unwanted in [
+                "tab strip",
+                "ctrl+w",
+                "temporary tabs",
+                "closetabs",
+                "replacetab",
+            ] {
+                assert!(!text.contains(unwanted), "{text}");
+            }
+            assert_eq!(request_images(&check).len(), 1);
+            assert_tidying(&h, "Noon", &picture);
+            assert!(matches!(
+                h.text(3, "close Chrome\n")[0],
+                Effect::Close { .. }
+            ));
+            let leaving = h.input(return_to_list(h.machine.run_epoch));
+            assert!(matches!(
+                &leaving[..],
+                [
+                    Effect::Release { lease: LEASE },
+                    Effect::ReplacePort { .. },
+                    ..
+                ]
+            ));
+            assert_eq!(h.machine.target, Target::None);
+            assert_eq!(h.machine.lease, None);
+            assert_tidying(&h, "Noon", &picture);
+            let (epoch, app) = h.machine.close_after_switch(h.now).unwrap();
+            let closed = Input::Closed {
+                epoch,
+                result: Ok(app.id),
+            };
+            let effects = match failure {
+                None => h.input(closed.clone()),
+                Some("stop failed") => h.input(Input::Closed {
+                    epoch,
+                    result: Err("stop failed".into()),
+                }),
+                Some(_) => {
+                    h.now += APP_TIMEOUT;
+                    h.input(Input::Tick)
+                }
+            };
+            assert!(!effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Acquire { .. }
+                    | Effect::Fetch { .. }
+                    | Effect::RunningApps { .. }
+                    | Effect::StartTurn { .. }
+            )));
+            let done = view(&effects).unwrap();
+            assert_eq!(done.state, TaskState::Done);
+            assert_eq!(done.target, Target::None);
+            assert_eq!(done.summary.as_deref(), Some("Noon"));
+            assert!(done.error.is_none() && done.reason.is_none() && !done.tidying);
+            h.assert_picture(&picture);
+            let last = done.steps.last().unwrap();
+            assert_eq!(last.kind, "close");
+            assert_eq!(
+                last.result,
+                failure.map_or(StepResult::Ok, |reason| StepResult::Rejected(reason.into()))
+            );
+            assert_eq!(
+                saved(&effects).unwrap().started_apps.contains_key("chrome"),
+                failure.is_some()
+            );
+            assert!(h.input(closed).is_empty());
+        }
+    }
+
+    fn chrome_cleanup_from_list(request: &str) -> (Harness, TaskPicture, Vec<Effect>) {
+        let mut h = Harness {
+            machine: TaskMachine::for_target(1, TaskSettings::default(), Target::None, true, 0),
+            now: Instant::now(),
+        };
+        h.input(Input::Start {
+            text: request.into(),
+        });
+        h.input(Input::Acquire {
+            epoch: 1,
+            result: AcquireInput::Unavailable("No application is selected yet.".into()),
+        });
+        h.running_apps(1, Ok(Vec::new()));
+        h.text(1, "start Chrome\n");
+        h.input(Input::AppStarted {
+            id: "chrome".into(),
+            generation: "started".into(),
+        });
+        h.input(connected(h.machine.run_epoch, "Chrome", false));
+        h.round_with_picture(2, browser_picture(1, START_PAGE), None);
+        let picture = h.picture();
+        h.text(2, "done \"Noon\"\n");
+        h.input(Input::AppsChecked {
+            turn: 2,
+            text: Some("Noon".into()),
+            remaining: vec![RemainingApp {
+                label: r#""Chrome" (chrome)"#.into(),
+                close_by: "Chrome".into(),
+            }],
+        });
+        let check = h.round_with_picture(3, browser_picture(2, GUIDE), None);
+        (h, picture, check)
+    }
+
+    fn return_to_list(epoch: u64) -> Input {
+        Input::ReturningForClose {
+            epoch,
+            replacement: Retarget {
+                target: Target::None,
+                wait_for_window: false,
+            },
+            app: CloseApp {
+                id: "chrome".into(),
+                generation: "started".into(),
+            },
+        }
+    }
+
+    #[test]
+    fn list_cleanup_keeps_the_original_notice_and_close_guard_for_an_open_request() {
+        let (mut h, picture, check) =
+            chrome_cleanup_from_list("Open Chrome and read the timetable");
+        let text = request_text(&check);
+        assert!(text.contains("If the request says to open or start it"));
+        assert!(text.contains("Close temporary tabs") && text.contains("replacetab"));
+        assert!(!text.contains("Close this application first"));
+        let effects = h.text(3, "close Chrome\n");
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Close { .. })));
+        assert!(request_text(&h.start_round(4, 3)).contains("the user asked to open it"));
+        h.text(4, "done\n");
+        assert_eq!(h.machine.state, TaskState::Done);
+        assert_eq!(h.machine.target, target("Chrome"));
+        h.assert_picture(&picture);
+    }
+
+    #[test]
+    fn a_correction_before_leaving_cancels_the_close_and_the_cleanup_permission() {
+        let (mut h, _, _) = chrome_cleanup_from_list("Read the timetable");
+        h.text(3, "close Chrome\n");
+        let old = h.machine.run_epoch;
+        h.input(Input::Say {
+            text: "Read the next page too".into(),
+        });
+        assert!(h.input(return_to_list(old)).is_empty());
+        h.start_round(4, 3);
+        h.text(4, "close Chrome\n");
+        let effects = h.input(return_to_list(h.machine.run_epoch));
+        assert!(!effects
+            .iter()
+            .any(|e| matches!(e, Effect::Release { .. } | Effect::ReplacePort { .. })));
+        assert_eq!(h.machine.target, target("Chrome"));
+        assert!(h.machine.close_after_switch(h.now).is_none());
+        assert!(request_text(&h.start_round(5, 4)).contains("Use switch first."));
+    }
+
+    #[test]
     fn failed_stop_after_switching_back_keeps_the_answer_for_the_next_turn() {
         let mut h = app_cleanup_round(&["editor"], "done \"saved\"\n", scene());
         h.text(2, "switch Editor\n");
@@ -17083,6 +17579,11 @@ mod tests {
     }
 
     const RETURNED: &str = "This screen came back";
+    const RETURNED_WITH_NOTES: &str = "You keep switching between the same screens";
+
+    fn return_notice_count(text: &str) -> usize {
+        text.matches(RETURNED).count() + text.matches(RETURNED_WITH_NOTES).count()
+    }
 
     #[test]
     fn third_appearance_requests_help_then_the_person_answers_on_a_new_screen() {
@@ -17174,6 +17675,65 @@ mod tests {
     }
 
     #[test]
+    fn returning_screen_notice_only_appears_on_the_return_request() {
+        for noted in [false, true] {
+            let form = |frame| screen(frame, false, 0, 0, 0);
+            let payment = |frame| screen(frame, true, 0, 0, 0);
+            let mut h = browser_task("Copy the payment reference into the form", form(1));
+            for turn in [1, 3] {
+                let away = act_and_fetch(&mut h, turn, "click 40 160", payment(turn + 1));
+                assert_eq!(return_notice_count(&request_text(&away)), 0);
+                if noted && turn == 1 {
+                    h.text(2, "note \"Reference 42\"\n");
+                }
+                let back = act_and_fetch(&mut h, turn + 1, "click 210 60", form(turn + 2));
+                let text = request_text(&back);
+                assert_eq!(return_notice_count(&text), usize::from(turn == 3));
+                assert!(text.contains("The screen changed significantly"));
+                if turn == 3 && noted {
+                    assert!(text.contains("Remembered notes:\n- Reference 42\n\n"));
+                    assert!(text.contains("You keep switching between the same screens and came back to this one 2 times. You already noted: Reference 42. Going back shows nothing new. Your reply must not switch again: if this screen has an empty field for that value, click the field and type it now; otherwise do the next step of the task here, or done. Only if this screen asks for a login, a verification code or a captcha: reply ask and tell the user what to do on it.\n\n[frame 5 "), "{text}");
+                }
+            }
+            let effects = h.text(5, "look\n");
+            let record = serde_json::to_string(saved(&effects).unwrap()).unwrap();
+            assert_eq!(return_notice_count(&record), 0);
+            let same = h.round_with_picture(6, form(6), None);
+            assert_eq!(return_notice_count(&request_text(&same)), 0);
+        }
+    }
+
+    #[test]
+    fn returning_screen_repeats_only_the_latest_three_notes_in_order() {
+        let mut h = browser_task("Compare", screen(1, true, 0, 0, 0));
+        let exact = "价".repeat(120);
+        let prefix = "单".repeat(119);
+        h.text(
+            1,
+            &format!(
+                "note \"old\"\nnote \"{exact}\"\nnote \"{prefix}号码\"\nnote \"Reference\n42.\"\n"
+            ),
+        );
+        for turn in [1, 3] {
+            act_and_fetch(&mut h, turn, "key escape", screen(turn + 1, false, 0, 0, 0));
+            let back = act_and_fetch(
+                &mut h,
+                turn + 1,
+                "click 40 90",
+                screen(turn + 2, true, 0, 0, 0),
+            );
+            let text = request_text(&back);
+            assert!(text.contains(&format!(
+                "Remembered notes:\n- old\n- {exact}\n- {prefix}号码\n- Reference / 42.\n\n"
+            )));
+            assert_eq!(return_notice_count(&text), usize::from(turn == 3));
+            if turn == 3 {
+                assert!(text.contains(&format!("You already noted: {exact}; {prefix}…; Reference 42. Going back shows nothing new.")));
+            }
+        }
+    }
+
+    #[test]
     fn returning_screen_replaces_repetition_notices_and_keeps_the_stuck_limit() {
         let mut h = browser_task("Compare", browser_picture(1, START_PAGE));
         for turn in 1..=11 {
@@ -17192,7 +17752,8 @@ mod tests {
             let effects = act_and_fetch(&mut h, turn, action, next);
             if turn == 4 {
                 let text = request_text(&effects);
-                assert!(text.contains(RETURNED) && !text.contains(BACK_AND_FORTH_NOTES_NOTICE));
+                assert!(text.contains(RETURNED_WITH_NOTES));
+                assert!(!text.contains(BACK_AND_FORTH_NOTES_NOTICE));
                 assert!(!text.contains(REVISIT_NOTICE));
             }
         }
@@ -20482,7 +21043,7 @@ mod tests {
             page.scene.focused_window_title = Some(format!("({turn}) Window"));
             act_and_fetch(&mut h, turn, alternating_scroll(turn), page);
         }
-        h.text(5, "zoom 20 20 100 100\n");
+        h.reply(5, "zoom 20 20 100 100\n");
         assert!(has_start_turn(&h.start_round(6, 6), 6));
         h.text(6, "wait 100\nlook\n");
         h.tick(100);
@@ -21234,7 +21795,7 @@ mod tests {
     fn zoom_is_attached_to_next_round() {
         let mut h = Harness::new(TaskSettings::default());
         h.start_task();
-        let effects = h.text(1, "zoom 100 100 200 200\n");
+        let effects = h.reply(1, "zoom 100 100 200 200\n");
         let zoom = effects.iter().find_map(|effect| match effect {
             Effect::Fetch { zoom, .. } => *zoom,
             _ => None,
@@ -21273,6 +21834,284 @@ mod tests {
             .filter(|part| matches!(part, super::super::engine::Part::Jpeg(_)))
             .count();
         assert_eq!(jpegs, 2);
+    }
+
+    const ZOOM_HINT: &str = "You have zoomed into this same screen for ";
+
+    fn zoom_reply(h: &mut Harness, turn: u64, reply: &str) -> String {
+        h.reply(turn, reply);
+        let next = h.start_round(turn + 1, turn + 1);
+        assert!(has_start_turn(&next, turn + 1));
+        request_text(&next)
+    }
+
+    #[test]
+    fn several_zooms_are_united_and_all_lines_stay_in_history() {
+        for (lines, expected) in [
+            (
+                "zoom 100 100 200 200\nzoom 300 150 400 260\n",
+                NormalizedRect {
+                    x1: 100,
+                    y1: 100,
+                    x2: 400,
+                    y2: 260,
+                },
+            ),
+            (
+                "zoom 100 100 200 200\nzoom 300 150 400 260\nzoom 150 120 180 180\n",
+                NormalizedRect {
+                    x1: 100,
+                    y1: 100,
+                    x2: 400,
+                    y2: 260,
+                },
+            ),
+        ] {
+            let mut h = Harness::new(TaskSettings::default());
+            h.start_task();
+            let effects = h.reply(1, lines);
+            let zoom = effects.iter().find_map(|effect| match effect {
+                Effect::Fetch { zoom, .. } => *zoom,
+                _ => None,
+            });
+            assert_eq!(zoom, Some(expected));
+            let request = request_text(&h.start_round(2, 2));
+            for line in lines.lines().take(2) {
+                assert!(request.contains(line), "{line} missing from history");
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_zooms_beside_valid_ones_are_reported_and_not_united() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        let effects = h.reply(
+            1,
+            "zoom 100 100 200 200\nzoom 1 2 3\nzoom 300 150 400 260\nzoom 100 100 5000 400\n",
+        );
+        let zoom = effects.iter().find_map(|effect| match effect {
+            Effect::Fetch { zoom, .. } => *zoom,
+            _ => None,
+        });
+        assert_eq!(
+            zoom,
+            Some(NormalizedRect {
+                x1: 100,
+                y1: 100,
+                x2: 400,
+                y2: 260,
+            })
+        );
+        let request = request_text(&h.start_round(2, 2));
+        assert!(request.contains("zoom 1 2 3"));
+        assert!(request.contains("zoom 100 100 5000 400"));
+        assert!(request.contains("zoom 300 150 400 260"));
+    }
+
+    #[test]
+    fn zoom_notice_starts_after_exactly_the_fourth_zoom_round() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        for turn in 1..=3 {
+            let text = zoom_reply(&mut h, turn, "zoom 20 20 100 100\n");
+            assert!(!text.contains(ZOOM_HINT), "round {turn}");
+        }
+        let text = zoom_reply(&mut h, 4, "zoom 20 20 100 100\n");
+        assert!(text.contains(
+            "You have zoomed into this same screen for 4 rounds. The full picture and the zoomed ones show all the detail there is; zooming again will not show more. Read the values now: write note with what you can read, then go on, or done \"answer\" if that is all the user asked for."
+        ));
+        let text = zoom_reply(&mut h, 5, "zoom 20 20 100 100\n");
+        assert!(text.contains(&format!("{ZOOM_HINT}5 rounds")));
+    }
+
+    #[test]
+    fn waits_looks_empty_and_invalid_zooms_neither_count_nor_reset() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        for turn in 1..=3 {
+            zoom_reply(&mut h, turn, "zoom 20 20 100 100\n");
+        }
+        h.reply(4, "wait 1\nlook\n");
+        h.tick(2);
+        let next = h.start_round(5, 5);
+        assert!(!request_text(&next).contains(ZOOM_HINT));
+        let text = zoom_reply(&mut h, 5, "zoom 100 100 5000 400\n");
+        assert!(!text.contains(ZOOM_HINT));
+        let text = zoom_reply(&mut h, 6, "  \n");
+        assert!(!text.contains(ZOOM_HINT));
+        let text = zoom_reply(&mut h, 7, "zoom 20 20 100 100\n");
+        assert!(text.contains(&format!("{ZOOM_HINT}4 rounds")));
+    }
+
+    #[test]
+    fn a_zoom_retry_after_an_interrupted_reply_does_not_count_twice() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        for turn in 1..=3 {
+            zoom_reply(&mut h, turn, "zoom 20 20 100 100\n");
+        }
+        h.text(4, "zoom 20 20 100 100\n");
+        interrupt_reply(&mut h, 4);
+        let retry = h.start_round(5, 5);
+        assert!(request_text(&retry).contains(&format!("{ZOOM_HINT}4 rounds")));
+        let text = zoom_reply(&mut h, 5, "zoom 30 30 120 120\n");
+        assert!(text.contains(&format!("{ZOOM_HINT}4 rounds")));
+        assert!(!text.contains(&format!("{ZOOM_HINT}5 rounds")));
+    }
+
+    fn four_zooms(h: &mut Harness) {
+        for turn in 1..=4 {
+            zoom_reply(h, turn, "zoom 20 20 100 100\n");
+        }
+    }
+
+    fn input_reset_round(h: &mut Harness, command: &str) -> String {
+        let id = h.machine.next_command;
+        let effects = h.reply(5, &format!("{command}\nlook\n"));
+        assert_eq!(act_commands(&effects), [id], "{command}");
+        h.result(id, ActionResult::Ok);
+        h.tick(400);
+        let next = h.start_round(6, 6);
+        assert!(has_start_turn(&next, 6), "{command}");
+        request_text(&next)
+    }
+
+    #[test]
+    fn notes_and_other_inputs_reset_the_zoom_run() {
+        for command in [
+            "click 100 100",
+            "move 100 100",
+            "key enter",
+            "type \"abc\"",
+            "scroll 100 100 down",
+        ] {
+            let mut h = Harness::new(TaskSettings::default());
+            h.start_task();
+            four_zooms(&mut h);
+            assert!(
+                !input_reset_round(&mut h, command).contains(ZOOM_HINT),
+                "{command}"
+            );
+        }
+
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        four_zooms(&mut h);
+        h.reply(5, "note \"partial value\"\n");
+        let next = h.start_round(6, 6);
+        assert!(!request_text(&next).contains(ZOOM_HINT));
+    }
+
+    #[test]
+    fn another_page_or_window_resets_but_unread_counts_do_not() {
+        for other in [
+            SceneState {
+                focused_window_title: Some("Other".into()),
+                ..scene()
+            },
+            SceneState {
+                focused_window_key: Some(uuid::Uuid::from_u128(19)),
+                ..scene()
+            },
+        ] {
+            let mut h = Harness::new(TaskSettings::default());
+            h.start_task();
+            for turn in 1..=3 {
+                zoom_reply(&mut h, turn, "zoom 20 20 100 100\n");
+            }
+            h.reply(4, "zoom 20 20 100 100\n");
+            let next = h.round_with_scene(5, 5, other);
+            assert!(!request_text(&next).contains(ZOOM_HINT));
+        }
+
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        for turn in 1..=3 {
+            h.reply(turn, "zoom 20 20 100 100\n");
+            let unread = SceneState {
+                focused_window_title: Some(format!("({turn}) Window")),
+                ..scene()
+            };
+            h.change_with_scene(turn + 1, h.now, 0.01, unread.clone());
+            let next = h.round_with_scene(turn + 1, turn + 1, unread);
+            assert!(!request_text(&next).contains(ZOOM_HINT));
+        }
+        h.reply(4, "zoom 20 20 100 100\n");
+        let unread = SceneState {
+            focused_window_title: Some("(4) Window".into()),
+            ..scene()
+        };
+        h.change_with_scene(5, h.now, 0.01, unread.clone());
+        let next = h.round_with_scene(5, 5, unread);
+        assert!(request_text(&next).contains(&format!("{ZOOM_HINT}4 rounds")));
+    }
+
+    #[test]
+    fn user_messages_resume_and_large_picture_changes_reset_the_zoom_run() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        four_zooms(&mut h);
+        h.input(Input::Say {
+            text: "read another value".into(),
+        });
+        let next = h.start_round(6, 6);
+        assert!(!request_text(&next).contains(ZOOM_HINT));
+
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        four_zooms(&mut h);
+        h.input(Input::Pause);
+        h.input(Input::Resume);
+        let next = h.start_round(6, 6);
+        assert!(!request_text(&next).contains(ZOOM_HINT));
+
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        four_zooms(&mut h);
+        h.text(5, "wait 100\n");
+        h.text_done(5, false);
+        h.change(6, h.now, false, LARGE_CHANGE_SHARE);
+        h.tick(120);
+        let next = h.start_round(6, 6);
+        assert!(!request_text(&next).contains(ZOOM_HINT));
+    }
+
+    #[test]
+    fn a_large_change_before_a_zoom_reply_finishes_keeps_it_from_counting() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        for turn in 1..=3 {
+            zoom_reply(&mut h, turn, "zoom 20 20 100 100\n");
+        }
+        h.text(4, "zoom 20 20 100 100\n");
+        h.change(5, h.now, false, LARGE_CHANGE_SHARE);
+        h.text_done(4, false);
+        let next = h.start_round(5, 5);
+        assert!(!request_text(&next).contains(ZOOM_HINT));
+    }
+
+    #[test]
+    fn switching_applications_resets_the_zoom_run() {
+        let mut h = Harness::apps();
+        h.start_task();
+        four_zooms(&mut h);
+        connect_switch(&mut h, 5, "switch Editor\n", "Editor");
+        let next = h.start_round(6, 6);
+        assert!(!request_text(&next).contains(ZOOM_HINT));
+    }
+
+    #[test]
+    fn zoom_notices_do_not_appear_during_cleanup() {
+        let mut h = browser_task("Read the guide", browser_picture(1, START_PAGE));
+        open_page(&mut h, 1, "key ctrl+2", GUIDE, false);
+        for turn in 2..=5 {
+            zoom_reply(&mut h, turn, "zoom 20 20 100 100\n");
+        }
+        h.text(6, "done \"Every half hour\"\n");
+        let check = request_text(&h.round_with_picture(7, browser_picture(7, START_PAGE), None));
+        assert!(check.contains("Before the user gets this answer, clean up"));
+        assert!(!check.contains(ZOOM_HINT));
     }
 
     #[test]
@@ -21992,7 +22831,7 @@ mod tests {
                     h.text(5, "note \"42\"\nlook\n");
                 }
                 "zoom" => {
-                    h.text(5, "zoom 20 20 100 100\n");
+                    h.reply(5, "zoom 20 20 100 100\n");
                 }
                 "empty" => {
                     h.text_done(5, false);
@@ -22678,6 +23517,7 @@ mod tests {
                 request(&effects),
                 &expected.build_request(RoundPrompt {
                     picture: Some(&page),
+                    list_cleanup: false,
                     zoom: None,
                     tab_strip: None,
                     elapsed: Duration::from_millis(ms),
@@ -22733,7 +23573,7 @@ mod tests {
         hidden(json);
         assert_eq!(record.view.pages, done.pages);
         assert_eq!(record.view.steps, done.steps);
-        let later = super::super::conversation::context(&[record]).unwrap();
+        let later = super::super::conversation::context(&[record], None).unwrap();
         assert!(!later.contains("News") && !later.contains("example.com"));
         hidden(later);
     }
@@ -23534,7 +24374,7 @@ mod tests {
     fn big_change_restart_preserves_the_requested_zoom_seed() {
         let mut h = Harness::new(TaskSettings::default());
         h.start_task();
-        let effects = h.text(1, "zoom 100 100 200 200\n");
+        let effects = h.reply(1, "zoom 100 100 200 200\n");
         assert!(effects
             .iter()
             .any(|effect| matches!(effect, Effect::Fetch { zoom: Some(_), .. })));

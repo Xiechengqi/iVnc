@@ -1,7 +1,7 @@
 use super::{
     engine::{Engine, EngineError, EngineErrorKind, EngineEvent},
     port::{AcquireOutcome, AgentError, AgentEvents, AgentPort, AgentPortEvent},
-    service::{CloseOutcome, Targets, TaskConnect},
+    service::{CloseOutcome, PortReplacement, Targets, TaskConnect},
     store::AgentStore,
     task::{
         AcquireInput, Annotation, CursorKind, Effect, FetchSuccess, Input, Target, TaskMachine,
@@ -118,7 +118,7 @@ enum PortMessage {
 enum OpMessage {
     App {
         input: Input,
-        port: Option<(AgentPort, AgentEvents)>,
+        port: Option<PortReplacement>,
     },
     Connected {
         connect: u64,
@@ -294,7 +294,7 @@ struct Runner {
     engine: watch::Sender<Engine>,
     targets: Targets,
     app_task: Option<JoinHandle<()>>,
-    replacement: Option<(AgentPort, AgentEvents)>,
+    replacement: Option<PortReplacement>,
     pending_acquire: Option<u64>,
     view_tx: watch::Sender<TaskView>,
     cursor_tx: broadcast::Sender<CursorUpdate>,
@@ -394,7 +394,10 @@ async fn fetch_pair(
             .map_err(|error| error.to_string());
     };
 
-    let first = tokio::join!(port.fetch(max_side, None), port.fetch(1280, Some(region)));
+    let first = tokio::join!(
+        port.fetch(max_side, None),
+        port.fetch(max_side, Some(region))
+    );
     match combine_pictures(first) {
         Ok((picture, zoom_picture)) if picture.frame == zoom_picture.frame => {
             return Ok(FetchSuccess {
@@ -407,7 +410,10 @@ async fn fetch_pair(
         Err(error) => return Err(error),
     }
 
-    let second = tokio::join!(port.fetch(max_side, None), port.fetch(1280, Some(region)));
+    let second = tokio::join!(
+        port.fetch(max_side, None),
+        port.fetch(max_side, Some(region))
+    );
     let (picture, zoom_picture) = combine_pictures(second)?;
     Ok(FetchSuccess {
         picture,
@@ -537,7 +543,20 @@ impl Runner {
     }
 
     fn handle_port_message(&mut self, message: PortMessage) {
-        if self.replacement.is_some() {
+        // Until input is released, the person can still take over the app
+        // we're about to stop. Never apply its screen or exit to the list.
+        if self.replacement.is_some()
+            && !matches!(
+                (&self.replacement, &message),
+                (
+                    Some(PortReplacement::List),
+                    PortMessage::Event {
+                        event: AgentPortEvent::Preempted { .. } | AgentPortEvent::StopRequested,
+                        ..
+                    }
+                )
+            )
+        {
             return;
         }
         match message {
@@ -912,16 +931,14 @@ impl Runner {
                     let tx = self.op_tx.clone();
                     self.app_task = Some(tokio::spawn(async move {
                         let message = match targets.close(&current, &cleanup, &name).await {
-                            Ok(CloseOutcome::Return(app, replacement, port, events)) => {
-                                OpMessage::App {
-                                    input: Input::ReturningForClose {
-                                        epoch,
-                                        replacement,
-                                        app,
-                                    },
-                                    port: Some((port, events)),
-                                }
-                            }
+                            Ok(CloseOutcome::Return(app, replacement, port)) => OpMessage::App {
+                                input: Input::ReturningForClose {
+                                    epoch,
+                                    replacement,
+                                    app,
+                                },
+                                port: Some(port),
+                            },
                             Ok(CloseOutcome::Stopped(id)) => OpMessage::closed(epoch, Ok(id)),
                             Err(error) => OpMessage::closed(epoch, Err(error)),
                         };
@@ -976,7 +993,7 @@ impl Runner {
                             .await
                             .map(|new| {
                                 new.map(|(target, connection, events)| {
-                                    port = Some((connection, events));
+                                    port = Some(PortReplacement::Connected(connection, events));
                                     target
                                 })
                             });
@@ -1001,18 +1018,24 @@ impl Runner {
                 Effect::RunningApps { epoch, round } => {
                     let targets = self.targets.clone();
                     let current = self.machine.target.clone();
+                    let cleanup = self
+                        .machine
+                        .cleaning_up_at_list()
+                        .then(|| self.machine.cleanup.clone());
                     let tx = self.op_tx.clone();
                     tokio::spawn(async move {
-                        let result =
-                            tokio::task::spawn_blocking(move || targets.running_apps(&current))
-                                .await
-                                .map_err(|error| error.to_string())
-                                .and_then(|result| result);
+                        let (result, remaining) = tokio::task::spawn_blocking(move || {
+                            let remaining = cleanup.map(|cleanup| targets.remaining(&cleanup));
+                            (targets.running_apps(&current), remaining)
+                        })
+                        .await
+                        .unwrap_or_else(|error| (Err(error.to_string()), None));
                         let _ = tx.send(OpMessage::App {
                             input: Input::RunningApps {
                                 epoch,
                                 round,
                                 result,
+                                remaining,
                             },
                             port: None,
                         });
@@ -1061,13 +1084,15 @@ impl Runner {
         if self.lease_ops_pending() {
             return;
         }
-        let Some((port, events)) = self.replacement.take() else {
+        let Some(replacement) = self.replacement.take() else {
             return;
         };
         if let Some(old) = &self.port {
             self.close_port(old.id);
         }
-        self.install_port(port, events);
+        if let PortReplacement::Connected(port, events) = replacement {
+            self.install_port(port, events);
+        }
         // A control or timeout may have cancelled the close while the old lease drained.
         if let Some((epoch, app)) = self.machine.close_after_switch(now()) {
             let targets = self.targets.clone();
@@ -2300,6 +2325,182 @@ pub(crate) mod tests {
             soon(handle.wait()).await;
             assert_eq!(apps.runtime("edit").0, AppStatus::Running);
             assert!(requests.len() <= 1);
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn list_cleanup_honors_takeover_stop_correction_and_restart_during_release() {
+        use super::super::{service::Applications, task::StepResult};
+        for action in ["takeover", "stop", "correction", "restart"] {
+            let (base, mut requests, server) = mock_server(|_, index| {
+                let reply = match index {
+                    1 => "start Editor\n",
+                    2 => "done \"saved\"\n",
+                    3 => "close Editor\n",
+                    _ => "ask \"Which file?\"\n",
+                };
+                vec![chat_response(reply, 1, 1)]
+            })
+            .await;
+            let apps = FakeApps::new();
+            apps.add("edit", "Editor", AppStatus::Stopped);
+            apps.ready.notify_one();
+            let factory = Arc::new(PortFactory::new(ScriptControls {
+                release: Gate::new(true),
+                ..ScriptControls::default()
+            }));
+            let handle = spawn_task(
+                1,
+                "Save the file".into(),
+                TaskSettings::default(),
+                test_engine(base),
+                Target::None,
+                Targets {
+                    apps: Some(apps.clone()),
+                    connector: factory_connector(&factory),
+                },
+            );
+            factory.wait_connects(1).await;
+            let old = factory.script(0);
+            old.wait_releases(1).await;
+            assert_eq!(handle.view.borrow().target, Target::None);
+            assert_eq!(apps.runtime("edit").0, AppStatus::Running);
+            assert!(old.state.lock().unwrap().lease.is_some());
+            assert_eq!(requests.len(), 3);
+            match action {
+                "takeover" => old.preempt(),
+                "stop" => handle.stop(),
+                "correction" => handle.say("Save another file"),
+                "restart" => {
+                    apps.set("edit", AppStatus::Running, Some(true));
+                    old.close();
+                    old.controls.release.open();
+                }
+                _ => unreachable!(),
+            }
+            let view = wait_view(&handle, |view| view.state != TaskState::Running).await;
+            assert_eq!(view.target, Target::None);
+            assert!(view.error.is_none());
+            if action == "correction" {
+                assert_eq!(view.reason, Some(PauseReason::Question));
+                assert!(view.summary.is_none() && view.picture.is_none());
+                assert_eq!(requests.len(), 4);
+                for _ in 0..3 {
+                    requests.try_recv().unwrap();
+                }
+                let last = requests.try_recv().unwrap().json().to_string();
+                assert!(last.contains("The picture is blank."));
+                assert!(last.contains("Save another file") && !last.contains("Your answer"));
+            } else {
+                assert_eq!(requests.len(), 3);
+                assert_eq!(view.summary.as_deref(), Some("saved"));
+                assert!(view.picture.is_some());
+                if action == "takeover" {
+                    assert_eq!(view.reason, Some(PauseReason::Takeover));
+                } else {
+                    assert_eq!(view.state, TaskState::Done);
+                }
+            }
+            let close = view.steps.iter().find(|step| step.kind == "close").unwrap();
+            if action == "restart" {
+                assert!(
+                    matches!(&close.result, StepResult::Rejected(e) if e.contains("restarted"))
+                );
+            } else {
+                assert_eq!(close.result, StepResult::Interrupted);
+                old.controls.release.open();
+            }
+            handle.stop();
+            soon(handle.wait()).await;
+            assert!(old.ops().contains(&PortOp::ReleaseFinished));
+            assert_eq!(apps.runtime("edit").0, AppStatus::Running);
+            assert_eq!(factory.connect_count(), 1);
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn list_cleanup_closes_other_live_launches_without_another_connection() {
+        use super::super::service::Applications;
+        for restarted in [false, true] {
+            let apps = FakeApps::new();
+            apps.add("a", "Editor", AppStatus::Stopped);
+            apps.add("b", "Chrome", AppStatus::Stopped);
+            let source = apps.clone();
+            let (base, mut requests, server) = mock_server(move |_, index| {
+                let reply = match index {
+                    1 => "start Editor\n",
+                    2 => "look\n",
+                    3 => "start Chrome\n",
+                    4 => "done \"saved\"\n",
+                    5 => {
+                        if restarted {
+                            source.set("a", AppStatus::Running, Some(true));
+                        }
+                        "close Chrome\n"
+                    }
+                    6 => "close Editor\n",
+                    _ => "ask \"Unexpected request\"\n",
+                };
+                vec![chat_response(reply, 1, 1)]
+            })
+            .await;
+            let controls = ScriptControls::default();
+            let mut changed = picture(2);
+            changed.scene.focused_window_title = Some("Document".into());
+            controls
+                .pictures
+                .lock()
+                .unwrap()
+                .extend([picture(1), changed]);
+            let factory = Arc::new(PortFactory::new(controls));
+            let handle = spawn_task(
+                1,
+                "Read both".into(),
+                TaskSettings::default(),
+                test_engine(base),
+                Target::None,
+                Targets {
+                    apps: Some(apps.clone()),
+                    connector: factory_connector(&factory),
+                },
+            );
+            for _ in 0..2 {
+                soon(apps.starting.notified()).await;
+                apps.ready.notify_one();
+            }
+            soon(handle.wait()).await;
+            let done = handle.view.borrow().clone();
+            assert_eq!(done.state, TaskState::Done);
+            assert_eq!(done.target, Target::None);
+            assert_eq!(done.summary.as_deref(), Some("saved"));
+            assert!(done.picture.is_some());
+            assert_eq!(factory.connect_count(), 2);
+            assert_eq!(apps.runtime("b").0, AppStatus::Stopped);
+            assert_eq!(
+                apps.runtime("a").0,
+                if restarted {
+                    AppStatus::Running
+                } else {
+                    AppStatus::Stopped
+                }
+            );
+            let mut prompts = Vec::new();
+            while let Ok(request) = requests.try_recv() {
+                let json = request.json();
+                let last = json["messages"].as_array().unwrap().last().unwrap();
+                prompts.push(last["content"][0]["text"].as_str().unwrap().to_owned());
+            }
+            assert_eq!(prompts.len(), if restarted { 5 } else { 6 });
+            assert!(prompts[4].contains(r#"Reply close "Chrome" now"#));
+            assert!(!prompts[4].contains(r#"Reply close "Editor""#));
+            if !restarted {
+                let last = &prompts[5];
+                assert!(last.contains("The picture is blank.") && !last.contains("[frame "));
+                assert!(last.contains(r#"Reply close "Editor" now"#) && !last.contains("Chrome"));
+                assert!(last.contains(r#"Your answer "saved" is kept"#));
+            }
             server.abort();
         }
     }

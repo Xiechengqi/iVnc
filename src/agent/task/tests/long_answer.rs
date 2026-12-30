@@ -74,6 +74,6 @@ fn notes_and_questions_survive_restart_and_use_one_line_in_history() {
     let record = saved_record(&h.reply(2, "done \"Red\nselected\""));
     assert_eq!(record.notes, ["A\nB"]);
     assert_eq!(record.view.summary.as_deref(), Some("Red\nselected"));
-    let prior = crate::agent::conversation::context(&[record]).unwrap();
+    let prior = crate::agent::conversation::context(&[record], None).unwrap();
     assert!(prior.contains("Notes:\n- A / B\nApplication at the end:"));
 }
