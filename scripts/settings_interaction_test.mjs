@@ -169,6 +169,7 @@ const cases = [
         await frame.locator('tr[data-app-id="builtin-chrome"] .btn-edit').click();
         const offer=frame.locator('#skill-market'), text=frame.locator('#skill-text');
         await offer.getByText('应用市场为这个应用准备了 2 个技能。',{exact:true}).waitFor();
+        assert.equal(await offer.locator('details').count(),0);
         assert(await frame.locator('#app-more').evaluate(el=>el.open));
         assert(await frame.locator('.app-modal').evaluate(el=>el.scrollWidth<=el.clientWidth+1));
         assert.equal(attempts,0);
@@ -201,6 +202,63 @@ const cases = [
         await frame.locator('#skill-list').getByText('Second guide').waitFor();
         assert.equal(await frame.locator('#skill-list .skill-item').count(),2);
         assert(await offer.isHidden());
+    }],
+    ['Edit names the community source and shows collapsed plain text again after a changed offer', async ({page,frame,calls}) => {
+        const app={id:'desk',name:'Desktop',app_type:'desktop',status:'stopped',exec_command:'desk'};
+        const raw='<img src=x onerror="alert(1)">\n**plain text** <script>bad()</script>\n'+'x'.repeat(100);
+        const market={source:'friends',source_name:{zh:'朋友的 <b>应用</b>',en:'Friends <b>apps</b>'},
+            id:'github',missing:2,digest:'a'.repeat(64),skills:[
+                {name:'first',description:'<b>First guide</b>',body:raw},
+                {name:'second',description:'Second guide',body:'Other text'},
+            ]};
+        let reads=0, added=false;
+        await page.route('**/api/apps',r=>r.fulfill({json:{apps:[app]}}));
+        await page.route('**/api/apps/desk',r=>r.fulfill({json:app}));
+        await page.route('**/api/apps/desk/skills',r=>{
+            reads++;
+            return r.fulfill({json:added?{skills:market.skills,market:null}:{skills:[],market}});
+        });
+        await page.route('**/api/market/adopt',r=>{
+            if (market.digest==='a'.repeat(64)) {
+                market.digest='b'.repeat(64);
+                market.skills[0].body='Revised instructions';
+                return r.fulfill({status:409,json:{code:'market_changed',error:'changed'}});
+            }
+            added=true;
+            return r.fulfill({json:{ok:true}});
+        });
+        await page.setViewportSize({width:390,height:844});
+        await frame.locator('#nav-apps').click();
+        await frame.locator('tr[data-app-id="desk"] .btn-edit').click();
+        const offer=frame.locator('#skill-market'), first=offer.locator('details').first();
+        await offer.getByText('社区来源“朋友的 <b>应用</b>”为这个应用准备了 2 个技能。',{exact:true}).waitFor();
+        assert.deepEqual(await offer.locator('summary').allTextContents(),['first','second']);
+        assert.equal(await offer.locator('details[open]').count(),0);
+        await first.locator('summary').click();
+        assert.equal(await first.locator('p').innerText(),'<b>First guide</b>');
+        assert.equal(await first.locator('pre').textContent(),raw);
+        assert.equal(await offer.locator('b, img, script').count(),0);
+        assert(await offer.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+        await frame.evaluate(()=>window.dispatchEvent(new StorageEvent('storage',{key:'ivnc.lang',newValue:'en'})));
+        await offer.getByText('Community source “Friends <b>apps</b>” has 2 skills for this app.',{exact:true}).waitFor();
+        assert(await first.locator('pre').isVisible());
+        const writes=()=>calls.filter(c=>c.url==='/api/market/adopt');
+        assert.equal(writes().length,0);
+        await offer.getByRole('button',{name:'Add',exact:true}).click();
+        await frame.locator('#skill-error').getByText('This app was just updated. Review it again before you continue.').waitFor();
+        assert.equal(writes().length,1);
+        assert.equal(reads,2);
+        assert.equal(await offer.locator('details[open]').count(),0);
+        await first.locator('summary').click();
+        assert.equal(await first.locator('pre').innerText(),'Revised instructions');
+        await offer.getByRole('button',{name:'Add',exact:true}).click();
+        await offer.waitFor({state:'hidden'});
+        await frame.locator('#skill-list').getByText('Second guide').waitFor();
+        assert.equal(await frame.locator('#skill-error').textContent(),'');
+        assert.deepEqual(writes().map(w=>w.body),['a','b'].map(c=>({
+            source:'friends',id:'github',app_id:app.id,digest:c.repeat(64),
+        })));
+        assert(writes().every(w=>w.method==='POST' && w.csrf==='fixture-csrf'));
     }],
     ['Phone skills editor, both languages and discard guard on Escape and dialog close', async ({page,frame,calls}) => {
         const app = {id:'desk',name:'Desktop',app_type:'desktop',status:'stopped',exec_command:'desk'};

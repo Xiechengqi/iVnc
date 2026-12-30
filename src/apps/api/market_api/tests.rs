@@ -72,7 +72,7 @@ async fn install_records_exact_files_and_the_ai_snapshot_and_survives_edits() {
     let listing = catalog(&state, BOTH).unwrap();
     assert_eq!(
         listing["sources"],
-        json!([{"id":"official","name":{"en":"iVnc","zh":"iVnc 官方"}}])
+        json!([{"id":"official","name":{"en":"iVnc","zh":"iVnc 官方"},"url":null,"checked_at":null,"error":null,"builtin":true}])
     );
     let package = listed(&listing, "xiaohongshu");
     assert_eq!(package["installed"], json!([{"id": id, "name": "小红书"}]));
@@ -421,4 +421,299 @@ async fn adopt_checks_capacity_before_writes_and_rolls_back_only_its_own_files()
     adopt_request(&state, "chrome", id, StatusCode::OK).await;
     assert_eq!(state.skills.names(id).unwrap().len(), 20);
     fs::remove_dir_all(root).unwrap();
+}
+
+async fn market_request(
+    state: &Arc<AppsState>,
+    path: &str,
+    input: Value,
+    expected: StatusCode,
+) -> Value {
+    use axum::{body::Body, http::Request};
+    use tower::Service;
+    let method = if input.is_null() { "DELETE" } else { "POST" };
+    let request = Request::builder()
+        .method(method)
+        .uri(format!("/api/market/{path}"))
+        .header("content-type", "application/json")
+        .body(Body::from(input.to_string()))
+        .unwrap();
+    response(router(state.clone()).call(request).await.unwrap(), expected).await
+}
+
+#[tokio::test]
+async fn source_ids_can_be_the_same_as_action_names() {
+    use market::test_support::{archive, Server};
+    let state = AppsState::for_test(None, None);
+    let server = Server::new().await;
+    state.market.test_client(&server.client);
+    for id in ["preview", "refresh"] {
+        server.ok(archive(id, "Initial"));
+        let preview = state.market.preview(server.url.clone()).await.unwrap();
+        state
+            .market
+            .add(preview["token"].as_str().unwrap())
+            .unwrap();
+        market_request(
+            &state,
+            &format!("sources/{id}"),
+            Value::Null,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(state.market.snapshot().unwrap().list().len(), 1);
+    }
+    fs::remove_dir_all(state.test_entries.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn community_preview_install_adopt_review_update_and_remove_are_source_scoped() {
+    use market::test_support::{pack, source, Server};
+    let state = AppsState::for_test(None, None);
+    let home = state.test_entries.parent().unwrap();
+    let server = Server::new().await;
+    state.market.test_client(&server.client);
+    let mut files = source("friends", "Original");
+    files.insert("apps/broken/app.json".into(), b"{}".to_vec());
+    let archive = pack(&files, &[]);
+    server.ok(archive.clone());
+    let preview = market_request(
+        &state,
+        "sources/preview",
+        json!({"url":server.url}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        preview["source"],
+        json!({"id":"friends","name":{"zh":"社区","en":"Community"}})
+    );
+    assert_eq!(preview["skipped"], 1);
+    assert_eq!(preview["apps"][0]["skills"], json!(["guide"]));
+    assert_eq!(preview["apps"][0]["url"], "https://example.test/");
+    assert!(!home.join("market").exists());
+    let token = json!({"token":preview["token"]});
+    market_request(&state, "sources", token.clone(), StatusCode::OK).await;
+    market_request(&state, "sources", token, StatusCode::CONFLICT).await;
+    assert_eq!(
+        fs::read(home.join("market/friends.tar.gz")).unwrap(),
+        archive
+    );
+    let friends = || {
+        catalog(&state, BOTH).unwrap()["apps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["source"] == "friends" && p["id"] == "github")
+            .unwrap()
+            .clone()
+    };
+    custom(&state, "mine", Some("https://example.test/custom"));
+    let reviewed = |id: &str| json!({"source":"friends","id":"github","app_id":id,"digest":friends()["digest"]});
+    let pair = reviewed("mine");
+    assert_eq!(
+        skill_list(&state, "mine").await["market"],
+        json!({"source":"friends","id":"github","missing":1,"digest":pair["digest"],
+            "source_name":preview["source"]["name"],"skills":[{"name":"guide","description":"Test","body":"Original"}]})
+    );
+    adopt_request(&state, "github", "mine", StatusCode::CONFLICT).await;
+    market_request(&state, "adopt", pair.clone(), StatusCode::OK).await;
+    let input = json!({"source":"friends","id":"github","lang":"en","digest":friends()["digest"]});
+    let installed = response(
+        install_with(state.clone(), input, BOTH).await,
+        StatusCode::CREATED,
+    )
+    .await;
+    let id = installed["app"]["id"].as_str().unwrap();
+    assert_eq!(installed["app"]["url"], "https://example.test/");
+    assert_eq!(friends()["installed"].as_array().unwrap().len(), 2);
+    assert!(
+        listed(&catalog(&state, BOTH).unwrap(), "github")["installed"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    let new = |name: &str| format!("---\nname: {name}\ndescription: Test\n---\nNew\n");
+    files.insert(
+        "apps/github/skills/guide/SKILL.md".into(),
+        new("guide").into_bytes(),
+    );
+    files.insert(
+        "apps/github/skills/extra/SKILL.md".into(),
+        new("extra").into_bytes(),
+    );
+    server.ok(pack(&files, &[]));
+    market_request(
+        &state,
+        "sources/refresh",
+        json!({"id":"friends"}),
+        StatusCode::OK,
+    )
+    .await;
+    market::update_official_skills(&state.store, &state.skills);
+    let guide = |id: &str| state.skills.document(id, "guide").unwrap().unwrap();
+    assert!(guide(id).contains("Original"));
+    let copy = |id: &str| {
+        friends()["installed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == id)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(copy(id)["updates"], json!(["extra", "guide"]));
+    assert_eq!(
+        copy(id)["changes"][1],
+        json!({"name":"guide","installed":guide(id),"new":new("guide")})
+    );
+    let path = home.join("app-skills/mine/guide/SKILL.md");
+    fs::write(&path, "owner edit").unwrap();
+    assert_eq!(copy("mine")["updates"], json!(["extra"]));
+    market_request(
+        &state,
+        "update",
+        json!({"source":"official","id":"github","app_id":id}),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    market_request(&state, "update", reviewed("mine"), StatusCode::OK).await;
+    assert_eq!(guide("mine"), "owner edit");
+    assert_eq!(guide(id).lines().last(), Some("Original"));
+    market_request(&state, "update", reviewed(id), StatusCode::OK).await;
+    assert_eq!(guide(id), new("guide"));
+    assert_eq!(copy(id)["updates"], json!([]));
+    // Retire an unchanged skill but leave an edited skill and a manual deletion alone.
+    state.skills.delete("mine", "extra").unwrap();
+    files.remove("apps/github/skills/guide/SKILL.md");
+    server.ok(pack(&files, &[]));
+    market_request(
+        &state,
+        "sources/refresh",
+        json!({"id":"friends"}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(copy("mine")["updates"], json!([]));
+    assert_eq!(copy(id)["updates"], json!(["guide"]));
+    assert_eq!(copy(id)["changes"][0]["new"], Value::Null);
+    market_request(&state, "update", reviewed(id), StatusCode::OK).await;
+    assert!(state.skills.document(id, "guide").unwrap().is_none());
+
+    let before = state.store.list().unwrap().len();
+    market_request(&state, "sources/friends", Value::Null, StatusCode::OK).await;
+    assert!(!home.join("market/friends.tar.gz").exists());
+    assert_eq!(
+        catalog(&state, BOTH).unwrap()["sources"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(state.store.list().unwrap().len(), before);
+    assert_eq!(
+        state.store.get(id).unwrap().market.unwrap().source,
+        "friends"
+    );
+    assert_eq!(guide("mine"), "owner edit");
+    assert_eq!(
+        state.skills.document(id, "extra").unwrap().unwrap(),
+        new("extra")
+    );
+    market_request(&state, "update", pair, StatusCode::NOT_FOUND).await;
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test]
+async fn missing_or_superseded_digest_cannot_install_adopt_or_update() {
+    use market::test_support::{pack, source, Server};
+    let state = AppsState::for_test(None, None);
+    let home = state.test_entries.parent().unwrap();
+    let server = Server::new().await;
+    state.market.test_client(&server.client);
+    server.ok(pack(&source("friends", "Reviewed"), &[]));
+    let preview = state.market.preview(server.url.clone()).await.unwrap();
+    state
+        .market
+        .add(preview["token"].as_str().unwrap())
+        .unwrap();
+    let listing = catalog(&state, BOTH).unwrap();
+    assert!(listed(&listing, "github").get("digest").is_none());
+    let old = &listing["apps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|pkg| pkg["source"] == "friends")
+        .unwrap()["digest"];
+    assert_eq!(old.as_str().unwrap().len(), 64);
+    for id in ["owned", "candidate"] {
+        custom(&state, id, Some("https://example.test/"));
+    }
+    market_request(
+        &state,
+        "adopt",
+        json!({"source":"friends","id":"github","app_id":"owned","digest":old}),
+        StatusCode::OK,
+    )
+    .await;
+    save(&state, "candidate", "guide");
+    let before = state.store.order().unwrap();
+    let origin = state.store.get("owned").unwrap().market.unwrap();
+    let document = |id: &str| state.skills.document(id, "guide").unwrap().unwrap();
+    let personal = document("candidate");
+    let original = document("owned");
+
+    // Same version, different skill bytes. The editor should offer only the
+    // missing document, bound to the digest of the entire current package.
+    let mut changed = source("friends", "Unseen");
+    changed.insert(
+        "apps/github/skills/extra/SKILL.md".into(),
+        b"---
+name: extra
+description: Added
+---
+Unseen too"
+            .to_vec(),
+    );
+    server.ok(pack(&changed, &[]));
+    state.market.refresh(Some("friends")).await.unwrap();
+    let editor = &skill_list(&state, "candidate").await["market"];
+    assert_ne!(editor["digest"], *old);
+    assert_eq!(editor["missing"], 1);
+    assert_eq!(
+        editor["skills"],
+        json!([{"name":"extra","description":"Added","body":"Unseen too"}])
+    );
+    let creation_id = uuid::Uuid::new_v4().to_string();
+    for digest in [None, Some(old), Some(&json!(123))] {
+        for (route, mut input) in [
+            ("install", json!({"creation_id":creation_id,"lang":"zh"})),
+            ("adopt", json!({"app_id":"candidate"})),
+            ("update", json!({"app_id":"owned"})),
+        ] {
+            input["source"] = json!("friends");
+            input["id"] = json!("github");
+            if let Some(digest) = digest {
+                input["digest"] = digest.clone();
+            }
+            let error = market_request(&state, route, input, StatusCode::CONFLICT).await;
+            assert_eq!(error["code"], "market_changed", "{route}");
+            assert_eq!(state.store.order().unwrap(), before);
+            assert!(state.store.get_optional(&creation_id).unwrap().is_none());
+            assert!(!home.join("app-skills").join(&creation_id).exists());
+            assert!(!state.test_entries.exists());
+            assert!(state.store.get("candidate").unwrap().market.is_none());
+            assert_eq!(
+                state.store.get("owned").unwrap().market.as_ref(),
+                Some(&origin)
+            );
+            assert_eq!(document("candidate"), personal);
+            assert_eq!(document("owned"), original);
+            for id in ["candidate", "owned"] {
+                assert!(state.skills.document(id, "extra").unwrap().is_none());
+            }
+        }
+    }
+    fs::remove_dir_all(home).unwrap();
 }

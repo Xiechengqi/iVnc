@@ -422,3 +422,32 @@ fn startup_isolates_broken_files_and_ignores_other_sources_and_missing_packages(
         github(&new).origin()
     );
 }
+
+#[test]
+fn digest_covers_parsed_manifest_and_all_exact_documents_in_name_order() {
+    let mut files = test_support::source("friends", "Guide");
+    let skill = "apps/github/skills/alpha/SKILL.md";
+    files.insert(
+        skill.into(),
+        b"---\nname: alpha\ndescription: First\n---\nInstructions".to_vec(),
+    );
+    let digest = |files: &Files| github(&read(files).unwrap()).digest.clone().unwrap();
+    let initial = digest(&files);
+    let app = "apps/github/app.json";
+    let mut manifest: Value = serde_json::from_slice(&files[app]).unwrap();
+    manifest["ignored"] = json!(true);
+    files.insert(app.into(), serde_json::to_vec(&manifest).unwrap());
+    assert_eq!(digest(&files), initial);
+    manifest["summary"]["en"] = json!("Revised description");
+    files.insert(app.into(), serde_json::to_vec(&manifest).unwrap());
+    let changed = digest(&files);
+    assert_ne!(changed, initial);
+    for path in [skill, "apps/github/skills/guide/SKILL.md"] {
+        let mut edited = files.clone();
+        // Even an extra trailing newline that the rendered body trims matters.
+        edited.get_mut(path).unwrap().push(b'\n');
+        assert_ne!(digest(&edited), changed);
+        edited.remove(path);
+        assert_ne!(digest(&edited), changed);
+    }
+}

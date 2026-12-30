@@ -2797,13 +2797,22 @@ mod tests {
                 .await
                 .unwrap()
         };
-        assert_eq!(call(Request::get("/api/market")).await.status(), 401);
-        assert_eq!(
-            call(Request::post("/api/market/install")).await.status(),
-            401
-        );
-        assert_eq!(call(Request::post("/api/market/adopt")).await.status(), 401);
-        for path in ["/api/market", "/api/market/install", "/api/market/adopt"] {
+        for path in [
+            "/api/market",
+            "/api/market/install",
+            "/api/market/adopt",
+            "/api/market/sources",
+            "/api/market/sources/preview",
+            "/api/market/sources/refresh",
+            "/api/market/sources/community",
+            "/api/market/update",
+        ] {
+            let request = match path {
+                "/api/market" => Request::get(path),
+                "/api/market/sources/community" => Request::delete(path),
+                _ => Request::post(path),
+            };
+            assert_eq!(call(request).await.status(), 401, "{path}");
             assert!(!worker_path_allowed(path));
             let remote = Request::get(format!("/remote/v1/apps/shared/data{path}"))
                 .header(header::AUTHORIZATION, format!("Bearer {token}"));
@@ -3670,6 +3679,11 @@ mod tests {
             "/api/market",
             "/api/market/install",
             "/api/market/adopt",
+            "/api/market/sources",
+            "/api/market/sources/preview",
+            "/api/market/sources/refresh",
+            "/api/market/sources/community",
+            "/api/market/update",
             "/api/agent/ws",
             "/api/agent/tasks",
             "/api/agent/tasks/42",
@@ -3720,6 +3734,11 @@ mod tests {
             "/api/market",
             "/api/market/install",
             "/api/market/adopt",
+            "/api/market/sources",
+            "/api/market/sources/preview",
+            "/api/market/sources/refresh",
+            "/api/market/sources/community",
+            "/api/market/update",
             "/api/apps/chrome/start",
             "/api/apps/chrome/name",
             "/api/capabilities",
@@ -3763,6 +3782,11 @@ mod tests {
         for path in [
             "/api/market/install",
             "/api/market/adopt",
+            "/api/market/sources",
+            "/api/market/sources/preview",
+            "/api/market/sources/refresh",
+            "/api/market/sources/community",
+            "/api/market/update",
             "/api/agent/picture",
             "/api/agent",
             "/api/agent/config",

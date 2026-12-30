@@ -14,7 +14,12 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, sync::LazyLock};
 
+mod archive;
+mod download;
+mod sources;
 mod update;
+pub use archive::check;
+pub(super) use sources::{Snapshot, Sources};
 pub(super) use update::update_official_skills;
 
 #[derive(RustEmbed)]
@@ -71,7 +76,7 @@ pub(super) struct Source {
     #[serde(skip_serializing)]
     format: u32,
     pub id: String,
-    name: Localized,
+    pub name: Localized,
 }
 
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
@@ -106,6 +111,8 @@ pub(super) struct Skill {
 #[derive(Serialize)]
 pub(super) struct Package {
     pub source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
     #[serde(flatten)]
     pub manifest: Manifest,
     pub icon: Option<String>,
@@ -142,6 +149,7 @@ impl Package {
 pub(super) struct Catalog {
     pub source: Source,
     pub apps: Vec<Package>,
+    skipped: BTreeMap<String, String>,
 }
 
 type WebHost = (String, Option<u16>);
@@ -197,9 +205,10 @@ fn package(source: &str, id: &str, files: BTreeMap<&str, &[u8]>) -> Result<Packa
     ) {
         return Err("Unknown category".into());
     }
-    if manifest.color.len() != 7
-        || !manifest.color.starts_with('#')
-        || !manifest.color[1..].bytes().all(|c| c.is_ascii_hexdigit())
+    if !manifest
+        .color
+        .strip_prefix('#')
+        .is_some_and(|rgb| rgb.len() == 6 && rgb.bytes().all(|c| c.is_ascii_hexdigit()))
     {
         return Err("Expected a #rrggbb color".into());
     }
@@ -238,8 +247,19 @@ fn package(source: &str, id: &str, files: BTreeMap<&str, &[u8]>) -> Result<Packa
             }
         }
     }
+    let digest = if source == "official" {
+        None
+    } else {
+        // Hash the parsed fields and exact SKILL.md files. JSON frames each
+        // string unambiguously and the map orders skills by name.
+        let texts: BTreeMap<_, _> = skills.iter().map(|s| (&s.name, &s.raw)).collect();
+        let mut hasher = Sha256::new();
+        serde_json::to_writer(&mut hasher, &(&manifest, texts)).map_err(|e| e.to_string())?;
+        Some(format!("{:x}", hasher.finalize()))
+    };
     Ok(Package {
         source: source.into(),
+        digest,
         manifest,
         icon,
         skills,
@@ -275,13 +295,21 @@ fn read(files: &Files) -> Result<Catalog, String> {
         }
     }
     let mut apps = Vec::new();
+    let mut skipped = BTreeMap::new();
     for (id, files) in directories {
         match package(&source.id, id, files) {
             Ok(app) => apps.push(app),
-            Err(error) => log::warn!("Skipping market package {id:?}: {error}"),
+            Err(error) => {
+                log::warn!("Skipping market package {id:?}: {error}");
+                skipped.insert(id.to_owned(), error);
+            }
         }
     }
-    Ok(Catalog { source, apps })
+    Ok(Catalog {
+        source,
+        apps,
+        skipped,
+    })
 }
 
 pub(super) fn builtin() -> Result<&'static Catalog, String> {
@@ -300,3 +328,6 @@ pub(super) fn builtin() -> Result<&'static Catalog, String> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(super) mod test_support;

@@ -43,6 +43,15 @@ pub enum Command {
     Run(RunArgs),
     /// Print environment variables for connecting to a running iVnc instance
     Env,
+    /// Work with an app market source locally
+    #[command(subcommand)]
+    Market(MarketCommand),
+}
+
+#[derive(Subcommand, Debug)]
+pub enum MarketCommand {
+    /// Validate a source folder or gzip-compressed tar archive
+    Check { path: PathBuf },
 }
 
 #[derive(Parser, Debug, Clone)]
@@ -150,6 +159,15 @@ impl RunArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn market_check_is_a_standalone_command() {
+        let cli = Cli::try_parse_from(["ivnc", "market", "check", "my market.tar.gz"]).unwrap();
+        assert!(
+            matches!(cli.command, Some(Command::Market(MarketCommand::Check { path })) if path == std::path::Path::new("my market.tar.gz"))
+        );
+        assert!(Cli::try_parse_from(["ivnc", "market", "check"]).is_err());
+    }
 
     #[test]
     fn legacy_auth_user_is_accepted_but_hidden() {
