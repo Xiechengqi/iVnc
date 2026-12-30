@@ -1041,6 +1041,28 @@ const cases=[
   await page.locator('.agent-marks').waitFor({state:'detached'});
  }
 }],
+...[1280,390,320].map(width=>[width+' px sidebar keeps the full answer time before a long app name',async page=>{
+ await page.clock.setFixedTime(new Date('2026-12-28T06:00:00Z'));
+ const ended_at=await page.evaluate(()=>new Date(2025,11,26,14,32).getTime());
+ api.tasks=[record(1,'查看天气',{ended_at,target:{app:'browser',name:'Chrome'.repeat(40)}})];
+ await openHistory(page);
+ await page.locator('.ai-talks li button:first-child').click();
+ const stamp=page.locator('.chat-time time');
+ for(const lang of ['zh','en']){
+  await page.evaluate(lang=>fixture.setLang(lang),lang);
+  assert.equal(await stamp.textContent(),lang==='zh'?'2025年12月26日 14:32':'Dec 26, 2025, 14:32');
+  for(const colorScheme of ['light','dark']){
+   await page.emulateMedia({colorScheme});
+   assert(await stamp.evaluate(el=>{
+    const line=el.parentElement.getBoundingClientRect(),range=document.createRange();
+    range.selectNodeContents(el);
+    const text=range.getBoundingClientRect();
+    return text.width>0&&text.left>=line.left-1&&text.right<=line.right+1&&range.getClientRects().length===1
+     &&[...document.querySelectorAll('.agent-sidebar,.chat-scroll,.chat-card,.chat-info')].every(n=>n.scrollWidth<=n.clientWidth+1);
+   }));
+  }
+ }
+}]),
 ['conversations show state and time, shared details, scroll position and local Escape',async page=>{
  api.tasks=historyRows();
  const unsafe=api.tasks.at(-1);

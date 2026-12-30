@@ -13,7 +13,7 @@ const STRINGS = {
         running: '进行中', paused: '已暂停', done: '已完成', stopped: '已停止', question: '等你回答',
         respond: '回答', screenDone: '已在屏幕上处理好，继续', screenReply: '我已在屏幕上处理好，请继续。',
         notify: '有事时弹出通知', sound: '有事时响提示音', noPermission: '浏览器没有允许通知，改用提示音',
-        connecting: '连接中断，正在重连…', stepCount: n => `${n} 步`, stepsTitle: '步骤',
+        connecting: '连接中断，正在重连…', stepCount: n => `${n} 步`, stepsTitle: '步骤', yesterday: '昨天',
         tokens: (input, cached, output) => `Token：输入 ${input} · 缓存 ${cached} · 输出 ${output}`,
         timingTitle: '最后一轮计时', noSteps: '还没有已完成的步骤。',
         taskRunning: '任务正在运行', taskPaused: '任务已暂停', taskDone: '任务已完成', taskStopped: '任务已停止',
@@ -69,7 +69,7 @@ const STRINGS = {
         respond: 'Answer', screenDone: 'Done on the screen, go on', screenReply: 'I have done it on the screen. Please go on.',
         notify: 'Show a notification when the AI needs you or is done', sound: 'Play a sound when the AI needs you or is done',
         noPermission: 'The browser did not allow notifications. Using sound instead.',
-        connecting: 'Connection lost; reconnecting…', stepCount: n => `${n} ${n === 1 ? 'step' : 'steps'}`, stepsTitle: 'Steps',
+        connecting: 'Connection lost; reconnecting…', stepCount: n => `${n} ${n === 1 ? 'step' : 'steps'}`, stepsTitle: 'Steps', yesterday: 'Yesterday',
         tokens: (input, cached, output) => `Tokens: input ${input} · cached ${cached} · output ${output}`,
         timingTitle: 'Last round timing', noSteps: 'No completed steps yet.',
         taskRunning: 'Task is running', taskPaused: 'Task paused', taskDone: 'Task done', taskStopped: 'Task stopped',
@@ -126,6 +126,32 @@ function durationText(seconds) {
     const minutes = Math.floor(total / 60), rest = total % 60;
     if (getLang() === 'zh') return minutes ? `${minutes} 分 ${rest} 秒` : `${rest} 秒`;
     return minutes ? `${minutes} min ${rest} s` : `${rest} s`;
+}
+
+export function createEndTimeFormatter(now = new Date()) {
+    const lang = getLang();
+    const today = now.toDateString();
+    const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1).toDateString();
+    const time = { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' };
+    const monthDay = { ...time, month: 'short', day: 'numeric' };
+    const clock = new Intl.DateTimeFormat(lang, time);
+    const thisYear = new Intl.DateTimeFormat(lang, monthDay);
+    const otherYear = new Intl.DateTimeFormat(lang, { ...monthDay, year: 'numeric' });
+    const full = new Intl.DateTimeFormat(lang, { dateStyle: 'full', timeStyle: 'medium', hourCycle: 'h23' });
+    return {
+        today,
+        format(endedAt) {
+            if (!Number.isSafeInteger(endedAt)) return null;
+            const date = new Date(endedAt);
+            // Also reject out-of-range dates and seconds mistaken for milliseconds.
+            if (!Number.isFinite(date.getTime()) || date.getFullYear() <= 1970) return null;
+            const day = date.toDateString();
+            const text = day === today ? clock.format(date)
+                : day === yesterday ? tr('yesterday') + ' ' + clock.format(date)
+                : date.getFullYear() === now.getFullYear() ? thisYear.format(date) : otherYear.format(date);
+            return { text, dateTime: date.toISOString(), title: full.format(date) };
+        },
+    };
 }
 
 function quotedLabel(text) {

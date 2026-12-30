@@ -2,7 +2,7 @@ import chatStyles from './agent-chat.css?inline';
 import { getLang, onLangChange } from './lib/i18n.js?v=1';
 import { appendLinks, parseAnswer, renderAnswer, answerCopy, answerLine } from './agent-answer.js';
 import {
-    tr, live, ended, asking, stateText, durationText, createActivity, pauseText, errorText, commandText,
+    tr, live, ended, asking, stateText, durationText, createEndTimeFormatter, createActivity, pauseText, errorText, commandText,
     recentActions, stepFailure, timingText, fmtNumber, taskError, showSettings,
 } from './agent-text.js';
 
@@ -488,6 +488,8 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
         recent.setAttribute('role', 'list');
         recent.setAttribute('aria-label', tr('recent'));
         const activity = node('div', 'chat-activity'), time = node('div', 'chat-time');
+        const stamp = document.createElement('time'), elapsed = node('span', '');
+        time.append(elapsed);
         const detail = node('div', 'chat-service-message');
         const actions = node('div', 'chat-actions');
         const pause = button('chat-pause', '', pauseOrResume);
@@ -508,7 +510,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
         meta.append(steps, details);
         article.append(request, additions, answer, body, meta);
         flow.append(article);
-        const card = { article, answer, body, activity, time, actions, pause, screen, stop, task: null };
+        const card = { article, answer, body, activity, stamp, elapsed, actions, pause, screen, stop, task: null };
         steps.ontoggle = () => { if (steps.open) renderSteps(list, card.task); };
         card.update = next => {
             const previous = card.task;
@@ -585,10 +587,19 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
     }
 
     function updateTime(card) {
-        const { task, time, count } = card;
+        const { task, stamp, elapsed, count } = card;
+        const end = ended(task) && endTimes.format(task.ended_at);
+        if (end) {
+            if (stamp.dateTime !== end.dateTime) stamp.dateTime = end.dateTime;
+            if (stamp.title !== end.title) stamp.title = end.title;
+            if (stamp.textContent !== end.text) stamp.textContent = end.text;
+            if (!stamp.parentNode) elapsed.before(stamp);
+        } else if (stamp.parentNode) stamp.remove();
         const delta = connected && task === current && task.state === 'running' ? (performance.now() - received) / 1000 : 0;
         const duration = durationText((task.elapsed_running || 0) + delta);
-        time.textContent = [count, hasResult(task) ? duration : t().elapsed(duration), hasResult(task) && task.target?.name].filter(Boolean).join(' · ');
+        const parts = [count, hasResult(task) ? duration : t().elapsed(duration), hasResult(task) && task.target?.name];
+        const text = (end ? ' · ' : '') + parts.filter(Boolean).join(' · ');
+        if (elapsed.textContent !== text) elapsed.textContent = text;
     }
 
     function announce(task) {
@@ -714,7 +725,9 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
         load();
     }
 
+    let endTimes;
     function translate() {
+        endTimes = createEndTimeFormatter();
         scroll.setAttribute('aria-label', t().messages);
         input.setAttribute('aria-label', t().message);
         view.textContent = tr('view');
@@ -732,7 +745,13 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
     const observer = new ResizeObserver(followLatest);
     observer.observe(flow);
     observer.observe(scroll);
+    function refreshEndTimes() {
+        endTimes = createEndTimeFormatter();
+        for (const card of cards.values()) if (ended(card.task)) updateTime(card);
+    }
+    document.addEventListener('visibilitychange', refreshEndTimes);
     const clock = setInterval(() => {
+        if (new Date().toDateString() !== endTimes.today) refreshEndTimes();
         const card = cards.get(current?.id);
         if (card && current.state === 'running' && connected) updateTime(card);
     }, 1000);
@@ -796,6 +815,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
             unstate();
             unmessage();
             loading?.abort();
+            document.removeEventListener('visibilitychange', refreshEndTimes);
             clearInterval(clock);
             clearTimeout(copyTimer);
             observer.disconnect();
