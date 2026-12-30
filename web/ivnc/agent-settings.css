@@ -22,6 +22,7 @@
 #agent-settings-message { min-height: 20px; color: #636e72; font-size: 13px; overflow-wrap: anywhere; }
 #agent-settings-message.error { color: #b52b2b; }
 #agent-settings-message.success { color: #087f5b; }
+#agent-start-ai { display: inline-flex; align-items: center; min-height: 44px; padding-inline: 6px; color: inherit; font-size: 14px; font-weight: 600; }
 .agent-settings-test { display: flex; flex-direction: column; gap: 10px; padding-top: 14px; border-top: 1px solid #dfe6e9; font-size: 13px; }
 .agent-settings-test ol { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 8px; }
 .agent-settings-test li { display: flex; gap: 8px; overflow-wrap: anywhere; }

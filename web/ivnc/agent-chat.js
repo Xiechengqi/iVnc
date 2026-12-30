@@ -10,7 +10,8 @@ const strings = {
     zh: {
         messages: '对话消息', message: '消息', prompt: '要我在桌面上做什么？', input: '要我做什么？',
         follow: '接着说…', add: '补充或更正，下一步开始生效', answer: '输入回答，任务会继续',
-        other: '另一个对话的任务还没结束。', settings: '在设置中配置模型', retry: '再做一次',
+        other: '另一个对话的任务还没结束。', retry: '再做一次',
+        setup: '还差一步：配置 AI 模型', setupAction: '配置模型',
         examples: ['看看有哪些应用可以使用', '总结当前打开的页面', '找出画面中的日期和金额'],
         copy: '复制', copied: '已复制', copyFailed: '复制失败，请选中文字复制。',
         table: '表格，可左右滚动',
@@ -24,7 +25,8 @@ const strings = {
     en: {
         messages: 'Messages', message: 'Message', prompt: 'What should I do on the desktop?', input: 'What should I do?',
         follow: 'Continue the conversation…', add: 'Add instructions or a correction for the next step', answer: 'Answer to continue the task',
-        other: 'A task in another conversation is still active.', settings: 'Configure a model in settings', retry: 'Do it again',
+        other: 'A task in another conversation is still active.', retry: 'Do it again',
+        setup: 'One step left: set up an AI model', setupAction: 'Set up model',
         examples: ['Show me which applications are available', 'Summarize the open page', 'Find dates and amounts on the screen'],
         copy: 'Copy', copied: 'Copied', copyFailed: 'Could not copy. Select the text to copy it.',
         table: 'Table, scrolls sideways',
@@ -242,10 +244,14 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
     const liveRegion = node('div', 'chat-live');
     liveRegion.setAttribute('aria-live', 'polite');
     liveRegion.setAttribute('aria-atomic', 'true');
-    const settings = node('a', 'chat-settings');
-    settings.href = '/console#agent';
-    settings.target = '_blank';
-    settings.rel = 'noopener noreferrer';
+    const settings = desktop ? button('chat-settings', '', desktop.openSettings) : node('a', 'chat-settings');
+    if (!desktop) {
+        settings.href = '/console#agent';
+        settings.target = '_blank';
+        settings.rel = 'noopener noreferrer';
+    }
+    const setupComposer = node('div', 'chat-setup-composer');
+    setupComposer.hidden = true;
     const box = node('div', 'chat-box'), input = node('textarea', 'chat-input');
     input.autocomplete = 'off';
     input.rows = 1;
@@ -257,7 +263,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
     const view = button('chat-view', '', () => onSelect(current.conversation));
     const halt = button('chat-stop', '', () => control('stop'));
     blocked.append(other, view, halt);
-    form.append(error, blocked, settings, box);
+    form.append(error, blocked, setupComposer, box);
     const targetLine = node('div', 'chat-target');
     const showApp = button('chat-show-app', '', () => desktop.activateTarget(current.target));
     if (desktop) form.insertBefore(targetLine, box);
@@ -423,7 +429,9 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
         const adding = own() && !current.tidying;
         targetLine.hidden = box.hidden || adding;
         if (wasHidden && !box.hidden) resize();
-        settings.hidden = !ready || configured;
+        const composeSetup = ready && !configured && selected != null && !busy();
+        setupComposer.hidden = !composeSetup;
+        if (composeSetup && settings.parentElement !== setupComposer) setupComposer.append(settings);
         blocked.hidden = !busy();
         other.textContent = asking(current) ? t().otherQuestion : t().other;
         halt.disabled = send.disabled = !connected || sending;
@@ -438,7 +446,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
         input.placeholder = adding ? (asking(current) ? t().answer : t().add) : selected ? t().follow : t().input;
         send.textContent = tr(sending ? 'sending' : 'send');
         if (examples) {
-            examples.hidden = !configured || busy();
+            examples.hidden = busy();
             for (const item of examples.querySelectorAll('button')) item.disabled = send.disabled;
         }
     }
@@ -607,11 +615,24 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
                 cards.delete(id);
             }
         }
-        if (!selected && !examples) {
+        const exampleMode = configured ? 'configured' : 'setup';
+        if (!selected && ready && examples?.dataset.mode !== exampleMode) {
+            examples?.remove();
+            examples = null;
+        }
+        if (!selected && !examples && ready) {
             examples = node('div', 'chat-examples');
+            examples.dataset.mode = exampleMode;
             examples.append(node('h2', '', t().prompt));
+            if (!configured) {
+                const setup = node('div', 'chat-setup');
+                setup.append(node('p', '', t().setup), settings);
+                examples.append(setup);
+            }
             for (const text of t().examples) {
-                examples.append(button('', text, () => { fill(text); submit(); }));
+                examples.append(configured
+                    ? button('', text, () => { fill(text); submit(); })
+                    : node('div', 'chat-example', text));
             }
             flow.append(examples);
         }
@@ -698,7 +719,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
         input.setAttribute('aria-label', t().message);
         view.textContent = tr('view');
         halt.textContent = tr('stop');
-        settings.textContent = t().settings;
+        settings.textContent = t().setupAction;
         status.textContent = connected ? '' : tr('connecting');
         reset();
     }
@@ -724,10 +745,19 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
             render();
         }
     });
+    function focusNewInput() {
+        if (box.hidden || document.visibilityState !== 'visible' || !root.getClientRects().length) return;
+        if (!matchMedia('(hover: hover) and (pointer: fine)').matches) return;
+        const active = document.activeElement;
+        if (active && ![document.body, document.documentElement, input, settings].includes(active)) return;
+        input.focus({ preventScroll: true });
+    }
+
     function receive(message) {
         if (message.type === 'history') return load();
         if (!['snapshot', 'task', 'config'].includes(message.type)) return;
         const state = client.state();
+        const becameConfigured = ready && !configured && state.configured;
         if (message.type === 'snapshot') ready = connected = true;
         const previous = current;
         configured = state.configured;
@@ -743,6 +773,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
             load();
         } else if (message.type === 'snapshot' && previous !== undefined) load();
         render();
+        if (becameConfigured && !selected) focusNewInput();
     }
     const unmessage = client.onMessage(receive);
     if (client.state().connected) receive({ type: 'snapshot' });
@@ -751,7 +782,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
         select, refreshTarget, refreshActivity, screenDone,
         showError(e) { error.textContent = errorText(e); },
         focus() {
-            (box.hidden ? view : input).focus({ preventScroll: true });
+            (box.hidden ? busy() ? view : settings : input).focus({ preventScroll: true });
             const question = own() && asking(current) && flow.querySelector('.chat-question');
             if (question && question.getBoundingClientRect().top < scroll.getBoundingClientRect().top) {
                 sticky = false;
