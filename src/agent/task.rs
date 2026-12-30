@@ -1598,6 +1598,33 @@ fn navigation_reminder(notice: &str) -> bool {
     )
 }
 
+fn screen_return_notice(n: usize, notes: &[String]) -> String {
+    if notes.is_empty() {
+        return format!("This screen came back {n} times after the same action. Look at what it shows. A login, a verification code or a captcha: only the user can do that, your reply must be ask, telling the user what to do on this screen; the task goes on after that. A value the task needs that is not under Remembered notes: your reply must start with note \"that value\". A field for a value you already noted: click it and type the value now. The task is already finished here: done.");
+    }
+
+    const NOTE_CHARS: usize = 120;
+    let notes = notes[notes.len().saturating_sub(3)..]
+        .iter()
+        .map(|note| {
+            let line = note.replace("\r\n", " ").replace(['\r', '\n'], " ");
+            if line.chars().count() > NOTE_CHARS {
+                format!("{}…", line.chars().take(NOTE_CHARS - 1).collect::<String>())
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    let notes = notes.trim_end();
+    let stop = if notes.ends_with(['.', '。']) {
+        ""
+    } else {
+        "."
+    };
+    format!("You keep switching between the same screens and came back to this one {n} times. You already noted: {notes}{stop} Going back shows nothing new. Your reply must not switch again: if this screen has an empty field for that value, click the field and type it now; otherwise do the next step of the task here, or done. Only if this screen asks for a login, a verification code or a captcha: reply ask and tell the user what to do on it.")
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PreflightStage {
     Acquire,
@@ -4935,7 +4962,7 @@ impl TaskMachine {
                     notices.push(format!("You have scrolled this page up and down for {n} rounds without noting anything. If what you look for were here, you would have passed it. Do not scroll this page again: use what you have seen, open another page, or finish and say what is missing."));
                 }
             } else if let Some(n) = returned {
-                notices.push(format!("This screen came back {n} times after the same action. Look at what it shows. A login, a verification code or a captcha: only the user can do that, your reply must be ask, telling the user what to do on this screen; the task goes on after that. A value the task needs that is not under Remembered notes: your reply must start with note \"that value\". A field for a value you already noted: click it and type the value now. The task is already finished here: done."));
+                notices.push(screen_return_notice(n, self.context.history.notes()));
             }
         }
         let has_full_list = notices
@@ -17552,6 +17579,11 @@ mod tests {
     }
 
     const RETURNED: &str = "This screen came back";
+    const RETURNED_WITH_NOTES: &str = "You keep switching between the same screens";
+
+    fn return_notice_count(text: &str) -> usize {
+        text.matches(RETURNED).count() + text.matches(RETURNED_WITH_NOTES).count()
+    }
 
     #[test]
     fn third_appearance_requests_help_then_the_person_answers_on_a_new_screen() {
@@ -17643,6 +17675,65 @@ mod tests {
     }
 
     #[test]
+    fn returning_screen_notice_only_appears_on_the_return_request() {
+        for noted in [false, true] {
+            let form = |frame| screen(frame, false, 0, 0, 0);
+            let payment = |frame| screen(frame, true, 0, 0, 0);
+            let mut h = browser_task("Copy the payment reference into the form", form(1));
+            for turn in [1, 3] {
+                let away = act_and_fetch(&mut h, turn, "click 40 160", payment(turn + 1));
+                assert_eq!(return_notice_count(&request_text(&away)), 0);
+                if noted && turn == 1 {
+                    h.text(2, "note \"Reference 42\"\n");
+                }
+                let back = act_and_fetch(&mut h, turn + 1, "click 210 60", form(turn + 2));
+                let text = request_text(&back);
+                assert_eq!(return_notice_count(&text), usize::from(turn == 3));
+                assert!(text.contains("The screen changed significantly"));
+                if turn == 3 && noted {
+                    assert!(text.contains("Remembered notes:\n- Reference 42\n\n"));
+                    assert!(text.contains("You keep switching between the same screens and came back to this one 2 times. You already noted: Reference 42. Going back shows nothing new. Your reply must not switch again: if this screen has an empty field for that value, click the field and type it now; otherwise do the next step of the task here, or done. Only if this screen asks for a login, a verification code or a captcha: reply ask and tell the user what to do on it.\n\n[frame 5 "), "{text}");
+                }
+            }
+            let effects = h.text(5, "look\n");
+            let record = serde_json::to_string(saved(&effects).unwrap()).unwrap();
+            assert_eq!(return_notice_count(&record), 0);
+            let same = h.round_with_picture(6, form(6), None);
+            assert_eq!(return_notice_count(&request_text(&same)), 0);
+        }
+    }
+
+    #[test]
+    fn returning_screen_repeats_only_the_latest_three_notes_in_order() {
+        let mut h = browser_task("Compare", screen(1, true, 0, 0, 0));
+        let exact = "价".repeat(120);
+        let prefix = "单".repeat(119);
+        h.text(
+            1,
+            &format!(
+                "note \"old\"\nnote \"{exact}\"\nnote \"{prefix}号码\"\nnote \"Reference\n42.\"\n"
+            ),
+        );
+        for turn in [1, 3] {
+            act_and_fetch(&mut h, turn, "key escape", screen(turn + 1, false, 0, 0, 0));
+            let back = act_and_fetch(
+                &mut h,
+                turn + 1,
+                "click 40 90",
+                screen(turn + 2, true, 0, 0, 0),
+            );
+            let text = request_text(&back);
+            assert!(text.contains(&format!(
+                "Remembered notes:\n- old\n- {exact}\n- {prefix}号码\n- Reference / 42.\n\n"
+            )));
+            assert_eq!(return_notice_count(&text), usize::from(turn == 3));
+            if turn == 3 {
+                assert!(text.contains(&format!("You already noted: {exact}; {prefix}…; Reference 42. Going back shows nothing new.")));
+            }
+        }
+    }
+
+    #[test]
     fn returning_screen_replaces_repetition_notices_and_keeps_the_stuck_limit() {
         let mut h = browser_task("Compare", browser_picture(1, START_PAGE));
         for turn in 1..=11 {
@@ -17661,7 +17752,8 @@ mod tests {
             let effects = act_and_fetch(&mut h, turn, action, next);
             if turn == 4 {
                 let text = request_text(&effects);
-                assert!(text.contains(RETURNED) && !text.contains(BACK_AND_FORTH_NOTES_NOTICE));
+                assert!(text.contains(RETURNED_WITH_NOTES));
+                assert!(!text.contains(BACK_AND_FORTH_NOTES_NOTICE));
                 assert!(!text.contains(REVISIT_NOTICE));
             }
         }
