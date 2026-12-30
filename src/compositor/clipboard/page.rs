@@ -1,7 +1,10 @@
 //! A private Ctrl+C is never a desktop selection. Intercept set_selection
 //! before Smithay cancels the old owner or offers the copy to any client.
 use super::{Compositor, ReadPipe, Snapshot};
-use crate::{agent::page::PageText, compositor::text_input::ReadFocus};
+use crate::{
+    agent::page::{excalidraw_copy, PageText},
+    compositor::text_input::ReadFocus,
+};
 use smithay::{
     backend::input::KeyState,
     input::{
@@ -278,6 +281,7 @@ fn usable_text(bytes: &[u8], previous: Option<u64>, focus: ReadFocus) -> Option<
     let text = std::str::from_utf8(bytes).ok()?.trim_end_matches('\0');
     if focus != ReadFocus::Page
         || text.trim().chars().nth(MIN_CHARS - 1).is_none()
+        || excalidraw_copy(text)
         || previous.is_some_and(|hash| hash == xxhash_rust::xxh64::xxh64(text.as_bytes(), 0))
     {
         return None;

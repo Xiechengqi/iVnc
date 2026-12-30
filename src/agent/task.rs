@@ -285,6 +285,78 @@ impl TaskView {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct DraggedWindows {
+    apps: BTreeMap<String, DraggedAppWindows>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct DraggedAppWindows {
+    all: bool,
+    keys: BTreeSet<String>,
+}
+
+impl DraggedWindows {
+    pub(super) fn is_empty(&self) -> bool {
+        self.apps.is_empty()
+    }
+
+    fn insert(&mut self, app: &str, window: Option<uuid::Uuid>) {
+        self.apps.entry(app.to_owned()).or_default().insert(window);
+    }
+
+    fn contains(&self, app: &str, window: Option<uuid::Uuid>) -> bool {
+        self.apps
+            .get(app)
+            .is_some_and(|windows| windows.contains(window))
+    }
+
+    pub(super) fn merge(&mut self, other: &Self) {
+        for (app, windows) in &other.apps {
+            if windows.all {
+                self.apps.entry(app.clone()).or_default().all();
+            } else {
+                let entry = self.apps.entry(app.clone()).or_default();
+                for key in windows.keys.iter().cloned().collect::<Vec<_>>() {
+                    entry.insert_key(key);
+                }
+            }
+        }
+    }
+}
+
+impl DraggedAppWindows {
+    fn all(&mut self) {
+        self.all = true;
+        self.keys.clear();
+    }
+
+    fn insert(&mut self, window: Option<uuid::Uuid>) {
+        let Some(window) = window else {
+            self.all();
+            return;
+        };
+        self.insert_key(window.to_string());
+    }
+
+    fn insert_key(&mut self, key: String) {
+        if self.all || self.keys.contains(&key) {
+            return;
+        }
+        if self.keys.len() >= DRAGGED_WINDOWS_PER_APP {
+            self.all();
+        } else {
+            self.keys.insert(key);
+        }
+    }
+
+    fn contains(&self, window: Option<uuid::Uuid>) -> bool {
+        self.all
+            || (window.is_none() && !self.keys.is_empty())
+            || window.is_some_and(|window| self.keys.contains(&window.to_string()))
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TaskRecord {
     pub(super) view: TaskView,
@@ -300,6 +372,8 @@ pub struct TaskRecord {
     pub(super) end_question: Option<String>,
     #[serde(default)]
     pub(super) started_apps: BTreeMap<String, String>,
+    #[serde(skip)]
+    pub(super) dragged_windows: DraggedWindows,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -2631,6 +2705,7 @@ const FIRM_SCROLL_ROUNDS: usize = 10;
 const PAGE_SCROLL_ROUNDS: usize = 12;
 const PAGE_SCROLL_CHANGES: usize = 5;
 const MAX_SCROLL_PAGES: usize = 4;
+const DRAGGED_WINDOWS_PER_APP: usize = 32;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Repetition {
@@ -3890,6 +3965,7 @@ pub struct TaskMachine {
     scroll_pages: Vec<ScrollPage>,
     // A read attempt outlives the four-page scroll cache, never the task.
     read_attempts: HashSet<Page>,
+    dragged_windows: DraggedWindows,
     page_copy: PageCopy,
     click_wait: ClickWait,
     stale_clicks: StaleClicks,
@@ -4014,6 +4090,7 @@ impl TaskMachine {
             repetition: Repetition::default(),
             scroll_pages: Vec::new(),
             read_attempts: HashSet::new(),
+            dragged_windows: DraggedWindows::default(),
             page_copy: PageCopy::default(),
             click_wait: ClickWait::default(),
             stale_clicks: StaleClicks::default(),
@@ -4091,11 +4168,13 @@ impl TaskMachine {
         conversation: u64,
         context: Option<String>,
         inherited: BTreeMap<String, String>,
+        dragged_windows: DraggedWindows,
     ) {
         self.context.allow_conversation_close();
         self.conversation = conversation;
         self.prior_context = context;
         self.cleanup.inherited = inherited;
+        self.dragged_windows = dragged_windows;
     }
 
     pub(super) fn restore(
@@ -4166,6 +4245,7 @@ impl TaskMachine {
             notes: Vec::new(),
             end_question: self.end_question.clone(),
             started_apps: BTreeMap::new(),
+            dragged_windows: DraggedWindows::default(),
         };
         // The full screen stays in memory. User text is retained separately.
         record.view.picture = None;
@@ -4173,6 +4253,7 @@ impl TaskMachine {
         record.view.corrections.clear();
         if terminal(self.state) {
             record.remember(&self.context.history, Some(&self.cleanup));
+            record.dragged_windows = self.dragged_windows.clone();
         } else {
             let mut history = self.context.history.clone();
             // A correction may still be waiting for the active command's result.
@@ -8845,6 +8926,10 @@ impl TaskMachine {
                 single_click = Some(click);
             }
         }
+        if matches!(command, Command::Drag { .. }) {
+            self.dragged_windows
+                .insert(self.target.app_id(), picture.scene.focused_window_key);
+        }
         let id = self.next_command;
         self.next_command += 1;
         self.app_exit = (closes_window && self.cleanup.started.contains_key(self.target.app_id()))
@@ -11093,8 +11178,12 @@ mod tests {
             let mut h = Harness::new(TaskSettings::default());
             h.machine.started_at_ms = 1_798_741_500_000 - 11 * 60_000;
             h.machine.set_utc_offset(Some(345));
-            h.machine
-                .follow_up(42, Some("Earlier tasks: read it".into()), BTreeMap::new());
+            h.machine.follow_up(
+                42,
+                Some("Earlier tasks: read it".into()),
+                BTreeMap::new(),
+                DraggedWindows::default(),
+            );
             h.input(Input::Start {
                 text: "Open Mail".into(),
             });
@@ -11154,6 +11243,7 @@ mod tests {
             42,
             Some("Earlier tasks: 今天、昨天、前天".into()),
             BTreeMap::new(),
+            DraggedWindows::default(),
         );
         h.input(Input::Start {
             text: "明天天气如何？".into(),
@@ -14053,8 +14143,12 @@ mod tests {
 
     fn browser_task(text: &str, first: Picture) -> Harness {
         let mut h = Harness::new(TaskSettings::default());
-        h.machine
-            .follow_up(0, Some("Earlier tasks: open Mail".into()), BTreeMap::new());
+        h.machine.follow_up(
+            0,
+            Some("Earlier tasks: open Mail".into()),
+            BTreeMap::new(),
+            DraggedWindows::default(),
+        );
         h.input(Input::Start { text: text.into() });
         let effects = h.round_with_picture(1, first, None);
         assert_eq!(request_images(&effects).len(), 1);
@@ -17810,8 +17904,12 @@ mod tests {
         for owner in ["user", "task", "conversation", "restarted"] {
             let mut h = Harness::apps();
             let inherited = BTreeMap::from([("mail".into(), "first".into())]);
-            h.machine
-                .follow_up(7, Some("Earlier tasks: close Mail".into()), inherited);
+            h.machine.follow_up(
+                7,
+                Some("Earlier tasks: close Mail".into()),
+                inherited,
+                DraggedWindows::default(),
+            );
             h.start_task();
             assert!(act_commands(&h.text(1, "key ctrl+q\n")).is_empty());
             h.start_round(2, 1);
@@ -18804,6 +18902,7 @@ mod tests {
             7,
             Some("Open Editor".into()),
             BTreeMap::from([("editor".into(), "old".into())]),
+            DraggedWindows::default(),
         );
         h.input(Input::Start {
             text: "Open Editor".into(),
@@ -19178,8 +19277,12 @@ mod tests {
     #[test]
     fn cleanup_quotes_user_messages_once_and_names_each_app() {
         let mut h = Harness::apps();
-        h.machine
-            .follow_up(7, Some("Earlier tasks".into()), BTreeMap::new());
+        h.machine.follow_up(
+            7,
+            Some("Earlier tasks".into()),
+            BTreeMap::new(),
+            DraggedWindows::default(),
+        );
         h.input(Input::Start {
             text: "打开文档".into(),
         });
@@ -23321,8 +23424,12 @@ mod tests {
                 coordinate_space: from,
                 ..Default::default()
             });
-            h.machine
-                .follow_up(42, Some("prior task".into()), BTreeMap::new());
+            h.machine.follow_up(
+                42,
+                Some("prior task".into()),
+                BTreeMap::new(),
+                DraggedWindows::default(),
+            );
             h.start_task();
             let effects = h.reply(1, "note \"saved\"\nclick 123 234\nkey x\n");
             assert_eq!(act_commands(&effects), [1]);

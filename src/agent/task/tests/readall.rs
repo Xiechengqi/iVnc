@@ -326,6 +326,226 @@ fn pending_auto_read() -> Harness {
     h
 }
 
+fn drawing_scene(title: &str) -> SceneState {
+    SceneState {
+        focused_window_title: Some(format!("{title} - Google Chrome")),
+        ..scene()
+    }
+}
+
+fn drawing_picture(frame: u64, title: &str) -> Picture {
+    Picture {
+        scene: drawing_scene(title),
+        ..picture(frame)
+    }
+}
+
+fn zoom_once(h: &mut Harness, turn: u64, frame: u64, scene: SceneState) -> Vec<Effect> {
+    h.reply(turn, "zoom 20 20 100 100\n");
+    h.round_with_scene(turn + 1, frame, scene)
+}
+
+fn zoom_now(h: &mut Harness, frame: u64, scene: SceneState) -> Vec<Effect> {
+    let turn = h.machine.next_turn - 1;
+    h.reply(turn, "zoom 20 20 100 100\n");
+    let logical = h.machine.next_round - 1;
+    let effects = h.round_with_scene(logical, frame, scene);
+    assert!(has_start_turn(&effects, turn + 1));
+    effects
+}
+
+#[test]
+fn zoom_offer_and_automatic_read_continue_without_a_drag() {
+    let mut h = browser_task("Read", drawing_picture(1, "Drawing"));
+    for turn in 1..=6 {
+        let command = h.machine.next_command;
+        let next = zoom_once(&mut h, turn, turn + 1, drawing_scene("Drawing"));
+        if turn == 6 {
+            assert_auto_read(&next, command);
+        } else {
+            assert!(has_start_turn(&next, turn + 1));
+            assert_eq!(request_text(&next).contains(ZOOM_OFFER), turn == 3);
+        }
+    }
+}
+
+#[test]
+fn unknown_window_keys_conservatively_keep_drag_suppression() {
+    for unknown_drag in [true, false] {
+        let mut initial = drawing_picture(1, "Drawing");
+        if unknown_drag {
+            initial.scene.focused_window_key = None;
+        }
+        let mut h = browser_task("Arrange the drawing", initial);
+        let mut next = drawing_picture(2, "Drawing");
+        if !unknown_drag {
+            next.scene.focused_window_key = None;
+        }
+        act_and_fetch(&mut h, 1, "drag 100 100 200 200", next);
+        let mut zoom_scene = drawing_scene("Drawing");
+        if !unknown_drag {
+            zoom_scene.focused_window_key = None;
+        }
+        for turn in 2..=4 {
+            let next = zoom_once(&mut h, turn, turn + 1, zoom_scene.clone());
+            assert!(has_start_turn(&next, turn + 1));
+            assert!(!request_text(&next).contains(ZOOM_OFFER));
+        }
+    }
+}
+
+#[test]
+fn explicit_readall_remains_allowed_after_a_drag() {
+    let mut h = browser_task("Arrange the drawing", drawing_picture(1, "Drawing"));
+    act_and_fetch(
+        &mut h,
+        1,
+        "drag 100 100 200 200",
+        drawing_picture(2, "Drawing"),
+    );
+    assert!(h.reply(2, "readall\n").iter().any(|e| matches!(
+        e,
+        Effect::Act {
+            action: AgentAction::ReadAll {
+                automatic: None,
+                ..
+            },
+            ..
+        }
+    )));
+}
+
+#[test]
+fn a_drag_blocks_zoom_offer_and_automatic_read_after_a_user_message() {
+    let mut h = browser_task("Arrange the drawing", drawing_picture(1, "Unsaved drawing"));
+    let first = act_and_fetch(
+        &mut h,
+        1,
+        "drag 100 100 200 200",
+        drawing_picture(2, "Saved drawing"),
+    );
+    assert!(has_start_turn(&first, 2));
+    for turn in 2..=7 {
+        let next = zoom_once(&mut h, turn, turn + 1, drawing_scene("Saved drawing"));
+        assert!(has_start_turn(&next, turn + 1), "zoom turn {turn}");
+        assert!(act_commands(&next).is_empty());
+        assert!(!request_text(&next).contains(ZOOM_OFFER));
+    }
+    let mut ordinary_offers = 0;
+    for turn in 8..=12 {
+        let next = act_and_fetch(
+            &mut h,
+            turn,
+            SCROLL_DOWN,
+            drawing_picture(turn + 1, "Saved drawing"),
+        );
+        assert!(has_start_turn(&next, turn + 1), "scroll turn {turn}");
+        let text = request_text(&next);
+        assert!(!text.contains(ZOOM_OFFER));
+        ordinary_offers += usize::from(text.contains(READALL_NOTICE));
+    }
+    assert_eq!(ordinary_offers, 1);
+
+    h.input(Input::Say {
+        text: "make it red".into(),
+    });
+    let logical = h.machine.next_round - 1;
+    let first = h.round_with_scene(logical, 100, drawing_scene("Saved drawing"));
+    assert!(has_start_turn(&first, h.machine.next_turn - 1));
+    for zoom in 1..=6 {
+        let next = zoom_now(&mut h, 100 + zoom, drawing_scene("Saved drawing"));
+        assert!(act_commands(&next).is_empty(), "zoom {zoom}");
+        assert!(!request_text(&next).contains(ZOOM_OFFER), "zoom {zoom}");
+    }
+}
+
+#[test]
+fn drag_suppression_survives_pause_resume_and_takeover() {
+    for takeover in [false, true] {
+        let mut h = browser_task("Arrange the drawing", drawing_picture(1, "Drawing"));
+        act_and_fetch(
+            &mut h,
+            1,
+            "drag 100 100 200 200",
+            drawing_picture(2, "Drawing"),
+        );
+        if takeover {
+            h.input(Input::Port(AgentPortEvent::Preempted {
+                lease: LEASE,
+                command: None,
+                escape: false,
+            }));
+            assert_eq!(h.machine.reason, Some(PauseReason::Takeover));
+        } else {
+            h.input(Input::Pause);
+        }
+        h.input(Input::Resume);
+        let logical = h.machine.next_round - 1;
+        let first = h.round_with_scene(logical, 50, drawing_scene("Drawing"));
+        assert!(has_start_turn(&first, h.machine.next_turn - 1));
+        for zoom in 1..=3 {
+            let next = zoom_now(&mut h, 50 + zoom, drawing_scene("Drawing"));
+            assert!(
+                !request_text(&next).contains(ZOOM_OFFER),
+                "takeover {takeover}, zoom {zoom}"
+            );
+        }
+    }
+}
+
+#[test]
+fn dragged_windows_carry_into_a_follow_up_machine() {
+    let mut h = browser_task("Arrange the drawing", drawing_picture(1, "Drawing"));
+    act_and_fetch(
+        &mut h,
+        1,
+        "drag 100 100 200 200",
+        drawing_picture(2, "Drawing"),
+    );
+    let end = h.input(Input::Stop);
+    let record = saved(&end).unwrap();
+    assert!(!serde_json::to_string(record)
+        .unwrap()
+        .contains("dragged_windows"));
+    let mut carried = DraggedWindows::default();
+    carried.merge(&record.dragged_windows);
+    assert!(carried.contains("", scene().focused_window_key));
+
+    let mut follow = Harness::new(TaskSettings::default());
+    follow.machine.follow_up(7, None, BTreeMap::new(), carried);
+    follow.input(Input::Start {
+        text: "make it red".into(),
+    });
+    follow.round_with_picture(1, drawing_picture(1, "Drawing"), None);
+    for turn in 1..=3 {
+        let next = zoom_once(&mut follow, turn, turn + 1, drawing_scene("Drawing"));
+        assert!(!request_text(&next).contains(ZOOM_OFFER));
+    }
+}
+
+#[test]
+fn dragged_windows_are_bounded_per_app_by_marking_the_whole_app() {
+    let mut dragged = DraggedWindows::default();
+    for key in 0..DRAGGED_WINDOWS_PER_APP {
+        dragged.insert("mail", Some(uuid::Uuid::from_u128(key as u128)));
+    }
+    let extra = uuid::Uuid::from_u128(DRAGGED_WINDOWS_PER_APP as u128);
+    assert!(!dragged.contains("mail", Some(extra)));
+    dragged.insert("mail", Some(extra));
+    assert!(dragged.contains("mail", Some(uuid::Uuid::from_u128(999))));
+    assert!(dragged.contains("mail", None));
+    assert!(!dragged.contains("other", Some(uuid::Uuid::from_u128(999))));
+
+    let mut first = DraggedWindows::default();
+    let mut second = DraggedWindows::default();
+    for key in 0..17 {
+        first.insert("mail", Some(uuid::Uuid::from_u128(key)));
+        second.insert("mail", Some(uuid::Uuid::from_u128(key + 17)));
+    }
+    first.merge(&second);
+    assert!(first.contains("mail", Some(uuid::Uuid::from_u128(999))));
+}
+
 #[test]
 fn file_managers_and_document_editors_only_get_the_ordinary_scroll_offer() {
     for (app, title) in [
