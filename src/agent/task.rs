@@ -2020,6 +2020,7 @@ struct Round {
     pending_tab: bool,
     non_note_commands: usize,
     input_lines_seen: usize,
+    screen_input_seen: bool,
     focus_address: Option<u64>,
     skip_next_enter: bool,
     input_started: usize,
@@ -2059,6 +2060,19 @@ impl Round {
         self.block_scroll && matches!(command, Command::Scroll { .. })
     }
 
+    fn keep_after_input(&self) -> bool {
+        // App changes end the batch. Still explain a keep that followed one,
+        // whether the app command is queued or already running.
+        let app = match self.items.back() {
+            Some(QueuedItem::App(input)) => Some(&input.command),
+            _ => self.app.as_ref().map(|record| &record.command),
+        };
+        matches!(
+            app,
+            Some(Command::Start { .. } | Command::Switch { .. } | Command::Close { .. })
+        ) || (self.screen_input_seen && !self.ignore_rest && !self.zoom_tail)
+    }
+
     fn queue_close_answer(&mut self) {
         if !self.ignore_rest {
             if let Some(CloseTail::Done(text)) = &mut self.after_close {
@@ -2084,6 +2098,7 @@ impl Round {
         }
         if input_command(command) && !self.blocks_scroll(command) {
             self.input_lines_seen += 1;
+            self.screen_input_seen |= !matches!(command, Command::Move { .. });
         }
         let sequence = self.next_sequence;
         self.next_sequence += 1;
@@ -5378,6 +5393,7 @@ impl TaskMachine {
                 }),
             non_note_commands: 0,
             input_lines_seen: 0,
+            screen_input_seen: false,
             focus_address: None,
             skip_next_enter: false,
             input_started: 0,
@@ -5914,6 +5930,18 @@ impl TaskMachine {
         now: Instant,
         effects: &mut Vec<Effect>,
     ) {
+        if let Line::Command(command @ Command::Keep { .. }) = &line {
+            if round.keep_after_input() {
+                round.invalid.push(ContextInvalidLine {
+                    line: command.source(),
+                    reason: "not kept: this reply changed the screen before keep. Since keep crops the picture you were shown, look at the new picture first, then keep with its coordinates.".into(),
+                });
+                // A command after a close must still invalidate a trailing done.
+                if round.after_close.is_none() {
+                    return;
+                }
+            }
+        }
         if round.ignore_rest {
             return;
         }
@@ -22550,6 +22578,86 @@ mod tests {
         assert!(h.machine.view(h.now).pictures.is_empty());
         let stop = h.input(Input::Stop);
         assert!(saved(&stop).unwrap().pictures().is_empty());
+    }
+
+    #[test]
+    fn keep_after_scroll_needs_a_new_picture_without_using_a_number() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        let effects = h.reply(
+            1,
+            "scroll 640 300 up 1.5\nkeep 100 180 900 620 \"poster and rating\"\nlook\n",
+        );
+        assert_eq!(act_commands(&effects), [1]);
+        let effects = h.result(1, ActionResult::Ok);
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Keep { .. })));
+        h.tick(400);
+        let prompt = request_text(&h.start_round(2, 2));
+        assert!(
+            prompt.contains("not kept:") && prompt.contains("look at the new picture"),
+            "{prompt}"
+        );
+
+        let effects = h.reply(
+            2,
+            "keep 60 70 260 370 \"poster\"\ndone \"Film[picture 1][picture 2]\"\n",
+        );
+        assert!(effects
+            .iter()
+            .any(|e| matches!(e, Effect::Keep { turn: 2, .. })));
+        let end = h.input(Input::Kept {
+            turn: 2,
+            result: Ok(Kept::default()),
+        });
+        let answer = view(&end).unwrap();
+        assert_eq!(answer.summary.as_deref(), Some("Film"));
+        assert_eq!(answer.placements, [(4, 1)]);
+        assert_eq!(answer.pictures[0].caption, "poster");
+    }
+
+    #[test]
+    fn keep_after_a_note_and_wait_depends_on_the_earlier_input() {
+        for (command, allowed) in [
+            ("move 50 40", true),
+            ("click 50 40", false),
+            ("key enter", false),
+            ("type \"hello\"", false),
+            ("drag 10 20 50 60", false),
+        ] {
+            let mut h = Harness::new(TaskSettings::default());
+            h.start_task();
+            assert_eq!(act_commands(&h.text(1, &format!("{command}\n"))), [1]);
+            h.result(1, ActionResult::Ok);
+            h.tick(120);
+            h.reply(
+                1,
+                "note \"train\"\nwait 100\nkeep 5 10 105 90 \"train\"\nlook\n",
+            );
+            let effects = h.tick(100);
+            assert_eq!(
+                effects.iter().any(|e| matches!(e, Effect::Keep { .. })),
+                allowed,
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn keep_after_an_app_change_is_rejected_even_when_streamed_separately() {
+        for (command, streamed) in [("start Editor", false), ("switch Editor", true)] {
+            let mut h = Harness::apps();
+            h.start_task();
+            let keep = "keep 5 10 105 90 \"train\"\n";
+            if streamed {
+                h.text(1, &format!("{command}\n"));
+                h.text(1, keep);
+            } else {
+                h.text(1, &format!("{command}\n{keep}"));
+            }
+            h.input(connected(1, "Editor", false));
+            let prompt = request_text(&h.start_round(2, 2));
+            assert!(prompt.contains("not kept:"), "{prompt}");
+        }
     }
 
     #[test]
