@@ -12,7 +12,10 @@ const strings = {
         follow: '接着说…', add: '补充或更正，下一步开始生效', answer: '输入回答，任务会继续',
         other: '另一个对话的任务还没结束。', retry: '再做一次',
         setup: '还差一步：配置 AI 模型', setupAction: '配置模型',
-        examples: ['看看有哪些应用可以使用', '总结当前打开的页面', '找出画面中的日期和金额'],
+        examples: {
+            screen: ['看看有哪些应用可以使用', '总结当前打开的页面', '找出画面中的日期和金额'],
+            list: ['查一下北京明天的天气', '把豆瓣电影 Top250 的前 10 名整理成表格', '查一下故宫有多少年历史'],
+        },
         copy: '复制', copied: '已复制', copyFailed: '复制失败，请选中文字复制。',
         table: '表格，可左右滚动',
         otherQuestion: '另一个对话在等你回答。',
@@ -27,7 +30,10 @@ const strings = {
         follow: 'Continue the conversation…', add: 'Add instructions or a correction for the next step', answer: 'Answer to continue the task',
         other: 'A task in another conversation is still active.', retry: 'Do it again',
         setup: 'One step left: set up an AI model', setupAction: 'Set up model',
-        examples: ['Show me which applications are available', 'Summarize the open page', 'Find dates and amounts on the screen'],
+        examples: {
+            screen: ['Show me which applications are available', 'Summarize the open page', 'Find dates and amounts on the screen'],
+            list: ["Look up tomorrow's weather in London", 'Put the first 10 films of the IMDb Top 250 in a table', 'Find the latest VS Code release on GitHub'],
+        },
         copy: 'Copy', copied: 'Copied', copyFailed: 'Could not copy. Select the text to copy it.',
         table: 'Table, scrolls sideways',
         otherQuestion: 'Another conversation is waiting for your answer.',
@@ -446,8 +452,8 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
         input.placeholder = adding ? (asking(current) ? t().answer : t().add) : selected ? t().follow : t().input;
         send.textContent = tr(sending ? 'sending' : 'send');
         if (examples) {
-            examples.hidden = busy();
-            for (const item of examples.querySelectorAll('button')) item.disabled = send.disabled;
+            examples.group.hidden = busy();
+            for (const item of examples.group.querySelectorAll('button')) item.disabled = send.disabled;
         }
     }
 
@@ -614,6 +620,33 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
         announced = key;
     }
 
+    function sendExample(event) {
+        fill(event.currentTarget.textContent);
+        submit();
+    }
+
+    function renderExamples(target) {
+        const texts = target ? t().examples.screen : t().examples.list;
+        if (examples?.configured !== configured) {
+            examples?.group.remove();
+            const group = node('div', 'chat-examples');
+            group.dataset.mode = configured ? 'configured' : 'setup';
+            group.append(node('h2', '', t().prompt));
+            if (!configured) {
+                const setup = node('div', 'chat-setup');
+                setup.append(node('p', '', t().setup), settings);
+                group.append(setup);
+            }
+            const items = texts.map(() => configured ? button('', '', sendExample) : node('div', 'chat-example'));
+            group.append(...items);
+            flow.append(group);
+            examples = { group, items, configured };
+        }
+        if (examples.texts === texts) return;
+        examples.items.forEach((item, i) => { item.textContent = texts[i]; });
+        examples.texts = texts;
+    }
+
     function render() {
         if (destroyed) return;
         const visible = current && current.conversation === selected;
@@ -625,27 +658,6 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
                 card.article.remove();
                 cards.delete(id);
             }
-        }
-        const exampleMode = configured ? 'configured' : 'setup';
-        if (!selected && ready && examples?.dataset.mode !== exampleMode) {
-            examples?.remove();
-            examples = null;
-        }
-        if (!selected && !examples && ready) {
-            examples = node('div', 'chat-examples');
-            examples.dataset.mode = exampleMode;
-            examples.append(node('h2', '', t().prompt));
-            if (!configured) {
-                const setup = node('div', 'chat-setup');
-                setup.append(node('p', '', t().setup), settings);
-                examples.append(setup);
-            }
-            for (const text of t().examples) {
-                examples.append(configured
-                    ? button('', text, () => { fill(text); submit(); })
-                    : node('div', 'chat-example', text));
-            }
-            flow.append(examples);
         }
         for (const [index, task] of thread.entries()) {
             let card = cards.get(task.id);
@@ -667,10 +679,12 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
     }
 
     function refreshTarget() {
+        const info = desktop?.getTarget();
+        if (!selected && ready) renderExamples(info?.target);
         const card = current && current.conversation === selected && cards.get(current.id);
         if (!desktop) return picture.show(current, card?.body);
-        const info = desktop.getTarget();
-        targetLine.textContent = tr('startIn')(info.target && info.name);
+        const start = tr('startIn')(info.target && info.name);
+        if (targetLine.textContent !== start) targetLine.textContent = start;
         const visible = card && !host.hidden;
         const elsewhere = visible && desktop.canView(current.target, info);
         if (elsewhere) {

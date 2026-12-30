@@ -375,6 +375,7 @@ test('AI conversation page', async t => {
                 await run('answer times across calendar and daylight saving boundaries', desktop, 'light', answerCalendar, 'en-US', 'America/New_York');
                 await run('answer times at midnight and on wake', phone, 'light', answerMidnight);
                 for (const locale of ['zh-CN', 'en-US']) {
+                    await run(`application list examples and one-tap starts ${locale}`, { width: 320, height: 568 }, 'light', pageExamples, locale);
                     await run(`answer times only for finished tasks with valid timestamps ${locale}`, phone, 'dark', answerStates, locale);
                 }
                 for (const [device, viewport] of Object.entries({ desktop, phone })) {
@@ -1488,6 +1489,52 @@ async function pictureAndViewport(page, api, base) {
     await visible(page, '[data-state=running]');
     assert.equal(await page.locator('.chat-shot').count(), 0);
     await fit(page);
+}
+
+async function pageExamples(page, api, base) {
+    const texts = {
+        zh: ['查一下北京明天的天气', '把豆瓣电影 Top250 的前 10 名整理成表格', '查一下故宫有多少年历史'],
+        en: ["Look up tomorrow's weather in London", 'Put the first 10 films of the IMDb Top 250 in a table', 'Find the latest VS Code release on GitHub'],
+    };
+    api.config(false);
+    await page.goto(base + '/ai');
+    const lang = await page.evaluate(() => navigator.language.split('-')[0]);
+    const buttons = page.locator('.chat-examples > button');
+    for (const configured of [false, true]) {
+        if (configured) api.config(true);
+        const rows = configured ? buttons : page.locator('.chat-example');
+        await rows.first().waitFor();
+        assert.deepEqual(await rows.allTextContents(), texts[lang]);
+        await fit(page);
+        assert(await rows.evaluateAll(items => {
+            const scroll = document.querySelector('.chat-scroll').getBoundingClientRect();
+            const heading = document.querySelector('.chat-examples h2').getBoundingClientRect();
+            return heading.height > 0 && heading.top >= Math.max(0, scroll.top)
+                && items[0].getBoundingClientRect().bottom <= Math.min(innerHeight, scroll.bottom)
+                && items.every(el => el.offsetHeight >= 44 && el.scrollWidth <= el.clientWidth + 1 && el.scrollHeight <= el.clientHeight + 1);
+        }));
+        if (lang === 'en') assert((await rows.nth(1).boundingBox()).height > 44);
+        for (const next of [lang === 'zh' ? 'en' : 'zh', lang]) {
+            await page.evaluate(newValue => window.dispatchEvent(new StorageEvent('storage', { key: 'ivnc.lang', newValue })), next);
+            assert.deepEqual(await rows.allTextContents(), texts[next]);
+        }
+        if (!configured) {
+            await rows.nth(1).tap();
+            assert.deepEqual(api.messages, []);
+        }
+    }
+    for (const [i, text] of texts[lang].entries()) {
+        if (i) {
+            api.update(finish);
+            await visible(page, '[data-state=done]');
+            await menu(page);
+            await page.locator('#new-talk').click();
+        }
+        await buttons.nth(i).tap();
+        await visible(page, '[data-state=running]');
+        assert.equal(api.messages.length, i + 1);
+        assert.deepEqual(api.messages[i], { id: 'agent-' + (i + 1), type: 'start', text, utc_offset: 480 });
+    }
 }
 
 async function firstScreen(page, api, base, label) {

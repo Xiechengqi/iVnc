@@ -319,6 +319,16 @@ async function expenseForm(page){
  @media(max-width:500px){#expense{font-size:16px;inset:4% 3% auto;padding-bottom:6%} #expense main{width:92%;gap:16px 0;grid-template-columns:30% 70%}}`});
 }
 const recommended={api:'responses',base_url:'https://api.deepseek.com/v1',model:'deepseek-flash',effort:'none'};
+const sidebarExamples={
+ zh:{
+  screen:['看看有哪些应用可以使用','总结当前打开的页面','找出画面中的日期和金额'],
+  list:['查一下北京明天的天气','把豆瓣电影 Top250 的前 10 名整理成表格','查一下故宫有多少年历史'],
+ },
+ en:{
+  screen:['Show me which applications are available','Summarize the open page','Find dates and amounts on the screen'],
+  list:["Look up tomorrow's weather in London",'Put the first 10 films of the IMDb Top 250 in a table','Find the latest VS Code release on GitHub'],
+ },
+};
 const cases=[
 ...['desktop','application'].flatMap(view=>[true,false].map(pinned=>[
  view+' picture, clicks and a single resize with the '+(pinned?'pinned':'self-hiding')+' toolbar',async page=>{
@@ -1938,6 +1948,57 @@ const cases=[
  await page.locator('#agent-toggle').click();
  assert.equal(await page.evaluate(()=>fixture.settings),1); assert(!(await page.locator('.agent-sidebar').isVisible()));
 }],
+...['zh','en'].flatMap(lang=>[true,false].map(initial=>[`320 px sidebar examples follow the target and send the new ${initial?'list':'screen'} text ${lang}`,async page=>{
+ await page.setViewportSize({width:320,height:568});
+ const setTarget=present=>page.evaluate(present=>{
+  fixture.data.windows=present?[{id:1,focused:true,managed_app_name:'Chrome'}]:[];
+  fixture.render();
+ },present);
+ await setTarget(initial);
+ await openSidebar(page);
+ const group=page.locator('.chat-examples');
+ const buttons=group.locator(':scope > button');
+ const expected=(present,language=lang)=>sidebarExamples[language][present?'screen':'list'];
+ for(const configured of [false,true]){
+  push({type:'config',configured});
+  const rows=configured?buttons:group.locator('.chat-example');
+  await rows.first().waitFor();
+  for(const language of [lang==='zh'?'en':'zh',lang]){
+   await page.evaluate(value=>fixture.setLang(value),language);
+   assert.deepEqual(await rows.allTextContents(),expected(initial,language));
+  }
+  const original=await group.evaluateHandle(el=>[...el.children]);
+  if(configured)await rows.nth(1).focus();
+  for(const present of [!initial,initial]){
+   await setTarget(present);
+   assert.deepEqual(await rows.allTextContents(),expected(present));
+   assert(await group.evaluate((el,children)=>children.every((item,i)=>item===el.children[i]),original));
+   if(configured)assert(await rows.nth(1).evaluate(el=>el===document.activeElement));
+   assert.equal(await group.evaluate(el=>{
+    const observer=new MutationObserver(()=>{});
+    observer.observe(el,{subtree:true,childList:true,characterData:true,attributes:true});
+    fixture.panel.refreshTarget();
+    const changes=observer.takeRecords();
+    observer.disconnect();
+    return changes.length;
+   }),0);
+   assert(await rows.evaluateAll(items=>{
+    const scroll=document.querySelector('.chat-scroll');
+    const box=scroll.getBoundingClientRect(),heading=scroll.querySelector('h2').getBoundingClientRect();
+    return scroll.scrollWidth<=scroll.clientWidth+1&&heading.height>0&&heading.top>=Math.max(0,box.top)
+     &&items[0].getBoundingClientRect().bottom<=Math.min(innerHeight,box.bottom)
+     &&items.every(el=>el.offsetHeight>=44&&el.scrollWidth<=el.clientWidth+1&&el.scrollHeight<=el.clientHeight+1);
+   }));
+  }
+  await original.dispose();
+ }
+ await setTarget(!initial);
+ await buttons.nth(1).tap();
+ const sent=await waitMessage('start');
+ assert.equal(sent.text,expected(!initial)[1]);
+ assert.deepEqual(sent.target,initial?undefined:{desktop:true});
+ assert.equal(messages.length,1);
+}])),
 ...[1280,390,320].flatMap(width=>['zh','en'].flatMap(lang=>['light','dark'].map(color=>[`${width} px sidebar first screen switches configuration both ways ${lang} ${color}`,async page=>{
  if(width===320)await page.setViewportSize({width,height:568});
  await page.emulateMedia({colorScheme:color});
