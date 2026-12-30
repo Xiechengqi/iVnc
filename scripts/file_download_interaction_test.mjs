@@ -88,7 +88,7 @@ const cases = [
         await page.getByText(/这里会显示上传目录/).waitFor();
         await page.evaluate(() => fixture.setLang('en'));
         await page.keyboard.press('Escape');
-        assert.equal(await page.evaluate(() => document.activeElement.className),'toolbar-more');
+        assert(await page.locator('.toolbar-more:focus').count());
         assert.equal(await button.getAttribute('title'),'Downloads');
         await page.keyboard.press('Enter');
         await button.click();

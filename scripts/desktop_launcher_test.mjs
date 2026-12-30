@@ -58,7 +58,7 @@ async function connect(page) {
     });
 }
 
-async function device(t, browser, phone, { apps = [chrome], path = '/', enabled = true, lang = 'en', clock = false } = {}) {
+async function device(t, browser, phone, { apps = [chrome], path = '/', enabled = true, lang = 'en', clock = false, allTools = false } = {}) {
     const page = await browser.newPage({
         serviceWorkers: 'block', hasTouch: phone, isMobile: phone, deviceScaleFactor: phone ? 2 : 1,
         viewport: phone ? { width: 390, height: 844 } : { width: 1280, height: 800 },
@@ -75,7 +75,9 @@ async function device(t, browser, phone, { apps = [chrome], path = '/', enabled 
         if (path === '/console') return file('console.html');
         if (/\.(js|css|html|svg|png|json)$/.test(path)) return file(path.slice(1));
         const respond = (json, status = 200) => route.fulfill({ json, status });
-        if (path.endsWith('/ui-config')) return respond({ features: { console: enabled } });
+        if (path.endsWith('/ui-config')) return respond({ features: { console: enabled, agent: allTools } });
+        if (allTools && path.endsWith('/ws-config')) return respond({ download: 1, web_navigation: 1 });
+        if (allTools && path === '/api/ipv4') return respond({ ipv4: '183.193.180.6' });
         if (path === '/auth/session') return respond({ enabled: true, authenticated: true, kind: 'session', csrf: 'local' });
         if (path === '/clients') return respond({ webrtc_sessions: 1 });
         if (path === '/api/apps') {
@@ -99,6 +101,10 @@ async function device(t, browser, phone, { apps = [chrome], path = '/', enabled 
         if (phone && !navigator.maxTouchPoints) Object.defineProperty(navigator, 'maxTouchPoints', { value: 5 });
         localStorage.setItem('ivnc.lang', lang);
         window.WebSocket = class extends EventTarget {
+            constructor(url) {
+                super();
+                if (new URL(url).pathname === '/api/agent/ws') window.agentSocket = this;
+            }
             static CONNECTING = 0;
             readyState = 0;
             close() {}
@@ -873,6 +879,301 @@ async function catalog(t, browser, phone) {
     assert.equal(api.lists, count + 1, 'a late answer does not trigger a hidden refresh');
 }
 
+for (const engine of ['chromium', 'webkit']) test(engine + ' / toolbar tray', async t => {
+    const browser = await engines[engine].launch(engine === 'chromium' ? { executablePath: process.env.CHROME_BIN } : {});
+    t.after(() => browser.close());
+    const setup = async (t, phone = false) => {
+        const { page } = await device(t, browser, phone, { allTools: true, clock: true, lang: 'zh' });
+        await play(page);
+        await push(page, [tab(chrome), tab(web)], windowList);
+        await page.evaluate(() => setInterval(() => receive('probe,1'), 500));
+        await page.clock.runFor(3100);
+        await page.locator('#agent-toggle').waitFor({ state: 'attached' });
+        return page;
+    };
+
+    await t.test('B1 B5 all tools enabled, three tabs and AI in every state', async t => {
+        const page = await setup(t);
+        await page.clock.resume();
+        const tools = page.locator('.toolbar-tools > .taskbar-pin');
+        const more = page.locator('.toolbar-more');
+        const wide = ['agent-toggle', 'keyboard-toggle', 'upload-btn', 'download-btn', 'terminal-btn', 'console-btn'];
+        for (const width of [1280, 1440, 1920, 320, 390, 700, 701]) {
+            await page.setViewportSize({ width, height: 800 });
+            await page.waitForFunction(width => document.querySelector('#taskbar').clientWidth === width
+                && document.querySelector('.toolbar-tools').childElementCount === (width > 700 ? 6 : 4), width);
+            assert.deepEqual(await tools.evaluateAll(nodes => nodes.map(n => n.id)),
+                width > 700 ? wide : ['agent-toggle', 'keyboard-toggle', 'upload-btn', 'console-btn']);
+            assert.equal(await page.locator('.toolbar-status > button:visible').count(), 2);
+            assert(await page.locator('.toolbar-status > .toolbar-more ~ #network-quality').isVisible());
+            assert.equal(await page.locator('#taskbar').getByText('⋯').count(), 0);
+            assert.equal((await more.boundingBox()).height, 28);
+            assert.equal((await page.locator('#network-quality').boundingBox()).height, 28);
+            const viewport = await page.locator('.toolbar-viewport').boundingBox();
+            assert(viewport.width >= 90, JSON.stringify(viewport));
+            if (width === 1280) assert(viewport.width >= 628 + 200, JSON.stringify(viewport));
+            for (const state of ['idle', 'running', 'paused', 'done']) {
+                await page.evaluate(state => agentSocket.onmessage({ data: JSON.stringify({
+                    type: 'snapshot', configured: true, task: state === 'idle' ? null : {
+                        id: 1, state, request: 'Open file', steps: [], reason: 'question', question: 'Continue?',
+                    },
+                }) }), state);
+                assert(await page.locator('.toolbar-tools > #agent-toggle').isVisible());
+                if (state !== 'idle') assert(await page.locator(`.agent-panel[data-state="${state}"] .agent-state-dot`).isVisible());
+            }
+        }
+        await more.click();
+        const tiles = await page.locator('.toolbar-more-menu .taskbar-pin').evaluateAll(nodes => nodes.map(n => {
+            const r = n.getBoundingClientRect();
+            return [n.id || n.classList[1], r.width, r.height, r.top];
+        }));
+        assert.deepEqual(tiles.map(t => t[0]), ['pin-toggle', 'toolbar-display-mode', 'mic-toggle', 'camera-toggle', 'proxy-btn']);
+        assert(tiles.every(([, w, h]) => w === 40 && h === 40));
+        assert(tiles[0][3] === tiles[3][3] && tiles[4][3] > tiles[0][3]);
+        await page.locator('#proxy-btn').click();
+        assert(await page.locator('.toolbar-more-menu').isHidden());
+    });
+
+    await t.test('B1 B6 hovering keeps remote keys down, pinning, auto-hide and keyboard navigation', async t => {
+        const page = await setup(t);
+        await page.clock.resume();
+        const more = page.locator('.toolbar-more'), menu = page.locator('.toolbar-more-menu');
+        const status = page.locator('#network-quality'), info = page.locator('.toolbar-info');
+        const pin = page.locator('#pin-toggle'), mode = page.locator('.toolbar-display-mode');
+        const focused = node => node.evaluate(n => n === document.activeElement);
+        const keys = () => page.evaluate(() => sent.filter(m => /^(kd,|ku,|kr$)/.test(m)));
+        await page.mouse.move(100, 100);
+        await page.evaluate(() => { document.querySelector('#overlayInput').focus(); sent.length = 0; });
+        await page.keyboard.down('a');
+        await more.hover();
+        await menu.waitFor({ timeout: 300 });
+        assert.deepEqual(await keys(), ['kd,97']);
+        assert(await focused(page.locator('#overlayInput')));
+        await page.keyboard.up('a');
+        await page.keyboard.press('b');
+        assert.deepEqual(await keys(), ['kd,97', 'ku,97', 'kd,98', 'ku,98']);
+        const rect = await more.boundingBox();
+        await page.mouse.move(rect.x + 14, rect.y - 3);
+        await page.waitForTimeout(380);
+        assert(await menu.isVisible(), 'the gap is part of the trigger');
+        await pin.hover();
+        await page.waitForTimeout(380);
+        assert(await menu.isVisible());
+        await status.hover();
+        await info.waitFor({ timeout: 110 });
+        assert(await menu.isHidden());
+        await page.mouse.move(300, 300);
+        await page.waitForTimeout(150);
+        assert(await info.isVisible());
+        await info.waitFor({ state: 'hidden', timeout: 350 });
+
+        await more.hover();
+        await menu.waitFor();
+        await more.click();
+        await pin.click();
+        assert.equal(await pin.getAttribute('aria-pressed'), 'false');
+        await page.mouse.move(300, 300);
+        await page.waitForTimeout(850);
+        assert(await page.locator('#taskbar.visible').count());
+        assert(await menu.isVisible());
+        await more.click();
+        assert(await menu.isHidden());
+        await page.mouse.move(300, 300);
+        await page.locator('#taskbar.visible').waitFor({ state: 'detached' });
+        await page.waitForTimeout(200);
+        await page.mouse.move(rect.x + 14, 795);
+        await page.waitForTimeout(400);
+        // Chromium can defer :hover until the next pointer movement.
+        assert(await more.evaluate((n, x) => n.contains(document.elementFromPoint(x, 795)), rect.x + 14));
+        assert(await menu.isHidden(), 'a stationary pointer does not open a sliding bar');
+        await more.focus();
+        await page.evaluate(() => sent.length = 0);
+        await page.keyboard.press('Enter');
+        assert(await focused(pin));
+        await page.keyboard.press('ArrowDown');
+        assert(await focused(page.locator('#proxy-btn')));
+        await page.keyboard.press('ArrowUp');
+        assert(await focused(pin));
+        await page.keyboard.press('Space');
+        assert.equal(await pin.getAttribute('aria-pressed'), 'true');
+        await page.keyboard.press('ArrowRight');
+        assert(await focused(mode));
+        await page.keyboard.press('Enter');
+        assert.equal(await mode.getAttribute('aria-pressed'), 'true');
+        await page.keyboard.press('Shift+Tab');
+        assert(await focused(pin));
+        await page.keyboard.press('Escape');
+        assert(await focused(more) && await menu.isHidden());
+        await page.keyboard.press('Tab');
+        assert(await focused(status));
+        await page.keyboard.press('Space');
+        assert(await focused(info.getByRole('button')));
+        await page.keyboard.press('Tab');
+        assert(await focused(info.locator('a').first()));
+        await page.keyboard.press('ArrowDown');
+        assert(await focused(info.locator('a').last()));
+        await page.keyboard.press('Escape');
+        assert(await focused(status) && await info.isHidden());
+        // Focus changes cancel pending clipboard transfers with kr. No
+        // keyboard navigation event should be forwarded to the application.
+        assert.deepEqual((await keys()).filter(m => m !== 'kr'), []);
+    });
+
+    await t.test('B2 B3 B7 live metrics, debounce, recovery and session changes', async t => {
+        const page = await setup(t);
+        const button = page.locator('#network-quality'), info = page.locator('.toolbar-info');
+        await page.evaluate(async () => {
+            await __ivncRecovery.check();
+            window.rtt = 45;
+            let packets = 0;
+            __ivncWebRTC.getConnectionStats = async () => ({
+                general: { currentRoundTripTime: rtt / 1000, packetsReceived: ++packets, packetsLost: 0, connectionType: 'direct' },
+                video: { bytesReceived: packets * 125000, framesPerSecond: 30, jitterBufferEmittedCount: packets, jitterBufferDelay: packets * .005 },
+                audio: {},
+            });
+            receive('network,{"delay_ms":42,"reduced":true}');
+            __ivncWebRTC.onconnectionstatechange('connected');
+        });
+        await button.click();
+        assert.equal(await info.locator('.ipv4-display').innerText(), '183.193.180.6');
+        const width = (await info.boundingBox()).width;
+        const shapes = new Set(), colors = new Set();
+        const check = async (level, text = '') => {
+            assert(await page.locator('#network-quality.' + level).count(), await button.getAttribute('title'));
+            assert.equal((await button.innerText()).trim(), text);
+            shapes.add(await button.locator('path').last().getAttribute('d'));
+            colors.add(await button.evaluate(n => getComputedStyle(n).color));
+            assert.equal((await info.boundingBox()).width, width);
+        };
+        await check('unknown');
+        await page.clock.runFor(4000);
+        await check('good');
+        assert.deepEqual(await info.locator('dd').allTextContents(), ['45ms', '0.0%', '30', '1.00Mbps', '5ms', 'direct', '42ms']);
+        await language(page, 'en');
+        const title = await button.getAttribute('title');
+        assert.match(title, /Network: Good.*RTT: 45ms.*Picture delay: 42ms.*quality reduced.*Public IP: 183.193.180.6.*Connections: 1/s);
+        assert.equal(await button.getAttribute('aria-label'), title);
+        await page.evaluate(() => receive('ipv4,203.0.113.10'));
+        assert.equal(await info.locator('.ipv4-display').innerText(), '203.0.113.10');
+        assert.equal(await info.getByRole('link', { name: 'Test reachability' }).getAttribute('href'), 'https://ping.pe/203.0.113.10');
+        assert.match(await button.getAttribute('aria-label'), /Public IP: 203\.0\.113\.10/);
+        await page.evaluate(() => window.rtt = 149);
+        await page.clock.runFor(2000);
+        await check('fair');
+        await language(page, 'zh');
+        await page.evaluate(() => window.rtt = 1234);
+        await page.clock.runFor(1000);
+        await check('fair');
+        assert.equal(await info.locator('dd').first().innerText(), '1234ms');
+        await page.clock.runFor(1000);
+        await check('poor', '网络：差');
+        await page.evaluate(() => window.rtt = 60);
+        await page.clock.runFor(2000);
+        await check('poor', '网络：差');
+        await page.clock.runFor(1000);
+        await check('good');
+        for (const count of [2, 1]) {
+            await page.route('**/clients', route => route.fulfill({ json: { webrtc_sessions: count } }));
+            await page.evaluate(() => __ivncRecovery.check());
+            await page.clock.runFor(1000);
+            await check('good', count === 2 ? '2' : '');
+            assert.equal(await button.locator('#conn-indicator').isVisible(), count > 1);
+            assert.match(await info.innerText(), new RegExp('连接数: ' + count));
+        }
+        await play(page, 'connection-error');
+        await check('offline', '已断开');
+        assert.equal(shapes.size, 5);
+        assert.equal(colors.size, 5);
+        await play(page);
+        await page.evaluate(() => __ivncWebRTC.onconnectionstatechange('connected'));
+        await check('unknown');
+    });
+
+    await t.test('B1 B3 the active embedded web view supplies navigation and its network level', async t => {
+        const page = await setup(t);
+        await page.clock.resume();
+        await page.locator('.taskbar-item[data-app-id="web"]').click();
+        const frame = await (await active(page, web.id).elementHandle()).contentFrame();
+        await connect(frame);
+        await play(frame);
+        await page.locator('.toolbar-tools > #web-reload').waitFor();
+        assert.deepEqual(await page.locator('.toolbar-tools > *').evaluateAll(nodes => nodes.slice(-4).map(n => n.id)),
+            ['console-btn', 'web-back', 'web-forward', 'web-reload']);
+        await page.locator('#network-quality').click();
+        await frame.locator('#overlayInput').click();
+        await page.locator('.toolbar-info').waitFor({ state: 'hidden' });
+        await play(frame, 'connection-error');
+        await page.locator('#network-quality.offline').waitFor();
+        assert.equal(await frame.evaluate(() => __ivncWebRTC.networkQuality.level), 'offline');
+        assert.equal(await page.locator('#web-back').count(), 0);
+        await page.locator('.taskbar-item[data-key^="window:"]').click();
+        await page.locator('#network-quality.offline').waitFor({ state: 'detached' });
+    });
+
+    await t.test('B4 starting, active and stopped devices use the original button, errors mark More', async t => {
+        const page = await setup(t);
+        await page.evaluate(() => {
+            Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: {
+                getUserMedia: ({ audio }) => new Promise(resolve => {
+                    const track = { kind: audio ? 'audio' : 'video', readyState: 'live', stop() { this.readyState = 'ended'; } };
+                    window.grant = () => resolve({ getTracks: () => [track] });
+                }),
+            } });
+            __ivncWebRTC.uplink = {
+                available: () => true,
+                request(kind, track, report) {
+                    window.writing = report;
+                    return { stop: async () => track.readyState === 'ended' };
+                },
+            };
+            __ivncWebRTC.onuplinkchange();
+        });
+        const more = page.locator('.toolbar-more');
+        const dot = () => more.evaluate(n => getComputedStyle(n, '::after').content !== 'none');
+        await more.click();
+        assert(!await dot());
+        for (const id of ['mic-toggle', 'camera-toggle']) {
+            const tile = page.locator('.toolbar-more-menu #' + id);
+            const live = page.locator('.toolbar-status > #' + id);
+            await tile.click();
+            assert.equal(await live.getAttribute('data-state'), 'starting');
+            await page.evaluate(() => grant());
+            assert.equal(await live.getAttribute('data-state'), 'sending');
+            await page.evaluate(() => writing('on'));
+            assert.equal(await live.getAttribute('aria-pressed'), 'true');
+            assert(await live.evaluate(n => n.nextElementSibling.matches('.toolbar-more')));
+            await live.click();
+            assert.equal(await tile.getAttribute('data-state'), 'off');
+            await more.click();
+        }
+        await page.locator('#mic-toggle').click();
+        await page.evaluate(() => grant());
+        await page.evaluate(() => writing('denied'));
+        assert(await dot());
+        await page.evaluate(() => __ivncMediaCapture.stopAll());
+        assert(!await dot());
+    });
+
+    await t.test('B5 touch opens only once and preserves the round tool in both orientations and on tablets', async t => {
+        const page = await setup(t, true);
+        for (const [width, height] of [[390, 844], [844, 390], [1024, 768]]) {
+            await page.setViewportSize({ width, height });
+            await page.clock.runFor(100);
+            assert(await page.locator('.toolbar-assist').isVisible());
+            assert(await page.locator('.toolbar-more').isHidden());
+            assert.equal(await page.locator('.toolbar-assist-menu #agent-toggle').count(), 1);
+            const button = page.locator('.toolbar-status > #network-quality');
+            assert.equal((await button.boundingBox()).height, 44);
+            await button.tap();
+            await page.clock.runFor(450);
+            const rect = await page.locator('.toolbar-info').boundingBox();
+            assert(rect && rect.y >= 0 && rect.x >= 0 && rect.x + rect.width <= width && rect.y + rect.height <= height - 44);
+            await button.tap();
+            assert(await page.locator('.toolbar-info').isHidden());
+        }
+    });
+});
+
 // Application views receive their own taskbar, separate from the desktop's tabs.
 const windows = (view, list, seen) => view.evaluate(data =>
     receive('taskbar,' + JSON.stringify(data)), { windows: list, window_seen: seen });
@@ -1201,6 +1502,13 @@ for (const engine of ['chromium', 'webkit']) test(engine + ' / desktop notificat
         assert.equal(await notice.locator('strong').textContent(), '<b>new</b>');
         assert.equal(await page.evaluate(() => document.activeElement.id), 'overlayInput');
         assert.deepEqual(api.views, []);
+        for (const button of ['.toolbar-more', '#network-quality']) {
+            await page.locator(button).click();
+            assert(await notice.isHidden());
+            assert.equal(await page.locator(selector + ' .toolbar-unread').innerText(), '9+');
+            await page.keyboard.press('Escape');
+            await notice.waitFor();
+        }
         await notice.locator('.app-notice-open').click();
         await active(page, chrome.id).waitFor();
         const sent = await responses(page);

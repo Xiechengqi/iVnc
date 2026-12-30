@@ -132,6 +132,66 @@ const localNavigation = page => page.evaluate(() => {
 });
 
 const cases = [
+    ['public IP on plain HTTP uses the local copy helper and explicit external link', async page => {
+        const local = new URL(page.url()).origin;
+        // Loopback is a secure context even on HTTP. Serve the same local files
+        // at a reserved HTTP origin to exercise the real copy-event fallback.
+        await page.route('http://toolbar.test/**', async route => {
+            const response = await route.fetch({ url: route.request().url().replace('http://toolbar.test', local) });
+            await route.fulfill({ response });
+        });
+        await page.goto('http://toolbar.test/__toolbar-test');
+        await page.waitForFunction(() => !!window.fixture);
+        assert.equal(await page.evaluate(() => isSecureContext), false);
+        const status = page.locator('#network-quality'), panel = page.locator('.toolbar-info');
+        await status.click();
+        assert(await panel.locator('.toolbar-ip').isHidden());
+        await page.evaluate(() => {
+            fixture.toolbar.updateIPv4Display('183.193.180.6');
+            window.addEventListener('copy', event => {
+                const data = event.clipboardData, write = data.setData.bind(data);
+                data.setData = (format, value) => { window.copied = [format, value]; write(format, value); };
+            }, true);
+        });
+        await panel.locator('.ipv4-display').click();
+        assert.equal(page.context().pages().length, 1);
+        await panel.getByRole('button', { name: '复制' }).click();
+        assert.deepEqual(await page.evaluate(() => window.copied), ['text/plain', '183.193.180.6']);
+        assert.equal(await panel.getByRole('button').innerText(), '已复制');
+        const link = panel.getByRole('link', { name: '测试连通性' });
+        assert.equal(await link.getAttribute('href'), 'https://ping.pe/183.193.180.6');
+        assert.match(await link.getAttribute('title'), /ping\.pe/);
+        assert.equal(await link.getAttribute('target'), '_blank');
+        assert.equal(await link.getAttribute('rel'), 'noopener noreferrer');
+        assert.equal(await panel.getByRole('link', { name: '查看' }).getAttribute('href'), '/connect');
+        await page.evaluate(() => fixture.toolbar.updateIPv4Display('--'));
+        assert(await panel.locator('.toolbar-ip').isHidden());
+        assert.doesNotMatch(await status.getAttribute('title'), /183\.193/);
+    }],
+    ['dragging, menus, dialogs and the launcher block hover, hovering pen works', async page => {
+        const status = page.locator('#network-quality'), panel = page.locator('.toolbar-info');
+        const hover = () => status.dispatchEvent('pointermove', { pointerType: 'pen', buttons: 0 });
+        await page.mouse.move(60, 60);
+        await page.mouse.down();
+        await status.hover();
+        await page.waitForTimeout(200);
+        assert(await panel.isHidden());
+        await page.mouse.up();
+        await row(page, 'beta').click({ button: 'right' });
+        await hover(); await page.waitForTimeout(180);
+        assert(await panel.isHidden());
+        await page.keyboard.press('Escape');
+        for (const cls of ['desktop-launcher', 'web-terminal-modal']) {
+            await page.evaluate(cls => { document.body.append(Object.assign(document.createElement('section'), { className: cls })); }, cls);
+            await hover(); await page.waitForTimeout(180);
+            assert(await panel.isHidden());
+            await page.locator('.' + cls).evaluate(n => n.remove());
+        }
+        await hover();
+        await panel.waitFor({ timeout: 350 });
+        await page.mouse.click(100, 80);
+        assert(await panel.isHidden());
+    }],
     ['tool icons match the keyboard button and use the brighter active color', async page => {
         await page.evaluate(() => {
             document.body.style.color = '#fff';
@@ -180,14 +240,12 @@ const cases = [
         await page.setViewportSize({ width: 800, height: 700 });
         await page.waitForFunction(() => !!window.fixture);
         await page.evaluate(() => {
-            const badge = document.createElement('div');
-            badge.className = 'taskbar-network-quality good'; badge.id = 'network-quality'; badge.textContent = '良好';
-            fixture.toolbar.status.appendChild(badge);
+            fixture.toolbar.updateNetwork('good', null, 1);
             const pin = document.createElement('div');
             pin.className = 'taskbar-pin active'; pin.id = 'pin'; pin.title = '固定';
             pin.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/></svg>';
             pin.addEventListener('click', event => event.stopPropagation());
-            fixture.toolbar.addTool(pin, true);
+            fixture.toolbar.addTool(pin, { place: 'more', toggle: true });
             const idle = document.createElement('div');
             idle.className = 'taskbar-pin'; idle.id = 'idle';
             idle.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16"/></svg>';

@@ -133,6 +133,6 @@ if (process.env.WN_CHILD === 'srv') {
       return crypto.subtle?.digest('SHA-256',b).then(h=>{window.UPHASH=[...new Uint8Array(h)].map(x=>x.toString(16).padStart(2,'0')).join('')})})()`);
     if (m.type === 'stop') { clearInterval(globalThis.typing); await delay(sc.tail ?? 8000); clearInterval(pull); process.send({ type: 'samples', samples: await v.eval('S.splice(0)') });
       const shot = await v.call('Page.captureScreenshot'); writeFileSync(path.join(out, `end-${role}.png`), Buffer.from(shot.data, 'base64'));
-      process.send({ type: 'stopped', ...(await v.eval(`({upload:window.UP,sha256:window.UPHASH,bad:BAD,reconnects:RE,badge:(b=>b&&b.textContent+' | '+b.title.split(String.fromCharCode(10)).join('; '))(document.querySelector('.taskbar-network-quality')),state:W()?.__ivncWebRTC?.playback.state()})`)) }); }
+      process.send({ type: 'stopped', ...(await v.eval(`({upload:window.UP,sha256:window.UPHASH,bad:BAD,reconnects:RE,badge:(b=>b&&b.title.split(String.fromCharCode(10)).join('; '))(document.querySelector('.taskbar-network-quality')),state:W()?.__ivncWebRTC?.playback.state()})`)) }); }
   });
 }

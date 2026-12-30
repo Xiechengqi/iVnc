@@ -67,7 +67,7 @@ const panel=createAgentPanel({host:document.querySelector('#taskbar'),client,get
  },
  activateTarget:target=>streams.activate(target?.app||null),followTarget:streams.follow,
  onInteraction:()=>viewport.layout(),openSettings:()=>{fixture.settings=(fixture.settings||0)+1}});
-toolbar.addTool(panel.button);
+toolbar.addTool(panel.button,{place:'bar',index:0});
 streams.update(apps);
 render();
 input=new Input(overlayInput,message=>{window.fixtureCursorOverlay?.input(message);remote.push(message);return true});input.attach();
@@ -197,7 +197,6 @@ function historyRows(){
 }
 async function openSidebar(page){
  if(await page.locator('.toolbar-assist').isVisible())await page.locator('.toolbar-assist').click();
- else if(await page.locator('.toolbar-more').isVisible())await page.locator('.toolbar-more').click();
  await page.locator('#agent-toggle').click();
  await page.locator('.agent-sidebar').waitFor();
 }
@@ -701,7 +700,7 @@ const cases=[
  const check=async(height,top)=>{
   const b=await sheet.boundingBox(),input=await page.locator('.chat-input').boundingBox();
   assert.equal(b.width,390);assert(b.height<=height*.7+.1);
-  assert(Math.abs(b.y+b.height-(height+top-36))<1,JSON.stringify(b));
+  assert(Math.abs(b.y+b.height-(height+top-(await page.locator('#taskbar').boundingBox()).height))<1,JSON.stringify(b));
   assert(input.y+input.height<=b.y+b.height&&input.y>=b.y);
   assert(await sheet.evaluate(el=>[...el.querySelectorAll('button, textarea')].filter(n=>n.getClientRects().length)
    .every(n=>n.offsetWidth>=44&&n.offsetHeight>=44)));
