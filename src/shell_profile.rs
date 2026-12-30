@@ -90,6 +90,16 @@ pub fn terminal_profile_script(homes: &[PathBuf]) -> String {
 ///   `/bin/sh`. That keeps the loaded PATH and makes bash-only builtins such as
 ///   `source` usable in the launch command itself (dash has no `source`).
 pub fn app_command(original: &str, homes: &[PathBuf]) -> Command {
+    with_profiles(original, homes, false)
+}
+
+/// Keep the desktop runtime's choice even when an rc file sets the host bus.
+/// Background commands retain the environment chosen by their profiles.
+pub(crate) fn desktop_command(original: &str, homes: &[PathBuf]) -> Command {
+    with_profiles(original, homes, true)
+}
+
+fn with_profiles(original: &str, homes: &[PathBuf], desktop: bool) -> Command {
     const SCRIPT: &str = r#"
 ivnc_app_home=$HOME
 ivnc_runtime=${XDG_RUNTIME_DIR-}
@@ -105,8 +115,23 @@ export HOME="$ivnc_app_home" XDG_SESSION_TYPE=wayland GDK_BACKEND=wayland QT_QPA
 export XDG_RUNTIME_DIR="$ivnc_runtime" WAYLAND_DISPLAY="$ivnc_display" PULSE_SERVER="$ivnc_pulse"
 unset DISPLAY WAYLAND_SOCKET LD_PRELOAD
 cd "$ivnc_app_home" 2>/dev/null || :
-eval "$0"
 "#;
+    let mut script = String::new();
+    if desktop {
+        script.push_str(
+            "ivnc_bus=${DBUS_SESSION_BUS_ADDRESS-}\nivnc_bus_set=${DBUS_SESSION_BUS_ADDRESS+x}\n",
+        );
+    }
+    script.push_str(SCRIPT);
+    if desktop {
+        script.push_str(
+            r#"
+unset DBUS_SESSION_BUS_ADDRESS
+if [ -n "$ivnc_bus_set" ]; then export DBUS_SESSION_BUS_ADDRESS="$ivnc_bus"; fi
+"#,
+        );
+    }
+    script.push_str("eval \"$0\"\n");
     // The reaper's PATH comes from the filtered application environment; use
     // an absolute bash path when available so the bootstrap cannot go missing.
     let shell = ["/bin/bash", "/usr/bin/bash"]
@@ -114,7 +139,7 @@ eval "$0"
         .find(|path| Path::new(path).exists())
         .unwrap_or("bash");
     let mut command = Command::new(shell);
-    command.args(["--noprofile", "--norc", "-i", "-c", SCRIPT]);
+    command.args(["--noprofile", "--norc", "-i", "-c", &script]);
     command.arg(original);
     for home in homes {
         command.arg(home);
@@ -243,6 +268,7 @@ mod tests {
             real.join(".bashrc"),
             "case $- in *i*) ;; *) return;; esac\n\
              export FROM_BASHRC=real\n\
+             export DBUS_SESSION_BUS_ADDRESS=host\n\
              export XDG_SESSION_TYPE=x11\n\
              export DISPLAY=:0\n",
         )
@@ -250,20 +276,35 @@ mod tests {
         std::fs::write(app.join(".profile"), "export FROM_APP_PROFILE=app\n").unwrap();
         let out = root.join("result");
         let command = format!(
-            "printf '%s|%s|%s|%s|%s' \"$FROM_PROFILE\" \"$FROM_BASHRC\" \"$FROM_APP_PROFILE\" \"$XDG_SESSION_TYPE\" \"${{DISPLAY-unset}}\" > '{}'",
+            "printf '%s|%s|%s|%s|%s|%s' \"$FROM_PROFILE\" \"$FROM_BASHRC\" \"$FROM_APP_PROFILE\" \"$XDG_SESSION_TYPE\" \"${{DISPLAY-unset}}\" \"$DBUS_SESSION_BUS_ADDRESS\" > '{}'",
             out.display()
         );
 
-        let status = app_command(&command, &[real.clone(), app.clone()])
-            .env("HOME", &app)
-            .stderr(std::process::Stdio::null())
-            .status()
-            .unwrap();
-        assert!(status.success());
-        assert_eq!(
-            std::fs::read_to_string(&out).unwrap(),
-            "real|real|app|wayland|unset"
-        );
+        let homes = [real, app.clone()];
+        for (mut cmd, bus, expected) in [
+            (
+                desktop_command(&command, &homes),
+                Some("private"),
+                "private",
+            ),
+            (desktop_command(&command, &homes), None, ""),
+            (app_command(&command, &homes), None, "host"),
+        ] {
+            cmd.env_remove("DBUS_SESSION_BUS_ADDRESS");
+            if let Some(bus) = bus {
+                cmd.env("DBUS_SESSION_BUS_ADDRESS", bus);
+            }
+            let status = cmd
+                .env("HOME", &app)
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert_eq!(
+                std::fs::read_to_string(&out).unwrap(),
+                format!("real|real|app|wayland|unset|{expected}")
+            );
+        }
         std::fs::remove_dir_all(&root).unwrap();
     }
 

@@ -253,13 +253,19 @@ try {
             await evaluate(`window.dispatchEvent(new StorageEvent('storage', {key:'ivnc.lang', newValue:${JSON.stringify(lang)}}))`);
             await delay(80);
             const bounds = await evaluate(`(() => {
-                const r = s => { const b = document.querySelector(s).getBoundingClientRect(); return {left:b.left,right:b.right,width:b.width}; };
-                return {tools:r('.toolbar-tools'),apps:r('.toolbar-apps'),status:r('.toolbar-status'),bar:r('.ivnc-toolbar'),width:innerWidth,scroll:document.documentElement.scrollWidth};
+                const r = s => document.querySelector(s).getBoundingClientRect().toJSON();
+                return {tools:r('.toolbar-tools'),apps:r('.toolbar-app-strip'),tabs:r('.toolbar-viewport'),status:r('.toolbar-status'),button:r('#network-quality'),bar:r('.ivnc-toolbar'),width:innerWidth,scroll:document.documentElement.scrollWidth};
             })()`);
-            assert(bounds.tools.right <= bounds.apps.left + 1, JSON.stringify(bounds));
-            assert(bounds.apps.right <= bounds.status.left + 1, JSON.stringify(bounds));
-            assert(bounds.status.right <= bounds.width + 1, JSON.stringify(bounds));
-            assert(bounds.apps.width > 40 && bounds.scroll <= bounds.width + 1, JSON.stringify(bounds));
+            assert(bounds.tools.right <= bounds.status.left + 1, JSON.stringify(bounds));
+            if (width < 520) {
+                assert(Math.max(bounds.tools.bottom, bounds.status.bottom) <= bounds.apps.top + 1, JSON.stringify(bounds));
+                assert(bounds.apps.bottom <= bounds.bar.bottom + 1, JSON.stringify(bounds));
+            } else {
+                assert(bounds.tools.right <= bounds.apps.left + 1, JSON.stringify(bounds));
+                assert(bounds.apps.right <= bounds.status.left + 1, JSON.stringify(bounds));
+            }
+            assert(bounds.button.right <= bounds.width + 1 && bounds.scroll <= bounds.width + 1, JSON.stringify(bounds));
+            assert(bounds.tabs.width > 40, JSON.stringify(bounds));
         }
     }
     pass('five widths, two languages and HiDPI: no overlap or page overflow');
@@ -387,13 +393,13 @@ try {
     await evaluate(`window.__synthetic=window.__renameSynthetic;window.__ivncWebRTC.ontaskbarupdate(window.__synthetic);window.__messages=[]`);
     pass('rename editor fits narrow HiDPI screens and closes when the application disappears');
 
-    await evaluate(`document.querySelector('.toolbar-tools .taskbar-pin').click()`);
+    await evaluate(`document.querySelector('#pin-toggle').click()`);
     await openRename(ids[0],'menu');
     await mouse('mouseMoved',100,100); await delay(600);
     assert(await evaluate(`document.querySelector('.taskbar').classList.contains('visible')`));
     await key('Escape'); await delay(600);
     assert(await evaluate(`!document.querySelector('.taskbar').classList.contains('visible')`));
-    await evaluate(`document.querySelector('.toolbar-tools .taskbar-pin').click()`);
+    await evaluate(`document.querySelector('#pin-toggle').click()`);
     await waitFor('pinned toolbar transition',()=>evaluate(`document.querySelector('.taskbar').classList.contains('pinned') && Math.abs(document.querySelector('.taskbar').getBoundingClientRect().bottom-innerHeight)<1`));
     await evaluate(`(() => {
         const data=window.__synthetic;

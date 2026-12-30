@@ -27,7 +27,7 @@ import {createAppStreams} from '/app-streams.js';
 import {getLang,onLangChange,setLang} from '/lib/i18n.js?v=1';
 window.__IVNC_APP_VIEW__=location.pathname.startsWith('/app-view/');
 window.__IVNC_EMBED__=window.__IVNC_APP_VIEW__ && parent!==window && new URLSearchParams(location.search).get('embed')==='1';
-${slice('const urlForKey =','function formatNetworkMetric(')}
+${slice('const urlForKey =','function renderNetworkQualityBadge(')}
 let displayMode='fit',displayModeButton=document.getElementById('mode'),scaleLocal=true,appStreams=null;
 const container=document.querySelector('.video-container'),video=document.querySelector('video'),overlay=document.getElementById('overlayInput');
 Object.defineProperties(video,{videoWidth:{get:()=>1920},videoHeight:{get:()=>1080}});

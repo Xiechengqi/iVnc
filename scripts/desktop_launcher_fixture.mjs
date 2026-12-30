@@ -24,6 +24,7 @@ export async function connect(page) {
         const rtc = window.__ivncWebRTC;
         // This fixture has no negotiated media receivers or ICE transport.
         rtc.peerConnection.getReceivers = () => [];
+        window.originalLabel = rtc._send_channel?.label;
         window.sent = [];
         const channel = rtc._send_channel = {
             readyState: 'open', bufferedAmount: 0,
@@ -48,7 +49,7 @@ export async function connect(page) {
     });
 }
 
-export async function device(t, browser, phone, { apps = [chrome], path = '/', enabled = true, lang = 'en', clock = false } = {}) {
+export async function device(t, browser, phone, { apps = [chrome], path = '/', enabled = true, lang = 'en', clock = false, allTools = false } = {}) {
     const page = await browser.newPage({
         serviceWorkers: 'block', hasTouch: phone, isMobile: phone, deviceScaleFactor: phone ? 2 : 1,
         viewport: phone ? { width: 390, height: 844 } : { width: 1280, height: 800 },
@@ -65,7 +66,9 @@ export async function device(t, browser, phone, { apps = [chrome], path = '/', e
         if (path === '/console') return file('console.html');
         if (/\.(js|css|html|svg|png|json)$/.test(path)) return file(path.slice(1));
         const respond = (json, status = 200) => route.fulfill({ json, status });
-        if (path.endsWith('/ui-config')) return respond({ features: { console: enabled } });
+        if (path.endsWith('/ui-config')) return respond({ features: { console: enabled, agent: allTools } });
+        if (allTools && path.endsWith('/ws-config')) return respond({ download: 1, web_navigation: 1 });
+        if (allTools && path === '/api/ipv4') return respond({ ipv4: '183.193.180.6' });
         if (path === '/auth/session') return respond({ enabled: true, authenticated: true, kind: 'session', csrf: 'local' });
         if (path === '/clients') return respond({ webrtc_sessions: 1 });
         if (path === '/api/market') return respond({ sources: [], apps: [] });
@@ -90,6 +93,10 @@ export async function device(t, browser, phone, { apps = [chrome], path = '/', e
         if (phone && !navigator.maxTouchPoints) Object.defineProperty(navigator, 'maxTouchPoints', { value: 5 });
         localStorage.setItem('ivnc.lang', lang);
         window.WebSocket = class extends EventTarget {
+            constructor(url) {
+                super();
+                if (new URL(url).pathname === '/api/agent/ws') window.agentSocket = this;
+            }
             static CONNECTING = 0;
             readyState = 0;
             close() {}

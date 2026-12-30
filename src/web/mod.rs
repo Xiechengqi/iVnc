@@ -9,6 +9,7 @@ pub use shared::SharedState;
 
 pub(crate) mod downloads;
 pub mod embedded_assets;
+pub(crate) mod notifications;
 
 mod github_update;
 pub mod http_server;

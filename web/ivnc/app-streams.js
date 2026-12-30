@@ -223,8 +223,9 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onWindowActi
 		s.frame.contentWindow.addEventListener('keydown', event => {
 			if (event.key !== 'Tab' || event.altKey || event.ctrlKey || event.metaKey
 				|| event.isComposing || !event.target.matches?.('body, html, #overlayInput, .ivnc-text-input')) return;
-			const button = s.notice.box.querySelector(event.shiftKey ? 'button:last-child' : 'button');
-			if (!button?.getClientRects().length) return;
+			const notice = document.querySelector('.app-notice') || s.notice.box;
+			const button = notice.querySelector(event.shiftKey ? 'button:last-child' : 'button');
+			if (!button?.getClientRects().length || getComputedStyle(button).visibility !== 'visible') return;
 			event.preventDefault();
 			event.stopImmediatePropagation();
 			s.frame.contentWindow.__ivncInput?.resetKeyboard();
@@ -275,7 +276,7 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onWindowActi
             || document.documentElement.hasAttribute('data-ivnc-modal-blocked')) return;
         const target = document.activeElement;
         if (following && target && !target.matches('body, html, #overlayInput, .ivnc-text-input, .app-streams iframe')) return;
-        if (target?.closest?.('.web-terminal-modal:not(.minimized), .clipboard-assist, .download-panel, .download-notice, .pwd-overlay, .update-overlay, .toolbar-rename, .window-notice, .agent-capsule, .agent-sidebar')) return;
+        if (target?.closest?.('.web-terminal-modal:not(.minimized), .clipboard-assist, .download-panel, .download-notice, .pwd-overlay, .update-overlay, .toolbar-rename, .window-notice, .app-notice, .agent-capsule, .agent-sidebar')) return;
         s.frame?.contentWindow?.focus();
     }
 
@@ -577,7 +578,7 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onWindowActi
 
 	function refreshCatalog() {
 		multiApp.update(order.map(id => streams.get(id)).filter(Boolean).map(s => ({
-			id: s.id, name: s.app.name, available: canPreview(s) && ready(s) && !s.withdrawn,
+			id: s.id, name: s.app.name, unread: s.app.unread, available: canPreview(s) && ready(s) && !s.withdrawn,
 		})));
 		paint();
 	}
@@ -586,7 +587,7 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onWindowActi
 		return order.map((id) => streams.get(id)).filter(Boolean).map((s) => {
 			const { dot, text } = describe(s);
 			return {
-				key: `app:${s.id}`, appId: s.id, dot,
+				key: `app:${s.id}`, appId: s.id, dot, unread: s.app.unread,
 				label: s.app.name || s.id, title: `${s.app.name} · ${text}`,
 				iconVersion: s.app.kind === 'shared' ? s.app.icon_version : null, appName: s.app.name, nameRevision: s.app.name_revision, canRename: s.app.can_rename,
 				canManage: s.app.can_rename !== false, kind: s.app.kind,
@@ -771,6 +772,10 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onWindowActi
             if (!disposed) for (const s of streams.values()) sendImeMode(s, focus);
         },
 		activeId: () => activeId,
+		// A hover preview alone never marks an application as read.
+		visibleLocalApps: () => document.hidden ? [] : [...streams.values()].filter(s =>
+			s.app.kind === 'shared' && ready(s) && !s.withdrawn && s.state !== 'ended'
+			&& (s.id === activeId || inPreview(s))).map(s => s.id),
 		focusActive() {
 			const s = active();
 			if (s && ready(s) && s.state !== 'ended' && !s.withdrawn) focusFrame(s);

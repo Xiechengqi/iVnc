@@ -204,7 +204,7 @@ test('production download notices and panel use the current view’s capability 
     await page.locator('#download-btn').click();
     assert.equal(await page.locator('.download-row').getAttribute('href'), url);
     await page.keyboard.press('Escape');
-    assert.equal(await page.evaluate(() => document.activeElement.className), 'toolbar-more');
+    assert(await page.locator('.toolbar-more:focus').count());
     assert.equal(await page.locator('.download-notice,.download-panel').count(), 0);
 });
 
@@ -863,7 +863,7 @@ test('loss blocks input on the old channel and announces each transition once', 
     assert.deepEqual(before.map(i => i.message), ['kd,97']);
     assert(before[0].stamp >= 123);
     await page.waitForFunction(() => document.querySelector('#status-display').textContent === 'Connection lost. Reconnecting…');
-    assert.equal(await page.locator('#network-quality').textContent(), 'Offline');
+    assert.equal(await page.locator('#network-quality .toolbar-network-warning').textContent(), 'Offline');
     assert.equal(await page.locator('#playButton').isVisible(), false);
     await page.keyboard.up('a');
     await page.keyboard.press('b');
@@ -881,7 +881,7 @@ test('loss blocks input on the old channel and announces each transition once', 
     assert.deepEqual(after.map(i => i.message), ['kd,100', 'ku,100']);
     assert(after.every(i => Number.isInteger(i.stamp) && i.stamp >= 456));
     assert.equal(await page.locator('#status-display').isVisible(), false);
-    assert.notEqual(await page.locator('#network-quality').textContent(), 'Offline');
+    assert.notEqual(await page.locator('#network-quality .toolbar-network-warning').textContent(), 'Offline');
     assert.deepEqual(await page.evaluate(() => announcements), ['Connection lost. Reconnecting…', 'Connection restored.']);
     assert.equal(requests.filter(path => path === '/').length, 1);
     await page.evaluate(() => receive('force_disconnect,one'));
@@ -919,7 +919,7 @@ test('active view keeps its frame while offline and renews only on confirmed exp
     offline = true;
     assert(await view.evaluate(() => __ivncRecovery === window.parent.__ivncRecovery));
     await view.waitForFunction(() => document.querySelector('#status-display').textContent === 'Connection lost. Reconnecting…');
-    await page.waitForFunction(() => document.querySelector('#network-quality').textContent === 'Offline');
+    await page.waitForFunction(() => document.querySelector('#network-quality .toolbar-network-warning').textContent === 'Offline');
     assert.equal(await page.locator('.taskbar-app-dot.connecting').count(), 1);
     assert.equal(await page.locator('.app-stream-status').isVisible(), false);
     assert.equal(opens, 1);
@@ -929,7 +929,7 @@ test('active view keeps its frame while offline and renews only on confirmed exp
     await view.waitForFunction(() => window.offer && !window.receive);
     assert.equal(heads, 1);
     assert.equal(opens, 2);
-    assert.equal(await page.locator('#network-quality').textContent(), 'Offline');
+    assert.equal(await page.locator('#network-quality .toolbar-network-warning').textContent(), 'Offline');
     await view.evaluate(() => __ivncWebRTC.signaling._ws_conn.dispatchEvent(new MessageEvent('message', {
         data: JSON.stringify({ ivnc_revoked: true, reason: 'revoked' }),
     })));

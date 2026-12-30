@@ -107,7 +107,8 @@ try{
             const page=await browser.newPage({viewport:{width:1152,height:820},deviceScaleFactor:2}),errors=[];page.on('pageerror',e=>errors.push(e.message));
             await page.goto(baseA);await page.waitForFunction(()=>window.__ivncInput?.inputAttached,{timeout:60000});
             await select(page,local.id);
-            assert.deepEqual(await page.locator('.toolbar-tools .taskbar-pin').evaluateAll(nodes=>nodes.slice(0,3).map(n=>n.id||n.classList.contains('toolbar-display-mode')&&'display'||'pin')),['pin','display','keyboard-toggle']);
+            assert.equal(await page.locator('.toolbar-tools > #keyboard-toggle').count(),1);
+            assert.equal(await page.locator('.toolbar-more-menu > #pin-toggle + .toolbar-display-mode').count(),1);
             assert.equal(await page.locator('.toolbar-display-mode').getAttribute('aria-pressed'),'false');
             await page.locator('#keyboard-toggle').click();await exercise(page,page,local,name+'/main');
             pass(name+': toolbar order and fit default match the production UI');
