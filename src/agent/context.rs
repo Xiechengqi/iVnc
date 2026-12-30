@@ -170,6 +170,7 @@ fn relative_dates(text: &str, today: Date) -> Option<String> {
 
 pub struct RoundPrompt<'a> {
     pub picture: Option<&'a Picture>,
+    pub list_cleanup: bool,
     pub tab_strip: Option<Arc<[u8]>>,
     pub zoom: Option<&'a Picture>,
     pub elapsed: Duration,
@@ -554,6 +555,9 @@ pub(super) fn picture_size(space: CoordinateSpace, width: u32, height: u32) -> S
 
 fn status_line(space: CoordinateSpace, prompt: &RoundPrompt<'_>) -> String {
     let Some(picture) = prompt.picture else {
+        if prompt.list_cleanup {
+            return "The picture is blank. You can use close on a temporary application directly from the list.".into();
+        }
         return "The picture is blank. Use switch for a running app or start for a stopped one before acting or finishing.".into();
     };
     let scene = &picture.scene;
@@ -670,6 +674,7 @@ mod tests {
     fn prompt<'a>(picture: &'a Picture, notices: &'a [String]) -> RoundPrompt<'a> {
         RoundPrompt {
             picture: Some(picture),
+            list_cleanup: false,
             tab_strip: None,
             zoom: None,
             elapsed: Duration::from_millis(12800),

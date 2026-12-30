@@ -1231,12 +1231,11 @@ fn names_app(request: &str, name: &str) -> bool {
         })
 }
 
-fn cleanup_notice(
+fn app_cleanup_notice(
     request: &str,
     history: &History,
     remaining: &[RemainingApp],
     had_input: bool,
-    tabs: Option<&TabCleanup>,
 ) -> String {
     let mut text = String::new();
     if had_input {
@@ -1264,6 +1263,17 @@ fn cleanup_notice(
             }
         }
     }
+    text
+}
+
+fn cleanup_notice(
+    request: &str,
+    history: &History,
+    remaining: &[RemainingApp],
+    had_input: bool,
+    tabs: Option<&TabCleanup>,
+) -> String {
+    let mut text = app_cleanup_notice(request, history, remaining, had_input);
     if let Some(TabCleanup::FilledBlank) = tabs {
         text.push(' ');
         text.push_str(FILLED_BLANK);
@@ -1458,6 +1468,7 @@ pub enum Input {
         epoch: u64,
         round: u64,
         result: Result<Vec<String>, String>,
+        remaining: Option<Vec<RemainingApp>>,
     },
     ActSend {
         epoch: u64,
@@ -3564,6 +3575,15 @@ impl TaskMachine {
                 app,
             } => {
                 if matches!(self.pending_app(epoch, now), Some(Command::Close { .. })) {
+                    if replacement.target == Target::None && !self.done_check.cleaning_up() {
+                        self.app_result(
+                            Err(super::service::SWITCH_FIRST.into()),
+                            None,
+                            now,
+                            effects,
+                        );
+                        return;
+                    }
                     // Keep the original command and deadline until the stop finishes.
                     self.round.as_mut().unwrap().close_after_switch = Some(app);
                     self.run_epoch += 1;
@@ -3603,12 +3623,7 @@ impl TaskMachine {
                     .as_ref()
                     .is_some_and(|r| r.turn == turn && r.checking_apps)
                 {
-                    if !self.done_check.kept_apps.is_empty() {
-                        remaining.retain(|app| {
-                            self.started_app(&app.close_by)
-                                .is_none_or(|(id, _)| !self.done_check.kept_apps.contains(id))
-                        });
-                    }
+                    self.omit_kept_apps(&mut remaining);
                     self.check_done(remaining, now, effects);
                 }
             }
@@ -3650,7 +3665,8 @@ impl TaskMachine {
                 epoch,
                 round,
                 result,
-            } => self.running_apps_result(epoch, round, result, now, effects),
+                remaining,
+            } => self.running_apps_result(epoch, round, result, remaining, now, effects),
             Input::ActSend {
                 epoch,
                 turn,
@@ -4139,6 +4155,7 @@ impl TaskMachine {
         epoch: u64,
         round_id: u64,
         result: Result<Vec<String>, String>,
+        remaining: Option<Vec<RemainingApp>>,
         now: Instant,
         effects: &mut Vec<Effect>,
     ) {
@@ -4150,10 +4167,32 @@ impl TaskMachine {
         if !valid {
             return;
         }
-        let Some(preflight) = self.preflight.take() else {
+        let Some(mut preflight) = self.preflight.take() else {
             return;
         };
         self.phase = Phase::Idle;
+        // A different application may have stopped or restarted while we left
+        // the last one. A user correction can also have ended cleanup by now.
+        if let Some(mut remaining) = remaining.filter(|_| self.cleaning_up_at_list()) {
+            self.omit_kept_apps(&mut remaining);
+            if remaining.is_empty() {
+                // Window changes from a previous generation no longer count.
+                // Windows in pre-existing or deliberately kept apps still do.
+                if self.done_check.changed_windows.iter().all(|id| {
+                    self.cleanup.started.contains_key(id) && !self.done_check.kept_apps.contains(id)
+                }) {
+                    self.finish_done(now, effects);
+                    return;
+                }
+            } else {
+                preflight.seed.notices.push(app_cleanup_notice(
+                    &self.request_text,
+                    &self.context.history,
+                    &remaining,
+                    false,
+                ));
+            }
+        }
         let running_apps = self.running_apps_for_prompt(Some(&result));
         self.start_round(
             preflight.seed,
@@ -4623,7 +4662,7 @@ impl TaskMachine {
             }
         }
         let picture = fetch.as_ref().map(|success| &success.picture);
-        let tabs = picture
+        let mut tabs = picture
             .and_then(|picture| self.observe_tabs(&seed, picture, &measurement, !close_failed));
         if self.done_check.progress.exhausted(false) {
             self.finish_done(now, effects);
@@ -4727,14 +4766,28 @@ impl TaskMachine {
         if std::mem::take(&mut self.click_wait.picture_watch.warning_due) {
             notices.push(PICTURE_FINISH_NOTICE.into());
         }
+        // Keep local tab protections, but don't ask for tab work or send the
+        // old strip when closing this application will remove all of its tabs.
         if let Some(check) = &seed.done_check {
-            notices.push(cleanup_notice(
-                &self.request_text,
-                &self.context.history,
-                &check.remaining,
-                check.had_input,
-                tabs.as_ref(),
-            ));
+            if let Some(app) = self.close_first(&check.remaining) {
+                tabs = None;
+                let mut notice = app_cleanup_notice(
+                    &self.request_text,
+                    &self.context.history,
+                    std::slice::from_ref(app),
+                    check.had_input,
+                );
+                notice.push_str(" Close this application first. Leave unsaved work open.");
+                notices.push(notice);
+            } else {
+                notices.push(cleanup_notice(
+                    &self.request_text,
+                    &self.context.history,
+                    &check.remaining,
+                    check.had_input,
+                    tabs.as_ref(),
+                ));
+            }
         }
         if seed.done_check.is_none() || matches!(tabs, Some(TabCleanup::NoExtra)) {
             notices.extend(self.done_check.answer_notice(tabs.as_ref()));
@@ -4787,6 +4840,7 @@ impl TaskMachine {
         let other_apps = if has_full_list { None } else { running_apps };
         let prompt = super::context::RoundPrompt {
             picture,
+            list_cleanup: self.cleaning_up_at_list(),
             tab_strip: match tabs {
                 Some(TabCleanup::Compare(jpeg) | TabCleanup::ExtraBehind(jpeg)) => Some(jpeg),
                 _ => None,
@@ -4910,7 +4964,13 @@ impl TaskMachine {
                 self.action_result(command, result, now, effects)
             }
             AgentPortEvent::Preempted { lease, .. } => {
-                if self.lease == Some(lease) {
+                let leaving_for_list = self.cleaning_up_at_list()
+                    && self.released_leases.last() == Some(&lease)
+                    && self
+                        .round
+                        .as_ref()
+                        .is_some_and(|r| r.close_after_switch.is_some());
+                if self.lease == Some(lease) || leaving_for_list {
                     self.pause(
                         PauseReason::Takeover,
                         "the person took control".into(),
@@ -6519,11 +6579,49 @@ impl TaskMachine {
         open && named && self.done_check.kept_apps.insert(id.to_owned())
     }
 
+    fn omit_kept_apps(&self, remaining: &mut Vec<RemainingApp>) {
+        if !self.done_check.kept_apps.is_empty() {
+            remaining.retain(|app| {
+                self.started_app(&app.close_by)
+                    .is_none_or(|(id, _)| !self.done_check.kept_apps.contains(id))
+            });
+        }
+    }
+
     fn has_apps_to_close(&self) -> bool {
         self.cleanup
             .started
             .keys()
             .any(|id| !self.done_check.kept_apps.contains(id))
+    }
+
+    fn close_first<'a>(&self, remaining: &'a [RemainingApp]) -> Option<&'a RemainingApp> {
+        if self.cleanup.original != Target::None
+            || current_requests(&self.request_text, &self.context.history).any(may_want_app_open)
+        {
+            return None;
+        }
+        remaining.iter().find(|app| {
+            self.started_app(&app.close_by)
+                .is_some_and(|(id, _)| id == self.target.app_id())
+        })
+    }
+
+    pub(super) fn cleaning_up_at_list(&self) -> bool {
+        self.target == Target::None && self.done_check.cleaning_up()
+    }
+
+    fn finished_after_close(&self, outcome: &CommandOutcome) -> bool {
+        // At the list there's no picture to check after the last close.
+        // A failed stop stays in the steps and doesn't cost another turn.
+        match outcome {
+            CommandOutcome::Rejected(_) => self.cleaning_up_at_list(),
+            CommandOutcome::Ok if !self.has_apps_to_close() => {
+                self.done_check.can_finish_after_close(self.next_command)
+                    || (self.cleaning_up_at_list() && self.done_check.changed_windows.is_empty())
+            }
+            _ => false,
+        }
     }
 
     fn forget_stopped_app(&mut self, id: &str) {
@@ -6643,11 +6741,7 @@ impl TaskMachine {
         if let Some(replacement) = replacement {
             self.replace_target(replacement, now, effects);
         }
-        if matches!(command, Command::Close { .. })
-            && outcome == CommandOutcome::Ok
-            && !self.has_apps_to_close()
-            && self.done_check.can_finish_after_close(self.next_command)
-        {
+        if matches!(command, Command::Close { .. }) && self.finished_after_close(&outcome) {
             self.record_command_step(&command, &outcome, None, now);
             self.finish_done(now, effects);
             return;
@@ -6713,11 +6807,16 @@ impl TaskMachine {
                 self.started_names.insert(id.clone(), name.clone());
             }
         }
-        self.target_notice = Some(format!("Now operating {}. {reminder}", self.target.label()));
+        self.missing = self.target == Target::None;
+        if self.missing {
+            self.last_picture = None;
+            self.target_notice = None;
+        } else {
+            self.target_notice = Some(format!("Now operating {}. {reminder}", self.target.label()));
+            self.released_leases.clear();
+        }
         self.window_deadline = replacement.wait_for_window.then_some(now + WINDOW_TIMEOUT);
-        self.missing = false;
         self.detail = None;
-        self.released_leases.clear();
         self.lease_losses = 0;
         self.latest_frame = 0;
         self.latest_text_focus = TextFocus::Unknown;
@@ -8921,6 +9020,7 @@ mod tests {
                 epoch: self.machine.run_epoch,
                 round,
                 result,
+                remaining: None,
             })
         }
 
@@ -9356,6 +9456,7 @@ mod tests {
             epoch: h.machine.run_epoch,
             round: 2,
             result: Ok(vec!["\"Editor\"".to_string()]),
+            remaining: None,
         });
         assert!(request_text(&effects).contains("Other running apps: \"Editor\""));
     }
@@ -16134,6 +16235,171 @@ mod tests {
     }
 
     #[test]
+    fn list_cleanup_finishes_on_the_last_close_even_after_a_failed_or_timed_out_stop() {
+        for failure in [
+            None,
+            Some("stop failed"),
+            Some("timed out waiting for the application"),
+        ] {
+            let (mut h, picture, check) = chrome_cleanup_from_list("Read the timetable");
+            let text = request_text(&check);
+            assert!(text.contains(r#"Reply close "Chrome" now"#));
+            for unwanted in [
+                "tab strip",
+                "ctrl+w",
+                "temporary tabs",
+                "closetabs",
+                "replacetab",
+            ] {
+                assert!(!text.contains(unwanted), "{text}");
+            }
+            assert_eq!(request_images(&check).len(), 1);
+            assert_tidying(&h, "Noon", &picture);
+            assert!(matches!(
+                h.text(3, "close Chrome\n")[0],
+                Effect::Close { .. }
+            ));
+            let leaving = h.input(return_to_list(h.machine.run_epoch));
+            assert!(matches!(
+                &leaving[..],
+                [
+                    Effect::Release { lease: LEASE },
+                    Effect::ReplacePort { .. },
+                    ..
+                ]
+            ));
+            assert_eq!(h.machine.target, Target::None);
+            assert_eq!(h.machine.lease, None);
+            assert_tidying(&h, "Noon", &picture);
+            let (epoch, app) = h.machine.close_after_switch(h.now).unwrap();
+            let closed = Input::Closed {
+                epoch,
+                result: Ok(app.id),
+            };
+            let effects = match failure {
+                None => h.input(closed.clone()),
+                Some("stop failed") => h.input(Input::Closed {
+                    epoch,
+                    result: Err("stop failed".into()),
+                }),
+                Some(_) => {
+                    h.now += APP_TIMEOUT;
+                    h.input(Input::Tick)
+                }
+            };
+            assert!(!effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Acquire { .. }
+                    | Effect::Fetch { .. }
+                    | Effect::RunningApps { .. }
+                    | Effect::StartTurn { .. }
+            )));
+            let done = view(&effects).unwrap();
+            assert_eq!(done.state, TaskState::Done);
+            assert_eq!(done.target, Target::None);
+            assert_eq!(done.summary.as_deref(), Some("Noon"));
+            assert!(done.error.is_none() && done.reason.is_none() && !done.tidying);
+            h.assert_picture(&picture);
+            let last = done.steps.last().unwrap();
+            assert_eq!(last.kind, "close");
+            assert_eq!(
+                last.result,
+                failure.map_or(StepResult::Ok, |reason| StepResult::Rejected(reason.into()))
+            );
+            assert_eq!(
+                saved(&effects).unwrap().started_apps.contains_key("chrome"),
+                failure.is_some()
+            );
+            assert!(h.input(closed).is_empty());
+        }
+    }
+
+    fn chrome_cleanup_from_list(request: &str) -> (Harness, TaskPicture, Vec<Effect>) {
+        let mut h = Harness {
+            machine: TaskMachine::for_target(1, TaskSettings::default(), Target::None, true, 0),
+            now: Instant::now(),
+        };
+        h.input(Input::Start {
+            text: request.into(),
+        });
+        h.input(Input::Acquire {
+            epoch: 1,
+            result: AcquireInput::Unavailable("No application is selected yet.".into()),
+        });
+        h.running_apps(1, Ok(Vec::new()));
+        h.text(1, "start Chrome\n");
+        h.input(Input::AppStarted {
+            id: "chrome".into(),
+            generation: "started".into(),
+        });
+        h.input(connected(h.machine.run_epoch, "Chrome", false));
+        h.round_with_picture(2, browser_picture(1, START_PAGE), None);
+        let picture = h.picture();
+        h.text(2, "done \"Noon\"\n");
+        h.input(Input::AppsChecked {
+            turn: 2,
+            text: Some("Noon".into()),
+            remaining: vec![RemainingApp {
+                label: r#""Chrome" (chrome)"#.into(),
+                close_by: "Chrome".into(),
+            }],
+        });
+        let check = h.round_with_picture(3, browser_picture(2, GUIDE), None);
+        (h, picture, check)
+    }
+
+    fn return_to_list(epoch: u64) -> Input {
+        Input::ReturningForClose {
+            epoch,
+            replacement: Retarget {
+                target: Target::None,
+                wait_for_window: false,
+            },
+            app: CloseApp {
+                id: "chrome".into(),
+                generation: "started".into(),
+            },
+        }
+    }
+
+    #[test]
+    fn list_cleanup_keeps_the_original_notice_and_close_guard_for_an_open_request() {
+        let (mut h, picture, check) =
+            chrome_cleanup_from_list("Open Chrome and read the timetable");
+        let text = request_text(&check);
+        assert!(text.contains("If the request says to open or start it"));
+        assert!(text.contains("Close temporary tabs") && text.contains("replacetab"));
+        assert!(!text.contains("Close this application first"));
+        let effects = h.text(3, "close Chrome\n");
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Close { .. })));
+        assert!(request_text(&h.start_round(4, 3)).contains("the user asked to open it"));
+        h.text(4, "done\n");
+        assert_eq!(h.machine.state, TaskState::Done);
+        assert_eq!(h.machine.target, target("Chrome"));
+        h.assert_picture(&picture);
+    }
+
+    #[test]
+    fn a_correction_before_leaving_cancels_the_close_and_the_cleanup_permission() {
+        let (mut h, _, _) = chrome_cleanup_from_list("Read the timetable");
+        h.text(3, "close Chrome\n");
+        let old = h.machine.run_epoch;
+        h.input(Input::Say {
+            text: "Read the next page too".into(),
+        });
+        assert!(h.input(return_to_list(old)).is_empty());
+        h.start_round(4, 3);
+        h.text(4, "close Chrome\n");
+        let effects = h.input(return_to_list(h.machine.run_epoch));
+        assert!(!effects
+            .iter()
+            .any(|e| matches!(e, Effect::Release { .. } | Effect::ReplacePort { .. })));
+        assert_eq!(h.machine.target, target("Chrome"));
+        assert!(h.machine.close_after_switch(h.now).is_none());
+        assert!(request_text(&h.start_round(5, 4)).contains("Use switch first."));
+    }
+
+    #[test]
     fn failed_stop_after_switching_back_keeps_the_answer_for_the_next_turn() {
         let mut h = app_cleanup_round(&["editor"], "done \"saved\"\n", scene());
         h.text(2, "switch Editor\n");
@@ -22687,6 +22953,7 @@ mod tests {
                 request(&effects),
                 &expected.build_request(RoundPrompt {
                     picture: Some(&page),
+                    list_cleanup: false,
                     zoom: None,
                     tab_strip: None,
                     elapsed: Duration::from_millis(ms),
