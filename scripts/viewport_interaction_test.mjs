@@ -248,7 +248,7 @@ const cases = [
                 function scroll() {
                     touch('start',[1,195,404]); touch('move',[1,195,356]); touch('end',[1]);
                     input.scrollInput.flush();
-                    return messages.splice(0).map(m=>m.split(',').slice(-2).join(','));
+                    return messages.splice(0);
                 }
                 const single=scroll();
                 // Each finger moves separately. The first move is below the decision threshold.
@@ -262,8 +262,8 @@ const cases = [
                 touch('end',[9]);
                 return {single,pair,zoom,pinch,zoomed};
             },trackpad);
-            assert.deepEqual(result,{single:['1,0','0,0','0,120'],pair:['i,1,w2,0,12'],
-                zoom:780,pinch:[],zoomed:['1,0','0,0','0,120']});
+            const scroll = ['i,1,m,640,360,0,0','i,1,w2,0,120'];
+            assert.deepEqual(result,{single:scroll,pair:['i,1,w2,0,12'],zoom:780,pinch:[],zoomed:scroll});
         }
     }],
     ['phone pinch captures the black bar and all remaining touches', async page => {
@@ -371,7 +371,7 @@ const cases = [
         });
         assert.deepEqual(sent.swipe,['switch,-1']);
         assert.deepEqual(sent.pan,[]);
-        assert.deepEqual(sent.scroll.map(m=>m.split(',').slice(-2).join(',')),['1,0','0,0','0,120']);
+        assert.deepEqual(sent.scroll,['i,1,m,427,360,0,0','i,1,w2,0,120']);
         assert.deepEqual(sent.wheel,['i,1,w2,0,120']);
         sameRect((await bounds(page)).video,{width:780,left:-65});
     }],
