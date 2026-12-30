@@ -150,9 +150,16 @@ async fn app_title(apps: Arc<dyn Applications>, app: &ManagedApp) -> Option<Stri
 
 type TargetEntries = Vec<(ManagedApp, AppStatus, bool)>;
 
+pub(super) const SWITCH_FIRST: &str = "Cannot close the current application. Use switch first.";
+
+pub(super) enum PortReplacement {
+    Connected(AgentPort, AgentEvents),
+    List,
+}
+
 pub(super) enum CloseOutcome {
     Stopped(String),
-    Return(CloseApp, Retarget, AgentPort, AgentEvents),
+    Return(CloseApp, Retarget, PortReplacement),
 }
 
 fn is_current(app: &ManagedApp, current: &Target) -> bool {
@@ -370,7 +377,6 @@ impl Targets {
         cleanup: &AppCleanup,
         name: &str,
     ) -> Result<CloseOutcome, String> {
-        const SWITCH_FIRST: &str = "Cannot close the current application. Use switch first.";
         let apps = self
             .apps
             .as_ref()
@@ -421,13 +427,28 @@ impl Targets {
                     events,
                 )
             }
-            Target::None => return Err(SWITCH_FIRST.into()),
+            // The application list has no connection. The task decides whether
+            // it can leave the current picture for the list during cleanup.
+            Target::None => {
+                return Ok(CloseOutcome::Return(
+                    close,
+                    Retarget {
+                        target: Target::None,
+                        wait_for_window: false,
+                    },
+                    PortReplacement::List,
+                ))
+            }
         };
         check_generation()?;
         if self.unavailable(&replacement.target).is_some() {
             return Err(SWITCH_FIRST.into());
         }
-        Ok(CloseOutcome::Return(close, replacement, port, events))
+        Ok(CloseOutcome::Return(
+            close,
+            replacement,
+            PortReplacement::Connected(port, events),
+        ))
     }
 
     pub async fn stop(&self, app: CloseApp) -> Result<String, String> {
@@ -2101,6 +2122,135 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn list_cleanup_needs_only_one_request_after_the_answer_and_follow_up_starts_at_list() {
+        use super::super::{run::tests::picture, task::StepResult};
+
+        let (base, mut requests, server) = mock_server(|_, index| {
+            let reply = match index {
+                1 => "start Chrome\n",
+                2 => "done \"The ferry leaves at noon.\"\n",
+                3 => "close \"Chrome\"\n",
+                _ => "ask \"Where next?\"\n",
+            };
+            vec![chat_response(reply, 1, 1)]
+        })
+        .await;
+        let apps = FakeApps::new();
+        apps.add("web", "Chrome", AppStatus::Stopped);
+        apps.ready.notify_one();
+        let controls = ScriptControls::default();
+        let answer = picture(1);
+        let mut cleanup = picture(2);
+        cleanup.jpeg = Arc::from(&[4, 5, 6][..]);
+        controls
+            .pictures
+            .lock()
+            .unwrap()
+            .extend([answer.clone(), cleanup]);
+        let factory = Arc::new(PortFactory::new(controls));
+        let store = configured_store(&base);
+        let service = service_with_connector(
+            store.clone(),
+            Some(apps.clone()),
+            factory_connector(&factory),
+        );
+        let first = service
+            .start("When is the ferry?".into(), None, None)
+            .unwrap();
+        assert_eq!(first.target, Target::None);
+        let done = wait_task(&service, |view| view.state != TaskState::Running).await;
+        assert_eq!(done.state, TaskState::Done);
+        assert_eq!(done.target, Target::None);
+        assert_eq!(done.summary.as_deref(), Some("The ferry leaves at noon."));
+        assert!(done.error.is_none() && done.reason.is_none() && !done.tidying);
+        assert!(Arc::ptr_eq(&service.picture().unwrap().jpeg, &answer.jpeg));
+        let last = done.steps.last().unwrap();
+        assert_eq!(last.kind, "close");
+        assert_eq!(last.result, StepResult::Ok);
+        assert_eq!(apps.runtime("web").0, AppStatus::Stopped);
+        let record = store.tasks(true, None).unwrap().pop().unwrap();
+        assert_eq!(record.view.target, Target::None);
+        assert!(record.started_apps.is_empty());
+
+        let start = requests.try_recv().unwrap().json();
+        assert!(start
+            .to_string()
+            .contains("Local apps (no application yet)"));
+        let question = requests.try_recv().unwrap().json();
+        assert!(question.to_string().contains("[frame 1"));
+        assert_eq!(requests.len(), 1);
+        let cleanup = requests.try_recv().unwrap().json();
+        let last = cleanup["messages"].as_array().unwrap().last().unwrap();
+        let text = last["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains(r#"Reply close "Chrome" now"#));
+        assert!(!text.contains("tab") && !text.contains("ctrl+w"));
+
+        // Even if the application is running again, the saved target is the list.
+        apps.set("web", AppStatus::Running, Some(true));
+        let follow = service
+            .start("And tomorrow?".into(), None, Some(first.id))
+            .unwrap();
+        assert_eq!(follow.target, Target::None);
+        let next = soon(requests.recv()).await.unwrap().json().to_string();
+        assert!(next.contains("The ferry leaves at noon."));
+        assert!(
+            next.contains("Local apps (no application yet)")
+                && next.contains("The picture is blank.")
+        );
+        assert_eq!(factory.connect_count(), 1);
+        service.stop().unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn list_task_cannot_close_an_application_it_found_running() {
+        use super::super::task::StepResult;
+
+        let (base, mut requests, server) = mock_server(|_, index| {
+            let reply = match index {
+                1 => "start Editor\n",
+                2 => "switch Chrome\n",
+                3 => "done \"saved\"\n",
+                4 => "close Chrome\n",
+                _ => "close Editor\n",
+            };
+            vec![chat_response(reply, 1, 1)]
+        })
+        .await;
+        let apps = FakeApps::new();
+        apps.add("edit", "Editor", AppStatus::Stopped);
+        apps.ready.notify_one();
+        apps.add("web", "Chrome", AppStatus::Running);
+        let generation = apps.generation("web");
+        let factory = Arc::new(PortFactory::new(ScriptControls::default()));
+        let service = service_with_connector(
+            configured_store(&base),
+            Some(apps.clone()),
+            factory_connector(&factory),
+        );
+        service.start("Read the page".into(), None, None).unwrap();
+        let done = wait_task(&service, |view| view.state == TaskState::Done).await;
+        assert_eq!(done.target.json()["app"], "web");
+        let refused = done.steps.iter().find(|step| step.kind == "close").unwrap();
+        assert!(matches!(&refused.result,
+            StepResult::Rejected(error) if error.contains("did not start")));
+        assert_eq!(apps.generation("web"), generation);
+        assert_eq!(apps.runtime("edit").0, AppStatus::Stopped);
+        assert_eq!(requests.len(), 5);
+        for _ in 0..3 {
+            requests.try_recv().unwrap();
+        }
+        let cleanup = requests.try_recv().unwrap().json();
+        let last = cleanup["messages"].as_array().unwrap().last().unwrap();
+        let text = last["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains(r#"Reply close "Editor" now"#) && text.contains("Close temporary tabs")
+        );
+        assert!(!text.contains(r#"Reply close "Chrome""#));
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn done_names_only_new_launches_once_and_leaves_the_decision_to_the_model() {
         for status in [AppStatus::Running, AppStatus::Stopped] {
             let (base, mut requests, server) = mock_server(|_, index| {
@@ -2222,7 +2372,18 @@ mod tests {
         });
         rejected(&targets, &cleanup, "Use switch first.").await;
         cleanup.original = Target::None;
-        rejected(&targets, &cleanup, "Use switch first.").await;
+        targets.connector = Arc::new(|_| panic!("the list needs no connection"));
+        let result = targets.close(&current, &cleanup, "Editor").await.unwrap();
+        assert!(matches!(result, CloseOutcome::Return(
+            CloseApp { id, generation: expected },
+            Retarget { target: Target::None, .. },
+            PortReplacement::List,
+        ) if id == "edit" && expected == generation));
+        assert_eq!(apps.generation("edit").as_ref(), Some(&generation));
+        cleanup.inherited.insert("edit".into(), "old".into());
+        rejected(&targets, &cleanup, "stopped or restarted").await;
+        cleanup.inherited.clear();
+        rejected(&targets, &cleanup, "did not start").await;
     }
 
     #[tokio::test]
