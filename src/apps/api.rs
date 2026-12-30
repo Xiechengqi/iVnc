@@ -24,6 +24,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+mod market_api;
+
 pub struct AppsState {
     pub shared: std::sync::OnceLock<std::sync::Weak<crate::web::SharedState>>,
     pub remote: Arc<crate::remote::store::RemoteStore>,
@@ -31,6 +33,7 @@ pub struct AppsState {
     pub proxy_panel: Arc<ProxyPanelManager>,
     pub store: Arc<AppStore>,
     pub(crate) skills: SkillStore,
+    market: Arc<super::market::Sources>,
     pub process: ProcessManager,
     pub service: ServiceProcessManager,
     recovery: Arc<Recovery>,
@@ -68,6 +71,8 @@ impl AppsState {
         let store = Arc::new(AppStore::new()?);
         ensure_builtin_apps(&store)?;
         ensure_builtin_miao(&store)?;
+        let skills = SkillStore::new(&crate::paths::ivnc_home());
+        super::market::update_official_skills(&store, &skills);
         proxy_panel.start_watchdog();
         let remote = Arc::new(crate::remote::store::RemoteStore::new()?);
         let recovery = Arc::new(Recovery::new(crate::paths::app_running_state()));
@@ -89,7 +94,8 @@ impl AppsState {
             service,
             recovery,
             started: Mutex::new(HashSet::new()),
-            skills: SkillStore::new(&crate::paths::ivnc_home()),
+            skills,
+            market: super::market::Sources::new(&crate::paths::ivnc_home()),
             config_operations: Default::default(),
             #[cfg(test)]
             test_entries: std::env::temp_dir()
@@ -746,6 +752,7 @@ impl AppsState {
             started: Mutex::new(HashSet::new()),
             config_operations: Default::default(),
             skills: SkillStore::new(&root),
+            market: super::market::Sources::new(&root),
             test_entries: root.join("desktop-entries"),
             wake: tokio::sync::Notify::new(),
             apps_changed: std::sync::atomic::AtomicBool::new(true),
@@ -786,6 +793,7 @@ fn ensure_builtin_miao(store: &AppStore) -> Result<(), String> {
                 env_vars: None,
                 desktop_launch: Default::default(),
                 independent_runtime: false,
+                market: None,
                 web: None,
                 chrome: None,
                 proxy_url: None,
@@ -870,6 +878,7 @@ fn ensure_builtin_chrome(store: &AppStore) -> Result<(), String> {
                 env_vars: None,
                 desktop_launch: Default::default(),
                 independent_runtime: true,
+                market: None,
                 web: None,
                 chrome: Some(super::chrome::ChromeConfig::builtin()),
                 proxy_url: None,
@@ -947,6 +956,27 @@ pub(crate) fn chrome_devtools_port() -> u16 {
 
 pub fn router(state: Arc<AppsState>) -> Router {
     Router::new()
+        .route("/api/market", get(market_api::list))
+        .route("/api/market/install", post(market_api::install))
+        .route("/api/market/adopt", post(market_api::adopt))
+        .route("/api/market/update", post(market_api::update))
+        // Axum prioritizes literal paths over {id} even for other methods.
+        // "preview" and "refresh" are both valid source IDs.
+        .route(
+            "/api/market/sources/preview",
+            post(market_api::preview)
+                .delete(|state| market_api::remove(state, Path("preview".into()))),
+        )
+        .route("/api/market/sources", post(market_api::add))
+        .route(
+            "/api/market/sources/{id}",
+            axum::routing::delete(market_api::remove),
+        )
+        .route(
+            "/api/market/sources/refresh",
+            post(market_api::refresh)
+                .delete(|state| market_api::remove(state, Path("refresh".into()))),
+        )
         .route("/api/apps", get(list_apps).post(add_app))
         .route("/api/apps/installed", get(installed_apps))
         .route("/api/apps/order", get(get_order).put(reorder_apps))
@@ -977,30 +1007,38 @@ pub fn router(state: Arc<AppsState>) -> Router {
         .with_state(state)
 }
 
-async fn skill_operation(
+async fn with_skill_lock(
     state: Arc<AppsState>,
-    id: String,
-    action: impl FnOnce(&SkillStore, &str) -> Result<serde_json::Value, ApiError> + Send + 'static,
+    action: impl FnOnce(&AppsState) -> Result<serde_json::Value, ApiError> + Send + 'static,
 ) -> Response {
     let result = tokio::task::spawn_blocking(move || {
         // Serialize with app deletion and other edits, including the count and rename checks.
         let _configuration = state.config_operations.blocking_lock();
-        if state.store.get(&id)?.app_type != AppType::DesktopApp {
-            return Err(ApiError::new(
-                "skill_desktop_only",
-                "Only desktop apps support skills",
-            ));
-        }
-        action(&state.skills, &id)
+        action(&state)
     })
     .await
     .unwrap_or_else(|_| Err(ApiError::new("skill_io", "Cannot access the skill files")));
+    skill_response(result)
+}
+
+fn skill_response(result: Result<serde_json::Value, ApiError>) -> Response {
     match result {
         Ok(value) => json_response(StatusCode::OK, value),
         Err(e) => err_response(
             match e.code {
-                "app_not_found" | "skill_missing" => StatusCode::NOT_FOUND,
-                "skill_exists" | "skill_limit" => StatusCode::CONFLICT,
+                "app_not_found"
+                | "skill_missing"
+                | "market_app_missing"
+                | "market_source_missing" => StatusCode::NOT_FOUND,
+                "market_id_taken"
+                | "market_source_limit"
+                | "market_preview_expired"
+                | "market_changed"
+                | "market_id_changed" => StatusCode::CONFLICT,
+                "market_unreachable" => StatusCode::BAD_GATEWAY,
+                "market_storage" => StatusCode::INTERNAL_SERVER_ERROR,
+                "market_too_large" => StatusCode::PAYLOAD_TOO_LARGE,
+                "skill_exists" | "skill_limit" | "market_mismatch" => StatusCode::CONFLICT,
                 "skill_io" | "internal" => StatusCode::INTERNAL_SERVER_ERROR,
                 "skill_size" => StatusCode::PAYLOAD_TOO_LARGE,
                 _ => StatusCode::BAD_REQUEST,
@@ -1010,9 +1048,50 @@ async fn skill_operation(
     }
 }
 
+async fn skill_operation(
+    state: Arc<AppsState>,
+    id: String,
+    action: impl FnOnce(&SkillStore, &ManagedApp) -> Result<serde_json::Value, ApiError>
+        + Send
+        + 'static,
+) -> Response {
+    with_skill_lock(state, move |state| {
+        let app = state.store.get(&id)?;
+        if app.app_type != AppType::DesktopApp {
+            return Err(ApiError::new(
+                "skill_desktop_only",
+                "Only desktop apps support skills",
+            ));
+        }
+        action(&state.skills, &app)
+    })
+    .await
+}
+
 async fn list_skills(State(state): State<Arc<AppsState>>, Path(id): Path<String>) -> Response {
-    skill_operation(state, id, |store, id| {
-        Ok(json!({"skills": store.list(id)?}))
+    let sources = state.market.clone();
+    skill_operation(state, id, move |store, app| {
+        let skills = store.list(&app.id)?;
+        let snapshot = sources.snapshot().ok();
+        let market =
+            if let Some((source, package)) = snapshot.as_ref().and_then(|m| m.matching(app)) {
+                let names: Vec<_> = skills.iter().map(|entry| entry.name.clone()).collect();
+                let missing: Vec<_> = package.missing(&names).collect();
+                let mut offer = json!({
+                    "source": package.source,
+                    "id": package.manifest.id,
+                    "missing": missing.len(),
+                });
+                if let Some(digest) = &package.digest {
+                    offer["digest"] = json!(digest);
+                    offer["source_name"] = json!(source.name);
+                    offer["skills"] = json!(missing);
+                }
+                Some(offer)
+            } else {
+                None
+            };
+        Ok(json!({"skills": skills, "market": market}))
     })
     .await
 }
@@ -1031,10 +1110,10 @@ async fn save_skill(
     let create = headers
         .get(header::IF_NONE_MATCH)
         .is_some_and(|value| value == "*");
-    skill_operation(state, id, move |store, id| {
+    skill_operation(state, id, move |store, app| {
         let raw = std::str::from_utf8(&bytes)
             .map_err(|_| ApiError::new("skill_utf8", "Use a UTF-8 text file"))?;
-        Ok(json!({"name": store.save(id, &name, raw, create)?}))
+        Ok(json!({"name": store.save(&app.id, &name, raw, create)?}))
     })
     .await
 }
@@ -1043,8 +1122,8 @@ async fn delete_skill(
     State(state): State<Arc<AppsState>>,
     Path((id, name)): Path<(String, String)>,
 ) -> Response {
-    skill_operation(state, id, move |store, id| {
-        store.delete(id, &name)?;
+    skill_operation(state, id, move |store, app| {
+        store.delete(&app.id, &name)?;
         Ok(json!({"ok": true}))
     })
     .await
@@ -1109,6 +1188,7 @@ fn desktop_draft(state: &AppsState, body: &serde_json::Value) -> Result<ManagedA
             env_vars: None,
             desktop_launch: Default::default(),
             independent_runtime: true,
+            market: None,
             web: None,
             chrome: None,
             proxy_url: None,
@@ -1142,19 +1222,24 @@ async fn desktop_presets_for_app(
         Ok(app) => app,
         Err(error) => return err_response(StatusCode::BAD_REQUEST, error),
     };
-    let (chrome, webkit) = tokio::join!(
-        tokio::task::spawn_blocking(move || super::chrome::installation_for_app(&app)),
-        tokio::task::spawn_blocking(super::desktop::webkit_status),
-    );
+    let (chrome, webkit) = detect_browsers(app).await;
     json_response(
         StatusCode::OK,
         json!({"presets": [
             {"id": "custom", "name": "Custom command"},
-            {"id": "chrome", "name": "Chrome", "installation": chrome.ok()},
+            {"id": "chrome", "name": "Chrome", "installation": chrome},
             {"id": "web", "name": "Web app", "engine": "webkitgtk",
-                "installation": {"status": webkit.unwrap_or("unknown")}},
+                "installation": {"status": webkit}},
         ]}),
     )
+}
+
+async fn detect_browsers(app: ManagedApp) -> (Option<super::chrome::Installation>, &'static str) {
+    let (chrome, webkit) = tokio::join!(
+        tokio::task::spawn_blocking(move || super::chrome::installation_for_app(&app)),
+        tokio::task::spawn_blocking(super::desktop::webkit_status),
+    );
+    (chrome.ok(), webkit.unwrap_or("unknown"))
 }
 
 async fn chrome_preview(
@@ -1617,6 +1702,14 @@ async fn add_app(
     State(state): State<Arc<AppsState>>,
     axum::extract::Json(body): axum::extract::Json<serde_json::Value>,
 ) -> Response {
+    create_app(state, body, None).await
+}
+
+async fn create_app(
+    state: Arc<AppsState>,
+    body: serde_json::Value,
+    package: Option<&super::market::Package>,
+) -> Response {
     let _configuration = state.config_operations.lock().await;
     let mut name = match body.get("name").and_then(|v| v.as_str()) {
         Some(n) if !n.trim().is_empty() => n.to_string(),
@@ -1659,6 +1752,19 @@ async fn add_app(
             }
             Ok(None) => {}
             Err(e) => return err_response(StatusCode::INTERNAL_SERVER_ERROR, e),
+        }
+    }
+    if package.is_some() {
+        // Keep the name search and insert under the same configuration lock.
+        let names: HashSet<_> = match state.store.list() {
+            Ok(apps) => apps.into_iter().map(|app| app.name).collect(),
+            Err(e) => return err_response(StatusCode::INTERNAL_SERVER_ERROR, e),
+        };
+        let base = name.clone();
+        let mut suffix = 2;
+        while names.contains(&name) {
+            name = format!("{base} {suffix}");
+            suffix += 1;
         }
     }
     let remote_target = if app_type == AppType::RemoteApp {
@@ -1804,6 +1910,7 @@ async fn add_app(
         env_vars,
         desktop_launch,
         independent_runtime,
+        market: package.map(super::market::Package::origin),
         web: None,
         chrome: None,
         proxy_url: None,
@@ -1819,7 +1926,23 @@ async fn add_app(
             return err_response(StatusCode::BAD_REQUEST, error);
         }
     }
+    // Publish all skills before the row can be seen by readers (including AI).
+    let skills = package.map(|p| p.skills.as_slice()).unwrap_or_default();
+    if !skills.is_empty() {
+        let documents = skills.iter().map(|s| (s.name.as_str(), s.raw.as_str()));
+        if let Err(e) = state.skills.install(&app.id, documents) {
+            return err_response(StatusCode::INTERNAL_SERVER_ERROR, e);
+        }
+    }
+    let rollback_skills = || {
+        if !skills.is_empty() {
+            if let Err(e) = state.skills.delete_app(&app.id) {
+                log::warn!("Could not roll back skills for {}: {e}", app.id);
+            }
+        }
+    };
     if let Err(e) = state.store.add(&app) {
+        rollback_skills();
         return err_response(StatusCode::CONFLICT, e);
     }
 
@@ -1833,6 +1956,7 @@ async fn add_app(
     }
     if app.app_type == AppType::DesktopApp {
         if let Err(e) = state.write_desktop_entry(&app) {
+            rollback_skills();
             if let Err(delete_err) = state.store.delete(&app.id) {
                 log::warn!(
                     "Failed to roll back app {} after desktop entry error: {}",
@@ -1883,6 +2007,7 @@ async fn get_app(State(state): State<Arc<AppsState>>, Path(id): Path<String>) ->
             let pid = state.app_pid(&app);
             let size = datadir::durable_size(&app);
             let mut detail = app_json(&state, &app, &format!("{:?}", st).to_lowercase(), pid, size);
+            detail["market"] = json!(app.market);
             if app.webkit_url().is_some() {
                 detail["web_config"] = json!(app.web);
             }

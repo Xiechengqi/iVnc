@@ -1,0 +1,17 @@
+{
+  "id": "amap",
+  "name": {
+    "zh": "高德地图",
+    "en": "Amap"
+  },
+  "summary": {
+    "zh": "搜索地点，规划出行路线。",
+    "en": "Find places and plan routes."
+  },
+  "category": "life",
+  "version": "1.0.0",
+  "homepage": "https://www.amap.com/",
+  "kind": "web",
+  "url": "https://www.amap.com/",
+  "color": "#167a90"
+}

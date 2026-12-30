@@ -1,0 +1,17 @@
+{
+  "id": "chatgpt",
+  "name": {
+    "zh": "ChatGPT",
+    "en": "ChatGPT"
+  },
+  "summary": {
+    "zh": "与 AI 对话，写作和整理思路。",
+    "en": "Chat with AI to write and organize ideas."
+  },
+  "category": "work",
+  "version": "1.0.0",
+  "homepage": "https://chatgpt.com/",
+  "kind": "web",
+  "url": "https://chatgpt.com/",
+  "color": "#087967"
+}

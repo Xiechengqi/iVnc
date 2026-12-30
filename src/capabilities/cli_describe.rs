@@ -328,6 +328,7 @@ mod tests {
             env_vars: None,
             desktop_launch: Default::default(),
             independent_runtime: false,
+            market: None,
             web: None,
             chrome: None,
             proxy_url: None,

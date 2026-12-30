@@ -12,6 +12,8 @@ pub mod desktop_entry;
 pub mod error;
 mod installed;
 pub mod launch;
+mod market;
+pub use market::check as check_market;
 pub mod native;
 pub mod process;
 pub mod service_process;

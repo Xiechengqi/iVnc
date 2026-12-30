@@ -66,13 +66,19 @@ export function createDesktopLauncher(streams, settings, connected, { refocus = 
         return 'stopped';
     }
 
-    async function open(id) {
+    async function open(id, marketApp) {
+        // The install response may arrive before the list or taskbar push.
+        if (marketApp) {
+            catalog ??= new Map();
+            if (!catalog.has(id)) catalog.set(id, marketApp);
+            if (request) refresh = true;
+        }
         const app = catalog?.get(id);
-        if (!app || !visible() || state(app) === 'starting') return;
+        if (!app || (!marketApp && (!visible() || state(app) === 'starting'))) return;
         const choice = intent = new AbortController();
         // The POST can finish before the tab arrives. Keep checking the same
         // choice even after success closes the popup.
-        choice.fromPopup = popup.open;
+        choice.fromPopup = popup.open || (!!marketApp && !eligible());
         const wanted = () => intent === choice && (choice.fromPopup || eligible());
         const select = () => {
             if (choice.fromPopup) {
@@ -82,7 +88,7 @@ export function createDesktopLauncher(streams, settings, connected, { refocus = 
             streams.selectStarted(id, wanted);
             if (choice.fromPopup) refocus();
         };
-        if (state(app) === 'running') return select();
+        if (state(app) === 'running' || state(app) === 'starting') return select();
         starts.set(id, choice);
         errors.delete(id);
         app.launch_error = null;
@@ -99,6 +105,10 @@ export function createDesktopLauncher(streams, settings, connected, { refocus = 
         } finally {
             starts.delete(id);
             paint();
+            if (marketApp && errors.has(id) && wanted()) {
+                if (!visible()) button.click();
+                rows.get(id)?.scrollIntoView({ block: 'nearest' });
+            }
         }
     }
 
@@ -214,7 +224,7 @@ export function createDesktopLauncher(streams, settings, connected, { refocus = 
         show();
     }
     retry.onclick = () => { if (!request) load(); };
-    add.onclick = () => openSettings('add', null, add);
+    add.onclick = () => openSettings('add', { onOpen: app => open(app.id, app) }, add);
 
     function openSettings(action, app, opener) {
         if (popup.open) {

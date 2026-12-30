@@ -7,6 +7,24 @@ fn document(name: &str) -> String {
 }
 
 #[test]
+fn market_install_discards_partially_written_skills_and_never_replaces_an_app() {
+    let root = tempfile::tempdir().unwrap();
+    let store = SkillStore::new(root.path());
+    let raw = document("first");
+    let skill = ("first", raw.as_str());
+    let error = store.install("id", [skill, skill].into_iter()).unwrap_err();
+    assert_eq!(error.code, "skill_exists");
+    assert_eq!(fs::read_dir(&store.root).unwrap().count(), 0);
+
+    store.save("id", "owner", &document("owner"), true).unwrap();
+    assert!(store.install("id", [skill].into_iter()).is_err());
+    assert_eq!(fs::read_dir(&store.root).unwrap().count(), 1);
+    let snapshot = store.snapshot("id");
+    assert_eq!(snapshot.len(), 1);
+    assert!(snapshot.contains_key("owner"));
+}
+
+#[test]
 fn strict_frontmatter_limits_and_optional_fields() {
     let full = "---\nname: test-1\ndescription: >-\n  first\n  second\nlicense: MIT\ncompatibility: desktop\nmetadata: {author: Example, version: '1'}\nallowed-tools: Shell\nextra: [x, {nested: y}]\n---\n **Hello** \n";
     let doc = parse(full, true).unwrap();

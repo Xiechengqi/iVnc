@@ -7,6 +7,7 @@ import { enhanceSelect } from './select-control.js';
 import { createChromePreset } from './chrome-preset.js';
 import { createSettingsActions } from './settings-actions.js';
 import { createAdvancedSettings } from './advanced-settings.js';
+import { openAppMarket } from './app-market.js';
 import { createAppSkills } from './app-skills.js';
 import { createAgentSettings } from './agent-settings.js';
 
@@ -1501,7 +1502,7 @@ function resetModal() {
     setText('restart-now', 'restartNow');
 }
 
-function openAppDialog() {
+function openAppDialog(loadContext = true) {
     if (!dialogs.close(false)) return null;
     resetModal();
     const modal = document.getElementById('modal');
@@ -1513,7 +1514,7 @@ function openAppDialog() {
         resetModal();
     });
     appDialog.draftId = newCreationId();
-    loadLaunchContext(appDialog);
+    if (loadContext) loadLaunchContext(appDialog);
     return appDialog;
 }
 
@@ -1574,8 +1575,24 @@ function focusAppField() {
     dialogs.focus();
 }
 
-function showAdd() {
-    if (!openAppDialog()) return;
+function showAdd(onOpen) {
+    const session = openAppDialog(false);
+    if (!session) return;
+    openAppMarket({
+        dialogs, session, onOpen, newCreationId, createDesktopRecord,
+        async onInstalled(app) {
+            await load();
+            document.querySelector(`#app-list [data-app-id="${CSS.escape(app.id)}"]`)?.scrollIntoView({ block: 'nearest' });
+        },
+        showCustom() {
+            loadLaunchContext(session);
+            showCustomAdd();
+        },
+        leaveCustom() { chromePreset.close(); },
+    });
+}
+
+function showCustomAdd() {
     const modal = document.getElementById('modal');
     modal.querySelector('#modal-title').textContent = t('addModal');
     modal.querySelector('#modal-save').textContent = t('addSave');
@@ -1585,8 +1602,8 @@ function showAdd() {
     focusAppField();
 }
 
-function openToolbarAppAction({ action, id, name }) {
-    if (action === 'add') return showAdd();
+function openToolbarAppAction({ action, id, name, onOpen }) {
+    if (action === 'add') return showAdd(onOpen);
     if (typeof id !== 'string' || !id) return;
     if (action === 'edit') showEdit(id);
     else if (action === 'logs') showLogs(id, name || id);
@@ -2044,10 +2061,10 @@ function newCreationId() {
     return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
-async function createDesktopRecord(attempt) {
+async function createDesktopRecord(attempt, endpoint = API) {
     let failure, rejected = false;
     try {
-        const response = await fetch(API, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        const response = await fetch(endpoint, { method: 'POST', headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ ...attempt.body, creation_id: attempt.id }) });
         const data = await parseJsonResponse(response);
         if (response.ok && !data.error && data.app?.id === attempt.id && data.app.app_type === 'desktop') {
@@ -2057,7 +2074,12 @@ async function createDesktopRecord(attempt) {
         }
         rejected = response.status >= 400 && response.status < 500;
         failure = Object.assign(new Error(serverErrorText(data) || response.statusText), { code: data.code });
+        // A rejected package (including skill write errors) has been rolled back.
+        if (endpoint !== API && !attempt.uncertain && data.error && data.code !== 'app_creation_exists') {
+            failure.definitive = true;
+        }
     } catch (error) { failure = error; }
+    if (failure?.definitive) throw failure;
 
     // The ID belongs to this attempt, so a same-name app from another client
     // can never be mistaken for the application just created here.
@@ -2077,6 +2099,7 @@ function adoptCreatedApp(app, session) {
     editId = app.id;
     editApp = app;
     session.kind = 'edit';
+    session.element.querySelector('.market-back')?.remove();
     session.creationAttempt = null;
     modalSaved = true;
     setText('modal-title', 'editModal');
@@ -2120,6 +2143,8 @@ async function saveApp() {
         sharing: sharingState && { ...sharingState }, wasEditing: !!editId };
     const btn = document.getElementById('modal-save');
     session.saving = true;
+    const back = session.element.querySelector('.market-back');
+    if (back) back.disabled = true;
     appTypeControl?.close(); launchModeControl?.close(); sandboxControl?.close(); chromePreset?.close();
     document.getElementById('app-fields').disabled = true;
     btn.disabled = true; btn.textContent = t('savePending');
@@ -2207,6 +2232,7 @@ async function saveApp() {
             if (snapshot.id && pendingAppWrites.get(snapshot.id) === operation) pendingAppWrites.delete(snapshot.id);
             if (session.isCurrent()) {
                 btn.disabled = editBuiltin;
+                if (back) back.disabled = !!session.creationAttempt;
                 document.getElementById('app-fields').disabled = !!session.creationAttempt;
                 btn.textContent = t(editId ? 'editSave' : session.creationAttempt ? 'retryCreate' : 'addSave');
                 updateDesktopLaunchControls();
@@ -2515,7 +2541,7 @@ document.addEventListener('DOMContentLoaded', () => {
     document.querySelectorAll('.nav-item[data-section]').forEach(btn => {
         btn.addEventListener('click', () => switchSection(btn.dataset.section));
     });
-    document.getElementById('add-app-btn').addEventListener('click', showAdd);
+    document.getElementById('add-app-btn').addEventListener('click', () => showAdd());
     document.getElementById('f-desktop-compat').addEventListener('change', updateDesktopLaunchControls);
     document.getElementById('desktop-launch-details').addEventListener('toggle', event => {
         if (event.target.open) loadLaunchInfo();

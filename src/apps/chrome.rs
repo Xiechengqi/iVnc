@@ -426,6 +426,36 @@ pub fn check_singleton(profile: &Path) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// Publish a complete first-run preference without ever opening an existing one.
+fn seed_preferences(profile: &Path) -> std::io::Result<()> {
+    use rustix::fs::{mkdirat, open, openat, Mode, OFlags};
+    use rustix::io::Errno;
+    use std::io::{ErrorKind, Write};
+
+    let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let profile = open(profile, flags, Mode::empty())?;
+    match mkdirat(&profile, "Default", Mode::RWXU) {
+        Ok(()) | Err(Errno::EXIST) => {}
+        Err(e) => return Err(e.into()),
+    }
+    let default = openat(&profile, "Default", flags, Mode::empty())?;
+    // Keep both the temporary file and its destination in the pinned directory.
+    let dir = PathBuf::from(format!("/proc/self/fd/{}", default.as_raw_fd()));
+    let prefs = dir.join("Preferences");
+    match fs::symlink_metadata(&prefs) {
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(br#"{"translate":{"enabled":false}}"#)?;
+    match file.persist_noclobber(prefs) {
+        Ok(_) => Ok(()),
+        Err(e) if e.error.kind() == ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e.error),
+    }
+}
+
 pub fn acquire(app: &mut ManagedApp, peers: &[ManagedApp]) -> Result<Option<Lease>, ApiError> {
     if !generated(app) {
         return Ok(None);
@@ -479,6 +509,12 @@ pub fn acquire(app: &mut ManagedApp, peers: &[ManagedApp]) -> Result<Option<Leas
             "Chrome profile is already in use",
             &resolved.profile_dir,
         ));
+    }
+    if let Err(e) = seed_preferences(&resolved.profile_dir) {
+        log::warn!(
+            "Could not seed Chrome preferences in {}: {e}",
+            resolved.profile_dir.display()
+        );
     }
     app.exec_command = Some(command(app, &resolved));
     // Freeze absolute manager paths for a worker, whose IVNC_HOME is private.
@@ -904,6 +940,159 @@ mod tests {
     }
 
     #[test]
+    fn generated_chrome_launches_seed_private_preferences() {
+        let Some(_) = fixture("generated_chrome_launches_seed_private_preferences") else {
+            return;
+        };
+        let mut builtin = app(crate::apps::datadir::BUILTIN_CHROME_ID);
+        builtin.chrome = Some(ChromeConfig {
+            debug_port: None,
+            ..ChromeConfig::builtin()
+        });
+        let mut web = ManagedApp::for_test("web", AppType::DesktopApp);
+        apply_input(
+            &mut web,
+            &serde_json::json!({"desktop_preset":"web", "web_engine":"chrome", "url":"https://example.org"}),
+        )
+        .unwrap();
+
+        for mut browser in [builtin, app("preset"), web] {
+            let default = resolve(&browser).unwrap().profile_dir.join("Default");
+            let prefs = default.join("Preferences");
+            assert!(!default.exists());
+            let _lease = acquire(&mut browser, &[]).unwrap().unwrap();
+            assert_eq!(
+                fs::read(&prefs).unwrap(),
+                br#"{"translate":{"enabled":false}}"#
+            );
+            assert_eq!(
+                default.metadata().unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                prefs.metadata().unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+
+    #[test]
+    fn preferences_survive_relaunch_and_are_seeded_again_after_full_reset() {
+        let Some(_) = fixture("preferences_survive_relaunch_and_are_seeded_again_after_full_reset")
+        else {
+            return;
+        };
+        let mut browser = app("preset");
+        let profile = resolve(&browser).unwrap().profile_dir;
+        let prefs = profile.join("Default/Preferences");
+        fs::create_dir_all(profile.join("Default")).unwrap();
+        let existing = b" { \"translate\": { \"enabled\": true }, \"other\": 42 }\n";
+        fs::write(&prefs, existing).unwrap();
+        drop(acquire(&mut browser, &[]).unwrap().unwrap());
+        assert_eq!(fs::read(&prefs).unwrap(), existing);
+
+        crate::apps::datadir::clear(
+            &browser,
+            &crate::apps::datadir::ClearSelection {
+                categories: vec![],
+                full_reset: true,
+            },
+        )
+        .unwrap();
+        assert!(!prefs.exists());
+        let _lease = acquire(&mut browser, &[]).unwrap().unwrap();
+        assert_eq!(
+            fs::read(prefs).unwrap(),
+            br#"{"translate":{"enabled":false}}"#
+        );
+    }
+
+    #[test]
+    fn custom_and_manual_commands_do_not_create_a_chrome_profile() {
+        let Some(_) = fixture("custom_and_manual_commands_do_not_create_a_chrome_profile") else {
+            return;
+        };
+        for input in [
+            serde_json::json!({"desktop_preset":"custom","exec_command":"google-chrome"}),
+            serde_json::json!({"chrome_config":{"mode":"manual"},"exec_command":"google-chrome --incognito"}),
+        ] {
+            let mut browser = app("preset");
+            let profile = resolve(&browser).unwrap().profile_dir;
+            apply_input(&mut browser, &input).unwrap();
+            assert!(acquire(&mut browser, &[]).unwrap().is_none());
+            assert_eq!(
+                browser.exec_command.as_deref(),
+                input["exec_command"].as_str()
+            );
+            assert!(!profile.exists());
+        }
+    }
+
+    #[test]
+    fn preference_seeding_accepts_profile_links_and_skips_linked_entries() {
+        let Some(root) =
+            fixture("preference_seeding_accepts_profile_links_and_skips_linked_entries")
+        else {
+            return;
+        };
+        let mut linked = app("linked");
+        let outside = root.join("outside");
+        fs::create_dir(&outside).unwrap();
+        let link = resolve(&linked).unwrap().profile_dir;
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        symlink(&outside, &link).unwrap();
+        drop(acquire(&mut linked, &[]).unwrap().unwrap());
+        assert_eq!(fs::read_link(&link).unwrap(), outside);
+        assert_eq!(
+            fs::read(outside.join("Default/Preferences")).unwrap(),
+            br#"{"translate":{"enabled":false}}"#
+        );
+
+        let mut browser = app("preset");
+        let profile = resolve(&browser).unwrap().profile_dir;
+        let default = profile.join("Default");
+        fs::create_dir_all(&profile).unwrap();
+        symlink(&outside, &default).unwrap();
+        drop(acquire(&mut browser, &[]).unwrap().unwrap());
+        assert_eq!(fs::read_link(&default).unwrap(), outside);
+        assert!(!outside.join("Preferences").exists());
+
+        fs::remove_file(&default).unwrap();
+        fs::create_dir(&default).unwrap();
+        let prefs = default.join("Preferences");
+        let target = outside.join("Preferences");
+        symlink(&target, &prefs).unwrap();
+        let _lease = acquire(&mut browser, &[]).unwrap().unwrap();
+        assert_eq!(fs::read_link(&prefs).unwrap(), target);
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn a_failed_preference_write_still_grants_the_launch_lease() {
+        let Some(_) = fixture("a_failed_preference_write_still_grants_the_launch_lease") else {
+            return;
+        };
+        let mut browser = app("preset");
+        let paths = resolve(&browser).unwrap();
+        for dir in [&paths.profile_dir, &paths.crash_dir, &paths.temp_dir] {
+            claim_directory(dir, &paths.app_root).unwrap();
+        }
+        // The fixture runs in its own process. Force a short write even as root,
+        // after all required ownership markers have been written.
+        let limit = libc::rlimit {
+            rlim_cur: 1,
+            rlim_max: 1,
+        };
+        unsafe {
+            assert_ne!(libc::signal(libc::SIGXFSZ, libc::SIG_IGN), libc::SIG_ERR);
+            assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limit), 0);
+        }
+        let _lease = acquire(&mut browser, &[]).unwrap().unwrap();
+        let default = paths.profile_dir.join("Default");
+        assert_eq!(fs::read_dir(default).unwrap().count(), 0);
+    }
+
+    #[test]
     fn web_url_is_one_literal_argument_in_both_launch_shells() {
         let Some(root) = fixture("web_url_is_one_literal_argument_in_both_launch_shells") else {
             return;
@@ -1163,7 +1352,7 @@ mod tests {
         let outside = root.join("outside");
         fs::create_dir_all(outside.join("Cache")).unwrap();
         fs::write(outside.join("Cache/keep"), b"outside").unwrap();
-        fs::remove_dir(root.join("external/Default")).unwrap();
+        fs::remove_dir_all(root.join("external/Default")).unwrap();
         symlink(&outside, root.join("external/Default")).unwrap();
         assert!(crate::apps::datadir::clear(
             &first,

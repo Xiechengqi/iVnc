@@ -1,0 +1,17 @@
+{
+  "id": "zhihu",
+  "name": {
+    "zh": "知乎",
+    "en": "Zhihu"
+  },
+  "summary": {
+    "zh": "提问、找答案，阅读专栏。",
+    "en": "Ask questions and read answers and columns."
+  },
+  "category": "social",
+  "version": "1.0.0",
+  "homepage": "https://www.zhihu.com/",
+  "kind": "web",
+  "url": "https://www.zhihu.com/",
+  "color": "#1264d4"
+}

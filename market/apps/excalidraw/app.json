@@ -1,0 +1,17 @@
+{
+  "id": "excalidraw",
+  "name": {
+    "zh": "Excalidraw",
+    "en": "Excalidraw"
+  },
+  "summary": {
+    "zh": "在白板上绘制草图和流程图。",
+    "en": "Sketch ideas and flowcharts on a whiteboard."
+  },
+  "category": "work",
+  "version": "1.0.0",
+  "homepage": "https://excalidraw.com/",
+  "kind": "web",
+  "url": "https://excalidraw.com/",
+  "color": "#6746b5"
+}
