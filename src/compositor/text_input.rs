@@ -30,7 +30,8 @@ pub struct InputState {
     pending_enabled: Option<bool>,
     purpose: u32,
     sensitive: bool,
-    pending_content_type: Option<(u32, bool)>,
+    multiline: bool,
+    pending_content_type: Option<(u32, bool, bool)>,
     cursor: Option<[i32; 4]>,
     pending_cursor: Option<[i32; 4]>,
     surrounding_fingerprint: Option<u64>,
@@ -48,15 +49,17 @@ impl InputState {
 
     pub(super) fn enable(&mut self) {
         self.pending_enabled = Some(true);
-        self.pending_content_type = Some((0, false));
+        self.pending_content_type = Some((0, false, false));
         self.pending_cursor = None;
         self.pending_surrounding = None;
     }
 
     fn set_content_type(&mut self, purpose: ContentPurpose, hint: WEnum<ContentHint>) {
+        let hints = u32::from(hint);
         let sensitive = matches!(purpose, ContentPurpose::Password | ContentPurpose::Pin)
-            || u32::from(hint) & (ContentHint::HiddenText | ContentHint::SensitiveData).bits() != 0;
-        self.pending_content_type = Some((purpose as u32, sensitive));
+            || hints & (ContentHint::HiddenText | ContentHint::SensitiveData).bits() != 0;
+        let multiline = hints & ContentHint::Multiline.bits() != 0;
+        self.pending_content_type = Some((purpose as u32, sensitive, multiline));
         if sensitive {
             self.pending_surrounding = None;
         }
@@ -65,7 +68,7 @@ impl InputState {
     pub(super) fn set_surrounding_text(&mut self, text: &str, cursor: i32, gate: &PasteGate) {
         let sensitive = self
             .pending_content_type
-            .map_or(self.sensitive, |(_, sensitive)| sensitive);
+            .map_or(self.sensitive, |(_, sensitive, _)| sensitive);
         if sensitive {
             return;
         }
@@ -90,9 +93,10 @@ impl InputState {
             self.reset();
             return None;
         }
-        if let Some((purpose, sensitive)) = self.pending_content_type.take() {
+        if let Some((purpose, sensitive, multiline)) = self.pending_content_type.take() {
             self.purpose = purpose;
             self.sensitive = sensitive;
+            self.multiline = multiline;
         }
         if let Some(cursor) = self.pending_cursor.take() {
             self.cursor = Some(cursor);
@@ -116,6 +120,13 @@ pub struct TextInputState {
     instances: Vec<ZwpTextInputV3>,
     focus: Option<WlSurface>,
     pub dirty: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum ReadFocus {
+    Blocked,
+    Field(Option<u64>),
+    Page,
 }
 
 impl TextInputState {
@@ -192,6 +203,41 @@ impl TextInputState {
         self.focus
             .as_ref()
             .is_some_and(|s| s.is_alive() && s.id().same_client_as(object))
+    }
+
+    pub(super) fn read_focus(&self) -> ReadFocus {
+        let mut focus = ReadFocus::Page;
+        for instance in self
+            .instances
+            .iter()
+            .filter(|i| i.is_alive() && self.focused_client(&i.id()))
+        {
+            let state = instance
+                .data::<Mutex<InputState>>()
+                .unwrap()
+                .lock()
+                .unwrap();
+            // Shift+Tab can unindent text in a multiline editor.
+            let unsafe_to_leave = |(purpose, sensitive, multiline)| {
+                sensitive || multiline || purpose == ContentPurpose::Terminal as u32
+            };
+            if state.pending_content_type.is_some_and(unsafe_to_leave)
+                || (state.enabled
+                    && unsafe_to_leave((state.purpose, state.sensitive, state.multiline)))
+            {
+                return ReadFocus::Blocked;
+            }
+            if state.enabled || state.pending_enabled == Some(true) {
+                focus = ReadFocus::Field(
+                    state
+                        .pending_surrounding
+                        .as_ref()
+                        .map(|s| s.fingerprint)
+                        .or(state.surrounding_fingerprint),
+                );
+            }
+        }
+        focus
     }
 
     pub fn focus_state(&self) -> TextFocus {
@@ -494,7 +540,7 @@ mod tests {
     fn editor_attributes_are_double_buffered_and_disabled_state_is_empty() {
         let mut state = InputState {
             pending_enabled: Some(true),
-            pending_content_type: Some((6, false)),
+            pending_content_type: Some((6, false, false)),
             pending_cursor: Some([20, 30, 1, 18]),
             ..Default::default()
         };

@@ -1,4 +1,12 @@
-// Keep visible URLs as the only links, including in otherwise plain messages.
+export function sourceUrl(address) {
+    if (typeof address !== 'string' || !/^https?:\/\/[^\\/\s?#]/i.test(address) || /[\s\\]/.test(address)) return;
+    try {
+        const url = new URL(address);
+        if (['http:', 'https:'].includes(url.protocol) && !url.username && !url.password) return url;
+    } catch { /* The title alone is enough. */ }
+}
+
+// Plain messages can only link visible URLs.
 export function appendLinks(body, text) {
     let offset = 0;
     for (const match of text.matchAll(/\bhttps?:\/\/[^\s<>"'，。！？、（）【】]+/gi)) {
@@ -134,14 +142,17 @@ function serialize(blocks, separator) {
     }).join('');
 }
 
-export const answerCopy = (blocks, describe = () => '') => serialize(blocks, '\t')
+// Resolve numeric references exclusively from this task's server-supplied links.
+const reference = /(?:\[([^\[\]\0\r\n]+)\])?\(link ([1-9]\d{0,3})\)/g;
+export const answerCopy = (blocks, describe = () => '', links) => serialize(blocks, '\t')
+    .replace(reference, (_, label, n) => [label, sourceUrl(links?.[n])?.href].filter(Boolean).join(' '))
     .replace(group, (sequence, at, text) => {
         const captions = numbers(sequence).map(describe).filter(Boolean).join('\n');
         if (!captions) return '';
         const before = text[at - 1], after = text[at + sequence.length];
         return (before && /\S/.test(before) ? '\n' : '') + captions + (after && /\S/.test(after) ? '\n' : '');
     });
-export const answerLine = (blocks, separator = ', ') => serialize(blocks, separator).replace(group, '').replace(/[\r\n]+/g, ' ');
+export const answerLine = (blocks, separator = ', ') => serialize(blocks, separator).replace(reference, (_, label) => label || '').replace(group, '').replace(/[\r\n]+/g, ' ');
 
 function child(parent, tag) {
     const element = document.createElement(tag);
@@ -149,20 +160,38 @@ function child(parent, tag) {
     return element;
 }
 
-function renderInline(parent, parts, pictures) {
+function answerText(parent, text, links) {
+    let offset = 0;
+    for (const { 0: token, 1: label, 2: n, index } of text.matchAll(reference)) {
+        appendLinks(parent, text.slice(offset, index));
+        const url = sourceUrl(links?.[n]);
+        if (url) {
+            const a = child(parent, 'a');
+            a.href = url.href;
+            a.target = '_blank';
+            a.rel = 'noopener noreferrer';
+            if (label) a.append(label + ' ');
+            child(a, 'bdi').textContent = '(' + url.hostname + ')';
+        } else if (label) parent.append(label);
+        offset = index + token.length;
+    }
+    appendLinks(parent, text.slice(offset));
+}
+
+function renderInline(parent, parts, pictures, links) {
     parts.forEach((text, i) => {
         const label = () => i % 2 ? child(parent, 'strong') : parent;
         let start = 0;
         for (const match of text.matchAll(group)) {
-            if (match.index > start) appendLinks(label(), text.slice(start, match.index));
+            if (match.index > start) answerText(label(), text.slice(start, match.index), links);
             pictures?.(parent, numbers(match[0]));
             start = match.index + match[0].length;
         }
-        if (start < text.length) appendLinks(label(), text.slice(start));
+        if (start < text.length) answerText(label(), text.slice(start), links);
     });
 }
 
-function renderTable(parent, rows, pictures) {
+function renderTable(parent, rows, pictures, links) {
     const box = child(parent, 'div');
     box.className = 'chat-table';
     const table = child(box, 'table');
@@ -172,12 +201,12 @@ function renderTable(parent, rows, pictures) {
         for (const parts of row) {
             const cell = child(tr, i ? 'td' : 'th');
             if (/^[+\-¥$€£]?\d[\d.,:%/ -]*$/.test(parts.join(''))) cell.className = 'chat-number';
-            renderInline(cell, parts, pictures);
+            renderInline(cell, parts, pictures, links);
         }
     });
 }
 
-export function renderAnswer(parent, blocks, pictures) {
+export function renderAnswer(parent, blocks, pictures, links) {
     const lists = [];
     for (const block of blocks) {
         const { list, indent, marker, parts, rows, heading, end } = block;
@@ -191,13 +220,13 @@ export function renderAnswer(parent, blocks, pictures) {
             }
             const li = child(lists[depth].element, 'li');
             if (list === 'ol') li.append(marker);
-            renderInline(li, parts, pictures);
+            renderInline(li, parts, pictures, links);
             continue;
         }
         lists.length = 0;
-        if (rows) renderTable(parent, rows, pictures);
+        if (rows) renderTable(parent, rows, pictures, links);
         else {
-            renderInline(heading ? child(parent, 'strong') : parent, parts, pictures);
+            renderInline(heading ? child(parent, 'strong') : parent, parts, pictures, links);
             if (end) parent.append(end);
         }
     }

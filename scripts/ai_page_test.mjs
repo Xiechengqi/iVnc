@@ -571,6 +571,17 @@ async function answerParser(page, api, base) {
         const blocks = parseAnswer('🚆AB', [[2, 1], [2, 2], [3, 1]]);
         return [answerLine(blocks), answerCopy(blocks, n => '图' + n)];
     }), ['🚆AB', '🚆\n图1\n图2\nA\n图1\nB']);
+    assert.deepEqual(await page.evaluate(async () => {
+        const { parseAnswer, renderAnswer, answerCopy, answerLine } = await import('/agent-answer.js');
+        const links = { 1: 'https://rail.example/path?x=2', 2: 'javascript:alert(1)', 3: 'https://name:secret@example.org' };
+        const blocks = parseAnswer('**[详情](link 1)** (link 1) [测试](link 2) [隐私](link 3) [未知](link 4)');
+        const body = document.createElement('div');
+        renderAnswer(body, blocks, undefined, links);
+        return [body.textContent, [...body.querySelectorAll('a')].map(a => [a.href, a.target, a.rel]),
+            answerCopy(blocks, undefined, links), answerLine(blocks)];
+    }), ['详情 (rail.example) (rail.example) 测试 隐私 未知',
+        Array(2).fill(['https://rail.example/path?x=2', '_blank', 'noopener noreferrer']),
+        '详情 https://rail.example/path?x=2 https://rail.example/path?x=2 测试 隐私 未知', '详情  测试 隐私 未知']);
     const intro = '豆瓣电影 Top250 前 10 名：', last = '数据来自豆瓣电影 Top250 页面。';
     const table = '| 排名 | 片名 | 上映年份 | 评分 |\n| --- | --- | --- | --- |\n| 1 | 肖申克的救赎 | 1994 | 9.7 |';
     const values = ['排名', '片名', '上映年份', '评分', '1', '肖申克的救赎', '1994', '9.7'];

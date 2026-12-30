@@ -69,6 +69,9 @@ pub enum Command {
         ms: u64,
     },
     Look,
+    ReadAll {
+        part: u32,
+    },
     Apps,
     Skill {
         name: String,
@@ -231,7 +234,8 @@ impl Command {
             Self::CloseTabs => "closetabs".into(),
             Self::Wait { ms } => format!("wait {ms}"),
             Self::Look => "look".into(),
-            Self::Apps
+            Self::ReadAll { .. }
+            | Self::Apps
             | Self::Skill { .. }
             | Self::Switch { .. }
             | Self::Start { .. }
@@ -339,6 +343,8 @@ impl Command {
             Self::CloseTabs => "closetabs".into(),
             Self::Wait { ms } => format!("wait {ms}"),
             Self::Look => "look".into(),
+            Self::ReadAll { part: 1 } => "readall".into(),
+            Self::ReadAll { part } => format!("readall {part}"),
             Self::Apps => "apps".into(),
             Self::Skill { name } => format!("skill \"{}\"", escape_quoted(name)),
             Self::Switch { name } => format!("switch \"{}\"", escape_quoted(name)),
@@ -966,6 +972,18 @@ pub(super) fn parse_command(line: &str) -> Result<Command, String> {
         "key" => parse_key(scanner),
         "wait" => parse_wait(scanner),
         "look" if scanner.rest().trim().is_empty() => Ok(Command::Look),
+        "readall" => {
+            let n = scanner.rest().trim();
+            let part = if n.is_empty() {
+                1
+            } else {
+                n.parse::<u32>()
+                    .ok()
+                    .filter(|&part| part > 0 && n.bytes().all(|b| b.is_ascii_digit()))
+                    .ok_or("expected a positive part number")?
+            };
+            Ok(Command::ReadAll { part })
+        }
         "apps" if scanner.rest().trim().is_empty() => Ok(Command::Apps),
         "replacetab" if scanner.rest().trim().is_empty() => Ok(Command::ReplaceTab),
         "closetabs" if scanner.rest().trim().is_empty() => Ok(Command::CloseTabs),
@@ -1032,6 +1050,7 @@ fn known_command(name: &str) -> bool {
             | "closetabs"
             | "wait"
             | "look"
+            | "readall"
             | "apps"
             | "skill"
             | "switch"
@@ -1776,6 +1795,7 @@ pub fn to_agent_action(
         Command::CloseTabs
         | Command::Wait { .. }
         | Command::Look
+        | Command::ReadAll { .. }
         | Command::Apps
         | Command::Skill { .. }
         | Command::Switch { .. }
@@ -2587,6 +2607,15 @@ mod tests {
             assert_eq!(zoom, command(plain));
             assert_eq!(zoom.source(), plain);
             assert_eq!(zoom.describe(), plain);
+        }
+    }
+
+    #[test]
+    fn readall_has_one_optional_positive_part_number() {
+        assert_eq!(command("readall"), Command::ReadAll { part: 1 });
+        assert_eq!(command("READALL 2").source(), "readall 2");
+        for bad in ["0", "-1", "1.5", "2 more", "4294967296", "+2"] {
+            assert!(parse_command(&format!("readall {bad}")).is_err());
         }
     }
 

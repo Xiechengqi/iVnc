@@ -19,8 +19,10 @@ use std::{
 };
 
 mod gate;
+mod page;
 pub use gate::PasteGate;
 pub(super) use gate::PasteHistory;
+pub(super) use page::PageReader;
 
 type ClipboardContents = Vec<(String, Vec<u8>)>;
 
@@ -70,7 +72,10 @@ impl Compositor {
     /// A command at the front can expire before the paste it is waiting for.
     /// Once unblocked, service the queue without waiting another frame.
     pub fn next_input_wakeup(&mut self, now: Instant) -> Option<Instant> {
-        let deadline = self.clipboard_paste.poll(now);
+        let deadline = self
+            .clipboard_paste
+            .poll(now)
+            .or_else(|| self.page_read_wakeup(now));
         if self.ime_paste_pending {
             return Some(deadline.unwrap_or(now));
         }
@@ -138,43 +143,27 @@ impl Compositor {
     pub fn read_clipboard(&mut self) -> Option<(u64, ClipboardContents)> {
         if !self.clipboard_pending_mimes.is_empty() {
             use smithay::wayland::selection::data_device::request_data_device_client_selection;
-            use std::os::fd::FromRawFd;
             let mut pipes = Vec::new();
             let mut request_failed = false;
             for mime in std::mem::take(&mut self.clipboard_pending_mimes) {
-                let mut fds = [-1; 2];
-                if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+                let Some((mut pipe, write)) = ReadPipe::open(mime) else {
                     request_failed = true;
                     break;
-                }
-                let read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-                let write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-                let flags = unsafe { libc::fcntl(read.as_raw_fd(), libc::F_GETFL) };
-                if flags < 0
-                    || unsafe {
-                        libc::fcntl(read.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK)
-                    } < 0
+                };
+                if request_data_device_client_selection::<Self>(
+                    &self.seat,
+                    pipe.mime.clone(),
+                    write,
+                )
+                .is_err()
                 {
                     request_failed = true;
                     break;
                 }
-                if request_data_device_client_selection::<Self>(&self.seat, mime.clone(), write)
-                    .is_ok()
-                {
-                    let mime = if mime.starts_with("text/plain") || mime == "UTF8_STRING" {
-                        "text/plain".into()
-                    } else {
-                        mime
-                    };
-                    pipes.push(ReadPipe {
-                        mime,
-                        file: Some(std::fs::File::from(read)),
-                        bytes: Vec::new(),
-                    });
-                } else {
-                    request_failed = true;
-                    break;
+                if pipe.mime.starts_with("text/plain") || pipe.mime == "UTF8_STRING" {
+                    pipe.mime = "text/plain".into();
                 }
+                pipes.push(pipe);
             }
             if request_failed || pipes.is_empty() {
                 self.clipboard_notice = Some((self.clipboard_revision, "read_failed", true));
@@ -215,29 +204,9 @@ impl Compositor {
             }
         }
         for pipe in &mut readback.pipes {
-            if let Some(file) = &mut pipe.file {
-                let mut buffer = [0u8; 8192];
-                loop {
-                    match file.read(&mut buffer) {
-                        Ok(0) => {
-                            pipe.file = None;
-                            break;
-                        }
-                        Ok(n) => {
-                            readback.total += n;
-                            if readback.total > crate::clipboard::MAX_CLIPBOARD_BYTES {
-                                self.clipboard_notice = Some((readback.revision, "limit", true));
-                                return None;
-                            }
-                            pipe.bytes.extend_from_slice(&buffer[..n]);
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                        Err(_) => {
-                            self.clipboard_notice = Some((readback.revision, "read_failed", true));
-                            return None;
-                        }
-                    }
-                }
+            if let Err(reason) = pipe.drain(&mut readback.total) {
+                self.clipboard_notice = Some((readback.revision, reason, true));
+                return None;
             }
         }
         if readback.pipes.iter().all(|p| p.file.is_none()) {
@@ -310,6 +279,7 @@ impl Compositor {
             contents.insert("UTF8_STRING".into(), text);
         }
 
+        self.page_reader.owner = None;
         self.clipboard_revision += 1;
         self.clipboard_pending_mimes.clear();
         self.clipboard_readback = None;
@@ -500,4 +470,53 @@ struct ReadPipe {
     mime: String,
     file: Option<std::fs::File>,
     bytes: Vec<u8>,
+}
+
+impl ReadPipe {
+    fn open(mime: String) -> Option<(Self, OwnedFd)> {
+        use rustix::{
+            fs::{fcntl_setfl, OFlags},
+            pipe::{pipe_with, PipeFlags},
+        };
+
+        let (read, write) = pipe_with(PipeFlags::CLOEXEC).ok()?;
+        // Only the compositor end is nonblocking. The client can use write_all.
+        fcntl_setfl(&read, OFlags::NONBLOCK).ok()?;
+        Some((
+            Self {
+                mime,
+                file: Some(read.into()),
+                bytes: Vec::new(),
+            },
+            write,
+        ))
+    }
+
+    fn drain(&mut self, total: &mut usize) -> Result<(), &'static str> {
+        self.drain_limited(total, crate::clipboard::MAX_CLIPBOARD_BYTES)
+    }
+
+    fn drain_limited(&mut self, total: &mut usize, limit: usize) -> Result<(), &'static str> {
+        if let Some(file) = &mut self.file {
+            let mut buffer = [0u8; 8192];
+            loop {
+                match file.read(&mut buffer) {
+                    Ok(0) => {
+                        self.file = None;
+                        break;
+                    }
+                    Ok(n) => {
+                        *total += n;
+                        if *total > limit {
+                            return Err("limit");
+                        }
+                        self.bytes.extend_from_slice(&buffer[..n]);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => return Err("read_failed"),
+                }
+            }
+        }
+        Ok(())
+    }
 }

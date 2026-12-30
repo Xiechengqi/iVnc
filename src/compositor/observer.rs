@@ -91,6 +91,9 @@ pub struct SceneState {
     pub focused_window_key: Option<uuid::Uuid>,
     pub window_count: usize,
     pub text_focus: TextFocus,
+    /// Only advertise a page read for a known, non-terminal app and safe text focus.
+    #[serde(default)]
+    pub can_read_page: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor_shape: Option<String>,
     /// The whole picture has one colour, as before an application first draws.
@@ -675,7 +678,7 @@ impl Observer {
 
     pub fn app_window_title(&self) -> Option<String> {
         let window = self.app_window.lock().ok()?.clone()?;
-        window_title(&window.upgrade().ok()?)
+        window_info(&window.upgrade().ok()?)?.0
     }
 
     pub fn subscribe(&self) -> watch::Receiver<ObserverUpdate> {
@@ -1116,15 +1119,17 @@ fn worker_main(weak: Weak<Observer>) {
     }
 }
 
-fn window_title(surface: &WlSurface) -> Option<String> {
+fn window_info(surface: &WlSurface) -> Option<(Option<String>, bool)> {
     smithay::wayland::compositor::with_states(surface, |states| {
-        states
+        let data = states
             .data_map
             .get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>()?
             .lock()
-            .ok()?
-            .title
-            .clone()
+            .ok()?;
+        Some((
+            data.title.clone(),
+            super::agent_seat::readall_app(data.app_id.as_deref()),
+        ))
     })
 }
 
@@ -1147,7 +1152,10 @@ impl super::Compositor {
         let focused_window_key = focused_window
             .as_ref()
             .and_then(|surface| self.window_keys.get(&surface.id()).copied());
-        let focused_window_title = focused_window.as_ref().and_then(window_title);
+        let (focused_window_title, readable_app) = focused_window
+            .as_ref()
+            .and_then(window_info)
+            .unwrap_or_default();
         let window_count = self
             .window_registry
             .iter()
@@ -1158,6 +1166,8 @@ impl super::Compositor {
             focused_window_key,
             window_count,
             text_focus: self.text_input.focus_state(),
+            can_read_page: readable_app
+                && self.text_input.read_focus() != super::text_input::ReadFocus::Blocked,
             cursor_shape: cursor_shape(&self.cursor_status),
             blank: false,
         }
@@ -2820,6 +2830,7 @@ mod tests {
             focused_window_key: Some(key),
             window_count: windows,
             text_focus: focus,
+            can_read_page: true,
             cursor_shape: Some("zoom-in".into()),
             blank: false,
         };

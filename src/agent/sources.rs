@@ -11,15 +11,20 @@ use std::{
 pub(super) struct Links {
     pub pages: BTreeMap<String, String>,
     pub pictures: BTreeMap<u8, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub numbered: BTreeMap<usize, String>,
 }
 impl Links {
     pub fn is_empty(&self) -> bool {
-        self.pages.is_empty() && self.pictures.is_empty()
+        self.pages.is_empty() && self.pictures.is_empty() && self.numbered.is_empty()
     }
 
     // Another done during cleanup can replace the answer while a lookup runs.
     pub fn for_answer(&self, view: &TaskView) -> Self {
         let mut links = self.clone();
+        // History lookups only supply page and picture URLs. Inline citations
+        // already belong to the current answer, including a replacement done.
+        links.numbered.clone_from(&view.links.numbered);
         links.pages.retain(|title, _| view.pages.contains(title));
         links
             .pictures
@@ -41,6 +46,22 @@ fn address(raw: &str) -> Option<String> {
     url.set_password(None).ok()?;
     url.set_username("").ok()?;
     Some(url.into())
+}
+
+pub(super) fn copied_address(raw: &str) -> Option<String> {
+    // Do not let URL normalization repair incomplete or ambiguous hrefs.
+    let (scheme, rest) = raw.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        || authority.is_empty()
+        || authority.contains('@')
+        || raw.contains(['\\', '<', '>', '"'])
+        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+        || raw.len() > 2048
+    {
+        return None;
+    }
+    address(raw).filter(|url| url.len() <= 2048)
 }
 
 fn history(

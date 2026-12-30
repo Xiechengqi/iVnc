@@ -566,7 +566,9 @@ fn checking_a_tentative_answer_preserves_the_normal_keep_and_readall_feedback() 
     h.start_task();
     request_cleanup(&mut h);
     h.start_round(2, 2);
-    h.reply(2, "readall\n");
+    assert_eq!(act_commands(&h.reply(2, "readall\n")), [2]);
+    h.result(2, ActionResult::Rejected("no text".into()));
+    h.tick(400);
     let text = request_text(&h.start_round(3, 3));
     assert!(!text.contains("the answer is saved"), "{text}");
     let effects = h.reply(3, "keep 0 0 100 100 \"error message\"\nlook\n");

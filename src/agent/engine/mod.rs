@@ -65,6 +65,7 @@ pub enum Role {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Part {
     Text(String),
+    Page(Arc<super::page::PageText>),
     Jpeg(Arc<[u8]>),
 }
 
@@ -391,6 +392,7 @@ pub(crate) struct Output {
     timing: Arc<Mutex<TurnTiming>>,
     key: Option<String>,
     trace: Option<trace::Attempt>,
+    private: bool,
 }
 
 impl Output {
@@ -408,6 +410,7 @@ impl Output {
             timing,
             key,
             trace: None,
+            private: false,
         }
     }
 
@@ -478,7 +481,11 @@ impl Output {
         let _ = self.events.send(event);
     }
 
-    fn scrubbed(&self, error: EngineError) -> EngineError {
+    fn scrubbed(&self, mut error: EngineError) -> EngineError {
+        // Some providers quote request text in both HTTP and streamed errors.
+        if self.private {
+            error.message = "Model request with page text failed".into();
+        }
         scrub_error(error, self.key.as_deref())
     }
 }
@@ -512,6 +519,11 @@ async fn run_turn(
     task_id: u64,
     turn_id: u64,
 ) {
+    output.private = request
+        .messages
+        .iter()
+        .flat_map(|m| &m.parts)
+        .any(|part| matches!(part, Part::Page(_)));
     let effort = request.effort.as_deref().or(inner.effort.as_deref());
     let mut backup_delay = history.as_ref().and_then(LatencyHistory::backup_delay);
     let mut retries = 0;
@@ -551,7 +563,7 @@ async fn run_turn(
             Err(failure) => failure,
         };
 
-        let error = output.scrubbed(failure.error);
+        let error = scrub_error(failure.error, output.key.as_deref());
         // The task retries rejected tab strips with a single picture.
         if !(request.has_tab_strip && error.request_rejected()) {
             if inner.api == ApiKind::Chat
@@ -2173,6 +2185,61 @@ data: [DONE]
             collect_turn(test_engine(base, ApiKind::Chat, None).start(turn_request())).await;
         server.abort();
         assert!(matches!(events.last(), Some(EngineEvent::Ended { .. })));
+    }
+
+    #[tokio::test]
+    async fn readall_traces_requests_and_replies_for_both_apis_but_hides_echoed_errors() {
+        for api in [ApiKind::Chat, ApiKind::Responses] {
+            let root = trace::test_dir();
+            let (base, mut requests, server) = mock_server(|request, attempt| {
+                if attempt == 1 {
+                    return vec![json_response(
+                        if request.path.ends_with("chat/completions") {
+                            r#"{"choices":[{"message":{"content":"look"},"finish_reason":"stop"}]}"#
+                        } else {
+                            r#"{"output_text":"look"}"#
+                        },
+                    )];
+                }
+                vec![http_response(
+                    "400 Bad Request",
+                    "application/json",
+                    &[],
+                    br#"{"error":{"message":"invalid text PRIVATE-PAGE"}}"#,
+                )]
+            })
+            .await;
+            let mut engine = test_engine(base, api, None);
+            Arc::get_mut(&mut engine.inner).unwrap().trace = trace::State::open(root.clone());
+            let mut request = turn_request();
+            let page = crate::agent::page::PageText::from_copy("PRIVATE-PAGE", 1).unwrap();
+            request.messages[0].parts.push(Part::Page(Arc::new(page)));
+            let events = collect_turn(engine.start(request.clone())).await;
+            assert_eq!(response_text(&events), "look");
+            let sent = requests.try_recv().unwrap();
+            assert!(sent.json().to_string().contains("PRIVATE-PAGE"));
+            assert_eq!(std::fs::read(root.join("1.body")).unwrap(), sent.body);
+            assert!(std::fs::read_to_string(root.join("1.wire"))
+                .unwrap()
+                .contains("look"));
+            assert_eq!(
+                std::fs::read_to_string(root.join("1.text")).unwrap(),
+                "look"
+            );
+
+            let events = collect_turn(engine.start(request)).await;
+            assert_eq!(
+                failure(&events).message,
+                "Model request with page text failed"
+            );
+            assert!(!format!("{events:?}").contains("PRIVATE-PAGE"));
+            assert_eq!(std::fs::read(root.join("2.body")).unwrap(), sent.body);
+            assert!(std::fs::read_to_string(root.join("2.wire"))
+                .unwrap()
+                .contains("invalid text PRIVATE-PAGE"));
+            std::fs::remove_dir_all(root).unwrap();
+            server.abort();
+        }
     }
 
     #[tokio::test]

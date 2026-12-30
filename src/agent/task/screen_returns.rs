@@ -388,12 +388,25 @@ impl ScreenReturns {
         &mut self,
         picture: &Picture,
         same_screen: &mut SameScreen,
+        after_read: bool,
     ) -> Option<usize> {
-        same_screen.observe(self.current.as_ref().map(|s| &s.picture), picture);
         let now = Arc::new(Screen {
             picture: picture.clone(),
             sample: OnceLock::new(),
         });
+        let before = self.current.as_ref().map(|s| &s.picture);
+        // Ctrl+Shift+Home can change every pixel. Use the new picture for
+        // the next click without counting a return or forgetting prior tries.
+        if after_read
+            && before.is_some_and(|p| {
+                p.scene.focused_window_key == picture.scene.focused_window_key
+                    && p.scene.focused_window_title == picture.scene.focused_window_title
+            })
+        {
+            self.current = Some(now);
+            return None;
+        }
+        same_screen.observe(before, picture);
         self.current = Some(Arc::clone(&now));
         if let Some(last) = self.recent.back_mut().filter(|last| last.after.is_none()) {
             // A click can switch between existing windows on a shared desktop.
