@@ -95,6 +95,34 @@
 .chat-flow, .chat-compose { width: 100%; max-width: 700px; margin-inline: auto; }
 .chat-flow { gap: 20px; }
 .chat-said, .chat-text, .chat-details div { white-space: pre-wrap; }
+.chat-text :is(ul, ol) { margin: 0; padding-inline-start: 1.5em; text-indent: 0; }
+.chat-text ol { list-style: none; padding-inline-start: 0; }
+.chat-text ol > li { padding-inline-start: 1.6em; text-indent: -1.6em; }
+.chat-text li + li { margin-top: .25em; }
+.chat-table {
+    width: fit-content;
+    max-width: 100%;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    border: 1px solid var(--chat-border);
+    border-radius: 8px;
+}
+.chat-table[tabindex] {
+    box-shadow: inset 14px 0 14px -14px var(--left, transparent), inset -14px 0 14px -14px var(--right, transparent);
+}
+.chat-table.chat-left { --left: var(--chat-muted); }
+.chat-table.chat-right { --right: var(--chat-muted); }
+.chat-table table { border-collapse: collapse; width: max-content; font-variant-numeric: tabular-nums; }
+.chat-table :is(th, td) {
+    max-width: 15.6em;
+    padding: .45em .8em;
+    text-align: start;
+    vertical-align: top;
+}
+.chat-table th { background: var(--chat-bg); font-weight: 650; }
+.chat-table td { border-top: 1px solid var(--chat-border); }
+.chat-table :is(th, td) + * { border-inline-start: 1px solid var(--chat-border); }
+.chat-table .chat-number { max-width: none; white-space: nowrap; }
 .chat-said {
     align-self: flex-end;
     max-width: 82%;
