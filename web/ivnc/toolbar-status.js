@@ -103,8 +103,7 @@ export function createToolbarStatus(parent) {
         if (ip) lines.push(`${ipLabel.textContent}: ${ip}`);
         connections.firstElementChild.textContent = `${tr('连接数', 'Connections')}: ${sessions ?? '—'}`;
         lines.push(connections.firstElementChild.textContent);
-        button.title = lines.join('\n');
-        button.setAttribute('aria-label', button.title);
+        button.setAttribute('aria-label', lines.join('\n'));
     }
 
     return {

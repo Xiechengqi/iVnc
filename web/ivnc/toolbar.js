@@ -1137,7 +1137,7 @@ export function createToolbar({ element, canReorder = false, canRename = false, 
     function hoverBlocked() {
         return document.hidden || press || drag || editor || appMenu || (!assist.hidden && !menu.hidden)
             || appStrip.querySelector('[aria-expanded="true"]')
-            || document.querySelector(`dialog[open], [data-ivnc-modal-blocked], .desktop-launcher,
+            || document.querySelector(`dialog[open], [data-ivnc-modal-blocked],
                 .web-terminal-modal:not(.minimized), .pwd-overlay, .update-overlay, .force-update-modal,
                 [role="dialog"]:not([hidden]), [role="menu"]:not([hidden])`);
     }
@@ -1227,9 +1227,10 @@ export function createToolbar({ element, canReorder = false, canRename = false, 
     });
     resize.observe(element); resize.observe(viewport); resize.observe(list); resize.observe(status);
     const translate = () => {
-        previous.title = tr('previous'); next.title = tr('next'); more.title = tr('more'); assist.title = tr('assist');
-        [previous, next, more, assist].forEach(n => n.setAttribute('aria-label', n.title));
+        previous.title = tr('previous'); next.title = tr('next'); assist.title = tr('assist');
+        [previous, next, assist].forEach(n => n.setAttribute('aria-label', n.title));
         apps.setAttribute('aria-label', tr('apps'));
+        more.setAttribute('aria-label', tr('more'));
         menu.setAttribute('aria-label', tr('more'));
         network.translate();
         renameCaption.textContent = tr('rename'); renamePanel.setAttribute('aria-label', tr('rename'));

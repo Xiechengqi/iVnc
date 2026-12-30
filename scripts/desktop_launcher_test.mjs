@@ -934,6 +934,26 @@ for (const engine of ['chromium', 'webkit']) test(engine + ' / toolbar tray', as
         assert(await page.locator('.toolbar-more-menu').isHidden());
     });
 
+    await t.test('B1 hover opens both flyouts above the empty desktop app list', async t => {
+        const { page } = await device(t, browser, false, { apps: [chrome, web] });
+        // Both flyouts overlap the second app at this size.
+        await page.setViewportSize({ width: 390, height: 300 });
+        await play(page);
+        await push(page);
+        const app = await entry(page, web.id).boundingBox();
+        assert.equal(await page.locator('.toolbar-more').getAttribute('aria-label'), 'More tools');
+        for (const [trigger, panel] of [['.toolbar-more', '.toolbar-more-menu'], ['#network-quality', '.toolbar-info']]) {
+            const button = page.locator(trigger), flyout = page.locator(panel);
+            await button.hover();
+            await flyout.waitFor();
+            assert.equal(await button.getAttribute('title'), null);
+            assert(await flyout.evaluate((node, { x, y, width, height }) =>
+                node.contains(document.elementFromPoint(x + width / 2, y + height / 2)), app), panel);
+            await page.mouse.move(5, 5);
+            await flyout.waitFor({ state: 'hidden' });
+        }
+    });
+
     await t.test('B1 B6 hovering keeps remote keys down, pinning, auto-hide and keyboard navigation', async t => {
         const page = await setup(t);
         await page.clock.resume();
@@ -1039,7 +1059,7 @@ for (const engine of ['chromium', 'webkit']) test(engine + ' / toolbar tray', as
         const width = (await info.boundingBox()).width;
         const shapes = new Set(), colors = new Set();
         const check = async (level, text = '') => {
-            assert(await page.locator('#network-quality.' + level).count(), await button.getAttribute('title'));
+            assert(await page.locator('#network-quality.' + level).count(), await button.getAttribute('aria-label'));
             assert.equal((await button.innerText()).trim(), text);
             shapes.add(await button.locator('path').last().getAttribute('d'));
             colors.add(await button.evaluate(n => getComputedStyle(n).color));
@@ -1050,9 +1070,8 @@ for (const engine of ['chromium', 'webkit']) test(engine + ' / toolbar tray', as
         await check('good');
         assert.deepEqual(await info.locator('dd').allTextContents(), ['45ms', '0.0%', '30', '1.00Mbps', '5ms', 'direct', '42ms']);
         await language(page, 'en');
-        const title = await button.getAttribute('title');
-        assert.match(title, /Network: Good.*RTT: 45ms.*Picture delay: 42ms.*quality reduced.*Public IP: 183.193.180.6.*Connections: 1/s);
-        assert.equal(await button.getAttribute('aria-label'), title);
+        assert.match(await button.getAttribute('aria-label'), /Network: Good.*RTT: 45ms.*Picture delay: 42ms.*quality reduced.*Public IP: 183.193.180.6.*Connections: 1/s);
+        assert.equal(await button.getAttribute('title'), null);
         await page.evaluate(() => receive('ipv4,203.0.113.10'));
         assert.equal(await info.locator('.ipv4-display').innerText(), '203.0.113.10');
         assert.equal(await info.getByRole('link', { name: 'Test reachability' }).getAttribute('href'), 'https://ping.pe/203.0.113.10');

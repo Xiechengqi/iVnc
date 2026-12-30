@@ -166,9 +166,9 @@ const cases = [
         assert.equal(await panel.getByRole('link', { name: '查看' }).getAttribute('href'), '/connect');
         await page.evaluate(() => fixture.toolbar.updateIPv4Display('--'));
         assert(await panel.locator('.toolbar-ip').isHidden());
-        assert.doesNotMatch(await status.getAttribute('title'), /183\.193/);
+        assert.doesNotMatch(await status.getAttribute('aria-label'), /183\.193/);
     }],
-    ['dragging, menus, dialogs and the launcher block hover, hovering pen works', async page => {
+    ['dragging, menus, the launcher popup and the terminal block hover, hovering pen works', async page => {
         const status = page.locator('#network-quality'), panel = page.locator('.toolbar-info');
         const hover = () => status.dispatchEvent('pointermove', { pointerType: 'pen', buttons: 0 });
         await page.mouse.move(60, 60);
@@ -181,11 +181,11 @@ const cases = [
         await hover(); await page.waitForTimeout(180);
         assert(await panel.isHidden());
         await page.keyboard.press('Escape');
-        for (const cls of ['desktop-launcher', 'web-terminal-modal']) {
-            await page.evaluate(cls => { document.body.append(Object.assign(document.createElement('section'), { className: cls })); }, cls);
+        for (const html of ['<dialog class="launcher-popup" open></dialog>', '<section class="web-terminal-modal"></section>']) {
+            await page.evaluate(html => document.body.insertAdjacentHTML('beforeend', html), html);
             await hover(); await page.waitForTimeout(180);
             assert(await panel.isHidden());
-            await page.locator('.' + cls).evaluate(n => n.remove());
+            await page.locator('.launcher-popup, .web-terminal-modal').evaluate(n => n.remove());
         }
         await hover();
         await panel.waitFor({ timeout: 350 });
