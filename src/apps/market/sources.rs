@@ -129,7 +129,7 @@ pub(in crate::apps) struct Sources {
     dir: PathBuf,
     registry: Mutex<Registry>,
     previewing: tokio::sync::Mutex<()>,
-    client: OnceLock<reqwest::Client>,
+    client: OnceLock<download::Client>,
 }
 
 fn storage(error: impl std::fmt::Display) -> ApiError {
@@ -201,19 +201,13 @@ impl Sources {
         })
     }
 
-    fn client(&self) -> Result<&reqwest::Client, ApiError> {
-        if self.client.get().is_none() {
-            let client = download::client()
-                .build()
-                .map_err(|e| ApiError::from(e.to_string()))?;
-            let _ = self.client.set(client);
-        }
-        Ok(self.client.get().unwrap())
+    fn client(&self) -> &download::Client {
+        self.client.get_or_init(Default::default)
     }
 
     pub async fn preview(self: &Arc<Self>, url: String) -> Result<Value, ApiError> {
         let _guard = self.previewing.lock().await;
-        let download = download::fetch(self.client()?, &url, None)
+        let download = download::fetch(self.client(), &url, None)
             .await?
             .ok_or_else(|| ApiError::new("market_unreachable", "The source returned no archive"))?;
         let catalog = &download.catalog;
@@ -344,7 +338,7 @@ impl Sources {
                     return Ok(false);
                 };
                 let result = download::fetch(
-                    self.client()?,
+                    self.client(),
                     &entry.record.url,
                     entry.record.etag.as_deref(),
                 )
@@ -420,7 +414,7 @@ impl Sources {
 
 #[cfg(test)]
 impl Sources {
-    pub fn test_client(&self, client: &reqwest::Client) {
+    pub fn test_client(&self, client: &download::Client) {
         self.client.set(client.clone()).unwrap();
     }
 }
