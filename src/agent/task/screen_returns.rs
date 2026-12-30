@@ -1,13 +1,249 @@
 use super::{
-    click_point, logical_click_point, similar_pixels, Command, CoordinateSpace, Modifiers,
-    MouseButton, Picture, TAB_STRIP_HEIGHT,
+    click_point, decode_picture, logical_click_point, similar_pixels, web_address, Command,
+    CommandOutcome, CoordinateSpace, KEY_Return, Modifiers, MouseButton, Picture, Round, TextFocus,
+    CTRL_L, SPOT_RADIUS, TAB_STRIP_HEIGHT,
 };
+use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
     sync::{Arc, OnceLock},
 };
+use xkbcommon::xkb::keysyms::{KEY_Shift_L as SHIFT_L, KEY_r as LOWER_R, KEY_F5, KEY_R};
+use xxhash_rust::xxh64::xxh64;
 
 const MAX_ATTEMPTS: usize = 8;
+const FIRM: usize = 4;
+
+fn reload(keys: &[u32]) -> bool {
+    matches!(
+        keys,
+        [CTRL_L, LOWER_R | KEY_R | KEY_F5]
+            | [CTRL_L, SHIFT_L, LOWER_R | KEY_R]
+            | [KEY_F5]
+            | [SHIFT_L, KEY_F5]
+    )
+}
+
+fn same_point((x, y): (u32, u32), (u, v): (u32, u32)) -> bool {
+    x.abs_diff(u) <= 6 && y.abs_diff(v) <= 6
+}
+
+fn address(command: &Command) -> Option<u64> {
+    let Command::Type { text } = command else {
+        return None;
+    };
+    Some(xxh64(web_address(text.trim())?.as_str().as_bytes(), 0))
+}
+
+fn fingerprint(picture: &Picture) -> u64 {
+    let size = (u64::from(picture.image_width) << 32) | u64::from(picture.image_height);
+    let title = picture
+        .scene
+        .focused_window_title
+        .as_deref()
+        .unwrap_or_default();
+    xxh64(&picture.jpeg, xxh64(title.as_bytes(), size))
+}
+
+// A return to a settled picture counts once per reply, even across different
+// actions. Save fingerprints, never pictures, including while awaiting a fetch.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(super) struct SameScreen {
+    recent: Vec<u64>,
+    pending: bool,
+    pub(super) rounds: usize,
+    points: Vec<(u32, u32)>,
+    addresses: Vec<u64>,
+    submitted: Option<u64>,
+}
+
+impl SameScreen {
+    pub(super) fn acted(&mut self, round: &Round, space: CoordinateSpace, picture: &Picture) {
+        // A refusal is still a try, even though it sends no input.
+        self.pending = round
+            .records
+            .iter()
+            .any(|r| r.outcome == CommandOutcome::SameScreen);
+        let mut typed = None;
+        for record in round.successful_inputs() {
+            let command = &record.command;
+            let url = address(command);
+            match command {
+                Command::Click { .. } => {
+                    self.points.extend(click_point(command, space, picture));
+                    self.pending = true;
+                }
+                Command::Key { keysyms } if keysyms.as_slice() == [KEY_Return] => {
+                    self.submitted = typed;
+                    self.pending = true;
+                }
+                Command::Key { keysyms } if reload(keysyms) => self.pending = true,
+                Command::Type { text } if text.ends_with('\n') => {
+                    self.submitted = url;
+                    self.pending |= url.is_some();
+                }
+                _ => {}
+            }
+            typed = url;
+        }
+        if self.pending {
+            // Remember only pictures acted on. A look or an unrelated key
+            // cannot add a page to a cycle of two errors and a blank page.
+            let id = fingerprint(picture);
+            self.recent.retain(|old| *old != id);
+            self.recent.push(id);
+            if self.recent.len() > 3 {
+                self.recent.remove(0);
+            }
+        }
+    }
+
+    pub(super) fn firm(&self) -> bool {
+        self.rounds >= FIRM
+    }
+
+    pub(super) fn blocks_address(&self, command: &Command) -> bool {
+        self.firm() && address(command).is_some_and(|url| self.addresses.contains(&url))
+    }
+
+    pub(super) fn blocks(&self, command: &Command, space: CoordinateSpace, round: &Round) -> bool {
+        if !self.firm() {
+            return false;
+        }
+        match command {
+            Command::Click { .. } => round
+                .picture
+                .as_ref()
+                .and_then(|p| click_point(command, space, p))
+                .is_some_and(|point| self.points.iter().any(|&old| same_point(old, point))),
+            Command::Key { keysyms } => {
+                reload(keysyms) || (keysyms.as_slice() == [KEY_Return] && round.input_started == 0)
+            }
+            _ => self.blocks_address(command),
+        }
+    }
+
+    fn observe(&mut self, before: Option<&Picture>, now: &Picture) {
+        if self.recent.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending);
+        if before.is_some_and(|p| p.scene.focused_window_key != now.scene.focused_window_key) {
+            *self = Self::default();
+            return;
+        }
+        if !pending
+            && before.is_some_and(|p| {
+                p.jpeg == now.jpeg && p.scene.focused_window_title == now.scene.focused_window_title
+            })
+        {
+            return;
+        }
+        let mut known = self.recent.contains(&fingerprint(now));
+        if let Some(previous) = before.filter(|p| p.jpeg != now.jpeg) {
+            let click = self.points.last().copied().filter(|_| known);
+            match difference(previous, now, click) {
+                Difference::Caret => known = true,
+                Difference::Control => {
+                    // A checkbox is progress even if it has only two states.
+                    self.recent.clear();
+                    known = false;
+                }
+                Difference::Other => {}
+            }
+        }
+        if !known {
+            self.rounds = 0;
+            self.points.clear();
+            self.addresses.clear();
+        } else if pending {
+            self.rounds += 1;
+        }
+        // The address that first opened an error page also leads back to it.
+        self.addresses.extend(self.submitted.take());
+    }
+
+    pub(super) fn notice(&self) -> Option<String> {
+        let n = self.rounds;
+        if self.firm() {
+            Some(format!("The same screen is back after {n} tries. Your reply must be another site's address, a different action elsewhere, or done saying what is missing. Clicks in the same place, reloads and the same address will be skipped."))
+        } else if n >= 2 {
+            Some(format!("The screen is exactly the same as before your last {n} tries. Trying again will not help. If the page says the site cannot be reached, it cannot be reached from here. If another site can answer the request, open it and name it in your answer. Otherwise write done now and tell the user what the page says. On any other screen, use a different control."))
+        } else {
+            None
+        }
+    }
+}
+
+enum Difference {
+    Caret,
+    Control,
+    Other,
+}
+
+fn difference(a: &Picture, b: &Picture, click: Option<(u32, u32)>) -> Difference {
+    // The encoder is deterministic. A different JPEG is a change unless
+    // it is just a blinking caret. Only a possible caret or a return to a
+    // previously clicked screen needs a decode.
+    let caret = a.scene.text_focus != TextFocus::None && b.scene.text_focus != TextFocus::None;
+    if (!caret && click.is_none())
+        || (a.image_width, a.image_height) != (b.image_width, b.image_height)
+        || a.scene.focused_window_title != b.scene.focused_window_title
+        || a.jpeg.len().abs_diff(b.jpeg.len()) > 2048
+    {
+        return Difference::Other;
+    }
+    let (Some(a), Some(b)) = (decode_picture(a), decode_picture(b)) else {
+        return Difference::Other;
+    };
+    let (a, b) = (a.into_rgb8(), b.into_rgb8());
+    if a.dimensions() != b.dimensions() {
+        return Difference::Other;
+    }
+    // Check every channel without sampling or an area allowance. All
+    // differences must fit around one continuous 1–2 px stroke, allowing
+    // only low-contrast JPEG ringing in the surrounding 16 px blocks.
+    let (mut left, mut top, mut right, mut bottom) = (a.width(), a.height(), 0, 0);
+    let (mut x0, mut y0, mut x1, mut y1) = (a.width(), a.height(), 0, 0);
+    let mut rows = 0;
+    for ((x, y, a), b) in a.enumerate_pixels().zip(b.pixels()) {
+        if a == b {
+            continue;
+        }
+        x0 = x0.min(x);
+        y0 = y0.min(y);
+        x1 = x1.max(x);
+        y1 = y1.max(y);
+        if x1 - x0 > 2 * SPOT_RADIUS || y1 - y0 > 64 {
+            return Difference::Other;
+        }
+        if a.0.iter().zip(b.0).any(|(a, b)| a.abs_diff(b) > 32) {
+            rows += u32::from(left > right || y != bottom);
+            left = left.min(x);
+            top = top.min(y);
+            right = right.max(x);
+            bottom = bottom.max(y);
+        }
+    }
+    if caret
+        && (6..=32).contains(&rows)
+        && rows == bottom - top + 1
+        && right - left <= 1
+        && left - x0 <= 16
+        && x1 - right <= 16
+        && top - y0 <= 16
+        && y1 - bottom <= 16
+    {
+        Difference::Caret
+    } else if click.is_some_and(|(x, y)| {
+        x0.abs_diff(x).max(x1.abs_diff(x)) <= SPOT_RADIUS
+            && y0.abs_diff(y).max(y1.abs_diff(y)) <= SPOT_RADIUS
+    }) {
+        Difference::Control
+    } else {
+        Difference::Other
+    }
+}
 
 enum Action {
     Click(u32, u32, MouseButton),
@@ -40,7 +276,7 @@ impl Action {
     fn matches(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Click(x, y, a), Self::Click(u, v, b)) => {
-                a == b && x.abs_diff(*u) <= 6 && y.abs_diff(*v) <= 6
+                a == b && same_point((*x, *y), (*u, *v))
             }
             (Self::Key(a), Self::Key(b)) => a == b,
             _ => false,
@@ -133,7 +369,12 @@ pub(super) struct ScreenReturns {
 }
 
 impl ScreenReturns {
-    pub(super) fn observe(&mut self, picture: &Picture) -> Option<usize> {
+    pub(super) fn observe(
+        &mut self,
+        picture: &Picture,
+        same_screen: &mut SameScreen,
+    ) -> Option<usize> {
+        same_screen.observe(self.current.as_ref().map(|s| &s.picture), picture);
         let now = Arc::new(Screen {
             picture: picture.clone(),
             sample: OnceLock::new(),
@@ -160,7 +401,7 @@ impl ScreenReturns {
     }
 
     pub(super) fn acted(&mut self, command: &Command, space: CoordinateSpace, changed_twice: bool) {
-        let Some(before) = self.current.take() else {
+        let Some(before) = self.current.clone() else {
             return;
         };
         let Some(action) = Action::new(command, space, &before.picture) else {
