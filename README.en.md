@@ -74,37 +74,42 @@ Most of the linked guides are in Chinese.
 
 ### Run the Linux binary
 
-Download `ivnc-linux-amd64` from Releases and install the desktop apps you want to use on the host. On Ubuntu or Debian, run the following command to install the runtime dependencies.
+[Download `ivnc-linux-amd64`](https://github.com/Xiechengqi/iVnc/releases/latest) and put it alongside the `ivnc.toml` file you created above. The release targets **x86_64 Linux with glibc 2.34 or later**. An arm64 host cannot execute this file natively. The kernel returns `Exec format error` before the startup check can run.
 
 ```bash
-sudo apt-get install -y \
-    openssh-client \
-    libgstreamer1.0-0 libgstreamer-plugins-base1.0-0 \
-    libpixman-1-0 libxkbcommon0 \
-    libwebkit2gtk-4.1-0 \
-    gstreamer1.0-tools gstreamer1.0-plugins-base \
-    gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
-    gstreamer1.0-plugins-ugly gstreamer1.0-x \
-    libpulse0 libopus0 pulseaudio pulseaudio-utils
+chmod +x ivnc-linux-amd64
+./ivnc-linux-amd64 -c ./ivnc.toml
 ```
+
+Start iVnc directly. If libraries are missing or no encoder supports the selected video format, copy the full installation command it prints, then start iVnc again. To check shared libraries alone, run `./ivnc-linux-amd64 --version`. The table shows how each command begins. iVnc supplies the package list and adds `sudo` for non-root users.
+
+| Supported system | Command prefix |
+| --- | --- |
+| Ubuntu 22.04+, Debian 12+ | `apt-get update && apt-get install -y …` |
+| Fedora | `dnf install -y …` |
+| RHEL 9+ (example for 9) | `dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-9.noarch.rpm && dnf install -y …` |
+| Rocky / AlmaLinux / CentOS Stream 9+ | `dnf install -y epel-release && dnf install -y …` |
+| Arch Linux | `pacman -Syu --needed …` |
+| openSUSE Leap 15.6+ (including 16) / Tumbleweed | `zypper install -y …` |
+
+H.264 video must use Constrained Baseline. iVnc also supports older `openh264enc` plugins that label this stream `baseline`, including the version shipped for Rocky Linux 9.
+
+On openSUSE, iVnc selects the packages for your release. On all distributions, it skips the `pulseaudio` package when it finds `/usr/bin/pipewire-pulse`. Without the `pulseaudio` executable, independent apps still open but have no sound or microphone input.
+
+On x86_64 hosts with musl or older glibc, [run with Docker](#run-with-docker). On an unknown distribution, iVnc lists the components you need. Install desktop apps separately. [Dependencies and startup checks](docs/DEPLOYMENT.md#依赖安装)
 
 Custom [web apps](docs/WEB_APPS.md) use WebKitGTK 4.1 by default and work without Chrome. On an existing iVnc host, run `sudo apt install libwebkit2gtk-4.1-0` to install just the web engine. To build an image without Chrome, run `docker build --build-arg INSTALL_CHROME=0 -t ivnc-webkit .`. WebKitGTK needs user namespaces for its sandbox. Some Docker defaults block them even when the library is installed. See the [deployment guide](docs/DEPLOYMENT.md).
 
 Microphone and camera input stay disabled for WebKitGTK apps because the permission request does not reliably identify the requesting frame.
 
-The `plugins-good/base` packages cover both microphone (Opus) and camera (VP8) uplink decoding; `plugins-bad` adds the camera’s H.264 fallback decoder. The microphone needs nothing else. The **camera** additionally relies on the v4l2loopback kernel module to create the virtual device:
+The GStreamer base and good plugins decode microphone audio (Opus) and camera video (VP8). The bad plugins include the H.264 fallback decoder. To use the **camera** on Ubuntu or Debian, install and load the v4l2loopback kernel module to create a virtual device.
 
 ```bash
 sudo apt-get install -y v4l2loopback-dkms v4l2loopback-utils
 sudo modprobe v4l2loopback video_nr=10 card_label="iVnc Camera" exclusive_caps=1
 ```
 
-Without the module everything else still works; only camera injection stays disabled. Put the binary alongside the `ivnc.toml` you created above, then start it. [Releases](https://github.com/Xiechengqi/iVnc/releases/latest) · [Linux dependencies](docs/DEPLOYMENT.md#依赖安装) · [Media uplink](docs/MEDIA_UPLINK.md)
-
-```bash
-chmod +x ivnc-linux-amd64
-./ivnc-linux-amd64 -c ./ivnc.toml
-```
+Only camera injection requires this module. [Media uplink](docs/MEDIA_UPLINK.md)
 
 App data lives in the service user’s `$HOME/.ivnc` by default. Set `IVNC_HOME` to use a different directory. The repository includes a systemd unit for running iVnc as a regular user. [Non-root deployment](docs/NONROOT.md)
 

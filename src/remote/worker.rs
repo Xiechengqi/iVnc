@@ -729,15 +729,12 @@ pub fn prepare(path: &Path) -> Result<Config, String> {
         .map_err(|e| e.to_string())?;
     fs::create_dir_all(&launch.config.input.upload_dir).map_err(|e| e.to_string())?;
     crate::uplink::devices::prepare_cameras(&mut launch.config.uplink, camera_fds)?;
-    let microphone = launch.config.uplink.enabled && launch.config.uplink.microphone;
-    if launch.config.audio.enabled || microphone {
-        if let Err(error) = start_private_audio(Path::new(&runtime_dir), microphone) {
-            if launch.config.audio.enabled {
-                return Err(error);
-            }
-            eprintln!("Microphone unavailable, private audio failed");
-            launch.config.uplink.microphone = false;
+    if let Err(error) = start_private_audio(Path::new(&runtime_dir), &mut launch.config) {
+        if launch.config.audio.enabled {
+            return Err(error);
         }
+        eprintln!("Microphone unavailable, private audio failed");
+        launch.config.uplink.microphone = false;
     }
     let config = launch.config.clone();
     WORKER
@@ -761,7 +758,11 @@ fn wait_for(path: &Path, child: &mut std::process::Child, what: &str) -> Result<
     Err(format!("{what} did not become ready"))
 }
 
-fn start_private_audio(runtime_dir: &Path, microphone: bool) -> Result<(), String> {
+fn start_private_audio(runtime_dir: &Path, settings: &mut Config) -> Result<(), String> {
+    let microphone = settings.uplink.enabled && settings.uplink.microphone;
+    if !settings.audio.enabled && !microphone {
+        return Ok(());
+    }
     // Explicit modules avoid discovering or connecting to any host sound service.
     let config = runtime_dir.join("pulse.pa");
     let socket = runtime_dir.join("pulse.sock");
@@ -785,7 +786,7 @@ fn start_private_audio(runtime_dir: &Path, microphone: bool) -> Result<(), Strin
         ),
     )
     .map_err(|e| e.to_string())?;
-    let mut pulse = Command::new("pulseaudio")
+    let mut pulse = match Command::new("pulseaudio")
         .args([
             "--daemonize=no",
             "--use-pid-file=no",
@@ -798,7 +799,21 @@ fn start_private_audio(runtime_dir: &Path, microphone: bool) -> Result<(), Strin
         ])
         .arg(&config)
         .spawn()
-        .map_err(|e| format!("Private application audio requires PulseAudio: {e}"))?;
+    {
+        Ok(child) => child,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // The manager already warns about the missing program. Keep
+            // PULSE_SERVER private and let the application run silently.
+            settings.audio.enabled = false;
+            settings.uplink.microphone = false;
+            return Ok(());
+        }
+        Err(e) => {
+            return Err(format!(
+                "Private application audio requires PulseAudio: {e}"
+            ))
+        }
+    };
     wait_for(&socket, &mut pulse, "Private application audio")?;
     // Only the worker capture thread receives this override.
     std::env::set_var("PULSE_SOURCE", "app.monitor");
@@ -1118,6 +1133,34 @@ fn signal_descendants(group: libc::pid_t, signal: libc::c_int) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_pulseaudio_keeps_apps_isolated_and_disables_audio() {
+        // Isolate changes to the worker's environment from parallel tests.
+        if let Some(dir) = std::env::var_os("IVNC_TEST_PRIVATE_AUDIO") {
+            let mut config = Config::default();
+            config.audio.enabled = true;
+            config.uplink.enabled = true;
+            config.uplink.microphone = true;
+            start_private_audio(Path::new(&dir), &mut config).unwrap();
+            assert!(!config.audio.enabled && !config.uplink.microphone);
+            assert_eq!(
+                std::env::var("PULSE_SERVER").unwrap(),
+                format!("unix:{}/pulse.sock", Path::new(&dir).display())
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("remote::worker::tests::missing_pulseaudio_keeps_apps_isolated_and_disables_audio")
+            .env("IVNC_TEST_PRIVATE_AUDIO", dir.path())
+            .env("PATH", dir.path())
+            .env("PULSE_SERVER", "unix:/host")
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
 
     // Re-exec the test binary. A fork of the parallel test runner can inherit
     // locks held by other tests, including the lock on stdout.

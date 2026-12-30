@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- The x86_64 Linux binary now reports missing libraries and GStreamer encoders in English or Chinese, with a single installation command for recognized distributions. The check recognizes legacy OpenH264 plugins on Enterprise Linux 9 and preserves existing PipeWire-Pulse installations. Unsupported systems get compatibility details and a Docker example. The release requires glibc 2.34+. On arm64 the kernel returns `Exec format error` before diagnostics can run. [Deployment guide](docs/DEPLOYMENT.md#依赖安装)
 - [Fit to this screen](docs/DISPLAY_ADAPTATION.md) now remembers a preference per browser and desktop. A phone fit lasts only for the running session. Opening the app on another device restores its own fit or the saved base. Settings shows both sizes. A new prompt helps recover portrait layouts saved by earlier releases.
 - [Download files to this computer](docs/REMOTE_APPS.md#文件下载) from a ready notification or the toolbar. The browser handles large files and HTTP range requests. Remote viewers can fetch the shared app’s Downloads by default. Set `[input].file_transfers = ["upload"]` on the source to disable downloads.
 - Toolbar hover previews: hovering an inactive application tab with a mouse shows a small live view ([docs/TOOLBAR.md](docs/TOOLBAR.md#悬停预览))
@@ -71,6 +72,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `apps.before-isolation.db` backup, `public-ipv4` probe and `scripts/remote_isolation_smoke.py`
 
 ### Fixed
+- Independent apps can start without sound or microphone input when the `pulseaudio` program is missing. They keep their private audio settings so they cannot fall back to the host PulseAudio server.
 - Fixed an application freezing on the next click after one of its popup menus closed. GTK 3 menus triggered it reliably.
 - Fixed lost or duplicated text in back-to-back [pastes](docs/CLIPBOARD.md) by tracking late clipboard reads separately for plain and rich content. If the application ignores the paste shortcut, queued keys and clicks resume after one second.
 - [Recover the desktop and application views](docs/WEAK_NETWORK.md#断网恢复) after network changes and server restarts without losing open panels or reloading offline. The toolbar and picture report the same outage. Updated servers discard stale input queued during a long interruption.

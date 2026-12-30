@@ -10,9 +10,7 @@
 - PulseAudio 或 PipeWire（音频捕获）
 - 硬件编码器驱动（可选）
 
-桌面应用是 Wayland 客户端，并在独立运行环境中运行，其音频使用
-`pulseaudio pulseaudio-utils`。麦克风上行不需要额外的内核功能：每个应用
-的私有 PulseAudio 预建 `ivnc_mic` 虚拟声卡和普通输入 `ivnc_input`。上行使用 GStreamer 1.18+ 和 coreutils 的 `timeout`，可独立于下行启用。
+桌面应用是 Wayland 客户端，在独立运行环境中运行。缺少 `pulseaudio` 程序时，独立应用仍可启动，但没有声音，也无法使用麦克风。每个应用的私有 PulseAudio 进程会为麦克风上行预建 `ivnc_mic` 虚拟声卡和普通输入 `ivnc_input`。上行使用 GStreamer 1.18+ 和 coreutils 的 `timeout`，可独立于下行启用。
 **摄像头**上行依赖 v4l2loopback 内核模块：
 
 ```bash
@@ -66,6 +64,36 @@ HTTP 页面可在面板中使用 Ctrl/Cmd+C 或右键菜单完成原生复制。
 
 ## 依赖安装
 
+### 发布版启动检查
+
+`ivnc-linux-amd64` 支持 x86_64 Linux，要求 glibc 2.34 或更高版本。支持 Ubuntu 22.04+、Debian 12+、Fedora、RHEL / Rocky / AlmaLinux 9+、Arch Linux、openSUSE Leap 15.6+（含 16）和 Tumbleweed。arm64 主机无法原生执行此文件，内核会直接返回 `Exec format error`。发布镜像也是 `linux/amd64`。
+
+下载后执行 `chmod +x ivnc-linux-amd64`，再运行 `./ivnc-linux-amd64 --version`，无需启动服务即可检查共享库。正常启动还会读取配置，检查视频转换、缩放、RTP 打包和所选编码器。H.264 可以使用 x264、OpenH264 或支持的硬件编码器。输出的视频流必须符合 Constrained Baseline 规范。网页应用和摄像头的可选依赖见下文。
+
+- 缺少运行库时，iVnc 在标准错误中列出缺少的库，给出一行[适合当前系统的安装命令](../README.md#直接运行-linux-二进制)，然后以状态码 1 退出。复制整行执行，完成后重新运行 iVnc。命令覆盖运行库、GStreamer 插件、音频和 D-Bus 组件。普通用户的命令包含 `sudo`。
+- 衍生发行版按 `/etc/os-release` 中的 `ID_LIKE` 选择包管理器，兼容性看实际的 glibc 版本。无法识别时只列出组件。musl 或 glibc 过旧的 x86_64 系统可以按[容器说明](../README.md#用-docker-启动)准备带登录密码的 `ivnc.toml` 再使用 Docker。
+- 诊断语言取 `LC_ALL`、`LC_MESSAGES`、`LANG` 中第一个非空值。以 `zh` 开头时使用中文，其余情况使用英文。
+
+Fedora 和企业版 Linux 使用 `gstreamer1-plugin-openh264`。Rocky、AlmaLinux 和 CentOS 先安装 `epel-release`。RHEL 使用与系统主版本对应的 [EPEL 官方 RPM](https://docs.fedoraproject.org/en-US/epel/getting-started/)。无法从 `VERSION_ID` 读取主版本号时，命令会省略这一步，请按官方说明启用 EPEL。
+
+openSUSE 的软件包随版本变化。请使用当前系统给出的整行命令，避免因软件包不存在或冲突而中断安装。
+
+| 系统 | D-Bus | H.264 插件来源 | 可安装 `pulseaudio` |
+| --- | --- | --- | --- |
+| Leap 15.6 | `dbus-1` | `gstreamer-plugin-openh264` | 是 |
+| Leap 16 | `dbus-1-daemon` | `gstreamer-plugins-bad` | 否 |
+| Tumbleweed | `dbus-1-daemon` | `gstreamer-plugins-bad` | 是 |
+
+所有发行版只要存在 `/usr/bin/pipewire-pulse`，安装命令就会省略与它冲突的 `pulseaudio` 包。主桌面可以继续使用 PipeWire-Pulse。若需要独立应用的音频，可使用已包含 PulseAudio 的 iVnc 容器。
+
+#### 加载器和排查方法
+
+仅 `x86_64-unknown-linux-gnu` 构建的 `ivnc` 使用内置启动检查。文件仍是动态链接的 ELF，`file` 不再显示解释器路径，`readelf -l` 看不到 `INTERP`。程序入口先映射系统的 `/lib64/ld-linux-x86-64.so.2`，再把控制权交给它。进程 PID、`/proc/self/exe`、参数和标准输入保持不变。可用 `ldd ./ivnc-linux-amd64` 查看库解析结果，用 `gdb -p PID` 附加到运行中的进程。
+
+检查子进程使用系统加载器的 `--list`。部分 glibc 遇到第一个缺失库就退出，此时改用 `ldd` 的跟踪模式收集完整列表。两次合计限时 2 秒。若不能访问 `/proc`、系统策略禁止探测或探测超时，程序继续交给加载器，可能看到原始加载错误。内部工作进程和应用子进程跳过探测。用 `setcap` 授予文件能力后，如果内核设置了 `AT_SECURE`，启动入口也会跳过探测，直接交给系统加载器处理环境变量。升级时仍校验 ELF 头、架构和大小，随后运行 `--version` 和 `--self-test`，失败原因及安装命令合并为一行。
+
+在构建主机上可用 `python3 scripts/startup_check_test.py target/release/ivnc` 验证解析、进程交接和连续 200 次启动。提前准备好脚本中列出的 amd64 镜像后，可手动运行 `scripts/startup_check_smoke.sh target/release/ivnc`。容器测试禁用网络并禁止拉取镜像。
+
 ### Ubuntu/Debian
 
 #### 编译依赖
@@ -93,17 +121,15 @@ sudo apt-get install -y \
     libseat-dev
 ```
 
-#### GStreamer 运行时
+#### 基本运行环境
+
+也可在 Ubuntu / Debian 上预先安装运行库和插件。
 
 ```bash
-sudo apt-get install -y \
-    gstreamer1.0-tools \
-    gstreamer1.0-plugins-base \
-    gstreamer1.0-plugins-good \
-    gstreamer1.0-plugins-bad \
-    gstreamer1.0-plugins-ugly \
-    gstreamer1.0-x
+sudo apt-get update && sudo apt-get install -y --no-install-recommends libgstreamer1.0-0 libgstreamer-plugins-base1.0-0 libpixman-1-0 libxkbcommon0 libpulse0 libopus0 gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly pulseaudio-utils dbus
 ```
+
+独立应用的[音频支持](#音频支持)见下文。需要用 `gst-inspect-1.0` 排查插件时，另装 `gstreamer1.0-tools`。
 
 #### 网页应用
 
@@ -117,11 +143,13 @@ WebKitGTK 使用 Bubblewrap 隔离页面进程。请使用普通用户运行并�
 
 #### 音频支持
 
-以下命令适合新建的 PulseAudio 环境。主桌面使用 PipeWire-Pulse 时可保留现有服务。独立应用会另起私有 PulseAudio 进程，若发行版将两者标为冲突，请在独立运行环境中安装所需组件。
+设备管理使用 `pactl` 和 `timeout`。仅在没有 PipeWire-Pulse 的系统上安装独立应用所需的 `pulseaudio` 程序。
 
 ```bash
-# 独立应用需要 pulseaudio 可执行文件，设备管理使用 pactl 和 timeout
-sudo apt-get install -y pulseaudio pulseaudio-utils coreutils
+sudo apt-get install -y pulseaudio-utils coreutils
+if [ ! -e /usr/bin/pipewire-pulse ]; then
+    sudo apt-get install -y pulseaudio
+fi
 ```
 
 #### 摄像头上行（可选）
@@ -158,6 +186,8 @@ sudo apt-get install -y gstreamer1.0-plugins-bad
 
 ### Fedora/RHEL
 
+以下为编译依赖。运行时请按[启动提示](#发布版启动检查)安装对应发行版的插件和音频组件。
+
 ```bash
 sudo dnf install -y \
     gcc cmake \
@@ -175,8 +205,7 @@ sudo dnf install -y \
     pixman-devel \
     libinput-devel \
     systemd-devel \
-    libseat-devel \
-    pipewire pipewire-pulseaudio
+    libseat-devel
 ```
 
 ### Arch Linux
@@ -189,8 +218,7 @@ sudo pacman -S --needed \
     openssh \
     gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad \
     libpulse opus \
-    wayland pixman libinput \
-    pipewire pipewire-pulse
+    wayland pixman libinput
 ```
 
 ## Smithay 依赖
@@ -465,7 +493,9 @@ pactl info
 
 ### 无音频
 
-1. 确认 PulseAudio/PipeWire 正在运行：`pactl info`
+如果只有独立应用没有声音，先用 `command -v pulseaudio` 检查私有音频服务所需的程序。若主桌面使用 PipeWire-Pulse，请保留现有服务，参见[音频支持](#音频支持)。
+
+1. 运行 `pactl info` 确认主桌面的 PulseAudio 或 PipeWire-Pulse 正在运行
 2. 确认 `XDG_RUNTIME_DIR` 环境变量已设置
 3. 确认配置文件中 `[audio] enabled = true`
 4. 检查日志中是否有 "PulseAudio capture opened" 消息
@@ -473,9 +503,13 @@ pactl info
 
 ### GStreamer 编码器未找到
 
+请先执行 iVnc 提示的安装命令。若仍有问题，可用以下命令查看编码器和输出端的 `SRC template`。
+
+iVnc 优先使用 `constrained-baseline`。Rocky Linux 9 等企业版 Linux 上的 `openh264enc` 1.18.2 只列出 `baseline`，实际输出仍为 Constrained Baseline。iVnc 仅对 `openh264enc` 允许这一标签。WebRTC 仍会根据码流中的序列参数集（SPS）检查编码规格和协商的级别上限。
+
 ```bash
 gst-inspect-1.0 | grep -E "(x264|openh264|vp8|vaapi|nvenc|qsv)"
-sudo apt-get install gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly
+gst-inspect-1.0 openh264enc
 ```
 
 ### 硬件编码器不可用

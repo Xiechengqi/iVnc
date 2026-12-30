@@ -8,7 +8,7 @@
 //! - RTP packetization for WebRTC
 
 use super::{
-    encoder::{x264_repeat_rate, x264_vbv_ms, EncoderSelection},
+    encoder::{h264_output_caps, x264_repeat_rate, x264_vbv_ms, EncoderSelection},
     GstError,
 };
 use crate::config::{HardwareEncoder, VideoCodec, WebRTCConfig};
@@ -152,10 +152,7 @@ impl VideoPipeline {
             .property("add-borders", false)
             .build()
             .map_err(|e| GstError::PipelineFailed(format!("Failed to create videoscale: {e}")))?;
-        let encoder_selection = EncoderSelection::select(config.codec, config.hardware_encoder);
-        let (mut encoder, mut encoder_name) =
-            encoder_selection.create_encoder(bitrate, config.keyframe_interval)?;
-        let h264_caps = if config.codec == VideoCodec::H264 {
+        let (encoder, encoder_name, h264_caps) = if config.codec == VideoCodec::H264 {
             let level = required_h264_level(
                 config.width,
                 config.height,
@@ -167,25 +164,24 @@ impl VideoPipeline {
                     "H.264 output exceeds the supported level 5.2 envelope".into(),
                 )
             })?;
-            let caps = gst::Caps::builder("video/x-h264")
-                .field("profile", "constrained-baseline")
-                .field("level", level.name)
-                .build();
-            if encoder
-                .static_pad("src")
-                .is_none_or(|pad| pad.query_caps(Some(&caps)).is_empty())
-            {
-                warn!(
-                    "Encoder {} cannot produce compatible H.264; using software encoding",
-                    encoder_name
-                );
-                (encoder, encoder_name) =
-                    EncoderSelection::select(VideoCodec::H264, HardwareEncoder::Software)
-                        .create_encoder(bitrate, config.keyframe_interval)?;
-            }
-            Some(caps)
+            EncoderSelection::candidates(config.codec, config.hardware_encoder)
+                .find_map(|candidate| {
+                    let (encoder, name) = candidate
+                        .create_encoder(bitrate, config.keyframe_interval)
+                        .ok()?;
+                    let caps = h264_output_caps(&name, &encoder, Some(level.name))?;
+                    Some((encoder, name, Some(caps)))
+                })
+                .ok_or_else(|| {
+                    GstError::EncoderNotFound(format!(
+                        "No compatible H.264 encoder for level {}",
+                        level.name
+                    ))
+                })?
         } else {
-            None
+            let (encoder, name) = EncoderSelection::select(config.codec, config.hardware_encoder)
+                .create_encoder(bitrate, config.keyframe_interval)?;
+            (encoder, name, None)
         };
         info!(
             "Using encoder: {} for codec {:?}",
@@ -232,12 +228,15 @@ impl VideoPipeline {
         scale
             .link_filtered(&encoder, &raw_caps)
             .map_err(|e| GstError::LinkFailed(format!("convert->encoder: {}", e)))?;
-        let linked = if let Some(caps) = h264_caps.as_ref() {
-            encoder.link_filtered(&payloader, caps)
+        if let Some(caps) = h264_caps.as_ref() {
+            encoder.link_filtered(&payloader, caps).map_err(|e| {
+                GstError::EncoderNotFound(format!("{encoder_name} cannot link with {caps}: {e}"))
+            })?;
         } else {
-            encoder.link(&payloader)
-        };
-        linked.map_err(|e| GstError::LinkFailed(format!("encoder->payloader: {}", e)))?;
+            encoder
+                .link(&payloader)
+                .map_err(|e| GstError::LinkFailed(format!("encoder->payloader: {e}")))?;
+        }
         payloader
             .link(appsink.upcast_ref::<gst::Element>())
             .map_err(|e| GstError::LinkFailed(format!("payloader->appsink: {}", e)))?;
@@ -258,16 +257,19 @@ impl VideoPipeline {
         })
     }
 
-    /// Create RTP payloader for the specified codec
-    fn create_payloader(codec: VideoCodec) -> Result<gst::Element, GstError> {
-        let (element_name, pt) = match codec {
+    pub(crate) fn payloader(codec: VideoCodec) -> (&'static str, u32) {
+        match codec {
             VideoCodec::H264 => ("rtph264pay", 96),
             VideoCodec::VP8 => ("rtpvp8pay", 97),
             VideoCodec::VP9 => ("rtpvp9pay", 98),
             VideoCodec::AV1 => ("rtpav1pay", 99),
-        };
+        }
+    }
 
-        let mut builder = gst::ElementFactory::make(element_name).property("pt", pt as u32);
+    /// Create RTP payloader for the specified codec
+    fn create_payloader(codec: VideoCodec) -> Result<gst::Element, GstError> {
+        let (element_name, pt) = Self::payloader(codec);
+        let mut builder = gst::ElementFactory::make(element_name).property("pt", pt);
 
         // For H264, ensure SPS/PPS are sent regularly for browser decoders.
         if matches!(codec, VideoCodec::H264) {

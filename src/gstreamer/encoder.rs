@@ -9,7 +9,7 @@ use super::GstError;
 use crate::config::{HardwareEncoder, VideoCodec};
 use gstreamer as gst;
 use gstreamer::prelude::*;
-use log::{debug, info, warn};
+use log::{debug, warn};
 
 pub(super) fn x264_vbv_ms(kbps: u32, fast: bool) -> u32 {
     // Keep a cold IDR within one ICE-TCP window, even at the full target.
@@ -191,67 +191,78 @@ pub fn detect_hardware_encoder(codec: VideoCodec) -> Vec<EncoderInfo> {
     available
 }
 
+fn h264_caps(profile: &str, level: Option<&str>) -> gst::Caps {
+    let caps = gst::Caps::builder("video/x-h264").field("profile", profile);
+    match level {
+        Some(level) => caps.field("level", level).build(),
+        None => caps.build(),
+    }
+}
+
+/// Return the caps to link to the payloader. Startup probes the same profiles
+/// before the output dimensions and rate determine the required level.
+pub(crate) fn h264_output_caps(
+    factory: &str,
+    encoder: &gst::Element,
+    level: Option<&str>,
+) -> Option<gst::Caps> {
+    let src = encoder.static_pad("src")?;
+    let constrained = h264_caps("constrained-baseline", level);
+    if !src.query_caps(Some(&constrained)).is_empty() {
+        return Some(constrained);
+    }
+
+    // GStreamer 1.18's openh264enc advertises baseline even though the SPS
+    // carries Constrained Baseline. WebRTC checks the actual SPS and level.
+    if factory != "openh264enc" {
+        return None;
+    }
+    let baseline = h264_caps("baseline", level);
+    if !src.query_caps(Some(&baseline)).is_empty() {
+        return Some(baseline);
+    }
+    // Only omit a rejected level field if the pad exposes no level constraint.
+    level?;
+    let profile = h264_caps("baseline", None);
+    let advertised = src.query_caps(Some(&profile));
+    advertised
+        .iter()
+        .any(|s| !s.has_field("level"))
+        .then_some(profile)
+}
+
 /// Encoder selection result
 pub struct EncoderSelection {
     pub info: EncoderInfo,
 }
 
 impl EncoderSelection {
-    /// Select the best encoder for the given codec and hardware preference
-    pub fn select(codec: VideoCodec, hw_pref: HardwareEncoder) -> Self {
-        let available = detect_hardware_encoder(codec);
-
-        if available.is_empty() {
-            // Fallback to x264enc for H264, vp8enc for VP8
-            let fallback_name = match codec {
-                VideoCodec::H264 => "x264enc",
-                VideoCodec::VP8 => "vp8enc",
-                VideoCodec::VP9 => "vp9enc",
-                VideoCodec::AV1 => "av1enc",
-            };
-
-            warn!(
-                "No encoder found for {:?}, will try {}",
-                codec, fallback_name
-            );
-
-            return Self {
-                info: EncoderInfo {
-                    name: fallback_name,
-                    encoder_type: HardwareEncoder::Software,
-                    codec,
-                    priority: 0,
-                },
-            };
-        }
-
-        // If specific hardware preference is requested, try to find it
+    /// Keep priority order within the requested type and among alternatives.
+    pub(super) fn candidates(
+        codec: VideoCodec,
+        hw_pref: HardwareEncoder,
+    ) -> impl Iterator<Item = Self> {
+        let mut available = detect_hardware_encoder(codec);
         if hw_pref != HardwareEncoder::Auto {
-            for encoder in &available {
-                if encoder.encoder_type == hw_pref {
-                    info!(
-                        "Selected requested encoder: {} ({:?})",
-                        encoder.name, hw_pref
-                    );
-                    return Self {
-                        info: encoder.clone(),
-                    };
-                }
+            available.sort_by_key(|info| info.encoder_type != hw_pref);
+            if !available.iter().any(|info| info.encoder_type == hw_pref) {
+                warn!("Requested encoder type {hw_pref:?} not available, using best alternative");
             }
-            warn!(
-                "Requested encoder type {:?} not available, using best alternative",
-                hw_pref
-            );
         }
+        available.into_iter().map(|info| Self { info })
+    }
 
-        // Use the best available (highest priority)
-        let best = available.into_iter().next().unwrap();
-        info!(
-            "Selected encoder: {} (type: {:?}, priority: {})",
-            best.name, best.encoder_type, best.priority
-        );
-
-        Self { info: best }
+    /// Select the best encoder for the given codec and hardware preference.
+    pub fn select(codec: VideoCodec, hw_pref: HardwareEncoder) -> Self {
+        Self::candidates(codec, hw_pref).next().unwrap_or_else(|| {
+            let info = SOFTWARE_ENCODERS
+                .iter()
+                .find(|info| info.codec == codec)
+                .unwrap()
+                .clone();
+            warn!("No encoder found for {codec:?}, will try {}", info.name);
+            Self { info }
+        })
     }
 
     /// Create the GStreamer encoder element with appropriate settings
@@ -467,6 +478,52 @@ mod tests {
                 assert!((kbps..=8000).contains(&nominal));
                 assert!(vbv * nominal <= x264_vbv_ms(kbps, false) * kbps);
             }
+        }
+    }
+
+    #[test]
+    fn only_openh264_can_use_baseline_caps_for_constrained_output() {
+        gst::init().unwrap();
+        let encoder = gst::ElementFactory::make("capsfilter").build().unwrap();
+        let choose = |name, level| h264_output_caps(name, &encoder, level);
+        for level in [None, Some("3.1")] {
+            encoder.set_property("caps", h264_caps("baseline", None));
+            assert_eq!(
+                choose("openh264enc", level),
+                Some(h264_caps("baseline", level))
+            );
+            assert!(choose("x264enc", level).is_none());
+            assert!(choose("nvh264enc", level).is_none());
+
+            let both = "video/x-h264,profile=(string){baseline,constrained-baseline}"
+                .parse::<gst::Caps>()
+                .unwrap();
+            encoder.set_property("caps", both);
+            for name in ["openh264enc", "x264enc"] {
+                assert_eq!(
+                    choose(name, level),
+                    Some(h264_caps("constrained-baseline", level))
+                );
+            }
+
+            encoder.set_property("caps", h264_caps("main", None));
+            assert!(choose("openh264enc", level).is_none());
+        }
+    }
+
+    #[test]
+    fn h264_caps_respect_explicit_level_constraints() {
+        gst::init().unwrap();
+        let encoder = gst::ElementFactory::make("capsfilter").build().unwrap();
+        for profile in ["baseline", "constrained-baseline"] {
+            let caps = h264_caps(profile, Some("3.1"));
+            encoder.set_property("caps", &caps);
+            assert_eq!(
+                h264_output_caps("openh264enc", &encoder, Some("3.1")),
+                Some(caps)
+            );
+            assert!(h264_output_caps("openh264enc", &encoder, Some("4")).is_none());
+            assert!(h264_output_caps("x264enc", &encoder, Some("4")).is_none());
         }
     }
 
