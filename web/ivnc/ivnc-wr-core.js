@@ -1722,16 +1722,18 @@ function createConsoleModalController(consoleEnabled) {
 		if (childBridge?.childState()?.locked) { childBridge.childState().focus(); return; }
 		pendingAction = pendingSection = null;
 		modal.classList.add('minimized');
+		const opener = actionOpener;
+		actionOpener = null;
 		if (modal.classList.contains('app-dialog-only')) {
 			modal.classList.remove('app-dialog-only');
 			const child = childBridge?.childState();
 			if (child?.id) child.dismiss(child.id);
-			if (actionOpener?.isConnected) actionOpener.focus({ preventScroll: true });
-			actionOpener = null;
 		}
 		frame.contentDocument?.defaultView?.dispatchEvent(new Event('ivnc-console-hide'));
 		childBridge?.syncChild();
 		consoleBtn?.classList.remove('active');
+		if (typeof opener === 'function') opener();
+		else if (opener?.isConnected) opener.focus({ preventScroll: true });
 	}
 
 	function toggle() {
@@ -3240,6 +3242,11 @@ export default function webrtc() {
 				}
 			}
 
+			function focusApplication() {
+				if (appStreams?.activeId()) appStreams.focusActive();
+				else if (lastTaskbarData.windows?.length) focusDesktopInput();
+			}
+
 			function startAgent() {
 				if (!viewportController || window.__ivncAuthRedirecting || window.__IVNC_APP_VIEW__
 					|| window.__IVNC_EMBED__ || toolbarFeatures.agent !== true) return;
@@ -3255,10 +3262,7 @@ export default function webrtc() {
 					host: taskbar,
 					client: agentClient,
 					getTarget: () => currentAgentTarget(appStreams, lastTaskbarData.windows),
-					focusApplication: () => {
-						if (appStreams?.activeId()) appStreams.focusActive();
-						else if (lastTaskbarData.windows?.length) focusDesktopInput();
-					},
+					focusApplication,
 					activateTarget: target => {
 						if (!appStreams || !target) return;
 						appStreams.activate(target.app || null, { explicit: true });
@@ -3274,7 +3278,7 @@ export default function webrtc() {
 			let taskbarPinned = getBoolParam('taskbar_pinned', true);
 			taskbarVisibility?.destroy();
 			taskbarVisibility = createToolbarVisibility({ element: taskbar, pinned: taskbarPinned,
-				interacting: () => toolbarController?.interacting() || toolbarController?.holdingNotice(), onChange: () => viewportController?.layout() });
+				interacting: () => toolbarController?.interacting() || toolbarController?.holdingNotice() || desktopLauncher?.isOpen(), onChange: () => viewportController?.layout() });
 			// SVG icons for pin states
 			// Unpinned: tilted pin (📌 style)
 			const pinSvgUnpinned = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><g transform="rotate(-45 12 12)"><path d="M12 17v5"/><path d="M9 11V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v7"/><path d="M5 15h14"/><path d="M9 11l-2 4h10l-2-4"/></g></svg>`;
@@ -3797,10 +3801,13 @@ export default function webrtc() {
 						hideTaskbar();
 					},
 				});
-				toolbarController.addAppControl(appStreams.multiAppButton);
 				window.__ivncLocalDisplayId = () => appStreams?.localDisplay()?.id || '';
 				fitNotice = createFitNotice(appStreams, () => !!lastTaskbarData.windows?.length);
-				desktopLauncher = createDesktopLauncher(appStreams, consoleController, playing);
+				desktopLauncher = createDesktopLauncher(appStreams, consoleController, playing, {
+					refocus: focusApplication, onToggle: open => open ? showTaskbar() : hideTaskbar(),
+				});
+				if (desktopLauncher?.button) toolbarController.addAppControl(desktopLauncher.button);
+				toolbarController.addAppControl(appStreams.multiAppButton);
 			}
 
 			videoContainer.appendChild(statusDisplayElement);

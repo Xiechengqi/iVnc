@@ -2,6 +2,7 @@ import styles from './desktop-launcher.css?inline';
 import { appIcon, requestApp } from './app-api.js';
 import { isDesktopPage } from './display-notice.js';
 import { getLang, onLangChange, serverErrorText } from './lib/i18n.js?v=1';
+import { releaseOverlayInput } from './overlay-manager.js';
 
 const copy = {
     zh: {
@@ -16,7 +17,9 @@ const copy = {
     },
 };
 
-export function createDesktopLauncher(streams, settings, connected) {
+// One list in two places: on the empty desktop, and in the popup of the
+// toolbar button while an application or a window covers the desktop.
+export function createDesktopLauncher(streams, settings, connected, { refocus = () => {}, onToggle = () => {} } = {}) {
     if (!isDesktopPage()) return null;
     const enabled = window.__IVNC_UI_CONFIG__?.features?.console === true;
     const host = document.getElementById('app');
@@ -33,12 +36,25 @@ export function createDesktopLauncher(streams, settings, connected) {
     </div>`;
     const [title, message, retry, list, add] = root.firstChild.children;
     if (!enabled) root.firstChild.replaceChildren(message);
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'toolbar-open-app';
+    button.setAttribute('aria-haspopup', 'dialog');
+    button.setAttribute('aria-expanded', 'false');
+    const popup = document.createElement('dialog');
+    popup.className = 'launcher-popup allow-native-input';
+    popup.tabIndex = -1;
+    popup.id = 'desktop-launcher-popup';
+    button.setAttribute('aria-controls', popup.id);
+    if (enabled) document.body.append(popup);
     const rows = new Map(), starts = new Map(), errors = new Map();
-    let snapshot, catalog, request, intent, showTimer, refresh = false;
+    let snapshot, catalog, request, intent, showTimer, refresh = false, byKeyboard = false;
     let tabs = new Map();
     const eligible = () => snapshot?.windows?.length === 0 && connected() && !document.hidden
         && !window.__ivncAuthRedirecting && !streams.coversDesktop()
         && !['starting', 'connecting'].includes(tabs.get(streams.restoreId())?.status);
+    const visible = () => popup.open || eligible();
+    const firstButton = () => root.querySelector('button:not([hidden])');
 
     function state(app) {
         if (starts.has(app.id)) return 'starting';
@@ -52,10 +68,21 @@ export function createDesktopLauncher(streams, settings, connected) {
 
     async function open(id) {
         const app = catalog?.get(id);
-        if (!app || !eligible() || state(app) === 'starting') return;
+        if (!app || !visible() || state(app) === 'starting') return;
         const choice = intent = new AbortController();
-        const wanted = () => intent === choice && eligible();
-        if (state(app) === 'running') return streams.selectStarted(id, wanted);
+        // The POST can finish before the tab arrives. Keep checking the same
+        // choice even after success closes the popup.
+        choice.fromPopup = popup.open;
+        const wanted = () => intent === choice && (choice.fromPopup || eligible());
+        const select = () => {
+            if (choice.fromPopup) {
+                close();
+                button.blur(); // Let the newly selected frame take focus on load.
+            }
+            streams.selectStarted(id, wanted);
+            if (choice.fromPopup) refocus();
+        };
+        if (state(app) === 'running') return select();
         starts.set(id, choice);
         errors.delete(id);
         app.launch_error = null;
@@ -66,7 +93,7 @@ export function createDesktopLauncher(streams, settings, connected) {
             // Keep this button busy if the tab announcement follows the POST.
             const current = catalog?.get(id);
             if (current && !tabs.has(id)) current.status = 'starting';
-            if (wanted()) streams.selectStarted(id, wanted);
+            if (wanted()) select();
         } catch (error) {
             if (starts.has(id)) errors.set(id, error.body || {});
         } finally {
@@ -89,7 +116,7 @@ export function createDesktopLauncher(streams, settings, connected) {
         const [detail, again, logs] = failure.children;
         button.onclick = () => open(id);
         again.onclick = () => { button.focus({ preventScroll: true }); open(id); };
-        logs.onclick = () => settings.openAppAction('logs', { appId: id, appName: name.textContent }, logs);
+        logs.onclick = () => openSettings('logs', { appId: id, appName: name.textContent }, logs);
         row.update = (app, strings) => {
             const tab = tabs.get(id);
             if (tab?.name && (tab.name_revision ?? 0) >= (app.name_revision ?? 0)) {
@@ -120,20 +147,23 @@ export function createDesktopLauncher(streams, settings, connected) {
     }
 
     function paint() {
-        if (!root.isConnected) return;
         const strings = copy[getLang()];
+        button.title = strings.title;
+        button.setAttribute('aria-label', strings.title);
+        popup.setAttribute('aria-label', strings.title);
+        if (!root.isConnected) return;
+        const focused = document.activeElement;
         const failed = catalog === null;
         const apps = catalog ? [...catalog.values()] : [];
-        title.hidden = !apps.length;
+        title.hidden = !apps.length && !popup.open;
         title.textContent = strings.title;
-        message.hidden = !!apps.length;
+        message.hidden = !!apps.length || (popup.open && !failed);
         message.textContent = failed ? strings.loadFailed : strings.empty;
         retry.hidden = !failed;
         retry.textContent = strings.retry;
         add.hidden = !enabled || failed;
         add.textContent = strings.add;
         apps.sort((a, b) => Number(state(b) === 'running') - Number(state(a) === 'running'));
-        const focused = document.activeElement;
         let cursor = list.firstChild;
         for (const app of apps) {
             const row = rows.get(app.id) || createRow(app.id);
@@ -148,10 +178,15 @@ export function createDesktopLauncher(streams, settings, connected) {
             cursor = next;
         }
         if (root.contains(focused) && focused !== document.activeElement) focused.focus({ preventScroll: true });
+        // A refresh may remove the focused row or hide Retry. Don't leave
+        // focus on the document, where keystrokes go to the desktop.
+        if (popup.open && (!popup.contains(focused) || focused.closest('[hidden]')
+            || (byKeyboard && focused === popup && catalog !== undefined))) firstButton()?.focus();
     }
 
     function show() {
-        if (!root.isConnected) host.append(root);
+        const parent = popup.open ? popup : host;
+        if (root.parentNode !== parent) parent.append(root);
         paint();
         layout();
     }
@@ -173,19 +208,92 @@ export function createDesktopLauncher(streams, settings, connected) {
         } finally {
             request = null;
         }
-        if (!eligible() || showTimer) return;
+        if (!visible() || showTimer) return;
         if (refresh) { refresh = false; return load(); }
         catalog = apps;
         show();
     }
     retry.onclick = () => { if (!request) load(); };
-    add.onclick = () => settings.openAppAction('add', null, add);
-    const cancelChoice = () => { intent = null; };
+    add.onclick = () => openSettings('add', null, add);
+
+    function openSettings(action, app, opener) {
+        if (popup.open) {
+            leave();
+            // Focusing the iframe now would dismiss Settings as it loads.
+            opener = byKeyboard ? button : refocus;
+        }
+        settings.openAppAction(action, app, opener);
+    }
+
+    function close() {
+        if (!popup.open) return;
+        popup.close();
+        root.remove();
+        button.setAttribute('aria-expanded', 'false');
+        onToggle(false);
+        update();
+    }
+
+    // Leave a start in progress, but don't bring it to the front later.
+    function leave() {
+        intent = null;
+        close();
+    }
+
+    function dismiss() {
+        leave();
+        if (byKeyboard) button.focus({ preventScroll: true });
+        else refocus();
+    }
+
+    button.onclick = event => {
+        if (popup.open) return dismiss();
+        byKeyboard = event.detail === 0;
+        if (root.isConnected) return firstButton()?.focus();
+        if (document.documentElement.hasAttribute('data-ivnc-modal-blocked')) return;
+        clearTimeout(showTimer);
+        showTimer = null;
+        releaseOverlayInput();
+        popup.show();
+        popup.focus(); // Not whichever row happens to come first.
+        button.setAttribute('aria-expanded', 'true');
+        onToggle(true);
+        show();
+        load();
+    };
+
+    // The dialog's backdrop covers the picture. Toolbar controls above it
+    // keep their own click, including the button's second press.
+    const closeForControl = event => {
+        if (popup.open && !popup.contains(event.target) && !button.contains(event.target)) leave();
+    };
+    document.addEventListener('pointerdown', closeForControl, true);
+
+    popup.onclick = event => { if (event.target === popup) dismiss(); };
+    popup.onkeydown = event => {
+        if (event.key === 'Escape') {
+            event.preventDefault();
+            return dismiss();
+        }
+        const step = { ArrowDown: 1, ArrowUp: -1, Tab: event.shiftKey ? -1 : 1 }[event.key];
+        if (!step) return;
+        event.preventDefault();
+        const buttons = [...root.querySelectorAll('button')].filter(node => node.getClientRects().length);
+        if (!buttons.length) return;
+        const index = buttons.indexOf(document.activeElement);
+        buttons.at(index < 0 && step < 0 ? -1 : (index + step) % buttons.length)?.focus();
+    };
 
     function update() {
+        const unavailable = !snapshot || document.hidden || window.__ivncAuthRedirecting;
+        if (popup.open) {
+            if (unavailable) dismiss();
+            return;
+        }
         if (!eligible()) {
             clearTimeout(showTimer);
-            showTimer = intent = null;
+            showTimer = null;
+            if (unavailable || !intent?.fromPopup) intent = null;
             refresh = false;
             request?.abort();
             root.remove();
@@ -220,7 +328,7 @@ export function createDesktopLauncher(streams, settings, connected) {
             }
         }
         update();
-        if (!enabled || !eligible() || showTimer) return;
+        if (!enabled || !visible() || showTimer) return;
         // Stream pushes cover runtime changes. Only the list has stopped
         // apps, new definitions and the reason a stream disappeared.
         let reload = false;
@@ -250,17 +358,28 @@ export function createDesktopLauncher(streams, settings, connected) {
         const area = host.getBoundingClientRect(), view = window.visualViewport;
         let left = view?.offsetLeft || 0, top = view?.offsetTop || 0;
         let right = Math.min(area.right, left + (view?.width || innerWidth));
-        let bottom = Math.min(area.bottom, top + (view?.height || innerHeight), toolbar.getBoundingClientRect().top);
+        // offsetTop excludes the translation while the toolbar slides into view.
+        const barTop = popup.open ? toolbar.offsetTop : toolbar.getBoundingClientRect().top;
+        let bottom = Math.min(area.bottom, top + (view?.height || innerHeight), barTop);
         left = Math.max(area.left, left);
         top = Math.max(area.top, top);
         if (assist && !assist.hidden) {
             const circle = assist.getBoundingClientRect();
             if (circle.left - left <= 9 || right - circle.right <= 9) {
-                const center = right - left >= 360;
+                const center = !popup.open && right - left >= 360;
                 if (center || circle.left - left <= 9) left += circle.width + 8;
                 if (center || right - circle.right <= 9) right -= circle.width + 8;
             } else if (circle.top - top <= 9) top = circle.bottom;
             else bottom = Math.min(bottom, circle.top);
+        }
+        if (popup.open) {
+            const width = Math.min(392, right - left - 16);
+            const anchor = button.getBoundingClientRect();
+            popup.style.width = `${width}px`;
+            popup.style.maxHeight = `${Math.max(0, bottom - top - 16)}px`;
+            popup.style.left = `${Math.max(left + 8, Math.min(anchor.left, right - width - 8))}px`;
+            popup.style.bottom = `${document.documentElement.clientHeight - bottom + 8}px`;
+            return;
         }
         root.style.inset = `${top - area.top}px ${area.right - right}px ${area.bottom - bottom}px ${left - area.left}px`;
     }
@@ -270,7 +389,7 @@ export function createDesktopLauncher(streams, settings, connected) {
         if (event.key !== 'Tab' || event.ctrlKey || event.metaKey || event.altKey || event.isComposing
             || !root.isConnected || !event.target.matches?.('body, html, #overlayInput, .ivnc-text-input')
             || document.documentElement.hasAttribute('data-ivnc-modal-blocked')) return;
-        const target = event.shiftKey && !add.hidden ? add : root.querySelector('button:not([hidden])');
+        const target = event.shiftKey && !add.hidden ? add : firstButton();
         if (!target) return;
         event.preventDefault();
         event.stopImmediatePropagation();
@@ -281,19 +400,26 @@ export function createDesktopLauncher(streams, settings, connected) {
     if (assist) observer.observe(assist, { attributes: true, attributeFilter: ['style', 'hidden'] });
     const unsubscribe = onLangChange(paint);
     const availability = window.__ivncRecovery?.onAvailability(update);
-    window.addEventListener('ivnc-overlay-interaction', cancelChoice);
+    window.addEventListener('ivnc-overlay-interaction', leave);
     window.addEventListener('keydown', enter, true);
     document.addEventListener('visibilitychange', update);
+    paint();
     return {
         update, taskbar, layout,
+        button: enabled ? button : null,
+        isOpen: () => popup.open,
         destroy() {
+            popup.close();
+            popup.remove();
+            button.remove();
+            document.removeEventListener('pointerdown', closeForControl, true);
             taskbar(null);
             for (const controller of starts.values()) controller.abort();
             starts.clear();
             observer.disconnect();
             unsubscribe();
             availability?.();
-            window.removeEventListener('ivnc-overlay-interaction', cancelChoice);
+            window.removeEventListener('ivnc-overlay-interaction', leave);
             window.removeEventListener('keydown', enter, true);
             document.removeEventListener('visibilitychange', update);
             style.remove();

@@ -845,10 +845,12 @@ export function createToolbar({ element, canReorder = false, canRename = false, 
         host: element,
         sourceFor: entry => previewable(entry) ? previewSource(entry) : null,
         onActivate: node => { if (!press && !drag) activateNode(node); },
-        blocked: () => !!editor || !!appMenu || !!press || !!drag || !menu.hidden || !info.hidden || assistActive(),
+        blocked: () => !!editor || !!appMenu || !!press || !!drag || !menu.hidden || !info.hidden || assistActive()
+            || appStrip.querySelector('[aria-expanded="true"]'),
         titleFor: tabTitle,
     }) : null;
     if (hoverPreview) {
+        listen(window, 'ivnc-overlay-interaction', () => hoverPreview.hide());
         listen(list, 'pointerover', event => {
             if (event.pointerType !== 'mouse') return;
             const node = event.target.closest('.taskbar-item');

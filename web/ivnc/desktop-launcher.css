@@ -110,3 +110,27 @@
     .launcher-panel .launcher-open, .launcher-panel .launcher-add { display: flex; flex-direction: column; text-align: center; gap: 4px; }
     .launcher-panel .launcher-open::after { display: none; }
 }
+
+.toolbar-open-app::before { content: "+"; font: 22px/1 system-ui, sans-serif; }
+@media (pointer: coarse) { .toolbar-open-app { flex-basis: 40px; } }
+.launcher-popup {
+    position: fixed;
+    z-index: 1002;
+    inset: auto;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    background: none;
+    outline: none;
+    overflow: visible;
+}
+.launcher-popup::before {
+    content: "";
+    position: fixed;
+    inset: 0;
+    z-index: -1;
+    background: rgba(0, 0, 0, .3);
+    touch-action: none;
+}
+.launcher-popup .desktop-launcher { position: static; padding: 0; max-height: inherit; }
+.launcher-popup .launcher-panel { width: 100%; max-height: inherit; pointer-events: auto; }

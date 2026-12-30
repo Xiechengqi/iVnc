@@ -241,7 +241,7 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onWindowActi
 		post(s, { type: 'ivnc-virtual-keyboard-state', active: virtualKeyboardActive });
 		// unlocked: the user has activated this tab, so audio may play.
 		if (s.unlocked && !s.followed) post(s, { type: 'ivnc-unmute' });
-		if (s.id === activeId && s.state !== 'ended') focusFrame(s, s.followed);
+		if (s.id === activeId && s.state !== 'ended' && !document.activeElement?.matches('.toolbar-open-app')) focusFrame(s, s.followed);
 	}
 
 	function syncPresentation(s, force = false) {
@@ -271,11 +271,11 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onWindowActi
 	}
 
     function focusFrame(s, following = false) {
-        if (document.hidden || !document.hasFocus() || multiApp.isEditing() || document.querySelector('.toolbar-app-menu:not([hidden])')
+        if (document.hidden || !document.hasFocus() || multiApp.isEditing() || document.querySelector('.toolbar-app-menu:not([hidden]), .launcher-popup[open]')
             || document.documentElement.hasAttribute('data-ivnc-modal-blocked')) return;
         const target = document.activeElement;
         if (following && target && !target.matches('body, html, #overlayInput, .ivnc-text-input, .app-streams iframe')) return;
-        if (target?.closest?.('.web-terminal-modal, .clipboard-assist, .download-panel, .download-notice, .pwd-overlay, .update-overlay, .toolbar-rename, .window-notice, .agent-capsule, .agent-sidebar')) return;
+        if (target?.closest?.('.web-terminal-modal:not(.minimized), .clipboard-assist, .download-panel, .download-notice, .pwd-overlay, .update-overlay, .toolbar-rename, .window-notice, .agent-capsule, .agent-sidebar')) return;
         s.frame?.contentWindow?.focus();
     }
 
@@ -492,8 +492,9 @@ export function createAppStreams({ viewport, onChange, onEdgeHover, onWindowActi
 	}
 
 	// The start response and the taskbar announcement can arrive in either order.
+	// Only an explicit, still wanted choice may leave the multi-app view.
 	function selectStarted(id, wanted) {
-		if (disposed || previews.length) return;
+		if (disposed || (previews.length && !wanted?.())) return;
 		restoreSelect = null;
 		if (streams.has(id)) activate(id);
 		else pendingSelect = { id, wanted, until: Date.now() + STARTED_SELECT_MS };
