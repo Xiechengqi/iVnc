@@ -198,7 +198,10 @@ fn looking_waiting_notes_zooms_and_address_entries_in_the_step_quota() {
     // An address entry is one step, however the focus and the Enter were
     // sent, while a click is its own step.
     let mut h = browser_task("Read", browser_picture(1, "New Tab - Google Chrome"));
-    click_cycle(&mut h, 1, 1, 1, 1);
+    h.text(1, "click 10 10\n");
+    h.text_done(1, false);
+    h.result(1, ActionResult::Ok);
+    h.tick(400);
     assert_eq!(h.machine.steps_in_quota, 1);
     h.round_with_picture(2, browser_picture(2, "New Tab - Google Chrome"), None);
     assert_ctrl_l(&h.reply(2, "type \"example.com\\n\"\nkey enter\n"));

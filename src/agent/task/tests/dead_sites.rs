@@ -1413,3 +1413,171 @@ fn the_example_is_not_bing_when_bing_itself_is_blocked() {
     assert!(text.lines().any(|line| line == notice), "{text}");
     assert_eq!(h.machine.sites.search_refusal(), Some(notice));
 }
+
+fn blocked_site_on_blank_tab() -> Harness {
+    let mut h = browser_task("Read", page(1, "New Tab"));
+    submit(&mut h, 1, "https://zh.wikipedia.org/", "Error");
+    submit(&mut h, 2, "https://zh.wikipedia.org/", "zh.wikipedia.org");
+    assert!(h.machine.sites.blocked("wikipedia.org"));
+    act_and_fetch(&mut h, 3, "key ctrl+t", page(4, "New Tab"));
+    h
+}
+
+#[track_caller]
+fn preparation_refusal(h: &mut Harness, turn: u64, typed: &str, reason: &str) {
+    let escape = h.machine.next_command;
+    let click = if turn % 2 == 0 {
+        "click 50 10"
+    } else {
+        "click 50 40 \"search box\""
+    };
+    let reply = format!("key escape\n{click}\nkey ctrl+a\ntype \"{typed}\\n\"\n");
+    assert_eq!(act_commands(&h.reply(turn, &reply)), [escape]);
+    h.result(escape, ActionResult::Ok);
+    assert_eq!(act_commands(&h.tick(400)), [escape + 1]);
+    h.result(escape + 1, ActionResult::Ok);
+    assert_eq!(act_commands(&h.tick(400)), [escape + 2]);
+    h.result(escape + 2, ActionResult::Ok);
+    let effects = h.tick(400);
+    assert!(act_commands(&effects).is_empty());
+    assert_eq!(
+        h.machine.steps.last().unwrap().result,
+        StepResult::Rejected(reason.into())
+    );
+}
+
+#[test]
+fn neutral_preparation_commands_do_not_reset_unreachable_rounds() {
+    let mut h = blocked_site_on_blank_tab();
+    let reason = "not run: wikipedia.org does not answer";
+    for turn in 4..=6 {
+        preparation_refusal(&mut h, turn, "https://zh.wikipedia.org/wiki/A", reason);
+        if turn < 6 {
+            h.round_with_picture(turn + 1, page(turn + 2, "New Tab"), None);
+        }
+    }
+    assert_eq!(h.machine.reason, Some(PauseReason::Stuck));
+    assert_eq!(
+        h.machine.detail.as_deref(),
+        Some("wikipedia.org cannot be reached")
+    );
+}
+
+#[test]
+fn a_real_page_click_between_refusals_restarts_unreachable_rounds() {
+    let mut h = blocked_site_on_blank_tab();
+    let reason = "not run: wikipedia.org does not answer";
+    preparation_refusal(&mut h, 4, "https://zh.wikipedia.org/wiki/A", reason);
+    h.round_with_picture(5, page(5, "New Tab"), None);
+
+    let click = h.machine.next_command;
+    assert_eq!(act_commands(&h.reply(5, "click 50 40\n")), [click]);
+    h.result(click, ActionResult::Ok);
+    assert_eq!(fetches(&h.tick(400)), [6]);
+    h.round_with_picture(6, page(6, "New Tab"), None);
+    assert!(h.machine.idle_rounds.is_none());
+
+    for turn in 6..=8 {
+        preparation_refusal(&mut h, turn, "https://zh.wikipedia.org/wiki/B", reason);
+        if turn == 7 {
+            assert_eq!(h.machine.reason, None);
+        }
+        if turn < 8 {
+            h.round_with_picture(turn + 1, page(turn + 2, "New Tab"), None);
+        }
+    }
+    assert_eq!(h.machine.reason, Some(PauseReason::Stuck));
+}
+
+#[test]
+fn refused_address_bar_searches_count_as_unreachable_rounds() {
+    let mut h = browser_task("Search", page(1, "New Tab"));
+    submit(&mut h, 1, "plain words", "www.google.com");
+    assert!(h.machine.sites.search_refusal().is_some());
+    act_and_fetch(&mut h, 2, "key ctrl+t", page(3, "New Tab"));
+    let reason = &format!("not typed: {SEARCH_NOTICE}");
+    for turn in 3..=5 {
+        preparation_refusal(&mut h, turn, "other words", reason);
+        if turn < 5 {
+            h.round_with_picture(turn + 1, page(turn + 2, "New Tab"), None);
+        }
+    }
+    assert_eq!(h.machine.reason, Some(PauseReason::Stuck));
+    assert_eq!(
+        h.machine.detail.as_deref(),
+        Some("searching in the address bar does not work here")
+    );
+}
+
+#[track_caller]
+fn type_after_page_box_click(h: &mut Harness, turn: u64, text: &str) {
+    let click = h.machine.next_command;
+    let reply = format!("click 50 40 \"address bar\"\ntype \"{text}\"\nkey enter\n");
+    assert_eq!(act_commands(&h.reply(turn, &reply)), [click]);
+    h.result(click, ActionResult::Ok);
+    assert_ctrl_l(&h.tick(120));
+    h.result(click + 1, ActionResult::Ok);
+    assert_eq!(typed_text(&h.tick(120)), text);
+    assert_return(&h.result(click + 2, ActionResult::Ok));
+    h.result(click + 3, ActionResult::Ok);
+}
+
+#[track_caller]
+fn slow_loading_prompt(h: &mut Harness, turn: u64) -> String {
+    let frame = h.machine.latest_frame + 1;
+    let loading = chrome_page(frame, true, 255);
+    assert!(!has_start_turn(
+        &h.round_with_picture(turn, loading, None),
+        turn
+    ));
+    assert_eq!(h.machine.phase, Phase::Loading);
+    assert_eq!(fetches(&h.loading_for(20)), [turn]);
+    let frame = h.machine.latest_frame;
+    let loading = chrome_page(frame, true, 255);
+    let prompt = h.round_with_picture(turn, loading, None);
+    assert!(has_start_turn(&prompt, turn));
+    request_text(&prompt)
+}
+
+#[test]
+fn live_page_box_sequence_redirects_bing_and_counts_one_failure_before_it_opens() {
+    let mut h = browser_task("上海中心大厦有多高", page(1, "New Tab"));
+    type_after_page_box_click(&mut h, 1, "上海中心大厦 高度 楼层");
+    assert_eq!(fetches(&h.tick(400)), [2]);
+    let search_prompt = slow_loading_prompt(&mut h, 2);
+    assert!(search_prompt.contains(SEARCH_NOTICE), "{search_prompt}");
+
+    let address = "https://www.bing.com/search?q=上海中心大厦高度";
+    type_after_page_box_click(&mut h, 2, address);
+    assert_eq!(fetches(&h.tick(400)), [3]);
+    let address_prompt = slow_loading_prompt(&mut h, 3);
+    assert!(
+        address_prompt.contains("The page has been loading for 20 seconds"),
+        "{address_prompt}"
+    );
+    assert!(!h.machine.sites.blocked("bing.com"));
+
+    let reason = &format!("not typed: {SEARCH_NOTICE}");
+    preparation_refusal(&mut h, 3, "上海中心大厦 多少层", reason);
+    assert!(!h.machine.sites.blocked("bing.com"));
+    let frame = h.machine.latest_frame + 1;
+    let still_loading = chrome_page(frame, true, 255);
+    let next = h.round_with_picture(4, still_loading, None);
+    assert!(has_start_turn(&next, 4));
+    let text = request_text(&next);
+    assert!(text.contains("The page has been loading for"), "{text}");
+    assert!(
+        !text.contains("bing.com does not answer from here (2 tries"),
+        "{text}"
+    );
+    assert!(!h.machine.sites.blocked("bing.com"));
+
+    let frame = h.machine.latest_frame + 1;
+    let opened = page(frame, "上海中心大厦 - Bing");
+    h.change_with_scene(opened.frame, h.now, 0.9, opened.scene.clone());
+    assert_eq!(fetches(&h.tick(80)), [4]);
+    let content = h.round_with_picture(4, opened, None);
+    assert!(has_start_turn(&content, 5));
+    assert!(!request_text(&content).contains("bing.com does not answer"));
+    assert!(!h.machine.sites.blocked("bing.com"));
+}

@@ -24,7 +24,7 @@ pub(super) fn field_edit(keys: &[u32]) -> bool {
         )
 }
 
-fn changes_tab(keys: &[u32]) -> bool {
+pub(super) fn changes_tab(keys: &[u32]) -> bool {
     use xkbcommon::xkb::keysyms::{
         KEY_Page_Down as DOWN, KEY_Page_Up as UP, KEY_Shift_L as SHIFT, KEY_Tab as TAB, KEY_t as T,
         KEY_1 as ONE, KEY_9 as NINE, KEY_T as UPPER_T,
@@ -122,6 +122,9 @@ pub(super) struct Sites {
     search_page: bool,
     search_failed: bool,
     search_site_counted: bool,
+    // One address submission or reload can explain only one failure. Initial
+    // application pages count as their first submission too.
+    failure_counted: bool,
 }
 
 impl Sites {
@@ -131,6 +134,7 @@ impl Sites {
         self.pending = false;
         self.search_page = false;
         self.search_site_counted = false;
+        self.failure_counted = false;
     }
 
     pub(super) fn blocked(&self, site: &str) -> bool {
@@ -179,18 +183,22 @@ impl Sites {
     }
 
     pub(super) fn failed(&mut self) {
-        self.pending = false;
-        let already_counted = self.search_page && self.search_site_counted;
+        if self.pending {
+            self.pending = false;
+        } else if self.failure_counted {
+            return;
+        }
         if self.search_page {
             self.search_failed = true;
         }
         let Some(site) = self.current.clone() else {
             return;
         };
-        if already_counted {
+        if self.failure_counted || (self.search_page && self.search_site_counted) {
             return;
         }
         self.record_failure(&site);
+        self.failure_counted = true;
         self.search_site_counted |= self.search_page;
     }
 
@@ -236,12 +244,14 @@ impl Sites {
                 self.pending = self.current.is_some();
                 self.search_page = false;
                 self.search_site_counted = false;
+                self.failure_counted = false;
             }
             Some(Typed::Search) => {
                 self.current = None;
                 self.pending = true;
                 self.search_page = true;
                 self.search_site_counted = false;
+                self.failure_counted = false;
             }
             None => {}
         }
@@ -250,6 +260,7 @@ impl Sites {
     fn reload(&mut self) {
         self.typed = None;
         self.pending = true;
+        self.failure_counted = false;
     }
 
     pub(super) fn observe(
@@ -276,7 +287,11 @@ impl Sites {
                 && scene.blank
                 && suffix.is_none());
         if web_app {
-            self.current = app.map(str::to_owned);
+            let app = app.map(str::to_owned);
+            if self.current != app {
+                self.current = app;
+                self.failure_counted = false;
+            }
         }
         // Chrome can keep "New Tab" throughout a failed navigation, even
         // after the loading indicator stops. A title alone isn't a tab switch.
@@ -365,7 +380,7 @@ impl TaskMachine {
                 self.sites.blocked(&app.site).then(|| app.site.clone())
             }
             Command::Type { .. } => {
-                let line = self.address_in_bar(round, command)?;
+                let line = self.address_in_bar(round, command, round.next_sequence)?;
                 let Some(host) = host(line) else {
                     return if search_words(line) {
                         self.sites
@@ -389,5 +404,37 @@ impl TaskMachine {
             _ => None,
         }
         .map(CommandOutcome::Unreachable)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn browser_scene(title: &str) -> SceneState {
+        SceneState {
+            focused_window_title: Some(title.into()),
+            focused_window_key: Some(uuid::Uuid::from_u128(1)),
+            window_count: 1,
+            ..SceneState::default()
+        }
+    }
+
+    #[test]
+    fn a_redirect_does_not_start_a_new_failure_submission() {
+        let mut sites = Sites::default();
+        let command = Command::Type {
+            text: "https://example.org/\n".into(),
+        };
+        sites.acted(&command, Some("example.org"), false, false);
+        sites.failed();
+        let scene = browser_scene("other.net - Google Chrome");
+        let window = AppWindow::Browser;
+        for _ in 0..3 {
+            sites.observe(&scene, &window, None, false, false);
+            sites.failed();
+        }
+        assert!(!sites.blocked("example.org"));
+        assert!(!sites.blocked("other.net"));
     }
 }
