@@ -389,6 +389,8 @@ struct Continuation {
     #[serde(default)]
     address_bar_possible: bool,
     #[serde(default)]
+    address_bar_key: bool,
+    #[serde(default)]
     blank_page_click: bool,
     #[serde(default)]
     page_box_focus: bool,
@@ -2107,6 +2109,7 @@ struct ActiveCommand {
     command: Command,
     site: Option<String>,
     search_submission: bool,
+    in_bar: bool,
     single_click: Option<SingleClick>,
     near_stale_click: bool,
     forced_click: bool,
@@ -4004,6 +4007,7 @@ pub struct TaskMachine {
     next_turn: u64,
     next_command: u64,
     address_bar_possible: bool,
+    address_bar_key: bool,
     // A plain click in the page area ends the blank tab's initial assumption
     // that typing goes to its address bar. The second bool marks the matching
     // search/address box click that can be redirected back to the bar.
@@ -4137,6 +4141,7 @@ impl TaskMachine {
             next_turn: 1,
             next_command: 1,
             address_bar_possible: false,
+            address_bar_key: false,
             blank_page_click: false,
             page_box_focus: false,
             usage: Usage::default(),
@@ -4290,6 +4295,7 @@ impl TaskMachine {
         task.next_turn = saved.next_turn;
         task.next_command = saved.next_command;
         task.address_bar_possible = saved.address_bar_possible;
+        task.address_bar_key = saved.address_bar_key;
         task.blank_page_click = saved.blank_page_click;
         task.page_box_focus = saved.page_box_focus;
         task.steps_in_quota = saved.steps_in_quota;
@@ -4335,6 +4341,7 @@ impl TaskMachine {
                 next_turn: self.next_turn,
                 next_command: self.next_command,
                 address_bar_possible: self.address_bar_possible,
+                address_bar_key: self.address_bar_key,
                 blank_page_click: self.blank_page_click,
                 page_box_focus: self.page_box_focus,
                 steps_in_quota: self.steps_in_quota,
@@ -4879,6 +4886,7 @@ impl TaskMachine {
         self.reason = Some(reason);
         if reason == PauseReason::Takeover {
             self.address_bar_possible = false;
+            self.address_bar_key = false;
             self.blank_page_click = false;
             self.page_box_focus = false;
             self.slow_pages = SlowPages::default();
@@ -6457,6 +6465,8 @@ impl TaskMachine {
                 let focus = self.address_bar_after(&command, picture);
                 if let Some(focus) = focus {
                     self.address_bar_possible = focus && !active.focus_changed;
+                    self.address_bar_key = self.address_bar_possible
+                        && matches!(&command, Command::Key { keysyms } if address_shortcut(keysyms));
                 }
                 let changes_tab = tab_click
                     || matches!(command, Command::ReplaceTab)
@@ -6523,6 +6533,7 @@ impl TaskMachine {
                             active.site.as_deref(),
                             tab_click,
                             active.search_submission,
+                            active.in_bar,
                         );
                         if let Some(picture) = &round.picture {
                             self.own_windows.acted(&command, picture);
@@ -6793,6 +6804,12 @@ impl TaskMachine {
     fn address_bar_after(&self, command: &Command, picture: &Picture) -> Option<bool> {
         match command {
             Command::ReplaceTab => Some(true),
+            Command::Key { keysyms }
+                if keysyms.as_slice() == [KEY_Escape]
+                    && browser_window(&self.app_window, &picture.scene) =>
+            {
+                None
+            }
             Command::Key { keysyms } if sites::field_edit(keysyms) => None,
             Command::Key { keysyms } => {
                 Some(address_shortcut(keysyms) || keysyms.as_slice() == [CTRL_L, LOWER_T])
@@ -6825,6 +6842,20 @@ impl TaskMachine {
             }
         }
         self.blank_page_click
+    }
+
+    fn blank_page_click_in_reply(&self, round: &Round, picture: &Picture) -> bool {
+        for command in
+            queued_input_commands(round).chain(round.records.iter().rev().map(|r| &r.command))
+        {
+            if self.address_bar_after(command, picture) == Some(true) {
+                return false;
+            }
+            if self.page_click(command, picture) {
+                return true;
+            }
+        }
+        false
     }
 
     fn page_box_focus_before(&self, round: &Round, picture: &Picture) -> bool {
@@ -6889,6 +6920,19 @@ impl TaskMachine {
             && scene.text_focus != TextFocus::Unknown
             && self.latest_text_focus != TextFocus::Unknown;
         (focused || blank).then_some(line)
+    }
+
+    fn bar_key_before_enter(&self, round: &Round) -> bool {
+        for command in queued_input_commands(round) {
+            match command {
+                Command::Key { keysyms } if address_shortcut(keysyms) => return true,
+                Command::Key { keysyms }
+                    if keysyms.as_slice() == [KEY_Escape] || sites::field_edit(keysyms) => {}
+                Command::Move { .. } | Command::Scroll { .. } => {}
+                _ => return false,
+            }
+        }
+        self.address_bar_key
     }
 
     fn address_in_bar<'a>(
@@ -7078,7 +7122,7 @@ impl TaskMachine {
             if self.latest_focus == picture.scene.focused_window_key
                 && browser.is_some()
                 && !matches!(focus, TextFocus::Text | TextFocus::Password)
-                && !(blank_page && self.blank_page_click_before(round, picture))
+                && !(blank_page && self.blank_page_click_in_reply(round, picture))
             {
                 round.planned_focus_address = Some(round.next_sequence);
             }
@@ -7351,6 +7395,7 @@ impl TaskMachine {
         self.own_windows.observe(scene, &self.target);
         if self.latest_frame != 0 && focus_changed {
             self.address_bar_possible = false;
+            self.address_bar_key = false;
         }
         if self.latest_frame != 0 && page_changed {
             self.blank_page_click = false;
@@ -7983,6 +8028,7 @@ impl TaskMachine {
                     command: input.command,
                     site: None,
                     search_submission: false,
+                    in_bar: false,
                     single_click: None,
                     near_stale_click: false,
                     forced_click: false,
@@ -8675,6 +8721,7 @@ impl TaskMachine {
         self.own_windows = Default::default();
         self.loading_since = None;
         self.address_bar_possible = false;
+        self.address_bar_key = false;
         self.blank_page_click = false;
         self.page_box_focus = false;
         self.stale_clicks = StaleClicks::default();
@@ -9299,6 +9346,7 @@ impl TaskMachine {
                 command,
                 site,
                 search_submission,
+                in_bar,
                 single_click,
                 near_stale_click,
                 forced_click,

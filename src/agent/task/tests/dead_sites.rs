@@ -1581,3 +1581,114 @@ fn live_page_box_sequence_redirects_bing_and_counts_one_failure_before_it_opens(
     assert!(!request_text(&content).contains("bing.com does not answer"));
     assert!(!h.machine.sites.blocked("bing.com"));
 }
+
+#[test]
+fn escape_and_scroll_after_ctrl_l_keep_the_bar_focus_for_a_blocked_type() {
+    let mut h = blocked_site_on_blank_tab();
+    let focus = h.machine.next_command;
+    assert_eq!(act_commands(&h.reply(4, "key ctrl+l\n")), [focus]);
+    h.result(focus, ActionResult::Ok);
+    assert_eq!(fetches(&h.tick(400)), [5]);
+    h.round_with_picture(5, page(5, "New Tab"), None);
+
+    let escape = h.machine.next_command;
+    assert_eq!(
+        act_commands(&h.reply(5, "key escape\nscroll 100 100 down 1\nlook\n")),
+        [escape]
+    );
+    h.result(escape, ActionResult::Ok);
+    assert_eq!(act_commands(&h.tick(400)), [escape + 1]);
+    h.result(escape + 1, ActionResult::Ok);
+    assert_eq!(fetches(&h.tick(400)), [6]);
+    h.round_with_picture(6, page(6, "New Tab"), None);
+
+    refused(
+        &mut h,
+        6,
+        "type \"https://zh.wikipedia.org/wiki/A\\n\"\n",
+        "not run: wikipedia.org does not answer",
+    );
+}
+
+fn type_in_bar(h: &mut Harness, address: &str) {
+    h.machine.sites.acted(
+        &Command::Type {
+            text: address.into(),
+        },
+        sites::host(address).as_deref(),
+        false,
+        false,
+        true,
+    );
+}
+
+#[test]
+fn ctrl_l_enter_with_a_blocked_leftover_is_refused() {
+    let mut h = blocked_site_on_blank_tab();
+    type_in_bar(&mut h, "https://zh.wikipedia.org/wiki/A");
+    let focus = h.machine.next_command;
+    assert_eq!(
+        act_commands(&h.reply(4, "key ctrl+l\nkey enter\n")),
+        [focus]
+    );
+    h.result(focus, ActionResult::Ok);
+    assert!(act_commands(&h.tick(400)).is_empty());
+    assert_eq!(
+        h.machine.steps.last().unwrap().result,
+        StepResult::Rejected("not run: wikipedia.org does not answer".into())
+    );
+}
+
+fn blocked_site_on_error_tab() -> Harness {
+    let mut h = browser_task("Read", page(1, "New Tab"));
+    submit(&mut h, 1, "https://zh.wikipedia.org/", "Error");
+    submit(&mut h, 2, "https://zh.wikipedia.org/", "zh.wikipedia.org");
+    assert_eq!(h.machine.sites.blocked_page(), Some("wikipedia.org"));
+    h
+}
+
+#[test]
+fn ctrl_l_enter_with_a_good_leftover_opens_it() {
+    let mut h = blocked_site_on_error_tab();
+    type_in_bar(&mut h, "https://example.org/");
+    let focus = h.machine.next_command;
+    assert_eq!(
+        act_commands(&h.reply(3, "key ctrl+l\nkey enter\n")),
+        [focus]
+    );
+    h.result(focus, ActionResult::Ok);
+    assert_eq!(act_commands(&h.tick(400)), [focus + 1]);
+    h.result(focus + 1, ActionResult::Ok);
+    assert!(h.machine.sites.known_page());
+}
+
+#[test]
+fn ctrl_l_enter_after_a_tab_change_does_not_use_the_old_leftover() {
+    let mut h = blocked_site_on_blank_tab();
+    type_in_bar(&mut h, "https://zh.wikipedia.org/wiki/A");
+    act_and_fetch(&mut h, 4, "key ctrl+t", page(5, "New Tab"));
+    let focus = h.machine.next_command;
+    assert_eq!(
+        act_commands(&h.reply(5, "key ctrl+l\nkey enter\n")),
+        [focus]
+    );
+    h.result(focus, ActionResult::Ok);
+    assert_eq!(act_commands(&h.tick(400)), [focus + 1]);
+    h.result(focus + 1, ActionResult::Ok);
+}
+
+#[test]
+fn ctrl_l_enter_on_a_blocked_page_is_refused() {
+    let mut h = blocked_site_on_error_tab();
+    let focus = h.machine.next_command;
+    assert_eq!(
+        act_commands(&h.reply(3, "key ctrl+l\nkey enter\n")),
+        [focus]
+    );
+    h.result(focus, ActionResult::Ok);
+    assert!(act_commands(&h.tick(400)).is_empty());
+    assert_eq!(
+        h.machine.steps.last().unwrap().result,
+        StepResult::Rejected("not run: wikipedia.org does not answer".into())
+    );
+}

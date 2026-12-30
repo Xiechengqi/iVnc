@@ -132,3 +132,52 @@ fn web_app_windows_do_not_gain_the_page_box_redirect() {
     assert!(act_commands(&h.result(click + 1, ActionResult::Ok)).is_empty());
     assert!(h.machine.steps.last().unwrap().site.is_none());
 }
+
+#[test]
+fn a_blank_page_click_that_focuses_nothing_does_not_block_ctrl_l_in_the_next_reply() {
+    let mut h = browser_task("Search", new_tab(1));
+    let click = h.machine.next_command;
+    assert_eq!(
+        act_commands(&h.reply(1, "click 50 40 \"Add shortcut\"\n")),
+        [click]
+    );
+    h.result(click, ActionResult::Ok);
+    h.tick(400);
+    let unfocused = new_tab(2);
+    assert_eq!(unfocused.scene.text_focus, TextFocus::None);
+    h.round_with_picture(2, unfocused, None);
+
+    let focus = h.machine.next_command;
+    assert_ctrl_l(&h.reply(2, "type \"https://example.org/\\n\"\n"));
+    h.result(focus, ActionResult::Ok);
+    assert_eq!(typed_text(&h.tick(120)), "https://example.org/");
+    assert_return(&h.result(focus + 1, ActionResult::Ok));
+    assert_eq!(
+        h.machine.steps.last().unwrap().site.as_deref(),
+        Some("example.org")
+    );
+    h.result(focus + 2, ActionResult::Ok);
+}
+
+#[test]
+fn a_blank_page_click_that_focuses_text_still_types_in_place_in_the_next_reply() {
+    let mut h = browser_task("Search", new_tab(1));
+    let click = h.machine.next_command;
+    assert_eq!(
+        act_commands(&h.reply(1, "click 50 40 \"Add shortcut\"\n")),
+        [click]
+    );
+    h.result(click, ActionResult::Ok);
+    h.tick(400);
+    let mut focused = new_tab(2);
+    focused.scene.text_focus = TextFocus::Text;
+    h.round_with_picture(2, focused, None);
+
+    let typed = h.machine.next_command;
+    assert_eq!(
+        typed_text(&h.reply(2, "type \"https://example.org/\\n\"\n")),
+        "https://example.org/\n"
+    );
+    assert!(act_commands(&h.result(typed, ActionResult::Ok)).is_empty());
+    assert!(h.machine.steps.last().unwrap().site.is_none());
+}
