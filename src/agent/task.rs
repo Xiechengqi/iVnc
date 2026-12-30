@@ -2344,6 +2344,7 @@ const PICTURE_WORK_RETURN_NOTICE: &str = r#"You came back to the picture whose p
 const BACK_AND_FORTH_NOTICE: &str = "You are alternating between the same two actions. Earlier pictures are gone: if this picture shows a value the task needs, write it down with note now, before you leave.";
 const REPEATED_NOTICE: &str =
     "The same action had no visible effect three times; try a different approach.";
+const READALL_NOTICE: &str = "You are going through this page bit by bit. readall shows its whole text at once. Reply readall now, unless you need a button or a picture.";
 const BACK_AND_FORTH_NOTES_NOTICE: &str = "You are going back and forth between the same two places, but the values under Remembered notes are already saved. Do not go back to look at them again. Use them here: do the next step of the task in this picture now, for example type a noted value into its field or open the next page you have not read. If this picture shows a needed value that is not in the notes, write it down with note first.";
 const FIRST_VISIT_NOTICE: &str = r#"This is the first picture of this page, and you will not see it again after you leave. If it shows something the task needs, such as a price, number, name or date, put note "that value" in this reply before the command that leaves or closes the page. Otherwise go on without a note."#;
 const REVISIT_NOTICE: &str = r#"You were on this page before and left it without a note, so what it showed is lost. Compare this picture with the notes: if it shows a value the task needs that is missing there, your reply must start with note "that value". Do not close or leave this page before that. If the notes already hold everything this page needs, do not write a note: enter the noted value here now."#;
@@ -2422,12 +2423,16 @@ struct ScrollRun {
 struct ScrollPage {
     page: Page,
     firm_changes: usize,
+    // Keep this through returns, large changes under the same title and block releases.
+    read_or_offered: bool,
     total: ScrollTotal,
 }
 
 #[derive(Default)]
 struct ScrollTotal {
     rounds: usize,
+    // Search and horizontal-only rounds count towards the offer, not the vertical limit.
+    other_rounds: usize,
     direction: Option<ScrollDirection>,
     changes: usize,
     find_open: bool,
@@ -2466,6 +2471,7 @@ impl ScrollTotal {
     fn count(&mut self, round: &Round) {
         let mut scrolled = false;
         let mut vertical = false;
+        let mut searched = false;
         for input in round.successful_inputs() {
             self.check_change_since = None;
             match &input.command {
@@ -2479,7 +2485,7 @@ impl ScrollTotal {
                         vertical = true;
                     }
                 }
-                command if find_input(&mut self.find_open, command) => {}
+                command if find_input(&mut self.find_open, command) => searched = true,
                 Command::Key { keysyms } if scroll_key(keysyms) => {}
                 Command::Click { .. }
                 | Command::Drag { .. }
@@ -2498,6 +2504,8 @@ impl ScrollTotal {
         if vertical {
             self.rounds += 1;
             self.allow_return_scroll = false;
+        } else if scrolled || searched {
+            self.other_rounds += 1;
         }
     }
 
@@ -2660,6 +2668,12 @@ fn page_title(scene: &SceneState) -> Option<&str> {
         .focused_window_title
         .as_deref()
         .map(without_unread_count)
+}
+
+fn readall_focus(scene: &SceneState, latest: TextFocus) -> bool {
+    scene.focused_window_key.is_some()
+        && scene.text_focus != TextFocus::Password
+        && latest != TextFocus::Password
 }
 
 fn web_error_title(title: &str) -> bool {
@@ -3586,6 +3600,7 @@ pub struct TaskMachine {
     latest_title: Option<String>,
     latest_focus: Option<uuid::Uuid>,
     latest_text_focus: TextFocus,
+    latest_can_read_page: bool,
     latest_windows: usize,
     latest_blank: bool,
     latest_cursor_shape: Option<String>,
@@ -3700,6 +3715,7 @@ impl TaskMachine {
             latest_title: None,
             latest_focus: None,
             latest_text_focus: TextFocus::Unknown,
+            latest_can_read_page: false,
             latest_windows: 0,
             latest_blank: false,
             latest_cursor_shape: None,
@@ -5295,14 +5311,18 @@ impl TaskMachine {
         }
         let unchanged = picture.is_some()
             && (self.latest_changed_since_fetch.is_none() || self.loading_since.is_some());
+        let mut wait_notice = None;
         if !unchanged {
             self.wait_run = None;
         } else if let (Some(run), Some(picture)) = (&mut self.wait_run, picture) {
             if !first_window_warning || run.slow_page {
-                notices.extend(run.notice(now, &picture.scene, &self.app_window));
+                wait_notice = run.notice(now, &picture.scene, &self.app_window);
             }
         }
+        let waiting = wait_notice.is_some();
+        notices.extend(wait_notice);
         let mut page_scroll_rounds = None;
+        let mut readall_due = false;
         let mut picture_advice = self.click_wait.picture_watch.warning_due;
         if let Some(picture) = picture {
             // The picture can be older than the latest window update.
@@ -5311,6 +5331,7 @@ impl TaskMachine {
                 self.repetition.zooming = ZoomRun::default();
             } else {
                 page_scroll_rounds = self.visit_scroll_page(&picture.scene);
+                readall_due = !waiting && self.readall_due(&picture.scene);
             }
             self.check_picture_reaction();
             self.check_delayed_reaction();
@@ -5446,7 +5467,14 @@ impl TaskMachine {
             };
             let scrolling = self.repetition.scrolling.warning_due();
             let zooming = self.repetition.zooming.warning_due();
-            if page_scroll_rounds.is_some() || scrolling || zooming || return_notice.is_some() {
+            let offer_readall =
+                readall_due && !picture_advice && !zooming && return_notice.is_none();
+            if page_scroll_rounds.is_some()
+                || scrolling
+                || zooming
+                || return_notice.is_some()
+                || offer_readall
+            {
                 notices.retain(|notice| {
                     let notice = notice.strip_prefix(LOGIN_CHECK_PREFIX).unwrap_or(notice);
                     !navigation_reminder(notice)
@@ -5460,6 +5488,12 @@ impl TaskMachine {
             if zooming {
                 let n = self.repetition.zooming.rounds;
                 notices.push(format!("You have zoomed into this same screen for {n} rounds. The full picture and the zoomed ones show all the detail there is; zooming again will not show more. Read the values now: write note with what you can read, then go on, or done \"answer\" if that is all the user asked for."));
+            } else if offer_readall {
+                // A delayed offer takes the place of either scroll warning for this reply only.
+                if let Some(page) = self.scroll_pages.last_mut() {
+                    page.read_or_offered = true;
+                }
+                notices.push(READALL_NOTICE.into());
             } else if let Some(n) = page_scroll_rounds {
                 block_scroll = true;
                 notices.push(format!(r#"You have scrolled this page up and down for {n} rounds, and one value still cannot be read here. More scrolling, zooming or clicking on this page will not show it. Your reply must start with note "what is missing" (for example note "price of X: not readable on this page"), then go on with the next part of the task without it, on another page. If nothing else is left, write done and say what is missing. A scroll in this reply will not run."#));
@@ -6449,6 +6483,19 @@ impl TaskMachine {
             && self.latest_title.as_deref().map(without_unread_count) == page_title(scene)
     }
 
+    fn readall_due(&self, scene: &SceneState) -> bool {
+        self.scroll_pages.last().is_some_and(|page| {
+            !page.read_or_offered && page.total.rounds + page.total.other_rounds >= 2
+        }) && scene.can_read_page
+            && self.latest_can_read_page
+            && readall_focus(scene, self.latest_text_focus)
+            && scene.window_count > 0
+            && !scene.blank
+            && !self.latest_blank
+            && !page_title(scene)
+                .is_some_and(|title| blank_tab(title) || image_file(title).is_some())
+    }
+
     fn visit_scroll_page(&mut self, scene: &SceneState) -> Option<usize> {
         let page = Page::new(self.target.app_id(), scene);
         if let Some(last) = self
@@ -6472,6 +6519,7 @@ impl TaskMachine {
             ScrollPage {
                 page,
                 firm_changes: 0,
+                read_or_offered: false,
                 total: ScrollTotal::default(),
             }
         };
@@ -6578,6 +6626,7 @@ impl TaskMachine {
         self.latest_title.clone_from(&scene.focused_window_title);
         self.latest_focus = scene.focused_window_key;
         self.latest_text_focus = scene.text_focus;
+        self.latest_can_read_page = scene.can_read_page;
         self.latest_windows = scene.window_count;
         self.latest_blank = scene.blank;
         self.latest_cursor_shape.clone_from(&scene.cursor_shape);
@@ -7050,6 +7099,14 @@ impl TaskMachine {
                 let Command::ReadAll { part } = input.command else {
                     return;
                 };
+                // A failed copy is still an attempt, including a local refusal below.
+                if let Some(page) = self
+                    .scroll_pages
+                    .last_mut()
+                    .filter(|entry| entry.page.matches(self.target.app_id(), &picture.scene))
+                {
+                    page.read_or_offered = true;
+                }
                 // Share the lease and cancellation path, but none of the state
                 // for input limits, click reactions, navigation or cleanup.
                 let id = self.next_command;
@@ -7069,10 +7126,7 @@ impl TaskMachine {
                     windows_changed: false,
                     largest_share: 0.0,
                 });
-                if picture.scene.focused_window_key.is_none()
-                    || picture.scene.text_focus == TextFocus::Password
-                    || self.latest_text_focus == TextFocus::Password
-                {
+                if !readall_focus(&picture.scene, self.latest_text_focus) {
                     self.action_result(id, ActionResult::Page(None), now, effects);
                 } else {
                     effects.push(Effect::Act {
@@ -7753,6 +7807,7 @@ impl TaskMachine {
         self.lease_losses = 0;
         self.latest_frame = 0;
         self.latest_text_focus = TextFocus::Unknown;
+        self.latest_can_read_page = false;
         self.latest_windows = 0;
         self.latest_blank = false;
         self.latest_cursor_shape = None;
@@ -10003,6 +10058,7 @@ mod tests {
     mod long_answer;
     mod moving_background;
     mod page_scroll;
+    mod readall;
     mod same_screen;
     mod web_apps;
 
@@ -10027,6 +10083,7 @@ mod tests {
             focused_window_key: Some(uuid::Uuid::from_u128(10)),
             window_count: 1,
             text_focus: TextFocus::None,
+            can_read_page: true,
             cursor_shape: None,
             blank: false,
         }

@@ -709,6 +709,7 @@ mod tests {
                 focused_window_key: None,
                 window_count: 2,
                 text_focus: TextFocus::Text,
+                can_read_page: false,
                 cursor_shape: None,
                 blank: false,
             },

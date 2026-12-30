@@ -755,9 +755,7 @@ impl AgentSeat {
             }
             Step::ReadAll { part } => {
                 if self.focus_failure(injector).is_some()
-                    || injector
-                        .focused_app_id()
-                        .is_none_or(|app| app.trim().is_empty() || terminal_app_id(&app))
+                    || !readall_app(injector.focused_app_id().as_deref())
                 {
                     injector.cancel_read_page();
                     self.finish_action(injector, now, ActionResult::Page(None));
@@ -1402,6 +1400,10 @@ fn type_keys(text: &str) -> Option<Vec<(u32, bool)>> {
             Some((keysym, shift))
         })
         .collect()
+}
+
+pub(super) fn readall_app(app_id: Option<&str>) -> bool {
+    app_id.is_some_and(|id| !id.trim().is_empty() && !terminal_app_id(id))
 }
 
 fn terminal_app_id(app_id: &str) -> bool {

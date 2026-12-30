@@ -370,6 +370,41 @@ fn readall_leaves_the_field_and_retries_a_short_or_identical_copy_just_once() {
 }
 
 #[test]
+fn readall_availability_follows_the_focused_app_and_input_type() {
+    use smithay::wayland::{compositor::with_states, shell::xdg::XdgToplevelSurfaceData};
+
+    let mut e = Editor::page();
+    let focus = e
+        .state
+        .seat
+        .get_keyboard()
+        .unwrap()
+        .current_focus()
+        .unwrap();
+    for (id, available) in [
+        (None, false),
+        (Some("org.gnome.Terminal"), false),
+        (Some("org.kde.konsole.desktop"), false),
+        (Some("chromium"), true),
+    ] {
+        with_states(&focus, |states| {
+            states
+                .data_map
+                .get_or_insert_threadsafe(XdgToplevelSurfaceData::default)
+                .lock()
+                .unwrap()
+                .app_id = id.map(str::to_owned);
+        });
+        assert_eq!(e.state.observer_scene().can_read_page, available);
+    }
+    e.enable(true);
+    assert!(e.state.observer_scene().can_read_page);
+    e.request(INPUT, 5, &[0x200, 0]); // Multiline, even before commit.
+    e.dispatch();
+    assert!(!e.state.observer_scene().can_read_page);
+}
+
+#[test]
 fn readall_refuses_password_pin_sensitive_terminal_and_a_field_that_kept_focus() {
     for (hint, purpose) in [(0, 8), (0, 9), (0x40, 0), (0x80, 0), (0x200, 0), (0, 13)] {
         let mut e = Editor::page();
