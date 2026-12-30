@@ -20,8 +20,9 @@ Object.defineProperties(video,{videoWidth:{get:()=>1280},videoHeight:{get:()=>72
 const held=[];let hold=false;
 const input=new Input(el,(message,isCurrent)=>{if(hold){held.push({message,isCurrent});return Promise.resolve(true)}messages.push(message);return true});input.attach();input.setInputCapabilities({scroll_pixels:1});
 const nav=createGestureNavigation({canHandle:()=>input._viewActive, navigate:d=>{switches.push(d);input.resetScroll()}});
-input.gestureNavigation=()=>nav;input._clock=()=>fixture.now||Date.now();
-window.fixture={input,el,messages,switches,nav,getScrollSpeed,setScrollSpeed,now:0,hold(value){hold=value},release(){hold=false;for(const item of held.splice(0))if(!item.isCurrent||item.isCurrent())messages.push(item.message)},
+input.gestureNavigation=()=>nav;input._clock=()=>fixture.now;
+input.onscreendoubletap=()=>fixture.doubleTaps++;
+window.fixture={input,el,messages,switches,nav,getScrollSpeed,setScrollSpeed,now:1000,doubleTaps:0,hold(value){hold=value},release(){hold=false;for(const item of held.splice(0))if(!item.isCurrent||item.isCurrent())messages.push(item.message)},
 clear(){input.resetScroll();nav.reset();messages.length=0;switches.length=0},
 wheel(x,y,mode=0,extras={}){el.dispatchEvent(new WheelEvent('wheel',{deltaX:x,deltaY:y,deltaMode:mode,clientX:60,clientY:60,bubbles:true,cancelable:true,...extras}))},
 touch(type, points, time) {
@@ -38,11 +39,229 @@ touch(type, points, time) {
         bubbles:true, cancelable:true, touches:active, targetTouches:active, changedTouches:touches,
     }));
 },
+// A primary pointer is delivered before its corresponding touch event.
+finger(type, x, y, time = fixture.now) {
+    fixture.now = time;
+    const pointer = {start:'down',move:'move',end:'up',cancel:'cancel'}[type];
+    el.dispatchEvent(new PointerEvent('pointer'+pointer, {
+        pointerType:'touch',isPrimary:true,clientX:x,clientY:y,bubbles:true,cancelable:true,
+    }));
+    fixture.touch('touch'+type,[{x,y}]);
+},
+flick() {
+    const {finger,now} = fixture;
+    // 24 px in 64 ms leaves exactly 10 wheel pixels after 900 ms.
+    finger('start',120,80,now);
+    finger('move',120,92,now+20);
+    finger('move',120,104,now+84);
+    finger('end',120,104,now+90);
+    input.scrollInput.flush();
+},
+interruptFlick(elapsed = 300) {
+    fixture.flick();
+    messages.length = 0;
+    fixture.finger('start',120,104,fixture.now+elapsed);
+},
 frame(){const frame=document.createElement('iframe');frame.src='/__scroll-child';document.body.appendChild(frame)},
 hidden(value){Object.defineProperty(document,'hidden',{configurable:true,value});document.dispatchEvent(new Event('visibilitychange'))}};
 </script>`;
 const wheelMessages = view => view.evaluate(() => fixture.messages.filter(m => /^(i,\d+,)?w2?,/.test(m)));
 const settle = view => view.waitForTimeout(30);
+async function touchClock(page, trackpad = false) {
+    // fixture.now drives the release curve. Advance pending clicks and frames
+    // separately so even a delayed trackpad click is observable without sleeping.
+    const time = Date.now();
+    await page.clock.install({time});
+    await page.clock.pauseAt(time + 1000);
+    await page.evaluate(enabled => fixture.input.setTrackpadMode(enabled), trackpad);
+}
+
+function assertScroll(messages, origin, dx, dy) {
+    assert.equal(messages.length, 2, JSON.stringify(messages));
+    assert.equal(messages[0], `m,${origin},0,0`);
+    const [wheel, x, y] = messages[1].split(',');
+    assert.equal(wheel, 'w2');
+    assert(Math.abs(x - dx) < .047 && Math.abs(y - dy) < .047, messages[1]);
+}
+
+function oneFingerCases(trackpad) {
+    const mode = trackpad ? 'trackpad' : 'touch';
+    const pointer = trackpad ? 'm2,0,0' : 'm,120,104';
+    const click = [pointer+',1,0', pointer+',0,0'];
+    const cases = [
+        ['a vertical or diagonal swipe moves to the start before the wheel and does not click', async page => {
+            for (const [dx,dy] of [[4,48],[14,11],[-15,-10]]) {
+                const messages = await page.evaluate(([dx,dy]) => {
+                    const {finger,input,messages} = fixture;
+                    input.scrollInput.reset(); // Measure each direction without the previous subpixel remainder.
+                    finger('start',100,100);
+                    finger('move',100+dx,100+dy);
+                    finger('end',100+dx,100+dy);
+                    input.scrollInput.flush();
+                    return messages.splice(0);
+                }, [dx,dy]);
+                assertScroll(messages, '100,100', -dx*2.5, -dy*2.5);
+            }
+            await page.clock.runFor(300);
+            assert.deepEqual(await page.evaluate(() => [fixture.messages,fixture.switches]), [[],[]]);
+        }],
+        ['a delayed scroll decision keeps the starting point, full travel and held button mask', async page => {
+            const messages = await page.evaluate(() => {
+                const {finger,input} = fixture;
+                input.buttonMask = 1;
+                finger('start',100,100);
+                finger('move',112,109);
+                finger('move',112,124);
+                finger('end',112,124);
+                input.scrollInput.flush();
+                return fixture.messages;
+            });
+            assert.deepEqual(messages, ['m,100,100,1,0','w2,-30,-60']);
+        }],
+        ['a touch stops visible inertia without clicking or starting a double tap', async page => {
+            const contact = await page.evaluate(() => {
+                fixture.flick();
+                fixture.now += 16;
+                return fixture.messages.splice(0);
+            });
+            assertScroll(contact, '120,80', 0, -60);
+            await page.clock.runFor(24);
+            const inertia = await page.evaluate(() => {
+                const {finger,messages} = fixture;
+                const frames = messages.splice(0);
+                finger('start',120,104,fixture.now+900-16);
+                finger('end',120,104,fixture.now+30);
+                return frames;
+            });
+            assert(inertia.length > 0 && inertia.every(m => /^w2,0,-/.test(m)), JSON.stringify(inertia));
+            await page.clock.runFor(260);
+            assert.deepEqual(await page.evaluate(() => fixture.messages), []);
+            await page.evaluate(() => {
+                fixture.finger('start',120,104,fixture.now+260);
+                fixture.finger('end',120,104,fixture.now+30);
+            });
+            await page.clock.runFor(260);
+            assert.deepEqual(await page.evaluate(() => fixture.messages), click);
+            assert.equal(await page.evaluate(() => fixture.doubleTaps), 0);
+        }],
+        ['a tap with less than 10 wheel pixels left still clicks', async page => {
+            await page.evaluate(() => {
+                fixture.interruptFlick(901);
+                fixture.finger('end',120,104,fixture.now+30);
+            });
+            await page.clock.runFor(260);
+            assert.deepEqual(await page.evaluate(() => fixture.messages), click);
+        }],
+        ['a finger that stopped a flick can keep scrolling', async page => {
+            const scroll = await page.evaluate(() => {
+                const {finger,input,messages} = fixture;
+                fixture.interruptFlick();
+                finger('move',120,56,fixture.now+30);
+                finger('end',120,56,fixture.now+30);
+                input.scrollInput.flush();
+                return messages.splice(0);
+            });
+            assertScroll(scroll, '120,104', 0, 120);
+        }],
+        [trackpad ? 'holding after stopping a flick sends nothing, even on release'
+                  : 'holding after stopping a flick right-clicks at 750 ms', async page => {
+            await page.evaluate(() => fixture.interruptFlick());
+            if (trackpad) {
+                await page.clock.runFor(800);
+                assert.deepEqual(await page.evaluate(() => fixture.messages), []);
+                await page.evaluate(() => fixture.finger('end',120,104,fixture.now+800));
+                await page.clock.runFor(260);
+                assert.deepEqual(await page.evaluate(() => fixture.messages), []);
+                return;
+            }
+            await page.clock.runFor(749);
+            assert.deepEqual(await page.evaluate(() => fixture.messages), []);
+            await page.clock.runFor(1);
+            assert.deepEqual(await page.evaluate(() => fixture.messages), [pointer+',4,0']);
+            await page.evaluate(() => fixture.finger('end',120,104,fixture.now+750));
+            await page.clock.runFor(260);
+            assert.deepEqual(await page.evaluate(() => fixture.messages), [pointer+',4,0',pointer+',0,0']);
+        }],
+        ['stopping a flick still allows horizontal motion and a second finger', async page => {
+            const horizontal = await page.evaluate(() => {
+                fixture.interruptFlick();
+                fixture.finger('move',136,114);
+                fixture.finger('end',136,114);
+                return fixture.messages;
+            });
+            if (trackpad) assert.deepEqual(horizontal, ['m2,16,10,0,0']);
+            else {
+                assert.equal(horizontal[0], 'm,136,114,1,0');
+                assert.equal(horizontal.at(-1), 'm,136,114,0,0');
+            }
+            await page.evaluate(() => {
+                fixture.interruptFlick();
+                fixture.touch('touchstart',[{id:1,x:180,y:104}]);
+                const pair = [{id:0,x:120,y:80},{id:1,x:180,y:80}];
+                fixture.touch('touchmove',pair);
+                fixture.touch('touchend',pair);
+            });
+            await page.clock.runFor(800);
+            assert.deepEqual(await page.evaluate(() => fixture.messages), ['w2,0,24']);
+        }],
+        ['cancelling a stop or resetting input leaves the next tap usable', async page => {
+            for (const action of ['cancel','view','detach']) {
+                await page.evaluate(action => {
+                    const {input} = fixture;
+                    fixture.now += 1000;
+                    fixture.interruptFlick();
+                    if (action === 'cancel') fixture.finger('cancel',120,104);
+                    if (action === 'view') { input.setViewActive(false); input.setViewActive(true); }
+                    if (action === 'detach') { input.detach(); input.attach(); input.setInputCapabilities({scroll_pixels:1}); }
+                }, action);
+                await page.clock.runFor(800);
+                assert.deepEqual(await page.evaluate(() => fixture.messages.filter(m => m !== 'kr')), [], action);
+                await page.evaluate(() => {
+                    fixture.messages.length = 0;
+                    fixture.finger('start',120,104,fixture.now+800);
+                    fixture.finger('end',120,104,fixture.now+30);
+                });
+                await page.clock.runFor(260);
+                assert.deepEqual(await page.evaluate(() => fixture.messages), click, action);
+            }
+        }],
+        ['two short scrolls or horizontal swipes do not count as screen taps', async page => {
+            const counts = await page.evaluate(() => {
+                const {finger} = fixture, counts = [];
+                for (const [dx,dy] of [[0,14],[16,10],[0,0]]) {
+                    for (let i=0;i<2;i++) {
+                        finger('start',100,100,fixture.now+60);
+                        if (dx || dy) finger('move',100+dx,100+dy,fixture.now+10);
+                        finger('end',100+dx,100+dy,fixture.now+10);
+                    }
+                    counts.push(fixture.doubleTaps);
+                }
+                return counts;
+            });
+            assert.deepEqual(counts, [0,0,1]);
+        }],
+        ['relative modes send only the wheel, never an absolute position as a delta', async page => {
+            const messages = await page.evaluate(() => {
+                const {finger,input,el} = fixture;
+                for (const locked of [false,true]) {
+                    input.mouseRelative = !locked;
+                    Object.defineProperty(document,'pointerLockElement',{configurable:true,value:locked ? el : null});
+                    finger('start',100,100);
+                    finger('move',100,148);
+                    finger('end',100,148);
+                    input.scrollInput.flush();
+                }
+                return fixture.messages;
+            });
+            assert.deepEqual(messages, ['w2,0,-120','w2,0,-120']);
+        }],
+    ];
+    return cases.map(([title, run]) => [mode + ' – ' + title, async page => {
+        await touchClock(page, trackpad);
+        await run(page);
+    }]);
+}
+
 const cases = [
     ['pixels, line/page units and subpixels keep their normalized distance', async page => {
         await page.evaluate(() => { fixture.wheel(0, .25); fixture.wheel(0, 1.5); }); await settle(page);
@@ -74,35 +293,26 @@ const cases = [
         assert(Math.abs(total[0]+2)<.047 && Math.abs(total[1]-8)<.047);
     }],
     ['a one-finger movement under the threshold sends no button until a stationary tap clicks the start point', async page => {
+        await touchClock(page);
         await page.evaluate(() => { fixture.clear(); fixture.touch('touchstart',[{x:80,y:80}]); fixture.touch('touchmove',[{x:86,y:84}]); });
         assert.deepEqual(await page.evaluate(() => fixture.messages), []);
         await page.evaluate(() => fixture.touch('touchend',[{x:86,y:84}]));
-        await page.waitForTimeout(40);
+        await page.clock.runFor(10);
         const held=await page.evaluate(() => fixture.messages);
         assert.deepEqual(held.filter(m => m.startsWith('m,')).map(m => m.split(',').slice(1,4).join(',')), ['80,80,1','80,80,0']);
         assert.deepEqual(await wheelMessages(page), []);
     }],
-    ['a one-finger vertical swipe sends only a wheel at the touch gain and does not click', async page => {
-        await page.evaluate(() => { fixture.clear(); fixture.touch('touchstart',[{x:100,y:100}]); fixture.touch('touchmove',[{x:104,y:148}]); fixture.touch('touchend',[{x:104,y:148}]); });
-        await settle(page);
-        const messages=await page.evaluate(() => fixture.messages);
-        assert.deepEqual(messages.filter(m => /^m2?,/.test(m)).map(m => m.split(',').slice(1,4).join(',')), ['100,100,1','100,100,0']);
-        const total=(await wheelMessages(page))[0].split(',').slice(1).map(Number);
-        assert(Math.abs(total[0]+10)<.047 && Math.abs(total[1]+120)<.047);
-        assert.deepEqual(await page.evaluate(() => fixture.switches), []);
-    }],
+    ...[false, true].flatMap(oneFingerCases),
     ['a one-finger horizontal swipe still drags and a second finger leaves one-finger scrolling', async page => {
         await page.evaluate(() => { fixture.clear(); fixture.touch('touchstart',[{x:40,y:40}]); fixture.touch('touchmove',[{x:80,y:46}]); fixture.touch('touchend',[{x:80,y:46}]); });
-        await settle(page);
         const drag=await page.evaluate(() => fixture.messages);
-        assert(drag.some(m => /^m,.*,1,0$/.test(m)));
+        assert.equal(drag[0], 'm,80,46,1,0');
+        assert.equal(drag.at(-1), 'm,80,46,0,0');
         assert.deepEqual(await wheelMessages(page), []);
         await page.evaluate(() => { fixture.clear(); fixture.touch('touchstart',[{id:1,x:100,y:80}]); fixture.touch('touchmove',[{id:1,x:100,y:120}]); fixture.touch('touchstart',[{id:1,x:100,y:120},{id:2,x:160,y:120}]); fixture.touch('touchmove',[{id:1,x:100,y:150},{id:2,x:160,y:150}]); fixture.touch('touchend',[{id:1,x:100,y:150},{id:2,x:160,y:150}]); });
-        await settle(page);
+        await page.evaluate(() => fixture.input.scrollInput.flush());
         const messages=await page.evaluate(() => fixture.messages);
-        assert.deepEqual(messages.filter(m => /^m2?,/.test(m)).map(m => m.split(',').slice(1,4).join(',')), ['100,80,1','100,80,0']);
-        const total=(await wheelMessages(page))[0].split(',').slice(1).map(Number);
-        assert(Math.abs(total[0])<.047 && Math.abs(total[1]+130)<.047);
+        assertScroll(messages, '100,80', 0, -130);
     }],
     ['two-finger scrolling and horizontal switching stay on the existing gesture', async page => {
         await page.evaluate(() => { fixture.clear(); fixture.touch('touchstart',[{id:1,x:90,y:90},{id:2,x:150,y:90}]); fixture.touch('touchmove',[{id:1,x:90,y:114},{id:2,x:150,y:114}]); fixture.touch('touchend',[{id:1,x:90,y:114},{id:2,x:150,y:114}]); });
@@ -113,42 +323,44 @@ const cases = [
         await settle(page);
         assert.deepEqual(await wheelMessages(page), []);
         assert.deepEqual(await page.evaluate(() => fixture.switches), [-1]);
-        await page.evaluate(() => { fixture.clear(); fixture.input.setTrackpadMode(true); fixture.touch('touchstart',[{x:100,y:100}]); fixture.touch('touchmove',[{x:104,y:148}]); fixture.touch('touchend',[{x:104,y:148}]); });
-        await settle(page);
-        const trackpad=await page.evaluate(() => fixture.messages);
-        assert.deepEqual(trackpad.filter(m => /^m2?,/.test(m)).map(m => m.split(',').slice(1,4).join(',')), ['100,100,1','100,100,0']);
-        const scaled=(await wheelMessages(page))[0].split(',').slice(1).map(Number);
-        assert(Math.abs(scaled[0]+10)<.047 && Math.abs(scaled[1]+120)<.047);
-        await page.evaluate(() => fixture.input.setTrackpadMode(false));
     }],
     ['a slow one-finger release stops and a fast release keeps decaying', async page => {
-        const slow = await page.evaluate(async () => {
-            fixture.clear(); fixture.now = 1000;
-            fixture.touch('touchstart',[{x:120,y:80}],1000);
-            fixture.touch('touchmove',[{x:120,y:140}],1300);
-            fixture.touch('touchend',[{x:120,y:200}],1600);
-            await new Promise(resolve => setTimeout(resolve, 80));
-            return fixture.messages.filter(message => message.startsWith('w2,')).length;
+        await touchClock(page);
+        await page.evaluate(() => {
+            const {finger} = fixture;
+            finger('start',120,80,1000);
+            finger('move',120,140,1300);
+            finger('end',120,140,1600);
         });
-        await settle(page);
-        assert.equal((await page.evaluate(() => fixture.messages)).filter(message => message.startsWith('w2,')).length, slow);
-        const flick = await page.evaluate(async () => {
-            fixture.clear(); fixture.now = 2000;
-            fixture.touch('touchstart',[{x:120,y:40}],2000);
-            fixture.touch('touchmove',[{x:120,y:70}],2020);
-            fixture.touch('touchmove',[{x:120,y:130}],2040);
-            fixture.touch('touchend',[{x:120,y:190}],2060);
-            const contact = fixture.messages.filter(message => message.startsWith('w2,')).length;
-            fixture.now = 2300;
-            await new Promise(resolve => setTimeout(resolve, 80));
-            return {contact, later: fixture.messages.filter(message => message.startsWith('w2,')).length};
+        await page.clock.runFor(80);
+        assertScroll(await page.evaluate(() => fixture.messages), '120,80', 0, -150);
+        await page.evaluate(() => {
+            fixture.clear();
+            fixture.flick();
+            fixture.messages.length = 0;
+            fixture.now += 16;
         });
-        assert(flick.later > flick.contact);
-        await page.evaluate(() => { fixture.now = 2800; fixture.touch('touchstart',[{x:40,y:40}],2800); fixture.touch('touchend',[{x:40,y:40}],2850); });
-        await page.waitForTimeout(80);
-        const stopped = (await page.evaluate(() => fixture.messages)).filter(message => message.startsWith('w2,')).length;
-        await page.waitForTimeout(80);
-        assert.equal((await page.evaluate(() => fixture.messages)).filter(message => message.startsWith('w2,')).length, stopped);
+        await page.clock.runFor(24);
+        await page.evaluate(() => { fixture.now += 600; });
+        await page.clock.runFor(16);
+        await page.evaluate(() => { fixture.now += 900; });
+        await page.clock.runFor(80);
+        const frames = await page.evaluate(() => fixture.messages);
+        assert.equal(frames.length, 2);
+        assert(frames.every(m => /^w2,0,-/.test(m)));
+        assert(Number(frames[0].split(',')[2]) < Number(frames[1].split(',')[2]));
+    }],
+    ['trackpad travel of 10 pixels rules out a tap even before the direction is known', async page => {
+        await touchClock(page, true);
+        for (const [dx,dy] of [[12,9],[6,8]]) {
+            await page.evaluate(([dx,dy]) => {
+                fixture.finger('start',120,104);
+                fixture.finger('move',120+dx,104+dy);
+                fixture.finger('end',120+dx,104+dy);
+            }, [dx,dy]);
+            await page.clock.runFor(260);
+            assert.deepEqual(await page.evaluate(() => fixture.messages), []);
+        }
     }],
     ['a queued wheel is sent before pointer moves, buttons and modifier release', async page => {
         await page.evaluate(() => { fixture.wheel(0,10); fixture.input.send('ku,65507'); });

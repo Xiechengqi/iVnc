@@ -34,6 +34,11 @@ import { pictureGeometry } from './picture-geometry.js';
  */
 const WHITELIST_CLASS = 'allow-native-input';
 
+const TAP_DISTANCE = 10;
+const TAP_MAX_DURATION = 250;
+const HORIZONTAL_DRAG_RATIO = 1.5;
+const FLING_STOP_DISTANCE = 10;
+
 const KeyTable = {
     XK_VoidSymbol:                  0xffffff,
     XK_BackSpace:                   0xff08,
@@ -1239,17 +1244,11 @@ export class Input {
         this._oneFingerScrollPoint = null;
         this._touchFlingSamples = [];
         this._touchFlingArmed = false;
-        this._touchFlingTimer = null;
+        this._touchFling = null;
         this._isTwoFingerGesture = false;
-        this._MIN_SWIPE_DISTANCE = 30;
-        this._MAX_SWIPE_DURATION = 600;
-        this._VERTICAL_SWIPE_RATIO = 1.5;
-        this._TAP_THRESHOLD_DISTANCE_SQ = 10*10;
-        this._TAP_MAX_DURATION = 250;
         this._trackpadMode = false;
         this._trackpadTouches = new Map();
         this._trackpadLastTapTime = 0;
-        this._trackpadIsDragging = false;
         this._trackpadTapTimeout = null;
         this._touchReleases = new Set();
         this._trackpadLastScrollCentroid = null;
@@ -2006,7 +2005,7 @@ export class Input {
         const changedTouches = event.changedTouches;
 
         if (type === 'touchstart') {
-            this._stopTouchFling();
+            const stoppedFling = this._interruptTouchFling(now);
             if (Array.from(changedTouches).some(t => !this._insideContent(t.clientX,t.clientY))) return;
             if (this._trackpadTapTimeout) {
                 clearTimeout(this._trackpadTapTimeout);
@@ -2018,14 +2017,14 @@ export class Input {
                     id: touch.identifier,
                     startX: touch.clientX, startY: touch.clientY,
                     lastX: touch.clientX, lastY: touch.clientY,
-                    moved: false
+                    moved: false, stoppedFling
                 });
             }
 
             const touchCount = this._trackpadTouches.size;
 
             if (touchCount === 1) {
-                if ((now - this._trackpadLastTapTime) < TAP_AND_HOLD_THRESHOLD) {
+                if (!stoppedFling && this._trackpadLastTapTime && now - this._trackpadLastTapTime < TAP_AND_HOLD_THRESHOLD) {
                     this._trackpadGestureMode = 'dragging';
                     this.buttonMask |= 1;
                     this.send(`m2,0,0,${this.buttonMask},0`);
@@ -2050,56 +2049,43 @@ export class Input {
                 this._trackpadScrollStartSeparation = Math.hypot(touches[0].lastX - touches[1].lastX, touches[0].lastY - touches[1].lastY);
                 this._gestureTouchPinching = false;
             }
+            return;
         }
-        else if (type === 'touchmove') {
-            if (this._trackpadGestureMode === 'pending' && this._trackpadTouches.size === 1) {
-                const touchData = this._trackpadTouches.values().next().value;
-                const changedTouch = Array.from(changedTouches).find(t => t.identifier === touchData.id) || touchData;
-                const decision = this._classifyOneFinger(touchData.startX, touchData.startY, changedTouch.clientX, changedTouch.clientY);
-                if (decision === 'scroll') {
-                    this._trackpadGestureMode = 'finger-scroll';
-                    touchData.moved = true;
-                    this._trackpadLastTapTime = 0;
-                    this._beginTouchScroll(now);
-                    this._scrollFinger(changedTouch.clientX - touchData.startX, changedTouch.clientY - touchData.startY,
-                        { clientX: touchData.startX, clientY: touchData.startY });
-                } else if (decision === 'drag') {
-                    this._trackpadGestureMode = 'moving';
-                    touchData.moved = true;
-                    this._trackpadLastTapTime = 0;
-                    const [deltaX, deltaY] = this._relativeDelta(changedTouch.clientX - touchData.startX, changedTouch.clientY - touchData.startY);
-                    if (deltaX || deltaY) this.send(`m2,${deltaX},${deltaY},${this.buttonMask},0`);
-                }
-                touchData.lastX = changedTouch.clientX;
-                touchData.lastY = changedTouch.clientY;
-            } else if (this._trackpadGestureMode === 'moving' || this._trackpadGestureMode === 'dragging') {
-                const touchData = this._trackpadTouches.values().next().value;
-                if (touchData) {
-                    const changedTouch = Array.from(changedTouches).find(t => t.identifier === touchData.id);
-                    if (changedTouch) {
-                        const dx = changedTouch.clientX - touchData.startX;
-                        const dy = changedTouch.clientY - touchData.startY;
-                        if (dx * dx + dy * dy > this._TAP_THRESHOLD_DISTANCE_SQ) {
-                            touchData.moved = true;
-                            this._trackpadLastTapTime = 0;
-                        }
-                        const [deltaX, deltaY] = this._relativeDelta(changedTouch.clientX - touchData.lastX, changedTouch.clientY - touchData.lastY);
-                        if (deltaX || deltaY) {
-                            this.send(`m2,${deltaX},${deltaY},${this.buttonMask},0`);
-                        }
-                        touchData.lastX = changedTouch.clientX;
-                        touchData.lastY = changedTouch.clientY;
+
+        const contact = this._trackpadTouches.size === 1 ? this._trackpadTouches.values().next().value : null;
+        const point = contact && Array.from(changedTouches).find(t => t.identifier === contact.id);
+        // A diagonal movement can leave the tap radius before either axis wins.
+        if (point && !contact.moved &&
+            Math.hypot(point.clientX - contact.startX, point.clientY - contact.startY) >= TAP_DISTANCE) {
+            contact.moved = true;
+            this._trackpadLastTapTime = 0;
+            this._clearDoubleTap();
+        }
+
+        if (type === 'touchmove') {
+            if (point && this._trackpadGestureMode !== 'scrolling') {
+                const pending = this._trackpadGestureMode === 'pending';
+                if (pending) {
+                    const decision = this._classifyOneFinger(contact.startX, contact.startY, point.clientX, point.clientY);
+                    if (decision === 'scroll') {
+                        this._trackpadGestureMode = 'finger-scroll';
+                        this._beginTouchScroll(now);
+                    } else if (decision === 'drag') {
+                        this._trackpadGestureMode = 'moving';
                     }
                 }
-            } else if (this._trackpadGestureMode === 'finger-scroll' && this._trackpadTouches.size === 1) {
-                const touchData = this._trackpadTouches.values().next().value;
-                const changedTouch = Array.from(changedTouches).find(t => t.identifier === touchData.id);
-                if (changedTouch) {
-                    touchData.moved = true;
-                    this._scrollFinger(changedTouch.clientX - touchData.lastX, changedTouch.clientY - touchData.lastY, null, now);
-                    touchData.lastX = changedTouch.clientX;
-                    touchData.lastY = changedTouch.clientY;
+                // Include all travel while the direction was undecided.
+                const dx = point.clientX - (pending ? contact.startX : contact.lastX);
+                const dy = point.clientY - (pending ? contact.startY : contact.lastY);
+                if (this._trackpadGestureMode === 'finger-scroll') {
+                    const origin = pending ? { clientX: contact.startX, clientY: contact.startY } : null;
+                    this._scrollFinger(dx, dy, origin, now);
+                } else if (this._trackpadGestureMode === 'moving' || this._trackpadGestureMode === 'dragging') {
+                    const [deltaX, deltaY] = this._relativeDelta(dx, dy);
+                    if (deltaX || deltaY) this.send(`m2,${deltaX},${deltaY},${this.buttonMask},0`);
                 }
+                contact.lastX = point.clientX;
+                contact.lastY = point.clientY;
             } else if (this._trackpadGestureMode === 'scrolling') {
                 // Include positions held back while the viewport was deciding.
                 for (const point of event.touches) {
@@ -2127,16 +2113,14 @@ export class Input {
             }
         }
         else if (type === 'touchend' || type === 'touchcancel') {
-            const touchCountBeforeEnd = this._trackpadTouches.size;
-            const wasTap = !Array.from(this._trackpadTouches.values()).some(t => t.moved);
-
-            if (type === 'touchend' && touchCountBeforeEnd === 2 && wasTap) {
+            if (type === 'touchend' && this._trackpadTouches.size === 2 &&
+                Array.from(this._trackpadTouches.values()).every(t => !t.moved)) {
                 this.buttonMask |= (1 << 2); this.send(`m2,0,0,${this.buttonMask},0`);
                 this._releaseTap(1 << 2, 50, true);
                 this._trackpadGestureMode = 'completed';
                 this._trackpadLastTapTime = 0;
-            }
-            else if (type === 'touchend' && touchCountBeforeEnd === 1 && wasTap && this._trackpadGestureMode === 'pending') {
+            } else if (type === 'touchend' && point && this._trackpadGestureMode === 'pending' &&
+                !contact.moved && !contact.stoppedFling) {
                 this._trackpadLastTapTime = now;
                 this._trackpadTapTimeout = setTimeout(() => {
                     this.buttonMask |= 1; this.send(`m2,0,0,${this.buttonMask},0`);
@@ -2189,21 +2173,7 @@ export class Input {
 
         console.log(`Input: Trackpad mode ${newMode ? 'enabled' : 'disabled'}.`);
         this._trackpadMode = newMode;
-
-        this._activeTouches.clear();
-        this._activeTouchIdentifier = null;
-        this._oneFingerMode = null;
-        this._oneFingerScrollPoint = null;
-        this._touchFlingSamples = [];
-        this._stopTouchFling();
-        this._isTwoFingerGesture = false;
-        this._touchScrollLastCentroid = null;
-
-        if (this._longPressTimer) {
-            clearTimeout(this._longPressTimer);
-            this._longPressTimer = null;
-            this._longPressTouchIdentifier = null;
-        }
+        this._resetTouchState();
 
         if (this.buttonMask !== 0) {
             this.buttonMask = 0;
@@ -2293,7 +2263,6 @@ export class Input {
         this._activeTouchIdentifier = null;
         this._oneFingerMode = null;
         this._oneFingerScrollPoint = null;
-        this._touchFlingSamples = [];
         this._stopTouchFling();
         this._isTwoFingerGesture = false;
         this._trackpadGestureMode = null;
@@ -2311,6 +2280,7 @@ export class Input {
 
     _handleTouchEvent(event) {
         if (!this._viewActive) return;
+        if (event.type === 'touchcancel') this._clearDoubleTap();
         if (this._trackpadMode) {
             this._handleTrackpadEvent(event);
             return;
@@ -2327,10 +2297,9 @@ export class Input {
         const LONG_PRESS_DURATION = 750;
         let activeTouchMoved = false;
         const LONG_PRESS_MAX_MOVEMENT_SQ = 15 * 15;
-        const TAP_THRESHOLD_DISTANCE_SQ_LOGICAL = this._TAP_THRESHOLD_DISTANCE_SQ;
 
         if (type === 'touchstart') {
-            this._stopTouchFling();
+            const stoppedFling = this._interruptTouchFling(now);
             if (Array.from(event.changedTouches).some(t => !this._insideContent(t.clientX, t.clientY))) return;
             if (!this.use_browser_cursors && !this._useDefaultCursor) {
                 this.cursorDiv.style.display = this._cursorImageBitmap ? 'block' : 'none';
@@ -2342,7 +2311,7 @@ export class Input {
                         startX: touch.clientX, startY: touch.clientY,
                         currentX: touch.clientX, currentY: touch.clientY,
                         startTime: now, identifier: touch.identifier,
-                        longPressCompleted: false, oneFingerMode: null
+                        longPressCompleted: false, oneFingerMode: null, stoppedFling
                     });
                 }
             }
@@ -2457,6 +2426,7 @@ export class Input {
             } else if (this._activeTouchIdentifier === null && !touchData.longPressCompleted) {
                 const decision = this._classifyOneFinger(touchData.startX, touchData.startY, touchData.currentX, touchData.currentY);
                 if (decision === 'scroll' || decision === 'drag') {
+                    this._clearDoubleTap();
                     if (this._longPressTimer && singleTouchID === this._longPressTouchIdentifier) { clearTimeout(this._longPressTimer); this._longPressTimer = null; }
                 }
                 if (decision === 'scroll') {
@@ -2498,14 +2468,14 @@ export class Input {
                 const duration = now - startData.startTime;
                 const deltaX = startData.currentX - startData.startX;
                 const deltaY = startData.currentY - startData.startY;
-                const deltaDistSq = deltaX * deltaX + deltaY * deltaY;
                 if (this._isTwoFingerGesture || startData.oneFingerMode === 'scroll') {
                     // Scrolling is handled externally and must not become a click.
                     if (type === 'touchend' && startData.oneFingerMode === 'scroll' && this._activeTouches.size === 1) {
                         this._releaseTouchScroll(now);
                     }
                 } else if (!swipeDetected && this._activeTouchIdentifier === null && this._activeTouches.size === 1 && this._activeTouches.has(identifier)) {
-                    if (duration < this._TAP_MAX_DURATION && deltaDistSq < TAP_THRESHOLD_DISTANCE_SQ_LOGICAL) {
+                    if (type === 'touchend' && !startData.stoppedFling &&
+                        duration < TAP_MAX_DURATION && Math.hypot(deltaX, deltaY) < TAP_DISTANCE) {
                         if (this.isComposing) this.textInput.cancel();
                         const origin = { clientX: startData.startX, clientY: startData.startY };
                         this._calculateTouchCoordinates(origin); this.buttonMask |= 1; this._sendMouseState(); preventDefault = true;
@@ -2606,14 +2576,11 @@ export class Input {
         this.scrollInput.add(-deltaX, -deltaY);
     }
 
-    // Vertical travel wins when it reaches the tap slop first and is at least
-    // as large as the horizontal travel. Horizontal travel still drags.
+    // Allow a diagonal start to a scroll. Only a clearly horizontal swipe drags.
     _classifyOneFinger(startX, startY, x, y) {
-        const dx = x - startX, dy = y - startY;
-        const threshold = Math.sqrt(this._TAP_THRESHOLD_DISTANCE_SQ);
-        if (Math.abs(dy) >= threshold && Math.abs(dy) >= Math.abs(dx)) return 'scroll';
-        if (Math.abs(dx) >= threshold && Math.abs(dx) > Math.abs(dy)) return 'drag';
-        return null;
+        const dx = Math.abs(x - startX), dy = Math.abs(y - startY);
+        if (dx > dy * HORIZONTAL_DRAG_RATIO) return dx >= TAP_DISTANCE ? 'drag' : null;
+        return dy >= TAP_DISTANCE ? 'scroll' : null;
     }
 
     _beginTouchScroll(now = this._inputNow()) {
@@ -2644,24 +2611,39 @@ export class Input {
         const fling = touchFling(this._touchFlingSamples, now);
         this._touchFlingSamples = [];
         if (!fling || !this._canScroll()) return;
-        const started = now;
-        const step = () => {
-            this._touchFlingTimer = null;
-            const elapsed = this._inputNow() - started;
-            if (elapsed >= fling.duration || !this._canScroll()) return;
-            const progress = elapsed / fling.duration;
-            const next = Math.min(fling.duration, elapsed + 16);
-            const remaining = t => { const u = 1 - t; return u * u * u / 3; };
-            const portion = remaining(progress) - remaining(next / fling.duration);
-            this.scrollInput.add(-fling.vx * portion * TOUCH_SCROLL_GAIN, -fling.vy * portion * TOUCH_SCROLL_GAIN);
-            this._touchFlingTimer = setTimeout(step, 16);
+        // Use the same integral for each frame and for a touch that interrupts it.
+        const remaining = time => {
+            const u = Math.max(0, 1 - (time - now) / fling.duration);
+            return u * u * u / 3;
         };
-        this._touchFlingTimer = setTimeout(step, 16);
+        const distance = Math.hypot(fling.vx, fling.vy) * TOUCH_SCROLL_GAIN;
+        const active = { remainingPixels: time => distance * remaining(time) };
+        const step = () => {
+            const time = this._inputNow();
+            if (time - now >= fling.duration || !this._canScroll()) {
+                this._touchFling = null;
+                return;
+            }
+            const portion = remaining(time) - remaining(time + 16);
+            this.scrollInput.add(-fling.vx * portion * TOUCH_SCROLL_GAIN, -fling.vy * portion * TOUCH_SCROLL_GAIN);
+            active.timer = setTimeout(step, 16);
+        };
+        active.timer = setTimeout(step, 16);
+        this._touchFling = active;
+    }
+
+    _interruptTouchFling(now) {
+        // A tap stops visible motion. Near the end of the curve it can click again.
+        const stopped = this._touchFling?.remainingPixels(now) >= FLING_STOP_DISTANCE;
+        if (this._touchFling) this.scrollInput.reset();
+        this._stopTouchFling();
+        if (stopped) this._clearDoubleTap();
+        return stopped;
     }
 
     _stopTouchFling() {
-        if (this._touchFlingTimer !== null) clearTimeout(this._touchFlingTimer);
-        this._touchFlingTimer = null;
+        if (this._touchFling) clearTimeout(this._touchFling.timer);
+        this._touchFling = null;
         this._touchFlingSamples = [];
         this._touchFlingArmed = false;
     }
@@ -2671,14 +2653,10 @@ export class Input {
     _scrollFinger(deltaX, deltaY, point = null, now = this._inputNow()) {
         if (!deltaX && !deltaY) return;
         if (!this._canScroll()) { this.resetScroll(); return; }
-        // A wheel reaches only the window that already has keyboard focus.
-        // Switching an app or a browser tab leaves focus behind, so the first
-        // finger scroll clicks its start point before any wheel sample.
-        if (point && (this.buttonMask & 1) === 0) {
+        // Wheels target the pointer position. Move there without changing buttons,
+        // and never send an absolute touch point as a relative delta.
+        if (point && !document.pointerLockElement && !this.mouseRelative) {
             this._calculateTouchCoordinates(point);
-            this.buttonMask |= 1;
-            this._sendMouseState();
-            this.buttonMask &= ~1;
             this._sendMouseState();
         }
         this._trackTouchScroll(deltaX, deltaY, now);
