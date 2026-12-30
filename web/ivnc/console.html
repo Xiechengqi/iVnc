@@ -493,6 +493,32 @@
                     <textarea id="f-env" rows="5" placeholder="请输入环境变量，每行一个，格式：KEY=value"></textarea>
                 </div>
             </div>
+            <fieldset id="app-skills" class="app-fields" aria-labelledby="skill-title" hidden>
+                <div class="advanced-title" id="skill-title"></div>
+                <p class="field-hint" id="skill-help"></p>
+                <div id="skill-list"></div>
+                <button type="button" id="skill-add" class="btn btn-cancel btn-sm"></button>
+                <div id="skill-editor" class="form-line" hidden>
+                    <div class="skill-actions">
+                        <label class="form-label" for="skill-text">SKILL.md</label>
+                        <input id="skill-file" type="file" accept=".md" hidden>
+                        <button type="button" id="skill-import" class="btn btn-cancel btn-sm"></button>
+                    </div>
+                    <textarea id="skill-text" rows="10" autocapitalize="off" spellcheck="false" aria-describedby="skill-error"></textarea>
+                    <div class="skill-actions">
+                        <button type="button" id="skill-cancel" class="btn btn-cancel btn-sm"></button>
+                        <button type="button" id="skill-save" class="btn btn-save btn-sm"></button>
+                    </div>
+                </div>
+                <div id="skill-error" role="alert"></div>
+                <div id="skill-confirm" role="alert" hidden>
+                    <p id="skill-question"></p>
+                    <div class="skill-actions">
+                        <button type="button" id="skill-keep" class="btn btn-cancel btn-sm"></button>
+                        <button type="button" id="skill-accept" class="btn btn-stop btn-sm"></button>
+                    </div>
+                </div>
+            </fieldset>
             <div id="sharing-section" hidden>
                 <div class="advanced-title" id="sharing-title">远程访问</div>
                 <div class="sharing-toggle">

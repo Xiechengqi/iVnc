@@ -7,6 +7,7 @@ import { enhanceSelect } from './select-control.js';
 import { createChromePreset } from './chrome-preset.js';
 import { createSettingsActions } from './settings-actions.js';
 import { createAdvancedSettings } from './advanced-settings.js';
+import { createAppSkills } from './app-skills.js';
 import { createAgentSettings } from './agent-settings.js';
 
 const API = '/api/apps';
@@ -21,6 +22,7 @@ let sharingState = null;   // persisted sharing settings, or the initial disable
 let appSignature = '';     // launch settings as last saved; a change on a running app needs a restart
 let modalSaved = false;    // the open dialog has saved at least once
 const dialogs = createConsoleDialogs();
+const appSkills = createAppSkills(dialogs);
 createSettingsActions(document.getElementById('settings-actions'), dialogs, API);
 const advancedSettings = createAdvancedSettings(document.getElementById('advanced-settings'));
 const agentSettings = createAgentSettings(document.getElementById('agent-settings'));
@@ -1452,6 +1454,7 @@ const APP_FIELDS = ['f-name', 'f-url', 'f-launch-command', 'f-launch-cwd', 'f-la
 
 // Clears per-open state so nothing leaks between apps.
 function resetModal() {
+    appSkills.reset();
     launchContext = null;
     launchInfo = null;
     document.getElementById('app-more').open = false;
@@ -1640,6 +1643,7 @@ async function showEdit(id) {
                 .some(id => document.getElementById(id).value);
         appSignature = launchSignature(readAppBody(appType));
         appTypeControl?.sync();
+        if (appType === 'desktop') appSkills.load(id, session);
         if (appType === 'desktop' && !editBuiltin) loadSharing(id, session);
     } catch (e) {
         if (session.isCurrent()) { hideModal(); toast(t('fetchFailed') + e.message, 'err'); }
@@ -2452,7 +2456,7 @@ function updateAppTypeVisibility() {
 
     const modal = document.getElementById('modal');
     modal.querySelectorAll('input:not([type="checkbox"]):not([data-fixed-readonly]), textarea').forEach(field => {
-        field.readOnly = editBuiltin;
+        if (!field.closest('#app-skills')) field.readOnly = editBuiltin;
     });
     document.getElementById('f-name').disabled = !!editId && !editBuiltin && type !== 'remote';
     document.getElementById('f-app-type').disabled = !!editId;

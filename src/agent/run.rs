@@ -442,6 +442,9 @@ fn combine_pictures(
 
 impl Runner {
     async fn run(mut self) {
+        // Includes a fresh task, a follow-up and a restored continuation.
+        self.machine
+            .set_skills(self.targets.skills(&self.machine.target).await);
         // Connect in parallel, but let the first request see the list even
         // when there's no target and the connection result is immediate.
         let targets = self.targets.clone();
@@ -466,7 +469,7 @@ impl Runner {
                 biased;
                 control = self.control_rx.recv() => {
                     if let Some(control) = control {
-                        self.handle_control(control);
+                        self.handle_control(control).await;
                     }
                 }
                 message = self.port_rx.recv() => {
@@ -502,7 +505,7 @@ impl Runner {
         let _ = self.finished_tx.send(true);
     }
 
-    fn handle_control(&mut self, control: Control) {
+    async fn handle_control(&mut self, control: Control) {
         let input = match control {
             Control::Continue { text, model } => {
                 // Another browser may already have resumed. Apply both halves before
@@ -534,6 +537,10 @@ impl Runner {
                 Input::Stop
             }
         };
+        if self.machine.is_paused() && matches!(input, Input::Say { .. } | Input::Resume) {
+            self.machine
+                .set_skills(self.targets.skills(&self.machine.target).await);
+        }
         self.handle_machine_input(input);
     }
 
@@ -1370,6 +1377,7 @@ pub(crate) mod tests {
     static NEXT_LEASE: AtomicU64 = AtomicU64::new(1);
 
     pub(crate) struct FakeApps {
+        pub skills: Mutex<HashMap<String, crate::apps::skills::Snapshot>>,
         pub store: AppStore,
         runtimes: Mutex<HashMap<String, (AppStatus, Option<bool>)>>,
         pub endpoints: Mutex<HashMap<String, crate::remote::worker::Endpoint>>,
@@ -1384,6 +1392,7 @@ pub(crate) mod tests {
         pub fn new() -> Arc<Self> {
             Arc::new(Self {
                 store: AppStore::in_memory(),
+                skills: Mutex::default(),
                 runtimes: Mutex::default(),
                 endpoints: Mutex::default(),
                 title_requests: Mutex::default(),
@@ -1422,6 +1431,15 @@ pub(crate) mod tests {
     impl super::super::service::Applications for FakeApps {
         fn store(&self) -> &AppStore {
             &self.store
+        }
+
+        fn skills(&self, id: &str) -> crate::apps::skills::Snapshot {
+            self.skills
+                .lock()
+                .unwrap()
+                .get(id)
+                .cloned()
+                .unwrap_or_default()
         }
 
         fn runtime(&self, id: &str) -> (AppStatus, Option<bool>) {

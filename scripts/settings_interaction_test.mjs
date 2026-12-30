@@ -68,11 +68,124 @@ const cases = [
             await page.setViewportSize(viewport);
             await frame.locator('#add-app-btn').click();
             assert.equal(await frame.locator('#f-app-type').inputValue(), 'desktop');
+            assert(await frame.locator('#app-skills').isHidden());
             assert(await frame.locator('#f-desktop-preset + button').evaluate(el => el === document.activeElement));
             const size = await frame.locator('.app-modal').evaluate(el =>
                 [el.clientWidth, el.scrollWidth, el.clientHeight, el.scrollHeight]);
             assert(size[1] <= size[0] + 1 && size[3] <= size[2] + 1, JSON.stringify(size));
             await page.keyboard.press('Escape');
+        }
+    }],
+    ['Desktop skills open More, render untrusted text, save independently and preserve the app body', async ({page,frame,calls}) => {
+        const body = {app_type:'desktop',autostart:false,env_vars:null,independent_runtime:true,
+            desktop_preset:'custom',exec_command:'demo',desktop_launch:{compatibility:'auto',sandbox:'auto'}};
+        const app = {...body,id:'demo',name:'Demo',status:'stopped',name_revision:0};
+        const raw = '---\nname: original\ndescription: "<b>Guide</b>"\n---\nUse the guide.\n';
+        const skills = [
+            {name:'original',description:'<b>Guide</b>',has_scripts:true,raw},
+            {name:'broken',description:'',problem:'skill_description',raw:'---\nname: broken\n---\nHello'},
+        ];
+        await page.route('**/api/apps',r=>r.fulfill({json:{apps:[app]}}));
+        await page.route('**/api/apps/demo',r=>r.fulfill({json:app}));
+        await page.route('**/api/apps/demo/skills',r=>r.fulfill({json:{skills}}));
+        await page.route('**/api/apps/demo/skills/*',r=>{
+            const req=r.request(), old=new URL(req.url()).pathname.split('/').at(-1);
+            const index=skills.findIndex(s=>s.name===old);
+            if (req.method()==='DELETE') {
+                skills.splice(index,1);
+                return r.fulfill({json:{ok:true}});
+            }
+            const raw=req.postData(), name=/^name: (.+)$/m.exec(raw)?.[1];
+            if (!name) return r.fulfill({status:400,json:{code:'skill_name',error:'bad name'}});
+            const skill={name,raw,description:'Guide'};
+            if (req.headers()['if-none-match']==='*') skills.push(skill);
+            else skills[index]=skill;
+            return r.fulfill({json:{name}});
+        });
+        await frame.locator('#nav-apps').click();
+        const edit = () => frame.locator('tr[data-app-id="demo"] .btn-edit').click();
+        const list = frame.locator('#skill-list'), text = frame.locator('#skill-text');
+        await edit();
+        await list.getByText('<b>Guide</b>').waitFor();
+        assert.equal(await list.locator('b').count(),0);
+        assert(await frame.locator('#app-more').evaluate(el=>el.open));
+        assert.match(await list.innerText(),/包含脚本.*不会运行/);
+        assert.match(await list.innerText(),/已跳过.*description/);
+        await list.getByText('编辑').first().click();
+        assert.equal(await text.inputValue(),raw);
+        const renamed=raw.replace('original','renamed');
+        await text.fill(renamed);
+        await frame.locator('#skill-save').click();
+        await list.getByText('renamed').waitFor();
+        assert.equal(skills[0].raw,renamed);
+        assert.equal(calls.filter(c=>c.method==='PUT' && c.url==='/api/apps/demo').length,0);
+        await list.getByText('删除').first().click();
+        await frame.locator('#skill-keep').click();
+        assert.equal(skills.length,2);
+        await list.getByText('删除').first().click();
+        await frame.locator('#skill-accept').click();
+        await list.getByText('renamed').waitFor({state:'hidden'});
+        assert.equal(skills.length,1);
+        await frame.locator('#skill-add').click();
+        assert.match(await text.inputValue(),/name: my-skill\ndescription: .*用途/);
+        await text.fill('bad');
+        await frame.locator('#skill-save').click();
+        await frame.locator('#skill-error').getByText(/小写英文字母/).waitFor();
+        assert.equal(await text.inputValue(),'bad');
+        const imported=raw.replace('original','imported').replaceAll('\n','\r\n');
+        await frame.locator('#skill-file').setInputFiles({name:'SKILL.md',mimeType:'text/markdown',buffer:Buffer.from(imported)});
+        await wait(frame,()=>document.querySelector('#skill-text').value.includes('imported'));
+        await frame.locator('#skill-save').click();
+        await list.getByText('imported').waitFor();
+        assert.equal(skills.at(-1).raw,imported);
+        assert(calls.filter(c=>c.url.includes('/skills/')).every(c=>c.csrf==='fixture-csrf'));
+        await frame.locator('#modal-save').click();
+        await frame.locator('#modal.show').waitFor({state:'hidden'});
+        assert.deepEqual(calls.find(c=>c.method==='PUT' && c.url==='/api/apps/demo').body,body);
+        await edit();
+        await list.getByText('imported').waitFor();
+        await frame.locator('#modal-cancel').click();
+    }],
+    ['Phone skills editor, both languages and discard guard on Escape and dialog close', async ({page,frame,calls}) => {
+        const app = {id:'desk',name:'Desktop',app_type:'desktop',status:'stopped',exec_command:'desk'};
+        const cli = {id:'cli',name:'CLI',app_type:'cli',status:'stopped',cli_binary_path:'cli'};
+        await page.route('**/api/apps',r=>r.fulfill({json:{apps:[app,cli]}}));
+        await page.route('**/api/apps/desk',r=>r.fulfill({json:app}));
+        await page.route('**/api/apps/cli',r=>r.fulfill({json:cli}));
+        await page.route('**/api/apps/desk/skills',r=>r.fulfill({json:{skills:[]}}));
+        await page.route('**/api/apps/desk/skills/*',r=>r.fulfill({status:409,json:{error:'exists',code:'skill_exists'}}));
+        await page.setViewportSize({width:390,height:844});
+        await frame.locator('#nav-apps').click();
+        await frame.locator('tr[data-app-id="cli"] .btn-edit').click();
+        await frame.locator('#modal.show:not(.loading)').waitFor();
+        assert(await frame.locator('#app-skills').isHidden());
+        assert(!calls.some(c=>c.url==='/api/apps/cli/skills'));
+        await frame.locator('#modal-close').click();
+        for (const zh of [true,false]) {
+            if (!zh) await frame.locator('#lang-toggle').click();
+            await frame.locator('tr[data-app-id="desk"] .btn-edit').click();
+            await frame.locator('#modal.show:not(.loading)').waitFor();
+            assert.equal(await frame.locator('#app-more').evaluate(el=>el.open),false);
+            await frame.locator('#app-more-label').click();
+            await frame.getByText(zh?'添加技能':'Add skill',{exact:true}).click();
+            const text=frame.locator('#skill-text');
+            assert.match(await text.inputValue(),zh?/用途/:/Describe/);
+            assert(await text.evaluate(el=>parseFloat(getComputedStyle(el).fontSize)>=16 && getComputedStyle(el).fontFamily.includes('monospace')));
+            assert(await frame.locator('.app-modal').evaluate(el=>{
+                const modal=el.getBoundingClientRect(), editor=el.querySelector('#skill-editor').getBoundingClientRect();
+                return el.scrollWidth<=el.clientWidth+1 && editor.top>=modal.top && editor.bottom<=modal.bottom;
+            }));
+            await text.fill('changed');
+            await frame.locator('#skill-save').click();
+            await frame.locator('#skill-error').getByText(zh?/同名/:/already exists/).waitFor();
+            await page.keyboard.press('Escape');
+            await frame.locator('#skill-question').getByText(zh?/没保存/:/unsaved/).waitFor();
+            await frame.locator('#skill-keep').click();
+            assert.equal(await text.inputValue(),'changed');
+            await frame.locator('#app-more-label').click();
+            await frame.locator('#modal-cancel').click();
+            await frame.locator('#skill-accept').click();
+            await frame.locator('#modal.show').waitFor({state:'hidden'});
         }
     }],
     ['F1 F2 – Settings shows the translated exit reason, including literal application output', async ({page,frame}) => {
@@ -1323,7 +1436,7 @@ await test('settings actions',async t=>{
                 context.setDefaultTimeout(7000);
                 page.on('pageerror',error=>errors.push(error.message));
                 page.on('websocket',socket=>calls.push({url:new URL(socket.url()).pathname,method:'WS'}));
-                page.on('request',request=>{const u=new URL(request.url());if(u.pathname.startsWith('/api/')||u.pathname.startsWith('/console')||u.pathname==='/health')calls.push({url:u.pathname,method:request.method(),csrf:request.headers()['x-ivnc-csrf'],body:request.postDataJSON()})});
+                page.on('request',request=>{const u=new URL(request.url());if(u.pathname.startsWith('/api/')||u.pathname.startsWith('/console')||u.pathname==='/health')calls.push({url:u.pathname,method:request.method(),csrf:request.headers()['x-ivnc-csrf'],body:u.pathname.includes('/skills/') ? request.postData() : request.postDataJSON()})});
                 await page.route('**/auth/session',route=>route.fulfill({json:{enabled:state.enabled,authenticated:true,kind:state.enabled?'session':'anonymous',csrf:'fixture-csrf'}}));
                 await page.route('**/api/**',route=>route.fulfill({json:{apps:[],metrics:{},version:{},display:{},settings:{}}}));
                 await page.route('**/health',route=>route.fulfill({json:{ok:true}}));

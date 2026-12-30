@@ -34,6 +34,7 @@ export function createConsoleDialogs() {
     function close(restoreFocus = true, force = false) {
         if (!current) return true;
         if (current.locked && !force) { focus(); return false; }
+        if (!force && current.beforeClose?.() === false) return false;
         const previous = current;
         current = null;
         previous.abort.abort();

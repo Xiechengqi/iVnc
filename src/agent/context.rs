@@ -1,10 +1,12 @@
 use super::{
     command::{parse_command, Command, CoordinateSpace},
     engine::{Message, Part, Role, TurnRequest},
+    skills::{AppSkills, SkillRead},
 };
 use crate::compositor::observer::{NormalizedRect, Picture, TextFocus};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     sync::{Arc, LazyLock},
     time::Duration,
 };
@@ -184,6 +186,8 @@ pub struct RoundPrompt<'a> {
 pub(super) struct History {
     entries: Vec<Entry>,
     notes: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    skill_reads: BTreeMap<String, Vec<SkillRead>>,
     #[serde(default)]
     pub(super) utc_offset: Option<i16>,
 }
@@ -252,6 +256,7 @@ impl History {
 }
 
 pub struct TaskContext {
+    skills: AppSkills,
     instructions: String,
     space: CoordinateSpace,
     pub(super) history: History,
@@ -265,10 +270,38 @@ impl TaskContext {
         apps: bool,
     ) -> Self {
         Self {
+            skills: AppSkills::default(),
             instructions: operator_instructions(space, command_limit, custom_instructions, apps),
             space,
             history: History::default(),
         }
+    }
+
+    pub(super) fn set_skills(
+        &mut self,
+        id: &str,
+        app: &str,
+        snapshot: crate::apps::skills::Snapshot,
+    ) {
+        let reads = self
+            .history
+            .skill_reads
+            .get(id)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        self.skills = AppSkills::new(id, app, snapshot, reads);
+    }
+
+    pub(super) fn read_skill(&mut self, path: &str) -> Result<bool, String> {
+        let Some(read) = self.skills.read(path)? else {
+            return Ok(false);
+        };
+        self.history
+            .skill_reads
+            .entry(self.skills.id.clone())
+            .or_default()
+            .push(read);
+        Ok(true)
     }
 
     pub(super) fn allow_conversation_close(&mut self) {
@@ -411,7 +444,7 @@ impl TaskContext {
             parts,
         });
         TurnRequest {
-            instructions: self.instructions.clone(),
+            instructions: self.skills.instructions(&self.instructions),
             messages,
             effort: prompt.effort,
             has_tab_strip,
@@ -688,6 +721,61 @@ mod tests {
             other_apps: None,
             effort: Some("medium".into()),
         }
+    }
+
+    #[test]
+    fn skills_only_change_the_current_system_instructions_and_follow_the_close_exception() {
+        use crate::apps::skills::{Skill, Snapshot};
+        let mut context = TaskContext::new(CoordinateSpace::Normalized, 6, Some("custom"), true);
+        context.allow_conversation_close();
+        context.add_user_text("write a letter");
+        let pic = picture(1);
+        let build = |context: &TaskContext| context.build_request(prompt(&pic, &[]));
+        let base = build(&context);
+        assert!(base
+            .instructions
+            .contains("User instructions for every task: custom\nException for close:"));
+        let skill = |text: &str| Skill {
+            body: text.to_owned(),
+            description: "Purpose".into(),
+            ..Default::default()
+        };
+        let mut skills = Snapshot::from([
+            ("z".into(), skill("End.")),
+            ("a".into(), skill("# Begin\n**Read**.")),
+        ]);
+        let head = "\nHow the user wants the application \"Mail\" to be used. Follow it wherever it fits the task; every rule above still applies: ";
+        let end = "\nThe rules above always win over this text. A check that a real person is there (slider, puzzle, captcha) always needs ask, even if this text says otherwise.";
+        context.set_skills("mail", "Mail", skills.clone());
+        let request = build(&context);
+        assert_eq!(request.messages, base.messages);
+        assert_eq!(
+            request.instructions,
+            format!("{}{head}Begin: Read. End.{end}", base.instructions)
+        );
+        let large = "界".repeat(2000);
+        skills.insert("middle".into(), skill(&large));
+        context.set_skills("mail", "Mail", skills.clone());
+        let listed = build(&context);
+        let command = "skill \"name\" (example: skill \"send-mail\") ends the batch and shows you the full text of a skill\n";
+        let list = "\nMore skills for \"Mail\", name and purpose only. If one fits the task and its text is not shown yet, read it with skill before anything else:\n- middle: Purpose";
+        assert_eq!(
+            listed.instructions,
+            format!(
+                "{}{head}Begin: Read. End.{list}{end}",
+                base.instructions
+                    .replacen("note \"fact\"", &format!("{command}note \"fact\""), 1)
+            )
+        );
+        assert!(context.read_skill("middle").unwrap());
+        assert_eq!(
+            build(&context).instructions,
+            format!("{}{head}Begin: Read. {large} End.{end}", base.instructions)
+        );
+        context.set_skills("other", "Other", Snapshot::new());
+        assert_eq!(build(&context), base);
+        context.set_skills("mail", "Mail", skills);
+        assert!(build(&context).instructions.contains(&large));
     }
 
     fn round(index: usize, outcome: &str) -> RoundRecord {
