@@ -19,7 +19,7 @@ use crate::compositor::{
 use serde::{Deserialize, Serialize};
 use std::{
     cell::OnceCell,
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, OnceLock,
@@ -34,10 +34,12 @@ use xkbcommon::xkb::keysyms::{
 mod cleanup;
 mod own_window;
 mod page_loading;
+mod readall;
 mod screen_returns;
 mod sites;
 mod tab_title;
 
+use readall::{PageCopy, ReadDue, ReadOffer};
 pub(super) use sites::WebApp;
 
 pub(super) fn web_app_site(url: &str) -> Option<String> {
@@ -1748,7 +1750,6 @@ struct ClosingTabs {
 
 #[derive(Clone, Debug)]
 struct RoundSeed {
-    page_text: Option<Arc<PageText>>,
     after_read: bool,
     logical: u64,
     notices: Vec<String>,
@@ -2305,6 +2306,7 @@ struct Round {
     valid_zooms: usize,
     other_valid_commands: usize,
     only_wait: bool,
+    inspection_only: bool,
     cleanup_action: bool,
     first_window_warning: bool,
     unchanged: bool,
@@ -2333,7 +2335,7 @@ struct Round {
     batch_notice: Option<String>,
     zoom_next: Option<NormalizedRect>,
     keeping: Option<CommandRecord>,
-    read: Option<Arc<PageText>>,
+    pending_request: Option<super::engine::TurnRequest>,
     checking_apps: bool,
     done_check_pending: Option<CleanupCheck>,
     say_pending: bool,
@@ -2389,6 +2391,10 @@ impl Round {
 
     fn count_command(&mut self, command: &Command) -> u64 {
         self.valid_commands += 1;
+        self.inspection_only &= matches!(
+            command,
+            Command::Zoom { .. } | Command::Move { .. } | Command::Wait { .. } | Command::Look
+        );
         if !matches!(
             command,
             Command::Wait { .. }
@@ -2695,7 +2701,7 @@ struct ScrollPage {
     page: Page,
     firm_changes: usize,
     // Keep this through returns, large changes under the same title and block releases.
-    read_or_offered: bool,
+    read_offer: Option<ReadOffer>,
     total: ScrollTotal,
 }
 
@@ -2704,6 +2710,7 @@ struct ScrollTotal {
     rounds: usize,
     // Search and horizontal-only rounds count towards the offer, not the vertical limit.
     other_rounds: usize,
+    inspections: usize,
     direction: Option<ScrollDirection>,
     changes: usize,
     find_open: bool,
@@ -2739,7 +2746,7 @@ fn scroll_key(keysyms: &[u32]) -> bool {
 }
 
 impl ScrollTotal {
-    fn count(&mut self, round: &Round) {
+    fn count(&mut self, round: &Round) -> bool {
         let mut scrolled = false;
         let mut vertical = false;
         let mut searched = false;
@@ -2777,7 +2784,23 @@ impl ScrollTotal {
             self.allow_return_scroll = false;
         } else if scrolled || searched {
             self.other_rounds += 1;
+        } else if round.inspection_only
+            && round.valid_commands > 0
+            && round.invalid.is_empty()
+            && round.engine_failure.is_none()
+            && !round.pending_tab
+            && !round.wait_motion.loading()
+            && round
+                .records
+                .iter()
+                .all(|r| r.outcome == CommandOutcome::Ok)
+        {
+            // A single look or wait is common after navigation. Only repeated
+            // inspections count toward reading, never toward scroll limits.
+            self.inspections += 1;
+            return self.inspections > 1;
         }
+        scrolled || searched
     }
 
     fn on_picture(&mut self, last_page_change: Option<Instant>) -> Option<usize> {
@@ -2798,8 +2821,13 @@ impl ScrollTotal {
 }
 
 impl ScrollRun {
-    fn count(&mut self, round: &Round, total: &mut ScrollTotal) {
-        total.count(round);
+    fn count(&mut self, round: &Round, page: &mut ScrollPage) {
+        let total = &mut page.total;
+        if total.count(round) {
+            if let Some(offer) = &mut page.read_offer {
+                offer.rounds += 1;
+            }
+        }
         // Notes are applied immediately and have no command record.
         if !round.block_scroll && round.valid_commands != round.non_note_commands {
             *self = Self::default();
@@ -2927,7 +2955,7 @@ impl NoteReturn {
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct Page {
     id: String,
     title: Option<String>,
@@ -3860,6 +3888,9 @@ pub struct TaskMachine {
     repetition: Repetition,
     // Most recently shown page last. Survives switching applications.
     scroll_pages: Vec<ScrollPage>,
+    // A read attempt outlives the four-page scroll cache, never the task.
+    read_attempts: HashSet<Page>,
+    page_copy: PageCopy,
     click_wait: ClickWait,
     stale_clicks: StaleClicks,
     pending_scroll: Option<Instant>,
@@ -3982,6 +4013,8 @@ impl TaskMachine {
             no_valid_rounds: 0,
             repetition: Repetition::default(),
             scroll_pages: Vec::new(),
+            read_attempts: HashSet::new(),
+            page_copy: PageCopy::default(),
             click_wait: ClickWait::default(),
             stale_clicks: StaleClicks::default(),
             pending_scroll: None,
@@ -4590,6 +4623,7 @@ impl TaskMachine {
         self.idle_rounds = None;
         self.repetition.scrolling = ScrollRun::default();
         self.scroll_pages.clear();
+        self.page_copy = PageCopy::default();
         self.repetition.zooming = ZoomRun::default();
         self.stale_clicks.recent.clear();
         self.click_wait.forget_spots();
@@ -4817,7 +4851,6 @@ impl TaskMachine {
         let logical = self.next_round;
         self.next_round += 1;
         RoundSeed {
-            page_text: None,
             after_read: false,
             logical,
             notices,
@@ -4848,11 +4881,6 @@ impl TaskMachine {
         let mut notices = round.seed.notices.clone();
         notices.extend(extra_notices);
         RoundSeed {
-            page_text: if same_logical_round {
-                round.seed.page_text.clone()
-            } else {
-                round.read.clone()
-            },
             after_read: same_logical_round && round.seed.after_read,
             logical,
             notices,
@@ -5669,7 +5697,8 @@ impl TaskMachine {
         let waiting = wait_notice.is_some();
         notices.extend(wait_notice);
         let mut page_scroll_rounds = None;
-        let mut readall_due = false;
+        let mut readall_due = None;
+        let mut inspection_only = false;
         let mut picture_advice = self.click_wait.picture_watch.warning_due;
         if let Some(picture) = picture {
             // The picture can be older than the latest window update.
@@ -5678,7 +5707,10 @@ impl TaskMachine {
                 self.repetition.zooming = ZoomRun::default();
             } else {
                 page_scroll_rounds = self.visit_scroll_page(&picture.scene);
-                readall_due = !waiting && self.readall_due(&picture.scene);
+                inspection_only = self.readable_page(&picture.scene, prepared.page.as_ref());
+                if inspection_only {
+                    readall_due = self.readall_due(&picture.scene);
+                }
             }
             self.check_picture_reaction();
             self.check_delayed_reaction();
@@ -5814,13 +5846,19 @@ impl TaskMachine {
             };
             let scrolling = self.repetition.scrolling.warning_due();
             let zooming = self.repetition.zooming.warning_due();
-            let offer_readall =
-                readall_due && !picture_advice && !zooming && return_notice.is_none();
+            // Zoom and idle warnings can recur every round. They defer a
+            // new offer, but don't prevent an already due read on a ready page.
+            if picture_advice
+                || return_notice.is_some()
+                || ((zooming || waiting) && matches!(readall_due, Some(ReadDue::Offer(_))))
+            {
+                readall_due = None;
+            }
             if page_scroll_rounds.is_some()
                 || scrolling
                 || zooming
                 || return_notice.is_some()
-                || offer_readall
+                || matches!(readall_due, Some(ReadDue::Offer(_)))
             {
                 notices.retain(|notice| {
                     let notice = notice.strip_prefix(LOGIN_CHECK_PREFIX).unwrap_or(notice);
@@ -5835,12 +5873,15 @@ impl TaskMachine {
             if zooming {
                 let n = self.repetition.zooming.rounds;
                 notices.push(format!("You have zoomed into this same screen for {n} rounds. The full picture and the zoomed ones show all the detail there is; zooming again will not show more. Read the values now: write note with what you can read, then go on, or done \"answer\" if that is all the user asked for."));
-            } else if offer_readall {
+            } else if let Some(ReadDue::Offer(notice)) = readall_due {
                 // A delayed offer takes the place of either scroll warning for this reply only.
                 if let Some(page) = self.scroll_pages.last_mut() {
-                    page.read_or_offered = true;
+                    page.read_offer = Some(ReadOffer {
+                        windows: picture.scene.window_count,
+                        rounds: 0,
+                    });
                 }
-                notices.push(READALL_NOTICE.into());
+                notices.push(notice.into());
             } else if let Some(n) = page_scroll_rounds {
                 block_scroll = true;
                 notices.push(format!(r#"You have scrolled this page up and down for {n} rounds, and one value still cannot be read here. More scrolling, zooming or clicking on this page will not show it. Your reply must start with note "what is missing" (for example note "price of X: not readable on this page"), then go on with the next part of the task without it, on another page. If nothing else is left, write done and say what is missing. A scroll in this reply will not run."#));
@@ -5863,10 +5904,11 @@ impl TaskMachine {
             .iter()
             .any(|notice| notice.starts_with("Local apps ("));
         let other_apps = if has_full_list { None } else { running_apps };
+        if self.done_check.cleanup_only() {
+            self.page_copy = PageCopy::default();
+        }
         let prompt = super::context::RoundPrompt {
-            // A repaint or a rejected extra picture can restart this same
-            // round before the first word. Only that retry gets the same copy.
-            page: seed.page_text.clone().filter(|_| picture.is_some()),
+            page: picture.and_then(|_| self.page_copy.prompt(&mut notices)),
             picture,
             list_cleanup: self.cleaning_up_at_list(),
             tab_strip: match tabs {
@@ -5898,21 +5940,21 @@ impl TaskMachine {
             }
         }
         let sent_tab_strip = request.has_tab_strip;
-        let turn = self.next_turn;
-        self.next_turn += 1;
-        effects.push(Effect::StartTurn {
-            epoch: self.run_epoch,
-            turn,
-            request,
-        });
         self.prepare_round(seed, fetch.map(|success| success.picture), measurement, now);
         if let Some(round) = self.round.as_mut() {
             round.page = prepared.page;
+            round.inspection_only = inspection_only;
             round.first_window_warning = first_window_warning;
             round.sent_tab_strip = sent_tab_strip;
             round.block_scroll = block_scroll;
             round.tab_protection = tab_protection;
         }
+        self.send_or_read(
+            request,
+            readall_due == Some(ReadDue::Automatic),
+            now,
+            effects,
+        );
     }
 
     fn prepare_round(
@@ -5931,7 +5973,7 @@ impl TaskMachine {
         let automatic = seed.closing_tabs.is_some();
         self.round = Some(Round {
             logical: seed.logical,
-            turn: self.next_turn - 1,
+            turn: self.next_turn - u64::from(automatic),
             epoch: self.run_epoch,
             picture,
             page: None,
@@ -5954,6 +5996,7 @@ impl TaskMachine {
             valid_zooms: 0,
             other_valid_commands: 0,
             only_wait: true,
+            inspection_only: false,
             cleanup_action: false,
             first_window_warning: false,
             unchanged,
@@ -5989,7 +6032,7 @@ impl TaskMachine {
             batch_notice: None,
             zoom_next: None,
             keeping: None,
-            read: None,
+            pending_request: None,
             checking_apps: false,
             done_check_pending: None,
             say_pending: false,
@@ -6210,17 +6253,28 @@ impl TaskMachine {
             self.app_exit = None;
         }
         let outcome = match result {
-            ActionResult::Page(Some(mut page))
-                if matches!(active.command, Command::ReadAll { .. }) =>
+            ActionResult::Page(Some(page))
+                if matches!(active.command, Command::ReadAll { .. })
+                    && !round.say_pending
+                    && !active.focus_changed
+                    && round.picture.as_ref().is_some_and(|p| {
+                        p.scene.focused_window_key == self.latest_focus
+                            && p.scene.focused_window_title == self.latest_title
+                    }) =>
             {
-                let title = self.latest_title.as_deref().unwrap_or_default();
-                let summary = page.summary(&sanitize_title(title, 80));
-                page.number_links(&mut self.page_links);
-                round.read = Some(Arc::new(page));
-                CommandOutcome::Listed(summary)
+                self.page_copy.received(
+                    page,
+                    self.latest_title.as_deref().unwrap_or_default(),
+                    &mut self.page_links,
+                    round.pending_request.is_some(),
+                )
             }
             _ => CommandOutcome::from_action(&result),
         };
+        if let Some(request) = round.pending_request.take() {
+            self.finish_automatic_read(request, outcome, now, effects);
+            return;
+        }
         let command = active.command.clone();
         let sequence = active.sequence;
         let focused_address =
@@ -6480,7 +6534,6 @@ impl TaskMachine {
                 };
                 if !round.text_started && text.chars().any(|c| !c.is_whitespace()) {
                     round.text_started = true;
-                    round.seed.page_text = None;
                     self.timing.first_text.get_or_insert(now);
                     if let Some(picture) = &round.picture {
                         self.click_wait
@@ -6785,6 +6838,7 @@ impl TaskMachine {
             self.done_check.confirmed = true;
         }
         round.cleanup_action |= !matches!(line, Command::Note { .. });
+        self.page_copy.command(&line);
         let sequence = round.count_command(&line);
         match line {
             Command::Keep { x1, y1, x2, y2, .. } => {
@@ -6957,19 +7011,6 @@ impl TaskMachine {
             && self.latest_title.as_deref().map(without_unread_count) == page_title(scene)
     }
 
-    fn readall_due(&self, scene: &SceneState) -> bool {
-        self.scroll_pages.last().is_some_and(|page| {
-            !page.read_or_offered && page.total.rounds + page.total.other_rounds >= 2
-        }) && scene.can_read_page
-            && self.latest_can_read_page
-            && readall_focus(scene, self.latest_text_focus)
-            && scene.window_count > 0
-            && !scene.blank
-            && !self.latest_blank
-            && !page_title(scene)
-                .is_some_and(|title| blank_tab(title) || image_file(title).is_some())
-    }
-
     fn visit_scroll_page(&mut self, scene: &SceneState) -> Option<usize> {
         let page = Page::new(self.target.app_id(), scene);
         if let Some(last) = self
@@ -6993,7 +7034,7 @@ impl TaskMachine {
             ScrollPage {
                 page,
                 firm_changes: 0,
-                read_or_offered: false,
+                read_offer: None,
                 total: ScrollTotal::default(),
             }
         };
@@ -7026,17 +7067,20 @@ impl TaskMachine {
             self.first_window = None;
             self.windows_seen.insert(self.target.app_id().to_owned());
         }
+        let focus_changed = self.latest_focus != scene.focused_window_key;
+        let page_changed = focus_changed || self.latest_title != scene.focused_window_title;
+        // Never pair the copy with a different window or title, even on a stale fetch.
+        if page_changed {
+            self.page_copy = PageCopy::default();
+        }
         if frame < self.latest_frame {
             return;
         }
         self.own_windows.observe(scene, &self.target);
-        let focus_changed = self.latest_focus != scene.focused_window_key;
         if self.latest_frame != 0 && focus_changed {
             self.address_bar_possible = false;
         }
-        if self.latest_frame != 0
-            && (focus_changed || self.latest_title != scene.focused_window_title)
-        {
+        if self.latest_frame != 0 && page_changed {
             if !self.same_page(scene) {
                 self.repetition.scrolling = ScrollRun::default();
                 self.repetition.zooming = ZoomRun::default();
@@ -7045,6 +7089,7 @@ impl TaskMachine {
             // A stale result for the previous page must not count on this one.
             if let Some(active) = self.round.as_mut().and_then(|round| round.active.as_mut()) {
                 active.single_click = None;
+                active.focus_changed |= matches!(active.command, Command::ReadAll { .. });
             }
         } else if self.latest_windows != scene.window_count
             || self.latest_text_focus != scene.text_focus
@@ -7621,13 +7666,8 @@ impl TaskMachine {
                     return;
                 };
                 // A failed copy is still an attempt, including a local refusal below.
-                if let Some(page) = self
-                    .scroll_pages
-                    .last_mut()
-                    .filter(|entry| entry.page.matches(self.target.app_id(), &picture.scene))
-                {
-                    page.read_or_offered = true;
-                }
+                self.read_attempts
+                    .insert(Page::new(self.target.app_id(), &picture.scene));
                 // Share the lease and cancellation path, but none of the state
                 // for input limits, click reactions, navigation or cleanup.
                 let id = self.next_command;
@@ -7656,7 +7696,13 @@ impl TaskMachine {
                         command: id,
                         frame: picture.frame,
                         focus: picture.scene.focused_window_key,
-                        action: AgentAction::ReadAll { part },
+                        action: AgentAction::ReadAll {
+                            part,
+                            automatic: round
+                                .pending_request
+                                .as_ref()
+                                .map(|_| ClickWindow::from(&picture.scene)),
+                        },
                     });
                     self.touch();
                 }
@@ -8298,6 +8344,7 @@ impl TaskMachine {
 
     fn replace_target(&mut self, replacement: Retarget, now: Instant, effects: &mut Vec<Effect>) {
         self.app_exit = None;
+        self.page_copy = PageCopy::default();
         self.pages.current = None;
         self.app_window = AppWindow::Other;
         self.slow_pages.address = None;
@@ -9060,6 +9107,18 @@ impl TaskMachine {
 
     fn close_interrupted_round(&mut self, now: Instant, effects: &mut Vec<Effect>) {
         if let Some(mut round) = self.round.take() {
+            // An automatic read is a task step, even if interrupted before the
+            // seat replies. There is no assistant turn to put into history.
+            if round.pending_request.is_some() {
+                if let Some(active) = round.active.take() {
+                    self.record_command_step(
+                        &active.command,
+                        &CommandOutcome::Interrupted,
+                        None,
+                        now,
+                    );
+                }
+            }
             if let Some(mut app) = round.app.take() {
                 // A correction can abandon a request without releasing the lease.
                 self.run_epoch += 1;
@@ -9081,6 +9140,7 @@ impl TaskMachine {
 
     fn abandon_work(&mut self, now: Instant, effects: &mut Vec<Effect>) {
         self.app_exit = None;
+        self.page_copy = PageCopy::default();
         self.preflight = None;
         self.change_seed = None;
         self.loading = None;
@@ -9150,6 +9210,7 @@ impl TaskMachine {
             self.begin_seed(round.seed, now, effects);
             return;
         }
+        self.page_copy.after_reply(&round);
         let attempted_input = round.attempted_input();
         let valid_commands = round.valid_commands;
         let engine_failure = round.engine_failure.clone();
@@ -9423,7 +9484,6 @@ impl TaskMachine {
             seed.click_y = self.last_click_y(&round);
         }
         seed.done_check = round.done_check_pending;
-        seed.page_text = round.read;
         seed.after_read = after_read;
         seed.zoom = round.zoom_next;
         self.begin_seed(seed, now, effects);
@@ -9872,7 +9932,7 @@ impl TaskMachine {
         }
         if !self.done_check.cleaning_up() && self.same_page(&picture.scene) {
             if let Some(page) = self.scroll_pages.last_mut() {
-                self.repetition.scrolling.count(round, &mut page.total);
+                self.repetition.scrolling.count(round, page);
             }
             self.repetition.zooming.count(round);
         } else {
@@ -11781,7 +11841,7 @@ mod tests {
     }
 
     #[test]
-    fn readall_ends_the_batch_and_only_the_next_picture_gets_the_page() {
+    fn readall_ends_the_batch_and_another_attempt_replaces_the_copy() {
         use super::super::engine::Part;
         let mut h = Harness::new(TaskSettings::default());
         let first = h.start_task();
@@ -11793,7 +11853,10 @@ mod tests {
         assert!(effects.iter().any(|effect| matches!(
             effect,
             Effect::Act {
-                action: AgentAction::ReadAll { part: 2 },
+                action: AgentAction::ReadAll {
+                    part: 2,
+                    automatic: None
+                },
                 focus: Some(_),
                 ..
             }
@@ -11847,9 +11910,16 @@ mod tests {
         assert!(request(&retry).messages.last().unwrap().parts.iter().any(
             |p| matches!(p, super::super::engine::Part::Page(p) if p.prompt().ends_with("private"))
         ));
-        h.text(3, "note \"retained fact\"\nlook\n");
-        let next = h.start_round(3, 4);
-        assert!(request(&next)
+        for (turn, reply) in [(3, "note \"retained fact\"\nlook\n"), (4, "look\n")] {
+            h.text(turn, reply);
+            let next = h.start_round(turn, turn + 1);
+            assert!(request(&next).messages.last().unwrap().parts.iter().any(
+                |p| matches!(p, super::super::engine::Part::Page(p) if p.prompt().ends_with("private"))
+            ));
+        }
+        h.text(5, "look\n");
+        let expired = h.start_round(5, 6);
+        assert!(request(&expired)
             .messages
             .iter()
             .flat_map(|m| &m.parts)
@@ -20296,6 +20366,7 @@ mod tests {
     fn scrolling_the_image_and_reopening_chrome_warns_once_then_pauses() {
         let mut h = Harness::apps();
         h.start_task();
+        already_read(&mut h);
         h.text(1, EXPORT);
         h.change_with_scene(2, h.now, 0.9, cursor("zoom-out"));
         h.result(1, ActionResult::Ok);
@@ -20894,6 +20965,7 @@ mod tests {
     fn done_in_the_fourteenth_picture_round_finishes_with_or_without_cleanup() {
         for cleanup in [false, true] {
             let mut h = magnifier_page();
+            already_read(&mut h);
             let mut next = scene();
             if cleanup {
                 next.window_count += 1;
@@ -20979,6 +21051,7 @@ mod tests {
     fn finding_the_real_button_after_a_long_scroll_ends_the_picture_watch() {
         for scrolls in [7, 13] {
             let mut h = painted_page();
+            already_read(&mut h);
             for n in 1..=scrolls {
                 let turn = n + 1;
                 h.text(turn, "scroll 100 80 down 3\nlook\n");
@@ -22890,9 +22963,17 @@ mod tests {
         request_text(&next)
     }
 
+    // Exercise the independent scroll and picture guards without inserting
+    // an extra seat command in tests that prescribe every command number.
+    fn already_read(h: &mut Harness) {
+        let page = h.machine.scroll_pages.last().unwrap().page.clone();
+        h.machine.read_attempts.insert(page);
+    }
+
     fn five_scrolls() -> Harness {
         let mut h = Harness::apps();
         h.start_task();
+        already_read(&mut h);
         for turn in 1..=5 {
             assert!(!scroll_round(&mut h, turn, alternating_scroll(turn)).contains(SCROLL_HINT));
         }
@@ -22904,6 +22985,7 @@ mod tests {
         for noted in [false, true] {
             let mut h = Harness::apps();
             h.start_task();
+            already_read(&mut h);
             if noted {
                 h.machine.context.add_note("another page");
             }
@@ -22966,6 +23048,7 @@ mod tests {
     fn scroll_run_needs_three_direction_changes_even_on_a_long_page() {
         let mut h = Harness::new(TaskSettings::default());
         h.start_task();
+        already_read(&mut h);
         for n in 1..=25 {
             assert!(!scroll_round(&mut h, n, SCROLL_DOWN).contains(SCROLL_HINT));
         }
@@ -22980,6 +23063,7 @@ mod tests {
     fn scroll_run_ignores_unread_counts_zoom_and_waits_and_counts_batches_once() {
         let mut h = Harness::new(TaskSettings::default());
         h.start_task();
+        already_read(&mut h);
         for turn in 1..=4 {
             let mut page = picture(turn + 1);
             page.scene.focused_window_title = Some(format!("({turn}) Window"));
@@ -24320,6 +24404,7 @@ mod tests {
         for (delay, warning, pause) in [(5000, 4, 12), (2000, 5, 30), (10000, 4, 12)] {
             let mut h = Harness::new(TaskSettings::default());
             h.start_task();
+            already_read(&mut h);
             for turn in 1..=pause {
                 h.text(turn, "wait 1000\nwait 1000\nlook\n");
                 h.tick(1000);

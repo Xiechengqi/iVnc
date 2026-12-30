@@ -392,7 +392,14 @@ mod tests {
             AgentAction::Key {
                 keysyms: vec![0xff0d],
             },
-            AgentAction::ReadAll { part: 2 },
+            AgentAction::ReadAll {
+                part: 2,
+                automatic: None,
+            },
+            AgentAction::ReadAll {
+                part: 1,
+                automatic: Some((&SceneState::default()).into()),
+            },
             AgentAction::ReplaceTab,
             AgentAction::Type {
                 text: "secret text".into(),

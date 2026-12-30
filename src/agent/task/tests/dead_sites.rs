@@ -335,6 +335,21 @@ fn bare_host_without_a_navigation_is_not_a_failure_and_a_user_message_resets_fai
 }
 
 #[test]
+fn readall_is_never_automatic_on_a_blocked_site() {
+    let mut h = browser_task("Read", page(1, "x.com"));
+    for turn in 1..=2 {
+        act_and_fetch(&mut h, turn, "key ctrl+r", page(turn + 1, "x.com"));
+    }
+    assert_eq!(h.machine.sites.blocked_page(), Some("x.com"));
+    for turn in 3..=7 {
+        let next = act_and_fetch(&mut h, turn, SCROLL_DOWN, page(turn + 1, "x.com"));
+        assert!(has_start_turn(&next, turn + 1) && act_commands(&next).is_empty());
+        assert!(request_text(&next).contains("x.com does not answer"));
+    }
+    assert!(h.machine.read_attempts.is_empty());
+}
+
+#[test]
 fn only_cleanup_is_admitted_and_an_allowed_action_resets_the_counter() {
     let reason = "not run: the answer is saved. Reply close \"Editor\".";
     for line in [
@@ -347,6 +362,7 @@ fn only_cleanup_is_admitted_and_an_allowed_action_resets_the_counter() {
         "switch Mail",
         "skill Test",
         "scroll 50 50 down 1",
+        "readall",
         "keep 0 0 100 100 \"picture\"",
         "wait 2001",
         "ask Again?",

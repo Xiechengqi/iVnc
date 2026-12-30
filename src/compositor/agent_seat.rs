@@ -71,8 +71,8 @@ pub struct AgentPasteHandle {
     pub completion: mpsc::UnboundedReceiver<String>,
 }
 
-/// The window key travels with the request. These must also still match
-/// before a click confirmed on fresh pictures can skip the pixel check.
+/// The window key travels with the request. Recheck these details too for
+/// automatic reads and clicks confirmed on fresh pictures.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct ClickWindow {
     title: Option<String>,
@@ -123,6 +123,8 @@ pub enum AgentAction {
     ReplaceTab,
     ReadAll {
         part: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        automatic: Option<ClickWindow>,
     },
     Type {
         text: String,
@@ -192,7 +194,7 @@ enum Step {
     TypeChar { keysym: u32, shift: bool },
     BeginType { text: String },
     StartPaste { text: String },
-    ReadAll { part: u32 },
+    ReadAll(u32, Option<ClickWindow>),
 }
 
 #[derive(Clone, Debug)]
@@ -620,7 +622,7 @@ impl AgentSeat {
                     // Freeze once, even for a chord, a drag or a long run of text.
                     if !matches!(
                         action.steps.front().map(|s| &s.step),
-                        Some(Step::ReadAll { .. })
+                        Some(Step::ReadAll(..))
                     ) {
                         self.observer.before_input(now);
                     }
@@ -634,7 +636,7 @@ impl AgentSeat {
             if !self.check_lease(injector, now) {
                 return;
             }
-            let reading = matches!(step.step, Step::ReadAll { .. });
+            let reading = matches!(step.step, Step::ReadAll(..));
             self.execute_step(injector, now, step.step);
             if reading {
                 // The compositor schedules pipe polling and the absolute
@@ -753,9 +755,13 @@ impl AgentSeat {
                     }
                 }
             }
-            Step::ReadAll { part } => {
+            Step::ReadAll(part, ref automatic) => {
                 if self.focus_failure(injector).is_some()
                     || !readall_app(injector.focused_app_id().as_deref())
+                    || automatic.as_ref().is_some_and(|expected| {
+                        let scene = injector.scene();
+                        !scene.can_auto_read() || &ClickWindow::from(&scene) != expected
+                    })
                 {
                     injector.cancel_read_page();
                     self.finish_action(injector, now, ActionResult::Page(None));
@@ -1301,10 +1307,10 @@ impl RunningAction {
                     }
                 }
             }
-            AgentAction::ReadAll { part } => {
+            AgentAction::ReadAll { part, automatic } => {
                 steps.push_back(TimedStep {
                     at: start,
-                    step: Step::ReadAll { part },
+                    step: Step::ReadAll(part, automatic),
                 });
             }
             AgentAction::Type { text } => {
@@ -1716,7 +1722,14 @@ mod tests {
             let mut h = Harness::new();
             h.fake.app_id = id.map(str::to_owned);
             let lease = h.acquire(h.base);
-            h.act(lease, 1, AgentAction::ReadAll { part: 1 });
+            h.act(
+                lease,
+                1,
+                AgentAction::ReadAll {
+                    part: 1,
+                    automatic: None,
+                },
+            );
             h.seat.service(&mut h.fake, h.base);
             assert!(h.fake.records.is_empty(), "{id:?}");
             assert_eq!(
@@ -1730,12 +1743,83 @@ mod tests {
     }
 
     #[test]
+    fn readall_automatic_can_start_in_a_stable_second_browser_window() {
+        let mut h = Harness::new();
+        h.fake.app_id = Some("browser".into());
+        h.fake.scene.can_read_page = true;
+        h.fake.scene.focused_window_title = Some("Results - Google Chrome".into());
+        h.fake.scene.window_count = 2;
+        let lease = h.acquire(h.base);
+        h.act(
+            lease,
+            1,
+            AgentAction::ReadAll {
+                part: 1,
+                automatic: Some(ClickWindow::from(&h.fake.scene)),
+            },
+        );
+        h.seat.service(&mut h.fake, h.base);
+        assert_eq!(h.fake.records, [Rec::Read]);
+    }
+
+    #[test]
+    fn readall_automatic_checks_the_live_window_before_and_during_the_copy() {
+        for change in ["input", "password", "dialog", "title", "blocked"] {
+            for started in [false, true] {
+                let mut h = Harness::new();
+                h.fake.app_id = Some("browser".into());
+                h.fake.scene.can_read_page = true;
+                let lease = h.acquire(h.base);
+                h.act(
+                    lease,
+                    1,
+                    AgentAction::ReadAll {
+                        part: 1,
+                        automatic: Some(ClickWindow::from(&h.fake.scene)),
+                    },
+                );
+                if started {
+                    h.seat.service(&mut h.fake, h.base);
+                    assert_eq!(h.fake.records, [Rec::Read]);
+                }
+                match change {
+                    "input" => h.fake.scene.text_focus = TextFocus::Text,
+                    "password" => h.fake.scene.text_focus = TextFocus::Password,
+                    "dialog" => h.fake.scene.window_count += 1,
+                    "title" => h.fake.scene.focused_window_title = Some("Other".into()),
+                    _ => h.fake.scene.can_read_page = false,
+                }
+                h.seat.service(&mut h.fake, h.base);
+                if started {
+                    assert_eq!(h.fake.records, [Rec::Read, Rec::CancelRead]);
+                } else {
+                    assert!(h.fake.records.is_empty());
+                }
+                assert_eq!(
+                    h.events.try_recv().unwrap(),
+                    AgentEvent::Result {
+                        command: 1,
+                        result: ActionResult::Page(None)
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
     fn readall_stops_before_releasing_the_lease_or_injecting_takeover_input() {
         for takeover in [false, true] {
             let mut h = Harness::new();
             h.fake.app_id = Some("browser".into());
             let lease = h.acquire(h.base);
-            h.act(lease, 1, AgentAction::ReadAll { part: 1 });
+            h.act(
+                lease,
+                1,
+                AgentAction::ReadAll {
+                    part: 1,
+                    automatic: None,
+                },
+            );
             h.seat.service(&mut h.fake, h.base);
             assert_eq!(h.fake.records, [Rec::Read]);
             if takeover {

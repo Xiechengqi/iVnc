@@ -101,6 +101,16 @@ pub struct SceneState {
     pub blank: bool,
 }
 
+impl SceneState {
+    pub(crate) fn can_auto_read(&self) -> bool {
+        self.can_read_page
+            && self.focused_window_key.is_some()
+            && self.window_count > 0
+            && !matches!(self.text_focus, TextFocus::Text | TextFocus::Password)
+            && !self.blank
+    }
+}
+
 #[derive(Clone, Copy, Debug, Hash, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct NormalizedRect {
     pub x1: u16,
@@ -1161,13 +1171,21 @@ impl super::Compositor {
             .iter()
             .filter(|surface| self.window_for_surface(surface).is_some())
             .count();
+        let text_focus = self.text_input.focus_state();
+        let readable_focus = match self.text_input.read_focus() {
+            super::text_input::ReadFocus::Blocked => false,
+            // A newly enabled field can still be waiting for its first commit.
+            super::text_input::ReadFocus::Field(_) => text_focus == TextFocus::Text,
+            super::text_input::ReadFocus::Page => true,
+        };
         SceneState {
             focused_window_title,
             focused_window_key,
             window_count,
-            text_focus: self.text_input.focus_state(),
+            text_focus,
             can_read_page: readable_app
-                && self.text_input.read_focus() != super::text_input::ReadFocus::Blocked,
+                && readable_focus
+                && !focused_window.is_some_and(|s| self.dialog_surfaces.contains(&s.id())),
             cursor_shape: cursor_shape(&self.cursor_status),
             blank: false,
         }
