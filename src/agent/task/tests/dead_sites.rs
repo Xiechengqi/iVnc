@@ -1166,3 +1166,250 @@ fn a_new_window_needs_a_click_and_no_evidence_of_history() {
         );
     }
 }
+
+const SEARCH_NOTICE: &str = "Searching by typing words in the address bar does not work here. Type a full search address instead, e.g. https://www.bing.com/search?q=WORDS.";
+
+#[track_caller]
+fn start_search(h: &mut Harness, turn: u64, words: &str) -> u64 {
+    let id = h.machine.next_command;
+    assert_ctrl_l(&h.reply(
+        turn,
+        &format!("key ctrl+l\ntype \"{words}\"\nkey enter\nlook\n"),
+    ));
+    assert!(act_commands(&h.result(id, ActionResult::Ok)).is_empty());
+    assert!(act_commands(&h.tick(119)).is_empty());
+    assert_eq!(typed_text(&h.tick(1)), words);
+    assert_return(&h.result(id + 1, ActionResult::Ok));
+    id + 2
+}
+
+#[test]
+fn explicit_address_bar_focus_then_words_and_enter() {
+    let mut h = browser_task("Search", page(1, "Guide"));
+    let enter = start_search(&mut h, 1, "plain words");
+    h.result(enter, ActionResult::Ok);
+    // A key starts a watch before the following input or look. Type does not.
+    assert!(h.machine.round.as_ref().unwrap().watch.is_some());
+    h.tick(120);
+    assert_eq!(h.machine.phase, Phase::Settling);
+    assert_eq!(fetches(&h.tick(280)), [2]);
+    assert_eq!(h.machine.steps_in_quota, 1);
+}
+
+#[test]
+fn failed_address_bar_search_notice_refusal_and_search_site_failure() {
+    let mut h = browser_task("上海中心大厦有多高", page(1, "New Tab"));
+    let text = submit(&mut h, 1, "上海中心大厦 高度 层数", "www.google.com");
+    assert!(text.contains(SEARCH_NOTICE), "{text}");
+    assert!(!h.machine.sites.blocked("google.com"));
+
+    // The second turn is already on the error page. Open a new tab for the retry.
+    act_and_fetch(&mut h, 2, "key ctrl+t", page(3, "New Tab"));
+    refused(
+        &mut h,
+        3,
+        "type \"上海中心大厦 多少层\"\nkey enter\n",
+        &format!("not typed: {SEARCH_NOTICE}"),
+    );
+    assert_eq!(h.machine.steps.last().unwrap().text, "type 10 characters");
+    assert!(has_start_turn(
+        &h.round_with_picture(4, page(4, "New Tab"), None),
+        4
+    ));
+
+    // A different site answering does not rehabilitate the default search engine.
+    submit(
+        &mut h,
+        4,
+        "https://www.bing.com/search?q=上海中心大厦",
+        "上海中心大厦 - Bing",
+    );
+    assert!(!h.machine.sites.blocked("bing.com"));
+    assert!(h.machine.sites.search_refusal().is_some());
+    submit(&mut h, 5, "https://google.com/", "www.google.com");
+    assert!(h.machine.sites.blocked("google.com"));
+    refused(
+        &mut h,
+        6,
+        "type \"https://www.google.com/search?q=x\\n\"\n",
+        "not run: google.com does not answer",
+    );
+}
+
+#[test]
+fn wikipedia_search_still_loading_under_new_tab_teaches_the_lesson_until_results_arrive() {
+    let mut h = browser_task("上海中心大厦有多高", page(1, "New Tab"));
+    let enter = start_search(&mut h, 1, "上海中心大厦 高度 层数");
+    h.result(enter, ActionResult::Ok);
+    assert_eq!(fetches(&h.tick(400)), [2]);
+    assert!(!has_start_turn(
+        &h.round_with_picture(2, chrome_page(2, true, 255), None),
+        2
+    ));
+    assert!(h.machine.sites.search_refusal().is_none());
+    assert_eq!(fetches(&h.loading_for(20)), [2]);
+    let frame = h.machine.latest_frame + 1;
+    let slow = h.round_with_picture(2, chrome_page(frame, true, 255), None);
+    let text = request_text(&slow);
+    assert!(text.contains(SEARCH_NOTICE), "{text}");
+
+    h.reply(2, "look\n");
+    let blank = h.round_with_picture(3, chrome_page(frame + 1, false, 255), None);
+    assert!(has_start_turn(&blank, 3));
+    assert!(h.machine.sites.search_refusal().is_some());
+    h.reply(3, "look\n");
+    let late = h.round_with_picture(4, page(frame + 2, "上海中心大厦 - Google Search"), None);
+    assert!(has_start_turn(&late, 4));
+    assert!(!request_text(&late).contains(SEARCH_NOTICE));
+    assert!(h.machine.sites.search_refusal().is_none());
+    start_search(&mut h, 4, "上海中心大厦 多少层");
+}
+
+#[test]
+fn a_new_tab_search_failure_attributes_the_host_when_the_failed_page_shows_it() {
+    let mut h = browser_task("Search", page(1, "New Tab"));
+    let enter = start_search(&mut h, 1, "plain words");
+    h.result(enter, ActionResult::Ok);
+    assert_eq!(fetches(&h.tick(400)), [2]);
+    assert!(!has_start_turn(
+        &h.round_with_picture(2, chrome_page(2, true, 255), None),
+        2
+    ));
+    assert_eq!(fetches(&h.loading_for(20)), [2]);
+    let frame = h.machine.latest_frame + 1;
+    let slow = h.round_with_picture(2, chrome_page(frame, true, 255), None);
+    assert!(request_text(&slow).contains(SEARCH_NOTICE));
+
+    h.reply(2, "look\n");
+    let failed = h.round_with_picture(3, page(frame + 1, "www.google.com"), None);
+    assert!(has_start_turn(&failed, 3));
+    assert!(h.machine.sites.search_refusal().is_some());
+    submit(&mut h, 3, "https://google.com/", "www.google.com");
+    assert!(h.machine.sites.blocked("google.com"));
+}
+
+#[test]
+fn only_content_in_the_search_tab_clears_the_lesson() {
+    for switch in ["look", "key ctrl+tab", "window"] {
+        let mut h = browser_task("Search", page(1, "New Tab"));
+        submit(&mut h, 1, "plain words", "www.google.com");
+        assert!(h.machine.sites.search_refusal().is_some());
+        let mut results = page(3, "Results - Google Search");
+        if switch == "key ctrl+tab" {
+            act_and_fetch(&mut h, 2, switch, results);
+        } else {
+            if switch == "window" {
+                results.scene.focused_window_key = Some(uuid::Uuid::from_u128(42));
+            }
+            h.reply(2, "look\n");
+            assert!(has_start_turn(&h.round_with_picture(3, results, None), 3));
+        }
+        assert_eq!(
+            h.machine.sites.search_refusal().is_none(),
+            switch == "look",
+            "{switch}"
+        );
+    }
+}
+
+#[test]
+fn search_words_in_a_field_or_unconfirmed_bar_are_never_refused() {
+    for focus in [
+        TextFocus::Text,
+        TextFocus::Password,
+        TextFocus::None,
+        TextFocus::Unknown,
+    ] {
+        let mut h = browser_task("Search", page(1, "New Tab"));
+        submit(&mut h, 1, "上海中心大厦 高度", "www.google.com");
+        let mut field = page(3, "Guide");
+        field.scene.text_focus = focus;
+        act_and_fetch(&mut h, 2, "key ctrl+tab", field);
+        assert!(h.machine.sites.search_refusal().is_some());
+        let id = h.machine.next_command;
+        assert_eq!(
+            typed_text(&h.reply(3, "type \"上海中心大厦 高度\"\nkey enter\n")),
+            "上海中心大厦 高度"
+        );
+        assert_return(&h.result(id, ActionResult::Ok));
+    }
+
+    for doubtful in ["http://", "covid-19"] {
+        let mut h = browser_task("Search", page(1, "New Tab"));
+        submit(&mut h, 1, "plain words", "www.google.com");
+        assert_ctrl_l(&h.reply(2, &format!("key ctrl+l\ntype \"{doubtful}\"\n")));
+        h.result(4, ActionResult::Ok);
+        assert_eq!(typed_text(&h.tick(120)), doubtful);
+    }
+}
+
+#[test]
+fn a_repeat_search_after_explicit_focus_stops_before_typing_or_enter() {
+    for focus in ["key ctrl+l", "key ctrl+t", "click 50 14"] {
+        let mut h = browser_task("Search", page(1, "New Tab"));
+        submit(&mut h, 1, "plain words", "www.google.com");
+        assert_eq!(
+            act_commands(&h.reply(2, &format!("{focus}\ntype \"other words\"\nkey enter\n"))),
+            [4]
+        );
+        h.result(4, ActionResult::Ok);
+        assert!(act_commands(&h.tick(120)).is_empty());
+        assert_eq!(h.machine.next_command, 5);
+        assert_eq!(
+            h.machine.steps.last().unwrap().result,
+            StepResult::Rejected(format!("not typed: {SEARCH_NOTICE}"))
+        );
+    }
+}
+
+#[test]
+fn a_search_page_with_content_or_a_user_event_clears_the_lesson() {
+    let mut h = browser_task("Search", page(1, "New Tab"));
+    submit(
+        &mut h,
+        1,
+        "上海中心大厦 高度",
+        "上海中心大厦 - Google Search",
+    );
+    assert!(h.machine.sites.search_refusal().is_none());
+
+    for event in ["message", "resume", "takeover"] {
+        let mut h = browser_task("Search", page(1, "New Tab"));
+        submit(&mut h, 1, "上海中心大厦 高度", "Error");
+        assert!(h.machine.sites.search_refusal().is_some(), "{event}");
+        match event {
+            "message" => {
+                h.input(Input::Say {
+                    text: "try again".into(),
+                });
+            }
+            "resume" => {
+                h.input(Input::Pause);
+                h.input(Input::Resume);
+            }
+            _ => {
+                h.input(Input::Port(AgentPortEvent::Preempted {
+                    lease: LEASE,
+                    command: None,
+                    escape: false,
+                }));
+            }
+        }
+        assert!(h.machine.sites.search_refusal().is_none(), "{event}");
+    }
+}
+
+#[test]
+fn the_example_is_not_bing_when_bing_itself_is_blocked() {
+    let mut h = browser_task("Search", page(1, "New Tab"));
+    submit(&mut h, 1, "https://www.bing.com/search?q=a", "Error");
+    submit(&mut h, 2, "https://www.bing.com/search?q=b", "www.bing.com");
+    assert!(h.machine.sites.blocked("bing.com"));
+    let enter = start_search(&mut h, 3, "上海中心大厦 高度");
+    h.result(enter, ActionResult::Ok);
+    h.tick(400);
+    let text = request_text(&h.round_with_picture(4, page(4, "www.google.com"), None));
+    let notice = "Searching by typing words in the address bar does not work here. Type the full address of another search engine instead.";
+    assert!(text.lines().any(|line| line == notice), "{text}");
+    assert_eq!(h.machine.sites.search_refusal(), Some(notice));
+}

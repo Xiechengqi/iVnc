@@ -1,13 +1,88 @@
 use super::{
     browser_suffix, logical_click_point, page_title, screen_returns, tab_title, Command,
-    KEY_Escape as ESCAPE, Modifiers, MouseButton, Round, SceneState, TaskMachine, WindowHistory,
+    KEY_Escape as ESCAPE, Modifiers, MouseButton, Page, Round, SceneState, TaskMachine,
+    WindowHistory,
 };
+use std::collections::VecDeque;
 use xkbcommon::xkb::keysyms::{
     KEY_ISO_Left_Tab as LEFT_TAB, KEY_Shift_L as SHIFT_L, KEY_Tab as TAB,
 };
 
 pub(super) fn starts_closing(command: &Command) -> bool {
     command.closes_window() || matches!(command, Command::Close { .. } | Command::CloseTabs)
+}
+
+pub(super) const UNWRITTEN_CLOSE: &str = "not pressed: you wrote nothing down from this page. Write note \"...\" with what you need or done \"answer\", then close it. If you need nothing from it, close it again.";
+
+struct ReadClosePage {
+    page: Page,
+    read: bool,
+    written: bool,
+    refused: bool,
+}
+
+#[derive(Default)]
+pub(super) struct ReadCloseGuard {
+    pages: VecDeque<ReadClosePage>,
+}
+
+impl ReadCloseGuard {
+    fn entry(&mut self, id: &str, scene: &SceneState) -> &mut ReadClosePage {
+        let index = self
+            .pages
+            .iter()
+            .position(|entry| entry.page.matches(id, scene))
+            .unwrap_or_else(|| {
+                if self.pages.len() == 8 {
+                    self.pages.pop_front();
+                }
+                self.pages.push_back(ReadClosePage {
+                    page: Page::new(id, scene),
+                    read: false,
+                    written: false,
+                    refused: false,
+                });
+                self.pages.len() - 1
+            });
+        &mut self.pages[index]
+    }
+
+    pub(super) fn read(&mut self, id: &str, scene: &SceneState) {
+        self.entry(id, scene).read = true;
+    }
+
+    pub(super) fn written(&mut self) {
+        for entry in &mut self.pages {
+            entry.written = true;
+        }
+    }
+
+    fn unwritten(&self, id: &str, scene: &SceneState) -> bool {
+        self.pages.iter().any(|entry| {
+            entry.page.matches(id, scene) && entry.read && !entry.written && !entry.refused
+        })
+    }
+
+    pub(super) fn refuse(&mut self, id: &str, scene: &SceneState) {
+        self.entry(id, scene).refused = true;
+    }
+
+    pub(super) fn forget_app(&mut self, id: &str) {
+        self.pages.retain(|entry| entry.page.id != id);
+    }
+}
+
+fn login_page(title: Option<&str>) -> bool {
+    let Some(title) = title else {
+        return false;
+    };
+    let lower = title.to_lowercase();
+    lower.contains("login")
+        || lower.contains("log in")
+        || lower.contains("signin")
+        || lower.contains("sign in")
+        || title.contains("登录")
+        || title.contains("登入")
 }
 
 #[derive(Clone, Debug)]
@@ -34,6 +109,31 @@ impl CloseDialog {
 }
 
 impl TaskMachine {
+    pub(super) fn unwritten_close(&self, round: &Round, command: &Command) -> bool {
+        if self.done_check.cleaning_up()
+            || matches!(self.done_check.dialog, Some(CloseDialog::Open(_)))
+        {
+            return false;
+        }
+        let closing = if command.closes_window() {
+            true
+        } else if let Command::Close { name } = command {
+            self.started_app(name)
+                .is_some_and(|(id, _)| id == self.target.app_id())
+        } else {
+            false
+        };
+        if !closing {
+            return false;
+        }
+        let Some(picture) = round.picture.as_ref() else {
+            return false;
+        };
+        let scene = &picture.scene;
+        !login_page(scene.focused_window_title.as_deref())
+            && self.read_close.unwritten(self.target.app_id(), scene)
+    }
+
     // The closing key can arrive before the final line of a streamed reply.
     // Only replace a known lone temporary tab, never a separate window.
     pub(super) fn replace_last_tab(&self, round: &Round) -> bool {

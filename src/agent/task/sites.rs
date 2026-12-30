@@ -2,8 +2,8 @@
 // path, user information or query is an identifier for the requested site.
 use super::{
     browser_suffix, clean_page_title, page_title, plain_left_click, screen_returns::reload,
-    web_address, web_error_title, AppWindow, Command, KEY_Return, Round, SceneState, TaskMachine,
-    TextFocus, ALT_L, CTRL_L,
+    web_address, web_error_title, AppWindow, Command, CommandOutcome, KEY_Return, Round,
+    SceneState, TaskMachine, ALT_L, CTRL_L,
 };
 use std::collections::VecDeque;
 
@@ -62,6 +62,13 @@ pub(super) fn host(address: &str) -> Option<String> {
     Some(host.to_owned())
 }
 
+pub(super) fn search_words(line: &str) -> bool {
+    let trimmed = line.trim();
+    !trimmed.is_empty()
+        && host(trimmed).is_none()
+        && (trimmed.contains(char::is_whitespace) || trimmed.chars().all(|c| c.is_alphanumeric()))
+}
+
 pub(super) fn site(host: &str) -> &str {
     if host.contains(':') || host.parse::<std::net::Ipv4Addr>().is_ok() {
         return host;
@@ -95,17 +102,26 @@ pub(in crate::agent) struct WebApp {
     pub site: String,
 }
 
+enum Typed {
+    Text(Option<String>),
+    Search,
+}
+
 #[derive(Default)]
 pub(super) struct Sites {
     failures: VecDeque<(String, usize)>,
     current: Option<String>,
-    // A search submission leaves the site too. A bare Enter without any
-    // typing does not establish a change of address.
-    typed: Option<Option<String>>,
+    // A form or search submission leaves the site too. A bare Enter without
+    // any typing does not establish a change of address.
+    typed: Option<Typed>,
     focus: Option<uuid::Uuid>,
     // Consume a successful submission or reload at most once, even when
     // the resulting picture is fetched repeatedly.
     pending: bool,
+    // The failure consumes pending, but results can arrive late in this tab.
+    search_page: bool,
+    search_failed: bool,
+    search_site_counted: bool,
 }
 
 impl Sites {
@@ -113,6 +129,8 @@ impl Sites {
         self.typed = None;
         self.current = None;
         self.pending = false;
+        self.search_page = false;
+        self.search_site_counted = false;
     }
 
     pub(super) fn blocked(&self, site: &str) -> bool {
@@ -120,11 +138,26 @@ impl Sites {
     }
 
     pub(super) fn known_page(&self) -> bool {
-        self.current.is_some()
+        self.current.is_some() || self.search_page
     }
 
     pub(super) fn blocked_page(&self) -> Option<&str> {
         self.current.as_deref().filter(|site| self.blocked(site))
+    }
+
+    pub(super) fn search_notice(&self) -> Option<&'static str> {
+        self.search_refusal().filter(|_| self.search_page)
+    }
+
+    pub(super) fn search_refusal(&self) -> Option<&'static str> {
+        if !self.search_failed {
+            return None;
+        }
+        Some(if self.blocked("bing.com") {
+            "Searching by typing words in the address bar does not work here. Type the full address of another search engine instead."
+        } else {
+            "Searching by typing words in the address bar does not work here. Type a full search address instead, e.g. https://www.bing.com/search?q=WORDS."
+        })
     }
 
     pub(super) fn notice(&self, site: &str) -> Option<String> {
@@ -132,9 +165,7 @@ impl Sites {
         Some(format!("{site} does not answer from here ({n} tries, also other addresses and apps). It will not be opened again in this task. Use another site and name it, or reply done and say that {site} cannot be reached."))
     }
 
-    pub(super) fn failed(&mut self) {
-        self.pending = false;
-        let Some(site) = &self.current else { return };
+    fn record_failure(&mut self, site: &str) {
         let n = self
             .failures
             .iter()
@@ -144,13 +175,39 @@ impl Sites {
         if self.failures.len() == CAPACITY {
             self.failures.pop_front();
         }
-        self.failures.push_back((site.clone(), n + 1));
+        self.failures.push_back((site.to_owned(), n + 1));
     }
 
-    pub(super) fn acted(&mut self, command: &Command, address: Option<&str>, tab_click: bool) {
+    pub(super) fn failed(&mut self) {
+        self.pending = false;
+        let already_counted = self.search_page && self.search_site_counted;
+        if self.search_page {
+            self.search_failed = true;
+        }
+        let Some(site) = self.current.clone() else {
+            return;
+        };
+        if already_counted {
+            return;
+        }
+        self.record_failure(&site);
+        self.search_site_counted |= self.search_page;
+    }
+
+    pub(super) fn acted(
+        &mut self,
+        command: &Command,
+        address: Option<&str>,
+        tab_click: bool,
+        search: bool,
+    ) {
         match command {
             Command::Type { text } => {
-                self.typed = Some(address.map(|host| site(host).to_owned()));
+                self.typed = Some(if search {
+                    Typed::Search
+                } else {
+                    Typed::Text(address.map(|host| site(host).to_owned()))
+                });
                 if text.ends_with('\n') {
                     self.submit();
                 }
@@ -173,9 +230,20 @@ impl Sites {
     }
 
     fn submit(&mut self) {
-        if let Some(site) = self.typed.take() {
-            self.current = site;
-            self.pending = self.current.is_some();
+        match self.typed.take() {
+            Some(Typed::Text(site)) => {
+                self.current = site;
+                self.pending = self.current.is_some();
+                self.search_page = false;
+                self.search_site_counted = false;
+            }
+            Some(Typed::Search) => {
+                self.current = None;
+                self.pending = true;
+                self.search_page = true;
+                self.search_site_counted = false;
+            }
+            None => {}
         }
     }
 
@@ -237,21 +305,35 @@ impl Sites {
                 }
             }
         }
-        let Some(current) = self.current.as_deref() else {
-            return;
-        };
-        if loading || scene.blank || (!web_app && !browser) {
+        if self.search_page && self.search_failed && !self.search_site_counted {
+            if let Some(site) = key {
+                self.record_failure(site);
+                self.search_site_counted = true;
+            }
+        }
+        if !self.known_page() || loading || scene.blank || (!web_app && !browser) {
             return;
         }
         // Chrome's sparse error page may look blank to the toolbar detector.
         // Only count a whole host, never a URL with a path or query.
-        let bare = !tab.contains(['/', '?', '#', '@']) && matches_host(current, key.unwrap_or(tab));
+        let bare = !tab.contains(['/', '?', '#', '@'])
+            && self
+                .current
+                .as_deref()
+                .is_some_and(|s| matches_host(s, key.unwrap_or(tab)));
         if web_error_title(tab) || bare {
             if self.pending {
                 self.failed();
             }
         } else if !blank && address.is_none() && clean_page_title(tab).is_some() {
-            self.failures.retain(|(s, _)| s != current);
+            if self.search_page {
+                self.search_failed = false;
+                self.search_page = false;
+                self.search_site_counted = false;
+            }
+            if let Some(current) = &self.current {
+                self.failures.retain(|(s, _)| s != current);
+            }
             self.pending = false;
             if !web_app {
                 self.current = None;
@@ -261,8 +343,8 @@ impl Sites {
 }
 
 impl TaskMachine {
-    pub(super) fn refused_site(&self, round: &Round, command: &Command) -> Option<String> {
-        if self.sites.failures.is_empty() {
+    pub(super) fn site_refusal(&self, round: &Round, command: &Command) -> Option<CommandOutcome> {
+        if self.sites.failures.is_empty() && !self.sites.search_failed {
             return None;
         }
         match command {
@@ -283,14 +365,16 @@ impl TaskMachine {
                 self.sites.blocked(&app.site).then(|| app.site.clone())
             }
             Command::Type { .. } => {
-                let scene = &round.picture.as_ref()?.scene;
-                if scene.text_focus == TextFocus::Password
-                    || self.latest_text_focus == TextFocus::Password
-                    || self.latest_focus != scene.focused_window_key
-                {
-                    return None;
-                }
-                let host = host(self.address_in_bar(round, command)?)?;
+                let line = self.address_in_bar(round, command)?;
+                let Some(host) = host(line) else {
+                    return if search_words(line) {
+                        self.sites
+                            .search_refusal()
+                            .map(CommandOutcome::SearchUnavailable)
+                    } else {
+                        None
+                    };
+                };
                 let site = site(&host);
                 self.sites.blocked(site).then(|| site.to_owned())
             }
@@ -304,5 +388,6 @@ impl TaskMachine {
             }
             _ => None,
         }
+        .map(CommandOutcome::Unreachable)
     }
 }
