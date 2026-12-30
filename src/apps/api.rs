@@ -24,6 +24,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+mod market_api;
+
 pub struct AppsState {
     pub shared: std::sync::OnceLock<std::sync::Weak<crate::web::SharedState>>,
     pub remote: Arc<crate::remote::store::RemoteStore>,
@@ -769,6 +771,7 @@ fn ensure_builtin_miao(store: &AppStore) -> Result<(), String> {
                 env_vars: None,
                 desktop_launch: Default::default(),
                 independent_runtime: false,
+                market: None,
                 web: None,
                 chrome: None,
                 proxy_url: None,
@@ -853,6 +856,7 @@ fn ensure_builtin_chrome(store: &AppStore) -> Result<(), String> {
                 env_vars: None,
                 desktop_launch: Default::default(),
                 independent_runtime: true,
+                market: None,
                 web: None,
                 chrome: Some(super::chrome::ChromeConfig::builtin()),
                 proxy_url: None,
@@ -930,6 +934,8 @@ pub(crate) fn chrome_devtools_port() -> u16 {
 
 pub fn router(state: Arc<AppsState>) -> Router {
     Router::new()
+        .route("/api/market", get(market_api::list))
+        .route("/api/market/install", post(market_api::install))
         .route("/api/apps", get(list_apps).post(add_app))
         .route("/api/apps/installed", get(installed_apps))
         .route("/api/apps/order", get(get_order).put(reorder_apps))
@@ -1092,6 +1098,7 @@ fn desktop_draft(state: &AppsState, body: &serde_json::Value) -> Result<ManagedA
             env_vars: None,
             desktop_launch: Default::default(),
             independent_runtime: true,
+            market: None,
             web: None,
             chrome: None,
             proxy_url: None,
@@ -1125,19 +1132,24 @@ async fn desktop_presets_for_app(
         Ok(app) => app,
         Err(error) => return err_response(StatusCode::BAD_REQUEST, error),
     };
-    let (chrome, webkit) = tokio::join!(
-        tokio::task::spawn_blocking(move || super::chrome::installation_for_app(&app)),
-        tokio::task::spawn_blocking(super::desktop::webkit_status),
-    );
+    let (chrome, webkit) = detect_browsers(app).await;
     json_response(
         StatusCode::OK,
         json!({"presets": [
             {"id": "custom", "name": "Custom command"},
-            {"id": "chrome", "name": "Chrome", "installation": chrome.ok()},
+            {"id": "chrome", "name": "Chrome", "installation": chrome},
             {"id": "web", "name": "Web app", "engine": "webkitgtk",
-                "installation": {"status": webkit.unwrap_or("unknown")}},
+                "installation": {"status": webkit}},
         ]}),
     )
+}
+
+async fn detect_browsers(app: ManagedApp) -> (Option<super::chrome::Installation>, &'static str) {
+    let (chrome, webkit) = tokio::join!(
+        tokio::task::spawn_blocking(move || super::chrome::installation_for_app(&app)),
+        tokio::task::spawn_blocking(super::desktop::webkit_status),
+    );
+    (chrome.ok(), webkit.unwrap_or("unknown"))
 }
 
 async fn chrome_preview(
@@ -1600,6 +1612,14 @@ async fn add_app(
     State(state): State<Arc<AppsState>>,
     axum::extract::Json(body): axum::extract::Json<serde_json::Value>,
 ) -> Response {
+    create_app(state, body, None).await
+}
+
+async fn create_app(
+    state: Arc<AppsState>,
+    body: serde_json::Value,
+    package: Option<&super::market::Package>,
+) -> Response {
     let _configuration = state.config_operations.lock().await;
     let mut name = match body.get("name").and_then(|v| v.as_str()) {
         Some(n) if !n.trim().is_empty() => n.to_string(),
@@ -1642,6 +1662,19 @@ async fn add_app(
             }
             Ok(None) => {}
             Err(e) => return err_response(StatusCode::INTERNAL_SERVER_ERROR, e),
+        }
+    }
+    if package.is_some() {
+        // Keep the name search and insert under the same configuration lock.
+        let names: HashSet<_> = match state.store.list() {
+            Ok(apps) => apps.into_iter().map(|app| app.name).collect(),
+            Err(e) => return err_response(StatusCode::INTERNAL_SERVER_ERROR, e),
+        };
+        let base = name.clone();
+        let mut suffix = 2;
+        while names.contains(&name) {
+            name = format!("{base} {suffix}");
+            suffix += 1;
         }
     }
     let remote_target = if app_type == AppType::RemoteApp {
@@ -1787,6 +1820,7 @@ async fn add_app(
         env_vars,
         desktop_launch,
         independent_runtime,
+        market: package.map(super::market::Package::origin),
         web: None,
         chrome: None,
         proxy_url: None,
@@ -1802,7 +1836,23 @@ async fn add_app(
             return err_response(StatusCode::BAD_REQUEST, error);
         }
     }
+    // Publish all skills before the row can be seen by readers (including AI).
+    let skills = package.map(|p| p.skills.as_slice()).unwrap_or_default();
+    if !skills.is_empty() {
+        let documents = skills.iter().map(|s| (s.name.as_str(), s.raw.as_str()));
+        if let Err(e) = state.skills.install(&app.id, documents) {
+            return err_response(StatusCode::INTERNAL_SERVER_ERROR, e);
+        }
+    }
+    let rollback_skills = || {
+        if !skills.is_empty() {
+            if let Err(e) = state.skills.delete_app(&app.id) {
+                log::warn!("Could not roll back skills for {}: {e}", app.id);
+            }
+        }
+    };
     if let Err(e) = state.store.add(&app) {
+        rollback_skills();
         return err_response(StatusCode::CONFLICT, e);
     }
 
@@ -1816,6 +1866,7 @@ async fn add_app(
     }
     if app.app_type == AppType::DesktopApp {
         if let Err(e) = state.write_desktop_entry(&app) {
+            rollback_skills();
             if let Err(delete_err) = state.store.delete(&app.id) {
                 log::warn!(
                     "Failed to roll back app {} after desktop entry error: {}",
@@ -1866,6 +1917,7 @@ async fn get_app(State(state): State<Arc<AppsState>>, Path(id): Path<String>) ->
             let pid = state.app_pid(&app);
             let size = datadir::durable_size(&app);
             let mut detail = app_json(&state, &app, &format!("{:?}", st).to_lowercase(), pid, size);
+            detail["market"] = json!(app.market);
             if app.webkit_url().is_some() {
                 detail["web_config"] = json!(app.web);
             }

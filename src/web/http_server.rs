@@ -599,6 +599,8 @@ fn worker_path_allowed(path: &str) -> bool {
 
 fn state_change_needs_same_origin(path: &str) -> bool {
     path.starts_with("/api/apps")
+        || path == "/api/market"
+        || path.starts_with("/api/market/")
         || path.starts_with("/api/remote/")
         || path.starts_with("/app-view/")
         || path == "/api/agent"
@@ -986,6 +988,8 @@ fn is_console_management_path(path: &str) -> bool {
         || path.starts_with("/api/console/")
         || path == "/api/apps"
         || path.starts_with("/api/apps/")
+        || path == "/api/market"
+        || path.starts_with("/api/market/")
         || path.starts_with("/api/remote/")
         || path == "/api/capabilities"
         || path.starts_with("/api/capabilities/")
@@ -2734,7 +2738,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn installed_programs_require_manager_login_and_are_read_only() {
+    async fn market_and_installed_programs_require_manager_login_and_inventory_is_read_only() {
         use super::{
             downloads, header, AppsState, Body, Extension, HttpPeerAddr, Request, Service,
         };
@@ -2776,6 +2780,17 @@ mod tests {
                 .await
                 .unwrap()
         };
+        assert_eq!(call(Request::get("/api/market")).await.status(), 401);
+        assert_eq!(
+            call(Request::post("/api/market/install")).await.status(),
+            401
+        );
+        for path in ["/api/market", "/api/market/install"] {
+            assert!(!worker_path_allowed(path));
+            let remote = Request::get(format!("/remote/v1/apps/shared/data{path}"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"));
+            assert_eq!(call(remote).await.status(), 404);
+        }
         let url = "/api/apps/installed?lang=zh";
         assert_eq!(call(Request::get(url)).await.status(), 401);
         let remote = Request::get("/remote/v1/apps/shared/data/api/apps/installed?lang=en")
@@ -3634,6 +3649,8 @@ mod tests {
             "/api/console/clipboard-policy/",
             "/api/console/settings",
             "/api/apps",
+            "/api/market",
+            "/api/market/install",
             "/api/agent/ws",
             "/api/agent/tasks",
             "/api/agent/tasks/42",
@@ -3681,6 +3698,8 @@ mod tests {
             "/api/console/sessions",
             "/api/console/display",
             "/api/apps",
+            "/api/market",
+            "/api/market/install",
             "/api/apps/chrome/start",
             "/api/apps/chrome/name",
             "/api/capabilities",
@@ -3704,6 +3723,7 @@ mod tests {
             "/ws-config",
             "/api/console",
             "/api/apps-status",
+            "/api/market-status",
             "/api/capabilities-extra",
             "/api/agent",
             "/api/agent/ws",
@@ -3719,8 +3739,9 @@ mod tests {
     }
 
     #[test]
-    fn agent_state_changes_use_the_same_origin_boundary_as_app_routes() {
+    fn agent_and_market_state_changes_use_the_same_origin_boundary_as_app_routes() {
         for path in [
+            "/api/market/install",
             "/api/agent/picture",
             "/api/agent",
             "/api/agent/config",

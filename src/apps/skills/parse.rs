@@ -4,13 +4,13 @@ use std::collections::BTreeMap;
 
 const MAX_DEPTH: usize = 16;
 
-pub(super) struct Document<'a> {
+pub(in crate::apps) struct Document<'a> {
     pub name: String,
     pub description: String,
     pub body: &'a str,
 }
 
-pub(super) fn valid_name(name: &str) -> bool {
+pub(in crate::apps) fn valid_name(name: &str) -> bool {
     (1..=64).contains(&name.len())
         && !name.starts_with('-')
         && !name.ends_with('-')
@@ -108,7 +108,7 @@ fn quote_colons(yaml: &str) -> String {
         .join("\n")
 }
 
-pub(super) fn parse(raw: &str, strict: bool) -> Result<Document<'_>, ApiError> {
+pub(in crate::apps) fn parse(raw: &str, strict: bool) -> Result<Document<'_>, ApiError> {
     if raw.len() > MAX_BYTES {
         return Err(super::too_large());
     }

@@ -1,6 +1,7 @@
 // Production settings controller, console, actions and modal input guard in
 // Chromium/WebKit. Privileged operations are intercepted; no service restarts or shutdowns.
 import test from 'node:test';
+import { openCustomApp } from './custom_app_form.mjs';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
@@ -66,7 +67,7 @@ const cases = [
         await frame.locator('#nav-apps').click();
         for (const viewport of [{ width: 1280, height: 720 }, { width: 390, height: 844 }]) {
             await page.setViewportSize(viewport);
-            await frame.locator('#add-app-btn').click();
+            await openCustomApp(frame);
             assert.equal(await frame.locator('#f-app-type').inputValue(), 'desktop');
             assert(await frame.locator('#app-skills').isHidden());
             assert(await frame.locator('#f-desktop-preset + button').evaluate(el => el === document.activeElement));

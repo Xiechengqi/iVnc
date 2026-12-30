@@ -15,6 +15,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=IVNC_REFRESH_MIAO");
     println!("cargo:rerun-if-env-changed=IVNC_MIAO_URL");
     println!("cargo:rerun-if-changed=web/ivnc/dist");
+    println!("cargo:rerun-if-changed=market");
 
     emit_build_metadata();
 

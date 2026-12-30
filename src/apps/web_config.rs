@@ -34,7 +34,7 @@ pub fn origin(url: &str) -> Option<String> {
     Some(Url::parse(url).ok()?.origin().ascii_serialization())
 }
 
-fn normalize_icon(data: &str) -> Result<String, ApiError> {
+pub(super) fn normalize_icon(data: &str) -> Result<String, ApiError> {
     let bad = || {
         ApiError::new(
             "web_icon_invalid",

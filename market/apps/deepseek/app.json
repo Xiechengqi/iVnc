@@ -1,0 +1,17 @@
+{
+  "id": "deepseek",
+  "name": {
+    "zh": "DeepSeek",
+    "en": "DeepSeek"
+  },
+  "summary": {
+    "zh": "向 AI 提问，分析问题。",
+    "en": "Ask AI questions and work through problems."
+  },
+  "category": "work",
+  "version": "1.0.0",
+  "homepage": "https://chat.deepseek.com/",
+  "kind": "web",
+  "url": "https://chat.deepseek.com/",
+  "color": "#4254d7"
+}

@@ -1,0 +1,17 @@
+{
+  "id": "xiaohongshu",
+  "name": {
+    "zh": "小红书",
+    "en": "Xiaohongshu"
+  },
+  "summary": {
+    "zh": "搜索生活笔记，发现好去处。",
+    "en": "Find tips and places to visit."
+  },
+  "category": "social",
+  "version": "1.0.0",
+  "homepage": "https://www.xiaohongshu.com/explore",
+  "kind": "web",
+  "url": "https://www.xiaohongshu.com/explore",
+  "color": "#e52747"
+}

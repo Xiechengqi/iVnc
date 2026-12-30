@@ -1,5 +1,5 @@
 //! Agent Skills live outside app data, so clearing a profile leaves them intact.
-mod parse;
+pub(super) mod parse;
 
 use super::error::ApiError;
 use rustix::fs::{renameat_with, RenameFlags};
@@ -16,7 +16,7 @@ use std::{
 };
 
 pub(crate) const MAX_BYTES: usize = 64 * 1024;
-const MAX_SKILLS: usize = 20;
+pub(super) const MAX_SKILLS: usize = 20;
 const DOCUMENT: &str = "SKILL.md";
 
 #[derive(Debug, Default, Serialize)]
@@ -295,6 +295,29 @@ impl SkillStore {
             entries.push(entry);
         }
         Ok(entries)
+    }
+
+    /// Stage a complete set for a new application. Never merge with or
+    /// overwrite an existing directory, even if a creation ID is reused.
+    pub(super) fn install<'a>(
+        &self,
+        id: &str,
+        documents: impl Iterator<Item = (&'a str, &'a str)>,
+    ) -> Result<(), ApiError> {
+        if !component(id) {
+            return Err(bad_name());
+        }
+        fs::create_dir_all(self.0.parent().unwrap()).map_err(io_error)?;
+        let root = Directory::open(&self.0, true).map_err(io_error)?;
+        let temp = crate::paths::private_temp_dir(&root.path()).map_err(io_error)?;
+        let staging = temp.path().file_name().unwrap().to_str().unwrap();
+        for (name, raw) in documents {
+            self.save(staging, name, raw, true)?;
+        }
+        renameat_with(&root.0, staging, &root.0, id, RenameFlags::NOREPLACE)
+            .map_err(|e| io_error(e.into()))?;
+        let _ = temp.keep();
+        Ok(())
     }
 
     pub(crate) fn save(

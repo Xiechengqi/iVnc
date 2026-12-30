@@ -1,6 +1,7 @@
 // Local browser regression against the production application form. Fixtures
 // model persistence and deliberately delay discovery/preview responses.
 import test from 'node:test';
+import { openCustomApp, chooseCustomApp } from './custom_app_form.mjs';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
@@ -27,7 +28,7 @@ function initialApps() {
         exec_command: a.chrome_config ? preview({ id: a.id, chrome_config: a.chrome_config }).exec_command : a.exec_command }));
 }
 async function add(page) {
-    await page.locator('#add-app-btn').click();
+    await openCustomApp(page);
     assert.equal(await page.locator('#f-app-type').inputValue(), 'desktop');
     await page.locator('#f-name').fill('New Chrome');
 }
@@ -52,6 +53,7 @@ const cases = [
         const opener = page.locator('#add-app-btn');
         await page.setViewportSize({ width: 1280, height: 720 });
         await opener.press('Enter');
+        await chooseCustomApp(page, button => button.press('Enter'));
         assert(await focused(picker));
         assert.deepEqual(await rows(), ['f-app-type', 'f-desktop-preset', 'f-name', 'f-exec']);
         assert(await page.locator('#f-autostart').isVisible());
@@ -81,7 +83,7 @@ const cases = [
     }],
     ['A3 – hand edits survive program, custom, web and Chrome changes, without stale payload fields', async ({ page, state, calls }) => {
         state.programs = [{ name: 'Editor', command: 'edit' }, { name: 'Notes', command: 'notes' }];
-        await page.locator('#add-app-btn').click();
+        await openCustomApp(page);
         const name = page.locator('#f-name'), exec = page.locator('#f-exec');
         const select = i => page.locator('#f-desktop-preset').selectOption({ index: i }, { force: true });
         await exec.fill('my-script --flag');
@@ -111,13 +113,13 @@ const cases = [
         assert.equal(await exec.inputValue(), 'edit --new');
         await select(4); assert.equal(await name.inputValue(), 'My own name');
         await page.locator('#modal-cancel').click();
-        await page.locator('#add-app-btn').click();
+        await openCustomApp(page);
         await name.fill('Typed first'); await select(3);
         assert.equal(await name.inputValue(), 'Typed first');
         assert.equal(await exec.inputValue(), 'edit');
     }],
     ['A3 – pasting a URL suggests a hostname until the user types a name', async ({ page, calls }) => {
-        await page.locator('#add-app-btn').click();
+        await openCustomApp(page);
         const name = page.locator('#f-name'), exec = page.locator('#f-exec');
         await exec.fill('https://example.com:8080/page');
         assert.equal(await name.inputValue(), 'example.com');
@@ -149,7 +151,7 @@ const cases = [
                 return new Promise(resolve => discovery.push({ signal: options.signal, resolve }));
             };
         });
-        const open = () => page.locator('#add-app-btn').click();
+        const open = () => openCustomApp(page);
         const close = () => page.locator('#modal-cancel').click();
         await open();
         await page.locator('#f-name').fill('While waiting');

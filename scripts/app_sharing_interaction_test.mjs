@@ -1,6 +1,7 @@
 // Local Chromium/WebKit regression against the production console and API-shaped
 // fixtures. Faults deliberately occur before and after persistence.
 import test from 'node:test';
+import { openCustomApp } from './custom_app_form.mjs';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -15,7 +16,7 @@ const writes = calls => calls.filter(c => c.method !== 'GET' && !/\/(desktop-pre
 const idle = page => page.waitForFunction(() => !document.querySelector('#modal-save').disabled);
 const closed = page => page.waitForFunction(() => !document.querySelector('#modal').classList.contains('show'));
 async function add(page, type = 'desktop') {
-    await page.locator('#add-app-btn').click();
+    await openCustomApp(page);
     // The styled select dispatches the native change event after a selection.
     await page.locator('#f-app-type').selectOption(type, { force: true });
     await page.locator('#f-name').fill('New desktop');

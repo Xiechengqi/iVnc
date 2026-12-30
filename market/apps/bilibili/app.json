@@ -1,0 +1,17 @@
+{
+  "id": "bilibili",
+  "name": {
+    "zh": "哔哩哔哩",
+    "en": "Bilibili"
+  },
+  "summary": {
+    "zh": "看视频、追番，发弹幕。",
+    "en": "Watch videos and anime with live comments."
+  },
+  "category": "video",
+  "version": "1.0.0",
+  "homepage": "https://www.bilibili.com/",
+  "kind": "web",
+  "url": "https://www.bilibili.com/",
+  "color": "#c53d76"
+}

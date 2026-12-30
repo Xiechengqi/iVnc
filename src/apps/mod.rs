@@ -12,6 +12,7 @@ pub mod desktop_entry;
 pub mod error;
 mod installed;
 pub mod launch;
+mod market;
 pub mod native;
 pub mod process;
 pub mod service_process;

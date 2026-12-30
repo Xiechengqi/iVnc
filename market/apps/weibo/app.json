@@ -1,0 +1,17 @@
+{
+  "id": "weibo",
+  "name": {
+    "zh": "微博",
+    "en": "Weibo"
+  },
+  "summary": {
+    "zh": "查看热搜和好友动态。",
+    "en": "See trending topics and updates from friends."
+  },
+  "category": "social",
+  "version": "1.0.0",
+  "homepage": "https://weibo.com/",
+  "kind": "web",
+  "url": "https://weibo.com/",
+  "color": "#ca4818"
+}

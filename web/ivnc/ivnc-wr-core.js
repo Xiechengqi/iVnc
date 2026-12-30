@@ -1774,7 +1774,7 @@ function createConsoleModalController(consoleEnabled) {
 		minimizeOverlayControllersExcept(controller);
 		releaseOverlayInput();
 		actionOpener = opener || document.activeElement;
-		pendingAction = { action, id: entry?.appId, name: entry?.appName || entry?.label, onUnavailable };
+		pendingAction = { action, id: entry?.appId, name: entry?.appName || entry?.label, onOpen: entry?.onOpen, onUnavailable };
 		frame.setAttribute('data-app-dialog', '');
 		modal.classList.add('app-dialog-only', 'minimized');
 		consoleBtn?.classList.remove('active');
