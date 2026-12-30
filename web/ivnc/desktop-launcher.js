@@ -44,14 +44,17 @@ export function createDesktopLauncher(streams, settings, connected, { refocus = 
     const popup = document.createElement('dialog');
     popup.className = 'launcher-popup allow-native-input';
     popup.tabIndex = -1;
+    popup.id = 'desktop-launcher-popup';
+    button.setAttribute('aria-controls', popup.id);
     if (enabled) document.body.append(popup);
     const rows = new Map(), starts = new Map(), errors = new Map();
-    let snapshot, catalog, request, intent, showTimer, refresh = false, byKeyboard = false, focusFirst = false;
+    let snapshot, catalog, request, intent, showTimer, refresh = false, byKeyboard = false;
     let tabs = new Map();
     const eligible = () => snapshot?.windows?.length === 0 && connected() && !document.hidden
         && !window.__ivncAuthRedirecting && !streams.coversDesktop()
         && !['starting', 'connecting'].includes(tabs.get(streams.restoreId())?.status);
     const visible = () => popup.open || eligible();
+    const firstButton = () => root.querySelector('button:not([hidden])');
 
     function state(app) {
         if (starts.has(app.id)) return 'starting';
@@ -66,15 +69,18 @@ export function createDesktopLauncher(streams, settings, connected, { refocus = 
     async function open(id) {
         const app = catalog?.get(id);
         if (!app || !visible() || state(app) === 'starting') return;
-        cancelChoice();
         const choice = intent = new AbortController();
-        // In the popup a choice counts until the person closes it. Any tab
-        // selected afterwards replaces it, as in the rest of the toolbar.
-        choice.kept = popup.open;
-        const wanted = () => choice.kept || (intent === choice && eligible());
+        // The POST can finish before the tab arrives. Keep checking the same
+        // choice even after success closes the popup.
+        choice.fromPopup = popup.open;
+        const wanted = () => intent === choice && (choice.fromPopup || eligible());
         const select = () => {
-            if (choice.kept) close();
+            if (choice.fromPopup) {
+                close();
+                button.blur(); // Let the newly selected frame take focus on load.
+            }
             streams.selectStarted(id, wanted);
+            if (choice.fromPopup) refocus();
         };
         if (state(app) === 'running') return select();
         starts.set(id, choice);
@@ -146,6 +152,7 @@ export function createDesktopLauncher(streams, settings, connected, { refocus = 
         button.setAttribute('aria-label', strings.title);
         popup.setAttribute('aria-label', strings.title);
         if (!root.isConnected) return;
+        const focused = document.activeElement;
         const failed = catalog === null;
         const apps = catalog ? [...catalog.values()] : [];
         title.hidden = !apps.length && !popup.open;
@@ -157,7 +164,6 @@ export function createDesktopLauncher(streams, settings, connected, { refocus = 
         add.hidden = !enabled || failed;
         add.textContent = strings.add;
         apps.sort((a, b) => Number(state(b) === 'running') - Number(state(a) === 'running'));
-        const focused = document.activeElement;
         let cursor = list.firstChild;
         for (const app of apps) {
             const row = rows.get(app.id) || createRow(app.id);
@@ -172,10 +178,10 @@ export function createDesktopLauncher(streams, settings, connected, { refocus = 
             cursor = next;
         }
         if (root.contains(focused) && focused !== document.activeElement) focused.focus({ preventScroll: true });
-        if (focusFirst && list.firstChild) {
-            focusFirst = false;
-            if (document.activeElement === popup) list.querySelector('button').focus();
-        }
+        // A refresh may remove the focused row or hide Retry. Don't leave
+        // focus on the document, where keystrokes go to the desktop.
+        if (popup.open && (!popup.contains(focused) || focused.closest('[hidden]')
+            || (byKeyboard && focused === popup && catalog !== undefined))) firstButton()?.focus();
     }
 
     function show() {
@@ -209,68 +215,85 @@ export function createDesktopLauncher(streams, settings, connected, { refocus = 
     }
     retry.onclick = () => { if (!request) load(); };
     add.onclick = () => openSettings('add', null, add);
-    const cancelChoice = () => {
-        if (intent) intent.kept = false;
-        intent = null;
-    };
 
     function openSettings(action, app, opener) {
-        if (popup.open) { close(); opener = button; }
+        if (popup.open) {
+            leave();
+            // Focusing the iframe now would dismiss Settings as it loads.
+            opener = byKeyboard ? button : refocus;
+        }
         settings.openAppAction(action, app, opener);
     }
 
     function close() {
         if (!popup.open) return;
-        popup.close(); // The browser puts the focus back where it was.
+        popup.close();
         root.remove();
         button.setAttribute('aria-expanded', 'false');
         onToggle(false);
         update();
     }
 
-    // Closing without a choice. An application may still be starting; it is
-    // left alone, but no longer comes to the front.
-    function dismiss() {
-        cancelChoice();
+    // Leave a start in progress, but don't bring it to the front later.
+    function leave() {
+        intent = null;
         close();
+    }
+
+    function dismiss() {
+        leave();
         if (byKeyboard) button.focus({ preventScroll: true });
         else refocus();
     }
 
     button.onclick = event => {
+        if (popup.open) return dismiss();
         byKeyboard = event.detail === 0;
-        if (root.isConnected) return root.querySelector('button:not([hidden])')?.focus();
+        if (root.isConnected) return firstButton()?.focus();
         if (document.documentElement.hasAttribute('data-ivnc-modal-blocked')) return;
         clearTimeout(showTimer);
         showTimer = null;
         releaseOverlayInput();
-        focusFirst = byKeyboard;
-        popup.showModal();
+        popup.show();
         popup.focus(); // Not whichever row happens to come first.
         button.setAttribute('aria-expanded', 'true');
         onToggle(true);
         show();
         load();
     };
-    popup.oncancel = event => { event.preventDefault(); dismiss(); };
+
+    // The dialog's backdrop covers the picture. Toolbar controls above it
+    // keep their own click, including the button's second press.
+    const closeForControl = event => {
+        if (popup.open && !popup.contains(event.target) && !button.contains(event.target)) leave();
+    };
+    document.addEventListener('pointerdown', closeForControl, true);
+
     popup.onclick = event => { if (event.target === popup) dismiss(); };
     popup.onkeydown = event => {
-        const step = { ArrowDown: 1, ArrowUp: -1 }[event.key];
+        if (event.key === 'Escape') {
+            event.preventDefault();
+            return dismiss();
+        }
+        const step = { ArrowDown: 1, ArrowUp: -1, Tab: event.shiftKey ? -1 : 1 }[event.key];
         if (!step) return;
         event.preventDefault();
         const buttons = [...root.querySelectorAll('button')].filter(node => node.getClientRects().length);
+        if (!buttons.length) return;
         const index = buttons.indexOf(document.activeElement);
         buttons.at(index < 0 && step < 0 ? -1 : (index + step) % buttons.length)?.focus();
     };
 
     function update() {
+        const unavailable = !snapshot || document.hidden || window.__ivncAuthRedirecting;
         if (popup.open) {
-            if (document.hidden || window.__ivncAuthRedirecting) dismiss();
+            if (unavailable) dismiss();
             return;
         }
         if (!eligible()) {
             clearTimeout(showTimer);
-            showTimer = intent = null;
+            showTimer = null;
+            if (unavailable || !intent?.fromPopup) intent = null;
             refresh = false;
             request?.abort();
             root.remove();
@@ -328,37 +351,35 @@ export function createDesktopLauncher(streams, settings, connected, { refocus = 
         paint();
     }
 
-    // Above the button, inside the visible part of the page.
-    function place() {
-        const view = window.visualViewport, anchor = button.getBoundingClientRect();
-        const left = view?.offsetLeft || 0, right = left + (view?.width || innerWidth);
-        const width = Math.min(392, right - left - 16);
-        const bottom = Math.min(toolbar.getBoundingClientRect().top, (view?.offsetTop || 0) + (view?.height || innerHeight)) - 8;
-        popup.style.width = `${width}px`;
-        popup.style.maxHeight = `${bottom - (view?.offsetTop || 0) - 8}px`;
-        popup.style.left = `${Math.max(left + 8, Math.min(anchor.left, right - width - 8))}px`;
-        popup.style.bottom = `${document.documentElement.clientHeight - bottom}px`;
-    }
-
     // #app already excludes the toolbar and docked sidebar. Restrict the
     // panel to the visual viewport when pinched, leaving the floating tool free.
     function layout() {
         if (!root.isConnected) return;
-        if (popup.open) return place();
         const area = host.getBoundingClientRect(), view = window.visualViewport;
         let left = view?.offsetLeft || 0, top = view?.offsetTop || 0;
         let right = Math.min(area.right, left + (view?.width || innerWidth));
-        let bottom = Math.min(area.bottom, top + (view?.height || innerHeight), toolbar.getBoundingClientRect().top);
+        // offsetTop excludes the translation while the toolbar slides into view.
+        const barTop = popup.open ? toolbar.offsetTop : toolbar.getBoundingClientRect().top;
+        let bottom = Math.min(area.bottom, top + (view?.height || innerHeight), barTop);
         left = Math.max(area.left, left);
         top = Math.max(area.top, top);
         if (assist && !assist.hidden) {
             const circle = assist.getBoundingClientRect();
             if (circle.left - left <= 9 || right - circle.right <= 9) {
-                const center = right - left >= 360;
+                const center = !popup.open && right - left >= 360;
                 if (center || circle.left - left <= 9) left += circle.width + 8;
                 if (center || right - circle.right <= 9) right -= circle.width + 8;
             } else if (circle.top - top <= 9) top = circle.bottom;
             else bottom = Math.min(bottom, circle.top);
+        }
+        if (popup.open) {
+            const width = Math.min(392, right - left - 16);
+            const anchor = button.getBoundingClientRect();
+            popup.style.width = `${width}px`;
+            popup.style.maxHeight = `${Math.max(0, bottom - top - 16)}px`;
+            popup.style.left = `${Math.max(left + 8, Math.min(anchor.left, right - width - 8))}px`;
+            popup.style.bottom = `${document.documentElement.clientHeight - bottom + 8}px`;
+            return;
         }
         root.style.inset = `${top - area.top}px ${area.right - right}px ${area.bottom - bottom}px ${left - area.left}px`;
     }
@@ -368,7 +389,7 @@ export function createDesktopLauncher(streams, settings, connected, { refocus = 
         if (event.key !== 'Tab' || event.ctrlKey || event.metaKey || event.altKey || event.isComposing
             || !root.isConnected || !event.target.matches?.('body, html, #overlayInput, .ivnc-text-input')
             || document.documentElement.hasAttribute('data-ivnc-modal-blocked')) return;
-        const target = event.shiftKey && !add.hidden ? add : root.querySelector('button:not([hidden])');
+        const target = event.shiftKey && !add.hidden ? add : firstButton();
         if (!target) return;
         event.preventDefault();
         event.stopImmediatePropagation();
@@ -379,12 +400,9 @@ export function createDesktopLauncher(streams, settings, connected, { refocus = 
     if (assist) observer.observe(assist, { attributes: true, attributeFilter: ['style', 'hidden'] });
     const unsubscribe = onLangChange(paint);
     const availability = window.__ivncRecovery?.onAvailability(update);
-    window.addEventListener('ivnc-overlay-interaction', cancelChoice);
+    window.addEventListener('ivnc-overlay-interaction', leave);
     window.addEventListener('keydown', enter, true);
     document.addEventListener('visibilitychange', update);
-    window.addEventListener('resize', layout);
-    window.visualViewport?.addEventListener('resize', layout);
-    window.visualViewport?.addEventListener('scroll', layout);
     paint();
     return {
         update, taskbar, layout,
@@ -394,16 +412,14 @@ export function createDesktopLauncher(streams, settings, connected, { refocus = 
             popup.close();
             popup.remove();
             button.remove();
-            window.removeEventListener('resize', layout);
-            window.visualViewport?.removeEventListener('resize', layout);
-            window.visualViewport?.removeEventListener('scroll', layout);
+            document.removeEventListener('pointerdown', closeForControl, true);
             taskbar(null);
             for (const controller of starts.values()) controller.abort();
             starts.clear();
             observer.disconnect();
             unsubscribe();
             availability?.();
-            window.removeEventListener('ivnc-overlay-interaction', cancelChoice);
+            window.removeEventListener('ivnc-overlay-interaction', leave);
             window.removeEventListener('keydown', enter, true);
             document.removeEventListener('visibilitychange', update);
             style.remove();

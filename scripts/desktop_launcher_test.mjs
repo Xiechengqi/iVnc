@@ -187,6 +187,7 @@ for (const engine of ['chromium', 'webkit']) {
         await t.test('E5 – reach all apps and Add above the toolbar at 100% and 200%', t => many(t, browser, phone));
         await t.test('P1 P3–P7 – open another application from the toolbar', t => another(t, browser, phone));
         await t.test('P2 – the popup fits, scrolls and stays above the toolbar', t => anotherLayout(t, browser, phone));
+        await t.test('P4 – the popup owns input and supersedes pending selections', t => anotherInput(t, browser, phone));
         await t.test('E7 – restricted desktop, app, embed and preview', t => permissions(t, browser, phone));
         await t.test('E8 E9 – remote input, superseded start and hidden requests', t => inputAndRequests(t, browser, phone));
         await t.test('E9 – late lists, empty catalog, Add and order updates', t => catalog(t, browser, phone));
@@ -407,6 +408,12 @@ async function another(t, browser, phone) {
     const outside = () => phone ? page.touchscreen.tap(380, 20) : page.mouse.click(1200, 20);
     await play(page);
     await push(page, [tab(web), tab(remote)]);
+    // On the empty desktop the list is there already.
+    await launcher(page).waitFor();
+    await press(plus(page));
+    assert(await popup(page).isHidden());
+    assert.equal(await page.evaluate(() => document.activeElement.className), 'launcher-open');
+    assert.equal(await launcher(page).count(), 1);
     await press(entry(page, web.id));
     await active(page, web.id).waitFor();
     await launcher(page).waitFor({ state: 'detached' });
@@ -415,7 +422,7 @@ async function another(t, browser, phone) {
     assert.equal(api.lists, before, 'nothing is loaded in advance');
 
     // Leaving without a choice changes nothing. The first click outside only closes.
-    for (const leave of [() => page.keyboard.press('Escape'), outside, () => plus(page).click({ force: true, position: { x: 5, y: 5 } })]) {
+    for (const leave of [() => page.keyboard.press('Escape'), outside, () => press(plus(page))]) {
         await press(plus(page));
         await popup(page).waitFor();
         assert.equal(await plus(page).getAttribute('aria-expanded'), 'true');
@@ -429,6 +436,35 @@ async function another(t, browser, phone) {
         assert.deepEqual((await page.evaluate(() => sent)).filter(x => /^(kd|ku|m)/.test(x)), []);
     }
     assert.deepEqual(api.starts, []);
+
+    // Toolbar controls stay usable: choosing a tab selects it, and Settings opens.
+    await press(plus(page));
+    await popup(page).waitFor();
+    const other = page.locator('.taskbar-item[data-app-id="remote"]');
+    if (!phone) {
+        await other.hover();
+        await page.waitForTimeout(550);
+        assert(await page.locator('.toolbar-hover-preview').isHidden());
+    }
+    await press(other);
+    await popup(page).waitFor({ state: 'hidden' });
+    await active(page, remote.id).waitFor();
+    await press(plus(page));
+    await popup(page).waitFor();
+    if (phone) {
+        await page.locator('.toolbar-assist').tap();
+        await popup(page).waitFor({ state: 'hidden' });
+        if (await page.locator('#console-btn[hidden]').count()) await page.locator('.toolbar-assist-pager[data-page="more"]').tap();
+        await page.locator('#console-btn:not([hidden])').tap();
+    } else {
+        await press(page.locator('#console-btn'));
+        await popup(page).waitFor({ state: 'hidden' });
+    }
+    await page.locator('.web-console-modal:not(.minimized)').waitFor();
+    await page.locator('#web-console-minimize').click();
+    await page.locator('.web-console-modal.minimized').waitFor({ state: 'attached' });
+    await press(page.locator('.taskbar-item[data-app-id="web"]'));
+    await active(page, web.id).waitFor();
 
     // A failure stays in the popup, with the reason, and the picture behind it.
     api.start = route => route.fulfill({ status: 500, json: { code: 'app_start_failed', error: 'x', params: { detail: 'no display' } } });
@@ -444,6 +480,7 @@ async function another(t, browser, phone) {
     const settings = page.frameLocator('#settings-frame');
     await settings.locator('#log-content').getByText('Launcher test log').waitFor();
     await settings.locator('#log-close-btn').click();
+    assert.match(await focusInside(page), /app-stream/);
     await language(page, 'en');
 
     // Start: the popup waits for the answer, the application then comes to the front.
@@ -464,6 +501,7 @@ async function another(t, browser, phone) {
     await active(page, remote.id).waitFor();
     await popup(page).waitFor({ state: 'hidden' });
     await page.evaluate(members => localStorage.setItem('ivnc.multiAppView', JSON.stringify(members)), [web, chrome]);
+    await page.evaluate(() => sessionStorage.clear()); // No automatic restore of the remote tab.
     await page.reload();
     await connect(page);
     await play(page);
@@ -497,6 +535,10 @@ async function another(t, browser, phone) {
     await page.waitForFunction(() => document.activeElement.classList.contains('launcher-open'));
     const row = () => page.evaluate(() => document.activeElement.closest('[data-app-id]')?.dataset.appId ?? document.activeElement.className);
     const first = await row();
+    await page.keyboard.press('Shift+Tab');
+    assert.equal(await row(), 'launcher-add');
+    await page.keyboard.press('Tab');
+    assert.equal(await row(), first);
     await page.keyboard.press('ArrowDown');
     assert.notEqual(await row(), first);
     await page.keyboard.press('ArrowUp');
@@ -506,31 +548,98 @@ async function another(t, browser, phone) {
     await page.keyboard.press('Escape');
     assert.equal(await focusInside(page), 'toolbar-open-app');
 
-    // Add opens the present dialog. A window on the main desktop is covered as well.
+    // Add opens the present dialog. Closing it returns to the application.
     await press(plus(page));
     await press(popup(page).getByRole('button', { name: 'Add an app' }));
     await settings.locator('#modal-title').waitFor();
     assert(await popup(page).isHidden());
-    await page.reload();
-    await connect(page);
-    await play(page);
-    await page.evaluate(() => sessionStorage.clear());
+    await settings.locator('#modal-cancel').click();
+    await page.locator('#settings-frame').waitFor({ state: 'hidden' });
+    assert.match(await focusInside(page), /app-stream/);
+    await plus(page).focus();
+    await page.keyboard.press('Enter');
+    await page.keyboard.press('Shift+Tab');
+    await page.keyboard.press('Enter');
+    await settings.locator('#modal-title').waitFor();
+    await page.keyboard.press('Escape');
+    await page.locator('#settings-frame').waitFor({ state: 'hidden' });
+    assert.equal(await focusInside(page), 'toolbar-open-app');
+
+    // A window on the main desktop is covered as well.
     await push(page, [tab(web)], windowList);
+    assert.equal(await page.locator('.app-stream.active').count(), 0);
     await press(plus(page));
     await press(entry(page, web.id));
     await active(page, web.id).waitFor();
 
-    // On the empty desktop the list is there already.
-    await page.evaluate(() => sessionStorage.clear());
-    await page.reload();
-    await connect(page);
+    // A lost channel closes the popup and discards the stale snapshot.
+    await press(plus(page));
+    await popup(page).waitFor();
+    await page.evaluate(() => __ivncWebRTC.ondatachannelclose());
+    await popup(page).waitFor({ state: 'hidden' });
+    assert.equal(await plus(page).getAttribute('aria-expanded'), 'false');
+}
+
+async function anotherInput(t, browser, phone) {
+    const { page, api } = await device(t, browser, phone, { apps: [chrome, web] });
+    const press = node => phone ? node.tap() : node.click();
     await play(page);
-    await push(page);
-    await launcher(page).waitFor();
-    await plus(page).click();
-    assert(await popup(page).isHidden());
-    assert.equal(await page.evaluate(() => document.activeElement.className), 'launcher-open');
-    assert.equal(await launcher(page).count(), 1);
+    await push(page, [], windowList);
+    await press(plus(page));
+    await entry(page).waitFor();
+    const { x, y, width, height } = await page.locator('#overlayInput').boundingBox();
+    const outside = () => phone ? page.touchscreen.tap(x + width / 2, y + height / 3)
+        : page.mouse.click(x + width / 2, y + height / 3);
+    await page.evaluate(() => { sent.length = 0; });
+    await page.keyboard.press('a');
+    await outside();
+    await popup(page).waitFor({ state: 'hidden' });
+    assert.deepEqual(await page.evaluate(() => sent.filter(s => /^(kd|ku|m|t),/.test(s))), []);
+    await outside();
+    await page.waitForFunction(() => sent.some(s => /^m,\d+,\d+,1,0$/.test(s)));
+
+    // A refresh removes the focused row. Typing and Escape still belong here.
+    api.list = route => route.fulfill({ status: 503, json: { error: 'unavailable' } });
+    await plus(page).focus();
+    await page.keyboard.press('Enter');
+    await popup(page).getByText('Could not load apps.').waitFor();
+    await page.keyboard.press('a');
+    api.list = route => route.fulfill({ json: { apps: [] } });
+    await page.keyboard.press('Enter');
+    await popup(page).locator('.launcher-add').waitFor();
+    assert(!/No app is open/.test(await popup(page).innerText()));
+    await page.keyboard.press('Escape');
+    assert.equal(await focusInside(page), 'toolbar-open-app');
+    assert.deepEqual(await page.evaluate(() => sent.filter(s => /^k[du],/.test(s))), []);
+    api.list = null;
+
+    // The first POST succeeded, but its tab arrives during the second start.
+    await press(plus(page));
+    await press(entry(page));
+    await popup(page).waitFor({ state: 'hidden' });
+    const starting = new Promise(resolve => { api.start = resolve; });
+    await press(plus(page));
+    await press(entry(page, web.id));
+    const second = await starting;
+    await push(page, [tab(chrome)], windowList);
+    assert.equal(await page.locator('.app-stream.active').count(), 0);
+    await second.fulfill({ json: { ok: true } });
+    await popup(page).waitFor({ state: 'hidden' });
+    await push(page, [tab(chrome), tab(web)], windowList);
+    await active(page, web.id).waitFor();
+
+    // A late ready message must not transfer keyboard input into the iframe.
+    await plus(page).focus();
+    await page.keyboard.press('Space');
+    await entry(page).waitFor();
+    const ready = () => active(page, web.id).evaluate(frame => window.dispatchEvent(new MessageEvent('message', {
+        origin: location.origin, source: frame.contentWindow, data: { type: 'ivnc-view-ready' },
+    })));
+    await ready();
+    assert.match(await focusInside(page), /launcher-popup/);
+    await page.keyboard.press('Escape');
+    await ready();
+    assert.equal(await focusInside(page), 'toolbar-open-app');
 }
 
 async function anotherLayout(t, browser, phone) {
@@ -544,17 +653,22 @@ async function anotherLayout(t, browser, phone) {
         await page.setViewportSize({ width, height });
         await page.waitForTimeout(100);
         const bounds = await plus(page).boundingBox();
-        assert(bounds.width >= (phone && browser.browserType().name() === 'chromium' ? 36 : 28) && bounds.x >= 0 && bounds.x + bounds.width <= width, JSON.stringify(bounds));
-        await plus(page).click();
+        const tiles = await page.locator('.toolbar-multi-app').boundingBox();
+        assert(bounds.width >= (phone ? 36 : 28) && bounds.x >= tiles.x + tiles.width && bounds.x + bounds.width <= width
+            && bounds.height === tiles.height, JSON.stringify(bounds));
+        if (phone) await plus(page).tap();
+        else await plus(page).click();
         await entry(page, 'a15').waitFor();
         const result = await page.evaluate(() => {
             const panel = document.querySelector('.launcher-panel'), box = panel.getBoundingClientRect();
             const bar = document.querySelector('#taskbar').getBoundingClientRect();
+            const circle = document.querySelector('.toolbar-assist').getBoundingClientRect();
             const inside = box.x >= 0 && box.right <= innerWidth && box.y >= 0 && box.bottom <= bar.top;
             const reached = [...panel.querySelectorAll('.launcher-open, .launcher-add')].every(node => {
                 node.scrollIntoView({ block: 'center' });
-                const { x, y, width, height } = node.getBoundingClientRect();
-                return height >= 44 && node.contains(document.elementFromPoint(x + width / 2, y + height / 2));
+                const { x, y, width, height, right, bottom } = node.getBoundingClientRect();
+                const covered = x < circle.right && right > circle.left && y < circle.bottom && bottom > circle.top;
+                return height >= 44 && !covered && node.contains(document.elementFromPoint(x + width / 2, y + height / 2));
             });
             return [inside, reached, panel.scrollTop > 0, window.scrollY, panel.scrollWidth - panel.clientWidth];
         });
@@ -592,7 +706,10 @@ async function permissions(t, browser, phone) {
     }));
     await scope.page.waitForTimeout(250);
     assert.equal(scope.api.lists, 0);
-    for (const frame of scope.page.frames()) assert.equal(await launcher(frame).count(), 0);
+    for (const frame of scope.page.frames()) {
+        assert.equal(await launcher(frame).count(), 0);
+        assert.equal(await plus(frame).count(), 0);
+    }
 }
 
 async function inputAndRequests(t, browser, phone) {

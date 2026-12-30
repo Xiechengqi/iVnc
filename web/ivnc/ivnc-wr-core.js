@@ -1722,16 +1722,18 @@ function createConsoleModalController(consoleEnabled) {
 		if (childBridge?.childState()?.locked) { childBridge.childState().focus(); return; }
 		pendingAction = pendingSection = null;
 		modal.classList.add('minimized');
+		const opener = actionOpener;
+		actionOpener = null;
 		if (modal.classList.contains('app-dialog-only')) {
 			modal.classList.remove('app-dialog-only');
 			const child = childBridge?.childState();
 			if (child?.id) child.dismiss(child.id);
-			if (actionOpener?.isConnected) actionOpener.focus({ preventScroll: true });
-			actionOpener = null;
 		}
 		frame.contentDocument?.defaultView?.dispatchEvent(new Event('ivnc-console-hide'));
 		childBridge?.syncChild();
 		consoleBtn?.classList.remove('active');
+		if (typeof opener === 'function') opener();
+		else if (opener?.isConnected) opener.focus({ preventScroll: true });
 	}
 
 	function toggle() {
