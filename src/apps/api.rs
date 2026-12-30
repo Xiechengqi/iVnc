@@ -6,6 +6,7 @@ use super::error::ApiError;
 use super::native;
 use super::process::ProcessManager;
 use super::service_process::{self, ServiceProcessManager};
+use super::skills::{self, SkillStore};
 use super::state_recovery::Recovery;
 use super::store::{validate_app_name, AppStore, OrderedApps};
 use crate::proxy_panel::{ProxyPanelManager, BUILTIN_MIAO_ID, MIAO_START_TIMEOUT_SECS};
@@ -29,6 +30,7 @@ pub struct AppsState {
     pub remote_health: Arc<crate::remote::gateway::RemoteHealthCache>,
     pub proxy_panel: Arc<ProxyPanelManager>,
     pub store: Arc<AppStore>,
+    pub(crate) skills: SkillStore,
     pub process: ProcessManager,
     pub service: ServiceProcessManager,
     recovery: Arc<Recovery>,
@@ -87,6 +89,7 @@ impl AppsState {
             service,
             recovery,
             started: Mutex::new(HashSet::new()),
+            skills: SkillStore::new(&crate::paths::ivnc_home()),
             config_operations: Default::default(),
             #[cfg(test)]
             test_entries: std::env::temp_dir()
@@ -725,6 +728,7 @@ impl AppsState {
             recovery,
             started: Mutex::new(HashSet::new()),
             config_operations: Default::default(),
+            skills: SkillStore::new(&root),
             test_entries: root.join("desktop-entries"),
             wake: tokio::sync::Notify::new(),
             apps_changed: std::sync::atomic::AtomicBool::new(true),
@@ -936,6 +940,11 @@ pub fn router(state: Arc<AppsState>) -> Router {
         )
         .route("/api/apps/chrome-preview", post(chrome_preview))
         .route("/api/apps/{id}/name", put(rename_app))
+        .route("/api/apps/{id}/skills", get(list_skills))
+        .route(
+            "/api/apps/{id}/skills/{name}",
+            put(save_skill).delete(delete_skill),
+        )
         .route(
             "/api/apps/{id}",
             get(get_app).put(update_app).delete(delete_app),
@@ -949,6 +958,79 @@ pub fn router(state: Arc<AppsState>) -> Router {
         .route("/api/apps/{id}/logs", get(get_logs))
         .route("/api/apps/{id}/launch-info", get(get_launch_info))
         .with_state(state)
+}
+
+async fn skill_operation(
+    state: Arc<AppsState>,
+    id: String,
+    action: impl FnOnce(&SkillStore, &str) -> Result<serde_json::Value, ApiError> + Send + 'static,
+) -> Response {
+    let result = tokio::task::spawn_blocking(move || {
+        // Serialize with app deletion and other edits, including the count and rename checks.
+        let _configuration = state.config_operations.blocking_lock();
+        if state.store.get(&id)?.app_type != AppType::DesktopApp {
+            return Err(ApiError::new(
+                "skill_desktop_only",
+                "Only desktop apps support skills",
+            ));
+        }
+        action(&state.skills, &id)
+    })
+    .await
+    .unwrap_or_else(|_| Err(ApiError::new("skill_io", "Cannot access the skill files")));
+    match result {
+        Ok(value) => json_response(StatusCode::OK, value),
+        Err(e) => err_response(
+            match e.code {
+                "app_not_found" | "skill_missing" => StatusCode::NOT_FOUND,
+                "skill_exists" | "skill_limit" => StatusCode::CONFLICT,
+                "skill_io" | "internal" => StatusCode::INTERNAL_SERVER_ERROR,
+                "skill_size" => StatusCode::PAYLOAD_TOO_LARGE,
+                _ => StatusCode::BAD_REQUEST,
+            },
+            e,
+        ),
+    }
+}
+
+async fn list_skills(State(state): State<Arc<AppsState>>, Path(id): Path<String>) -> Response {
+    skill_operation(state, id, |store, id| {
+        Ok(json!({"skills": store.list(id)?}))
+    })
+    .await
+}
+
+async fn save_skill(
+    State(state): State<Arc<AppsState>>,
+    Path((id, name)): Path<(String, String)>,
+    headers: axum::http::HeaderMap,
+    body: Body,
+) -> Response {
+    let Ok(bytes) = axum::body::to_bytes(body, skills::MAX_BYTES).await else {
+        return err_response(StatusCode::PAYLOAD_TOO_LARGE, skills::too_large());
+    };
+    // Add uses the name from YAML, even for quoted or multiline scalars.
+    // Never overwrite an existing skill when the user meant to add one.
+    let create = headers
+        .get(header::IF_NONE_MATCH)
+        .is_some_and(|value| value == "*");
+    skill_operation(state, id, move |store, id| {
+        let raw = std::str::from_utf8(&bytes)
+            .map_err(|_| ApiError::new("skill_utf8", "Use a UTF-8 text file"))?;
+        Ok(json!({"name": store.save(id, &name, raw, create)?}))
+    })
+    .await
+}
+
+async fn delete_skill(
+    State(state): State<Arc<AppsState>>,
+    Path((id, name)): Path<(String, String)>,
+) -> Response {
+    skill_operation(state, id, move |store, id| {
+        store.delete(id, &name)?;
+        Ok(json!({"ok": true}))
+    })
+    .await
 }
 
 async fn installed_apps(Query(query): Query<HashMap<String, String>>) -> Response {
@@ -2015,6 +2097,7 @@ async fn delete_app(State(state): State<Arc<AppsState>>, Path(id): Path<String>)
             } else {
                 None
             };
+            state.skills.delete_app(&app.id)?;
             let root = datadir::app_root(&app);
             if root.exists() {
                 std::fs::remove_dir_all(root).map_err(|e| e.to_string())?;
@@ -3329,6 +3412,90 @@ mod tests {
         std::os::unix::fs::symlink(root.join("runtime.log"), &path).unwrap();
         assert_eq!(read()["logs"], "");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn skills_api_codes_and_lifetime_follow_the_desktop_app() {
+        use tower::Service;
+        let state = state(None, None);
+        let id = uuid::Uuid::new_v4().to_string();
+        state
+            .store
+            .add(&ManagedApp::for_test(&id, AppType::DesktopApp))
+            .unwrap();
+        let mut cli = ManagedApp::for_test("cli", AppType::CliApp);
+        cli.name = "CLI".into();
+        state.store.add(&cli).unwrap();
+        let request = |method: &str, path: &str, text: &str| {
+            let mut routes = router(state.clone());
+            let req = axum::http::Request::builder()
+                .method(method)
+                .uri(format!("/api/apps/{path}"))
+                .body(Body::from(text.to_owned()))
+                .unwrap();
+            async move {
+                let response = routes.call(req).await.unwrap();
+                let status = response.status().as_u16();
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                (
+                    status,
+                    serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                )
+            }
+        };
+        let list = format!("{id}/skills");
+        let path = format!("{list}/sample");
+        let raw = "---\nname: sample\ndescription: Read it\n---\n中文\n";
+        for (method, url, body, expected, code) in [
+            ("GET", "unknown/skills", "", 404, "app_not_found"),
+            ("GET", "cli/skills", "", 400, "skill_desktop_only"),
+            ("PUT", "cli/skills/test", raw, 400, "skill_desktop_only"),
+            ("DELETE", "cli/skills/test", "", 400, "skill_desktop_only"),
+            ("DELETE", &path, "", 404, "skill_missing"),
+            ("PUT", &path, "no yaml", 400, "skill_yaml"),
+            (
+                "PUT",
+                &path,
+                &raw.replace("sample", "bad--name"),
+                400,
+                "skill_name",
+            ),
+            (
+                "PUT",
+                &path,
+                &"a".repeat(skills::MAX_BYTES + 1),
+                413,
+                "skill_size",
+            ),
+            ("PUT", &format!("{list}/..%2Fother"), raw, 400, "skill_name"),
+        ] {
+            let (status, json) = request(method, url, body).await;
+            assert_eq!(
+                (status, json["code"].as_str()),
+                (expected, Some(code)),
+                "{json}"
+            );
+        }
+        assert_eq!(request("PUT", &path, raw).await.0, 200);
+        let other = raw.replace("sample", "other");
+        let second = format!("{list}/other");
+        assert_eq!(request("PUT", &second, &other).await.0, 200);
+        let (status, error) = request("PUT", &path, &other).await;
+        assert_eq!(status, 409);
+        assert_eq!(error["code"], "skill_exists");
+        assert_eq!(request("DELETE", &second, "").await.0, 200);
+        assert_eq!(
+            request("POST", &format!("{id}/clear-data"), "").await.0,
+            200
+        );
+        let (status, body) = request("GET", &list, "").await;
+        assert_eq!(status, 200);
+        assert_eq!(body["skills"][0]["raw"], raw);
+        assert_eq!(body["skills"][0]["body_chars"], 2);
+        assert_eq!(request("DELETE", &id, "").await.0, 200);
+        assert!(state.skills.list(&id).unwrap().is_empty());
     }
 
     #[tokio::test]

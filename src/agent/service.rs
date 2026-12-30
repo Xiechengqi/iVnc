@@ -13,6 +13,7 @@ use crate::apps::{
     api::AppsState,
     app::{AppStatus, AppType, ManagedApp},
     error::ApiError,
+    skills::Snapshot,
     store::AppStore,
 };
 use crate::remote::worker::Endpoint;
@@ -79,6 +80,7 @@ fn short_name(name: &str) -> String {
 
 pub(super) trait Applications: Send + Sync {
     fn store(&self) -> &AppStore;
+    fn skills(&self, id: &str) -> Snapshot;
     fn runtime(&self, id: &str) -> (AppStatus, Option<bool>);
     fn worker_endpoint(&self, id: &str) -> Option<Endpoint>;
     fn generation(&self, id: &str) -> Option<String>;
@@ -93,6 +95,10 @@ pub(super) trait Applications: Send + Sync {
 impl Applications for AppsState {
     fn store(&self) -> &AppStore {
         &self.store
+    }
+
+    fn skills(&self, id: &str) -> Snapshot {
+        self.skills.snapshot(id)
     }
 
     fn runtime(&self, id: &str) -> (AppStatus, Option<bool>) {
@@ -194,6 +200,16 @@ fn display_name(app: &ManagedApp, entries: &TargetEntries) -> String {
 }
 
 impl Targets {
+    pub async fn skills(&self, target: &Target) -> Snapshot {
+        let (Some(apps), Target::App { id, .. }) = (&self.apps, target) else {
+            return Snapshot::new();
+        };
+        let (apps, id) = (apps.clone(), id.clone());
+        tokio::task::spawn_blocking(move || apps.skills(&id))
+            .await
+            .unwrap_or_default()
+    }
+
     pub async fn list(&self, current: &Target, initial: bool) -> Result<String, String> {
         self.list_with_apps(current, initial)
             .await
@@ -422,6 +438,7 @@ impl Targets {
                     Retarget {
                         target: Target::Desktop,
                         wait_for_window: false,
+                        skills: Snapshot::new(),
                     },
                     port,
                     events,
@@ -435,6 +452,7 @@ impl Targets {
                     Retarget {
                         target: Target::None,
                         wait_for_window: false,
+                        skills: Snapshot::new(),
                     },
                     PortReplacement::List,
                 ))
@@ -509,6 +527,7 @@ impl Targets {
                     Ok((port, events)) => {
                         return Ok(Some((
                             Retarget {
+                                skills: self.skills(&target).await,
                                 target,
                                 wait_for_window: launching || started,
                             },
@@ -1904,6 +1923,105 @@ mod tests {
         tokio::time::resume();
         primary.send(()).unwrap();
         wait_task(&service, |v| v.state == TaskState::Done).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn skill_snapshots_refresh_on_target_change_resume_restart_and_follow_up() {
+        use crate::apps::skills::Skill;
+        fn mail(apps: &FakeApps, marker: &str) {
+            let skill = Skill {
+                description: "Write mail".into(),
+                body: format!("{marker} {}", "word ".repeat(450)),
+                files: BTreeMap::from([(
+                    "references/text.md".into(),
+                    format!("**Reference** {marker}"),
+                )]),
+            };
+            apps.skills
+                .lock()
+                .unwrap()
+                .insert("mail".into(), Snapshot::from([("send".into(), skill)]));
+        }
+        let apps = FakeApps::new();
+        apps.add("mail", "Mail", AppStatus::Running);
+        apps.add("edit", "Editor", AppStatus::Running);
+        mail(&apps, "Initial");
+        let editor = Skill {
+            body: "Edit pages.".into(),
+            ..Default::default()
+        };
+        apps.skills
+            .lock()
+            .unwrap()
+            .insert("edit".into(), Snapshot::from([("edit".into(), editor)]));
+        let changed = apps.clone();
+        let (base, mut requests, server) = mock_server(move |_, n| {
+            let reply = match n {
+                1 => {
+                    mail(&changed, "Updated");
+                    "skill \"send\"\n"
+                }
+                2 => "skill \"send/references/text.md\"\n",
+                3 => "start Editor\n",
+                4 => "switch Mail\n",
+                5 => "ask \"One?\"\n",
+                6 => "ask \"Two?\"\n",
+                _ => "done \"finished\"\n",
+            };
+            vec![chat_response(reply, 1, 1)]
+        })
+        .await;
+        let store = configured_store(&base);
+        let factory = Arc::new(PortFactory::new(ScriptControls::default()));
+        let create = || {
+            service_with_connector(
+                store.clone(),
+                Some(apps.clone()),
+                factory_connector(&factory),
+            )
+        };
+        let service = create();
+        let task = service
+            .start("work".into(), Some(&json!({"app":"mail"})), None)
+            .unwrap();
+        wait_task(&service, |v| v.question.as_deref() == Some("One?")).await;
+        mail(&apps, "Resumed");
+        service.say("yes".into()).unwrap();
+        wait_task(&service, |v| v.question.as_deref() == Some("Two?")).await;
+        drop(service);
+        mail(&apps, "Restored");
+        let service = create();
+        service.say("yes".into()).unwrap();
+        wait_task(&service, |v| v.state == TaskState::Done).await;
+        service
+            .start("again".into(), None, Some(task.conversation))
+            .unwrap();
+        wait_task(&service, |v| v.state == TaskState::Done).await;
+        for (i, expected) in [
+            "- send: Write mail",
+            "Initial word",
+            "Reference Initial",
+            "Edit pages.",
+            "Reference Updated",
+            "Reference Resumed",
+            "Reference Restored",
+            "- send: Write mail",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let request = soon(requests.recv()).await.unwrap().json();
+            let instructions = request["messages"][0]["content"].as_str().unwrap();
+            assert!(
+                instructions.contains(expected),
+                "turn {}: {instructions}",
+                i + 1
+            );
+            assert_eq!(instructions.contains("Edit pages."), i == 3);
+            assert_eq!(instructions.contains(" word word"), !matches!(i, 0 | 3 | 7));
+            assert_eq!(instructions.contains("Exception for close:"), i == 7);
+        }
         server.abort();
     }
 

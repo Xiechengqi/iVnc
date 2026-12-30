@@ -1401,6 +1401,7 @@ pub enum AcquireInput {
 pub struct Retarget {
     pub target: Target,
     pub wait_for_window: bool,
+    pub(crate) skills: crate::apps::skills::Snapshot,
 }
 
 #[derive(Clone, Debug)]
@@ -3313,6 +3314,14 @@ impl TaskMachine {
             dirty: false,
             save: false,
         }
+    }
+
+    pub(super) fn set_skills(&mut self, skills: crate::apps::skills::Snapshot) {
+        let (id, name) = match &self.target {
+            Target::App { id, name } => (id.as_str(), name.as_str()),
+            _ => ("", ""),
+        };
+        self.context.set_skills(id, name, skills);
     }
 
     pub(super) fn set_utc_offset(&mut self, offset: Option<i16>) {
@@ -5638,7 +5647,10 @@ impl TaskMachine {
         }
         if round.picture.is_none()
             && !app_command
-            && !matches!(line, Command::Note { .. } | Command::Ask { .. })
+            && !matches!(
+                line,
+                Command::Note { .. } | Command::Ask { .. } | Command::Skill { .. }
+            )
         {
             round.invalid.push(ContextInvalidLine {
                 line: line.describe(),
@@ -5700,6 +5712,7 @@ impl TaskMachine {
                 round.ignore_rest = true;
             }
             Command::Apps
+            | Command::Skill { .. }
             | Command::Switch { .. }
             | Command::Start { .. }
             | Command::Close { .. } => {
@@ -6378,6 +6391,17 @@ impl TaskMachine {
                 let epoch = self.run_epoch;
                 effects.push(match input.command {
                     Command::Apps => Effect::List { epoch },
+                    Command::Skill { name } => {
+                        let result = self.context.read_skill(&name).map(|added| {
+                            if added {
+                                CommandOutcome::Ok
+                            } else {
+                                CommandOutcome::Listed("already shown above".into())
+                            }
+                        });
+                        self.app_result(result, None, now, effects);
+                        return;
+                    }
                     Command::Close { name } => {
                         if self.keep_open(&name) {
                             self.app_result(Ok(CommandOutcome::KeptOpen), None, now, effects);
@@ -6966,6 +6990,7 @@ impl TaskMachine {
             self.latest_focus.take(),
         );
         self.target = replacement.target;
+        self.set_skills(replacement.skills);
         if let Target::App { id, name } = &self.target {
             if self.cleanup.started.contains_key(id) {
                 self.started_names.insert(id.clone(), name.clone());
@@ -7726,6 +7751,7 @@ impl TaskMachine {
                     || matches!(
                         record.command,
                         Command::Apps
+                            | Command::Skill { .. }
                             | Command::Switch { .. }
                             | Command::Start { .. }
                             | Command::Close { .. }
@@ -7794,7 +7820,14 @@ impl TaskMachine {
             }
         }
 
-        self.update_repetition(&round, &mut notices);
+        if attempted_input > 0
+            || !round
+                .records
+                .iter()
+                .any(|record| matches!(record.command, Command::Skill { .. }))
+        {
+            self.update_repetition(&round, &mut notices);
+        }
         // An accepted done either finished immediately or queued a check for the next picture.
         if round.done_check_pending.is_none()
             && !round.waiting_for_tab_close()
@@ -8877,6 +8910,7 @@ fn command_kind(command: &Command) -> &'static str {
         Command::Wait { .. } => "wait",
         Command::Look => "look",
         Command::Apps => "apps",
+        Command::Skill { .. } => "skill",
         Command::Switch { .. } => "switch",
         Command::Start { .. } => "start",
         Command::Close { .. } => "close",
@@ -9777,6 +9811,7 @@ mod tests {
             result: Ok(Some(Retarget {
                 target: target(name),
                 wait_for_window,
+                skills: Default::default(),
             })),
         }
     }
@@ -9861,6 +9896,7 @@ mod tests {
             replacement: Retarget {
                 target: target("Mail"),
                 wait_for_window: false,
+                skills: Default::default(),
             },
             app: CloseApp {
                 id: "editor".into(),
@@ -10213,6 +10249,77 @@ mod tests {
         let text = request_text(&next);
         assert!(text.contains("apps -> Editor running"));
         assert!(!text.contains("Local apps") && !text.contains("later"));
+    }
+
+    #[test]
+    fn skill_ends_the_batch_without_input_or_idle_notices() {
+        let mut h = Harness::apps();
+        let skill = crate::apps::skills::Skill {
+            body: "Detailed instructions. ".repeat(110),
+            description: "Send a letter".into(),
+            files: BTreeMap::from([(
+                "references/sign.md".into(),
+                "## Finish\n- **Sign** here".into(),
+            )]),
+        };
+        h.machine
+            .set_skills(BTreeMap::from([("send".into(), skill)]));
+        let first = h.start_task();
+        assert!(request(&first)
+            .instructions
+            .contains("- send: Send a letter"));
+        for (turn, path) in [
+            "send",
+            "send/references/sign.md",
+            "unknown",
+            "send/../other",
+            "send",
+            "send",
+            "send",
+            "send",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let turn = turn as u64 + 1;
+            let effects = h.text(turn, &format!("skill \"{path}\"\nkey a\n"));
+            assert!(act_commands(&effects).is_empty());
+            assert_eq!(
+                effects
+                    .iter()
+                    .filter(|e| matches!(e, Effect::Fetch { .. }))
+                    .count(),
+                1
+            );
+            assert_eq!(h.machine.steps.len(), turn as usize);
+            let step = h.machine.steps.last().unwrap();
+            assert_eq!(step.kind, "skill");
+            if turn == 3 {
+                assert!(
+                    matches!(&step.result, StepResult::Rejected(reason) if reason.contains("Valid names: send"))
+                );
+            } else if turn == 4 {
+                assert!(matches!(&step.result, StepResult::Rejected(_)));
+            } else {
+                assert_eq!(step.result, StepResult::Ok);
+            }
+            let effects = h.start_round(turn + 1, 1);
+            let instructions = &request(&effects).instructions;
+            assert!(instructions.contains("Detailed instructions."));
+            assert!(!instructions.contains("More skills for"));
+            assert_eq!(
+                instructions.matches("Finish: Sign here").count(),
+                usize::from(turn >= 2)
+            );
+            let text = request_text(&effects);
+            assert_eq!(text.contains("already shown above"), turn >= 5);
+            assert!(
+                !text.contains("No change was visible")
+                    && !text.contains("already have the application list")
+            );
+            assert_eq!(h.machine.repetition.ineffective, 0);
+            assert_eq!(h.machine.repetition.count, 0);
+        }
     }
 
     #[test]
@@ -16548,6 +16655,7 @@ mod tests {
             replacement: Retarget {
                 target: Target::None,
                 wait_for_window: false,
+                skills: Default::default(),
             },
             app: CloseApp {
                 id: "chrome".into(),
@@ -16700,6 +16808,7 @@ mod tests {
                     name: name.into(),
                 },
                 wait_for_window: false,
+                skills: Default::default(),
             })),
         });
         h.start_round(2, 2);

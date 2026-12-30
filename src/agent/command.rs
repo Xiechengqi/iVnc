@@ -66,6 +66,9 @@ pub enum Command {
     },
     Look,
     Apps,
+    Skill {
+        name: String,
+    },
     Switch {
         name: String,
     },
@@ -217,6 +220,7 @@ impl Command {
             Self::Wait { ms } => format!("wait {ms}"),
             Self::Look => "look".into(),
             Self::Apps
+            | Self::Skill { .. }
             | Self::Switch { .. }
             | Self::Start { .. }
             | Self::Close { .. }
@@ -322,6 +326,7 @@ impl Command {
             Self::Wait { ms } => format!("wait {ms}"),
             Self::Look => "look".into(),
             Self::Apps => "apps".into(),
+            Self::Skill { name } => format!("skill \"{}\"", escape_quoted(name)),
             Self::Switch { name } => format!("switch \"{}\"", escape_quoted(name)),
             Self::Start { name } => format!("start \"{}\"", escape_quoted(name)),
             Self::Close { name } => format!("close \"{}\"", escape_quoted(name)),
@@ -907,6 +912,13 @@ pub(super) fn parse_command(line: &str) -> Result<Command, String> {
         "replacetab" if scanner.rest().trim().is_empty() => Ok(Command::ReplaceTab),
         "closetabs" if scanner.rest().trim().is_empty() => Ok(Command::CloseTabs),
         "look" | "apps" | "replacetab" | "closetabs" => Err("unexpected trailing text".into()),
+        "skill" => {
+            let name = parse_app_name(scanner.rest().trim())?;
+            if name.trim().is_empty() {
+                return Err("missing skill name".into());
+            }
+            Ok(Command::Skill { name })
+        }
         "switch" | "start" | "close" => {
             let app = parse_app_name(scanner.rest().trim())?;
             if app.trim().is_empty() {
@@ -963,6 +975,7 @@ fn known_command(name: &str) -> bool {
             | "wait"
             | "look"
             | "apps"
+            | "skill"
             | "switch"
             | "start"
             | "close"
@@ -1673,6 +1686,7 @@ pub fn to_agent_action(
         | Command::Wait { .. }
         | Command::Look
         | Command::Apps
+        | Command::Skill { .. }
         | Command::Switch { .. }
         | Command::Start { .. }
         | Command::Close { .. }

@@ -15,6 +15,7 @@ pub mod launch;
 pub mod native;
 pub mod process;
 pub mod service_process;
+pub(crate) mod skills;
 pub mod state_recovery;
 pub mod store;
 pub mod web_config;

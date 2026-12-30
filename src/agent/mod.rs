@@ -8,6 +8,7 @@ pub mod port;
 pub mod probe;
 pub mod run;
 pub mod service;
+mod skills;
 pub mod store;
 pub mod task;
 pub mod trace;
