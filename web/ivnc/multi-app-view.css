@@ -1,4 +1,5 @@
-.toolbar-multi-app {
+.toolbar-multi-app,
+.toolbar-open-app {
     display: grid;
     place-items: center;
     flex: 0 0 28px;
@@ -11,6 +12,8 @@
     cursor: pointer;
 }
 .toolbar-multi-app:hover,
+.toolbar-open-app:hover,
+.toolbar-open-app[aria-expanded="true"],
 .toolbar-multi-app[aria-pressed="true"] {
     background: #334966;
     color: #d8eaff;
