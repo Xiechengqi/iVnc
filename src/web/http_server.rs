@@ -1132,15 +1132,18 @@ async fn fetch_ipv4() -> Result<String, Box<dyn std::error::Error + Send + Sync>
         .timeout(Duration::from_secs(10))
         .user_agent("curl/7.68.0")
         .build()?;
-    let ip = client
-        .get("https://ipv4.im")
-        .send()
-        .await?
-        .text()
-        .await?
-        .trim()
-        .to_string();
-    Ok(ip)
+    let response = client.get("https://ipv4.im").send().await?;
+    parse_ipv4_response(response.status(), &response.text().await?)
+}
+
+fn parse_ipv4_response(
+    status: StatusCode,
+    body: &str,
+) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    if !status.is_success() {
+        return Err(format!("ipv4.im returned {status}").into());
+    }
+    Ok(body.trim().parse::<std::net::Ipv4Addr>()?.to_string())
 }
 
 async fn index_handler(headers: HeaderMap) -> Response {
@@ -2714,6 +2717,20 @@ mod tests {
         state_change_needs_same_origin, upgrade_download_log, worker_path_allowed, DownloadEvent,
         SharedState, State, StatusCode,
     };
+
+    #[test]
+    fn ipv4_response_requires_success_and_a_valid_address() {
+        use super::parse_ipv4_response;
+
+        assert_eq!(
+            parse_ipv4_response(StatusCode::OK, "192.0.2.1\n").unwrap(),
+            "192.0.2.1"
+        );
+        for body in ["error code: 1015", "<html>error</html>", "", "::1"] {
+            assert!(parse_ipv4_response(StatusCode::OK, body).is_err());
+        }
+        assert!(parse_ipv4_response(StatusCode::TOO_MANY_REQUESTS, "192.0.2.1").is_err());
+    }
 
     fn shutdown_test_state() -> std::sync::Arc<SharedState> {
         let mut config = crate::config::Config::default();
