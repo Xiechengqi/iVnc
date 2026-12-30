@@ -1,5 +1,6 @@
 use crate::{compositor::agent_seat::AgentAction, input::keysym::keysym_to_keycode};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use xkbcommon::xkb::keysyms::{
     KEY_q as LOWER_Q, KEY_w as LOWER_W, KEY_F4, KEY_Q as UPPER_Q, KEY_W as UPPER_W,
 };
@@ -33,6 +34,9 @@ pub enum Command {
         count: u8,
         modifiers: Modifiers,
         label: Option<String>,
+        // Only explicit quotes identify a target. Compare the full label even
+        // when the one shown in history is shortened.
+        quoted_target: Option<Arc<str>>,
     },
     Move {
         x: f64,
@@ -160,6 +164,7 @@ impl Command {
                 count,
                 modifiers,
                 label,
+                ..
             } => {
                 let mut text = format!("click {} {}", number_text(*x), number_text(*y));
                 if *button != MouseButton::Left {
@@ -271,6 +276,7 @@ impl Command {
                 count,
                 modifiers,
                 label,
+                ..
             } => {
                 let mut text = format!("click {} {}", number_text(*x), number_text(*y));
                 match button {
@@ -1035,18 +1041,13 @@ fn parse_click(mut scanner: Scanner<'_>) -> Result<Command, String> {
     let mut button = None;
     let mut count = None;
     let mut modifiers = Modifiers::default();
-    let quoted = tail.find(['"', '“']).and_then(|open| {
-        let (_, after) = split_quoted(&tail[open..])?;
-        Some((open, after))
-    });
-    let (before, label, after) = match quoted {
-        Some((open, after)) => (
-            &tail[..open],
-            parse_label(&tail[open..tail.len() - after.len()], false)?,
-            after,
-        ),
-        _ => (tail, None, ""),
-    };
+    let (before, label, after) = tail
+        .find(['"', '“'])
+        .and_then(|open| {
+            let (body, after) = split_quoted(&tail[open..])?;
+            Some((&tail[..open], Some(unescape(body)), after))
+        })
+        .unwrap_or((tail, None, ""));
     let mut options = 0;
     let mut other = false;
     for word in before.split_whitespace().chain(after.split_whitespace()) {
@@ -1068,6 +1069,7 @@ fn parse_click(mut scanner: Scanner<'_>) -> Result<Command, String> {
             count: 1,
             modifiers: Modifiers::default(),
             label: parse_label(tail, true)?,
+            quoted_target: None,
         });
     }
     Ok(Command::Click {
@@ -1076,7 +1078,12 @@ fn parse_click(mut scanner: Scanner<'_>) -> Result<Command, String> {
         button: button.unwrap_or(MouseButton::Left),
         count: count.unwrap_or(1),
         modifiers,
-        label,
+        label: label.as_deref().map(label_text),
+        quoted_target: label
+            .as_deref()
+            .map(compact_text)
+            .filter(|s| !s.is_empty())
+            .map(Arc::from),
     })
 }
 
@@ -1488,6 +1495,13 @@ fn label_text(label: &str) -> String {
         .collect()
 }
 
+pub(super) fn compact_text(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
 fn click_option(
     word: &str,
     button: &mut Option<MouseButton>,
@@ -1709,6 +1723,7 @@ pub fn to_agent_action(
                 count: *count,
                 modifiers: modifiers.keysyms(),
                 allow_line_change: false,
+                confirmed_window: None,
             }
         }
         Command::Drag { x1, y1, x2, y2, .. } => AgentAction::Drag {
@@ -1830,6 +1845,7 @@ mod tests {
                 count: 1,
                 modifiers: Modifiers::default(),
                 label: Some("Login button".into()),
+                quoted_target: Some("loginbutton".into()),
             }
         );
         assert_eq!(
@@ -2442,6 +2458,7 @@ mod tests {
                     super_key: false,
                 },
                 label: Some("Save".into()),
+                quoted_target: Some("save".into()),
             }
         );
         assert_eq!(
@@ -2458,6 +2475,7 @@ mod tests {
                     super_key: false,
                 },
                 label: Some("Save now".into()),
+                quoted_target: Some("savenow".into()),
             }
         );
     }
@@ -2466,7 +2484,7 @@ mod tests {
     fn a_label_never_turns_into_a_click_option() {
         assert!(matches!(
             command("12. click 5 5 Login button"),
-            Command::Click { button: MouseButton::Left, label: Some(label), .. } if label == "Login button"
+            Command::Click { button: MouseButton::Left, label: Some(label), quoted_target: None, .. } if label == "Login button"
         ));
         assert!(matches!(
             command("click 5 5 \"turn right\""),
@@ -2894,6 +2912,7 @@ mod tests {
                 count: 2,
                 modifiers: vec![CTRL_L],
                 allow_line_change: false,
+                confirmed_window: None,
             })
         );
         let scroll = command("scroll 500 500 down 1");

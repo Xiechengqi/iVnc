@@ -1,7 +1,7 @@
 use super::{
     command::{
-        point_to_desktop, to_agent_action, CloseKey, Command, CoordinateSpace, Drawing, Line,
-        LineParser, Modifiers, MouseButton, ScrollDirection, Shape,
+        compact_text, point_to_desktop, to_agent_action, CloseKey, Command, CoordinateSpace,
+        Drawing, Line, LineParser, Modifiers, MouseButton, ScrollDirection, Shape,
     },
     context::{
         sanitize_title, History, InvalidLine as ContextInvalidLine, RoundRecord, RoundResult,
@@ -13,7 +13,7 @@ use super::{
     port::AgentPortEvent,
 };
 use crate::compositor::{
-    agent_seat::{ActionResult, AgentAction, LeaseEndReason},
+    agent_seat::{ActionResult, AgentAction, ClickWindow, LeaseEndReason},
     observer::{NormalizedRect, Picture, SceneState, TextFocus},
 };
 use serde::{Deserialize, Serialize};
@@ -1854,8 +1854,9 @@ struct ActiveCommand {
     id: u64,
     command: Command,
     site: Option<String>,
-    single_click: Option<ClickPoint>,
+    single_click: Option<SingleClick>,
     near_stale_click: bool,
+    forced_click: bool,
     started_at: Instant,
     baseline_focus: Option<uuid::Uuid>,
     baseline_windows: usize,
@@ -2917,13 +2918,6 @@ fn digit_words(text: &str) -> impl Iterator<Item = &str> {
         .filter(|word| word.chars().any(char::is_numeric))
 }
 
-fn compact_note(text: &str) -> String {
-    text.chars()
-        .filter(|c| !c.is_whitespace())
-        .flat_map(char::to_lowercase)
-        .collect()
-}
-
 fn new_note(notes: &[String], text: &str) -> bool {
     let mut words = digit_words(text).peekable();
     if words.peek().is_some() {
@@ -2934,8 +2928,8 @@ fn new_note(notes: &[String], text: &str) -> bool {
                 .all(|old| old != word)
         });
     }
-    let compact = compact_note(text);
-    notes.iter().all(|note| compact_note(note) != compact)
+    let compact = compact_text(text);
+    notes.iter().all(|note| compact_text(note) != compact)
 }
 
 enum ClickNotice {
@@ -2964,6 +2958,72 @@ impl ClickPoint {
         let ratio = self.scale / previous.scale;
         (self.x as f64 - previous.x as f64 * ratio).abs() <= 120.0 * self.scale
             && (self.y as f64 - previous.y as f64 * ratio).abs() <= 20.0 * self.scale
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SingleClick {
+    point: ClickPoint,
+    // Zero keeps just the point for the ordinary line check.
+    frame: u64,
+    target: Option<Arc<str>>,
+}
+
+#[derive(Default)]
+struct StaleClicks {
+    // Newest first. Only the first two points matter for allow_line_change.
+    recent: VecDeque<SingleClick>,
+    moving_background: bool,
+}
+
+impl StaleClicks {
+    fn nearby(&self, point: ClickPoint) -> usize {
+        self.recent
+            .iter()
+            .take(2)
+            .filter(|click| point.near(click.point))
+            .count()
+    }
+
+    fn remember(&mut self, click: SingleClick) {
+        if self.recent.len() == 8 {
+            self.recent.pop_back();
+        }
+        self.recent.push_front(click);
+    }
+
+    fn keep_line_only(&mut self) {
+        self.recent.truncate(2);
+        for click in &mut self.recent {
+            click.frame = 0;
+            click.target = None;
+        }
+    }
+
+    fn confirms_target(&self, click: &SingleClick) -> bool {
+        if click.target.is_none() {
+            return false;
+        }
+        let mut refusals = 0;
+        let mut matches = 0;
+        let mut last_frame = 0;
+        for previous in self.recent.iter().rev() {
+            // Repeated replies on one picture cannot build up either count.
+            if previous.frame <= last_frame {
+                continue;
+            }
+            last_frame = previous.frame;
+            refusals += 1;
+            if click.target == previous.target && click.point.near(previous.point) {
+                matches += 1;
+            }
+        }
+        let needed = if self.moving_background || refusals >= 4 {
+            1
+        } else {
+            2
+        };
+        click.frame > last_frame && matches >= needed
     }
 }
 
@@ -3438,7 +3498,7 @@ pub struct TaskMachine {
     // Most recently shown page last. Survives switching applications.
     scroll_pages: Vec<ScrollPage>,
     click_wait: ClickWait,
-    stale_clicks: [Option<ClickPoint>; 2],
+    stale_clicks: StaleClicks,
     pending_scroll: Option<Instant>,
     // A reaction in one application says nothing about a close in another.
     pending_closes: BTreeMap<String, PendingClose>,
@@ -3553,7 +3613,7 @@ impl TaskMachine {
             repetition: Repetition::default(),
             scroll_pages: Vec::new(),
             click_wait: ClickWait::default(),
-            stale_clicks: [None; 2],
+            stale_clicks: StaleClicks::default(),
             pending_scroll: None,
             pending_closes: BTreeMap::new(),
             effort_override: None,
@@ -4149,7 +4209,7 @@ impl TaskMachine {
         self.repetition.scrolling = ScrollRun::default();
         self.scroll_pages.clear();
         self.repetition.zooming = ZoomRun::default();
-        self.stale_clicks = [None; 2];
+        self.stale_clicks.recent.clear();
         self.click_wait.forget_spots();
         self.click_wait.parked.clear();
         self.click_wait.turned_at = Some(now);
@@ -4248,7 +4308,7 @@ impl TaskMachine {
         self.release_lease(effects);
         self.run_epoch += 1;
         self.state = TaskState::Paused;
-        self.stale_clicks = [None; 2];
+        self.stale_clicks = StaleClicks::default();
         self.reason = Some(reason);
         if reason == PauseReason::Takeover {
             self.address_bar_possible = false;
@@ -5673,14 +5733,27 @@ impl TaskMachine {
         }
         let mut post: Option<(PauseReason, String)> = None;
         if let Some(round) = self.round.as_mut() {
-            if let Some(point) = active.single_click.filter(|_| {
-                outcome == CommandOutcome::Stale && !round.say_pending && !active.focus_changed
-            }) {
-                self.stale_clicks = [self.stale_clicks[1], Some(point)];
-            } else if matches!(command, Command::Click { .. })
-                && (outcome != CommandOutcome::Ok || active.near_stale_click)
-            {
-                self.stale_clicks = [None; 2];
+            if matches!(command, Command::Click { .. }) {
+                let single = active
+                    .single_click
+                    .filter(|_| !round.say_pending && !active.focus_changed);
+                if outcome == CommandOutcome::Ok {
+                    // A page change before the acknowledgement invalidates the pending click.
+                    self.stale_clicks.moving_background |= active.forced_click && single.is_some();
+                    if active.near_stale_click {
+                        self.stale_clicks.recent.clear();
+                    } else {
+                        self.stale_clicks.keep_line_only();
+                    }
+                } else if active.forced_click && outcome == CommandOutcome::Stale {
+                    // This retry checked only the window. Its refusal means that
+                    // the scene changed before the observer could tell us.
+                    self.stale_clicks = StaleClicks::default();
+                } else if let Some(click) = single.filter(|_| outcome == CommandOutcome::Stale) {
+                    self.stale_clicks.remember(click);
+                } else {
+                    self.stale_clicks.recent.clear();
+                }
             }
             round.records.push(CommandRecord {
                 sequence,
@@ -6373,10 +6446,25 @@ impl TaskMachine {
                 self.repetition.scrolling = ScrollRun::default();
                 self.repetition.zooming = ZoomRun::default();
             }
-            self.stale_clicks = [None; 2];
+            self.stale_clicks = StaleClicks::default();
             // A stale result for the previous page must not count on this one.
             if let Some(active) = self.round.as_mut().and_then(|round| round.active.as_mut()) {
                 active.single_click = None;
+            }
+        } else if self.latest_windows != scene.window_count
+            || self.latest_text_focus != scene.text_focus
+        {
+            // Keep the ordinary line retry, but require fresh confirmations
+            // even if a dialog or a change of text focus was short-lived.
+            self.stale_clicks.keep_line_only();
+            if let Some(click) = self
+                .round
+                .as_mut()
+                .and_then(|r| r.active.as_mut())
+                .and_then(|a| a.single_click.as_mut())
+            {
+                click.frame = 0;
+                click.target = None;
             }
         }
         let same_window = self.same_window(scene);
@@ -6897,6 +6985,7 @@ impl TaskMachine {
                     site: None,
                     single_click: None,
                     near_stale_click: false,
+                    forced_click: false,
                     started_at: now,
                     baseline_focus: self.latest_focus,
                     baseline_windows: self.latest_windows,
@@ -7536,7 +7625,7 @@ impl TaskMachine {
         self.pages.current = None;
         self.loading_since = None;
         self.address_bar_possible = false;
-        self.stale_clicks = [None; 2];
+        self.stale_clicks = StaleClicks::default();
         self.idle_rounds = None;
         self.done_check.progress.previous = None;
         self.clear_marks(effects);
@@ -7834,7 +7923,7 @@ impl TaskMachine {
         };
         if let Some(outcome) = blocked {
             if matches!(command, Command::Click { .. }) {
-                self.stale_clicks = [None; 2];
+                self.stale_clicks.recent.clear();
             }
             if let Some(round) = self.round.as_mut() {
                 round.assistant_lines.push(command.source());
@@ -7913,7 +8002,7 @@ impl TaskMachine {
             Ok(None) => return,
             Err(reason) => {
                 if matches!(command, Command::Click { .. }) {
-                    self.stale_clicks = [None; 2];
+                    self.stale_clicks.recent.clear();
                 }
                 if let Some(round) = self.round.as_mut() {
                     round.assistant_lines.push(command.source());
@@ -7941,10 +8030,11 @@ impl TaskMachine {
             .zip(self.last_click_reaction_at)
             .is_some_and(|(start, at)| at >= start)
         {
-            self.stale_clicks = [None; 2];
+            self.stale_clicks.recent.clear();
         }
         let mut single_click = None;
         let mut near_stale_click = false;
+        let mut forced_click = false;
         if let AgentAction::Click {
             x,
             y,
@@ -7952,6 +8042,7 @@ impl TaskMachine {
             count,
             modifiers,
             allow_line_change,
+            confirmed_window,
         } = &mut action
         {
             let point = ClickPoint {
@@ -7959,8 +8050,8 @@ impl TaskMachine {
                 y: *y,
                 scale: picture.scale,
             };
-            let [first, second] = self.stale_clicks.map(|p| p.is_some_and(|p| point.near(p)));
-            near_stale_click = first || second;
+            let nearby = self.stale_clicks.nearby(point);
+            near_stale_click = nearby > 0;
             if *button == 0
                 && *count == 1
                 && modifiers.is_empty()
@@ -7968,8 +8059,28 @@ impl TaskMachine {
                 && picture_focus == self.latest_focus
                 && picture.scene.focused_window_title == self.latest_title
             {
-                *allow_line_change = first && second;
-                single_click = Some(point);
+                *allow_line_change = nearby == 2;
+                let mut click = SingleClick {
+                    point,
+                    frame: 0,
+                    target: None,
+                };
+                if !self.done_check.cleaning_up()
+                    && picture_focus.is_some()
+                    && self.latest_windows > 0
+                    && self.latest_windows == picture.scene.window_count
+                    && self.latest_text_focus == picture.scene.text_focus
+                {
+                    click.frame = picture_frame;
+                    if let Command::Click { quoted_target, .. } = &command {
+                        click.target.clone_from(quoted_target);
+                    }
+                }
+                forced_click = self.stale_clicks.confirms_target(&click);
+                if forced_click {
+                    *confirmed_window = Some(ClickWindow::from(&picture.scene));
+                }
+                single_click = Some(click);
             }
         }
         let id = self.next_command;
@@ -8068,6 +8179,7 @@ impl TaskMachine {
                 site,
                 single_click,
                 near_stale_click,
+                forced_click,
                 started_at: now,
                 baseline_focus: self.latest_focus,
                 baseline_windows: self.latest_windows,
@@ -8101,6 +8213,7 @@ impl TaskMachine {
             count: 1,
             modifiers: Modifiers::default(),
             label: first.then(|| "closetabs".into()),
+            quoted_target: None,
         }
     }
 
@@ -9809,6 +9922,7 @@ mod tests {
 
     mod firm_scroll;
     mod long_answer;
+    mod moving_background;
     mod page_scroll;
     mod same_screen;
 
@@ -13855,7 +13969,7 @@ mod tests {
     fn assert_tab_click(effects: &[Effect], id: u64, frame: u64, x: u32, scale: f64) {
         assert_eq!(act_commands(effects), [id]);
         assert!(effects.iter().any(|e| matches!(e,
-            Effect::Act {frame: f, action: AgentAction::Click {x: cx, y, button: 0, count: 1, modifiers, allow_line_change: false}, ..}
+            Effect::Act {frame: f, action: AgentAction::Click {x: cx, y, button: 0, count: 1, modifiers, allow_line_change: false, confirmed_window: None}, ..}
             if *f == frame && modifiers.is_empty() && (*cx as f64 / scale - x as f64).abs() <= 1.0 && (*y as f64 / scale - 20.0).abs() <= 1.0
         )));
         assert!(effects.iter().any(

@@ -93,10 +93,9 @@ A 的应用列表显示远程应用状态：未启动、连接中、已连接、
 
 ## 部署与证书
 
-共享应用的运行环境不需要额外的内核功能或权限，只依赖 PulseAudio 提供私有音频：
+共享应用的运行环境不需要额外的内核功能或权限。独立应用的声音和麦克风依赖私有 PulseAudio 进程。请参照[音频支持](DEPLOYMENT.md#音频支持)保留主桌面已有的 PipeWire 服务。
 
 ```bash
-sudo apt-get install pulseaudio pulseaudio-utils
 bash build.sh --release --features tls
 ```
 

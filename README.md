@@ -72,35 +72,40 @@ docker run -d --name ivnc \
 
 ### 直接运行 Linux 二进制
 
-从发布页下载 `ivnc-linux-amd64`，在主机上安装要使用的桌面应用。Ubuntu/Debian 可用以下命令安装运行时依赖。
+[下载 `ivnc-linux-amd64`](https://github.com/Xiechengqi/iVnc/releases/latest)，把它和上面的 `ivnc.toml` 放在同一目录。发布版面向 **x86_64 Linux，glibc 2.34 及以上**。arm64 主机无法原生执行这个文件，系统会在启动检查前报 `Exec format error`。
 
 ```bash
-sudo apt-get install -y \
-    openssh-client \
-    libgstreamer1.0-0 libgstreamer-plugins-base1.0-0 \
-    libpixman-1-0 libxkbcommon0 \
-    libwebkit2gtk-4.1-0 \
-    gstreamer1.0-tools gstreamer1.0-plugins-base \
-    gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
-    gstreamer1.0-plugins-ugly gstreamer1.0-x \
-    libpulse0 libopus0 pulseaudio pulseaudio-utils
+chmod +x ivnc-linux-amd64
+./ivnc-linux-amd64 -c ./ivnc.toml
 ```
+
+可以直接启动。缺少运行库或没有兼容所选视频格式的编码器时，按提示复制整行安装命令，装好后再运行一次。只想检查共享库时可用 `./ivnc-linux-amd64 --version`。下表列出命令开头，程序会补全包名，并为普通用户加上 `sudo`。
+
+| 支持的系统 | 安装命令开头 |
+| --- | --- |
+| Ubuntu 22.04+、Debian 12+ | `apt-get update && apt-get install -y …` |
+| Fedora | `dnf install -y …` |
+| RHEL 9+（以 9 为例） | `dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-9.noarch.rpm && dnf install -y …` |
+| Rocky / AlmaLinux / CentOS Stream 9+ | `dnf install -y epel-release && dnf install -y …` |
+| Arch Linux | `pacman -Syu --needed …` |
+| openSUSE Leap 15.6+（含 16）/ Tumbleweed | `zypper install -y …` |
+
+H.264 视频流必须符合 Constrained Baseline 规范。iVnc 也支持将这种视频流标为 `baseline` 的旧版 `openh264enc`，包括 Rocky Linux 9 上的版本。
+
+iVnc 会按 openSUSE 版本选择软件包。检测到 `/usr/bin/pipewire-pulse` 时，安装命令会省略 `pulseaudio` 包，以保留现有的 PipeWire 服务。缺少 `pulseaudio` 程序时，独立应用仍可启动，但没有声音，也无法使用麦克风。
+
+使用 musl 或旧版 glibc 的 x86_64 主机可[用 Docker 启动](#用-docker-启动)。无法识别发行版时，iVnc 会列出需要的组件。桌面应用按需另装。[依赖与启动检查](docs/DEPLOYMENT.md#依赖安装)
 
 自定义添加的[网页应用](docs/WEB_APPS.md)默认使用 WebKitGTK 4.1，无需安装 Chrome。已有 iVnc 环境可单独运行 `sudo apt install libwebkit2gtk-4.1-0` 补装该运行库。自建镜像可用 `docker build --build-arg INSTALL_CHROME=0 -t ivnc-webkit .`。请确认主机和容器允许 WebKitGTK 建立网页沙箱，部分 Docker 默认策略会阻止它，详见[部署说明](docs/DEPLOYMENT.md)。WebKitGTK 应用目前无法可靠识别请求设备的网页框架，麦克风和摄像头上行保持关闭。
 
-其中 `plugins-good/base` 同时覆盖麦克风（Opus）与摄像头（VP8）上行解码注入，`plugins-bad` 提供摄像头的 H.264 回退解码。麦克风无其他依赖；**摄像头**额外需要 v4l2loopback 内核模块创建虚拟设备：
+GStreamer 的 `plugins-base` 和 `plugins-good` 提供麦克风（Opus）与摄像头（VP8）上行解码，`plugins-bad` 提供摄像头的 H.264 回退解码。在 Ubuntu 或 Debian 上使用**摄像头**时，还需安装并加载 v4l2loopback 内核模块来创建虚拟设备。
 
 ```bash
 sudo apt-get install -y v4l2loopback-dkms v4l2loopback-utils
 sudo modprobe v4l2loopback video_nr=10 card_label="iVnc Camera" exclusive_caps=1
 ```
 
-不装模块时其余功能不受影响，仅摄像头注入停用。将二进制放在上述 `ivnc.toml` 所在目录后运行。[下载发行版](https://github.com/Xiechengqi/iVnc/releases/latest) · [Linux 依赖](docs/DEPLOYMENT.md#依赖安装) · [媒体上行](docs/MEDIA_UPLINK.md)
-
-```bash
-chmod +x ivnc-linux-amd64
-./ivnc-linux-amd64 -c ./ivnc.toml
-```
+不装模块时仅摄像头注入停用。[媒体上行](docs/MEDIA_UPLINK.md)
 
 应用数据默认保存在运行用户的 `$HOME/.ivnc`，可用 `IVNC_HOME` 指定其他目录。使用普通用户和 systemd 部署时，仓库提供了对应的服务单元。[普通用户部署](docs/NONROOT.md)
 

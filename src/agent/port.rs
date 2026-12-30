@@ -360,6 +360,7 @@ mod tests {
             serde_json::from_str::<AgentAction>(json).unwrap(),
             AgentAction::Click {
                 allow_line_change: false,
+                confirmed_window: None,
                 ..
             }
         ));
@@ -376,6 +377,7 @@ mod tests {
                 count: 2,
                 modifiers: vec![0xffe3, 0xffe1],
                 allow_line_change: false,
+                confirmed_window: None,
             },
             AgentAction::Drag {
                 from: (5, 6),
