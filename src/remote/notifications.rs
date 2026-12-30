@@ -67,11 +67,38 @@ struct Server {
 }
 
 fn plain(value: &str, limit: usize) -> String {
-    value
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(limit)
-        .collect()
+    let mut text = String::new();
+    let mut count = 0;
+    let mut gap_start = 0;
+    let mut collapse = false;
+    for (i, c) in value.char_indices() {
+        if count == limit {
+            break;
+        }
+        if c.is_whitespace() {
+            collapse |= c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+            continue;
+        }
+        if c.is_control() {
+            continue;
+        }
+
+        // Only emit a gap when the text on both sides fits.
+        if !text.is_empty() && gap_start < i {
+            let gap = if collapse { " " } else { &value[gap_start..i] };
+            let spaces = gap.chars().filter(|c| !c.is_control());
+            count += spaces.clone().count();
+            if count >= limit {
+                break;
+            }
+            text.extend(spaces);
+        }
+        text.push(c);
+        count += 1;
+        gap_start = i + c.len_utf8();
+        collapse = false;
+    }
+    text
 }
 
 impl Server {
@@ -366,6 +393,21 @@ mod tests {
     use tokio::time::timeout;
 
     #[test]
+    fn chrome_notification_body() {
+        assert_eq!(
+            plain("127.0.0.1:37847\n\n晚上一起吃饭吗？", 500),
+            "127.0.0.1:37847 晚上一起吃饭吗？"
+        );
+    }
+
+    #[test]
+    fn plain_preserves_internal_spaces_and_collapses_line_breaks() {
+        assert_eq!(plain(" \tA  B\x07C \r\n\x7f \t D\n ", 200), "A  BC D");
+        assert_eq!(plain("甲   \t乙", 3), "甲 乙");
+        assert_eq!(plain("甲   \t乙", 2), "甲");
+    }
+
+    #[test]
     fn user_session_wins() {
         let mut app = ManagedApp::for_test("chat", crate::apps::app::AppType::DesktopApp);
         for cmd in [
@@ -490,9 +532,8 @@ mod tests {
         let batch: Batch = serde_json::from_str(&line).unwrap();
         let n = batch.latest.unwrap();
         assert_eq!((n.id, batch.count), (id, 1));
-        assert!(n.title.starts_with("marker<b>"));
-        assert_eq!(n.title.chars().count(), 200);
-        assert_eq!(n.body, "界".repeat(500));
+        assert_eq!(n.title, "marker <b>".repeat(20));
+        assert_eq!(n.body, "界 ".repeat(249) + "界");
         tx.write_all(format!("[{id},\"open\"]\n").as_bytes())
             .await
             .unwrap();
