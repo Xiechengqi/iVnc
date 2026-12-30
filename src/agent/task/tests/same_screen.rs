@@ -73,7 +73,7 @@ fn a_blink_does_not_buy_eight_more_reloads() {
 }
 
 #[test]
-fn web_app_retries_offer_a_different_action_before_the_browser_or_done() {
+fn web_app_retries_explain_unreachable_sites_and_how_to_open_another_site() {
     let mut h = apps_in("Wiki");
     h.input(Input::Start {
         text: "Read".into(),
@@ -90,25 +90,102 @@ fn web_app_retries_offer_a_different_action_before_the_browser_or_done() {
             ..Default::default()
         })),
     );
-    let reminder = r#"Trying again will not help. Use a different control, start "Search" for another site, or reply done and say what is missing."#;
-    let firm = r#"Repeated clicks and reloads will be skipped. Your reply must be a different action, start "Search" for another site, or done saying what is missing."#;
+    let warning = "If the page says the site cannot be reached, it cannot be reached from here, in no other app or browser either.";
     for turn in 1..=4 {
         let text = blink(&mut h, turn, RELOAD, page(turn + 1));
-        let prefix = format!("The same screen is back after {turn} tries. ");
-        assert_eq!(
-            text.contains(&format!("{prefix}{reminder}")),
-            matches!(turn, 2 | 3),
-            "{text}"
-        );
-        assert_eq!(
-            text.contains(&format!("{prefix}{firm}")),
-            turn == 4,
-            "{text}"
-        );
-        assert!(!text.contains("You must start"));
-        assert!(!text.contains("another site's address") && !text.contains("open it and name it"));
+        assert_eq!(text.contains(warning), turn >= 2, "{text}");
+        if matches!(turn, 2 | 3) {
+            assert!(text.contains(&format!("{SAME}{turn} tries. Trying again will not help.")));
+            assert!(text.contains(r#"start "Search" to open it and name it in your answer"#));
+            assert!(
+                text.contains("Otherwise write done now")
+                    && text.contains("use a different control")
+            );
+        } else if turn == 4 {
+            assert!(text.contains(&format!("{FIRM}4 tries.")));
+            assert!(text.contains(r#"start "Search" for another site, a different action elsewhere, or done saying what is missing"#));
+            assert!(text.contains("reloads and the same address will be skipped"));
+        }
+        assert!(!text.contains("another site's address"));
     }
     refused(&mut h, 5, "key ctrl+r");
+}
+
+#[test]
+fn returning_from_the_same_browser_error_resumes_the_web_app_retries() {
+    let error = |frame| {
+        let mut picture = page(frame);
+        picture.scene.focused_window_title = Some("Error".into());
+        picture
+    };
+    let app = || {
+        Some(Ok(RunningApps {
+            window: AppWindow::WebApp {
+                chrome: true,
+                other_site: r#"start "Chrome""#.into(),
+            },
+            current_running: true,
+            ..Default::default()
+        }))
+    };
+    let mut h = apps_in("Video");
+    h.input(Input::Start {
+        text: "Read".into(),
+    });
+    h.round_with_picture(1, error(1), app());
+    blink(&mut h, 1, RELOAD, error(2));
+    assert!(blink(&mut h, 2, RELOAD, error(3)).contains(&format!("{SAME}2 tries")));
+    connect_switch(&mut h, 3, "start Chrome\n", "Chrome");
+    h.round_with_picture(
+        4,
+        focused_browser_picture(1, NEW_TAB),
+        Some(Ok(RunningApps {
+            window: AppWindow::Browser,
+            current_running: true,
+            ..Default::default()
+        })),
+    );
+    assert_eq!(
+        typed_text(&h.reply(4, "type \"example.org\\n\"\nlook\n")),
+        "example.org"
+    );
+    assert_return(&h.result(3, ActionResult::Ok));
+    let mut browser_error = error(2);
+    browser_error.scene.focused_window_title = Some("Error - Google Chrome".into());
+    h.change_with_scene(2, h.now, 0.9, browser_error.scene.clone());
+    h.result(4, ActionResult::Ok);
+    h.tick(400);
+    let browser = h.round_with_picture(5, browser_error, None);
+    assert!(has_start_turn(&browser, 5) && !request_text(&browser).contains(SAME));
+    connect_switch(&mut h, 5, "switch Video\n", "Video");
+    let back = request_text(&h.round_with_picture(6, error(4), app()));
+    assert!(back.contains(&format!("{SAME}2 tries")), "{back}");
+    assert!(back.contains("in no other app or browser either"));
+    assert!(!back.contains(REVISIT_NOTICE));
+    assert!(blink(&mut h, 6, RELOAD, error(5)).contains(&format!("{SAME}3 tries")));
+    assert!(blink(&mut h, 7, RELOAD, error(6)).contains(&format!("{FIRM}4 tries")));
+    refused(&mut h, 8, RELOAD);
+}
+
+#[test]
+fn a_changed_page_or_a_new_session_discards_the_parked_retries() {
+    for launched in [false, true] {
+        let mut h = Harness::apps();
+        h.input(Input::Start {
+            text: "Read".into(),
+        });
+        h.round_with_picture(1, page(1), None);
+        blink(&mut h, 1, RELOAD, page(2));
+        blink(&mut h, 2, RELOAD, page(3));
+        connect_switch(&mut h, 3, "switch Editor\n", "Editor");
+        h.start_round(4, 1);
+        h.text(4, "start Mail\n");
+        h.input(connected(h.machine.run_epoch, "Mail", launched));
+        let next = screen(4, false, u32::from(!launched), 0, 0);
+        let back = request_text(&h.round_with_picture(5, next.clone(), None));
+        assert!(!back.contains(SAME));
+        assert!(!blink(&mut h, 5, RELOAD, next).contains(SAME));
+    }
 }
 
 #[test]
