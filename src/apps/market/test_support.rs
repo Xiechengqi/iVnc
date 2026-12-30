@@ -69,7 +69,7 @@ pub fn archive(id: &str, body: &str) -> Vec<u8> {
 
 pub struct Server {
     pub url: String,
-    pub client: reqwest::Client,
+    pub client: download::Client,
     pub requests: mpsc::UnboundedReceiver<String>,
     replies: mpsc::UnboundedSender<(String, Vec<u8>)>,
     task: tokio::task::JoinHandle<()>,
@@ -98,13 +98,12 @@ impl Server {
         )
         .unwrap();
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
-        let client = download::client()
-            .no_proxy()
-            .add_root_certificate(reqwest::Certificate::from_der(&cert).unwrap())
-            .build()
-            .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("https://{}/market.tgz", listener.local_addr().unwrap());
+        let addr = listener.local_addr().unwrap();
+        let client = download::Client {
+            fixture: Some((addr, reqwest::Certificate::from_der(&cert).unwrap())),
+        };
+        let url = format!("https://{addr}/market.tgz");
         let (replies, mut pending) = mpsc::unbounded_channel::<(String, Vec<u8>)>();
         let (received, requests) = mpsc::unbounded_channel();
         let task = tokio::spawn(async move {
