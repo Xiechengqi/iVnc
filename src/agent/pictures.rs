@@ -69,6 +69,18 @@ pub(super) fn plain(text: &str, kept: &[Kept]) -> (String, Vec<(usize, u8)>) {
         }
     }
     out.push_str(&text[start..]);
+    if positions.is_empty() && !kept.is_empty() {
+        // With no usable marker, place the last crop of each caption at the
+        // end, in the order those crops were kept.
+        offset += text[start..].encode_utf16().count();
+        let mut captions = std::collections::HashSet::new();
+        for picture in kept.iter().rev() {
+            if captions.insert(super::command::compact_text(&picture.caption)) {
+                positions.push((offset, picture.number));
+            }
+        }
+        positions.reverse();
+    }
     (out, positions)
 }
 
@@ -340,6 +352,29 @@ mod tests {
         );
         assert_eq!(plain(text, &[]), ("图😀和".into(), vec![]));
         assert_eq!(plain("[picture x]", &kept).0, "[picture x]");
+    }
+
+    #[test]
+    fn only_a_valid_picture_marker_prevents_automatic_placement() {
+        let kept = ["Giant Panda", "树", " GIANT\u{3000}panDa ", "Cub"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, caption)| Kept {
+                number: (i + 1) as u8,
+                caption: caption.into(),
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+        for text in ["🐼[1]", "🐼 ([picture 0], [picture 99999])[1]"] {
+            assert_eq!(
+                plain(text, &kept),
+                ("🐼[1]".into(), vec![(5, 2), (5, 3), (5, 4)])
+            );
+        }
+        assert_eq!(
+            plain("🐼[picture 1][picture 1][picture 5]!", &kept),
+            ("🐼!".into(), vec![(2, 1), (2, 1)])
+        );
     }
 
     #[test]

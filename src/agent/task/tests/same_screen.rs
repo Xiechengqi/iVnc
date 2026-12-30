@@ -73,6 +73,45 @@ fn a_blink_does_not_buy_eight_more_reloads() {
 }
 
 #[test]
+fn web_app_retries_offer_a_different_action_before_the_browser_or_done() {
+    let mut h = apps_in("Wiki");
+    h.input(Input::Start {
+        text: "Read".into(),
+    });
+    h.round_with_picture(
+        1,
+        page(1),
+        Some(Ok(RunningApps {
+            window: AppWindow::WebApp {
+                chrome: true,
+                other_site: r#"start "Search""#.into(),
+            },
+            current_running: true,
+            ..Default::default()
+        })),
+    );
+    let reminder = r#"Trying again will not help. Use a different control, start "Search" for another site, or reply done and say what is missing."#;
+    let firm = r#"Repeated clicks and reloads will be skipped. Your reply must be a different action, start "Search" for another site, or done saying what is missing."#;
+    for turn in 1..=4 {
+        let text = blink(&mut h, turn, RELOAD, page(turn + 1));
+        let prefix = format!("The same screen is back after {turn} tries. ");
+        assert_eq!(
+            text.contains(&format!("{prefix}{reminder}")),
+            matches!(turn, 2 | 3),
+            "{text}"
+        );
+        assert_eq!(
+            text.contains(&format!("{prefix}{firm}")),
+            turn == 4,
+            "{text}"
+        );
+        assert!(!text.contains("You must start"));
+        assert!(!text.contains("another site's address") && !text.contains("open it and name it"));
+    }
+    refused(&mut h, 5, "key ctrl+r");
+}
+
+#[test]
 fn recent_error_lines_can_alternate_but_a_new_counter_or_list_is_progress() {
     for variants in [2, 3] {
         let error = |n| screen(n, false, 0, (n % variants) as u8 * 90, 0);
