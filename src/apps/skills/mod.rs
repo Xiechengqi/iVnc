@@ -13,6 +13,7 @@ use std::{
         unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
+    sync::RwLock,
 };
 
 pub(crate) const MAX_BYTES: usize = 64 * 1024;
@@ -21,7 +22,7 @@ const DOCUMENT: &str = "SKILL.md";
 
 #[derive(Debug, Default, Serialize)]
 pub(crate) struct Entry {
-    name: String,
+    pub(super) name: String,
     description: String,
     body_chars: usize,
     has_scripts: bool,
@@ -60,6 +61,16 @@ fn io_error(e: io::Error) -> ApiError {
         ErrorKind::AlreadyExists => error("skill_exists", "A skill with this name already exists"),
         _ => error("skill_io", "Cannot access the skill files"),
     }
+}
+
+pub(super) fn check_count(count: usize) -> Result<(), ApiError> {
+    if count > MAX_SKILLS {
+        return Err(error(
+            "skill_limit",
+            "An application can have at most 20 skills",
+        ));
+    }
+    Ok(())
 }
 
 fn component(name: &str) -> bool {
@@ -162,6 +173,13 @@ impl Directory {
         String::from_utf8(raw).map_err(|_| error("skill_utf8", "Use a UTF-8 text file"))
     }
 
+    fn stage(&self, raw: &str) -> Result<tempfile::NamedTempFile, ApiError> {
+        let mut tmp = tempfile::NamedTempFile::new_in(self.path()).map_err(io_error)?;
+        tmp.write_all(raw.as_bytes()).map_err(io_error)?;
+        tmp.as_file().sync_all().map_err(io_error)?;
+        Ok(tmp)
+    }
+
     fn resources(
         &self,
         prefix: &str,
@@ -207,19 +225,109 @@ struct ScanBudget {
     bytes: usize,
 }
 
-#[derive(Clone)]
-pub(crate) struct SkillStore(PathBuf);
+pub(crate) struct SkillStore {
+    root: PathBuf,
+    // AI snapshots do not take the async application configuration lock.
+    publication: RwLock<()>,
+}
 
 impl SkillStore {
     pub(crate) fn new(home: &Path) -> Self {
-        Self(home.join("app-skills"))
+        Self {
+            root: home.join("app-skills"),
+            publication: RwLock::new(()),
+        }
     }
 
     fn app(&self, id: &str, create: bool) -> io::Result<Directory> {
         if create {
-            fs::create_dir_all(self.0.parent().unwrap())?;
+            fs::create_dir_all(self.root.parent().unwrap())?;
         }
-        Directory::open(&self.0, create)?.child(id, create)
+        Directory::open(&self.root, create)?.child(id, create)
+    }
+
+    pub(super) fn names(&self, id: &str) -> Result<Vec<String>, ApiError> {
+        match self.app(id, false) {
+            Ok(app) => app.skill_names().map_err(io_error),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(io_error(e)),
+        }
+    }
+
+    pub(super) fn document(&self, id: &str, name: &str) -> Result<Option<String>, ApiError> {
+        let result = self
+            .app(id, false)
+            .and_then(|app| app.child(name, false))
+            .map_err(io_error)
+            .and_then(|dir| dir.read(DOCUMENT));
+        match result {
+            Err(e) if e.code == "skill_missing" => Ok(None),
+            other => other.map(Some),
+        }
+    }
+
+    // A retired skill may have left a directory of user resources. Only
+    // publish a new document there if the name is still free. Return whether
+    // we created the directory so a failed batch can restore an empty one.
+    pub(super) fn add_document(&self, id: &str, name: &str, raw: &str) -> Result<bool, ApiError> {
+        if let Ok(dir) = self.app(id, false).and_then(|app| app.child(name, false)) {
+            dir.stage(raw)?
+                .persist_noclobber(dir.path().join(DOCUMENT))
+                .map_err(|e| io_error(e.error))?;
+            return Ok(false);
+        }
+        self.save(id, name, raw, true)?;
+        Ok(true)
+    }
+
+    // Retiring a market document must leave any user resources in place.
+    pub(super) fn remove_document(
+        &self,
+        id: &str,
+        name: &str,
+        remove_empty: bool,
+    ) -> Result<(), ApiError> {
+        let app = self.app(id, false).map_err(io_error)?;
+        let dir = app.child(name, false).map_err(io_error)?;
+        fs::remove_file(dir.path().join(DOCUMENT)).map_err(io_error)?;
+        if remove_empty {
+            let _ = fs::remove_dir(app.path().join(name));
+        }
+        Ok(())
+    }
+
+    /// Keep a partial adoption out of snapshots, including during rollback.
+    pub(super) fn add_batch<'a>(
+        &self,
+        id: &str,
+        documents: impl Iterator<Item = (&'a str, &'a str)>,
+        commit: impl FnOnce() -> Result<(), ApiError>,
+    ) -> Result<(), ApiError> {
+        let _guard = self.publication.write().unwrap();
+        let new_app_dir = self
+            .app(id, false)
+            .is_err_and(|e| e.kind() == ErrorKind::NotFound);
+        let mut written = Vec::new();
+        let result = (|| {
+            for (name, raw) in documents {
+                let created = self.add_document(id, name, raw)?;
+                written.push((name, created));
+            }
+            commit()
+        })();
+        if result.is_err() {
+            for (name, created) in written {
+                if let Err(e) = self.remove_document(id, name, created) {
+                    log::warn!("Cannot roll back skill {id}/{name}: {e}");
+                }
+            }
+            if new_app_dir && component(id) {
+                if let Ok(root) = Directory::open(&self.root, false) {
+                    let _ = fs::remove_dir(root.path().join(id));
+                }
+            }
+        }
+        result
     }
 
     pub(crate) fn list(&self, id: &str) -> Result<Vec<Entry>, ApiError> {
@@ -227,6 +335,7 @@ impl SkillStore {
     }
 
     pub(crate) fn snapshot(&self, id: &str) -> Snapshot {
+        let _guard = self.publication.read().unwrap();
         let mut skills = Snapshot::new();
         if let Err(e) = self.scan(id, Some(&mut skills)) {
             log::warn!("Cannot load skills for {id}: {e}");
@@ -307,8 +416,8 @@ impl SkillStore {
         if !component(id) {
             return Err(bad_name());
         }
-        fs::create_dir_all(self.0.parent().unwrap()).map_err(io_error)?;
-        let root = Directory::open(&self.0, true).map_err(io_error)?;
+        fs::create_dir_all(self.root.parent().unwrap()).map_err(io_error)?;
+        let root = Directory::open(&self.root, true).map_err(io_error)?;
         let temp = crate::paths::private_temp_dir(&root.path()).map_err(io_error)?;
         let staging = temp.path().file_name().unwrap().to_str().unwrap();
         for (name, raw) in documents {
@@ -352,12 +461,7 @@ impl SkillStore {
             if fs::symlink_metadata(app.path().join(&name)).is_ok() {
                 return Err(io_error(ErrorKind::AlreadyExists.into()));
             }
-            if app.skill_names().map_err(io_error)?.len() >= MAX_SKILLS {
-                return Err(error(
-                    "skill_limit",
-                    "An application can have at most 20 skills",
-                ));
-            }
+            check_count(app.skill_names().map_err(io_error)?.len() + 1)?;
             // Publish a complete directory only after the file is ready.
             let temp = crate::paths::private_temp_dir(&app.path()).map_err(io_error)?;
             let dir = Directory::open(temp.path(), false).map_err(io_error)?;
@@ -372,9 +476,7 @@ impl SkillStore {
             Err(e) if e.kind() != ErrorKind::NotFound => return Err(io_error(e)),
             _ => {}
         }
-        let mut tmp = tempfile::NamedTempFile::new_in(dir.path()).map_err(io_error)?;
-        tmp.write_all(raw.as_bytes()).map_err(io_error)?;
-        tmp.as_file().sync_all().map_err(io_error)?;
+        let tmp = dir.stage(raw)?;
         let move_dir = |from: &str, to: &str| {
             renameat_with(&app.0, from, &app.0, to, RenameFlags::NOREPLACE)
                 .map_err(|e| io_error(e.into()))
@@ -410,7 +512,7 @@ impl SkillStore {
             return Err(bad_name());
         }
         let remove = || {
-            let root = Directory::open(&self.0, false)?;
+            let root = Directory::open(&self.root, false)?;
             fs::remove_dir_all(root.path().join(id))
         };
         match remove() {

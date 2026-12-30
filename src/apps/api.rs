@@ -70,6 +70,8 @@ impl AppsState {
         let store = Arc::new(AppStore::new()?);
         ensure_builtin_apps(&store)?;
         ensure_builtin_miao(&store)?;
+        let skills = SkillStore::new(&crate::paths::ivnc_home());
+        super::market::update_official_skills(&store, &skills);
         proxy_panel.start_watchdog();
         let remote = Arc::new(crate::remote::store::RemoteStore::new()?);
         let recovery = Arc::new(Recovery::new(crate::paths::app_running_state()));
@@ -91,7 +93,7 @@ impl AppsState {
             service,
             recovery,
             started: Mutex::new(HashSet::new()),
-            skills: SkillStore::new(&crate::paths::ivnc_home()),
+            skills,
             config_operations: Default::default(),
             #[cfg(test)]
             test_entries: std::env::temp_dir()
@@ -936,6 +938,7 @@ pub fn router(state: Arc<AppsState>) -> Router {
     Router::new()
         .route("/api/market", get(market_api::list))
         .route("/api/market/install", post(market_api::install))
+        .route("/api/market/adopt", post(market_api::adopt))
         .route("/api/apps", get(list_apps).post(add_app))
         .route("/api/apps/installed", get(installed_apps))
         .route("/api/apps/order", get(get_order).put(reorder_apps))
@@ -966,21 +969,14 @@ pub fn router(state: Arc<AppsState>) -> Router {
         .with_state(state)
 }
 
-async fn skill_operation(
+async fn with_skill_lock(
     state: Arc<AppsState>,
-    id: String,
-    action: impl FnOnce(&SkillStore, &str) -> Result<serde_json::Value, ApiError> + Send + 'static,
+    action: impl FnOnce(&AppsState) -> Result<serde_json::Value, ApiError> + Send + 'static,
 ) -> Response {
     let result = tokio::task::spawn_blocking(move || {
         // Serialize with app deletion and other edits, including the count and rename checks.
         let _configuration = state.config_operations.blocking_lock();
-        if state.store.get(&id)?.app_type != AppType::DesktopApp {
-            return Err(ApiError::new(
-                "skill_desktop_only",
-                "Only desktop apps support skills",
-            ));
-        }
-        action(&state.skills, &id)
+        action(&state)
     })
     .await
     .unwrap_or_else(|_| Err(ApiError::new("skill_io", "Cannot access the skill files")));
@@ -988,8 +984,8 @@ async fn skill_operation(
         Ok(value) => json_response(StatusCode::OK, value),
         Err(e) => err_response(
             match e.code {
-                "app_not_found" | "skill_missing" => StatusCode::NOT_FOUND,
-                "skill_exists" | "skill_limit" => StatusCode::CONFLICT,
+                "app_not_found" | "skill_missing" | "market_app_missing" => StatusCode::NOT_FOUND,
+                "skill_exists" | "skill_limit" | "market_mismatch" => StatusCode::CONFLICT,
                 "skill_io" | "internal" => StatusCode::INTERNAL_SERVER_ERROR,
                 "skill_size" => StatusCode::PAYLOAD_TOO_LARGE,
                 _ => StatusCode::BAD_REQUEST,
@@ -999,9 +995,41 @@ async fn skill_operation(
     }
 }
 
+async fn skill_operation(
+    state: Arc<AppsState>,
+    id: String,
+    action: impl FnOnce(&SkillStore, &ManagedApp) -> Result<serde_json::Value, ApiError>
+        + Send
+        + 'static,
+) -> Response {
+    with_skill_lock(state, move |state| {
+        let app = state.store.get(&id)?;
+        if app.app_type != AppType::DesktopApp {
+            return Err(ApiError::new(
+                "skill_desktop_only",
+                "Only desktop apps support skills",
+            ));
+        }
+        action(&state.skills, &app)
+    })
+    .await
+}
+
 async fn list_skills(State(state): State<Arc<AppsState>>, Path(id): Path<String>) -> Response {
-    skill_operation(state, id, |store, id| {
-        Ok(json!({"skills": store.list(id)?}))
+    skill_operation(state, id, |store, app| {
+        let skills = store.list(&app.id)?;
+        let market =
+            if let Some(package) = super::market::builtin().ok().and_then(|m| m.matching(app)) {
+                let names: Vec<_> = skills.iter().map(|entry| entry.name.clone()).collect();
+                Some(json!({
+                    "source": package.source,
+                    "id": package.manifest.id,
+                    "missing": package.missing(&names).count(),
+                }))
+            } else {
+                None
+            };
+        Ok(json!({"skills": skills, "market": market}))
     })
     .await
 }
@@ -1020,10 +1048,10 @@ async fn save_skill(
     let create = headers
         .get(header::IF_NONE_MATCH)
         .is_some_and(|value| value == "*");
-    skill_operation(state, id, move |store, id| {
+    skill_operation(state, id, move |store, app| {
         let raw = std::str::from_utf8(&bytes)
             .map_err(|_| ApiError::new("skill_utf8", "Use a UTF-8 text file"))?;
-        Ok(json!({"name": store.save(id, &name, raw, create)?}))
+        Ok(json!({"name": store.save(&app.id, &name, raw, create)?}))
     })
     .await
 }
@@ -1032,8 +1060,8 @@ async fn delete_skill(
     State(state): State<Arc<AppsState>>,
     Path((id, name)): Path<(String, String)>,
 ) -> Response {
-    skill_operation(state, id, move |store, id| {
-        store.delete(id, &name)?;
+    skill_operation(state, id, move |store, app| {
+        store.delete(&app.id, &name)?;
         Ok(json!({"ok": true}))
     })
     .await

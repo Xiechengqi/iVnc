@@ -2785,7 +2785,8 @@ mod tests {
             call(Request::post("/api/market/install")).await.status(),
             401
         );
-        for path in ["/api/market", "/api/market/install"] {
+        assert_eq!(call(Request::post("/api/market/adopt")).await.status(), 401);
+        for path in ["/api/market", "/api/market/install", "/api/market/adopt"] {
             assert!(!worker_path_allowed(path));
             let remote = Request::get(format!("/remote/v1/apps/shared/data{path}"))
                 .header(header::AUTHORIZATION, format!("Bearer {token}"));
@@ -3651,6 +3652,7 @@ mod tests {
             "/api/apps",
             "/api/market",
             "/api/market/install",
+            "/api/market/adopt",
             "/api/agent/ws",
             "/api/agent/tasks",
             "/api/agent/tasks/42",
@@ -3700,6 +3702,7 @@ mod tests {
             "/api/apps",
             "/api/market",
             "/api/market/install",
+            "/api/market/adopt",
             "/api/apps/chrome/start",
             "/api/apps/chrome/name",
             "/api/capabilities",
@@ -3742,6 +3745,7 @@ mod tests {
     fn agent_and_market_state_changes_use_the_same_origin_boundary_as_app_routes() {
         for path in [
             "/api/market/install",
+            "/api/market/adopt",
             "/api/agent/picture",
             "/api/agent",
             "/api/agent/config",

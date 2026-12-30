@@ -1,11 +1,21 @@
 //! Source-independent reader for a tree of package files. Only validated
 //! packages reach either the catalog endpoint or desktop creation.
-use super::{desktop, skills, store::validate_app_name, web_config};
+use super::{
+    app::{AppType, ManagedApp},
+    chrome,
+    datadir::BUILTIN_CHROME_ID,
+    desktop, skills,
+    store::validate_app_name,
+    web_config,
+};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, sync::LazyLock};
+
+mod update;
+pub(super) use update::update_official_skills;
 
 #[derive(RustEmbed)]
 #[folder = "market/"]
@@ -17,6 +27,26 @@ pub(crate) struct Origin {
     pub id: String,
     pub version: String,
     pub skills: BTreeMap<String, String>,
+    // An interrupted update can leave new files on disk before their hashes
+    // are committed. Only these additions may be claimed on the next start.
+    #[serde(default, skip_serializing)]
+    pending: BTreeMap<String, String>,
+}
+
+impl Origin {
+    /// An unfinished update belongs in the database only. The API reports
+    /// just the committed hashes, even if recovery has to wait for a restart.
+    pub(super) fn storage_json(&self) -> String {
+        let mut value = serde_json::json!(self);
+        if !self.pending.is_empty() {
+            value["pending"] = serde_json::json!(self.pending);
+        }
+        value.to_string()
+    }
+}
+
+fn hash(raw: &str) -> String {
+    format!("{:x}", Sha256::digest(raw.as_bytes()))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -80,24 +110,31 @@ pub(super) struct Package {
     pub manifest: Manifest,
     pub icon: Option<String>,
     pub skills: Vec<Skill>,
+    #[serde(skip)]
+    web_hosts: Vec<WebHost>,
 }
 
 impl Package {
+    pub fn missing<'a>(&'a self, names: &'a [String]) -> impl Iterator<Item = &'a Skill> {
+        self.skills
+            .iter()
+            .filter(move |skill| !names.contains(&skill.name))
+    }
+
     pub fn origin(&self) -> Origin {
+        self.origin_for(&self.skills)
+    }
+
+    fn origin_for<'a>(&self, skills: impl IntoIterator<Item = &'a Skill>) -> Origin {
         Origin {
             source: self.source.clone(),
             id: self.manifest.id.clone(),
             version: self.manifest.version.clone(),
-            skills: self
-                .skills
-                .iter()
-                .map(|skill| {
-                    (
-                        skill.name.clone(),
-                        format!("{:x}", Sha256::digest(skill.raw.as_bytes())),
-                    )
-                })
+            skills: skills
+                .into_iter()
+                .map(|s| (s.name.clone(), hash(&s.raw)))
                 .collect(),
+            pending: BTreeMap::new(),
         }
     }
 }
@@ -107,15 +144,41 @@ pub(super) struct Catalog {
     pub apps: Vec<Package>,
 }
 
-fn https(url: &str) -> Result<(), String> {
-    desktop::validate_web_url(url)?;
+type WebHost = (String, Option<u16>);
+
+// The URL parser lowercases HTTP(S) hosts and omits each scheme's default
+// port. Keep any other port, and strip exactly one leading www.
+fn web_host(value: &str) -> Option<WebHost> {
+    desktop::validate_web_url(value).ok()?;
+    let url = reqwest::Url::parse(value).ok()?;
+    let host = url.host_str()?;
+    Some((host.strip_prefix("www.").unwrap_or(host).into(), url.port()))
+}
+
+impl Catalog {
+    pub fn matching(&self, app: &ManagedApp) -> Option<&Package> {
+        if app.market.is_some() || app.app_type != AppType::DesktopApp {
+            return None;
+        }
+        // read() collects packages in BTreeMap order, so the first ID wins.
+        if app.id == BUILTIN_CHROME_ID
+            || (app.desktop_preset() == "chrome" && chrome::generated(app))
+        {
+            return self.apps.iter().find(|p| p.manifest.kind == Kind::Chrome);
+        }
+        let host = web_host(app.url.as_deref()?)?;
+        self.apps.iter().find(|p| p.web_hosts.contains(&host))
+    }
+}
+
+fn https_host(url: &str) -> Result<WebHost, String> {
     if !url
         .split_once("://")
         .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"))
     {
         return Err("Expected an HTTPS URL".into());
     }
-    Ok(())
+    web_host(url).ok_or_else(|| "Invalid HTTPS URL".into())
 }
 
 fn package(source: &str, id: &str, files: BTreeMap<&str, &[u8]>) -> Result<Package, String> {
@@ -140,12 +203,12 @@ fn package(source: &str, id: &str, files: BTreeMap<&str, &[u8]>) -> Result<Packa
     {
         return Err("Expected a #rrggbb color".into());
     }
-    https(&manifest.homepage)?;
-    match (&manifest.kind, &manifest.url) {
-        (Kind::Web, Some(url)) => https(url)?,
-        (Kind::Chrome, None) => (),
+    let homepage = https_host(&manifest.homepage)?;
+    let web_hosts = match (&manifest.kind, &manifest.url) {
+        (Kind::Web, Some(url)) => vec![https_host(url)?, homepage],
+        (Kind::Chrome, None) => Vec::new(),
         _ => return Err("Only web apps require a launch URL".into()),
-    }
+    };
 
     let mut icon = None;
     let mut skills = Vec::new();
@@ -180,6 +243,7 @@ fn package(source: &str, id: &str, files: BTreeMap<&str, &[u8]>) -> Result<Packa
         manifest,
         icon,
         skills,
+        web_hosts,
     })
 }
 

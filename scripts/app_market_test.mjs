@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { active, device, engines, entry, launcher, play, push, tab } from './desktop_launcher_fixture.mjs';
+import { active, chrome, device, engines, entry, launcher, play, push, tab } from './desktop_launcher_fixture.mjs';
 import { chooseCustomApp } from './custom_app_form.mjs';
 
 const files = new URL('../market/apps/', import.meta.url);
@@ -15,7 +15,7 @@ function packages() {
         const skills = !existsSync(dir) ? [] : readdirSync(dir).map(name => ({
             name, description: 'Guide <b>' + name + '</b>', body: hostile,
         }));
-        return { ...app, source: 'official', skills, installed: [], unavailable: null, icon: null };
+        return { ...app, source: 'official', skills, installed: [], matching: [], unavailable: null, icon: null };
     });
 }
 
@@ -26,7 +26,11 @@ async function fixture(t, browser, { phone = false, lang = 'zh' } = {}) {
     const card = id => market.locator('article[data-id="' + id + '"]');
     const apps = packages();
     const item = id => apps.find(a => a.id === id);
-    const model = { failed: false, lists: 0, installs: [] };
+    const model = { failed: false, lists: 0, installs: [], adoptions: [] };
+    const match = (pkg, app, missing = item(pkg).skills.length) => {
+        api.apps.push({ app_type: 'desktop', status: 'stopped', ...app });
+        item(pkg).matching.push({ id: app.id, name: app.name, missing_skills: missing });
+    };
     const sources = [{ id: 'official', name: { zh: 'iVnc 官方', en: 'iVnc' } }];
     await page.route('**/api/market', route => {
         model.lists++;
@@ -48,9 +52,25 @@ async function fixture(t, browser, { phone = false, lang = 'zh' } = {}) {
         const app = { id: body.creation_id, name: pkg.name[body.lang] + suffix, app_type: 'desktop',
             name_revision: 0, desktop_preset: pkg.kind, url: pkg.url, status: 'stopped', data_size_human: '0 B' };
         api.apps.push(app);
-        pkg.installed.push(app.id);
+        pkg.installed.push({ id: app.id, name: app.name });
         if (model.drop) return route.abort();
         return route.fulfill({ status: 201, json: { ok: true, app } });
+    });
+    await page.route('**/api/market/adopt', async route => {
+        const request = route.request(), body = request.postDataJSON();
+        model.adoptions.push(body);
+        assert.equal(request.method(), 'POST');
+        assert.equal(request.headers()['x-ivnc-csrf'], 'local');
+        assert.deepEqual(Object.keys(body).sort(), ['app_id', 'id', 'source']);
+        assert.equal(body.source, 'official');
+        if (model.gate) await model.gate;
+        if (model.error) return route.fulfill({ status: 409, json: model.error });
+        const pkg = item(body.id);
+        const found = pkg.matching.find(a => a.id === body.app_id);
+        assert(found);
+        pkg.matching = pkg.matching.filter(a => a !== found);
+        pkg.installed.push({ id: found.id, name: found.name });
+        return route.fulfill({ json: { ok: true } });
     });
     await page.route('**/api/apps/*', route => {
         const app = api.apps.find(a => route.request().url().endsWith('/' + a.id));
@@ -60,7 +80,7 @@ async function fixture(t, browser, { phone = false, lang = 'zh' } = {}) {
     await push(page);
     const add = launcher(page).locator('.launcher-add');
     await add.waitFor();
-    return { page, api, frame, market, card, item, add, model };
+    return { page, api, frame, market, card, item, add, match, model };
 }
 
 const focused = locator => locator.evaluate(el => el === document.activeElement);
@@ -145,6 +165,94 @@ for (const engine of ['chromium', 'webkit']) test('App market / ' + engine, asyn
         assert(await focused(add));
     });
 
+    await t.test('Built-in Chrome on a phone opens the existing app and adds skills only on request', async t => {
+        const { page, api, frame, card, add, match, model } = await fixture(t, browser, { phone: true });
+        match('chrome', chrome);
+        await add.tap();
+        const app = card('chrome');
+        await app.getByText('已添加', { exact: true }).waitFor();
+        const adopt = app.locator('.market-adopt');
+        assert.equal(await adopt.innerText(), '补上 AI 技能');
+        assert.equal(await app.locator('.market-match-name').innerText(), '5 个技能');
+        assert.equal(await app.locator('.market-install').count(), 0);
+        assert.deepEqual(model.adoptions, []);
+        await app.getByRole('button', { name: '打开' }).tap();
+        await closed(page);
+        await push(page, [tab(chrome)], [], 2);
+        await active(page, chrome.id).waitFor();
+        assert.deepEqual(api.starts, [chrome.id]);
+        assert.deepEqual(model.adoptions, []);
+
+        await page.locator('.toolbar-open-app').tap();
+        await add.tap();
+        model.error = { code: 'skill_limit', error: 'Limit' };
+        await adopt.tap();
+        await app.getByRole('alert').getByText('一个应用最多可以添加 20 个技能。').waitFor();
+        assert(await adopt.isEnabled());
+        await language(frame, 'en');
+        assert.equal(await adopt.innerText(), 'Add AI skills');
+        assert.equal(await app.locator('.market-match-name').innerText(), '5 skills');
+        assert.match(await app.getByRole('alert').innerText(), /up to 20 skills/);
+        assert(await app.evaluate(el => el.scrollWidth <= el.clientWidth + 1 &&
+            el.querySelector('.market-adopt').offsetHeight >= 40));
+        model.error = null;
+        let release;
+        model.gate = new Promise(resolve => { release = resolve; });
+        try {
+            await adopt.tap();
+            await app.getByText('Adding…').waitFor();
+            assert(await adopt.isDisabled());
+            assert(await app.locator('.market-open').isDisabled());
+        } finally { release(); }
+        await app.getByRole('status').getByText('AI skills added').waitFor();
+        await language(frame, 'zh');
+        await app.getByText('已补上', { exact: true }).waitFor();
+        assert.equal(await adopt.count(), 0);
+        assert.deepEqual(model.adoptions, Array(2).fill({ source: 'official', id: 'chrome', app_id: 'builtin-chrome' }));
+        assert.deepEqual(model.installs, []);
+        assert.deepEqual(api.starts, [chrome.id]);
+        assert.equal(api.apps.length, 1);
+        await frame.locator('#modal-close').tap();
+        await closed(page);
+        await page.locator('.toolbar-open-app').tap();
+        await add.tap();
+        await app.getByText('已添加', { exact: true }).waitFor();
+        assert.equal(await adopt.count(), 0);
+    });
+
+    await t.test('Details let each matching app opt in separately above Add another', async t => {
+        const { frame, card, add, match, api, model } = await fixture(t, browser, { lang: 'en', phone: true });
+        match('xiaohongshu', { id: 'one', name: 'Personal' });
+        match('xiaohongshu', { id: 'two', name: 'Work <b>account</b>' });
+        match('github', { id: 'mine', name: 'Own skills' }, 0);
+        await add.click();
+        await card('github').getByText('Added', { exact: true }).waitFor();
+        assert.equal(await card('github').locator('.market-adopt, .market-install').count(), 0);
+        const app = card('xiaohongshu');
+        await app.locator('.market-info').click();
+        const rows = app.locator('.market-match');
+        assert.deepEqual(await rows.locator('.market-match-name').allTextContents(), ['Personal', 'Work <b>account</b>']);
+        assert.equal(await rows.locator('b').count(), 0);
+        assert.equal(await rows.getByRole('button', { name: 'Add AI skills' }).count(), 2);
+        assert(await app.evaluate(el => el.scrollWidth <= el.clientWidth + 1 &&
+            [...el.querySelectorAll('.market-match')].every(row =>
+                row.getBoundingClientRect().bottom <= el.querySelector('.market-another').getBoundingClientRect().top)));
+        assert.deepEqual(model.adoptions, []);
+        await rows.last().getByRole('button', { name: 'Add AI skills' }).click();
+        await rows.last().getByText('AI skills added').waitFor();
+        assert.deepEqual(model.adoptions, [{ source: 'official', id: 'xiaohongshu', app_id: 'two' }]);
+        assert(await rows.first().locator('.market-adopt').isEnabled());
+        await language(frame, 'zh');
+        await rows.first().getByText('补上 AI 技能').click();
+        await rows.first().getByText('已补上').waitFor();
+        assert.equal(model.adoptions[1].app_id, 'one');
+        await app.getByRole('button', { name: '再添加一个' }).waitFor();
+        await frame.locator('.market-back').click();
+        await app.getByText('已补上').waitFor();
+        assert.deepEqual(model.installs, []);
+        assert.deepEqual(api.starts, []);
+    });
+
     await t.test('Add once, show progress, start and bring the new tab forward', async t => {
         const { page, api, card, add, model } = await fixture(t, browser);
         await add.click();
@@ -191,7 +299,7 @@ for (const engine of ['chromium', 'webkit']) test('App market / ' + engine, asyn
         const { page, api, card, item, add, model } = await fixture(t, browser);
         const first = { id: 'old-app', name: '改过名', app_type: 'desktop', status: 'stopped' };
         api.apps.push(first);
-        item('xiaohongshu').installed.push(first.id);
+        item('xiaohongshu').installed.push({ id: first.id, name: first.name });
         await add.click();
         const app = card('xiaohongshu');
         await app.getByText('已添加').waitFor();

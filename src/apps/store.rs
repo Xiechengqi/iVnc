@@ -229,7 +229,7 @@ impl AppStore {
                 app.cli_binary_path.as_deref(), cli_env_vars_json, serde_json::to_string(&app.desktop_launch).unwrap(),
                 app.proxy_url.as_deref(), app.chrome.as_ref().map(|c| serde_json::to_string(c).unwrap()),
                 app.independent_runtime, app.web.as_ref().map(|w| serde_json::to_string(w).unwrap()),
-                app.market.as_ref().map(|m| serde_json::to_string(m).unwrap()),
+                app.market.as_ref().map(super::market::Origin::storage_json),
             ],
         ).map_err(|e| {
             if e.to_string().contains("UNIQUE") {
@@ -242,6 +242,27 @@ impl AppStore {
                 format!("Failed to add app: {}", e).into()
             }
         })?;
+        Ok(())
+    }
+
+    /// Market operations never change launch settings, name or display order.
+    pub(super) fn set_market(
+        &self,
+        id: &str,
+        origin: &super::market::Origin,
+    ) -> Result<(), ApiError> {
+        let changed = self
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE apps SET market=?1 WHERE id=?2",
+                params![origin.storage_json(), id],
+            )
+            .map_err(|e| format!("Failed to save market origin: {e}"))?;
+        if changed != 1 {
+            return Err(ApiError::new("app_not_found", "Application not found"));
+        }
         Ok(())
     }
 
@@ -586,6 +607,79 @@ impl AppStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::apps::{market, skills::SkillStore};
+
+    #[test]
+    fn market_adoption_rolls_back_on_database_error() {
+        let store = AppStore::in_memory();
+        let root = tempfile::tempdir().unwrap();
+        let skills = SkillStore::new(root.path());
+        let app = ManagedApp::for_test("builtin-chrome", AppType::DesktopApp);
+        store.add(&app).unwrap();
+        let package = market::builtin().unwrap().matching(&app).unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch("PRAGMA query_only=ON")
+            .unwrap();
+        assert!(package.adopt(&store, &skills, &app.id).is_err());
+        assert!(skills.names(&app.id).unwrap().is_empty());
+        assert!(!root.path().join("app-skills").join(&app.id).exists());
+        assert!(store.get(&app.id).unwrap().market.is_none());
+    }
+
+    #[test]
+    fn market_recovers_interrupted_additions_and_second_start_writes_nothing() {
+        use std::os::unix::fs::MetadataExt;
+        let store = AppStore::in_memory();
+        let root = tempfile::tempdir().unwrap();
+        let skills = SkillStore::new(root.path());
+        let id = "builtin-chrome";
+        let mut app = ManagedApp::for_test(id, AppType::DesktopApp);
+        let package = market::builtin().unwrap().matching(&app).unwrap();
+        let mut old = package.origin();
+        old.version = "old".into();
+        old.skills.clear();
+        app.market = Some(old);
+        store.add(&app).unwrap();
+        // Fail the final SQL write, after every new file has been published.
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TEMP TRIGGER interrupt BEFORE UPDATE OF market ON apps
+             WHEN NEW.market NOT LIKE '%pending%' BEGIN SELECT RAISE(ABORT, 'interrupted'); END;",
+            )
+            .unwrap();
+        market::update_official_skills(&store, &skills);
+        let interrupted = store.get(id).unwrap().market.unwrap();
+        assert!(interrupted.skills.is_empty());
+        assert!(serde_json::json!(interrupted).get("pending").is_none());
+        assert_eq!(skills.names(id).unwrap().len(), package.skills.len());
+        let path = root
+            .path()
+            .join("app-skills/builtin-chrome/github/SKILL.md");
+        let previous = std::fs::File::open(&path).unwrap();
+        let store = AppStore::from_connection(store.conn.into_inner().unwrap()).unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER interrupt")
+            .unwrap();
+        market::update_official_skills(&store, &skills);
+        assert_eq!(store.get(id).unwrap().market.unwrap(), package.origin());
+        let changes = || store.conn.lock().unwrap().total_changes();
+        let before = changes();
+        market::update_official_skills(&store, &skills);
+        assert_eq!(changes(), before);
+        assert_eq!(
+            previous.metadata().unwrap().ino(),
+            std::fs::metadata(path).unwrap().ino()
+        );
+    }
 
     #[test]
     fn market_migrates_as_null_and_survives_reopening_and_stale_edits() {

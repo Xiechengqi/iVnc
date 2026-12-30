@@ -14,11 +14,11 @@ fn market_install_discards_partially_written_skills_and_never_replaces_an_app() 
     let skill = ("first", raw.as_str());
     let error = store.install("id", [skill, skill].into_iter()).unwrap_err();
     assert_eq!(error.code, "skill_exists");
-    assert_eq!(fs::read_dir(&store.0).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(&store.root).unwrap().count(), 0);
 
     store.save("id", "owner", &document("owner"), true).unwrap();
     assert!(store.install("id", [skill].into_iter()).is_err());
-    assert_eq!(fs::read_dir(&store.0).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(&store.root).unwrap().count(), 1);
     let snapshot = store.snapshot("id");
     assert_eq!(snapshot.len(), 1);
     assert!(snapshot.contains_key("owner"));

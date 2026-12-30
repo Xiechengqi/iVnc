@@ -130,6 +130,20 @@ button.market-info:hover .market-name { color: #076dbb; }
 .app-market .btn-save { background: #0774c7; box-shadow: none; }
 .app-market .btn-save:hover { background: #0865ad; }
 .market-added { font-weight: 500; color: #147453; font-size: 13px; }
+.market-match {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 6px 12px;
+    margin-top: 12px;
+    color: var(--text-main);
+}
+.market-match-name { min-width: 0; flex: 1 1 110px; }
+.market-card .market-match { padding-top: 10px; border-top: 1px solid var(--border); font-size: 13px; }
+.market-match .market-adopt { color: #076dbb; background: #eaf4ff; padding: 8px 12px; }
+.market-match .market-adopt:hover { background: #d9ebff; }
+.market-match .market-error { flex-basis: 100%; }
 .market-error, .market-reason { margin-top: 8px; color: var(--danger); font-size: 13px; }
 .market-reason { color: var(--text-muted); }
 .market-status { min-height: 100%; display: flex; flex-direction: column; justify-content: center; align-items: center; gap: 16px; color: var(--text-muted); }
