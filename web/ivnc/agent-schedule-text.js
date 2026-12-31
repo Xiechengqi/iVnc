@@ -26,3 +26,26 @@ export function ruleText(rule) {
         : rule.weekdays.map(i => dayNames()[i - 1]).join(zh ? '、' : ', ');
     return label + ' ' + rule.time;
 }
+
+export function localDay(at, timeZone) {
+    const parts = new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' })
+        .formatToParts(at);
+    const values = Object.fromEntries(parts.map(p => [p.type, p.value]));
+    return `${values.year}-${values.month}-${values.day}`;
+}
+
+export function nextDay(day) {
+    return new Date(Date.parse(day) + 86400000).toISOString().slice(0, 10);
+}
+
+export function dateText(at, timeZone) {
+    const today = localDay(Date.now(), timeZone), day = localDay(at, timeZone);
+    const tomorrow = nextDay(today);
+    const zh = getLang() === 'zh';
+    const date = day === today ? (zh ? '今天' : 'Today') : day === tomorrow ? (zh ? '明天' : 'Tomorrow')
+        : new Intl.DateTimeFormat(getLang(), {
+            timeZone, year: day.slice(0, 4) === today.slice(0, 4) ? undefined : 'numeric', month: 'short', day: 'numeric',
+        }).format(at);
+    const clock = new Intl.DateTimeFormat(getLang(), { timeZone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+    return date + ' ' + clock.format(at);
+}

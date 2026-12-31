@@ -1,3 +1,7 @@
+function browserZone() {
+    try { return Intl.DateTimeFormat().resolvedOptions().timeZone; } catch (_) { return undefined; }
+}
+
 // Control connection of the AI operation feature. One page keeps one socket
 // open; the server snapshot is the authoritative state after every reconnect.
 export function createAgentClient({
@@ -152,10 +156,10 @@ export function createAgentClient({
 
     return {
         start: (text, target, conversation, fromList) => send('start', {
-            text, target, conversation, from_list: fromList, utc_offset: -new Date().getTimezoneOffset(),
+            text, target, conversation, from_list: fromList, utc_offset: -new Date().getTimezoneOffset(), zone: browserZone(),
         }),
         seen: (conversation, task) => send('seen', { conversation, task }),
-        say: text => send('say', { text }),
+        say: text => send('say', { text, zone: browserZone() }),
         pause: () => send('pause'),
         resume: () => send('resume'),
         stop: () => send('stop'),

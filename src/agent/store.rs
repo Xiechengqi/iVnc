@@ -154,6 +154,7 @@ pub struct AgentStore {
     links: Mutex<HashMap<u64, Links>>,
     accepted: Mutex<HashMap<u64, (Offer, Change)>>,
     undone: Mutex<HashSet<(u64, String, u64)>>,
+    undone_schedules: Mutex<HashSet<(u64, String)>>,
     dragged_windows: Mutex<(VecDeque<u64>, HashMap<u64, DraggedWindows>)>,
 }
 
@@ -300,6 +301,7 @@ impl AgentStore {
             links: Mutex::default(),
             accepted: Mutex::default(),
             undone: Mutex::default(),
+            undone_schedules: Mutex::default(),
             dragged_windows: Mutex::default(),
         })
     }
@@ -538,11 +540,13 @@ impl AgentStore {
         Ok(Outcome::Saved(saved.change(app_name, old)))
     }
 
-    fn memory_task(&self, tx: &Connection, task: u64) -> Result<TaskRecord, ApiError> {
-        let read = |ended| {
-            self.read_tasks(tx, ended, Some(task))
-                .map_err(|_| memory_io())
-        };
+    fn task_for_change(
+        &self,
+        tx: &Connection,
+        task: u64,
+        io: fn() -> ApiError,
+    ) -> Result<TaskRecord, ApiError> {
+        let read = |ended| self.read_tasks(tx, ended, Some(task)).map_err(|_| io());
         match read(true)?.pop() {
             Some(record) => Ok(record),
             None => read(false)?
@@ -551,13 +555,18 @@ impl AgentStore {
         }
     }
 
-    fn update_memory_task(&self, tx: &Connection, record: &TaskRecord) -> Result<(), ApiError> {
-        let sealed = self.seal_task(record).map_err(|_| memory_io())?;
+    fn update_task_data(
+        &self,
+        tx: &Connection,
+        record: &TaskRecord,
+        io: fn() -> ApiError,
+    ) -> Result<(), ApiError> {
+        let sealed = self.seal_task(record).map_err(|_| io())?;
         tx.execute(
             "UPDATE tasks SET data=?2 WHERE id=?1",
             params![record.view.id, sealed],
         )
-        .map_err(|_| memory_io())?;
+        .map_err(|_| io())?;
         Ok(())
     }
 
@@ -567,7 +576,7 @@ impl AgentStore {
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| memory_io())?;
-        let mut record = self.memory_task(&tx, task)?;
+        let mut record = self.task_for_change(&tx, task, memory_io)?;
         let view = &mut record.view;
         let offer = view
             .memory_offer
@@ -599,7 +608,7 @@ impl AgentStore {
         offer.accepted = Some(change.id.clone());
         let accepted = offer.clone();
         view.memories.push(change.clone());
-        self.update_memory_task(&tx, &record)?;
+        self.update_task_data(&tx, &record, memory_io)?;
         tx.commit().map_err(|_| memory_io())?;
         self.accepted
             .lock()
@@ -614,7 +623,7 @@ impl AgentStore {
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| memory_io())?;
-        let mut record = self.memory_task(&tx, task)?;
+        let mut record = self.task_for_change(&tx, task, memory_io)?;
         let change = record
             .view
             .memories
@@ -653,7 +662,7 @@ impl AgentStore {
         }
         change.undone = true;
         let version = change.updated;
-        self.update_memory_task(&tx, &record)?;
+        self.update_task_data(&tx, &record, memory_io)?;
         tx.commit().map_err(|_| memory_io())?;
         self.undone
             .lock()
@@ -733,6 +742,12 @@ impl AgentStore {
             view.memory_offer = Some(offer.clone());
             if !view.memories.iter().any(|m| m.id == change.id) {
                 view.memories.push(change.clone());
+            }
+        }
+        if !view.schedules.is_empty() {
+            let undone = self.undone_schedules.lock().unwrap();
+            for created in &mut view.schedules {
+                created.undone |= undone.contains(&(view.id, created.id.clone()));
             }
         }
         if !view.memories.is_empty() {
@@ -889,6 +904,10 @@ impl AgentStore {
                 .lock()
                 .unwrap()
                 .retain(|id, _| !ids.contains(id));
+            self.undone_schedules
+                .lock()
+                .unwrap()
+                .retain(|(id, _)| !ids.contains(id));
             self.undone
                 .lock()
                 .unwrap()
@@ -1381,6 +1400,7 @@ mod tests {
     use crate::agent::{
         engine::{EngineEvent, TurnTiming},
         run::tests::picture,
+        schedule,
         task::{AcquireInput, Effect, FetchSuccess, Input, PauseReason, TaskMachine, TaskState},
     };
     use serde_json::json;
@@ -1435,6 +1455,132 @@ mod tests {
             .write_task(&mut store.db.lock().unwrap(), &record)
             .unwrap();
         record
+    }
+
+    fn chat_schedule(text: &str) -> schedule::Schedule {
+        schedule::Schedule::edit(
+            None,
+            json!({"text":text, "zone":"Asia/Shanghai", "rule":{"kind":"daily","time":"08:00","weekdays":[5,2]}}),
+            1_798_675_200_000,
+        ).unwrap()
+    }
+
+    #[test]
+    fn chat_schedules_and_their_undo_entries_are_sealed_and_survive_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AgentStore::open_at(dir.path()).unwrap();
+        let task = write(&store, Input::Stop).view.id;
+        let other = write(&store, Input::Stop).view.id;
+        let created = store
+            .create_schedule(task, chat_schedule("private mail"))
+            .unwrap();
+        assert_eq!(
+            store.undo_schedule(other, &created.id).unwrap_err().code,
+            "schedule_unknown"
+        );
+        let mut edited = chat_schedule("private event");
+        let edit = store.create_schedule(task, edited.clone()).unwrap();
+        edited.version = 1;
+        edited.text = "updated".into();
+        store.save_schedule(&mut edited).unwrap();
+        let mut ran = chat_schedule("private review");
+        let run = store.create_schedule(task, ran.clone()).unwrap();
+        ran.version = 1;
+        ran.result(1_798_675_200_000, schedule::Status::Running);
+        store.save_schedule(&mut ran).unwrap();
+        drop(store);
+        let bytes = fs::read(dir.path().join("agent.db")).unwrap();
+        for plain in [
+            "private mail",
+            "private event",
+            "private review",
+            "Asia/Shanghai",
+        ] {
+            assert!(!String::from_utf8_lossy(&bytes).contains(plain));
+        }
+        let store = AgentStore::open_at(dir.path()).unwrap();
+        let mut stale = store.tasks(true, Some(task)).unwrap().pop().unwrap();
+        assert_eq!(
+            stale.view.schedules,
+            [created.clone(), edit.clone(), run.clone()]
+        );
+        let mut changes = store.schedule_changes.subscribe();
+        store.undo_schedule(task, &created.id).unwrap();
+        assert!(changes.has_changed().unwrap());
+        changes.borrow_and_update();
+        store.undo_schedule(task, &created.id).unwrap();
+        assert!(!changes.has_changed().unwrap());
+        for id in [edit.id, run.id] {
+            assert_eq!(
+                store.undo_schedule(task, &id).unwrap_err().code,
+                "schedule_changed"
+            );
+        }
+        assert_eq!(store.schedules().unwrap(), [edited, ran]);
+        store.attach_updates(&mut stale.view);
+        assert!(stale.view.schedules[0].undone);
+        drop(store);
+        let store = AgentStore::open_at(dir.path()).unwrap();
+        store.undo_schedule(task, &created.id).unwrap();
+        assert_eq!(
+            store.tasks(true, Some(task)).unwrap()[0].view.schedules,
+            stale.view.schedules
+        );
+    }
+
+    #[test]
+    fn chat_schedule_duplicates_capacity_and_failed_task_write() {
+        let store = AgentStore::in_memory();
+        let task = write(&store, Input::Stop).view.id;
+        let mut original = chat_schedule("My Mail");
+        original.app = Some("mail".into());
+        store.save_schedule(&mut original).unwrap();
+        assert_eq!(
+            store
+                .create_schedule(task, chat_schedule("mY  mA IL"))
+                .unwrap_err()
+                .message,
+            "already scheduled"
+        );
+        original.enabled = false;
+        store.save_schedule(&mut original).unwrap();
+        store
+            .create_schedule(task, chat_schedule("my MAIL"))
+            .unwrap();
+        store.db.lock().unwrap().execute_batch("CREATE TRIGGER fail_update BEFORE UPDATE ON tasks BEGIN SELECT RAISE(FAIL, 'write'); END;").unwrap();
+        assert_eq!(
+            store
+                .create_schedule(task, chat_schedule("another"))
+                .unwrap_err()
+                .code,
+            "schedule_io"
+        );
+        assert_eq!(store.schedules().unwrap().len(), 2);
+        store
+            .db
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_update")
+            .unwrap();
+        for i in 2..schedule::LIMIT {
+            store
+                .save_schedule(&mut chat_schedule(&i.to_string()))
+                .unwrap();
+        }
+        assert_eq!(
+            store
+                .create_schedule(task, chat_schedule("another"))
+                .unwrap_err()
+                .code,
+            "schedule_limit"
+        );
+        assert_eq!(
+            store.tasks(true, Some(task)).unwrap()[0]
+                .view
+                .schedules
+                .len(),
+            1
+        );
     }
 
     #[test]

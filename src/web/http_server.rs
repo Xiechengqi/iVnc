@@ -305,6 +305,10 @@ fn http_router(
             get(crate::agent::api::tasks).delete(crate::agent::api::tasks),
         )
         .route(
+            "/api/agent/tasks/{id}/schedules/{entry}/undo",
+            post(crate::agent::api::undo_schedule),
+        )
+        .route(
             "/api/agent/tasks/{id}/memories/{entry}/undo",
             post(crate::agent::api::undo_memory),
         )

@@ -19,6 +19,11 @@ const makeTask = (id, extra) => ({
 function fixture() {
     const sockets = new Set(), writes = [], schedules = [], seen = [];
     const tasks = [makeTask(1, { start_app: 'mail' })];
+    const messages = [];
+    function update(patch) {
+        const task = Object.assign(tasks[0], patch);
+        for (const ws of sockets) ws.send(JSON.stringify({ type: 'task', task, target: task.target }));
+    }
     let failure;
     function broadcast() {
         for (const ws of sockets) ws.send(JSON.stringify({ type: 'schedules' }));
@@ -29,6 +34,7 @@ function fixture() {
         ws.on('error', () => {});
         ws.on('message', raw => {
             const request = JSON.parse(raw);
+            messages.push(request);
             if (request.type === 'seen') {
                 seen.push(request.task);
                 broadcast();
@@ -84,7 +90,7 @@ function fixture() {
         tasks.push(makeTask(2, { schedule: { id: s.id, rule: s.rule } }));
         broadcast();
     }
-    return { connect, api, schedules, writes, seen, answer, broadcast, fail: code => { failure = code; } };
+    return { connect, api, schedules, writes, seen, answer, broadcast, update, messages, fail: code => { failure = code; } };
 }
 
 const visible = (page, selector) => page.locator(selector).first().waitFor({ state: 'visible' });
@@ -176,6 +182,96 @@ async function rules(page, api, base) {
     await page.getByText('还没有定时任务').waitFor();
 }
 
+async function chat(page, api, base) {
+    await page.clock.setFixedTime(new Date('2028-01-02T04:00:00Z'));
+    await page.addInitScript(() => {
+        Object.defineProperty(navigator, 'clipboard', { value: { writeText: text => { window.copied = text; } } });
+    });
+    const s = { id: 'chat', rule: day, zone: 'Asia/Shanghai', text: '看下土豆姐昨天发了什么', next_run: at, undone: false };
+    const other = { ...s, id: 'other', text: '<img src=x>' + 'a'.repeat(150) };
+    api.schedules.push({ ...s, enabled: true }, { ...other, enabled: true });
+    await page.goto(base + '/ai#1');
+    await visible(page, '.chat-schedule');
+    const input = page.locator('.chat-input');
+    await input.fill('每天看一下');
+    await page.locator('.chat-send').click();
+    await page.waitForFunction(() => !document.querySelector('.chat-input').value);
+    api.update({ state: 'paused', question: '几点？', reason: 'question', ended_at: null, summary: null });
+    await visible(page, '.chat-question');
+    await input.fill('8 点');
+    await page.locator('.chat-send').click();
+    await page.waitForFunction(() => !document.querySelector('.chat-input').value);
+    assert.deepEqual(api.messages.map(m => [m.type, m.zone]), [['start', 'Asia/Shanghai'], ['say', 'Asia/Shanghai']]);
+    api.update({ state: 'running', question: null, reason: null, schedules: [s, other] });
+    const rows = page.locator('.chat-created');
+    await rows.nth(1).waitFor();
+    const label = '已建定时任务：每天 08:00 · 看下土豆姐昨天发了什么（下次：明天 08:00）';
+    assert.equal(await rows.first().locator('span').first().textContent(), label);
+    assert.equal(await rows.locator('img').count(), 0);
+    assert(await rows.evaluateAll(nodes => nodes.every(el => el.scrollWidth <= el.clientWidth + 1)));
+    const log = page.getByRole('log', { name: '定时任务' });
+    await log.evaluate(el => {
+        window.changes = 0;
+        new MutationObserver(() => window.changes++).observe(el, { subtree: true, childList: true, characterData: true });
+    });
+    api.update({ state: 'done', ended_at: at, summary: '好的' });
+    await visible(page, '.chat-copy');
+    assert.equal(await page.evaluate(() => window.changes), 0);
+    assert.equal(await page.locator('.chat-schedule').count(), 0);
+    await page.locator('.chat-copy').press('Enter');
+    assert.equal(await page.evaluate(() => window.copied), '好的');
+    const link = rows.first().getByRole('link', { name: '查看' });
+    assert.equal(await link.getAttribute('href'), '/ai#schedules/chat');
+    await link.press('Enter');
+    await visible(page, '.schedule-row.schedule-highlight[data-id=chat]');
+    await page.goBack();
+    await page.reload();
+    await rows.first().getByText(label).waitFor();
+    const requests = [];
+    await page.route('**/api/agent/tasks/1/schedules/*/undo', route => {
+        const req = route.request();
+        requests.push([req.method(), req.headers()['x-ivnc-csrf'], new URL(req.url()).pathname]);
+        if (req.url().includes('/other/')) return route.fulfill({ status: 409, json: { code: 'schedule_changed' } });
+        if (requests.length === 2) return route.fulfill({ status: 500, json: { code: 'schedule_io' } });
+        s.undone = true;
+        return route.fulfill({ json: { ok: true } });
+    });
+    const undo = rows.first().getByRole('button', { name: '撤销' });
+    await rows.nth(1).locator('button').press('Space');
+    await rows.nth(1).getByText(/无法撤销/).waitFor();
+    assert(await rows.nth(1).locator('button').isDisabled());
+    await undo.press('Enter');
+    await rows.first().getByText(/撤销失败/).waitFor();
+    await undo.press('Enter');
+    await rows.first().getByText(/已撤销定时任务/).waitFor();
+    assert.deepEqual(requests, ['other', 'chat', 'chat'].map(id => ['POST', 'token', `/api/agent/tasks/1/schedules/${id}/undo`]));
+    await page.reload();
+    await rows.first().getByText(/已撤销定时任务/).waitFor();
+    assert.equal(await rows.first().locator('a,button').count(), 0);
+    assert.equal(await page.locator('.chat-schedule').count(), 0);
+}
+
+async function waiting(page, api, base) {
+    api.schedules.push({ id: 'waiting', conversation: 2, rule: day, enabled: true, zone: 'Asia/Shanghai', text: '查看新闻', waiting: true });
+    await page.goto(base + '/ai#schedules');
+    const link = page.locator('.schedule-waiting');
+    await link.getByText('等待上一个任务结束').waitFor();
+    assert.equal(await link.getAttribute('href'), null);
+    const request = '帮我整理' + 'A'.repeat(120);
+    api.update({ state: 'running', request, summary: null, ended_at: null });
+    await page.getByRole('link', { name: /等待「帮我整理A+…」结束/ }).waitFor();
+    assert.equal(await link.getAttribute('href'), '#1');
+    assert.equal(await page.locator('a.schedule-summary').getAttribute('href'), '#2');
+    await fit(page);
+    await link.focus();
+    api.update({ state: 'paused', reason: 'question', question: '哪一页？' });
+    await page.getByRole('link', { name: /「帮我整理A+…」在等你回答/ }).waitFor();
+    assert(await link.evaluate(el => el === document.activeElement));
+    await page.keyboard.press('Enter');
+    await page.waitForURL('**/ai#1');
+    await visible(page, '.chat-question');
+}
+
 async function onceDate(page, api, base) {
     await page.clock.setFixedTime(new Date('2027-12-31T12:59:00Z'));
     api.schedules.push({ id: '1', text: 'Inbox', zone: 'America/New_York', rule: day, enabled: true, next_run: at });
@@ -258,7 +354,7 @@ test('Scheduled AI tasks', async t => {
         for (const name of (process.env.BROWSERS || 'chromium,webkit').split(',')) {
             const browser = await engines[name].launch({ executablePath: name === 'chromium' ? process.env.CHROME_BIN : undefined });
             try {
-                for (const [scenario, locale, width] of [[rules, 'zh-CN', 1120], [onceDate, 'en-US', 1120], [phone, 'en-US', 360]]) {
+                for (const [scenario, locale, width] of [[rules, 'zh-CN', 1120], [onceDate, 'en-US', 1120], [phone, 'en-US', 360], [chat, 'zh-CN', 320], [waiting, 'zh-CN', 360]]) {
                     await t.test(name + ' ' + scenario.name, async () => {
                         api = fixture();
                         const context = await browser.newContext({ locale, timezoneId: 'Asia/Shanghai', viewport: { width, height: 760 },

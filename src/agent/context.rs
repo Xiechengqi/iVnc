@@ -345,6 +345,14 @@ impl TaskContext {
     }
 
     pub fn build_request(&self, prompt: RoundPrompt<'_>) -> TurnRequest {
+        self.build_task_request(prompt, false)
+    }
+
+    pub(super) fn build_task_request(
+        &self,
+        prompt: RoundPrompt<'_>,
+        schedule: bool,
+    ) -> TurnRequest {
         let mut messages = Vec::new();
         let entries = &self.history.entries;
         let round_positions: Vec<usize> = entries
@@ -467,13 +475,22 @@ impl TaskContext {
             parts.push(Part::Page(page));
         }
         parts.push(Part::Text(FORMAT_REMINDER.into()));
+        if schedule && prompt.picture.is_none() {
+            parts.push(Part::Text(super::schedule::NOTICE.into()));
+        }
         messages.push(Message {
             role: Role::User,
             parts,
         });
         let memories = self.memories.as_deref().unwrap_or_default();
+        let mut instructions = self.skills.instructions(&self.instructions, memories);
+        if schedule {
+            if let Some(index) = instructions.find(REMEMBER_COMMAND) {
+                instructions.insert_str(index, super::schedule::COMMAND);
+            }
+        }
         TurnRequest {
-            instructions: self.skills.instructions(&self.instructions, memories),
+            instructions,
             has_memories: !memories.is_empty(),
             messages,
             effort: prompt.effort,

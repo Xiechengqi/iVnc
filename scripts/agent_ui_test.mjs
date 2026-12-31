@@ -1104,6 +1104,37 @@ const cases=[
   }
  }
 }]),
+['320 px schedule created in chat, open the list and undo from history',async page=>{
+ await page.clock.setFixedTime(new Date('2028-01-02T04:00:00Z'));
+ const s={id:'chat',zone:'Asia/Shanghai',rule:{kind:'daily',time:'08:00',weekdays:[1,2,3,4,5,6,7]},
+  text:'看新闻<img src=x>',next_run:Date.UTC(2028,0,3),undone:false};
+ api.tasks=[record(8,'每天早上 8 点看新闻',{schedules:[s]})];
+ await openHistory(page);
+ await page.locator('.ai-talks li button:first-child').click();
+ const row=page.locator('.chat-created');
+ await assertText(page,'.chat-created','已建定时任务：每天 08:00 · 看新闻<img src=x>（下次：明天 08:00）');
+ assert.equal(await row.locator('img').count(),0);
+ await page.evaluate(()=>fixture.setLang('en'));
+ await assertText(page,'.chat-created','Scheduled: Every day 08:00 · 看新闻<img src=x> (next run: Tomorrow 08:00)');
+ assert(await row.evaluate(el=>el.scrollWidth<=el.clientWidth+1&&el.parentNode.getAttribute('role')==='log'));
+ const link=row.getByRole('link',{name:'View'});
+ assert.equal(await link.getAttribute('href'),'/ai#schedules/chat');
+ assert.equal(await link.getAttribute('target'),'_blank');
+ assert.match(await link.getAttribute('rel'),/noopener/);
+ await page.route('**/api/agent/tasks/8/schedules/chat/undo',route=>{
+  assert.equal(route.request().method(),'POST');
+  s.undone=true;
+  return route.fulfill({json:{ok:true}});
+ });
+ await row.getByRole('button',{name:'Undo'}).press('Enter');
+ await assertText(page,'.chat-created','Schedule undone');
+ await page.reload();
+ await page.waitForFunction(()=>window.fixture?.client.state().connected);
+ await openHistory(page);
+ await page.locator('.ai-talks li button:first-child').click();
+ await assertText(page,'.chat-created','已撤销定时任务');
+ assert.equal(await row.locator('button,a').count(),0);
+}],
 ['390 px application memories in history, undo by keyboard and reload',async page=>{
  const memories=memoryEntries();
  api.tasks=[record(8,'查一下',{memories})];

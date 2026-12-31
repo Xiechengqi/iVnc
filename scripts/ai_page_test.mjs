@@ -242,7 +242,7 @@ async function conversation(page, api, base, label) {
     await input.fill(second);
     await input.press('Enter');
     await visible(page, '[data-state=running]');
-    assert.deepEqual(api.messages[0], { id: 'agent-1', type: 'start', conversation: 3, text: second, utc_offset: 480 });
+    assert.deepEqual(api.messages[0], { id: 'agent-1', type: 'start', conversation: 3, text: second, utc_offset: 480, zone: 'Asia/Shanghai' });
     api.update({ picture: 1 });
     await picture(page);
     assert.equal(await page.locator('#desktop').getAttribute('href'), '/?app=form');
@@ -1673,7 +1673,7 @@ async function pageExamples(page, api, base) {
         await buttons.nth(i).tap();
         await visible(page, '[data-state=running]');
         assert.equal(api.messages.length, i + 1);
-        assert.deepEqual(api.messages[i], { id: 'agent-' + (i + 1), type: 'start', text, utc_offset: 480 });
+        assert.deepEqual(api.messages[i], { id: 'agent-' + (i + 1), type: 'start', text, utc_offset: 480, zone: 'Asia/Shanghai' });
     }
 }
 

@@ -86,6 +86,96 @@ impl AgentStore {
         Ok(())
     }
 
+    pub(in crate::agent) fn create_schedule(
+        &self,
+        task: u64,
+        mut s: Schedule,
+    ) -> Result<schedule::Created, ApiError> {
+        let mut db = self.db.lock().map_err(|_| io_error())?;
+        self.flush(&mut db);
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| io_error())?;
+        let key = |text: &str| text.split_whitespace().collect::<String>().to_lowercase();
+        let text = key(&s.text);
+        if self.read_schedules(&tx)?.iter().any(|other| {
+            other.enabled
+                && other.rule == s.rule
+                && other.zone.eq_ignore_ascii_case(&s.zone)
+                && key(&other.text) == text
+        }) {
+            return Err(ApiError::new("schedule_duplicate", "already scheduled"));
+        }
+        let mut record = self.task_for_change(&tx, task, io_error)?;
+        self.write_schedule(&tx, &mut s)?;
+        let created = schedule::Created {
+            id: s.id,
+            rule: s.rule,
+            zone: s.zone,
+            text: s.text,
+            next_run: s.next_run.ok_or_else(io_error)?,
+            undone: false,
+        };
+        // A restart must never leave a saved schedule without its undo entry.
+        record.view.schedules.push(created.clone());
+        self.update_task_data(&tx, &record, io_error)?;
+        tx.commit().map_err(|_| io_error())?;
+        self.schedule_changes.send_replace(());
+        Ok(created)
+    }
+
+    pub(in crate::agent) fn undo_schedule(&self, task: u64, id: &str) -> Result<(), ApiError> {
+        let mut db = self.db.lock().map_err(|_| io_error())?;
+        self.flush(&mut db);
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| io_error())?;
+        let mut record = self.task_for_change(&tx, task, io_error)?;
+        let created = record
+            .view
+            .schedules
+            .iter_mut()
+            .find(|s| s.id == id)
+            .ok_or_else(schedule::unknown)?;
+        if created.undone {
+            return Ok(());
+        }
+        let changed = || {
+            ApiError::new(
+                "schedule_changed",
+                "The schedule was edited, ran or was deleted",
+            )
+        };
+        let s = self
+            .read_schedules(&tx)?
+            .into_iter()
+            .find(|s| s.id == id)
+            .ok_or_else(changed)?;
+        // Waiting for the first run also bumps the version, without an edit or a run.
+        if s.version != 1 + u64::from(s.waiting) || s.last_run.is_some() {
+            return Err(changed());
+        }
+        if tx
+            .execute(
+                "DELETE FROM schedules WHERE id=?1 AND version=?2",
+                params![id, s.version],
+            )
+            .map_err(|_| io_error())?
+            == 0
+        {
+            return Err(changed());
+        }
+        created.undone = true;
+        self.update_task_data(&tx, &record, io_error)?;
+        tx.commit().map_err(|_| io_error())?;
+        self.undone_schedules
+            .lock()
+            .unwrap()
+            .insert((task, id.to_owned()));
+        self.schedule_changes.send_replace(());
+        Ok(())
+    }
+
     pub(in crate::agent) fn save_schedule(&self, s: &mut Schedule) -> Result<(), ApiError> {
         self.write_schedule(&self.db.lock().unwrap(), s)?;
         self.schedule_changes.send_replace(());

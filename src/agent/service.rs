@@ -1018,7 +1018,7 @@ impl AgentService {
         target: Option<&Value>,
         conversation: Option<u64>,
     ) -> Result<TaskView, ApiError> {
-        self.start_task(text, target, conversation, false, None)
+        self.start_task(text, target, conversation, false, None, None)
     }
 
     fn start_task(
@@ -1028,6 +1028,7 @@ impl AgentService {
         conversation: Option<u64>,
         from_list: bool,
         utc_offset: Option<i16>,
+        zone: Option<String>,
     ) -> Result<TaskView, ApiError> {
         // Serialize starts and deletions without blocking the forwarder on storage.
         let _change = self.inner.history_change.lock().unwrap();
@@ -1066,6 +1067,7 @@ impl AgentService {
         let id = self.inner.store.reserve_task()?;
         let mut machine = TaskMachine::for_target(id, settings, target, apps, timestamp());
         machine.set_utc_offset(utc_offset);
+        machine.set_zone(zone);
         if let Some(conversation) = conversation {
             let mut inherited = BTreeMap::new();
             let dragged_windows = self.inner.store.dragged_windows(conversation);
@@ -1186,7 +1188,7 @@ impl AgentService {
     }
 
     pub fn say(&self, text: String) -> Result<(), ApiError> {
-        self.continue_task(Some(text))
+        self.continue_task(Some(text), None)
     }
 
     pub fn pause(&self) -> Result<(), ApiError> {
@@ -1199,10 +1201,10 @@ impl AgentService {
     }
 
     pub fn resume(&self) -> Result<(), ApiError> {
-        self.continue_task(None)
+        self.continue_task(None, None)
     }
 
-    fn continue_task(&self, text: Option<String>) -> Result<(), ApiError> {
+    fn continue_task(&self, text: Option<String>, zone: Option<String>) -> Result<(), ApiError> {
         let (id, current) = {
             let state = self.inner.state.lock().unwrap();
             match state.live_task()? {
@@ -1238,14 +1240,14 @@ impl AgentService {
                     }
                     Err(error) => return Err(error),
                 };
-                handle.continue_with(text, model);
+                handle.continue_with(text, zone, model);
                 state.pause_requested = false;
             }
             TaskEntry::Restored(record) => {
                 let (settings, engine) = model?;
                 let mut record = *record.clone();
                 self.inner.store.attach_updates(&mut record.view);
-                let machine = TaskMachine::restore(
+                let mut machine = TaskMachine::restore(
                     record,
                     settings,
                     apps,
@@ -1253,7 +1255,10 @@ impl AgentService {
                     timestamp(),
                 )
                 .ok_or_else(task_ended)?;
-                let input = text.map_or(Input::Resume, |text| Input::Say { text });
+                let input = text.map_or(Input::Resume, |text| {
+                    machine.set_zone(zone);
+                    Input::Say { text }
+                });
                 self.launch(&mut state, machine, input, engine);
             }
         }
@@ -1325,18 +1330,25 @@ impl AgentService {
             .store()
             .with_desktop(&app, |_| store.accept_memory(id, &app, offer))?
             .ok_or_else(missing)?;
-        self.memory_changed(id);
+        self.task_changed(id);
         Ok(change)
+    }
+
+    pub(super) fn undo_schedule(&self, id: u64, entry: &str) -> Result<(), ApiError> {
+        let _change = self.inner.history_change.lock().unwrap();
+        self.inner.store.undo_schedule(id, entry)?;
+        self.task_changed(id);
+        Ok(())
     }
 
     pub(super) fn undo_memory(&self, id: u64, entry: &str) -> Result<(), ApiError> {
         let _change = self.inner.history_change.lock().unwrap();
         self.inner.store.undo_memory(id, entry)?;
-        self.memory_changed(id);
+        self.task_changed(id);
         Ok(())
     }
 
-    fn memory_changed(&self, id: u64) {
+    fn task_changed(&self, id: u64) {
         let state = self.inner.state.lock().unwrap();
         if let Some(task) = state.task.as_ref().filter(|task| task.id() == id) {
             let mut view = task.read(Clone::clone);
@@ -1802,9 +1814,13 @@ enum ClientMessage {
         from_list: bool,
         #[serde(default, deserialize_with = "utc_offset")]
         utc_offset: Option<i16>,
+        #[serde(default, deserialize_with = "browser_zone")]
+        zone: Option<String>,
     },
     Say {
         text: String,
+        #[serde(default, deserialize_with = "browser_zone")]
+        zone: Option<String>,
     },
     Seen {
         conversation: u64,
@@ -1813,6 +1829,10 @@ enum ClientMessage {
     Pause,
     Resume,
     Stop,
+}
+
+fn browser_zone<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<String>, D::Error> {
+    Ok(Value::deserialize(de)?.as_str().map(str::to_owned))
 }
 
 // A malformed optional offset must not reject an otherwise valid start.
@@ -1839,12 +1859,22 @@ fn handle_client_text(service: &AgentService, text: &str) -> Value {
             conversation,
             from_list,
             utc_offset,
+            zone,
         }) => validate_text(&text).and_then(|_| {
             service
-                .start_task(text, target.as_ref(), conversation, from_list, utc_offset)
+                .start_task(
+                    text,
+                    target.as_ref(),
+                    conversation,
+                    from_list,
+                    utc_offset,
+                    zone,
+                )
                 .map(|view| reply["conversation"] = view.conversation.into())
         }),
-        Ok(ClientMessage::Say { text }) => validate_text(&text).and_then(|_| service.say(text)),
+        Ok(ClientMessage::Say { text, zone }) => {
+            validate_text(&text).and_then(|_| service.continue_task(Some(text), zone))
+        }
         Ok(ClientMessage::Seen { conversation, task }) => service.seen(conversation, task),
         Ok(ClientMessage::Pause) => service.pause(),
         Ok(ClientMessage::Resume) => service.resume(),
@@ -2372,6 +2402,92 @@ mod tests {
         assert_eq!(exact.split("; ").count(), 50);
         memories[49].name.push('长');
         assert_eq!(index(&memories), exact.rsplit_once("; ").unwrap().0);
+    }
+
+    #[tokio::test]
+    async fn chat_schedules_use_each_messages_zone_and_undo_through_the_task_route() {
+        let (base, mut requests, model) = mock_server(|_, n| {
+            let reply = match n {
+                1 => "schedule daily 08:00 \"mail\"\nask \"Anything else?\"\n",
+                2 => "schedule daily 08:00 \"mail\"\nask \"More?\"\n",
+                3 => "schedule daily 08:00 \"M a i l\"\ndone \"created three schedules\"\n",
+                4 => "ask \"Duplicate?\"\n",
+                _ => "done \"finished\"\n",
+            };
+            vec![chat_response(reply, 1, 1)]
+        })
+        .await;
+        let store = configured_store(&base);
+        let apps = FakeApps::new();
+        apps.add("mail", "Mail", AppStatus::Running);
+        let factory = Arc::new(PortFactory::new(ScriptControls::default()));
+        let service =
+            service_with_connector(store.clone(), Some(apps), factory_connector(&factory));
+        let (url, server) = listen(browser_router(browser_state(true, &service))).await;
+        let tasks = url
+            .replace("ws://", "http://")
+            .replace("/agent/ws", "/agent/tasks");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let send =
+            |body: Value| assert_eq!(handle_client_text(&service, &body.to_string())["ok"], true);
+        send(
+            json!({"type":"start", "zone":"Asia/Shanghai", "text":"daily mail", "target":{"app":"mail"}}),
+        );
+        let task = wait_task(&service, |v| {
+            v.question.as_deref() == Some("Anything else?")
+        })
+        .await;
+        let item = format!("{tasks}/{}", task.id);
+        let undo = format!("{item}/schedules/{}/undo", task.schedules[0].id);
+        assert_eq!(task.schedules[0].zone, "Asia/Shanghai");
+        assert_eq!(
+            client
+                .post(&undo)
+                .header("Origin", "https://other.example")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        send(json!({"type":"say","text":"and daily at 8", "zone":"America/New_York"}));
+        let second = wait_task(&service, |v| v.question.as_deref() == Some("More?")).await;
+        assert_eq!(second.schedules[1].zone, "America/New_York");
+        assert_eq!(store.schedules().unwrap().len(), 2);
+        for _ in 0..2 {
+            assert_eq!(
+                client.post(&undo).send().await.unwrap().status(),
+                StatusCode::OK
+            );
+        }
+        assert!(service.snapshot().task.unwrap().schedules[0].undone);
+        send(json!({"type":"say","text":"again every day", "zone":"America/New_York"}));
+        wait_task(&service, |v| v.question.as_deref() == Some("Duplicate?")).await;
+        for _ in 0..3 {
+            assert!(soon(requests.recv())
+                .await
+                .unwrap()
+                .json()
+                .to_string()
+                .contains("schedule WHEN"));
+        }
+        let retry = soon(requests.recv()).await.unwrap().json().to_string();
+        assert!(retry.contains("already scheduled") && !retry.contains("created three schedules"));
+        send(json!({"type":"say","text":"tomorrow","zone":42}));
+        let done = wait_task(&service, |v| v.state == TaskState::Done).await;
+        assert!(!soon(requests.recv())
+            .await
+            .unwrap()
+            .json()
+            .to_string()
+            .contains("schedule WHEN"));
+        assert_eq!(store.schedules().unwrap().len(), 1);
+        let detail: Value = client.get(item).send().await.unwrap().json().await.unwrap();
+        assert_eq!(detail["schedules"], json!(done.schedules));
+        assert!(done.schedules[0].undone);
+        assert_eq!(store.tasks(true, Some(task.id)).unwrap()[0].zone, None);
+        server.abort();
+        model.abort();
     }
 
     #[tokio::test]
@@ -4170,6 +4286,10 @@ mod tests {
             .route("/api/agent/tasks", get(tasks).delete(tasks))
             .route("/api/agent/tasks/{id}", get(tasks).delete(tasks))
             .route(
+                "/api/agent/tasks/{id}/schedules/{entry}/undo",
+                axum::routing::post(crate::agent::api::undo_schedule),
+            )
+            .route(
                 "/api/agent/tasks/{id}/memories/{entry}/undo",
                 axum::routing::post(crate::agent::api::undo_memory),
             )
@@ -4932,6 +5052,7 @@ mod tests {
                 None,
                 false,
                 Some(-210),
+                None,
             )
             .unwrap();
         let first_start = task_start_time(first.started_at, Some(-210)).unwrap();
@@ -4994,6 +5115,7 @@ mod tests {
                 Some(first.conversation),
                 false,
                 Some(330),
+                None,
             )
             .unwrap();
         assert_eq!(third.target.json(), json!({"none":true}));

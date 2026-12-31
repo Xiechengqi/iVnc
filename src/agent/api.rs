@@ -49,6 +49,9 @@ fn task_json(view: TaskView, detail: bool) -> Value {
         value["error"] = serde_json::json!(error);
     }
     if detail {
+        if !view.schedules.is_empty() {
+            value["schedules"] = serde_json::json!(view.schedules);
+        }
         if !view.memories.is_empty() {
             value["memories"] = serde_json::json!(view.memories);
         }
@@ -161,12 +164,24 @@ pub async fn tasks(
     }
 }
 
+pub async fn undo_schedule(
+    State(state): State<Arc<SharedState>>,
+    Path((id, entry)): Path<(u64, String)>,
+    headers: HeaderMap,
+) -> Response {
+    change_task(state, headers, move |service| {
+        service.undo_schedule(id, &entry)?;
+        Ok(serde_json::json!({"ok":true}))
+    })
+    .await
+}
+
 pub async fn undo_memory(
     State(state): State<Arc<SharedState>>,
     Path((id, entry)): Path<(u64, String)>,
     headers: HeaderMap,
 ) -> Response {
-    change_memory(state, headers, move |service| {
+    change_task(state, headers, move |service| {
         service.undo_memory(id, &entry)?;
         Ok(serde_json::json!({"ok":true}))
     })
@@ -178,14 +193,14 @@ pub async fn save_memory(
     Path((id, offer)): Path<(u64, String)>,
     headers: HeaderMap,
 ) -> Response {
-    change_memory(state, headers, move |service| {
+    change_task(state, headers, move |service| {
         let memory = service.save_memory(id, &offer)?;
         Ok(serde_json::json!({"ok":true,"memory":memory}))
     })
     .await
 }
 
-async fn change_memory(
+async fn change_task(
     state: Arc<SharedState>,
     headers: HeaderMap,
     change: impl FnOnce(&super::service::AgentService) -> Result<Value, ApiError> + Send + 'static,
@@ -200,8 +215,10 @@ async fn change_memory(
         Ok(body) => json_response(StatusCode::OK, body),
         Err(error) => {
             let status = match error.code {
-                "task_not_found" | "memory_missing" | "app_not_found" => StatusCode::NOT_FOUND,
-                "memory_changed" | "memory_limit" => StatusCode::CONFLICT,
+                "task_not_found" | "memory_missing" | "app_not_found" | "schedule_unknown" => {
+                    StatusCode::NOT_FOUND
+                }
+                "memory_changed" | "memory_limit" | "schedule_changed" => StatusCode::CONFLICT,
                 _ => StatusCode::INTERNAL_SERVER_ERROR,
             };
             error_response(status, error)

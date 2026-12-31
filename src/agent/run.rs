@@ -45,9 +45,10 @@ impl TaskHandle {
     pub(super) fn continue_with(
         &self,
         text: Option<String>,
+        zone: Option<String>,
         model: Option<(TaskSettings, Engine)>,
     ) {
-        let _ = self.control.send(Control::Continue { text, model });
+        let _ = self.control.send(Control::Continue { text, zone, model });
     }
 
     pub fn say(&self, text: impl Into<String>) {
@@ -100,6 +101,7 @@ impl Drop for TaskHandle {
 enum Control {
     Continue {
         text: Option<String>,
+        zone: Option<String>,
         model: Option<(TaskSettings, Engine)>,
     },
     Say(String),
@@ -468,6 +470,20 @@ impl Runner {
                     .await;
                 self.machine.set_memories(text, names);
             }
+            if let Some(schedule) = self.machine.pending_schedule() {
+                let store = self.store.clone();
+                let task = self.view_tx.borrow().id;
+                let failed =
+                    || crate::apps::error::ApiError::new("schedule_io", "Cannot save schedule");
+                let result = tokio::task::spawn_blocking(move || {
+                    store.ok_or_else(failed)?.create_schedule(task, schedule)
+                })
+                .await
+                .unwrap_or_else(|_| Err(failed()));
+                self.machine.schedule_saved(result);
+                self.handle_machine_input(Input::Tick);
+                continue;
+            }
             if let Some(mut write) = self.machine.pending_memory() {
                 // Keep the task's own background save out of the middle of this reply.
                 loop {
@@ -533,7 +549,7 @@ impl Runner {
 
     async fn handle_control(&mut self, control: Control) {
         let input = match control {
-            Control::Continue { text, model } => {
+            Control::Continue { text, zone, model } => {
                 // Another browser may already have resumed. Apply both halves before
                 // the machine can emit any effects for this resume or correction.
                 if self.machine.is_paused() {
@@ -549,9 +565,15 @@ impl Runner {
                         self.engine.send_replace(engine);
                     }
                 }
-                text.map_or(Input::Resume, |text| Input::Say { text })
+                text.map_or(Input::Resume, |text| {
+                    self.machine.set_zone(zone);
+                    Input::Say { text }
+                })
             }
-            Control::Say(text) => Input::Say { text },
+            Control::Say(text) => {
+                self.machine.set_zone(None);
+                Input::Say { text }
+            }
             Control::Pause => Input::Pause,
             Control::Resume => Input::Resume,
             Control::Stop => Input::Stop,
@@ -2820,7 +2842,7 @@ pub(crate) mod tests {
             max_side: 900,
             ..Default::default()
         };
-        handle.continue_with(None, Some((settings, engine)));
+        handle.continue_with(None, None, Some((settings, engine)));
         script.wait_fetches(2).await;
         assert!(matches!(
             script.ops().last(),

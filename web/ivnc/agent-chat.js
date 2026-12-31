@@ -1,6 +1,6 @@
 import chatStyles from './agent-chat.css?inline';
 import { getLang, onLangChange } from './lib/i18n.js?v=1';
-import { ruleText, scheduleLabel } from './agent-schedule-text.js';
+import { dateText, ruleText, scheduleLabel } from './agent-schedule-text.js';
 import { appendLinks, sourceUrl, parseAnswer, renderAnswer, answerCopy, answerLine } from './agent-answer.js';
 import {
     tr, live, ended, asking, stateText, durationText, createEndTimeFormatter, createActivity, pauseText, errorText, commandText,
@@ -28,6 +28,8 @@ const strings = {
         saved: m => `已记住：${m.name} = ${m.value}（${m.app_name}）`,
         updated: m => `已更新：${m.name} = ${m.value}（${m.app_name}），原来是 ${m.previous}`,
         unsaved: m => `没能记住“${m.name}”：${m.error === 'memory_limit' ? '这个应用已有 50 条记忆' : '保存失败'}`,
+        created: (what, next) => `已建定时任务：${what}（下次：${next}）`, unscheduled: what => '已撤销定时任务：' + what,
+        view: '查看', scheduleChanged: '定时任务已修改、已运行或已删除，无法撤销。请到定时任务列表查看。',
         memories: '应用记忆', undo: '撤销', undone: name => '已撤销：' + name,
         changed: '这条记忆已被修改或删除，无法撤销。', undoFailed: '撤销失败，请重试。',
         offer: m => `要记住吗？${m.name} = ${m.value}（${m.app_name}）`,
@@ -55,6 +57,8 @@ const strings = {
         saved: m => `Remembered: ${m.name} = ${m.value} (${m.app_name})`,
         updated: m => `Updated: ${m.name} = ${m.value} (${m.app_name}), previously ${m.previous}`,
         unsaved: m => `Couldn’t remember “${m.name}”: ${m.error === 'memory_limit' ? 'this app already has 50 memories' : 'save failed'}`,
+        created: (what, next) => `Scheduled: ${what} (next run: ${next})`, unscheduled: what => 'Schedule undone: ' + what,
+        view: 'View', scheduleChanged: 'This schedule was edited, has run or was deleted. Check the scheduled tasks list.',
         memories: 'Application memories', undo: 'Undo', undone: name => 'Undone: ' + name,
         changed: 'This memory was edited or deleted and can’t be undone.', undoFailed: 'Undo failed. Please try again.',
         offer: m => `Remember this? ${m.name} = ${m.value} (${m.app_name})`,
@@ -362,7 +366,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onSchedule,
     const picture = createPicture(root);
     const progress = desktop?.progress || createActivity(client, refreshActivity);
     const drafts = new Map(), cards = new Map();
-    const memoryActions = new Map();
+    const entryActions = new Map();
     let selected, tasks = [], current, received, connected = false, configured = false;
     let sending = false, answered = false, composing = false, destroyed = false, ready = false;
     let loading, copyTimer, copied, announced = '', examples, sticky = true;
@@ -564,27 +568,40 @@ export function createAgentChat(host, { client, onSelect, onMissing, onSchedule,
         }
     }
 
-    async function changeMemory(task, entry, key, action) {
-        if (memoryActions.get(key)?.pending) return;
-        memoryActions.set(key, { pending: true });
-        cards.get(task)?.updateMemories();
+    async function changeEntry(task, entry, key, action, collection) {
+        if (entryActions.get(key)?.pending) return;
+        entryActions.set(key, { pending: true });
+        cards.get(task)?.updateEntries();
         try {
-            const path = `/api/agent/tasks/${task}/memories/${encodeURIComponent(entry)}/${action}`;
+            const path = `/api/agent/tasks/${task}/${collection}/${encodeURIComponent(entry)}/${action}`;
             const response = await fetch(path, { method: 'POST', signal: AbortSignal.timeout(10000) });
             const { code, memory } = await response.json();
             if (response.ok) {
-                memoryActions.set(key, action === 'save' ? { memory } : { undone: true });
+                entryActions.set(key, action === 'save' ? { memory } : { undone: true });
+            } else if (collection === 'schedules') {
+                const changed = ['schedule_changed', 'schedule_unknown', 'task_not_found'].includes(code);
+                entryActions.set(key, { error: changed ? 'scheduleChanged' : 'undoFailed' });
             } else if (action === 'save') {
                 const error = code === 'app_not_found' ? 'appGone' : code === 'memory_limit' ? 'memoryFull'
                     : code === 'memory_missing' || code === 'task_not_found' ? 'offerGone' : 'saveFailed';
-                memoryActions.set(key, { error });
+                entryActions.set(key, { error });
             } else {
-                memoryActions.set(key, { error: code === 'memory_changed' || code === 'memory_missing' ? 'changed' : 'undoFailed' });
+                entryActions.set(key, { error: code === 'memory_changed' || code === 'memory_missing' ? 'changed' : 'undoFailed' });
             }
         } catch {
-            memoryActions.set(key, { error: action === 'save' ? 'saveFailed' : 'undoFailed' });
+            entryActions.set(key, { error: action === 'save' ? 'saveFailed' : 'undoFailed' });
         }
-        cards.get(task)?.updateMemories();
+        cards.get(task)?.updateEntries();
+    }
+
+    function scheduleLink(id, text, className) {
+        const link = node('a', className, text);
+        link.href = '/ai#schedules/' + encodeURIComponent(id);
+        if (desktop) {
+            link.target = '_blank';
+            link.rel = 'noopener noreferrer';
+        }
+        return link;
     }
 
     function makeCard(task) {
@@ -615,13 +632,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onSchedule,
         const again = button('chat-again', t().retry, () => fill(task.request));
         const schedule = onSchedule && !task.schedule && button('chat-schedule', t().schedule, () => onSchedule(card.task));
         if (task.schedule) {
-            const link = node('a', 'chat-scheduled', scheduleLabel() + ' · ' + ruleText(task.schedule.rule));
-            link.href = '/ai#schedules/' + encodeURIComponent(task.schedule.id);
-            if (desktop) {
-                link.target = '_blank';
-                link.rel = 'noopener noreferrer';
-            }
-            info.append(link);
+            info.append(scheduleLink(task.schedule.id, scheduleLabel() + ' · ' + ruleText(task.schedule.rule), 'chat-scheduled'));
         }
         const copyAnswer = button('chat-copy', t().copy, () => copy(answerCopy(card.blocks, n => {
             const info = card.task.pictures?.find(p => p.number === n);
@@ -642,39 +653,52 @@ export function createAgentChat(host, { client, onSelect, onMissing, onSchedule,
         article.append(request, additions, answer, body, meta, memories);
         flow.append(article);
         const card = { article, answer, body, activity, stamp, elapsed, actions, pause, screen, stop, task: null };
-        card.updateMemories = () => {
-            const { id, memories: entries = [], memory_offer: offer } = card.task;
+        card.updateEntries = () => {
+            const { id, memories: entries = [], memory_offer: offer, schedules = [] } = card.task;
+            const names = [entries.length || offer ? t().memories : '', schedules.length ? scheduleLabel() : ''].filter(Boolean);
+            const name = names.join(' · ') || t().memories;
+            if (memories.getAttribute('aria-label') !== name) memories.setAttribute('aria-label', name);
             const keys = new Set();
-            const display = (m, key) => {
+            const display = (m, key, scheduled = false) => {
                 keys.add(key);
-                const status = memoryActions.get(key);
+                const status = entryActions.get(key);
                 const pendingOffer = m === offer;
                 const undone = m.undone || status?.undone;
-                const text = pendingOffer ? t().offer(m) : undone ? t().undone(m.name)
+                const what = scheduled && ruleText(m.rule) + ' · ' + m.text;
+                const text = scheduled ? (undone ? t().unscheduled(what) : t().created(what, dateText(m.next_run, m.zone)))
+                    : pendingOffer ? t().offer(m) : undone ? t().undone(m.name)
                     : m.error ? t().unsaved(m) : m.previous ? t().updated(m) : t().saved(m);
                 if (!rows.has(key)) {
                     const row = node('div', 'chat-memory'), label = node('span', '', text), error = node('span', 'chat-bad');
                     const action = pendingOffer ? 'save' : 'undo';
-                    const control = button('chat-' + action, pendingOffer ? t().remember : t().undo, () => changeMemory(id, m.id, key, action));
+                    const control = button('chat-' + action, pendingOffer ? t().remember : t().undo,
+                        () => changeEntry(id, m.id, key, action, scheduled ? 'schedules' : 'memories'));
+                    const link = scheduled && scheduleLink(m.id, t().view, 'chat-view-schedule');
+                    if (scheduled) row.classList.add('chat-created');
                     row.append(label);
                     if (!m.error && !undone) row.append(control);
+                    if (link && !undone) row.append(link);
                     if (pendingOffer) row.append(node('small', '', t().verify));
                     row.append(error);
-                    rows.set(key, { row, label, control, error });
+                    rows.set(key, { row, label, control, link, error });
                 }
-                const { row, label, control, error } = rows.get(key);
+                const { row, label, control, link, error } = rows.get(key);
                 if (label.textContent !== text) label.textContent = text;
-                if (undone) control.remove();
-                control.disabled = status?.pending || status?.error === 'changed';
+                if (undone) {
+                    control.remove();
+                    if (link) link.remove();
+                }
+                control.disabled = status?.pending || ['changed', 'scheduleChanged'].includes(status?.error);
                 const reason = !undone && status?.error ? t()[status.error] : '';
                 if (error.textContent !== reason) error.textContent = reason;
                 if (!row.parentNode) memories.append(row);
             };
             const saved = m => display(m, JSON.stringify(m.id ? [id, m.id, m.updated] : [id, m.app, m.name, m.error]));
+            schedules.forEach(s => display(s, JSON.stringify([id, 'schedule', s.id]), true));
             entries.forEach(saved);
             if (offer && !offer.accepted && card.task.state !== 'stopped' && hasAnswer(card.task)) {
                 const key = JSON.stringify([id, offer.id]);
-                const accepted = memoryActions.get(key)?.memory;
+                const accepted = entryActions.get(key)?.memory;
                 if (accepted) saved(accepted);
                 else display(offer, key);
             }
@@ -688,7 +712,8 @@ export function createAgentChat(host, { client, onSelect, onMissing, onSchedule,
         card.update = next => {
             const previous = card.task;
             card.task = next;
-            if (next.memories || previous?.memories || next.memory_offer || previous?.memory_offer) card.updateMemories();
+            if (next.schedules || previous?.schedules || next.memories || previous?.memories
+                || next.memory_offer || previous?.memory_offer) card.updateEntries();
             const done = ended(next), question = asking(next);
             article.dataset.state = next.state;
             article.classList.toggle('chat-result', !!hasResult(next));
@@ -753,7 +778,8 @@ export function createAgentChat(host, { client, onSelect, onMissing, onSchedule,
             pause.disabled = stop.disabled = !connected;
             copyAnswer.hidden = !hasAnswer(next);
             again.hidden = !done;
-            if (schedule) schedule.hidden = next.state !== 'done';
+            if (next.schedules?.length) schedule?.remove();
+            else if (schedule) schedule.hidden = next.state !== 'done';
             const count = next.step_count ?? next.steps?.at(-1)?.number ?? 0;
             card.count = tr('stepCount')(count);
             stats.textContent = metrics(next);

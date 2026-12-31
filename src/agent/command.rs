@@ -100,6 +100,10 @@ pub enum Command {
         caption: String,
     },
     Draw(Drawing),
+    Schedule {
+        rule: super::schedule::Rule,
+        text: String,
+    },
     Remember {
         name: String,
         value: String,
@@ -253,6 +257,7 @@ impl Command {
             {
                 self.source()
             }
+            Self::Schedule { .. } => "schedule".into(),
             Self::Remember { .. } => "remember".into(),
             Self::Note { text } => format!("note \"{text}\""),
             Self::Ask { text } => format!("ask \"{text}\""),
@@ -381,6 +386,9 @@ impl Command {
                 number_text(*y2),
                 escape_quoted(caption)
             ),
+            Self::Schedule { rule, text } => {
+                format!("schedule {} \"{}\"", rule.when(), escape_quoted(text))
+            }
             Self::Remember { name, value } => {
                 format!(
                     "remember \"{}\" \"{}\"",
@@ -1017,6 +1025,7 @@ pub(super) fn parse_command(line: &str) -> Result<Command, String> {
         }
         "zoom" | "keep" => parse_area(scanner, name.eq_ignore_ascii_case("keep")),
         "draw" => parse_draw(scanner),
+        "schedule" => parse_schedule(scanner.rest().trim()),
         "remember" => parse_remember(scanner.rest().trim()),
         "note" => parse_text_command(scanner, false).and_then(|text| {
             text.ok_or_else(|| "empty text".to_string())
@@ -1045,6 +1054,13 @@ fn strip_known_bullet(line: &str) -> &str {
     }
 }
 
+pub(super) fn is_schedule(line: &str) -> bool {
+    strip_known_bullet(line.trim_start())
+        .split_whitespace()
+        .next()
+        .is_some_and(|name| name.eq_ignore_ascii_case("schedule"))
+}
+
 fn known_command(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
@@ -1067,6 +1083,7 @@ fn known_command(name: &str) -> bool {
             | "zoom"
             | "keep"
             | "draw"
+            | "schedule"
             | "remember"
             | "note"
             | "ask"
@@ -1227,17 +1244,41 @@ fn parse_app_name(tail: &str) -> Result<String, String> {
     Ok(unescape(name))
 }
 
-fn parse_remember(tail: &str) -> Result<Command, String> {
-    fn argument(text: &str) -> Option<(&str, &str)> {
-        if let Some(body) = text.strip_prefix('"') {
-            let (i, _) = body
-                .match_indices('"')
-                .find(|(i, _)| !escaped(&body[..*i]))?;
-            Some((&body[..i], &body[i + 1..]))
-        } else {
-            CurlyQuotes::default().split(text.strip_prefix('“')?)
-        }
+fn argument(text: &str) -> Option<(&str, &str)> {
+    if let Some(body) = text.strip_prefix('"') {
+        let (i, _) = body
+            .match_indices('"')
+            .find(|(i, _)| !escaped(&body[..*i]))?;
+        Some((&body[..i], &body[i + 1..]))
+    } else {
+        CurlyQuotes::default().split(text.strip_prefix('“')?)
     }
+}
+
+fn parse_schedule(tail: &str) -> Result<Command, String> {
+    let hint = r#"expected schedule WHEN "what to do", e.g. schedule daily 08:00 "check mail""#;
+    let (when, rest) = if tail.starts_with(['"', '“']) {
+        argument(tail)
+            .filter(|(_, rest)| rest.starts_with(char::is_whitespace))
+            .ok_or(hint)?
+    } else {
+        let (when, rest) = tail.split_at(tail.find(['"', '“']).ok_or(hint)?);
+        if !when.ends_with(char::is_whitespace) {
+            return Err(hint.into());
+        }
+        (when, rest)
+    };
+    let (text, "") = argument(rest.trim_start()).ok_or(hint)? else {
+        return Err(hint.into());
+    };
+    let rule = super::schedule::Rule::parse_when(when).ok_or(hint)?;
+    Ok(Command::Schedule {
+        rule,
+        text: unescape(text),
+    })
+}
+
+fn parse_remember(tail: &str) -> Result<Command, String> {
     let expected = "expected two quoted arguments";
     let (name, rest) = argument(tail).ok_or(expected)?;
     let (value, "") = argument(rest.trim_start()).ok_or(expected)? else {
@@ -1839,6 +1880,7 @@ pub fn to_agent_action(
         | Command::Keep { .. }
         | Command::Draw(_)
         | Command::Note { .. }
+        | Command::Schedule { .. }
         | Command::Remember { .. }
         | Command::Ask { .. }
         | Command::Done { .. } => return Ok(None),
@@ -2111,6 +2153,90 @@ mod tests {
             };
             assert_eq!(parsed.source(), source);
             assert_eq!(*parsed, command(source));
+        }
+    }
+
+    #[test]
+    fn schedule_accepts_calendar_or_hourly_rules_and_quoted_tasks() {
+        use crate::agent::schedule::Rule;
+        let daily = |time: &str, weekdays: Vec<u8>| Rule::Daily {
+            time: time.into(),
+            weekdays,
+        };
+        let hourly = |hours, window| Rule::Hourly {
+            hours,
+            window,
+            minute: 0,
+        };
+        for (when, rule) in [
+            (
+                "once 2028-02-29 7:05",
+                Rule::Once {
+                    date: "2028-02-29".into(),
+                    time: "07:05".into(),
+                },
+            ),
+            ("daily 08:00", daily("08:00", (1..=7).collect())),
+            ("“daily 8:00”", daily("08:00", (1..=7).collect())),
+            ("mon,wed 09:00", daily("09:00", vec![1, 3])),
+            ("weekly fri 19:00", daily("19:00", vec![5])),
+            (
+                "Sunday, Tuesday, Thursday 1:30",
+                daily("01:30", vec![7, 2, 4]),
+            ),
+            ("weekdays 09:30", daily("09:30", (1..=5).collect())),
+            ("every 2h", hourly(2, None)),
+            ("every 1 h", hourly(1, None)),
+            ("\"every 2 hours\"", hourly(2, None)),
+            ("every 2h 08-20", hourly(2, Some([8, 21]))),
+            ("every 2 hours 08:00-20:00", hourly(2, Some([8, 21]))),
+            ("every 1h 8-24", hourly(1, Some([8, 24]))),
+            ("every 3h 22-6", hourly(3, Some([22, 7]))),
+        ] {
+            let expected = Command::Schedule {
+                rule,
+                text: "看看“新消息”".into(),
+            };
+            assert_eq!(
+                streamed_reply(&format!("schedule {when} “看看“新消息””\n")),
+                [Line::Command(expected.clone())],
+                "{when}"
+            );
+            assert_eq!(command(&expected.source()), expected);
+        }
+        for bad in [
+            "tomorrow 12:00",
+            "daily 8",
+            "daily 08:1",
+            "daily 24:00",
+            "tues 09:23",
+            "mon,,fri 10:00",
+            "once 2027-02-29 7:00",
+            "once 2027-01-02 10:60",
+            "every 3",
+            "every 0h",
+            "every 25h",
+            "every 2h 08:15-21:00",
+            "every 1h 24-25",
+            "every 1h 08-25",
+            "every 1h 8-20 trailing",
+        ] {
+            assert!(
+                parse_command(&format!("schedule {bad} \"news\""))
+                    .unwrap_err()
+                    .contains("schedule WHEN"),
+                "{bad}"
+            );
+        }
+        for bad in [
+            "schedule daily 09:00",
+            "schedule daily 8:00 check",
+            "schedule daily 8:00“check”",
+            "schedule “daily 8:00”“check”",
+            "schedule daily 8:00 “only” more",
+            "schedule \"daily 08:00\" \"check",
+        ] {
+            assert!(parse_command(bad).is_err(), "{bad}");
         }
     }
 

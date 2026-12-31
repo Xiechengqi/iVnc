@@ -159,6 +159,8 @@
 .chat-memories:empty { position: absolute; }
 .chat-result:has(.chat-memory) > :is(.chat-pages, .chat-card, .chat-meta) { order: 1; }
 .chat-memory { display: flex; align-items: center; gap: 6px; }
+.chat-created { flex-wrap: wrap; overflow-wrap: anywhere; }
+.chat-view-schedule { color: var(--chat-accent); padding: 4px; }
 .chat-memory:has(small) { flex-wrap: wrap; row-gap: 0; }
 .chat-memory small { color: var(--chat-muted); font-size: 12px; }
 .chat-memory .chat-bad:empty { display: none; }
