@@ -46,6 +46,9 @@ fn task_json(view: TaskView, detail: bool) -> Value {
         if !view.memories.is_empty() {
             value["memories"] = serde_json::json!(view.memories);
         }
+        if let Some(offer) = view.memory_offer {
+            value["memory_offer"] = serde_json::json!(offer);
+        }
         if view.tidying {
             value["tidying"] = true.into();
         }
@@ -157,18 +160,42 @@ pub async fn undo_memory(
     Path((id, entry)): Path<(u64, String)>,
     headers: HeaderMap,
 ) -> Response {
+    change_memory(state, headers, move |service| {
+        service.undo_memory(id, &entry)?;
+        Ok(serde_json::json!({"ok":true}))
+    })
+    .await
+}
+
+pub async fn save_memory(
+    State(state): State<Arc<SharedState>>,
+    Path((id, offer)): Path<(u64, String)>,
+    headers: HeaderMap,
+) -> Response {
+    change_memory(state, headers, move |service| {
+        let memory = service.save_memory(id, &offer)?;
+        Ok(serde_json::json!({"ok":true,"memory":memory}))
+    })
+    .await
+}
+
+async fn change_memory(
+    state: Arc<SharedState>,
+    headers: HeaderMap,
+    change: impl FnOnce(&super::service::AgentService) -> Result<Value, ApiError> + Send + 'static,
+) -> Response {
     if !state.config.agent.enabled || crate::remote::worker::is_worker() {
         return not_found();
     }
     if !crate::remote::gateway::same_origin(&headers) {
         return (StatusCode::FORBIDDEN, "Invalid request origin").into_response();
     }
-    match blocking(move || state.agent_service()?.undo_memory(id, &entry)).await {
-        Ok(()) => json_response(StatusCode::OK, serde_json::json!({"ok":true})),
+    match blocking(move || change(state.agent_service()?.as_ref())).await {
+        Ok(body) => json_response(StatusCode::OK, body),
         Err(error) => {
             let status = match error.code {
-                "task_not_found" | "memory_missing" => StatusCode::NOT_FOUND,
-                "memory_changed" => StatusCode::CONFLICT,
+                "task_not_found" | "memory_missing" | "app_not_found" => StatusCode::NOT_FOUND,
+                "memory_changed" | "memory_limit" => StatusCode::CONFLICT,
                 _ => StatusCode::INTERNAL_SERVER_ERROR,
             };
             error_response(status, error)

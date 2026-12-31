@@ -9,6 +9,60 @@ export function memoryEntries() {
     ];
 }
 
+export function memoryOffer() {
+    return { id: 'suggestion', app: 'video', app_name: '哔哩哔哩', name: '何同学', value: '老师好我叫何同学' };
+}
+
+export async function checkOffer(page, offer, en) {
+    const row = page.locator('.chat-memory:has(.chat-save)');
+    await row.waitFor();
+    assert.equal(await row.locator('span:first-child').textContent(), en
+        ? `Remember this? 何同学 = ${offer.value} (哔哩哔哩)` : `要记住吗？何同学 = ${offer.value}（哔哩哔哩）`);
+    assert.equal(await row.locator('small').textContent(), en ? 'The AI saw this on screen. Please check it.' : 'AI 在屏幕上看到的，请核对');
+    assert.equal(await row.locator('img').count(), 0);
+    assert(await row.evaluate(el => el.scrollWidth <= el.clientWidth + 1 && el.parentNode.getAttribute('role') === 'log'));
+}
+
+export async function saveOffer(page, task, offer, entries, en) {
+    const requests = [];
+    const errors = [
+        ['memory_limit', en ? '50 memories' : '50 条记忆'],
+        ['app_not_found', en ? 'app was deleted' : '应用已删除'],
+        ['memory_missing', en ? 'no longer available' : '建议已失效'],
+        ['memory_io', en ? 'Save failed' : '保存失败'],
+    ];
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    await page.route(`**/api/agent/tasks/${task}/memories/${offer.id}/save`, async route => {
+        const req = route.request();
+        requests.push([req.method(), req.postData(), req.headers()['x-ivnc-csrf']]);
+        const code = errors[requests.length - 1]?.[0];
+        if (code) return route.fulfill({ status: 409, json: { code } });
+        await gate;
+        const memory = { ...offer, id: 'accepted', updated: 10 };
+        entries.push(memory);
+        offer.accepted = memory.id;
+        return route.fulfill({ json: { ok: true, memory } });
+    });
+    const button = page.getByRole('button', { name: en ? 'Remember' : '记住', exact: true });
+    for (const [, text] of errors) {
+        await button.click();
+        await page.locator('.chat-memory:has(.chat-save) .chat-bad', { hasText: text }).waitFor();
+        assert(await button.isEnabled());
+        assert(await button.evaluate(el => el.parentNode.scrollWidth <= el.parentNode.clientWidth + 1));
+    }
+    await button.focus();
+    await page.keyboard.press('Enter');
+    await page.locator('.chat-save:disabled').waitFor();
+    release();
+    const saved = page.locator('.chat-memory', { hasText: en ? 'Remembered: 何同学' : '已记住：何同学' });
+    await saved.locator('.chat-undo').waitFor();
+    assert.equal(await page.locator('.chat-save,.chat-memory small').count(), 0);
+    assert.equal(requests.length, errors.length + 1);
+    assert(requests.every(([method, body]) => method === 'POST' && body === null));
+    if (new URL(page.url()).pathname === '/ai') assert(requests.every(([, , csrf]) => csrf === 'test-token'));
+}
+
 export async function checkMemoryLines(page, en) {
     const rows = page.locator('.chat-memory');
     await rows.nth(3).waitFor();

@@ -3,6 +3,18 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const NOTICE: &str = r#"Does the user's request itself say who or what one of their names means (X is Y, X (Y), "X" means Y), or ask to remember something? Then add as the first line of this reply: remember "X" "Y", Y being only the exact words of the request for it, nothing added. If it does not, or only asks whether it is so, do not write remember."#;
+pub(super) const OFFER_NOTICE: &str = r#"Before done: compare the name the user wrote for the person, account or thing with its name on the screen. If they differ because the user used a nickname or short name, the first line of this reply is: remember "name as the user wrote it" "name on the screen". If they are the same, or it is unsure, do not write remember."#;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct Offer {
+    pub id: String,
+    pub app: String,
+    pub app_name: String,
+    pub name: String,
+    pub value: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accepted: Option<String>,
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct Change {
@@ -39,6 +51,7 @@ pub(super) struct Candidate {
     pub name: String,
     pub value: String,
     pub source: usize,
+    pub offer: bool,
 }
 
 pub(super) struct Write {
@@ -51,6 +64,7 @@ pub(super) struct Write {
 
 pub(super) enum Outcome {
     Saved(Change),
+    Offered(Offer),
     Already,
     Refused(&'static str),
     Failed(Failure),
@@ -192,12 +206,12 @@ impl History {
         &self,
         messages: impl Iterator<Item = &'a str>,
         name: &str,
-        value: &str,
+        meaning: &str,
     ) -> Result<Candidate, &'static str> {
         let name = memory_text(bare(name), 40, "memory_name")
             .map_err(|_| LENGTH)?
             .to_lowercase();
-        let value = memory_text(bare(value), 200, "memory_value")
+        let value = memory_text(bare(meaning), 200, "memory_value")
             .map_err(|_| LENGTH)?
             .to_lowercase();
         if name == value {
@@ -207,28 +221,25 @@ impl History {
             return Err(SECRET);
         }
         let mut previous = None;
+        let mut typed = false;
         let mut found = Err(MISSING);
         for (source, message) in messages.enumerate() {
+            let text = message.split_whitespace().collect::<Vec<_>>().join(" ");
+            let mut meanings = occurrences(&text, &value).peekable();
+            typed |= meanings.peek().is_some();
             if message.chars().take(501).count() > 500 {
                 continue;
             }
-            let text = message.split_whitespace().collect::<Vec<_>>().join(" ");
-            let here = occurrences(&text, &name)
-                .next()
-                .map(|(before, name, after)| {
-                    (name.to_owned(), sensitive(&clause(before, name, after)))
-                });
-            if let Some(name) = &here {
-                previous = Some(name.clone());
+            if let Some((before, spelling, after)) = occurrences(&text, &name).next() {
+                let private = sensitive(&clause(before, spelling, after));
+                previous = Some((spelling.to_owned(), private, source));
+            } else if !self.answers.contains(&source) {
+                continue;
             }
-            let Some((spelled_name, private)) = (if self.answers.contains(&source) {
-                &previous
-            } else {
-                &here
-            }) else {
+            let Some((spelled_name, private, _)) = &previous else {
                 continue;
             };
-            for (before, spelling, after) in occurrences(&text, &value) {
+            for (before, spelling, after) in meanings {
                 if *private {
                     found = Err(SECRET);
                     break;
@@ -245,6 +256,7 @@ impl History {
                         name: memory_text(spelled_name, 40, "memory_name").map_err(|_| LENGTH)?,
                         value: memory_text(spelling, 200, "memory_value").map_err(|_| LENGTH)?,
                         source,
+                        offer: false,
                     })
                 });
                 if found.is_ok() {
@@ -252,7 +264,21 @@ impl History {
                 }
             }
         }
-        found
+        // Separate messages and pasted text can contain a denial or a secret.
+        // Only a meaning absent from all user text can come from the screen.
+        if typed {
+            return found;
+        }
+        let (spelling, private, source) = previous.ok_or(MISSING)?;
+        if private {
+            return Err(SECRET);
+        }
+        Ok(Candidate {
+            name: memory_text(&spelling, 40, "memory_name").map_err(|_| LENGTH)?,
+            value: memory_text(meaning, 200, "memory_value").map_err(|_| LENGTH)?,
+            source,
+            offer: true,
+        })
     }
 }
 
@@ -311,7 +337,9 @@ mod tests {
             ),
             ("密码不用记，土豆姐是 poteto", "土豆姐", "poteto", "poteto"),
         ] {
-            assert_eq!(check(message, name, value).unwrap().value, expected);
+            let candidate = check(message, name, value).unwrap();
+            assert!(!candidate.offer);
+            assert_eq!(candidate.value, expected);
         }
         for other in [
             "potetotv",
@@ -321,10 +349,59 @@ mod tests {
             "_poteto",
             "xpoteto",
         ] {
-            assert!(check(&format!("土豆姐是 {other}"), "土豆姐", "poteto").is_err());
+            assert!(
+                check(&format!("土豆姐是 {other}"), "土豆姐", "poteto")
+                    .unwrap()
+                    .offer
+            );
             assert!(check(&format!("{other} 是土豆姐"), "poteto", "土豆姐").is_err());
         }
         assert!(check("土豆姐是 @poteto", "Poteto", "「@POTETO」").is_err());
+    }
+
+    #[test]
+    fn only_a_missing_meaning_can_be_offered() {
+        let history = History::default();
+        let request = format!("看下何同学{}", " ".repeat(495));
+        let offer = check(&request, "何同学", "老师好我叫何同学").unwrap();
+        assert!(offer.offer);
+        assert_eq!(offer.value, "老师好我叫何同学");
+        assert!(check(&format!("{request} "), "何同学", "老师好我叫何同学").is_err());
+        let offer = history
+            .check(
+                ["找她", "看下 @MyShop"].into_iter(),
+                "myshop",
+                " @Blue\tBird ",
+            )
+            .unwrap();
+        assert!(offer.offer);
+        assert_eq!(offer.source, 1);
+        assert_eq!(offer.name, "@MyShop");
+        assert_eq!(offer.value, "@Blue Bird");
+        for (text, name, meaning) in [
+            ("看下何同学", "另一个人", "账号"),
+            ("看下何同学", "何同学", "@何同学"),
+            ("查何同学的密码", "何同学", "账号"),
+            ("看下何同学", "何同学", "API key"),
+            ("看下何同学", "何同学", "1234 5678 9012 3"),
+            ("看下何同学", "何同学", "sk-abc"),
+            ("看下何同学", "何同学", "ABCD1234efgh5678"),
+            ("看下何同学", "何同学", "abc\u{202e}def"),
+            ("看下何同学", "何同学", ""),
+            ("看下何同学", "何同学", &"长".repeat(201)),
+            ("看下何同学", "何同学", &format!("@{}", "长".repeat(200))),
+            (&"名".repeat(41), &"名".repeat(41), "账号"),
+        ] {
+            assert!(check(text, name, meaning).is_err());
+        }
+        for message in ["不是这个账号", &format!("这个账号{}", " ".repeat(500))] {
+            assert_eq!(
+                history
+                    .check(["看下何同学", message].into_iter(), "何同学", "这个账号")
+                    .err(),
+                Some(MISSING)
+            );
+        }
     }
 
     #[test]
@@ -344,12 +421,15 @@ mod tests {
         let found = history
             .check(messages.into_iter(), "土豆姐", "poteto")
             .unwrap();
+        assert!(!found.offer);
         assert_eq!((found.source, found.value.as_str()), (1, "@Poteto"));
-        for messages in [
-            ["去 X 看土豆姐", "对"],
-            ["先去 poteto", "土豆姐"],
-            ["去 X 看", "poteto"],
-        ] {
+        assert!(
+            history
+                .check(["去 X 看土豆姐", "对"].into_iter(), "土豆姐", "poteto")
+                .unwrap()
+                .offer
+        );
+        for messages in [["先去 poteto", "土豆姐"], ["去 X 看", "poteto"]] {
             assert!(history
                 .check(messages.into_iter(), "土豆姐", "poteto")
                 .is_err());

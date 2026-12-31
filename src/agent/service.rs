@@ -1235,9 +1235,34 @@ impl AgentService {
         Ok(views)
     }
 
+    pub(super) fn save_memory(&self, id: u64, offer: &str) -> Result<memory::Change, ApiError> {
+        let _change = self.inner.history_change.lock().unwrap();
+        let store = &self.inner.store;
+        // Take the app lock before the write transaction, just as for app deletion.
+        let app = store
+            .answer(id)
+            .and_then(|record| record.view.memory_offer)
+            .filter(|o| o.id == offer)
+            .ok_or_else(|| ApiError::new("memory_missing", "Memory offer not found"))?
+            .app;
+        let missing = || ApiError::new("app_not_found", "The application no longer exists");
+        let apps = self.inner.targets.apps.as_ref().ok_or_else(missing)?;
+        let change = apps
+            .store()
+            .with_desktop(&app, |_| store.accept_memory(id, &app, offer))?
+            .ok_or_else(missing)?;
+        self.memory_changed(id);
+        Ok(change)
+    }
+
     pub(super) fn undo_memory(&self, id: u64, entry: &str) -> Result<(), ApiError> {
         let _change = self.inner.history_change.lock().unwrap();
         self.inner.store.undo_memory(id, entry)?;
+        self.memory_changed(id);
+        Ok(())
+    }
+
+    fn memory_changed(&self, id: u64) {
         let state = self.inner.state.lock().unwrap();
         if let Some(task) = state.task.as_ref().filter(|task| task.id() == id) {
             let mut view = task.read(Clone::clone);
@@ -1247,7 +1272,6 @@ impl AgentService {
         } else {
             self.inner.history.send_replace(());
         }
-        Ok(())
     }
 
     pub(super) fn delete_tasks(&self, id: Option<u64>) -> Result<bool, ApiError> {
@@ -2274,7 +2298,7 @@ mod tests {
                 1 => "remember “土豆姐” “poteto”\nlook\n",
                 2 => "ask \"First?\"\n",
                 3 => "ask \"Second?\"\n",
-                4 => "remember \"土豆姐\" \"poteto\"\nremember \"茄子哥\" \"老番茄\"\ndone \"finished\"\n",
+                4 => "remember \"土豆姐\" \"poteto\"\nremember \"土豆姐\" \"screen name\"\nremember \"茄子哥\" \"老番茄\"\ndone \"finished\"\n",
                 _ => "done \"next\"\n",
             };
             vec![chat_response(reply, 1, 1)]
@@ -2338,6 +2362,7 @@ mod tests {
         let done = wait_task(&service, |v| v.state == TaskState::Done).await;
         assert_eq!(done.summary.as_deref(), Some("finished"));
         assert_eq!(done.memories.len(), 2);
+        assert!(done.memory_offer.is_none());
         assert!(done.memories[0].undone);
         assert_eq!(done.memories[1].value, "老番茄");
         assert!(done
@@ -2358,6 +2383,133 @@ mod tests {
         let detail: Value = client.get(item).send().await.unwrap().json().await.unwrap();
         assert_eq!(detail["memories"], json!(done.memories));
         assert!(requests.try_recv().is_err());
+        server.abort();
+        model.abort();
+    }
+
+    #[tokio::test]
+    async fn saving_an_offer_uses_only_the_answered_tasks_text_and_app() {
+        let (base, _requests, model) = mock_server(|_, _| {
+            vec![chat_response(
+                "remember “何同学” “老师好我叫何同学”\ndone “看到了”\n",
+                1,
+                1,
+            )]
+        })
+        .await;
+        let store = configured_store(&base);
+        let apps = FakeApps::new();
+        apps.add("video", "哔哩哔哩", AppStatus::Running);
+        let factory = Arc::new(PortFactory::new(ScriptControls::default()));
+        let service = service_with_connector(
+            store.clone(),
+            Some(apps.clone()),
+            factory_connector(&factory),
+        );
+        let (url, server) = listen(browser_router(browser_state(true, &service))).await;
+        let tasks = url
+            .replace("ws://", "http://")
+            .replace("/agent/ws", "/agent/tasks");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let run = || async {
+            let task = service
+                .start(
+                    "看下何同学最近发了什么".into(),
+                    Some(&json!({"app":"video"})),
+                    None,
+                )
+                .unwrap();
+            let done = wait_task(&service, |v| v.id == task.id && v.state == TaskState::Done).await;
+            assert!(done.memories.is_empty());
+            let offer = done.memory_offer.unwrap();
+            assert_eq!(offer.app, "video");
+            assert_eq!(offer.app_name, "哔哩哔哩");
+            assert_eq!(offer.value, "老师好我叫何同学");
+            (format!("{tasks}/{}", task.id), offer.id)
+        };
+        let (first, old) = run().await;
+        let (item, id) = run().await;
+        assert!(store.memories(None).unwrap().is_empty());
+        let save = format!("{item}/memories/{id}/save");
+        assert_eq!(
+            client
+                .post(&save)
+                .header("Origin", "https://other.example")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        let wrong = client
+            .post(format!("{item}/memories/{old}/save"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            wrong.json::<Value>().await.unwrap()["code"],
+            "memory_missing"
+        );
+        for i in 0..50 {
+            store
+                .save_memory("video", None, &i.to_string(), "full")
+                .unwrap();
+        }
+        let full = client.post(&save).send().await.unwrap();
+        assert_eq!(full.status(), StatusCode::CONFLICT);
+        assert_eq!(full.json::<Value>().await.unwrap()["code"], "memory_limit");
+        let entry = &store.memories(None).unwrap()[0].id;
+        store.delete_memory("video", Some(entry)).unwrap();
+        let mut saved = Value::Null;
+        for _ in 0..2 {
+            let response = client
+                .post(&save)
+                .json(&json!({"name":"bad", "value":"bad", "app":"other"}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let result = response.json::<Value>().await.unwrap();
+            if !saved.is_null() {
+                assert_eq!(saved, result["memory"]);
+            }
+            saved = result["memory"].clone();
+        }
+        let entries = store.memories(None).unwrap();
+        assert_eq!(entries.len(), 50);
+        assert_eq!(entries[0].app, "video");
+        assert_eq!(entries[0].name, "何同学");
+        assert_eq!(entries[0].value, "老师好我叫何同学");
+        let detail: Value = client
+            .get(&item)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(detail["memories"], json!([saved]));
+        assert_eq!(detail["memory_offer"]["accepted"], entries[0].id);
+        let undo = format!("{item}/memories/{}/undo", entries[0].id);
+        assert_eq!(
+            client.post(undo).send().await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert!(service.snapshot().task.unwrap().memories[0].undone);
+        assert_eq!(
+            client.post(&save).send().await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(store.memories(None).unwrap().len(), 49);
+        apps.store.delete("video").unwrap();
+        let gone = client
+            .post(format!("{first}/memories/{old}/save"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+        assert_eq!(gone.json::<Value>().await.unwrap()["code"], "app_not_found");
         server.abort();
         model.abort();
     }
@@ -3937,6 +4089,10 @@ mod tests {
             .route(
                 "/api/agent/tasks/{id}/memories/{entry}/undo",
                 axum::routing::post(crate::agent::api::undo_memory),
+            )
+            .route(
+                "/api/agent/tasks/{id}/memories/{offer}/save",
+                axum::routing::post(crate::agent::api::save_memory),
             )
             .route("/api/agent/conversations", get(conversations))
             .route(

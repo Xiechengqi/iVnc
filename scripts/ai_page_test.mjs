@@ -1,7 +1,7 @@
 // Production chat page against an in-memory agent, with a shared history and control socket.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { memoryEntries, checkMemoryLines, checkUndo } from './agent_memory_cases.mjs';
+import { memoryEntries, checkMemoryLines, checkUndo, memoryOffer, checkOffer, saveOffer } from './agent_memory_cases.mjs';
 import { errorCases, checkErrorCard } from './agent_error_cases.mjs';
 import { createRequire } from 'node:module';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -1107,8 +1107,8 @@ async function memories(page, api, base) {
     await page.locator('.chat-input').fill(first);
     await page.locator('.chat-input').press('Enter');
     await page.waitForURL('**/ai#4');
-    const entries = memoryEntries();
-    api.update({ memories: entries.slice(0, 1) });
+    const entries = memoryEntries(), offer = memoryOffer();
+    api.update({ memories: entries.slice(0, 1), memory_offer: offer });
     await visible(page, '.chat-memory');
     await page.evaluate(() => {
         const line = document.querySelector('.chat-memory');
@@ -1117,10 +1117,18 @@ async function memories(page, api, base) {
     });
     api.update({ memories: entries });
     await checkMemoryLines(page, en);
+    assert.equal(await page.locator('.chat-save').count(), 0);
     assert(await page.evaluate(() => document.querySelector('.chat-memory').getBoundingClientRect().top >= document.querySelector('.chat-meta').getBoundingClientRect().bottom));
     await fit(page);
+    api.update({ tidying: true, summary });
+    await checkOffer(page, offer, en);
+    await page.evaluate(() => {
+        new MutationObserver(() => window.repeats++).observe(document.querySelector('.chat-memories'),
+            { childList: true, subtree: true, characterData: true });
+    });
     api.update({ ...finish, summary });
     await visible(page, '[data-state=done] .chat-answer');
+    await checkOffer(page, offer, en);
     assert(await page.evaluate(() => document.querySelector('.chat-memory').getBoundingClientRect().top >= document.querySelector('.chat-answer').getBoundingClientRect().bottom));
     assert.equal(await page.evaluate(() => window.repeats), 0);
     await page.locator('.chat-copy').click();
@@ -1129,6 +1137,19 @@ async function memories(page, api, base) {
     await page.reload();
     await hasText(page, '.chat-memory', en ? 'Undone: 土豆姐' : '已撤销：土豆姐');
     assert.equal(await page.locator('.chat-undo').count(), 1);
+    await checkOffer(page, offer, en);
+    await saveOffer(page, 4, offer, entries, en);
+    api.update({});
+    await page.reload();
+    const saved = page.locator('.chat-memory', { hasText: en ? 'Remembered: 何同学' : '已记住：何同学' });
+    await saved.locator('.chat-undo').waitFor();
+    assert.equal(await page.locator('.chat-save').count(), 0);
+    await page.route('**/api/agent/tasks/4/memories/accepted/undo', route => {
+        entries.at(-1).undone = true;
+        return route.fulfill({ json: { ok: true } });
+    });
+    await saved.locator('.chat-undo').click();
+    await page.locator('.chat-memory', { hasText: en ? 'Undone: 何同学' : '已撤销：何同学' }).waitFor();
 }
 
 async function textAndInput(page, api, base) {
