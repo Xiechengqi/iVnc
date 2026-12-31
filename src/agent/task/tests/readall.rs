@@ -292,22 +292,26 @@ fn check_private(h: &Harness) {
     }
 }
 
-fn assert_auto_read(effects: &[Effect], id: u64) {
+fn assert_auto_read(effects: &[Effect], id: u64) -> &AutomaticRead {
     assert_eq!(act_commands(effects), [id]);
     assert!(!effects
         .iter()
         .any(|e| matches!(e, Effect::StartTurn { .. })));
-    assert!(effects.iter().any(|e| matches!(
-        e,
-        Effect::Act {
-            action: AgentAction::ReadAll {
-                part: 1,
-                automatic: Some(_)
-            },
-            focus: Some(_),
-            ..
-        }
-    )));
+    effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::Act {
+                action:
+                    AgentAction::ReadAll {
+                        part: 1,
+                        automatic: Some(read),
+                    },
+                focus: Some(_),
+                ..
+            } => Some(read),
+            _ => None,
+        })
+        .expect("automatic first part in a focused window")
 }
 
 fn after_four_scrolls() -> Harness {
@@ -922,7 +926,147 @@ fn automatic_read_waits_for_a_safe_picture_and_a_closed_find_field() {
     let mut h = after_four_scrolls();
     guide_scroll(&mut h, 5, "key ctrl+f");
     guide_scroll(&mut h, 6, "type \"tickets\"");
-    assert_auto_read(&act_and_fetch(&mut h, 7, "key escape", guide_picture(8)), 8);
+    let next = act_and_fetch(&mut h, 7, "key escape", guide_picture(8));
+    assert!(!assert_auto_read(&next, 8).close_find);
+}
+
+fn find_words(h: &mut Harness, turn: u64, words: &str, mut next: Picture) -> Vec<Effect> {
+    let id = h.machine.next_command;
+    h.reply(
+        turn,
+        &format!("key ctrl+f\ntype \"{words}\"\nkey enter\nlook\n"),
+    );
+    h.result(id, ActionResult::Ok);
+    assert_eq!(act_commands(&h.tick(120)), [id + 1]);
+    assert_eq!(act_commands(&h.result(id + 1, ActionResult::Ok)), [id + 2]);
+    next.frame = turn + 1;
+    next.jpeg = Arc::from([turn as u8]); // Jump to the match on the same page.
+    h.change_with_scene(next.frame, h.now, 0.9, next.scene.clone());
+    h.result(id + 2, ActionResult::Ok);
+    h.tick(400);
+    h.round_with_picture(turn + 1, next, None)
+}
+
+fn find_and_scroll(window: AppWindow, mut page: Picture) -> Harness {
+    let mut before = page.clone();
+    before.scene.text_focus = TextFocus::None;
+    let mut h = browser_task("Read", before);
+    h.machine.app_window = window;
+    assert!(!request_text(&find_words(&mut h, 1, "赤字率", page.clone())).contains(READALL_NOTICE));
+    for turn in 2..=4 {
+        page.frame = turn + 1;
+        let effects = act_and_fetch(&mut h, turn, alternating_scroll(turn), page.clone());
+        assert_eq!(request_text(&effects).contains(READALL_NOTICE), turn == 2);
+    }
+    h
+}
+
+#[test]
+fn report_find_and_scroll_only_close_a_known_browser_find_box() {
+    use TextFocus::{Password, Text, Unknown};
+    let web = |chrome| AppWindow::WebApp {
+        chrome,
+        other_site: String::new(),
+    };
+    for (title, window, focus, windows, allowed) in [
+        (GUIDE, AppWindow::Other, Text, 1, true),
+        ("Report", AppWindow::Browser, TextFocus::None, 1, true),
+        ("Report", web(true), Text, 1, true),
+        ("Report", web(false), Text, 1, false),
+        ("Report", AppWindow::Other, Text, 1, false),
+        (GUIDE, AppWindow::Browser, Password, 1, false),
+        (GUIDE, AppWindow::Browser, Unknown, 1, false),
+        (GUIDE, AppWindow::Browser, Text, 2, false),
+    ] {
+        let mut page = picture(1);
+        page.scene.focused_window_title = Some(title.into());
+        page.scene.text_focus = Text;
+        page.scene.window_count = windows;
+        let mut h = find_and_scroll(window, page.clone());
+        page.frame = 6;
+        page.scene.text_focus = focus;
+        let next = act_and_fetch(&mut h, 5, SCROLL_UP, page.clone());
+        if !allowed {
+            assert!(has_start_turn(&next, 6) && act_commands(&next).is_empty());
+            assert!(h.machine.read_attempts.is_empty());
+            continue;
+        }
+        let read = assert_auto_read(&next, 8);
+        assert!(read.close_find);
+        assert_eq!(read.window, ClickWindow::from(&page.scene));
+        if title == GUIDE {
+            h.change_with_scene(7, h.now, 0.9, guide_scene());
+            let read = h.result(8, ActionResult::Page(PageText::from_copy(PRIVATE, 1)));
+            assert_eq!(fetches(&read), [6]);
+            let top = h.round_with_scene(6, 7, guide_scene());
+            assert!(has_start_turn(&top, 6) && page_prompt(&top).unwrap().contains(PRIVATE));
+            continue;
+        }
+        // A field that keeps focus fails the whole read. Resume exactly once.
+        let original = h.result(8, ActionResult::Page(None));
+        assert_eq!(
+            original
+                .iter()
+                .filter(|e| matches!(e, Effect::StartTurn { turn: 6, .. }))
+                .count(),
+            1
+        );
+        assert!(fetches(&original).is_empty() && page_prompt(&original).is_none());
+        assert!(h.result(8, ActionResult::Page(None)).is_empty());
+        page.frame += 1;
+        let next = act_and_fetch(&mut h, 6, SCROLL_DOWN, page);
+        assert!(has_start_turn(&next, 7) && act_commands(&next).is_empty());
+        assert_eq!(h.machine.read_attempts.len(), 1);
+    }
+}
+
+#[test]
+fn newer_typing_or_a_window_change_invalidates_the_find_box() {
+    for change in ["click", "type", "window", "move"] {
+        let mut page = guide_picture(1);
+        page.scene.text_focus = TextFocus::Text;
+        let mut h = find_and_scroll(AppWindow::Browser, page.clone());
+        let commands: &[&str] = match change {
+            "click" => &["click 300 400", "type \"page input\"", SCROLL_UP],
+            "type" => &["type \"page input\"", SCROLL_UP],
+            "move" => &["move 300 400", SCROLL_UP],
+            _ => {
+                let mut dialog = page.scene.clone();
+                dialog.window_count += 1;
+                h.change_with_scene(6, h.now, 0.01, dialog);
+                h.change_with_scene(6, h.now, 0.01, page.scene.clone());
+                &[SCROLL_UP]
+            }
+        };
+        for (turn, command) in (5..).zip(commands) {
+            page.frame = turn + 1;
+            let next = act_and_fetch(&mut h, turn, command, page.clone());
+            assert!(has_start_turn(&next, turn + 1) && act_commands(&next).is_empty());
+        }
+        assert!(h.machine.read_attempts.is_empty());
+    }
+}
+
+#[test]
+fn only_repeating_the_same_query_after_the_offer_counts_double() {
+    for query in ["赤字率", "增长率"] {
+        let mut h = browser_task("Read", guide_picture(1));
+        find_words(&mut h, 1, "赤字率", guide_picture(2));
+        assert!(guide_scroll(&mut h, 2, SCROLL_DOWN).contains(READALL_NOTICE));
+        guide_scroll(&mut h, 3, SCROLL_UP);
+        h.reply(4, &format!("key ctrl+f\ntype \"{query}\"\nlook\n"));
+        h.result(6, ActionResult::Ok);
+        assert_eq!(act_commands(&h.tick(120)), [7]);
+        h.result(7, ActionResult::Ok);
+        h.tick(400);
+        let next = h.round_with_scene(5, 5, guide_scene());
+        if query == "赤字率" {
+            assert!(assert_auto_read(&next, 8).close_find);
+        } else {
+            assert!(has_start_turn(&next, 5) && act_commands(&next).is_empty());
+            assert_auto_read(&act_and_fetch(&mut h, 5, SCROLL_DOWN, guide_picture(6)), 9);
+        }
+    }
 }
 
 #[test]

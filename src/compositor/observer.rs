@@ -102,12 +102,16 @@ pub struct SceneState {
 }
 
 impl SceneState {
-    pub(crate) fn can_auto_read(&self) -> bool {
-        self.can_read_page
-            && self.focused_window_key.is_some()
-            && self.window_count > 0
-            && !matches!(self.text_focus, TextFocus::Text | TextFocus::Password)
-            && !self.blank
+    pub(crate) fn can_auto_read(&self, close_find: bool) -> bool {
+        if !self.can_read_page || self.focused_window_key.is_none() || self.blank {
+            return false;
+        }
+        if close_find {
+            self.window_count == 1 && matches!(self.text_focus, TextFocus::Text | TextFocus::None)
+        } else {
+            self.window_count > 0
+                && !matches!(self.text_focus, TextFocus::Text | TextFocus::Password)
+        }
     }
 }
 

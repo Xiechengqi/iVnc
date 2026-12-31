@@ -1,6 +1,7 @@
 // Exercise the real data-device dispatch and pass the pipe FDs over the
 // fixture's private Wayland socket. No compositor loop or desktop required.
 use super::*;
+use crate::compositor::observer::TextFocus;
 use rustix::net::{recvmsg, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags};
 use smithay::wayland::selection::data_device::current_data_device_selection_userdata;
 use std::{
@@ -14,6 +15,12 @@ use std::{
 const CLIPBOARD: u32 = 10;
 const DEVICE: u32 = 11;
 const SOURCE: u32 = 12;
+
+impl Compositor {
+    fn read_page(&mut self, part: u32, now: Instant) -> Poll<Option<crate::agent::page::PageText>> {
+        self.poll_read_page(part, None, now)
+    }
+}
 
 fn words(text: &str) -> Vec<u32> {
     let mut data = text.as_bytes().to_vec();
@@ -453,6 +460,57 @@ fn readall_availability_follows_the_focused_app_and_input_type() {
     e.request(INPUT, 5, &[0x200, 0]); // Multiline, even before commit.
     e.dispatch();
     assert!(!e.state.observer_scene().can_read_page);
+}
+
+#[test]
+fn readall_closes_find_once_and_only_copies_after_focus_leaves_the_field() {
+    for end in ["page", "no field", "still typing", "focus lost", "cancel"] {
+        let mut e = Editor::page();
+        e.enable(end != "no field");
+        let find = Some(e.state.text_input.focus_state());
+        let now = Instant::now();
+        assert!(e.state.poll_read_page(1, find, now).is_pending());
+        assert_eq!(e.events(), [Press(1), Release(1)]); // Escape
+        let after = now + Duration::from_millis(100);
+        assert!(e
+            .state
+            .poll_read_page(1, find, after - Duration::from_millis(1))
+            .is_pending());
+        assert!(e.keys().is_empty());
+        match end {
+            "page" | "no field" => {
+                e.enable(false);
+                assert!(e.state.poll_read_page(1, find, after).is_pending());
+                let serial = e.copy_serial();
+                e.copy_reply(SOURCE, serial, &"字".repeat(220));
+                assert!(matches!(
+                    e.state.poll_read_page(1, find, after),
+                    Poll::Ready(Some(_))
+                ));
+            }
+            "cancel" => e.state.cancel_read_page(),
+            _ => {
+                if end == "focus lost" {
+                    let keyboard = e.state.seat.get_keyboard().unwrap();
+                    keyboard.set_focus(&mut e.state, None, SERIAL_COUNTER.next_serial());
+                }
+                assert_eq!(e.state.poll_read_page(1, find, after), Poll::Ready(None));
+            }
+        }
+        assert!(e.keys().is_empty());
+        assert!(e.state.page_read_wakeup(after).is_none());
+    }
+}
+
+#[test]
+fn readall_does_not_send_escape_if_find_focus_is_already_gone() {
+    let mut e = Editor::page();
+    assert_eq!(
+        e.state
+            .poll_read_page(1, Some(TextFocus::Text), Instant::now()),
+        Poll::Ready(None)
+    );
+    assert!(e.keys().is_empty());
 }
 
 #[test]

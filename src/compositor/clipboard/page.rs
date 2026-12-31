@@ -3,14 +3,14 @@
 use super::{Compositor, ReadPipe, Snapshot};
 use crate::{
     agent::page::{excalidraw_copy, PageText},
-    compositor::text_input::ReadFocus,
+    compositor::{observer::TextFocus, text_input::ReadFocus},
 };
 use smithay::{
     backend::input::KeyState,
     input::{
         dnd::Source,
         keyboard::{
-            keysyms::{KEY_Control_L, KEY_Home, KEY_Shift_L, KEY_Tab, KEY_a, KEY_c},
+            keysyms::{KEY_Control_L, KEY_Escape, KEY_Home, KEY_Shift_L, KEY_Tab, KEY_a, KEY_c},
             FilterResult, Keycode, Keysym,
         },
     },
@@ -96,7 +96,12 @@ impl Compositor {
         Some(read.deadline.min(now + interval))
     }
 
-    pub fn read_page(&mut self, part: u32, now: Instant) -> Poll<Option<PageText>> {
+    pub fn poll_read_page(
+        &mut self,
+        part: u32,
+        find: Option<TextFocus>,
+        now: Instant,
+    ) -> Poll<Option<PageText>> {
         let active = self.page_reader.active.take();
         let Some(keyboard) = self.seat.get_keyboard() else {
             return Poll::Ready(None);
@@ -139,7 +144,7 @@ impl Compositor {
                 }
             }
         };
-        let result = read.advance(self, part, field, now);
+        let result = read.advance(self, part, field, find, now);
         if result.is_pending() {
             self.page_reader.active = Some(read);
         }
@@ -290,21 +295,24 @@ fn usable_text(bytes: &[u8], previous: Option<u64>, focus: ReadFocus) -> Option<
 }
 
 impl Read {
-    fn leave_field(&mut self, state: &mut Compositor, now: Instant) -> Poll<Option<PageText>> {
-        // Backwards focus traversal doesn't insert a Tab, activate a control,
-        // or dismiss an open dialog like Escape would.
-        if state
-            .page_keys(
-                &self.focus,
-                &[
-                    (KEY_Shift_L, true),
-                    (KEY_Tab, true),
-                    (KEY_Tab, false),
-                    (KEY_Shift_L, false),
-                ],
-            )
-            .is_none()
-        {
+    fn leave_field(
+        &mut self,
+        state: &mut Compositor,
+        close_find: bool,
+        now: Instant,
+    ) -> Poll<Option<PageText>> {
+        // Escape can dismiss dialogs. Reserve it for the tracked browser search.
+        let keys: &[_] = if close_find {
+            &[(KEY_Escape, true), (KEY_Escape, false)]
+        } else {
+            &[
+                (KEY_Shift_L, true),
+                (KEY_Tab, true),
+                (KEY_Tab, false),
+                (KEY_Shift_L, false),
+            ]
+        };
+        if state.page_keys(&self.focus, keys).is_none() {
             return Poll::Ready(None);
         }
         self.stage = Stage::Leaving(now + FOCUS_WAIT);
@@ -316,8 +324,21 @@ impl Read {
         state: &mut Compositor,
         part: u32,
         field: ReadFocus,
+        find: Option<TextFocus>,
         now: Instant,
     ) -> Poll<Option<PageText>> {
+        if let Some(expected) = find {
+            // Saving the clipboard can take several polls. Only the wait
+            // after Escape may span a change from text focus to page focus.
+            let safe = match self.stage {
+                Stage::Saving { .. } | Stage::Ready => state.text_input.focus_state() == expected,
+                Stage::Leaving(_) => true,
+                _ => field == ReadFocus::Page,
+            };
+            if !safe {
+                return Poll::Ready(None);
+            }
+        }
         match &mut self.stage {
             Stage::Saving { pipes, total } => {
                 for pipe in pipes.iter_mut() {
@@ -405,16 +426,18 @@ impl Read {
                     self.field = Some(hash);
                 }
                 self.retried = true;
-                return self.leave_field(state, now);
+                return self.leave_field(state, false, now);
             }
             Stage::Leaving(_) | Stage::Ready => {}
         }
-        if let ReadFocus::Field(hash) = field {
-            if matches!(self.stage, Stage::Leaving(_)) {
-                return Poll::Ready(None);
+        if matches!(self.stage, Stage::Ready) && (find.is_some() || field != ReadFocus::Page) {
+            if let ReadFocus::Field(hash) = field {
+                self.field = hash;
             }
-            self.field = hash;
-            return self.leave_field(state, now);
+            return self.leave_field(state, find.is_some(), now);
+        }
+        if field != ReadFocus::Page {
+            return Poll::Ready(None);
         }
         let Some(first) = state.page_keys(
             &self.focus,

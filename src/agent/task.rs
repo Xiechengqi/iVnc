@@ -13,7 +13,7 @@ use super::{
     port::AgentPortEvent,
 };
 use crate::compositor::{
-    agent_seat::{ActionResult, AgentAction, ClickWindow, LeaseEndReason},
+    agent_seat::{ActionResult, AgentAction, AutomaticRead, ClickWindow, LeaseEndReason},
     observer::{NormalizedRect, Picture, SceneState, TextFocus},
 };
 use serde::{Deserialize, Serialize};
@@ -2007,7 +2007,9 @@ impl CommandOutcome {
             Self::Painted(_) => "not clicked: this spot did not react before and still looks the same, so scroll past the picture, open another page, or write done.".into(),
             Self::SameScreen => "not run: this already brought back the same screen".into(),
             Self::OwnWindow => "not run: this page opened in its own window, so there is nothing to go back to".into(),
-            Self::Unreachable(site) => format!("not run: {site} does not answer"),
+            Self::Unreachable(site) => {
+                format!("not run: {site} does not answer. Any other site may answer; name it.")
+            }
             Self::SearchUnavailable(reason) => format!("not typed: {reason}"),
             Self::CleanupOnly(reason) => reason.clone(),
             Self::WebAppShortcut(reason) => reason.clone(),
@@ -2181,7 +2183,7 @@ impl FirstWindowWait {
 
 const MAX_SLOW_PAGES: usize = 4;
 const MAX_WAIT_OFFERS: u8 = 2;
-const SITE_UNREACHABLE: &str = "This site does not answer from here. Open another site that can answer and name it, or reply done and say that the site cannot be reached.";
+const SITE_UNREACHABLE: &str = "This site does not answer from here. If another site can have the answer, look it up there now without asking. The answer must name that site and say that this site could not be reached. Reply done without an answer only when only this site can have it.";
 
 // Reloads and app switches end a WaitRun, but they don't make a slow site
 // reachable. Keep only the most recent unresolved pages and address hashes.
@@ -2827,7 +2829,7 @@ struct ScrollRun {
     changes: usize,
     blocked_replies: usize,
     // In careful mode Ctrl+F, the query and Escape need separate replies.
-    find_open: bool,
+    find: FindBox,
     just_searched: bool,
 }
 
@@ -2847,21 +2849,49 @@ struct ScrollTotal {
     inspections: usize,
     direction: Option<ScrollDirection>,
     changes: usize,
-    find_open: bool,
+    find: FindBox,
+    last_find: Option<u64>,
     check_change_since: Option<Instant>,
     allow_return_scroll: bool,
 }
 
-fn find_input(open: &mut bool, command: &Command) -> bool {
-    match command {
-        Command::Key { keysyms } if keysyms.as_slice() == [CTRL_L, LOWER_F] => {
-            *open = true;
-            true
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum FindBox {
+    #[default]
+    Closed,
+    Open,
+    Typed,
+    Ready,
+    Uncertain,
+}
+
+impl FindBox {
+    fn input(&mut self, command: &Command) -> bool {
+        match command {
+            Command::Key { keysyms } if keysyms.as_slice() == [CTRL_L, LOWER_F] => {
+                *self = Self::Open
+            }
+            _ if *self == Self::Closed => return false,
+            // Only the first type following Ctrl+F is unambiguously a query.
+            Command::Type { .. } if *self == Self::Open => *self = Self::Typed,
+            Command::Type { .. } => *self = Self::Uncertain,
+            Command::Key { keysyms } if keysyms.as_slice() == [KEY_Escape] => *self = Self::Closed,
+            Command::Key { keysyms } if keysyms.as_slice() == [KEY_Return] => self.settle(),
+            _ => return false,
         }
-        Command::Type { .. } => *open,
-        Command::Key { keysyms } if keysyms.as_slice() == [KEY_Escape] => std::mem::take(open),
-        Command::Key { keysyms } => *open && keysyms.as_slice() == [KEY_Return],
-        _ => false,
+        true
+    }
+
+    fn settle(&mut self) {
+        if matches!(self, Self::Open | Self::Typed) {
+            *self = Self::Ready;
+        }
+    }
+
+    fn invalidate(&mut self) {
+        if *self != Self::Closed {
+            *self = Self::Uncertain;
+        }
     }
 }
 
@@ -2880,14 +2910,26 @@ fn scroll_key(keysyms: &[u32]) -> bool {
 }
 
 impl ScrollTotal {
-    fn count(&mut self, round: &Round) -> bool {
+    fn count(&mut self, round: &Round) -> usize {
         let mut scrolled = false;
         let mut vertical = false;
         let mut searched = false;
-        for input in round.successful_inputs() {
+        let mut repeated = false;
+        // Look and zoom have no input record. Do not infer ownership of a
+        // text field from a Ctrl+F that preceded some other operation.
+        for input in round
+            .records
+            .iter()
+            .filter(|r| r.outcome == CommandOutcome::Ok)
+        {
+            if !input_command(&input.command) || matches!(input.command, Command::Move { .. }) {
+                self.find.invalidate();
+                continue;
+            }
             self.check_change_since = None;
             match &input.command {
                 Command::Scroll { direction, .. } => {
+                    self.find.settle();
                     scrolled = true;
                     if matches!(direction, ScrollDirection::Up | ScrollDirection::Down) {
                         if self.direction.is_some_and(|last| last != *direction) {
@@ -2897,20 +2939,26 @@ impl ScrollTotal {
                         vertical = true;
                     }
                 }
-                command if find_input(&mut self.find_open, command) => searched = true,
-                Command::Key { keysyms } if scroll_key(keysyms) => {}
-                Command::Click { .. }
-                | Command::Drag { .. }
-                | Command::Key { .. }
-                | Command::Type { .. } => {
-                    self.find_open = false;
+                command if self.find.input(command) => {
+                    searched = true;
+                    if let (FindBox::Typed, Command::Type { text }) = (self.find, command) {
+                        let query = xxhash_rust::xxh64::xxh64(text.trim().as_bytes(), 0);
+                        if self.last_find.replace(query) == Some(query) {
+                            // Browsers find as you type, even without Enter.
+                            repeated = true;
+                            self.find.settle();
+                        }
+                    }
+                }
+                Command::Key { keysyms } if scroll_key(keysyms) => self.find.settle(),
+                _ => {
+                    self.find = FindBox::Closed;
                     // Even after acknowledgement, a scroll earlier in this
                     // reply can still be moving the screen under the click.
                     if !scrolled {
                         self.check_change_since = Some(input.started_at);
                     }
                 }
-                _ => {}
             }
         }
         if vertical {
@@ -2931,10 +2979,11 @@ impl ScrollTotal {
         {
             // A single look or wait is common after navigation. Only repeated
             // inspections count toward reading, never toward scroll limits.
+            self.find.settle();
             self.inspections += 1;
-            return self.inspections > 1;
+            return usize::from(self.inspections > 1);
         }
-        scrolled || searched
+        usize::from(scrolled || searched) + usize::from(repeated)
     }
 
     fn on_picture(&mut self, last_page_change: Option<Instant>) -> Option<usize> {
@@ -2957,10 +3006,9 @@ impl ScrollTotal {
 impl ScrollRun {
     fn count(&mut self, round: &Round, page: &mut ScrollPage) {
         let total = &mut page.total;
-        if total.count(round) {
-            if let Some(offer) = &mut page.read_offer {
-                offer.rounds += 1;
-            }
+        let rounds = total.count(round);
+        if let Some(offer) = &mut page.read_offer {
+            offer.rounds += rounds;
         }
         // Notes are applied immediately and have no command record.
         if !round.block_scroll && round.valid_commands != round.non_note_commands {
@@ -2981,9 +3029,7 @@ impl ScrollRun {
                     self.direction = Some(*direction);
                     scrolled = true;
                 }
-                (CommandOutcome::Ok, command) if find_input(&mut self.find_open, command) => {
-                    searched = true
-                }
+                (CommandOutcome::Ok, command) if self.find.input(command) => searched = true,
                 _ => {
                     *self = Self::default();
                     return;
@@ -7340,7 +7386,7 @@ impl TaskMachine {
             let mut entry = self.scroll_pages.remove(index);
             // On a return, allow one actual scroll before blocking again.
             entry.total.allow_return_scroll = true;
-            entry.total.find_open = false;
+            entry.total.find = FindBox::Closed;
             entry.total.check_change_since = None;
             entry
         } else {
@@ -7388,6 +7434,14 @@ impl TaskMachine {
         // Never pair the copy with a different window or title, even on a stale fetch.
         if page_changed {
             self.page_copy = PageCopy::default();
+        }
+        if page_changed
+            || self.latest_windows != scene.window_count
+            || scene.text_focus == TextFocus::Password
+        {
+            if let Some(page) = self.scroll_pages.last_mut() {
+                page.total.find.invalidate();
+            }
         }
         if frame < self.latest_frame {
             return;
@@ -8050,10 +8104,13 @@ impl TaskMachine {
                         focus: picture.scene.focused_window_key,
                         action: AgentAction::ReadAll {
                             part,
-                            automatic: round
-                                .pending_request
-                                .as_ref()
-                                .map(|_| ClickWindow::from(&picture.scene)),
+                            automatic: round.pending_request.as_ref().map(|_| AutomaticRead {
+                                window: ClickWindow::from(&picture.scene),
+                                close_find: self
+                                    .scroll_pages
+                                    .last()
+                                    .is_some_and(|page| page.total.find == FindBox::Ready),
+                            }),
                         },
                     });
                     self.touch();
@@ -9541,6 +9598,9 @@ impl TaskMachine {
     fn abandon_work(&mut self, now: Instant, effects: &mut Vec<Effect>) {
         self.app_exit = None;
         self.page_copy = PageCopy::default();
+        if let Some(page) = self.scroll_pages.last_mut() {
+            page.total.find.invalidate();
+        }
         self.preflight = None;
         self.change_seed = None;
         self.loading = None;

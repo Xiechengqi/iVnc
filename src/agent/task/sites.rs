@@ -184,7 +184,7 @@ impl Sites {
 
     pub(super) fn notice(&self, site: &str) -> Option<String> {
         let (_, n) = self.failures.iter().find(|(s, n)| s == site && *n >= 2)?;
-        Some(format!("{site} does not answer from here ({n} tries, also other addresses and apps). It will not be opened again in this task. Use another site and name it, or reply done and say that {site} cannot be reached."))
+        Some(format!("{site} does not answer from here ({n} tries, also other addresses and apps). It will not be opened again in this task. If another site can have the answer, look it up there now without asking. The answer must name that site and say that {site} could not be reached. Reply done without an answer only when only {site} can have it."))
     }
 
     fn record_failure(&mut self, site: &str) {

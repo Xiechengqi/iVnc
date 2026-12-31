@@ -44,7 +44,12 @@ pub trait AgentInjector {
     fn scroll(&mut self, dx: f64, dy: f64, now: Instant);
     fn key(&mut self, keysym: u32, pressed: bool, now: Instant);
     fn commit_text(&mut self, text: &str) -> bool;
-    fn read_page(&mut self, part: u32, now: Instant) -> Poll<Option<PageText>>;
+    fn read_page(
+        &mut self,
+        part: u32,
+        find: Option<TextFocus>,
+        now: Instant,
+    ) -> Poll<Option<PageText>>;
     fn cancel_read_page(&mut self);
     fn begin_paste(
         &mut self,
@@ -91,6 +96,24 @@ impl From<&SceneState> for ClickWindow {
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct AutomaticRead {
+    #[serde(flatten)]
+    pub window: ClickWindow,
+    #[serde(default)]
+    pub close_find: bool,
+}
+
+impl AutomaticRead {
+    fn allows(&self, scene: &SceneState) -> bool {
+        scene.can_auto_read(self.close_find)
+            && self.window.title == scene.focused_window_title
+            && self.window.window_count == scene.window_count
+            && (self.window.text_focus == scene.text_focus
+                || self.close_find && scene.text_focus == TextFocus::None)
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub enum AgentAction {
     Move {
         x: u32,
@@ -124,7 +147,7 @@ pub enum AgentAction {
     ReadAll {
         part: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        automatic: Option<ClickWindow>,
+        automatic: Option<AutomaticRead>,
     },
     Type {
         text: String,
@@ -194,7 +217,7 @@ enum Step {
     TypeChar { keysym: u32, shift: bool },
     BeginType { text: String },
     StartPaste { text: String },
-    ReadAll(u32, Option<ClickWindow>),
+    ReadAll(u32, Option<AutomaticRead>),
 }
 
 #[derive(Clone, Debug)]
@@ -758,15 +781,18 @@ impl AgentSeat {
             Step::ReadAll(part, ref automatic) => {
                 if self.focus_failure(injector).is_some()
                     || !readall_app(injector.focused_app_id().as_deref())
-                    || automatic.as_ref().is_some_and(|expected| {
-                        let scene = injector.scene();
-                        !scene.can_auto_read() || &ClickWindow::from(&scene) != expected
-                    })
+                    || automatic
+                        .as_ref()
+                        .is_some_and(|expected| !expected.allows(&injector.scene()))
                 {
                     injector.cancel_read_page();
                     self.finish_action(injector, now, ActionResult::Page(None));
                 } else {
-                    match injector.read_page(part, now) {
+                    let find = automatic
+                        .as_ref()
+                        .filter(|a| a.close_find)
+                        .map(|a| a.window.text_focus);
+                    match injector.read_page(part, find, now) {
                         Poll::Ready(page) => {
                             self.finish_action(injector, now, ActionResult::Page(page));
                         }
@@ -1468,6 +1494,7 @@ mod tests {
         Paste(Shortcut, usize),
         Render(bool),
         Read,
+        ReadFind(TextFocus),
         CancelRead,
         Human,
     }
@@ -1555,12 +1582,17 @@ mod tests {
             self.paste_valids.push(valid.clone());
             Ok(AgentPasteHandle { valid, completion })
         }
-        fn read_page(&mut self, _: u32, _: Instant) -> Poll<Option<PageText>> {
-            self.records.push(Rec::Read);
+        fn read_page(
+            &mut self,
+            _: u32,
+            find: Option<TextFocus>,
+            _: Instant,
+        ) -> Poll<Option<PageText>> {
+            self.records.push(find.map_or(Rec::Read, Rec::ReadFind));
             Poll::Pending
         }
         fn cancel_read_page(&mut self) {
-            if self.records.last() == Some(&Rec::Read) {
+            if matches!(self.records.last(), Some(Rec::Read | Rec::ReadFind(_))) {
                 self.records.push(Rec::CancelRead);
             }
         }
@@ -1755,7 +1787,10 @@ mod tests {
             1,
             AgentAction::ReadAll {
                 part: 1,
-                automatic: Some(ClickWindow::from(&h.fake.scene)),
+                automatic: Some(AutomaticRead {
+                    window: ClickWindow::from(&h.fake.scene),
+                    close_find: false,
+                }),
             },
         );
         h.seat.service(&mut h.fake, h.base);
@@ -1775,7 +1810,10 @@ mod tests {
                     1,
                     AgentAction::ReadAll {
                         part: 1,
-                        automatic: Some(ClickWindow::from(&h.fake.scene)),
+                        automatic: Some(AutomaticRead {
+                            window: ClickWindow::from(&h.fake.scene),
+                            close_find: false,
+                        }),
                     },
                 );
                 if started {
@@ -1802,6 +1840,57 @@ mod tests {
                         result: ActionResult::Page(None)
                     }
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn readall_rechecks_the_window_and_lease_between_escape_and_copy() {
+        for change in [
+            "page", "window", "dialog", "password", "app", "takeover", "release", "expire",
+        ] {
+            let mut h = Harness::new();
+            h.fake.app_id = Some("chromium".into());
+            h.fake.scene.can_read_page = true;
+            h.fake.scene.text_focus = TextFocus::Text;
+            let lease = h.acquire(h.base);
+            h.requests
+                .send(AgentRequest::Act {
+                    lease,
+                    command: 1,
+                    frame: 7,
+                    focus: h.fake.scene.focused_window_key,
+                    action: AgentAction::ReadAll {
+                        part: 1,
+                        automatic: Some(AutomaticRead {
+                            window: (&h.fake.scene).into(),
+                            close_find: true,
+                        }),
+                    },
+                })
+                .unwrap();
+            h.seat.service(&mut h.fake, h.base);
+            let poll = Rec::ReadFind(TextFocus::Text);
+            assert_eq!(h.fake.records, [poll.clone()]);
+            h.fake.scene.text_focus = TextFocus::None;
+            let mut now = h.base + Duration::from_millis(100);
+            match change {
+                "window" => h.fake.scene.focused_window_key = Some(uuid::Uuid::new_v4()),
+                "dialog" => h.fake.scene.window_count += 1,
+                "password" => h.fake.scene.text_focus = TextFocus::Password,
+                "app" => h.fake.app_id = None,
+                "takeover" => {
+                    h.takeover(keyboard(b'x' as u32, true), now);
+                }
+                "release" => h.requests.send(AgentRequest::Release { lease }).unwrap(),
+                "expire" => now = h.base + LEASE_TIMEOUT,
+                _ => {}
+            }
+            h.seat.service(&mut h.fake, now);
+            match change {
+                "page" => assert_eq!(h.fake.records, [poll.clone(), poll]),
+                "takeover" => assert_eq!(h.fake.records, [poll, Rec::CancelRead, Rec::Human]),
+                _ => assert_eq!(h.fake.records, [poll, Rec::CancelRead], "{change}"),
             }
         }
     }
