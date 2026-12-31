@@ -39,6 +39,9 @@ fn task_json(view: TaskView, detail: bool) -> Value {
     if let Some(app) = view.start_app {
         value["start_app"] = app.into();
     }
+    if let Some(assistant) = view.assistant {
+        value["assistant"] = serde_json::json!(assistant);
+    }
     if let Some(schedule) = view.schedule {
         value["schedule"] = serde_json::json!(schedule);
     }
@@ -234,47 +237,89 @@ pub async fn schedules(
     axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
     body: Bytes,
 ) -> Response {
+    management(state, method, headers, move |service, method| {
+        let now = super::service::timestamp();
+        match (method, path.as_ref().map(|Path(id)| id.as_str())) {
+            (Method::GET, None) if query.contains_key("rule") => {
+                let rule: super::schedule::Rule = serde_json::from_str(&query["rule"])
+                    .map_err(|_| ApiError::new("schedule_rule", "Invalid schedule rule"))?;
+                let zone = query.get("zone").ok_or_else(super::schedule::invalid)?;
+                Ok(serde_json::json!({"next_run":rule.preview(zone, now)?}))
+            }
+            (Method::GET, None) => service.schedules(),
+            (Method::POST, Some(id)) => {
+                let task = service.run_now(id, now)?;
+                Ok(serde_json::json!({"conversation":task.conversation, "task":task.id}))
+            }
+            (Method::DELETE, Some(id)) => {
+                service.delete_schedule(id)?;
+                Ok(serde_json::json!({"ok":true}))
+            }
+            (Method::POST, None) | (Method::PUT, Some(_)) => {
+                let body = serde_json::from_slice(&body).map_err(|_| super::schedule::invalid())?;
+                let id = path.as_ref().map(|Path(id)| id.as_str());
+                Ok(serde_json::json!({"schedule":service.edit_schedule(id, body, now)?}))
+            }
+            _ => Err(super::schedule::invalid()),
+        }
+    })
+    .await
+}
+
+pub async fn assistants(
+    State(state): State<Arc<SharedState>>,
+    path: Option<Path<String>>,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    use super::store::assistants::invalid;
+    management(state, method, headers, move |service, method| {
+        let id = path.as_ref().map(|Path(id)| id.as_str());
+        match (method, id) {
+            (Method::GET, None) => service.assistants(),
+            (Method::POST, Some(id)) => service.edit_assistant(Some(id), None),
+            (Method::DELETE, Some(id)) => {
+                service.delete_assistant(id)?;
+                Ok(serde_json::json!({"ok":true}))
+            }
+            (Method::POST, None) | (Method::PUT, Some(_)) => {
+                let body = serde_json::from_slice(&body).map_err(|_| invalid())?;
+                service.edit_assistant(id, Some(body))
+            }
+            _ => Err(invalid()),
+        }
+    })
+    .await
+}
+
+async fn management(
+    state: Arc<SharedState>,
+    method: Method,
+    headers: HeaderMap,
+    action: impl FnOnce(&super::service::AgentService, Method) -> Result<Value, ApiError>
+        + Send
+        + 'static,
+) -> Response {
     let response = if !state.config.agent.enabled || crate::remote::worker::is_worker() {
         not_found()
     } else if method != Method::GET && !crate::remote::gateway::same_origin(&headers) {
         (StatusCode::FORBIDDEN, "Invalid request origin").into_response()
     } else {
-        let result = blocking(move || {
-            let service = state.agent_service()?;
-            let now = super::service::timestamp();
-            match (method, path.as_ref().map(|Path(id)| id.as_str())) {
-                (Method::GET, None) if query.contains_key("rule") => {
-                    let rule: super::schedule::Rule = serde_json::from_str(&query["rule"])
-                        .map_err(|_| ApiError::new("schedule_rule", "Invalid schedule rule"))?;
-                    let zone = query.get("zone").ok_or_else(super::schedule::invalid)?;
-                    Ok(serde_json::json!({"next_run":rule.preview(zone, now)?}))
-                }
-                (Method::GET, None) => service.schedules(),
-                (Method::POST, Some(id)) => {
-                    let task = service.run_now(id, now)?;
-                    Ok(serde_json::json!({"conversation":task.conversation, "task":task.id}))
-                }
-                (Method::DELETE, Some(id)) => {
-                    service.delete_schedule(id)?;
-                    Ok(serde_json::json!({"ok":true}))
-                }
-                (Method::POST, None) | (Method::PUT, Some(_)) => {
-                    let body =
-                        serde_json::from_slice(&body).map_err(|_| super::schedule::invalid())?;
-                    let id = path.as_ref().map(|Path(id)| id.as_str());
-                    Ok(serde_json::json!({"schedule":service.edit_schedule(id, body, now)?}))
-                }
-                _ => Err(super::schedule::invalid()),
-            }
-        })
-        .await;
+        let result = blocking(move || action(state.agent_service()?.as_ref(), method)).await;
         match result {
             Ok(body) => json_response(StatusCode::OK, body),
             Err(error) => {
                 let status = match error.code {
-                    "schedule_unknown" => StatusCode::NOT_FOUND,
-                    "task_running" | "schedule_changed" | "schedule_limit" => StatusCode::CONFLICT,
-                    "schedule_io" | "internal" => StatusCode::INTERNAL_SERVER_ERROR,
+                    "schedule_unknown" | "assistant_unknown" => StatusCode::NOT_FOUND,
+                    "task_running"
+                    | "schedule_changed"
+                    | "schedule_limit"
+                    | "assistant_limit"
+                    | "assistant_duplicate" => StatusCode::CONFLICT,
+                    "schedule_io" | "assistant_io" | "internal" => {
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    }
                     _ => StatusCode::BAD_REQUEST,
                 };
                 error_response(status, error)

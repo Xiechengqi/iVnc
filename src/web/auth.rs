@@ -35,11 +35,15 @@ const LOGIN_FAILURE_LIMIT: usize = 8;
 const LOGIN_SOURCE_LIMIT: usize = 4096;
 
 type TokenDigest = [u8; 32];
-fn digest(text: &str) -> TokenDigest {
+pub(crate) fn digest(text: &str) -> TokenDigest {
     Sha256::digest(text.as_bytes()).into()
 }
+pub(crate) fn equal_digest(a: &TokenDigest, b: &TokenDigest) -> bool {
+    use argon2::password_hash::Output;
+    matches!((Output::new(a), Output::new(b)), (Ok(a), Ok(b)) if a == b)
+}
 fn equal_secret(a: &str, b: &str) -> bool {
-    password::fast(a) == password::fast(b)
+    equal_digest(&digest(a), &digest(b))
 }
 
 struct Session {
@@ -722,6 +726,44 @@ pub async fn middleware(
         return next.run(req).await;
     }
     let required = state.auth.password_change_required();
+    if path == "/mcp" {
+        if !state.config.agent.enabled || crate::remote::worker::is_worker() {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        if required {
+            return failure(StatusCode::FORBIDDEN, "password_change_required");
+        }
+        if req.headers().contains_key(header::ORIGIN) {
+            return failure(StatusCode::FORBIDDEN, "origin_invalid");
+        }
+        let header = req.headers_mut().remove(header::AUTHORIZATION);
+        let access = tokio::task::spawn_blocking(move || {
+            let Some(store) = state.app_memory_store(false)? else {
+                return Ok(None);
+            };
+            let key = header
+                .as_ref()
+                .and_then(|h| h.to_str().ok())
+                .and_then(|value| value.split_once(' '))
+                .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("Bearer"))
+                .map(|(_, key)| key);
+            store.authenticate_assistant(key)
+        })
+        .await;
+        let access = match access {
+            Ok(Ok(Some(access))) => access,
+            Ok(Ok(None)) => return StatusCode::NOT_FOUND.into_response(),
+            _ => {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    [(header::WWW_AUTHENTICATE, "Bearer")],
+                )
+                    .into_response()
+            }
+        };
+        req.extensions_mut().insert(access);
+        return no_store(next.run(req).await);
+    }
     if path.starts_with("/remote/v1/apps/") {
         if required {
             return failure(StatusCode::FORBIDDEN, "password_change_required");

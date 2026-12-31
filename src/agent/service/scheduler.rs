@@ -113,12 +113,7 @@ impl AgentService {
 
     pub(in crate::agent) fn schedules(&self) -> Result<Value, ApiError> {
         let schedules = self.inner.store.schedules()?;
-        let mut apps = Vec::new();
-        if let Some(source) = &self.inner.targets.apps {
-            for (app, ..) in target_entries(source.as_ref(), &Target::None)?.0 {
-                apps.push(json!({"id": app.id, "name": app.name}));
-            }
-        }
+        let apps = self.inner.targets.app_choices()?;
         Ok(json!({"schedules": schedules, "apps": apps}))
     }
 
@@ -296,7 +291,7 @@ impl AgentService {
             return Ok(false);
         };
         let (id, scheduled, paused) =
-            task.read(|v| (v.id, v.schedule.is_some(), v.state == TaskState::Paused));
+            task.read(|v| (v.id, v.unattended(), v.state == TaskState::Paused));
         if !scheduled {
             return Ok(true);
         }
@@ -522,6 +517,51 @@ mod tests {
         assert_eq!(s.last_run.unwrap().status, Status::MissedBusy);
         assert!(s.waiting);
         assert_eq!(s.next_run, Some(NOW + 25 * HOUR));
+    }
+
+    #[tokio::test]
+    async fn restored_assistant_keeps_its_scope_and_times_out_without_schedules() {
+        let apps = FakeApps::new();
+        apps.add("mail", "Mail", AppStatus::Running);
+        apps.add("other", "Other", AppStatus::Running);
+        let store = configured();
+        let make = || {
+            AgentService::with_connector(
+                store.clone(),
+                Some(apps.clone()),
+                Arc::new(|_| Arc::new(|| Box::pin(std::future::pending()))),
+            )
+        };
+        let original = make();
+        original
+            .edit_assistant(None, Some(json!({"name":"Helper","apps":["mail"]})))
+            .unwrap();
+        let assistant = store.assistants().unwrap().pop().unwrap();
+        let started = original
+            .assistant_start(&assistant, "read", "mail", Some("mail-1"))
+            .unwrap();
+        assert!(store.tasks(false, None).unwrap()[0]
+            .view
+            .assistant
+            .is_some());
+        assert!(store.has_schedule_work().unwrap());
+        drop(original);
+        let service = make();
+        let task = service.snapshot().task.unwrap();
+        assert_eq!(task.assistant, started.assistant);
+        assert_eq!(task.state, TaskState::Paused);
+        service.resume().unwrap();
+        let targets = Targets {
+            allowed: service.inner.state.lock().unwrap().allowed.clone(),
+            ..service.inner.targets.clone()
+        };
+        assert!(targets.resolve("mail").is_ok() && targets.resolve("other").is_err());
+        restore(&service);
+        assert_eq!(service.tick(NOW).unwrap().at, Some(NOW + HOUR / 2));
+        service.tick(NOW + HOUR / 2 - 1).unwrap();
+        assert_eq!(service.snapshot().task.unwrap().state, TaskState::Paused);
+        service.tick(NOW + HOUR / 2).unwrap();
+        assert_eq!(service.snapshot().task.unwrap().state, TaskState::Stopped);
     }
 
     #[tokio::test]

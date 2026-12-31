@@ -80,16 +80,16 @@
     }
     .show-list #skip { display: none; }
 }
-#open-schedules {
+:is(#open-schedules, #open-assistants) {
     display: flex;
     align-items: center;
     justify-content: space-between;
     font-weight: 550;
 }
-#open-schedules[aria-current=page] { border-color: var(--chat-accent); color: var(--chat-accent); }
+:is(#open-schedules, #open-assistants)[aria-current=page] { border-color: var(--chat-accent); color: var(--chat-accent); }
 #open-schedules span { border-radius: 12px; background: var(--chat-bg); padding: 1px 9px; font-size: 13px; }
-#schedules { flex: 1; min-height: 0; overflow: auto; padding: 18px 16px max(24px, env(safe-area-inset-bottom)); }
-#schedules [hidden] { display: none; }
+:is(#schedules, #assistants) { flex: 1; min-height: 0; overflow: auto; padding: 18px 16px max(24px, env(safe-area-inset-bottom)); }
+:is(#schedules, #assistants) [hidden] { display: none; }
 .schedule-main { max-width: 720px; margin: auto; overflow-wrap: anywhere; }
 .schedule-main h2 { font-size: 18px; margin: 0; }
 .schedule-primary { background: var(--chat-accent); color: var(--chat-surface); border-color: transparent; font-weight: 600; }
@@ -129,7 +129,7 @@ a.schedule-summary:hover strong { color: var(--chat-accent); text-decoration: un
 .schedule-toggle::after { width: 18px; height: 18px; top: 13px; left: 4px; background: var(--chat-surface); }
 .schedule-toggle[aria-checked=true]::before { background: var(--chat-accent); }
 .schedule-toggle[aria-checked=true]::after { left: 22px; }
-.schedule-main form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; max-width: 540px; margin: auto; }
+.schedule-main form, .assistant-key { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; max-width: 540px; margin: auto; }
 .schedule-main label { display: grid; grid-template-columns: minmax(0, 1fr); gap: 5px; font-weight: 550; }
 .schedule-main :is(textarea, input:not([type=checkbox]), select) {
     width: 100%;
@@ -153,8 +153,15 @@ a.schedule-summary:hover strong { color: var(--chat-accent); text-decoration: un
 .schedule-next { margin: 0; color: var(--chat-accent); }
 .schedule-error { color: var(--chat-danger); }
 .schedule-error:empty { display: none; }
+.assistant-key { background: var(--chat-surface); padding-bottom: 18px; }
+.assistant-key pre { white-space: pre-wrap; margin: 0; padding: 10px; background: var(--chat-bg); border-radius: 7px; user-select: all; }
+.assistant-key p, #assistants form p { margin: 0; }
+.assistant-call { margin-top: 12px; border-top: 1px solid var(--chat-border); padding-block: 10px; }
+.assistant-call a { color: var(--chat-accent); }
+#assistants .schedule-days label { min-width: 0; gap: 8px; }
+#assistants .schedule-days input { flex: none; }
 @media (max-width: 420px) {
-    #schedules { padding-inline: 12px; }
+    :is(#schedules, #assistants) { padding-inline: 12px; }
     .schedule-actions button { padding-inline: 8px; font-size: 14px; }
     .schedule-fields { grid-template-columns: minmax(0, 1fr); }
 }

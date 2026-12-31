@@ -226,6 +226,7 @@ where
 {
     let connect: TaskConnect = Arc::new(move || Box::pin(connect()));
     let targets = Targets {
+        allowed: None,
         apps: None,
         connector: Arc::new(move |_| Arc::clone(&connect)),
     };
@@ -454,12 +455,32 @@ impl Runner {
         // when there's no target and the connection result is immediate.
         let targets = self.targets.clone();
         let target = self.machine.target.clone();
+        let mut access = targets.allowed.as_ref().map(watch::Sender::subscribe);
         let mut listing = targets.apps.is_some();
         let initial_apps = targets.list_with_apps(&target, self.machine.is_first_turn());
         tokio::pin!(initial_apps);
         loop {
             if self.finish_if_ready() {
                 break;
+            }
+            if let Some(ids) = access
+                .as_mut()
+                .filter(|ids| ids.has_changed().unwrap_or(false))
+            {
+                ids.borrow_and_update();
+                if !targets.permits(&self.machine.target) {
+                    self.handle_machine_input(Input::Stop);
+                    continue;
+                }
+                self.machine
+                    .set_skills(targets.skills(&self.machine.target).await);
+                self.machine
+                    .listed_apps
+                    .retain(|app| targets.allows(&app.id));
+                if listing || self.machine.initial_apps.is_some() {
+                    listing = true;
+                    initial_apps.set(targets.list_with_apps(&target, self.machine.is_first_turn()));
+                }
             }
             // Every new skills snapshot invalidates the previous app's facts,
             // including a return to the list when a window closes itself.
@@ -653,7 +674,13 @@ impl Runner {
 
     fn handle_op_message(&mut self, message: OpMessage) {
         match message {
-            OpMessage::App { input, port } => {
+            OpMessage::App { mut input, port } => {
+                // An app can be revoked while the new worker is connecting.
+                if let Input::Retargeted { result, .. } = &mut input {
+                    if matches!(result, Ok(Some(next)) if !self.targets.permits(&next.target)) {
+                        *result = Err("Application not available".into());
+                    }
+                }
                 let effects = self.machine.handle(input, now());
                 if effects
                     .iter()
@@ -2258,6 +2285,7 @@ pub(crate) mod tests {
             ..ScriptControls::default()
         }));
         let targets = Targets {
+            allowed: None,
             apps: Some(apps),
             connector: factory_connector(&factory),
         };
@@ -2329,6 +2357,7 @@ pub(crate) mod tests {
         apps.add("edit", "Editor", AppStatus::Running);
         let factory = Arc::new(PortFactory::new(ScriptControls::default()));
         let targets = Targets {
+            allowed: None,
             apps: Some(apps),
             connector: Arc::new({
                 let factory = factory.clone();
@@ -2413,6 +2442,7 @@ pub(crate) mod tests {
                 ..ScriptControls::default()
             }));
             let targets = Targets {
+                allowed: None,
                 apps: Some(apps.clone()),
                 connector: factory_connector(&factory),
             };
@@ -2491,6 +2521,7 @@ pub(crate) mod tests {
                 test_engine(base),
                 Target::None,
                 Targets {
+                    allowed: None,
                     apps: Some(apps.clone()),
                     connector: factory_connector(&factory),
                 },
@@ -2596,6 +2627,7 @@ pub(crate) mod tests {
                 test_engine(base),
                 Target::None,
                 Targets {
+                    allowed: None,
                     apps: Some(apps.clone()),
                     connector: factory_connector(&factory),
                 },
@@ -2647,6 +2679,7 @@ pub(crate) mod tests {
         apps.add("edit", "Editor", AppStatus::Stopped);
         let factory = Arc::new(PortFactory::new(ScriptControls::default()));
         let targets = Targets {
+            allowed: None,
             apps: Some(apps.clone()),
             connector: factory_connector(&factory),
         };

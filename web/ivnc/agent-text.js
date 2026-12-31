@@ -4,6 +4,7 @@ const STRINGS = {
     zh: {
         pair: (name, value) => `${name}：${value}`,
         tool: 'AI 操作', settings: '设置', send: '发送', sending: '发送中…', close: '关闭',
+        assistants: '连接其他 AI 助手', fromAssistant: name => '来自 ' + name,
         newTalk: '新对话', list: '对话列表', page: '在新页面打开', back: '返回',
         delete: '删除', clear: '清空', confirmClear: '确认清空', confirmDelete: name => `删除对话“${name}”及其中的所有任务？`,
         loading: '加载中…', emptyHistory: '还没有对话', listFailed: '无法加载对话列表。', deleteFailed: '删除失败', retry: '重试',
@@ -63,6 +64,7 @@ const STRINGS = {
     en: {
         pair: (name, value) => `${name}: ${value}`,
         tool: 'AI operation', settings: 'Settings', send: 'Send', sending: 'Sending…', close: 'Close',
+        assistants: 'Connect AI assistants', fromAssistant: name => 'From ' + name,
         newTalk: 'New conversation', list: 'Conversations', page: 'Open as page', back: 'Back',
         delete: 'Delete', clear: 'Clear', confirmClear: 'Confirm clear', confirmDelete: name => `Delete “${name}” and all its tasks?`,
         loading: 'Loading…', emptyHistory: 'No conversations yet', listFailed: 'Could not load conversations.', deleteFailed: 'Could not delete conversation', retry: 'Retry',

@@ -238,6 +238,14 @@ pub(super) struct TaskPicture {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub(super) struct TaskAssistant {
+    pub id: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct TaskView {
     #[serde(skip)]
     pub(super) target: Target,
@@ -248,6 +256,8 @@ pub struct TaskView {
     pub(super) start_app: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) schedule: Option<super::schedule::Run>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) assistant: Option<TaskAssistant>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) schedule_follow_up: bool,
     pub revision: u64,
@@ -294,6 +304,10 @@ pub struct TaskView {
 }
 
 impl TaskView {
+    pub(super) fn unattended(&self) -> bool {
+        self.schedule.is_some() || self.assistant.is_some()
+    }
+
     pub(super) fn step_count(&self) -> u64 {
         self.steps.last().map_or(0, |step| step.number)
     }
@@ -4081,6 +4095,7 @@ pub struct TaskMachine {
     id: u64,
     conversation: u64,
     schedule: Option<super::schedule::Run>,
+    pub(super) assistant: Option<TaskAssistant>,
     pub(super) schedule_follow_up: bool,
     pub(super) launch_app: bool,
     pub(super) target: Target,
@@ -4226,6 +4241,7 @@ impl TaskMachine {
             id,
             conversation: id,
             schedule: None,
+            assistant: None,
             schedule_follow_up: false,
             launch_app: false,
             cleanup: AppCleanup {
@@ -4363,7 +4379,7 @@ impl TaskMachine {
     }
 
     pub(super) fn allow_remember(&mut self) {
-        if self.apps_enabled {
+        if self.apps_enabled && self.assistant.is_none() {
             self.context.allow_remember();
         }
     }
@@ -4491,6 +4507,7 @@ impl TaskMachine {
         task.revision = view.revision;
         task.step_views_total = view.step_count();
         task.schedule = view.schedule;
+        task.assistant = view.assistant;
         task.request_text = view.request;
         task.set_zone(record.zone);
         task.schedule_slots = saved.schedule_slots;
@@ -4722,6 +4739,7 @@ impl TaskMachine {
                 _ => None,
             },
             schedule: self.schedule.clone(),
+            assistant: self.assistant.clone(),
             schedule_follow_up: self.schedule_follow_up,
             revision: self.revision,
             state: self.state,

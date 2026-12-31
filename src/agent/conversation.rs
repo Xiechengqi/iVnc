@@ -19,6 +19,8 @@ pub(super) struct Conversation {
     pub task_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub schedule: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assistant: Option<super::task::TaskAssistant>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub unread: bool,
 }

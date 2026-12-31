@@ -634,6 +634,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onSchedule,
         if (task.schedule) {
             info.append(scheduleLink(task.schedule.id, scheduleLabel() + ' · ' + ruleText(task.schedule.rule), 'chat-scheduled'));
         }
+        if (task.assistant) info.append(node('span', 'chat-scheduled', tr('fromAssistant')(task.assistant.name)));
         const copyAnswer = button('chat-copy', t().copy, () => copy(answerCopy(card.blocks, n => {
             const info = card.task.pictures?.find(p => p.number === n);
             const address = sourceUrl(card.task.links?.pictures?.[n]);
