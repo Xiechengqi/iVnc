@@ -1,12 +1,13 @@
 import { getLang, onLangChange } from './lib/i18n.js?v=1';
-import { tr } from './agent-text.js';
-import { days, dayNames, pad, ruleText, scheduleLabel } from './agent-schedule-text.js';
+import { asking, live, tr } from './agent-text.js';
+import { dateText, days, dayNames, localDay, nextDay, pad, ruleText, scheduleLabel } from './agent-schedule-text.js';
 
 const strings = {
     zh: {
         create: '新建定时任务', edit: '编辑', editTitle: '编辑定时任务', run: '现在运行', confirm: '确认删除',
         empty: '还没有定时任务', example: '例如，每天早上 8 点，看看土豆姐昨天发了什么。',
-        enabled: '启用', next: '下次运行', today: '今天', tomorrow: '明天', waiting: '等待上一个任务结束',
+        enabled: '启用', next: '下次运行', waiting: '等待上一个任务结束',
+        blocked: name => `等待「${name}」结束`, question: name => `「${name}」在等你回答`,
         never: '还没有运行过', off: '已关闭', none: '没有下次运行', attention: '需要你处理',
         missed_offline: '错过了：iVnc 当时没有运行', missed_busy: '错过了：上一个任务还没有结束',
         failures: '已关闭：连续 3 次没有完成', app_deleted: '已关闭：应用已删除',
@@ -23,7 +24,8 @@ const strings = {
     en: {
         create: 'New scheduled task', edit: 'Edit', editTitle: 'Edit scheduled task', run: 'Run now', confirm: 'Confirm delete',
         empty: 'No scheduled tasks yet', example: 'For example, every day at 8 AM, check what Mia posted yesterday.',
-        enabled: 'Enable', next: 'Next run', today: 'Today', tomorrow: 'Tomorrow', waiting: 'Waiting for the previous task to finish',
+        enabled: 'Enable', next: 'Next run', waiting: 'Waiting for the previous task to finish',
+        blocked: name => `Waiting for “${name}” to finish`, question: name => `“${name}” is waiting for your answer`,
         never: 'No runs yet', off: 'Off', none: 'No further runs', attention: 'Needs your attention',
         missed_offline: 'Missed because iVnc was offline', missed_busy: 'Missed because another task was still active',
         failures: 'Off after 3 unfinished runs in a row', app_deleted: 'Off because the app was deleted',
@@ -57,32 +59,10 @@ function button(text, click, className) {
     return node;
 }
 
-function localDay(at, timeZone) {
-    const parts = new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' })
-        .formatToParts(at);
-    const values = Object.fromEntries(parts.map(p => [p.type, p.value]));
-    return `${values.year}-${values.month}-${values.day}`;
-}
-
-function nextDay(day) {
-    return new Date(Date.parse(day) + 86400000).toISOString().slice(0, 10);
-}
-
 function defaultDate(time, timeZone) {
     const now = Date.now(), today = localDay(now, timeZone);
     const clock = new Intl.DateTimeFormat('en-GB', { timeZone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
     return clock.format(now) < time ? today : nextDay(today);
-}
-
-function dateText(at, timeZone) {
-    const today = localDay(Date.now(), timeZone), day = localDay(at, timeZone);
-    const tomorrow = nextDay(today);
-    const date = day === today ? t().today : day === tomorrow ? t().tomorrow
-        : new Intl.DateTimeFormat(getLang(), {
-            timeZone, year: day.slice(0, 4) === today.slice(0, 4) ? undefined : 'numeric', month: 'short', day: 'numeric',
-        }).format(at);
-    const clock = new Intl.DateTimeFormat(getLang(), { timeZone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
-    return date + ' ' + clock.format(at);
 }
 
 function resultText(s) {
@@ -160,8 +140,12 @@ export function createSchedules({ host, entry, client, navigate, notice }) {
         const time = input('time', 'time', rule.time || '08:00');
         const date = input('date', 'date', rule.date || defaultDate(time.value, zone));
         const weekly = element('div', '', 'schedule-days');
+        const selected = {
+            weekly: rule.kind === 'daily' ? rule.weekdays : [1],
+            hourly: rule.kind === 'hourly' && rule.weekdays || days,
+        };
         const checks = days.map(day => {
-            const control = input('checkbox', 'weekday', (rule.weekdays || [1]).includes(day));
+            const control = input('checkbox', 'weekday', false);
             control.value = day;
             weekly.append(label(dayNames()[day - 1], control));
             return control;
@@ -202,18 +186,21 @@ export function createSchedules({ host, entry, client, navigate, notice }) {
                 case 'once': return { kind: 'once', date: date.value, time: time.value };
                 case 'hourly': return {
                     kind: 'hourly', hours: hours.valueAsNumber, minute: minute.valueAsNumber,
+                    weekdays: selected.hourly,
                     window: limit.checked ? [+start.value, +end.value] : null,
                 };
                 default: return {
                     kind: 'daily', time: time.value,
-                    weekdays: kind.value === 'daily' ? days : kind.value === 'work' ? days.slice(0, 5)
-                        : checks.filter(c => c.checked).map(c => +c.value),
+                    weekdays: kind.value === 'daily' ? days : kind.value === 'work' ? days.slice(0, 5) : selected.weekly,
                 };
             }
         }
 
         async function update() {
-            weekly.hidden = kind.value !== 'weekly';
+            weekly.hidden = kind.value !== 'weekly' && kind.value !== 'hourly';
+            if (!weekly.hidden) {
+                for (const check of checks) check.checked = selected[kind.value].includes(+check.value);
+            }
             clock.hidden = kind.value === 'hourly';
             date.parentElement.hidden = kind.value !== 'once';
             limit.parentElement.hidden = hourFields.hidden = !clock.hidden;
@@ -238,6 +225,7 @@ export function createSchedules({ host, entry, client, navigate, notice }) {
         form.oninput = event => {
             dirty = true;
             error.textContent = '';
+            if (event.target.name === 'weekday') selected[kind.value] = checks.filter(c => c.checked).map(c => +c.value);
             if (event.target !== text && event.target !== app) update();
         };
         form.onsubmit = async event => {
@@ -268,6 +256,18 @@ export function createSchedules({ host, entry, client, navigate, notice }) {
         text.focus();
     }
 
+    function waiting(link, task) {
+        const request = live(task) && task.request?.trim().replace(/\s+/g, ' ');
+        let text = t().waiting;
+        if (request && task.conversation) {
+            const chars = [...request];
+            const name = chars.length > 36 ? chars.slice(0, 36).join('') + '…' : request;
+            text = asking(task) ? t().question(name) : t().blocked(name);
+            link.href = '#' + task.conversation;
+        } else link.removeAttribute('href');
+        if (link.textContent !== text) link.textContent = text;
+    }
+
     function row(s, selected) {
         const item = element('article', '', 'schedule-row');
         item.dataset.id = s.id;
@@ -276,9 +276,19 @@ export function createSchedules({ host, entry, client, navigate, notice }) {
         target.className = 'schedule-summary';
         target.append(element('strong', s.text), element('span', ruleText(s.rule) +
             (s.zone === browserZone() ? '' : ' · ' + s.zone), 'schedule-when'));
-        const next = s.waiting ? t().waiting : s.next_run ? t().next + ' · ' + dateText(s.next_run, s.zone)
-            : s.disabled_reason ? t()[s.disabled_reason] : s.rule.kind === 'once' && s.last_due ? t().none : t().off;
-        target.append(element('span', next), element('span', resultText(s), 'schedule-result'));
+        const result = element('span', resultText(s), 'schedule-result');
+        if (s.waiting) {
+            const summary = element('div', '', 'schedule-summary');
+            const link = element('a', '', 'schedule-waiting');
+            waiting(link, client.state().task);
+            summary.append(target, link, result);
+            item.append(summary);
+        } else {
+            const next = s.next_run ? t().next + ' · ' + dateText(s.next_run, s.zone)
+                : s.disabled_reason ? t()[s.disabled_reason] : s.rule.kind === 'once' && s.last_due ? t().none : t().off;
+            target.append(element('span', next), result);
+            item.append(target);
+        }
         const toggle = button('', () => change(toggle, '', 'PUT', { enabled: !s.enabled }), 'schedule-toggle');
         toggle.setAttribute('role', 'switch');
         toggle.setAttribute('aria-checked', String(s.enabled));
@@ -296,7 +306,7 @@ export function createSchedules({ host, entry, client, navigate, notice }) {
             remove.textContent = tr('delete');
         };
         actions.append(button(t().edit, () => navigate('schedules/' + s.id + '/edit')), run, remove);
-        item.append(target, toggle, actions);
+        item.append(toggle, actions);
         if (selected) {
             item.tabIndex = -1;
             item.classList.add('schedule-highlight');
@@ -383,6 +393,9 @@ export function createSchedules({ host, entry, client, navigate, notice }) {
     window.addEventListener('beforeunload', protect);
     const unmessage = client.onMessage(m => {
         if (['schedules', 'snapshot'].includes(m.type)) refresh();
+        if (m.type === 'task' && path && !form) {
+            for (const link of main.querySelectorAll('.schedule-waiting')) waiting(link, m.task);
+        }
     });
     const untranslate = onLangChange(() => {
         setCount(count);

@@ -117,6 +117,7 @@ a.schedule-summary:hover strong { color: var(--chat-accent); text-decoration: un
     color: var(--chat-text);
     white-space: pre-wrap;
 }
+.schedule-waiting[href] { color: var(--chat-accent); }
 .schedule-when { color: var(--chat-text); }
 .schedule-result { white-space: pre-wrap; }
 .schedule-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; grid-column: 1 / -1; }

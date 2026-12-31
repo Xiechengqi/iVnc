@@ -11,12 +11,118 @@ use jiff::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub(super) const COMMAND: &str = "schedule WHEN \"what to do\" creates a scheduled task that iVnc runs by itself later. WHEN: once YYYY-MM-DD HH:MM | daily HH:MM | mon,wed HH:MM | every 2h | every 2h 08-20 | every 2h 09-18 mon,tue,wed,thu,fri\n";
+pub(super) const NOTICE: &str = r#"Does the user ask for something at a later time or again and again (every day at 8, on Mondays, every 2 hours, tomorrow at 9, remind me at 5), alone or besides something to do now? Then the first line of this reply is: schedule WHEN "what to do each time, in the user's words without the time". After it write done "short confirmation" if nothing is to be done now, otherwise the commands for what is to be done now. A request only for now, even about tomorrow or about daily data, gets no schedule."#;
+
+const DAYS: [&str; 7] = [
+    "monday",
+    "tuesday",
+    "wednesday",
+    "thursday",
+    "friday",
+    "saturday",
+    "sunday",
+];
+
+pub(super) fn time_words(text: &str) -> bool {
+    if [
+        "每",
+        "明天",
+        "明早",
+        "明晚",
+        "后天",
+        "今晚",
+        "早上",
+        "上午",
+        "中午",
+        "下午",
+        "晚上",
+        "星期",
+        "以后",
+        "提醒",
+        "定时",
+        "到时候",
+    ]
+    .iter()
+    .any(|s| text.contains(s))
+        || text.match_indices('周').any(|(i, _)| {
+            text[i + '周'.len_utf8()..].trim_start().starts_with([
+                '一', '二', '三', '四', '五', '六', '日', '天', '末', '1', '2', '3', '4', '5', '6',
+                '7',
+            ])
+        })
+    {
+        return true;
+    }
+    if ["点", "小时", "分钟"].iter().any(|unit| {
+        text.match_indices(unit).any(|(i, _)| {
+            text[..i]
+                .trim_end()
+                .ends_with(|c: char| c.is_ascii_digit() || "零一二两三四五六七八九十半".contains(c))
+        })
+    }) || text.match_indices([':', '：']).any(|(i, mark)| {
+        let after = text[i + mark.len()..].as_bytes();
+        text[..i].ends_with(|c: char| c.is_ascii_digit())
+            && after
+                .get(..2)
+                .is_some_and(|m| m.iter().all(u8::is_ascii_digit))
+    }) {
+        return true;
+    }
+    let lower = text.to_ascii_lowercase().replace('’', "'");
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '\'')
+        .any(|word| {
+            let word = word.trim_matches('\'');
+            let word = word.strip_suffix("'s").unwrap_or(word);
+            matches!(
+                word,
+                "every"
+                    | "daily"
+                    | "weekly"
+                    | "tomorrow"
+                    | "tonight"
+                    | "later"
+                    | "remind"
+                    | "schedule"
+                    | "morning"
+                    | "evening"
+                    | "o'clock"
+                    | "hour"
+                    | "hours"
+                    | "minute"
+                    | "minutes"
+                    | "weekdays"
+                    | "weekends"
+            ) || matches!(
+                word.trim_start_matches(|c: char| c.is_ascii_digit()),
+                "am" | "pm"
+            ) || DAYS
+                .iter()
+                .any(|&day| word == day || word.strip_suffix('s') == Some(day) || word == &day[..3])
+        })
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct Created {
+    pub id: String,
+    pub rule: Rule,
+    pub zone: String,
+    pub text: String,
+    pub next_run: u64,
+    pub undone: bool,
+}
+
 pub(super) const HOUR: u64 = 3_600_000;
 pub(super) const LIMIT: usize = 20;
 
+fn all_weekdays() -> Vec<u8> {
+    (1..=7).collect()
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub(super) enum Rule {
+pub enum Rule {
     Once {
         date: String,
         time: String,
@@ -29,6 +135,8 @@ pub(super) enum Rule {
         hours: u8,
         minute: u8,
         window: Option<[u8; 2]>,
+        #[serde(default = "all_weekdays")]
+        weekdays: Vec<u8>,
     },
 }
 
@@ -118,6 +226,124 @@ fn resolve(zone: &TimeZone, mut local: DateTime) -> Option<u64> {
 }
 
 impl Rule {
+    pub(super) fn parse_when(when: &str) -> Option<Self> {
+        fn hour(s: &str) -> Option<u8> {
+            if s.len() > 2 || !s.bytes().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            s.parse().ok()
+        }
+        fn time(s: &str) -> Option<String> {
+            let (h, m) = s.split_once(':')?;
+            Some(format!("{:02}:{m}", hour(h)?))
+        }
+        fn days(s: &str) -> Option<Vec<u8>> {
+            match s {
+                "daily" => Some(all_weekdays()),
+                "weekdays" => Some((1..=5).collect()),
+                _ => s
+                    .split(',')
+                    .map(|name| {
+                        DAYS.iter()
+                            .position(|&d| name == d || name == &d[..3])
+                            .map(|i| i as u8 + 1)
+                    })
+                    .collect(),
+            }
+        }
+        let lower = when
+            .split(',')
+            .map(str::trim)
+            .collect::<Vec<_>>()
+            .join(",")
+            .to_ascii_lowercase();
+        let words: Vec<_> = lower.split_whitespace().collect();
+        let rule = match words.as_slice() {
+            ["once", date, at] => Self::Once {
+                date: (*date).into(),
+                time: time(at)?,
+            },
+            [names, at] | ["weekly", names, at] if at.contains(':') && !at.contains('-') => {
+                if words.len() == 3 && matches!(*names, "daily" | "weekdays") {
+                    return None;
+                }
+                Self::Daily {
+                    time: time(at)?,
+                    weekdays: days(names)?,
+                }
+            }
+            _ => {
+                let (mut hours, mut window, mut weekdays) = (None, None, None);
+                let mut parts = words.into_iter();
+                while let Some(part) = parts.next() {
+                    if part == "every" && hours.is_none() {
+                        let duration = parts.next()?;
+                        let n = if let Some(n) = duration.strip_suffix('h') {
+                            n
+                        } else if matches!(parts.next()?, "h" | "hour" | "hours") {
+                            duration
+                        } else {
+                            return None;
+                        };
+                        hours = Some(hour(n)?);
+                    } else if part.starts_with('每') && hours.is_none() {
+                        hours = Some(hour(part.strip_prefix('每')?.strip_suffix("小时")?)?);
+                    } else if part.contains('-') && window.is_none() {
+                        let (start, end) = part.split_once('-')?;
+                        let start = hour(start.strip_suffix(":00").unwrap_or(start))?;
+                        let end = hour(end.strip_suffix(":00").unwrap_or(end))?;
+                        // The command includes the last hour. The form uses an exclusive end.
+                        window = Some([start, if end < 24 { end + 1 } else { end }]);
+                    } else if weekdays.is_none() {
+                        weekdays = Some(days(if part == "weekly" {
+                            parts.next()?
+                        } else {
+                            part
+                        })?);
+                    } else {
+                        return None;
+                    }
+                }
+                Self::Hourly {
+                    hours: hours?,
+                    minute: 0,
+                    window,
+                    weekdays: weekdays.unwrap_or_else(all_weekdays),
+                }
+            }
+        };
+        rule.valid().then_some(rule)
+    }
+
+    pub(super) fn when(&self) -> String {
+        let days = |weekdays: &[u8]| {
+            weekdays
+                .iter()
+                .filter_map(|&d| DAYS.get(usize::from(d).checked_sub(1)?).map(|s| &s[..3]))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        match self {
+            Self::Once { date, time } => format!("once {date} {time}"),
+            Self::Daily { time, weekdays } => format!("{} {time}", days(weekdays)),
+            Self::Hourly {
+                hours,
+                window,
+                weekdays,
+                ..
+            } => {
+                let mut text = format!("every {hours}h");
+                if let Some([start, end]) = window {
+                    text.push_str(&format!(" {start:02}-{:02}", end.saturating_sub(1)));
+                }
+                if weekdays.len() < 7 {
+                    text.push_str(&format!(" {}", days(weekdays)));
+                }
+                text
+            }
+        }
+    }
+
     pub fn preview(&self, zone: &str, now: u64) -> Result<u64, ApiError> {
         if !self.valid() {
             return Err(ApiError::new("schedule_rule", "Invalid schedule rule"));
@@ -129,24 +355,24 @@ impl Rule {
     }
 
     fn valid(&self) -> bool {
+        let valid_days = |days: &[u8]| {
+            !days.is_empty() && days.len() <= 7 && days.iter().all(|d| (1..=7).contains(d))
+        };
         match self {
             Self::Once { date, time } => {
                 date.len() == 10
                     && date.parse::<Date>().is_ok_and(|d| d.to_string() == *date)
                     && clock(time).is_some()
             }
-            Self::Daily { weekdays, time } => {
-                !weekdays.is_empty()
-                    && weekdays.len() <= 7
-                    && weekdays.iter().all(|d| (1..=7).contains(d))
-                    && clock(time).is_some()
-            }
+            Self::Daily { weekdays, time } => valid_days(weekdays) && clock(time).is_some(),
             Self::Hourly {
                 hours,
                 minute,
                 window,
+                weekdays,
             } => {
-                (1..=24).contains(hours)
+                valid_days(weekdays)
+                    && (1..=24).contains(hours)
                     && *minute < 60
                     && window.is_none_or(|[start, end]| start < 24 && end <= 24 && start != end)
             }
@@ -154,28 +380,34 @@ impl Rule {
     }
 
     fn description(&self) -> String {
+        fn days(weekdays: &[u8]) -> String {
+            match weekdays {
+                [1, 2, 3, 4, 5, 6, 7] => "every day".into(),
+                [1, 2, 3, 4, 5] => "weekdays".into(),
+                _ => weekdays
+                    .iter()
+                    .map(|d| ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][*d as usize - 1])
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            }
+        }
         match self {
             Self::Once { date, time } => format!("once on {date} at {time}"),
             Self::Daily { time, weekdays } => {
-                let days = match weekdays.as_slice() {
-                    [1, 2, 3, 4, 5, 6, 7] => "every day".into(),
-                    [1, 2, 3, 4, 5] => "weekdays".into(),
-                    _ => weekdays
-                        .iter()
-                        .map(|d| ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][*d as usize - 1])
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                };
-                format!("{days} at {time}")
+                format!("{} at {time}", days(weekdays))
             }
             Self::Hourly {
                 hours,
                 minute,
                 window,
+                weekdays,
             } => {
                 let mut text = format!("every {hours} hours at minute {minute:02}");
                 if let Some([start, end]) = window {
                     text.push_str(&format!(" from {start:02}:00 until {end:02}:00"));
+                }
+                if weekdays.len() < 7 {
+                    text.push_str(&format!(" on {}", days(weekdays)));
                 }
                 text
             }
@@ -204,20 +436,28 @@ impl Rule {
                     hours,
                     minute,
                     window,
+                    weekdays,
                 } => {
                     let midnight = day.duration_since(date(1970, 1, 1)).as_hours();
                     for i in 0..24 {
                         let hour = if forward { i } else { 23 - i };
+                        let mut weekday = day.weekday();
                         let position = if let Some([start, end]) = *window {
                             let elapsed = (hour + 24 - start) % 24;
                             if elapsed >= (end + 23 - start) % 24 + 1 {
                                 continue;
                             }
+                            // After midnight the slot still belongs to the previous window.
+                            if hour < start {
+                                weekday = weekday.previous();
+                            }
                             i64::from(elapsed)
                         } else {
                             midnight + i64::from(hour)
                         };
-                        if position % i64::from(*hours) == 0 {
+                        if position % i64::from(*hours) == 0
+                            && weekdays.contains(&(weekday.to_monday_one_offset() as u8))
+                        {
                             let local = day.at(hour as i8, *minute as i8, 0, 0);
                             if let Some(ms) = resolve(zone, local).filter(matches) {
                                 return Some(ms);
@@ -292,7 +532,7 @@ impl Schedule {
         let bad_rule = || ApiError::new("schedule_rule", "Invalid schedule rule");
         if let Some(rule) = fields.get("rule") {
             s.rule = serde_json::from_value(rule.clone()).map_err(|_| bad_rule())?;
-            if let Rule::Daily { weekdays, .. } = &mut s.rule {
+            if let Rule::Daily { weekdays, .. } | Rule::Hourly { weekdays, .. } = &mut s.rule {
                 weekdays.sort_unstable();
                 weekdays.dedup();
             }
@@ -444,6 +684,84 @@ mod tests {
         iso.parse::<Timestamp>().unwrap().as_millisecond() as u64
     }
 
+    #[test]
+    fn time_words_in_user_messages() {
+        for text in [
+            "每天看一下",
+            "明天",
+            "明早",
+            "明晚",
+            "后天",
+            "今晚",
+            "早上",
+            "上午",
+            "中午",
+            "下午",
+            "晚上",
+            "周五",
+            "周日",
+            "星期",
+            "以后",
+            "提醒",
+            "定时",
+            "到时候",
+            "8 点",
+            "十点",
+            "2小时",
+            "两 小时",
+            "15 分钟",
+            "9:00",
+            "23:45",
+            "every",
+            "daily",
+            "weekly",
+            "tomorrow's weather",
+            "tonight",
+            "later",
+            "remind me",
+            "SCHEDULE!",
+            "morning",
+            "evening",
+            "8 am",
+            "7PM",
+            "o'clock",
+            "o’clock",
+            "an hour",
+            "2 hours",
+            "a minute",
+            "5 minutes",
+            "Monday",
+            "on Tuesdays",
+            "FRI",
+            "sunday.",
+        ] {
+            assert!(time_words(text), "{text}");
+        }
+        for text in [
+            "",
+            "现在看土豆姐昨天发了什么",
+            "打开周报",
+            "点一下",
+            "分钟数",
+            "小说",
+            "today",
+            "everywhere",
+            "reschedule",
+            "reminder",
+            "lately",
+            "example",
+            "program",
+            "hoursglass",
+            "month",
+            "Fridayish",
+            "satellite",
+            "my_daily_report",
+            "9:3",
+        ] {
+            assert!(!time_words(text), "{text}");
+        }
+    }
+
     fn schedule(zone: &str, rule: Value, start: &str) -> Schedule {
         Schedule::edit(
             None,
@@ -537,6 +855,74 @@ mod tests {
     }
 
     #[test]
+    fn hourly_days_filter_local_slots_and_default_to_every_day() {
+        let start = "2027-01-01T15:00:00Z"; // Friday 23:00 in Shanghai.
+        let mut rule = json!({"kind":"hourly","hours":2,"minute":0});
+        let all = schedule("Asia/Shanghai", rule.clone(), start);
+        assert_eq!(all.next_run, Some(ms("2027-01-01T16:00:00Z")));
+        assert_eq!(
+            serde_json::to_value(&all.rule).unwrap()["weekdays"],
+            json!([1, 2, 3, 4, 5, 6, 7])
+        );
+
+        rule["weekdays"] = json!([5, 1, 1]);
+        let s = schedule("Asia/Shanghai", rule, start);
+        assert_eq!(s.rule.when(), "every 2h mon,fri");
+        assert_eq!(s.next_run, Some(ms("2027-01-03T16:00:00Z")));
+        let mut s = schedule(
+            "Asia/Shanghai",
+            json!({"kind":"hourly","hours":2,"minute":0,"window":[9,19],"weekdays":[1,2,3,4,5]}),
+            "2027-01-01T08:59:00Z",
+        );
+        let last = ms("2027-01-01T09:00:00Z");
+        assert_eq!(s.next_run, Some(last));
+        assert_eq!(s.due(ms("2027-01-02T01:00:00Z")).unwrap(), None);
+        assert_eq!(s.last_due, Some(last));
+        assert_eq!(s.next_run, Some(ms("2027-01-04T01:00:00Z")));
+    }
+
+    #[test]
+    fn hourly_overnight_slots_belong_to_the_day_the_window_opened() {
+        let mut s = schedule(
+            "UTC",
+            json!({"kind":"hourly","hours":2,"minute":15,"window":[22,6],"weekdays":[1,5]}),
+            "2027-01-01T00:00:00Z",
+        );
+        assert_eq!(s.next_run, Some(ms("2027-01-01T22:15:00Z")));
+        let last = ms("2027-01-02T04:15:00Z");
+        assert_eq!(s.due(last + HOUR).unwrap(), Some(last));
+        s.advance(last).unwrap();
+        assert_eq!(s.next_run, Some(ms("2027-01-04T22:15:00Z")));
+    }
+
+    #[test]
+    fn saturday_windows_cross_new_york_clock_changes_once() {
+        for (start_hour, start, first, next) in [
+            (
+                22,
+                "2027-03-14T06:59:00Z",
+                "2027-03-14T07:00:00Z",
+                "2027-03-14T08:30:00Z",
+            ),
+            (
+                23,
+                "2027-11-07T05:00:00Z",
+                "2027-11-07T05:30:00Z",
+                "2027-11-07T08:30:00Z",
+            ),
+        ] {
+            let mut s = schedule(
+                "America/New_York",
+                json!({"kind":"hourly","hours":2,"minute":30,"window":[start_hour,5],"weekdays":[6]}),
+                start,
+            );
+            assert_eq!(s.next_run, Some(ms(first)));
+            s.advance(ms(first)).unwrap();
+            assert_eq!(s.next_run, Some(ms(next)));
+        }
+    }
+
+    #[test]
     fn jumps_and_catch_up_do_not_replay_slots() {
         let mut s = schedule(
             "UTC",
@@ -582,6 +968,8 @@ mod tests {
             json!({"rule":{"kind":"hourly","hours":25,"minute":1}}),
             json!({"rule":{"kind":"hourly","hours":0,"minute":59}}),
             json!({"rule":{"kind":"hourly","hours":2,"minute":60}}),
+            json!({"rule":{"kind":"hourly","hours":2,"minute":0,"weekdays":[]}}),
+            json!({"rule":{"kind":"hourly","hours":2,"minute":0,"weekdays":[1,8]}}),
             json!({"rule":{"kind":"hourly","hours":1,"minute":0,"window":[4,4]}}),
         ] {
             assert!(
