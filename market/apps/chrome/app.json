@@ -9,7 +9,7 @@
     "en": "Browse the web with an address bar and tabs."
   },
   "category": "search",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "homepage": "https://www.google.com/chrome/",
   "kind": "chrome",
   "color": "#2563eb"
