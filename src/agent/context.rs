@@ -16,6 +16,7 @@ const ASSISTANT_LIMIT: usize = 4 * 1024;
 const RECENT_ROUNDS: usize = 8;
 const FOLDED_LINE_LIMIT: usize = 60;
 const TITLE_CHARS: usize = 120;
+const REMEMBER_COMMAND: &str = "remember \"name\" \"meaning\" (example: remember \"my shop\" \"Blue Bird Store\") saves for later tasks in this application what the user's own words say a name means\n";
 pub(super) const FORMAT_REMINDER: &str = "Never use tool calls. Write each command as plain text on its own line, starting with the command name.";
 const READ_COMMAND: &str = "readall ends the batch and shows page text for up to 3 rounds, for articles, posts, lists or tables over about two screens, never for buttons or short pages. Use note to save values, readall 2 to continue and (link N) in done.\n";
 const KEEP_COMMAND: &str = "keep X1 Y1 X2 Y2 \"caption\" crops like zoom. \
@@ -267,6 +268,7 @@ impl History {
 
 pub struct TaskContext {
     skills: AppSkills,
+    pub(super) can_remember: bool,
     pub(super) memories: Option<String>,
     instructions: String,
     space: CoordinateSpace,
@@ -282,6 +284,7 @@ impl TaskContext {
     ) -> Self {
         Self {
             skills: AppSkills::default(),
+            can_remember: false,
             memories: None,
             instructions: operator_instructions(space, command_limit, custom_instructions, apps),
             space,
@@ -319,6 +322,13 @@ impl TaskContext {
 
     pub(super) fn allow_conversation_close(&mut self) {
         self.instructions.push_str("\nException for close: if the user asks, you may close an app you launched earlier in this conversation if it has not restarted. Still protect the app where this task began and any unsaved work.");
+    }
+
+    pub(super) fn allow_remember(&mut self) {
+        if let Some(index) = self.instructions.find("note \"fact\"") {
+            self.instructions.insert_str(index, REMEMBER_COMMAND);
+            self.can_remember = true;
+        }
     }
 
     pub fn add_user_text(&mut self, text: &str) {

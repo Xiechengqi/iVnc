@@ -1,6 +1,7 @@
 // Production chat page against an in-memory agent, with a shared history and control socket.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { memoryEntries, checkMemoryLines, checkUndo } from './agent_memory_cases.mjs';
 import { errorCases, checkErrorCard } from './agent_error_cases.mjs';
 import { createRequire } from 'node:module';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -378,6 +379,7 @@ test('AI conversation page', async t => {
                 await run('answer times across calendar and daylight saving boundaries', desktop, 'light', answerCalendar, 'en-US', 'America/New_York');
                 await run('answer times at midnight and on wake', phone, 'light', answerMidnight);
                 for (const locale of ['zh-CN', 'en-US']) {
+                    await run(`application memories at phone width ${locale}`, phone, 'light', memories, locale);
                     await run(`application list examples and one-tap starts ${locale}`, { width: 320, height: 568 }, 'light', pageExamples, locale);
                     await run(`answer times only for finished tasks with valid timestamps ${locale}`, phone, 'dark', answerStates, locale);
                 }
@@ -1095,6 +1097,38 @@ async function activity(page, api, base) {
     await hasText(page, '.chat-activity', looking);
     await page.clock.fastForward(9999);
     assert.equal(await status.textContent(), looking);
+}
+
+async function memories(page, api, base) {
+    await page.addInitScript(() => Object.defineProperty(navigator, 'clipboard', { value: { writeText: text => { window.copied = text; } } }));
+    await page.goto(base + '/ai');
+    await visible(page, '.chat-examples');
+    const en = await page.evaluate(() => document.documentElement.lang === 'en');
+    await page.locator('.chat-input').fill(first);
+    await page.locator('.chat-input').press('Enter');
+    await page.waitForURL('**/ai#4');
+    const entries = memoryEntries();
+    api.update({ memories: entries.slice(0, 1) });
+    await visible(page, '.chat-memory');
+    await page.evaluate(() => {
+        const line = document.querySelector('.chat-memory');
+        window.repeats = 0;
+        new MutationObserver(() => window.repeats++).observe(line, { childList: true, subtree: true, characterData: true });
+    });
+    api.update({ memories: entries });
+    await checkMemoryLines(page, en);
+    assert(await page.evaluate(() => document.querySelector('.chat-memory').getBoundingClientRect().top >= document.querySelector('.chat-meta').getBoundingClientRect().bottom));
+    await fit(page);
+    api.update({ ...finish, summary });
+    await visible(page, '[data-state=done] .chat-answer');
+    assert(await page.evaluate(() => document.querySelector('.chat-memory').getBoundingClientRect().top >= document.querySelector('.chat-answer').getBoundingClientRect().bottom));
+    assert.equal(await page.evaluate(() => window.repeats), 0);
+    await page.locator('.chat-copy').click();
+    assert.equal(await page.evaluate(() => window.copied), summary);
+    await checkUndo(page, 4, entries, en);
+    await page.reload();
+    await hasText(page, '.chat-memory', en ? 'Undone: 土豆姐' : '已撤销：土豆姐');
+    assert.equal(await page.locator('.chat-undo').count(), 1);
 }
 
 async function textAndInput(page, api, base) {

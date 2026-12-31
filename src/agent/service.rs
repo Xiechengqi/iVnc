@@ -1,6 +1,7 @@
 use super::{
     conversation::{context as conversation_context, Conversation},
     engine::{Engine, EngineConfig, LatencyHistory},
+    memory::{self, Failure, Outcome},
     port::{AgentError, AgentEvents, AgentPort},
     run::{spawn_machine, CursorUpdate, TaskHandle},
     store::{AgentStore, Memory},
@@ -306,26 +307,52 @@ fn app_window(entries: &TargetEntries, current: &Target) -> AppWindow {
 }
 
 impl Targets {
-    pub async fn memories(&self, target: &Target, store: Option<&Arc<AgentStore>>) -> String {
+    pub async fn memories(
+        &self,
+        target: &Target,
+        store: Option<&Arc<AgentStore>>,
+    ) -> (String, Vec<String>) {
         let (Some(apps), Some(store)) = (&self.apps, store) else {
-            return String::new();
+            return Default::default();
         };
         let (apps, store, target) = (apps.clone(), store.clone(), target.clone());
         let snapshot = tokio::task::spawn_blocking(move || {
             let memories = store.memories(None).ok()?;
             if memories.is_empty() {
-                return Some(String::new());
+                return Some(Default::default());
             }
             let (entries, _) = target_entries(apps.as_ref(), &target).ok()?;
-            Some(memory_instructions(&target, &entries, &memories))
+            let names = memories
+                .iter()
+                .filter(|m| matches!(&target, Target::App { id, .. } if m.app == *id))
+                .map(|m| m.name.to_lowercase())
+                .collect();
+            Some((memory_instructions(&target, &entries, &memories), names))
         })
         .await;
         match snapshot {
             Ok(Some(text)) => text,
             _ => {
                 log::warn!("Cannot read application memories");
-                String::new()
+                Default::default()
             }
+        }
+    }
+
+    pub async fn remember(&self, store: Option<&Arc<AgentStore>>, write: memory::Write) -> Outcome {
+        let (Some(apps), Some(store)) = (&self.apps, store) else {
+            return Outcome::Failed(Failure::MemoryIo);
+        };
+        let (apps, store) = (apps.clone(), store.clone());
+        match tokio::task::spawn_blocking(move || {
+            apps.store()
+                .with_desktop(&write.app, |name| store.remember(&write, name))
+        })
+        .await
+        {
+            Ok(Ok(Some(result))) => result,
+            Ok(Ok(None)) => Outcome::Refused("no current local desktop application"),
+            _ => Outcome::Failed(Failure::MemoryIo),
         }
     }
 
@@ -872,7 +899,7 @@ impl AgentService {
             .map(|entry| entry.read(|view| (Some(view.clone()), Some(view.target.json()))))
             .unwrap_or((None, None));
         if let Some(view) = &mut task {
-            self.inner.store.attach_links(view);
+            self.inner.store.attach_updates(view);
         }
         ServiceSnapshot {
             configured,
@@ -1149,8 +1176,10 @@ impl AgentService {
             }
             TaskEntry::Restored(record) => {
                 let (settings, engine) = model?;
+                let mut record = *record.clone();
+                self.inner.store.attach_updates(&mut record.view);
                 let machine = TaskMachine::restore(
-                    *record.clone(),
+                    record,
                     settings,
                     apps,
                     tokio::time::Instant::now().into_std(),
@@ -1204,6 +1233,21 @@ impl AgentService {
             views.insert(index, view);
         }
         Ok(views)
+    }
+
+    pub(super) fn undo_memory(&self, id: u64, entry: &str) -> Result<(), ApiError> {
+        let _change = self.inner.history_change.lock().unwrap();
+        self.inner.store.undo_memory(id, entry)?;
+        let state = self.inner.state.lock().unwrap();
+        if let Some(task) = state.task.as_ref().filter(|task| task.id() == id) {
+            let mut view = task.read(Clone::clone);
+            self.inner.store.attach_updates(&mut view);
+            let target = view.target.json();
+            self.inner.views.send_replace(Some((view, target)));
+        } else {
+            self.inner.history.send_replace(());
+        }
+        Ok(())
     }
 
     pub(super) fn delete_tasks(&self, id: Option<u64>) -> Result<bool, ApiError> {
@@ -1461,7 +1505,7 @@ fn resolve_sources(inner: &Arc<ServiceInner>, view: &TaskView) {
                 let state = inner.state.lock().unwrap();
                 if let Some(entry) = state.task.as_ref().filter(|t| t.id() == id) {
                     let mut view = entry.read(Clone::clone);
-                    inner.store.attach_links(&mut view);
+                    inner.store.attach_updates(&mut view);
                     let target = view.target.json();
                     inner.views.send_replace(Some((view, target)));
                 } else {
@@ -1475,7 +1519,7 @@ fn resolve_sources(inner: &Arc<ServiceInner>, view: &TaskView) {
 
 fn publish_view(inner: &ServiceInner, id: u64, mut view: TaskView) {
     with_task(inner, id, || {
-        inner.store.attach_links(&mut view);
+        inner.store.attach_updates(&mut view);
         let target = view.target.json();
         inner.views.send_replace(Some((view, target)));
     });
@@ -2221,6 +2265,101 @@ mod tests {
         assert_eq!(exact.split("; ").count(), 50);
         memories[49].name.push('长');
         assert_eq!(index(&memories), exact.rsplit_once("; ").unwrap().0);
+    }
+
+    #[tokio::test]
+    async fn remember_in_one_reply_with_done_and_undo_during_a_task_refresh_only_at_snapshots() {
+        let (base, mut requests, model) = mock_server(|_, n| {
+            let reply = match n {
+                1 => "remember “土豆姐” “poteto”\nlook\n",
+                2 => "ask \"First?\"\n",
+                3 => "ask \"Second?\"\n",
+                4 => "remember \"土豆姐\" \"poteto\"\nremember \"茄子哥\" \"老番茄\"\ndone \"finished\"\n",
+                _ => "done \"next\"\n",
+            };
+            vec![chat_response(reply, 1, 1)]
+        }).await;
+        let store = configured_store(&base);
+        let apps = FakeApps::new();
+        apps.add("x", "X", AppStatus::Running);
+        let factory = Arc::new(PortFactory::new(ScriptControls::default()));
+        let service =
+            service_with_connector(store.clone(), Some(apps), factory_connector(&factory));
+        let (url, server) = listen(browser_router(browser_state(true, &service))).await;
+        let tasks = url
+            .replace("ws://", "http://")
+            .replace("/agent/ws", "/agent/tasks");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let target = json!({"app":"x"});
+        let task = service
+            .start(
+                "土豆姐是 @PoTeTo，茄子哥是老番茄".into(),
+                Some(&target),
+                None,
+            )
+            .unwrap();
+        let first = wait_task(&service, |v| v.question.as_deref() == Some("First?")).await;
+        assert_eq!(first.memories.len(), 1);
+        let saved = &first.memories[0];
+        assert_eq!(saved.value, "@PoTeTo");
+        assert_eq!(saved.app_name, "X");
+        assert_eq!(saved.app, "x");
+        let initial = soon(requests.recv()).await.unwrap().json();
+        let after = soon(requests.recv()).await.unwrap().json();
+        assert_eq!(initial["messages"][0], after["messages"][0]);
+        assert!(after.to_string().contains("remember -> saved"));
+        service.resume().unwrap();
+        wait_task(&service, |v| v.question.as_deref() == Some("Second?")).await;
+        let resumed = soon(requests.recv()).await.unwrap().json();
+        assert!(resumed["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("@PoTeTo"));
+        let item = format!("{tasks}/{}", task.id);
+        let undo = format!("{item}/memories/{}/undo", saved.id);
+        assert_eq!(
+            client
+                .post(&undo)
+                .header("Origin", "https://other.example")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                client.post(&undo).send().await.unwrap().status(),
+                StatusCode::OK
+            );
+        }
+        assert!(service.snapshot().task.unwrap().memories[0].undone);
+        service.resume().unwrap();
+        let done = wait_task(&service, |v| v.state == TaskState::Done).await;
+        assert_eq!(done.summary.as_deref(), Some("finished"));
+        assert_eq!(done.memories.len(), 2);
+        assert!(done.memories[0].undone);
+        assert_eq!(done.memories[1].value, "老番茄");
+        assert!(done
+            .steps
+            .iter()
+            .all(|step| step.kind != "remember" && !step.text.contains("remember")));
+        let current = soon(requests.recv()).await.unwrap().json();
+        assert!(!current["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("@PoTeTo"));
+        assert_eq!(store.memories(None).unwrap().len(), 1);
+        service.start("again".into(), Some(&target), None).unwrap();
+        wait_task(&service, |v| v.state == TaskState::Done).await;
+        let later = soon(requests.recv()).await.unwrap().json();
+        let rules = later["messages"][0]["content"].as_str().unwrap();
+        assert!(rules.contains("老番茄") && !rules.contains("@PoTeTo"));
+        let detail: Value = client.get(item).send().await.unwrap().json().await.unwrap();
+        assert_eq!(detail["memories"], json!(done.memories));
+        assert!(requests.try_recv().is_err());
+        server.abort();
+        model.abort();
     }
 
     #[tokio::test]
@@ -3795,6 +3934,10 @@ mod tests {
             )
             .route("/api/agent/tasks", get(tasks).delete(tasks))
             .route("/api/agent/tasks/{id}", get(tasks).delete(tasks))
+            .route(
+                "/api/agent/tasks/{id}/memories/{entry}/undo",
+                axum::routing::post(crate::agent::api::undo_memory),
+            )
             .route("/api/agent/conversations", get(conversations))
             .route(
                 "/api/agent/conversations/{id}",

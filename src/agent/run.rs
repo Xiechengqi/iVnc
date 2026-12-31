@@ -257,6 +257,9 @@ pub(super) fn spawn_machine(
     annotations: Option<broadcast::Sender<Annotation>>,
 ) -> TaskHandle {
     let started_at = now();
+    if store.is_some() {
+        machine.allow_remember();
+    }
     let initial = machine.handle(input, started_at);
     let initial_view = machine.view(started_at);
     let (view_tx, view) = watch::channel(initial_view);
@@ -459,11 +462,24 @@ impl Runner {
             // Every new skills snapshot invalidates the previous app's facts,
             // including a return to the list when a window closes itself.
             if self.machine.needs_memories() {
-                let text = self
+                let (text, names) = self
                     .targets
                     .memories(&self.machine.target, self.store.as_ref())
                     .await;
-                self.machine.set_memories(text);
+                self.machine.set_memories(text, names);
+            }
+            if let Some(mut write) = self.machine.pending_memory() {
+                // Keep the task's own background save out of the middle of this reply.
+                loop {
+                    let outcome = self.targets.remember(self.store.as_ref(), write).await;
+                    self.machine.remembered(outcome);
+                    let Some(next) = self.machine.pending_memory() else {
+                        break;
+                    };
+                    write = next;
+                }
+                self.handle_machine_input(Input::Tick);
+                continue;
             }
             let deadline = self.machine.next_deadline();
             let deadline_sleep = async move {

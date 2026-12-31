@@ -286,6 +286,10 @@ fn http_router(
             "/api/agent/tasks/{id}",
             get(crate::agent::api::tasks).delete(crate::agent::api::tasks),
         )
+        .route(
+            "/api/agent/tasks/{id}/memories/{entry}/undo",
+            post(crate::agent::api::undo_memory),
+        )
         .route("/internal/agent", get(crate::agent::worker::handler));
 
     app = app

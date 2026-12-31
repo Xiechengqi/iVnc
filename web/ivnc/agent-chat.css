@@ -135,6 +135,12 @@
 .chat-question strong { display: block; color: var(--chat-paused); font-size: 13px; margin-bottom: 2px; }
 .chat-pages { color: var(--chat-muted); font-size: 13px; padding-left: 10px; border-left: 2px solid var(--chat-border); margin-bottom: 6px; }
 .chat-pages span { font-weight: 400; }
+.chat-memories { color: var(--chat-muted); font-size: 13px; }
+.chat-memories:empty { position: absolute; }
+.chat-result:has(.chat-memory) > :is(.chat-pages, .chat-card, .chat-meta) { order: 1; }
+.chat-memory { display: flex; align-items: center; gap: 6px; }
+.chat-memory .chat-bad:empty { display: none; }
+.agent-chat .chat-undo { flex: none; background: transparent; border-color: transparent; color: var(--chat-accent); padding: 4px; }
 .chat-pages ul { list-style: none; margin: 2px 0 0; padding: 0; }
 .chat-pages .chat-source { display: inline-flex; width: 100%; gap: .45em; vertical-align: bottom; }
 .chat-pages .chat-source bdi:first-child { overflow: hidden; text-overflow: ellipsis; }
