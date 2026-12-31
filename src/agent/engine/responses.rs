@@ -194,6 +194,7 @@ mod tests {
     fn request_uses_responses_content_types() {
         let request = TurnRequest {
             has_tab_strip: true,
+            has_memories: false,
             instructions: "rules".into(),
             messages: vec![
                 Message {

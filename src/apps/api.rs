@@ -9,6 +9,7 @@ use super::service_process::{self, ServiceProcessManager};
 use super::skills::{self, SkillStore};
 use super::state_recovery::Recovery;
 use super::store::{validate_app_name, AppStore, OrderedApps};
+use crate::agent::store::{memory_io, AgentStore};
 use crate::proxy_panel::{ProxyPanelManager, BUILTIN_MIAO_ID, MIAO_START_TIMEOUT_SECS};
 use axum::{
     body::Body,
@@ -42,6 +43,8 @@ pub struct AppsState {
     config_operations: tokio::sync::Mutex<()>,
     #[cfg(test)]
     test_entries: std::path::PathBuf,
+    #[cfg(test)]
+    test_memories: std::sync::OnceLock<Arc<AgentStore>>,
     /// Wakes the monitor early, e.g. to connect a remote application just started.
     wake: tokio::sync::Notify,
     /// Set when the application list may have changed; the monitor reads it again.
@@ -50,6 +53,23 @@ pub struct AppsState {
 }
 
 impl AppsState {
+    fn memory_store(&self, create: bool) -> Result<Option<Arc<AgentStore>>, ApiError> {
+        #[cfg(test)]
+        if self.shared.get().is_none() {
+            return Ok(Some(
+                self.test_memories
+                    .get_or_init(|| Arc::new(AgentStore::in_memory()))
+                    .clone(),
+            ));
+        }
+        self.shared
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .ok_or_else(memory_io)?
+            .app_memory_store(create)
+            .map_err(|_| memory_io())
+    }
+
     fn desktop_entry_base(&self) -> Option<&std::path::Path> {
         #[cfg(test)]
         {
@@ -97,6 +117,8 @@ impl AppsState {
             skills,
             market: super::market::Sources::new(&crate::paths::ivnc_home()),
             config_operations: Default::default(),
+            #[cfg(test)]
+            test_memories: Default::default(),
             #[cfg(test)]
             test_entries: std::env::temp_dir()
                 .join(format!("ivnc-api-entries-{}", uuid::Uuid::new_v4())),
@@ -753,6 +775,7 @@ impl AppsState {
             config_operations: Default::default(),
             skills: SkillStore::new(&root),
             market: super::market::Sources::new(&root),
+            test_memories: Default::default(),
             test_entries: root.join("desktop-entries"),
             wake: tokio::sync::Notify::new(),
             apps_changed: std::sync::atomic::AtomicBool::new(true),
@@ -993,6 +1016,14 @@ pub fn router(state: Arc<AppsState>) -> Router {
             put(save_skill).delete(delete_skill),
         )
         .route(
+            "/api/apps/{id}/memories",
+            get(list_memories).post(create_memory),
+        )
+        .route(
+            "/api/apps/{id}/memories/{entry}",
+            put(update_memory).delete(delete_memory),
+        )
+        .route(
             "/api/apps/{id}",
             get(get_app).put(update_app).delete(delete_app),
         )
@@ -1028,6 +1059,7 @@ fn skill_response(result: Result<serde_json::Value, ApiError>) -> Response {
             match e.code {
                 "app_not_found"
                 | "skill_missing"
+                | "memory_missing"
                 | "market_app_missing"
                 | "market_source_missing" => StatusCode::NOT_FOUND,
                 "market_id_taken"
@@ -1038,8 +1070,9 @@ fn skill_response(result: Result<serde_json::Value, ApiError>) -> Response {
                 "market_unreachable" => StatusCode::BAD_GATEWAY,
                 "market_storage" => StatusCode::INTERNAL_SERVER_ERROR,
                 "market_too_large" => StatusCode::PAYLOAD_TOO_LARGE,
-                "skill_exists" | "skill_limit" | "market_mismatch" => StatusCode::CONFLICT,
-                "skill_io" | "internal" => StatusCode::INTERNAL_SERVER_ERROR,
+                "skill_exists" | "skill_limit" | "memory_exists" | "memory_limit"
+                | "market_mismatch" => StatusCode::CONFLICT,
+                "skill_io" | "memory_io" | "internal" => StatusCode::INTERNAL_SERVER_ERROR,
                 "skill_size" => StatusCode::PAYLOAD_TOO_LARGE,
                 _ => StatusCode::BAD_REQUEST,
             },
@@ -1124,6 +1157,96 @@ async fn delete_skill(
 ) -> Response {
     skill_operation(state, id, move |store, app| {
         store.delete(&app.id, &name)?;
+        Ok(json!({"ok": true}))
+    })
+    .await
+}
+
+async fn memory_operation(
+    state: Arc<AppsState>,
+    id: String,
+    action: impl FnOnce(&AppsState, &str) -> Result<serde_json::Value, ApiError> + Send + 'static,
+) -> Response {
+    let result = tokio::task::spawn_blocking(move || {
+        let _configuration = state.config_operations.blocking_lock();
+        let app = state.store.get(&id)?;
+        if app.app_type != AppType::DesktopApp {
+            return Err(ApiError::new(
+                "memory_desktop_only",
+                "Only desktop apps support memories",
+            ));
+        }
+        action(&state, &app.id)
+    })
+    .await
+    .unwrap_or_else(|_| Err(memory_io()));
+    let mut response = skill_response(result);
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+async fn list_memories(State(state): State<Arc<AppsState>>, Path(id): Path<String>) -> Response {
+    memory_operation(state, id, |state, app| {
+        let entries = match state.memory_store(false)? {
+            Some(store) => store.memories(Some(app))?,
+            None => Vec::new(),
+        };
+        Ok(json!({"memories": entries}))
+    })
+    .await
+}
+
+#[derive(serde::Deserialize)]
+struct MemoryInput {
+    name: String,
+    value: String,
+}
+
+type MemoryBody = Result<axum::Json<MemoryInput>, axum::extract::rejection::JsonRejection>;
+
+async fn create_memory(
+    State(state): State<Arc<AppsState>>,
+    Path(id): Path<String>,
+    body: MemoryBody,
+) -> Response {
+    save_memory(state, id, None, body).await
+}
+
+async fn update_memory(
+    State(state): State<Arc<AppsState>>,
+    Path((id, entry)): Path<(String, String)>,
+    body: MemoryBody,
+) -> Response {
+    save_memory(state, id, Some(entry), body).await
+}
+
+async fn save_memory(
+    state: Arc<AppsState>,
+    id: String,
+    entry: Option<String>,
+    body: MemoryBody,
+) -> Response {
+    memory_operation(state, id, move |state, app| {
+        let axum::Json(input) = body.map_err(|_| {
+            ApiError::new("memory_invalid", "Provide a memory name and value as JSON")
+        })?;
+        let store = state.memory_store(true)?.ok_or_else(memory_io)?;
+        let saved = store.save_memory(app, entry.as_deref(), &input.name, &input.value)?;
+        Ok(json!(saved))
+    })
+    .await
+}
+
+async fn delete_memory(
+    State(state): State<Arc<AppsState>>,
+    Path((id, entry)): Path<(String, String)>,
+) -> Response {
+    memory_operation(state, id, move |state, app| {
+        let store = state.memory_store(true)?.ok_or_else(memory_io)?;
+        store.delete_memory(app, Some(&entry))?;
         Ok(json!({"ok": true}))
     })
     .await
@@ -2226,6 +2349,7 @@ async fn delete_app(State(state): State<Arc<AppsState>>, Path(id): Path<String>)
             ),
         );
     }
+    let mut memories = None;
     // Clean up data directory before removing from store
     if let Ok(app) = state.store.get(&id) {
         if let Err(error) = state.stop_app_processes(&app).await {
@@ -2239,6 +2363,9 @@ async fn delete_app(State(state): State<Arc<AppsState>>, Path(id): Path<String>)
             } else {
                 None
             };
+            if app.app_type == AppType::DesktopApp {
+                memories = state.memory_store(false)?;
+            }
             state.skills.delete_app(&app.id)?;
             let root = datadir::app_root(&app);
             if root.exists() {
@@ -2260,10 +2387,17 @@ async fn delete_app(State(state): State<Arc<AppsState>>, Path(id): Path<String>)
     state.revoke_views(&id, crate::remote::media::StopReason::Stopped);
     state.remote_health.forget(&id);
     let _ = state.remote.delete(&id);
-    let result = state.store.delete(&id);
+    // Keep the app ID reserved until its memories are gone.
+    let result = state.store.delete_with(&id, || {
+        if let Some(store) = memories {
+            store.delete_memory(&id, None)?;
+        }
+        Ok(())
+    });
     state.refresh_stream_apps();
     match result {
         Ok(()) => json_response(StatusCode::OK, json!({"ok": true})),
+        Err(e) if e.code == "memory_io" => err_response(StatusCode::INTERNAL_SERVER_ERROR, e),
         Err(e) => err_response(StatusCode::NOT_FOUND, e),
     }
 }
@@ -3690,6 +3824,120 @@ mod tests {
         assert_eq!(body["skills"][0]["body_chars"], 2);
         assert_eq!(request("DELETE", &id, "").await.0, 200);
         assert!(state.skills.list(&id).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn memory_api_scopes_entries_and_deletes_them_only_with_the_app() {
+        use tower::Service;
+        let state = state(None, None);
+        let id = uuid::Uuid::new_v4().to_string();
+        let app = ManagedApp::for_test(&id, AppType::DesktopApp);
+        state.store.add(&app).unwrap();
+        for (id, kind) in [
+            ("builtin-chrome", AppType::DesktopApp),
+            ("remote", AppType::RemoteApp),
+            ("cli", AppType::CliApp),
+            ("service", AppType::BackgroundApp),
+        ] {
+            let mut other = ManagedApp::for_test(id, kind);
+            other.name = id.into();
+            state.store.add(&other).unwrap();
+        }
+        let request = |method: &str, path: &str, body: serde_json::Value, status: u16| {
+            let mut routes = router(state.clone());
+            let req = axum::http::Request::builder()
+                .method(method)
+                .uri(format!("/api/apps/{path}"));
+            let req = if body.is_null() {
+                req.body(Body::empty())
+            } else {
+                req.header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+            }
+            .unwrap();
+            async move {
+                let response = routes.call(req).await.unwrap();
+                assert_eq!(response.status().as_u16(), status);
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+            }
+        };
+        let list = format!("{id}/memories");
+        let other = "builtin-chrome/memories";
+        let input = json!({"name":" 土豆姐 ", "value":"@poteto"});
+        assert_eq!(
+            request("GET", "missing/memories", json!(null), 404).await["code"],
+            "app_not_found"
+        );
+        for kind in ["cli", "remote", "service"] {
+            let url = format!("{kind}/memories");
+            for (method, path) in [
+                ("GET", url.clone()),
+                ("POST", url.clone()),
+                ("PUT", format!("{url}/x")),
+                ("DELETE", format!("{url}/x")),
+            ] {
+                assert_eq!(
+                    request(method, &path, input.clone(), 400).await["code"],
+                    "memory_desktop_only"
+                );
+            }
+        }
+        assert_eq!(
+            request("POST", &list, json!({}), 400).await["code"],
+            "memory_invalid"
+        );
+        let saved = request("POST", &list, input.clone(), 200).await;
+        assert_eq!(saved["app"], id);
+        assert_eq!(saved["name"], "土豆姐");
+        let entry = saved["id"].as_str().unwrap();
+        let path = format!("{list}/{entry}");
+        let second = request("POST", other, input.clone(), 200).await;
+        for method in ["PUT", "DELETE"] {
+            let error = request(method, &format!("{other}/{entry}"), input.clone(), 404).await;
+            assert_eq!(error["code"], "memory_missing");
+        }
+        let another = request("POST", &list, json!({"name":"different", "value":"v"}), 200).await;
+        for (method, url) in [("POST", &list), ("PUT", &path)] {
+            let error = request(method, url, json!({"name":" DIFFERENT ", "value":"v"}), 409).await;
+            assert_eq!(error["code"], "memory_exists");
+        }
+        request(
+            "DELETE",
+            &format!("{list}/{}", another["id"].as_str().unwrap()),
+            json!(null),
+            200,
+        )
+        .await;
+        let edited = request("PUT", &path, json!({"name":"Alias", "value":"@new"}), 200).await;
+        assert_eq!(edited["id"], entry);
+        assert_eq!(edited["value"], "@new");
+        request("POST", &format!("{id}/clear-data"), json!(null), 200).await;
+        assert_eq!(
+            request("GET", &list, json!(null), 200).await["memories"],
+            json!([edited])
+        );
+        let blocked = state.test_entries.parent().unwrap().join("app-skills");
+        std::fs::create_dir_all(blocked.parent().unwrap()).unwrap();
+        std::fs::write(&blocked, "not a directory").unwrap();
+        request("DELETE", &id, json!(null), 409).await;
+        assert_eq!(
+            request("GET", &list, json!(null), 200).await["memories"],
+            json!([edited])
+        );
+        std::fs::remove_file(blocked).unwrap();
+        request("DELETE", &id, json!(null), 200).await;
+        state.store.add(&app).unwrap();
+        assert_eq!(
+            request("GET", &list, json!(null), 200).await["memories"],
+            json!([])
+        );
+        assert_eq!(
+            request("GET", other, json!(null), 200).await["memories"],
+            json!([second])
+        );
     }
 
     #[tokio::test]

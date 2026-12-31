@@ -191,6 +191,7 @@ mod tests {
     fn request_contains_system_images_and_assistant_parts() {
         let request = TurnRequest {
             has_tab_strip: true,
+            has_memories: false,
             instructions: "rules".into(),
             messages: vec![
                 Message {

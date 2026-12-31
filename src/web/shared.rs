@@ -396,13 +396,30 @@ impl SharedState {
         if !self.config.agent.enabled || crate::remote::worker::is_worker() {
             return Err("agent is disabled".to_string());
         }
+        self.app_memory_store(true)?
+            .ok_or_else(|| "Cannot open agent storage".into())
+    }
+
+    // App management, including deletion, also works with the agent switched off.
+    pub(crate) fn app_memory_store(
+        &self,
+        create: bool,
+    ) -> Result<Option<Arc<crate::agent::store::AgentStore>>, String> {
         let mut current = self.agent_store.lock().unwrap();
         if let Some(store) = current.as_ref() {
-            return Ok(Arc::clone(store));
+            return Ok(Some(Arc::clone(store)));
+        }
+        if !create
+            && !crate::paths::ivnc_home()
+                .join("agent.db")
+                .try_exists()
+                .map_err(|e| e.to_string())?
+        {
+            return Ok(None);
         }
         let store = Arc::new(crate::agent::store::AgentStore::open()?);
         *current = Some(Arc::clone(&store));
-        Ok(store)
+        Ok(Some(store))
     }
 
     pub fn try_acquire_agent_test(&self) -> Option<OwnedSemaphorePermit> {

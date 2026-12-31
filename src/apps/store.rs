@@ -394,8 +394,17 @@ impl AppStore {
     }
 
     pub fn delete(&self, id: &str) -> Result<(), ApiError> {
-        let conn = self.conn.lock().unwrap();
-        let changed = conn
+        self.delete_with(id, || Ok(()))
+    }
+
+    pub(super) fn delete_with(
+        &self,
+        id: &str,
+        cleanup: impl FnOnce() -> Result<(), ApiError>,
+    ) -> Result<(), ApiError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let changed = tx
             .execute("DELETE FROM apps WHERE id=?1", params![id])
             .map_err(|e| format!("Failed to delete app: {}", e))?;
         if changed == 0 {
@@ -404,7 +413,8 @@ impl AppStore {
                 format!("App '{}' not found", id),
             ));
         }
-        Ok(())
+        cleanup()?;
+        tx.commit().map_err(|e| e.to_string().into())
     }
 
     pub fn get(&self, id: &str) -> Result<ManagedApp, ApiError> {

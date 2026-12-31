@@ -526,6 +526,35 @@
                     </div>
                 </div>
             </fieldset>
+            <fieldset id="app-memories" class="app-fields" aria-labelledby="memory-title" hidden>
+                <div class="advanced-title" id="memory-title"></div>
+                <p class="field-hint" id="memory-help"></p>
+                <p class="field-hint" id="memory-privacy"></p>
+                <div id="memory-list"></div>
+                <button type="button" id="memory-add" class="btn btn-cancel btn-sm"></button>
+                <form id="memory-editor" autocomplete="off" hidden>
+                    <div class="form-line">
+                        <label class="form-label" for="memory-name" id="memory-name-label"></label>
+                        <input type="text" id="memory-name" placeholder="土豆姐" autocapitalize="off" spellcheck="false" aria-describedby="memory-error">
+                    </div>
+                    <div class="form-line">
+                        <label class="form-label" for="memory-value" id="memory-value-label"></label>
+                        <input type="text" id="memory-value" placeholder="@poteto" autocapitalize="off" spellcheck="false" aria-describedby="memory-error">
+                    </div>
+                    <div class="skill-actions">
+                        <button type="button" id="memory-cancel" class="btn btn-cancel btn-sm"></button>
+                        <button type="submit" id="memory-save" class="btn btn-save btn-sm"></button>
+                    </div>
+                </form>
+                <div id="memory-error" role="alert"></div>
+                <div id="memory-confirm" role="alert" hidden>
+                    <p id="memory-question"></p>
+                    <div class="skill-actions">
+                        <button type="button" id="memory-keep" class="btn btn-cancel btn-sm"></button>
+                        <button type="button" id="memory-accept" class="btn btn-stop btn-sm"></button>
+                    </div>
+                </div>
+            </fieldset>
             <div id="sharing-section" hidden>
                 <div class="advanced-title" id="sharing-title">远程访问</div>
                 <div class="sharing-toggle">
