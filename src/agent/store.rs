@@ -7,7 +7,7 @@ use super::{
 };
 use crate::apps::error::ApiError;
 use rusqlite::{params, Connection, TransactionBehavior};
-use rustix::fs::{openat, unlinkat, AtFlags, Dir, Mode, OFlags};
+use rustix::fs::{openat, renameat, unlinkat, AtFlags, Dir, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -292,7 +292,7 @@ impl AgentStore {
         .map_err(|_| "Cannot allocate agent task id".into())
     }
 
-    pub(super) fn enqueue(self: &Arc<Self>, record: Box<TaskRecord>) {
+    pub(super) fn enqueue(self: &Arc<Self>, mut record: Box<TaskRecord>) {
         if !record.dragged_windows.is_empty() {
             let mut dragged = self.dragged_windows.lock().unwrap();
             let (order, windows) = &mut *dragged;
@@ -312,6 +312,9 @@ impl AgentStore {
         }
         let mut pending = self.pending.lock().unwrap();
         let idle = pending.is_empty();
+        if let Some(previous) = pending.get(&record.view.id) {
+            record.discard_zoom_files |= previous.discard_zoom_files;
+        }
         pending.insert(record.view.id, record);
         if idle {
             let store = Arc::clone(self);
@@ -406,23 +409,30 @@ impl AgentStore {
         if pruned.contains(&id) {
             return Ok(());
         }
+        if record.discard_zoom_files {
+            self.discard_unused(id, &[]);
+        }
         if let Some(dir) = &self.pictures {
             for p in record.pictures().iter().filter(|p| !p.jpeg.is_empty()) {
+                if self.read_picture(id, p.number).as_deref() == Some(&p.jpeg) {
+                    continue;
+                }
+                // A replacement reuses the marker and filename. Publish the new
+                // bytes together and never follow or truncate an existing link.
                 let name = picture_name(id, p.number);
+                let temp = format!("{}.jpg", uuid::Uuid::new_v4());
                 let flags = OFlags::CREATE
                     | OFlags::EXCL
                     | OFlags::WRONLY
                     | OFlags::NOFOLLOW
                     | OFlags::CLOEXEC;
-                match openat(dir, name.as_str(), flags, Mode::RUSR | Mode::WUSR) {
-                    Ok(fd) => {
-                        if fs::File::from(fd).write_all(&p.jpeg).is_err() {
-                            let _ = unlinkat(dir, name.as_str(), AtFlags::empty());
-                            return Err(());
-                        }
-                    }
-                    Err(rustix::io::Errno::EXIST) => (),
-                    Err(_) => return Err(()),
+                let fd =
+                    openat(dir, temp.as_str(), flags, Mode::RUSR | Mode::WUSR).map_err(|_| ())?;
+                if fs::File::from(fd).write_all(&p.jpeg).is_err()
+                    || renameat(dir, temp.as_str(), dir, name.as_str()).is_err()
+                {
+                    let _ = unlinkat(dir, temp.as_str(), AtFlags::empty());
+                    return Err(());
                 }
             }
             if ended {
@@ -496,12 +506,16 @@ impl AgentStore {
     }
 
     pub(super) fn picture(&self, id: u64, number: u8) -> Option<Vec<u8>> {
-        let dir = self.pictures.as_ref()?;
         let mut db = self.db.lock().unwrap();
         self.flush(&mut db);
         let record = self.read_answer(&db, id)?;
         // Pending crops are private even if the number can be guessed.
         record.view.pictures.iter().find(|p| p.number == number)?;
+        self.read_picture(id, number)
+    }
+
+    fn read_picture(&self, id: u64, number: u8) -> Option<Vec<u8>> {
+        let dir = self.pictures.as_ref()?;
         let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
         let file = fs::File::from(
             openat(dir, picture_name(id, number).as_str(), flags, Mode::empty()).ok()?,
@@ -646,6 +660,11 @@ impl AgentStore {
         };
         let mut db = self.db.lock().unwrap();
         current.restart();
+        if self.pictures.is_some() {
+            // A crash can interrupt the file write after the database commit.
+            let id = current.view.id;
+            current.retain_kept(|number| self.read_picture(id, number).is_some());
+        }
         self.save_task(&mut db, &current);
         for mut record in records {
             record.stop(timestamp);

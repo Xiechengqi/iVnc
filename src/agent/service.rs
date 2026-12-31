@@ -3680,7 +3680,7 @@ mod tests {
         apps.set("art", AppStatus::Running, Some(true));
         let (base,mut requests,model) = mock_server(|_, turn| {
             let reply = if turn == 1 {
-                "keep 0 0 100 80 \"Painting\"\nkeep 0 0 90 90 \"Unused\"\nnote \"Blue\"\ndone \"Blue [picture 1][picture 3]\"\n"
+                "keep 0 0 100 80 \"Painting\"\nkeep 60 0 150 90 \"Unused\"\nnote \"Blue\"\ndone \"Blue [picture 1][picture 3]\"\n"
             } else { "done \"OK\"\n" };
             vec![chat_response(reply,1,1)]
         }).await;

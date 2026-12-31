@@ -18,7 +18,14 @@ const FOLDED_LINE_LIMIT: usize = 60;
 const TITLE_CHARS: usize = 120;
 pub(super) const FORMAT_REMINDER: &str = "Never use tool calls. Write each command as plain text on its own line, starting with the command name.";
 const READ_COMMAND: &str = "readall ends the batch and shows page text for up to 3 rounds, for articles, posts, lists or tables over about two screens, never for buttons or short pages. Use note to save values, readall 2 to continue and (link N) in done.\n";
-const KEEP_COMMAND: &str = "keep X1 Y1 X2 Y2 \"caption\" crops like zoom. Batch with note before input for helpful or requested visuals (products, films, videos, places, charts). Never keep passwords, codes, private messages or payment data. In done, put [picture N] right after its text. N starts at 1. The user sees the picture there, so don't mention kept pictures or screenshots.\n";
+const KEEP_COMMAND: &str = "keep X1 Y1 X2 Y2 \"caption\" crops like zoom. \
+    For up to 5 products, films, books, videos, places, dishes, artworks or charts, keep one picture each even if unasked. \
+    Keep while visible in the same reply as note. \
+    Crop one item (cover, poster, product photo). No page or row of cards. \
+    No pictures for pure facts, numbers, times, rankings, long lists or text unless asked. \
+    Only open or scroll for pictures if asked. \
+    Never keep passwords, codes, private messages or payment data. \
+    In done put [picture N] right after its text (N from 1). Don't mention kept pictures.\n";
 const APP_COMMANDS: &str = "apps lists local apps and ends the batch\n\
     switch \"name or id\" changes apps and ends the batch\n\
     start \"name or id\" launches or switches to an app and ends the batch\n\
@@ -1014,11 +1021,21 @@ mod tests {
             assert!(request.instructions.contains(line));
         }
         assert_eq!(request.instructions.matches(KEEP_COMMAND).count(), 1);
-        assert!(KEEP_COMMAND.len() <= 359);
-        assert!(KEEP_COMMAND.contains("put [picture N] right after its text"));
-        assert!(KEEP_COMMAND.contains(
-            "The user sees the picture there, so don't mention kept pictures or screenshots"
-        ));
+        assert!(KEEP_COMMAND.len() <= 354 + 205);
+        for rule in [
+            r#"keep X1 Y1 X2 Y2 "caption" crops like zoom"#,
+            "up to 5 products, films, books, videos, places, dishes, artworks or charts",
+            "keep one picture each even if unasked",
+            "while visible in the same reply as note",
+            "Crop one item (cover, poster, product photo). No page or row of cards",
+            "No pictures for pure facts, numbers, times, rankings, long lists or text unless asked",
+            "Only open or scroll for pictures if asked",
+            "Never keep passwords, codes, private messages or payment data",
+            "put [picture N] right after its text (N from 1)",
+            "Don't mention kept pictures",
+        ] {
+            assert!(KEEP_COMMAND.contains(rule), "{rule}");
+        }
         assert_eq!(request.instructions.matches(READ_COMMAND).count(), 1);
         assert!(READ_COMMAND.len() <= 240);
         assert!(request.instructions.len() < 3300 + KEEP_COMMAND.len() + READ_COMMAND.len());

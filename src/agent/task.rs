@@ -374,6 +374,8 @@ pub struct TaskRecord {
     pub(super) started_apps: BTreeMap<String, String>,
     #[serde(skip)]
     pub(super) dragged_windows: DraggedWindows,
+    #[serde(skip)]
+    pub(super) discard_zoom_files: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -382,6 +384,8 @@ struct Continuation {
     page_links: PageLinks,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     kept: Vec<Kept>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    kept_areas: BTreeMap<u8, KeptArea>,
     history: History,
     next_round: u64,
     next_turn: u64,
@@ -1503,9 +1507,19 @@ fn cleanup_notice(
 }
 
 impl TaskRecord {
+    pub(super) fn retain_kept(&mut self, present: impl Fn(u8) -> bool) {
+        if let Some(saved) = &mut self.continuation {
+            saved.kept.retain(|p| present(p.number));
+            saved
+                .kept_areas
+                .retain(|number, _| saved.kept.iter().any(|p| p.number == *number));
+        }
+    }
+
     pub(super) fn pictures(&self) -> &[Kept] {
         self.continuation
             .as_ref()
+            .filter(|saved| !saved.kept.is_empty())
             .map_or(&self.view.pictures, |saved| &saved.kept)
     }
 
@@ -2088,7 +2102,7 @@ enum QueuedItem {
     Look,
     Zoom {
         rect: NormalizedRect,
-        source: String,
+        command: Command,
     },
     Ask {
         text: String,
@@ -2096,6 +2110,15 @@ enum QueuedItem {
     Done {
         text: Option<String>,
     },
+}
+
+enum PendingCrop {
+    Keep {
+        record: CommandRecord,
+        number: u8,
+        area: KeptArea,
+    },
+    Zoom(String),
 }
 
 enum CloseTail {
@@ -2454,7 +2477,7 @@ struct Round {
     zoom_large_change: bool,
     batch_notice: Option<String>,
     zoom_next: Option<NormalizedRect>,
-    keeping: Option<CommandRecord>,
+    keeping: Option<PendingCrop>,
     pending_request: Option<super::engine::TurnRequest>,
     checking_apps: bool,
     done_check_pending: Option<CleanupCheck>,
@@ -2471,6 +2494,17 @@ enum IdleRound {
 }
 
 impl Round {
+    fn crop(&mut self, rect: NormalizedRect, pending: PendingCrop, effects: &mut Vec<Effect>) {
+        if let Some(picture) = &self.picture {
+            self.keeping = Some(pending);
+            effects.push(Effect::Keep {
+                turn: self.turn,
+                picture: picture.clone(),
+                rect,
+            });
+        }
+    }
+
     fn refuse(&mut self, command: Command, outcome: CommandOutcome, end_reply: bool) {
         let sequence = self.count_command(&command);
         self.items.push_back(QueuedItem::Refused(
@@ -2736,6 +2770,9 @@ const REPEATED_NOTICE: &str =
 const READALL_NOTICE: &str = "You are going through this page bit by bit. readall shows its whole text at once. Reply readall now, unless you need a button or a picture.";
 const BACK_AND_FORTH_NOTES_NOTICE: &str = "You are going back and forth between the same two places, but the values under Remembered notes are already saved. Do not go back to look at them again. Use them here: do the next step of the task in this picture now, for example type a noted value into its field or open the next page you have not read. If this picture shows a needed value that is not in the notes, write it down with note first.";
 const FIRST_VISIT_NOTICE: &str = r#"This is the first picture of this page, and you will not see it again after you leave. If it shows something the task needs, such as a price, number, name or date, put note "that value" in this reply before the command that leaves or closes the page. Otherwise go on without a note."#;
+const KEEP_NOTICE: &str = r#"No picture is kept for the answer yet. If this page shows a product, film, book, video, place, dish or artwork the answer will name, add in this reply, first line: keep X1 Y1 X2 Y2 "name" around its cover or photo only."#;
+const KEEP_ANOTHER_NOTICE: &str = r#"If this page shows another product, film, book, video, place, dish or artwork the answer will name, add in this reply, first line: keep X1 Y1 X2 Y2 "name" around its cover or photo only."#;
+const KEEP_NOTICE_LIMIT: usize = 5;
 const REVISIT_NOTICE: &str = r#"You were on this page before and left it without a note, so what it showed is lost. Compare this picture with the notes: if it shows a value the task needs that is missing there, your reply must start with note "that value". Do not close or leave this page before that. If the notes already hold everything this page needs, do not write a note: enter the noted value here now."#;
 const SWITCHING_NOTICE: &str = "You switched again without doing anything else. If this picture shows a value the task needs, write it down with note in this reply, before any switch.";
 const SWITCHING_NOTES_NOTICE: &str = "You switched again without doing anything else. The notes above already hold what you wrote down. Do the next step of the task in this application now, using the notes. Do not go back for something that is already noted.";
@@ -3135,11 +3172,29 @@ impl NoteReturn {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 struct Page {
     id: String,
     title: Option<String>,
     focus: Option<uuid::Uuid>,
+}
+
+// Keep the full page identity and the requested edges out of the public answer.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct KeptArea {
+    page: Page,
+    bounds: [u32; 4],
+}
+
+impl KeptArea {
+    fn near(&self, id: &str, scene: &SceneState, bounds: [u32; 4]) -> bool {
+        self.page.matches(id, scene)
+            && self
+                .bounds
+                .into_iter()
+                .zip(bounds)
+                .all(|(a, b)| a.abs_diff(b) <= 10)
+    }
 }
 
 fn page_title(scene: &SceneState) -> Option<&str> {
@@ -3195,11 +3250,11 @@ fn loading_address(title: &str) -> bool {
     }
 }
 
-fn web_page_title(scene: &SceneState, chrome_app: bool) -> Option<String> {
+fn web_page_title(scene: &SceneState, web_window: bool) -> Option<String> {
     let title = scene.focused_window_title.as_deref()?;
     match browser_suffix(title) {
         Some(suffix) => clean_page_title(title.strip_suffix(suffix)?),
-        None if chrome_app => clean_page_title(title),
+        None if web_window => clean_page_title(title),
         None => None,
     }
 }
@@ -4038,6 +4093,9 @@ pub struct TaskMachine {
     pages: WebPages,
     page_links: PageLinks,
     kept: Vec<Kept>,
+    kept_areas: BTreeMap<u8, KeptArea>,
+    // Unnumbered and memory-only until an answer references them.
+    zoom_crops: Vec<Kept>,
     prior_context: Option<String>,
     end_question: Option<String>,
     started: bool,
@@ -4172,6 +4230,8 @@ impl TaskMachine {
             pages: WebPages::default(),
             page_links: PageLinks::default(),
             kept: Vec::new(),
+            kept_areas: BTreeMap::new(),
+            zoom_crops: Vec::new(),
             prior_context: None,
             end_question: None,
             started: false,
@@ -4332,6 +4392,7 @@ impl TaskMachine {
         task.pages.titles = view.pages;
         task.pages.apps = view.page_apps;
         task.kept = saved.kept;
+        task.kept_areas = saved.kept_areas;
         task.page_links = saved.page_links;
         task.pages.frozen =
             saved.done_check.answer.is_some() || saved.done_check.closing_answer.is_some();
@@ -4365,6 +4426,7 @@ impl TaskMachine {
             end_question: self.end_question.clone(),
             started_apps: BTreeMap::new(),
             dragged_windows: DraggedWindows::default(),
+            discard_zoom_files: false,
         };
         // The full screen stays in memory. User text is retained separately.
         record.view.picture = None;
@@ -4382,6 +4444,7 @@ impl TaskMachine {
             record.continuation = Some(Continuation {
                 page_links: self.page_links.clone(),
                 kept: self.kept.clone(),
+                kept_areas: self.kept_areas.clone(),
                 history,
                 next_round: self.next_round,
                 next_turn: self.next_turn,
@@ -4415,6 +4478,7 @@ impl TaskMachine {
             ]
         };
         let before = times(self.timing);
+        let showing_zooms = !self.zoom_crops.is_empty() && self.done_check.shown_answer().is_some();
         self.handle_input(input, now, &mut effects);
         self.service(now, &mut effects);
         let after = times(self.timing);
@@ -4431,7 +4495,11 @@ impl TaskMachine {
         }
         if self.save || (self.state, self.reason) != previous {
             self.save = false;
-            effects.push(Effect::Save(Box::new(self.record(now))));
+            let mut record = self.record(now);
+            // A correction can withdraw a shown answer and reuse its numbers for keep.
+            record.discard_zoom_files =
+                showing_zooms && !record.view.tidying && !terminal(self.state);
+            effects.push(Effect::Save(Box::new(record)));
         }
         if self.dirty {
             self.dirty = false;
@@ -4505,14 +4573,19 @@ impl TaskMachine {
             .as_mut()
             .filter(|_| answer.is_some() || self.state == TaskState::Done)
         {
-            (*text, placements) = pictures::plain(text, &self.kept);
+            if self.kept.is_empty() && !self.zoom_crops.is_empty() {
+                // Only explicit keeps may be appended when no marker matches.
+                pictures.clone_from(&self.zoom_crops);
+                for (i, picture) in pictures.iter_mut().enumerate() {
+                    picture.number = i as u8 + 1;
+                }
+                (*text, placements) = pictures::marked(text, &pictures);
+            } else {
+                pictures.clone_from(&self.kept);
+                (*text, placements) = pictures::plain(text, &pictures);
+            }
+            pictures.retain(|p| placements.iter().any(|&(_, n)| n == p.number));
             links = self.page_links.for_answer(text);
-            pictures.extend(
-                self.kept
-                    .iter()
-                    .filter(|p| placements.iter().any(|&(_, n)| n == p.number))
-                    .cloned(),
-            );
         }
         TaskView {
             target: self.target.clone(),
@@ -4616,8 +4689,30 @@ impl TaskMachine {
                 let Some(round) = self.round.as_mut().filter(|r| r.turn == turn) else {
                     return;
                 };
-                let Some(mut record) = round.keeping.take() else {
+                let Some(pending) = round.keeping.take() else {
                     return;
+                };
+                let result = result.map(|mut crop| {
+                    crop.page.clone_from(&self.pages.current);
+                    crop.app.clone_from(&self.pages.app);
+                    crop
+                });
+                let (mut record, number, area) = match pending {
+                    PendingCrop::Keep {
+                        record,
+                        number,
+                        area,
+                    } => (record, number, area),
+                    PendingCrop::Zoom(caption) => {
+                        if let Ok(mut crop) = result {
+                            crop.caption = caption;
+                            if self.zoom_crops.len() == 4 {
+                                self.zoom_crops.remove(0);
+                            }
+                            self.zoom_crops.push(crop);
+                        }
+                        return;
+                    }
                 };
                 let Command::Keep { caption, .. } = &record.command else {
                     return;
@@ -4625,12 +4720,15 @@ impl TaskMachine {
                 record.result_at = now;
                 record.outcome = match result {
                     Ok(mut kept) => {
-                        let number = self.kept.len() as u8 + 1;
+                        self.zoom_crops.clear();
                         kept.number = number;
                         kept.caption.clone_from(caption);
-                        kept.page.clone_from(&self.pages.current);
-                        kept.app.clone_from(&self.pages.app);
-                        self.kept.push(kept);
+                        if let Some(old) = self.kept.iter_mut().find(|p| p.number == number) {
+                            *old = kept;
+                        } else {
+                            self.kept.push(kept);
+                        }
+                        self.kept_areas.insert(number, area);
                         self.pages.visit();
                         self.save = true;
                         CommandOutcome::Listed(format!("kept as picture {number}"))
@@ -5023,6 +5121,7 @@ impl TaskMachine {
         self.release_lease(effects);
         self.run_epoch += 1;
         self.state = TaskState::Stopped;
+        self.zoom_crops.clear();
         self.answer_picture = AnswerPicture::default();
         self.end_question = self.question.take();
         self.reason = None;
@@ -5611,6 +5710,54 @@ impl TaskMachine {
         })
     }
 
+    fn keep_notice(&self, scene: &SceneState, page: Option<&page_loading::Page>) -> Option<String> {
+        if scene.window_count == 0
+            || scene.blank
+            || self.loading_since.is_some()
+            || self.wait_run.as_ref().is_some_and(|run| run.slow_page)
+            || page.is_some_and(page_loading::Page::loading_or_blank)
+            || self.sites.blocked_page().is_some()
+            || self.sites.search_notice().is_some()
+        {
+            return None;
+        }
+        let title = web_page_title(scene, self.web_page_window(scene))?;
+        if matches!(
+            title.trim_end_matches(['.', '…']),
+            "Loading" | "正在加载" | "載入中" | "Problem loading page"
+        ) {
+            return None;
+        }
+        if self.kept.is_empty() {
+            return Some(KEEP_NOTICE.into());
+        }
+        let list = self
+            .kept
+            .iter()
+            .take(KEEP_NOTICE_LIMIT)
+            .map(|picture| {
+                let caption = sanitize_title(picture.caption.trim(), 80).replace('"', "\\\"");
+                format!(r#"[picture {}] "{caption}""#, picture.number)
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut notice = format!("Kept: {list}. In done put each marker right after its text.");
+        let id = self.target.app_id();
+        let kept_here = self
+            .kept
+            .iter()
+            .any(|p| match self.kept_areas.get(&p.number) {
+                Some(area) => area.page.matches(id, scene),
+                // Older continuations only saved the source app and page title.
+                None => p.app == id && p.page.as_ref() == Some(&title),
+            });
+        if self.kept.len() < KEEP_NOTICE_LIMIT && !kept_here {
+            notice.push(' ');
+            notice.push_str(KEEP_ANOTHER_NOTICE);
+        }
+        Some(notice)
+    }
+
     fn start_round(
         &mut self,
         mut seed: RoundSeed,
@@ -6023,6 +6170,7 @@ impl TaskMachine {
             notices.extend(self.detail.clone());
         }
         let mut block_scroll = false;
+        let mut allow_keep_notice = false;
         if let Some(picture) = picture.filter(|_| !self.done_check.cleaning_up()) {
             let same = &mut self.repetition.same_screen;
             if picture_advice {
@@ -6053,6 +6201,7 @@ impl TaskMachine {
             };
             let scrolling = self.repetition.scrolling.warning_due();
             let zooming = self.repetition.zooming.warning_due();
+            allow_keep_notice = !picture_advice && !zooming && return_notice.is_none();
             // Zoom and idle warnings can recur every round. They defer a
             // new offer, but don't prevent an already due read on a ready page.
             if picture_advice
@@ -6114,8 +6263,21 @@ impl TaskMachine {
         if self.done_check.cleanup_only() {
             self.page_copy = PageCopy::default();
         }
+        let page = picture.and_then(|_| self.page_copy.prompt(&mut notices));
+        // Only the current frame gets this hint. Do not alter the seed or any
+        // of the decisions above about other reminders and their counters.
+        if allow_keep_notice
+            && !block_scroll
+            && !closing_tabs
+            && seed.done_check.is_none()
+            && tabs.is_none()
+            && !self.pages.frozen
+        {
+            notices
+                .extend(picture.and_then(|p| self.keep_notice(&p.scene, prepared.page.as_ref())));
+        }
         let prompt = super::context::RoundPrompt {
-            page: picture.and_then(|_| self.page_copy.prompt(&mut notices)),
+            page,
             picture,
             list_cleanup: self.cleaning_up_at_list(),
             tab_strip: match tabs {
@@ -7205,7 +7367,7 @@ impl TaskMachine {
                 let rect = zoom_rect((x1, y1, x2, y2), self.settings.coordinate_space, picture)
                     .map_err(|reason| reason.replace("zoom", "keep"))
                     .and_then(|rect| {
-                        pictures::check_size(picture.image_width, picture.image_height, rect)?;
+                        pictures::check_size(picture, rect)?;
                         Ok(rect)
                     });
                 match rect {
@@ -7268,7 +7430,7 @@ impl TaskMachine {
                     command: line,
                 }));
             }
-            Command::Zoom { x1, y1, x2, y2 } => {
+            Command::Zoom { x1, y1, x2, y2, .. } => {
                 let Some(picture) = &round.picture else {
                     return;
                 };
@@ -7278,11 +7440,11 @@ impl TaskMachine {
                         round.valid_zooms += 1;
                         round.items.push_back(QueuedItem::Zoom {
                             rect,
-                            source: Command::Zoom { x1, y1, x2, y2 }.source(),
+                            command: line,
                         });
                     }
                     Err(reason) => round.invalid.push(ContextInvalidLine {
-                        line: Command::Zoom { x1, y1, x2, y2 }.source(),
+                        line: line.source(),
                         reason,
                     }),
                 }
@@ -8014,6 +8176,54 @@ impl TaskMachine {
         }
     }
 
+    // Resolve the number when the crop reaches the front of the queue, so
+    // earlier keeps in this reply count too. Only a successful crop replaces it.
+    fn keep_slot(&self, command: &Command, rect: NormalizedRect) -> Option<(u8, KeptArea)> {
+        let Command::Keep {
+            x1,
+            y1,
+            x2,
+            y2,
+            caption,
+        } = command
+        else {
+            return None;
+        };
+        let picture = self.round.as_ref()?.picture.as_ref()?;
+        let id = self.target.app_id();
+        // Compare in the image the model saw. A trip through the 0–1000
+        // grid can move an edge by a pixel on a wide image.
+        let bounds = match self.settings.coordinate_space {
+            CoordinateSpace::Normalized => pictures::pixel_bounds(picture, rect),
+            CoordinateSpace::ImagePixels => {
+                let x = |v: f64| (v.round() as u32).min(picture.image_width);
+                let y = |v: f64| (v.round() as u32).min(picture.image_height);
+                [x(*x1), y(*y1), x(*x2), y(*y2)]
+            }
+        };
+        let caption = caption.trim().to_lowercase();
+        let number = self
+            .kept
+            .iter()
+            .find(|p| p.caption.trim().to_lowercase() == caption)
+            .map(|p| p.number)
+            .or_else(|| {
+                self.kept_areas.iter().find_map(|(&number, old)| {
+                    old.near(id, &picture.scene, bounds).then_some(number)
+                })
+            })
+            .or_else(|| {
+                (1..=pictures::LIMIT as u8).find(|n| !self.kept.iter().any(|p| p.number == *n))
+            })?;
+        Some((
+            number,
+            KeptArea {
+                page: Page::new(id, &picture.scene),
+                bounds,
+            },
+        ))
+    }
+
     fn start_queued_item(&mut self, item: QueuedItem, now: Instant, effects: &mut Vec<Effect>) {
         match item {
             QueuedItem::Refused(input, outcome) => {
@@ -8117,6 +8327,7 @@ impl TaskMachine {
                 }
             }
             QueuedItem::Keep(input, rect) => {
+                let slot = self.keep_slot(&input.command, rect);
                 let Some(round) = self.round.as_mut() else {
                     return;
                 };
@@ -8127,17 +8338,20 @@ impl TaskMachine {
                     started_at: now,
                     result_at: now,
                 };
-                if self.kept.len() >= pictures::LIMIT {
+                if let Some((number, area)) = slot {
+                    round.crop(
+                        rect,
+                        PendingCrop::Keep {
+                            record,
+                            number,
+                            area,
+                        },
+                        effects,
+                    );
+                } else {
                     record.outcome =
                         CommandOutcome::Rejected("at most 12 pictures per task".into());
                     round.records.push(record);
-                } else if let Some(picture) = &round.picture {
-                    round.keeping = Some(record);
-                    effects.push(Effect::Keep {
-                        turn: round.turn,
-                        picture: picture.clone(),
-                        rect,
-                    });
                 }
             }
             QueuedItem::Draw(input) => self.draw(input, now, effects),
@@ -8239,17 +8453,28 @@ impl TaskMachine {
                     round.assistant_lines.push(Command::Look.source());
                 }
             }
-            QueuedItem::Zoom { rect, source } => {
+            QueuedItem::Zoom { rect, command } => {
                 self.pages.visit();
-                if let Some(round) = self.round.as_mut() {
-                    if let Some(picture) = round.picture.as_ref() {
-                        self.read_close.read(self.target.app_id(), &picture.scene);
+                let Some(round) = self.round.as_mut() else {
+                    return;
+                };
+                round.zoom_next = Some(round.zoom_next.map_or(rect, |r| union_rect(r, rect)));
+                round.assistant_lines.push(command.source());
+                let Some(picture) = &round.picture else {
+                    return;
+                };
+                self.read_close.read(self.target.app_id(), &picture.scene);
+                if let Command::Zoom {
+                    caption: Some(caption),
+                    ..
+                } = command
+                {
+                    if self.kept.is_empty()
+                        && !round.screen_input_seen
+                        && pictures::check_size(picture, rect).is_ok()
+                    {
+                        round.crop(rect, PendingCrop::Zoom(caption), effects);
                     }
-                    round.zoom_next = Some(match round.zoom_next {
-                        Some(existing) => union_rect(existing, rect),
-                        None => rect,
-                    });
-                    round.assistant_lines.push(source);
                 }
             }
             QueuedItem::Ask { text } => {
@@ -11073,7 +11298,7 @@ fn skip_queued(round: &mut Round, now: Instant) {
 }
 
 fn resolve_unfinished(round: &mut Round, now: Instant) {
-    if let Some(record) = round.keeping.take() {
+    if let Some(PendingCrop::Keep { record, .. }) = round.keeping.take() {
         round.records.push(record);
     }
     if let Some(active) = round.active.take() {
@@ -11283,6 +11508,7 @@ mod tests {
 
     mod dead_sites;
     mod firm_scroll;
+    mod keep;
     mod long_answer;
     mod moving_background;
     mod page_box;
@@ -11291,6 +11517,7 @@ mod tests {
     mod same_screen;
     mod unwritten_close;
     mod web_apps;
+    mod zoom_pictures;
 
     const LEASE: u64 = 77;
 
@@ -23143,6 +23370,7 @@ mod tests {
 
     #[test]
     fn first_visit_reminds_on_each_offer_but_not_the_start_page_or_a_return() {
+        assert!(FIRST_VISIT_NOTICE.ends_with("Otherwise go on without a note."));
         let mut h = Harness::new(TaskSettings::default());
         h.input(Input::Start {
             text: "Compare prices at three shops".into(),
@@ -24554,11 +24782,18 @@ mod tests {
         let mut effects = h.reply(
             1,
             &format!(
-                "keep 0 0 39 70 \"tiny\"\n{}look\n",
-                "keep 0 0 100 70 \"train\"\n".repeat(13)
+                "keep 0 0 39 70 \"tiny\"\n{}keep 5 3 105 73 \"first train\"\nlook\n",
+                (0..13)
+                    .map(|n| {
+                        let x = n % 4 * 15;
+                        let y = n / 4 * 15;
+                        format!("keep {x} {y} {} {} \"train {n}\"\n", x + 100, y + 70)
+                    })
+                    .collect::<String>()
             ),
         );
-        for _ in 1..=12 {
+        // The thirteenth distinct picture is refused, but replacing #1 still works.
+        for _ in 1..=13 {
             assert!(effects.iter().any(|e| matches!(e, Effect::Keep { .. })));
             effects = h.input(Input::Kept {
                 turn: 1,
@@ -24566,6 +24801,8 @@ mod tests {
             });
         }
         assert!(!effects.iter().any(|e| matches!(e, Effect::Keep { .. })));
+        assert_eq!(h.machine.kept.len(), 12);
+        assert_eq!(h.machine.kept[0].caption, "first train");
         let prompt = request_text(&h.round_with_picture(2, browser_picture(2, START_PAGE), None));
         for text in [
             "at least 40 pixels",
@@ -24616,9 +24853,10 @@ mod tests {
             id: "editor".into(),
             generation: "new".into(),
         });
+        // These are distinct keeps. Automatic placement also ignores internal spaces.
         let mut effects = h.reply(
             1,
-            "keep 0 0 100 80 \"Cub\"\nkeep 100 0 200 80 \"Den\"\nkeep 0 0 90 90 \"CUB\"\ndone \"🐼[1]\"\n",
+            "keep 0 0 70 80 \"Red fox\"\nkeep 100 0 200 80 \"Den\"\nkeep 0 0 90 90 \"REDFOX\"\ndone \"🐼[1]\"\n",
         );
         for n in 1..=3 {
             assert!(effects.iter().any(|e| matches!(e, Effect::Keep { .. })));
@@ -24646,7 +24884,7 @@ mod tests {
         assert_eq!(history.view.summary.as_deref(), Some("🐼[1]"));
         assert_eq!(history.view.placements, live.placements);
         assert_eq!(history.view.pictures[0].caption, "Den");
-        assert_eq!(history.view.pictures[1].caption, "CUB");
+        assert_eq!(history.view.pictures[1].caption, "REDFOX");
         assert!(restored.picture(id, 3).is_some());
         assert!(!root
             .path()
@@ -26408,7 +26646,7 @@ mod tests {
                 })
             );
         };
-        check(&mut h, 1, &expected, &[], 0);
+        check(&mut h, 1, &expected, &[KEEP_NOTICE.into()], 0);
         let address = "https://www.Example.com/a?token=SECRET";
         let hidden = |json: String| {
             assert!(!json.contains("token") && !json.contains("SECRET") && !json.contains("/a"));
@@ -26438,7 +26676,10 @@ mod tests {
             &mut h,
             2,
             &expected,
-            &["No change was visible after the last command.".into()],
+            &[
+                "No change was visible after the last command.".into(),
+                KEEP_NOTICE.into(),
+            ],
             520,
         );
         let end = h.text(2, "done \"Ready\"\n");
