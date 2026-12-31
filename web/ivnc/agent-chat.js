@@ -24,6 +24,11 @@ const strings = {
         details: '详情', picture: '放大画面', screen: '模型上次看到的画面', user: '你',
         answerScreen: '给出答案时的画面', enlargeAnswer: label => label + '，放大画面',
         failed: '无法加载对话。', elapsed: time => '已用 ' + time,
+        saved: m => `已记住：${m.name} = ${m.value}（${m.app_name}）`,
+        updated: m => `已更新：${m.name} = ${m.value}（${m.app_name}），原来是 ${m.previous}`,
+        unsaved: m => `没能记住“${m.name}”：${m.error === 'memory_limit' ? '这个应用已有 50 条记忆' : '保存失败'}`,
+        memories: '应用记忆', undo: '撤销', undone: name => '已撤销：' + name,
+        changed: '这条记忆已被修改或删除，无法撤销。', undoFailed: '撤销失败，请重试。',
     },
     en: {
         messages: 'Messages', message: 'Message', prompt: 'What should I do on the desktop?', input: 'What should I do?',
@@ -42,6 +47,11 @@ const strings = {
         details: 'Details', picture: 'Enlarge picture', screen: 'Last picture seen by the model', user: 'You',
         answerScreen: 'Screen when the answer was given', enlargeAnswer: label => label + ', enlarge picture',
         failed: 'Could not load conversation.', elapsed: time => time + ' elapsed',
+        saved: m => `Remembered: ${m.name} = ${m.value} (${m.app_name})`,
+        updated: m => `Updated: ${m.name} = ${m.value} (${m.app_name}), previously ${m.previous}`,
+        unsaved: m => `Couldn’t remember “${m.name}”: ${m.error === 'memory_limit' ? 'this app already has 50 memories' : 'save failed'}`,
+        memories: 'Application memories', undo: 'Undo', undone: name => 'Undone: ' + name,
+        changed: 'This memory was edited or deleted and can’t be undone.', undoFailed: 'Undo failed. Please try again.',
     },
 };
 const t = () => strings[getLang()];
@@ -343,6 +353,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
     const picture = createPicture(root);
     const progress = desktop?.progress || createActivity(client, refreshActivity);
     const drafts = new Map(), cards = new Map();
+    const undos = new Map();
     let selected, tasks = [], current, received, connected = false, configured = false;
     let sending = false, answered = false, composing = false, destroyed = false, ready = false;
     let loading, copyTimer, copied, announced = '', examples, sticky = true;
@@ -544,12 +555,34 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
         }
     }
 
+    async function undoMemory(task, entry, key) {
+        if (undos.get(key) === 'pending') return;
+        undos.set(key, 'pending');
+        cards.get(task)?.updateMemories();
+        try {
+            const path = `/api/agent/tasks/${task}/memories/${encodeURIComponent(entry)}/undo`;
+            const response = await fetch(path, { method: 'POST', signal: AbortSignal.timeout(10000) });
+            if (response.ok) undos.set(key, 'undone');
+            else {
+                const { code } = await response.json();
+                undos.set(key, code === 'memory_changed' || code === 'memory_missing' ? 'changed' : 'undoFailed');
+            }
+        } catch {
+            undos.set(key, 'undoFailed');
+        }
+        cards.get(task)?.updateMemories();
+    }
+
     function makeCard(task) {
         const article = node('article', 'chat-task');
         const request = message('chat-said', task.request);
         request.setAttribute('aria-label', t().user);
         const additions = node('div', 'chat-additions');
         const answer = node('div', 'chat-answer');
+        const memories = node('div', 'chat-memories');
+        memories.setAttribute('role', 'log');
+        memories.setAttribute('aria-label', t().memories);
+        const rows = new Map();
         const pages = node('div', 'chat-pages');
         const body = node('section', 'chat-card');
         const info = node('div', 'chat-info'), heading = node('h2', 'chat-state');
@@ -581,13 +614,45 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
         const details = node('details', 'chat-details'), stats = node('div', '');
         details.append(node('summary', '', t().details), stats);
         meta.append(steps, details);
-        article.append(request, additions, answer, body, meta);
+        article.append(request, additions, answer, body, meta, memories);
         flow.append(article);
         const card = { article, answer, body, activity, stamp, elapsed, actions, pause, screen, stop, task: null };
+        card.updateMemories = () => {
+            const { id, memories: entries = [] } = card.task;
+            const keys = new Set();
+            for (const m of entries) {
+                const key = JSON.stringify(m.id ? [id, m.id, m.updated] : [id, m.app, m.name, m.error]);
+                keys.add(key);
+                const status = undos.get(key);
+                const undone = m.undone || status === 'undone';
+                const text = undone ? t().undone(m.name) : m.error ? t().unsaved(m) : m.previous ? t().updated(m) : t().saved(m);
+                if (!rows.has(key)) {
+                    const row = node('div', 'chat-memory'), label = node('span', '', text), error = node('span', 'chat-bad');
+                    const undo = button('chat-undo', t().undo, () => undoMemory(id, m.id, key));
+                    row.append(label);
+                    if (!m.error && !undone) row.append(undo);
+                    row.append(error);
+                    rows.set(key, { row, label, undo, error });
+                }
+                const { row, label, undo, error } = rows.get(key);
+                if (label.textContent !== text) label.textContent = text;
+                if (undone) undo.remove();
+                undo.disabled = status === 'pending' || status === 'changed';
+                const reason = !undone && (status === 'changed' || status === 'undoFailed') ? t()[status] : '';
+                if (error.textContent !== reason) error.textContent = reason;
+                if (!row.parentNode) memories.append(row);
+            }
+            for (const [key, { row }] of rows) {
+                if (keys.has(key)) continue;
+                row.remove();
+                rows.delete(key);
+            }
+        };
         steps.ontoggle = () => { if (steps.open) renderSteps(list, card.task); };
         card.update = next => {
             const previous = card.task;
             card.task = next;
+            if (next.memories || previous?.memories) card.updateMemories();
             const done = ended(next), question = asking(next);
             article.dataset.state = next.state;
             article.classList.toggle('chat-result', !!hasResult(next));

@@ -8,6 +8,7 @@ use super::{
         TaskContext,
     },
     engine::{EngineError, EngineErrorKind, EngineEvent, TurnTiming, Usage},
+    memory,
     page::{PageLinks, PageText, NO_TEXT},
     pictures::{self, Kept},
     port::AgentPortEvent,
@@ -251,6 +252,8 @@ pub struct TaskView {
     pub request: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub corrections: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) memories: Vec<memory::Change>,
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub(super) picture: Option<TaskPicture>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -380,6 +383,8 @@ pub struct TaskRecord {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Continuation {
+    #[serde(default, skip_serializing_if = "memory::History::is_empty")]
+    memory_history: memory::History,
     #[serde(default, skip_serializing_if = "PageLinks::is_empty")]
     page_links: PageLinks,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2434,10 +2439,13 @@ struct Round {
     change_restart_used: bool,
     text_started: bool,
     text_done: bool,
+    done_seen: bool,
     turn_cancelled: bool,
     engine_terminal: bool,
     engine_failure: Option<EngineError>,
     assistant_lines: Vec<String>,
+    remember: VecDeque<(usize, memory::Candidate)>,
+    memory_results: Vec<RoundResult>,
     invalid: Vec<ContextInvalidLine>,
     valid_commands: usize,
     valid_zooms: usize,
@@ -4088,6 +4096,9 @@ pub struct TaskMachine {
     question: Option<String>,
     summary: Option<String>,
     request_text: String,
+    memory_history: memory::History,
+    memories: Vec<memory::Change>,
+    remember_notice: Option<(String, u8)>,
     last_picture: Option<TaskPicture>,
     answer_picture: AnswerPicture,
     pages: WebPages,
@@ -4225,6 +4236,9 @@ impl TaskMachine {
             question: None,
             summary: None,
             request_text: String::new(),
+            memory_history: memory::History::default(),
+            memories: Vec::new(),
+            remember_notice: None,
             last_picture: None,
             answer_picture: AnswerPicture::default(),
             pages: WebPages::default(),
@@ -4312,7 +4326,22 @@ impl TaskMachine {
         self.context.memories.is_none()
     }
 
-    pub(super) fn set_memories(&mut self, instructions: String) {
+    pub(super) fn allow_remember(&mut self) {
+        if self.apps_enabled {
+            self.context.allow_remember();
+        }
+    }
+
+    pub(super) fn set_memories(&mut self, instructions: String, names: Vec<String>) {
+        if !names.is_empty() {
+            let source = self.context.history.user_texts().count().saturating_sub(1);
+            let seen = self
+                .memory_history
+                .seen
+                .entry(self.target.app_id().to_owned())
+                .or_default();
+            seen.extend(names.into_iter().map(|name| (name, source)));
+        }
         self.context.memories = Some(instructions);
     }
 
@@ -4338,6 +4367,9 @@ impl TaskMachine {
         if settings != self.settings {
             // As on restore, only future commands use the new coordinate space.
             let mut context = settings.context(self.apps_enabled);
+            if self.context.can_remember {
+                context.allow_remember();
+            }
             if self.conversation != self.id {
                 context.allow_conversation_close();
             }
@@ -4394,6 +4426,8 @@ impl TaskMachine {
         task.revision = view.revision;
         task.step_views_total = view.step_count();
         task.request_text = view.request;
+        task.memories = view.memories;
+        task.memory_history = saved.memory_history;
         task.question = view.question;
         task.summary = view.summary;
         task.steps = view.steps;
@@ -4450,6 +4484,7 @@ impl TaskMachine {
                 round.append_corrections(&mut history);
             }
             record.continuation = Some(Continuation {
+                memory_history: self.memory_history.clone(),
                 page_links: self.page_links.clone(),
                 kept: self.kept.clone(),
                 kept_areas: self.kept_areas.clone(),
@@ -4605,6 +4640,7 @@ impl TaskMachine {
             detail: self.detail.clone(),
             error: self.error,
             request: self.request_text.clone(),
+            memories: self.memories.clone(),
             corrections: self
                 .context
                 .history
@@ -4682,7 +4718,12 @@ impl TaskMachine {
                     self.pause(PauseReason::User, "paused by the user".into(), now, effects);
                 }
             }
-            Input::Resume => self.resume(now, effects),
+            Input::Resume => {
+                if self.is_paused() {
+                    self.remember_notice = None;
+                }
+                self.resume(now, effects);
+            }
             Input::Stop => self.stop(now, effects),
             Input::Port(event) => self.port_event(event, now, effects),
             Input::Listed { epoch, result } => {
@@ -4885,6 +4926,7 @@ impl TaskMachine {
             self.prior_context.take().as_deref(),
         );
         self.request_text = text;
+        self.remember_notice = self.context.can_remember.then(Default::default);
         self.started_at = Some(now);
         self.running_since = Some(now);
         self.wait_for_first_window(now);
@@ -4896,6 +4938,14 @@ impl TaskMachine {
     fn say(&mut self, text: String, now: Instant, effects: &mut Vec<Effect>) {
         if !self.started {
             return;
+        }
+        if self.context.can_remember {
+            self.remember_notice = Some(Default::default());
+            if self.question.is_some() {
+                self.memory_history
+                    .answers
+                    .insert(self.context.history.user_texts().count());
+            }
         }
         self.save = true;
         self.app_exit = None;
@@ -6284,6 +6334,17 @@ impl TaskMachine {
             notices
                 .extend(picture.and_then(|p| self.keep_notice(&p.scene, prepared.page.as_ref())));
         }
+        if let (Some(_), Target::App { id, .. }, Some((app, rounds))) =
+            (picture, &self.target, &mut self.remember_notice)
+        {
+            if app != id {
+                app.clone_from(id);
+                *rounds = 0;
+            }
+            if *rounds < 2 {
+                notices.push(memory::NOTICE.into());
+            }
+        }
         let prompt = super::context::RoundPrompt {
             page,
             picture,
@@ -6364,10 +6425,13 @@ impl TaskMachine {
             seed,
             text_started: automatic,
             text_done: automatic,
+            done_seen: false,
             turn_cancelled: false,
             engine_terminal: automatic,
             engine_failure: None,
             assistant_lines: Vec::new(),
+            remember: VecDeque::new(),
+            memory_results: Vec::new(),
             invalid: Vec::new(),
             valid_commands: 0,
             valid_zooms: 0,
@@ -7169,6 +7233,122 @@ impl TaskMachine {
         self.bar_line(picture, command, focused, blank_page_click)
     }
 
+    fn remember(&mut self, round: &mut Round, name: &str, value: &str) {
+        if !self.context.can_remember {
+            round.invalid.push(ContextInvalidLine {
+                line: "remember".into(),
+                reason: "unknown command".into(),
+            });
+            return;
+        }
+        self.remember_notice = None;
+        round.valid_commands += 1;
+        let messages = std::iter::once(self.request_text.as_str())
+            .chain(self.context.history.user_texts().skip(1));
+        let check = match self.target {
+            Target::App { .. } => self.memory_history.check(messages, name, value),
+            _ => Err("no current local desktop application"),
+        };
+        let outcome = match check {
+            Ok(candidate) => {
+                round
+                    .remember
+                    .push_back((round.memory_results.len(), candidate));
+                String::new()
+            }
+            Err(reason) => format!("not saved: {reason}; continue the task"),
+        };
+        round.memory_results.push(RoundResult {
+            command: "remember".into(),
+            outcome,
+        });
+    }
+
+    pub(super) fn pending_memory(&self) -> Option<memory::Write> {
+        let (_, candidate) = self.round.as_ref()?.remember.front()?;
+        let app = self.target.app_id().to_owned();
+        let key = candidate.name.to_lowercase();
+        let seen = self
+            .memory_history
+            .seen
+            .get(&app)
+            .and_then(|names| names.get(&key))
+            .is_some_and(|&index| candidate.source <= index);
+        Some(memory::Write {
+            handled: self
+                .memory_history
+                .handled
+                .contains(&(app.clone(), key, candidate.source)),
+            at_limit: self.memory_history.saves >= 3,
+            app,
+            candidate: candidate.clone(),
+            seen,
+        })
+    }
+
+    pub(super) fn remembered(&mut self, outcome: memory::Outcome) {
+        use memory::Outcome;
+        let Some(round) = self.round.as_mut() else {
+            return;
+        };
+        let Some((index, candidate)) = round.remember.pop_front() else {
+            return;
+        };
+        let app = self.target.app_id().to_owned();
+        if matches!(outcome, Outcome::Saved(_) | Outcome::Already) {
+            self.memory_history.handled.insert((
+                app.clone(),
+                candidate.name.to_lowercase(),
+                candidate.source,
+            ));
+            self.save = true;
+        }
+        let result = &mut round.memory_results[index].outcome;
+        let change = match outcome {
+            Outcome::Saved(mut change) => {
+                if let Some(first) = self.memories.iter().find(|m| m.id == change.id) {
+                    change.previous.clone_from(&first.previous);
+                }
+                self.memory_history.saves += 1;
+                *result = "saved".into();
+                change
+            }
+            Outcome::Already => {
+                *result = "already saved".into();
+                return;
+            }
+            Outcome::Refused(reason) => {
+                *result = format!("not saved: {reason}; continue the task");
+                return;
+            }
+            Outcome::Failed(error) => {
+                *result = match error {
+                    memory::Failure::MemoryLimit => {
+                        "not saved: application has 50 memories; continue the task"
+                    }
+                    memory::Failure::MemoryIo => "not saved: storage error; continue the task",
+                }
+                .into();
+                memory::Change {
+                    app,
+                    name: candidate.name,
+                    error: Some(error),
+                    ..Default::default()
+                }
+            }
+        };
+        self.memories.retain(|m| {
+            if m.error.is_some() {
+                m.app != change.app || m.name.to_lowercase() != change.name.to_lowercase()
+            } else {
+                m.id != change.id
+            }
+        });
+        self.memories.push(change);
+        self.save = true;
+        self.touch();
+    }
+
     fn process_model_line(
         &mut self,
         round: &mut Round,
@@ -7176,6 +7356,16 @@ impl TaskMachine {
         now: Instant,
         effects: &mut Vec<Effect>,
     ) {
+        match line {
+            Line::Command(Command::Done { .. }) => round.done_seen = true,
+            Line::Command(Command::Remember { name, value }) => {
+                if !round.done_seen && !round.turn_cancelled && !round.say_pending {
+                    self.remember(round, &name, &value);
+                }
+                return;
+            }
+            _ => {}
+        }
         let cleanup_only = self.done_check.cleanup_only();
         if let Line::Command(command @ Command::Keep { .. }) = &line {
             if !cleanup_only && round.keep_after_input() {
@@ -7951,7 +8141,7 @@ impl TaskMachine {
             if self
                 .round
                 .as_ref()
-                .is_some_and(|r| r.checking_apps || r.keeping.is_some())
+                .is_some_and(|r| r.checking_apps || r.keeping.is_some() || !r.remember.is_empty())
             {
                 return;
             }
@@ -10149,6 +10339,11 @@ impl TaskMachine {
         }
         self.engine_failures.clear();
 
+        if round.picture.is_some() {
+            if let Some((_, rounds)) = &mut self.remember_notice {
+                *rounds = rounds.saturating_add(1);
+            }
+        }
         // The round is already in history and counted. Defer only the next picture.
         if let Some(run) = self.wait_run.as_ref().filter(|_| {
             round.wait_motion.loading()
@@ -10209,19 +10404,23 @@ impl TaskMachine {
                             CommandOutcome::Stale | CommandOutcome::Rejected(_)
                         ))
             });
-        if round.assistant_lines.is_empty() && round.records.is_empty() && round.invalid.is_empty()
+        if round.assistant_lines.is_empty()
+            && round.records.is_empty()
+            && round.invalid.is_empty()
+            && round.memory_results.is_empty()
         {
             return;
         }
         self.context.push_round(RoundRecord {
             assistant_text: round.assistant_lines.join("\n"),
             results: round
-                .records
+                .memory_results
                 .iter()
-                .map(|record| RoundResult {
+                .cloned()
+                .chain(round.records.iter().map(|record| RoundResult {
                     command: record.command.describe(),
                     outcome: record.outcome.text(),
-                })
+                }))
                 .collect(),
             invalid: round.invalid.clone(),
         });
@@ -11267,6 +11466,7 @@ fn command_kind(command: &Command) -> &'static str {
         Command::Zoom { .. } => "zoom",
         Command::Keep { .. } => "keep",
         Command::Draw(_) => "draw",
+        Command::Remember { .. } => "remember",
         Command::Note { .. } => "note",
         Command::Ask { .. } => "ask",
         Command::Done { .. } => "done",
@@ -11522,6 +11722,7 @@ mod tests {
     mod page_box;
     mod page_scroll;
     mod readall;
+    mod remember;
     mod same_screen;
     mod unwritten_close;
     mod web_apps;

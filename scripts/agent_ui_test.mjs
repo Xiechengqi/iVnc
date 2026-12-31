@@ -2,6 +2,7 @@
 // BROWSERS=chromium narrows local iteration; default covers Chromium and WebKit.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { memoryEntries, checkMemoryLines, checkUndo } from './agent_memory_cases.mjs';
 import { errorCases, checkErrorCard } from './agent_error_cases.mjs';
 import { readFileSync, mkdtempSync, mkdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -1103,6 +1104,22 @@ const cases=[
   }
  }
 }]),
+['390 px application memories in history, undo by keyboard and reload',async page=>{
+ const memories=memoryEntries();
+ api.tasks=[record(8,'查一下',{memories})];
+ await openHistory(page);
+ await page.locator('.ai-talks li button:first-child').click();
+ await checkMemoryLines(page,false);
+ await page.evaluate(()=>fixture.setLang('en'));
+ await checkMemoryLines(page,true);
+ await checkUndo(page,8,memories,true);
+ await page.reload();
+ await page.waitForFunction(()=>window.fixture?.client.state().connected);
+ await openHistory(page);
+ await page.locator('.ai-talks li button:first-child').click();
+ await assertText(page,'.chat-memory','已撤销：土豆姐');
+ assert.equal(await page.locator('.chat-undo').count(),1);
+}],
 ['conversations show state and time, shared details, scroll position and local Escape',async page=>{
  api.tasks=historyRows();
  const unsafe=api.tasks.at(-1);

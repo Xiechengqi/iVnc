@@ -422,6 +422,24 @@ impl AppStore {
             .ok_or_else(|| ApiError::new("app_not_found", format!("App not found: {}", id)))
     }
 
+    // Keep the app ID reserved during the write, as in delete_with.
+    pub(crate) fn with_desktop<T>(
+        &self,
+        id: &str,
+        action: impl FnOnce(String) -> Result<T, ApiError>,
+    ) -> Result<Option<T>, ApiError> {
+        let conn = self.conn.lock().unwrap();
+        let name = conn
+            .query_row(
+                "SELECT name FROM apps WHERE id=?1 AND app_type='desktop'",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        name.map(action).transpose()
+    }
+
     pub fn get_optional(&self, id: &str) -> Result<Option<ManagedApp>, String> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(

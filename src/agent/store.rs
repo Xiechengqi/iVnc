@@ -1,6 +1,7 @@
 use super::{
     command::CoordinateSpace,
     engine::{ApiKind, EngineConfig},
+    memory::{self, Change, Failure, Outcome},
     pictures::{Kept, LIMIT, MAX_BYTES},
     sources::Links,
     task::{DraggedWindows, Target, TaskMode, TaskRecord, TaskSettings, TaskView},
@@ -148,6 +149,7 @@ pub struct AgentStore {
     pictures: Option<fs::File>,
     // Late model usage and cleanup saves must preserve asynchronously resolved links.
     links: Mutex<HashMap<u64, Links>>,
+    undone: Mutex<HashSet<(u64, String, u64)>>,
     dragged_windows: Mutex<(VecDeque<u64>, HashMap<u64, DraggedWindows>)>,
 }
 
@@ -168,7 +170,11 @@ fn memory_missing() -> ApiError {
     ApiError::new("memory_missing", "Memory not found")
 }
 
-fn memory_text(text: &str, limit: usize, code: &'static str) -> Result<String, ApiError> {
+pub(super) fn memory_text(
+    text: &str,
+    limit: usize,
+    code: &'static str,
+) -> Result<String, ApiError> {
     if text.chars().any(|c| {
         (c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
             || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
@@ -263,6 +269,7 @@ impl AgentStore {
             warned: Mutex::default(),
             pictures: None,
             links: Mutex::default(),
+            undone: Mutex::default(),
             dragged_windows: Mutex::default(),
         })
     }
@@ -394,6 +401,19 @@ impl AgentStore {
                 "An application can have up to 50 memories",
             ));
         }
+        let saved = self.write_memory(&tx, app, entry, name, value)?;
+        tx.commit().map_err(|_| memory_io())?;
+        Ok(saved)
+    }
+
+    fn write_memory(
+        &self,
+        tx: &Connection,
+        app: &str,
+        entry: Option<&str>,
+        name: String,
+        value: String,
+    ) -> Result<Memory, ApiError> {
         let id = entry
             .map(str::to_owned)
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
@@ -418,7 +438,6 @@ impl AgentStore {
         };
         tx.execute(sql, params![id, app, updated, data])
             .map_err(|_| memory_io())?;
-        tx.commit().map_err(|_| memory_io())?;
         Ok(Memory {
             id,
             app: app.to_owned(),
@@ -426,6 +445,134 @@ impl AgentStore {
             value,
             updated,
         })
+    }
+
+    pub(super) fn remember(
+        &self,
+        write: &memory::Write,
+        app_name: String,
+    ) -> Result<Outcome, ApiError> {
+        let mut db = self.db.lock().map_err(|_| memory_io())?;
+        db.busy_timeout(Duration::from_secs(1))
+            .map_err(|_| memory_io())?;
+        let result = self.remember_in(&mut db, write, app_name);
+        let _ = db.busy_timeout(Duration::from_secs(5));
+        result
+    }
+
+    fn remember_in(
+        &self,
+        db: &mut Connection,
+        write: &memory::Write,
+        app_name: String,
+    ) -> Result<Outcome, ApiError> {
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| memory_io())?;
+        let entries = self.read_memories(&tx, Some(&write.app))?;
+        let candidate = &write.candidate;
+        let key = candidate.name.to_lowercase();
+        let old = entries.iter().find(|m| m.name.to_lowercase() == key);
+        if old.is_some_and(|entry| entry.value == candidate.value) {
+            return Ok(Outcome::Already);
+        }
+        if write.handled || (old.is_none() && write.seen) {
+            return Ok(Outcome::Refused("the user changed or removed this memory"));
+        }
+        if write.at_limit {
+            return Ok(Outcome::Refused(
+                "three memories already saved in this task",
+            ));
+        }
+        if old.is_none() && entries.len() >= 50 {
+            return Ok(Outcome::Failed(Failure::MemoryLimit));
+        }
+        let saved = self.write_memory(
+            &tx,
+            &write.app,
+            old.map(|m| m.id.as_str()),
+            old.map_or(&candidate.name, |m| &m.name).clone(),
+            candidate.value.clone(),
+        )?;
+        tx.commit().map_err(|_| memory_io())?;
+        Ok(Outcome::Saved(Change {
+            id: saved.id,
+            app: saved.app,
+            app_name,
+            name: saved.name,
+            value: saved.value,
+            updated: saved.updated,
+            previous: old.map(|m| m.value.clone()),
+            ..Change::default()
+        }))
+    }
+
+    pub(super) fn undo_memory(&self, task: u64, entry: &str) -> Result<(), ApiError> {
+        let mut db = self.db.lock().map_err(|_| memory_io())?;
+        self.flush(&mut db);
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| memory_io())?;
+        let read = |ended| {
+            self.read_tasks(&tx, ended, Some(task))
+                .map_err(|_| memory_io())
+        };
+        let mut record = match read(true)?.pop() {
+            Some(record) => record,
+            None => read(false)?
+                .pop()
+                .ok_or_else(|| ApiError::new("task_not_found", "Unknown agent task"))?,
+        };
+        let change = record
+            .view
+            .memories
+            .iter_mut()
+            .find(|m| m.error.is_none() && m.id == entry)
+            .ok_or_else(memory_missing)?;
+        if change.undone {
+            return Ok(());
+        }
+        let current = self.read_memories(&tx, Some(&change.app))?;
+        if !current.iter().any(|m| {
+            m.id == entry
+                && m.updated == change.updated
+                && m.name == change.name
+                && m.value == change.value
+        }) {
+            return Err(ApiError::new(
+                "memory_changed",
+                "The memory has changed or was deleted",
+            ));
+        }
+        if let Some(previous) = &change.previous {
+            self.write_memory(
+                &tx,
+                &change.app,
+                Some(entry),
+                change.name.clone(),
+                previous.clone(),
+            )?;
+        } else {
+            tx.execute(
+                "DELETE FROM memories WHERE app=?1 AND id=?2",
+                params![change.app, entry],
+            )
+            .map_err(|_| memory_io())?;
+        }
+        change.undone = true;
+        let version = change.updated;
+        let sealed = self.seal_task(&record).map_err(|_| memory_io())?;
+        tx.execute(
+            "UPDATE tasks SET data=?2 WHERE id=?1",
+            params![task, sealed],
+        )
+        .map_err(|_| memory_io())?;
+        tx.commit().map_err(|_| memory_io())?;
+        self.undone
+            .lock()
+            .unwrap()
+            .insert((task, entry.to_owned(), version));
+        Ok(())
     }
 
     pub(crate) fn delete_memory(&self, app: &str, entry: Option<&str>) -> Result<(), ApiError> {
@@ -489,12 +636,18 @@ impl AgentStore {
     fn flush(&self, db: &mut Connection) {
         let pending = std::mem::take(&mut *self.pending.lock().unwrap());
         for mut record in pending.into_values() {
-            self.attach_links(&mut record.view);
+            self.attach_updates(&mut record.view);
             self.save_task(db, &record);
         }
     }
 
-    pub(super) fn attach_links(&self, view: &mut TaskView) {
+    pub(super) fn attach_updates(&self, view: &mut TaskView) {
+        if !view.memories.is_empty() {
+            let undone = self.undone.lock().unwrap();
+            for change in &mut view.memories {
+                change.undone |= undone.contains(&(view.id, change.id.clone(), change.updated));
+            }
+        }
         if !view.tidying && view.state != super::task::TaskState::Done {
             return;
         }
@@ -539,16 +692,20 @@ impl AgentStore {
         }
     }
 
-    fn write_task(&self, db: &mut Connection, record: &TaskRecord) -> Result<(), ()> {
+    fn seal_task(&self, record: &TaskRecord) -> Result<Vec<u8>, ()> {
         let id = record.view.id;
-        let ended = record.view.ended_at.is_some();
         // The WebSocket sends the target alongside the view.
         let data =
             serde_json::to_vec(&(TASK_VERSION, &record.view.target, record)).map_err(|_| ())?;
-        let sealed = self
-            .secrets
+        self.secrets
             .seal(format!("agent.task.{id}").as_bytes(), &data)
-            .map_err(|_| ())?;
+            .map_err(|_| ())
+    }
+
+    fn write_task(&self, db: &mut Connection, record: &TaskRecord) -> Result<(), ()> {
+        let id = record.view.id;
+        let ended = record.view.ended_at.is_some();
+        let sealed = self.seal_task(record)?;
         let tx = db.transaction().map_err(|_| ())?;
         // Never insert here. Usage may arrive after deletion or pruning.
         let changed = tx
@@ -629,6 +786,12 @@ impl AgentStore {
     }
 
     fn remove_tasks(&self, ids: &[u64]) {
+        if !ids.is_empty() {
+            self.undone
+                .lock()
+                .unwrap()
+                .retain(|(id, ..)| !ids.contains(id));
+        }
         for &id in ids {
             self.links.lock().unwrap().remove(&id);
             self.discard_unused(id, &[]);
@@ -1157,6 +1320,149 @@ mod tests {
     }
 
     #[test]
+    fn remembered_changes_are_sealed_and_only_the_task_that_wrote_them_can_undo() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AgentStore::open_at(dir.path()).unwrap();
+        let mut task = write(&store, Input::Stop);
+        let id = task.view.id;
+        let other = write(&store, Input::Stop);
+        store
+            .save_memory("x", None, "Old Alias", "previous private meaning")
+            .unwrap();
+        for name in ["old alias", "new private alias", "edited", "deleted"] {
+            let write = memory::Write {
+                app: "x".into(),
+                candidate: memory::Candidate {
+                    name: name.into(),
+                    value: "@private-account".into(),
+                    source: 0,
+                },
+                handled: false,
+                seen: false,
+                at_limit: false,
+            };
+            let Outcome::Saved(change) = store.remember(&write, "Private App".into()).unwrap()
+            else {
+                panic!()
+            };
+            let before = change.updated;
+            assert!(matches!(
+                store.remember(&write, "X".into()).unwrap(),
+                Outcome::Already
+            ));
+            assert_eq!(store.memories(None).unwrap()[0].updated, before);
+            task.view.memories.push(change);
+        }
+        store
+            .write_task(&mut store.db.lock().unwrap(), &task)
+            .unwrap();
+        drop(store);
+        let bytes = fs::read(dir.path().join("agent.db")).unwrap();
+        for plain in [
+            "previous private meaning",
+            "new private alias",
+            "@private-account",
+            "Private App",
+        ] {
+            assert!(!bytes.windows(plain.len()).any(|w| w == plain.as_bytes()));
+        }
+        let store = AgentStore::open_at(dir.path()).unwrap();
+        let loaded = store.tasks(true, Some(id)).unwrap().pop().unwrap();
+        assert_eq!(loaded.view.memories, task.view.memories);
+        let [old, new, edited, deleted] = loaded.view.memories.as_slice() else {
+            panic!()
+        };
+        assert_eq!(old.name, "Old Alias");
+        assert_eq!(old.previous.as_deref(), Some("previous private meaning"));
+        assert_eq!(
+            store.undo_memory(other.view.id, &new.id).unwrap_err().code,
+            "memory_missing"
+        );
+        store.delete_memory("x", Some(&deleted.id)).unwrap();
+        assert_eq!(
+            store.undo_memory(id, &deleted.id).unwrap_err().code,
+            "memory_changed"
+        );
+        for value in ["manual edit", "@private-account"] {
+            store
+                .save_memory("x", Some(&edited.id), "edited", value)
+                .unwrap();
+            assert_eq!(
+                store.undo_memory(id, &edited.id).unwrap_err().code,
+                "memory_changed"
+            );
+            assert_eq!(store.memories(None).unwrap()[0].value, value);
+        }
+        for _ in 0..2 {
+            store.undo_memory(id, &new.id).unwrap();
+            store.undo_memory(id, &old.id).unwrap();
+        }
+        let rows = store.memories(None).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].id, old.id);
+        assert_eq!(rows[0].value, "previous private meaning");
+        drop(store);
+        let store = AgentStore::open_at(dir.path()).unwrap();
+        let saved = store.tasks(true, Some(id)).unwrap().pop().unwrap();
+        assert_eq!(
+            saved
+                .view
+                .memories
+                .iter()
+                .map(|m| m.undone)
+                .collect::<Vec<_>>(),
+            [true, true, false, false]
+        );
+        store.undo_memory(id, &old.id).unwrap();
+    }
+
+    #[test]
+    fn remember_at_capacity_can_replace_but_never_resurrects_a_deleted_entry() {
+        let store = AgentStore::in_memory();
+        for n in 0..50 {
+            store
+                .save_memory("x", None, &n.to_string(), "first")
+                .unwrap();
+        }
+        let mut write = memory::Write {
+            app: "x".into(),
+            candidate: memory::Candidate {
+                name: "extra".into(),
+                value: "second".into(),
+                source: 0,
+            },
+            handled: false,
+            seen: false,
+            at_limit: false,
+        };
+        assert!(matches!(
+            store.remember(&write, "X".into()).unwrap(),
+            Outcome::Failed(Failure::MemoryLimit)
+        ));
+        write.candidate.name = "12".into();
+        let Outcome::Saved(change) = store.remember(&write, "X".into()).unwrap() else {
+            panic!()
+        };
+        store.delete_memory("x", Some(&change.id)).unwrap();
+        write.seen = true;
+        assert!(matches!(
+            store.remember(&write, "X".into()).unwrap(),
+            Outcome::Refused(_)
+        ));
+        assert_eq!(store.memories(None).unwrap().len(), 49);
+        store
+            .db
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TABLE memories")
+            .unwrap();
+        assert_eq!(
+            store.remember(&write, "X".into()).err().unwrap().code,
+            "memory_io"
+        );
+    }
+
+    #[test]
     fn memory_limits_use_normalized_characters_and_names_are_unique_per_app() {
         let store = AgentStore::in_memory();
         let save =
@@ -1455,6 +1761,7 @@ mod tests {
                 .unwrap();
         }
         let read = store.tasks(true, None).unwrap().pop().unwrap();
+        assert!(read.view.memories.is_empty());
         assert_eq!(read.view.conversation, 1);
         let restored = store.recover(2000).unwrap().unwrap();
         assert_eq!(restored.view.conversation, 2);

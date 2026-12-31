@@ -4,6 +4,7 @@ pub mod context;
 mod conversation;
 pub mod engine;
 pub mod local;
+mod memory;
 pub(crate) mod page;
 mod pictures;
 pub mod port;

@@ -100,6 +100,10 @@ pub enum Command {
         caption: String,
     },
     Draw(Drawing),
+    Remember {
+        name: String,
+        value: String,
+    },
     Note {
         text: String,
     },
@@ -249,6 +253,7 @@ impl Command {
             {
                 self.source()
             }
+            Self::Remember { .. } => "remember".into(),
             Self::Note { text } => format!("note \"{text}\""),
             Self::Ask { text } => format!("ask \"{text}\""),
             Self::Done { text } => text
@@ -376,6 +381,13 @@ impl Command {
                 number_text(*y2),
                 escape_quoted(caption)
             ),
+            Self::Remember { name, value } => {
+                format!(
+                    "remember \"{}\" \"{}\"",
+                    escape_quoted(name),
+                    escape_quoted(value)
+                )
+            }
             Self::Note { text } => format!("note \"{}\"", escape_quoted(text)),
             Self::Ask { text } => format!("ask \"{}\"", escape_quoted(text)),
             Self::Done { text } => text
@@ -1005,6 +1017,7 @@ pub(super) fn parse_command(line: &str) -> Result<Command, String> {
         }
         "zoom" | "keep" => parse_area(scanner, name.eq_ignore_ascii_case("keep")),
         "draw" => parse_draw(scanner),
+        "remember" => parse_remember(scanner.rest().trim()),
         "note" => parse_text_command(scanner, false).and_then(|text| {
             text.ok_or_else(|| "empty text".to_string())
                 .map(|text| Command::Note { text })
@@ -1054,6 +1067,7 @@ fn known_command(name: &str) -> bool {
             | "zoom"
             | "keep"
             | "draw"
+            | "remember"
             | "note"
             | "ask"
             | "done"
@@ -1211,6 +1225,28 @@ fn parse_app_name(tail: &str) -> Result<String, String> {
         return Err("unexpected trailing text".into());
     }
     Ok(unescape(name))
+}
+
+fn parse_remember(tail: &str) -> Result<Command, String> {
+    fn argument(text: &str) -> Option<(&str, &str)> {
+        if let Some(body) = text.strip_prefix('"') {
+            let (i, _) = body
+                .match_indices('"')
+                .find(|(i, _)| !escaped(&body[..*i]))?;
+            Some((&body[..i], &body[i + 1..]))
+        } else {
+            CurlyQuotes::default().split(text.strip_prefix('“')?)
+        }
+    }
+    let expected = "expected two quoted arguments";
+    let (name, rest) = argument(tail).ok_or(expected)?;
+    let (value, "") = argument(rest.trim_start()).ok_or(expected)? else {
+        return Err(expected.into());
+    };
+    Ok(Command::Remember {
+        name: unescape(name),
+        value: unescape(value),
+    })
 }
 
 fn parse_text_command(scanner: Scanner<'_>, optional: bool) -> Result<Option<String>, String> {
@@ -1803,6 +1839,7 @@ pub fn to_agent_action(
         | Command::Keep { .. }
         | Command::Draw(_)
         | Command::Note { .. }
+        | Command::Remember { .. }
         | Command::Ask { .. }
         | Command::Done { .. } => return Ok(None),
     }))
@@ -2074,6 +2111,32 @@ mod tests {
             };
             assert_eq!(parsed.source(), source);
             assert_eq!(*parsed, command(source));
+        }
+    }
+
+    #[test]
+    fn remember_takes_two_quoted_arguments_in_a_stream() {
+        let text = "remember “心动书” “《百年孤独》”\nremember \"my \\\"shop\\\"\" “Blue “Bird” Store”\ndone";
+        assert_eq!(
+            streamed_reply(text),
+            [
+                Line::Command(Command::Remember {
+                    name: "心动书".into(),
+                    value: "《百年孤独》".into()
+                }),
+                Line::Command(Command::Remember {
+                    name: "my \"shop\"".into(),
+                    value: "Blue “Bird” Store".into()
+                }),
+                Line::Command(Command::Done { text: None }),
+            ]
+        );
+        for bad in [
+            r#"remember "n""#,
+            r#"remember n "v""#,
+            "remember “n” “v” more",
+        ] {
+            assert!(parse_command(bad).is_err());
         }
     }
 

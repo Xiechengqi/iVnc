@@ -43,6 +43,9 @@ fn task_json(view: TaskView, detail: bool) -> Value {
         value["error"] = serde_json::json!(error);
     }
     if detail {
+        if !view.memories.is_empty() {
+            value["memories"] = serde_json::json!(view.memories);
+        }
         if view.tidying {
             value["tidying"] = true.into();
         }
@@ -142,6 +145,30 @@ pub async fn tasks(
             let status = match error.code {
                 "task_not_found" => StatusCode::NOT_FOUND,
                 "task_running" => StatusCode::CONFLICT,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            error_response(status, error)
+        }
+    }
+}
+
+pub async fn undo_memory(
+    State(state): State<Arc<SharedState>>,
+    Path((id, entry)): Path<(u64, String)>,
+    headers: HeaderMap,
+) -> Response {
+    if !state.config.agent.enabled || crate::remote::worker::is_worker() {
+        return not_found();
+    }
+    if !crate::remote::gateway::same_origin(&headers) {
+        return (StatusCode::FORBIDDEN, "Invalid request origin").into_response();
+    }
+    match blocking(move || state.agent_service()?.undo_memory(id, &entry)).await {
+        Ok(()) => json_response(StatusCode::OK, serde_json::json!({"ok":true})),
+        Err(error) => {
+            let status = match error.code {
+                "task_not_found" | "memory_missing" => StatusCode::NOT_FOUND,
+                "memory_changed" => StatusCode::CONFLICT,
                 _ => StatusCode::INTERNAL_SERVER_ERROR,
             };
             error_response(status, error)
