@@ -44,6 +44,37 @@ fn page(frame: u64, tab: &str) -> Picture {
     picture
 }
 
+#[test]
+fn open_and_the_local_web_app_share_failed_attempts() {
+    let mut h = apps_in("Browser");
+    h.input(Input::Start {
+        text: "Read".into(),
+    });
+    h.round_with_picture(
+        1,
+        page(1, "New Tab"),
+        apps("Wiki", "https://zh.wikipedia.org/", true),
+    );
+    for turn in 1..=2 {
+        assert_eq!(
+            act_commands(&h.reply(turn, "open \"en.wikipedia.org/wiki/Test\"\n")),
+            [turn]
+        );
+        let result = page(turn + 1, "en.wikipedia.org");
+        h.change_with_scene(result.frame, h.now, 0.9, result.scene.clone());
+        h.result(
+            turn,
+            ActionResult::Opened(result.scene.focused_window_key.unwrap()),
+        );
+        h.tick(400);
+        h.round_with_picture(turn + 1, result, None);
+    }
+    let reason = "not run: wikipedia.org does not answer. Any other site may answer; name it.";
+    refused(&mut h, 3, "start Wiki\n", reason);
+    h.round_with_picture(4, page(4, "en.wikipedia.org"), None);
+    refused(&mut h, 4, "open \"zh.wikipedia.org\"\nreadall\n", reason);
+}
+
 #[track_caller]
 fn submit(h: &mut Harness, turn: u64, address: &str, tab: &str) -> String {
     let id = h.machine.next_command;

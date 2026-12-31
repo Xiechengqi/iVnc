@@ -8,6 +8,7 @@ use xkbcommon::xkb::keysyms::{
 const MAX_LINE_BYTES: usize = 16 * 1024;
 const MAX_TEXT_BYTES: usize = 64 * 1024;
 const INVALID_LINE_CHARS: usize = 200;
+const UNKNOWN_COMMAND: &str = "unknown command";
 const LABEL_CHARS: usize = 120;
 const DRAW_LABEL_CHARS: usize = 80;
 const NORMALIZED_RANGE: f64 = 1000.0;
@@ -23,6 +24,16 @@ const SUPER_L: u32 = 0xffeb;
 pub enum Line {
     Command(Command),
     Invalid { line: String, reason: String },
+}
+
+impl Line {
+    pub(super) fn is_open_attempt(&self) -> bool {
+        match self {
+            Self::Command(command) => matches!(command, Command::Open { .. }),
+            // Redacted prose also says "open", but has the ordinary unknown-line reason.
+            Self::Invalid { line, reason } => line == "open" && reason != UNKNOWN_COMMAND,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -59,6 +70,9 @@ pub enum Command {
     },
     Type {
         text: String,
+    },
+    Open {
+        address: String,
     },
     Key {
         keysyms: Vec<u32>,
@@ -238,6 +252,7 @@ impl Command {
                 label,
             ),
             Self::Type { text } => format!("type {} characters", text.chars().count()),
+            Self::Open { .. } => "open".into(),
             Self::Key { keysyms } => format!("key {}", describe_keysyms(keysyms)),
             Self::ReplaceTab => "replacetab".into(),
             Self::CloseTabs => "closetabs".into(),
@@ -344,6 +359,7 @@ impl Command {
                 label,
             ),
             Self::Type { text } => format!("type \"{}\"", escape_quoted(text)),
+            Self::Open { address } => format!("open \"{}\"", escape_quoted(address)),
             Self::Key { keysyms } => format!("key {}", describe_keysyms(keysyms)),
             Self::ReplaceTab => "replacetab".into(),
             Self::CloseTabs => "closetabs".into(),
@@ -771,7 +787,20 @@ fn before_closing_quote<'a>(raw: &'a str, quote: &str) -> Option<&'a str> {
     raw.trim_end().strip_suffix(quote).filter(|s| !escaped(s))
 }
 
+fn is_open(raw: &str) -> bool {
+    strip_known_bullet(raw.trim_start())
+        .split_whitespace()
+        .next()
+        .is_some_and(|name| name.eq_ignore_ascii_case("open"))
+}
+
 fn length_error(raw: &str, reason: &str) -> Line {
+    if is_open(raw) {
+        return Line::Invalid {
+            line: "open".into(),
+            reason: OPEN_LENGTH.into(),
+        };
+    }
     Line::Invalid {
         line: first_chars(raw.lines().next().unwrap_or_default(), INVALID_LINE_CHARS),
         reason: reason.into(),
@@ -970,10 +999,17 @@ fn parse_complete_line(raw: &str) -> Option<Line> {
     }
     Some(match parse_command(trimmed) {
         Ok(command) => Line::Command(command),
-        Err(reason) => Line::Invalid {
-            line: first_chars(raw, INVALID_LINE_CHARS),
-            reason,
-        },
+        Err(reason) => {
+            let redact = is_open(trimmed)
+                && (reason != UNKNOWN_COMMAND
+                    || trimmed.contains("://")
+                    || trimmed.contains('@')
+                    || trimmed.to_ascii_lowercase().contains("www."));
+            Line::Invalid {
+                line: first_chars(if redact { "open" } else { raw }, INVALID_LINE_CHARS),
+                reason,
+            }
+        }
     })
 }
 
@@ -989,6 +1025,7 @@ pub(super) fn parse_command(line: &str) -> Result<Command, String> {
         "drag" => parse_drag(scanner),
         "scroll" => parse_scroll(scanner),
         "type" => parse_type(scanner),
+        "open" => parse_open(scanner.rest().trim()),
         "key" => parse_key(scanner),
         "wait" => parse_wait(scanner),
         "look" if scanner.rest().trim().is_empty() => Ok(Command::Look),
@@ -1051,7 +1088,7 @@ pub(super) fn parse_command(line: &str) -> Result<Command, String> {
                 .map(|text| Command::Ask { text })
         }),
         "done" => parse_text_command(scanner, true).map(|text| Command::Done { text }),
-        _ => Err("unknown command".into()),
+        _ => Err(UNKNOWN_COMMAND.into()),
     }
 }
 
@@ -1084,6 +1121,7 @@ fn known_command(name: &str) -> bool {
             | "drag"
             | "scroll"
             | "type"
+            | "open"
             | "key"
             | "replacetab"
             | "closetabs"
@@ -1231,6 +1269,74 @@ fn parse_type(scanner: Scanner<'_>) -> Result<Command, String> {
         return Err("empty text".into());
     }
     Ok(Command::Type { text })
+}
+
+const OPEN_LENGTH: &str = "Use an address of at most 2000 characters.";
+
+fn parse_open(tail: &str) -> Result<Command, String> {
+    const HINT: &str = r#"Use open "https://example.org/path" with one HTTP or HTTPS address."#;
+    if tail
+        .split_whitespace()
+        .take_while(|word| !word.starts_with(['"', '“', '\'', '‘']))
+        .nth(1)
+        .is_some()
+    {
+        return Err(UNKNOWN_COMMAND.into());
+    }
+    let (raw, "") = argument(tail).ok_or(HINT)? else {
+        return Err(HINT.into());
+    };
+    let mut address = unescape(raw);
+    if address.contains(|c: char| c.is_whitespace() || c.is_control() || matches!(c, '\\' | '"')) {
+        return Err("Use one address without spaces, line breaks or control characters.".into());
+    }
+    let rest = address
+        .split_once("://")
+        .filter(|(s, _)| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"))
+        .map(|(_, rest)| rest);
+    // URL parsers can repair an empty authority or silently drop empty credentials.
+    let authority = rest
+        .unwrap_or(&address)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap();
+    if authority.contains('@') {
+        return Err("Use an address without a username or password.".into());
+    }
+    if authority.is_empty() || authority.ends_with(':') {
+        return Err(HINT.into());
+    }
+    let bare = rest.is_none();
+    if bare {
+        // Do not turn a single word or number into a host or a numeric IPv4 URL.
+        let host = authority.split(':').next().unwrap();
+        if !authority.starts_with('[')
+            && !host.contains('.')
+            && !host.eq_ignore_ascii_case("localhost")
+        {
+            return Err(HINT.into());
+        }
+        address.insert_str(0, "https://");
+    }
+    if address.chars().count() > 2000 {
+        return Err(OPEN_LENGTH.into());
+    }
+    let url = reqwest::Url::parse(&address).map_err(|_| HINT)?;
+    let host = url.host_str().ok_or(HINT)?;
+    if !host.starts_with('[') {
+        let domain = host.strip_suffix('.').unwrap_or(host);
+        if domain.split('.').any(|label| {
+            label.is_empty()
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        }) {
+            return Err(HINT.into());
+        }
+    }
+    Ok(Command::Open { address })
 }
 
 fn parse_app_name(tail: &str) -> Result<String, String> {
@@ -1886,7 +1992,8 @@ pub fn to_agent_action(
         },
         Command::ReplaceTab => AgentAction::ReplaceTab,
         Command::Type { text } => AgentAction::Type { text: text.clone() },
-        Command::CloseTabs
+        Command::Open { .. }
+        | Command::CloseTabs
         | Command::Wait { .. }
         | Command::Look
         | Command::ReadAll { .. }
@@ -1960,6 +2067,105 @@ mod tests {
                 other => panic!("expected command, got {other:?}"),
             })
             .collect()
+    }
+
+    #[test]
+    fn open_accepts_one_quoted_web_address_and_describes_it_without_secrets() {
+        for (raw, expected) in [
+            ("Example.org/a?b=c#d", "https://Example.org/a?b=c#d"),
+            ("http://localhost:8090/test", "http://localhost:8090/test"),
+            ("[::1]:443", "https://[::1]:443"),
+            ("例子.测试/文章", "https://例子.测试/文章"),
+            ("HTTPS://example.org/@name", "HTTPS://example.org/@name"),
+        ] {
+            let parsed = command(&format!("open \"{raw}\""));
+            assert_eq!(
+                parsed,
+                Command::Open {
+                    address: expected.into()
+                }
+            );
+            assert_eq!(parsed.describe(), "open");
+            assert_eq!(command(&parsed.source()), parsed);
+        }
+        let limit = format!("https://example.org/{}", "a".repeat(1980));
+        assert!(parse_command(&format!("open \"{limit}\"")).is_ok());
+        assert_eq!(
+            parse_command(&format!("open \"{limit}b\"")).unwrap_err(),
+            OPEN_LENGTH
+        );
+    }
+
+    #[test]
+    fn open_prose_is_an_unknown_line_even_when_redacted() {
+        for (raw, expected) in [
+            ("Open the first result.", "Open the first result."),
+            ("  - OPEN this\tpage  ", "  - OPEN this\tpage  "),
+            ("Open https://example.org/private now", "open"),
+            ("open WWW.example.org next", "open"),
+            ("Open mail for user@example.org", "open"),
+        ] {
+            let lines = streamed_reply(raw);
+            assert!(
+                matches!(&lines[..], [Line::Invalid { line, reason }]
+                if line == expected && reason == "unknown command"),
+                "{raw}"
+            );
+            assert!(!lines[0].is_open_attempt());
+        }
+        for raw in [
+            "open",
+            "open example.org",
+            "open \"two words\"",
+            "open “cut off",
+            "open \"https://example.org/private",
+            &format!("open a {}", "x".repeat(MAX_LINE_BYTES)),
+        ] {
+            let lines = streamed_reply(raw);
+            assert!(matches!(&lines[..], [Line::Invalid { line, .. }] if line == "open"));
+            assert!(lines[0].is_open_attempt());
+        }
+        assert!(streamed_reply("open \"example.org\"")[0].is_open_attempt());
+    }
+
+    #[test]
+    fn open_refuses_unsafe_or_ambiguous_addresses_without_echoing_them() {
+        for raw in [
+            "",
+            "words",
+            "two words",
+            "123",
+            "javascript:123",
+            "javascript:alert(1)",
+            "data:text/html,hi",
+            "file:///tmp/x",
+            "chrome://settings",
+            "about:blank",
+            "ftp://example.org",
+            "https://",
+            "https:///foo",
+            "//example.org",
+            "https://:443",
+            "https://bad..org",
+            "https://example.org:99999",
+            "https://@host",
+            "https://user:pass@example.org",
+            "name@example.org",
+            "example.org/a\\n",
+            "https://example.org/a\nb",
+            "example.org/\0",
+            "example.org/a\u{7f}",
+            "https://example.org\\@other.org",
+            "example.org\" \"other.org",
+        ] {
+            let line = format!("open \"{raw}\"");
+            assert!(
+                matches!(parse_complete_line(&line),
+                Some(Line::Invalid {line, reason}) if line == "open" && reason.starts_with("Use ")),
+                "{raw:?}"
+            );
+        }
+        assert!(parse_command("open example.org").is_err());
     }
 
     #[test]

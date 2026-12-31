@@ -19,6 +19,28 @@ fn assistant() -> Harness {
     h
 }
 
+#[test]
+fn open_does_not_grant_an_assistant_permission_to_pay() {
+    let mut h = assistant();
+    h.input(Input::Start {
+        text: "Visit".into(),
+    });
+    h.round_with_picture(1, browser_picture(1, GUIDE), None);
+    assert_eq!(
+        act_commands(&h.reply(1, "open \"example.org\"\nclick 120 80 \"Pay\"")),
+        [1]
+    );
+    let page = browser_picture(2, "Shop - Google Chrome");
+    h.change_with_scene(2, h.now, 0.9, page.scene.clone());
+    h.result(
+        1,
+        ActionResult::Opened(page.scene.focused_window_key.unwrap()),
+    );
+    h.tick(400);
+    notice(&h.round_with_picture(2, page, None), NORMAL);
+    blocked(&h.reply(2, "click 120 80 \"Pay\"\n"), "Pay");
+}
+
 #[track_caller]
 fn notice(effects: &[Effect], expected: &str) {
     let text = request_text(effects);

@@ -200,7 +200,8 @@ impl TaskMachine {
         now: Instant,
         effects: &mut Vec<Effect>,
     ) {
-        if automatic {
+        let requested = self.round.as_ref().and_then(|r| r.seed.read_after_open);
+        if automatic || requested.is_some() {
             // No model turn exists yet. Keep the original request ready to
             // send immediately if the seat cannot produce a copy.
             let Some(round) = self.round.as_mut() else {
@@ -213,7 +214,9 @@ impl TaskMachine {
             self.start_queued_item(
                 QueuedItem::Read(QueuedInput {
                     sequence: 0,
-                    command: Command::ReadAll { part: 1 },
+                    command: Command::ReadAll {
+                        part: requested.map_or(1, |(_, part)| part),
+                    },
                 }),
                 now,
                 effects,
@@ -236,7 +239,12 @@ impl TaskMachine {
         effects: &mut Vec<Effect>,
     ) {
         self.save = true;
-        self.record_command_step(&Command::ReadAll { part: 1 }, &outcome, None, now);
+        let requested = self
+            .round
+            .as_mut()
+            .and_then(|r| r.seed.read_after_open.take());
+        let part = requested.map_or(1, |(_, part)| part);
+        self.record_command_step(&Command::ReadAll { part }, &outcome, None, now);
         if matches!(outcome, CommandOutcome::Preempted { .. }) {
             self.pause(
                 PauseReason::Takeover,
@@ -254,10 +262,13 @@ impl TaskMachine {
             self.close_interrupted_round(now, effects);
             let seed = self.fresh_seed(Vec::new());
             self.begin_seed(seed, now, effects);
-        } else if self.page_copy.text.is_some() {
+        } else if self.page_copy.text.is_some() || requested.is_some() {
             // Ctrl+Shift+Home moved the view. Fetch the top for the same
             // logical request, without synthesizing an assistant reply.
             if let Some(mut round) = self.round.take() {
+                if requested.is_some() {
+                    round.seed.notices.push(outcome.text());
+                }
                 round.seed.after_read = true;
                 self.begin_seed(round.seed, now, effects);
             }

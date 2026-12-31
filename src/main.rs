@@ -1706,6 +1706,25 @@ impl AgentInjector for MainAgentInjector<'_> {
         })
     }
 
+    fn same_client(&self, window: uuid::Uuid) -> bool {
+        let Some(surface) = self
+            .state
+            .seat
+            .get_keyboard()
+            .and_then(|k| k.current_focus())
+        else {
+            return false;
+        };
+        self.state
+            .window_keys
+            .iter()
+            .any(|(id, &key)| key == window && id.same_client_as(&surface.id()))
+    }
+
+    fn address_bar(&self) -> Option<compositor::text_input::BarSelection> {
+        self.state.address_bar()
+    }
+
     fn render_staleness(
         &mut self,
         frame: u64,

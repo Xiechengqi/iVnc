@@ -3,6 +3,7 @@
 //! The seat owns no event sources and never waits. Every timed action step is
 //! examined only when the main loop calls `service` with the current time.
 use super::observer::{Observer, ObserverGuard, SceneState, Staleness, TextFocus};
+use super::text_input::BarSelection;
 use crate::input::{human::HumanInput, keysym::keysym_to_keycode, InputEvent, InputEventData};
 use crate::{agent::page::PageText, clipboard::paste::Shortcut};
 use std::{
@@ -15,6 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
+use xkbcommon::xkb::keysyms::{KEY_Delete, KEY_Return, KEY_l as LOWER_L};
 
 pub const LEASE_TIMEOUT: Duration = Duration::from_secs(6);
 pub const AGENT_PASTE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -30,6 +32,8 @@ const SCROLL_STEP_INTERVAL: Duration = Duration::from_millis(16);
 const SCROLL_STEP_PIXELS: i32 = 120;
 const TYPE_STEP_INTERVAL: Duration = Duration::from_millis(12);
 const TYPE_KEY_LIMIT: usize = 200;
+const BAR_TIMEOUT: Duration = Duration::from_secs(2);
+const BAR_POLL: Duration = Duration::from_millis(20);
 const SHIFT_L: u32 = 0xffe1;
 const CTRL_L: u32 = 0xffe3;
 const ESCAPE: u32 = 0xff1b;
@@ -61,6 +65,8 @@ pub trait AgentInjector {
     fn caps_lock(&self) -> bool;
     fn scene(&self) -> SceneState;
     fn focused_app_id(&self) -> Option<String>;
+    fn same_client(&self, window: uuid::Uuid) -> bool;
+    fn address_bar(&self) -> Option<BarSelection>;
     fn render_staleness(
         &mut self,
         frame: u64,
@@ -113,6 +119,13 @@ impl AutomaticRead {
     }
 }
 
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub enum OpenTarget {
+    CurrentTab,
+    NewTab,
+    WebApp,
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub enum AgentAction {
     Move {
@@ -144,6 +157,12 @@ pub enum AgentAction {
         keysyms: Vec<u32>,
     },
     ReplaceTab,
+    Open {
+        address: String,
+        target: OpenTarget,
+        window: ClickWindow,
+    },
+    SubmitAddress,
     ReadAll {
         part: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -157,6 +176,7 @@ pub enum AgentAction {
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub enum ActionResult {
     Ok,
+    Opened(uuid::Uuid),
     Page(Option<PageText>),
     Rejected(String),
     Stale,
@@ -216,6 +236,9 @@ enum Step {
     Key { keysym: u32, pressed: bool },
     TypeChar { keysym: u32, shift: bool },
     BeginType { text: String },
+    Open(OpenTarget, String),
+    WaitForBar(OpenTarget, String, Instant),
+    SubmitAddress { opened: bool, until: Instant },
     StartPaste { text: String },
     ReadAll(u32, Option<AutomaticRead>),
 }
@@ -750,6 +773,118 @@ impl AgentSeat {
                 }
                 self.mark_partial();
             }
+            Step::Open(target, address) => {
+                let app = injector.focused_app_id().unwrap_or_default();
+                let chrome = if target == OpenTarget::WebApp {
+                    app.starts_with("chrome-") || app.starts_with("chromium-")
+                } else {
+                    chrome_browser(&app)
+                };
+                if !chrome {
+                    self.finish_action(
+                        injector,
+                        now,
+                        ActionResult::Rejected("Open requires a Chrome window".into()),
+                    );
+                    return;
+                }
+                let key = if target == OpenTarget::CurrentTab {
+                    LOWER_L
+                } else {
+                    KEY_T
+                };
+                self.press_agent_key(injector, CTRL_L, now);
+                self.tap(injector, key, now);
+                self.release_agent_key(injector, CTRL_L, now);
+                self.mark_partial();
+                self.next_bar_step(now, Step::WaitForBar(target, address, now + BAR_TIMEOUT));
+            }
+            Step::WaitForBar(target, address, until) => {
+                let scene = injector.scene();
+                let action = self.current_action_mut().unwrap();
+                let origin = action.focus.unwrap();
+                // Ctrl+T from an app window alone may move to another surface.
+                // Once it does, pin the new focus for the rest of the command.
+                let target = if scene.focused_window_key == Some(origin) {
+                    target
+                } else if target == OpenTarget::WebApp
+                    && scene.focused_window_key.is_some()
+                    && injector.same_client(origin)
+                {
+                    action.focus = scene.focused_window_key;
+                    OpenTarget::NewTab
+                } else {
+                    self.finish_action(injector, now, ActionResult::Stale);
+                    return;
+                };
+                let ready = target != OpenTarget::WebApp
+                    && (target == OpenTarget::CurrentTab
+                        || scene
+                            .focused_window_title
+                            .as_deref()
+                            .is_some_and(crate::agent::task::blank_tab))
+                    && injector
+                        .focused_app_id()
+                        .as_deref()
+                        .is_some_and(chrome_browser)
+                    && injector.address_bar() == Some(BarSelection::EmptyOrAll);
+                if !ready && now < until {
+                    self.next_bar_step(now, Step::WaitForBar(target, address, until));
+                } else if !ready || now > until || !injector.commit_text(&address) {
+                    self.finish_action(
+                        injector,
+                        now,
+                        ActionResult::Rejected(
+                            "The Chrome address bar did not get focus. Nothing was typed".into(),
+                        ),
+                    );
+                    return;
+                } else {
+                    self.next_bar_step(
+                        now,
+                        Step::SubmitAddress {
+                            opened: true,
+                            until: now + BAR_TIMEOUT,
+                        },
+                    );
+                }
+            }
+            Step::SubmitAddress { opened, until } => {
+                if self.focus_failure(injector).is_some() {
+                    self.finish_action(injector, now, ActionResult::Stale);
+                    return;
+                }
+                let bar = injector
+                    .focused_app_id()
+                    .as_deref()
+                    .filter(|app| chrome_browser(app))
+                    .and_then(|_| injector.address_bar());
+                // Chrome may still report the pre-insertion selection for a few frames.
+                if bar == Some(BarSelection::EmptyOrAll) && now < until {
+                    self.next_bar_step(now, Step::SubmitAddress { opened, until });
+                    return;
+                }
+                if opened && bar != Some(BarSelection::End) {
+                    self.finish_action(
+                        injector,
+                        now,
+                        ActionResult::Rejected(
+                            "Could not confirm the address in Chrome. Enter was not pressed".into(),
+                        ),
+                    );
+                    return;
+                }
+                if bar == Some(BarSelection::End) {
+                    self.tap(injector, KEY_Delete, now);
+                }
+                self.tap(injector, KEY_Return, now);
+                self.mark_partial();
+                if opened {
+                    let focus = self.current_action_mut().unwrap().focus.unwrap();
+                    self.finish_action(injector, now, ActionResult::Opened(focus));
+                    return;
+                }
+            }
             Step::BeginType { text } => {
                 if injector.commit_text(&text) {
                     self.mark_partial();
@@ -839,6 +974,21 @@ impl AgentSeat {
         if complete {
             self.finish_action(injector, now, ActionResult::Ok);
         }
+    }
+
+    fn next_bar_step(&mut self, now: Instant, step: Step) {
+        self.current_action_mut()
+            .unwrap()
+            .steps
+            .push_front(TimedStep {
+                at: now + BAR_POLL,
+                step,
+            });
+    }
+
+    fn tap<I: AgentInjector>(&mut self, injector: &mut I, key: u32, now: Instant) {
+        self.press_agent_key(injector, key, now);
+        self.release_agent_key(injector, key, now);
     }
 
     fn focus_failure<I: AgentInjector>(&self, injector: &I) -> Option<ActionResult> {
@@ -1301,6 +1451,36 @@ impl RunningAction {
                     at += KEY_GAP;
                 }
             }
+            AgentAction::Open {
+                address,
+                target,
+                window,
+            } => {
+                if focus.is_none() {
+                    return Err("no_focus".into());
+                }
+                steps.push_back(TimedStep {
+                    at: start,
+                    step: Step::CheckWindow(window),
+                });
+                steps.push_back(TimedStep {
+                    at: start,
+                    step: Step::Open(target, address),
+                });
+            }
+            AgentAction::SubmitAddress => {
+                steps.push_back(TimedStep {
+                    at: start,
+                    step: Step::CheckFocus,
+                });
+                steps.push_back(TimedStep {
+                    at: start + BAR_POLL,
+                    step: Step::SubmitAddress {
+                        opened: false,
+                        until: start + BAR_TIMEOUT,
+                    },
+                });
+            }
             AgentAction::ReplaceTab => {
                 steps.push_back(TimedStep {
                     at: start,
@@ -1434,6 +1614,11 @@ fn type_keys(text: &str) -> Option<Vec<(u32, bool)>> {
         .collect()
 }
 
+fn chrome_browser(id: &str) -> bool {
+    id.starts_with("ivnc-chrome-")
+        || matches!(id, "google-chrome" | "chromium" | "chromium-browser")
+}
+
 pub(super) fn readall_app(app_id: Option<&str>) -> bool {
     app_id.is_some_and(|id| !id.trim().is_empty() && !terminal_app_id(id))
 }
@@ -1506,6 +1691,8 @@ mod tests {
         caps_lock: bool,
         scene: SceneState,
         app_id: Option<String>,
+        bar: Option<BarSelection>,
+        same_client: bool,
         staleness: Staleness,
         paste_replies: Vec<mpsc::UnboundedSender<String>>,
         paste_valids: Vec<Arc<AtomicBool>>,
@@ -1525,6 +1712,8 @@ mod tests {
                     ..SceneState::default()
                 },
                 app_id: None,
+                bar: None,
+                same_client: true,
                 staleness: Staleness::Same,
                 paste_replies: Vec::new(),
                 paste_valids: Vec::new(),
@@ -1604,6 +1793,12 @@ mod tests {
         }
         fn focused_app_id(&self) -> Option<String> {
             self.app_id.clone()
+        }
+        fn same_client(&self, _: uuid::Uuid) -> bool {
+            self.same_client
+        }
+        fn address_bar(&self) -> Option<BarSelection> {
+            self.bar
         }
         fn render_staleness(
             &mut self,
@@ -1722,6 +1917,173 @@ mod tests {
             .steps
             .front()
             .map(|step| step.at)
+    }
+
+    fn begin_open(target: OpenTarget) -> Harness {
+        let mut h = Harness::new();
+        let lease = h.acquire(h.base);
+        h.fake.app_id = Some(
+            if target == OpenTarget::WebApp {
+                "chrome-example-Default"
+            } else {
+                "ivnc-chrome-test"
+            }
+            .into(),
+        );
+        h.fake.commit_enabled = true;
+        h.requests
+            .send(AgentRequest::Act {
+                lease,
+                command: 1,
+                frame: 1,
+                focus: h.fake.scene.focused_window_key,
+                action: AgentAction::Open {
+                    address: "https://example.org".into(),
+                    target,
+                    window: (&h.fake.scene).into(),
+                },
+            })
+            .unwrap();
+        h.seat.service(&mut h.fake, h.base);
+        h
+    }
+
+    fn advance_bar(h: &mut Harness) {
+        let next = next_step_at(h).unwrap();
+        h.seat.service(&mut h.fake, next);
+    }
+
+    #[test]
+    fn open_waits_for_chrome_then_types_deletes_and_confirms_once() {
+        for target in [
+            OpenTarget::CurrentTab,
+            OpenTarget::NewTab,
+            OpenTarget::WebApp,
+        ] {
+            let mut h = begin_open(target);
+            let key = if target == OpenTarget::CurrentTab {
+                LOWER_L
+            } else {
+                KEY_T
+            };
+            assert_eq!(
+                h.fake.records,
+                [
+                    Rec::Key(CTRL_L, true),
+                    Rec::Key(key, true),
+                    Rec::Key(key, false),
+                    Rec::Key(CTRL_L, false)
+                ]
+            );
+            h.fake.records.clear();
+            advance_bar(&mut h);
+            assert!(h.fake.records.is_empty());
+            if target == OpenTarget::WebApp {
+                h.fake.scene.focused_window_key = Some(uuid::Uuid::new_v4());
+                h.fake.app_id = Some("ivnc-chrome-test".into());
+            }
+            if target != OpenTarget::CurrentTab {
+                h.fake.scene.focused_window_title = Some("New Tab - Google Chrome".into());
+            }
+            h.fake.bar = Some(BarSelection::EmptyOrAll);
+            advance_bar(&mut h);
+            advance_bar(&mut h); // The old selection is still visible.
+            assert_eq!(h.fake.records, [Rec::Commit(19)]);
+            h.fake.bar = Some(BarSelection::End);
+            advance_bar(&mut h);
+            assert_eq!(
+                h.fake.records,
+                [
+                    Rec::Commit(19),
+                    Rec::Key(KEY_Delete, true),
+                    Rec::Key(KEY_Delete, false),
+                    Rec::Key(KEY_Return, true),
+                    Rec::Key(KEY_Return, false),
+                ]
+            );
+            assert_eq!(
+                h.events.try_recv().unwrap(),
+                AgentEvent::Result {
+                    command: 1,
+                    result: ActionResult::Opened(h.fake.scene.focused_window_key.unwrap()),
+                }
+            );
+            assert!(!h.fake.held_input());
+        }
+    }
+
+    #[test]
+    fn open_times_out_or_loses_focus_without_typing_into_a_field_or_another_window() {
+        for target in [
+            OpenTarget::WebApp,
+            OpenTarget::CurrentTab,
+            OpenTarget::NewTab,
+        ] {
+            let mut h = begin_open(target);
+            h.fake.scene.text_focus = TextFocus::Text;
+            h.seat.service(&mut h.fake, h.base + BAR_TIMEOUT);
+            assert!(matches!(h.events.try_recv(), Ok(AgentEvent::Result {
+                result: ActionResult::Rejected(s), ..
+            }) if s.contains("Nothing was typed")));
+            assert!(!h.fake.held_input());
+            assert_eq!(h.fake.records.len(), 4);
+
+            let mut h = begin_open(target);
+            h.fake.scene.focused_window_key = Some(uuid::Uuid::new_v4());
+            h.fake.scene.focused_window_title = Some("New Tab - Google Chrome".into());
+            h.fake.app_id = Some("google-chrome".into());
+            h.fake.same_client = false;
+            h.fake.bar = Some(BarSelection::EmptyOrAll);
+            advance_bar(&mut h);
+            assert!(matches!(
+                h.events.try_recv(),
+                Ok(AgentEvent::Result {
+                    result: ActionResult::Stale,
+                    ..
+                })
+            ));
+            assert_eq!(h.fake.records.len(), 4);
+            assert!(!h.fake.held_input());
+        }
+    }
+
+    #[test]
+    fn takeover_cancels_open_before_and_after_text_without_leaving_keys_down() {
+        for typed in [false, true] {
+            let mut h = begin_open(OpenTarget::CurrentTab);
+            if typed {
+                h.fake.bar = Some(BarSelection::EmptyOrAll);
+                advance_bar(&mut h);
+            }
+            h.fake.bar = Some(BarSelection::End);
+            h.takeover(mouse_button(), h.base + BAR_POLL + Duration::from_millis(1));
+            h.seat.service(&mut h.fake, h.base + BAR_TIMEOUT);
+            assert!(h.seat.lease.is_none());
+            assert_eq!(h.fake.records.len(), 5 + usize::from(typed));
+            assert!(!h.fake.held_input());
+        }
+    }
+
+    #[test]
+    fn address_confirmation_only_deletes_at_the_end_of_the_chrome_bar() {
+        for (app, bar, delete) in [
+            ("google-chrome", Some(BarSelection::End), true),
+            ("google-chrome", Some(BarSelection::Middle), false),
+            ("google-chrome", None, false),
+            ("editor", Some(BarSelection::End), false),
+        ] {
+            let mut h = Harness::new();
+            h.fake.app_id = Some(app.into());
+            h.fake.bar = bar;
+            let lease = h.acquire(h.base);
+            h.act(lease, 1, AgentAction::SubmitAddress);
+            h.seat.service(&mut h.fake, h.base);
+            advance_bar(&mut h);
+            assert_eq!(h.fake.records.contains(&Rec::Key(KEY_Delete, true)), delete);
+            assert_eq!(h.fake.records.len(), if delete { 4 } else { 2 });
+            assert_eq!(h.fake.records.last(), Some(&Rec::Key(KEY_Return, false)));
+            assert!(!h.fake.held_input());
+        }
     }
 
     fn planned_step_count(action: &AgentAction) -> usize {

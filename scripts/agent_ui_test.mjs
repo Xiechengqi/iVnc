@@ -1534,6 +1534,11 @@ const cases=[
  const key=(number,name,result='ok')=>({number,kind:'key',text:'key '+name,result});
  const type={number:2,kind:'type',text:'type 19 characters',site:'boc.cn',result:'ok'};
  const capsule=page.locator('.agent-capsule-activity');
+ const opened={number:1,kind:'open',text:'open',site:'boc.cn',result:'ok'};
+ await update({steps:[],activity:{kind:'command',label:'open',site:opened.site}});
+ assert.equal(await capsule.textContent(),open);
+ await update({steps:[opened]});
+ assert.equal(await capsule.textContent(),open);
  await update({steps:[key(1,'ctrl+l')],activity:{kind:'command',label:type.text,site:type.site}});
  assert.equal(await capsule.textContent(),open);
  const steps=[key(1,'ctrl+l'),type,key(3,'enter')];
@@ -1583,6 +1588,9 @@ const cases=[
  await all.last().waitFor();
  assert.deepEqual(await all.evaluateAll(items=>items.map(r=>r.value)),[1,2,3]);
  assert.deepEqual(await all.allTextContents(),en?['Press Ctrl+L',open,'Press Enter']:['按 Ctrl+L',open,'按 Enter']);
+ await update({steps:[opened]});
+ assert.deepEqual(await labels(),[open]);
+ assert.deepEqual(await all.allTextContents(),[open]);
  await page.locator('.chat-steps summary').click();
  const answer={steps,summary:en?'The bank lists separate rates for cash and transfers.':'中国银行分别列出了现汇和现钞的买入价。',pages:['中国银行全球门户网站',title]};
  await update({...answer,tidying:true});

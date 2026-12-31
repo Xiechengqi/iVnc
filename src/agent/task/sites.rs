@@ -1,9 +1,10 @@
-// Only remember hosts. In particular, neither a tab's prose nor a URL's
-// path, user information or query is an identifier for the requested site.
+// Site failures are keyed only by host. Keep fingerprints, not the URL
+// or tab title, to recognize a repeated submission in the current tab.
 use super::{
-    address_shortcut, browser_suffix, clean_page_title, page_title, plain_left_click,
-    screen_returns::reload, web_address, web_error_title, AppWindow, Command, CommandOutcome,
-    KEY_Escape, KEY_Return, Round, SceneState, TaskMachine, ALT_L, CTRL_L,
+    address_shortcut, blank_tab, browser_suffix, clean_page_title, page_title, plain_left_click,
+    screen_returns::{self, reload},
+    web_address, web_error_title, AppWindow, Command, CommandOutcome, KEY_Escape, KEY_Return,
+    Round, SceneState, TaskMachine, ALT_L, CTRL_L,
 };
 use std::collections::VecDeque;
 
@@ -115,9 +116,14 @@ pub(super) struct Sites {
     // any typing does not establish a change of address.
     typed: Option<Typed>,
     typed_in_bar: bool,
+    pub(super) cancel_completion: bool,
+    typed_address: Option<u64>,
+    address: Option<u64>,
+    address_title: Option<u64>,
+    pub(super) own_tab: bool,
     bar_typed: bool,
     unopened: Option<String>,
-    focus: Option<uuid::Uuid>,
+    pub(super) focus: Option<uuid::Uuid>,
     // Consume a successful submission or reload at most once, even when
     // the resulting picture is fetched repeatedly.
     pending: bool,
@@ -132,6 +138,11 @@ pub(super) struct Sites {
 
 impl Sites {
     pub(super) fn leave(&mut self) {
+        self.own_tab = false;
+        self.address = None;
+        self.address_title = None;
+        self.typed_address = None;
+        self.cancel_completion = false;
         self.typed = None;
         self.typed_in_bar = false;
         self.bar_typed = false;
@@ -141,6 +152,16 @@ impl Sites {
         self.search_page = false;
         self.search_site_counted = false;
         self.failure_counted = false;
+    }
+
+    pub(super) fn opened(&mut self, focus: uuid::Uuid) {
+        self.leave();
+        self.focus = Some(focus);
+        self.own_tab = true;
+    }
+
+    pub(super) fn already_open(&self, command: &Command) -> bool {
+        self.address.is_some() && self.address == screen_returns::address(command)
     }
 
     pub(super) fn blocked(&self, site: &str) -> bool {
@@ -201,6 +222,7 @@ impl Sites {
     }
 
     pub(super) fn failed(&mut self) {
+        self.address = None;
         if self.pending {
             self.pending = false;
         } else if self.failure_counted {
@@ -228,8 +250,17 @@ impl Sites {
         search: bool,
         in_bar: bool,
     ) {
+        if super::input_command(command)
+            && !matches!(command, Command::Move { .. } | Command::Scroll { .. })
+        {
+            self.cancel_completion = in_bar;
+        }
         match command {
-            Command::Type { text } => {
+            Command::Type { text } | Command::Open { address: text } => {
+                let open = matches!(command, Command::Open { .. });
+                self.typed_address = (open || in_bar)
+                    .then(|| screen_returns::address(command))
+                    .flatten();
                 self.typed = Some(if search {
                     Typed::Search
                 } else {
@@ -240,7 +271,8 @@ impl Sites {
                     self.bar_typed = true;
                     self.unopened = address.map(|host| site(host).to_owned());
                 }
-                if text.ends_with('\n') && !in_bar {
+                if open || (text.ends_with('\n') && !in_bar) {
+                    self.own_tab |= open;
                     self.submit();
                 }
             }
@@ -260,6 +292,8 @@ impl Sites {
             Command::Key { keysyms } if keysyms.as_slice() == [KEY_Escape] && self.typed_in_bar => {
             }
             Command::Key { .. } | Command::Click { .. } | Command::Drag { .. } => {
+                self.address = None;
+                self.typed_address = None;
                 self.typed = None;
                 self.typed_in_bar = false;
             }
@@ -277,6 +311,8 @@ impl Sites {
     }
 
     fn submit(&mut self) {
+        self.address = self.typed_address.take();
+        self.address_title = None;
         let in_bar = self.typed_in_bar;
         self.typed_in_bar = false;
         match self.typed.take() {
@@ -331,6 +367,14 @@ impl Sites {
             return;
         }
         let title = page_title(scene).unwrap_or_default();
+        if self.address.is_some() && !loading && !blank_tab(title) && !title.is_empty() {
+            // Bind a submission to its first settled title. A later navigation
+            // must not suppress a return to that address.
+            let title = xxhash_rust::xxh64::xxh64(super::without_unread_count(title).as_bytes(), 0);
+            if *self.address_title.get_or_insert(title) != title {
+                self.address = None;
+            }
+        }
         let suffix = browser_suffix(title);
         let browser = suffix.is_some() || matches!(window, AppWindow::Browser);
         let web_app = matches!(window.focused(scene), AppWindow::WebApp { .. })
@@ -391,6 +435,7 @@ impl Sites {
                 .as_deref()
                 .is_some_and(|s| matches_host(s, key.unwrap_or(tab)));
         if web_error_title(tab) || bare {
+            self.address = None;
             if self.pending {
                 self.failed();
             }
@@ -435,8 +480,12 @@ impl TaskMachine {
                     })?;
                 self.sites.blocked(&app.site).then(|| app.site.clone())
             }
-            Command::Type { .. } => {
-                let line = self.address_in_bar(round, command, round.next_sequence)?;
+            Command::Type { .. } | Command::Open { .. } => {
+                let line = if let Command::Open { address } = command {
+                    address
+                } else {
+                    self.address_in_bar(round, command, round.next_sequence)?
+                };
                 let Some(host) = host(line) else {
                     return if search_words(line) {
                         self.sites

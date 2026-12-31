@@ -267,6 +267,20 @@ fn alternating_a_reload_key_and_a_click_gives_only_one_reminder() {
 }
 
 #[test]
+fn open_counts_once_when_the_same_screen_returns() {
+    let mut h = browser_task("Visit", browser_picture(2, GUIDE));
+    for turn in 1..=2 {
+        let text = blink(
+            &mut h,
+            turn,
+            &format!("open \"example.org/{turn}\""),
+            browser_picture(turn + 2, GUIDE),
+        );
+        assert_eq!(text.contains(&format!("{SAME}2 tries")), turn == 2);
+    }
+}
+
+#[test]
 fn mixed_retries_count_once_and_leave_another_address_and_control_available() {
     let browser = |frame| browser_picture(frame, GUIDE);
     let mut h = browser_task("Visit", browser(2));

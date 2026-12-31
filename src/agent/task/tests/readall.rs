@@ -14,6 +14,61 @@ fn guide_picture(frame: u64) -> Picture {
     }
 }
 
+#[test]
+fn open_then_readall_waits_for_the_new_window_and_keeps_links_without_an_extra_turn() {
+    let mut h = Harness::apps();
+    h.start_task_with_apps(Some(Ok(RunningApps {
+        window: AppWindow::WebApp {
+            chrome: true,
+            other_site: "start Browser".into(),
+        },
+        current_running: true,
+        ..Default::default()
+    })));
+    assert_eq!(act_commands(&h.text(1, "open \"example.org\"\nrea")), [1]);
+    let key = uuid::Uuid::from_u128(11);
+    let mut page = guide_picture(2);
+    page.scene.focused_window_key = Some(key);
+    page.scene.window_count = 2;
+    h.change_with_scene(2, h.now, 0.9, page.scene.clone());
+    assert!(act_commands(&h.result(1, ActionResult::Opened(key))).is_empty());
+    h.reply(1, "dall\nclick 1 2 \"old picture\"\n");
+    h.tick(400);
+    let read = h.round_with_picture(2, page.clone(), None);
+    assert!(!has_start_turn(&read, 2));
+    assert_eq!(act_commands(&read), [2]);
+    assert!(read.iter().any(|e| matches!(e, Effect::Act {
+        focus: Some(k), frame: 2, action: AgentAction::ReadAll { part: 1, automatic: None }, ..
+    } if *k == key)));
+    let html = br#"<a href="https://museum.example/visit">Tickets</a>"#;
+    let copy = PageText::from_offers(&format!("{PRIVATE} Tickets"), html, 1);
+    assert_eq!(fetches(&h.result(2, ActionResult::Page(copy))), [2]);
+    page.frame = 3;
+    let next = h.round_with_picture(2, page, None);
+    assert!(has_start_turn(&next, 2));
+    assert!(page_prompt(&next).unwrap().contains("[Tickets](link 1)"));
+    assert!(!request_text(&next).contains(AUTO_NOTICE));
+    assert_eq!(h.machine.steps_in_quota, 1);
+    assert_eq!(h.machine.next_command, 3);
+    check_private(&h);
+}
+
+#[test]
+fn open_then_readall_does_not_copy_a_different_window() {
+    let mut h = browser_task("Read", browser_picture(1, NEW_TAB));
+    h.reply(1, "open \"example.org\"\nreadall 2\n");
+    h.result(1, ActionResult::Opened(uuid::Uuid::from_u128(10)));
+    let mut other = guide_picture(2);
+    other.scene.focused_window_key = Some(uuid::Uuid::from_u128(12));
+    h.change_with_scene(2, h.now, 0.9, other.scene.clone());
+    h.tick(400);
+    let effects = h.round_with_picture(2, other.clone(), None);
+    assert!(act_commands(&effects).is_empty());
+    assert_eq!(h.machine.steps.last().unwrap().text, "readall 2");
+    let next = h.round_with_picture(2, other, None);
+    assert!(request_text(&next).contains(NO_TEXT));
+}
+
 fn guide_scroll(h: &mut Harness, turn: u64, command: &str) -> String {
     let next = act_and_fetch(h, turn, command, guide_picture(turn + 1));
     assert!(has_start_turn(&next, turn + 1));

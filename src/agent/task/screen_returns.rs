@@ -29,10 +29,13 @@ fn same_point((x, y): (u32, u32), (u, v): (u32, u32)) -> bool {
 }
 
 pub(super) fn address(command: &Command) -> Option<u64> {
-    let Command::Type { text } = command else {
-        return None;
+    let text = match command {
+        Command::Open { address } => address,
+        Command::Type { text } => text.trim(),
+        _ => return None,
     };
-    Some(xxh64(web_address(text.trim())?.as_str().as_bytes(), 0))
+    let url = web_address(text)?;
+    Some(xxh64(url.as_str().as_bytes(), 0))
 }
 
 pub(super) fn fingerprint(picture: &Picture) -> u64 {
@@ -78,6 +81,10 @@ impl SameScreen {
                     self.pending = true;
                 }
                 Command::Key { keysyms } if reload(keysyms) => self.pending = true,
+                Command::Open { .. } => {
+                    self.submitted = url;
+                    self.pending = true;
+                }
                 Command::Type { text } if text.ends_with('\n') => {
                     self.submitted = url;
                     self.pending |= url.is_some();
