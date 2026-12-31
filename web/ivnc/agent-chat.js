@@ -3,7 +3,7 @@ import { getLang, onLangChange } from './lib/i18n.js?v=1';
 import { dateText, ruleText, scheduleLabel } from './agent-schedule-text.js';
 import { appendLinks, sourceUrl, parseAnswer, renderAnswer, answerCopy, answerLine } from './agent-answer.js';
 import {
-    tr, live, ended, asking, stateText, durationText, createEndTimeFormatter, createActivity, pauseText, errorText, commandText,
+    tr, live, ended, asking, questionText, stateText, durationText, createEndTimeFormatter, createActivity, pauseText, errorText, commandText,
     recentActions, stepFailure, timingText, fmtNumber, taskError, showSettings,
 } from './agent-text.js';
 
@@ -437,7 +437,10 @@ export function createAgentChat(host, { client, onSelect, onMissing, onSchedule,
         }
     }
 
-    function screenDone() { return submit(true); }
+    function quickReply(key) {
+        if (key === 'screenReply' ? current?.permission_click : !current?.permission_click) return;
+        return submit(tr(key));
+    }
 
     // A stop reply only acknowledges the command. The task update confirms
     // that the answer is in the conversation and another start can succeed.
@@ -460,15 +463,15 @@ export function createAgentChat(host, { client, onSelect, onMissing, onSchedule,
         }
     }
 
-    async function submit(onScreen = false) {
+    async function submit(quick) {
         if (!connected || sending || !configured || destroyed) return;
-        if (onScreen ? !asking(current) || answered : busy() || composing) return;
-        const draft = onScreen ? null : input.value;
-        const text = onScreen ? tr('screenReply') : draft.trim();
+        if (quick ? !asking(current) || answered : busy() || composing) return;
+        const draft = quick ? null : input.value;
+        const text = quick || draft.trim();
         if (!text) return;
-        const id = onScreen ? current.conversation : selected;
+        const id = quick ? current.conversation : selected;
         const follow = own() && current.tidying;
-        const adding = onScreen || (own() && !follow);
+        const adding = !!quick || (own() && !follow);
         sending = true;
         error.textContent = '';
         renderInput();
@@ -497,7 +500,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onSchedule,
             if (!adding) desktop?.fold();
         } catch (e) {
             if (destroyed) return;
-            if (onScreen && selected === undefined) desktop?.answerFailed(e);
+            if (quick && selected === undefined) desktop?.answerFailed(e);
             else if (selected === id) error.textContent = errorText(e);
         } finally {
             sending = false;
@@ -530,7 +533,10 @@ export function createAgentChat(host, { client, onSelect, onMissing, onSchedule,
         halt.disabled = send.disabled = !connected || sending;
         const disabled = send.disabled || !configured || answered;
         const card = cards.get(current?.id);
-        if (card) card.screen.disabled = disabled || !own();
+        if (card) {
+            card.screen.disabled = disabled || !own();
+            for (const choice of card.choices || []) choice.disabled = card.screen.disabled;
+        }
         if (screenLink) {
             if (!card || !own() || !asking(current) || answered) screenLink.remove();
             else if (screenLink.parentElement !== card.answer) card.answer.append(screenLink);
@@ -626,7 +632,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onSchedule,
         const detail = node('div', 'chat-service-message');
         const actions = node('div', 'chat-actions');
         const pause = button('chat-pause', '', pauseOrResume);
-        const screen = button('chat-screen-done', tr('screenDone'), screenDone);
+        const screen = button('chat-screen-done', tr('screenDone'), () => quickReply('screenReply'));
         screen.onmousedown = event => { if (document.activeElement === input) event.preventDefault(); };
         const stop = button('chat-stop', tr('stop'), () => control('stop'));
         const again = button('chat-again', t().retry, () => fill(task.request));
@@ -725,14 +731,23 @@ export function createAgentChat(host, { client, onSelect, onMissing, onSchedule,
             const media = illustrated(next) ? JSON.stringify([next.pictures, next.placements]) : undefined;
             const changed = answerText(previous) !== answerText(next) || card.media !== media
                 || JSON.stringify(previous?.links?.numbered) !== JSON.stringify(next.links?.numbered)
-                || asking(previous) !== question || (question && previous.question !== next.question);
+                || asking(previous) !== question || (question && (previous.question !== next.question
+                    || previous.permission_click !== next.permission_click));
             const linked = JSON.stringify(previous?.links) !== JSON.stringify(next.links);
             if (changed) {
                 card.media = media;
                 card.sources = [];
                 answer.replaceChildren();
-                if (question) answer.append(node('strong', '', t().ask), message('chat-text', next.question || ''));
-                else if (hasAnswer(next)) {
+                card.choices = null;
+                if (question) {
+                    answer.append(node('strong', '', t().ask));
+                    if (next.permission_click) {
+                        const choices = node('div', 'chat-actions');
+                        card.choices = ['yes', 'no'].map(key => button('', tr(key), () => quickReply(key)));
+                        choices.append(...card.choices);
+                        answer.append(node('div', 'chat-text', questionText(next)), choices);
+                    } else answer.append(message('chat-text', next.question || ''));
+                } else if (hasAnswer(next)) {
                     card.blocks = parseAnswer(next.summary, media ? next.placements : []);
                     const text = node('div', 'chat-text');
                     renderAnswer(text, card.blocks, (parent, numbers) => renderPictures(parent, numbers, card, picture), next.links?.numbered);
@@ -774,7 +789,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onSchedule,
             pause.hidden = stop.hidden = done;
             pause.textContent = question ? tr('respond') : tr(next.state === 'paused' ? 'resume' : 'pause');
             pause.classList.toggle('chat-respond', question);
-            screen.hidden = !question;
+            screen.hidden = !question || !!next.permission_click;
             screen.disabled = true;
             pause.disabled = stop.disabled = !connected;
             copyAnswer.hidden = !hasAnswer(next);
@@ -817,7 +832,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onSchedule,
         const key = hasAnswer(task) ? JSON.stringify([task.id, task.summary])
             : [task.id, task.state, task.reason, taskError(task), task.corrections?.length || 0, task.question, task.summary].join('/');
         if (announced === key) return;
-        const text = asking(task) ? task.question : hasAnswer(task) ? answerLine(cards.get(task.id)?.blocks || parseAnswer(task.summary))
+        const text = asking(task) ? questionText(task) : hasAnswer(task) ? answerLine(cards.get(task.id)?.blocks || parseAnswer(task.summary))
             : hasResult(task) ? ''
             : task.state === 'paused' ? pauseText(task) : task.corrections?.at(-1) || task.request;
         liveRegion.textContent = [task.tidying ? t().tidying : stateText(task), text].filter(Boolean).join(' · ');
@@ -1028,7 +1043,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onSchedule,
     if (client.state().connected) receive({ type: 'snapshot' });
     translate();
     return {
-        select, refreshTarget, refreshActivity, screenDone, markSeen,
+        select, refreshTarget, refreshActivity, quickReply, markSeen,
         showError(e) { error.textContent = errorText(e); },
         focus() {
             (box.hidden ? busy() ? view : settings : input).focus({ preventScroll: true });

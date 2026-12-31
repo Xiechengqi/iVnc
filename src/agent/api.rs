@@ -42,6 +42,9 @@ fn task_json(view: TaskView, detail: bool) -> Value {
     if let Some(assistant) = view.assistant {
         value["assistant"] = serde_json::json!(assistant);
     }
+    if let Some(label) = view.permission_click {
+        value["permission_click"] = label.into();
+    }
     if let Some(schedule) = view.schedule {
         value["schedule"] = serde_json::json!(schedule);
     }

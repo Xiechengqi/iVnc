@@ -379,6 +379,7 @@ test('AI conversation page', async t => {
                 await run('answer times across calendar and daylight saving boundaries', desktop, 'light', answerCalendar, 'en-US', 'America/New_York');
                 await run('answer times at midnight and on wake', phone, 'light', answerMidnight);
                 for (const locale of ['zh-CN', 'en-US']) {
+                    await run(`assistant click permission at 320 px ${locale}`, { width: 320, height: 640 }, 'dark', clickPermission, locale);
                     await run(`application memories at phone width ${locale}`, phone, 'light', memories, locale);
                     await run(`application list examples and one-tap starts ${locale}`, { width: 320, height: 568 }, 'light', pageExamples, locale);
                     await run(`answer times only for finished tasks with valid timestamps ${locale}`, phone, 'dark', answerStates, locale);
@@ -933,6 +934,42 @@ async function questionLink(page, api, base) {
     await page.locator('.chat-screen-done').click();
     await visible(page, '[data-state=running]');
     assert.equal(await page.locator('.chat-answer a').count(), 0);
+}
+
+async function clickPermission(page, api, base) {
+    await page.goto(base + '/ai');
+    await ready(page);
+    const en = await page.evaluate(() => document.documentElement.lang === 'en');
+    const [yes, no] = en ? ['Yes', 'No'] : ['可以', '不要'];
+    const question = 'Claude wants to click “Place order”. Is that OK?';
+    const prompt = en ? question : 'Claude 想点击「Place order」。可以吗？';
+    await page.locator('.chat-examples button').first().click();
+    await visible(page, '[data-state=running]');
+    const input = page.locator('.chat-input'), choices = page.locator('.chat-question button');
+    await input.fill('Wait for me');
+    const paused = { state: 'paused', reason: 'question', question, assistant: { id: 'a', name: 'Claude' } };
+    api.update(paused);
+    await hasText(page, '.chat-question', question);
+    assert.equal(await choices.count(), 0);
+    for (const reply of [yes, no, 'Wait for me']) {
+        api.update({ ...paused, permission_click: 'Place order' });
+        await choices.first().waitFor();
+        assert.equal(await page.locator('.chat-question .chat-text').textContent(), prompt);
+        assert.deepEqual(await choices.allTextContents(), [yes, no]);
+        assert(await page.locator('.chat-screen-done').isHidden());
+        assert.equal(await input.inputValue(), 'Wait for me');
+        await fit(page);
+        const count = api.messages.length;
+        if (reply === yes) await choices.first().press('Enter');
+        else if (reply === no) {
+            await choices.first().press('Tab');
+            assert(await choices.last().evaluate(el => el === document.activeElement));
+            await page.keyboard.press('Space');
+        } else await input.press('Enter');
+        await visible(page, '[data-state=running]');
+        assert.deepEqual(api.messages.slice(count).map(m => [m.type, m.text]), [['say', reply]]);
+        assert.equal(await choices.count(), 0);
+    }
 }
 
 async function questionReplies(page, api, base) {

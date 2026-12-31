@@ -1469,6 +1469,25 @@ const cases=[
  await assertText(page,'.chat-additions','我已在屏幕上处理好，请继续。');
  assert.equal(await page.locator('.chat-input').inputValue(),'草稿');
 }]),
+['320 px click permission in the capsule and sidebar',async page=>{
+ await page.setViewportSize({width:320,height:600});
+ const paused={state:'paused',reason:'question',assistant:{id:'a',name:'Claude'},permission_click:'提交订单',
+  question:'Claude 想点击「提交订单」。可以吗？'};
+ await moveTask(page,'shared',10,paused);
+ const capsule=page.locator('.agent-capsule');
+ await assertText(page,'.agent-capsule-activity',paused.question);
+ assert.deepEqual(await capsule.locator('.agent-capsule-action:visible').allTextContents(),['可以','不要','回答','查看','停止']);
+ assert(await capsule.evaluate(el=>el.scrollWidth<=el.clientWidth&&el.getBoundingClientRect().right<=innerWidth));
+ await capsule.getByRole('button',{name:'不要'}).press('Enter');
+ await page.waitForFunction(()=>fixture.client.state().task.state==='running');
+ await moveTask(page,'shared',11,{...paused,reason:'restarted'});
+ await capsule.locator('.agent-respond').click();
+ await page.evaluate(()=>fixture.setLang('en'));
+ await assertText(page,'.chat-question','Claude wants to click “提交订单”. Is that OK?');
+ await page.locator('.chat-question').getByRole('button',{name:'Yes'}).press('Space');
+ await page.waitForFunction(()=>fixture.client.state().task.state==='running');
+ assert.deepEqual(messages.map(m=>[m.type,m.text]),[['say','不要'],['say','Yes']]);
+}],
 ['a question leaves focus in the application and an answer from the capsule enables following',async page=>{
  await page.evaluate(()=>fixture.streams.activate('shared'));
  await activeFrame(page,'shared');

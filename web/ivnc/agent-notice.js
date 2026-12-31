@@ -1,5 +1,5 @@
 import { onLangChange } from './lib/i18n.js?v=1';
-import { asking, pauseText, stateText, tr } from './agent-text.js';
+import { asking, questionText, pauseText, stateText, tr } from './agent-text.js';
 import { setPageMark } from './page-mark.js';
 
 const BELL = 'ivnc_agent_bell', SEEN = 'ivnc_agent_seen', CLAIM = 'ivnc_agent_claim';
@@ -110,7 +110,7 @@ export function createAgentNotice({ client, notice, open }) {
 
     function remind() {
         if (!canNotify()) return sound();
-        const text = (asking(task) ? task.question : task.state === 'done' ? task.request : pauseText(task)) || '';
+        const text = (asking(task) ? questionText(task) : task.state === 'done' ? task.request : pauseText(task)) || '';
         const chars = Array.from(text);
         const body = chars.length > 140 ? chars.slice(0, 139).join('') + '…' : text;
         try {
