@@ -1273,6 +1273,28 @@ fn parse_type(scanner: Scanner<'_>) -> Result<Command, String> {
 
 const OPEN_LENGTH: &str = "Use an address of at most 2000 characters.";
 
+// Models sometimes copy "in Chrome" after the example. It never selects an app.
+fn open_suffix(suffix: &str) -> bool {
+    let suffix = suffix.strip_suffix('.').unwrap_or(suffix);
+    if suffix.is_empty() {
+        return true;
+    }
+    let Some((word, name)) = suffix.trim_start().split_once(char::is_whitespace) else {
+        return false;
+    };
+    if !suffix.starts_with(char::is_whitespace) || !word.eq_ignore_ascii_case("in") {
+        return false;
+    }
+    let name = name.trim();
+    if let Some((name, "")) = argument(name) {
+        return !name.trim().is_empty();
+    }
+    name.contains(char::is_alphanumeric)
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || c.is_whitespace() || matches!(c, '-' | '_'))
+}
+
 fn parse_open(tail: &str) -> Result<Command, String> {
     const HINT: &str = r#"Use open "https://example.org/path" with one HTTP or HTTPS address."#;
     if tail
@@ -1283,9 +1305,10 @@ fn parse_open(tail: &str) -> Result<Command, String> {
     {
         return Err(UNKNOWN_COMMAND.into());
     }
-    let (raw, "") = argument(tail).ok_or(HINT)? else {
+    let (raw, suffix) = argument(tail).ok_or(HINT)?;
+    if !open_suffix(suffix) {
         return Err(HINT.into());
-    };
+    }
     let mut address = unescape(raw);
     if address.contains(|c: char| c.is_whitespace() || c.is_control() || matches!(c, '\\' | '"')) {
         return Err("Use one address without spaces, line breaks or control characters.".into());
@@ -2094,6 +2117,43 @@ mod tests {
             parse_command(&format!("open \"{limit}b\"")).unwrap_err(),
             OPEN_LENGTH
         );
+    }
+
+    #[test]
+    fn open_ignores_only_an_optional_in_phrase_and_period() {
+        let expected = command(r#"open "example.org/a""#);
+        for suffix in [
+            "",
+            " in Chrome",
+            " in \"Chrome\"",
+            " in Google Chrome",
+            " in 豆瓣",
+        ] {
+            for period in ["", "."] {
+                let line = format!(r#"open "example.org/a"{suffix}{period}"#);
+                assert_eq!(command(&line), expected, "{line}");
+            }
+        }
+        for suffix in [
+            "in Chrome",
+            " in",
+            " in -",
+            " in \"\"",
+            " in \"Chrome",
+            " in \"Chrome\" now",
+            " on Chrome",
+            " Chrome.",
+            "..",
+            " in Chrome; click 1 2",
+        ] {
+            let raw = format!(r#"open "example.org/private"{suffix}"#);
+            assert!(
+                matches!(parse_complete_line(&raw),
+                Some(Line::Invalid { line, .. }) if line == "open"),
+                "{raw}"
+            );
+        }
+        assert!(parse_command(r#"open "javascript:alert(1)" in Chrome."#).is_err());
     }
 
     #[test]

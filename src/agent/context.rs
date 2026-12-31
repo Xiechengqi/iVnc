@@ -533,7 +533,7 @@ fn operator_instructions(
          move X Y (example: move 400 300); drag X1 Y1 X2 Y2 (example: drag 100 100 300 300)\n\
          scroll X Y up|down|left|right N (N counts screens, not wheel steps: 1 shows the next part of the page, 0.5 half of it, and 3 skips two screens you will not see; example: scroll 500 500 down 1)\n\
          type \"text\" (\\n in text is a line break. Use key enter for Enter)\n\
-         open \"https://example.org\" in Chrome (HTTP or HTTPS). Only readall may follow.\n\
+         open \"https://example.org\" (Browser or web app. Only readall may follow.)\n\
          key combo (e.g. key ctrl+f)\n\
          wait MS (example: wait 1000; ends early when the screen changes)\n\
          look (example: look) ends the batch and inspects a fresh picture\n\
@@ -1014,7 +1014,7 @@ mod tests {
         assert!(request.instructions.contains("\\n in text is a line break"));
         assert!(request.instructions.contains("key enter"));
         assert!(request.instructions.contains(
-            r#"open "https://example.org" in Chrome (HTTP or HTTPS). Only readall may follow."#
+            r#"open "https://example.org" (Browser or web app. Only readall may follow.)"#
         ));
         assert!(request
             .instructions

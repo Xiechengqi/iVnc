@@ -12,7 +12,8 @@ fn apps(name: &str, url: &str, browser: bool) -> Option<Result<RunningApps, Stri
         },
         web_apps: vec![WebApp {
             id: name.to_lowercase(),
-            name: Some(name.to_lowercase()),
+            name: Some(name.to_owned()),
+            running: true,
             site: web_app_site(url).unwrap(),
         }],
         current_running: true,

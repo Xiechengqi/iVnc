@@ -70,22 +70,19 @@ pub(super) fn search_words(line: &str) -> bool {
         && (trimmed.contains(char::is_whitespace) || trimmed.chars().all(|c| c.is_alphanumeric()))
 }
 
-pub(super) fn site(host: &str) -> &str {
+pub(super) fn registrable_site(host: &str) -> Option<&str> {
     if host.contains(':') || host.parse::<std::net::Ipv4Addr>().is_ok() {
-        return host;
+        return Some(host);
     }
-    let mut labels = host.rsplit('.');
-    let last = labels.next().unwrap();
-    let Some(second) = labels.next() else {
-        return host;
-    };
-    let mut len = last.len() + 1 + second.len();
-    if second.len() <= 3 && last.len() == 2 {
-        if let Some(third) = labels.next() {
-            len += 1 + third.len();
-        }
+    if !host.contains('.') {
+        return (!psl::suffix(host.as_bytes()).is_some_and(|s| s.is_known())).then_some(host);
     }
-    &host[host.len() - len..]
+    // Include private suffixes so two tenants of a shared host are different sites.
+    psl::domain_str(host)
+}
+
+pub(super) fn site(host: &str) -> &str {
+    registrable_site(host).unwrap_or(host)
 }
 
 // A bare Chrome error title may omit the port of the submitted address.
@@ -100,6 +97,7 @@ fn matches_host(current: &str, host: &str) -> bool {
 pub(in crate::agent) struct WebApp {
     pub id: String,
     pub name: Option<String>,
+    pub running: bool,
     pub site: String,
 }
 
@@ -459,25 +457,66 @@ impl Sites {
 }
 
 impl TaskMachine {
+    pub(super) fn web_app_named(&self, name: &str) -> Option<&WebApp> {
+        self.web_apps.iter().find(|app| app.id == name).or_else(|| {
+            if self.listed_apps.iter().any(|app| app.id == name) {
+                return None;
+            }
+            let key = name.to_lowercase();
+            self.web_apps
+                .iter()
+                .find(|app| app.name.as_ref().is_some_and(|n| n.to_lowercase() == key))
+        })
+    }
+
+    fn app_for_site(&self, site: &str) -> Option<(&str, bool)> {
+        // The initial list is capped. Before selection use the full inventory,
+        // except for assistants whose list is also pruned on permission changes.
+        let listed_only = self.assistant.is_some() || self.target != super::Target::None;
+        let mut apps = self.web_apps.iter().filter_map(|app| {
+            if app.site != site || (listed_only && !self.listed_apps.iter().any(|a| a.id == app.id))
+            {
+                return None;
+            }
+            Some((app.name.as_deref()?, app.running))
+        });
+        let app = apps.next()?;
+        if apps.next().is_some() || self.sites.blocked(site) {
+            return None;
+        }
+        Some(app)
+    }
+
+    pub(super) fn open_before_selection(&self, address: &str) -> String {
+        let site = super::web_app_site(address);
+        match site.as_deref().and_then(|site| self.app_for_site(site)) {
+            Some((name, true)) => format!("Switch {name:?} first, then use open."),
+            Some((name, false)) => format!("Start {name:?} first, then use open."),
+            None => "Start a browser application first, then use open.".into(),
+        }
+    }
+
+    pub(super) fn suggest_web_app(&mut self, address: &str) -> Option<String> {
+        if !matches!(self.app_window, AppWindow::Browser)
+            || (self.explicit_target && self.target.app_id() == self.cleanup.original.app_id())
+        {
+            return None;
+        }
+        let site = super::web_app_site(address)?;
+        let (name, running) = self.app_for_site(&site)?;
+        let action = if running { "switch" } else { "start" };
+        let notice =
+            format!("{name:?} is the application for this site. Use {action} {name:?}, then open.");
+        self.web_apps_seen.insert(site).then_some(notice)
+    }
+
     pub(super) fn site_refusal(&self, round: &Round, command: &Command) -> Option<CommandOutcome> {
         if self.sites.failures.is_empty() && !self.sites.search_failed {
             return None;
         }
         match command {
             Command::Start { name } | Command::Switch { name } => {
-                let app = self
-                    .web_apps
-                    .iter()
-                    .find(|app| app.id == *name)
-                    .or_else(|| {
-                        if self.listed_apps.iter().any(|app| app.id == *name) {
-                            return None;
-                        }
-                        let key = name.to_lowercase();
-                        self.web_apps
-                            .iter()
-                            .find(|app| app.name.as_ref() == Some(&key))
-                    })?;
+                let app = self.web_app_named(name)?;
                 self.sites.blocked(&app.site).then(|| app.site.clone())
             }
             Command::Type { .. } | Command::Open { .. } => {

@@ -48,7 +48,8 @@ use readall::{PageCopy, ReadDue, ReadOffer};
 pub(super) use sites::WebApp;
 
 pub(super) fn web_app_site(url: &str) -> Option<String> {
-    sites::host(url).map(|host| sites::site(&host).to_owned())
+    let host = sites::host(url)?;
+    sites::registrable_site(&host).map(str::to_owned)
 }
 
 // Until the lease is held, a person's Escape still goes to the application.
@@ -453,6 +454,10 @@ struct Continuation {
     done_check: DoneCheck,
     #[serde(default)]
     cleanup: Option<AppCleanup>,
+    #[serde(default)]
+    explicit_target: bool,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    web_apps_seen: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -4135,6 +4140,7 @@ pub struct TaskMachine {
     pub(super) schedule_follow_up: bool,
     pub(super) launch_app: bool,
     pub(super) target: Target,
+    pub(super) explicit_target: bool,
     apps_enabled: bool,
     pub(super) cleanup: AppCleanup,
     pub(super) initial_apps: Option<String>,
@@ -4143,6 +4149,8 @@ pub struct TaskMachine {
     last_running_apps: Option<Vec<String>>,
     app_window: AppWindow,
     web_apps: Vec<WebApp>,
+    // Sites whose app was already suggested or tried, even if it has since closed.
+    web_apps_seen: BTreeSet<String>,
     target_notice: Option<String>,
     missing: bool,
     window_deadline: Option<Instant>,
@@ -4288,6 +4296,7 @@ impl TaskMachine {
                 inherited: BTreeMap::new(),
             },
             target,
+            explicit_target: false,
             apps_enabled,
             initial_apps: None,
             listed_apps: Vec::new(),
@@ -4295,6 +4304,7 @@ impl TaskMachine {
             last_running_apps: None,
             app_window: AppWindow::Other,
             web_apps: Vec::new(),
+            web_apps_seen: BTreeSet::new(),
             target_notice: None,
             missing: false,
             window_deadline: None,
@@ -4582,6 +4592,8 @@ impl TaskMachine {
         task.no_valid_rounds = saved.no_valid_rounds;
         task.repetition = saved.repetition;
         task.done_check = saved.done_check;
+        task.explicit_target = saved.explicit_target;
+        task.web_apps_seen = saved.web_apps_seen;
         if let Some(cleanup) = saved.cleanup {
             task.cleanup = cleanup;
         }
@@ -4637,6 +4649,8 @@ impl TaskMachine {
                 repetition: self.repetition.clone(),
                 done_check: self.done_check.clone(),
                 cleanup: Some(self.cleanup.clone()),
+                explicit_target: self.explicit_target,
+                web_apps_seen: self.web_apps_seen.clone(),
             });
         }
         record
@@ -5031,12 +5045,17 @@ impl TaskMachine {
                 }
             }
             Input::Retargeted { epoch, result } => {
-                if self.pending_app(epoch, now).is_some_and(|app| {
-                    matches!(app, Command::Start { .. } | Command::Switch { .. })
-                }) {
+                if let Some(Command::Start { name } | Command::Switch { name }) =
+                    self.pending_app(epoch, now)
+                {
                     match result {
                         Ok(target) => self.app_result(Ok(CommandOutcome::Ok), target, now, effects),
-                        Err(error) => self.app_result(Err(error), None, now, effects),
+                        Err(error) => {
+                            if let Some(app) = self.web_app_named(name) {
+                                self.web_apps_seen.insert(app.site.clone());
+                            }
+                            self.app_result(Err(error), None, now, effects)
+                        }
                     }
                 }
             }
@@ -6241,6 +6260,9 @@ impl TaskMachine {
             let loading = self.wait_run.as_ref().is_some_and(|run| run.slow_page);
             let blank = prepared.page.as_ref().is_some_and(|page| page.blank);
             let app = self.web_apps.iter().find(|app| app.id == id);
+            if let Some(app) = app {
+                self.web_apps_seen.insert(app.site.clone());
+            }
             self.sites.observe(
                 &picture.scene,
                 &self.app_window,
@@ -7913,6 +7935,13 @@ impl TaskMachine {
                 reason: "unknown command".into(),
             });
             return;
+        }
+        if let Command::Open { address } = &line {
+            if self.target == Target::None {
+                let notice = self.open_before_selection(address);
+                round.refuse(line, CommandOutcome::WebAppShortcut(notice), true);
+                return;
+            }
         }
         if round.picture.is_none()
             && !(self.schedule_attempted && matches!(line, Command::Done { .. }))
@@ -9873,8 +9902,8 @@ impl TaskMachine {
         })
     }
 
-    fn blocked_shortcut(&self, command: &Command) -> Option<CommandOutcome> {
-        if let Command::Open { .. } = command {
+    fn blocked_shortcut(&mut self, command: &Command) -> Option<CommandOutcome> {
+        if let Command::Open { address } = command {
             let round = self.round.as_ref()?;
             let scene = &round.picture.as_ref()?.scene;
             let reason = if round.input_started > 0
@@ -9888,7 +9917,9 @@ impl TaskMachine {
             {
                 "This page is already open in this tab."
             } else {
-                return None;
+                return self
+                    .suggest_web_app(address)
+                    .map(CommandOutcome::WebAppShortcut);
             };
             return Some(CommandOutcome::WebAppShortcut(reason.into()));
         }

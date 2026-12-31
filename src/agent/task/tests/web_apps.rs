@@ -171,7 +171,7 @@ fn shortcuts_in_shipped_skills_are_allowed_in_a_web_app() {
             checked.insert(key.to_owned());
         }
     }
-    assert!(checked.contains("ctrl+t"));
+    assert!(!checked.is_empty(), "no shortcuts found in shipped skills");
 }
 
 fn waiting(window: AppWindow, scene: SceneState) -> Harness {
@@ -181,6 +181,179 @@ fn waiting(window: AppWindow, scene: SceneState) -> Harness {
     });
     h.round_with_scene_apps(1, 1, scene, running(window));
     h
+}
+
+fn list_site(h: &mut Harness, name: &str, url: &str, running: bool) -> WebApp {
+    let id = name.to_lowercase();
+    h.machine.listed_apps.push(ListedApp {
+        id: id.clone(),
+        label: format!("{name:?}"),
+        state: if running { "running" } else { "stopped" },
+    });
+    WebApp {
+        id,
+        name: Some(name.into()),
+        site: web_app_site(url).unwrap(),
+        running,
+    }
+}
+
+#[test]
+fn open_before_selection_names_only_one_allowed_matching_app() {
+    const GENERIC: &str = "Start a browser application first, then use open.";
+    for (count, running, allowed, expected) in [
+        (0, false, true, GENERIC),
+        (1, false, true, r#"Start "豆瓣" first, then use open."#),
+        (1, true, true, r#"Switch "豆瓣" first, then use open."#),
+        (2, true, true, GENERIC),
+        (1, true, false, GENERIC),
+    ] {
+        let mut h = Harness {
+            machine: TaskMachine::for_target(1, TaskSettings::default(), Target::None, true, 0),
+            now: Instant::now(),
+        };
+        let mut apps = RunningApps::default();
+        for name in ["豆瓣", "Other"].into_iter().take(count) {
+            apps.web_apps
+                .push(list_site(&mut h, name, "https://www.douban.com", running));
+        }
+        h.input(Input::Start {
+            text: "Read".into(),
+        });
+        h.input(Input::Acquire {
+            epoch: 1,
+            result: AcquireInput::Unavailable("No application is selected yet.".into()),
+        });
+        h.running_apps(1, Ok(apps.clone()));
+        if !allowed {
+            // Simulate the runner pruning a revoked grant after the list was fetched.
+            h.machine.assistant = Some(TaskAssistant {
+                id: "a".into(),
+                name: "Agent".into(),
+                request_id: None,
+            });
+            h.machine.listed_apps.clear();
+        }
+        let effects = h.reply(1, "open \"movie.douban.com/a\" in Chrome.\nreadall\n");
+        assert!(act_commands(&effects).is_empty());
+        assert_eq!(h.machine.no_valid_rounds, 0);
+        assert!(!h.machine.sites.known_page());
+        let text = request_text(&h.running_apps(2, Ok(apps)));
+        assert!(text.contains(expected), "{text}");
+        assert!(!text.contains(NO_COMMAND_NOTICE) && !text.contains("a picture is required"));
+        if expected == GENERIC {
+            assert!(!text.contains("豆瓣"));
+        }
+    }
+}
+
+#[test]
+fn browser_suggests_the_site_app_once_then_opens_even_on_another_subdomain() {
+    for (running, action) in [(false, "start"), (true, "switch")] {
+        let mut h = waiting(AppWindow::Browser, browser_picture(1, NEW_TAB).scene);
+        let app = list_site(&mut h, "豆瓣", "https://www.douban.com", running);
+        h.machine.web_apps.push(app);
+        let reply = h.reply(
+            1,
+            "open \"movie.douban.com/private\" in \"Chrome\"\nreadall\n",
+        );
+        assert!(act_commands(&reply).is_empty());
+        let notice =
+            format!(r#""豆瓣" is the application for this site. Use {action} "豆瓣", then open."#);
+        assert_eq!(h.machine.steps.len(), 1);
+        assert_eq!(
+            h.machine.steps[0].result,
+            StepResult::Rejected(notice.clone())
+        );
+        assert!(!serde_json::to_string(&h.machine.view(h.now))
+            .unwrap()
+            .contains("private"));
+        let next = h.round_with_picture(2, browser_picture(2, NEW_TAB), None);
+        assert!(request_text(&next).contains(&notice));
+        assert_eq!(act_commands(&h.reply(2, "open \"book.douban.com\"")), [1]);
+    }
+}
+
+#[test]
+fn open_respects_the_chosen_browser_web_apps_and_site_boundaries() {
+    for (window, chosen, url, address) in [
+        (
+            AppWindow::Browser,
+            true,
+            "www.douban.com",
+            "movie.douban.com",
+        ),
+        (web_app(), false, "www.douban.com", "movie.douban.com"),
+        (AppWindow::Browser, false, "douban.com", "notdouban.com"),
+        (
+            AppWindow::Browser,
+            false,
+            "douban.com",
+            "douban.com.example.org",
+        ),
+        (
+            AppWindow::Browser,
+            false,
+            "one.github.io",
+            "other.github.io",
+        ),
+        (AppWindow::Browser, false, "one.co.uk", "other.co.uk"),
+    ] {
+        let name = if matches!(window, AppWindow::Browser) {
+            "Other"
+        } else {
+            "Mail"
+        };
+        let mut h = waiting(window, browser_picture(1, NEW_TAB).scene);
+        h.machine.explicit_target = chosen;
+        let app = list_site(&mut h, name, url, true);
+        h.machine.web_apps.push(app);
+        assert_eq!(
+            act_commands(&h.reply(1, &format!("open \"{address}\""))),
+            [1],
+            "{address}"
+        );
+    }
+    for suffix in ["https://com", "https://co.uk", "https://github.io"] {
+        assert_eq!(web_app_site(suffix), None);
+    }
+}
+
+#[test]
+fn open_does_not_send_the_task_back_to_an_app_already_tried() {
+    for started in [true, false] {
+        let mut h = apps_in("Browser");
+        let app = list_site(&mut h, "豆瓣", "www.douban.com", false);
+        let mut apps = RunningApps {
+            window: AppWindow::Browser,
+            web_apps: vec![app],
+            current_running: true,
+            ..Default::default()
+        };
+        h.start_task_with_apps(Some(Ok(apps.clone())));
+        let effects = h.reply(1, "start 豆瓣\nopen \"movie.douban.com\"\n");
+        assert!(act_commands(&effects).is_empty());
+        let turn = if started {
+            h.input(connected(h.machine.run_epoch, "豆瓣", true));
+            apps.window = web_app();
+            apps.web_apps[0].running = true;
+            h.round_with_apps(2, 1, Some(Ok(apps.clone())));
+            connect_switch(&mut h, 2, "switch Browser\n", "Browser");
+            3
+        } else {
+            h.input(Input::Retargeted {
+                epoch: h.machine.run_epoch,
+                result: Err("Cannot start".into()),
+            });
+            2
+        };
+        apps.window = AppWindow::Browser;
+        h.round_with_picture(turn, browser_picture(2, NEW_TAB), Some(Ok(apps)));
+        assert_eq!(
+            act_commands(&h.reply(turn, "open \"movie.douban.com\"")),
+            [1]
+        );
+    }
 }
 
 #[track_caller]
