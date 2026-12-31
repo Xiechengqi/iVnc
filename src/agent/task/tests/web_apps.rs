@@ -366,9 +366,54 @@ fn assert_open(effects: &[Effect], expected: OpenTarget) {
 }
 
 #[test]
+fn open_refuses_a_changed_tab_window_or_window_count_and_prior_input() {
+    let changed = StepResult::Rejected("The screen changed. Use open on the next picture.".into());
+    let check = |app, before, after| {
+        let mut h = waiting(app, before);
+        h.change_with_scene(2, h.now, 0.01, after);
+        assert!(act_commands(&h.reply(1, "open \"example.org/a\"")).is_empty());
+        assert_eq!(h.machine.steps.last().unwrap().result, changed);
+    };
+    let tab = browser_picture(1, GUIDE).scene;
+    let blank = browser_picture(1, NEW_TAB).scene;
+    check(
+        AppWindow::Browser,
+        tab.clone(),
+        browser_picture(2, START_PAGE).scene,
+    );
+    check(web_app(), blank, tab.clone());
+    check(web_app(), tab.clone(), scene());
+    check(web_app(), scene(), tab);
+    let key = scene().focused_window_key;
+    for (focus, count) in [
+        (Some(uuid::Uuid::from_u128(11)), 1),
+        (None, 1),
+        (key, 0),
+        (key, 2),
+    ] {
+        let mut after = scene();
+        after.focused_window_key = focus;
+        after.window_count = count;
+        check(web_app(), scene(), after);
+    }
+
+    let mut h = waiting(web_app(), scene());
+    assert_eq!(
+        act_commands(&h.reply(1, "move 100 100\nopen \"example.org/a\"")),
+        [1]
+    );
+    assert!(act_commands(&h.result(1, ActionResult::Ok)).is_empty());
+    assert_eq!(h.machine.steps.last().unwrap().result, changed);
+}
+
+#[test]
 fn open_preserves_existing_tabs_reuses_its_own_and_displays_only_the_host() {
     for (window, initial, target) in [
-        (web_app(), scene(), OpenTarget::WebApp),
+        (
+            web_app(),
+            browser_picture(1, "www.douban.com_/").scene,
+            OpenTarget::WebApp,
+        ),
         (
             AppWindow::Browser,
             browser_picture(1, NEW_TAB).scene,
@@ -381,22 +426,38 @@ fn open_preserves_existing_tabs_reuses_its_own_and_displays_only_the_host() {
         ),
     ] {
         let mut h = waiting(window.clone(), initial);
+        let loaded = SceneState {
+            focused_window_title: Some("豆瓣".into()),
+            text_focus: TextFocus::Text,
+            ..scene()
+        };
+        if target == OpenTarget::WebApp {
+            h.change_with_scene(2, h.now, 0.01, loaded.clone());
+        }
         let effects = h.reply(
             1,
             "open \"example.org/a?q=private\"\nclick 100 100 \"stale\"\nreadall\n",
         );
         assert_open(&effects, target);
+        if target == OpenTarget::WebApp {
+            assert!(effects.iter().any(|e| matches!(e,
+                Effect::Act { frame: 2, focus, action: AgentAction::Open { window, .. }, .. }
+                    if *focus == loaded.focused_window_key && *window == ClickWindow::from(&loaded)
+            )));
+        }
         let activity = h.machine.activity().unwrap();
         assert_eq!(activity.label.as_deref(), Some("open"));
         assert_eq!(activity.site.as_deref(), Some("example.org"));
-        let mut page = browser_picture(2, "Results - Google Chrome");
+        let mut page = browser_picture(3, "Results - Google Chrome");
         if target == OpenTarget::WebApp {
             page.scene.focused_window_key = Some(uuid::Uuid::from_u128(11));
             page.scene.window_count = 2;
         }
         let key = page.scene.focused_window_key.unwrap();
-        h.change_with_scene(2, h.now, 0.9, page.scene.clone());
+        h.change_with_scene(3, h.now, 0.9, page.scene.clone());
         let result = h.result(1, ActionResult::Opened(key));
+        assert_eq!(h.machine.sites.focus, Some(key));
+        assert!(h.machine.sites.own_tab);
         assert!(act_commands(&result).is_empty() && fetches(&result).is_empty());
         assert_eq!(h.machine.steps_in_quota, 1);
         assert_eq!(h.machine.steps.len(), 1);
@@ -411,12 +472,13 @@ fn open_preserves_existing_tabs_reuses_its_own_and_displays_only_the_host() {
         h.tick(400);
         let second = h.round_with_picture(2, page.clone(), running(window.clone()));
         assert!(has_start_turn(&second, 2));
+        assert_eq!(h.machine.view(h.now).pages.last().unwrap(), "Results");
         assert!(act_commands(&h.reply(2, "open \"https://example.org/a?q=private\"\n")).is_empty());
         assert_eq!(
             h.machine.steps.last().unwrap().result,
             StepResult::Rejected("This page is already open in this tab.".into())
         );
-        page.frame = 3;
+        page.frame = 4;
         let next = h.round_with_picture(3, page, running(window));
         assert!(request_text(&next).contains("already open in this tab"));
         assert_open(

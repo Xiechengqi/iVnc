@@ -101,6 +101,35 @@ impl From<&SceneState> for ClickWindow {
     }
 }
 
+impl ClickWindow {
+    pub(crate) fn allows_open(
+        &self,
+        focus: Option<uuid::Uuid>,
+        scene: &SceneState,
+        web_app: bool,
+    ) -> bool {
+        if focus.is_none()
+            || focus != scene.focused_window_key
+            || scene.window_count == 0
+            || self.window_count != scene.window_count
+        {
+            return false;
+        }
+        // Ctrl+T leaves the app page alone even if it finished loading.
+        // A different browser title could be the user's tab.
+        if web_app {
+            return [&self.title, &scene.focused_window_title]
+                .into_iter()
+                .all(|title| {
+                    title
+                        .as_deref()
+                        .is_some_and(|t| crate::agent::task::browser_suffix(t).is_none())
+                });
+        }
+        self.title == scene.focused_window_title && self.text_focus == scene.text_focus
+    }
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct AutomaticRead {
     #[serde(flatten)]
@@ -236,7 +265,7 @@ enum Step {
     Key { keysym: u32, pressed: bool },
     TypeChar { keysym: u32, shift: bool },
     BeginType { text: String },
-    Open(OpenTarget, String),
+    Open(OpenTarget, String, ClickWindow),
     WaitForBar(OpenTarget, String, Instant),
     SubmitAddress { opened: bool, until: Instant },
     StartPaste { text: String },
@@ -773,10 +802,17 @@ impl AgentSeat {
                 }
                 self.mark_partial();
             }
-            Step::Open(target, address) => {
+            Step::Open(target, address, window) => {
+                let focus = self.current_action_mut().and_then(|a| a.focus);
+                let web_app = target == OpenTarget::WebApp;
+                if !window.allows_open(focus, &injector.scene(), web_app) {
+                    self.finish_action(injector, now, ActionResult::Stale);
+                    return;
+                }
                 let app = injector.focused_app_id().unwrap_or_default();
-                let chrome = if target == OpenTarget::WebApp {
-                    app.starts_with("chrome-") || app.starts_with("chromium-")
+                let chrome = if web_app {
+                    !chrome_browser(&app)
+                        && (app.starts_with("chrome-") || app.starts_with("chromium-"))
                 } else {
                     chrome_browser(&app)
                 };
@@ -1461,11 +1497,7 @@ impl RunningAction {
                 }
                 steps.push_back(TimedStep {
                     at: start,
-                    step: Step::CheckWindow(window),
-                });
-                steps.push_back(TimedStep {
-                    at: start,
-                    step: Step::Open(target, address),
+                    step: Step::Open(target, address, window),
                 });
             }
             AgentAction::SubmitAddress => {
@@ -1919,7 +1951,7 @@ mod tests {
             .map(|step| step.at)
     }
 
-    fn begin_open(target: OpenTarget) -> Harness {
+    fn queue_open(target: OpenTarget) -> Harness {
         let mut h = Harness::new();
         let lease = h.acquire(h.base);
         h.fake.app_id = Some(
@@ -1944,6 +1976,11 @@ mod tests {
                 },
             })
             .unwrap();
+        h
+    }
+
+    fn begin_open(target: OpenTarget) -> Harness {
+        let mut h = queue_open(target);
         h.seat.service(&mut h.fake, h.base);
         h
     }
@@ -1960,7 +1997,13 @@ mod tests {
             OpenTarget::NewTab,
             OpenTarget::WebApp,
         ] {
-            let mut h = begin_open(target);
+            let mut h = queue_open(target);
+            if target == OpenTarget::WebApp {
+                h.fake.scene.focused_window_title = Some("豆瓣".into());
+                h.fake.scene.text_focus = TextFocus::Text;
+                h.fake.staleness = Staleness::Unknown;
+            }
+            h.seat.service(&mut h.fake, h.base);
             let key = if target == OpenTarget::CurrentTab {
                 LOWER_L
             } else {
@@ -2009,6 +2052,40 @@ mod tests {
                 }
             );
             assert!(!h.fake.held_input());
+        }
+    }
+
+    #[test]
+    fn open_rechecks_the_window_before_sending_the_shortcut() {
+        for target in [
+            OpenTarget::CurrentTab,
+            OpenTarget::NewTab,
+            OpenTarget::WebApp,
+        ] {
+            let mut h = queue_open(target);
+            h.fake.scene.focused_window_title = Some("Personal - Google Chrome".into());
+            h.seat.service(&mut h.fake, h.base);
+            assert!(h.fake.records.is_empty());
+            assert!(matches!(
+                h.events.try_recv(),
+                Ok(AgentEvent::Result {
+                    result: ActionResult::Stale,
+                    ..
+                })
+            ));
+        }
+        for change in ["focus", "dialog", "browser", "takeover"] {
+            let mut h = queue_open(OpenTarget::WebApp);
+            match change {
+                "focus" => h.fake.scene.focused_window_key = Some(uuid::Uuid::new_v4()),
+                "dialog" => h.fake.scene.window_count += 1,
+                "browser" => h.fake.app_id = Some("chromium-browser".into()),
+                _ => {
+                    h.takeover(mouse_button(), h.base);
+                }
+            }
+            h.seat.service(&mut h.fake, h.base);
+            assert!(h.fake.records.iter().all(|r| *r == Rec::Human), "{change}");
         }
     }
 

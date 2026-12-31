@@ -487,7 +487,7 @@ pub(super) struct ListedApp {
     pub state: &'static str,
 }
 
-fn browser_suffix(title: &str) -> Option<&'static str> {
+pub(crate) fn browser_suffix(title: &str) -> Option<&'static str> {
     [" - Google Chrome", " - Chromium", " — Mozilla Firefox"]
         .into_iter()
         .find(|suffix| title.ends_with(suffix))
@@ -9905,15 +9905,22 @@ impl TaskMachine {
     fn blocked_shortcut(&mut self, command: &Command) -> Option<CommandOutcome> {
         if let Command::Open { address } = command {
             let round = self.round.as_ref()?;
-            let scene = &round.picture.as_ref()?.scene;
+            let pictured = &round.picture.as_ref()?.scene;
+            let scene = self.latest_scene();
+            let target = self.open_target(&scene);
+            let web_app = target == Some(OpenTarget::WebApp);
             let reason = if round.input_started > 0
-                || !self.same_window(scene)
-                || self.latest_windows != scene.window_count
-            {
+                || !ClickWindow::from(pictured).allows_open(
+                    pictured.focused_window_key,
+                    &scene,
+                    web_app,
+                ) {
                 "The screen changed. Use open on the next picture."
-            } else if self.open_target(scene).is_none() {
+            } else if target.is_none() {
                 "Use open in a focused Chrome window."
-            } else if self.sites.already_open(command) && !page_title(scene).is_some_and(blank_tab)
+            } else if !web_app
+                && self.sites.already_open(command)
+                && !page_title(&scene).is_some_and(blank_tab)
             {
                 "This page is already open in this tab."
             } else {
@@ -9945,6 +9952,18 @@ impl TaskMachine {
             format!("No address bar here. For other sites, {other_site}.")
         };
         Some(CommandOutcome::WebAppShortcut(reason))
+    }
+
+    fn latest_scene(&self) -> SceneState {
+        SceneState {
+            focused_window_key: self.latest_focus,
+            focused_window_title: self.latest_title.clone(),
+            window_count: self.latest_windows,
+            text_focus: self.latest_text_focus,
+            blank: self.latest_blank,
+            can_read_page: self.latest_can_read_page,
+            cursor_shape: self.latest_cursor_shape.clone(),
+        }
     }
 
     fn open_target(&self, scene: &SceneState) -> Option<OpenTarget> {
@@ -10151,7 +10170,11 @@ impl TaskMachine {
         let Some(picture) = round.picture.as_ref() else {
             return;
         };
-        let picture_frame = picture.frame;
+        let picture_frame = if matches!(command, Command::Open { .. }) {
+            self.latest_frame
+        } else {
+            picture.frame
+        };
         let picture_focus = picture.scene.focused_window_key;
         // At dispatch the queue holds *later* inputs. Only completed inputs establish focus.
         let bar_line = self.bar_line(
@@ -10177,12 +10200,13 @@ impl TaskMachine {
                 let Command::Open { address } = &command else {
                     return;
                 };
+                let scene = self.latest_scene();
                 AgentAction::Open {
                     address: address.clone(),
                     target: self
-                        .open_target(&picture.scene)
+                        .open_target(&scene)
                         .expect("checked by blocked_shortcut"),
-                    window: ClickWindow::from(&picture.scene),
+                    window: ClickWindow::from(&scene),
                 }
             }
             Err(reason) => {
