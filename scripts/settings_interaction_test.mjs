@@ -346,7 +346,7 @@ const cases = [
         assert.equal(await list.locator('b,img').count(),0);
         assert((await list.textContent()).includes(original.value));
         assert.equal(await frame.locator('#memory-title').textContent(),'AI 记忆');
-        assert.equal(await frame.locator('#memory-help').textContent(),'告诉 AI 你的叫法，比如“土豆姐”是谁。只有操作这个应用时，AI 才会看到内容；在其他应用里只看到名称。');
+        assert.match(await frame.locator('#memory-help').textContent(),/叫法和习惯.*其他应用.*只能看到叫法/);
         assert.equal(await frame.locator('#memory-privacy').textContent(),'会随任务发给你设置的模型服务，请不要写密码或验证码。');
         assert(await frame.locator('.app-modal').evaluate(el=>el.scrollWidth<=el.clientWidth+1));
         await section.getByRole('button',{name:'添加记忆'}).click();
@@ -400,6 +400,58 @@ const cases = [
         assert(writes.every(c=>c.csrf==='fixture-csrf'));
         assert.deepEqual(writes[2].body,{name:'土豆姐',value:'@new'});
         assert(!calls.some(c=>c.url==='/api/apps/builtin-chrome' && c.method!=='GET'));
+
+        await page.setViewportSize({width:320,height:640});
+        for (const en of [true,false]) {
+            await page.emulateMedia({colorScheme:en?'dark':'light'});
+            if (!en) await frame.locator('#lang-toggle').click();
+            await edit();
+            const names=section.getByRole('group',{name:en?'Names':'叫法',exact:true});
+            const habits=section.getByRole('group',{name:en?'Habits':'习惯',exact:true});
+            await names.getByText(original.name).waitFor();
+            const help=en?'Habits you mention in chat are noted here automatically. You can also add them yourself. They are used only in this app.'
+                :'你在对话里说过的习惯，AI 会自己记下，也可以在这里添加。只在操作这个应用时使用。';
+            await habits.getByText(help,{exact:true}).waitFor();
+            const add=habits.getByRole('button',{name:en?'Add habit':'添加习惯'});
+            await add.press('Enter');
+            const field=section.getByRole('textbox',{name:en?'Habit':'习惯'});
+            assert.equal(await section.getByRole('textbox').count(),1);
+            assert(await field.evaluate(el=>el===document.activeElement));
+            assert.equal(await field.getAttribute('placeholder'),en?'For example: I only watch videos from the last year':'例如：搜视频我只看最近一年的');
+            const words=en?'I prefer the newest videos':'搜视频我只看最近一年的';
+            await field.fill(words);
+            await page.keyboard.press('Escape');
+            await frame.locator('#memory-question').getByText(en?/unsaved/:/放弃修改/).waitFor();
+            await frame.locator('#memory-keep').click();
+            assert(await field.evaluate(el=>el===document.activeElement));
+            assert.equal(await field.inputValue(),words);
+            await field.press('Enter');
+            await habits.getByText(words,{exact:true}).waitFor();
+            assert(!await names.getByText(words).count());
+            await habits.getByRole('button',{name:en?'Edit':'编辑'}).click();
+            assert.equal(await field.inputValue(),words);
+            const changed='<img src=x>'+'x'.repeat(180);
+            await field.fill(changed);
+            await frame.locator('#memory-save').click();
+            await habits.getByText(changed,{exact:true}).waitFor();
+            assert.equal(await habits.locator('img').count(),0);
+            assert(await frame.locator('.app-modal').evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+            await habits.getByRole('button',{name:en?'Delete':'删除'}).click();
+            assert((await frame.locator('#memory-question').textContent()).includes(changed));
+            await frame.locator('#memory-accept').click();
+            await habits.getByText(changed).waitFor({state:'hidden'});
+            assert.deepEqual(memories,[original]);
+            const changes=calls.filter(c=>c.url.startsWith(url)&&c.method!=='GET').slice(-3);
+            assert.deepEqual(changes.map(c=>[c.method,c.body]),[['POST',{value:words}],['PUT',{value:changed}],['DELETE',null]]);
+            assert(changes.every(c=>c.csrf==='fixture-csrf'));
+            await add.click();
+            await field.fill('unsaved');
+            await frame.locator('#memory-cancel').click();
+            await frame.locator('#memory-accept').click();
+            await add.waitFor();
+            assert(await add.evaluate(el=>el===document.activeElement));
+            await frame.locator('#modal-close').click();
+        }
     }],
     ['F1 F2 – Settings shows the translated exit reason, including literal application output', async ({page,frame}) => {
         const reasons = [

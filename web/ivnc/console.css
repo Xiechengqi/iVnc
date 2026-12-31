@@ -833,8 +833,9 @@ body.app-dialog-only > .console-shell { display: none; }
 /* Per-application AI skills and memory */
 #app-skills, #app-memories { overflow-wrap: anywhere; }
 :is(#app-skills, #app-memories) .btn { min-height: 34px; }
-#skill-help, #memory-help, #memory-privacy { line-height: 1.5; margin-bottom: 10px; }
-#skill-list, #memory-list { margin-bottom: 10px; }
+#skill-help, #memory-help, #memory-privacy, #memory-habit-help { line-height: 1.5; margin-bottom: 10px; }
+#memory-groups h4 { margin: 16px 0 6px; font-size: 14px; color: var(--text-main); }
+#skill-list, #memory-list, #memory-habit-list { margin-bottom: 10px; }
 .skill-item { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; padding: 10px 0; border-bottom: 1px solid var(--border); }
 .skill-summary { flex: 1 1 240px; min-width: 0; font-size: 13px; line-height: 1.5; }
 .skill-summary strong { color: var(--text-main); }

@@ -91,10 +91,24 @@ async fn install_records_exact_files_and_the_ai_snapshot_and_survives_edits() {
     let origin = json!({"source":"official","id":"xiaohongshu","version":package["version"],
         "skills":{"search-and-plan":format!("{:x}", Sha256::digest(&raw))}});
     let detail = || get_app(State(state.clone()), Path(id.to_owned()));
+    let before = response(detail().await, StatusCode::OK).await;
+    assert_eq!(before["market"], origin);
+    let skills = skill_list(&state, id).await;
+    let memories = state.memory_store(true).unwrap().unwrap();
+    memories
+        .save_memory(id, None, "private name", "private meaning")
+        .unwrap();
+    memories.save_memory(id, None, "", "private habit").unwrap();
+    assert_eq!(response(detail().await, StatusCode::OK).await, before);
+    assert_eq!(skill_list(&state, id).await, skills);
+    let after = state.skills.snapshot(id);
+    assert_eq!(after.len(), snapshot.len());
     assert_eq!(
-        response(detail().await, StatusCode::OK).await["market"],
-        origin
+        after["search-and-plan"].body,
+        snapshot["search-and-plan"].body
     );
+    assert_eq!(fs::read(&file).unwrap(), raw);
+    assert_eq!(catalog(&state, BOTH).unwrap(), listing);
     fs::write(&file, b"edited by owner").unwrap();
     let replay = response(
         install_with(state.clone(), input.clone(), BOTH).await,

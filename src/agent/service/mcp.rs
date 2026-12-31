@@ -395,7 +395,13 @@ mod tests {
             .save_memory("mail", None, "friend", "allowed account")
             .unwrap();
         store
+            .save_memory("mail", None, "", "I like short replies")
+            .unwrap();
+        store
             .save_memory("private", None, "hidden name", "secret")
+            .unwrap();
+        store
+            .save_memory("private", None, "", "hidden habit")
             .unwrap();
         let controls = ScriptControls::default();
         let mut jpeg = Vec::new();
@@ -521,11 +527,17 @@ mod tests {
         for _ in 0..2 {
             let prompt = soon(requests.recv()).await.unwrap().json().to_string();
             assert!(prompt.contains("allowed account"));
+            assert!(prompt.contains("I like short replies"));
             for absent in [
                 "Private app",
                 "hidden name",
+                "hidden habit",
                 "schedule WHEN",
                 "remember \\\"name",
+                "habit \\\"words",
+                "Newest message of the user:",
+                "Does the user's request itself say",
+                "Before done: compare the name",
                 "saves for later tasks",
             ] {
                 assert!(!prompt.contains(absent), "{absent}");

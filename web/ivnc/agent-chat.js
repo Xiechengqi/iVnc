@@ -25,9 +25,10 @@ const strings = {
         details: '详情', picture: '放大画面', screen: '模型上次看到的画面', user: '你',
         answerScreen: '给出答案时的画面', enlargeAnswer: label => label + '，放大画面',
         failed: '无法加载对话。', elapsed: time => '已用 ' + time,
-        saved: m => `已记住：${m.name} = ${m.value}（${m.app_name}）`,
+        saved: m => m.name ? `已记住：${m.name} = ${m.value}（${m.app_name}）` : `已记下你的习惯：“${m.value}”`,
         updated: m => `已更新：${m.name} = ${m.value}（${m.app_name}），原来是 ${m.previous}`,
-        unsaved: m => `没能记住“${m.name}”：${m.error === 'memory_limit' ? '这个应用已有 50 条记忆' : '保存失败'}`,
+        unsaved: m => `没能记住“${m.name || m.value}”：${m.error === 'memory_limit' ? '这个应用已有 50 条记忆'
+            : m.error === 'habit_limit' ? '这个应用已有 20 条习惯' : '保存失败'}`,
         created: (what, next) => `已建定时任务：${what}（下次：${next}）`, unscheduled: what => '已撤销定时任务：' + what,
         view: '查看', scheduleChanged: '定时任务已修改、已运行或已删除，无法撤销。请到定时任务列表查看。',
         memories: '应用记忆', undo: '撤销', undone: name => '已撤销：' + name,
@@ -54,9 +55,10 @@ const strings = {
         details: 'Details', picture: 'Enlarge picture', screen: 'Last picture seen by the model', user: 'You',
         answerScreen: 'Screen when the answer was given', enlargeAnswer: label => label + ', enlarge picture',
         failed: 'Could not load conversation.', elapsed: time => time + ' elapsed',
-        saved: m => `Remembered: ${m.name} = ${m.value} (${m.app_name})`,
+        saved: m => m.name ? `Remembered: ${m.name} = ${m.value} (${m.app_name})` : `Noted your habit: “${m.value}”`,
         updated: m => `Updated: ${m.name} = ${m.value} (${m.app_name}), previously ${m.previous}`,
-        unsaved: m => `Couldn’t remember “${m.name}”: ${m.error === 'memory_limit' ? 'this app already has 50 memories' : 'save failed'}`,
+        unsaved: m => `Couldn’t remember “${m.name || m.value}”: ${m.error === 'memory_limit' ? 'this app already has 50 memories'
+            : m.error === 'habit_limit' ? 'this app already has 20 habits' : 'save failed'}`,
         created: (what, next) => `Scheduled: ${what} (next run: ${next})`, unscheduled: what => 'Schedule undone: ' + what,
         view: 'View', scheduleChanged: 'This schedule was edited, has run or was deleted. Check the scheduled tasks list.',
         memories: 'Application memories', undo: 'Undo', undone: name => 'Undone: ' + name,
@@ -673,7 +675,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onSchedule,
                 const undone = m.undone || status?.undone;
                 const what = scheduled && ruleText(m.rule) + ' · ' + m.text;
                 const text = scheduled ? (undone ? t().unscheduled(what) : t().created(what, dateText(m.next_run, m.zone)))
-                    : pendingOffer ? t().offer(m) : undone ? t().undone(m.name)
+                    : pendingOffer ? t().offer(m) : undone ? t().undone(m.name || m.value)
                     : m.error ? t().unsaved(m) : m.previous ? t().updated(m) : t().saved(m);
                 if (!rows.has(key)) {
                     const row = node('div', 'chat-memory'), label = node('span', '', text), error = node('span', 'chat-bad');
@@ -700,7 +702,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onSchedule,
                 if (error.textContent !== reason) error.textContent = reason;
                 if (!row.parentNode) memories.append(row);
             };
-            const saved = m => display(m, JSON.stringify(m.id ? [id, m.id, m.updated] : [id, m.app, m.name, m.error]));
+            const saved = m => display(m, JSON.stringify(m.id ? [id, m.id, m.updated] : [id, m.app, m.name, m.value, m.error]));
             schedules.forEach(s => display(s, JSON.stringify([id, 'schedule', s.id]), true));
             entries.forEach(saved);
             if (offer && !offer.accepted && card.task.state !== 'stopped' && hasAnswer(card.task)) {

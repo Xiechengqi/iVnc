@@ -4407,20 +4407,19 @@ impl TaskMachine {
     }
 
     pub(super) fn allow_remember(&mut self) {
-        if self.apps_enabled && self.assistant.is_none() {
-            self.context.allow_remember();
-        }
+        self.context.can_remember =
+            self.apps_enabled && self.assistant.is_none() && self.schedule.is_none();
     }
 
-    pub(super) fn set_memories(&mut self, instructions: String, names: Vec<String>) {
-        if !names.is_empty() {
+    pub(super) fn set_memories(&mut self, instructions: memory::Instructions, keys: Vec<String>) {
+        if !keys.is_empty() {
             let source = self.context.history.user_texts().count().saturating_sub(1);
             let seen = self
                 .memory_history
                 .seen
                 .entry(self.target.app_id().to_owned())
                 .or_default();
-            seen.extend(names.into_iter().map(|name| (name, source)));
+            seen.extend(keys.into_iter().map(|key| (key, source)));
         }
         self.context.memories = Some(instructions);
     }
@@ -4466,9 +4465,7 @@ impl TaskMachine {
         if settings != self.settings {
             // As on restore, only future commands use the new coordinate space.
             let mut context = settings.context(self.apps_enabled);
-            if self.context.can_remember {
-                context.allow_remember();
-            }
+            context.can_remember = self.context.can_remember;
             if self.conversation != self.id && self.schedule.is_none() {
                 context.allow_conversation_close();
             }
@@ -4479,6 +4476,7 @@ impl TaskMachine {
     }
 
     pub(super) fn scheduled(&mut self, schedule: &super::schedule::Schedule, prior: &[TaskRecord]) {
+        self.context.can_remember = false;
         self.conversation = schedule.conversation.unwrap_or(self.id);
         self.prior_context = Some(schedule.context(prior));
         self.schedule = Some(super::schedule::Run {
@@ -6507,6 +6505,7 @@ impl TaskMachine {
             }
             if *rounds < 2 {
                 notices.push(memory::NOTICE.into());
+                notices.push(memory::HABIT_NOTICE.into());
             } else if !self.done_check.cleaning_up() {
                 notices.push(memory::OFFER_NOTICE.into());
             }
@@ -7556,10 +7555,11 @@ impl TaskMachine {
         });
     }
 
-    fn remember(&mut self, round: &mut Round, name: &str, value: &str) {
+    fn remember(&mut self, round: &mut Round, name: Option<&str>, value: &str) {
+        let command = if name.is_some() { "remember" } else { "habit" };
         if !self.context.can_remember {
             round.invalid.push(ContextInvalidLine {
-                line: "remember".into(),
+                line: command.into(),
                 reason: "unknown command".into(),
             });
             return;
@@ -7568,7 +7568,11 @@ impl TaskMachine {
         let outcome = if let Target::App { .. } = self.target {
             self.remember_notice = None;
             let messages = current_requests(&self.request_text, &self.context.history);
-            match self.memory_history.check(messages, name, value) {
+            let checked = match name {
+                Some(name) => self.memory_history.check(messages, name, value),
+                None => memory::check_habit(messages, value),
+            };
+            match checked {
                 Ok(candidate) => {
                     round
                         .remember
@@ -7578,11 +7582,12 @@ impl TaskMachine {
                 Err(reason) => format!("not saved: {reason}; continue the task"),
             }
         } else {
-            "not saved yet: enter the app first, then write remember again; continue the task"
-                .into()
+            format!(
+                "not saved yet: enter the app first, then write {command} again; continue the task"
+            )
         };
         round.write_results.push(RoundResult {
-            command: "remember".into(),
+            command: command.into(),
             outcome,
         });
     }
@@ -7590,7 +7595,7 @@ impl TaskMachine {
     pub(super) fn pending_memory(&self) -> Option<memory::Write> {
         let (_, candidate) = self.round.as_ref()?.remember.front()?;
         let app = self.target.app_id().to_owned();
-        let key = candidate.name.to_lowercase();
+        let key = memory::key(&candidate.name, &candidate.value);
         let seen = self
             .memory_history
             .seen
@@ -7605,7 +7610,8 @@ impl TaskMachine {
                 .any(|(id, name, source)| {
                     id == &app
                         && name == &key
-                        && (*source == candidate.source
+                        && (candidate.name.is_empty()
+                            || *source == candidate.source
                             || (candidate.offer && *source > candidate.source))
                 }),
             at_limit: self.memory_history.saves >= 3,
@@ -7625,7 +7631,7 @@ impl TaskMachine {
         };
         let app = self.target.app_id().to_owned();
         if matches!(outcome, Outcome::Saved(_) | Outcome::Already) {
-            let key = candidate.name.to_lowercase();
+            let key = memory::key(&candidate.name, &candidate.value);
             if self
                 .memory_offer
                 .as_ref()
@@ -7668,11 +7674,19 @@ impl TaskMachine {
                     memory::Failure::MemoryLimit => {
                         "not saved: application has 50 memories; continue the task"
                     }
+                    memory::Failure::HabitLimit => {
+                        "not saved: application has 20 habits; continue the task"
+                    }
                     memory::Failure::MemoryIo => "not saved: storage error; continue the task",
                 }
                 .into();
                 memory::Change {
                     app,
+                    value: if candidate.name.is_empty() {
+                        candidate.value
+                    } else {
+                        String::new()
+                    },
                     name: candidate.name,
                     error: Some(error),
                     ..Default::default()
@@ -7681,7 +7695,8 @@ impl TaskMachine {
         };
         self.memories.retain(|m| {
             if m.error.is_some() {
-                m.app != change.app || m.name.to_lowercase() != change.name.to_lowercase()
+                m.app != change.app
+                    || memory::key(&m.name, &m.value) != memory::key(&change.name, &change.value)
             } else {
                 m.id != change.id
             }
@@ -7731,7 +7746,7 @@ impl TaskMachine {
             }
             Line::Command(Command::Remember { name, value }) => {
                 if !round.done_seen && !round.turn_cancelled && !round.say_pending {
-                    self.remember(round, &name, &value);
+                    self.remember(round, name.as_deref(), &value);
                 }
                 return;
             }
@@ -11872,6 +11887,7 @@ fn command_kind(command: &Command) -> &'static str {
         Command::Keep { .. } => "keep",
         Command::Draw(_) => "draw",
         Command::Schedule { .. } => "schedule",
+        Command::Remember { name: None, .. } => "habit",
         Command::Remember { .. } => "remember",
         Command::Note { .. } => "note",
         Command::Ask { .. } => "ask",
