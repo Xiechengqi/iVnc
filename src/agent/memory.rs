@@ -3,7 +3,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const NOTICE: &str = r#"Does the user's request itself say who or what one of their names means (X is Y, X (Y), "X" means Y), or ask to remember something? Then add as the first line of this reply: remember "X" "Y", Y being only the exact words of the request for it, nothing added. If it does not, or only asks whether it is so, do not write remember."#;
+pub(super) const HABIT_NOTICE: &str = r#"Newest message of the user: is it only about this request, or does it also say how they want every request here done? Only this request (what, which, how many, from when, this time): write no habit. Every request (I only…, I never…, I like…, a complaint about your choice or answer, the same wish again): the first line of this reply is habit "…", with the words of that message that say it, copied exactly, not translated or reworded, without the part about this one request."#;
 pub(super) const OFFER_NOTICE: &str = r#"Before done: compare the name the user wrote for the person, account or thing with its name on the screen. If they differ because the user used a nickname or short name, the first line of this reply is: remember "name as the user wrote it" "name on the screen". If they are the same, or it is unsure, do not write remember."#;
+
+#[derive(Default)]
+pub(super) struct Instructions {
+    pub facts: String,
+    pub habits: String,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct Offer {
@@ -34,6 +41,7 @@ pub(super) struct Change {
 #[serde(rename_all = "snake_case")]
 pub(super) enum Failure {
     MemoryLimit,
+    HabitLimit,
     MemoryIo,
 }
 
@@ -75,6 +83,23 @@ const LENGTH: &str = "invalid characters or length";
 const SECRET: &str = "possibly sensitive information";
 const UNCERTAIN: &str = "a question or denial";
 const WRAPPERS: &str = "\"'“”‘’()（）[]【】{}《》〈〉「」『』";
+const QUOTES: &str = "\"'“”‘’「」『』";
+
+pub(super) fn key(name: &str, value: &str) -> String {
+    if !name.is_empty() {
+        return name.to_lowercase();
+    }
+    let words = value.trim_matches(|c: char| {
+        c.is_whitespace()
+            || c.is_ascii_punctuation()
+            || WRAPPERS.contains(c)
+            || "，。、；：！？…—～".contains(c)
+    });
+    // NUL cannot appear in a name, including keys in older task histories.
+    let mut key = String::from("\0");
+    key.extend(words.to_lowercase().chars().filter(|c| !c.is_whitespace()));
+    key
+}
 
 fn bare(text: &str) -> &str {
     let wrapper = |c: char| c.is_whitespace() || WRAPPERS.contains(c);
@@ -162,6 +187,50 @@ fn clause(before: &str, word: &str, after: &str) -> String {
     format!("{left}{word}{right}")
 }
 
+pub(super) fn check_habit<'a>(
+    messages: impl Iterator<Item = &'a str>,
+    words: &str,
+) -> Result<Candidate, &'static str> {
+    let (source, message) = messages.enumerate().last().ok_or(MISSING)?;
+    if message.chars().take(501).count() > 500 {
+        return Err(MISSING);
+    }
+    let quote = |c: char| QUOTES.contains(c);
+    let ending = |c: char| c.is_whitespace() || "，,。.；;！!：:、…".contains(c);
+    let words = words.trim_start().trim_end_matches(ending);
+    let words = words
+        .strip_prefix(quote)
+        .and_then(|s| s.strip_suffix(quote))
+        .map_or(words, |s| s.trim_start().trim_end_matches(ending));
+    if words.trim_end_matches(quote).ends_with(['?', '？', '吗']) {
+        return Err(UNCERTAIN);
+    }
+    let value = memory_text(words, 4..=200, "memory_value")
+        .map_err(|_| LENGTH)?
+        .to_lowercase();
+    if sensitive(&value) || looks_secret(&value) {
+        return Err(SECRET);
+    }
+    let text = message.split_whitespace().collect::<Vec<_>>().join(" ");
+    let (before, spelling, after) = occurrences(&text, &value).next().ok_or(MISSING)?;
+    let context = clause(before, spelling, after);
+    if sensitive(&context) || looks_secret(&context) {
+        return Err(SECRET);
+    }
+    if after
+        .trim_start_matches(|c: char| c.is_whitespace() || quote(c))
+        .starts_with(['?', '？', '吗'])
+    {
+        return Err(UNCERTAIN);
+    }
+    Ok(Candidate {
+        name: String::new(),
+        value: memory_text(spelling, 4..=200, "memory_value").map_err(|_| LENGTH)?,
+        source,
+        offer: false,
+    })
+}
+
 fn check_clause(name: &str, before: &str, value: &str, after: &str) -> Result<(), &'static str> {
     let clause = clause(before, value, after);
     if sensitive(&clause) {
@@ -208,10 +277,10 @@ impl History {
         name: &str,
         meaning: &str,
     ) -> Result<Candidate, &'static str> {
-        let name = memory_text(bare(name), 40, "memory_name")
+        let name = memory_text(bare(name), 1..=40, "memory_name")
             .map_err(|_| LENGTH)?
             .to_lowercase();
-        let value = memory_text(bare(meaning), 200, "memory_value")
+        let value = memory_text(bare(meaning), 1..=200, "memory_value")
             .map_err(|_| LENGTH)?
             .to_lowercase();
         if name == value {
@@ -253,8 +322,10 @@ impl History {
                         spelling
                     };
                     Ok(Candidate {
-                        name: memory_text(spelled_name, 40, "memory_name").map_err(|_| LENGTH)?,
-                        value: memory_text(spelling, 200, "memory_value").map_err(|_| LENGTH)?,
+                        name: memory_text(spelled_name, 1..=40, "memory_name")
+                            .map_err(|_| LENGTH)?,
+                        value: memory_text(spelling, 1..=200, "memory_value")
+                            .map_err(|_| LENGTH)?,
                         source,
                         offer: false,
                     })
@@ -274,8 +345,8 @@ impl History {
             return Err(SECRET);
         }
         Ok(Candidate {
-            name: memory_text(&spelling, 40, "memory_name").map_err(|_| LENGTH)?,
-            value: memory_text(meaning, 200, "memory_value").map_err(|_| LENGTH)?,
+            name: memory_text(&spelling, 1..=40, "memory_name").map_err(|_| LENGTH)?,
+            value: memory_text(meaning, 1..=200, "memory_value").map_err(|_| LENGTH)?,
             source,
             offer: true,
         })
@@ -288,6 +359,86 @@ mod tests {
 
     fn check(text: &str, name: &str, value: &str) -> Result<Candidate, &'static str> {
         History::default().check([text].into_iter(), name, value)
+    }
+
+    #[test]
+    fn habits_copy_only_the_latest_message_with_its_own_spelling() {
+        let request = "找本书，我只看高分的。";
+        let messages = [request, "Try “I  only\tread BLÜE\nBooks!” this time"];
+        let habit = check_habit(messages.into_iter(), " ‘i only read blüe  books.’ ").unwrap();
+        assert!(habit.name.is_empty() && !habit.offer);
+        assert_eq!(habit.source, 1);
+        assert_eq!(habit.value, "I only read BLÜE Books");
+        let quoted = "我只看“最新发布”";
+        assert_eq!(
+            check_habit([quoted].into_iter(), "「我只看“最新发布”」。")
+                .unwrap()
+                .value,
+            quoted
+        );
+        for words in [
+            "我只看高分的",
+            "I prefer blue books",
+            "我只读蓝色的书",
+            "screen only",
+            "I only read BLÜE Book",
+        ] {
+            assert_eq!(
+                check_habit(messages.into_iter(), words).err(),
+                Some(MISSING)
+            );
+        }
+        let words = "字".repeat(200);
+        let message = format!("{words}{}", " ".repeat(300));
+        assert_eq!(
+            check_habit([message.as_str()].into_iter(), &words)
+                .unwrap()
+                .value,
+            words
+        );
+        assert_eq!(
+            check_habit([format!("{message} ").as_str()].into_iter(), &words).err(),
+            Some(MISSING)
+        );
+        for words in ["三字短", "abc\0def", "abcd\u{202e}", &"字".repeat(201)] {
+            assert_eq!(check_habit([words].into_iter(), words).err(), Some(LENGTH));
+        }
+    }
+
+    #[test]
+    fn habits_refuse_questions_and_secrets_even_when_the_command_omits_the_clue() {
+        for (message, words) in [
+            ("我只要高分的吗", "我只要高分的吗"),
+            ("我只要高分的吗？", "我只要高分的"),
+            ("“我只要高分的？”", "我只要高分的"),
+            ("I like this?", "I like this"),
+            ("I like this.", "I like this?"),
+        ] {
+            assert_eq!(
+                check_habit([message].into_iter(), words).err(),
+                Some(UNCERTAIN)
+            );
+        }
+        for (message, words) in [
+            ("我的密码是蓝天白云", "蓝天白云"),
+            ("I always use this password", "I always use this password"),
+            ("I always use this 1234 5678 9012 34", "I always use this"),
+            ("sk-foobar is my favorite", "my favorite"),
+            ("I like ABCD1234efgh5678", "ABCD1234efgh5678"),
+            ("My PIN, 1234", "My PIN, 1234"),
+        ] {
+            assert_eq!(
+                check_habit([message].into_iter(), words).err(),
+                Some(SECRET)
+            );
+        }
+        let messages = ["密码别记，我只看高分的。找到合适的了吗？"];
+        assert_eq!(
+            check_habit(messages.into_iter(), "我只看高分的")
+                .unwrap()
+                .value,
+            "我只看高分的"
+        );
     }
 
     #[test]

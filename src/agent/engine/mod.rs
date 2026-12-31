@@ -2215,6 +2215,7 @@ data: [DONE]
         use crate::agent::{
             command::CoordinateSpace,
             context::{RoundPrompt, TaskContext},
+            memory::Instructions,
         };
         use crate::apps::skills::{Skill, Snapshot};
         let mut context = TaskContext::new(CoordinateSpace::Normalized, 6, None, true);
@@ -2254,9 +2255,12 @@ data: [DONE]
         ] {
             context.set_skills("mail", "Mail", skills);
             let previous = build(&context);
-            context.memories = Some(String::new());
+            context.memories = Some(Instructions::default());
             assert_eq!(bodies(&build(&context)), bodies(&previous));
-            context.memories = Some(memory.into());
+            context.memories = Some(Instructions {
+                facts: memory.into(),
+                ..Default::default()
+            });
             let sent = build(&context);
             assert!(sent.has_memories);
             assert_eq!(sent.messages, base.messages);
@@ -2267,6 +2271,21 @@ data: [DONE]
                     previous.instructions.trim_end_matches(reminder)
                 )
             );
+            for facts in ["", memory] {
+                let habits = "\nHow the user likes things done in this application";
+                context.memories = Some(Instructions {
+                    facts: facts.into(),
+                    habits: habits.into(),
+                });
+                let with_habits = build(&context);
+                assert!(with_habits.has_memories);
+                assert_eq!(with_habits.messages, base.messages);
+                let before = if facts.is_empty() { &previous } else { &sent };
+                assert_eq!(
+                    with_habits.instructions,
+                    format!("{}{habits}", before.instructions)
+                );
+            }
         }
         context.set_skills("other", "Other", Snapshot::new());
         assert_eq!(bodies(&build(&context)), bodies(&base));

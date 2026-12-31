@@ -170,6 +170,10 @@ pub(crate) struct Memory {
 }
 
 impl Memory {
+    pub(super) fn key(&self) -> String {
+        memory::key(&self.name, &self.value)
+    }
+
     fn change(self, app_name: String, previous: Option<&Memory>) -> Change {
         Change {
             id: self.id,
@@ -196,9 +200,17 @@ fn memory_limit() -> ApiError {
     ApiError::new("memory_limit", "An application can have up to 50 memories")
 }
 
+fn habits_full(entries: &[Memory], editing: Option<&str>) -> bool {
+    entries
+        .iter()
+        .filter(|m| m.name.is_empty() && Some(m.id.as_str()) != editing)
+        .count()
+        >= 20
+}
+
 pub(super) fn memory_text(
     text: &str,
-    limit: usize,
+    length: std::ops::RangeInclusive<usize>,
     code: &'static str,
 ) -> Result<String, ApiError> {
     if text.chars().any(|c| {
@@ -211,8 +223,11 @@ pub(super) fn memory_text(
         ));
     }
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if text.is_empty() || text.chars().count() > limit {
-        return Err(ApiError::new(code, format!("Use 1 to {limit} characters")));
+    if !length.contains(&text.chars().count()) {
+        return Err(ApiError::new(
+            code,
+            format!("Use {} to {} characters", length.start(), length.end()),
+        ));
     }
     Ok(text)
 }
@@ -426,20 +441,36 @@ impl AgentStore {
         if entry.is_some_and(|id| !entries.iter().any(|m| m.id == id)) {
             return Err(memory_missing());
         }
-        let name = memory_text(name, 40, "memory_name")?;
-        let value = memory_text(value, 200, "memory_value")?;
-        let key = name.to_lowercase();
+        let (name, value) = if name.is_empty() {
+            (String::new(), memory_text(value, 4..=200, "memory_value")?)
+        } else {
+            (
+                memory_text(name, 1..=40, "memory_name")?,
+                memory_text(value, 1..=200, "memory_value")?,
+            )
+        };
+        let key = memory::key(&name, &value);
         if entries
             .iter()
-            .any(|m| Some(m.id.as_str()) != entry && m.name.to_lowercase() == key)
+            .any(|m| Some(m.id.as_str()) != entry && m.key() == key)
         {
             return Err(ApiError::new(
                 "memory_exists",
-                "This name is already used in the application",
+                if name.is_empty() {
+                    "This habit already exists in the application"
+                } else {
+                    "This name is already used in the application"
+                },
             ));
         }
         if entry.is_none() && entries.len() >= 50 {
             return Err(memory_limit());
+        }
+        if name.is_empty() && habits_full(&entries, entry) {
+            return Err(ApiError::new(
+                "habit_limit",
+                "An application can have up to 20 habits",
+            ));
         }
         let saved = self.write_memory(&tx, app, entry, name, value)?;
         tx.commit().map_err(|_| memory_io())?;
@@ -511,9 +542,9 @@ impl AgentStore {
             .map_err(|_| memory_io())?;
         let entries = self.read_memories(&tx, Some(&write.app))?;
         let candidate = &write.candidate;
-        let key = candidate.name.to_lowercase();
-        let old = entries.iter().find(|m| m.name.to_lowercase() == key);
-        if old.is_some_and(|entry| entry.value == candidate.value) {
+        let key = memory::key(&candidate.name, &candidate.value);
+        let old = entries.iter().find(|m| m.key() == key);
+        if old.is_some_and(|entry| candidate.name.is_empty() || entry.value == candidate.value) {
             return Ok(Outcome::Already);
         }
         if write.handled || (old.is_none() && write.seen) {
@@ -539,6 +570,9 @@ impl AgentStore {
         }
         if old.is_none() && entries.len() >= 50 {
             return Ok(Outcome::Failed(Failure::MemoryLimit));
+        }
+        if candidate.name.is_empty() && habits_full(&entries, None) {
+            return Ok(Outcome::Failed(Failure::HabitLimit));
         }
         let saved = self.write_memory(
             &tx,
@@ -1783,6 +1817,69 @@ mod tests {
     }
 
     #[test]
+    fn habits_share_the_application_limit_and_never_replace_one_another() {
+        let store = AgentStore::in_memory();
+        let save = |id: Option<&str>, words: &str| store.save_memory("a", id, "", words);
+        let first = save(None, "I\tlike   Books.").unwrap();
+        let write = |words: &str| {
+            let write = memory::Write {
+                app: "a".into(),
+                candidate: memory::check_habit([words].into_iter(), words).unwrap(),
+                handled: false,
+                seen: false,
+                at_limit: false,
+            };
+            store.remember(&write, "A".into()).unwrap()
+        };
+        assert!(matches!(write("I LIKE books!"), Outcome::Already));
+        assert_eq!(
+            save(None, " “i like books”！ ").err().unwrap().code,
+            "memory_exists"
+        );
+        let row = store.memories(None).unwrap().pop().unwrap();
+        assert_eq!(
+            (row.value.as_str(), row.updated),
+            ("I like Books.", first.updated)
+        );
+        store.save_memory("b", None, "", "I like books").unwrap();
+        let name = store
+            .save_memory("a", None, "I like books", "club")
+            .unwrap();
+        for i in 1..20 {
+            assert!(matches!(write(&format!("I prefer {i}")), Outcome::Saved(_)));
+        }
+        assert!(matches!(
+            write("I prefer 20"),
+            Outcome::Failed(Failure::HabitLimit)
+        ));
+        for entry in [None, Some(name.id.as_str())] {
+            assert_eq!(save(entry, "one more").err().unwrap().code, "habit_limit");
+        }
+        for i in 1..30 {
+            store
+                .save_memory("a", None, &i.to_string(), "name")
+                .unwrap();
+        }
+        let edited = save(Some(&first.id), &"书".repeat(200)).unwrap();
+        assert_eq!(store.memories(Some("a")).unwrap()[0].id, edited.id);
+        assert_eq!(
+            store
+                .save_memory("a", None, "extra", "v")
+                .err()
+                .unwrap()
+                .code,
+            "memory_limit"
+        );
+        store.delete_memory("a", Some(&edited.id)).unwrap();
+        store.save_memory("a", None, "extra", "v").unwrap();
+        assert_eq!(save(None, "one more").err().unwrap().code, "memory_limit");
+        assert!(matches!(
+            write("one more"),
+            Outcome::Failed(Failure::MemoryLimit)
+        ));
+    }
+
+    #[test]
     fn memories_are_sealed_per_row_and_survive_history_and_damaged_neighbors() {
         let root = tempfile::tempdir().unwrap();
         let store = AgentStore::open_at(root.path()).unwrap();
@@ -1828,12 +1925,28 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, good.name);
         assert_eq!(entries[0].value, good.value);
+        let habit = store
+            .save_memory("a", None, "", "My private habit")
+            .unwrap();
         let new = store.save_memory("a", None, "new", "v").unwrap();
         store
             .save_memory("a", Some(&new.id), "edited", "v")
             .unwrap();
         store.delete_memory("a", Some(&new.id)).unwrap();
         assert_eq!(sealed(), before);
+        drop(store);
+        let bytes = fs::read(root.path().join("agent.db")).unwrap();
+        assert!(!bytes
+            .windows(habit.value.len())
+            .any(|w| w == habit.value.as_bytes()));
+        let reopened = AgentStore::open_at(root.path()).unwrap();
+        let rows = reopened.memories(Some("a")).unwrap();
+        assert!(rows[0].name.is_empty());
+        assert_eq!(rows[0].value, habit.value);
+        assert_eq!(
+            (&rows[1].name, &rows[1].value, rows[1].updated),
+            (&good.name, &good.value, good.updated)
+        );
     }
 
     #[test]

@@ -380,7 +380,7 @@ test('AI conversation page', async t => {
                 await run('answer times at midnight and on wake', phone, 'light', answerMidnight);
                 for (const locale of ['zh-CN', 'en-US']) {
                     await run(`assistant click permission at 320 px ${locale}`, { width: 320, height: 640 }, 'dark', clickPermission, locale);
-                    await run(`application memories at phone width ${locale}`, phone, 'light', memories, locale);
+                    await run(`application memories at 320 px ${locale}`, { width: 320, height: 640 }, locale === 'zh-CN' ? 'dark' : 'light', memories, locale);
                     await run(`application list examples and one-tap starts ${locale}`, { width: 320, height: 568 }, 'light', pageExamples, locale);
                     await run(`answer times only for finished tasks with valid timestamps ${locale}`, phone, 'dark', answerStates, locale);
                 }

@@ -1071,7 +1071,7 @@ fn skill_response(result: Result<serde_json::Value, ApiError>) -> Response {
                 "market_storage" => StatusCode::INTERNAL_SERVER_ERROR,
                 "market_too_large" => StatusCode::PAYLOAD_TOO_LARGE,
                 "skill_exists" | "skill_limit" | "memory_exists" | "memory_limit"
-                | "market_mismatch" => StatusCode::CONFLICT,
+                | "habit_limit" | "market_mismatch" => StatusCode::CONFLICT,
                 "skill_io" | "memory_io" | "internal" => StatusCode::INTERNAL_SERVER_ERROR,
                 "skill_size" => StatusCode::PAYLOAD_TOO_LARGE,
                 _ => StatusCode::BAD_REQUEST,
@@ -1201,6 +1201,7 @@ async fn list_memories(State(state): State<Arc<AppsState>>, Path(id): Path<Strin
 
 #[derive(serde::Deserialize)]
 struct MemoryInput {
+    #[serde(default)]
     name: String,
     value: String,
 }
@@ -1231,7 +1232,10 @@ async fn save_memory(
 ) -> Response {
     memory_operation(state, id, move |state, app| {
         let axum::Json(input) = body.map_err(|_| {
-            ApiError::new("memory_invalid", "Provide a memory name and value as JSON")
+            ApiError::new(
+                "memory_invalid",
+                "Provide a memory value and optional name as JSON",
+            )
         })?;
         let store = state.memory_store(true)?.ok_or_else(memory_io)?;
         let saved = store.save_memory(app, entry.as_deref(), &input.name, &input.value)?;
@@ -3916,6 +3920,30 @@ mod tests {
         let edited = request("PUT", &path, json!({"name":"Alias", "value":"@new"}), 200).await;
         assert_eq!(edited["id"], entry);
         assert_eq!(edited["value"], "@new");
+        for words in ["abc", &"字".repeat(201), "abcd\u{202e}", "abc\0d"] {
+            request("POST", &list, json!({"value":words}), 400).await;
+        }
+        let habit = request("POST", &list, json!({"value":"我只看高分的"}), 200).await;
+        assert_eq!(habit["name"], "");
+        let habit_path = format!("{list}/{}", habit["id"].as_str().unwrap());
+        let updated = request("PUT", &habit_path, json!({"value":"只看新书"}), 200).await;
+        assert_eq!(updated["id"], habit["id"]);
+        assert_eq!(updated["value"], "只看新书");
+        assert_eq!(
+            request(
+                "POST",
+                &list,
+                json!({"name":"", "value":"“只看新书。”"}),
+                409
+            )
+            .await["code"],
+            "memory_exists"
+        );
+        assert_eq!(
+            request("GET", &list, json!(null), 200).await["memories"],
+            json!([updated, edited])
+        );
+        request("DELETE", &habit_path, json!(null), 200).await;
         request("POST", &format!("{id}/clear-data"), json!(null), 200).await;
         assert_eq!(
             request("GET", &list, json!(null), 200).await["memories"],

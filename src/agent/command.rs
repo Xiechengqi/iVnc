@@ -105,7 +105,7 @@ pub enum Command {
         text: String,
     },
     Remember {
-        name: String,
+        name: Option<String>,
         value: String,
     },
     Note {
@@ -258,6 +258,7 @@ impl Command {
                 self.source()
             }
             Self::Schedule { .. } => "schedule".into(),
+            Self::Remember { name: None, .. } => "habit".into(),
             Self::Remember { .. } => "remember".into(),
             Self::Note { text } => format!("note \"{text}\""),
             Self::Ask { text } => format!("ask \"{text}\""),
@@ -389,7 +390,11 @@ impl Command {
             Self::Schedule { rule, text } => {
                 format!("schedule {} \"{}\"", rule.when(), escape_quoted(text))
             }
-            Self::Remember { name, value } => {
+            Self::Remember { name: None, value } => format!("habit \"{}\"", escape_quoted(value)),
+            Self::Remember {
+                name: Some(name),
+                value,
+            } => {
                 format!(
                     "remember \"{}\" \"{}\"",
                     escape_quoted(name),
@@ -1027,6 +1032,16 @@ pub(super) fn parse_command(line: &str) -> Result<Command, String> {
         "draw" => parse_draw(scanner),
         "schedule" => parse_schedule(scanner.rest().trim()),
         "remember" => parse_remember(scanner.rest().trim()),
+        "habit" => {
+            let expected = "expected one quoted argument";
+            let (value, "") = argument(scanner.rest().trim()).ok_or(expected)? else {
+                return Err(expected.into());
+            };
+            Ok(Command::Remember {
+                name: None,
+                value: unescape(value),
+            })
+        }
         "note" => parse_text_command(scanner, false).and_then(|text| {
             text.ok_or_else(|| "empty text".to_string())
                 .map(|text| Command::Note { text })
@@ -1085,6 +1100,7 @@ fn known_command(name: &str) -> bool {
             | "draw"
             | "schedule"
             | "remember"
+            | "habit"
             | "note"
             | "ask"
             | "done"
@@ -1288,7 +1304,7 @@ fn parse_remember(tail: &str) -> Result<Command, String> {
         return Err(expected.into());
     };
     Ok(Command::Remember {
-        name: unescape(name),
+        name: Some(unescape(name)),
         value: unescape(value),
     })
 }
@@ -2307,11 +2323,11 @@ mod tests {
             streamed_reply(text),
             [
                 Line::Command(Command::Remember {
-                    name: "心动书".into(),
+                    name: Some("心动书".into()),
                     value: "《百年孤独》".into()
                 }),
                 Line::Command(Command::Remember {
-                    name: "my \"shop\"".into(),
+                    name: Some("my \"shop\"".into()),
                     value: "Blue “Bird” Store".into()
                 }),
                 Line::Command(Command::Done { text: None }),
@@ -2321,6 +2337,34 @@ mod tests {
             r#"remember "n""#,
             r#"remember n "v""#,
             "remember “n” “v” more",
+        ] {
+            assert!(parse_command(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn habit_takes_one_quoted_argument_in_a_stream() {
+        let text = "habit “我只看“热门”视频”\n- habit \"I prefer \\\"new\\\" books\"\ndone";
+        assert_eq!(
+            streamed_reply(text),
+            [
+                Line::Command(Command::Remember {
+                    name: None,
+                    value: "我只看“热门”视频".into(),
+                }),
+                Line::Command(Command::Remember {
+                    name: None,
+                    value: "I prefer \"new\" books".into(),
+                }),
+                Line::Command(Command::Done { text: None }),
+            ]
+        );
+        for bad in [
+            "habit",
+            "habit no quotes",
+            "habit “open",
+            r#"habit "a" "b""#,
+            "habit “a” more",
         ] {
             assert!(parse_command(bad).is_err());
         }

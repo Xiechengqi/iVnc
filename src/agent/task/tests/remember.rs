@@ -1,8 +1,10 @@
 use super::*;
 use crate::agent::store::AgentStore;
 
-const COMMAND: &str = "remember \"name\" \"meaning\" (example: remember \"my shop\" \"Blue Bird Store\") saves for later tasks in this application what the user's own words say a name means\n";
-const NOTICE: &str = r#"Does the user's request itself say who or what one of their names means (X is Y, X (Y), "X" means Y), or ask to remember something? Then add as the first line of this reply: remember "X" "Y", Y being only the exact words of the request for it, nothing added. If it does not, or only asks whether it is so, do not write remember."#;
+const COMMAND: &str = "remember \"name\" \"meaning\" (example: remember \"my shop\" \"Blue Bird Store\") saves for later tasks in this application what the user's own words say a name means\n\
+    habit \"words of the user\" (example: habit \"I only read books with more than 1000 ratings\") saves for later tasks in this application how the user always wants things done here\n";
+const NOTICE: &str = r#"Does the user's request itself say who or what one of their names means (X is Y, X (Y), "X" means Y), or ask to remember something? Then add as the first line of this reply: remember "X" "Y", Y being only the exact words of the request for it, nothing added. If it does not, or only asks whether it is so, do not write remember.
+Newest message of the user: is it only about this request, or does it also say how they want every request here done? Only this request (what, which, how many, from when, this time): write no habit. Every request (I only…, I never…, I like…, a complaint about your choice or answer, the same wish again): the first line of this reply is habit "…", with the words of that message that say it, copied exactly, not translated or reworded, without the part about this one request."#;
 const OFFER_NOTICE: &str = r#"Before done: compare the name the user wrote for the person, account or thing with its name on the screen. If they differ because the user used a nickname or short name, the first line of this reply is: remember "name as the user wrote it" "name on the screen". If they are the same, or it is unsure, do not write remember."#;
 
 fn enabled(text: &str) -> Harness {
@@ -22,6 +24,10 @@ fn handle_memory(h: &mut Harness, store: &AgentStore) {
 fn notice(effects: &[Effect], expected: Option<&str>) {
     let text = request_text(effects);
     assert!(text.contains("[frame "));
+    assert_eq!(
+        text.contains(memory::HABIT_NOTICE),
+        expected == Some(NOTICE)
+    );
     for line in [NOTICE, OFFER_NOTICE] {
         assert_eq!(text.contains(line), expected == Some(line), "{text}");
     }
@@ -39,7 +45,9 @@ fn command_and_final_picture_notice_need_apps_and_a_store() {
         let first = h.start_task();
         notice(&first, None);
         assert!(!request(&first).instructions.contains(COMMAND));
-        h.reply(1, "remember \"fill\" \"form\"\nlook\n");
+        assert!(!request(&first).instructions.contains("habit \"words"));
+        h.reply(1, "habit \"fill form\"\nremember \"fill\" \"form\"\nlook\n");
+        assert!(h.machine.pending_memory().is_none());
         assert!(request_text(&h.start_round(2, 2)).contains("unknown command"));
     }
     let mut h = enabled("Compare desks and chairs");
@@ -192,7 +200,10 @@ fn previous_tasks_instructions_notes_titles_page_and_questions_are_not_user_evid
     p.scene.focused_window_title = Some("titleaccount".into());
     let first = h.round_with_picture(1, p, None);
     assert!(request_text(&first).contains("oldaccount"));
-    h.text(1, "remember \"冒名\" \"冒名的账号\"\n");
+    h.text(
+        1,
+        "habit \"pageaccount\"\nhabit \"oldaccount\"\nremember \"冒名\" \"冒名的账号\"\n",
+    );
     assert!(h.machine.pending_memory().is_none());
     assert!(h.machine.memory_offer.is_none());
     h.reply(
@@ -209,7 +220,10 @@ fn previous_tasks_instructions_notes_titles_page_and_questions_are_not_user_evid
         "askaccount",
         "noteaccount",
     ] {
-        h.text(2, &format!("remember \"{value}\" \"screen\"\n"));
+        h.text(
+            2,
+            &format!("habit \"{value}\"\nremember \"{value}\" \"screen\"\n"),
+        );
         assert!(h.machine.pending_memory().is_none());
         h.text(2, &format!("remember \"土豆姐\" \"{value}\"\n"));
         handle_memory(&mut h, &store);
@@ -273,7 +287,8 @@ fn existing_and_deleted_names_cannot_be_offered_again_from_the_same_request() {
     let store = AgentStore::in_memory();
     let entry = store.save_memory("mail", None, "SHOP", "old").unwrap();
     let mut h = enabled("Check Shop");
-    h.machine.set_memories(String::new(), vec!["shop".into()]);
+    h.machine
+        .set_memories(Default::default(), vec!["shop".into()]);
     h.start_round(1, 1);
     for _ in 0..2 {
         h.text(1, "remember \"shop\" \"Blue Bird\"\n");
@@ -399,6 +414,54 @@ async fn undo_after_two_saves_restores_the_value_before_the_task() {
         let entries = store.memories(Some("mail")).unwrap();
         assert_eq!(entries.first().map(|m| m.value.as_str()), previous);
     }
+}
+
+#[tokio::test]
+async fn a_habit_undone_while_paused_stays_undone_on_a_new_answer_after_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let open = || Arc::new(AgentStore::open_at(root.path()).unwrap());
+    let store = open();
+    let id = store.reserve_task().unwrap();
+    let mut h = enabled("I prefer short answers. Shop is BlueBird.");
+    h.start_round(1, 1);
+    h.reply(
+        1,
+        "habit “i prefer short answers”\nremember \"Shop\" \"bluebird\"\nask \"Anything else?\"\n",
+    );
+    handle_memory(&mut h, &store);
+    handle_memory(&mut h, &store);
+    h.tick(0);
+    assert!(h.machine.is_paused());
+    let change = &h.machine.memories[0];
+    assert!(change.name.is_empty() && change.previous.is_none());
+    assert_eq!(change.value, "I prefer short answers");
+    store.enqueue(Box::new(h.machine.record(h.now)));
+    store.undo_memory(id, &change.id).unwrap();
+    drop(store);
+
+    let store = open();
+    let record = store.recover(0).unwrap().unwrap();
+    h.machine = TaskMachine::restore(*record, TaskSettings::default(), true, h.now, 0).unwrap();
+    h.machine.allow_remember();
+    h.input(Input::Say {
+        text: "I PREFER short answers! I like Green. I never use Red.".into(),
+    });
+    h.start_round(2, 2);
+    h.reply(2, "habit \"Shop is BlueBird\"\nhabit \"I prefer short answers\"\nhabit \"I like green\"\nhabit \"I never use Red\"\nlook\n");
+    for _ in 0..3 {
+        handle_memory(&mut h, &store);
+    }
+    assert!(h.machine.pending_memory().is_none());
+    h.tick(0);
+    let text = request_text(&h.start_round(3, 3));
+    assert!(text.contains("habit -> not saved: use the user's own words"));
+    assert!(text.contains("the user changed or removed this memory"));
+    assert!(text.contains("three memories already saved in this task"));
+    assert!(h.machine.memories[0].undone);
+    let entries = store.memories(Some("mail")).unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].value, "I like Green");
+    assert_eq!(entries[1].name, "Shop");
 }
 
 #[tokio::test]

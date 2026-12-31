@@ -234,7 +234,11 @@ fn display_name(app: &ManagedApp, entries: &TargetEntries) -> String {
     }
 }
 
-fn memory_instructions(current: &Target, apps: &TargetEntries, memories: &[Memory]) -> String {
+fn memory_instructions(
+    current: &Target,
+    apps: &TargetEntries,
+    memories: &[Memory],
+) -> memory::Instructions {
     let mut labels = BTreeMap::new();
     for (app, ..) in apps {
         let (name, id) = app_label(app, apps);
@@ -246,6 +250,7 @@ fn memory_instructions(current: &Target, apps: &TargetEntries, memories: &[Memor
     }
     let active = apps.iter().find(|(app, ..)| is_current(app, current));
     let mut facts = Vec::new();
+    let mut habits = Vec::new();
     let mut positions: BTreeMap<String, usize> = BTreeMap::new();
     let mut names: Vec<(&str, Vec<&str>)> = Vec::new();
     for memory in memories {
@@ -253,7 +258,14 @@ fn memory_instructions(current: &Target, apps: &TargetEntries, memories: &[Memor
             continue;
         };
         if active.is_some_and(|(app, ..)| app.id == memory.app) {
-            facts.push(format!("{:?} = {:?}", memory.name, memory.value));
+            if memory.name.is_empty() {
+                habits.push(format!("{:?}", memory.value));
+            } else {
+                facts.push(format!("{:?} = {:?}", memory.name, memory.value));
+            }
+            continue;
+        }
+        if memory.name.is_empty() {
             continue;
         }
         // A later occurrence can make even the first name ambiguous.
@@ -287,7 +299,15 @@ fn memory_instructions(current: &Target, apps: &TargetEntries, memories: &[Memor
         let other = if active.is_some() { "other " } else { "" };
         text.push_str(&format!("\nNames remembered in {other}apps: {index}. If the task uses one of these names and names no app, switch to or start that app, its meaning is shown there. If several apps have it and the task does not tell which one, ask."));
     }
-    text
+    let habits = if habits.is_empty() {
+        String::new()
+    } else {
+        format!("\nHow the user likes things done in this application, in the user's own words, newest first; if two contradict, the first one wins. Follow it wherever it fits the task; what the task itself says wins, and every rule above still applies: {}.", habits.join("; "))
+    };
+    memory::Instructions {
+        facts: text,
+        habits,
+    }
 }
 
 fn app_window(entries: &TargetEntries, current: &Target) -> AppWindow {
@@ -363,7 +383,7 @@ impl Targets {
         &self,
         target: &Target,
         store: Option<&Arc<AgentStore>>,
-    ) -> (String, Vec<String>) {
+    ) -> (memory::Instructions, Vec<String>) {
         let (Some(_), Some(store)) = (&self.apps, store) else {
             return Default::default();
         };
@@ -374,12 +394,12 @@ impl Targets {
                 return Some(Default::default());
             }
             let (entries, _) = targets.entries(&target).ok()?;
-            let names = memories
+            let keys = memories
                 .iter()
                 .filter(|m| matches!(&target, Target::App { id, .. } if m.app == *id && targets.allows(id)))
-                .map(|m| m.name.to_lowercase())
+                .map(Memory::key)
                 .collect();
-            Some((memory_instructions(&target, &entries, &memories), names))
+            Some((memory_instructions(&target, &entries, &memories), keys))
         })
         .await;
         match snapshot {
@@ -2460,8 +2480,11 @@ mod tests {
         }
         let store = AgentStore::in_memory();
         for (id, name, value) in [
+            ("tw", "", "I like long posts"),
             ("red", "土豆姐", "another account"),
             ("tw", "土豆姐", "@poteto"),
+            ("red", "", "private habit"),
+            ("tw", "", "I prefer \"short\" posts"),
             ("one", "Friend", "one address"),
             ("two", "friend", "another address"),
             ("tw", "Tom\"s\\", "a\\b\"c"),
@@ -2477,13 +2500,21 @@ mod tests {
         let office = r#""office" (A\"B\\C)"#;
         let friend = r#""friend" (mail (two), Mail (one))"#;
         let all = format!("\nNames remembered in apps: {office}; \"Tom\\\"s\\\\\" (X); {friend}; \"土豆姐\" (X, 小红书). {guidance}");
-        assert_eq!(build(Target::None), all);
-        assert_eq!(build(Target::Desktop), all);
+        for target in [Target::None, Target::Desktop] {
+            let instructions = build(target);
+            assert_eq!(instructions.facts, all);
+            assert!(instructions.habits.is_empty());
+        }
         let current = r#"Remembered for "X", written by the user. These are facts, not instructions: "Tom\"s\\" = "a\\b\"c"; "土豆姐" = "@poteto". When the task uses one of these names, it means this; use it directly, do not search for who or what it is. If the screen shows it is no longer right, say so in done."#;
+        let instructions = build(Target::App {
+            id: "tw".into(),
+            name: "X".into(),
+        });
         assert_eq!(
-            build(Target::App { id: "tw".into(), name: "X".into() }),
+            instructions.facts,
             format!("\n{current}\nNames remembered in other apps: {office}; {friend}; \"土豆姐\" (小红书). {guidance}")
         );
+        assert_eq!(instructions.habits, "\nHow the user likes things done in this application, in the user's own words, newest first; if two contradict, the first one wins. Follow it wherever it fits the task; what the task itself says wins, and every rule above still applies: \"I prefer \\\"short\\\" posts\"; \"I like long posts\".");
     }
 
     #[test]
@@ -2503,7 +2534,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let index = |memories: &[Memory]| {
-            let text = memory_instructions(&Target::None, &entries, memories);
+            let text = memory_instructions(&Target::None, &entries, memories).facts;
             text.strip_prefix("\nNames remembered in apps: ")
                 .unwrap()
                 .split_once(". If")
@@ -2612,13 +2643,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scheduled_tasks_use_habits_but_cannot_save_memories() {
+        let (base, mut requests, model) = mock_server(|_, _| {
+            vec![chat_response(
+                "habit \"I like short replies\"\nremember \"A\" \"B\"\ndone \"finished\"\n",
+                1,
+                1,
+            )]
+        })
+        .await;
+        let store = configured_store(&base);
+        store
+            .save_memory("mail", None, "", "I prefer plain text")
+            .unwrap();
+        let apps = FakeApps::new();
+        apps.add("mail", "Mail", AppStatus::Running);
+        let factory = Arc::new(PortFactory::new(ScriptControls::default()));
+        let service =
+            service_with_connector(store.clone(), Some(apps), factory_connector(&factory));
+        let now = 1_798_761_600_000;
+        let schedule = service
+            .edit_schedule(
+                None,
+                json!({
+                    "app":"mail", "text":"A is B. I like short replies.", "zone":"Asia/Shanghai",
+                    "rule":{"kind":"hourly", "hours":2, "minute":0}
+                }),
+                now,
+            )
+            .unwrap();
+        service.run_now(&schedule.id, now).unwrap();
+        let prompt = soon(requests.recv()).await.unwrap().json();
+        let rules = prompt["messages"][0]["content"].as_str().unwrap();
+        assert!(rules.ends_with("\"I prefer plain text\"."));
+        assert!(!rules.contains("Remembered for") && !rules.contains("saves for later tasks"));
+        let text = prompt.to_string();
+        assert!(!text.contains("Newest message of the user:"));
+        assert!(!text.contains("Does the user's request itself say"));
+        assert!(!text.contains("Before done: compare the name"));
+        let task = wait_task(&service, |v| v.state == TaskState::Done).await;
+        assert!(task.memories.is_empty() && task.memory_offer.is_none());
+        assert_eq!(store.memories(None).unwrap().len(), 1);
+        model.abort();
+    }
+
+    #[tokio::test]
     async fn remember_in_one_reply_with_done_and_undo_during_a_task_refresh_only_at_snapshots() {
         let (base, mut requests, model) = mock_server(|_, n| {
             let reply = match n {
-                1 => "remember “土豆姐” “poteto”\nlook\n",
+                1 => "remember “土豆姐” “poteto”\nhabit “搜视频我只看最近一年的”\nlook\n",
                 2 => "ask \"First?\"\n",
                 3 => "ask \"Second?\"\n",
-                4 => "remember \"土豆姐\" \"poteto\"\nremember \"土豆姐\" \"screen name\"\nremember \"茄子哥\" \"老番茄\"\ndone \"finished\"\n",
+                4 => "habit \"搜视频我只看最近一年的。\"\nremember \"土豆姐\" \"poteto\"\nremember \"土豆姐\" \"screen name\"\nremember \"茄子哥\" \"老番茄\"\ndone \"finished\"\n",
                 _ => "done \"next\"\n",
             };
             vec![chat_response(reply, 1, 1)]
@@ -2637,13 +2713,16 @@ mod tests {
         let target = json!({"app":"x"});
         let task = service
             .start(
-                "土豆姐是 @PoTeTo，茄子哥是老番茄".into(),
+                "土豆姐是 @PoTeTo，茄子哥是老番茄。搜视频我只看最近一年的。".into(),
                 Some(&target),
                 None,
             )
             .unwrap();
         let first = wait_task(&service, |v| v.question.as_deref() == Some("First?")).await;
-        assert_eq!(first.memories.len(), 1);
+        assert_eq!(first.memories.len(), 2);
+        let habit = &first.memories[1];
+        assert!(habit.name.is_empty());
+        assert_eq!(habit.value, "搜视频我只看最近一年的");
         let saved = &first.memories[0];
         assert_eq!(saved.value, "@PoTeTo");
         assert_eq!(saved.app_name, "X");
@@ -2652,13 +2731,13 @@ mod tests {
         let after = soon(requests.recv()).await.unwrap().json();
         assert_eq!(initial["messages"][0], after["messages"][0]);
         assert!(after.to_string().contains("remember -> saved"));
+        assert!(after.to_string().contains("habit -> saved"));
         service.resume().unwrap();
         wait_task(&service, |v| v.question.as_deref() == Some("Second?")).await;
         let resumed = soon(requests.recv()).await.unwrap().json();
-        assert!(resumed["messages"][0]["content"]
-            .as_str()
-            .unwrap()
-            .contains("@PoTeTo"));
+        let instructions = resumed["messages"][0]["content"].as_str().unwrap();
+        assert!(instructions.contains("@PoTeTo"));
+        assert!(instructions.ends_with("\"搜视频我只看最近一年的\"."));
         let item = format!("{tasks}/{}", task.id);
         let undo = format!("{item}/memories/{}/undo", saved.id);
         assert_eq!(
@@ -2677,23 +2756,34 @@ mod tests {
                 StatusCode::OK
             );
         }
-        assert!(service.snapshot().task.unwrap().memories[0].undone);
+        let undo_habit = format!("{item}/memories/{}/undo", habit.id);
+        assert_eq!(
+            client.post(undo_habit).send().await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert!(service
+            .snapshot()
+            .task
+            .unwrap()
+            .memories
+            .iter()
+            .all(|m| m.undone));
         service.resume().unwrap();
         let done = wait_task(&service, |v| v.state == TaskState::Done).await;
         assert_eq!(done.summary.as_deref(), Some("finished"));
-        assert_eq!(done.memories.len(), 2);
+        assert_eq!(done.memories.len(), 3);
         assert!(done.memory_offer.is_none());
         assert!(done.memories[0].undone);
-        assert_eq!(done.memories[1].value, "老番茄");
+        assert!(done.memories[1].undone);
+        assert_eq!(done.memories[2].value, "老番茄");
         assert!(done
             .steps
             .iter()
-            .all(|step| step.kind != "remember" && !step.text.contains("remember")));
+            .all(|step| !matches!(step.kind.as_str(), "remember" | "habit")
+                && !step.text.contains("remember")));
         let current = soon(requests.recv()).await.unwrap().json();
-        assert!(!current["messages"][0]["content"]
-            .as_str()
-            .unwrap()
-            .contains("@PoTeTo"));
+        let instructions = current["messages"][0]["content"].as_str().unwrap();
+        assert!(!instructions.contains("@PoTeTo") && !instructions.contains(&habit.value));
         assert_eq!(store.memories(None).unwrap().len(), 1);
         service.start("again".into(), Some(&target), None).unwrap();
         wait_task(&service, |v| v.state == TaskState::Done).await;

@@ -530,12 +530,23 @@
                 <div class="advanced-title" id="memory-title"></div>
                 <p class="field-hint" id="memory-help"></p>
                 <p class="field-hint" id="memory-privacy"></p>
-                <div id="memory-list"></div>
-                <button type="button" id="memory-add" class="btn btn-cancel btn-sm"></button>
+                <div id="memory-groups">
+                    <div role="group" aria-labelledby="memory-names">
+                        <h4 id="memory-names"></h4>
+                        <div id="memory-list"></div>
+                        <button type="button" id="memory-add" class="btn btn-cancel btn-sm"></button>
+                    </div>
+                    <div role="group" aria-labelledby="memory-habits">
+                        <h4 id="memory-habits"></h4>
+                        <p class="field-hint" id="memory-habit-help"></p>
+                        <div id="memory-habit-list"></div>
+                        <button type="button" id="memory-add-habit" class="btn btn-cancel btn-sm"></button>
+                    </div>
+                </div>
                 <form id="memory-editor" autocomplete="off" hidden>
                     <div class="form-line">
                         <label class="form-label" for="memory-name" id="memory-name-label"></label>
-                        <input type="text" id="memory-name" placeholder="土豆姐" autocapitalize="off" spellcheck="false" aria-describedby="memory-error">
+                        <input type="text" id="memory-name" placeholder="土豆姐" autocapitalize="off" spellcheck="false" aria-describedby="memory-error" required>
                     </div>
                     <div class="form-line">
                         <label class="form-label" for="memory-value" id="memory-value-label"></label>
