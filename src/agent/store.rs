@@ -1,7 +1,7 @@
 use super::{
     command::CoordinateSpace,
     engine::{ApiKind, EngineConfig},
-    memory::{self, Change, Failure, Outcome},
+    memory::{self, Change, Failure, Offer, Outcome},
     pictures::{Kept, LIMIT, MAX_BYTES},
     sources::Links,
     task::{DraggedWindows, Target, TaskMode, TaskRecord, TaskSettings, TaskView},
@@ -150,8 +150,9 @@ pub struct AgentStore {
     pending: Mutex<HashMap<u64, Box<TaskRecord>>>,
     warned: Mutex<HashSet<u64>>,
     pictures: Option<fs::File>,
-    // Late model usage and cleanup saves must preserve asynchronously resolved links.
+    // Late model usage and cleanup saves must preserve resolved links and user edits.
     links: Mutex<HashMap<u64, Links>>,
+    accepted: Mutex<HashMap<u64, (Offer, Change)>>,
     undone: Mutex<HashSet<(u64, String, u64)>>,
     dragged_windows: Mutex<(VecDeque<u64>, HashMap<u64, DraggedWindows>)>,
 }
@@ -165,12 +166,31 @@ pub(crate) struct Memory {
     pub updated: u64,
 }
 
+impl Memory {
+    fn change(self, app_name: String, previous: Option<&Memory>) -> Change {
+        Change {
+            id: self.id,
+            app: self.app,
+            app_name,
+            name: self.name,
+            value: self.value,
+            updated: self.updated,
+            previous: previous.map(|m| m.value.clone()),
+            ..Change::default()
+        }
+    }
+}
+
 pub(crate) fn memory_io() -> ApiError {
     ApiError::new("memory_io", "Cannot access application memories")
 }
 
 fn memory_missing() -> ApiError {
     ApiError::new("memory_missing", "Memory not found")
+}
+
+fn memory_limit() -> ApiError {
+    ApiError::new("memory_limit", "An application can have up to 50 memories")
 }
 
 pub(super) fn memory_text(
@@ -278,6 +298,7 @@ impl AgentStore {
             warned: Mutex::default(),
             pictures: None,
             links: Mutex::default(),
+            accepted: Mutex::default(),
             undone: Mutex::default(),
             dragged_windows: Mutex::default(),
         })
@@ -405,10 +426,7 @@ impl AgentStore {
             ));
         }
         if entry.is_none() && entries.len() >= 50 {
-            return Err(ApiError::new(
-                "memory_limit",
-                "An application can have up to 50 memories",
-            ));
+            return Err(memory_limit());
         }
         let saved = self.write_memory(&tx, app, entry, name, value)?;
         tx.commit().map_err(|_| memory_io())?;
@@ -488,6 +506,19 @@ impl AgentStore {
         if write.handled || (old.is_none() && write.seen) {
             return Ok(Outcome::Refused("the user changed or removed this memory"));
         }
+        if candidate.offer {
+            if old.is_some() {
+                return Ok(Outcome::Refused("a memory with this name already exists"));
+            }
+            return Ok(Outcome::Offered(Offer {
+                id: uuid::Uuid::new_v4().to_string(),
+                app: write.app.clone(),
+                app_name,
+                name: candidate.name.clone(),
+                value: candidate.value.clone(),
+                accepted: None,
+            }));
+        }
         if write.at_limit {
             return Ok(Outcome::Refused(
                 "three memories already saved in this task",
@@ -504,16 +535,77 @@ impl AgentStore {
             candidate.value.clone(),
         )?;
         tx.commit().map_err(|_| memory_io())?;
-        Ok(Outcome::Saved(Change {
-            id: saved.id,
-            app: saved.app,
-            app_name,
-            name: saved.name,
-            value: saved.value,
-            updated: saved.updated,
-            previous: old.map(|m| m.value.clone()),
-            ..Change::default()
-        }))
+        Ok(Outcome::Saved(saved.change(app_name, old)))
+    }
+
+    fn memory_task(&self, tx: &Connection, task: u64) -> Result<TaskRecord, ApiError> {
+        let read = |ended| {
+            self.read_tasks(tx, ended, Some(task))
+                .map_err(|_| memory_io())
+        };
+        match read(true)?.pop() {
+            Some(record) => Ok(record),
+            None => read(false)?
+                .pop()
+                .ok_or_else(|| ApiError::new("task_not_found", "Unknown agent task")),
+        }
+    }
+
+    fn update_memory_task(&self, tx: &Connection, record: &TaskRecord) -> Result<(), ApiError> {
+        let sealed = self.seal_task(record).map_err(|_| memory_io())?;
+        tx.execute(
+            "UPDATE tasks SET data=?2 WHERE id=?1",
+            params![record.view.id, sealed],
+        )
+        .map_err(|_| memory_io())?;
+        Ok(())
+    }
+
+    pub(super) fn accept_memory(&self, task: u64, app: &str, id: &str) -> Result<Change, ApiError> {
+        let mut db = self.db.lock().map_err(|_| memory_io())?;
+        self.flush(&mut db);
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| memory_io())?;
+        let mut record = self.memory_task(&tx, task)?;
+        let view = &mut record.view;
+        let offer = view
+            .memory_offer
+            .as_mut()
+            .filter(|o| o.id == id && o.app == app)
+            .ok_or_else(memory_missing)?;
+        if let Some(entry) = &offer.accepted {
+            return view
+                .memories
+                .iter()
+                .find(|m| m.id == *entry)
+                .cloned()
+                .ok_or_else(memory_missing);
+        }
+        let entries = self.read_memories(&tx, Some(app))?;
+        let key = offer.name.to_lowercase();
+        let old = entries.iter().find(|m| m.name.to_lowercase() == key);
+        if old.is_none() && entries.len() >= 50 {
+            return Err(memory_limit());
+        }
+        let saved = self.write_memory(
+            &tx,
+            app,
+            old.map(|m| m.id.as_str()),
+            offer.name.clone(),
+            offer.value.clone(),
+        )?;
+        let change = saved.change(offer.app_name.clone(), old);
+        offer.accepted = Some(change.id.clone());
+        let accepted = offer.clone();
+        view.memories.push(change.clone());
+        self.update_memory_task(&tx, &record)?;
+        tx.commit().map_err(|_| memory_io())?;
+        self.accepted
+            .lock()
+            .unwrap()
+            .insert(task, (accepted, change.clone()));
+        Ok(change)
     }
 
     pub(super) fn undo_memory(&self, task: u64, entry: &str) -> Result<(), ApiError> {
@@ -522,16 +614,7 @@ impl AgentStore {
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| memory_io())?;
-        let read = |ended| {
-            self.read_tasks(&tx, ended, Some(task))
-                .map_err(|_| memory_io())
-        };
-        let mut record = match read(true)?.pop() {
-            Some(record) => record,
-            None => read(false)?
-                .pop()
-                .ok_or_else(|| ApiError::new("task_not_found", "Unknown agent task"))?,
-        };
+        let mut record = self.memory_task(&tx, task)?;
         let change = record
             .view
             .memories
@@ -570,12 +653,7 @@ impl AgentStore {
         }
         change.undone = true;
         let version = change.updated;
-        let sealed = self.seal_task(&record).map_err(|_| memory_io())?;
-        tx.execute(
-            "UPDATE tasks SET data=?2 WHERE id=?1",
-            params![task, sealed],
-        )
-        .map_err(|_| memory_io())?;
+        self.update_memory_task(&tx, &record)?;
         tx.commit().map_err(|_| memory_io())?;
         self.undone
             .lock()
@@ -651,6 +729,12 @@ impl AgentStore {
     }
 
     pub(super) fn attach_updates(&self, view: &mut TaskView) {
+        if let Some((offer, change)) = self.accepted.lock().unwrap().get(&view.id) {
+            view.memory_offer = Some(offer.clone());
+            if !view.memories.iter().any(|m| m.id == change.id) {
+                view.memories.push(change.clone());
+            }
+        }
         if !view.memories.is_empty() {
             let undone = self.undone.lock().unwrap();
             for change in &mut view.memories {
@@ -801,6 +885,10 @@ impl AgentStore {
 
     fn remove_tasks(&self, ids: &[u64]) {
         if !ids.is_empty() {
+            self.accepted
+                .lock()
+                .unwrap()
+                .retain(|id, _| !ids.contains(id));
             self.undone
                 .lock()
                 .unwrap()
@@ -1366,6 +1454,7 @@ mod tests {
                     name: name.into(),
                     value: "@private-account".into(),
                     source: 0,
+                    offer: false,
                 },
                 handled: false,
                 seen: false,
@@ -1460,6 +1549,7 @@ mod tests {
                 name: "extra".into(),
                 value: "second".into(),
                 source: 0,
+                offer: false,
             },
             handled: false,
             seen: false,
@@ -1826,6 +1916,7 @@ mod tests {
         }
         let read = store.tasks(true, None).unwrap().pop().unwrap();
         assert!(read.view.memories.is_empty());
+        assert!(read.view.memory_offer.is_none());
         assert_eq!(read.view.conversation, 1);
         let restored = store.recover(2000).unwrap().unwrap();
         assert_eq!(restored.view.conversation, 2);

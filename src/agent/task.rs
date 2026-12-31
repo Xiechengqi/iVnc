@@ -260,6 +260,8 @@ pub struct TaskView {
     pub corrections: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) memories: Vec<memory::Change>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) memory_offer: Option<memory::Offer>,
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub(super) picture: Option<TaskPicture>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4107,6 +4109,7 @@ pub struct TaskMachine {
     request_text: String,
     memory_history: memory::History,
     memories: Vec<memory::Change>,
+    memory_offer: Option<memory::Offer>,
     remember_notice: Option<(String, u8)>,
     last_picture: Option<TaskPicture>,
     answer_picture: AnswerPicture,
@@ -4250,6 +4253,7 @@ impl TaskMachine {
             request_text: String::new(),
             memory_history: memory::History::default(),
             memories: Vec::new(),
+            memory_offer: None,
             remember_notice: None,
             last_picture: None,
             answer_picture: AnswerPicture::default(),
@@ -4451,6 +4455,7 @@ impl TaskMachine {
         task.schedule = view.schedule;
         task.request_text = view.request;
         task.memories = view.memories;
+        task.memory_offer = view.memory_offer;
         task.memory_history = saved.memory_history;
         task.question = view.question;
         task.summary = view.summary;
@@ -4671,6 +4676,7 @@ impl TaskMachine {
             error: self.error,
             request: self.request_text.clone(),
             memories: self.memories.clone(),
+            memory_offer: self.memory_offer.clone(),
             corrections: self
                 .context
                 .history
@@ -6373,6 +6379,8 @@ impl TaskMachine {
             }
             if *rounds < 2 {
                 notices.push(memory::NOTICE.into());
+            } else if !self.done_check.cleaning_up() {
+                notices.push(memory::OFFER_NOTICE.into());
             }
         }
         let prompt = super::context::RoundPrompt {
@@ -7273,8 +7281,7 @@ impl TaskMachine {
         }
         self.remember_notice = None;
         round.valid_commands += 1;
-        let messages = std::iter::once(self.request_text.as_str())
-            .chain(self.context.history.user_texts().skip(1));
+        let messages = current_requests(&self.request_text, &self.context.history);
         let check = match self.target {
             Target::App { .. } => self.memory_history.check(messages, name, value),
             _ => Err("no current local desktop application"),
@@ -7308,7 +7315,13 @@ impl TaskMachine {
             handled: self
                 .memory_history
                 .handled
-                .contains(&(app.clone(), key, candidate.source)),
+                .iter()
+                .any(|(id, name, source)| {
+                    id == &app
+                        && name == &key
+                        && (*source == candidate.source
+                            || (candidate.offer && *source > candidate.source))
+                }),
             at_limit: self.memory_history.saves >= 3,
             app,
             candidate: candidate.clone(),
@@ -7326,15 +7339,28 @@ impl TaskMachine {
         };
         let app = self.target.app_id().to_owned();
         if matches!(outcome, Outcome::Saved(_) | Outcome::Already) {
-            self.memory_history.handled.insert((
-                app.clone(),
-                candidate.name.to_lowercase(),
-                candidate.source,
-            ));
+            let key = candidate.name.to_lowercase();
+            if self
+                .memory_offer
+                .as_ref()
+                .is_some_and(|offer| offer.app == app && offer.name.to_lowercase() == key)
+            {
+                self.memory_offer = None;
+            }
+            self.memory_history
+                .handled
+                .insert((app.clone(), key, candidate.source));
             self.save = true;
         }
         let result = &mut round.memory_results[index].outcome;
         let change = match outcome {
+            Outcome::Offered(offer) => {
+                self.memory_offer = Some(offer);
+                *result = "offered to the user; continue the task".into();
+                self.save = true;
+                self.touch();
+                return;
+            }
             Outcome::Saved(mut change) => {
                 if let Some(first) = self.memories.iter().find(|m| m.id == change.id) {
                     change.previous.clone_from(&first.previous);

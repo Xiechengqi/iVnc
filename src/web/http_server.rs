@@ -308,6 +308,10 @@ fn http_router(
             "/api/agent/tasks/{id}/memories/{entry}/undo",
             post(crate::agent::api::undo_memory),
         )
+        .route(
+            "/api/agent/tasks/{id}/memories/{offer}/save",
+            post(crate::agent::api::save_memory),
+        )
         .route("/internal/agent", get(crate::agent::worker::handler));
 
     app = app

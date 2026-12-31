@@ -2,7 +2,7 @@
 // BROWSERS=chromium narrows local iteration; default covers Chromium and WebKit.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { memoryEntries, checkMemoryLines, checkUndo } from './agent_memory_cases.mjs';
+import { memoryEntries, checkMemoryLines, checkUndo, memoryOffer, checkOffer, saveOffer } from './agent_memory_cases.mjs';
 import { errorCases, checkErrorCard } from './agent_error_cases.mjs';
 import { readFileSync, mkdtempSync, mkdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -1118,6 +1118,24 @@ const cases=[
  await openHistory(page);
  await page.locator('.ai-talks li button:first-child').click();
  await assertText(page,'.chat-memory','已撤销：土豆姐');
+ assert.equal(await page.locator('.chat-undo').count(),1);
+}],
+['320 px memory offer in history, retry, keyboard and reload',async page=>{
+ const offer=memoryOffer(),memories=[];
+ offer.value='<img src=x>'+ 'A'.repeat(150);
+ api.tasks=[record(8,'查一下何同学',{memory_offer:offer,memories})];
+ await openHistory(page);
+ await page.locator('.ai-talks li button:first-child').click();
+ await checkOffer(page,offer,false);
+ await page.evaluate(()=>fixture.setLang('en'));
+ await checkOffer(page,offer,true);
+ await saveOffer(page,8,offer,memories,true);
+ await page.reload();
+ await page.waitForFunction(()=>window.fixture?.client.state().connected);
+ await openHistory(page);
+ await page.locator('.ai-talks li button:first-child').click();
+ await assertText(page,'.chat-memory','已记住：何同学');
+ assert.equal(await page.locator('.chat-save,.chat-memory img').count(),0);
  assert.equal(await page.locator('.chat-undo').count(),1);
 }],
 ['conversations show state and time, shared details, scroll position and local Escape',async page=>{
