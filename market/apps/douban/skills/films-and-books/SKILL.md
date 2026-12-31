@@ -3,7 +3,7 @@ name: films-and-books
 description: 在豆瓣查电影、图书的评分、简介和榜单时使用。
 ---
 
-1. 第一步总是直接打开下面的网址，不要先点首页的“电影”“读书”。这个应用没有地址栏，先按 Ctrl+T，会出现一个带地址栏的窗口，在那里输入网址并回车。
+1. 第一步总是直接打开下面的网址，不要先点首页的“电影”“读书”。
    - 查一部电影或剧集：`https://search.douban.com/movie/subject_search?search_text=片名` 。
    - 查一本书：`https://search.douban.com/book/subject_search?search_text=书名&cat=1001` 。
    - 电影 Top250：`https://movie.douban.com/top250?start=N` ，图书 Top250：`https://book.douban.com/top250?start=N` 。每页 25 部，N 从 0 开始：第 1 到 25 名用 0，第 26 到 50 名用 25，依此类推。

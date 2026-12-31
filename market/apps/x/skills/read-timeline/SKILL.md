@@ -3,7 +3,7 @@ name: read-timeline
 description: Read the timeline, one account's posts or trends, and search posts on X (Twitter). 刷推文、看某人的推文、搜索推文、看趋势、总结时间线时使用。
 ---
 
-1. Open the right page directly. There is no address bar: press Ctrl+T and type the address in the window that appears.
+1. Open the address of the right page directly.
    - One account: `https://x.com/NAME` .
    - Search: `https://x.com/search?q=WORDS&f=live` . f=live is latest, f=top popular, f=user accounts.
    - Trends: `https://x.com/explore/tabs/trending` .
