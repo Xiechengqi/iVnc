@@ -267,6 +267,7 @@ impl History {
 
 pub struct TaskContext {
     skills: AppSkills,
+    pub(super) memories: Option<String>,
     instructions: String,
     space: CoordinateSpace,
     pub(super) history: History,
@@ -281,6 +282,7 @@ impl TaskContext {
     ) -> Self {
         Self {
             skills: AppSkills::default(),
+            memories: None,
             instructions: operator_instructions(space, command_limit, custom_instructions, apps),
             space,
             history: History::default(),
@@ -300,6 +302,7 @@ impl TaskContext {
             .map(Vec::as_slice)
             .unwrap_or_default();
         self.skills = AppSkills::new(id, app, snapshot, reads);
+        self.memories = None;
     }
 
     pub(super) fn read_skill(&mut self, path: &str) -> Result<bool, String> {
@@ -458,8 +461,10 @@ impl TaskContext {
             role: Role::User,
             parts,
         });
+        let memories = self.memories.as_deref().unwrap_or_default();
         TurnRequest {
-            instructions: self.skills.instructions(&self.instructions),
+            instructions: self.skills.instructions(&self.instructions, memories),
+            has_memories: !memories.is_empty(),
             messages,
             effort: prompt.effort,
             has_tab_strip,

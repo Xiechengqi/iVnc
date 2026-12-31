@@ -161,9 +161,9 @@ impl AppSkills {
         }))
     }
 
-    pub fn instructions(&self, base: &str) -> String {
+    pub fn instructions(&self, base: &str, memories: &str) -> String {
         let mut text = base.to_owned();
-        if self.skills.is_empty() {
+        if self.skills.is_empty() && memories.is_empty() {
             return text;
         }
         let app = &self.app;
@@ -199,6 +199,7 @@ impl AppSkills {
         if !listed.is_empty() {
             text.push_str(&format!("\nMore skills for \"{app}\", name and purpose only. If one fits the task and its text is not shown yet, read it with skill before anything else:{listed}"));
         }
+        text.push_str(memories);
         text.push_str(REMINDER);
         text
     }
@@ -231,12 +232,12 @@ mod tests {
         let mut app = AppSkills::new("mail", "Mail", skills, &[]);
         let base = "Rules\nnote \"fact\"";
         assert_eq!(
-            app.instructions(base),
+            app.instructions(base, ""),
             format!("Rules\n{COMMAND}note \"fact\"\nMore skills for \"Mail\", name and purpose only. If one fits the task and its text is not shown yet, read it with skill before anything else:\n- send: Send mail{REMINDER}")
         );
         app.read("send").unwrap();
         assert_eq!(
-            app.instructions(base),
+            app.instructions(base, ""),
             format!("{base}\nHow the user wants the application \"Mail\" to be used. Follow it wherever it fits the task; every rule above still applies: {body}{REMINDER}")
         );
     }

@@ -830,11 +830,11 @@ body.app-dialog-only > .console-shell { display: none; }
 .input-actions > .btn { height: 36px; flex-shrink: 0; }
 .app-modal .input-actions > .btn { min-width: 56px; }
 
-/* Per-application AI skills */
-#app-skills { overflow-wrap: anywhere; }
-#app-skills .btn { min-height: 34px; }
-#skill-help { line-height: 1.5; margin-bottom: 10px; }
-#skill-list { margin-bottom: 10px; }
+/* Per-application AI skills and memory */
+#app-skills, #app-memories { overflow-wrap: anywhere; }
+:is(#app-skills, #app-memories) .btn { min-height: 34px; }
+#skill-help, #memory-help, #memory-privacy { line-height: 1.5; margin-bottom: 10px; }
+#skill-list, #memory-list { margin-bottom: 10px; }
 .skill-item { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; padding: 10px 0; border-bottom: 1px solid var(--border); }
 .skill-summary { flex: 1 1 240px; min-width: 0; font-size: 13px; line-height: 1.5; }
 .skill-summary strong { color: var(--text-main); }
@@ -846,13 +846,13 @@ body.app-dialog-only > .console-shell { display: none; }
 .skill-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; align-items: center; }
 .skill-actions .form-label { margin: 0 auto 0 0; }
 #skill-text { font: 14px/1.5 ui-monospace, Consolas, monospace; resize: vertical; min-height: 160px; }
-#skill-confirm { background: #fff7ed; border-radius: 6px; padding: 12px; color: var(--text-main); font-size: 14px; }
-#skill-confirm p { margin: 0 0 8px; }
+#skill-confirm, #memory-confirm { background: #fff7ed; border-radius: 6px; padding: 12px; color: var(--text-main); font-size: 14px; }
+#skill-confirm p, #memory-confirm p { margin: 0 0 8px; }
 .skill-summary .skill-problem { color: var(--danger); }
-#skill-error:not(:empty) { margin: 8px 0; color: var(--danger); font-size: 13px; }
+:is(#skill-error, #memory-error):not(:empty) { margin: 8px 0; color: var(--danger); font-size: 13px; }
 @media (max-width: 640px) {
-  #skill-text { font-size: 16px; }
-  #app-skills .btn { min-height: 40px; }
+  #skill-text, #memory-editor input { font-size: 16px; }
+  :is(#app-skills, #app-memories) .btn { min-height: 40px; }
 }
 
 /* Remote access section of the edit dialog */

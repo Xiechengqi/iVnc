@@ -4308,6 +4308,14 @@ impl TaskMachine {
         self.context.set_skills(id, name, skills);
     }
 
+    pub(super) fn needs_memories(&self) -> bool {
+        self.context.memories.is_none()
+    }
+
+    pub(super) fn set_memories(&mut self, instructions: String) {
+        self.context.memories = Some(instructions);
+    }
+
     pub(super) fn set_utc_offset(&mut self, offset: Option<i16>) {
         self.context.history.utc_offset = offset;
     }
@@ -15445,6 +15453,7 @@ mod tests {
             )],
             effort: None,
             has_tab_strip: false,
+            has_memories: false,
         };
         for (i, reply) in ["click 100 100\ndone \"30\"", "replacetab", "done"]
             .iter()

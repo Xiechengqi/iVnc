@@ -277,10 +277,10 @@ export function createAppSkills(dialogs) {
     onLangChange(render);
     return {
         reset,
+        beforeClose: () => guard(true),
         load(id, current) {
             session = current;
             appId = id;
-            session.beforeClose = () => guard(true);
             url = '/api/apps/' + encodeURIComponent(id) + '/skills';
             section.hidden = false;
             section.disabled = true;

@@ -456,6 +456,15 @@ impl Runner {
             if self.finish_if_ready() {
                 break;
             }
+            // Every new skills snapshot invalidates the previous app's facts,
+            // including a return to the list when a window closes itself.
+            if self.machine.needs_memories() {
+                let text = self
+                    .targets
+                    .memories(&self.machine.target, self.store.as_ref())
+                    .await;
+                self.machine.set_memories(text);
+            }
             let deadline = self.machine.next_deadline();
             let deadline_sleep = async move {
                 if let Some(deadline) = deadline {

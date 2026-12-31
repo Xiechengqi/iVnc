@@ -151,6 +151,40 @@ pub struct AgentStore {
     dragged_windows: Mutex<(VecDeque<u64>, HashMap<u64, DraggedWindows>)>,
 }
 
+#[derive(Serialize)]
+pub(crate) struct Memory {
+    pub id: String,
+    pub app: String,
+    pub name: String,
+    pub value: String,
+    pub updated: u64,
+}
+
+pub(crate) fn memory_io() -> ApiError {
+    ApiError::new("memory_io", "Cannot access application memories")
+}
+
+fn memory_missing() -> ApiError {
+    ApiError::new("memory_missing", "Memory not found")
+}
+
+fn memory_text(text: &str, limit: usize, code: &'static str) -> Result<String, ApiError> {
+    if text.chars().any(|c| {
+        (c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
+            || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    }) {
+        return Err(ApiError::new(
+            "memory_characters",
+            "Remove control and bidirectional formatting characters",
+        ));
+    }
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.is_empty() || text.chars().count() > limit {
+        return Err(ApiError::new(code, format!("Use 1 to {limit} characters")));
+    }
+    Ok(text)
+}
+
 impl AgentStore {
     pub fn open() -> Result<Self, String> {
         Self::open_at(&crate::paths::ivnc_home())
@@ -205,6 +239,12 @@ impl AgentStore {
                id INTEGER PRIMARY KEY AUTOINCREMENT,
                ended INTEGER NOT NULL DEFAULT 0,
                data BLOB
+             );
+             CREATE TABLE IF NOT EXISTS memories (
+               id TEXT PRIMARY KEY,
+               app TEXT NOT NULL,
+               updated INTEGER NOT NULL,
+               data BLOB NOT NULL
              );
              DELETE FROM tasks WHERE data IS NULL;",
         )
@@ -282,6 +322,126 @@ impl AgentStore {
         let stored = merge_patch(current, patch)?;
         self.write_settings(&db, &stored).map_err(ApiError::from)?;
         Ok(stored)
+    }
+
+    pub(crate) fn memories(&self, app: Option<&str>) -> Result<Vec<Memory>, ApiError> {
+        let db = self.db.lock().unwrap();
+        self.read_memories(&db, app)
+    }
+
+    fn read_memories(&self, db: &Connection, app: Option<&str>) -> Result<Vec<Memory>, ApiError> {
+        let mut stmt = db
+            .prepare("SELECT id,app,updated,data FROM memories WHERE ?1 IS NULL OR app=?1 ORDER BY updated DESC,id")
+            .map_err(|_| memory_io())?;
+        let mut rows = stmt.query([app]).map_err(|_| memory_io())?;
+        let mut entries = Vec::new();
+        while let Some(row) = rows.next().map_err(|_| memory_io())? {
+            let decode = || {
+                let id: String = row.get(0).ok()?;
+                let app: String = row.get(1).ok()?;
+                let updated = row.get(2).ok()?;
+                let data: Vec<u8> = row.get(3).ok()?;
+                let aad = format!("agent.memory.{id}.{app}");
+                let text = self.secrets.unseal(aad.as_bytes(), &data)?;
+                let (name, value) = serde_json::from_str(&text).ok()?;
+                Some(Memory {
+                    id,
+                    app,
+                    name,
+                    value,
+                    updated,
+                })
+            };
+            if let Some(entry) = decode() {
+                entries.push(entry);
+            } else {
+                log::warn!("Skipping an unreadable application memory");
+            }
+        }
+        Ok(entries)
+    }
+
+    pub(crate) fn save_memory(
+        &self,
+        app: &str,
+        entry: Option<&str>,
+        name: &str,
+        value: &str,
+    ) -> Result<Memory, ApiError> {
+        let mut db = self.db.lock().unwrap();
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| memory_io())?;
+        let entries = self.read_memories(&tx, Some(app))?;
+        if entry.is_some_and(|id| !entries.iter().any(|m| m.id == id)) {
+            return Err(memory_missing());
+        }
+        let name = memory_text(name, 40, "memory_name")?;
+        let value = memory_text(value, 200, "memory_value")?;
+        let key = name.to_lowercase();
+        if entries
+            .iter()
+            .any(|m| Some(m.id.as_str()) != entry && m.name.to_lowercase() == key)
+        {
+            return Err(ApiError::new(
+                "memory_exists",
+                "This name is already used in the application",
+            ));
+        }
+        if entry.is_none() && entries.len() >= 50 {
+            return Err(ApiError::new(
+                "memory_limit",
+                "An application can have up to 50 memories",
+            ));
+        }
+        let id = entry
+            .map(str::to_owned)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let aad = format!("agent.memory.{id}.{app}");
+        let text = serde_json::to_vec(&(&name, &value)).map_err(|_| memory_io())?;
+        let data = self
+            .secrets
+            .seal(aad.as_bytes(), &text)
+            .map_err(|_| memory_io())?;
+        // Edits in the same millisecond must also sort newest first across apps.
+        let updated: u64 = tx
+            .query_row(
+                "SELECT MAX(?1,COALESCE(MAX(updated),0)+1) FROM memories",
+                [super::service::timestamp()],
+                |row| row.get(0),
+            )
+            .map_err(|_| memory_io())?;
+        let sql = if entry.is_some() {
+            "UPDATE memories SET updated=?3,data=?4 WHERE id=?1 AND app=?2"
+        } else {
+            "INSERT INTO memories(id,app,updated,data) VALUES(?1,?2,?3,?4)"
+        };
+        tx.execute(sql, params![id, app, updated, data])
+            .map_err(|_| memory_io())?;
+        tx.commit().map_err(|_| memory_io())?;
+        Ok(Memory {
+            id,
+            app: app.to_owned(),
+            name,
+            value,
+            updated,
+        })
+    }
+
+    pub(crate) fn delete_memory(&self, app: &str, entry: Option<&str>) -> Result<(), ApiError> {
+        let changed = self
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "DELETE FROM memories WHERE app=?1 AND (?2 IS NULL OR id=?2)",
+                params![app, entry],
+            )
+            .map_err(|_| memory_io())?;
+        if entry.is_some() && changed == 0 {
+            return Err(memory_missing());
+        }
+        Ok(())
     }
 
     pub(super) fn reserve_task(&self) -> Result<u64, String> {
@@ -994,6 +1154,103 @@ mod tests {
             .write_task(&mut store.db.lock().unwrap(), &record)
             .unwrap();
         record
+    }
+
+    #[test]
+    fn memory_limits_use_normalized_characters_and_names_are_unique_per_app() {
+        let store = AgentStore::in_memory();
+        let save =
+            |id: Option<&str>, name: &str, value: &str| store.save_memory("a", id, name, value);
+        let first = save(None, "  天气\r\n  Été\t", " \n A\u{2003} B\u{2028}C  ").unwrap();
+        assert_eq!(first.name, "天气 Été");
+        assert_eq!(first.value, "A B C");
+        let other = save(None, &"名".repeat(40), &"🌙".repeat(200)).unwrap();
+        for id in [None, Some(other.id.as_str())] {
+            assert_eq!(
+                save(id, " 天气 \t ÉTÉ ", "other").err().unwrap().code,
+                "memory_exists"
+            );
+        }
+        for (name, value, code) in [
+            ("  ", "v", "memory_name"),
+            (&"名".repeat(41), "v", "memory_name"),
+            ("n", "\n", "memory_value"),
+            ("n", &"🌙".repeat(201), "memory_value"),
+            ("n\0", "v", "memory_characters"),
+            ("n", "\u{7f}v", "memory_characters"),
+            ("\u{202d}n", "v", "memory_characters"),
+            ("n", "v\u{202e}", "memory_characters"),
+        ] {
+            assert_eq!(save(None, name, value).err().unwrap().code, code);
+        }
+        for n in 2..50 {
+            save(None, &n.to_string(), "v").unwrap();
+        }
+        assert_eq!(save(None, "extra", "v").err().unwrap().code, "memory_limit");
+        store
+            .save_memory("b", None, &first.name, "another app")
+            .unwrap();
+        let changed = save(Some(&first.id), "天气 été", "new").unwrap();
+        let entries = store.memories(Some("a")).unwrap();
+        assert_eq!(entries.len(), 50);
+        assert_eq!(entries[0].id, first.id);
+        assert_eq!(entries[0].value, "new");
+        assert!(changed.updated > other.updated);
+        assert_eq!(entries.last().unwrap().name, other.name);
+    }
+
+    #[test]
+    fn memories_are_sealed_per_row_and_survive_history_and_damaged_neighbors() {
+        let root = tempfile::tempdir().unwrap();
+        let store = AgentStore::open_at(root.path()).unwrap();
+        let good = store
+            .save_memory("a", None, "private nickname", "@private-account")
+            .unwrap();
+        let moved = store.save_memory("a", None, "second", "value").unwrap();
+        let replaced = store.save_memory("b", None, "third", "value").unwrap();
+        let record = write(&store, Input::Stop);
+        store.delete_conversation(record.view.conversation).unwrap();
+        write(&store, Input::Stop);
+        store.delete_tasks(None).unwrap();
+        drop(store);
+
+        let bytes = fs::read(root.path().join("agent.db")).unwrap();
+        for plain in [&good.name, &good.value] {
+            assert!(!bytes.windows(plain.len()).any(|w| w == plain.as_bytes()));
+        }
+        let store = AgentStore::open_at(root.path()).unwrap();
+        assert_eq!(store.memories(None).unwrap().len(), 3);
+        let sealed = || {
+            store
+                .db
+                .lock()
+                .unwrap()
+                .query_row("SELECT data FROM memories WHERE id=?1", [&good.id], |row| {
+                    row.get::<_, Vec<u8>>(0)
+                })
+                .unwrap()
+        };
+        let before = sealed();
+        {
+            let db = store.db.lock().unwrap();
+            db.execute("UPDATE memories SET app='b' WHERE id=?1", [&moved.id])
+                .unwrap();
+            db.execute(
+                "UPDATE memories SET id='different' WHERE id=?1",
+                [&replaced.id],
+            )
+            .unwrap();
+        }
+        let entries = store.memories(None).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, good.name);
+        assert_eq!(entries[0].value, good.value);
+        let new = store.save_memory("a", None, "new", "v").unwrap();
+        store
+            .save_memory("a", Some(&new.id), "edited", "v")
+            .unwrap();
+        store.delete_memory("a", Some(&new.id)).unwrap();
+        assert_eq!(sealed(), before);
     }
 
     #[test]

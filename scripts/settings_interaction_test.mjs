@@ -70,6 +70,7 @@ const cases = [
             await openCustomApp(frame);
             assert.equal(await frame.locator('#f-app-type').inputValue(), 'desktop');
             assert(await frame.locator('#app-skills').isHidden());
+            assert(await frame.locator('#app-memories').isHidden());
             assert(await frame.locator('#f-desktop-preset + button').evaluate(el => el === document.activeElement));
             const size = await frame.locator('.app-modal').evaluate(el =>
                 [el.clientWidth, el.scrollWidth, el.clientHeight, el.scrollHeight]);
@@ -273,7 +274,9 @@ const cases = [
         await frame.locator('tr[data-app-id="cli"] .btn-edit').click();
         await frame.locator('#modal.show:not(.loading)').waitFor();
         assert(await frame.locator('#app-skills').isHidden());
+        assert(await frame.locator('#app-memories').isHidden());
         assert(!calls.some(c=>c.url==='/api/apps/cli/skills'));
+        assert(!calls.some(c=>c.url==='/api/apps/cli/memories'));
         await frame.locator('#modal-close').click();
         for (const zh of [true,false]) {
             if (!zh) await frame.locator('#lang-toggle').click();
@@ -301,6 +304,102 @@ const cases = [
             await frame.locator('#skill-accept').click();
             await frame.locator('#modal.show').waitFor({state:'hidden'});
         }
+    }],
+    ['App memory on a phone supports both languages, keyboard saves and independent drafts', async ({page,frame,calls}) => {
+        const app={id:'builtin-chrome',name:'Chrome',app_type:'desktop',status:'stopped',exec_command:'chrome',builtin:true,managed_by:'ivnc'};
+        const url='/api/apps/builtin-chrome/memories';
+        const original={id:'one',app:app.id,name:'<b>土豆姐</b>',value:'<img src=x>'+'x'.repeat(175),updated:1};
+        const memories=[original];
+        let release;
+        const loading=new Promise(resolve=>{release=resolve});
+        await page.route('**/api/apps',r=>r.fulfill({json:{apps:[app]}}));
+        await page.route('**/api/apps/builtin-chrome',r=>r.fulfill({json:app}));
+        await page.route('**/api/apps/builtin-chrome/skills',r=>r.fulfill({json:{skills:[]}}));
+        await page.route('**'+url,async r=>{
+            if (r.request().method()==='GET') {
+                await loading;
+                return r.fulfill({json:{memories}});
+            }
+            const input=r.request().postDataJSON();
+            if (input.name===original.name) return r.fulfill({status:409,json:{code:'memory_exists',error:'duplicate'}});
+            memories.unshift({id:'two',app:app.id,...input,updated:2});
+            return r.fulfill({json:memories[0]});
+        });
+        await page.route('**'+url+'/two',r=>{
+            if (r.request().method()==='DELETE') {
+                memories.shift();
+                return r.fulfill({json:{ok:true}});
+            }
+            Object.assign(memories[0],r.request().postDataJSON());
+            return r.fulfill({json:memories[0]});
+        });
+        await page.setViewportSize({width:390,height:844});
+        await frame.locator('#nav-apps').click();
+        const section=frame.locator('#app-memories'), list=frame.locator('#memory-list');
+        const name=frame.locator('#memory-name'), value=frame.locator('#memory-value');
+        const edit=()=>frame.locator('tr[data-app-id="builtin-chrome"] .btn-edit').click();
+        await edit();
+        await frame.locator('#modal.show:not(.loading)').waitFor();
+        assert(await section.evaluate(el=>el.hidden && el.previousElementSibling.id==='app-skills'));
+        release();
+        await list.getByText(original.name).waitFor();
+        assert.equal(await list.locator('b,img').count(),0);
+        assert((await list.textContent()).includes(original.value));
+        assert.equal(await frame.locator('#memory-title').textContent(),'AI 记忆');
+        assert.equal(await frame.locator('#memory-help').textContent(),'告诉 AI 你的叫法，比如“土豆姐”是谁。只有操作这个应用时，AI 才会看到内容；在其他应用里只看到名称。');
+        assert.equal(await frame.locator('#memory-privacy').textContent(),'会随任务发给你设置的模型服务，请不要写密码或验证码。');
+        assert(await frame.locator('.app-modal').evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+        await section.getByRole('button',{name:'添加记忆'}).click();
+        assert(await name.evaluate(el=>el===document.activeElement && el.placeholder==='土豆姐'));
+        assert.equal(await value.getAttribute('placeholder'),'@poteto');
+        await section.getByLabel('你的叫法').fill(original.name);
+        await name.press('Tab');
+        assert(await value.evaluate(el=>el===document.activeElement));
+        await section.getByLabel('指的是').fill('@poteto');
+        await value.press('Enter');
+        await frame.locator('#memory-error').getByText(/同名/).waitFor();
+        assert.equal(await value.inputValue(),'@poteto');
+        assert.equal(memories.length,1);
+        assert(!await frame.locator('.toast.show').count());
+        await name.fill('土豆姐');
+        await name.press('Enter');
+        await list.getByText('@poteto',{exact:true}).waitFor();
+        assert.equal(memories[0].name,'土豆姐');
+        await list.getByText('编辑').first().click();
+        assert.equal(await value.inputValue(),'@poteto');
+        await value.fill('@new');
+        await frame.locator('#memory-save').click();
+        await list.getByText('@new').waitFor();
+        await frame.locator('#modal-cancel').click();
+        await frame.locator('#lang-toggle').click();
+        await edit();
+        await list.getByText('@new').waitFor();
+        await section.getByText('AI memory',{exact:true}).waitFor();
+        await list.getByText('Delete').first().click();
+        await frame.locator('#memory-keep').click();
+        assert.equal(memories.length,2);
+        await list.getByText('Delete').first().click();
+        await frame.locator('#memory-accept').click();
+        await list.getByText('@new').waitFor({state:'hidden'});
+        assert.deepEqual(memories,[original]);
+        await frame.locator('#skill-add').click();
+        await frame.locator('#skill-text').fill('unfinished skill');
+        await frame.locator('#memory-add').click();
+        await name.fill('unfinished name');
+        await page.keyboard.press('Escape');
+        await frame.locator('#memory-question').getByText(/unsaved/).waitFor();
+        await frame.locator('#memory-keep').click();
+        assert.equal(await name.inputValue(),'unfinished name');
+        await frame.locator('#modal-close').click();
+        await frame.locator('#memory-accept').click();
+        await frame.locator('#skill-question').getByText(/unsaved/).waitFor();
+        await frame.locator('#skill-accept').click();
+        await frame.locator('#modal.show').waitFor({state:'hidden'});
+        const writes=calls.filter(c=>c.url.startsWith(url) && c.method!=='GET');
+        assert.deepEqual(writes.map(c=>c.method),['POST','POST','PUT','DELETE']);
+        assert(writes.every(c=>c.csrf==='fixture-csrf'));
+        assert.deepEqual(writes[2].body,{name:'土豆姐',value:'@new'});
+        assert(!calls.some(c=>c.url==='/api/apps/builtin-chrome' && c.method!=='GET'));
     }],
     ['F1 F2 – Settings shows the translated exit reason, including literal application output', async ({page,frame}) => {
         const reasons = [
