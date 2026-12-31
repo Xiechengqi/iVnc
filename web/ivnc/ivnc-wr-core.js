@@ -302,6 +302,7 @@ function setLiveTitle(el, key, ...args) {
 	el._titleKey = key;
 	el._titleArgs = args;
 	el.title = tt(key, ...args);
+	if (el.classList.contains('taskbar-pin')) el.setAttribute('aria-label', el.title);
 	_liveTitles.add(el);
 }
 function setLiveText(el, key, ...args) {
@@ -314,7 +315,7 @@ function setLiveText(el, key, ...args) {
 onLangChange(() => {
 	for (const el of Array.from(_liveTitles)) {
 		if (!el.isConnected) { _liveTitles.delete(el); continue; }
-		el.title = tt(el._titleKey, ...(el._titleArgs || []));
+		setLiveTitle(el, el._titleKey, ...el._titleArgs);
 	}
 	for (const el of Array.from(_liveTexts)) {
 		if (!el.isConnected) { _liveTexts.delete(el); continue; }
@@ -3214,6 +3215,10 @@ export default function webrtc() {
                 const active = usesTouchKeyboard() && !touchUsesVirtualKeyboard() && !!targetInput?.textInput.focused();
                 viewportController?.caret(targetInput?.textInput.remote?.cursor, targetInput?.displayState?.desktop, active);
             }
+            function syncVirtualOverlay(element) {
+                viewportController?.virtualOverlay(element);
+                toolbarController?.virtualOverlay(element);
+            }
             function ensureVirtualKeyboard() {
                 if (!usesTouchKeyboard() || window.__IVNC_EMBED__) return null;
                 if (virtualKeyboard) return virtualKeyboard;
@@ -3227,12 +3232,12 @@ export default function webrtc() {
                     onLayoutChange: value => setStringParam('vkbd_layout', value ? JSON.stringify(value) : null),
                     onPinnedChange: value => setBoolParam('vkbd_pinned', value),
                     onGeometryChange: element => {
-                        if (virtualKeyboard?.isOpen()) viewportController?.virtualOverlay(element);
+                        if (virtualKeyboard?.isOpen()) syncVirtualOverlay(element);
                     },
                     onVisibilityChange: active => {
                         input?.setVirtualKeyboardActive(active);
                         appStreams?.setVirtualKeyboardActive(active);
-                        viewportController?.virtualOverlay(active ? virtualKeyboard.element : null);
+                        syncVirtualOverlay(active ? virtualKeyboard.element : null);
                         syncVirtualKeyboardCaret();
                         syncImeButton();
                     },
@@ -3285,7 +3290,7 @@ export default function webrtc() {
                     setStringParam('mobile_keyboard_mode', mode);
                     broadcastVirtualKeyboardSettings();
                 }
-                if (!touchUsesVirtualKeyboard()) viewportController?.virtualOverlay(null);
+                if (!touchUsesVirtualKeyboard()) syncVirtualOverlay(null);
                 syncImeButton();
             }
             function toggleTouchKeyboard(desired) {
@@ -3309,7 +3314,6 @@ export default function webrtc() {
                 const active = usesTouchKeyboard() ? (touchUsesVirtualKeyboard() ? !!virtualKeyboard?.isOpen() : (appStreams?.imeState() ?? !!input?.textInput.focused())) : imeModeActive;
                 imeBtn.classList.toggle('active', active);
                 setLiveTitle(imeBtn, usesTouchKeyboard() ? (active ? 'keyboardHide' : 'keyboardShow') : (active ? 'imeOff' : 'imeOn'));
-                imeBtn.setAttribute('aria-label', imeBtn.title);
                 imeBtn.setAttribute('aria-pressed', String(active));
             };
             const setImePreference = (enabled, persist = false, focus = false) => {
@@ -3369,13 +3373,16 @@ export default function webrtc() {
                     button.id = 'web-' + action;
                     button.className = 'taskbar-pin';
                     button.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="' + path + '"/></svg>';
-                    setLiveTitle(button, key);
                     button.addEventListener('click', event => {
                         event.stopPropagation();
                         if (navigationTarget && appStreams?.webNavigationTarget() === navigationTarget)
                             navigationTarget.webNavigate(action);
                     });
-                    toolbarController.addTool(button, { place: 'navigation', available: () => !!navigationTarget, toggle: true });
+                    toolbarController.addTool(button, { place: 'navigation', toggle: true, available: () => {
+                        // Language changes drop detached buttons from live titles.
+                        if (navigationTarget && !button.isConnected) setLiveTitle(button, key);
+                        return !!navigationTarget;
+                    } });
                 }
             }
 

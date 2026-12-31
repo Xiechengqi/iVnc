@@ -14,7 +14,8 @@ const { createServer } = require('vite');
 const engines = require('playwright');
 const root = fileURLToPath(new URL('../web/ivnc/', import.meta.url));
 const source = readFileSync(path.join(root, 'ivnc-wr-core.js'), 'utf8');
-const styles = source.slice(source.indexOf('\t.taskbar {'), source.indexOf('\t.web-terminal-modal {'));
+const styles = source.slice(source.indexOf('\t.taskbar {'), source.indexOf('\t.web-terminal-modal {'))
+    + source.slice(source.indexOf('\t#mic-toggle:disabled'), source.indexOf('\t#mic-toggle.capture-error'));
 const fixture = `<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
 <style>${styles} #desktop {position:fixed;inset:0 0 36px;background:#123}</style>
 <div id="desktop"></div><div id="taskbar" class="taskbar pinned"></div>
@@ -24,6 +25,15 @@ import { createAppStreams } from '/app-streams.js';
 import { createGestureNavigation } from '/gesture-navigation.mjs';
 import { setLang } from '/lib/i18n.js?v=1';
 setLang('zh');
+const edge = new URLSearchParams(location.search).get('tools');
+if (edge) {
+    localStorage.setItem('ivnc.toolbar-assist.v1', JSON.stringify({edge, along: .72}));
+    Object.defineProperty(navigator, 'maxTouchPoints', { value: 5 });
+    Object.defineProperty(navigator, 'platform', { value: 'Win32' });
+    window.touchPointer = Object.assign(new EventTarget(), { matches: true });
+    const native = matchMedia.bind(window);
+    window.matchMedia = query => query === '(hover: none) and (pointer: coarse)' ? touchPointer : native(query);
+}
 const data = { order_revision:1, ordered_ids:['alpha','beta','shared','remote'], windows:[
     {id:1, window_key:'00000000-0000-4000-8000-000000000001', managed_app_id:'alpha', managed_app_name:'应用 Alpha', name_revision:0, can_rename:true, title:'Alpha', app_id:'test', focused:true},
     {id:2, window_key:'00000000-0000-4000-8000-000000000002', managed_app_id:'beta', managed_app_name:'应用 Beta', name_revision:0, can_rename:true, title:'Beta', app_id:'test', focused:false},
@@ -56,7 +66,7 @@ const navigation = createGestureNavigation({navigate:direction=>toolbar.navigate
     canHandle:source=>!document.hidden && !toolbar.interacting() && (source===window ? !streams.activeId() : streams.isActiveFrame(source))});
 document.addEventListener('visibilitychange',()=>{if(document.hidden)navigation.reset()});
 const extra = document.createElement('div'); extra.className='taskbar-pin fixture-tool'; extra.title='Other tool';
-toolbar.addTool(extra);
+if (!edge) toolbar.addTool(extra);
 function wheel(event,source) {
     window.fixture.wheelCount++;
     window.fixture.lastWheel=[event.deltaX,event.deltaY];
@@ -130,6 +140,139 @@ const localNavigation = page => page.evaluate(() => {
     fixture.data.ordered_ids.splice(2,0,'gamma'); fixture.data.order_revision++;
     fixture.render();
 });
+
+// The order here is the expected touch order. Register in desktop order to
+// exercise both presentations of the same elements, including detached tools.
+const touchTools = [
+    ['keyboard-toggle', '键盘', 'Keyboard', '显示键盘', 'Show keyboard'],
+    ['agent-toggle', 'AI 操作', 'AI operation'],
+    ['upload-btn', '上传文件', 'Upload', '上传文件到桌面', 'Upload file to desktop'],
+    ['download-btn', '下载文件', 'Downloads'],
+    ['terminal-btn', '终端', 'Terminal'],
+    ['console-btn', '设置', 'Settings'],
+    ['toolbar-display-mode', '适应窗口', 'Fit window', '当前：适应窗口；点击切换为铺满窗口', 'Current: Fit window; switch to Fill window'],
+    ['pin-toggle', '固定工具栏', 'Pin bar', '取消固定', 'Unpin taskbar'],
+    ['mic-toggle', '麦克风', 'Microphone', '开启麦克风 · 主桌面 · 找不到可用设备', 'Share microphone · Desktop · No device available'],
+    ['camera-toggle', '摄像头', 'Camera', '开启摄像头 · 主桌面 · 手动切换本机视图时共享会跟随', 'Share camera · Desktop · Sharing follows manual switches between local views'],
+    ['proxy-btn', '代理', 'Proxy'],
+    ['web-back', '后退', 'Back', '网页后退', 'Back in web app'],
+    ['web-forward', '前进', 'Forward', '网页前进', 'Forward in web app'],
+    ['web-reload', '刷新', 'Reload', '刷新网页', 'Reload web page'],
+];
+
+async function touchPanel(page, motion = 'reduce') {
+    await page.emulateMedia({ reducedMotion: motion });
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.evaluate(async tools => {
+        const { getLang, onLangChange } = await import('/lib/i18n.js?v=1');
+        fixture.omit = [];
+        fixture.toolsUsed = [];
+        document.querySelector('#desktop').onclick = () => fixture.toolsUsed.push('desktop');
+        for (const id of ['agent-toggle', 'pin-toggle', 'toolbar-display-mode', 'keyboard-toggle',
+            'web-back', 'web-forward', 'web-reload', 'upload-btn', 'download-btn', 'mic-toggle',
+            'camera-toggle', 'proxy-btn', 'terminal-btn', 'console-btn']) {
+            const tool = tools.find(t => t[0] === id);
+            const button = ['keyboard-toggle', 'agent-toggle', 'download-btn', 'toolbar-display-mode', 'mic-toggle', 'camera-toggle'].includes(id);
+            const node = document.createElement(button ? 'button' : 'div');
+            node.className = 'taskbar-pin';
+            if (id === 'toolbar-display-mode') node.classList.add(id);
+            else node.id = id;
+            node.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/></svg>';
+            const translate = () => {
+                const index = getLang() === 'zh' ? 1 : 2;
+                node.title = tool[index + 2] || tool[index];
+                node.setAttribute('aria-label', node.title);
+                if (id === 'toolbar-display-mode' || id === 'agent-toggle') node.dataset.toolLabel = tool[index];
+            };
+            translate();
+            onLangChange(translate);
+            if (id === 'mic-toggle') node.disabled = true;
+            if (id === 'pin-toggle') {
+                node.classList.add('active');
+                node.setAttribute('aria-pressed', 'true');
+            }
+            node.onclick = event => {
+                event.stopPropagation();
+                fixture.toolsUsed.push([id, document.querySelector('.toolbar-more-menu').hidden]);
+            };
+            const place = ['agent-toggle', 'keyboard-toggle', 'upload-btn', 'console-btn'].includes(id) ? 'bar'
+                : id.startsWith('web-') ? 'navigation' : ['download-btn', 'terminal-btn'].includes(id) ? 'wide' : 'more';
+            fixture.toolbar.addTool(node, { place, toggle: id === 'pin-toggle', available: () => !fixture.omit.includes(id) });
+        }
+    }, touchTools);
+    const assist = page.locator('.toolbar-assist'), menu = page.locator('.toolbar-assist-menu');
+    await assist.waitFor();
+    return { assist, menu };
+}
+
+async function checkTouchGrid(page, lang, edge, keyboardTop = Infinity) {
+    const { width, height } = page.viewportSize();
+    const context = `${width}×${height} ${edge} ${lang}`;
+    const result = await page.evaluate(() => {
+        const panel = document.querySelector('.toolbar-assist-menu');
+        const button = document.querySelector('.toolbar-assist');
+        const frame = panel.getBoundingClientRect();
+        const bar = document.querySelector('#taskbar').getBoundingClientRect();
+        const contains = (a, b) => a.left <= b.left && a.top <= b.top && a.right >= b.right && a.bottom >= b.bottom;
+        panel.scrollTop = 0;
+        const nodes = [...panel.querySelectorAll('.taskbar-pin')];
+        const boxes = nodes.map(n => n.getBoundingClientRect());
+        const tiles = nodes.map((node, i) => {
+            node.scrollIntoView({ block: 'nearest' });
+            const box = node.getBoundingClientRect();
+            const icon = node.querySelector('svg').getBoundingClientRect();
+            const name = node.querySelector('.toolbar-tool-label');
+            const label = name.getBoundingClientRect();
+            const range = document.createRange();
+            range.selectNodeContents(name);
+            const lines = [...range.getClientRects()];
+            const hit = document.elementFromPoint(label.x + label.width / 2, label.y + label.height / 2);
+            const style = getComputedStyle(name);
+            return {
+                id: node.id || node.classList[1], label: name.textContent, short: node.dataset.toolLabel,
+                title: node.title, aria: node.getAttribute('aria-label'), box: boxes[i].toJSON(),
+                reachable: contains(frame, box),
+                readable: contains(box, label) && lines.length > 0 && lines.every(line => contains(box, line))
+                    && label.height <= 30 && name.scrollWidth <= name.clientWidth && name.scrollHeight <= name.clientHeight
+                    && icon.bottom <= label.top && icon.width === 22 && icon.height === 22
+                    && style.fontSize === '12px' && style.lineHeight === '15px',
+                // A disabled tile deliberately passes its hit to the panel.
+                hit: node.disabled ? hit === panel : node.contains(hit),
+            };
+        });
+        return {
+            tiles, frame: frame.toJSON(), barTop: bar.top, button: button.getBoundingClientRect().toJSON(),
+            overflow: panel.scrollWidth > panel.clientWidth,
+            corner: !!document.elementFromPoint(1, 1)?.closest('.taskbar-pin, .toolbar-assist-menu'),
+        };
+    });
+    const { frame, barTop, tiles, button } = result;
+    const bottom = Math.min(height, barTop, keyboardTop);
+    assert.equal(button[edge], { left: 8, top: 8, right: width - 8, bottom: Math.min(height, keyboardTop) - 8 }[edge], context);
+    assert(frame.left >= 8 && frame.top >= 8 && frame.right <= width - 8 && frame.bottom <= bottom - 8, context);
+    assert(!result.overflow && !result.corner, context);
+    if (width - button.right - 16 >= frame.width && button.left < width / 2) assert(frame.left >= button.right, context);
+    else if (button.left - 16 >= frame.width) assert(frame.right <= button.left, context);
+    else if (button.top - 16 >= frame.height) assert(frame.bottom <= button.top, context);
+    else if (bottom - button.bottom - 16 >= frame.height) assert(frame.top >= button.bottom, context);
+    const index = lang === 'zh' ? 1 : 2;
+    assert.deepEqual(tiles.map(tile => tile.id), touchTools.map(tool => tool[0]), context);
+    for (const [i, tile] of tiles.entries()) {
+        const { id, box } = tile, tool = touchTools[i], message = context + ' ' + id;
+        assert.equal(tile.label, tool[index], message);
+        assert.equal(tile.short, tile.label, message);
+        assert.equal(tile.title, tool[index + 2] || tool[index], message);
+        assert.equal(tile.aria, tile.title, message);
+        assert(tile.reachable && tile.readable && tile.hit, message + ' ' + JSON.stringify(tile));
+        assert(box.width >= 64 && box.height >= 64, message);
+        assert.equal(box.width, Math.min(80, (width - 32) / 4), message);
+        assert.equal(box.left, tiles[i % 4].box.left, message);
+        assert.equal(box.top, tiles[i - i % 4].box.top, message);
+        for (const { box: other } of tiles.slice(0, i)) {
+            assert(box.left >= other.right || box.right <= other.left || box.top >= other.bottom || box.bottom <= other.top, message);
+        }
+    }
+}
 
 const cases = [
     ['public IP on plain HTTP uses the local copy helper and explicit external link', async page => {
@@ -226,80 +369,237 @@ const cases = [
         await page.locator('.toolbar-more').click();
         assert(await page.locator('.toolbar-more-menu .fixture-tool').isVisible());
         assert.equal(await page.locator('.toolbar-gesture-action').count(),0);
-        assert(await page.getByRole('button', {name:'辅助功能', exact:true}).isHidden());
+        assert(await page.getByRole('button', {name:'工具', exact:true}).isHidden());
     }],
-    ['a coarse touch screen gathers the tools into a draggable circle and leaves the network status in the bar', async page => {
-        await page.addInitScript(() => {
-            Object.defineProperty(navigator, 'maxTouchPoints', { get: () => 5, configurable: true });
-            const native = window.matchMedia.bind(window);
-            window.matchMedia = (text) => text === '(hover: none) and (pointer: coarse)'
-                ? { matches: true, media: text, addEventListener() {}, removeEventListener() {}, dispatchEvent() { return false; } }
-                : native(text);
-        });
-        await page.reload();
+    ['a coarse touch screen keeps the draggable white ring and leaves network status and tabs in the bar', async page => {
+        const { assist, menu } = await touchPanel(page, 'no-preference');
         await page.setViewportSize({ width: 800, height: 700 });
-        await page.waitForFunction(() => !!window.fixture);
-        await page.evaluate(() => {
-            fixture.toolbar.updateNetwork('good', null, 1);
-            const pin = document.createElement('div');
-            pin.className = 'taskbar-pin active'; pin.id = 'pin'; pin.title = '固定';
-            pin.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/></svg>';
-            pin.addEventListener('click', event => event.stopPropagation());
-            fixture.toolbar.addTool(pin, { place: 'more', toggle: true });
-            const idle = document.createElement('div');
-            idle.className = 'taskbar-pin'; idle.id = 'idle';
-            idle.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16"/></svg>';
-            fixture.toolbar.addTool(idle);
-        });
-        const assist = page.getByRole('button', { name: '辅助功能', exact: true });
-        await assist.waitFor();
+        await page.evaluate(() => fixture.toolbar.updateNetwork('good', null, 1));
         assert.equal(await page.locator('.toolbar-assist svg').count(), 0);
         assert.equal(await page.locator('#taskbar .toolbar-tools > .taskbar-pin').count(), 0);
         assert.equal(await page.locator('#taskbar #network-quality').count(), 1);
         assert(await page.locator('#taskbar .toolbar-list .taskbar-item').count() > 0);
         const before = await assist.boundingBox();
+        const mic = menu.locator('#mic-toggle');
+        await mic.evaluate(node => {
+            node.disabled = false;
+            node.classList.add('active');
+            node.setAttribute('aria-pressed', 'true');
+        });
         await assist.click();
-        const pin = page.locator('.toolbar-more-menu #pin');
+        const pin = menu.locator('#pin-toggle');
         await pin.waitFor();
-        await page.waitForFunction(() => {
-            const button = document.querySelector('.toolbar-assist').getBoundingClientRect();
-            const node = document.querySelector('.toolbar-assist-menu #pin');
-            const box = node.getBoundingClientRect();
-            return Math.hypot(box.left + box.width / 2 - button.left - button.width / 2, box.top + box.height / 2 - button.top - button.height / 2) > 80;
-        });
-        const ring = await page.evaluate(() => {
-            const button = document.querySelector('.toolbar-assist').getBoundingClientRect();
-            const nodes = [...document.querySelectorAll('.toolbar-assist-menu .taskbar-pin:not([hidden])')];
-            const center = { x: button.left + button.width / 2, y: button.top + button.height / 2 };
-            return nodes.map(node => {
-                const box = node.getBoundingClientRect();
-                return { x: box.left + box.width / 2 - center.x, y: box.top + box.height / 2 - center.y };
-            });
-        });
-        assert(ring.length >= 2);
-        assert(ring.every(point => Math.hypot(point.x, point.y) > 80 && Math.hypot(point.x, point.y) < 130));
-        const spread = Math.max(...ring.map(point => point.y)) - Math.min(...ring.map(point => point.y));
-        assert(spread > 40);
+        assert.equal(before.width, 48);
+        assert.equal(before.height, 48);
+        assert.equal(await pin.evaluate(node => getComputedStyle(node).color), 'rgb(138, 187, 255)');
+        assert.equal(await mic.evaluate(node => getComputedStyle(node).backgroundColor), 'rgb(94, 32, 32)');
+        assert.equal(await pin.locator('.toolbar-tool-label').innerText(), '固定工具栏');
+        assert.equal(await pin.evaluate(node => getComputedStyle(node.parentElement).display), 'grid');
         const network = await page.locator('#network-quality').boundingBox();
         const pinBox = await pin.boundingBox();
         assert(pinBox.y + pinBox.height <= network.y);
         await pin.click();
-        await page.waitForFunction(() => document.querySelector('.toolbar-more-menu').hidden);
-        const glyph = await page.locator('.toolbar-assist').evaluate(node => node.innerHTML);
-        await page.evaluate(() => document.querySelector('#pin').classList.remove('active'));
-        assert.equal(await page.locator('.toolbar-assist').evaluate(node => node.innerHTML), glyph);
+        await menu.waitFor({ state: 'hidden' });
+        const glyph = await assist.evaluate(node => node.innerHTML);
+        await pin.evaluate(node => node.classList.remove('active'));
+        assert.equal(await assist.evaluate(node => node.innerHTML), glyph);
         const opened = await assist.boundingBox();
         const start = { x: opened.x + opened.width / 2, y: opened.y + opened.height / 2 };
+        await assist.click();
         await page.mouse.move(start.x, start.y);
         await page.mouse.down();
         for (const step of [30, 80, 140, 200]) await page.mouse.move(start.x + step, start.y);
         await page.mouse.up();
         const after = await assist.boundingBox();
         assert(after.x > before.x + 40);
-        assert(await page.locator('.toolbar-more-menu').isHidden());
+        await menu.waitFor({ state: 'hidden', timeout: 1000 });
         const stored = await page.evaluate(() => JSON.parse(localStorage.getItem('ivnc.toolbar-assist.v1')));
-        assert(['left', 'right', 'top', 'bottom'].includes(stored.edge));
-    }, '', true],
+        assert.equal(stored.edge, 'bottom');
+    }, '?tools=left', true],
+    ...['left', 'right', 'top', 'bottom'].map(edge => [`touch panel at the ${edge} edge keeps all 14 labels readable across rotations and languages`, async page => {
+        const { assist, menu } = await touchPanel(page);
+        assert.equal(await assist.getAttribute('aria-controls'), await menu.getAttribute('id'));
+        assert.equal(await assist.getAttribute('aria-expanded'), 'false');
+        await assist.tap();
+        assert.equal(await assist.getAttribute('aria-expanded'), 'true');
+        assert.equal(await menu.evaluate(node => node.getAnimations().length), 0);
+        for (const [width, height] of [[320, 568], [390, 844], [844, 390], [820, 1180], [1180, 820]]) {
+            await page.setViewportSize({ width, height });
+            await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+            for (const lang of ['zh', 'en']) {
+                await page.evaluate(lang => fixture.setLang(lang), lang);
+                assert.equal(await assist.getAttribute('aria-label'), lang === 'zh' ? '工具' : 'Tools');
+                await checkTouchGrid(page, lang, edge);
+            }
+        }
+    }, '?tools=' + edge, true]),
+    ['minimum-width labels and a short visual viewport keep the whole grid reachable', async page => {
+        const { assist, menu } = await touchPanel(page);
+        await page.setViewportSize({ width: 288, height: 568 });
+        await page.evaluate(() => fixture.setLang('en'));
+        await assist.tap();
+        await checkTouchGrid(page, 'en', 'right');
+        await page.setViewportSize({ width: 568, height: 280 });
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        await checkTouchGrid(page, 'en', 'right');
+        await page.evaluate(() => {
+            Object.defineProperties(visualViewport, {
+                offsetLeft: { value: 30 }, offsetTop: { value: 20 }, width: { value: 320 }, height: { value: 220 },
+            });
+            visualViewport.dispatchEvent(new Event('scroll'));
+        });
+        const box = await menu.boundingBox();
+        assert(box.x >= 38 && box.x + box.width <= 342 && box.y >= 28 && box.y + box.height <= 188);
+    }, '?tools=right', true],
+    ['disabled tools explain themselves, blank space absorbs taps and Settings takes two taps', async page => {
+        const { assist, menu } = await touchPanel(page);
+        const reason = menu.getByRole('status', { includeHidden: true });
+        const tapTile = async id => {
+            const box = await page.locator('#' + id).boundingBox();
+            await page.touchscreen.tap(box.x + 6, box.y + 6);
+        };
+        await assist.tap();
+        assert(await reason.isHidden());
+        const box = await menu.boundingBox();
+        await page.touchscreen.tap(box.x + box.width - 24, box.y + box.height - 24);
+        assert(await menu.isVisible());
+        await tapTile('mic-toggle');
+        assert(await reason.isVisible());
+        assert.equal(await reason.innerText(), await page.locator('#mic-toggle').getAttribute('title'));
+        await page.locator('#upload-btn').evaluate(node => node.classList.add('disabled'));
+        await tapTile('upload-btn');
+        assert.equal(await reason.innerText(), '上传文件到桌面 · 暂时不可用');
+        await page.evaluate(() => fixture.setLang('en'));
+        assert.equal(await reason.innerText(), 'Upload file to desktop · Not available right now');
+        assert.deepEqual(await page.evaluate(() => fixture.toolsUsed), []);
+        await assist.tap();
+        assert.equal(await reason.textContent(), '');
+        for (const id of ['console-btn', 'terminal-btn', 'pin-toggle']) {
+            await assist.tap();
+            assert(await reason.isHidden());
+            await tapTile(id);
+            assert(await menu.isHidden());
+            assert.deepEqual(await page.evaluate(() => fixture.toolsUsed.pop()), [id, true]);
+        }
+    }, '?tools=left', true],
+    ['the built-in keyboard temporarily limits the button and scrollable panel, even when resized or moved', async page => {
+        const { assist, menu } = await touchPanel(page);
+        const stored = () => page.evaluate(() => localStorage.getItem('ivnc.toolbar-assist.v1'));
+        const original = await assist.boundingBox(), position = await stored();
+        const change = (top, bottom = 0) => page.evaluate(({ top, bottom }) => {
+            const keyboard = fixture.keyboard ||= document.body.appendChild(document.createElement('div'));
+            keyboard.style.cssText = 'position:fixed;inset:' + top + 'px 0 ' + bottom + 'px;z-index:1500';
+            keyboard.hidden = !top;
+            fixture.toolbar.virtualOverlay(top ? keyboard : null);
+        }, { top, bottom });
+        const above = async (node, limit) => {
+            const rect = await node.boundingBox();
+            assert(rect.y >= 8 && rect.y + rect.height <= limit - 8);
+            const level = await node.evaluate(el => Number(getComputedStyle(el).zIndex));
+            assert(level > 1500 && level < 1800);
+        };
+        await change(510);
+        await above(assist, 510);
+        await assist.tap();
+        await above(menu, 510);
+        await change(160);
+        await above(assist, 160);
+        await above(menu, 160);
+        assert(await menu.evaluate(n => n.scrollHeight > n.clientHeight && getComputedStyle(n).overscrollBehaviorY === 'contain'));
+        await checkTouchGrid(page, 'zh', 'bottom', 160);
+        await change(320, 100);
+        assert.deepEqual(await assist.boundingBox(), original);
+        await change(159);
+        assert.deepEqual(await assist.boundingBox(), original);
+        await page.locator('#web-reload').tap();
+        assert.deepEqual(await page.evaluate(() => fixture.toolsUsed), [['web-reload', true]]);
+        await assist.tap();
+        assert(await menu.isVisible());
+        await change(480);
+        await above(menu, 480);
+        await change(0);
+        assert.deepEqual(await assist.boundingBox(), original);
+        assert.equal(await stored(), position);
+        await checkTouchGrid(page, 'zh', 'bottom');
+    }, '?tools=bottom', true],
+    ['tools are packed without holes, then return to the original mouse fold without touch sizing', async page => {
+        const { assist, menu } = await touchPanel(page);
+        const names = selector => page.locator(selector + ' > .taskbar-pin').evaluateAll(nodes => nodes.map(n => n.id || n.classList[1]));
+        await assist.tap();
+        const full = await menu.boundingBox();
+        await page.evaluate(() => {
+            fixture.omit = ['download-btn', 'web-back', 'web-forward', 'web-reload'];
+            const extra = document.createElement('button');
+            extra.className = 'taskbar-pin'; extra.id = 'unknown'; extra.title = 'New';
+            fixture.toolbar.addTool(extra, { index: 0, available: () => fixture.omit.length > 0 });
+        });
+        const fewer = await menu.boundingBox();
+        assert(fewer.height < full.height && fewer.y > full.y);
+        assert.deepEqual(await names('.toolbar-assist-menu'), [
+            'keyboard-toggle', 'agent-toggle', 'upload-btn', 'terminal-btn', 'console-btn', 'toolbar-display-mode',
+            'pin-toggle', 'mic-toggle', 'camera-toggle', 'proxy-btn', 'unknown',
+        ]);
+        await page.evaluate(() => { fixture.omit = []; fixture.toolbar.refreshTools(); });
+        assert.deepEqual(await menu.boundingBox(), full);
+        await page.evaluate(() => { touchPointer.matches = false; touchPointer.dispatchEvent(new Event('change')); });
+        assert(await assist.isHidden());
+        assert.equal(await assist.getAttribute('aria-expanded'), 'false');
+        const fold = page.locator('.toolbar-status .toolbar-more-menu');
+        assert(await fold.isHidden());
+        await page.locator('.toolbar-more').click();
+        assert.deepEqual(await names('.toolbar-tools'), ['agent-toggle', 'keyboard-toggle', 'upload-btn', 'console-btn']);
+        assert.deepEqual(await names('.toolbar-more-menu'), ['pin-toggle', 'toolbar-display-mode', 'web-back', 'web-forward', 'web-reload',
+            'download-btn', 'mic-toggle', 'camera-toggle', 'proxy-btn', 'terminal-btn']);
+        assert(await fold.evaluate(n => ['left', 'top', 'height', 'width', 'maxHeight', 'maxWidth', 'transformOrigin'].every(k => !n.style[k])));
+        assert(await fold.locator('.taskbar-pin').evaluateAll(nodes => nodes.every(n => n.offsetWidth === 40 && n.offsetHeight === 40)));
+        assert.equal(await fold.locator('.toolbar-tool-label:visible').count(), 0);
+        await page.locator('#pin-toggle').click();
+        assert(await fold.isVisible());
+        await page.keyboard.press('Escape');
+        await page.setViewportSize({ width: 1180, height: 820 });
+        await page.locator('.toolbar-tools #web-reload').waitFor();
+        assert.deepEqual(await names('.toolbar-tools'), ['agent-toggle', 'keyboard-toggle', 'upload-btn', 'download-btn', 'terminal-btn',
+            'console-btn', 'web-back', 'web-forward', 'web-reload']);
+    }, '?tools=left', true],
+    ['round button, outside, Escape, keyboard, hidden page and rapid toggles close the touch panel', async page => {
+        const { assist, menu } = await touchPanel(page, 'no-preference');
+        const closed = async () => {
+            await menu.waitFor({ state: 'hidden', timeout: 1000 });
+            assert.equal(await assist.getAttribute('aria-expanded'), 'false');
+        };
+        await assist.tap();
+        await assist.tap();
+        await closed();
+        await assist.tap();
+        await page.touchscreen.tap(10, 20);
+        await closed();
+        await assist.press('Enter');
+        await page.keyboard.press('Escape');
+        await closed();
+        assert(await assist.evaluate(n => n === document.activeElement));
+        await assist.press('Space');
+        await page.locator('#pin-toggle').press('Enter');
+        await closed();
+        assert(await assist.evaluate(n => n === document.activeElement));
+        await assist.tap();
+        await page.evaluate(() => {
+            Object.defineProperty(document, 'hidden', { value: true, configurable: true });
+            document.dispatchEvent(new Event('visibilitychange'));
+            delete document.hidden;
+        });
+        await closed();
+        await assist.tap();
+        await assist.evaluate(node => {
+            node.click();
+            node.getBoundingClientRect();
+            node.click();
+        });
+        await page.waitForFunction(() => {
+            const menu = document.querySelector('.toolbar-assist-menu');
+            return !menu.hidden && getComputedStyle(menu).opacity === '1' && getComputedStyle(menu).transform === 'none';
+        }, null, { timeout: 1000 });
+        assert.equal(await assist.getAttribute('aria-expanded'), 'true');
+    }, '?tools=right', true],
     ['an iPad-sized desktop Safari shows the fixed circle in portrait and landscape', async page => {
         await page.addInitScript(() => {
             Object.defineProperty(navigator, 'platform', { get: () => 'MacIntel', configurable: true });
@@ -309,7 +609,7 @@ const cases = [
         for (const size of [{ width: 1024, height: 768 }, { width: 1366, height: 1024 }]) {
             await page.setViewportSize(size);
             await page.waitForFunction(() => !!window.fixture);
-            await page.getByRole('button', { name: '辅助功能', exact: true }).waitFor();
+            await page.getByRole('button', { name: '工具', exact: true }).waitFor();
             assert.equal(await page.locator('#taskbar .toolbar-tools > .taskbar-pin').count(), 0);
         }
     }, '', true],
@@ -325,7 +625,7 @@ const cases = [
         await page.reload();
         await page.setViewportSize({ width: 1280, height: 800 });
         await page.waitForFunction(() => !!window.fixture);
-        assert(await page.getByRole('button', { name: '辅助功能', exact: true }).isHidden());
+        assert(await page.getByRole('button', { name: '工具', exact: true }).isHidden());
         assert(await page.locator('#taskbar .toolbar-tools .fixture-tool').isVisible());
     }, '', true],
     ['direction queries use the pending navigation target without activating any app', async page => {

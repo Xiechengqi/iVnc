@@ -199,7 +199,6 @@ try {
     await phone.locator('#web-reload').waitFor({ state: 'attached' });
     const beforeTap = seen('/show/a');
     await phone.locator('button.toolbar-assist').tap();
-    if (!(await phone.locator('#web-reload').isVisible())) await phone.locator('.toolbar-assist-pager').tap();
     await phone.locator('#web-reload').tap();
     await check('remote toolbar', () => seen('/show/a') === beforeTap + 1);
     const signedIn = seen('/show/callback');
