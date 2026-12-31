@@ -133,7 +133,7 @@ fn list_round_needs_no_picture_but_cannot_save_and_does_not_offer_to_remember() 
     h.machine.target = Target::None;
     h.machine.allow_remember();
     h.input(Input::Start {
-        text: "土豆姐是 @poteto".into(),
+        text: "去 B 站看下茄子哥（就是老番茄）今天有没有发视频。".into(),
     });
     h.input(Input::Acquire {
         epoch: 1,
@@ -146,13 +146,24 @@ fn list_round_needs_no_picture_but_cannot_save_and_does_not_offer_to_remember() 
     connect_switch(
         &mut h,
         1,
-        "remember \"土豆姐\" \"poteto\"\nswitch Mail\n",
-        "Mail",
+        "remember \"茄子哥\" \"老番茄\"\nstart \"哔哩哔哩\"\n",
+        "哔哩哔哩",
     );
     let next = h.start_round(2, 1);
-    assert!(request_text(&next).contains("no current local desktop application"));
-    notice(&next, None);
+    assert!(request_text(&next).contains("remember -> not saved yet: enter the app first, then write remember again; continue the task"));
+    notice(&next, Some(NOTICE));
     assert!(h.machine.memories.is_empty());
+
+    let store = AgentStore::in_memory();
+    h.reply(2, "remember \"茄子哥\" \"老番茄\"\nlook\n");
+    let write = h.machine.pending_memory().unwrap();
+    h.machine
+        .remembered(store.remember(&write, "哔哩哔哩".into()).unwrap());
+    h.tick(0);
+    assert_eq!(store.memories(Some("哔哩哔哩")).unwrap()[0].value, "老番茄");
+    let next = h.start_round(3, 2);
+    assert!(request_text(&next).contains("remember -> saved"));
+    notice(&next, None);
 }
 
 #[test]

@@ -92,8 +92,12 @@ export function createSchedules({ host, entry, client, navigate, notice }) {
         const time = input('time', 'time', rule.time || '08:00');
         const date = input('date', 'date', rule.date || defaultDate(time.value, zone));
         const weekly = element('div', '', 'schedule-days');
+        const selected = {
+            weekly: rule.kind === 'daily' ? rule.weekdays : [1],
+            hourly: rule.kind === 'hourly' && rule.weekdays || days,
+        };
         const checks = days.map(day => {
-            const control = input('checkbox', 'weekday', (rule.weekdays || [1]).includes(day));
+            const control = input('checkbox', 'weekday', false);
             control.value = day;
             weekly.append(label(dayNames()[day - 1], control));
             return control;
@@ -134,18 +138,21 @@ export function createSchedules({ host, entry, client, navigate, notice }) {
                 case 'once': return { kind: 'once', date: date.value, time: time.value };
                 case 'hourly': return {
                     kind: 'hourly', hours: hours.valueAsNumber, minute: minute.valueAsNumber,
+                    weekdays: selected.hourly,
                     window: limit.checked ? [+start.value, +end.value] : null,
                 };
                 default: return {
                     kind: 'daily', time: time.value,
-                    weekdays: kind.value === 'daily' ? days : kind.value === 'work' ? days.slice(0, 5)
-                        : checks.filter(c => c.checked).map(c => +c.value),
+                    weekdays: kind.value === 'daily' ? days : kind.value === 'work' ? days.slice(0, 5) : selected.weekly,
                 };
             }
         }
 
         async function update() {
-            weekly.hidden = kind.value !== 'weekly';
+            weekly.hidden = kind.value !== 'weekly' && kind.value !== 'hourly';
+            if (!weekly.hidden) {
+                for (const check of checks) check.checked = selected[kind.value].includes(+check.value);
+            }
             clock.hidden = kind.value === 'hourly';
             date.parentElement.hidden = kind.value !== 'once';
             limit.parentElement.hidden = hourFields.hidden = !clock.hidden;
@@ -170,6 +177,7 @@ export function createSchedules({ host, entry, client, navigate, notice }) {
         form.oninput = event => {
             dirty = true;
             error.textContent = '';
+            if (event.target.name === 'weekday') selected[kind.value] = checks.filter(c => c.checked).map(c => +c.value);
             if (event.target !== text && event.target !== app) update();
         };
         form.onsubmit = async event => {

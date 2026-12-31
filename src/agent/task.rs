@@ -417,6 +417,8 @@ struct Continuation {
     schedule_slots: Option<u8>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     schedule_attempted: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    schedule_retry: bool,
     #[serde(default, skip_serializing_if = "memory::History::is_empty")]
     memory_history: memory::History,
     #[serde(default, skip_serializing_if = "PageLinks::is_empty")]
@@ -2462,6 +2464,14 @@ impl WaitState {
     }
 }
 
+#[derive(Default)]
+struct ScheduleReply {
+    lines: VecDeque<Line>,
+    deferred: Vec<Line>,
+    pending: Option<schedule::Schedule>,
+    error: Option<String>,
+}
+
 struct Round {
     seed: RoundSeed,
     logical: u64,
@@ -2486,7 +2496,7 @@ struct Round {
     assistant_lines: Vec<String>,
     schedule_notice: bool,
     schedule_failed: bool,
-    schedules: VecDeque<(usize, schedule::Schedule)>,
+    schedule_reply: Option<ScheduleReply>,
     remember: VecDeque<(usize, memory::Candidate)>,
     write_results: Vec<RoundResult>,
     invalid: Vec<ContextInvalidLine>,
@@ -4151,6 +4161,7 @@ pub struct TaskMachine {
     zone: Option<String>,
     schedule_slots: Option<u8>,
     schedule_attempted: bool,
+    schedule_retry: bool,
     schedules: Vec<schedule::Created>,
     last_picture: Option<TaskPicture>,
     answer_picture: AnswerPicture,
@@ -4301,6 +4312,7 @@ impl TaskMachine {
             zone: None,
             schedule_slots: None,
             schedule_attempted: false,
+            schedule_retry: false,
             schedules: Vec::new(),
             last_picture: None,
             answer_picture: AnswerPicture::default(),
@@ -4419,6 +4431,7 @@ impl TaskMachine {
 
     fn new_schedule_request(&mut self, text: &str) {
         self.schedule_attempted = false;
+        self.schedule_retry = false;
         self.schedule_slots = (self.context.can_remember
             && self.schedule.is_none()
             && self.zone.is_some()
@@ -4523,6 +4536,7 @@ impl TaskMachine {
         task.set_zone(record.zone);
         task.schedule_slots = saved.schedule_slots;
         task.schedule_attempted = saved.schedule_attempted;
+        task.schedule_retry = saved.schedule_retry;
         task.schedules = view.schedules;
         task.memories = view.memories;
         task.memory_offer = view.memory_offer;
@@ -4587,6 +4601,7 @@ impl TaskMachine {
             record.continuation = Some(Continuation {
                 schedule_slots: self.schedule_slots,
                 schedule_attempted: self.schedule_attempted,
+                schedule_retry: self.schedule_retry,
                 memory_history: self.memory_history.clone(),
                 page_links: self.page_links.clone(),
                 kept: self.kept.clone(),
@@ -4626,14 +4641,9 @@ impl TaskMachine {
         let before = times(self.timing);
         let showing_zooms = !self.zoom_crops.is_empty() && self.done_check.shown_answer().is_some();
         self.handle_input(input, now, &mut effects);
-        if self.schedule_slots.is_some()
-            && self
-                .round
-                .as_ref()
-                .is_some_and(|r| r.schedule_notice && r.text_done && !r.say_pending)
-        {
-            self.schedule_slots = None;
-            self.save = true;
+        if let Some(mut round) = self.round.take_if(|r| r.schedule_reply.is_some()) {
+            self.service_schedules(&mut round, now, &mut effects);
+            self.round = Some(round);
         }
         self.service(now, &mut effects);
         let after = times(self.timing);
@@ -6530,6 +6540,7 @@ impl TaskMachine {
         self.prepare_round(seed, fetch.map(|success| success.picture), measurement, now);
         if let Some(round) = self.round.as_mut() {
             round.schedule_notice = schedule_notice;
+            round.schedule_reply = schedule_notice.then(ScheduleReply::default);
             round.page = prepared.page;
             round.inspection_only = inspection_only;
             round.first_window_warning = first_window_warning;
@@ -6582,7 +6593,7 @@ impl TaskMachine {
             assistant_lines: Vec::new(),
             schedule_notice: false,
             schedule_failed: false,
-            schedules: VecDeque::new(),
+            schedule_reply: None,
             remember: VecDeque::new(),
             write_results: Vec::new(),
             invalid: Vec::new(),
@@ -7181,7 +7192,8 @@ impl TaskMachine {
                 for line in lines {
                     self.process_model_line(&mut round, line, now, effects);
                 }
-                let preview_idle = !round.ignore_rest
+                let preview_idle = !round.schedule_notice
+                    && !round.ignore_rest
                     && round.after_close.is_none()
                     && round.active.is_none()
                     && round.items.is_empty();
@@ -7210,7 +7222,7 @@ impl TaskMachine {
                     }
                     // App commands already end their reply. Never dispatch an
                     // extra command or change the history sent to the model.
-                    if !round.text_done {
+                    if !round.text_done && !round.schedule_notice {
                         round.queue_close_answer();
                     }
                 }
@@ -7390,53 +7402,98 @@ impl TaskMachine {
         self.bar_line(picture, command, focused, blank_page_click)
     }
 
-    fn schedule_command(
-        &mut self,
-        round: &mut Round,
-        rule: schedule::Rule,
-        text: String,
-        now: Instant,
-    ) {
-        round.valid_commands += 1;
-        self.schedule_attempted |= round.schedule_notice;
-        let result = match (
-            round.schedule_notice,
-            self.schedule_slots.as_mut(),
-            &self.zone,
-        ) {
-            (true, Some(remaining), Some(zone)) if *remaining > 0 => {
-                *remaining -= 1;
-                self.save = true;
-                schedule::Schedule::edit(
-                    None,
-                    serde_json::json!({"rule":rule, "text":text, "zone":zone}),
-                    self.timestamp_ms(now),
-                )
-                .map_err(|e| format!("{}: {}", e.code, e.message))
-            }
-            (true, Some(0), _) => Err("at most 3 schedules per user message".into()),
-            _ => Err("only allowed in the first reply to a user request with a time".into()),
+    // Even a command before a bad schedule must wait for the whole reply and its saves.
+    fn service_schedules(&mut self, round: &mut Round, now: Instant, effects: &mut Vec<Effect>) {
+        let Some(reply) = round.schedule_reply.as_mut() else {
+            return;
         };
-        let outcome = match result {
-            Ok(schedule) => {
-                round
-                    .schedules
-                    .push_back((round.write_results.len(), schedule));
-                String::new()
+        if reply.pending.is_some() || round.pending_request.is_some() || round.turn_cancelled {
+            return;
+        }
+        while reply.error.is_none() {
+            let Some(line) = reply.lines.pop_front() else {
+                break;
+            };
+            let result = match line {
+                Line::Command(Command::Schedule { .. }) if round.done_seen => {
+                    Err("schedule must come before done".into())
+                }
+                Line::Command(Command::Schedule { rule, text }) => {
+                    match (self.schedule_slots, &self.zone) {
+                        (Some(0), _) => Err("at most 3 schedules per user message".into()),
+                        (Some(_), Some(zone)) => schedule::Schedule::edit(
+                            None,
+                            serde_json::json!({"rule":rule, "text":text, "zone":zone}),
+                            self.timestamp_ms(now),
+                        )
+                        .map_err(|e| format!("{}: {}", e.code, e.message)),
+                        _ => Err("schedule not available".into()),
+                    }
+                }
+                Line::Invalid { line, reason } if super::command::is_schedule(&line) => Err(reason),
+                line => {
+                    round.done_seen |= matches!(line, Line::Command(Command::Done { .. }));
+                    reply.deferred.push(line);
+                    continue;
+                }
+            };
+            self.schedule_attempted = true;
+            round.valid_commands += 1;
+            match result {
+                Ok(schedule) => {
+                    if let Some(remaining) = &mut self.schedule_slots {
+                        *remaining -= 1;
+                    }
+                    self.save = true;
+                    reply.pending = Some(schedule);
+                    return;
+                }
+                Err(reason) => reply.error = Some(reason),
             }
-            Err(reason) => {
-                round.schedule_failed = true;
-                format!("not scheduled: {reason}")
+        }
+        if let Some(reason) = reply.error.take() {
+            let outcome = if self.schedule_retry {
+                self.schedule_slots = None;
+                "not scheduled. Do not do it now unless the user asked for it now. Say in done that the user can create it in the list of scheduled tasks.".into()
+            } else {
+                self.schedule_retry = true;
+                format!("not scheduled: {reason}. {}", schedule::COMMAND.trim_end())
+            };
+            round.write_results.push(RoundResult {
+                command: "schedule".into(),
+                outcome,
+            });
+            round.schedule_reply = None;
+            round.only_wait = false;
+            round.text_done = true;
+            self.save = true;
+            return;
+        }
+        if !round.text_over() || round.engine_failure.is_some() {
+            return;
+        }
+        self.schedule_slots = None;
+        self.save = true;
+        if let Some(reply) = round.schedule_reply.take() {
+            round.done_seen = false;
+            round.text_done = false;
+            for line in reply.deferred {
+                self.process_model_line(round, line, now, effects);
             }
-        };
-        round.write_results.push(RoundResult {
-            command: "schedule".into(),
-            outcome,
-        });
+            if !round.text_done {
+                round.queue_close_answer();
+            }
+            round.text_done = true;
+        }
     }
 
     pub(super) fn pending_schedule(&self) -> Option<schedule::Schedule> {
-        Some(self.round.as_ref()?.schedules.front()?.1.clone())
+        self.round
+            .as_ref()?
+            .schedule_reply
+            .as_ref()?
+            .pending
+            .clone()
     }
 
     pub(super) fn schedule_saved(
@@ -7446,10 +7503,13 @@ impl TaskMachine {
         let Some(round) = self.round.as_mut() else {
             return;
         };
-        let Some((index, schedule)) = round.schedules.pop_front() else {
+        let Some(reply) = round.schedule_reply.as_mut() else {
             return;
         };
-        round.write_results[index].outcome = match result {
+        let Some(schedule) = reply.pending.take() else {
+            return;
+        };
+        let outcome = match result {
             Ok(created) => {
                 let when = super::context::task_start_time(
                     created.next_run,
@@ -7464,20 +7524,22 @@ impl TaskMachine {
                 )
             }
             Err(error) => {
+                if let Some(remaining) = &mut self.schedule_slots {
+                    *remaining += 1;
+                }
+                self.save = true;
+                if error.code != "schedule_duplicate" {
+                    reply.error = Some(format!("{}: {}", error.code, error.message));
+                    return;
+                }
                 round.schedule_failed = true;
-                round
-                    .items
-                    .retain(|item| !matches!(item, QueuedItem::Done { .. }));
-                if matches!(round.after_close, Some(CloseTail::Done(_))) {
-                    round.after_close = Some(CloseTail::Invalid);
-                }
-                if error.code == "schedule_duplicate" {
-                    error.message
-                } else {
-                    format!("not scheduled: {}: {}", error.code, error.message)
-                }
+                error.message
             }
         };
+        round.write_results.push(RoundResult {
+            command: "schedule".into(),
+            outcome,
+        });
     }
 
     fn remember(&mut self, round: &mut Round, name: &str, value: &str) {
@@ -7488,21 +7550,22 @@ impl TaskMachine {
             });
             return;
         }
-        self.remember_notice = None;
         round.valid_commands += 1;
-        let messages = current_requests(&self.request_text, &self.context.history);
-        let check = match self.target {
-            Target::App { .. } => self.memory_history.check(messages, name, value),
-            _ => Err("no current local desktop application"),
-        };
-        let outcome = match check {
-            Ok(candidate) => {
-                round
-                    .remember
-                    .push_back((round.write_results.len(), candidate));
-                String::new()
+        let outcome = if let Target::App { .. } = self.target {
+            self.remember_notice = None;
+            let messages = current_requests(&self.request_text, &self.context.history);
+            match self.memory_history.check(messages, name, value) {
+                Ok(candidate) => {
+                    round
+                        .remember
+                        .push_back((round.write_results.len(), candidate));
+                    String::new()
+                }
+                Err(reason) => format!("not saved: {reason}; continue the task"),
             }
-            Err(reason) => format!("not saved: {reason}; continue the task"),
+        } else {
+            "not saved yet: enter the app first, then write remember again; continue the task"
+                .into()
         };
         round.write_results.push(RoundResult {
             command: "remember".into(),
@@ -7621,6 +7684,10 @@ impl TaskMachine {
         now: Instant,
         effects: &mut Vec<Effect>,
     ) {
+        if let Some(reply) = &mut round.schedule_reply {
+            reply.lines.push_back(line);
+            return;
+        }
         match line {
             Line::Command(Command::Done { .. }) => {
                 round.done_seen = true;
@@ -7628,13 +7695,18 @@ impl TaskMachine {
                     return;
                 }
             }
-            Line::Command(Command::Schedule { rule, text }) => {
+            Line::Command(Command::Schedule { .. }) => {
                 if !round.done_seen
                     && !round.turn_cancelled
                     && !round.say_pending
                     && !round.ignore_rest
                 {
-                    self.schedule_command(round, rule, text, now);
+                    round.valid_commands += 1;
+                    round.schedule_failed = true;
+                    round.write_results.push(RoundResult {
+                        command: "schedule".into(),
+                        outcome: "not scheduled: only allowed in the first reply to a user request with a time".into(),
+                    });
                 }
                 return;
             }
@@ -7642,7 +7714,6 @@ impl TaskMachine {
                 if super::command::is_schedule(line) && !round.done_seen =>
             {
                 round.schedule_failed = true;
-                self.schedule_attempted |= round.schedule_notice;
             }
             Line::Command(Command::Remember { name, value }) => {
                 if !round.done_seen && !round.turn_cancelled && !round.say_pending {
@@ -8429,7 +8500,9 @@ impl TaskMachine {
                 r.checking_apps
                     || r.keeping.is_some()
                     || !r.remember.is_empty()
-                    || !r.schedules.is_empty()
+                    || r.schedule_reply
+                        .as_ref()
+                        .is_some_and(|reply| reply.pending.is_some())
             }) {
                 return;
             }
@@ -10405,11 +10478,6 @@ impl TaskMachine {
             self.save = true;
             self.begin_seed(round.seed, now, effects);
             return;
-        }
-        if round.schedule_notice && (round.engine_failure.is_none() || round.attempted_input() > 0)
-        {
-            self.schedule_slots = None;
-            self.save = true;
         }
         self.page_copy.after_reply(&round);
         let attempted_input = round.attempted_input();

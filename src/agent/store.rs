@@ -1931,6 +1931,7 @@ mod tests {
         let run = crate::agent::schedule::Run {
             id: "mail".into(),
             rule: crate::agent::schedule::Rule::Hourly {
+                weekdays: (1..=7).collect(),
                 hours: 1,
                 minute: 0,
                 window: None,

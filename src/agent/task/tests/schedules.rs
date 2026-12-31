@@ -3,7 +3,8 @@ use crate::agent::{engine::Part, store::AgentStore};
 
 const NOW: u64 = 1_798_675_200_000;
 const ZONE: &str = "Asia/Shanghai";
-const COMMAND: &str = r#"schedule WHEN "what to do" creates a scheduled task that iVnc runs by itself later. WHEN: once YYYY-MM-DD HH:MM | daily HH:MM | mon,wed HH:MM | every 2h | every 2h 08-20"#;
+const COMMAND: &str = r#"schedule WHEN "what to do" creates a scheduled task that iVnc runs by itself later. WHEN: once YYYY-MM-DD HH:MM | daily HH:MM | mon,wed HH:MM | every 2h | every 2h 08-20 | every 2h 09-18 mon,tue,wed,thu,fri"#;
+const NOT_SCHEDULED: &str = "not scheduled. Do not do it now unless the user asked for it now. Say in done that the user can create it in the list of scheduled tasks.";
 const NOTICE: &str = r#"Does the user ask for something at a later time or again and again (every day at 8, on Mondays, every 2 hours, tomorrow at 9, remind me at 5), alone or besides something to do now? Then the first line of this reply is: schedule WHEN "what to do each time, in the user's words without the time". After it write done "short confirmation" if nothing is to be done now, otherwise the commands for what is to be done now. A request only for now, even about tomorrow or about daily data, gets no schedule."#;
 
 fn start(text: &str, zone: Option<&str>) -> Harness {
@@ -234,7 +235,8 @@ fn invalid_or_failed_saves_never_confirm_and_the_next_reply_can_answer() {
     ] {
         let mut h = start("daily review", Some(ZONE));
         h.start_round(1, 1);
-        h.reply(1, &format!("{command}\ndone \"saved it\"\n"));
+        let effects = h.reply(1, &format!("{command}\nstart Editor\ndone \"saved it\"\n"));
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Retarget { .. })));
         if matches!(reason, "schedule_limit" | "schedule_io") {
             assert!(h.machine.pending_schedule().is_some());
             h.machine
@@ -242,17 +244,138 @@ fn invalid_or_failed_saves_never_confirm_and_the_next_reply_can_answer() {
                     reason,
                     "save failed",
                 )));
-            h.tick(0);
+            assert!(!h
+                .tick(0)
+                .iter()
+                .any(|e| matches!(e, Effect::Retarget { .. })));
         }
         assert_eq!(h.machine.state, TaskState::Running);
-        let text = request_text(&h.start_round(2, 2));
+        let retry = h.start_round(2, 2);
+        notice(&retry);
+        let text = request_text(&retry);
         assert!(
-            text.contains(reason) && !text.contains("saved it") && !text.contains(NOTICE),
+            text.contains(reason) && !text.contains("saved it") && text.contains(COMMAND),
             "{text}"
         );
         h.reply(2, "done \"could not save\"\n");
         assert_eq!(h.machine.summary.as_deref(), Some("could not save"));
     }
+}
+
+#[tokio::test]
+async fn a_late_schedule_error_discards_the_whole_batch_and_allows_a_correction() {
+    let mut h = start("工作日每两个小时看一下股价", Some(ZONE));
+    let store = store(&h);
+    notice(&h.start_round(1, 1));
+    let effects = h.text(
+        1,
+        "note \"unwanted\"\nremember \"x\" \"unwanted\"\nclick 400 420\nstart Editor\n",
+    );
+    assert!(act_commands(&effects).is_empty());
+    assert!(!effects.iter().any(|e| matches!(e, Effect::Retarget { .. })));
+    assert!(h.machine.pending_memory().is_none());
+    h.reply(1, "schedule weekdays 09:00,11:00 \"查股价\"\nschedule daily 08:00 \"other\"\ndone \"unwanted\"");
+    assert!(h.machine.pending_schedule().is_none());
+    let retry = h.start_round(2, 2);
+    notice(&retry);
+    let text = request_text(&retry);
+    assert!(text.contains("use one schedule line per time") && text.contains(COMMAND));
+    assert!(!text.contains("unwanted"));
+    h.reply(
+        2,
+        "schedule weekdays 09:00-18:00 every 2 hours \"查股价\"\ndone \"已安排\"",
+    );
+    save(&mut h, &store);
+    assert_eq!(h.machine.summary.as_deref(), Some("已安排"));
+    assert_eq!(
+        store.schedules().unwrap()[0].rule.when(),
+        "every 2h 09-18 mon,tue,wed,thu,fri"
+    );
+}
+
+fn restart(h: &mut Harness) {
+    let bytes = serde_json::to_vec(&h.machine.record(h.now)).unwrap();
+    let mut record: TaskRecord = serde_json::from_slice(&bytes).unwrap();
+    record.restart();
+    h.machine = TaskMachine::restore(record, TaskSettings::default(), true, h.now, NOW).unwrap();
+    h.machine.allow_remember();
+    h.input(Input::Resume);
+}
+
+#[test]
+fn second_failure_ends_scheduling_even_across_restart() {
+    for resume in [false, true] {
+        let mut h = start("every day", Some(ZONE));
+        notice(&h.start_round(1, 1));
+        h.reply(1, "schedule daily 25:00 \"mail\"\nstart Editor\n");
+        if resume {
+            restart(&mut h);
+        }
+        let retry = h.start_round(h.machine.next_round - 1, 2);
+        notice(&retry);
+        assert!(request_text(&retry).contains(COMMAND));
+        h.reply(
+            2,
+            "schedule once 2024-01-02 11:00 \"mail\"\nstart Editor\ndone \"saved\"",
+        );
+        let next = h.start_round(h.machine.next_round - 1, 3);
+        let text = request_text(&next);
+        assert!(text.contains(NOT_SCHEDULED), "{text}");
+        assert!(!text.contains(NOTICE) && !request(&next).instructions.contains(COMMAND));
+        assert!(!text.contains("saved"));
+        h.reply(3, "schedule daily 08:00 \"mail\"\ndone \"saved\"");
+        assert!(h.machine.pending_schedule().is_none());
+        assert!(!request_text(&h.start_round(h.machine.next_round - 1, 4)).contains(NOTICE));
+        h.input(Input::Say {
+            text: "daily at 9".into(),
+        });
+        notice(&h.start_round(h.machine.next_round - 1, 5));
+        h.reply(5, "schedule daily 9 \"mail\"");
+        notice(&h.start_round(h.machine.next_round - 1, 6));
+    }
+}
+
+#[tokio::test]
+async fn retry_preserves_prior_saves_without_counting_duplicates_twice() {
+    let mut h = start("every day", Some(ZONE));
+    let store = store(&h);
+    notice(&h.start_round(1, 1));
+    h.reply(
+        1,
+        "schedule daily 08:00 \"a\"\nschedule daily 09:00 \"b\"\nschedule daily 10 \"c\"",
+    );
+    save(&mut h, &store);
+    save(&mut h, &store);
+    assert_eq!(store.schedules().unwrap().len(), 2);
+    notice(&h.start_round(2, 2));
+    h.reply(
+        2,
+        "schedule daily 08:00 \"A\"\nschedule daily 10:00 \"c\"\nschedule daily 11:00 \"d\"",
+    );
+    save(&mut h, &store);
+    save(&mut h, &store);
+    assert!(h.machine.pending_schedule().is_none());
+    assert_eq!(store.schedules().unwrap().len(), 3);
+    let text = request_text(&h.start_round(3, 3));
+    assert!(text.contains("already scheduled") && text.contains(NOT_SCHEDULED));
+    assert!(!text.contains(NOTICE));
+}
+
+#[tokio::test]
+async fn duplicate_alone_does_not_get_another_schedule_notice() {
+    let mut h = start("daily mail", Some(ZONE));
+    let store = store(&h);
+    notice(&h.start_round(1, 1));
+    h.reply(
+        1,
+        "schedule daily 08:00 \"mail\"\nschedule daily 08:00 \"Mail\"\ndone \"twice\"",
+    );
+    save(&mut h, &store);
+    save(&mut h, &store);
+    let text = request_text(&h.start_round(2, 2));
+    assert!(text.contains("already scheduled"));
+    assert!(!text.contains(NOTICE) && !text.contains("twice"));
+    assert_eq!(store.schedules().unwrap().len(), 1);
 }
 
 #[test]
@@ -263,13 +386,7 @@ fn restart_retries_an_unfinished_request_only() {
         if n == 1 {
             notice(&req);
         }
-        let bytes = serde_json::to_vec(&h.machine.record(h.now)).unwrap();
-        let mut record: TaskRecord = serde_json::from_slice(&bytes).unwrap();
-        record.restart();
-        h.machine =
-            TaskMachine::restore(record, TaskSettings::default(), true, h.now, NOW).unwrap();
-        h.machine.allow_remember();
-        h.input(Input::Resume);
+        restart(&mut h);
         let round = h.machine.next_round - 1;
         let resumed = h.start_round(round, n + 1);
         assert_eq!(request_text(&resumed).contains(NOTICE), n == 1);

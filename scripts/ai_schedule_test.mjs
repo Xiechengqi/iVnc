@@ -126,7 +126,7 @@ async function rules(page, api, base) {
         ['once', { kind: 'once', date: '2028-01-03', time: '20:00' }, '1月3日 20:00，仅一次'],
         ['work', { kind: 'daily', time: '09:30', weekdays: [1, 2, 3, 4, 5] }, '工作日 09:30'],
         ['weekly', { kind: 'daily', time: '12:15', weekdays: [2, 6] }, '周二、周六 12:15'],
-        ['hourly', { kind: 'hourly', hours: 2, minute: 12, window: [22, 6] }, '每 2 小时'],
+        ['hourly', { kind: 'hourly', hours: 2, minute: 12, window: [22, 6], weekdays: day.weekdays }, '每 2 小时，第 12 分 · 22:00–06:00'],
     ]) {
         await button(page, '编辑').click();
         await field(page, 'kind').selectOption(kind);
@@ -302,6 +302,18 @@ async function phone(page, api, base) {
     assert.equal(await field(page, 'app').inputValue(), '');
     await field(page, 'text').fill('Read my email ' + 'a'.repeat(450));
     await field(page, 'kind').selectOption('hourly');
+    await checkLeft('weekday');
+    const boxes = field(page, 'weekday');
+    const checked = () => boxes.evaluateAll(nodes => nodes.filter(c => c.checked).map(c => +c.value));
+    assert.deepEqual(await checked(), day.weekdays);
+    for (const box of await boxes.all()) await box.uncheck();
+    const chooseDay = 'Select at least one day.';
+    await page.locator('.schedule-next').getByText(chooseDay).waitFor();
+    await button(page, 'Save').click();
+    await page.locator('.schedule-error').getByText(chooseDay).waitFor();
+    assert.equal(api.writes.length, 0);
+    const weekdays = [1, 2, 3, 4, 5];
+    for (const day of weekdays) await boxes.nth(day - 1).check();
     await checkLeft('limit');
     await field(page, 'hours').fill('3');
     await page.getByText(/Next run ·/).waitFor();
@@ -311,9 +323,20 @@ async function phone(page, api, base) {
     await page.waitForURL('**/ai#schedules/new');
     assert.equal(await field(page, 'hours').inputValue(), '3');
     await button(page, 'Save').click();
-    await page.getByText('Every 3 hours').waitFor();
+    await page.getByText('Weekdays Every 3 hours', { exact: true }).waitFor();
     await fit(page);
     assert.equal(api.schedules[0].rule.window, null);
+    assert.deepEqual(api.schedules[0].rule.weekdays, weekdays);
+    await page.reload();
+    await button(page, 'Edit').click();
+    assert.deepEqual(await checked(), weekdays);
+    await field(page, 'limit').check();
+    await field(page, 'hours').fill('2');
+    await fit(page);
+    await button(page, 'Save').click();
+    await page.getByText('Weekdays 08:00–20:00 Every 2 hours', { exact: true }).waitFor();
+    await fit(page);
+    assert.deepEqual(api.writes.at(-1).body.rule, { kind: 'hourly', hours: 2, minute: 0, window: [8, 20], weekdays });
     for (const [last, expected] of [
         [{ status: 'missed_offline' }, 'Missed because iVnc was offline'],
         [{ status: 'attention', detail: 'Which folder?' }, 'Needs your attention · Which folder?'],
@@ -354,7 +377,7 @@ test('Scheduled AI tasks', async t => {
         for (const name of (process.env.BROWSERS || 'chromium,webkit').split(',')) {
             const browser = await engines[name].launch({ executablePath: name === 'chromium' ? process.env.CHROME_BIN : undefined });
             try {
-                for (const [scenario, locale, width] of [[rules, 'zh-CN', 1120], [onceDate, 'en-US', 1120], [phone, 'en-US', 360], [chat, 'zh-CN', 320], [waiting, 'zh-CN', 360]]) {
+                for (const [scenario, locale, width] of [[rules, 'zh-CN', 1120], [onceDate, 'en-US', 1120], [phone, 'en-US', 320], [chat, 'zh-CN', 320], [waiting, 'zh-CN', 360]]) {
                     await t.test(name + ' ' + scenario.name, async () => {
                         api = fixture();
                         const context = await browser.newContext({ locale, timezoneId: 'Asia/Shanghai', viewport: { width, height: 760 },
