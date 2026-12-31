@@ -349,7 +349,7 @@ const cases = [
         assert.match(await frame.locator('#memory-help').textContent(),/叫法和习惯.*其他应用.*只能看到叫法/);
         assert.equal(await frame.locator('#memory-privacy').textContent(),'会随任务发给你设置的模型服务，请不要写密码或验证码。');
         assert(await frame.locator('.app-modal').evaluate(el=>el.scrollWidth<=el.clientWidth+1));
-        await section.getByRole('button',{name:'添加记忆'}).click();
+        await section.getByRole('button',{name:'添加叫法'}).click();
         assert(await name.evaluate(el=>el===document.activeElement && el.placeholder==='土豆姐'));
         assert.equal(await value.getAttribute('placeholder'),'@poteto');
         await section.getByLabel('你的叫法').fill(original.name);
