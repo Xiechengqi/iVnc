@@ -7500,21 +7500,22 @@ impl TaskMachine {
             });
             return;
         }
-        self.remember_notice = None;
         round.valid_commands += 1;
-        let messages = current_requests(&self.request_text, &self.context.history);
-        let check = match self.target {
-            Target::App { .. } => self.memory_history.check(messages, name, value),
-            _ => Err("no current local desktop application"),
-        };
-        let outcome = match check {
-            Ok(candidate) => {
-                round
-                    .remember
-                    .push_back((round.write_results.len(), candidate));
-                String::new()
+        let outcome = if let Target::App { .. } = self.target {
+            self.remember_notice = None;
+            let messages = current_requests(&self.request_text, &self.context.history);
+            match self.memory_history.check(messages, name, value) {
+                Ok(candidate) => {
+                    round
+                        .remember
+                        .push_back((round.write_results.len(), candidate));
+                    String::new()
+                }
+                Err(reason) => format!("not saved: {reason}; continue the task"),
             }
-            Err(reason) => format!("not saved: {reason}; continue the task"),
+        } else {
+            "not saved yet: enter the app first, then write remember again; continue the task"
+                .into()
         };
         round.write_results.push(RoundResult {
             command: "remember".into(),
