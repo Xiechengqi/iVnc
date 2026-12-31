@@ -536,21 +536,20 @@ impl Targets {
             window: app_window(&entries, current),
             web_apps: entries
                 .iter()
-                .filter_map(|(app, ..)| {
+                .filter_map(|(app, status, worker)| {
                     let url = if chrome::generated(app) {
                         app.url.as_deref()
                     } else {
                         app.webkit_url()
                     }?;
                     let site = web_app_site(url)?;
-                    // As in resolve(), exact IDs win and ambiguous names don't select an app.
-                    let key = app.name.to_lowercase();
-                    let unique = !entries
-                        .iter()
-                        .any(|(other, ..)| other.id != app.id && other.name.to_lowercase() == key);
+                    let running = *status == AppStatus::Running;
+                    // Only offer a name that start/switch can resolve as written.
+                    let usable = (!running || *worker) && app_label(app, &entries).1.is_none();
                     Some(WebApp {
                         id: app.id.clone(),
-                        name: unique.then_some(key),
+                        name: usable.then(|| app.name.clone()),
+                        running,
                         site,
                     })
                 })
@@ -1179,6 +1178,7 @@ impl AgentService {
                 return Err(conversation_unknown());
             }
         }
+        let explicit_target = target.is_some();
         let target = match target {
             Some(target) => self.validate_target(target)?,
             None if from_list => Target::None,
@@ -1188,6 +1188,7 @@ impl AgentService {
             },
         };
         let (mut machine, engine) = self.new_task(target)?;
+        machine.explicit_target = explicit_target;
         machine.set_utc_offset(utc_offset);
         machine.set_zone(zone);
         if let Some(conversation) = conversation {
@@ -4223,6 +4224,18 @@ mod tests {
             assert_eq!(app.name, None);
             assert_eq!(app.site, "wikipedia.org");
         }
+        let restricted = targets.restricted(&["wiki-chrome".into()]);
+        apps.set("wiki-chrome", AppStatus::Running, Some(true));
+        let sites = restricted.running_apps(&Target::None).unwrap().web_apps;
+        assert_eq!(sites.len(), 1);
+        assert_eq!(sites[0].name.as_deref(), Some("Wiki"));
+        assert!(sites[0].running);
+        apps.set("wiki-chrome", AppStatus::Running, Some(false));
+        assert!(restricted
+            .running_apps(&Target::None)
+            .unwrap()
+            .web_apps
+            .is_empty());
     }
 
     #[test]

@@ -341,6 +341,8 @@ pub(crate) fn cursor_position(action: &AgentAction) -> Option<(u32, u32)> {
         AgentAction::Drag { from, .. } => Some(*from),
         AgentAction::Scroll { x, y, .. } => Some((*x, *y)),
         AgentAction::ReadAll { .. }
+        | AgentAction::Open { .. }
+        | AgentAction::SubmitAddress
         | AgentAction::Key { .. }
         | AgentAction::ReplaceTab
         | AgentAction::Type { .. } => None,
@@ -404,6 +406,12 @@ mod tests {
                 }),
             },
             AgentAction::ReplaceTab,
+            AgentAction::SubmitAddress,
+            AgentAction::Open {
+                address: "https://example.org/".into(),
+                target: crate::compositor::agent_seat::OpenTarget::WebApp,
+                window: (&SceneState::default()).into(),
+            },
             AgentAction::Type {
                 text: "secret text".into(),
             },
@@ -415,6 +423,7 @@ mod tests {
 
         let results = vec![
             ActionResult::Ok,
+            ActionResult::Opened(uuid::Uuid::new_v4()),
             ActionResult::Rejected("invalid_button".into()),
             ActionResult::Stale,
             ActionResult::Preempted { partial: true },

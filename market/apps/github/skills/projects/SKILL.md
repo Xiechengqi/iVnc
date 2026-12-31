@@ -3,7 +3,7 @@ name: projects
 description: Look up repositories, releases, issues and pull requests on GitHub. 查看项目、版本和问题时使用。
 ---
 
-1. Open addresses directly. This app has no address bar: press Ctrl+T, a window with one appears, type the address there and press Enter.
+1. Open addresses directly.
    - Latest release: `https://github.com/OWNER/REPO/releases/latest`
    - Issues: `https://github.com/OWNER/REPO/issues`
    - Search, most stars first: `https://github.com/search?q=WORDS&type=repositories&s=stars&o=desc`

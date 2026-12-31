@@ -9,7 +9,7 @@
     "en": "Find films and books and read reviews."
   },
   "category": "life",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "homepage": "https://www.douban.com/",
   "kind": "web",
   "url": "https://www.douban.com/",

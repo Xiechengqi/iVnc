@@ -63,6 +63,38 @@ fn ordinary_requests_are_unchanged_and_zones_are_required() {
 }
 
 #[test]
+fn open_prose_keeps_the_next_click_but_an_unquoted_address_stops_it() {
+    for zone in [None, Some(ZONE)] {
+        for (line, run) in [
+            ("Open the first result.", true),
+            ("Open https://example.org/private now", true),
+            ("open example.org", false),
+        ] {
+            let mut h = start("每天查收邮件", zone);
+            h.start_round(1, 1);
+            let effects = h.reply(1, &format!("{line}\nclick 200 300 \"First result\"\n"));
+            assert_eq!(act_commands(&effects).len(), usize::from(run), "{line}");
+        }
+    }
+    let mut h = start("每天查收邮件", Some(ZONE));
+    h.start_round(1, 1);
+    h.reply(
+        1,
+        "Open mail for me@example.org\nschedule daily 08:00 \"read\"\n",
+    );
+    assert!(h.machine.pending_schedule().is_some());
+}
+
+#[test]
+fn open_also_discards_later_writes_when_schedules_are_available() {
+    let mut h = start("每天查收邮件", Some(ZONE));
+    notice(&h.round_with_picture(1, browser_picture(1, GUIDE), None));
+    let effects = h.reply(1, "open \"example.org\"\nschedule daily 08:00 \"read\"\n");
+    assert!(h.machine.pending_schedule().is_none());
+    assert_eq!(act_commands(&effects), [1]);
+}
+
+#[test]
 fn only_the_first_finished_request_and_then_two_memory_notices() {
     let mut h = start("每天查收邮件", Some(ZONE));
     notice(&h.start_round(1, 1));

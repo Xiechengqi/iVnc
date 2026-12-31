@@ -15,7 +15,9 @@ use super::{
     schedule,
 };
 use crate::compositor::{
-    agent_seat::{ActionResult, AgentAction, AutomaticRead, ClickWindow, LeaseEndReason},
+    agent_seat::{
+        ActionResult, AgentAction, AutomaticRead, ClickWindow, LeaseEndReason, OpenTarget,
+    },
     observer::{NormalizedRect, Picture, SceneState, TextFocus},
 };
 use serde::{Deserialize, Serialize};
@@ -46,7 +48,8 @@ use readall::{PageCopy, ReadDue, ReadOffer};
 pub(super) use sites::WebApp;
 
 pub(super) fn web_app_site(url: &str) -> Option<String> {
-    sites::host(url).map(|host| sites::site(&host).to_owned())
+    let host = sites::host(url)?;
+    sites::registrable_site(&host).map(str::to_owned)
 }
 
 // Until the lease is held, a person's Escape still goes to the application.
@@ -451,6 +454,10 @@ struct Continuation {
     done_check: DoneCheck,
     #[serde(default)]
     cleanup: Option<AppCleanup>,
+    #[serde(default)]
+    explicit_target: bool,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    web_apps_seen: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -480,7 +487,7 @@ pub(super) struct ListedApp {
     pub state: &'static str,
 }
 
-fn browser_suffix(title: &str) -> Option<&'static str> {
+pub(crate) fn browser_suffix(title: &str) -> Option<&'static str> {
     [" - Google Chrome", " - Chromium", " — Mozilla Firefox"]
         .into_iter()
         .find(|suffix| title.ends_with(suffix))
@@ -535,7 +542,12 @@ fn web_address(address: &str) -> Option<reqwest::Url> {
     if authority.is_empty() || authority.contains(['@', '\\']) || authority.ends_with(':') {
         return None;
     }
-    let url = reqwest::Url::parse(&format!("http://{rest}")).ok()?;
+    let url = if http {
+        reqwest::Url::parse(address)
+    } else {
+        reqwest::Url::parse(&format!("https://{rest}"))
+    }
+    .ok()?;
     let host = url.host_str()?;
     if http
         || host == "localhost"
@@ -567,7 +579,7 @@ fn web_address(address: &str) -> Option<reqwest::Url> {
     valid.then_some(url)
 }
 
-fn blank_tab(title: &str) -> bool {
+pub(crate) fn blank_tab(title: &str) -> bool {
     matches!(
         browser_suffix(title).and_then(|suffix| title.strip_suffix(suffix)),
         Some("New Tab" | "新标签页" | "新分頁")
@@ -1914,6 +1926,7 @@ struct ClosingTabs {
 #[derive(Clone, Debug)]
 struct RoundSeed {
     after_read: bool,
+    read_after_open: Option<(uuid::Uuid, u32)>,
     logical: u64,
     notices: Vec<String>,
     done_check: Option<CleanupCheck>,
@@ -2049,7 +2062,7 @@ impl CommandOutcome {
     fn from_action(result: &ActionResult) -> Self {
         match result {
             ActionResult::Page(_) => Self::Listed(NO_TEXT.into()),
-            ActionResult::Ok => Self::Ok,
+            ActionResult::Ok | ActionResult::Opened(_) => Self::Ok,
             ActionResult::Rejected(reason) => Self::Rejected(reason.clone()),
             ActionResult::Stale => Self::Stale,
             ActionResult::Preempted { partial } => Self::Preempted { partial: *partial },
@@ -2524,6 +2537,9 @@ struct Round {
     // The sequence of a type confirmed into the address bar in this reply,
     // waiting for the Enter that completes the address entry.
     bar_type: Option<u64>,
+    // Only a directly following readall may use the new page.
+    after_open: bool,
+    read_part: Option<u32>,
     skip_next_enter: bool,
     input_started: usize,
     large_changes_after_input: usize,
@@ -2687,6 +2703,7 @@ impl Round {
     fn submitted_after_typing(&self) -> bool {
         let mut inputs = self.successful_inputs().rev().map(|r| &r.command);
         let submit = match inputs.next() {
+            Some(Command::Open { .. }) => return true,
             Some(Command::Click {
                 button: MouseButton::Left,
                 count: 1,
@@ -4123,6 +4140,7 @@ pub struct TaskMachine {
     pub(super) schedule_follow_up: bool,
     pub(super) launch_app: bool,
     pub(super) target: Target,
+    pub(super) explicit_target: bool,
     apps_enabled: bool,
     pub(super) cleanup: AppCleanup,
     pub(super) initial_apps: Option<String>,
@@ -4131,6 +4149,8 @@ pub struct TaskMachine {
     last_running_apps: Option<Vec<String>>,
     app_window: AppWindow,
     web_apps: Vec<WebApp>,
+    // Sites whose app was already suggested or tried, even if it has since closed.
+    web_apps_seen: BTreeSet<String>,
     target_notice: Option<String>,
     missing: bool,
     window_deadline: Option<Instant>,
@@ -4276,6 +4296,7 @@ impl TaskMachine {
                 inherited: BTreeMap::new(),
             },
             target,
+            explicit_target: false,
             apps_enabled,
             initial_apps: None,
             listed_apps: Vec::new(),
@@ -4283,6 +4304,7 @@ impl TaskMachine {
             last_running_apps: None,
             app_window: AppWindow::Other,
             web_apps: Vec::new(),
+            web_apps_seen: BTreeSet::new(),
             target_notice: None,
             missing: false,
             window_deadline: None,
@@ -4570,6 +4592,8 @@ impl TaskMachine {
         task.no_valid_rounds = saved.no_valid_rounds;
         task.repetition = saved.repetition;
         task.done_check = saved.done_check;
+        task.explicit_target = saved.explicit_target;
+        task.web_apps_seen = saved.web_apps_seen;
         if let Some(cleanup) = saved.cleanup {
             task.cleanup = cleanup;
         }
@@ -4625,6 +4649,8 @@ impl TaskMachine {
                 repetition: self.repetition.clone(),
                 done_check: self.done_check.clone(),
                 cleanup: Some(self.cleanup.clone()),
+                explicit_target: self.explicit_target,
+                web_apps_seen: self.web_apps_seen.clone(),
             });
         }
         record
@@ -5019,12 +5045,17 @@ impl TaskMachine {
                 }
             }
             Input::Retargeted { epoch, result } => {
-                if self.pending_app(epoch, now).is_some_and(|app| {
-                    matches!(app, Command::Start { .. } | Command::Switch { .. })
-                }) {
+                if let Some(Command::Start { name } | Command::Switch { name }) =
+                    self.pending_app(epoch, now)
+                {
                     match result {
                         Ok(target) => self.app_result(Ok(CommandOutcome::Ok), target, now, effects),
-                        Err(error) => self.app_result(Err(error), None, now, effects),
+                        Err(error) => {
+                            if let Some(app) = self.web_app_named(name) {
+                                self.web_apps_seen.insert(app.site.clone());
+                            }
+                            self.app_result(Err(error), None, now, effects)
+                        }
                     }
                 }
             }
@@ -5190,6 +5221,7 @@ impl TaskMachine {
                 if let Some(preflight) = self.preflight.as_mut() {
                     preflight.seed.done_check = None;
                     preflight.seed.closing_tabs = None;
+                    preflight.seed.read_after_open = None;
                 }
                 if let Some(seed) = self.change_seed.as_mut() {
                     seed.done_check = None;
@@ -5369,6 +5401,7 @@ impl TaskMachine {
         self.next_round += 1;
         RoundSeed {
             after_read: false,
+            read_after_open: None,
             logical,
             notices,
             done_check: None,
@@ -5399,6 +5432,7 @@ impl TaskMachine {
         notices.extend(extra_notices);
         RoundSeed {
             after_read: same_logical_round && round.seed.after_read,
+            read_after_open: None,
             logical,
             notices,
             done_check: round.seed.done_check.clone(),
@@ -6226,6 +6260,9 @@ impl TaskMachine {
             let loading = self.wait_run.as_ref().is_some_and(|run| run.slow_page);
             let blank = prepared.page.as_ref().is_some_and(|page| page.blank);
             let app = self.web_apps.iter().find(|app| app.id == id);
+            if let Some(app) = app {
+                self.web_apps_seen.insert(app.site.clone());
+            }
             self.sites.observe(
                 &picture.scene,
                 &self.app_window,
@@ -6630,6 +6667,8 @@ impl TaskMachine {
             focus_address: None,
             planned_focus_address: None,
             bar_type: None,
+            after_open: false,
+            read_part: None,
             skip_next_enter: false,
             input_started: 0,
             large_changes_after_input: 0,
@@ -6870,6 +6909,10 @@ impl TaskMachine {
         if result != ActionResult::Ok {
             self.app_exit = None;
         }
+        let opened = match &result {
+            ActionResult::Opened(focus) => Some(*focus),
+            _ => None,
+        };
         let outcome = match result {
             ActionResult::Page(Some(page))
                 if matches!(active.command, Command::ReadAll { .. })
@@ -6884,7 +6927,7 @@ impl TaskMachine {
                     page,
                     self.latest_title.as_deref().unwrap_or_default(),
                     &mut self.page_links,
-                    round.pending_request.is_some(),
+                    round.pending_request.is_some() && round.seed.read_after_open.is_none(),
                 )
             }
             _ => CommandOutcome::from_action(&result),
@@ -6929,7 +6972,7 @@ impl TaskMachine {
                         && matches!(&command, Command::Key { keysyms } if address_shortcut(keysyms));
                 }
                 let changes_tab = tab_click
-                    || matches!(command, Command::ReplaceTab)
+                    || matches!(command, Command::ReplaceTab | Command::Open { .. })
                     || matches!(&command, Command::Key { keysyms } if sites::changes_tab(keysyms))
                     || command.closes_window();
                 if changes_tab || active.focus_changed {
@@ -6988,6 +7031,9 @@ impl TaskMachine {
             match &outcome {
                 CommandOutcome::Ok => {
                     if !round.say_pending {
+                        if let Some(focus) = opened {
+                            self.sites.opened(focus);
+                        }
                         self.sites.acted(
                             &command,
                             active.site.as_deref(),
@@ -6996,6 +7042,9 @@ impl TaskMachine {
                             active.in_bar,
                         );
                         if let Some(picture) = &round.picture {
+                            if active.in_bar && page_title(&picture.scene).is_some_and(blank_tab) {
+                                self.sites.own_tab = true;
+                            }
                             self.own_windows.acted(&command, picture);
                         }
                     }
@@ -7009,7 +7058,8 @@ impl TaskMachine {
                         self.input_pages.insert(id.to_owned(), round.page.take());
                     }
                     // A new address gets its own time to load.
-                    if matches!(&command, Command::Key { keysyms } if keysyms.as_slice() == [KEY_Return])
+                    if matches!(command, Command::Open { .. })
+                        || matches!(&command, Command::Key { keysyms } if keysyms.as_slice() == [KEY_Return])
                     {
                         self.loading_since = None;
                     }
@@ -7266,6 +7316,7 @@ impl TaskMachine {
     fn address_bar_after(&self, command: &Command, picture: &Picture) -> Option<bool> {
         match command {
             Command::ReplaceTab => Some(true),
+            Command::Open { .. } => Some(false),
             Command::Key { keysyms }
                 if keysyms.as_slice() == [KEY_Escape]
                     && browser_window(&self.app_window, &picture.scene) =>
@@ -7427,6 +7478,13 @@ impl TaskMachine {
             let Some(line) = reply.lines.pop_front() else {
                 break;
             };
+            // A schedule after open must go through the same tail filter
+            // as other commands when the deferred reply is replayed.
+            if round.after_open || line.is_open_attempt() {
+                round.after_open = true;
+                reply.deferred.push(line);
+                continue;
+            }
             let result = match line {
                 Line::Command(Command::Schedule { .. }) if round.done_seen => {
                     Err("schedule must come before done".into())
@@ -7488,6 +7546,7 @@ impl TaskMachine {
         self.schedule_slots = None;
         self.save = true;
         if let Some(reply) = round.schedule_reply.take() {
+            round.after_open = false;
             round.done_seen = false;
             round.text_done = false;
             for line in reply.deferred {
@@ -7717,6 +7776,16 @@ impl TaskMachine {
             reply.lines.push_back(line);
             return;
         }
+        if round.after_open {
+            if !round.ignore_rest {
+                if let Line::Command(Command::ReadAll { part }) = line {
+                    round.read_part = Some(part);
+                }
+                round.ignore_rest = true;
+                round.text_done = true;
+            }
+            return;
+        }
         match line {
             Line::Command(Command::Done { .. }) => {
                 round.done_seen = true;
@@ -7817,8 +7886,14 @@ impl TaskMachine {
             }
             return;
         }
+        let open = line.is_open_attempt();
         let line = match line {
             Line::Invalid { line, reason } => {
+                if open {
+                    round.after_open = true;
+                    round.ignore_rest = true;
+                    round.text_done = true;
+                }
                 round.invalid.push(ContextInvalidLine { line, reason });
                 return;
             }
@@ -7860,6 +7935,13 @@ impl TaskMachine {
                 reason: "unknown command".into(),
             });
             return;
+        }
+        if let Command::Open { address } = &line {
+            if self.target == Target::None {
+                let notice = self.open_before_selection(address);
+                round.refuse(line, CommandOutcome::WebAppShortcut(notice), true);
+                return;
+            }
         }
         if round.picture.is_none()
             && !(self.schedule_attempted && matches!(line, Command::Done { .. }))
@@ -8083,6 +8165,7 @@ impl TaskMachine {
                         .push_back(QueuedItem::Input(QueuedInput { sequence, command }));
                     round.skip_next_enter = true;
                 } else {
+                    round.after_open = open;
                     if command.closes_window() || command == Command::CloseTabs {
                         round.after_close = Some(CloseTail::Waiting);
                     }
@@ -8892,7 +8975,18 @@ impl TaskMachine {
                     windows_changed: false,
                     largest_share: 0.0,
                 });
-                if !readall_focus(&picture.scene, self.latest_text_focus) {
+                let after_open = round.seed.read_after_open;
+                if !readall_focus(&picture.scene, self.latest_text_focus)
+                    || after_open.is_some_and(|(focus, _)| {
+                        picture.scene.focused_window_key != Some(focus)
+                            || self.latest_focus != Some(focus)
+                            || picture.scene.focused_window_title != self.latest_title
+                            || !browser_window(&self.app_window, &picture.scene)
+                            || page_title(&picture.scene).is_some_and(blank_tab)
+                            || picture.scene.blank
+                            || self.loading_since.is_some()
+                    })
+                {
                     self.action_result(id, ActionResult::Page(None), now, effects);
                 } else {
                     effects.push(Effect::Act {
@@ -8903,13 +8997,17 @@ impl TaskMachine {
                         focus: picture.scene.focused_window_key,
                         action: AgentAction::ReadAll {
                             part,
-                            automatic: round.pending_request.as_ref().map(|_| AutomaticRead {
-                                window: ClickWindow::from(&picture.scene),
-                                close_find: self
-                                    .scroll_pages
-                                    .last()
-                                    .is_some_and(|page| page.total.find == FindBox::Ready),
-                            }),
+                            automatic: round
+                                .pending_request
+                                .as_ref()
+                                .filter(|_| after_open.is_none())
+                                .map(|_| AutomaticRead {
+                                    window: ClickWindow::from(&picture.scene),
+                                    close_find: self
+                                        .scroll_pages
+                                        .last()
+                                        .is_some_and(|page| page.total.find == FindBox::Ready),
+                                }),
                         },
                     });
                     self.touch();
@@ -9804,7 +9902,34 @@ impl TaskMachine {
         })
     }
 
-    fn blocked_shortcut(&self, command: &Command) -> Option<CommandOutcome> {
+    fn blocked_shortcut(&mut self, command: &Command) -> Option<CommandOutcome> {
+        if let Command::Open { address } = command {
+            let round = self.round.as_ref()?;
+            let pictured = &round.picture.as_ref()?.scene;
+            let scene = self.latest_scene();
+            let target = self.open_target(&scene);
+            let web_app = target == Some(OpenTarget::WebApp);
+            let reason = if round.input_started > 0
+                || !ClickWindow::from(pictured).allows_open(
+                    pictured.focused_window_key,
+                    &scene,
+                    web_app,
+                ) {
+                "The screen changed. Use open on the next picture."
+            } else if target.is_none() {
+                "Use open in a focused Chrome window."
+            } else if !web_app
+                && self.sites.already_open(command)
+                && !page_title(&scene).is_some_and(blank_tab)
+            {
+                "This page is already open in this tab."
+            } else {
+                return self
+                    .suggest_web_app(address)
+                    .map(CommandOutcome::WebAppShortcut);
+            };
+            return Some(CommandOutcome::WebAppShortcut(reason.into()));
+        }
         let Command::Key { keysyms } = command else {
             return None;
         };
@@ -9822,11 +9947,52 @@ impl TaskMachine {
             return None;
         };
         let reason = if *chrome {
-            "No address bar in this window. key ctrl+t opens one with it.".into()
+            r#"No address bar in this window. Use open "https://example.org"."#.into()
         } else {
             format!("No address bar here. For other sites, {other_site}.")
         };
         Some(CommandOutcome::WebAppShortcut(reason))
+    }
+
+    fn latest_scene(&self) -> SceneState {
+        SceneState {
+            focused_window_key: self.latest_focus,
+            focused_window_title: self.latest_title.clone(),
+            window_count: self.latest_windows,
+            text_focus: self.latest_text_focus,
+            blank: self.latest_blank,
+            can_read_page: self.latest_can_read_page,
+            cursor_shape: self.latest_cursor_shape.clone(),
+        }
+    }
+
+    fn open_target(&self, scene: &SceneState) -> Option<OpenTarget> {
+        let title = page_title(scene)?;
+        if scene.focused_window_key.is_none()
+            || scene.window_count == 0
+            || matches!(self.app_window, AppWindow::WebApp { chrome: false, .. })
+        {
+            return None;
+        }
+        if !matches!(
+            browser_suffix(title),
+            Some(" - Google Chrome" | " - Chromium")
+        ) {
+            return matches!(self.app_window, AppWindow::WebApp { chrome: true, .. })
+                .then_some(OpenTarget::WebApp);
+        }
+        let id = self.target.app_id();
+        let own = self.sites.own_tab
+            || self.cleanup.started.contains_key(id)
+            || self.own_windows.owns(scene)
+            || self.tab_strips.get(id).is_some_and(|strip| {
+                strip.started_empty() && strip.window == scene.focused_window_key
+            });
+        Some(if blank_tab(title) || own {
+            OpenTarget::CurrentTab
+        } else {
+            OpenTarget::NewTab
+        })
     }
 
     fn blocked_tab_click(&mut self, command: &Command) -> Option<CommandOutcome> {
@@ -10004,7 +10170,11 @@ impl TaskMachine {
         let Some(picture) = round.picture.as_ref() else {
             return;
         };
-        let picture_frame = picture.frame;
+        let picture_frame = if matches!(command, Command::Open { .. }) {
+            self.latest_frame
+        } else {
+            picture.frame
+        };
         let picture_focus = picture.scene.focused_window_key;
         // At dispatch the queue holds *later* inputs. Only completed inputs establish focus.
         let bar_line = self.bar_line(
@@ -10013,7 +10183,10 @@ impl TaskMachine {
             self.address_bar_possible,
             self.blank_page_click,
         );
-        let site = bar_line.and_then(sites::host);
+        let site = match &command {
+            Command::Open { address } => sites::host(address),
+            _ => bar_line.and_then(sites::host),
+        };
         let in_bar = bar_line.is_some();
         let search_submission = in_bar && bar_line.is_some_and(sites::search_words);
         let mut action = match to_agent_action(
@@ -10023,7 +10196,19 @@ impl TaskMachine {
             (picture.width, picture.height),
         ) {
             Ok(Some(action)) => action,
-            Ok(None) => return,
+            Ok(None) => {
+                let Command::Open { address } = &command else {
+                    return;
+                };
+                let scene = self.latest_scene();
+                AgentAction::Open {
+                    address: address.clone(),
+                    target: self
+                        .open_target(&scene)
+                        .expect("checked by blocked_shortcut"),
+                    window: ClickWindow::from(&scene),
+                }
+            }
             Err(reason) => {
                 if matches!(command, Command::Click { .. }) {
                     self.stale_clicks.recent.clear();
@@ -10046,6 +10231,11 @@ impl TaskMachine {
                 return;
             }
         };
+        if self.sites.cancel_completion
+            && matches!(&command, Command::Key { keysyms } if keysyms.as_slice() == [KEY_Return])
+        {
+            action = AgentAction::SubmitAddress;
+        }
         let guarded = self
             .assistant
             .as_ref()
@@ -10202,6 +10392,7 @@ impl TaskMachine {
             command,
             Command::Click { .. }
                 | Command::Type { .. }
+                | Command::Open { .. }
                 | Command::Key { .. }
                 | Command::ReplaceTab
         ) {
@@ -10777,6 +10968,12 @@ impl TaskMachine {
             return;
         }
         let mut seed = self.fresh_seed(notices);
+        if round
+            .successful_inputs()
+            .any(|r| matches!(r.command, Command::Open { .. }))
+        {
+            seed.read_after_open = self.sites.focus.zip(round.read_part);
+        }
         seed.after_submit = after_submit;
         seed.only_tidied = self.done_check.has_kept_answer() && self.only_tidied(&round);
         if let Some(mut run) = round.seed.closing_tabs.take() {
@@ -10854,6 +11051,7 @@ impl TaskMachine {
         effects: &mut Vec<Effect>,
     ) {
         let site = match (command, outcome) {
+            (Command::Open { address }, _) => sites::host(address),
             (Command::Type { text }, CommandOutcome::Unreachable(_)) => {
                 sites::host(text.trim_end())
             }
@@ -11356,9 +11554,10 @@ impl TaskMachine {
             } else {
                 let at = match record.command {
                     Command::Click { .. } => self.last_click_effect_at,
-                    Command::Type { .. } | Command::Key { .. } | Command::ReplaceTab => {
-                        self.last_change_at
-                    }
+                    Command::Type { .. }
+                    | Command::Open { .. }
+                    | Command::Key { .. }
+                    | Command::ReplaceTab => self.last_change_at,
                     _ => self.last_non_small_change_at,
                 };
                 at.is_some_and(|at| at >= record.started_at)
@@ -11852,6 +12051,7 @@ fn input_command(command: &Command) -> bool {
             | Command::Drag { .. }
             | Command::Scroll { .. }
             | Command::Type { .. }
+            | Command::Open { .. }
             | Command::Key { .. }
             | Command::ReplaceTab
             | Command::CloseTabs
@@ -11872,6 +12072,7 @@ fn command_kind(command: &Command) -> &'static str {
         Command::Drag { .. } => "drag",
         Command::Scroll { .. } => "scroll",
         Command::Type { .. } => "type",
+        Command::Open { .. } => "open",
         Command::Key { .. } => "key",
         Command::ReplaceTab => "replacetab",
         Command::CloseTabs => "closetabs",
@@ -12090,8 +12291,8 @@ impl CommandSignature {
                 keys: None,
                 scroll: Some((format!("{direction:?}"), (*screens * 1000.0).round() as i64)),
             },
-            Command::Type { text } => Self {
-                kind: "type".into(),
+            Command::Type { text } | Command::Open { address: text } => Self {
+                kind: command_kind(command).into(),
                 points: Vec::new(),
                 text: Some(text.clone()),
                 keys: None,
@@ -27194,7 +27395,7 @@ mod tests {
 
     fn assert_return(effects: &[Effect]) {
         assert_eq!(act_commands(effects).len(), 1);
-        assert!(effects.iter().any(|e| matches!(
+        assert!(effects.iter().any(|e| matches!(e, Effect::Act { action: AgentAction::SubmitAddress, .. }) || matches!(
             e, Effect::Act { action: AgentAction::Key { keysyms }, .. } if keysyms.as_slice() == [KEY_Return]
         )));
     }

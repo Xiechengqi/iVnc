@@ -64,7 +64,7 @@ impl Seat {
         let gate = PasteGate::default();
         let mut editor = InputState::default();
         editor.enable();
-        editor.set_surrounding_text("", 0, &gate);
+        editor.set_surrounding_text("", 0, 0, &gate);
         editor.commit();
         Self {
             display,
@@ -122,7 +122,7 @@ impl Seat {
 
     fn surrounding(&mut self, text: &str) {
         self.editor
-            .set_surrounding_text(text, text.len() as i32, &self.gate);
+            .set_surrounding_text(text, text.len() as i32, text.len() as i32, &self.gate);
     }
 
     fn commit(&mut self, ms: u64) {
@@ -157,8 +157,12 @@ fn insertion_before_the_cursor_settles_in_two_ms_even_for_repeated_text() {
         seat.begin(seat.command(id, "你好🙂"), start);
         seat.read(id, start + 1);
         seat.read(id, start + 2);
-        seat.editor
-            .set_surrounding_text(&format!("{prefix}后"), prefix.len() as i32, &seat.gate);
+        seat.editor.set_surrounding_text(
+            &format!("{prefix}后"),
+            prefix.len() as i32,
+            prefix.len() as i32,
+            &seat.gate,
+        );
         assert!(seat.replies.try_recv().is_err());
         seat.commit(start + 4);
         seat.expect(id, "applied");
@@ -214,11 +218,12 @@ fn unchanged_surrounding_cursor_updates_and_earlier_typing_keep_the_commit_delay
     seat.begin(seat.command(2, "A"), 10);
     seat.read(2, 10);
     seat.read(2, 11);
-    seat.editor.set_surrounding_text("Ax", 1, &seat.gate); // cursor moved, text unchanged
+    seat.editor.set_surrounding_text("Ax", 1, 1, &seat.gate); // cursor moved, text unchanged
     seat.commit(13);
     for cursor in [-1, 2, 99] {
         // negative, inside a code point, past the end
-        seat.editor.set_surrounding_text("A🙂", cursor, &seat.gate);
+        seat.editor
+            .set_surrounding_text("A🙂", cursor, cursor, &seat.gate);
         seat.commit(13);
     }
     assert!(seat.gate.busy());

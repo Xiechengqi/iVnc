@@ -618,6 +618,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn open_stays_in_the_allowed_app_and_stops_on_revocation() {
+        let (base, mut requests, server) = mock_server(|_, _| {
+            vec![chat_response(
+                "open \"example.org\"\nstart \"Private browser\"\n",
+                1,
+                1,
+            )]
+        })
+        .await;
+        let store = Arc::new(AgentStore::in_memory());
+        store
+            .save(&parse_patch(&json!({"base_url":base,"model":"test"})).unwrap())
+            .unwrap();
+        let apps = FakeApps::new();
+        let mut mail = ManagedApp::for_test("mail", AppType::DesktopApp);
+        mail.name = "Mail".into();
+        mail.url = Some("https://mail.example.org".into());
+        mail.chrome = Some(Default::default());
+        apps.store.add(&mail).unwrap();
+        apps.set("mail", AppStatus::Running, Some(true));
+        apps.add("private", "Private browser", AppStatus::Stopped);
+        let controls = ScriptControls::default();
+        controls.pictures.lock().unwrap().push_back(picture(1));
+        let factory = Arc::new(PortFactory::new(controls));
+        let service = AgentService::with_connector(
+            store.clone(),
+            Some(apps.clone()),
+            factory_connector(&factory),
+        );
+        let key = create(&service, "Agent");
+        let id = store.authorized(&key).unwrap().id;
+        let args = json!({"app":"private","text":"open example.org"});
+        assert_eq!(
+            service
+                .call_tool(key.clone(), "start_task".into(), args)
+                .await
+                .unwrap_err()
+                .code,
+            "app_not_allowed"
+        );
+        call(
+            &service,
+            &key,
+            "start_task",
+            json!({"app":"mail","text":"open example.org"}),
+        )
+        .await;
+        let prompt = soon(requests.recv()).await.unwrap().json().to_string();
+        assert!(!prompt.contains("Private browser"));
+        factory.script(0).wait_actions(1).await;
+        let mut views = service.inner.views.subscribe();
+        soon(views.wait_for(|v| {
+            v.as_ref().is_some_and(|(v, _)| {
+                v.activity.as_ref().and_then(|a| a.site.as_deref()) == Some("example.org")
+            })
+        }))
+        .await
+        .unwrap();
+        assert!(
+            matches!(service.snapshot().task.unwrap().target, Target::App { id, .. } if id == "mail")
+        );
+        service
+            .edit_assistant(Some(&id), Some(json!({"apps":[]})))
+            .unwrap();
+        soon(views.wait_for(|v| {
+            v.as_ref()
+                .is_some_and(|(v, _)| v.state == TaskState::Stopped)
+        }))
+        .await
+        .unwrap();
+        assert_eq!(factory.connect_count(), 1);
+        assert_eq!(apps.runtime("private").0, AppStatus::Stopped);
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn permission_changes_restrict_live_targets_and_stop_revoked_tasks() {
         let apps = FakeApps::new();
         apps.add("mail", "Mail", AppStatus::Running);

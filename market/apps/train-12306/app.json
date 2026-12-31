@@ -9,7 +9,7 @@
     "en": "Check train times, fares and available seats."
   },
   "category": "life",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "homepage": "https://www.12306.cn/index/",
   "kind": "web",
   "url": "https://www.12306.cn/index/",

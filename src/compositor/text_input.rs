@@ -20,6 +20,16 @@ use std::sync::Mutex;
 struct SurroundingUpdate {
     fingerprint: u64,
     matched_revision: Option<u64>,
+    selection: BarSelection,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum BarSelection {
+    // Chrome omits surrounding text for an empty new tab.
+    #[default]
+    EmptyOrAll,
+    End,
+    Middle,
 }
 
 #[derive(Default)]
@@ -29,12 +39,14 @@ pub struct InputState {
     ever_enabled: bool,
     pending_enabled: Option<bool>,
     purpose: u32,
+    last_url: bool,
     sensitive: bool,
     multiline: bool,
     pending_content_type: Option<(u32, bool, bool)>,
     cursor: Option<[i32; 4]>,
     pending_cursor: Option<[i32; 4]>,
     surrounding_fingerprint: Option<u64>,
+    selection: BarSelection,
     pending_surrounding: Option<SurroundingUpdate>,
 }
 
@@ -59,13 +71,20 @@ impl InputState {
         let sensitive = matches!(purpose, ContentPurpose::Password | ContentPurpose::Pin)
             || hints & (ContentHint::HiddenText | ContentHint::SensitiveData).bits() != 0;
         let multiline = hints & ContentHint::Multiline.bits() != 0;
+        self.last_url = purpose == ContentPurpose::Url && !sensitive && !multiline;
         self.pending_content_type = Some((purpose as u32, sensitive, multiline));
         if sensitive {
             self.pending_surrounding = None;
         }
     }
 
-    pub(super) fn set_surrounding_text(&mut self, text: &str, cursor: i32, gate: &PasteGate) {
+    pub(super) fn set_surrounding_text(
+        &mut self,
+        text: &str,
+        cursor: i32,
+        anchor: i32,
+        gate: &PasteGate,
+    ) {
         let sensitive = self
             .pending_content_type
             .map_or(self.sensitive, |(_, sensitive, _)| sensitive);
@@ -75,6 +94,13 @@ impl InputState {
         // Wayland cursor offsets are UTF-8 byte indices. Retain no editor
         // text, and ignore cursor-only moves when checking for an insertion.
         self.pending_surrounding = Some(SurroundingUpdate {
+            selection: if cursor.min(anchor) < 0 || cursor.max(anchor) as usize != text.len() {
+                BarSelection::Middle
+            } else if cursor.min(anchor) == 0 {
+                BarSelection::EmptyOrAll
+            } else {
+                BarSelection::End
+            },
             fingerprint: xxhash_rust::xxh64::xxh64(text.as_bytes(), 0),
             matched_revision: text
                 .get(..cursor as usize)
@@ -88,9 +114,15 @@ impl InputState {
             self.ever_enabled |= enabled;
             self.cursor = None;
             self.surrounding_fingerprint = None;
+            self.selection = BarSelection::default();
         }
         if !self.enabled {
+            // Chrome can omit an unchanged URL purpose when Ctrl+T moves
+            // from a URL field to the omnibox on the same surface. Retain
+            // only that hint across disable, never the caret or selection.
+            let last_url = self.last_url;
             self.reset();
+            self.last_url = last_url;
             return None;
         }
         if let Some((purpose, sensitive, multiline)) = self.pending_content_type.take() {
@@ -107,11 +139,27 @@ impl InputState {
         }
         // The first update after enable establishes the editor's baseline.
         let update = self.pending_surrounding.take()?;
+        self.selection = update.selection;
         let previous = self.surrounding_fingerprint.replace(update.fingerprint)?;
         if previous == update.fingerprint {
             return None;
         }
         update.matched_revision
+    }
+
+    fn bar_selection(&self) -> Option<BarSelection> {
+        // A page's <input type=url> has the same purpose. Require Chrome's
+        // nonzero omnibox caret in the toolbar (surface-local logical pixels).
+        (self.enabled
+            && self.last_url
+            && !self.sensitive
+            && !self.multiline
+            && self.pending_enabled.is_none()
+            && self.pending_content_type.is_none()
+            && self.pending_cursor.is_none()
+            && self.pending_surrounding.is_none()
+            && matches!(self.cursor, Some([_, 40..=76, width, height]) if width > 0 && height > 0))
+        .then_some(self.selection)
     }
 }
 
@@ -274,6 +322,19 @@ impl TextInputState {
 }
 
 impl Compositor {
+    pub fn address_bar(&self) -> Option<BarSelection> {
+        let surface = self.seat.get_keyboard()?.current_focus()?;
+        if self.text_input.focus.as_ref() != Some(&surface)
+            || self.toplevel_surface(&surface) != surface
+            || self.dialog_surfaces.contains(&surface.id())
+        {
+            return None;
+        }
+        let (input, _) = self.text_input.enabled_instance()?;
+        let state = input.data::<Mutex<InputState>>()?.lock().ok()?;
+        state.bar_selection()
+    }
+
     pub fn commit_text(&mut self, text: &str) -> bool {
         if !self.text_input.commit_text(text) {
             return false;
@@ -432,8 +493,12 @@ impl Dispatch<ZwpTextInputV3, Mutex<InputState>> for Compositor {
         match request {
             zwp_text_input_v3::Request::Enable => data.enable(),
             zwp_text_input_v3::Request::Disable => data.pending_enabled = Some(false),
-            zwp_text_input_v3::Request::SetSurroundingText { text, cursor, .. } => {
-                data.set_surrounding_text(&text, cursor, &state.clipboard_paste);
+            zwp_text_input_v3::Request::SetSurroundingText {
+                text,
+                cursor,
+                anchor,
+            } => {
+                data.set_surrounding_text(&text, cursor, anchor, &state.clipboard_paste);
             }
             zwp_text_input_v3::Request::SetContentType {
                 purpose: WEnum::Value(purpose),
@@ -484,11 +549,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn chrome_url_input_needs_a_toolbar_caret_and_a_committed_selection() {
+        let mut state = InputState::default();
+        let gate = PasteGate::default();
+        state.enable();
+        state.set_content_type(ContentPurpose::Url, WEnum::Value(ContentHint::empty()));
+        for cursor in [[12, 98, 0, 15], [157, 55, 0, 15], [157, 120, 1, 17]] {
+            state.pending_cursor = Some(cursor);
+            state.commit();
+            assert_eq!(state.bar_selection(), None);
+        }
+        state.pending_enabled = Some(false);
+        state.commit();
+        state.enable();
+        state.pending_cursor = Some([157, 55, 1, 17]);
+        state.commit();
+        assert_eq!(state.bar_selection(), Some(BarSelection::EmptyOrAll));
+        for (cursor, anchor, selection) in [
+            (0, 5, BarSelection::EmptyOrAll),
+            (4, 4, BarSelection::Middle),
+            (4, 5, BarSelection::End),
+            (5, 4, BarSelection::End),
+            (5, 5, BarSelection::End),
+        ] {
+            state.set_surrounding_text("页25", cursor, anchor, &gate);
+            assert_eq!(state.bar_selection(), None);
+            state.commit();
+            assert_eq!(state.bar_selection(), Some(selection));
+        }
+        state.reset();
+        state.enable();
+        state.pending_cursor = Some([157, 55, 1, 17]);
+        state.commit();
+        assert_eq!(state.bar_selection(), None);
+    }
+
+    #[test]
     fn only_new_surrounding_text_committed_in_the_same_editor_counts() {
         let mut state = InputState::default();
         let gate = PasteGate::default();
         state.enable();
-        state.set_surrounding_text("before", 6, &gate);
+        state.set_surrounding_text("before", 6, 6, &gate);
         assert!(state.surrounding_fingerprint.is_none());
         assert_eq!(state.commit(), None);
         let before = state.surrounding_fingerprint.unwrap();
@@ -496,15 +597,15 @@ mod tests {
         assert_eq!(state.commit(), None);
         assert_eq!(state.surrounding_fingerprint, Some(before));
 
-        state.set_surrounding_text("after", 5, &gate);
+        state.set_surrounding_text("after", 5, 5, &gate);
         state.enable();
         assert!(state.pending_surrounding.is_none());
         assert_eq!(state.surrounding_fingerprint, Some(before));
         state.commit();
         assert!(state.surrounding_fingerprint.is_none());
-        state.set_surrounding_text("other", 5, &gate);
+        state.set_surrounding_text("other", 5, 5, &gate);
         state.commit();
-        state.set_surrounding_text("pending", 7, &gate);
+        state.set_surrounding_text("pending", 7, 7, &gate);
         state.reset(); // focus left with an uncommitted update
         assert!(state.surrounding_fingerprint.is_none());
         assert!(state.pending_surrounding.is_none());
@@ -522,16 +623,16 @@ mod tests {
         ] {
             let mut state = InputState::default();
             state.enable();
-            state.set_surrounding_text("", 0, &gate);
+            state.set_surrounding_text("", 0, 0, &gate);
             state.commit();
-            state.set_surrounding_text("x", 1, &gate);
+            state.set_surrounding_text("x", 1, 1, &gate);
             state.set_content_type(purpose, WEnum::Value(hint));
             assert!(state.pending_surrounding.is_none());
-            state.set_surrounding_text("xx", 2, &gate);
+            state.set_surrounding_text("xx", 2, 2, &gate);
             assert!(state.pending_surrounding.is_none());
             assert_eq!(state.commit(), None);
             assert!(state.surrounding_fingerprint.is_none());
-            state.set_surrounding_text("xxx", 3, &gate);
+            state.set_surrounding_text("xxx", 3, 3, &gate);
             assert!(state.pending_surrounding.is_none());
         }
     }

@@ -42,7 +42,7 @@ fn switching_or_starting_a_web_app_needs_no_extra_instructions() {
 
 #[test]
 fn web_app_shortcuts_stop_the_batch_before_typing() {
-    let refusal = "No address bar in this window. key ctrl+t opens one with it.";
+    let refusal = r#"No address bar in this window. Use open "https://example.org"."#;
     for key in ["ctrl+l", "alt+d", "F6"] {
         let mut h = apps_in("Wiki");
         h.start_task_with_apps(running(web_app()));
@@ -171,7 +171,7 @@ fn shortcuts_in_shipped_skills_are_allowed_in_a_web_app() {
             checked.insert(key.to_owned());
         }
     }
-    assert!(checked.contains("ctrl+t"));
+    assert!(!checked.is_empty(), "no shortcuts found in shipped skills");
 }
 
 fn waiting(window: AppWindow, scene: SceneState) -> Harness {
@@ -181,6 +181,401 @@ fn waiting(window: AppWindow, scene: SceneState) -> Harness {
     });
     h.round_with_scene_apps(1, 1, scene, running(window));
     h
+}
+
+fn list_site(h: &mut Harness, name: &str, url: &str, running: bool) -> WebApp {
+    let id = name.to_lowercase();
+    h.machine.listed_apps.push(ListedApp {
+        id: id.clone(),
+        label: format!("{name:?}"),
+        state: if running { "running" } else { "stopped" },
+    });
+    WebApp {
+        id,
+        name: Some(name.into()),
+        site: web_app_site(url).unwrap(),
+        running,
+    }
+}
+
+#[test]
+fn open_before_selection_names_only_one_allowed_matching_app() {
+    const GENERIC: &str = "Start a browser application first, then use open.";
+    for (count, running, allowed, expected) in [
+        (0, false, true, GENERIC),
+        (1, false, true, r#"Start "豆瓣" first, then use open."#),
+        (1, true, true, r#"Switch "豆瓣" first, then use open."#),
+        (2, true, true, GENERIC),
+        (1, true, false, GENERIC),
+    ] {
+        let mut h = Harness {
+            machine: TaskMachine::for_target(1, TaskSettings::default(), Target::None, true, 0),
+            now: Instant::now(),
+        };
+        let mut apps = RunningApps::default();
+        for name in ["豆瓣", "Other"].into_iter().take(count) {
+            apps.web_apps
+                .push(list_site(&mut h, name, "https://www.douban.com", running));
+        }
+        h.input(Input::Start {
+            text: "Read".into(),
+        });
+        h.input(Input::Acquire {
+            epoch: 1,
+            result: AcquireInput::Unavailable("No application is selected yet.".into()),
+        });
+        h.running_apps(1, Ok(apps.clone()));
+        if !allowed {
+            // Simulate the runner pruning a revoked grant after the list was fetched.
+            h.machine.assistant = Some(TaskAssistant {
+                id: "a".into(),
+                name: "Agent".into(),
+                request_id: None,
+            });
+            h.machine.listed_apps.clear();
+        }
+        let effects = h.reply(1, "open \"movie.douban.com/a\" in Chrome.\nreadall\n");
+        assert!(act_commands(&effects).is_empty());
+        assert_eq!(h.machine.no_valid_rounds, 0);
+        assert!(!h.machine.sites.known_page());
+        let text = request_text(&h.running_apps(2, Ok(apps)));
+        assert!(text.contains(expected), "{text}");
+        assert!(!text.contains(NO_COMMAND_NOTICE) && !text.contains("a picture is required"));
+        if expected == GENERIC {
+            assert!(!text.contains("豆瓣"));
+        }
+    }
+}
+
+#[test]
+fn browser_suggests_the_site_app_once_then_opens_even_on_another_subdomain() {
+    for (running, action) in [(false, "start"), (true, "switch")] {
+        let mut h = waiting(AppWindow::Browser, browser_picture(1, NEW_TAB).scene);
+        let app = list_site(&mut h, "豆瓣", "https://www.douban.com", running);
+        h.machine.web_apps.push(app);
+        let reply = h.reply(
+            1,
+            "open \"movie.douban.com/private\" in \"Chrome\"\nreadall\n",
+        );
+        assert!(act_commands(&reply).is_empty());
+        let notice =
+            format!(r#""豆瓣" is the application for this site. Use {action} "豆瓣", then open."#);
+        assert_eq!(h.machine.steps.len(), 1);
+        assert_eq!(
+            h.machine.steps[0].result,
+            StepResult::Rejected(notice.clone())
+        );
+        assert!(!serde_json::to_string(&h.machine.view(h.now))
+            .unwrap()
+            .contains("private"));
+        let next = h.round_with_picture(2, browser_picture(2, NEW_TAB), None);
+        assert!(request_text(&next).contains(&notice));
+        assert_eq!(act_commands(&h.reply(2, "open \"book.douban.com\"")), [1]);
+    }
+}
+
+#[test]
+fn open_respects_the_chosen_browser_web_apps_and_site_boundaries() {
+    for (window, chosen, url, address) in [
+        (
+            AppWindow::Browser,
+            true,
+            "www.douban.com",
+            "movie.douban.com",
+        ),
+        (web_app(), false, "www.douban.com", "movie.douban.com"),
+        (AppWindow::Browser, false, "douban.com", "notdouban.com"),
+        (
+            AppWindow::Browser,
+            false,
+            "douban.com",
+            "douban.com.example.org",
+        ),
+        (
+            AppWindow::Browser,
+            false,
+            "one.github.io",
+            "other.github.io",
+        ),
+        (AppWindow::Browser, false, "one.co.uk", "other.co.uk"),
+    ] {
+        let name = if matches!(window, AppWindow::Browser) {
+            "Other"
+        } else {
+            "Mail"
+        };
+        let mut h = waiting(window, browser_picture(1, NEW_TAB).scene);
+        h.machine.explicit_target = chosen;
+        let app = list_site(&mut h, name, url, true);
+        h.machine.web_apps.push(app);
+        assert_eq!(
+            act_commands(&h.reply(1, &format!("open \"{address}\""))),
+            [1],
+            "{address}"
+        );
+    }
+    for suffix in ["https://com", "https://co.uk", "https://github.io"] {
+        assert_eq!(web_app_site(suffix), None);
+    }
+}
+
+#[test]
+fn open_does_not_send_the_task_back_to_an_app_already_tried() {
+    for started in [true, false] {
+        let mut h = apps_in("Browser");
+        let app = list_site(&mut h, "豆瓣", "www.douban.com", false);
+        let mut apps = RunningApps {
+            window: AppWindow::Browser,
+            web_apps: vec![app],
+            current_running: true,
+            ..Default::default()
+        };
+        h.start_task_with_apps(Some(Ok(apps.clone())));
+        let effects = h.reply(1, "start 豆瓣\nopen \"movie.douban.com\"\n");
+        assert!(act_commands(&effects).is_empty());
+        let turn = if started {
+            h.input(connected(h.machine.run_epoch, "豆瓣", true));
+            apps.window = web_app();
+            apps.web_apps[0].running = true;
+            h.round_with_apps(2, 1, Some(Ok(apps.clone())));
+            connect_switch(&mut h, 2, "switch Browser\n", "Browser");
+            3
+        } else {
+            h.input(Input::Retargeted {
+                epoch: h.machine.run_epoch,
+                result: Err("Cannot start".into()),
+            });
+            2
+        };
+        apps.window = AppWindow::Browser;
+        h.round_with_picture(turn, browser_picture(2, NEW_TAB), Some(Ok(apps)));
+        assert_eq!(
+            act_commands(&h.reply(turn, "open \"movie.douban.com\"")),
+            [1]
+        );
+    }
+}
+
+#[track_caller]
+fn assert_open(effects: &[Effect], expected: OpenTarget) {
+    assert_eq!(act_commands(effects).len(), 1);
+    assert!(effects.iter().any(|e| matches!(e,
+        Effect::Act { action: AgentAction::Open { target, address, .. }, .. }
+            if *target == expected && address.starts_with("https://example.org/")
+    )));
+}
+
+#[test]
+fn open_refuses_a_changed_tab_window_or_window_count_and_prior_input() {
+    let changed = StepResult::Rejected("The screen changed. Use open on the next picture.".into());
+    let check = |app, before, after| {
+        let mut h = waiting(app, before);
+        h.change_with_scene(2, h.now, 0.01, after);
+        assert!(act_commands(&h.reply(1, "open \"example.org/a\"")).is_empty());
+        assert_eq!(h.machine.steps.last().unwrap().result, changed);
+    };
+    let tab = browser_picture(1, GUIDE).scene;
+    let blank = browser_picture(1, NEW_TAB).scene;
+    check(
+        AppWindow::Browser,
+        tab.clone(),
+        browser_picture(2, START_PAGE).scene,
+    );
+    check(web_app(), blank, tab.clone());
+    check(web_app(), tab.clone(), scene());
+    check(web_app(), scene(), tab);
+    let key = scene().focused_window_key;
+    for (focus, count) in [
+        (Some(uuid::Uuid::from_u128(11)), 1),
+        (None, 1),
+        (key, 0),
+        (key, 2),
+    ] {
+        let mut after = scene();
+        after.focused_window_key = focus;
+        after.window_count = count;
+        check(web_app(), scene(), after);
+    }
+
+    let mut h = waiting(web_app(), scene());
+    assert_eq!(
+        act_commands(&h.reply(1, "move 100 100\nopen \"example.org/a\"")),
+        [1]
+    );
+    assert!(act_commands(&h.result(1, ActionResult::Ok)).is_empty());
+    assert_eq!(h.machine.steps.last().unwrap().result, changed);
+}
+
+#[test]
+fn open_preserves_existing_tabs_reuses_its_own_and_displays_only_the_host() {
+    for (window, initial, target) in [
+        (
+            web_app(),
+            browser_picture(1, "www.douban.com_/").scene,
+            OpenTarget::WebApp,
+        ),
+        (
+            AppWindow::Browser,
+            browser_picture(1, NEW_TAB).scene,
+            OpenTarget::CurrentTab,
+        ),
+        (
+            AppWindow::Browser,
+            browser_picture(1, GUIDE).scene,
+            OpenTarget::NewTab,
+        ),
+    ] {
+        let mut h = waiting(window.clone(), initial);
+        let loaded = SceneState {
+            focused_window_title: Some("豆瓣".into()),
+            text_focus: TextFocus::Text,
+            ..scene()
+        };
+        if target == OpenTarget::WebApp {
+            h.change_with_scene(2, h.now, 0.01, loaded.clone());
+        }
+        let effects = h.reply(
+            1,
+            "open \"example.org/a?q=private\"\nclick 100 100 \"stale\"\nreadall\n",
+        );
+        assert_open(&effects, target);
+        if target == OpenTarget::WebApp {
+            assert!(effects.iter().any(|e| matches!(e,
+                Effect::Act { frame: 2, focus, action: AgentAction::Open { window, .. }, .. }
+                    if *focus == loaded.focused_window_key && *window == ClickWindow::from(&loaded)
+            )));
+        }
+        let activity = h.machine.activity().unwrap();
+        assert_eq!(activity.label.as_deref(), Some("open"));
+        assert_eq!(activity.site.as_deref(), Some("example.org"));
+        let mut page = browser_picture(3, "Results - Google Chrome");
+        if target == OpenTarget::WebApp {
+            page.scene.focused_window_key = Some(uuid::Uuid::from_u128(11));
+            page.scene.window_count = 2;
+        }
+        let key = page.scene.focused_window_key.unwrap();
+        h.change_with_scene(3, h.now, 0.9, page.scene.clone());
+        let result = h.result(1, ActionResult::Opened(key));
+        assert_eq!(h.machine.sites.focus, Some(key));
+        assert!(h.machine.sites.own_tab);
+        assert!(act_commands(&result).is_empty() && fetches(&result).is_empty());
+        assert_eq!(h.machine.steps_in_quota, 1);
+        assert_eq!(h.machine.steps.len(), 1);
+        let step = &h.machine.steps[0];
+        assert_eq!(
+            (&*step.kind, &*step.text, step.site.as_deref()),
+            ("open", "open", Some("example.org"))
+        );
+        assert!(!serde_json::to_string(&h.machine.view(h.now))
+            .unwrap()
+            .contains("private"));
+        h.tick(400);
+        let second = h.round_with_picture(2, page.clone(), running(window.clone()));
+        assert!(has_start_turn(&second, 2));
+        assert_eq!(h.machine.view(h.now).pages.last().unwrap(), "Results");
+        assert!(act_commands(&h.reply(2, "open \"https://example.org/a?q=private\"\n")).is_empty());
+        assert_eq!(
+            h.machine.steps.last().unwrap().result,
+            StepResult::Rejected("This page is already open in this tab.".into())
+        );
+        page.frame = 4;
+        let next = h.round_with_picture(3, page, running(window));
+        assert!(request_text(&next).contains("already open in this tab"));
+        assert_open(
+            &h.reply(3, "open \"example.org/b\""),
+            OpenTarget::CurrentTab,
+        );
+    }
+}
+
+#[test]
+fn open_offers_cleanup_and_stops_reusing_a_tab_after_a_switch() {
+    let user = strip_picture(1, START_PAGE, &[6], 1.0);
+    let mut h = browser_task("Compare", user.clone());
+    assert_open(&h.reply(1, "open \"example.org/a\""), OpenTarget::NewTab);
+    let page = strip_picture(2, GUIDE, &[6, 10], 1.0);
+    h.change_with_scene(2, h.now, 0.9, page.scene.clone());
+    h.result(
+        1,
+        ActionResult::Opened(page.scene.focused_window_key.unwrap()),
+    );
+    h.tick(400);
+    let next = h.round_with_picture(2, page, None);
+    assert_finish_notice(&next, Some(FINISH_CLOSE_TABS));
+    assert!(h.machine.view(h.now).pages.contains(&"Harbor guide".into()));
+    h.reply(2, "key ctrl+tab\n");
+    h.result(2, ActionResult::Ok);
+    h.tick(400);
+    h.round_with_picture(3, Picture { frame: 3, ..user }, None);
+    assert_open(&h.reply(3, "open \"example.org/a\""), OpenTarget::NewTab);
+}
+
+#[test]
+fn open_refuses_non_chrome_windows_bad_addresses_and_stale_pictures() {
+    for (window, scene) in [
+        (AppWindow::Other, scene()),
+        (
+            AppWindow::Browser,
+            browser_picture(1, "Page — Mozilla Firefox").scene,
+        ),
+        (
+            AppWindow::WebApp {
+                chrome: false,
+                other_site: BROWSER.into(),
+            },
+            scene(),
+        ),
+    ] {
+        let mut h = waiting(window, scene);
+        assert!(act_commands(&h.reply(1, "open \"example.org\"\nkey enter\n")).is_empty());
+        assert_eq!(
+            h.machine.steps.last().unwrap().result,
+            StepResult::Rejected("Use open in a focused Chrome window.".into())
+        );
+    }
+    let mut h = browser_task("Visit", browser_picture(1, GUIDE));
+    h.change_with_scene(2, h.now, 1.0, browser_picture(2, NEW_TAB).scene);
+    assert!(act_commands(&h.reply(1, "open \"example.org\"")).is_empty());
+    let mut h = browser_task("Visit", browser_picture(1, GUIDE));
+    assert!(
+        act_commands(&h.reply(1, "open \"https://user:private@example.org/\"\nkey enter\n"))
+            .is_empty()
+    );
+    let text = request_text(&h.round_with_picture(2, browser_picture(2, GUIDE), None));
+    assert!(text.contains("without a username or password") && !text.contains("private"));
+}
+
+#[test]
+fn both_forms_of_bar_submission_cancel_completion_without_extra_steps() {
+    for reply in [
+        "type \"https://example.org/a\\n\"\n",
+        "type \"search words\"\nkey enter\n",
+    ] {
+        let mut h = browser_task("Visit", focused_browser_picture(1, NEW_TAB));
+        typed_text(&h.reply(1, reply));
+        let actions = h.result(1, ActionResult::Ok);
+        assert!(actions.iter().any(|e| matches!(
+            e,
+            Effect::Act {
+                action: AgentAction::SubmitAddress,
+                ..
+            }
+        )));
+        h.result(2, ActionResult::Ok);
+        assert_eq!(h.machine.steps_in_quota, 1);
+        assert_eq!(h.machine.steps.len(), 2);
+        assert_eq!(h.machine.steps[1].text, "key enter");
+    }
+    let mut h = browser_task("Visit", focused_browser_picture(1, GUIDE));
+    typed_text(&h.reply(1, "type \"search words\"\nkey enter\n"));
+    assert!(h.result(1, ActionResult::Ok).iter().any(|e| matches!(e,
+        Effect::Act {action: AgentAction::Key { keysyms }, ..} if keysyms.as_slice() == [KEY_Return])));
+    let mut h = browser_task("Visit", focused_browser_picture(1, NEW_TAB));
+    typed_text(&h.reply(1, "type \"search words\"\nkey left\nkey enter\n"));
+    h.result(1, ActionResult::Ok);
+    h.result(2, ActionResult::Ok);
+    assert!(h.tick(120).iter().any(|e| matches!(e,
+        Effect::Act {action: AgentAction::Key { keysyms }, ..} if keysyms.as_slice() == [KEY_Return])));
 }
 
 #[track_caller]

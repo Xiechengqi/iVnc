@@ -1868,6 +1868,8 @@ pub(crate) mod tests {
                     AgentAction::Scroll { .. } => "scroll",
                     AgentAction::Key { .. } => "key",
                     AgentAction::ReplaceTab => "replacetab",
+                    AgentAction::Open { .. } => "open",
+                    AgentAction::SubmitAddress => "key",
                     AgentAction::ReadAll { .. } => "readall",
                     AgentAction::Type { .. } => "type",
                 };

@@ -25,6 +25,12 @@ pub(super) struct OwnWindows {
 }
 
 impl OwnWindows {
+    pub(super) fn owns(&self, scene: &SceneState) -> bool {
+        scene
+            .focused_window_key
+            .is_some_and(|key| self.opened.contains_key(&key))
+    }
+
     pub(super) fn acted(&mut self, command: &Command, picture: &Picture) {
         let scene = &picture.scene;
         self.click = matches!(command, Command::Click { .. }).then(|| scene.into());
