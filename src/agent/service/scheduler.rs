@@ -113,7 +113,7 @@ impl AgentService {
 
     pub(in crate::agent) fn schedules(&self) -> Result<Value, ApiError> {
         let schedules = self.inner.store.schedules()?;
-        let apps = self.inner.targets.app_choices()?;
+        let apps = self.inner.targets.app_choices(false)?;
         Ok(json!({"schedules": schedules, "apps": apps}))
     }
 

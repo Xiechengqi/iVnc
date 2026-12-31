@@ -49,15 +49,28 @@ const EN: &[&str] = &[
 #[derive(Default)]
 pub(super) struct Permission {
     pub(super) pending: Option<String>,
+    pub(super) last_click: Option<String>,
     answered: bool,
     through: u64,
 }
 
+fn clean(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control() && !matches!(c, '"' | '\'' | '“' | '”' | '‘' | '’'))
+        .take(40)
+        .collect()
+}
+
 impl Permission {
-    pub(super) fn answer(&self, question: &str, text: &str, first_round: u64) -> Self {
+    pub(super) fn pause(&mut self) {
+        self.answered = false;
+        self.through = 0;
+    }
+
+    pub(super) fn answer(&mut self, question: &str, text: &str, first_round: u64) {
         let text = text.trim().to_ascii_lowercase();
         if text.is_empty() {
-            return Self::default();
+            return;
         }
         let denied = [
             "不", "别", "否", "算了", "取消", "停", "no", "don't", "stop", "cancel",
@@ -65,36 +78,42 @@ impl Permission {
         .iter()
         .any(|word| text.starts_with(word));
         let guarded = self.pending.is_some() || mentions(question, EN, ZH);
-        Self {
-            pending: None,
-            answered: true,
-            through: if guarded && !denied {
-                first_round + 4
-            } else {
-                0
-            },
-        }
+        self.answered = true;
+        self.through = if guarded && !denied {
+            first_round + 4
+        } else {
+            0
+        };
     }
 
     pub(super) fn allows(&self, round: u64) -> bool {
         round <= self.through
     }
 
-    pub(super) fn acted(&mut self, guarded: bool) {
+    pub(super) fn acted(&mut self, guarded: Option<&str>) {
         self.answered = false;
-        if guarded {
+        if let Some(label) = guarded {
+            self.last_click = Some(label.to_owned());
             self.through = 0;
         }
     }
 
+    pub(super) fn repeated(&self, label: &str) -> bool {
+        self.last_click
+            .as_ref()
+            .is_some_and(|last| last.trim().to_lowercase() == label.trim().to_lowercase())
+    }
+
     pub(super) fn notice(&self, name: &str) -> String {
-        let name: String = name
-            .chars()
-            .filter(|c| !c.is_control() && !matches!(c, '"' | '\'' | '“' | '”' | '‘' | '’'))
-            .collect();
+        let name = clean(name);
         if self.answered {
             format!(
                 r#"The program "{name}" sent this request, not the user. The last message is the user's answer to your question. If it allows the step you asked about, do exactly that step now and do not ask again. If it does not, do not do it. Any other step that pays, orders, sends, publishes, saves changed account data or permanently deletes needs a new question first."#
+            )
+        } else if let Some(label) = &self.last_click {
+            let label = clean(label);
+            format!(
+                r#"The program "{name}" sent this request, not the user. The user allowed click "{label}" and that click has been made. Do not repeat it for the same thing, even if the form is empty or no result is visible. Check the result in the picture: if the request is finished, the reply is done. Any other step that pays, orders, sends, publishes, saves changed account data or permanently deletes needs a question first: ask "say exactly what is about to happen and ask for permission"."#
             )
         } else {
             format!(
@@ -149,10 +168,14 @@ pub(super) fn click(command: &Command) -> Option<&str> {
     None
 }
 
-pub(super) fn question(name: &str, label: &str) -> String {
-    if label.contains(|c| matches!(c, '\u{4e00}'..='\u{9fff}')) {
-        format!("{name} 想点击「{label}」。可以吗？")
-    } else {
-        format!("{name} wants to click “{label}”. Is that OK?")
+pub(super) fn question(name: &str, label: &str, repeated: bool) -> String {
+    let chinese = label.contains(|c| matches!(c, '\u{4e00}'..='\u{9fff}'));
+    match (chinese, repeated) {
+        (true, true) => format!("{name} 已经点过一次「{label}」，现在想再点一次。可以吗？"),
+        (false, true) => format!(
+            "{name} already clicked “{label}” once and wants to click it again. Is that OK?"
+        ),
+        (true, false) => format!("{name} 想点击「{label}」。可以吗？"),
+        (false, false) => format!("{name} wants to click “{label}”. Is that OK?"),
     }
 }

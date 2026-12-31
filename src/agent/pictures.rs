@@ -89,6 +89,41 @@ pub(super) fn plain(text: &str, kept: &[Kept]) -> (String, Vec<(usize, u8)>) {
     (out, positions)
 }
 
+pub(super) fn with_markers(text: &str, kept: &[Kept], positions: &[(usize, u8)]) -> String {
+    let available = |number| kept.iter().any(|p| p.number == number);
+    let mut out = String::new();
+    // An answer stored with inline markers already has its own placement.
+    let mut start = 0;
+    for (i, _) in text.match_indices("[picture ") {
+        if let Some((digits, after)) = marker(&text[i..]) {
+            out.push_str(&text[start..i]);
+            start = text.len() - after.len();
+            if digits.parse::<u8>().is_ok_and(available) {
+                out.push_str(&text[i..start]);
+            }
+        }
+    }
+    if start != 0 {
+        out.push_str(&text[start..]);
+        return out;
+    }
+
+    let mut chars = text.chars();
+    let mut offset = 0;
+    for &(at, number) in positions {
+        while offset < at {
+            let Some(c) = chars.next() else { break };
+            out.push(c);
+            offset += c.len_utf16();
+        }
+        if offset == at && available(number) {
+            out.push_str(&format!("[picture {number}]"));
+        }
+    }
+    out.push_str(chars.as_str());
+    out
+}
+
 fn bounds(extent: u32, start: u16, end: u16) -> (u32, u32) {
     let at = |n| ((u64::from(extent) * u64::from(n) + 500) / 1000) as u32;
     (at(start), at(end))

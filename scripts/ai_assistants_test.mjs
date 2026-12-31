@@ -62,7 +62,7 @@ function fixture() {
         broadcast();
         json({ assistant, key: req.method === 'POST' ? action ? next : key : undefined });
     }
-    return { api, connect, assistants, log };
+    return { api, connect, assistants, apps, log };
 }
 
 const button = (page, name) => page.getByRole('button', { name, exact: true });
@@ -169,6 +169,19 @@ async function phone(page, api, base) {
     assert(!(await page.locator('body').textContent()).includes(key));
 }
 
+async function browserHint(page, api, base, locale) {
+    await page.goto(base + '/ai#assistants/new');
+    await page.getByLabel('Mail', { exact: true }).waitFor();
+    const hint = page.getByText(locale === 'en-US' ? 'Allowing a browser allows every website.'
+        : '勾选浏览器，等于允许它打开任何网站。', { exact: true });
+    assert.equal(await hint.count(), 0);
+    api.apps.push({ id: 'work', name: 'Work', browser: true });
+    await page.reload();
+    await hint.waitFor();
+    assert.equal(await page.locator('#assistants input:checked').count(), 0);
+    await fit(page);
+}
+
 test('Connect AI assistants', async t => {
     const work = mkdtempSync(path.join(tmpdir(), 'ivnc-assistants-'));
     const sockets = new WebSocketServer({ noServer: true });
@@ -193,8 +206,9 @@ test('Connect AI assistants', async t => {
         for (const name of (process.env.BROWSERS || 'chromium,webkit').split(',')) {
             const browser = await engines[name].launch({ executablePath: name === 'chromium' ? process.env.CHROME_BIN : undefined });
             try {
-                for (const [scenario, locale, width] of [[manage, 'zh-CN', 1120], [phone, 'en-US', 320]]) {
-                    await t.test(name + ' ' + scenario.name, async () => {
+                for (const [scenario, locale, width] of [[manage, 'zh-CN', 1120], [phone, 'en-US', 320],
+                    [browserHint, 'zh-CN', 320], [browserHint, 'en-US', 320]]) {
+                    await t.test(name + ' ' + scenario.name + ' ' + locale, async () => {
                         api = fixture();
                         const context = await browser.newContext({ locale, timezoneId: 'Asia/Shanghai', viewport: { width, height: 760 },
                             colorScheme: width < 400 ? 'dark' : 'light', hasTouch: width < 400, isMobile: width < 400 });
@@ -202,7 +216,7 @@ test('Connect AI assistants', async t => {
                         const errors = [];
                         context.on('page', page => page.on('pageerror', e => errors.push(e.message)));
                         try {
-                            await scenario(await context.newPage(), api, base);
+                            await scenario(await context.newPage(), api, base, locale);
                             assert.deepEqual(errors, []);
                         } finally {
                             if (errors.length) t.diagnostic(errors.join('\n'));

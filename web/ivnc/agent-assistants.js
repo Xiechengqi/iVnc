@@ -9,6 +9,7 @@ const strings = {
         empty: '让 Claude Code、Codex 等助手把事情交给 iVnc 做，做完把结果告诉它们。',
         create: '新建助手', edit: '编辑', editTitle: '编辑助手', name: '名称', apps: '允许使用的应用',
         hint: '助手可以用你在这些应用里登录的账号。不要勾选银行和支付应用。',
+        browserHint: '勾选浏览器，等于允许它打开任何网站。',
         none: '未选择应用', enabled: '启用', last: '上次使用', never: '还没有使用过',
         save: '保存', cancel: '取消', discard: '放弃未保存的更改？', confirm: '确认删除',
         renew: '换新密钥', confirmRenew: '确认换新密钥', once: '密钥只显示这一次',
@@ -27,6 +28,7 @@ const strings = {
         empty: 'Let Claude Code, Codex and other assistants hand tasks to iVnc and get the results back.',
         create: 'New assistant', edit: 'Edit', editTitle: 'Edit assistant', name: 'Name', apps: 'Allowed apps',
         hint: 'The assistant can use accounts signed in to these apps. Leave banking and payment apps unchecked.',
+        browserHint: 'Allowing a browser allows every website.',
         none: 'No apps selected', enabled: 'Enable', last: 'Last used', never: 'Never used',
         save: 'Save', cancel: 'Cancel', discard: 'Discard unsaved changes?', confirm: 'Confirm delete',
         renew: 'New key', confirmRenew: 'Confirm new key', once: 'This key is shown only once',
@@ -151,7 +153,9 @@ export function createAssistants({ host, entry, client, navigate, notice }) {
             navigate('assistants', true);
         }));
         form.append(element('h2', id ? t().editTitle : t().create), label(t().name, name),
-            element('strong', t().apps), element('p', t().hint, 'schedule-zone'), choices, error, actions);
+            element('strong', t().apps), element('p', t().hint, 'schedule-zone'));
+        if (apps.some(app => app.browser)) form.append(element('p', t().browserHint, 'schedule-zone'));
+        form.append(choices, error, actions);
         content.replaceChildren(form);
         form.oninput = () => {
             dirty = true;

@@ -943,6 +943,8 @@ async function clickPermission(page, api, base) {
     const [yes, no] = en ? ['Yes', 'No'] : ['可以', '不要'];
     const question = 'Claude wants to click “Place order”. Is that OK?';
     const prompt = en ? question : 'Claude 想点击「Place order」。可以吗？';
+    const again = 'Claude already clicked “Place order” once and wants to click it again. Is that OK?';
+    const repeatPrompt = en ? again : 'Claude 已经点过一次「Place order」，现在想再点一次。可以吗？';
     await page.locator('.chat-examples button').first().click();
     await visible(page, '[data-state=running]');
     const input = page.locator('.chat-input'), choices = page.locator('.chat-question button');
@@ -952,9 +954,10 @@ async function clickPermission(page, api, base) {
     await hasText(page, '.chat-question', question);
     assert.equal(await choices.count(), 0);
     for (const reply of [yes, no, 'Wait for me']) {
-        api.update({ ...paused, permission_click: 'Place order' });
+        api.update({ ...paused, question: reply === no ? again : question,
+            permission_click: 'Place order', permission_repeat: reply === no });
         await choices.first().waitFor();
-        assert.equal(await page.locator('.chat-question .chat-text').textContent(), prompt);
+        assert.equal(await page.locator('.chat-question .chat-text').textContent(), reply === no ? repeatPrompt : prompt);
         assert.deepEqual(await choices.allTextContents(), [yes, no]);
         assert(await page.locator('.chat-screen-done').isHidden());
         assert.equal(await input.inputValue(), 'Wait for me');

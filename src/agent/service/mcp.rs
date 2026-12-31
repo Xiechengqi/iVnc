@@ -150,7 +150,11 @@ fn task_result(view: &TaskView) -> Value {
         }
         TaskState::Done => {
             result["state"] = "done".into();
-            let answer = view.summary.as_deref().unwrap_or_default();
+            let answer = crate::agent::pictures::with_markers(
+                view.summary.as_deref().unwrap_or_default(),
+                &view.pictures,
+                &view.placements,
+            );
             if let Some((end, _)) = answer.char_indices().nth(20_000) {
                 result["answer"] = answer[..end].into();
                 result["truncated"] = true.into();
@@ -377,7 +381,7 @@ mod tests {
         let (base, mut requests, server) = mock_server(|_, n| {
             let reply = match n {
                 1 => "ask \"Which folder?\"\n",
-                2 => "keep 0 0 100 80 \"Message\"\nkeep 60 0 150 90 \"Unused\"\ndone \"One email [picture 1]\"\n",
+                2 => "keep 0 0 100 80 \"Unused\"\nkeep 60 0 150 90 \"Message\"\ndone \"📧 截图见 [picture 2]。\"\n",
                 _ => "done \"OK\"\n",
             };
             vec![chat_response(reply, 1, 1)]
@@ -529,14 +533,14 @@ mod tests {
         }
         let done = call(&service, &key, "get_task", json!({"task_id":id})).await;
         assert_eq!(done["state"], "done", "{done}");
-        assert_eq!(done["answer"], "One email ");
+        assert_eq!(done["answer"], "📧 截图见 [picture 2]。");
         assert_eq!(done["note"], NOTE);
-        assert_eq!(done["pictures"], json!([{"number":1,"caption":"Message"}]));
+        assert_eq!(done["pictures"], json!([{"number":2,"caption":"Message"}]));
         let pic = service
             .call_tool(
                 key.clone(),
                 "get_picture".into(),
-                json!({"task_id":id,"number":1}),
+                json!({"task_id":id,"number":2}),
             )
             .await
             .unwrap();
@@ -546,7 +550,7 @@ mod tests {
                 .call_tool(
                     key.clone(),
                     "get_picture".into(),
-                    json!({"task_id":id,"number":2})
+                    json!({"task_id":id,"number":1})
                 )
                 .await
                 .unwrap_err()
@@ -568,6 +572,12 @@ mod tests {
             .iter()
             .all(|id| id == "mail"));
         let mut answer = service.snapshot().task.unwrap();
+        answer.placements.insert(0, (0, 1));
+        assert_eq!(task_result(&answer)["answer"], done["answer"]);
+        answer.summary = Some("📧 截图见 [picture 1][picture 2]。".into());
+        assert_eq!(task_result(&answer)["answer"], done["answer"]);
+        answer.pictures.clear();
+        answer.placements.clear();
         answer.summary = Some("文".repeat(20_001));
         let shortened = task_result(&answer);
         assert_eq!(shortened["answer"], "文".repeat(20_000));
@@ -635,18 +645,39 @@ mod tests {
                 .await
                 .unwrap()
                 .contains("Editor"));
+            let denied = r#"This program is not allowed to use the app "Editor". Do not use its website instead. If the request needs it, the reply is done with that explanation."#;
+            let unknown = "Unknown application. Use apps to list local apps.";
             for start in [false, true] {
-                assert!(targets
-                    .retarget(&current, true, "Editor", start, |_, _| {})
-                    .await
-                    .is_err());
+                for (name, expected) in [("Editor", denied), ("Missing", unknown)] {
+                    let result = targets
+                        .retarget(&current, true, name, start, |_, _| {})
+                        .await;
+                    assert_eq!(result.err().as_deref(), Some(expected));
+                }
             }
+            assert!(service.inner.targets.resolve("Editor").is_ok());
+            assert_eq!(
+                service
+                    .inner
+                    .targets
+                    .resolve("Missing")
+                    .unwrap_err()
+                    .message,
+                unknown
+            );
             let cleanup = AppCleanup {
                 original: current.clone(),
                 started: BTreeMap::from([("edit".into(), apps.generation("edit").unwrap())]),
                 inherited: BTreeMap::new(),
             };
-            assert!(targets.close(&current, &cleanup, "edit").await.is_err());
+            assert_eq!(
+                targets
+                    .close(&current, &cleanup, "edit")
+                    .await
+                    .err()
+                    .as_deref(),
+                Some(denied)
+            );
             assert!(targets.remaining(&cleanup).is_empty());
             assert_eq!(apps.runtime("edit").0, AppStatus::Running);
             match action {

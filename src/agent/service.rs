@@ -344,12 +344,18 @@ impl Targets {
         target_entries(apps.as_ref(), current, self.allowed.as_ref())
     }
 
-    fn app_choices(&self) -> Result<Vec<Value>, ApiError> {
+    fn app_choices(&self, mark_browsers: bool) -> Result<Vec<Value>, ApiError> {
         Ok(self
             .entries(&Target::None)?
             .0
             .into_iter()
-            .map(|(app, ..)| serde_json::json!({"id": app.id, "name": app.name}))
+            .map(|(app, ..)| {
+                let mut choice = serde_json::json!({"id": app.id, "name": app.name});
+                if mark_browsers && chrome::generated(&app) && app.url.is_none() {
+                    choice["browser"] = true.into();
+                }
+                choice
+            })
             .collect())
     }
 
@@ -550,7 +556,16 @@ impl Targets {
         let mut matches = Vec::new();
         let mut rejection = None;
         for app in apps.store().list()? {
-            if !self.allows(&app.id) || (app.id != name && app.name.to_lowercase() != key) {
+            if app.id != name && app.name.to_lowercase() != key {
+                continue;
+            }
+            if !self.allows(&app.id) {
+                if eligible(&app, None).is_ok() {
+                    rejection.get_or_insert_with(|| ApiError::new(
+                        "app_not_allowed",
+                        format!("This program is not allowed to use the app {:?}. Do not use its website instead. If the request needs it, the reply is done with that explanation.", clean(&app.name)),
+                    ));
+                }
                 continue;
             }
             let (status, worker) = apps.runtime(&app.id);
@@ -4161,6 +4176,13 @@ mod tests {
         browser.chrome = Some(Default::default());
         apps.store.add(&browser).unwrap();
         assert!(matches!(window("work"), AppWindow::Browser));
+        let choices = targets.app_choices(true).unwrap();
+        let browsers: Vec<_> = choices
+            .iter()
+            .filter(|app| app["browser"] == true)
+            .collect();
+        assert_eq!(browsers.len(), 1);
+        assert_eq!(browsers[0]["id"], "work");
         assert!(
             matches!(window("wiki"), AppWindow::WebApp { other_site, .. }
             if other_site == r#"start "Work Browser""#)

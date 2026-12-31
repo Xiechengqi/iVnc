@@ -20,7 +20,7 @@ impl AgentService {
         let store = &self.inner.store;
         Ok(json!({
             "assistants": store.assistants()?,
-            "apps": self.inner.targets.app_choices()?,
+            "apps": self.inner.targets.app_choices(true)?,
             "calls": store.calls()?,
         }))
     }
@@ -139,7 +139,10 @@ impl AgentService {
         let (selected, _) = targets
             .resolve(id.map_or(app, String::as_str))
             .map_err(|e| {
-                if id.is_some() || (!assistant.apps.is_empty() && e.code != "target_unknown") {
+                if id.is_some()
+                    || (!assistant.apps.is_empty()
+                        && !matches!(e.code, "target_unknown" | "app_not_allowed"))
+                {
                     ApiError::new("app_unavailable", "Application unavailable")
                 } else {
                     ApiError::new("app_not_allowed", "Choose an app from list_apps")

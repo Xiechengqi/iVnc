@@ -293,6 +293,8 @@ pub struct TaskView {
     pub question: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) permission_click: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) permission_repeat: bool,
     pub summary: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tidying: bool,
@@ -413,6 +415,8 @@ pub struct TaskRecord {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Continuation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_guarded_click: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     schedule_slots: Option<u8>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1630,6 +1634,7 @@ impl TaskRecord {
         }
         self.end_question = self.view.question.take();
         self.view.permission_click = None;
+        self.view.permission_repeat = false;
         self.view.revision += 1;
         self.view.tidying = false;
         self.view.reason = None;
@@ -4543,6 +4548,7 @@ impl TaskMachine {
         task.memory_history = saved.memory_history;
         task.question = view.question;
         task.permission.pending = view.permission_click;
+        task.permission.last_click = saved.last_guarded_click;
         task.summary = view.summary;
         task.steps = view.steps;
         task.pages.titles = view.pages;
@@ -4599,6 +4605,7 @@ impl TaskMachine {
                 round.append_corrections(&mut history);
             }
             record.continuation = Some(Continuation {
+                last_guarded_click: self.permission.last_click.clone(),
                 schedule_slots: self.schedule_slots,
                 schedule_attempted: self.schedule_attempted,
                 schedule_retry: self.schedule_retry,
@@ -4798,6 +4805,11 @@ impl TaskMachine {
             pages: self.pages.titles.clone(),
             question: self.question.clone(),
             permission_click: self.permission.pending.clone(),
+            permission_repeat: self
+                .permission
+                .pending
+                .as_deref()
+                .is_some_and(|label| self.permission.repeated(label)),
             summary,
             pictures,
             placements,
@@ -5073,11 +5085,11 @@ impl TaskMachine {
             return;
         }
         if self.assistant.is_some() {
-            self.permission = if let Some(question) = &self.question {
-                self.permission.answer(question, &text, self.next_round)
+            if let Some(question) = &self.question {
+                self.permission.answer(question, &text, self.next_round);
             } else {
-                Default::default()
-            };
+                self.permission = Default::default();
+            }
         }
         self.new_schedule_request(&text);
         if self.context.can_remember {
@@ -5225,7 +5237,7 @@ impl TaskMachine {
         self.release_lease(effects);
         self.run_epoch += 1;
         self.state = TaskState::Paused;
-        self.permission = Default::default();
+        self.permission.pause();
         self.stale_clicks = StaleClicks::default();
         self.reason = Some(reason);
         if reason == PauseReason::Takeover {
@@ -6890,8 +6902,10 @@ impl TaskMachine {
             return;
         }
         let command = active.command.clone();
-        if outcome == CommandOutcome::Ok && input_command(&command) {
-            self.permission.acted(active.uses_permission);
+        if outcome == CommandOutcome::Ok && input_command(&command) && !round.say_pending {
+            self.permission
+                .acted(command.label().filter(|_| active.uses_permission));
+            self.save |= active.uses_permission;
         }
         let sequence = active.sequence;
         let focused_address =
@@ -10023,7 +10037,8 @@ impl TaskMachine {
             .and_then(|assistant| permission::click(&command).map(|label| (assistant, label)));
         if let Some((assistant, label)) = guarded.filter(|_| !self.permission.allows(round.logical))
         {
-            let question = permission::question(&assistant.name, label);
+            let question =
+                permission::question(&assistant.name, label, self.permission.repeated(label));
             let label = label.to_owned();
             if let Some(round) = self.round.as_mut() {
                 round.assistant_lines.push(command.source());
