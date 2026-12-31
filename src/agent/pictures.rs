@@ -45,7 +45,7 @@ fn strip_marker_brackets<'a>(before: &'a str, mut after: &'a str) -> Option<(&'a
 
 // Offsets index the plain summary in JavaScript UTF-16 code units. Keep the
 // occurrence order even for repeated or adjacent markers at the same offset.
-pub(super) fn plain(text: &str, kept: &[Kept]) -> (String, Vec<(usize, u8)>) {
+pub(super) fn marked(text: &str, kept: &[Kept]) -> (String, Vec<(usize, u8)>) {
     let mut out = String::new();
     let mut positions = Vec::new();
     let mut offset = 0;
@@ -69,10 +69,15 @@ pub(super) fn plain(text: &str, kept: &[Kept]) -> (String, Vec<(usize, u8)>) {
         }
     }
     out.push_str(&text[start..]);
+    (out, positions)
+}
+
+pub(super) fn plain(text: &str, kept: &[Kept]) -> (String, Vec<(usize, u8)>) {
+    let (out, mut positions) = marked(text, kept);
     if positions.is_empty() && !kept.is_empty() {
         // With no usable marker, place the last crop of each caption at the
         // end, in the order those crops were kept.
-        offset += text[start..].encode_utf16().count();
+        let offset = out.encode_utf16().count();
         let mut captions = std::collections::HashSet::new();
         for picture in kept.iter().rev() {
             if captions.insert(super::command::compact_text(&picture.caption)) {
@@ -89,9 +94,9 @@ fn bounds(extent: u32, start: u16, end: u16) -> (u32, u32) {
     (at(start), at(end))
 }
 
-pub(super) fn check_size(w: u32, h: u32, rect: NormalizedRect) -> Result<(), String> {
-    let (x, right) = bounds(w, rect.x1, rect.x2);
-    let (y, bottom) = bounds(h, rect.y1, rect.y2);
+pub(super) fn check_size(sent: &Picture, rect: NormalizedRect) -> Result<(), String> {
+    let (x, right) = bounds(sent.image_width, rect.x1, rect.x2);
+    let (y, bottom) = bounds(sent.image_height, rect.y1, rect.y2);
     if right - x < MIN_SIDE || bottom - y < MIN_SIDE {
         return Err("picture must be at least 40 pixels on each side".into());
     }
@@ -185,7 +190,7 @@ pub(super) fn crop(
     full: Option<&Picture>,
     rect: NormalizedRect,
 ) -> Result<Kept, String> {
-    check_size(sent.image_width, sent.image_height, rect)?;
+    check_size(sent, rect)?;
     let decode = |p: &Picture| {
         image::load_from_memory_with_format(&p.jpeg, image::ImageFormat::Jpeg)
             .ok()

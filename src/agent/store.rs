@@ -292,7 +292,7 @@ impl AgentStore {
         .map_err(|_| "Cannot allocate agent task id".into())
     }
 
-    pub(super) fn enqueue(self: &Arc<Self>, record: Box<TaskRecord>) {
+    pub(super) fn enqueue(self: &Arc<Self>, mut record: Box<TaskRecord>) {
         if !record.dragged_windows.is_empty() {
             let mut dragged = self.dragged_windows.lock().unwrap();
             let (order, windows) = &mut *dragged;
@@ -312,6 +312,9 @@ impl AgentStore {
         }
         let mut pending = self.pending.lock().unwrap();
         let idle = pending.is_empty();
+        if let Some(previous) = pending.get(&record.view.id) {
+            record.discard_zoom_files |= previous.discard_zoom_files;
+        }
         pending.insert(record.view.id, record);
         if idle {
             let store = Arc::clone(self);
@@ -405,6 +408,9 @@ impl AgentStore {
         self.remove_tasks(&pruned);
         if pruned.contains(&id) {
             return Ok(());
+        }
+        if record.discard_zoom_files {
+            self.discard_unused(id, &[]);
         }
         if let Some(dir) = &self.pictures {
             for p in record.pictures().iter().filter(|p| !p.jpeg.is_empty()) {

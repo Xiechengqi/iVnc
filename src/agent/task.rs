@@ -374,6 +374,8 @@ pub struct TaskRecord {
     pub(super) started_apps: BTreeMap<String, String>,
     #[serde(skip)]
     pub(super) dragged_windows: DraggedWindows,
+    #[serde(skip)]
+    pub(super) discard_zoom_files: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1506,6 +1508,7 @@ impl TaskRecord {
     pub(super) fn pictures(&self) -> &[Kept] {
         self.continuation
             .as_ref()
+            .filter(|saved| !saved.kept.is_empty())
             .map_or(&self.view.pictures, |saved| &saved.kept)
     }
 
@@ -2088,7 +2091,7 @@ enum QueuedItem {
     Look,
     Zoom {
         rect: NormalizedRect,
-        source: String,
+        command: Command,
     },
     Ask {
         text: String,
@@ -2096,6 +2099,11 @@ enum QueuedItem {
     Done {
         text: Option<String>,
     },
+}
+
+enum PendingCrop {
+    Keep(CommandRecord),
+    Zoom(String),
 }
 
 enum CloseTail {
@@ -2454,7 +2462,7 @@ struct Round {
     zoom_large_change: bool,
     batch_notice: Option<String>,
     zoom_next: Option<NormalizedRect>,
-    keeping: Option<CommandRecord>,
+    keeping: Option<PendingCrop>,
     pending_request: Option<super::engine::TurnRequest>,
     checking_apps: bool,
     done_check_pending: Option<CleanupCheck>,
@@ -2471,6 +2479,17 @@ enum IdleRound {
 }
 
 impl Round {
+    fn crop(&mut self, rect: NormalizedRect, pending: PendingCrop, effects: &mut Vec<Effect>) {
+        if let Some(picture) = &self.picture {
+            self.keeping = Some(pending);
+            effects.push(Effect::Keep {
+                turn: self.turn,
+                picture: picture.clone(),
+                rect,
+            });
+        }
+    }
+
     fn refuse(&mut self, command: Command, outcome: CommandOutcome, end_reply: bool) {
         let sequence = self.count_command(&command);
         self.items.push_back(QueuedItem::Refused(
@@ -2735,7 +2754,7 @@ const REPEATED_NOTICE: &str =
     "The same action had no visible effect three times; try a different approach.";
 const READALL_NOTICE: &str = "You are going through this page bit by bit. readall shows its whole text at once. Reply readall now, unless you need a button or a picture.";
 const BACK_AND_FORTH_NOTES_NOTICE: &str = "You are going back and forth between the same two places, but the values under Remembered notes are already saved. Do not go back to look at them again. Use them here: do the next step of the task in this picture now, for example type a noted value into its field or open the next page you have not read. If this picture shows a needed value that is not in the notes, write it down with note first.";
-const FIRST_VISIT_NOTICE: &str = r#"This is the first picture of this page, and you will not see it again after you leave. If it shows something the task needs, such as a price, number, name or date, put note "that value" in this reply before the command that leaves or closes the page. Otherwise go on without a note."#;
+const FIRST_VISIT_NOTICE: &str = r#"This is the first picture of this page, and you will not see it again after you leave. If it shows something the task needs, such as a price, number, name or date, put note "that value" in this reply before the command that leaves or closes the page. Otherwise go on without a note. With the note, keep a picture of each item you'll present."#;
 const REVISIT_NOTICE: &str = r#"You were on this page before and left it without a note, so what it showed is lost. Compare this picture with the notes: if it shows a value the task needs that is missing there, your reply must start with note "that value". Do not close or leave this page before that. If the notes already hold everything this page needs, do not write a note: enter the noted value here now."#;
 const SWITCHING_NOTICE: &str = "You switched again without doing anything else. If this picture shows a value the task needs, write it down with note in this reply, before any switch.";
 const SWITCHING_NOTES_NOTICE: &str = "You switched again without doing anything else. The notes above already hold what you wrote down. Do the next step of the task in this application now, using the notes. Do not go back for something that is already noted.";
@@ -4038,6 +4057,8 @@ pub struct TaskMachine {
     pages: WebPages,
     page_links: PageLinks,
     kept: Vec<Kept>,
+    // Unnumbered and memory-only until an answer references them.
+    zoom_crops: Vec<Kept>,
     prior_context: Option<String>,
     end_question: Option<String>,
     started: bool,
@@ -4172,6 +4193,7 @@ impl TaskMachine {
             pages: WebPages::default(),
             page_links: PageLinks::default(),
             kept: Vec::new(),
+            zoom_crops: Vec::new(),
             prior_context: None,
             end_question: None,
             started: false,
@@ -4365,6 +4387,7 @@ impl TaskMachine {
             end_question: self.end_question.clone(),
             started_apps: BTreeMap::new(),
             dragged_windows: DraggedWindows::default(),
+            discard_zoom_files: false,
         };
         // The full screen stays in memory. User text is retained separately.
         record.view.picture = None;
@@ -4415,6 +4438,7 @@ impl TaskMachine {
             ]
         };
         let before = times(self.timing);
+        let showing_zooms = !self.zoom_crops.is_empty() && self.done_check.shown_answer().is_some();
         self.handle_input(input, now, &mut effects);
         self.service(now, &mut effects);
         let after = times(self.timing);
@@ -4431,7 +4455,11 @@ impl TaskMachine {
         }
         if self.save || (self.state, self.reason) != previous {
             self.save = false;
-            effects.push(Effect::Save(Box::new(self.record(now))));
+            let mut record = self.record(now);
+            // A correction can withdraw a shown answer and reuse its numbers for keep.
+            record.discard_zoom_files =
+                showing_zooms && !record.view.tidying && !terminal(self.state);
+            effects.push(Effect::Save(Box::new(record)));
         }
         if self.dirty {
             self.dirty = false;
@@ -4505,14 +4533,19 @@ impl TaskMachine {
             .as_mut()
             .filter(|_| answer.is_some() || self.state == TaskState::Done)
         {
-            (*text, placements) = pictures::plain(text, &self.kept);
+            if self.kept.is_empty() && !self.zoom_crops.is_empty() {
+                // Only explicit keeps may be appended when no marker matches.
+                pictures.clone_from(&self.zoom_crops);
+                for (i, picture) in pictures.iter_mut().enumerate() {
+                    picture.number = i as u8 + 1;
+                }
+                (*text, placements) = pictures::marked(text, &pictures);
+            } else {
+                pictures.clone_from(&self.kept);
+                (*text, placements) = pictures::plain(text, &pictures);
+            }
+            pictures.retain(|p| placements.iter().any(|&(_, n)| n == p.number));
             links = self.page_links.for_answer(text);
-            pictures.extend(
-                self.kept
-                    .iter()
-                    .filter(|p| placements.iter().any(|&(_, n)| n == p.number))
-                    .cloned(),
-            );
         }
         TaskView {
             target: self.target.clone(),
@@ -4616,8 +4649,26 @@ impl TaskMachine {
                 let Some(round) = self.round.as_mut().filter(|r| r.turn == turn) else {
                     return;
                 };
-                let Some(mut record) = round.keeping.take() else {
+                let Some(pending) = round.keeping.take() else {
                     return;
+                };
+                let result = result.map(|mut crop| {
+                    crop.page.clone_from(&self.pages.current);
+                    crop.app.clone_from(&self.pages.app);
+                    crop
+                });
+                let mut record = match pending {
+                    PendingCrop::Keep(record) => record,
+                    PendingCrop::Zoom(caption) => {
+                        if let Ok(mut crop) = result {
+                            crop.caption = caption;
+                            if self.zoom_crops.len() == 4 {
+                                self.zoom_crops.remove(0);
+                            }
+                            self.zoom_crops.push(crop);
+                        }
+                        return;
+                    }
                 };
                 let Command::Keep { caption, .. } = &record.command else {
                     return;
@@ -4625,11 +4676,10 @@ impl TaskMachine {
                 record.result_at = now;
                 record.outcome = match result {
                     Ok(mut kept) => {
+                        self.zoom_crops.clear();
                         let number = self.kept.len() as u8 + 1;
                         kept.number = number;
                         kept.caption.clone_from(caption);
-                        kept.page.clone_from(&self.pages.current);
-                        kept.app.clone_from(&self.pages.app);
                         self.kept.push(kept);
                         self.pages.visit();
                         self.save = true;
@@ -5023,6 +5073,7 @@ impl TaskMachine {
         self.release_lease(effects);
         self.run_epoch += 1;
         self.state = TaskState::Stopped;
+        self.zoom_crops.clear();
         self.answer_picture = AnswerPicture::default();
         self.end_question = self.question.take();
         self.reason = None;
@@ -7205,7 +7256,7 @@ impl TaskMachine {
                 let rect = zoom_rect((x1, y1, x2, y2), self.settings.coordinate_space, picture)
                     .map_err(|reason| reason.replace("zoom", "keep"))
                     .and_then(|rect| {
-                        pictures::check_size(picture.image_width, picture.image_height, rect)?;
+                        pictures::check_size(picture, rect)?;
                         Ok(rect)
                     });
                 match rect {
@@ -7268,7 +7319,7 @@ impl TaskMachine {
                     command: line,
                 }));
             }
-            Command::Zoom { x1, y1, x2, y2 } => {
+            Command::Zoom { x1, y1, x2, y2, .. } => {
                 let Some(picture) = &round.picture else {
                     return;
                 };
@@ -7278,11 +7329,11 @@ impl TaskMachine {
                         round.valid_zooms += 1;
                         round.items.push_back(QueuedItem::Zoom {
                             rect,
-                            source: Command::Zoom { x1, y1, x2, y2 }.source(),
+                            command: line,
                         });
                     }
                     Err(reason) => round.invalid.push(ContextInvalidLine {
-                        line: Command::Zoom { x1, y1, x2, y2 }.source(),
+                        line: line.source(),
                         reason,
                     }),
                 }
@@ -8131,13 +8182,8 @@ impl TaskMachine {
                     record.outcome =
                         CommandOutcome::Rejected("at most 12 pictures per task".into());
                     round.records.push(record);
-                } else if let Some(picture) = &round.picture {
-                    round.keeping = Some(record);
-                    effects.push(Effect::Keep {
-                        turn: round.turn,
-                        picture: picture.clone(),
-                        rect,
-                    });
+                } else {
+                    round.crop(rect, PendingCrop::Keep(record), effects);
                 }
             }
             QueuedItem::Draw(input) => self.draw(input, now, effects),
@@ -8239,17 +8285,28 @@ impl TaskMachine {
                     round.assistant_lines.push(Command::Look.source());
                 }
             }
-            QueuedItem::Zoom { rect, source } => {
+            QueuedItem::Zoom { rect, command } => {
                 self.pages.visit();
-                if let Some(round) = self.round.as_mut() {
-                    if let Some(picture) = round.picture.as_ref() {
-                        self.read_close.read(self.target.app_id(), &picture.scene);
+                let Some(round) = self.round.as_mut() else {
+                    return;
+                };
+                round.zoom_next = Some(round.zoom_next.map_or(rect, |r| union_rect(r, rect)));
+                round.assistant_lines.push(command.source());
+                let Some(picture) = &round.picture else {
+                    return;
+                };
+                self.read_close.read(self.target.app_id(), &picture.scene);
+                if let Command::Zoom {
+                    caption: Some(caption),
+                    ..
+                } = command
+                {
+                    if self.kept.is_empty()
+                        && !round.screen_input_seen
+                        && pictures::check_size(picture, rect).is_ok()
+                    {
+                        round.crop(rect, PendingCrop::Zoom(caption), effects);
                     }
-                    round.zoom_next = Some(match round.zoom_next {
-                        Some(existing) => union_rect(existing, rect),
-                        None => rect,
-                    });
-                    round.assistant_lines.push(source);
                 }
             }
             QueuedItem::Ask { text } => {
@@ -11073,7 +11130,7 @@ fn skip_queued(round: &mut Round, now: Instant) {
 }
 
 fn resolve_unfinished(round: &mut Round, now: Instant) {
-    if let Some(record) = round.keeping.take() {
+    if let Some(PendingCrop::Keep(record)) = round.keeping.take() {
         round.records.push(record);
     }
     if let Some(active) = round.active.take() {
@@ -11291,6 +11348,7 @@ mod tests {
     mod same_screen;
     mod unwritten_close;
     mod web_apps;
+    mod zoom_pictures;
 
     const LEASE: u64 = 77;
 
@@ -23143,6 +23201,8 @@ mod tests {
 
     #[test]
     fn first_visit_reminds_on_each_offer_but_not_the_start_page_or_a_return() {
+        assert!(FIRST_VISIT_NOTICE
+            .contains("With the note, keep a picture of each item you'll present"));
         let mut h = Harness::new(TaskSettings::default());
         h.input(Input::Start {
             text: "Compare prices at three shops".into(),

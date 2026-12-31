@@ -90,6 +90,7 @@ pub enum Command {
         y1: f64,
         x2: f64,
         y2: f64,
+        caption: Option<String>,
     },
     Keep {
         x1: f64,
@@ -240,15 +241,9 @@ impl Command {
             | Self::Switch { .. }
             | Self::Start { .. }
             | Self::Close { .. }
+            | Self::Zoom { .. }
             | Self::Keep { .. }
             | Self::Draw(_) => self.source(),
-            Self::Zoom { x1, y1, x2, y2 } => format!(
-                "zoom {} {} {} {}",
-                number_text(*x1),
-                number_text(*y1),
-                number_text(*x2),
-                number_text(*y2)
-            ),
             Self::Note { text } | Self::Ask { text } | Self::Done { text: Some(text) }
                 if text.contains('\n') =>
             {
@@ -360,7 +355,7 @@ impl Command {
                 };
                 with_source_label(format!("draw {shape}"), &drawing.label)
             }
-            Self::Zoom { x1, y1, x2, y2 } => format!(
+            Self::Zoom { x1, y1, x2, y2, .. } => format!(
                 "zoom {} {} {} {}",
                 number_text(*x1),
                 number_text(*y1),
@@ -1440,7 +1435,7 @@ fn parse_area(mut scanner: Scanner<'_>, keep: bool) -> Result<Command, String> {
         return Err("invalid coordinates".into());
     }
     let (x2, y2) = parse_point(&mut scanner).map_err(|_| "invalid coordinates".to_string())?;
-    let label = parse_label(scanner.rest(), false)?;
+    let caption = parse_label(scanner.rest(), false)?.filter(|s| !s.trim().is_empty());
     let (x1, x2) = if x1 <= x2 { (x1, x2) } else { (x2, x1) };
     let (y1, y2) = if y1 <= y2 { (y1, y2) } else { (y2, y1) };
     if x1 == x2 || y1 == y2 {
@@ -1452,18 +1447,21 @@ fn parse_area(mut scanner: Scanner<'_>, keep: bool) -> Result<Command, String> {
         .into());
     }
     if keep {
-        let caption = label
-            .filter(|s| !s.trim().is_empty())
-            .ok_or("missing picture caption")?;
         return Ok(Command::Keep {
             x1,
             y1,
             x2,
             y2,
-            caption,
+            caption: caption.ok_or("missing picture caption")?,
         });
     }
-    Ok(Command::Zoom { x1, y1, x2, y2 })
+    Ok(Command::Zoom {
+        x1,
+        y1,
+        x2,
+        y2,
+        caption,
+    })
 }
 
 fn split_quoted(tail: &str) -> Option<(&str, &str)> {
@@ -2595,16 +2593,24 @@ mod tests {
                 y1: 3.0,
                 x2: 8.0,
                 y2: 9.0,
+                caption: None,
             }
         );
     }
 
     #[test]
-    fn zoom_ignores_quoted_labels() {
+    fn zoom_keeps_nonempty_captions_out_of_history() {
         let plain = "zoom 340 470 700 510";
+        assert_eq!(command(&format!("{plain} \"  \"")), command(plain));
         for label in [r#""list price""#, r#""指导价""#, r#""price\""#] {
             let zoom = command(&format!("{plain} {label}"));
-            assert_eq!(zoom, command(plain));
+            assert!(matches!(
+                &zoom,
+                Command::Zoom {
+                    caption: Some(_),
+                    ..
+                }
+            ));
             assert_eq!(zoom.source(), plain);
             assert_eq!(zoom.describe(), plain);
         }
@@ -2654,7 +2660,7 @@ mod tests {
         }
         assert_eq!(
             parser.push("\n"),
-            [Line::Command(command("zoom 340 470 700 510"))]
+            [Line::Command(command("zoom 340 470 700 510 \"指导价\""))]
         );
         assert!(parser.finish(false).is_empty());
     }
