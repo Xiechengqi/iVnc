@@ -100,7 +100,7 @@ impl PageCopy {
 }
 
 impl TaskMachine {
-    fn readall_web_page(&self, scene: &SceneState) -> bool {
+    pub(super) fn web_page_window(&self, scene: &SceneState) -> bool {
         // Check the registered browser directly. focused() also returns Browser
         // for an unidentified window alongside a Chrome web app.
         if page_title(scene).and_then(browser_suffix).is_some()
@@ -137,7 +137,7 @@ impl TaskMachine {
             && self.latest_windows == offer.windows
             && self.latest_title == scene.focused_window_title
             && !matches!(self.done_check.dialog, Some(cleanup::CloseDialog::Open(_)))
-            && self.readall_web_page(scene)
+            && self.web_page_window(scene)
     }
 
     pub(super) fn readable_page(
@@ -175,7 +175,7 @@ impl TaskMachine {
             None if scrolling >= 2 => Some(ReadDue::Offer(READALL_NOTICE)),
             None if !dragged
                 && scrolling + page.total.inspections.saturating_sub(1) >= 2
-                && self.readall_web_page(scene) =>
+                && self.web_page_window(scene) =>
             {
                 Some(ReadDue::Offer(ZOOM_OFFER))
             }

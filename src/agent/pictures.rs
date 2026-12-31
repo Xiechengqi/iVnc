@@ -94,9 +94,14 @@ fn bounds(extent: u32, start: u16, end: u16) -> (u32, u32) {
     (at(start), at(end))
 }
 
-pub(super) fn check_size(sent: &Picture, rect: NormalizedRect) -> Result<(), String> {
+pub(super) fn pixel_bounds(sent: &Picture, rect: NormalizedRect) -> [u32; 4] {
     let (x, right) = bounds(sent.image_width, rect.x1, rect.x2);
     let (y, bottom) = bounds(sent.image_height, rect.y1, rect.y2);
+    [x, y, right, bottom]
+}
+
+pub(super) fn check_size(sent: &Picture, rect: NormalizedRect) -> Result<(), String> {
+    let [x, y, right, bottom] = pixel_bounds(sent, rect);
     if right - x < MIN_SIDE || bottom - y < MIN_SIDE {
         return Err("picture must be at least 40 pixels on each side".into());
     }

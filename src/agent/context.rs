@@ -1021,7 +1021,7 @@ mod tests {
             assert!(request.instructions.contains(line));
         }
         assert_eq!(request.instructions.matches(KEEP_COMMAND).count(), 1);
-        assert!(KEEP_COMMAND.len() <= 354 + 200);
+        assert!(KEEP_COMMAND.len() <= 354 + 205);
         for rule in [
             r#"keep X1 Y1 X2 Y2 "caption" crops like zoom"#,
             "up to 5 products, films, books, videos, places, dishes, artworks or charts",

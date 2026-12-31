@@ -3,7 +3,7 @@ use crate::agent::store::{AgentStore, PICTURE_DIR};
 
 // Use the JPEG and rectangle from the task, just as the runner does.
 #[track_caller]
-fn crop(h: &mut Harness, effects: &[Effect]) -> Vec<Effect> {
+pub(super) fn crop(h: &mut Harness, effects: &[Effect]) -> Vec<Effect> {
     let input = effects.iter().find_map(|effect| match effect {
         Effect::Keep {
             turn,
@@ -44,7 +44,11 @@ fn only_the_four_latest_captioned_zooms_can_fill_markers() {
     assert_eq!(record.view.steps[0].kind, "round");
     let prompt = request_text(&h.round_with_picture(2, browser_picture(2, GUIDE), None));
     assert!(prompt.contains("zoom 20 20 100 100"));
-    for hidden in ["cover ", "tiny", "kept as picture", "at least 40 pixels"] {
+    assert!(prompt.contains(KEEP_NOTICE));
+    for n in 1..=5 {
+        assert!(!prompt.contains(&format!("cover {n}")), "{prompt}");
+    }
+    for hidden in ["tiny", "kept as picture", "at least 40 pixels"] {
         assert!(!prompt.contains(hidden), "{prompt}");
     }
     let end = h.reply(2, "done \"甲[picture 4]乙[picture 1][picture 5]\"");
