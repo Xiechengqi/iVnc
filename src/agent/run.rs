@@ -1227,8 +1227,14 @@ impl Runner {
         let targets = self.targets.clone();
         let target = self.machine.target.clone();
         let tx = self.op_tx.clone();
+        let launch_app = std::mem::take(&mut self.machine.launch_app);
         let task = tokio::spawn(async move {
-            let result = if let Some(reason) = targets.unavailable(&target) {
+            let result = if launch_app {
+                targets
+                    .start_scheduled_app(&target)
+                    .await
+                    .map_err(AcquireInput::Failed)
+            } else if let Some(reason) = targets.unavailable(&target) {
                 Err(AcquireInput::Unavailable(reason))
             } else {
                 (targets.connector)(&target)()

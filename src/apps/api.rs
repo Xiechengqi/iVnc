@@ -2390,14 +2390,16 @@ async fn delete_app(State(state): State<Arc<AppsState>>, Path(id): Path<String>)
     // Keep the app ID reserved until its memories are gone.
     let result = state.store.delete_with(&id, || {
         if let Some(store) = memories {
-            store.delete_memory(&id, None)?;
+            store.app_deleted(&id)?;
         }
         Ok(())
     });
     state.refresh_stream_apps();
     match result {
         Ok(()) => json_response(StatusCode::OK, json!({"ok": true})),
-        Err(e) if e.code == "memory_io" => err_response(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) if matches!(e.code, "memory_io" | "schedule_io") => {
+            err_response(StatusCode::INTERNAL_SERVER_ERROR, e)
+        }
         Err(e) => err_response(StatusCode::NOT_FOUND, e),
     }
 }

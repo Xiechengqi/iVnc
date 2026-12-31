@@ -114,8 +114,14 @@ pub async fn run_http_server_with_webrtc(
             if crate::paths::ivnc_home()
                 .join(crate::agent::store::PICTURE_DIR)
                 .is_dir()
+                || crate::paths::ivnc_home().join("agent.db").is_file()
             {
-                let _ = shared.agent_store();
+                if shared
+                    .agent_store()
+                    .is_ok_and(|store| store.has_schedule_work().unwrap_or(false))
+                {
+                    let _ = shared.agent_service();
+                }
             }
         });
     }
@@ -275,6 +281,18 @@ fn http_router(
             get(crate::agent::api::tasks).delete(crate::agent::api::tasks),
         )
         .route(
+            "/api/agent/schedules",
+            get(crate::agent::api::schedules).post(crate::agent::api::schedules),
+        )
+        .route(
+            "/api/agent/schedules/{id}",
+            axum::routing::put(crate::agent::api::schedules).delete(crate::agent::api::schedules),
+        )
+        .route(
+            "/api/agent/schedules/{id}/run",
+            post(crate::agent::api::schedules),
+        )
+        .route(
             "/api/agent/conversations",
             get(crate::agent::api::conversations),
         )
@@ -289,6 +307,10 @@ fn http_router(
         .route(
             "/api/agent/tasks/{id}/memories/{entry}/undo",
             post(crate::agent::api::undo_memory),
+        )
+        .route(
+            "/api/agent/tasks/{id}/memories/{offer}/save",
+            post(crate::agent::api::save_memory),
         )
         .route("/internal/agent", get(crate::agent::worker::handler));
 

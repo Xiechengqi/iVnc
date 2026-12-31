@@ -1,5 +1,6 @@
 import { getLang, onLangChange } from './lib/i18n.js?v=1';
 import { tr, stateText } from './agent-text.js';
+import { scheduleLabel } from './agent-schedule-text.js';
 
 function makeItem() {
     const li = document.createElement('li');
@@ -12,7 +13,7 @@ function makeItem() {
     return { li, button, name, meta, del };
 }
 
-export function createConversationList({ list, title, client, chat, choose, notice, clear, status, active = () => true }) {
+export function createConversationList({ list, title, client, chat, choose, notice, clear, status, onCount, active = () => true }) {
     const items = new Map();
     list.classList.add('ai-talks');
     let selected, rows = [], request, lastState, confirmation, destroyed = false;
@@ -23,7 +24,7 @@ export function createConversationList({ list, title, client, chat, choose, noti
         const item = items.get(id);
         item?.button.setAttribute('aria-current', 'true');
         const task = client.state().task;
-        title.textContent = item?.name.textContent || (id && task?.conversation === id && task.request) || tr('newTalk');
+        title.textContent = id === 'schedules' ? scheduleLabel() : item?.name.textContent || (id && task?.conversation === id && task.request) || tr('newTalk');
         title.title = title.textContent;
     }
 
@@ -81,6 +82,12 @@ export function createConversationList({ list, title, client, chat, choose, noti
             items.set(row.id, item);
             remaining.delete(row.id);
             name.textContent = row.title;
+            li.classList.toggle('ai-scheduled', !!row.schedule);
+            li.classList.toggle('ai-unread', !!row.unread);
+            if (row.schedule) {
+                const unread = getLang() === 'zh' ? '未读' : 'Unread';
+                button.setAttribute('aria-label', [row.unread && unread, scheduleLabel(), row.title].filter(Boolean).join(' · '));
+            } else button.removeAttribute('aria-label');
             const task = current?.conversation === row.id ? current : row;
             meta.textContent = [stateText(task), dates.format(row.time)].join(' · ');
             button.onclick = () => choose(row.id);
@@ -107,6 +114,7 @@ export function createConversationList({ list, title, client, chat, choose, noti
             const data = await response.json();
             if (signal.aborted) return;
             rows = data.conversations;
+            onCount?.(data.enabled_schedules || 0);
             renderList();
         } catch {
             if (signal.aborted) return;
@@ -120,7 +128,7 @@ export function createConversationList({ list, title, client, chat, choose, noti
 
     const unmessage = client.onMessage(message => {
         if (!active()) return;
-        if (message.type === 'history') return refresh();
+        if (message.type === 'history' || message.type === 'schedules') return refresh();
         if (!['snapshot', 'task'].includes(message.type)) return;
         const task = message.task;
         const key = [task?.id, task?.state, task?.reason].join('/');

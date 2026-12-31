@@ -154,6 +154,7 @@ export function createAgentClient({
         start: (text, target, conversation, fromList) => send('start', {
             text, target, conversation, from_list: fromList, utc_offset: -new Date().getTimezoneOffset(),
         }),
+        seen: (conversation, task) => send('seen', { conversation, task }),
         say: text => send('say', { text }),
         pause: () => send('pause'),
         resume: () => send('resume'),

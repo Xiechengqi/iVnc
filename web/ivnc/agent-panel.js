@@ -230,7 +230,10 @@ export function createAgentPanel({
         if (show) {
             conversations.refresh();
             back.focus({ preventScroll: true });
-        } else listButton.focus({ preventScroll: true });
+        } else {
+            chat.markSeen();
+            listButton.focus({ preventScroll: true });
+        }
     }
 
     function choose(id, keepDraft = false) {

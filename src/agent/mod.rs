@@ -10,6 +10,7 @@ mod pictures;
 pub mod port;
 pub mod probe;
 pub mod run;
+mod schedule;
 pub mod service;
 mod skills;
 mod sources;

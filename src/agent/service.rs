@@ -40,6 +40,8 @@ use std::{
 };
 use tokio::sync::{broadcast, mpsc, watch};
 
+mod scheduler;
+
 const CURSOR_EVENTS: usize = 64;
 const ANNOTATION_EVENTS: usize = 64;
 // Leave a few milliseconds of the 300 ms budget for timer granularity and dispatch.
@@ -684,11 +686,55 @@ impl Targets {
             .as_ref()
             .ok_or("Application management is unavailable")?;
         let (app, status) = self.resolve(name)?;
+        self.connect_app(
+            apps,
+            app,
+            status,
+            start,
+            connected.then_some(current),
+            on_started,
+        )
+        .await
+    }
+
+    pub(super) async fn start_scheduled_app(
+        &self,
+        target: &Target,
+    ) -> Result<(AgentPort, AgentEvents), String> {
+        let Target::App { id, .. } = target else {
+            return Err("No application selected".into());
+        };
+        let apps = self
+            .apps
+            .as_ref()
+            .ok_or("Application management is unavailable")?;
+        let app = apps.store().get(id)?;
+        let (status, worker) = apps.runtime(id);
+        eligible(&app, worker)?;
+        tokio::time::timeout(
+            super::task::APP_TIMEOUT,
+            self.connect_app(apps, app, status, true, None, |_, _| {}),
+        )
+        .await
+        .map_err(|_| "Timed out starting application")??
+        .map(|(_, port, events)| (port, events))
+        .ok_or_else(|| "Could not connect to application".into())
+    }
+
+    async fn connect_app(
+        &self,
+        apps: &Arc<dyn Applications>,
+        app: ManagedApp,
+        status: AppStatus,
+        start: bool,
+        connected: Option<&Target>,
+        on_started: impl FnOnce(String, String) + Send + 'static,
+    ) -> Result<Option<(Retarget, AgentPort, AgentEvents)>, String> {
         let launching = status != AppStatus::Running;
         if launching && !start {
             return Err("Application is not running. Use start to launch it.".into());
         }
-        if !launching && connected && matches!(current, Target::App { id, .. } if id == &app.id) {
+        if !launching && matches!(connected, Some(Target::App { id, .. }) if id == &app.id) {
             return Ok(None);
         }
         let target = Target::App {
@@ -759,6 +805,7 @@ type Published = Option<(TaskView, Value)>;
 struct ServiceEvents {
     views: watch::Receiver<Published>,
     history: watch::Receiver<()>,
+    schedules: watch::Receiver<()>,
     cursors: broadcast::Receiver<CursorNotice>,
     annotations: broadcast::Receiver<Annotation>,
     configured: watch::Receiver<bool>,
@@ -797,6 +844,7 @@ struct ServiceState {
     task: Option<TaskEntry>,
     // A manual pause can be queued ahead of a correction before its view is published.
     pause_requested: bool,
+    scheduled_deadline: Option<u64>,
 }
 
 struct ServiceInner {
@@ -839,11 +887,13 @@ impl AgentService {
         agent_sender: mpsc::UnboundedSender<crate::compositor::agent_seat::AgentRequest>,
         observer: Arc<crate::compositor::observer::Observer>,
     ) -> Self {
-        Self::with_connector(
+        let service = Self::with_connector(
             store,
             apps.map(|apps| apps as Arc<dyn Applications>),
             production_connector(agent_sender, observer),
-        )
+        );
+        service.spawn_scheduler();
+        service
     }
 
     fn with_connector(
@@ -884,6 +934,7 @@ impl AgentService {
         ServiceEvents {
             views: self.inner.views.subscribe(),
             history: self.inner.history.subscribe(),
+            schedules: self.inner.store.schedule_changes.subscribe(),
             cursors: self.inner.cursors.subscribe(),
             annotations: self.inner.annotations.subscribe(),
             configured: self.inner.configured.subscribe(),
@@ -1027,6 +1078,9 @@ impl AgentService {
                     }
                 }
             }
+            machine.schedule_follow_up = prior
+                .iter()
+                .any(|r| r.view.schedule.is_some() || r.view.schedule_follow_up);
             machine.follow_up(
                 conversation,
                 conversation_context(&prior, utc_offset),
@@ -1038,10 +1092,14 @@ impl AgentService {
         Ok(self.launch(&mut state, machine, Input::Start { text }, engine))
     }
 
-    pub(super) fn conversations(&self) -> Result<Vec<Conversation>, ApiError> {
+    pub(super) fn conversations(&self) -> Result<(Vec<Conversation>, usize), ApiError> {
+        let schedules = self.inner.store.schedules()?;
         let mut groups = BTreeMap::new();
         for task in self.history(None)? {
             let (_, group) = groups.entry(task.conversation).or_insert_with(|| {
+                let schedule = schedules
+                    .iter()
+                    .find(|s| s.conversation == Some(task.conversation));
                 (
                     task.id,
                     Conversation {
@@ -1050,6 +1108,10 @@ impl AgentService {
                         state: task.state,
                         title: String::new(),
                         task_count: 0,
+                        schedule: schedule.map(|s| s.id.clone()),
+                        unread: task.schedule.is_some()
+                            && task.ended_at.is_some()
+                            && schedule.is_some_and(|s| task.id > s.seen),
                     },
                 )
             });
@@ -1058,7 +1120,10 @@ impl AgentService {
         }
         let mut groups: Vec<_> = groups.into_values().collect();
         groups.sort_by_key(|(id, _)| std::cmp::Reverse(*id));
-        Ok(groups.into_iter().map(|(_, group)| group).collect())
+        Ok((
+            groups.into_iter().map(|(_, group)| group).collect(),
+            schedules.iter().filter(|s| s.enabled).count(),
+        ))
     }
 
     pub(super) fn conversation_tasks(&self, id: u64) -> Result<Vec<TaskView>, ApiError> {
@@ -1111,6 +1176,7 @@ impl AgentService {
         ));
         let view = handle.view.borrow().clone();
         state.task = Some(TaskEntry::Live(Arc::clone(&handle)));
+        state.scheduled_deadline = None;
         state.pause_requested = false;
         self.inner
             .views
@@ -1157,6 +1223,7 @@ impl AgentService {
         if entry.id() != id {
             return Err(task_ended());
         }
+        let scheduled = entry.read(|v| v.schedule.is_some());
         match entry {
             TaskEntry::Live(handle) => {
                 let model = match model {
@@ -1190,15 +1257,22 @@ impl AgentService {
                 self.launch(&mut state, machine, input, engine);
             }
         }
+        if scheduled {
+            state.scheduled_deadline = None;
+            self.inner.store.schedule_changes.send_replace(());
+        }
         Ok(())
     }
 
     pub fn stop(&self) -> Result<(), ApiError> {
-        let mut state = self.inner.state.lock().unwrap();
+        self.stop_locked(&mut self.inner.state.lock().unwrap(), timestamp())
+    }
+
+    fn stop_locked(&self, state: &mut ServiceState, now: u64) -> Result<(), ApiError> {
         match state.task.as_mut().ok_or_else(no_task)? {
             TaskEntry::Live(handle) => handle.stop(),
             TaskEntry::Restored(record) if record.view.ended_at.is_none() => {
-                record.stop(timestamp());
+                record.stop(now);
                 self.inner.store.enqueue(record.clone());
                 self.inner
                     .views
@@ -1235,9 +1309,34 @@ impl AgentService {
         Ok(views)
     }
 
+    pub(super) fn save_memory(&self, id: u64, offer: &str) -> Result<memory::Change, ApiError> {
+        let _change = self.inner.history_change.lock().unwrap();
+        let store = &self.inner.store;
+        // Take the app lock before the write transaction, just as for app deletion.
+        let app = store
+            .answer(id)
+            .and_then(|record| record.view.memory_offer)
+            .filter(|o| o.id == offer)
+            .ok_or_else(|| ApiError::new("memory_missing", "Memory offer not found"))?
+            .app;
+        let missing = || ApiError::new("app_not_found", "The application no longer exists");
+        let apps = self.inner.targets.apps.as_ref().ok_or_else(missing)?;
+        let change = apps
+            .store()
+            .with_desktop(&app, |_| store.accept_memory(id, &app, offer))?
+            .ok_or_else(missing)?;
+        self.memory_changed(id);
+        Ok(change)
+    }
+
     pub(super) fn undo_memory(&self, id: u64, entry: &str) -> Result<(), ApiError> {
         let _change = self.inner.history_change.lock().unwrap();
         self.inner.store.undo_memory(id, entry)?;
+        self.memory_changed(id);
+        Ok(())
+    }
+
+    fn memory_changed(&self, id: u64) {
         let state = self.inner.state.lock().unwrap();
         if let Some(task) = state.task.as_ref().filter(|task| task.id() == id) {
             let mut view = task.read(Clone::clone);
@@ -1247,7 +1346,6 @@ impl AgentService {
         } else {
             self.inner.history.send_replace(());
         }
-        Ok(())
     }
 
     pub(super) fn delete_tasks(&self, id: Option<u64>) -> Result<bool, ApiError> {
@@ -1643,6 +1741,10 @@ async fn write_browser(
                 changed.map_err(|_| ())?;
                 send_json(&mut sink, serde_json::json!({"type":"history"})).await?;
             }
+            changed = events.schedules.changed() => {
+                changed.map_err(|_| ())?;
+                send_json(&mut sink, serde_json::json!({"type":"schedules"})).await?;
+            }
             annotation = events.annotations.recv() => {
                 if let Ok(mark) = annotation {
                     let mut message = serde_json::json!(mark.drawing);
@@ -1704,6 +1806,10 @@ enum ClientMessage {
     Say {
         text: String,
     },
+    Seen {
+        conversation: u64,
+        task: u64,
+    },
     Pause,
     Resume,
     Stop,
@@ -1739,6 +1845,7 @@ fn handle_client_text(service: &AgentService, text: &str) -> Value {
                 .map(|view| reply["conversation"] = view.conversation.into())
         }),
         Ok(ClientMessage::Say { text }) => validate_text(&text).and_then(|_| service.say(text)),
+        Ok(ClientMessage::Seen { conversation, task }) => service.seen(conversation, task),
         Ok(ClientMessage::Pause) => service.pause(),
         Ok(ClientMessage::Resume) => service.resume(),
         Ok(ClientMessage::Stop) => service.stop(),
@@ -2274,7 +2381,7 @@ mod tests {
                 1 => "remember “土豆姐” “poteto”\nlook\n",
                 2 => "ask \"First?\"\n",
                 3 => "ask \"Second?\"\n",
-                4 => "remember \"土豆姐\" \"poteto\"\nremember \"茄子哥\" \"老番茄\"\ndone \"finished\"\n",
+                4 => "remember \"土豆姐\" \"poteto\"\nremember \"土豆姐\" \"screen name\"\nremember \"茄子哥\" \"老番茄\"\ndone \"finished\"\n",
                 _ => "done \"next\"\n",
             };
             vec![chat_response(reply, 1, 1)]
@@ -2338,6 +2445,7 @@ mod tests {
         let done = wait_task(&service, |v| v.state == TaskState::Done).await;
         assert_eq!(done.summary.as_deref(), Some("finished"));
         assert_eq!(done.memories.len(), 2);
+        assert!(done.memory_offer.is_none());
         assert!(done.memories[0].undone);
         assert_eq!(done.memories[1].value, "老番茄");
         assert!(done
@@ -2358,6 +2466,133 @@ mod tests {
         let detail: Value = client.get(item).send().await.unwrap().json().await.unwrap();
         assert_eq!(detail["memories"], json!(done.memories));
         assert!(requests.try_recv().is_err());
+        server.abort();
+        model.abort();
+    }
+
+    #[tokio::test]
+    async fn saving_an_offer_uses_only_the_answered_tasks_text_and_app() {
+        let (base, _requests, model) = mock_server(|_, _| {
+            vec![chat_response(
+                "remember “何同学” “老师好我叫何同学”\ndone “看到了”\n",
+                1,
+                1,
+            )]
+        })
+        .await;
+        let store = configured_store(&base);
+        let apps = FakeApps::new();
+        apps.add("video", "哔哩哔哩", AppStatus::Running);
+        let factory = Arc::new(PortFactory::new(ScriptControls::default()));
+        let service = service_with_connector(
+            store.clone(),
+            Some(apps.clone()),
+            factory_connector(&factory),
+        );
+        let (url, server) = listen(browser_router(browser_state(true, &service))).await;
+        let tasks = url
+            .replace("ws://", "http://")
+            .replace("/agent/ws", "/agent/tasks");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let run = || async {
+            let task = service
+                .start(
+                    "看下何同学最近发了什么".into(),
+                    Some(&json!({"app":"video"})),
+                    None,
+                )
+                .unwrap();
+            let done = wait_task(&service, |v| v.id == task.id && v.state == TaskState::Done).await;
+            assert!(done.memories.is_empty());
+            let offer = done.memory_offer.unwrap();
+            assert_eq!(offer.app, "video");
+            assert_eq!(offer.app_name, "哔哩哔哩");
+            assert_eq!(offer.value, "老师好我叫何同学");
+            (format!("{tasks}/{}", task.id), offer.id)
+        };
+        let (first, old) = run().await;
+        let (item, id) = run().await;
+        assert!(store.memories(None).unwrap().is_empty());
+        let save = format!("{item}/memories/{id}/save");
+        assert_eq!(
+            client
+                .post(&save)
+                .header("Origin", "https://other.example")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        let wrong = client
+            .post(format!("{item}/memories/{old}/save"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            wrong.json::<Value>().await.unwrap()["code"],
+            "memory_missing"
+        );
+        for i in 0..50 {
+            store
+                .save_memory("video", None, &i.to_string(), "full")
+                .unwrap();
+        }
+        let full = client.post(&save).send().await.unwrap();
+        assert_eq!(full.status(), StatusCode::CONFLICT);
+        assert_eq!(full.json::<Value>().await.unwrap()["code"], "memory_limit");
+        let entry = &store.memories(None).unwrap()[0].id;
+        store.delete_memory("video", Some(entry)).unwrap();
+        let mut saved = Value::Null;
+        for _ in 0..2 {
+            let response = client
+                .post(&save)
+                .json(&json!({"name":"bad", "value":"bad", "app":"other"}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let result = response.json::<Value>().await.unwrap();
+            if !saved.is_null() {
+                assert_eq!(saved, result["memory"]);
+            }
+            saved = result["memory"].clone();
+        }
+        let entries = store.memories(None).unwrap();
+        assert_eq!(entries.len(), 50);
+        assert_eq!(entries[0].app, "video");
+        assert_eq!(entries[0].name, "何同学");
+        assert_eq!(entries[0].value, "老师好我叫何同学");
+        let detail: Value = client
+            .get(&item)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(detail["memories"], json!([saved]));
+        assert_eq!(detail["memory_offer"]["accepted"], entries[0].id);
+        let undo = format!("{item}/memories/{}/undo", entries[0].id);
+        assert_eq!(
+            client.post(undo).send().await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert!(service.snapshot().task.unwrap().memories[0].undone);
+        assert_eq!(
+            client.post(&save).send().await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(store.memories(None).unwrap().len(), 49);
+        apps.store.delete("video").unwrap();
+        let gone = client
+            .post(format!("{first}/memories/{old}/save"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+        assert_eq!(gone.json::<Value>().await.unwrap()["code"], "app_not_found");
         server.abort();
         model.abort();
     }
@@ -3937,6 +4172,10 @@ mod tests {
             .route(
                 "/api/agent/tasks/{id}/memories/{entry}/undo",
                 axum::routing::post(crate::agent::api::undo_memory),
+            )
+            .route(
+                "/api/agent/tasks/{id}/memories/{offer}/save",
+                axum::routing::post(crate::agent::api::save_memory),
             )
             .route("/api/agent/conversations", get(conversations))
             .route(
