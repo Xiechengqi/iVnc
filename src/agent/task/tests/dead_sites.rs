@@ -87,10 +87,11 @@ fn x_blank_twice_then_browser_and_app_retries_pause_in_seven_rounds() {
     h.reply(3, "wait 12000\nlook\n");
     h.tick(12_000);
     let text = request_text(&h.round_with_scene(4, 4, blank));
-    assert!(text.contains("x.com does not answer from here (2 tries, also other addresses and apps). It will not be opened again in this task. Use another site and name it, or reply done and say that x.com cannot be reached."), "{text}");
+    let notice = "x.com does not answer from here (2 tries, also other addresses and apps). It will not be opened again in this task. If another site can have the answer, look it up there now without asking. The answer must name that site and say that x.com could not be reached. Reply done without an answer only when only x.com can have it.";
+    assert_eq!(text.matches(notice).count(), 1, "{text}");
     connect_switch(&mut h, 4, "start Browser\n", "Browser");
     h.round_with_picture(5, page(1, "New Tab"), apps("X", "https://x.com", true));
-    let reason = "not run: x.com does not answer";
+    let reason = "not run: x.com does not answer. Any other site may answer; name it.";
     refused(
         &mut h,
         5,
@@ -98,7 +99,8 @@ fn x_blank_twice_then_browser_and_app_retries_pause_in_seven_rounds() {
         reason,
     );
     let next = request_text(&h.round_with_picture(6, page(2, "New Tab"), None));
-    assert!(next.contains(reason) && next.contains("2 tries"));
+    assert_eq!(next.matches(reason).count(), 1, "{next}");
+    assert_eq!(next.matches(notice).count(), 1, "{next}");
     refused(&mut h, 6, "switch X\n", reason);
     h.round_with_picture(7, page(3, "New Tab"), None);
     refused(&mut h, 7, "start x\n", reason);
@@ -145,7 +147,7 @@ fn wikipedia_app_and_browser_share_failures_across_bing_results_in_seven_rounds(
             &mut h,
             turn,
             &format!("type \"https://{host}.wikipedia.org/wiki/Art\"\nkey enter\n"),
-            "not run: wikipedia.org does not answer",
+            "not run: wikipedia.org does not answer. Any other site may answer; name it.",
         );
         if turn < 7 {
             h.round_with_picture(turn + 1, page(turn + 1, results), None);
@@ -250,7 +252,7 @@ fn one_error_per_submission_or_reload_and_ip_ports_stay_separate() {
     assert_eq!(h.machine.sites.blocked_page(), None);
     let next = act_and_fetch(&mut h, 3, "key f5", page(4, "503 Service Unavailable"));
     assert!(request_text(&next).contains("127.0.0.1:9000 does not answer from here (2 tries"));
-    let reason = "not run: 127.0.0.1:9000 does not answer";
+    let reason = "not run: 127.0.0.1:9000 does not answer. Any other site may answer; name it.";
     refused(&mut h, 4, "key ctrl+shift+r\n", reason);
     h.round_with_picture(5, page(5, "503 Service Unavailable"), None);
     refused(&mut h, 5, "wait 1001\nlook\n", reason);
@@ -278,7 +280,7 @@ fn a_reload_click_counts_only_on_an_error_and_stays_available() {
         &mut h,
         3,
         "type \"help.example.com.cn\\n\"\n",
-        "not run: example.com.cn does not answer",
+        "not run: example.com.cn does not answer. Any other site may answer; name it.",
     );
     h.round_with_picture(4, page(4, "www.example.com.cn"), None);
     act_and_fetch(
@@ -344,7 +346,7 @@ fn readall_is_never_automatic_on_a_blocked_site() {
     for turn in 3..=7 {
         let next = act_and_fetch(&mut h, turn, SCROLL_DOWN, page(turn + 1, "x.com"));
         assert!(has_start_turn(&next, turn + 1) && act_commands(&next).is_empty());
-        assert!(request_text(&next).contains("x.com does not answer"));
+        assert!(request_text(&next).contains("x.com does not answer from here"));
     }
     assert!(h.machine.read_attempts.is_empty());
 }
@@ -768,7 +770,10 @@ fn selecting_the_address_before_typing_cannot_bypass_the_wikipedia_block() {
         } else {
             assert_eq!(
                 step.result,
-                StepResult::Rejected("not run: wikipedia.org does not answer".into())
+                StepResult::Rejected(
+                    "not run: wikipedia.org does not answer. Any other site may answer; name it."
+                        .into()
+                )
             );
         }
         assert!(act_commands(&h.tick(400)).is_empty());
@@ -865,7 +870,7 @@ fn x_still_loading_under_new_tab_stays_blocked_across_looks_and_waits() {
                 &mut h,
                 turn,
                 &format!("wait {wait}\n"),
-                "not run: x.com does not answer",
+                "not run: x.com does not answer. Any other site may answer; name it.",
             );
         }
     }
@@ -904,7 +909,9 @@ fn a_wait_or_reload_after_queued_input_does_not_apply_to_the_old_site() {
         }
         let text =
             request_text(&h.round_with_picture(4, page(4, "wikipedia.org - Search - Bing"), None));
-        assert!(!text.contains("not run: wikipedia.org does not answer"));
+        assert!(!text.contains(
+            "not run: wikipedia.org does not answer. Any other site may answer; name it."
+        ));
         assert!(h.machine.sites.blocked("wikipedia.org"));
     }
 }
@@ -1232,7 +1239,7 @@ fn failed_address_bar_search_notice_refusal_and_search_site_failure() {
         &mut h,
         6,
         "type \"https://www.google.com/search?q=x\\n\"\n",
-        "not run: google.com does not answer",
+        "not run: google.com does not answer. Any other site may answer; name it.",
     );
 }
 
@@ -1449,7 +1456,7 @@ fn preparation_refusal(h: &mut Harness, turn: u64, typed: &str, reason: &str) {
 #[test]
 fn neutral_preparation_commands_do_not_reset_unreachable_rounds() {
     let mut h = blocked_site_on_blank_tab();
-    let reason = "not run: wikipedia.org does not answer";
+    let reason = "not run: wikipedia.org does not answer. Any other site may answer; name it.";
     for turn in 4..=6 {
         preparation_refusal(&mut h, turn, "https://zh.wikipedia.org/wiki/A", reason);
         if turn < 6 {
@@ -1466,7 +1473,7 @@ fn neutral_preparation_commands_do_not_reset_unreachable_rounds() {
 #[test]
 fn a_real_page_click_between_refusals_restarts_unreachable_rounds() {
     let mut h = blocked_site_on_blank_tab();
-    let reason = "not run: wikipedia.org does not answer";
+    let reason = "not run: wikipedia.org does not answer. Any other site may answer; name it.";
     preparation_refusal(&mut h, 4, "https://zh.wikipedia.org/wiki/A", reason);
     h.round_with_picture(5, page(5, "New Tab"), None);
 
@@ -1578,6 +1585,121 @@ fn live_page_box_sequence_redirects_bing_and_counts_one_failure_before_it_opens(
     assert_eq!(fetches(&h.tick(80)), [4]);
     let content = h.round_with_picture(4, opened, None);
     assert!(has_start_turn(&content, 5));
-    assert!(!request_text(&content).contains("bing.com does not answer"));
+    assert!(!request_text(&content).contains("bing.com does not answer from here"));
     assert!(!h.machine.sites.blocked("bing.com"));
+}
+
+#[test]
+fn escape_and_scroll_after_ctrl_l_keep_the_bar_focus_for_a_blocked_type() {
+    let mut h = blocked_site_on_blank_tab();
+    let focus = h.machine.next_command;
+    assert_eq!(act_commands(&h.reply(4, "key ctrl+l\n")), [focus]);
+    h.result(focus, ActionResult::Ok);
+    assert_eq!(fetches(&h.tick(400)), [5]);
+    h.round_with_picture(5, page(5, "New Tab"), None);
+
+    let escape = h.machine.next_command;
+    assert_eq!(
+        act_commands(&h.reply(5, "key escape\nscroll 100 100 down 1\nlook\n")),
+        [escape]
+    );
+    h.result(escape, ActionResult::Ok);
+    assert_eq!(act_commands(&h.tick(400)), [escape + 1]);
+    h.result(escape + 1, ActionResult::Ok);
+    assert_eq!(fetches(&h.tick(400)), [6]);
+    h.round_with_picture(6, page(6, "New Tab"), None);
+
+    refused(
+        &mut h,
+        6,
+        "type \"https://zh.wikipedia.org/wiki/A\\n\"\n",
+        "not run: wikipedia.org does not answer. Any other site may answer; name it.",
+    );
+}
+
+fn type_in_bar(h: &mut Harness, address: &str) {
+    h.machine.sites.acted(
+        &Command::Type {
+            text: address.into(),
+        },
+        sites::host(address).as_deref(),
+        false,
+        false,
+        true,
+    );
+}
+
+#[test]
+fn ctrl_l_enter_with_a_blocked_leftover_is_refused() {
+    let mut h = blocked_site_on_blank_tab();
+    type_in_bar(&mut h, "https://zh.wikipedia.org/wiki/A");
+    let focus = h.machine.next_command;
+    assert_eq!(
+        act_commands(&h.reply(4, "key ctrl+l\nkey enter\n")),
+        [focus]
+    );
+    h.result(focus, ActionResult::Ok);
+    assert!(act_commands(&h.tick(400)).is_empty());
+    assert_eq!(
+        h.machine.steps.last().unwrap().result,
+        StepResult::Rejected(
+            "not run: wikipedia.org does not answer. Any other site may answer; name it.".into()
+        )
+    );
+}
+
+fn blocked_site_on_error_tab() -> Harness {
+    let mut h = browser_task("Read", page(1, "New Tab"));
+    submit(&mut h, 1, "https://zh.wikipedia.org/", "Error");
+    submit(&mut h, 2, "https://zh.wikipedia.org/", "zh.wikipedia.org");
+    assert_eq!(h.machine.sites.blocked_page(), Some("wikipedia.org"));
+    h
+}
+
+#[test]
+fn ctrl_l_enter_with_a_good_leftover_opens_it() {
+    let mut h = blocked_site_on_error_tab();
+    type_in_bar(&mut h, "https://example.org/");
+    let focus = h.machine.next_command;
+    assert_eq!(
+        act_commands(&h.reply(3, "key ctrl+l\nkey enter\n")),
+        [focus]
+    );
+    h.result(focus, ActionResult::Ok);
+    assert_eq!(act_commands(&h.tick(400)), [focus + 1]);
+    h.result(focus + 1, ActionResult::Ok);
+    assert!(h.machine.sites.known_page());
+}
+
+#[test]
+fn ctrl_l_enter_after_a_tab_change_does_not_use_the_old_leftover() {
+    let mut h = blocked_site_on_blank_tab();
+    type_in_bar(&mut h, "https://zh.wikipedia.org/wiki/A");
+    act_and_fetch(&mut h, 4, "key ctrl+t", page(5, "New Tab"));
+    let focus = h.machine.next_command;
+    assert_eq!(
+        act_commands(&h.reply(5, "key ctrl+l\nkey enter\n")),
+        [focus]
+    );
+    h.result(focus, ActionResult::Ok);
+    assert_eq!(act_commands(&h.tick(400)), [focus + 1]);
+    h.result(focus + 1, ActionResult::Ok);
+}
+
+#[test]
+fn ctrl_l_enter_on_a_blocked_page_is_refused() {
+    let mut h = blocked_site_on_error_tab();
+    let focus = h.machine.next_command;
+    assert_eq!(
+        act_commands(&h.reply(3, "key ctrl+l\nkey enter\n")),
+        [focus]
+    );
+    h.result(focus, ActionResult::Ok);
+    assert!(act_commands(&h.tick(400)).is_empty());
+    assert_eq!(
+        h.machine.steps.last().unwrap().result,
+        StepResult::Rejected(
+            "not run: wikipedia.org does not answer. Any other site may answer; name it.".into()
+        )
+    );
 }

@@ -22,7 +22,7 @@ pub(super) struct ReadOffer {
 pub(super) struct PageCopy {
     text: Option<Arc<PageText>>,
     rounds_left: u8,
-    find_open: bool,
+    find: FindBox,
     notice: Option<String>,
 }
 
@@ -44,7 +44,7 @@ impl PageCopy {
         *self = Self {
             text: Some(Arc::new(page)),
             rounds_left: 3,
-            find_open: false,
+            find: FindBox::Closed,
             notice: automatic.then(|| notice.into()),
         };
         CommandOutcome::Listed(summary)
@@ -62,7 +62,7 @@ impl PageCopy {
             command,
             Command::Look | Command::Note { .. } | Command::Scroll { .. } | Command::Zoom { .. }
         ) && !matches!(command, Command::Key { keysyms } if scroll_key(keysyms))
-            && !find_input(&mut self.find_open, command)
+            && !self.find.input(command)
         {
             *self = Self::default();
         }
@@ -118,15 +118,24 @@ impl TaskMachine {
                     && !title.trim().is_empty() && browser_suffix(title).is_none())
     }
 
-    fn automatic_read_window(&self, scene: &SceneState, offer: &ReadOffer) -> bool {
-        scene.can_auto_read()
+    fn automatic_read_window(&self, scene: &SceneState, offer: &ReadOffer, find: FindBox) -> bool {
+        let focus_ok = match find {
+            FindBox::Closed => !matches!(
+                self.latest_text_focus,
+                TextFocus::Text | TextFocus::Password
+            ),
+            FindBox::Ready => {
+                self.latest_text_focus == scene.text_focus
+                    && !matches!(self.app_window, AppWindow::WebApp { chrome: false, .. })
+            }
+            // Do not interrupt Ctrl+F and its query split across replies.
+            _ => false,
+        };
+        focus_ok
+            && scene.can_auto_read(find == FindBox::Ready)
             && scene.window_count == offer.windows
             && self.latest_windows == offer.windows
             && self.latest_title == scene.focused_window_title
-            && !matches!(
-                self.latest_text_focus,
-                TextFocus::Text | TextFocus::Password
-            )
             && !matches!(self.done_check.dialog, Some(cleanup::CloseDialog::Open(_)))
             && self.readall_web_page(scene)
     }
@@ -174,10 +183,9 @@ impl TaskMachine {
                 if offer.rounds >= 3
                     && !dragged
                     && self.sites.blocked_page().is_none()
-                    && !page.total.find_open
                     && !self.address_bar_possible
                     && self.lease.is_some()
-                    && self.automatic_read_window(scene, offer) =>
+                    && self.automatic_read_window(scene, offer, page.total.find) =>
             {
                 Some(ReadDue::Automatic)
             }

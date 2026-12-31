@@ -41,7 +41,7 @@ use compositor::{
         AgentInjector, AgentPasteHandle, AgentSeat, HumanEventDecision, AGENT_PASTE_TIMEOUT,
     },
     coordinates::PointerPosition,
-    observer::{SceneState, Staleness},
+    observer::{SceneState, Staleness, TextFocus},
     Compositor, HeadlessBackend,
 };
 use config::Config;
@@ -1643,9 +1643,10 @@ impl AgentInjector for MainAgentInjector<'_> {
     fn read_page(
         &mut self,
         part: u32,
+        find: Option<TextFocus>,
         now: Instant,
     ) -> std::task::Poll<Option<agent::page::PageText>> {
-        self.state.read_page(part, now)
+        self.state.poll_read_page(part, find, now)
     }
 
     fn cancel_read_page(&mut self) {

@@ -232,7 +232,8 @@ fn slow_web_apps_never_prompt_for_an_address() {
 
 #[track_caller]
 fn assert_unreachable(text: &str) {
-    assert_eq!(text.matches("This site does not answer from here. Open another site that can answer and name it, or reply done and say that the site cannot be reached.").count(), 1, "{text}");
+    let notice = "This site does not answer from here. If another site can have the answer, look it up there now without asking. The answer must name that site and say that this site could not be reached. Reply done without an answer only when only this site can have it.";
+    assert_eq!(text.matches(notice).count(), 1, "{text}");
     assert!(!text.contains("reply wait 10000") && !text.contains(BLANK) && !text.contains(GENERAL));
 }
 

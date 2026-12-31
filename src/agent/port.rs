@@ -350,7 +350,7 @@ pub(crate) fn cursor_position(action: &AgentAction) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::compositor::observer::SceneState;
+    use crate::compositor::{agent_seat::AutomaticRead, observer::SceneState};
     use std::time::Instant;
 
     #[test]
@@ -398,7 +398,10 @@ mod tests {
             },
             AgentAction::ReadAll {
                 part: 1,
-                automatic: Some((&SceneState::default()).into()),
+                automatic: Some(AutomaticRead {
+                    window: (&SceneState::default()).into(),
+                    close_find: true,
+                }),
             },
             AgentAction::ReplaceTab,
             AgentAction::Type {

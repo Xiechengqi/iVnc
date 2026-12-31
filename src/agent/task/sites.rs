@@ -1,9 +1,9 @@
 // Only remember hosts. In particular, neither a tab's prose nor a URL's
 // path, user information or query is an identifier for the requested site.
 use super::{
-    browser_suffix, clean_page_title, page_title, plain_left_click, screen_returns::reload,
-    web_address, web_error_title, AppWindow, Command, CommandOutcome, KEY_Return, Round,
-    SceneState, TaskMachine, ALT_L, CTRL_L,
+    address_shortcut, browser_suffix, clean_page_title, page_title, plain_left_click,
+    screen_returns::reload, web_address, web_error_title, AppWindow, Command, CommandOutcome,
+    KEY_Escape, KEY_Return, Round, SceneState, TaskMachine, ALT_L, CTRL_L,
 };
 use std::collections::VecDeque;
 
@@ -114,6 +114,9 @@ pub(super) struct Sites {
     // A form or search submission leaves the site too. A bare Enter without
     // any typing does not establish a change of address.
     typed: Option<Typed>,
+    typed_in_bar: bool,
+    bar_typed: bool,
+    unopened: Option<String>,
     focus: Option<uuid::Uuid>,
     // Consume a successful submission or reload at most once, even when
     // the resulting picture is fetched repeatedly.
@@ -130,6 +133,9 @@ pub(super) struct Sites {
 impl Sites {
     pub(super) fn leave(&mut self) {
         self.typed = None;
+        self.typed_in_bar = false;
+        self.bar_typed = false;
+        self.unopened = None;
         self.current = None;
         self.pending = false;
         self.search_page = false;
@@ -149,6 +155,18 @@ impl Sites {
         self.current.as_deref().filter(|site| self.blocked(site))
     }
 
+    pub(super) fn unopened_blocked(&self) -> Option<&str> {
+        self.unopened.as_deref().filter(|site| self.blocked(site))
+    }
+
+    pub(super) fn bar_blocked(&self) -> Option<&str> {
+        if self.bar_typed {
+            self.unopened_blocked()
+        } else {
+            self.blocked_page()
+        }
+    }
+
     pub(super) fn search_notice(&self) -> Option<&'static str> {
         self.search_refusal().filter(|_| self.search_page)
     }
@@ -166,7 +184,7 @@ impl Sites {
 
     pub(super) fn notice(&self, site: &str) -> Option<String> {
         let (_, n) = self.failures.iter().find(|(s, n)| s == site && *n >= 2)?;
-        Some(format!("{site} does not answer from here ({n} tries, also other addresses and apps). It will not be opened again in this task. Use another site and name it, or reply done and say that {site} cannot be reached."))
+        Some(format!("{site} does not answer from here ({n} tries, also other addresses and apps). It will not be opened again in this task. If another site can have the answer, look it up there now without asking. The answer must name that site and say that {site} could not be reached. Reply done without an answer only when only {site} can have it."))
     }
 
     fn record_failure(&mut self, site: &str) {
@@ -208,6 +226,7 @@ impl Sites {
         address: Option<&str>,
         tab_click: bool,
         search: bool,
+        in_bar: bool,
     ) {
         match command {
             Command::Type { text } => {
@@ -216,11 +235,17 @@ impl Sites {
                 } else {
                     Typed::Text(address.map(|host| site(host).to_owned()))
                 });
-                if text.ends_with('\n') {
+                self.typed_in_bar = in_bar;
+                if in_bar {
+                    self.bar_typed = true;
+                    self.unopened = address.map(|host| site(host).to_owned());
+                }
+                if text.ends_with('\n') && !in_bar {
                     self.submit();
                 }
             }
             Command::Key { keysyms } if keysyms.as_slice() == [KEY_Return] => self.submit(),
+            Command::Key { keysyms } if address_shortcut(keysyms) => self.focus_bar(),
             Command::Key { keysyms } if reload(keysyms) => self.reload(),
             Command::Click {
                 label: Some(label), ..
@@ -232,14 +257,34 @@ impl Sites {
             }
             Command::Key { keysyms } if changes_tab(keysyms) => self.leave(),
             _ if command.closes_window() || tab_click => self.leave(),
-            Command::Key { .. } | Command::Click { .. } | Command::Drag { .. } => self.typed = None,
+            Command::Key { keysyms } if keysyms.as_slice() == [KEY_Escape] && self.typed_in_bar => {
+            }
+            Command::Key { .. } | Command::Click { .. } | Command::Drag { .. } => {
+                self.typed = None;
+                self.typed_in_bar = false;
+            }
             _ => {}
         }
     }
 
+    fn focus_bar(&mut self) {
+        if let Some(address) = self.unopened.clone() {
+            self.typed = Some(Typed::Text(Some(address)));
+            self.typed_in_bar = true;
+        } else if !self.typed_in_bar {
+            self.typed = None;
+        }
+    }
+
     fn submit(&mut self) {
+        let in_bar = self.typed_in_bar;
+        self.typed_in_bar = false;
         match self.typed.take() {
             Some(Typed::Text(site)) => {
+                if in_bar {
+                    self.bar_typed = false;
+                    self.unopened = None;
+                }
                 self.current = site;
                 self.pending = self.current.is_some();
                 self.search_page = false;
@@ -247,6 +292,10 @@ impl Sites {
                 self.failure_counted = false;
             }
             Some(Typed::Search) => {
+                if in_bar {
+                    self.bar_typed = false;
+                    self.unopened = None;
+                }
                 self.current = None;
                 self.pending = true;
                 self.search_page = true;
@@ -259,6 +308,9 @@ impl Sites {
 
     fn reload(&mut self) {
         self.typed = None;
+        self.typed_in_bar = false;
+        self.bar_typed = false;
+        self.unopened = None;
         self.pending = true;
         self.failure_counted = false;
     }
@@ -316,6 +368,8 @@ impl Sites {
                     // A different address in the title is not proof that the
                     // original submission failed (it may have redirected).
                     self.pending &= self.current.is_none();
+                    self.bar_typed = false;
+                    self.unopened = None;
                     self.current = Some(key.to_owned());
                 }
             }
@@ -350,6 +404,8 @@ impl Sites {
                 self.failures.retain(|(s, _)| s != current);
             }
             self.pending = false;
+            self.bar_typed = false;
+            self.unopened = None;
             if !web_app {
                 self.current = None;
             }
@@ -393,6 +449,11 @@ impl TaskMachine {
                 let site = site(&host);
                 self.sites.blocked(site).then(|| site.to_owned())
             }
+            Command::Key { keysyms }
+                if keysyms.as_slice() == [KEY_Return] && self.bar_key_before_enter(round) =>
+            {
+                self.sites.bar_blocked().map(str::to_owned)
+            }
             // The picture describes the page *before* this reply's inputs.
             // An earlier queued Enter or click may already be taking us away.
             Command::Wait { ms } if *ms > 1000 && round.input_lines_seen == 0 => {
@@ -426,7 +487,7 @@ mod tests {
         let command = Command::Type {
             text: "https://example.org/\n".into(),
         };
-        sites.acted(&command, Some("example.org"), false, false);
+        sites.acted(&command, Some("example.org"), false, false, false);
         sites.failed();
         let scene = browser_scene("other.net - Google Chrome");
         let window = AppWindow::Browser;
