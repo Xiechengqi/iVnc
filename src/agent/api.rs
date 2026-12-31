@@ -36,6 +36,12 @@ fn task_json(view: TaskView, detail: bool) -> Value {
         "usage": view.usage,
         "elapsed_running": view.elapsed_running,
     });
+    if let Some(app) = view.start_app {
+        value["start_app"] = app.into();
+    }
+    if let Some(schedule) = view.schedule {
+        value["schedule"] = serde_json::json!(schedule);
+    }
     if let Some(picture) = view.picture {
         value["picture"] = picture.number.into();
     }
@@ -176,6 +182,69 @@ pub async fn undo_memory(
     }
 }
 
+pub async fn schedules(
+    State(state): State<Arc<SharedState>>,
+    path: Option<Path<String>>,
+    method: Method,
+    headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
+    body: Bytes,
+) -> Response {
+    let response = if !state.config.agent.enabled || crate::remote::worker::is_worker() {
+        not_found()
+    } else if method != Method::GET && !crate::remote::gateway::same_origin(&headers) {
+        (StatusCode::FORBIDDEN, "Invalid request origin").into_response()
+    } else {
+        let result = blocking(move || {
+            let service = state.agent_service()?;
+            let now = super::service::timestamp();
+            match (method, path.as_ref().map(|Path(id)| id.as_str())) {
+                (Method::GET, None) if query.contains_key("rule") => {
+                    let rule: super::schedule::Rule = serde_json::from_str(&query["rule"])
+                        .map_err(|_| ApiError::new("schedule_rule", "Invalid schedule rule"))?;
+                    let zone = query.get("zone").ok_or_else(super::schedule::invalid)?;
+                    Ok(serde_json::json!({"next_run":rule.preview(zone, now)?}))
+                }
+                (Method::GET, None) => service.schedules(),
+                (Method::POST, Some(id)) => {
+                    let task = service.run_now(id, now)?;
+                    Ok(serde_json::json!({"conversation":task.conversation, "task":task.id}))
+                }
+                (Method::DELETE, Some(id)) => {
+                    service.delete_schedule(id)?;
+                    Ok(serde_json::json!({"ok":true}))
+                }
+                (Method::POST, None) | (Method::PUT, Some(_)) => {
+                    let body =
+                        serde_json::from_slice(&body).map_err(|_| super::schedule::invalid())?;
+                    let id = path.as_ref().map(|Path(id)| id.as_str());
+                    Ok(serde_json::json!({"schedule":service.edit_schedule(id, body, now)?}))
+                }
+                _ => Err(super::schedule::invalid()),
+            }
+        })
+        .await;
+        match result {
+            Ok(body) => json_response(StatusCode::OK, body),
+            Err(error) => {
+                let status = match error.code {
+                    "schedule_unknown" => StatusCode::NOT_FOUND,
+                    "task_running" | "schedule_changed" | "schedule_limit" => StatusCode::CONFLICT,
+                    "schedule_io" | "internal" => StatusCode::INTERNAL_SERVER_ERROR,
+                    _ => StatusCode::BAD_REQUEST,
+                };
+                error_response(status, error)
+            }
+        }
+    };
+    let mut response = response;
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
 pub async fn conversations(
     State(state): State<Arc<SharedState>>,
     path: Option<Path<String>>,
@@ -200,9 +269,10 @@ pub async fn conversations(
             .transpose()?;
         let service = state.agent_service()?;
         match (method, id) {
-            (Method::GET, None) => Ok(serde_json::json!({
-                "conversations": service.conversations()?
-            })),
+            (Method::GET, None) => {
+                let (conversations, enabled) = service.conversations()?;
+                Ok(serde_json::json!({"conversations": conversations, "enabled_schedules": enabled}))
+            }
             (Method::GET, Some(id)) => {
                 let tasks: Vec<_> = service
                     .conversation_tasks(id)?
@@ -396,6 +466,69 @@ mod tests {
             .await
             .unwrap();
         serde_json::from_slice(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn schedule_api_checks_origins_and_keeps_partial_edits_private() {
+        let state = test_state(true);
+        let create = json!({"text":"inbox", "zone":"UTC", "enabled":false,
+            "rule":{"kind":"hourly","hours":2,"minute":15}});
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "localhost".parse().unwrap());
+        headers.insert(header::ORIGIN, "https://other.example".parse().unwrap());
+        let request = |method, path: Option<String>, headers, value: Value| {
+            schedules(
+                State(state.clone()),
+                path.map(Path),
+                method,
+                headers,
+                axum::extract::Query(Default::default()),
+                Bytes::from(value.to_string()),
+            )
+        };
+        let rejected = request(Method::POST, None, headers, create.clone()).await;
+        assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
+        assert_eq!(rejected.headers()[header::CACHE_CONTROL], "no-store");
+        let saved = request(Method::POST, None, HeaderMap::new(), create).await;
+        assert_eq!(saved.status(), StatusCode::OK);
+        let id = body_json(saved).await["schedule"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let updated = request(
+            Method::PUT,
+            Some(id.clone()),
+            HeaderMap::new(),
+            json!({"text":"mail"}),
+        )
+        .await;
+        let updated = body_json(updated).await;
+        assert_eq!(updated["schedule"]["rule"]["hours"], 2);
+        assert_eq!(updated["schedule"]["enabled"], false);
+        let list = request(Method::GET, None, HeaderMap::new(), Value::Null).await;
+        assert_eq!(list.headers()[header::CACHE_CONTROL], "no-store");
+        let list = body_json(list).await;
+        assert_eq!(list["schedules"].as_array().unwrap().len(), 1);
+        assert_eq!(list["schedules"][0]["text"], "mail");
+        let run = request(
+            Method::POST,
+            Some(id.clone()),
+            HeaderMap::new(),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(body_json(run).await["code"], "agent_not_configured");
+        let delete = request(
+            Method::DELETE,
+            Some(id.clone()),
+            HeaderMap::new(),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(delete.status(), StatusCode::OK);
+        let missing = request(Method::DELETE, Some(id), HeaderMap::new(), Value::Null).await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        assert_eq!(body_json(missing).await["code"], "schedule_unknown");
     }
 
     #[tokio::test]

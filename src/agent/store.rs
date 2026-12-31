@@ -21,6 +21,8 @@ use std::{
     time::Duration,
 };
 
+mod schedules;
+
 const KEY_AAD: &str = "agent.settings.key";
 const TASK_VERSION: u8 = 1;
 const HISTORY_LIMIT: usize = 200;
@@ -142,6 +144,7 @@ impl std::fmt::Debug for SettingsPatch {
 }
 
 pub struct AgentStore {
+    pub(super) schedule_changes: tokio::sync::watch::Sender<()>,
     db: Mutex<Connection>,
     secrets: crate::secrets::SecretBox,
     pending: Mutex<HashMap<u64, Box<TaskRecord>>>,
@@ -246,6 +249,11 @@ impl AgentStore {
                ended INTEGER NOT NULL DEFAULT 0,
                data BLOB
              );
+             CREATE TABLE IF NOT EXISTS schedules (
+               id TEXT PRIMARY KEY,
+               version INTEGER NOT NULL,
+               data BLOB NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS memories (
                id TEXT PRIMARY KEY,
                app TEXT NOT NULL,
@@ -263,6 +271,7 @@ impl AgentStore {
         )
         .map_err(|e| e.to_string())?;
         Ok(Self {
+            schedule_changes: tokio::sync::watch::channel(()).0,
             db: Mutex::new(db),
             secrets,
             pending: Mutex::default(),
@@ -719,7 +728,12 @@ impl AgentStore {
         }
         let mut pruned = Vec::new();
         if ended {
-            self.prune_ended_tx(&tx, &mut pruned).map_err(|_| ())?;
+            self.prune_ended_tx(
+                &tx,
+                &mut pruned,
+                record.view.schedule.is_some() || record.view.schedule_follow_up,
+            )
+            .map_err(|_| ())?;
         }
         tx.commit().map_err(|_| ())?;
         self.remove_tasks(&pruned);
@@ -858,15 +872,17 @@ impl AgentStore {
         &self,
         tx: &rusqlite::Transaction<'_>,
         pruned: &mut Vec<u64>,
+        scheduled: bool,
     ) -> rusqlite::Result<()> {
         let mut count: usize =
             tx.query_row("SELECT COUNT(*) FROM tasks WHERE ended=1", [], |row| {
                 row.get(0)
             })?;
-        if count <= HISTORY_LIMIT {
+        if count <= HISTORY_LIMIT && (!scheduled || count <= 30) {
             return Ok(());
         }
         let mut active = HashSet::new();
+        let mut runs: HashMap<u64, Vec<u64>> = HashMap::new();
         let mut groups: HashMap<u64, Vec<u64>> = HashMap::new();
         let mut query =
             tx.prepare("SELECT id,ended,data FROM tasks WHERE data IS NOT NULL ORDER BY id")?;
@@ -877,11 +893,20 @@ impl AgentStore {
             let Some(record) = self.decode_task(id, ended, &row.get::<_, Vec<u8>>(2)?) else {
                 continue;
             };
-            if ended {
+            if ended && (record.view.schedule.is_some() || record.view.schedule_follow_up) {
+                runs.entry(record.view.conversation).or_default().push(id);
+                count -= 1;
+            } else if ended {
                 groups.entry(record.view.conversation).or_default().push(id);
             } else {
                 active.insert(record.view.conversation);
             }
+        }
+        // Scheduled conversations have their own quota so they cannot evict user tasks.
+        for ids in runs.values() {
+            let old = &ids[..ids.len().saturating_sub(30)];
+            Self::delete_ids(tx, old)?;
+            pruned.extend(old);
         }
         let mut groups: Vec<_> = groups.into_iter().collect();
         groups.sort_by_key(|(_, ids)| ids.last().copied());
@@ -934,6 +959,7 @@ impl AgentStore {
             .map(|record| record.view.id)
             .collect();
         Self::delete_ids(&tx, &ids).map_err(|e| e.to_string())?;
+        self.detach_schedules(&tx, &ids)?;
         tx.commit().map_err(|e| e.to_string())?;
         self.remove_tasks(&ids);
         Ok(ids)
@@ -999,7 +1025,8 @@ impl AgentStore {
     pub(super) fn delete_tasks(&self, id: Option<u64>) -> Result<Vec<u64>, String> {
         let mut db = self.db.lock().unwrap();
         self.flush(&mut db);
-        let mut stmt = db
+        let tx = db.transaction().map_err(|e| e.to_string())?;
+        let mut stmt = tx
             .prepare("DELETE FROM tasks WHERE ended=1 AND (?1 IS NULL OR id=?1) RETURNING id")
             .map_err(|e| e.to_string())?;
         let rows = stmt
@@ -1008,6 +1035,9 @@ impl AgentStore {
         let ids = rows
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?;
+        drop(stmt);
+        self.detach_schedules(&tx, &ids)?;
+        tx.commit().map_err(|e| e.to_string())?;
         self.remove_tasks(&ids);
         Ok(ids)
     }
@@ -1643,6 +1673,40 @@ mod tests {
             assert!(!data.windows(text.len()).any(|w| w == text.as_bytes()));
         }
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn scheduled_conversations_keep_thirty_including_follow_ups_and_leave_user_history_intact() {
+        let store = AgentStore::in_memory();
+        for _ in 0..200 {
+            write(&store, Input::Stop);
+        }
+        let run = crate::agent::schedule::Run {
+            id: "mail".into(),
+            rule: crate::agent::schedule::Rule::Hourly {
+                hours: 1,
+                minute: 0,
+                window: None,
+            },
+        };
+        for i in 0..34 {
+            let now = Instant::now();
+            let mut r = record(&mut task(&store, now), Input::Stop, now);
+            r.view.conversation = 201;
+            if i % 2 == 0 {
+                r.view.schedule = Some(run.clone());
+            } else {
+                r.view.schedule_follow_up = true;
+            }
+            store.write_task(&mut store.db.lock().unwrap(), &r).unwrap();
+        }
+        let ids: Vec<_> = store
+            .tasks(true, None)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.view.id)
+            .collect();
+        assert_eq!(ids, (1..=200).chain(205..=234).rev().collect::<Vec<_>>());
     }
 
     #[test]

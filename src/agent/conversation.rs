@@ -17,6 +17,10 @@ pub(super) struct Conversation {
     pub time: u64,
     pub state: TaskState,
     pub task_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unread: bool,
 }
 
 fn block(record: &TaskRecord, request_offset: Option<i16>, limit: Option<usize>) -> String {

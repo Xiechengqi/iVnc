@@ -1,5 +1,6 @@
 import chatStyles from './agent-chat.css?inline';
 import { getLang, onLangChange } from './lib/i18n.js?v=1';
+import { ruleText, scheduleLabel } from './agent-schedule-text.js';
 import { appendLinks, sourceUrl, parseAnswer, renderAnswer, answerCopy, answerLine } from './agent-answer.js';
 import {
     tr, live, ended, asking, stateText, durationText, createEndTimeFormatter, createActivity, pauseText, errorText, commandText,
@@ -10,7 +11,7 @@ const strings = {
     zh: {
         messages: '对话消息', message: '消息', prompt: '要我在桌面上做什么？', input: '要我做什么？',
         follow: '接着说…', add: '补充或更正，下一步开始生效', answer: '输入回答，任务会继续',
-        other: '另一个对话的任务还没结束。', retry: '再做一次',
+        other: '另一个对话的任务还没结束。', retry: '再做一次', schedule: '定时再做',
         setup: '还差一步：配置 AI 模型', setupAction: '配置模型',
         examples: {
             screen: ['看看有哪些应用可以使用', '总结当前打开的页面', '找出画面中的日期和金额'],
@@ -33,7 +34,7 @@ const strings = {
     en: {
         messages: 'Messages', message: 'Message', prompt: 'What should I do on the desktop?', input: 'What should I do?',
         follow: 'Continue the conversation…', add: 'Add instructions or a correction for the next step', answer: 'Answer to continue the task',
-        other: 'A task in another conversation is still active.', retry: 'Do it again',
+        other: 'A task in another conversation is still active.', retry: 'Do it again', schedule: 'Schedule this',
         setup: 'One step left: set up an AI model', setupAction: 'Set up model',
         examples: {
             screen: ['Show me which applications are available', 'Summarize the open page', 'Find dates and amounts on the screen'],
@@ -303,7 +304,7 @@ function renderPictures(parent, numbers, card, picture) {
     if (grid.childElementCount) parent.append(grid);
 }
 
-export function createAgentChat(host, { client, onSelect, onMissing, onTarget = () => {}, desktop, screenLink } = {}) {
+export function createAgentChat(host, { client, onSelect, onMissing, onSchedule, onTarget = () => {}, desktop, screenLink } = {}) {
     // The desktop loads its entry module directly, without a stylesheet link.
     if (!document.getElementById('ivnc-chat-styles')) {
         const style = document.createElement('style');
@@ -599,6 +600,16 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
         screen.onmousedown = event => { if (document.activeElement === input) event.preventDefault(); };
         const stop = button('chat-stop', tr('stop'), () => control('stop'));
         const again = button('chat-again', t().retry, () => fill(task.request));
+        const schedule = onSchedule && !task.schedule && button('chat-schedule', t().schedule, () => onSchedule(card.task));
+        if (task.schedule) {
+            const link = node('a', 'chat-scheduled', scheduleLabel() + ' · ' + ruleText(task.schedule.rule));
+            link.href = '/ai#schedules/' + encodeURIComponent(task.schedule.id);
+            if (desktop) {
+                link.target = '_blank';
+                link.rel = 'noopener noreferrer';
+            }
+            info.append(link);
+        }
         const copyAnswer = button('chat-copy', t().copy, () => copy(answerCopy(card.blocks, n => {
             const info = card.task.pictures?.find(p => p.number === n);
             const address = sourceUrl(card.task.links?.pictures?.[n]);
@@ -606,6 +617,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
         }, card.task.links?.numbered), copyAnswer));
         // Copy stays in place when the buttons before it change at the end.
         actions.append(pause, screen, stop, again, copyAnswer);
+        if (schedule) again.after(schedule);
         info.append(heading, activity, detail, time, actions);
         body.append(info);
         const meta = node('div', 'chat-meta');
@@ -717,6 +729,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
             pause.disabled = stop.disabled = !connected;
             copyAnswer.hidden = !hasAnswer(next);
             again.hidden = !done;
+            if (schedule) schedule.hidden = next.state !== 'done';
             const count = next.step_count ?? next.steps?.at(-1)?.number ?? 0;
             card.count = tr('stepCount')(count);
             stats.textContent = metrics(next);
@@ -787,6 +800,16 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
         examples.texts = texts;
     }
 
+    let newest, seen;
+    function markSeen() {
+        if (!newest?.schedule || !ended(newest) || seen === newest.id || !connected
+            || document.hidden || !host.getClientRects().length || host.closest('[inert]')) return;
+        const id = seen = newest.id;
+        client.seen(newest.conversation, id).catch(() => {
+            if (seen === id) seen = null;
+        });
+    }
+
     function render() {
         if (destroyed) return;
         const visible = current && current.conversation === selected;
@@ -811,7 +834,8 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
         }
         refreshTarget();
         watchControls(own() ? cards.get(current.id) : null);
-        const last = thread.at(-1);
+        const last = newest = thread.at(-1);
+        markSeen();
         onTarget(last?.target);
         renderInput();
         announce(busy() ? current : last);
@@ -904,6 +928,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
         for (const card of cards.values()) if (ended(card.task)) updateTime(card);
     }
     document.addEventListener('visibilitychange', refreshEndTimes);
+    document.addEventListener('visibilitychange', markSeen);
     const clock = setInterval(() => {
         if (new Date().toDateString() !== endTimes.today) refreshEndTimes();
         const card = cards.get(current?.id);
@@ -952,7 +977,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
     if (client.state().connected) receive({ type: 'snapshot' });
     translate();
     return {
-        select, refreshTarget, refreshActivity, screenDone,
+        select, refreshTarget, refreshActivity, screenDone, markSeen,
         showError(e) { error.textContent = errorText(e); },
         focus() {
             (box.hidden ? busy() ? view : settings : input).focus({ preventScroll: true });
@@ -970,6 +995,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onTarget = 
             unmessage();
             loading?.abort();
             document.removeEventListener('visibilitychange', refreshEndTimes);
+            document.removeEventListener('visibilitychange', markSeen);
             clearInterval(clock);
             clearTimeout(copyTimer);
             observer.disconnect();

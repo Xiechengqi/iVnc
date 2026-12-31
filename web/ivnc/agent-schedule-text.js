@@ -1,0 +1,28 @@
+import { getLang } from './lib/i18n.js?v=1';
+
+export const pad = number => String(number).padStart(2, '0');
+export const days = [1, 2, 3, 4, 5, 6, 7];
+export const dayNames = () => getLang() === 'zh'
+    ? ['周一', '周二', '周三', '周四', '周五', '周六', '周日']
+    : ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+export const scheduleLabel = () => getLang() === 'zh' ? '定时任务' : 'Scheduled tasks';
+
+export function ruleText(rule) {
+    const zh = getLang() === 'zh';
+    if (rule.kind === 'once') {
+        const day = new Intl.DateTimeFormat(getLang(), { month: 'short', day: 'numeric', timeZone: 'UTC' });
+        return day.format(new Date(rule.date)) + ' ' + rule.time + (zh ? '，仅一次' : ', once');
+    }
+    if (rule.kind === 'hourly') {
+        const n = rule.hours;
+        const interval = zh ? `每 ${n} 小时` : n === 1 ? 'Every hour' : `Every ${n} hours`;
+        const minute = rule.minute ? (zh ? '，第 ' : ' at minute ') + pad(rule.minute) + (zh ? ' 分' : '') : '';
+        const window = rule.window?.map(h => pad(h) + ':00').join('–');
+        return interval + minute + (window ? ' · ' + window : '');
+    }
+    const week = rule.weekdays.join('');
+    const label = week === '1234567' ? (zh ? '每天' : 'Every day')
+        : week === '12345' ? (zh ? '工作日' : 'Weekdays')
+        : rule.weekdays.map(i => dayNames()[i - 1]).join(zh ? '、' : ', ');
+    return label + ' ' + rule.time;
+}

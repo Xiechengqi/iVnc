@@ -46,6 +46,26 @@
 .ai-talks button:first-child:hover { border-color: var(--chat-accent); }
 .ai-talks b, .ai-talks small { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ai-talks b { font-weight: 550; }
+.ai-scheduled b::before {
+    content: "";
+    display: inline-block;
+    width: 13px;
+    height: 13px;
+    margin-right: 6px;
+    border: 1.5px solid currentColor;
+    border-radius: 50%;
+    background: linear-gradient(currentColor, currentColor) 50% 25% / 1px 5px no-repeat,
+        linear-gradient(currentColor, currentColor) 70% 55% / 4px 1px no-repeat;
+}
+.ai-unread small::before {
+    content: "";
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    margin-right: 6px;
+    border-radius: 50%;
+    background: var(--chat-accent);
+}
 .ai-talks small { font-size: 13px; color: var(--chat-muted); }
 .ai-delete {
     position: absolute;
@@ -255,7 +275,8 @@
 .chat-result .chat-time time { margin-right: .25em; }
 /* Only the steps, duration and app name may be truncated. */
 .chat-result .chat-time span { flex: 1; width: 0; overflow: hidden; text-overflow: ellipsis; }
-.agent-chat :is(.chat-copy, .chat-again) { border-color: transparent; padding: 6px; }
+.chat-scheduled { color: var(--chat-accent); font-size: 13px; flex-basis: 100%; }
+.agent-chat :is(.chat-copy, .chat-again, .chat-schedule) { border-color: transparent; padding: 6px; }
 .agent-chat .chat-shot {
     flex: 0 0 220px;
     display: grid;

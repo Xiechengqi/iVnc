@@ -40,6 +40,8 @@ use std::{
 };
 use tokio::sync::{broadcast, mpsc, watch};
 
+mod scheduler;
+
 const CURSOR_EVENTS: usize = 64;
 const ANNOTATION_EVENTS: usize = 64;
 // Leave a few milliseconds of the 300 ms budget for timer granularity and dispatch.
@@ -684,11 +686,55 @@ impl Targets {
             .as_ref()
             .ok_or("Application management is unavailable")?;
         let (app, status) = self.resolve(name)?;
+        self.connect_app(
+            apps,
+            app,
+            status,
+            start,
+            connected.then_some(current),
+            on_started,
+        )
+        .await
+    }
+
+    pub(super) async fn start_scheduled_app(
+        &self,
+        target: &Target,
+    ) -> Result<(AgentPort, AgentEvents), String> {
+        let Target::App { id, .. } = target else {
+            return Err("No application selected".into());
+        };
+        let apps = self
+            .apps
+            .as_ref()
+            .ok_or("Application management is unavailable")?;
+        let app = apps.store().get(id)?;
+        let (status, worker) = apps.runtime(id);
+        eligible(&app, worker)?;
+        tokio::time::timeout(
+            super::task::APP_TIMEOUT,
+            self.connect_app(apps, app, status, true, None, |_, _| {}),
+        )
+        .await
+        .map_err(|_| "Timed out starting application")??
+        .map(|(_, port, events)| (port, events))
+        .ok_or_else(|| "Could not connect to application".into())
+    }
+
+    async fn connect_app(
+        &self,
+        apps: &Arc<dyn Applications>,
+        app: ManagedApp,
+        status: AppStatus,
+        start: bool,
+        connected: Option<&Target>,
+        on_started: impl FnOnce(String, String) + Send + 'static,
+    ) -> Result<Option<(Retarget, AgentPort, AgentEvents)>, String> {
         let launching = status != AppStatus::Running;
         if launching && !start {
             return Err("Application is not running. Use start to launch it.".into());
         }
-        if !launching && connected && matches!(current, Target::App { id, .. } if id == &app.id) {
+        if !launching && matches!(connected, Some(Target::App { id, .. }) if id == &app.id) {
             return Ok(None);
         }
         let target = Target::App {
@@ -759,6 +805,7 @@ type Published = Option<(TaskView, Value)>;
 struct ServiceEvents {
     views: watch::Receiver<Published>,
     history: watch::Receiver<()>,
+    schedules: watch::Receiver<()>,
     cursors: broadcast::Receiver<CursorNotice>,
     annotations: broadcast::Receiver<Annotation>,
     configured: watch::Receiver<bool>,
@@ -797,6 +844,7 @@ struct ServiceState {
     task: Option<TaskEntry>,
     // A manual pause can be queued ahead of a correction before its view is published.
     pause_requested: bool,
+    scheduled_deadline: Option<u64>,
 }
 
 struct ServiceInner {
@@ -839,11 +887,13 @@ impl AgentService {
         agent_sender: mpsc::UnboundedSender<crate::compositor::agent_seat::AgentRequest>,
         observer: Arc<crate::compositor::observer::Observer>,
     ) -> Self {
-        Self::with_connector(
+        let service = Self::with_connector(
             store,
             apps.map(|apps| apps as Arc<dyn Applications>),
             production_connector(agent_sender, observer),
-        )
+        );
+        service.spawn_scheduler();
+        service
     }
 
     fn with_connector(
@@ -884,6 +934,7 @@ impl AgentService {
         ServiceEvents {
             views: self.inner.views.subscribe(),
             history: self.inner.history.subscribe(),
+            schedules: self.inner.store.schedule_changes.subscribe(),
             cursors: self.inner.cursors.subscribe(),
             annotations: self.inner.annotations.subscribe(),
             configured: self.inner.configured.subscribe(),
@@ -1027,6 +1078,9 @@ impl AgentService {
                     }
                 }
             }
+            machine.schedule_follow_up = prior
+                .iter()
+                .any(|r| r.view.schedule.is_some() || r.view.schedule_follow_up);
             machine.follow_up(
                 conversation,
                 conversation_context(&prior, utc_offset),
@@ -1038,10 +1092,14 @@ impl AgentService {
         Ok(self.launch(&mut state, machine, Input::Start { text }, engine))
     }
 
-    pub(super) fn conversations(&self) -> Result<Vec<Conversation>, ApiError> {
+    pub(super) fn conversations(&self) -> Result<(Vec<Conversation>, usize), ApiError> {
+        let schedules = self.inner.store.schedules()?;
         let mut groups = BTreeMap::new();
         for task in self.history(None)? {
             let (_, group) = groups.entry(task.conversation).or_insert_with(|| {
+                let schedule = schedules
+                    .iter()
+                    .find(|s| s.conversation == Some(task.conversation));
                 (
                     task.id,
                     Conversation {
@@ -1050,6 +1108,10 @@ impl AgentService {
                         state: task.state,
                         title: String::new(),
                         task_count: 0,
+                        schedule: schedule.map(|s| s.id.clone()),
+                        unread: task.schedule.is_some()
+                            && task.ended_at.is_some()
+                            && schedule.is_some_and(|s| task.id > s.seen),
                     },
                 )
             });
@@ -1058,7 +1120,10 @@ impl AgentService {
         }
         let mut groups: Vec<_> = groups.into_values().collect();
         groups.sort_by_key(|(id, _)| std::cmp::Reverse(*id));
-        Ok(groups.into_iter().map(|(_, group)| group).collect())
+        Ok((
+            groups.into_iter().map(|(_, group)| group).collect(),
+            schedules.iter().filter(|s| s.enabled).count(),
+        ))
     }
 
     pub(super) fn conversation_tasks(&self, id: u64) -> Result<Vec<TaskView>, ApiError> {
@@ -1111,6 +1176,7 @@ impl AgentService {
         ));
         let view = handle.view.borrow().clone();
         state.task = Some(TaskEntry::Live(Arc::clone(&handle)));
+        state.scheduled_deadline = None;
         state.pause_requested = false;
         self.inner
             .views
@@ -1157,6 +1223,7 @@ impl AgentService {
         if entry.id() != id {
             return Err(task_ended());
         }
+        let scheduled = entry.read(|v| v.schedule.is_some());
         match entry {
             TaskEntry::Live(handle) => {
                 let model = match model {
@@ -1190,15 +1257,22 @@ impl AgentService {
                 self.launch(&mut state, machine, input, engine);
             }
         }
+        if scheduled {
+            state.scheduled_deadline = None;
+            self.inner.store.schedule_changes.send_replace(());
+        }
         Ok(())
     }
 
     pub fn stop(&self) -> Result<(), ApiError> {
-        let mut state = self.inner.state.lock().unwrap();
+        self.stop_locked(&mut self.inner.state.lock().unwrap(), timestamp())
+    }
+
+    fn stop_locked(&self, state: &mut ServiceState, now: u64) -> Result<(), ApiError> {
         match state.task.as_mut().ok_or_else(no_task)? {
             TaskEntry::Live(handle) => handle.stop(),
             TaskEntry::Restored(record) if record.view.ended_at.is_none() => {
-                record.stop(timestamp());
+                record.stop(now);
                 self.inner.store.enqueue(record.clone());
                 self.inner
                     .views
@@ -1643,6 +1717,10 @@ async fn write_browser(
                 changed.map_err(|_| ())?;
                 send_json(&mut sink, serde_json::json!({"type":"history"})).await?;
             }
+            changed = events.schedules.changed() => {
+                changed.map_err(|_| ())?;
+                send_json(&mut sink, serde_json::json!({"type":"schedules"})).await?;
+            }
             annotation = events.annotations.recv() => {
                 if let Ok(mark) = annotation {
                     let mut message = serde_json::json!(mark.drawing);
@@ -1704,6 +1782,10 @@ enum ClientMessage {
     Say {
         text: String,
     },
+    Seen {
+        conversation: u64,
+        task: u64,
+    },
     Pause,
     Resume,
     Stop,
@@ -1739,6 +1821,7 @@ fn handle_client_text(service: &AgentService, text: &str) -> Value {
                 .map(|view| reply["conversation"] = view.conversation.into())
         }),
         Ok(ClientMessage::Say { text }) => validate_text(&text).and_then(|_| service.say(text)),
+        Ok(ClientMessage::Seen { conversation, task }) => service.seen(conversation, task),
         Ok(ClientMessage::Pause) => service.pause(),
         Ok(ClientMessage::Resume) => service.resume(),
         Ok(ClientMessage::Stop) => service.stop(),

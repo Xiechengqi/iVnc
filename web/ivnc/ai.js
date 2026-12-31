@@ -5,6 +5,7 @@ import { createAgentNotice } from './agent-notice.js';
 import { setPageStatus } from './page-mark.js';
 import { createAgentChat } from './agent-chat.js';
 import { createConversationList } from './agent-list.js';
+import { createSchedules } from './agent-schedules.js';
 import { tr } from './agent-text.js';
 
 const strings = {
@@ -25,13 +26,16 @@ screenLink.className = 'chat-go-screen';
 const open = byId('open-list'), close = byId('close-list'), create = byId('new-talk');
 const mobile = matchMedia('(max-width: 760px)');
 const client = createAgentClient();
+const entry = byId('open-schedules');
+const schedules = createSchedules({ host: byId('schedules'), entry, client, navigate, notice });
 const chat = createAgentChat(byId('chat'), {
     client, screenLink, onSelect: navigate, onMissing: missing,
+    onSchedule: task => navigate('schedules/new', false, task),
     onTarget(target) {
         desktop.href = screenLink.href = target?.app ? '/?app=' + encodeURIComponent(target.app) : '/';
     },
 });
-const conversations = createConversationList({ list, title, client, chat, choose, notice });
+const conversations = createConversationList({ list, title, client, chat, choose, notice, onCount: schedules.setCount });
 const reminders = createAgentNotice({ client, notice, open: navigate });
 desktop.before(reminders.button);
 let selected = null, noticeTimer;
@@ -47,20 +51,29 @@ function drawer(show) {
     main.inert = show;
     open.setAttribute('aria-expanded', String(show));
     if (show) close.focus();
+    else chat.markSeen();
 }
 
-function route() {
+function route(event, seed) {
     const hash = location.hash.slice(1);
-    if (hash && (!/^[1-9]\d*$/.test(hash) || !Number.isSafeInteger(Number(hash)))) return missing();
-    selected = hash ? Number(hash) : null;
+    const scheduling = /^schedules(?:\/[a-zA-Z0-9_-]+(?:\/edit)?)?$/.test(hash);
+    if (!scheduling && hash && (!/^[1-9]\d*$/.test(hash) || !Number.isSafeInteger(Number(hash)))) return missing();
+    if (event && !schedules.canLeave(hash)) {
+        history.pushState(null, '', '#' + selected);
+        return;
+    }
+    selected = scheduling ? hash : hash ? Number(hash) : null;
     drawer(false);
-    conversations.select(selected);
-    chat.select(selected);
+    conversations.select(scheduling ? 'schedules' : selected);
+    byId('chat').hidden = scheduling;
+    chat.select(scheduling ? undefined : selected);
+    schedules.select(scheduling ? hash : null, seed);
 }
 
-function navigate(id) {
-    if (id !== selected) history.pushState(null, '', id ? '#' + id : location.pathname);
-    route();
+function navigate(id, replace = false, seed) {
+    if (!schedules.canLeave(id)) return;
+    if (id !== selected) history[replace ? 'replaceState' : 'pushState'](null, '', id ? '#' + id : location.pathname);
+    route(null, seed);
 }
 
 function missing() {
@@ -96,6 +109,7 @@ function fitViewport() {
 open.onclick = () => drawer(true);
 close.onclick = () => { drawer(false); open.focus(); };
 create.onclick = () => choose(null);
+entry.onclick = () => choose('schedules');
 byId('skip').onclick = () => title.focus();
 nav.onkeydown = event => {
     if (event.key === 'Escape' && main.inert) close.click();
@@ -112,6 +126,7 @@ window.addEventListener('pagehide', event => {
         untranslate();
         reminders.destroy();
         conversations.destroy();
+        schedules.destroy();
         chat.destroy();
         client.destroy();
     }
