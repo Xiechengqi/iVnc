@@ -178,13 +178,8 @@ async function openSettings(page) {
     await gear.waitFor({ state: 'attached' });
     if (!await gear.isVisible()) {
         const assist = page.locator('.toolbar-assist');
-        if (await assist.isVisible()) {
-            await assist.click();
-            const more = page.locator('.toolbar-assist-pager[data-page="more"]');
-            while (!await gear.isVisible() && await more.isVisible()) await more.click();
-        } else {
-            await page.locator('.toolbar-more').click();
-        }
+        if (await assist.isVisible()) await assist.click();
+        else await page.locator('.toolbar-more').click();
     }
     await gear.click();
 }

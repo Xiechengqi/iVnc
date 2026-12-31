@@ -215,7 +215,7 @@
     text-overflow: ellipsis;
 }
 .agent-sidebar[data-sheet] {
-    z-index: 1202;
+    z-index: 1602;
     border-radius: 13px 13px 0 0;
     border: none;
     border-top: 1px solid var(--chat-border);
@@ -255,7 +255,7 @@
     .agent-capsule:is(.asking, .has-error) .agent-capsule-main { font-size: 13px; }
     .agent-capsule:is(.asking, .has-error) .agent-capsule-action { padding-inline: 4px; font-size: 12px; }
 }
-/* Leave room for the floating accessibility shortcut beside a tall capsule. */
+/* Leave room for the floating Tools button beside a tall capsule. */
 @media (max-height: 820px) {
     .toolbar-assistive .agent-capsule:is(.asking, .has-error) .agent-capsule-main { padding-left: 42px; }
 }

@@ -350,8 +350,7 @@ async function another(t, browser, phone) {
     if (phone) {
         await page.locator('.toolbar-assist').tap();
         await popup(page).waitFor({ state: 'hidden' });
-        if (await page.locator('#console-btn[hidden]').count()) await page.locator('.toolbar-assist-pager[data-page="more"]').tap();
-        await page.locator('#console-btn:not([hidden])').tap();
+        await page.locator('#console-btn').tap();
     } else {
         await press(page.locator('#console-btn'));
         await popup(page).waitFor({ state: 'hidden' });
@@ -1062,6 +1061,57 @@ for (const engine of ['chromium', 'webkit']) test(engine + ' / toolbar tray', as
         assert(await dot());
         await page.evaluate(() => __ivncMediaCapture.stopAll());
         assert(!await dot());
+    });
+
+    await t.test('the touch panel keeps upload and keyboard activation in the tap and follows the built-in keyboard', async t => {
+        const page = await setup(t, true);
+        await page.emulateMedia({ reducedMotion: 'reduce' });
+        const assist = page.locator('.toolbar-assist'), panel = page.locator('.toolbar-assist-menu');
+        const keyboard = page.locator('.ivnc-virtual-keyboard'), key = panel.locator('#keyboard-toggle');
+        const start = await assist.boundingBox();
+        await page.evaluate(() => {
+            // The original click is still being dispatched when a synchronous
+            // file picker or text input activation runs.
+            let tap;
+            document.addEventListener('click', event => {
+                if (event.target.closest('#upload-btn, #keyboard-toggle')) tap = event;
+            }, true);
+            const inTap = () => tap?.isTrusted && tap.eventPhase !== Event.NONE && document.querySelector('.toolbar-assist-menu').hidden;
+            document.querySelector('#globalFileInput').onclick = event => { event.preventDefault(); window.uploadInTap = inTap(); };
+            __ivncInput._imeTextarea.addEventListener('focus', () => { window.focusInTap = inTap(); });
+        });
+        await assist.tap();
+        await panel.locator('#upload-btn').tap();
+        assert(await page.evaluate(() => window.uploadInTap));
+        await assist.tap();
+        await key.tap();
+        await keyboard.waitFor();
+        const moved = await assist.boundingBox(), keys = await keyboard.boundingBox();
+        assert(moved.y < start.y && moved.y + moved.height <= keys.y - 8);
+        await assist.tap();
+        const box = await panel.boundingBox();
+        assert(box.y + box.height <= keys.y - 8);
+        assert.equal(await key.getAttribute('aria-pressed'), 'true');
+        assert.equal(await key.locator('.toolbar-tool-label').innerText(), '键盘');
+        assert.equal(await key.getAttribute('aria-label'), '收起键盘');
+        await key.tap();
+        assert(await keyboard.isHidden());
+        assert.deepEqual(await assist.boundingBox(), start);
+        await assist.tap();
+        const tile = await key.boundingBox();
+        const touch = { pointerType: 'touch', clientX: tile.x + tile.width / 2, clientY: tile.y + tile.height / 2 };
+        await key.dispatchEvent('pointerdown', touch);
+        const mode = () => page.evaluate(() => Object.entries(localStorage).find(([name]) => name.endsWith('_mobile_keyboard_mode'))?.[1]);
+        await page.clock.runFor(649);
+        assert.notEqual(await mode(), 'system');
+        await page.clock.runFor(1);
+        assert.equal(await mode(), 'system');
+        await key.dispatchEvent('pointerup', touch);
+        await key.dispatchEvent('click');
+        await page.evaluate(() => { __ivncInput.toggleImeMode(false); window.focusInTap = false; });
+        await assist.tap();
+        await key.tap();
+        assert(await page.evaluate(() => window.focusInTap && __ivncInput.textInput.focused()));
     });
 
     await t.test('B5 touch opens only once and preserves the round tool in both orientations and on tablets', async t => {
