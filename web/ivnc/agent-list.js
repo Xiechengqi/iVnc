@@ -24,7 +24,8 @@ export function createConversationList({ list, title, client, chat, choose, noti
         const item = items.get(id);
         item?.button.setAttribute('aria-current', 'true');
         const task = client.state().task;
-        title.textContent = id === 'schedules' ? scheduleLabel() : item?.name.textContent || (id && task?.conversation === id && task.request) || tr('newTalk');
+        title.textContent = id === 'schedules' ? scheduleLabel() : id === 'assistants' ? tr('assistants')
+            : item?.name.textContent || (id && task?.conversation === id && task.request) || tr('newTalk');
         title.title = title.textContent;
     }
 
@@ -83,10 +84,13 @@ export function createConversationList({ list, title, client, chat, choose, noti
             remaining.delete(row.id);
             name.textContent = row.title;
             li.classList.toggle('ai-scheduled', !!row.schedule);
+            li.classList.toggle('ai-assistant', !!row.assistant);
             li.classList.toggle('ai-unread', !!row.unread);
             if (row.schedule) {
                 const unread = getLang() === 'zh' ? '未读' : 'Unread';
                 button.setAttribute('aria-label', [row.unread && unread, scheduleLabel(), row.title].filter(Boolean).join(' · '));
+            } else if (row.assistant) {
+                button.setAttribute('aria-label', tr('fromAssistant')(row.assistant.name) + ' · ' + row.title);
             } else button.removeAttribute('aria-label');
             const task = current?.conversation === row.id ? current : row;
             meta.textContent = [stateText(task), dates.format(row.time)].join(' · ');

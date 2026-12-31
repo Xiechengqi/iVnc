@@ -36,6 +36,7 @@ use xkbcommon::xkb::keysyms::{
 mod cleanup;
 mod own_window;
 mod page_loading;
+mod permission;
 mod readall;
 mod screen_returns;
 mod sites;
@@ -238,6 +239,14 @@ pub(super) struct TaskPicture {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub(super) struct TaskAssistant {
+    pub id: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct TaskView {
     #[serde(skip)]
     pub(super) target: Target,
@@ -248,6 +257,8 @@ pub struct TaskView {
     pub(super) start_app: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) schedule: Option<super::schedule::Run>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) assistant: Option<TaskAssistant>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) schedule_follow_up: bool,
     pub revision: u64,
@@ -280,6 +291,10 @@ pub struct TaskView {
     #[serde(default, skip_serializing_if = "super::sources::Links::is_empty")]
     pub(super) links: super::sources::Links,
     pub question: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) permission_click: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) permission_repeat: bool,
     pub summary: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tidying: bool,
@@ -294,6 +309,10 @@ pub struct TaskView {
 }
 
 impl TaskView {
+    pub(super) fn unattended(&self) -> bool {
+        self.schedule.is_some() || self.assistant.is_some()
+    }
+
     pub(super) fn step_count(&self) -> u64 {
         self.steps.last().map_or(0, |step| step.number)
     }
@@ -396,6 +415,8 @@ pub struct TaskRecord {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Continuation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_guarded_click: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     schedule_slots: Option<u8>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1612,6 +1633,8 @@ impl TaskRecord {
             self.remember(&saved.history, saved.cleanup.as_ref());
         }
         self.end_question = self.view.question.take();
+        self.view.permission_click = None;
+        self.view.permission_repeat = false;
         self.view.revision += 1;
         self.view.tidying = false;
         self.view.reason = None;
@@ -1984,6 +2007,7 @@ enum CommandOutcome {
     UnwrittenClose,
     KeptOpen,
     KeptTab,
+    NeedsPermission,
     WaitingForTabClose,
     Painted(usize),
     SameScreen,
@@ -2008,6 +2032,7 @@ impl CommandOutcome {
             Self::ProtectedClose(_)
                 | Self::UnwrittenClose
                 | Self::KeptTab
+                | Self::NeedsPermission
                 | Self::WaitingForTabClose
                 | Self::Painted(_)
                 | Self::SameScreen
@@ -2041,6 +2066,7 @@ impl CommandOutcome {
             Self::UnwrittenClose => cleanup::UNWRITTEN_CLOSE.into(),
             Self::KeptOpen => "not closed: the user asked to open it, so leave it open. Go on with the task or write done. Only if the user also asked to close it, repeat the close.".into(),
             Self::KeptTab => "not clicked: this tab was open before the task, so leave it open. Close only tabs you opened. Only if the user asked to close this one, repeat the click.".into(),
+            Self::NeedsPermission => "not done: waiting for the user's permission".into(),
             Self::WaitingForTabClose => "not pressed: the screen does not yet show that the last tab was closed. Reply wait 2000 then look.".into(),
             Self::Painted(_) => "not clicked: this spot did not react before and still looks the same, so scroll past the picture, open another page, or write done.".into(),
             Self::SameScreen => "not run: this already brought back the same screen".into(),
@@ -2075,6 +2101,7 @@ impl CommandOutcome {
             | Self::UnwrittenClose
             | Self::KeptOpen
             | Self::KeptTab
+            | Self::NeedsPermission
             | Self::WaitingForTabClose
             | Self::SameScreen
             | Self::OwnWindow
@@ -2156,6 +2183,7 @@ struct ActiveCommand {
     sequence: u64,
     id: u64,
     command: Command,
+    uses_permission: bool,
     site: Option<String>,
     search_submission: bool,
     in_bar: bool,
@@ -4091,6 +4119,7 @@ pub struct TaskMachine {
     id: u64,
     conversation: u64,
     schedule: Option<super::schedule::Run>,
+    pub(super) assistant: Option<TaskAssistant>,
     pub(super) schedule_follow_up: bool,
     pub(super) launch_app: bool,
     pub(super) target: Target,
@@ -4127,6 +4156,7 @@ pub struct TaskMachine {
     detail: Option<String>,
     error: Option<TaskError>,
     question: Option<String>,
+    permission: permission::Permission,
     summary: Option<String>,
     request_text: String,
     memory_history: memory::History,
@@ -4237,6 +4267,7 @@ impl TaskMachine {
             id,
             conversation: id,
             schedule: None,
+            assistant: None,
             schedule_follow_up: false,
             launch_app: false,
             cleanup: AppCleanup {
@@ -4276,6 +4307,7 @@ impl TaskMachine {
             detail: None,
             error: None,
             question: None,
+            permission: Default::default(),
             summary: None,
             request_text: String::new(),
             memory_history: memory::History::default(),
@@ -4375,7 +4407,7 @@ impl TaskMachine {
     }
 
     pub(super) fn allow_remember(&mut self) {
-        if self.apps_enabled {
+        if self.apps_enabled && self.assistant.is_none() {
             self.context.allow_remember();
         }
     }
@@ -4504,6 +4536,7 @@ impl TaskMachine {
         task.revision = view.revision;
         task.step_views_total = view.step_count();
         task.schedule = view.schedule;
+        task.assistant = view.assistant;
         task.request_text = view.request;
         task.set_zone(record.zone);
         task.schedule_slots = saved.schedule_slots;
@@ -4514,6 +4547,8 @@ impl TaskMachine {
         task.memory_offer = view.memory_offer;
         task.memory_history = saved.memory_history;
         task.question = view.question;
+        task.permission.pending = view.permission_click;
+        task.permission.last_click = saved.last_guarded_click;
         task.summary = view.summary;
         task.steps = view.steps;
         task.pages.titles = view.pages;
@@ -4570,6 +4605,7 @@ impl TaskMachine {
                 round.append_corrections(&mut history);
             }
             record.continuation = Some(Continuation {
+                last_guarded_click: self.permission.last_click.clone(),
                 schedule_slots: self.schedule_slots,
                 schedule_attempted: self.schedule_attempted,
                 schedule_retry: self.schedule_retry,
@@ -4732,6 +4768,7 @@ impl TaskMachine {
                 _ => None,
             },
             schedule: self.schedule.clone(),
+            assistant: self.assistant.clone(),
             schedule_follow_up: self.schedule_follow_up,
             revision: self.revision,
             state: self.state,
@@ -4767,6 +4804,12 @@ impl TaskMachine {
             },
             pages: self.pages.titles.clone(),
             question: self.question.clone(),
+            permission_click: self.permission.pending.clone(),
+            permission_repeat: self
+                .permission
+                .pending
+                .as_deref()
+                .is_some_and(|label| self.permission.repeated(label)),
             summary,
             pictures,
             placements,
@@ -5041,6 +5084,13 @@ impl TaskMachine {
         if !self.started {
             return;
         }
+        if self.assistant.is_some() {
+            if let Some(question) = &self.question {
+                self.permission.answer(question, &text, self.next_round);
+            } else {
+                self.permission = Default::default();
+            }
+        }
         self.new_schedule_request(&text);
         if self.context.can_remember {
             self.remember_notice = Some(Default::default());
@@ -5187,6 +5237,7 @@ impl TaskMachine {
         self.release_lease(effects);
         self.run_epoch += 1;
         self.state = TaskState::Paused;
+        self.permission.pause();
         self.stale_clicks = StaleClicks::default();
         self.reason = Some(reason);
         if reason == PauseReason::Takeover {
@@ -5255,6 +5306,7 @@ impl TaskMachine {
         self.detail = None;
         self.error = None;
         self.question = None;
+        self.permission.pending = None;
         self.running_since = Some(now);
         self.touch();
         let mut notices = vec![
@@ -5285,6 +5337,7 @@ impl TaskMachine {
         self.zoom_crops.clear();
         self.answer_picture = AnswerPicture::default();
         self.end_question = self.question.take();
+        self.permission.pending = None;
         self.reason = None;
         self.detail = None;
         self.error = None;
@@ -6458,6 +6511,11 @@ impl TaskMachine {
                 notices.push(memory::OFFER_NOTICE.into());
             }
         }
+        if let Some(assistant) = &self.assistant {
+            if picture.is_some() && !self.done_check.cleaning_up() {
+                notices.push(self.permission.notice(&assistant.name));
+            }
+        }
         let prompt = super::context::RoundPrompt {
             page,
             picture,
@@ -6844,6 +6902,11 @@ impl TaskMachine {
             return;
         }
         let command = active.command.clone();
+        if outcome == CommandOutcome::Ok && input_command(&command) && !round.say_pending {
+            self.permission
+                .acted(command.label().filter(|_| active.uses_permission));
+            self.save |= active.uses_permission;
+        }
         let sequence = active.sequence;
         let focused_address =
             round.focus_address.take() == Some(sequence) && outcome == CommandOutcome::Ok;
@@ -7020,6 +7083,7 @@ impl TaskMachine {
                 | CommandOutcome::UnwrittenClose
                 | CommandOutcome::KeptOpen
                 | CommandOutcome::KeptTab
+                | CommandOutcome::NeedsPermission
                 | CommandOutcome::WaitingForTabClose
                 | CommandOutcome::Painted(_)
                 | CommandOutcome::SameScreen
@@ -8799,6 +8863,7 @@ impl TaskMachine {
                     sequence: input.sequence,
                     id,
                     command: input.command,
+                    uses_permission: false,
                     site: None,
                     search_submission: false,
                     in_bar: false,
@@ -9966,6 +10031,30 @@ impl TaskMachine {
                 return;
             }
         };
+        let guarded = self
+            .assistant
+            .as_ref()
+            .and_then(|assistant| permission::click(&command).map(|label| (assistant, label)));
+        if let Some((assistant, label)) = guarded.filter(|_| !self.permission.allows(round.logical))
+        {
+            let question =
+                permission::question(&assistant.name, label, self.permission.repeated(label));
+            let label = label.to_owned();
+            if let Some(round) = self.round.as_mut() {
+                round.assistant_lines.push(command.source());
+                round.records.push(CommandRecord {
+                    sequence,
+                    command,
+                    outcome: CommandOutcome::NeedsPermission,
+                    started_at: now,
+                    result_at: now,
+                });
+            }
+            self.pause(PauseReason::Question, question, now, effects);
+            self.permission.pending = Some(label);
+            return;
+        }
+        let uses_permission = guarded.is_some();
         // A scroll can take effect after its acknowledgement. Check up to the
         // next input so a later key or click cannot be mistaken for scrolling.
         if self
@@ -10135,6 +10224,7 @@ impl TaskMachine {
                 sequence,
                 id,
                 command,
+                uses_permission,
                 site,
                 search_submission,
                 in_bar,
@@ -10729,7 +10819,11 @@ impl TaskMachine {
                 .iter()
                 .cloned()
                 .chain(round.records.iter().map(|record| RoundResult {
-                    command: record.command.describe(),
+                    command: if record.outcome == CommandOutcome::NeedsPermission {
+                        format!("click \"{}\"", record.command.label().unwrap_or_default())
+                    } else {
+                        record.command.describe()
+                    },
                     outcome: record.outcome.text(),
                 }))
                 .collect(),
@@ -12033,6 +12127,7 @@ mod tests {
     mod moving_background;
     mod page_box;
     mod page_scroll;
+    mod permission;
     mod readall;
     mod remember;
     mod same_screen;

@@ -21,6 +21,7 @@ use std::{
     time::Duration,
 };
 
+pub(crate) mod assistants;
 mod schedules;
 
 const KEY_AAD: &str = "agent.settings.key";
@@ -144,6 +145,7 @@ impl std::fmt::Debug for SettingsPatch {
 }
 
 pub struct AgentStore {
+    pub(super) assistant_changes: tokio::sync::watch::Sender<()>,
     pub(super) schedule_changes: tokio::sync::watch::Sender<()>,
     db: Mutex<Connection>,
     secrets: crate::secrets::SecretBox,
@@ -270,6 +272,14 @@ impl AgentStore {
                ended INTEGER NOT NULL DEFAULT 0,
                data BLOB
              );
+             CREATE TABLE IF NOT EXISTS assistants (
+               id TEXT PRIMARY KEY,
+               data BLOB NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS assistant_calls (
+               id TEXT PRIMARY KEY,
+               data BLOB NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS schedules (
                id TEXT PRIMARY KEY,
                version INTEGER NOT NULL,
@@ -292,6 +302,7 @@ impl AgentStore {
         )
         .map_err(|e| e.to_string())?;
         Ok(Self {
+            assistant_changes: tokio::sync::watch::channel(()).0,
             schedule_changes: tokio::sync::watch::channel(()).0,
             db: Mutex::new(db),
             secrets,

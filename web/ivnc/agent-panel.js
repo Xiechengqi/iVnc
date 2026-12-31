@@ -4,7 +4,7 @@ import { parseAnswer, answerLine } from './agent-answer.js';
 import { createAgentNotice } from './agent-notice.js';
 import { createConversationList } from './agent-list.js';
 import { onLangChange } from './lib/i18n.js?v=1';
-import { tr, ended, live, asking, createActivity, pauseText, errorText, taskError, showSettings } from './agent-text.js';
+import { tr, ended, live, asking, questionText, createActivity, pauseText, errorText, taskError, showSettings } from './agent-text.js';
 import { releaseOverlayInput } from './overlay-manager.js';
 
 // Task ids persist across restarts, so a dismissed result stays closed on reload.
@@ -78,12 +78,15 @@ export function createAgentPanel({
     capsuleMain.append(dot, capName, capActivity, capCount);
     const answerButton = document.createElement('button');
     const screenButton = document.createElement('button');
+    const yesButton = document.createElement('button');
+    const noButton = document.createElement('button');
     const viewButton = document.createElement('button');
     const pauseButton = document.createElement('button');
     const settingsButton = document.createElement('button');
     const stopButton = document.createElement('button');
     const closeButton = document.createElement('button');
-    for (const control of [answerButton, screenButton, viewButton, pauseButton, settingsButton, stopButton, closeButton]) {
+    const actions = [yesButton, noButton, answerButton, screenButton, viewButton, pauseButton, settingsButton, stopButton, closeButton];
+    for (const control of actions) {
         control.type = 'button';
         control.className = 'agent-capsule-action';
     }
@@ -91,7 +94,7 @@ export function createAgentPanel({
     screenButton.classList.add('agent-screen-done');
     settingsButton.classList.add('agent-open-settings');
     closeButton.classList.add('agent-close');
-    capsule.append(capsuleMain, answerButton, screenButton, viewButton, pauseButton, settingsButton, stopButton, closeButton);
+    capsule.append(capsuleMain, ...actions);
 
     const liveRegion = document.createElement('div');
     liveRegion.className = 'agent-live';
@@ -197,7 +200,7 @@ export function createAgentPanel({
             },
             desktop: {
                 getTarget: targetInfo, activateTarget, instructed, taskName, progress, openSettings,
-                setScreenDisabled(disabled) { screenButton.disabled = disabled; },
+                setScreenDisabled(disabled) { yesButton.disabled = noButton.disabled = screenButton.disabled = disabled; },
                 answerFailed(error) {
                     setExpanded(true);
                     notice.textContent = errorText(error);
@@ -285,7 +288,7 @@ export function createAgentPanel({
 
     function stateText() {
         if (!task) return '';
-        if (asking(task)) return task.question || tr('pause_question');
+        if (asking(task)) return questionText(task) || tr('pause_question');
         if (task.tidying) return answer?.capsule || '';
         if (!connected) return tr('connecting');
         if (task.state === 'running') return progress.capsule(task);
@@ -300,8 +303,10 @@ export function createAgentPanel({
     }
 
     function measureQuestion() {
-        screenButton.hidden = !asking(task) || !task.question?.trim() || !capActivity.clientWidth
+        const hidden = !asking(task) || !task.question?.trim() || !capActivity.clientWidth
             || capActivity.scrollHeight > capActivity.clientHeight || capActivity.scrollWidth > capActivity.clientWidth;
+        screenButton.hidden = hidden || !!task.permission_click;
+        yesButton.hidden = noButton.hidden = hidden || !task.permission_click;
     }
     const questionSize = new ResizeObserver(measureQuestion);
     questionSize.observe(capActivity);
@@ -312,6 +317,7 @@ export function createAgentPanel({
         if (!show) return;
         const question = asking(task);
         capsule.classList.toggle('asking', question);
+        capsule.classList.toggle('permission', question && !!task.permission_click);
         capsule.classList.toggle('has-error', !!taskError(task));
         capName.textContent = taskName();
         refreshCapsuleText();
@@ -320,8 +326,10 @@ export function createAgentPanel({
         capCount.textContent = tr('stepCount')(count);
         capsuleMain.setAttribute('aria-expanded', String(expanded));
         answerButton.hidden = !question;
-        if (!chat) screenButton.disabled = !connected || !configured;
+        if (!chat) yesButton.disabled = noButton.disabled = screenButton.disabled = !connected || !configured;
         answerButton.textContent = tr('respond');
+        yesButton.textContent = tr('yes');
+        noButton.textContent = tr('no');
         screenButton.textContent = question ? tr('screenDone') : '';
         viewButton.hidden = !taskKey() || taskMatchesView(info);
         pauseButton.hidden = question || !live(task);
@@ -415,13 +423,15 @@ export function createAgentPanel({
         event.stopPropagation();
         setExpanded(true, true);
     };
-    screenButton.onclick = event => {
-        event.stopPropagation();
-        measureQuestion();
-        if (screenButton.hidden) return;
-        if (!chat) mountChat();
-        chat.screenDone();
-    };
+    for (const [button, key] of [[screenButton, 'screenReply'], [yesButton, 'yes'], [noButton, 'no']]) {
+        button.onclick = event => {
+            event.stopPropagation();
+            measureQuestion();
+            if (button.hidden) return;
+            if (!chat) mountChat();
+            chat.quickReply(key);
+        };
+    }
     viewButton.addEventListener('click', event => {
         event.stopPropagation();
         activateTarget(target);

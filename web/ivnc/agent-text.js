@@ -4,6 +4,7 @@ const STRINGS = {
     zh: {
         pair: (name, value) => `${name}：${value}`,
         tool: 'AI 操作', settings: '设置', send: '发送', sending: '发送中…', close: '关闭',
+        assistants: '连接其他 AI 助手', fromAssistant: name => '来自 ' + name,
         newTalk: '新对话', list: '对话列表', page: '在新页面打开', back: '返回',
         delete: '删除', clear: '清空', confirmClear: '确认清空', confirmDelete: name => `删除对话“${name}”及其中的所有任务？`,
         loading: '加载中…', emptyHistory: '还没有对话', listFailed: '无法加载对话列表。', deleteFailed: '删除失败', retry: '重试',
@@ -12,6 +13,8 @@ const STRINGS = {
         pause: '暂停', resume: '继续', stop: '停止', view: '查看', desktop: '桌面',
         running: '进行中', paused: '已暂停', done: '已完成', stopped: '已停止', question: '等你回答',
         respond: '回答', screenDone: '已在屏幕上处理好，继续', screenReply: '我已在屏幕上处理好，请继续。',
+        permission: (name, label, repeat) => repeat ? `${name} 已经点过一次「${label}」，现在想再点一次。可以吗？`
+            : `${name} 想点击「${label}」。可以吗？`, yes: '可以', no: '不要',
         notify: '有事时弹出通知', sound: '有事时响提示音', noPermission: '浏览器没有允许通知，改用提示音',
         connecting: '连接中断，正在重连…', stepCount: n => `${n} 步`, stepsTitle: '步骤', yesterday: '昨天',
         tokens: (input, cached, output) => `Token：输入 ${input} · 缓存 ${cached} · 输出 ${output}`,
@@ -63,6 +66,7 @@ const STRINGS = {
     en: {
         pair: (name, value) => `${name}: ${value}`,
         tool: 'AI operation', settings: 'Settings', send: 'Send', sending: 'Sending…', close: 'Close',
+        assistants: 'Connect AI assistants', fromAssistant: name => 'From ' + name,
         newTalk: 'New conversation', list: 'Conversations', page: 'Open as page', back: 'Back',
         delete: 'Delete', clear: 'Clear', confirmClear: 'Confirm clear', confirmDelete: name => `Delete “${name}” and all its tasks?`,
         loading: 'Loading…', emptyHistory: 'No conversations yet', listFailed: 'Could not load conversations.', deleteFailed: 'Could not delete conversation', retry: 'Retry',
@@ -71,6 +75,8 @@ const STRINGS = {
         pause: 'Pause', resume: 'Resume', stop: 'Stop', view: 'View', desktop: 'Desktop',
         running: 'Running', paused: 'Paused', done: 'Done', stopped: 'Stopped', question: 'Waiting for you',
         respond: 'Answer', screenDone: 'Done on the screen, go on', screenReply: 'I have done it on the screen. Please go on.',
+        permission: (name, label, repeat) => repeat ? `${name} already clicked “${label}” once and wants to click it again. Is that OK?`
+            : `${name} wants to click “${label}”. Is that OK?`, yes: 'Yes', no: 'No',
         notify: 'Show a notification when the AI needs you or is done', sound: 'Play a sound when the AI needs you or is done',
         noPermission: 'The browser did not allow notifications. Using sound instead.',
         connecting: 'Connection lost; reconnecting…', stepCount: n => `${n} ${n === 1 ? 'step' : 'steps'}`, stepsTitle: 'Steps', yesterday: 'Yesterday',
@@ -126,6 +132,8 @@ const tr = key => STRINGS[getLang()][key];
 const ended = task => task && (task.state === 'done' || task.state === 'stopped');
 const live = task => task && !ended(task);
 export const asking = task => task?.state === 'paused' && (task.reason === 'question' || !!task.question);
+export const questionText = task => task.permission_click && task.assistant
+    ? tr('permission')(task.assistant.name, task.permission_click, task.permission_repeat) : task.question;
 export const stateText = task => tr(asking(task) ? 'question' : task.state);
 const fmtNumber = value => Number.isFinite(value) ? String(value) : '—';
 

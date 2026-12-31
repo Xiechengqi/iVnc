@@ -57,6 +57,17 @@
     background: linear-gradient(currentColor, currentColor) 50% 25% / 1px 5px no-repeat,
         linear-gradient(currentColor, currentColor) 70% 55% / 4px 1px no-repeat;
 }
+.ai-assistant b::before {
+    content: "";
+    display: inline-block;
+    width: 13px;
+    height: 11px;
+    margin-right: 6px;
+    border: 1.5px solid currentColor;
+    border-radius: 4px;
+    background: radial-gradient(circle at 30% 50%, currentColor 1.3px, transparent 1.5px),
+        radial-gradient(circle at 70% 50%, currentColor 1.3px, transparent 1.5px);
+}
 .ai-unread small::before {
     content: "";
     display: inline-block;

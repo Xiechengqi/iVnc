@@ -1,3 +1,4 @@
+import { element, button, confirmButton, toggleButton, dropdown, input, label, request as send } from './agent-management.js';
 import { getLang, onLangChange } from './lib/i18n.js?v=1';
 import { asking, live, tr } from './agent-text.js';
 import { dateText, days, dayNames, localDay, nextDay, pad, ruleText, scheduleLabel } from './agent-schedule-text.js';
@@ -43,21 +44,7 @@ const strings = {
 const t = () => strings[getLang()];
 const browserZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
 const message = e => t()[e.code] || tr(e.code) || t().failed;
-const endpoint = '/api/agent/schedules';
-
-function element(tag, text, className) {
-    const node = document.createElement(tag);
-    if (text) node.textContent = text;
-    if (className) node.className = className;
-    return node;
-}
-
-function button(text, click, className) {
-    const node = element('button', text, className);
-    node.type = 'button';
-    node.onclick = click;
-    return node;
-}
+const request = (...args) => send('/api/agent/schedules', ...args);
 
 function defaultDate(time, timeZone) {
     const now = Date.now(), today = localDay(now, timeZone);
@@ -74,41 +61,6 @@ function resultText(s) {
     if (last.status === 'no_model') return t().attention + ' · ' + tr('agent_not_configured');
     if (last.status.startsWith('missed')) return t()[last.status];
     return tr(last.status) + ' ' + dateText(last.at, s.zone);
-}
-
-async function request(path = '', method = 'GET', data, signal) {
-    const response = await fetch(endpoint + path, {
-        method, signal, cache: 'no-store',
-        ...(data && { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) }),
-    });
-    const value = await response.json();
-    if (!response.ok) throw Object.assign(Error(), { code: value.code });
-    return value;
-}
-
-function label(text, control) {
-    const node = element('label');
-    node.append(element('span', text), control);
-    return node;
-}
-
-function input(type, name, value, min, max) {
-    const control = element('input');
-    control.type = type;
-    control.name = name;
-    if (type === 'checkbox') control.checked = value;
-    else control.value = value;
-    if (min != null) control.min = min;
-    if (max != null) control.max = max;
-    return control;
-}
-
-function dropdown(name, options, value) {
-    const control = element('select');
-    control.name = name;
-    for (const [key, text] of options) control.add(new Option(text, key));
-    control.value = value;
-    return control;
 }
 
 function ruleKind(rule) {
@@ -289,22 +241,11 @@ export function createSchedules({ host, entry, client, navigate, notice }) {
             target.append(element('span', next), result);
             item.append(target);
         }
-        const toggle = button('', () => change(toggle, '', 'PUT', { enabled: !s.enabled }), 'schedule-toggle');
-        toggle.setAttribute('role', 'switch');
-        toggle.setAttribute('aria-checked', String(s.enabled));
-        toggle.setAttribute('aria-label', t().enabled + ' ' + s.text);
+        const toggle = toggleButton(s.enabled, t().enabled + ' ' + s.text,
+            control => change(control, '', 'PUT', { enabled: !s.enabled }));
         const actions = element('div', '', 'schedule-actions');
         const run = button(t().run, () => change(run, '/run', 'POST'));
-        const remove = button(tr('delete'), () => {
-            if (remove.dataset.confirm) return change(remove, '', 'DELETE');
-            remove.dataset.confirm = 'true';
-            remove.textContent = t().confirm;
-            remove.focus();
-        }, 'schedule-remove');
-        remove.onblur = () => {
-            delete remove.dataset.confirm;
-            remove.textContent = tr('delete');
-        };
+        const remove = confirmButton(tr('delete'), t().confirm, control => change(control, '', 'DELETE'), 'schedule-remove');
         actions.append(button(t().edit, () => navigate('schedules/' + s.id + '/edit')), run, remove);
         item.append(toggle, actions);
         if (selected) {

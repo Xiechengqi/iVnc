@@ -5,6 +5,7 @@ import { createAgentNotice } from './agent-notice.js';
 import { setPageStatus } from './page-mark.js';
 import { createAgentChat } from './agent-chat.js';
 import { createConversationList } from './agent-list.js';
+import { createAssistants } from './agent-assistants.js';
 import { createSchedules } from './agent-schedules.js';
 import { tr } from './agent-text.js';
 
@@ -28,6 +29,7 @@ const mobile = matchMedia('(max-width: 760px)');
 const client = createAgentClient();
 const entry = byId('open-schedules');
 const schedules = createSchedules({ host: byId('schedules'), entry, client, navigate, notice });
+const assistants = createAssistants({ host: byId('assistants'), entry: byId('open-assistants'), client, navigate, notice });
 const chat = createAgentChat(byId('chat'), {
     client, screenLink, onSelect: navigate, onMissing: missing,
     onSchedule: task => navigate('schedules/new', false, task),
@@ -54,24 +56,29 @@ function drawer(show) {
     else chat.markSeen();
 }
 
+function canLeave(id) {
+    return schedules.canLeave(id) && assistants.canLeave(id);
+}
+
 function route(event, seed) {
     const hash = location.hash.slice(1);
-    const scheduling = /^schedules(?:\/[a-zA-Z0-9_-]+(?:\/edit)?)?$/.test(hash);
-    if (!scheduling && hash && (!/^[1-9]\d*$/.test(hash) || !Number.isSafeInteger(Number(hash)))) return missing();
-    if (event && !schedules.canLeave(hash)) {
+    const page = /^(schedules|assistants)(?:\/[a-zA-Z0-9_-]+(?:\/edit)?)?$/.exec(hash)?.[1];
+    if (!page && hash && (!/^[1-9]\d*$/.test(hash) || !Number.isSafeInteger(Number(hash)))) return missing();
+    if (event && !canLeave(hash)) {
         history.pushState(null, '', '#' + selected);
         return;
     }
-    selected = scheduling ? hash : hash ? Number(hash) : null;
+    selected = page ? hash : hash ? Number(hash) : null;
     drawer(false);
-    conversations.select(scheduling ? 'schedules' : selected);
-    byId('chat').hidden = scheduling;
-    chat.select(scheduling ? undefined : selected);
-    schedules.select(scheduling ? hash : null, seed);
+    conversations.select(page || selected);
+    byId('chat').hidden = !!page;
+    chat.select(page ? undefined : selected);
+    schedules.select(page === 'schedules' ? hash : null, seed);
+    assistants.select(page === 'assistants' ? hash : null, seed);
 }
 
 function navigate(id, replace = false, seed) {
-    if (!schedules.canLeave(id)) return;
+    if (!canLeave(id)) return;
     if (id !== selected) history[replace ? 'replaceState' : 'pushState'](null, '', id ? '#' + id : location.pathname);
     route(null, seed);
 }
@@ -110,6 +117,7 @@ open.onclick = () => drawer(true);
 close.onclick = () => { drawer(false); open.focus(); };
 create.onclick = () => choose(null);
 entry.onclick = () => choose('schedules');
+byId('open-assistants').onclick = () => choose('assistants');
 byId('skip').onclick = () => title.focus();
 nav.onkeydown = event => {
     if (event.key === 'Escape' && main.inert) close.click();
@@ -127,6 +135,7 @@ window.addEventListener('pagehide', event => {
         reminders.destroy();
         conversations.destroy();
         schedules.destroy();
+        assistants.destroy();
         chat.destroy();
         client.destroy();
     }

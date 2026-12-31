@@ -32,7 +32,7 @@ use futures::{future::BoxFuture, SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     future::Future,
     pin::Pin,
     sync::{Arc, Mutex, Weak},
@@ -40,6 +40,8 @@ use std::{
 };
 use tokio::sync::{broadcast, mpsc, watch};
 
+mod assistants;
+pub(crate) mod mcp;
 mod scheduler;
 
 const CURSOR_EVENTS: usize = 64;
@@ -151,6 +153,7 @@ impl Applications for AppsState {
 pub(super) struct Targets {
     pub apps: Option<Arc<dyn Applications>>,
     pub connector: ConnectorFactory,
+    pub allowed: Option<watch::Sender<HashSet<String>>>,
 }
 
 async fn app_title(apps: Arc<dyn Applications>, app: &ManagedApp) -> Option<String> {
@@ -190,10 +193,14 @@ fn is_current(app: &ManagedApp, current: &Target) -> bool {
 fn target_entries(
     apps: &dyn Applications,
     current: &Target,
+    allowed: Option<&watch::Sender<HashSet<String>>>,
 ) -> Result<(TargetEntries, Vec<String>), String> {
     let mut entries = Vec::new();
     let mut with_windows = Vec::new();
     for app in apps.store().list()? {
+        if allowed.is_some_and(|ids| !ids.borrow().contains(&app.id)) {
+            continue;
+        }
         let (status, worker) = apps.runtime(&app.id);
         if eligible(&app, worker).is_ok() {
             if status == AppStatus::Running
@@ -309,24 +316,67 @@ fn app_window(entries: &TargetEntries, current: &Target) -> AppWindow {
 }
 
 impl Targets {
+    fn restricted(&self, ids: &[String]) -> Self {
+        Self {
+            allowed: Some(watch::channel(ids.iter().cloned().collect()).0),
+            ..self.clone()
+        }
+    }
+
+    pub(super) fn allows(&self, id: &str) -> bool {
+        self.allowed
+            .as_ref()
+            .is_none_or(|ids| ids.borrow().contains(id))
+    }
+
+    pub(super) fn permits(&self, target: &Target) -> bool {
+        match target {
+            Target::None => true,
+            Target::Desktop => self.allowed.is_none(),
+            Target::App { id, .. } => self.allows(id),
+        }
+    }
+
+    fn entries(&self, current: &Target) -> Result<(TargetEntries, Vec<String>), String> {
+        let Some(apps) = &self.apps else {
+            return Ok(Default::default());
+        };
+        target_entries(apps.as_ref(), current, self.allowed.as_ref())
+    }
+
+    fn app_choices(&self, mark_browsers: bool) -> Result<Vec<Value>, ApiError> {
+        Ok(self
+            .entries(&Target::None)?
+            .0
+            .into_iter()
+            .map(|(app, ..)| {
+                let mut choice = serde_json::json!({"id": app.id, "name": app.name});
+                if mark_browsers && chrome::generated(&app) && app.url.is_none() {
+                    choice["browser"] = true.into();
+                }
+                choice
+            })
+            .collect())
+    }
+
     pub async fn memories(
         &self,
         target: &Target,
         store: Option<&Arc<AgentStore>>,
     ) -> (String, Vec<String>) {
-        let (Some(apps), Some(store)) = (&self.apps, store) else {
+        let (Some(_), Some(store)) = (&self.apps, store) else {
             return Default::default();
         };
-        let (apps, store, target) = (apps.clone(), store.clone(), target.clone());
+        let (targets, store, target) = (self.clone(), store.clone(), target.clone());
         let snapshot = tokio::task::spawn_blocking(move || {
             let memories = store.memories(None).ok()?;
             if memories.is_empty() {
                 return Some(Default::default());
             }
-            let (entries, _) = target_entries(apps.as_ref(), &target).ok()?;
+            let (entries, _) = targets.entries(&target).ok()?;
             let names = memories
                 .iter()
-                .filter(|m| matches!(&target, Target::App { id, .. } if m.app == *id))
+                .filter(|m| matches!(&target, Target::App { id, .. } if m.app == *id && targets.allows(id)))
                 .map(|m| m.name.to_lowercase())
                 .collect();
             Some((memory_instructions(&target, &entries, &memories), names))
@@ -362,6 +412,9 @@ impl Targets {
         let (Some(apps), Target::App { id, .. }) = (&self.apps, target) else {
             return Snapshot::new();
         };
+        if !self.allows(id) {
+            return Snapshot::new();
+        }
         let (apps, id) = (apps.clone(), id.clone());
         tokio::task::spawn_blocking(move || apps.skills(&id))
             .await
@@ -384,10 +437,10 @@ impl Targets {
             .apps
             .clone()
             .ok_or("Application management is unavailable")?;
-        let source = Arc::clone(&apps);
+        let source = self.clone();
         let current_entries = current.clone();
         let (entries, with_windows) =
-            tokio::task::spawn_blocking(move || target_entries(source.as_ref(), &current_entries))
+            tokio::task::spawn_blocking(move || source.entries(&current_entries))
                 .await
                 .map_err(|error| error.to_string())??;
         let mut header = match current {
@@ -441,7 +494,7 @@ impl Targets {
             .apps
             .as_ref()
             .ok_or("Application management is unavailable")?;
-        let (entries, with_windows) = target_entries(apps.as_ref(), current)?;
+        let (entries, with_windows) = self.entries(current)?;
         let others = entries
             .iter()
             .filter(|(app, status, in_worker)| {
@@ -494,7 +547,7 @@ impl Targets {
             .is_ok_and(|(app, status)| app.id == id && status == AppStatus::Running)
     }
 
-    fn resolve(&self, name: &str) -> Result<(ManagedApp, AppStatus), String> {
+    fn resolve(&self, name: &str) -> Result<(ManagedApp, AppStatus), ApiError> {
         let apps = self
             .apps
             .as_ref()
@@ -506,6 +559,15 @@ impl Targets {
             if app.id != name && app.name.to_lowercase() != key {
                 continue;
             }
+            if !self.allows(&app.id) {
+                if eligible(&app, None).is_ok() {
+                    rejection.get_or_insert_with(|| ApiError::new(
+                        "app_not_allowed",
+                        format!("This program is not allowed to use the app {:?}. Do not use its website instead. If the request needs it, the reply is done with that explanation.", clean(&app.name)),
+                    ));
+                }
+                continue;
+            }
             let (status, worker) = apps.runtime(&app.id);
             let allowed = eligible(&app, worker);
             if app.id == name {
@@ -514,7 +576,7 @@ impl Targets {
             }
             match allowed {
                 Ok(()) => matches.push((app, status)),
-                Err(error) => rejection = Some(error.message),
+                Err(error) => rejection = Some(error),
             }
         }
         if matches.len() > 1 {
@@ -522,17 +584,28 @@ impl Targets {
                 .iter()
                 .map(|(app, _)| clean(&app.id))
                 .collect::<Vec<_>>();
-            return Err(format!(
-                "Ambiguous application name. Use one of these ids: {}",
-                ids.join(", ")
+            return Err(ApiError::new(
+                "target_ambiguous",
+                format!(
+                    "Ambiguous application name. Use one of these ids: {}",
+                    ids.join(", ")
+                ),
             ));
         }
         matches.pop().ok_or_else(|| {
-            rejection.unwrap_or_else(|| "Unknown application. Use apps to list local apps.".into())
+            rejection.unwrap_or_else(|| {
+                ApiError::new(
+                    "target_unknown",
+                    "Unknown application. Use apps to list local apps.",
+                )
+            })
         })
     }
 
     pub fn unavailable(&self, current: &Target) -> Option<String> {
+        if !self.permits(current) {
+            return Some("Application not available".into());
+        }
         if matches!(current, Target::None) {
             return Some("No application is selected yet.".into());
         }
@@ -558,7 +631,8 @@ impl Targets {
             .filter_map(|(id, generation)| {
                 let original =
                     matches!(&cleanup.original, Target::App { id: first, .. } if first == id);
-                if original || apps.generation(id).as_ref() != Some(generation) {
+                if original || !self.allows(id) || apps.generation(id).as_ref() != Some(generation)
+                {
                     return None;
                 }
                 let app = apps.store().get(id).ok()?;
@@ -626,6 +700,9 @@ impl Targets {
                 .filter(|(r, ..)| matches!(&r.target, Target::App { id: found, .. } if found == id))
                 .ok_or(SWITCH_FIRST)?,
             Target::Desktop => {
+                if !self.permits(&Target::Desktop) {
+                    return Err(SWITCH_FIRST.into());
+                }
                 let (port, events) = (self.connector)(&Target::Desktop)()
                     .await
                     .map_err(|_| SWITCH_FIRST)?;
@@ -665,6 +742,9 @@ impl Targets {
     }
 
     pub async fn stop(&self, app: CloseApp) -> Result<String, String> {
+        if !self.allows(&app.id) {
+            return Err("Application not available".into());
+        }
         self.apps
             .clone()
             .ok_or("Application management is unavailable")?
@@ -708,6 +788,9 @@ impl Targets {
             .apps
             .as_ref()
             .ok_or("Application management is unavailable")?;
+        if !self.allows(id) {
+            return Err("Application not available".into());
+        }
         let app = apps.store().get(id)?;
         let (status, worker) = apps.runtime(id);
         eligible(&app, worker)?;
@@ -744,6 +827,9 @@ impl Targets {
         let connect = (self.connector)(&target);
         let mut launch = start.then_some(on_started);
         loop {
+            if !self.allows(&app.id) {
+                return Err("Application not available".into());
+            }
             let started = start && launch.is_none();
             match apps.runtime(&app.id) {
                 // A killed application looks alive until its supervisor has cleaned up.
@@ -806,6 +892,7 @@ struct ServiceEvents {
     views: watch::Receiver<Published>,
     history: watch::Receiver<()>,
     schedules: watch::Receiver<()>,
+    assistants: watch::Receiver<()>,
     cursors: broadcast::Receiver<CursorNotice>,
     annotations: broadcast::Receiver<Annotation>,
     configured: watch::Receiver<bool>,
@@ -845,6 +932,7 @@ struct ServiceState {
     // A manual pause can be queued ahead of a correction before its view is published.
     pause_requested: bool,
     scheduled_deadline: Option<u64>,
+    allowed: Option<watch::Sender<HashSet<String>>>,
 }
 
 struct ServiceInner {
@@ -911,11 +999,15 @@ impl AgentService {
                 None
             }
         };
-        Self {
+        let service = Self {
             inner: Arc::new(ServiceInner {
                 store,
                 latency: Mutex::default(),
-                targets: Targets { apps, connector },
+                targets: Targets {
+                    apps,
+                    connector,
+                    allowed: None,
+                },
                 state: Mutex::new(ServiceState {
                     task,
                     ..Default::default()
@@ -927,7 +1019,9 @@ impl AgentService {
                 annotations: broadcast::channel(ANNOTATION_EVENTS).0,
                 configured: watch::channel(configured).0,
             }),
-        }
+        };
+        service.restore_assistant();
+        service
     }
 
     fn events(&self) -> ServiceEvents {
@@ -935,6 +1029,7 @@ impl AgentService {
             views: self.inner.views.subscribe(),
             history: self.inner.history.subscribe(),
             schedules: self.inner.store.schedule_changes.subscribe(),
+            assistants: self.inner.store.assistant_changes.subscribe(),
             cursors: self.inner.cursors.subscribe(),
             annotations: self.inner.annotations.subscribe(),
             configured: self.inner.configured.subscribe(),
@@ -1012,6 +1107,16 @@ impl AgentService {
         Ok((task_settings, engine))
     }
 
+    fn new_task(&self, target: Target) -> Result<(TaskMachine, Engine), ApiError> {
+        let (settings, engine) = self.model(None)?;
+        let apps = self.inner.targets.apps.is_some();
+        let id = self.inner.store.reserve_task()?;
+        Ok((
+            TaskMachine::for_target(id, settings, target, apps, timestamp()),
+            engine,
+        ))
+    }
+
     pub fn start(
         &self,
         text: String,
@@ -1062,10 +1167,7 @@ impl AgentService {
                 _ => Target::None,
             },
         };
-        let (settings, engine) = self.model(None)?;
-        let apps = self.inner.targets.apps.is_some();
-        let id = self.inner.store.reserve_task()?;
-        let mut machine = TaskMachine::for_target(id, settings, target, apps, timestamp());
+        let (mut machine, engine) = self.new_task(target)?;
         machine.set_utc_offset(utc_offset);
         machine.set_zone(zone);
         if let Some(conversation) = conversation {
@@ -1111,12 +1213,16 @@ impl AgentService {
                         title: String::new(),
                         task_count: 0,
                         schedule: schedule.map(|s| s.id.clone()),
+                        assistant: None,
                         unread: task.schedule.is_some()
                             && task.ended_at.is_some()
                             && schedule.is_some_and(|s| task.id > s.seen),
                     },
                 )
             });
+            if task.assistant.is_some() {
+                group.assistant = task.assistant;
+            }
             group.title = task.request;
             group.task_count += 1;
         }
@@ -1168,11 +1274,22 @@ impl AgentService {
         input: Input,
         engine: Engine,
     ) -> TaskView {
+        let mut targets = self.inner.targets.clone();
+        if machine.assistant.is_some() {
+            targets.allowed = Some(
+                state
+                    .allowed
+                    .get_or_insert_with(|| watch::channel(HashSet::new()).0)
+                    .clone(),
+            );
+        } else {
+            state.allowed = None;
+        }
         let handle = Arc::new(spawn_machine(
             machine,
             input,
             engine,
-            self.inner.targets.clone(),
+            targets,
             Some(Arc::clone(&self.inner.store)),
             Some(self.inner.annotations.clone()),
         ));
@@ -1225,7 +1342,7 @@ impl AgentService {
         if entry.id() != id {
             return Err(task_ended());
         }
-        let scheduled = entry.read(|v| v.schedule.is_some());
+        let scheduled = entry.read(TaskView::unattended);
         match entry {
             TaskEntry::Live(handle) => {
                 let model = match model {
@@ -1756,6 +1873,10 @@ async fn write_browser(
             changed = events.schedules.changed() => {
                 changed.map_err(|_| ())?;
                 send_json(&mut sink, serde_json::json!({"type":"schedules"})).await?;
+            }
+            changed = events.assistants.changed() => {
+                changed.map_err(|_| ())?;
+                send_json(&mut sink, serde_json::json!({"type":"assistants"})).await?;
             }
             annotation = events.annotations.recv() => {
                 if let Ok(mark) = annotation {
@@ -2350,7 +2471,7 @@ mod tests {
             store.save_memory(id, None, name, value).unwrap();
         }
         let memories = store.memories(None).unwrap();
-        let (entries, _) = target_entries(apps.as_ref(), &Target::None).unwrap();
+        let (entries, _) = target_entries(apps.as_ref(), &Target::None, None).unwrap();
         let build = |target| memory_instructions(&target, &entries, &memories);
         let guidance = "If the task uses one of these names and names no app, switch to or start that app, its meaning is shown there. If several apps have it and the task does not tell which one, ask.";
         let office = r#""office" (A\"B\\C)"#;
@@ -2371,7 +2492,7 @@ mod tests {
         for id in ["A", "B", "C"] {
             apps.add(id, id, AppStatus::Running);
         }
-        let (entries, _) = target_entries(apps.as_ref(), &Target::None).unwrap();
+        let (entries, _) = target_entries(apps.as_ref(), &Target::None, None).unwrap();
         let mut memories = (0..101)
             .map(|i| Memory {
                 id: i.to_string(),
@@ -3319,6 +3440,7 @@ mod tests {
         apps.add("one", "Editor", AppStatus::Running);
         apps.add("two", "editor", AppStatus::Running);
         let targets = Targets {
+            allowed: None,
             apps: Some(apps.clone()),
             connector: unused_connector(),
         };
@@ -3358,6 +3480,7 @@ mod tests {
             inherited: Default::default(),
         };
         let mut targets = Targets {
+            allowed: None,
             apps: Some(apps.clone()),
             connector: Arc::new(|_| panic!("must reject before connecting")),
         };
@@ -3410,6 +3533,7 @@ mod tests {
         let apps = FakeApps::new();
         apps.add("edit", "Editor", AppStatus::Running);
         let targets = Targets {
+            allowed: None,
             apps: Some(apps.clone()),
             connector: unused_connector(),
         };
@@ -3446,6 +3570,7 @@ mod tests {
         let apps = FakeApps::new();
         apps.add("edit", "Editor", AppStatus::Running);
         let targets = Targets {
+            allowed: None,
             apps: Some(apps.clone()),
             connector: unused_connector(),
         };
@@ -3541,6 +3666,7 @@ mod tests {
     async fn initial_list_needs_another_app_to_suggest_switching() {
         let apps = FakeApps::new();
         let targets = Targets {
+            allowed: None,
             apps: Some(apps.clone()),
             connector: unused_connector(),
         };
@@ -3692,6 +3818,7 @@ mod tests {
             workers.push(title_worker(&apps, name, route).await);
         }
         let targets = Targets {
+            allowed: None,
             apps: Some(apps),
             connector: unused_connector(),
         };
@@ -3753,6 +3880,7 @@ mod tests {
             .targets
             .resolve("main-desktop")
             .unwrap_err()
+            .message
             .contains("shared desktop"));
         for (target, code) in [
             (json!({"app":"missing"}), "target_unknown"),
@@ -3800,6 +3928,7 @@ mod tests {
         let apps = FakeApps::new();
         apps.add("source", "Mail", AppStatus::Running);
         let targets = Targets {
+            allowed: None,
             apps: Some(apps.clone()),
             connector: unused_connector(),
         };
@@ -3828,6 +3957,7 @@ mod tests {
             apps.add(&format!("id-{i}"), &format!("App {i}"), AppStatus::Running);
         }
         let targets = Targets {
+            allowed: None,
             apps: Some(apps.clone()),
             connector: unused_connector(),
         };
@@ -3859,7 +3989,11 @@ mod tests {
         assert_eq!(targets.resolve("Mail").unwrap().0.name, "Editor");
         assert_eq!(targets.resolve("eDitor").unwrap().0.id, "Mail");
         assert_eq!(targets.resolve("app 31").unwrap().0.id, "id-31");
-        assert!(targets.resolve("mail").unwrap_err().contains("a, b"));
+        assert!(targets
+            .resolve("mail")
+            .unwrap_err()
+            .message
+            .contains("a, b"));
         assert!(targets.resolve("Editor --argument").is_err());
         let Err(error) = targets
             .retarget(&current, true, "Editor", false, |_, _| panic!())
@@ -3888,6 +4022,7 @@ mod tests {
             .unwrap()
             .insert("mail".into(), "Suspended".into());
         let targets = Targets {
+            allowed: None,
             apps: Some(apps.clone()),
             connector: unused_connector(),
         };
@@ -3917,6 +4052,7 @@ mod tests {
         apps.add("notes", "Notes", AppStatus::Stopped);
         apps.add("starting", "Starting", AppStatus::Starting);
         let targets = Targets {
+            allowed: None,
             apps: Some(apps.clone()),
             connector: unused_connector(),
         };
@@ -3954,6 +4090,7 @@ mod tests {
             );
         }
         let targets = Targets {
+            allowed: None,
             apps: Some(crowded),
             connector: unused_connector(),
         };
@@ -3965,6 +4102,7 @@ mod tests {
         let empty = FakeApps::new();
         empty.add("current", "Current", AppStatus::Running);
         let targets = Targets {
+            allowed: None,
             apps: Some(empty),
             connector: unused_connector(),
         };
@@ -3975,6 +4113,7 @@ mod tests {
     fn web_app_sites_use_the_configured_url_across_apps_and_omit_ambiguous_names() {
         let apps = FakeApps::new();
         let targets = Targets {
+            allowed: None,
             apps: Some(apps.clone()),
             connector: unused_connector(),
         };
@@ -4000,6 +4139,7 @@ mod tests {
     fn web_apps_use_the_launcher_and_suggest_an_unambiguous_local_browser() {
         let apps = FakeApps::new();
         let targets = Targets {
+            allowed: None,
             apps: Some(apps.clone()),
             connector: unused_connector(),
         };
@@ -4036,6 +4176,13 @@ mod tests {
         browser.chrome = Some(Default::default());
         apps.store.add(&browser).unwrap();
         assert!(matches!(window("work"), AppWindow::Browser));
+        let choices = targets.app_choices(true).unwrap();
+        let browsers: Vec<_> = choices
+            .iter()
+            .filter(|app| app["browser"] == true)
+            .collect();
+        assert_eq!(browsers.len(), 1);
+        assert_eq!(browsers[0]["id"], "work");
         assert!(
             matches!(window("wiki"), AppWindow::WebApp { other_site, .. }
             if other_site == r#"start "Work Browser""#)

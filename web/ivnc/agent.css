@@ -106,7 +106,7 @@
     overflow-wrap: anywhere;
     color: inherit;
 }
-.agent-capsule.asking .agent-capsule-activity {
+.agent-capsule.asking:not(.permission) .agent-capsule-activity {
     display: -webkit-box;
     -webkit-box-orient: vertical;
     -webkit-line-clamp: 3;

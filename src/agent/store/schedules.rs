@@ -19,7 +19,7 @@ impl AgentStore {
         Ok(self
             .read_tasks(&db, false, None)?
             .iter()
-            .any(|r| r.view.schedule.is_some()))
+            .any(|r| r.view.unattended()))
     }
 
     pub(in crate::agent) fn schedules(&self) -> Result<Vec<Schedule>, ApiError> {

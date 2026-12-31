@@ -281,6 +281,18 @@ fn http_router(
             get(crate::agent::api::tasks).delete(crate::agent::api::tasks),
         )
         .route(
+            "/api/agent/assistants",
+            get(crate::agent::api::assistants).post(crate::agent::api::assistants),
+        )
+        .route(
+            "/api/agent/assistants/{id}",
+            axum::routing::put(crate::agent::api::assistants).delete(crate::agent::api::assistants),
+        )
+        .route(
+            "/api/agent/assistants/{id}/key",
+            post(crate::agent::api::assistants),
+        )
+        .route(
             "/api/agent/schedules",
             get(crate::agent::api::schedules).post(crate::agent::api::schedules),
         )
@@ -393,6 +405,10 @@ fn http_router(
         app.fallback_service(static_files(&static_root))
             .with_state(state)
     };
+
+    if auth_state.config.agent.enabled && !crate::remote::worker::is_worker() {
+        app = app.merge(crate::agent::service::mcp::router(auth_state.clone()));
+    }
 
     // Merge apps routes after with_state (both are Router<()> now)
     if let Some(ref apps) = apps_state {
@@ -3200,6 +3216,164 @@ mod tests {
             assert_eq!(response.status(), status);
             assert_eq!(response.headers()[header::CACHE_CONTROL], policy);
         }
+    }
+
+    #[tokio::test]
+    async fn mcp_requires_its_own_key_and_serves_both_protocols_without_a_session() {
+        use super::{header, Body, Extension, HttpPeerAddr, Request, Service, TransportSecurity};
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use serde_json::{json, Value};
+
+        let mut config = crate::config::Config::default();
+        config.agent.enabled = true;
+        config.http.basic_auth_enabled = true;
+        config.http.basic_auth_password = "test-password".into();
+        let state = http_test_state(config);
+        state.set_agent_store(std::sync::Arc::new(
+            crate::agent::store::AgentStore::in_memory(),
+        ));
+        let router = super::http_router(state, None, None)
+            .layer(Extension(TransportSecurity(false)))
+            .layer(Extension(HttpPeerAddr("127.0.0.1:1234".parse().unwrap())));
+        let call = async |request: axum::http::request::Builder, body: Value, status: u16| {
+            let req = request
+                .header(header::HOST, "ivnc.lan")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ACCEPT, "application/json, text/event-stream")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let response = router.clone().call(req).await.unwrap();
+            let (parts, body) = response.into_parts();
+            let bytes = super::to_bytes(body, 128 * 1024).await.unwrap();
+            assert_eq!(parts.status, status, "{}", String::from_utf8_lossy(&bytes));
+            assert!(!parts.headers.contains_key("mcp-session-id"));
+            (
+                parts.headers,
+                serde_json::from_slice::<Value>(&bytes).unwrap_or_default(),
+            )
+        };
+
+        let post = || Request::post("/mcp");
+        call(post(), json!({}), 404).await;
+        let basic = format!("Basic {}", STANDARD.encode(":test-password"));
+        let api = "/api/agent/assistants";
+        let (_, created) = call(
+            Request::post(api).header(header::AUTHORIZATION, &basic),
+            json!({"name":"Claude","apps":[]}),
+            200,
+        )
+        .await;
+        let bearer = format!("Bearer {}", created["key"].as_str().unwrap());
+        let (headers, _) = call(
+            Request::post("/auth/login").header(header::ORIGIN, "http://ivnc.lan"),
+            json!({"password":"test-password"}),
+            200,
+        )
+        .await;
+        let cookie = headers[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap();
+        let (_, list) = call(
+            Request::get(api).header(header::COOKIE, cookie),
+            json!({}),
+            200,
+        )
+        .await;
+        assert_eq!(list["assistants"], json!([created["assistant"]]));
+        assert!(list["assistants"][0].get("digest").is_none());
+        for request in [
+            post(),
+            post().header(header::AUTHORIZATION, "Bearer wrong"),
+            post().header(header::COOKIE, cookie),
+            post().header(header::AUTHORIZATION, &basic),
+        ] {
+            let (headers, _) = call(request, json!({}), 401).await;
+            assert_eq!(headers[header::WWW_AUTHENTICATE], "Bearer");
+        }
+        let authorized = || post().header(header::AUTHORIZATION, &bearer);
+        call(
+            authorized().header(header::ORIGIN, "http://ivnc.lan"),
+            json!({}),
+            403,
+        )
+        .await;
+        call(authorized(), json!("x".repeat(65536)), 413).await;
+        call(
+            Request::get("/api/agent/tasks").header(header::AUTHORIZATION, &bearer),
+            json!({}),
+            401,
+        )
+        .await;
+
+        for version in ["2025-11-25", "2026-07-28"] {
+            let rpc = async |method: &str, mut params: Value| {
+                let mut req = authorized().header("MCP-Protocol-Version", version);
+                if version == "2026-07-28" {
+                    req = req.header("Mcp-Method", method);
+                    if let Some(name) = params["name"].as_str() {
+                        req = req.header("Mcp-Name", name);
+                    }
+                    params["_meta"] = json!({
+                        "io.modelcontextprotocol/protocolVersion":version,
+                        "io.modelcontextprotocol/clientInfo":{"name":"test","version":"1"},
+                        "io.modelcontextprotocol/clientCapabilities":{}
+                    });
+                }
+                let (headers, body) = call(
+                    req,
+                    json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}),
+                    200,
+                )
+                .await;
+                assert_eq!(headers[header::CONTENT_TYPE], "application/json");
+                assert!(body["error"].is_null(), "{body}");
+                body["result"].clone()
+            };
+            if version == "2025-11-25" {
+                let info = rpc("initialize", json!({"protocolVersion":version,"capabilities":{},"clientInfo":{"name":"test","version":"1"}})).await;
+                assert_eq!(info["protocolVersion"], version);
+            }
+            let listed = rpc("tools/list", json!({})).await;
+            let tools = listed["tools"].as_array().unwrap();
+            assert_eq!(tools.len(), 5);
+            assert!(tools.iter().all(|t| t.get("outputSchema").is_none()));
+            let result = rpc("tools/call", json!({"name":"list_apps","arguments":{}})).await;
+            assert!(result.get("structuredContent").is_none());
+            assert_eq!(result["content"].as_array().unwrap().len(), 1);
+            assert_eq!(
+                serde_json::from_str::<Value>(result["content"][0]["text"].as_str().unwrap())
+                    .unwrap(),
+                json!({"apps":[],"busy":false})
+            );
+            let error = rpc(
+                "tools/call",
+                json!({"name":"start_task","arguments":{"app":"mail","text":"read"}}),
+            )
+            .await;
+            assert_eq!(error["isError"], true);
+            assert!(error["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("app_not_allowed"));
+        }
+        let item = format!("{api}/{}", created["assistant"]["id"].as_str().unwrap());
+        call(
+            Request::post(format!("{item}/key")).header(header::AUTHORIZATION, &basic),
+            json!({}),
+            200,
+        )
+        .await;
+        call(authorized(), json!({}), 401).await;
+        call(
+            Request::delete(item).header(header::AUTHORIZATION, &basic),
+            json!({}),
+            200,
+        )
+        .await;
+        call(authorized(), json!({}), 404).await;
     }
 
     #[tokio::test]
