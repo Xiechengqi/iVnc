@@ -1271,6 +1271,9 @@ fn parse_schedule(tail: &str) -> Result<Command, String> {
     let (text, "") = argument(rest.trim_start()).ok_or(hint)? else {
         return Err(hint.into());
     };
+    if when.split(',').filter(|part| part.contains(':')).count() > 1 {
+        return Err("use one schedule line per time".into());
+    }
     let rule = super::schedule::Rule::parse_when(when).ok_or(hint)?;
     Ok(Command::Schedule {
         rule,
@@ -2167,6 +2170,7 @@ mod tests {
             hours,
             window,
             minute: 0,
+            weekdays: (1..=7).collect(),
         };
         for (when, rule) in [
             (
@@ -2220,6 +2224,11 @@ mod tests {
             "every 1h 24-25",
             "every 1h 08-25",
             "every 1h 8-20 trailing",
+            "every 2h mon tue",
+            "every 2h weekdays 8-20 9-18",
+            "every 2h every 1h",
+            "weekdays 09:00-18:00",
+            "mon,fri 09:00-18:30 every 2 hours",
         ] {
             assert!(
                 parse_command(&format!("schedule {bad} \"news\""))
@@ -2237,6 +2246,57 @@ mod tests {
             "schedule \"daily 08:00\" \"check",
         ] {
             assert!(parse_command(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn hourly_schedules_accept_days_window_and_interval_in_any_order() {
+        use crate::agent::schedule::Rule;
+        let expected = Command::Schedule {
+            rule: Rule::Hourly {
+                hours: 2,
+                minute: 0,
+                window: Some([9, 19]),
+                weekdays: (1..=5).collect(),
+            },
+            text: "看一下贵州茅台的股价".into(),
+        };
+        for when in [
+            "every 2h 09-18 mon,tue,wed,thu,fri",
+            "every 2h weekdays 09:00-18:00",
+            "mon,tue,wed,thu,fri 09:00-18:00 每2小时",
+            "weekdays 09:00-18:00 every 2 hours",
+            "weekdays every 2 h 9-18",
+            "09:00-18:00 Monday, Tuesday, Wednesday, Thursday, Friday every 2h",
+            "09-18 every 2h weekdays",
+        ] {
+            assert_eq!(
+                streamed_reply(&format!("schedule {when} \"看一下贵州茅台的股价\"\n")),
+                [Line::Command(expected.clone())],
+                "{when}"
+            );
+        }
+        assert_eq!(command(&expected.source()), expected);
+        assert_eq!(
+            command("schedule Sunday every 2h \"mail\""),
+            Command::Schedule {
+                rule: Rule::Hourly {
+                    hours: 2,
+                    minute: 0,
+                    window: None,
+                    weekdays: vec![7]
+                },
+                text: "mail".into(),
+            }
+        );
+        for when in [
+            "08:00,20:00",
+            "mon,tue,wed,thu,fri 09:00,11:00,13:00,15:00,17:00",
+        ] {
+            assert_eq!(
+                parse_command(&format!("schedule {when} \"mail\"")).unwrap_err(),
+                "use one schedule line per time"
+            );
         }
     }
 
