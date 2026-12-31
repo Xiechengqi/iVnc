@@ -5073,8 +5073,8 @@ impl TaskMachine {
             return;
         }
         if self.assistant.is_some() {
-            self.permission = if self.question.is_some() {
-                permission::Permission::answer(&text, self.next_round)
+            self.permission = if let Some(question) = &self.question {
+                self.permission.answer(question, &text, self.next_round)
             } else {
                 Default::default()
             };

@@ -70,6 +70,7 @@ fn only_frames_before_cleanup_get_the_notice() {
 fn guard_checks_only_short_action_labels_on_left_clicks() {
     for label in [
         "提交订单",
+        "提交",
         "立 即，购 买！",
         "确认支付",
         "付款 ¥20",
@@ -109,6 +110,7 @@ fn guard_checks_only_short_action_labels_on_left_clicks() {
     }
     for label in [
         "发送记录",
+        "提交记录",
         "下单历史",
         "删除列表",
         "付款详情",
@@ -183,6 +185,65 @@ fn answer_notice_ends_on_input_but_only_a_guarded_click_uses_permission() {
         .contains("click \"Place order\" -> not done: waiting for the user's permission"));
     h.reply(5, "done \"Stopped there.\"");
     assert_eq!(h.machine.state, TaskState::Done);
+}
+
+#[test]
+fn only_questions_about_guarded_steps_can_authorize_a_click() {
+    for (reply, answer, label, allowed) in [
+        (r#"ask "红色还是蓝色？""#, "红色", "提交订单", false),
+        (
+            r#"ask "即将提交订单，付款 99 元，可以吗？""#,
+            "可以",
+            "提交订单",
+            true,
+        ),
+        (r#"ask "现在提交吗？""#, "可以", "提交", true),
+        (
+            r#"ask "Red or blue for the postcard?""#,
+            "Red",
+            "Place order",
+            false,
+        ),
+        (
+            r#"ask "May I place the ORDER for $99?""#,
+            "Yes",
+            "Place order",
+            true,
+        ),
+        (r#"click 300 400 "S.E.N.D.""#, "Yes", "S.E.N.D.", true),
+    ] {
+        for restart in [false, true] {
+            let mut h = assistant();
+            h.start_task();
+            let pause = h.reply(1, reply);
+            if restart {
+                let mut record = saved(&pause).unwrap().clone();
+                record.restart();
+                h.machine =
+                    TaskMachine::restore(record, TaskSettings::default(), true, h.now, 0).unwrap();
+            }
+            h.input(Input::Say {
+                text: answer.into(),
+            });
+            notice(&h.start_round(2, 2), ANSWER);
+            let click = format!("click 300 400 \"{label}\"");
+            let batch = h.reply(2, &format!("{click}\n{click}"));
+            let paused = if allowed {
+                assert_eq!(act_commands(&batch), [1], "{reply}");
+                h.result(1, ActionResult::Ok);
+                h.tick(120)
+            } else {
+                batch
+            };
+            blocked(&paused, label);
+            if label == "提交订单" {
+                assert_eq!(
+                    view(&paused).unwrap().question.as_deref(),
+                    Some("Codex 想点击「提交订单」。可以吗？")
+                );
+            }
+        }
+    }
 }
 
 #[test]

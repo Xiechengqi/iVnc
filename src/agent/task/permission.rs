@@ -1,7 +1,8 @@
-use super::{Command, MouseButton};
+use super::{mentions, Command, MouseButton};
 
 const ZH: &[&str] = &[
     "提交订单",
+    "提交",
     "立即购买",
     "立即支付",
     "确认支付",
@@ -53,7 +54,7 @@ pub(super) struct Permission {
 }
 
 impl Permission {
-    pub(super) fn answer(text: &str, first_round: u64) -> Self {
+    pub(super) fn answer(&self, question: &str, text: &str, first_round: u64) -> Self {
         let text = text.trim().to_ascii_lowercase();
         if text.is_empty() {
             return Self::default();
@@ -63,10 +64,15 @@ impl Permission {
         ]
         .iter()
         .any(|word| text.starts_with(word));
+        let guarded = self.pending.is_some() || mentions(question, EN, ZH);
         Self {
             pending: None,
             answered: true,
-            through: if denied { 0 } else { first_round + 4 },
+            through: if guarded && !denied {
+                first_round + 4
+            } else {
+                0
+            },
         }
     }
 
