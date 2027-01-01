@@ -32,6 +32,7 @@ const agentSettings = createAgentSettings(document.getElementById('agent-setting
 const pendingAppWrites = new Map();
 let appDialog = null, appTypeControl = null, launchModeControl = null, sandboxControl = null;
 let lastDataHash = '';
+let expandedAppId = null;
 let appsLoadGeneration = 0;
 let latestOrderRevision = -1;
 const latestNames = new Map();
@@ -140,6 +141,9 @@ const I18N = {
         log: 'Logs',
         clear: 'Clear',
         delete: 'Delete',
+        more: 'More',
+        less: 'Less',
+        appAction: (action, name) => `${action}: ${name}`,
         addModal: 'Add App',
         editModal: 'Edit App',
         addSave: 'Add',
@@ -382,6 +386,9 @@ const I18N = {
         log: '日志',
         clear: '清理',
         delete: '删除',
+        more: '更多',
+        less: '收起',
+        appAction: (action, name) => `${action}：${name}`,
         addModal: '添加应用',
         editModal: '编辑应用',
         addSave: '添加',
@@ -883,6 +890,64 @@ function sharingBadge(a) {
     return '';
 }
 
+function appActionLabel(action, name) {
+    return t('appAction')(action, name);
+}
+
+function createAppButton(key, cls, a, onClick) {
+    const text = t(key);
+    const btn = createBtn(text, cls, onClick, appActionLabel(text, a.name));
+    btn.dataset.appAction = key;
+    return btn;
+}
+
+function syncAppCards() {
+    document.querySelectorAll('#app-list tr[data-app-id]').forEach(row => {
+        const open = row.dataset.appId === expandedAppId;
+        row.classList.toggle('app-open', open);
+        const btn = row.querySelector('.btn-more');
+        if (!btn) return;
+        const text = t(open ? 'less' : 'more');
+        btn.textContent = text;
+        btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+        btn.setAttribute('aria-label', appActionLabel(text, btn.dataset.appName || ''));
+    });
+}
+
+function captureAppListFocus() {
+    const active = document.activeElement;
+    if (!active?.matches?.('button')) return null;
+    const row = active.closest('#app-list tr[data-app-id]');
+    if (!row) return null;
+    return { appId: row.dataset.appId, action: active.dataset.appAction || '' };
+}
+
+function canRestoreFocusTo(btn) {
+    if (!btn || btn.disabled) return false;
+    const style = getComputedStyle(btn);
+    return style.display !== 'none' && style.visibility !== 'hidden' && btn.getClientRects().length > 0;
+}
+
+function restoreAppListFocus(tb, saved) {
+    if (!saved) return;
+    const row = [...tb.querySelectorAll('tr[data-app-id]')].find(r => r.dataset.appId === saved.appId);
+    if (!row) return;
+    const buttons = [...row.querySelectorAll('button')];
+    const usable = action => {
+        const btn = buttons.find(b => b.dataset.appAction === action);
+        return canRestoreFocusTo(btn) ? btn : null;
+    };
+    let target = usable(saved.action);
+    if (!target && (saved.action === 'start' || saved.action === 'stop')) {
+        target = usable(saved.action === 'start' ? 'stop' : 'start');
+    }
+    if (!target) {
+        const more = row.querySelector('.btn-more');
+        target = canRestoreFocusTo(more) ? more : null;
+    }
+    target?.focus({ preventScroll: true });
+}
+
 async function load() {
     const generation = ++appsLoadGeneration;
     try {
@@ -918,14 +983,16 @@ async function load() {
 
         const tb = document.getElementById('app-list');
         if (!d.apps || !d.apps.length) {
-            tb.innerHTML = `<tr><td colspan="6" class="empty">${esc(t('empty'))}</td></tr>`;
+            tb.innerHTML = `<tr role="row"><td role="cell" colspan="6" class="empty">${esc(t('empty'))}</td></tr>`;
             return;
         }
 
         const fragment = document.createDocumentFragment();
-        d.apps.forEach(a => {
+        d.apps.forEach((a, appIndex) => {
             const tr = document.createElement('tr');
             tr.dataset.appId = a.id;
+            tr.id = `app-row-${appIndex}`;
+            tr.setAttribute('role', 'row');
             const cap = capByApp.get(a.id);
             const isRemote = a.app_type === 'remote';
             const type = isRemote ? t('remote') : a.app_type === 'desktop' ? t('desktop') : (a.app_type === 'cli' ? t('cli') : t('background'));
@@ -937,43 +1004,55 @@ async function load() {
                     : [a.url ? `${t('visit')}: ${a.url}` : '', a.launch_command ? `cmd: ${a.launch_command}` : ''].filter(Boolean).join('\n');
             const configShort = configStr.length > 30 ? configStr.slice(0, 30) + '...' : configStr;
             const plaintext = isRemote && a.remote_plaintext ? `<span class="badge-warn">${esc(t('badgePlaintext'))}</span>` : '';
+            const plaintextCard = isRemote && a.remote_plaintext ? `<span class="badge-warn card-plaintext">${esc(t('badgePlaintext'))}</span>` : '';
             const status = appStatus(a);
             const dataText = a.app_type === 'cli' ? '-' : a.data_size_human;
+            const launchErrorText = a.launch_error ? serverErrorText(a.launch_error) : '';
+            const statusDetail = status.detail && status.detail !== launchErrorText && status.detail !== status.text ? status.detail : '';
+            const showDataDetail = !isRemote && a.app_type !== 'cli' && !!dataText;
 
             tr.innerHTML = `
-                <td><strong>${esc(a.name)}</strong></td>
-                <td><span class="badge">${esc(type)}</span></td>
-                <td title="${esc(configStr)}">${plaintext ? `<div class="config-cell"><span>${esc(configShort)}</span>${plaintext}</div>` : esc(configShort)}</td>
-                <td>
+                <td class="cell-name" role="cell"><strong>${esc(a.name)}</strong></td>
+                <td class="cell-type" role="cell"><span class="badge">${esc(type)}</span></td>
+                <td class="cell-config${configStr ? ' card-detail' : ''}" role="cell" title="${esc(configStr)}">${plaintext ? `<div class="config-cell"><span class="config-short">${esc(configShort)}</span>${plaintext}</div>` : `<span class="config-short">${esc(configShort)}</span>`}<div class="config-full">${esc(configStr)}</div></td>
+                <td class="cell-status" role="cell">
                     <div class="status-wrapper">
                         <span class="status status-${esc(status.cls)}"></span>
-                        <span title="${esc(status.detail)}">${esc(status.text)}</span>
+                        <span class="status-text" title="${esc(status.detail)}">${esc(status.text)}</span>
                         ${sharingBadge(a)}
+                        ${plaintextCard}
                     </div>
-                    ${a.launch_error ? `<div class="launch-error">${esc(serverErrorText(a.launch_error))}</div>` : ''}
+                    ${a.launch_error ? `<div class="launch-error">${esc(launchErrorText)}</div>` : ''}
+                    ${statusDetail ? `<div class="status-detail">${esc(statusDetail)}</div>` : ''}
                 </td>
-                <td class="data-size">${esc(isRemote ? '-' : dataText)}</td>
-                <td class="actions"></td>
+                <td class="cell-data data-size${showDataDetail ? ' card-detail' : ''}" role="cell"><span class="data-label">${esc(t('thData') + ': ')}</span><span class="data-value">${esc(isRemote ? '-' : dataText)}</span></td>
+                <td class="actions" role="cell"></td>
             `;
 
             const actionsCell = tr.querySelector('.actions');
+            let hasDetailActions = false;
+            const detailButton = (btn) => {
+                btn.classList.add('btn-more-detail');
+                hasDetailActions = true;
+                return btn;
+            };
 
             if (a.app_type !== 'cli') {
                 if (isActive(a)) {
-                    actionsCell.append(createBtn(t('stop'), 'btn-stop btn-sm', () => act(a.id, 'stop')));
+                    actionsCell.append(createAppButton('stop', 'btn-stop btn-sm', a, () => act(a.id, 'stop')));
                     if (!isRemote) {
-                        const restartBtn = createBtn(t('restart'), 'btn-restart btn-sm', () => act(a.id, 'restart'));
+                        const restartBtn = createAppButton('restart', 'btn-restart btn-sm', a, () => act(a.id, 'restart'));
                         restartBtn.disabled = a.enabled === false;
-                        actionsCell.append(restartBtn);
+                        actionsCell.append(detailButton(restartBtn));
                     }
                 } else {
-                    const startBtn = createBtn(t('start'), 'btn-start btn-sm', () => act(a.id, 'start'));
+                    const startBtn = createAppButton('start', 'btn-start btn-sm', a, () => act(a.id, 'start'));
                     startBtn.disabled = a.enabled === false;
                     actionsCell.append(startBtn);
                 }
             }
 
-            const editBtn = createBtn(t('edit'), 'btn-edit btn-sm', () => showEdit(a.id));
+            const editBtn = createAppButton('edit', 'btn-edit btn-sm', a, () => showEdit(a.id));
             if (a.icon_version) {
                 const icon = new Image();
                 icon.alt = '';
@@ -982,28 +1061,44 @@ async function load() {
                 icon.src = API + '/' + encodeURIComponent(a.id) + '/icon?v=' + encodeURIComponent(a.icon_version);
                 tr.cells[0].prepend(icon);
             }
-            const logBtn = createBtn(t('log'), 'btn-log btn-sm', () => showLogs(a.id, a.name));
-            const clearBtn = createBtn(t('clear'), 'btn-clear btn-sm', () => clearData(a));
-            const delBtn = createBtn(t('delete'), 'btn-delete btn-sm', () => del(a.id, a.name));
+            const logBtn = createAppButton('log', 'btn-log btn-sm', a, () => showLogs(a.id, a.name));
+            const clearBtn = createAppButton('clear', 'btn-clear btn-sm', a, () => clearData(a));
+            const delBtn = createAppButton('delete', 'btn-delete btn-sm', a, () => del(a.id, a.name));
 
             actionsCell.append(editBtn);
             if (a.panel_url) {
-                const panelBtn = createBtn(t('configureProxy'), 'btn-visit btn-sm', () => window.open(a.panel_url, '_blank', 'noopener'));
+                const panelBtn = createAppButton('configureProxy', 'btn-visit btn-sm', a, () => window.open(a.panel_url, '_blank', 'noopener'));
                 panelBtn.disabled = a.enabled === false;
                 actionsCell.append(panelBtn);
             } else if (a.app_type !== 'desktop' && !isRemote && a.url) {
-                actionsCell.append(createBtn(t('visit'), 'btn-visit btn-sm', () => copyAccessUrl(a.url)));
+                actionsCell.append(createAppButton('visit', 'btn-visit btn-sm', a, () => copyAccessUrl(a.url)));
             }
             if (a.app_type !== 'cli' && !isRemote) {
-                actionsCell.append(logBtn);
-                if (a.can_clear_data !== false) actionsCell.append(clearBtn);
+                actionsCell.append(detailButton(logBtn));
+                if (a.can_clear_data !== false) actionsCell.append(detailButton(clearBtn));
             }
-            if (a.can_delete !== false) actionsCell.append(delBtn);
+            if (a.can_delete !== false) actionsCell.append(detailButton(delBtn));
+            if (hasDetailActions) actionsCell.classList.add('has-detail-actions');
+
+            if (configStr || statusDetail || showDataDetail || hasDetailActions) {
+                const moreBtn = createBtn('', 'btn-more btn-sm', () => {
+                    expandedAppId = expandedAppId === a.id ? null : a.id;
+                    syncAppCards();
+                });
+                moreBtn.dataset.appAction = 'more';
+                moreBtn.dataset.appName = a.name;
+                moreBtn.setAttribute('aria-controls', tr.id);
+                actionsCell.append(moreBtn);
+            }
             fragment.appendChild(tr);
         });
 
+        const focusBefore = captureAppListFocus();
         tb.innerHTML = '';
         tb.appendChild(fragment);
+        if (expandedAppId && !tb.querySelector(`tr[data-app-id="${CSS.escape(expandedAppId)}"] .btn-more`)) expandedAppId = null;
+        syncAppCards();
+        restoreAppListFocus(tb, focusBefore);
     } catch (e) {
         console.error('Load failed:', e);
     }
@@ -1373,10 +1468,11 @@ function numberValue(id) {
     return Number.isFinite(value) ? value : 0;
 }
 
-function createBtn(text, cls, onClick) {
+function createBtn(text, cls, onClick, ariaLabel = '') {
     const b = document.createElement('button');
     b.className = 'btn ' + cls;
     b.textContent = text;
+    if (ariaLabel) b.setAttribute('aria-label', ariaLabel);
     b.addEventListener('click', onClick);
     return b;
 }
