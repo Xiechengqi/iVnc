@@ -274,6 +274,16 @@ async function checkTouchGrid(page, lang, edge, keyboardTop = Infinity) {
     }
 }
 
+function setKeyboard(page, top, gap = 0, left = 0, right = 0) {
+    return page.evaluate(({ top, gap, left, right }) => {
+        const keyboard = fixture.keyboard ||= document.body.appendChild(document.createElement('div'));
+        const room = innerWidth - left - right < 600 ? 76 : 44;
+        keyboard.style.cssText = `position:fixed;inset:${top}px ${right}px ${gap + room}px ${left}px;z-index:1500`;
+        keyboard.innerHTML = `<div class="ivnc-vkbd-inputbar" style="visibility:hidden;position:absolute;inset:100% 0 auto;height:${room}px"></div>`;
+        fixture.toolbar.virtualOverlay(keyboard);
+    }, { top, gap, left, right });
+}
+
 const cases = [
     ['public IP on plain HTTP uses the local copy helper and explicit external link', async page => {
         const local = new URL(page.url()).origin;
@@ -486,42 +496,73 @@ const cases = [
         const { assist, menu } = await touchPanel(page);
         const stored = () => page.evaluate(() => localStorage.getItem('ivnc.toolbar-assist.v1'));
         const original = await assist.boundingBox(), position = await stored();
-        const change = (top, bottom = 0) => page.evaluate(({ top, bottom }) => {
-            const keyboard = fixture.keyboard ||= document.body.appendChild(document.createElement('div'));
-            keyboard.style.cssText = 'position:fixed;inset:' + top + 'px 0 ' + bottom + 'px;z-index:1500';
-            keyboard.hidden = !top;
-            fixture.toolbar.virtualOverlay(top ? keyboard : null);
-        }, { top, bottom });
         const above = async (node, limit) => {
             const rect = await node.boundingBox();
             assert(rect.y >= 8 && rect.y + rect.height <= limit - 8);
             const level = await node.evaluate(el => Number(getComputedStyle(el).zIndex));
             assert(level > 1500 && level < 1800);
         };
-        await change(510);
+        await setKeyboard(page, 510);
         await above(assist, 510);
         await assist.tap();
         await above(menu, 510);
-        await change(160);
+        await setKeyboard(page, 160);
         await above(assist, 160);
         await above(menu, 160);
         assert(await menu.evaluate(n => n.scrollHeight > n.clientHeight && getComputedStyle(n).overscrollBehaviorY === 'contain'));
         await checkTouchGrid(page, 'zh', 'bottom', 160);
-        await change(320, 100);
+        // Only the reserved, still hidden candidate layer overlaps the bottom button.
+        await setKeyboard(page, 320, 24);
+        await above(assist, 320);
+        await setKeyboard(page, 320, 100);
         assert.deepEqual(await assist.boundingBox(), original);
-        await change(159);
-        assert.deepEqual(await assist.boundingBox(), original);
+        await page.setViewportSize({ width: 844, height: 390 });
+        await setKeyboard(page, 142);
+        await above(assist, 142);
+        await above(menu, 142);
         await page.locator('#web-reload').tap();
         assert.deepEqual(await page.evaluate(() => fixture.toolsUsed), [['web-reload', true]]);
+        await page.setViewportSize({ width: 390, height: 844 });
         await assist.tap();
         assert(await menu.isVisible());
-        await change(480);
+        await setKeyboard(page, 480);
         await above(menu, 480);
-        await change(0);
+        await page.evaluate(() => { fixture.keyboard.remove(); fixture.toolbar.virtualOverlay(null); });
         assert.deepEqual(await assist.boundingBox(), original);
         assert.equal(await stored(), position);
         await checkTouchGrid(page, 'zh', 'bottom');
     }, '?tools=bottom', true],
+    ['the round button avoids a floating keyboard only while its saved position is covered', async page => {
+        const { assist, menu } = await touchPanel(page);
+        const original = await assist.boundingBox();
+        for (const dy of [0, 1, 2, 3]) {
+            await setKeyboard(page, 320 - dy, 100 + dy);
+            const box = await assist.boundingBox();
+            assert(box.y >= 8 && box.y + box.height <= 320 - dy - 8);
+        }
+        await setKeyboard(page, 320, 100, 80);
+        assert.deepEqual(await assist.boundingBox(), original);
+        await setKeyboard(page, 20, 100);
+        const below = await assist.boundingBox();
+        assert(below.y >= 844 - 100 && below.y + below.height <= 844);
+        await setKeyboard(page, 20, 0, 0, 80);
+        const beside = await assist.boundingBox();
+        assert(beside.x >= 390 - 80 && beside.x + beside.width <= 390);
+        await assist.tap();
+        await checkTouchGrid(page, 'zh', 'right');
+        await setKeyboard(page, 0);
+        assert.deepEqual(await assist.boundingBox(), original);
+        assert(await menu.isVisible());
+        await assist.tap();
+        await setKeyboard(page, 510);
+        const start = await assist.boundingBox();
+        await page.mouse.move(start.x + 24, start.y + 24);
+        await page.mouse.down();
+        await page.mouse.move(32, 180);
+        const dropped = await assist.boundingBox();
+        await page.mouse.up();
+        assert.deepEqual(await assist.boundingBox(), dropped);
+    }, '?tools=left', true],
     ['tools are packed without holes, then return to the original mouse fold without touch sizing', async page => {
         const { assist, menu } = await touchPanel(page);
         const names = selector => page.locator(selector + ' > .taskbar-pin').evaluateAll(nodes => nodes.map(n => n.id || n.classList[1]));
