@@ -86,7 +86,8 @@ export function createConversationList({ list, title, client, chat, choose, noti
             name.textContent = row.title;
             li.classList.toggle('ai-scheduled', !!row.schedule);
             li.classList.toggle('ai-assistant', !!row.assistant);
-            li.classList.toggle('ai-im', row.im === 'telegram');
+            li.classList.toggle('ai-im', row.im === 'telegram' || row.im === 'wechat');
+            li.classList.toggle('ai-im-wechat', row.im === 'wechat');
             li.classList.toggle('ai-unread', !!row.unread);
             if (row.schedule) {
                 const unread = getLang() === 'zh' ? '未读' : 'Unread';
@@ -95,6 +96,8 @@ export function createConversationList({ list, title, client, chat, choose, noti
                 button.setAttribute('aria-label', tr('fromAssistant')(row.assistant.name) + ' · ' + row.title);
             } else if (row.im === 'telegram') {
                 button.setAttribute('aria-label', tr('fromTelegram') + ' · ' + row.title);
+            } else if (row.im === 'wechat') {
+                button.setAttribute('aria-label', tr('fromWechat') + ' · ' + row.title);
             } else button.removeAttribute('aria-label');
             const task = current?.conversation === row.id ? current : row;
             meta.textContent = [stateText(task), dates.format(row.time)].join(' · ');

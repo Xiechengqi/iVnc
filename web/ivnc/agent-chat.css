@@ -61,6 +61,15 @@
     background: currentColor;
     clip-path: polygon(0 0, 100% 50%, 0 100%, 24% 50%);
 }
+.ai-im-wechat b::before {
+    width: 13px;
+    height: 11px;
+    clip-path: none;
+    border: 1.5px solid currentColor;
+    border-radius: 50% 50% 50% 2px;
+    background: radial-gradient(circle at 35% 45%, currentColor 1.2px, transparent 1.4px),
+        radial-gradient(circle at 65% 45%, currentColor 1.2px, transparent 1.4px);
+}
 .ai-unread small::before {
     content: "";
     display: inline-block;
@@ -284,6 +293,7 @@
 /* Only the steps, duration and app name may be truncated. */
 .chat-result .chat-time span { flex: 1; width: 0; overflow: hidden; text-overflow: ellipsis; }
 .chat-scheduled { color: var(--chat-accent); font-size: 13px; flex-basis: 100%; }
+.chat-scheduled-wechat::before { content: ""; display: inline-block; width: 12px; height: 10px; margin-right: 5px; vertical-align: -1px; border: 1.5px solid currentColor; border-radius: 50% 50% 50% 2px; }
 .agent-chat :is(.chat-copy, .chat-again, .chat-schedule) { border-color: transparent; padding: 6px; }
 .agent-chat .chat-shot {
     flex: 0 0 220px;
