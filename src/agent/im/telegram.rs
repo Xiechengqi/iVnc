@@ -2,6 +2,7 @@ use super::*;
 use reqwest::{multipart, Client, RequestBuilder};
 
 pub(super) const NAME: &str = "telegram";
+pub(super) const PICTURE_UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub(super) struct Telegram {
     client: Client,
@@ -60,7 +61,12 @@ impl Telegram {
         if status == 200 && body["ok"] == true {
             return Ok(body["result"].clone());
         }
-        let code = body["error_code"].as_u64().unwrap_or(status as u64);
+        let Some(code) = (body["ok"] == false)
+            .then(|| body["error_code"].as_u64())
+            .flatten()
+        else {
+            return Err(Failure::Network);
+        };
         let description = body["description"].as_str().unwrap_or_default();
         Err(match code {
             401 | 404 => Failure::Invalid,
@@ -143,7 +149,12 @@ impl Telegram {
         } else {
             "sendPhoto"
         };
-        let result = Self::request(self.post(method).multipart(form)).await?;
+        let result = Self::request(
+            self.post(method)
+                .multipart(form)
+                .timeout(PICTURE_UPLOAD_TIMEOUT),
+        )
+        .await?;
         let items = result
             .as_array()
             .map_or(std::slice::from_ref(&result), Vec::as_slice);
@@ -222,7 +233,11 @@ fn update(raw: &Value) -> Option<(Account, Incoming)> {
         (message_id.to_string(), input)
     };
     Some((
-        Account { id, name },
+        Account {
+            id,
+            name,
+            language: from["language_code"].as_str().map(str::to_owned),
+        },
         Incoming {
             id: key,
             input,

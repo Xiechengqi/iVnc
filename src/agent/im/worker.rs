@@ -468,38 +468,70 @@ impl Link {
             Err(Failure::Rejected | Failure::Markup | Failure::Unconfirmed)
         );
         match plan {
-            Plan::Send(mut item, _) => {
+            Plan::Send(mut item, photos) => {
+                let media_missing = match &item.parts[item.next] {
+                    Part::Screen => photos.is_empty(),
+                    Part::Pictures(numbers) => photos.len() < numbers.len(),
+                    _ => false,
+                };
+                let media_part = matches!(item.parts[item.next], Part::Screen | Part::Pictures(_));
+                let mut advance = false;
                 match result {
                     Ok(ids) => {
                         item.messages.extend(ids);
-                        // A later photo may be offline for days. Retain no
-                        // already delivered text in the remaining payload.
-                        item.parts[item.next] = Part::Text(Vec::new(), Vec::new());
-                        item.next += 1;
-                        if item.next == item.parts.len() {
-                            item.state = Delivery::Sent;
-                            if let Some(revision) = item.prompt {
-                                if let Some(&message) = item.messages.last().filter(|_| {
-                                    self.pause.is_some_and(|(id, _, rev)| {
-                                        id == item.task && rev == revision
-                                    })
-                                }) {
-                                    self.prompt = Some((item.task, message, now));
-                                }
+                        item.failed |= media_missing;
+                        item.media_failed |= media_missing;
+                        advance = true;
+                    }
+                    Err(Failure::Unconfirmed) => item.state = Delivery::Unconfirmed,
+                    Err(_) if permanent => {
+                        item.failed = true;
+                        item.media_failed |= media_part || media_missing;
+                        advance = true;
+                    }
+                    Err(_) => item.retry = self.next_send,
+                }
+                if advance {
+                    // A later photo may be offline for days. Retain no
+                    // already delivered text in the remaining payload.
+                    item.parts[item.next] = Part::Text(Vec::new(), Vec::new());
+                    item.next += 1;
+                    if item.next == item.parts.len() {
+                        item.state = if item.failed {
+                            Delivery::GivenUp
+                        } else {
+                            Delivery::Sent
+                        };
+                        if let Some(revision) = item.prompt {
+                            if let Some(&message) = item.messages.last().filter(|_| {
+                                self.pause
+                                    .is_some_and(|(id, _, rev)| id == item.task && rev == revision)
+                            }) {
+                                self.prompt = Some((item.task, message, now));
                             }
                         }
                     }
-                    Err(Failure::Unconfirmed) => item.state = Delivery::Unconfirmed,
-                    Err(_) if permanent => item.state = Delivery::GivenUp,
-                    Err(_) => item.retry = self.next_send,
                 }
+                let mut enqueue = Vec::new();
                 if item.state != Delivery::Waiting {
+                    let explain = item.state == Delivery::GivenUp && item.media_failed;
                     item.parts.clear();
+                    if explain {
+                        enqueue.push(notice(
+                            tr(
+                                self.zh,
+                                "图片没能发出，可以在 iVnc 里看",
+                                "A picture could not be sent. Open iVnc to see it.",
+                            ),
+                            4096,
+                        ));
+                    }
                 }
                 store.im_save(
                     self,
                     Changes {
                         delivery: Some(&item),
+                        enqueue,
                         ..Default::default()
                     },
                     now,

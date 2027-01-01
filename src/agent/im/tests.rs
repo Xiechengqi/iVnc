@@ -28,6 +28,7 @@ fn account() -> Account {
     Account {
         id: 42,
         name: "Alex".into(),
+        language: None,
     }
 }
 fn bound() -> Link {
@@ -139,34 +140,37 @@ impl Fake {
         let script = faults.clone();
         let ids = Arc::new(AtomicI64::new(1000));
         let router = Router::new().route(
-            "/bot12245:PRIVATE_bot_token/{method}",
-            post(move |Path(method): Path<String>, bytes: Bytes| {
-                let (observed, inbox, script, ids) =
-                    (observed.clone(), inbox.clone(), script.clone(), ids.clone());
-                async move {
-                    let body = serde_json::from_slice::<Value>(&bytes)
-                        .unwrap_or_else(|_| json!({"multipart":String::from_utf8_lossy(&bytes)}));
-                    observed.send((method.clone(), body)).ok();
-                    {
-                        let mut q = script.lock().unwrap();
-                        if q.front().is_some_and(|(name, _, _)| name == &method) {
-                            let (_, code, json) = q.pop_front().unwrap();
-                            return (StatusCode::from_u16(code).unwrap(), Json(json));
+            "/{token}/{method}",
+            post(
+                move |Path((_token, method)): Path<(String, String)>, bytes: Bytes| {
+                    let (observed, inbox, script, ids) =
+                        (observed.clone(), inbox.clone(), script.clone(), ids.clone());
+                    async move {
+                        let body = serde_json::from_slice::<Value>(&bytes).unwrap_or_else(
+                            |_| json!({"multipart":String::from_utf8_lossy(&bytes)}),
+                        );
+                        observed.send((method.clone(), body)).ok();
+                        {
+                            let mut q = script.lock().unwrap();
+                            if q.front().is_some_and(|(name, _, _)| name == &method) {
+                                let (_, code, json) = q.pop_front().unwrap();
+                                return (StatusCode::from_u16(code).unwrap(), Json(json));
+                            }
                         }
+                        let result = match method.as_str() {
+                            "getMe" => json!({"id":12245,"username":"test_bot","is_bot":true}),
+                            "getWebhookInfo" => json!({"url":""}),
+                            "getUpdates" => inbox.lock().await.recv().await.unwrap_or(json!([])),
+                            "sendMessage" | "sendPhoto" | "sendDocument" => {
+                                json!({"message_id":ids.fetch_add(1,Ordering::SeqCst)})
+                            }
+                            "sendMediaGroup" => json!([{"message_id":31},{"message_id":32}]),
+                            _ => json!(true),
+                        };
+                        (StatusCode::OK, Json(json!({"ok":true,"result":result})))
                     }
-                    let result = match method.as_str() {
-                        "getMe" => json!({"id":12245,"username":"test_bot","is_bot":true}),
-                        "getWebhookInfo" => json!({"url":""}),
-                        "getUpdates" => inbox.lock().await.recv().await.unwrap_or(json!([])),
-                        "sendMessage" | "sendPhoto" | "sendDocument" => {
-                            json!({"message_id":ids.fetch_add(1,Ordering::SeqCst)})
-                        }
-                        "sendMediaGroup" => json!([{"message_id":31},{"message_id":32}]),
-                        _ => json!(true),
-                    };
-                    (StatusCode::OK, Json(json!({"ok":true,"result":result})))
-                }
-            }),
+                },
+            ),
         );
         let server = tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;
@@ -328,8 +332,9 @@ async fn private_pairing_webhook_wrong_senders_unsupported_media_and_unlink() {
 }
 
 #[test]
-fn code_lifetime_and_rolling_limit_across_senders_and_new_codes() {
+fn pairing_code_lifetime_and_wrong_codes_are_ignored_without_database_writes() {
     let mut link = Link {
+        platform: "test".into(),
         token: TOKEN.into(),
         bot_name: "test_bot".into(),
         ..Default::default()
@@ -350,7 +355,7 @@ fn code_lifetime_and_rolling_limit_across_senders_and_new_codes() {
     let store = AgentStore::in_memory();
     let now = NOW + 700_000;
     link.renew(now).unwrap();
-    for n in 1..=5 {
+    for n in 1..=8 {
         link.receive(
             &store,
             Batch {
@@ -359,6 +364,7 @@ fn code_lifetime_and_rolling_limit_across_senders_and_new_codes() {
                     Account {
                         id: n,
                         name: String::new(),
+                        language: None,
                     },
                     text(n, "/start bad"),
                 )],
@@ -368,14 +374,11 @@ fn code_lifetime_and_rolling_limit_across_senders_and_new_codes() {
         )
         .unwrap();
     }
-    link.renew(now).unwrap();
-    assert!(!link.accepts(&pair(&link.public(now)), now));
-    assert_eq!(link.wrong.len(), 5);
-    assert!(store.im_outgoing("").unwrap().is_none());
-    link.renew(now + HOUR).unwrap();
-    let start = pair(&link.public(now + HOUR));
-    assert!(link.accepts(&start, now + HOUR));
-    assert!(!link.accepts(&start, now + HOUR));
+    assert!(store.im_link("test").unwrap().is_none());
+    assert!(store.im_outgoing("test").unwrap().is_none());
+    let start = pair(&link.public(now));
+    assert!(link.accepts(&start, now));
+    assert!(!link.accepts(&start, now));
 }
 
 #[tokio::test]
@@ -514,7 +517,11 @@ async fn old_messages_only_hold_the_latest_text_and_commands_are_whole_words() {
     let service = configured();
     let mut link = bound();
     accept(&mut link, &service, text(1, "继续"));
-    assert_eq!(service.im_task().unwrap().request, "继续");
+    assert!(service.im_task().is_none());
+    assert_eq!(
+        words(&service.inner.store.im_outgoing(NAME).unwrap().unwrap()),
+        "没有可以继续的任务。"
+    );
 }
 
 #[test]
@@ -651,7 +658,7 @@ async fn live_corrections_pause_continue_old_buttons_and_stop_target_the_right_t
     ]));
     let old = fake.next("answerCallbackQuery").await;
     assert_eq!(old["callback_query_id"], "q3");
-    assert_eq!(old["text"], "这件事已经结束了");
+    assert_eq!(old["text"], "This task has ended.");
     assert_eq!(service.im_task().unwrap().state, TaskState::Running);
     service.pause().unwrap();
     assert!(fake.ringing().await["text"]
@@ -820,7 +827,7 @@ async fn html_tables_nested_links_emoji_boundaries_and_plain_fallback() {
     fake.fault(
         "sendMessage",
         400,
-        json!({"ok":false,"description":"Bad Request: can't parse entities"}),
+        json!({"ok":false,"error_code":400,"description":"Bad Request: can't parse entities"}),
     );
     bot.text(42, spans, &[], false).await.unwrap();
     let html = fake.next("sendMessage").await;
@@ -852,6 +859,11 @@ async fn html_tables_nested_links_emoji_boundaries_and_plain_fallback() {
     }
     assert_eq!(joined, format!("{long} (example.test)"));
     assert_eq!(answer::plain("a\n\nxy z 00", vec![], 7).len(), 2);
+    assert!(answer::plain(" \n\t", vec![], 4096).is_empty());
+    assert!(answer::plain("x \n\n y", vec![], 3)
+        .iter()
+        .all(|part| !matches!(part, Part::Text(spans, _)
+            if spans.iter().all(|span| span.text.chars().all(char::is_whitespace)))));
 }
 
 #[tokio::test]
@@ -889,7 +901,7 @@ async fn photos_use_albums_and_document_fallback_and_need_explicit_placements() 
     fake.fault(
         "sendPhoto",
         400,
-        json!({"ok":false,"description":"photo too small"}),
+        json!({"ok":false,"error_code":400,"description":"photo too small"}),
     );
     bot.pictures(42, &[photo()]).await.unwrap();
     let doc = fake.next("sendDocument").await;
@@ -926,7 +938,7 @@ async fn transport_and_bot_errors_never_expose_the_request_address_or_body() {
         (429, Failure::Rate(9)),
         (503, Failure::Network),
     ] {
-        fake.fault("sendMessage",status,json!({"ok":false,"description":format!("bot{TOKEN} sensitive text"),"parameters":{"retry_after":9}}));
+        fake.fault("sendMessage",status,json!({"ok":false,"error_code":status,"description":format!("bot{TOKEN} sensitive text"),"parameters":{"retry_after":9}}));
         let err = bot
             .text(42, &[Span::plain("sensitive text")], &[], false)
             .await
@@ -964,8 +976,8 @@ async fn bot_conflict_retries_and_invalid_token_stops_polling() {
         .store
         .im_save(&bound(), Changes::default(), timestamp())
         .unwrap();
-    fake.fault("getUpdates", 409, json!({"ok":false}));
-    fake.fault("getUpdates", 401, json!({"ok":false}));
+    fake.fault("getUpdates", 409, json!({"ok":false,"error_code":409}));
+    fake.fault("getUpdates", 401, json!({"ok":false,"error_code":401}));
     let state = || service.inner.store.im_link(NAME).unwrap().unwrap().state;
     service.spawn_im();
     fake.next("getUpdates").await;
@@ -1167,4 +1179,544 @@ async fn interrupted_delivery_retries_the_failed_part_without_resending_the_firs
     assert_eq!(store.im_reply(NAME, 444, timestamp()).unwrap(), Some(99));
     assert_eq!(store.im_reply(NAME, 1000, timestamp()).unwrap(), Some(99));
     service.im_manage("delete", &[]).unwrap();
+}
+
+#[test]
+fn early_answer_is_not_final_and_a_withdrawn_answer_is_sent_again_when_changed() {
+    let mut link = bound();
+    let mut v = view(9);
+    v.im = Some(NAME.into());
+    v.conversation = 71;
+    v.request = "task".into();
+    v.tidying = true;
+    v.summary = Some("first".into());
+    let first = link.view(&v, CAP, &[], NOW).unwrap();
+    assert_eq!(words(&first), "first");
+    assert_eq!(link.through, 0);
+    assert!(link.view(&v, CAP, &[], NOW).is_none());
+    v.tidying = false;
+    v.summary = None;
+    assert!(link.view(&v, CAP, &[], NOW).is_none());
+    v.corrections.push("change it".into());
+    v.tidying = true;
+    v.summary = Some("second".into());
+    let second = link.view(&v, CAP, &[], NOW).unwrap();
+    assert_eq!(words(&second), "second");
+    assert!(link.view(&v, CAP, &[], NOW).is_none());
+    v.tidying = false;
+    v.state = TaskState::Done;
+    v.ended_at = Some(NOW + 1);
+    assert!(link.view(&v, CAP, &[], NOW + 1).is_none());
+    assert_eq!(link.through, 9);
+}
+
+#[test]
+fn coalesced_final_answer_is_compared_with_the_early_answer_after_a_restart() {
+    let store = AgentStore::in_memory();
+    let mut link = bound();
+    let mut v = view(10);
+    v.im = Some(NAME.into());
+    v.conversation = 72;
+    v.tidying = true;
+    v.summary = Some("same".into());
+    assert!(link.view(&v, CAP, &[], NOW).is_some());
+    store.im_save(&link, Changes::default(), NOW).unwrap();
+    let restored = store.im_link(NAME).unwrap().unwrap();
+    let mut end = v.clone();
+    end.tidying = false;
+    end.state = TaskState::Done;
+    end.ended_at = Some(NOW + 1);
+    let mut same = restored.clone();
+    assert!(same.view(&end, CAP, &[], NOW + 1).is_none());
+    assert_eq!(same.through, 10);
+    let mut changed = restored.clone();
+    let mut different = end.clone();
+    different.summary = Some("different".into());
+    assert_eq!(
+        words(&changed.view(&different, CAP, &[], NOW + 1).unwrap()),
+        "different"
+    );
+    let mut corrected = restored;
+    let mut corrected_end = end;
+    corrected_end.corrections.push(" correction ".into());
+    assert!(corrected.view(&corrected_end, CAP, &[], NOW + 1).is_none());
+}
+
+fn control(id: &str, task: u64, text: &str, correction: bool, conversation: u64) -> Incoming {
+    Incoming {
+        id: id.into(),
+        input: Input::Control {
+            task,
+            action: Action::Continue(Some(text.into())),
+            zh: false,
+            correction,
+            conversation: Some(conversation),
+        },
+        received: NOW,
+        sent: NOW,
+        reply: None,
+    }
+}
+
+#[tokio::test]
+async fn a_correction_that_arrives_after_the_end_becomes_a_follow_up_in_that_conversation() {
+    let service = configured();
+    let original = service
+        .start("web".into(), Some(&json!({"desktop":true})), None)
+        .unwrap();
+    service.stop().unwrap();
+    eventually(|| service.im_task().filter(|v| v.state == TaskState::Stopped)).await;
+    let mut link = bound();
+    let store = &service.inner.store;
+    store
+        .im_save(
+            &link,
+            Changes {
+                received: vec![control(
+                    "late",
+                    original.id,
+                    "late correction",
+                    true,
+                    original.conversation,
+                )],
+                ..Default::default()
+            },
+            NOW,
+        )
+        .unwrap();
+    link.drain(&service, CAP, NOW).unwrap();
+    assert!(store.im_incoming(NAME).unwrap().is_none());
+    let follow = service.im_task().unwrap();
+    assert_ne!(follow.id, original.id);
+    assert_eq!(follow.conversation, original.conversation);
+    assert_eq!(follow.request, "late correction");
+    service.stop().unwrap();
+}
+
+#[test]
+fn a_paused_answer_that_arrives_after_the_end_keeps_the_ended_notice() {
+    let service = configured();
+    let mut link = bound();
+    let store = &service.inner.store;
+    store
+        .im_save(
+            &link,
+            Changes {
+                received: vec![control("late", 99, "answer", false, 99)],
+                ..Default::default()
+            },
+            NOW,
+        )
+        .unwrap();
+    link.drain(&service, CAP, NOW).unwrap();
+    assert!(service.im_task().is_none());
+    assert_eq!(
+        words(&store.im_outgoing(NAME).unwrap().unwrap()),
+        "This task has ended."
+    );
+}
+
+#[tokio::test]
+async fn only_telegram_error_json_controls_what_a_status_means() {
+    let fake = Fake::new().await;
+    let service = configured();
+    fake.attach(&service);
+    let bot = Telegram::new(&service.inner.im, TOKEN, "").unwrap();
+    for status in [401, 403, 404, 409] {
+        for body in [
+            json!("captive portal"),
+            json!({"ok":false,"error_code":status.to_string()}),
+            json!({"ok":true,"error_code":status}),
+        ] {
+            fake.fault("sendMessage", status, body);
+            assert_eq!(
+                bot.text(42, &[Span::plain("test")], &[], false)
+                    .await
+                    .unwrap_err(),
+                Failure::Network
+            );
+        }
+    }
+    for (code, want) in [
+        (401, Failure::Invalid),
+        (403, Failure::Rejected),
+        (404, Failure::Invalid),
+        (409, Failure::InUse),
+    ] {
+        fake.fault(
+            "sendMessage",
+            code,
+            json!({"ok":false,"error_code":code,"description":"Telegram error"}),
+        );
+        assert_eq!(
+            bot.text(42, &[Span::plain("test")], &[], false)
+                .await
+                .unwrap_err(),
+            want
+        );
+    }
+    let _ = fake;
+}
+
+#[test]
+fn chat_language_is_kept_for_commands_media_old_buttons_and_age_notices() {
+    assert!(chinese("停止"));
+    assert!(!chinese("日本語です"));
+    assert!(!chinese("한국어"));
+    assert_eq!(text_language("/status"), None);
+    assert_eq!(text_language("status"), None);
+    assert_eq!(text_language("停止"), Some(true));
+    assert_eq!(text_language("hello"), Some(false));
+    let service = configured();
+    let mut link = bound();
+    link.zh = true;
+    let mut input = text(1, "/status");
+    let replies = link.handle(&service, &mut input, CAP).unwrap();
+    assert_eq!(words(&replies[0]), "当前没有任务。");
+    assert!(link.zh);
+    let mut media = text(2, "");
+    media.input = Input::Other;
+    let replies = link.handle(&service, &mut media, CAP).unwrap();
+    assert_eq!(words(&replies[0]), "抱歉，目前只支持文字消息。");
+    let mut button = text(3, "");
+    button.input = Input::Button {
+        query: "q".into(),
+        data: "stop:99".into(),
+        message: 1,
+    };
+    let replies = link.handle(&service, &mut button, CAP).unwrap();
+    assert!(matches!(&replies[0].parts[0], Part::Callback(_, text) if text=="这件事已经结束了"));
+    let mut english = text(4, "ordinary English");
+    link.handle(&service, &mut english, CAP).unwrap();
+    assert!(!link.zh);
+    link.waiting = None;
+    let mut input = text(5, "/status");
+    let replies = link.handle(&service, &mut input, CAP).unwrap();
+    assert_eq!(words(&replies[0]), "No task is running.");
+    let mut old = text(6, "older");
+    old.sent = NOW - HOUR - 1;
+    let replies = link.handle(&service, &mut old, CAP).unwrap();
+    assert!(words(&replies[0]).contains("1 hour ago"));
+    assert!(!words(&replies[0]).contains("1 hours ago"));
+    let mut pairing = Link {
+        token: TOKEN.into(),
+        bot_name: "test_bot".into(),
+        ..Default::default()
+    };
+    pairing.renew(NOW).unwrap();
+    let start = pair(&pairing.public(NOW));
+    let mut sender = account();
+    sender.language = Some("zh-CN".into());
+    let store = AgentStore::in_memory();
+    pairing
+        .receive(
+            &store,
+            Batch {
+                offset: 1,
+                items: vec![(sender, text(1, &start))],
+            },
+            CAP,
+            NOW,
+        )
+        .unwrap();
+    assert!(pairing.zh);
+}
+
+#[test]
+fn start_unknown_and_mentioned_slash_commands_are_help_not_tasks() {
+    assert_eq!(command("/stop@botname"), Some(Command::Stop));
+    assert_eq!(command("stop。"), Some(Command::Stop));
+    assert_eq!(command("/continue！"), Some(Command::Continue));
+    let service = configured();
+    let mut link = bound();
+    for (n, command) in [
+        "/start",
+        "/start pairing-code",
+        "/start@botname pairing-code",
+        "/unknown",
+        "/unknown@botname。",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut input = text(n as i64 + 1, command);
+        let replies = link.handle(&service, &mut input, CAP).unwrap();
+        assert!(words(&replies[0]).contains("Send a request"));
+        assert!(link.waiting.is_none());
+    }
+    let mut request = text(10, "/unknown words");
+    link.handle(&service, &mut request, CAP).unwrap();
+    assert_eq!(link.waiting.as_ref().unwrap().text, "/unknown words");
+}
+
+#[test]
+fn bare_continue_reports_nothing_without_context_but_stays_text_in_a_conversation() {
+    let service = configured();
+    let mut link = bound();
+    let mut input = text(1, "continue");
+    let replies = link.handle(&service, &mut input, CAP).unwrap();
+    assert_eq!(words(&replies[0]), "Nothing to continue.");
+    assert!(link.waiting.is_none());
+    link.conversation = Some(17);
+    link.last_message = Some(NOW);
+    let mut input = text(2, "continue");
+    link.handle(&service, &mut input, CAP).unwrap();
+    assert_eq!(link.waiting.as_ref().unwrap().text, "continue");
+}
+
+#[tokio::test]
+async fn proxy_is_public_without_credentials_and_a_bare_same_address_keeps_them() {
+    let service = configured();
+    let mut link = bound();
+    link.proxy = "http://user:pass@127.0.0.1:9".into();
+    service
+        .inner
+        .store
+        .im_save(&link, Changes::default(), NOW)
+        .unwrap();
+    let public = service.im_manage("get", &[]).unwrap()["telegram"].clone();
+    assert_eq!(public["proxy"], "http://127.0.0.1:9");
+    assert_eq!(public["proxy_auth"], true);
+    assert!(!public.to_string().contains("user") && !public.to_string().contains("pass"));
+    service
+        .im_manage("edit", br#"{"proxy":"http://127.0.0.1:9"}"#)
+        .unwrap();
+    assert_eq!(
+        service.inner.store.im_link(NAME).unwrap().unwrap().proxy,
+        "http://user:pass@127.0.0.1:9"
+    );
+    service
+        .im_manage("edit", br#"{"proxy":"http://127.0.0.1:8"}"#)
+        .unwrap();
+    let link = service.inner.store.im_link(NAME).unwrap().unwrap();
+    assert_eq!(link.proxy, "http://127.0.0.1:8");
+    assert_eq!(link.public(NOW)["proxy_auth"], false);
+    service.im_manage("delete", &[]).unwrap();
+}
+
+#[test]
+fn scheduled_questions_promote_only_after_quiet_time_and_otherwise_say_to_quote() {
+    use crate::agent::schedule::{Rule, Run};
+    let mut v = view(50);
+    v.request = "查天气".into();
+    v.conversation = 88;
+    v.state = TaskState::Paused;
+    v.reason = Some(PauseReason::Question);
+    v.question = Some("哪里？".into());
+    v.schedule = Some(Run {
+        id: "daily".into(),
+        rule: Rule::Daily {
+            time: "08:00".into(),
+            weekdays: vec![1],
+        },
+    });
+    let mut busy = bound();
+    busy.last_message = Some(NOW);
+    let prompt = busy.view(&v, CAP, &[], NOW).unwrap();
+    assert!(words(&prompt).contains("回复（引用）这条消息来回答。"));
+    assert_eq!(busy.conversation, None);
+    let mut quiet = bound();
+    quiet.last_message = Some(NOW - HOUR / 2);
+    let prompt = quiet.view(&v, CAP, &[], NOW).unwrap();
+    assert!(!words(&prompt).contains("回复（引用）"));
+    assert_eq!(quiet.conversation, Some(88));
+    assert!(quiet.addressed(&v, &text(1, "可以")));
+    let mut takeover = v.clone();
+    takeover.reason = Some(PauseReason::Takeover);
+    takeover.question = None;
+    let mut quiet_pause = bound();
+    quiet_pause.last_message = Some(NOW - HOUR / 2);
+    quiet_pause.view(&takeover, CAP, &[], NOW).unwrap();
+    assert_eq!(quiet_pause.conversation, Some(88));
+}
+
+#[tokio::test]
+async fn a_request_queued_behind_a_question_is_told_how_to_answer_it() {
+    let (url, _requests, server) = mock_server(|_, n| {
+        vec![chat_response(
+            match n {
+                1 => "switch \"Mail\"\n",
+                2 => "ask \"Where?\"\n",
+                _ => "wait 1\n",
+            },
+            1,
+            1,
+        )]
+    })
+    .await;
+    let store = Arc::new(AgentStore::in_memory());
+    model(&store, &url);
+    let apps = FakeApps::new();
+    apps.add("mail", "Mail", AppStatus::Running);
+    let port = Arc::new(PortFactory::new(ScriptControls::default()));
+    let service = AgentService::with_connector(store.clone(), Some(apps), factory_connector(&port));
+    service
+        .start("web".into(), Some(&json!({"desktop":true})), None)
+        .unwrap();
+    let task = eventually(|| service.im_task().filter(|v| v.question.is_some())).await;
+    let mut link = bound();
+    link.pause = Some((task.id, task.reason, task.revision));
+    accept(&mut link, &service, text(1, "新的要求"));
+    let notice = store.im_outgoing(NAME).unwrap().unwrap();
+    assert_eq!(
+        words(&notice),
+        "前面的任务在等你回答，回复（引用）那条消息就能接着做。这句已排队。"
+    );
+    service.stop().unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn replacing_the_token_of_the_same_bot_preserves_the_link_and_outbox() {
+    let fake = Fake::new().await;
+    let service = configured();
+    fake.attach(&service);
+    let store = &service.inner.store;
+    let mut existing = bound();
+    existing.state = State::TokenInvalid;
+    existing.offset = 77;
+    existing.through = 20;
+    existing.conversation = Some(33);
+    existing.zh = true;
+    store
+        .im_save(
+            &existing,
+            Changes {
+                enqueue: vec![notice("unsent", 4096)],
+                ..Default::default()
+            },
+            NOW,
+        )
+        .unwrap();
+    let unsent = store.im_outgoing(NAME).unwrap().unwrap().id;
+    let body = json!({"token":"12245:NEW_bot_token","zone":"UTC","proxy":""}).to_string();
+    let public = service.im_link_telegram(body.as_bytes()).await.unwrap();
+    assert_eq!(public["linked"], true);
+    assert_eq!(public["account_name"], "Alex");
+    assert!(public.get("pairing_link").is_none());
+    let replaced = store.im_link(NAME).unwrap().unwrap();
+    assert_eq!(replaced.token, "12245:NEW_bot_token");
+    assert_eq!(replaced.offset, 77);
+    assert_eq!(replaced.through, 20);
+    assert_eq!(replaced.conversation, Some(33));
+    assert!(replaced.zh);
+    assert_eq!(replaced.account.as_ref().unwrap().id, 42);
+    assert_eq!(store.im_outgoing(NAME).unwrap().unwrap().id, unsent);
+    fake.fault(
+        "getMe",
+        200,
+        json!({"ok":true,"result":{"id":999,"username":"other_bot","is_bot":true}}),
+    );
+    let body = json!({"token":"999:other_token","zone":"UTC"}).to_string();
+    assert_eq!(
+        service
+            .im_link_telegram(body.as_bytes())
+            .await
+            .unwrap_err()
+            .code,
+        "im_linked"
+    );
+    service.im_manage("delete", &[]).unwrap();
+}
+
+#[tokio::test]
+async fn a_refused_part_does_not_drop_the_following_parts() {
+    let mut fake = Fake::new().await;
+    let service = configured();
+    fake.attach(&service);
+    let store = &service.inner.store;
+    let parts = answer::plain("firstpart", Vec::new(), 5);
+    assert!(parts.len() >= 2);
+    store
+        .im_save(
+            &bound(),
+            Changes {
+                enqueue: vec![Outgoing {
+                    parts,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            NOW,
+        )
+        .unwrap();
+    fake.fault(
+        "sendMessage",
+        400,
+        json!({"ok":false,"error_code":400,"description":"refused"}),
+    );
+    service.spawn_im();
+    assert_eq!(fake.ringing().await["text"], "first");
+    assert_eq!(fake.ringing().await["text"], "part");
+    eventually(|| store.im_outgoing(NAME).unwrap().is_none().then_some(())).await;
+    service.im_manage("delete", &[]).unwrap();
+}
+
+#[tokio::test]
+async fn a_missing_picture_is_explained_once_and_the_explanation_does_not_loop() {
+    let mut fake = Fake::new().await;
+    let service = configured();
+    fake.attach(&service);
+    let store = &service.inner.store;
+    store
+        .im_save(
+            &bound(),
+            Changes {
+                enqueue: vec![Outgoing {
+                    parts: vec![
+                        Part::Pictures(vec![1]),
+                        Part::Text(vec![Span::plain("after")], Vec::new()),
+                    ],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            NOW,
+        )
+        .unwrap();
+    service.spawn_im();
+    assert_eq!(fake.ringing().await["text"], "after");
+    assert_eq!(
+        fake.ringing().await["text"],
+        "A picture could not be sent. Open iVnc to see it."
+    );
+    eventually(|| store.im_outgoing(NAME).unwrap().is_none().then_some(())).await;
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert!(fake.calls.try_recv().is_err());
+    service.im_manage("delete", &[]).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn picture_uploads_can_take_longer_than_the_normal_request_timeout() {
+    assert_eq!(telegram::PICTURE_UPLOAD_TIMEOUT, Duration::from_secs(120));
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let router = Router::new().route(
+        "/{token}/{method}",
+        post(|| async {
+            tokio::time::sleep(Duration::from_secs(16)).await;
+            Json(json!({"ok":true,"result":{"message_id":77}}))
+        }),
+    );
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let service = configured();
+    service.inner.im.api.set(url).unwrap();
+    let bot = Telegram::new(&service.inner.im, TOKEN, "").unwrap();
+    let photo = Photo {
+        jpeg: vec![1, 2, 3],
+        caption: String::new(),
+    };
+    let upload = tokio::spawn(async move { bot.pictures(42, &[photo]).await });
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::advance(Duration::from_secs(16)).await;
+    assert_eq!(upload.await.unwrap().unwrap(), [77]);
+    server.abort();
 }

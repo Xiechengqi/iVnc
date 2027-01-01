@@ -242,7 +242,12 @@ fn split(spans: Vec<Span>, limit: usize) -> Vec<Part> {
                 index += 1;
             }
         }
-        out.push(Part::Text(part, Vec::new()));
+        if part
+            .iter()
+            .any(|span| span.text.chars().any(|c| !c.is_whitespace()))
+        {
+            out.push(Part::Text(part, Vec::new()));
+        }
     }
     out
 }

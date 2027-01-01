@@ -1249,6 +1249,7 @@ impl AgentService {
         &self,
         link: &mut super::store::im::Link,
         now: u64,
+        done: Option<&str>,
     ) -> Result<TaskView, ApiError> {
         use super::store::im::{io_error, Changes};
         let _change = self.inner.history_change.lock().unwrap();
@@ -1292,6 +1293,7 @@ impl AgentService {
             link,
             Changes {
                 start: Some(&record),
+                done,
                 ..Default::default()
             },
             now,

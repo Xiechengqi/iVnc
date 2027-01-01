@@ -21,6 +21,7 @@ use messages::*;
 use rand_core::{OsRng, RngCore};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::Digest;
 use std::{
     future::Future,
     sync::{Arc, Mutex, Weak},
@@ -188,6 +189,35 @@ fn missing() -> ApiError {
     ApiError::new("im_unlinked", "Connect the chat first")
 }
 
+fn strip_proxy_auth(proxy: &str) -> (String, bool) {
+    let Some(scheme) = proxy.find("://") else {
+        return (proxy.into(), false);
+    };
+    let start = scheme + 3;
+    let rest = &proxy[start..];
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    if let Some(at) = rest[..end].rfind('@') {
+        (format!("{}{}", &proxy[..start], &rest[at + 1..]), true)
+    } else {
+        (proxy.into(), false)
+    }
+}
+
+fn same_proxy_without_auth(saved: &str, new: &str) -> bool {
+    let (saved, _) = strip_proxy_auth(saved);
+    let (new, _) = strip_proxy_auth(new);
+    if saved == new {
+        return true;
+    }
+    let normalized = |text: &str| {
+        let mut url = reqwest::Url::parse(text).ok()?;
+        url.set_username("").ok()?;
+        url.set_password(None).ok()?;
+        Some(url)
+    };
+    normalized(&saved).is_some_and(|saved| Some(saved) == normalized(&new))
+}
+
 impl AgentService {
     pub(super) fn spawn_im(&self) {
         let mut slot = self.inner.im.slot.lock().unwrap();
@@ -238,18 +268,30 @@ impl AgentService {
             let store = &service.inner.store;
             if let Some(previous) = store.im_link(NAME)? {
                 if previous.account.is_some() {
-                    return Err(ApiError::new(
-                        "im_linked",
-                        "Disconnect the existing chat first",
-                    ));
-                }
-                link.wrong = previous.wrong;
-                if previous.bot_id == bot_id {
+                    if previous.bot_id != bot_id {
+                        return Err(ApiError::new(
+                            "im_linked",
+                            "Disconnect the existing chat first",
+                        ));
+                    }
+                    link = Link {
+                        token: link.token,
+                        proxy: link.proxy,
+                        bot_id,
+                        bot_name: link.bot_name,
+                        zone: link.zone,
+                        state: State::Ok,
+                        pairing: None,
+                        ..previous
+                    };
+                } else if previous.bot_id == bot_id {
                     link.offset = previous.offset;
                 }
             }
             let now = timestamp();
-            link.renew(now)?;
+            if link.account.is_none() {
+                link.renew(now)?;
+            }
             store.im_save(&link, Changes::default(), now)?;
             service.listen(&mut slot, bot);
             hub.changes.send_replace(());
@@ -275,7 +317,8 @@ impl AgentService {
             return Ok(
                 json!({"telegram":link.map(|l|l.public(now)).unwrap_or_else(||json!({
                     "linked":false,"state":"off","send_schedules":true,
-                    "bot_name":null,"account_name":null,"last_message":null
+                    "bot_name":null,"account_name":null,"last_message":null,
+                    "proxy":"","proxy_auth":false
                 }))}),
             );
         }
@@ -290,7 +333,11 @@ impl AgentService {
                     link.send_schedules = send;
                 }
                 if let Some(proxy) = edit.proxy {
-                    link.proxy = proxy.trim().to_owned();
+                    let proxy = proxy.trim();
+                    let (_, auth) = strip_proxy_auth(proxy);
+                    if auth || !same_proxy_without_auth(&link.proxy, proxy) {
+                        link.proxy = proxy.to_owned();
+                    }
                     restart = Some(Telegram::new(hub, &link.token, &link.proxy)?);
                 }
             }
@@ -346,9 +393,10 @@ impl Link {
     }
 
     fn public(&self, now: u64) -> Value {
+        let (proxy, proxy_auth) = strip_proxy_auth(&self.proxy);
         let mut data = json!({"linked":self.account.is_some(),"state":self.state,"bot_name":self.bot_name,
             "account_name":self.account.as_ref().map(|a|&a.name),"last_message":self.last_message,
-            "send_schedules":self.send_schedules});
+            "send_schedules":self.send_schedules,"proxy":proxy,"proxy_auth":proxy_auth});
         if let Some(pair) = self.pairing.as_ref().filter(|p| p.expires > now) {
             data["pairing_link"] = format!(
                 "https://t.me/{}?start={}",
@@ -368,12 +416,7 @@ impl Link {
         let Some(pair) = &self.pairing else {
             return false;
         };
-        self.wrong.retain(|at| now.saturating_sub(*at) < HOUR);
-        if self.wrong.len() >= 5 || pair.expires <= now {
-            return false;
-        }
-        if !equal_digest(&pair.digest, &digest(code.trim())) {
-            self.wrong.push(now);
+        if pair.expires <= now || !equal_digest(&pair.digest, &digest(code.trim())) {
             return false;
         }
         self.pairing = None;
@@ -388,18 +431,19 @@ impl Link {
         now: u64,
     ) -> Result<(), ApiError> {
         let mut changes = Changes::default();
-        self.offset = batch.offset;
+        let unpaired = self.account.is_none();
         for (sender, mut incoming) in batch.items {
             if let Some(account) = &self.account {
                 if account.id != sender.id {
                     continue;
                 }
-                if matches!(&incoming.input,Input::Text(t) if t.trim().starts_with("/start ")) {
-                    continue;
-                }
                 incoming.received = now;
                 changes.received.push(incoming);
             } else if matches!(&incoming.input,Input::Text(t) if self.accepts(t,now)) {
+                self.zh = sender
+                    .language
+                    .as_deref()
+                    .is_some_and(|code| code.to_ascii_lowercase().starts_with("zh"));
                 self.account = Some(sender);
                 self.state = State::Ok;
                 self.last_message = Some(now);
@@ -420,6 +464,10 @@ impl Link {
                 changes.enqueue.push(welcome);
             }
         }
+        if unpaired && self.account.is_none() {
+            return Ok(());
+        }
+        self.offset = batch.offset;
         store.im_save(self, changes, now)
     }
 
@@ -457,6 +505,14 @@ impl Link {
                                 && input.id.parse::<i64>().is_ok_and(|n| n > message)))))
         })
     }
+
+    fn waits_for_answer_here(&self, v: &TaskView, now: u64) -> bool {
+        v.state == TaskState::Paused
+            && v.reason == Some(PauseReason::Question)
+            && (self.owns(v, now)
+                || self.pause.is_some_and(|(id, _, _)| id == v.id)
+                || self.prompt.is_some_and(|(id, _, _)| id == v.id))
+    }
 }
 
 #[derive(PartialEq, Eq, Debug)]
@@ -469,14 +525,8 @@ enum Command {
     Help,
 }
 
-fn command(text: &str) -> Option<Command> {
-    let text = text.trim();
-    match text
-        .strip_prefix('/')
-        .unwrap_or(text)
-        .to_ascii_lowercase()
-        .as_str()
-    {
+fn command_kind(word: &str) -> Option<Command> {
+    match word.to_ascii_lowercase().as_str() {
         "stop" | "停止" => Some(Command::Stop),
         "continue" | "继续" => Some(Command::Continue),
         "screen" | "画面" => Some(Command::Screen),
@@ -485,6 +535,130 @@ fn command(text: &str) -> Option<Command> {
         "help" | "帮助" => Some(Command::Help),
         _ => None,
     }
+}
+
+fn command_punctuation(text: &str) -> &str {
+    text.trim().trim_end_matches(['。', '！', '.', '!'])
+}
+
+fn command(text: &str) -> Option<Command> {
+    let text = command_punctuation(text);
+    let word = if let Some(rest) = text.strip_prefix('/') {
+        rest.split_once('@').map_or(rest, |(word, _)| word)
+    } else {
+        text
+    };
+    if word.is_empty() || word.bytes().any(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    command_kind(word)
+}
+
+#[derive(PartialEq, Eq, Debug)]
+enum Slash {
+    Start,
+    Unknown,
+}
+
+fn slash(text: &str) -> Option<Slash> {
+    let rest = text.trim().strip_prefix('/')?;
+    let mut words = rest.split_whitespace();
+    let word = words.next()?.trim_end_matches(['。', '！', '.', '!']);
+    let base = word.split_once('@').map_or(word, |(base, _)| base);
+    if base.eq_ignore_ascii_case("start") {
+        return Some(Slash::Start);
+    }
+    if words.next().is_some() || command_kind(base).is_some() {
+        return None;
+    }
+    (!base.is_empty() && base.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+        .then_some(Slash::Unknown)
+}
+
+fn text_language(text: &str) -> Option<bool> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if chinese(text) {
+        return Some(true);
+    }
+    if command(text).is_some() || slash(text).is_some() {
+        return None;
+    }
+    Some(false)
+}
+
+fn answer_digest(v: &TaskView, parts: &[Part], store: Option<&AgentStore>) -> [u8; 32] {
+    let mut hash = sha2::Sha256::new();
+    for part in parts {
+        match part {
+            Part::Text(spans, buttons) => {
+                sha2::Digest::update(&mut hash, b"\0t");
+                for span in spans {
+                    sha2::Digest::update(&mut hash, span.text.as_bytes());
+                    sha2::Digest::update(&mut hash, [span.bold as u8]);
+                    sha2::Digest::update(
+                        &mut hash,
+                        span.link.as_deref().unwrap_or_default().as_bytes(),
+                    );
+                    sha2::Digest::update(&mut hash, b"\0");
+                }
+                for button in buttons {
+                    sha2::Digest::update(&mut hash, button.label.as_bytes());
+                    sha2::Digest::update(&mut hash, b"\0");
+                    sha2::Digest::update(&mut hash, button.data.as_bytes());
+                    sha2::Digest::update(&mut hash, b"\0");
+                }
+            }
+            Part::Pictures(numbers) => {
+                sha2::Digest::update(&mut hash, b"\0p");
+                for number in numbers {
+                    sha2::Digest::update(&mut hash, [*number]);
+                    let Some(picture) = v.pictures.iter().find(|p| p.number == *number) else {
+                        continue;
+                    };
+                    let mut caption = picture.caption.clone();
+                    if let Some(url) = v
+                        .links
+                        .pictures
+                        .get(number)
+                        .or_else(|| {
+                            picture
+                                .page
+                                .as_ref()
+                                .and_then(|title| v.links.pages.get(title))
+                        })
+                        .and_then(|url| super::sources::copied_address(url))
+                    {
+                        caption.push('\n');
+                        caption.push_str(&url);
+                    }
+                    sha2::Digest::update(&mut hash, caption.as_bytes());
+                    sha2::Digest::update(
+                        &mut hash,
+                        format!("\0{}x{}:", picture.width, picture.height).as_bytes(),
+                    );
+                    if picture.jpeg.is_empty() {
+                        if let Some(jpeg) = store.and_then(|store| store.picture(v.id, *number)) {
+                            sha2::Digest::update(&mut hash, &jpeg);
+                        }
+                    } else {
+                        sha2::Digest::update(&mut hash, &picture.jpeg);
+                    }
+                }
+            }
+            Part::Screen => sha2::Digest::update(&mut hash, b"\0s"),
+            Part::Commands => sha2::Digest::update(&mut hash, b"\0c"),
+            Part::Callback(query, text) => {
+                sha2::Digest::update(&mut hash, b"\0q");
+                sha2::Digest::update(&mut hash, query.as_bytes());
+                sha2::Digest::update(&mut hash, b"\0");
+                sha2::Digest::update(&mut hash, text.as_bytes());
+            }
+        }
+    }
+    sha2::Digest::finalize(hash).into()
 }
 
 fn screen(view: Option<&TaskView>, zh: bool, limit: usize) -> Outgoing {
@@ -516,13 +690,15 @@ impl Link {
         let mine = live.filter(|v| self.addressed(v, input));
         let mut replies = Vec::new();
         let say = |text: &str| notice(text, limit);
-        let control = |v: &TaskView, action| Input::Control {
+        let control = |v: &TaskView, action, zh| Input::Control {
             task: v.id,
             action,
-            zh: chinese(&v.request),
+            zh,
+            correction: v.state == TaskState::Running,
+            conversation: Some(v.conversation),
         };
         let Input::Text(text) = &input.input else {
-            let zh = mine.is_some_and(|v| chinese(&v.request));
+            let zh = self.zh;
             if let Input::Button {
                 query,
                 data,
@@ -534,7 +710,7 @@ impl Link {
                 let valid = live.filter(|v| {
                     Some(v.id) == id.parse().ok() && v.assistant.is_none() && v.id > self.through
                 });
-                let mut answer = "这件事已经结束了";
+                let mut answer = tr(zh, "这件事已经结束了", "This task has ended.");
                 if let Some(v) = valid {
                     let progress = self
                         .progress
@@ -547,9 +723,9 @@ impl Link {
                             .is_some_and(|(id, msg, _)| id == v.id && msg == *message);
                     answer = "";
                     match kind {
-                        "stop" if progress => input.input = control(v, Action::Stop),
+                        "stop" if progress => input.input = control(v, Action::Stop, zh),
                         "screen" if progress => {
-                            replies.push(screen(Some(v), chinese(&v.request), limit));
+                            replies.push(screen(Some(v), zh, limit));
                         }
                         "yes" | "no" if permission => {
                             let choice = match (kind, chinese(&v.request)) {
@@ -558,9 +734,9 @@ impl Link {
                                 ("yes", false) => "Yes",
                                 _ => "No",
                             };
-                            input.input = control(v, Action::Continue(Some(choice.into())));
+                            input.input = control(v, Action::Continue(Some(choice.into())), zh);
                         }
-                        _ => answer = "这件事已经结束了",
+                        _ => answer = tr(zh, "这件事已经结束了", "This task has ended."),
                     }
                 }
                 replies.insert(
@@ -581,8 +757,11 @@ impl Link {
             self.last_message = Some(now);
             return Ok(replies);
         };
+        if let Some(language) = text_language(text) {
+            self.zh = language;
+        }
+        let zh = self.zh;
         let age = now.saturating_sub(input.sent);
-        let zh = chinese(text);
         self.last_message = Some(now);
         if age > HOUR {
             self.held = Some(text.clone());
@@ -590,11 +769,13 @@ impl Link {
             let ask = if zh {
                 format!("这条消息是 {n} 小时前发的，还要做吗？回复“继续”就做")
             } else {
-                format!("This was sent {n} hours ago. Reply “continue” to do it.")
+                let unit = if n == 1 { "hour" } else { "hours" };
+                format!("This was sent {n} {unit} ago. Reply “continue” to do it.")
             };
             return Ok(vec![say(&ask)]);
         }
         let held = self.held.take();
+        let had_held = held.is_some();
         let text = if command(text) == Some(Command::Continue) {
             held.as_ref().unwrap_or(text)
         } else {
@@ -605,12 +786,20 @@ impl Link {
             "发文字开始，直接回复即可补充或回答。命令有停止、继续、画面、状态、新对话、帮助。",
             "Send a request or reply to add details. Use /stop, /continue, /screen, /status, /new or /help.",
         );
-        let response = match (command(text), mine) {
+        let requested = match slash(text) {
+            Some(Slash::Start | Slash::Unknown) => Some(Command::Help),
+            None => command(text),
+        };
+        let nothing_to_continue = requested == Some(Command::Continue)
+            && !had_held
+            && self.conversation.is_none()
+            && !matches!(mine, Some(v) if v.state == TaskState::Paused);
+        let response = match (requested, mine) {
             (Some(Command::Stop), _) if self.waiting.take().is_some() => {
                 Some(tr(zh, "已取消排队。", "Waiting request cancelled."))
             }
             (Some(Command::Stop), Some(v)) => {
-                input.input = control(v, Action::Stop);
+                input.input = control(v, Action::Stop, zh);
                 None
             }
             (Some(Command::Stop), None) => {
@@ -649,12 +838,15 @@ impl Link {
                     "Your next request starts a new conversation.",
                 ))
             }
+            (Some(Command::Continue), _) if nothing_to_continue => {
+                Some(tr(zh, "没有可以继续的任务。", "Nothing to continue."))
+            }
             (Some(Command::Continue), Some(v)) if v.state == TaskState::Paused => {
-                input.input = control(v, Action::Continue(None));
+                input.input = control(v, Action::Continue(None), zh);
                 None
             }
             (_, Some(v)) => {
-                input.input = control(v, Action::Continue(Some(text.clone())));
+                input.input = control(v, Action::Continue(Some(text.clone())), zh);
                 None
             }
             (_, None) => {
@@ -694,15 +886,20 @@ impl Link {
         service: &AgentService,
         cap: Capabilities,
         now: u64,
+        done: Option<&str>,
     ) -> Result<(), ApiError> {
         if self.waiting.is_none() {
             return Ok(());
         }
-        let err = match service.im_start(self, now) {
+        let err = match service.im_start(self, now, done) {
             Ok(_) => return Ok(()),
             Err(e) if matches!(e.code, "im_io" | "internal") => return Err(io_error()),
             Err(e) => e,
         };
+        let answer_blocked = err.code == "task_running"
+            && service
+                .im_task()
+                .is_some_and(|v| self.waits_for_answer_here(&v, now));
         let Some(waiting) = &mut self.waiting else {
             return Err(io_error());
         };
@@ -712,11 +909,19 @@ impl Link {
                 return Ok(());
             }
             waiting.notified = true;
-            tr(
-                zh,
-                "前面还有一件事在做，已排队。",
-                "Another task is running. Your request is queued.",
-            )
+            if answer_blocked {
+                tr(
+                    zh,
+                    "前面的任务在等你回答，回复（引用）那条消息就能接着做。这句已排队。",
+                    "The previous task is waiting for your answer. Reply to that message to continue. Your request is queued.",
+                )
+            } else {
+                tr(
+                    zh,
+                    "前面还有一件事在做，已排队。",
+                    "Another task is running. Your request is queued.",
+                )
+            }
         } else {
             self.waiting = None;
             control_error(&err, zh)
@@ -724,6 +929,7 @@ impl Link {
         service.inner.store.im_save(
             self,
             Changes {
+                done,
                 enqueue: vec![notice(text, cap.max_length)],
                 ..Default::default()
             },
@@ -763,9 +969,15 @@ impl Link {
                 task,
                 ref action,
                 zh,
+                correction,
+                conversation,
             } = input.input
             {
                 let receipt = hub.receipt(&self.platform, &input);
+                let correction_text = match action {
+                    Action::Continue(Some(text)) if correction => Some(text.clone()),
+                    _ => None,
+                };
                 let result = match action {
                     Action::Stop => service.im_stop(task, receipt),
                     Action::Continue(text) => service.continue_checked(
@@ -777,21 +989,33 @@ impl Link {
                 // The next task checkpoint acknowledges the inbox row and
                 // wakes the hub. Synchronous rejections have no checkpoint.
                 let Err(error) = result else { return Ok(()) };
-                store.im_save(
-                    self,
-                    Changes {
-                        done: Some(&input.id),
-                        enqueue: vec![notice(control_error(&error, zh), cap.max_length)],
-                        ..Default::default()
-                    },
-                    now,
-                )?;
+                if let Some(text) = correction_text.filter(|_| {
+                    matches!(error.code, "task_ended" | "no_task") && conversation.is_some()
+                }) {
+                    self.waiting = Some(Waiting {
+                        text,
+                        conversation,
+                        notified: false,
+                    });
+                    self.start_waiting(service, cap, now, Some(&input.id))?;
+                } else {
+                    store.im_save(
+                        self,
+                        Changes {
+                            done: Some(&input.id),
+                            enqueue: vec![notice(control_error(&error, zh), cap.max_length)],
+                            ..Default::default()
+                        },
+                        now,
+                    )?;
+                }
             }
-            self.start_waiting(service, cap, now)?;
+            self.start_waiting(service, cap, now, None)?;
         }
-        self.start_waiting(service, cap, now)
+        self.start_waiting(service, cap, now, None)
     }
 
+    #[cfg(test)]
     fn view(
         &mut self,
         v: &TaskView,
@@ -799,16 +1023,34 @@ impl Link {
         schedules: &[Schedule],
         now: u64,
     ) -> Option<Outgoing> {
+        self.view_with_store(v, cap, schedules, now, None)
+    }
+
+    fn view_with_store(
+        &mut self,
+        v: &TaskView,
+        cap: Capabilities,
+        schedules: &[Schedule],
+        now: u64,
+        store: Option<&AgentStore>,
+    ) -> Option<Outgoing> {
         if v.id <= self.through {
             return None;
         }
-        let terminal = v.ended_at.is_some() || (v.tidying && v.summary.is_some());
+        let ended = v.ended_at.is_some();
+        let early = !ended && v.tidying && v.summary.is_some();
         let mine = self.owns(v, now);
         let scheduled = v.schedule.is_some() && self.send_schedules;
-        if terminal {
+        let previous_answer = self.early_answer;
+        if ended {
             self.through = v.id;
             self.pause = None;
             self.prompt = None;
+            if self.early_answer.is_some_and(|(id, _)| id == v.id) {
+                self.early_answer = None;
+            }
+        } else if !early && self.early_answer.is_some_and(|(id, _)| id == v.id) {
+            self.early_answer = None;
         }
         if v.assistant.is_some() || (!mine && !scheduled) {
             return None;
@@ -823,7 +1065,10 @@ impl Link {
             conversation: Some(v.conversation),
             ..Default::default()
         };
-        if terminal {
+        let quiet = self
+            .last_message
+            .is_none_or(|t| now.saturating_sub(t) >= HOUR / 2);
+        if early || ended {
             if v.state == TaskState::Stopped {
                 out.parts = answer::plain(
                     &(title + &stopped(v, schedules)),
@@ -836,11 +1081,18 @@ impl Link {
                     let complete = tr(chinese(&v.request), "已完成。", "Done.");
                     out.parts = answer::plain(&(title + complete), Vec::new(), cap.max_length);
                 }
-                if scheduled
-                    && self
-                        .last_message
-                        .is_none_or(|t| now.saturating_sub(t) >= HOUR / 2)
-                {
+                let digest = answer_digest(v, &out.parts, store);
+                let already = previous_answer == Some((v.id, digest));
+                if ended && already {
+                    return None;
+                }
+                if early {
+                    if already {
+                        return None;
+                    }
+                    self.early_answer = Some((v.id, digest));
+                }
+                if scheduled && quiet {
                     self.conversation = Some(v.conversation);
                     self.promoted = now;
                 }
@@ -861,7 +1113,21 @@ impl Link {
             } else {
                 Vec::new()
             };
-            out.parts = answer::plain(&(title + &pause(v, zh)), keys, cap.max_length);
+            let mut text = pause(v, zh);
+            if scheduled && quiet {
+                self.conversation = Some(v.conversation);
+                self.promoted = now;
+            } else if scheduled && v.reason == Some(PauseReason::Question) && v.question.is_some() {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(tr(
+                    zh,
+                    "回复（引用）这条消息来回答。",
+                    "Reply to this message to answer.",
+                ));
+            }
+            out.parts = answer::plain(&(title + &text), keys, cap.max_length);
         } else {
             self.pause = None;
             self.prompt = None;
@@ -879,12 +1145,17 @@ impl Link {
         let store = &service.inner.store;
         let current = service.im_task();
         let scan = scan || current.as_ref().is_some_and(|v| v.id > self.through + 1);
-        let before = (self.through, self.pause, self.schedules.clone());
+        let before = (
+            self.through,
+            self.pause,
+            self.early_answer,
+            self.schedules.clone(),
+        );
         let mut changes = Changes::default();
         let schedules = if scan { store.schedules()? } else { Vec::new() };
         if scan {
             for v in store.im_ended(self.through)? {
-                if let Some(out) = self.view(&v, cap, &schedules, now) {
+                if let Some(out) = self.view_with_store(&v, cap, &schedules, now, Some(store)) {
                     changes.enqueue.push(out);
                 }
             }
@@ -901,11 +1172,17 @@ impl Link {
             }
         }
         if let Some(v) = current {
-            if let Some(out) = self.view(&v, cap, &schedules, now) {
+            if let Some(out) = self.view_with_store(&v, cap, &schedules, now, Some(store)) {
                 changes.enqueue.push(out);
             }
         }
-        if before != (self.through, self.pause, self.schedules.clone())
+        if before
+            != (
+                self.through,
+                self.pause,
+                self.early_answer,
+                self.schedules.clone(),
+            )
             || !changes.enqueue.is_empty()
         {
             store.im_save(self, changes, now)?;

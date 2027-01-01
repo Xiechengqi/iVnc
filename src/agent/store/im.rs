@@ -49,6 +49,8 @@ pub(in crate::agent) struct Pairing {
 pub(in crate::agent) struct Account {
     pub id: i64,
     pub name: String,
+    #[serde(default)]
+    pub language: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -82,13 +84,16 @@ pub(in crate::agent) struct Link {
     pub state: State,
     pub offset: i64,
     pub pairing: Option<Pairing>,
-    pub wrong: Vec<u64>,
+    #[serde(default)]
+    pub zh: bool,
     pub conversation: Option<u64>,
     pub last_message: Option<u64>,
     pub held: Option<String>,
     pub waiting: Option<Waiting>,
-    // Starts are serialized and task ids increase. Advance this cursor in
-    // the very same transaction as enqueueing an answer (including tidying).
+    // Starts are serialized and task ids increase. Only an ended task
+    // advances this cursor; an answer shown during tidying is tracked apart.
+    #[serde(default)]
+    pub early_answer: Option<(u64, [u8; 32])>,
     pub through: u64,
     pub bound_after: u64,
     pub promoted: u64,
@@ -119,6 +124,10 @@ pub(in crate::agent) enum Input {
         task: u64,
         action: Action,
         zh: bool,
+        #[serde(default)]
+        correction: bool,
+        #[serde(default)]
+        conversation: Option<u64>,
     },
 }
 
@@ -183,6 +192,10 @@ pub(in crate::agent) struct Outgoing {
     pub state: Delivery,
     pub retry: u64,
     pub messages: Vec<i64>,
+    #[serde(default)]
+    pub failed: bool,
+    #[serde(default)]
+    pub media_failed: bool,
 }
 
 #[derive(Default)]

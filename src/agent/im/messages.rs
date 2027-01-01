@@ -2,7 +2,8 @@ use super::*;
 use crate::agent::{engine::EngineErrorKind, schedule::Disabled, task::TaskError};
 
 pub(super) fn chinese(text: &str) -> bool {
-    text.contains(|c|matches!(c,'\u{3000}'..='\u{30ff}'|'\u{3400}'..='\u{9fff}'|'\u{ac00}'..='\u{d7af}'|'\u{f900}'..='\u{faff}'|'\u{20000}'..='\u{323af}'))
+    !text.contains(|c|matches!(c,'\u{3040}'..='\u{30ff}'|'\u{ff66}'..='\u{ff9d}'|'\u{1100}'..='\u{11ff}'|'\u{3130}'..='\u{318f}'|'\u{a960}'..='\u{a97f}'|'\u{ac00}'..='\u{d7af}'|'\u{d7b0}'..='\u{d7ff}'))
+        && text.contains(|c|matches!(c,'\u{3400}'..='\u{9fff}'|'\u{f900}'..='\u{faff}'|'\u{20000}'..='\u{323af}'))
 }
 
 pub(super) fn tr(zh: bool, cn: &'static str, en: &'static str) -> &'static str {
