@@ -19,6 +19,8 @@ systemctl enable --now ivnc-user.service
 
 使用现有 ubuntu 用户时，同时调整单元的 User/Group 和数据路径，避免与另一个实例共用 runtime。不要使用 root 会话目录，也不要把 `/run/user/0` 或 `/root` 改为公共可访问。
 
+保留 `[terminal].cwd` 的默认值即可。服务用户无法进入 `/root` 时，[Web 终端](TERMINAL.md#启动)会尝试该用户的主目录（示例单元中为 `/var/lib/ivnc`），再尝试 `/`。
+
 `server.user` 和 `server.group` 的内部降权尚未实现；设置非空值现在会明确拒绝启动，避免配置宣称降权而进程仍为 root。运行身份应由 systemd 的 User/Group 或容器运行用户指定。
 
 ## 已有数据迁移

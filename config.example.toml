@@ -101,7 +101,8 @@ format = "json"
 enabled = true
 # Shell used for new terminal sessions
 shell = "/bin/bash"
-# Working directory for new terminal sessions
+# If iVnc cannot enter this directory, new sessions try the home directory
+# of the user running iVnc, then /.
 cwd = "/root"
 # TERM value passed to the shell
 term = "xterm-256color"

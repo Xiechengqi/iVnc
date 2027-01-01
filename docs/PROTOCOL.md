@@ -787,7 +787,8 @@ debug!("Session {} DC parse error: {}", session.id, e);
 | 页面 → 服务端 | `{"type":"input","data":"ls\r"}` 或二进制帧 | 文本按 UTF-8 写入 PTY。xterm 的二进制鼠标报告直接写入。WebSocket 消息最大 16 MiB；每个会话尚未写入 PTY 的输入最多保留 16 MiB，超过即关闭连接。 |
 | 页面 → 服务端 | `{"type":"resize","cols":100,"rows":30}` | 接入后发送一次，之后随尺寸变化发送。限制为 20–400 列、5–160 行。 |
 | 双向 | `{"type":"ping"}`、`{"type":"pong"}` | 服务端每 15 秒发 ping，页面立即回 pong。40 秒内没有 pong 或 ack 即断开。 |
-| 服务端 → 页面 | `displaced`、`full`、`error` | `type` 分别表示被接管、会话已满、启动失败。页面暂停自动重试，等待用户操作。 |
+| 服务端 → 页面 | `displaced`、`full` | `type` 分别表示被接管、会话已满。页面暂停自动重试，等待用户操作。 |
+| 服务端 → 页面 | `{"type":"error","detail":"…"}` | 终端启动失败，等待用户重试。`detail` 包含失败原因（最多 300 个字符）。页面会在重试提示下方以纯文本显示该原因。 |
 | 服务端 → 页面 | `{"type":"exit"}` | shell 已退出，页面重新连接以启动新 shell。 |
 
 注销或撤权会关闭对应的 WebSocket。单用户实例保留已断开的 PTY，下一次登录可以接回。保留及回收规则见 [Web 终端](TERMINAL.md)。

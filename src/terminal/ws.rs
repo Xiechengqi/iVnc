@@ -37,6 +37,11 @@ fn control(value: serde_json::Value) -> Message {
     Message::Text(value.to_string().into())
 }
 
+fn startup_error(message: &str) -> serde_json::Value {
+    let detail: String = message.chars().take(300).collect();
+    json!({"type":"error","detail":detail})
+}
+
 pub async fn handle_terminal_websocket(mut socket: WebSocket, state: Arc<SharedState>) {
     let Ok(Some(Ok(Message::Text(text)))) = timeout(Duration::from_secs(10), socket.recv()).await
     else {
@@ -60,15 +65,15 @@ pub async fn handle_terminal_websocket(mut socket: WebSocket, state: Arc<SharedS
     ) {
         Ok(attachment) => attachment,
         Err(err) => {
-            let kind = match err {
-                AttachError::Full => "full",
-                AttachError::Displaced => "displaced",
+            let reply = match err {
+                AttachError::Full => json!({"type":"full"}),
+                AttachError::Displaced => json!({"type":"displaced"}),
                 AttachError::Failed(message) => {
                     warn!("cannot start terminal: {message}");
-                    "error"
+                    startup_error(&message)
                 }
             };
-            let _ = socket.send(control(json!({"type": kind}))).await;
+            let _ = socket.send(control(reply)).await;
             return;
         }
     };
@@ -154,5 +159,19 @@ async fn receive_input(
             Message::Close(_) => return,
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_detail_is_limited_to_300_characters() {
+        let message = "错".repeat(301);
+        assert_eq!(
+            startup_error(&message),
+            json!({"type":"error","detail":"错".repeat(300)})
+        );
     }
 }

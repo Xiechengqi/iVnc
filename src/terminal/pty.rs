@@ -1,6 +1,7 @@
 use crate::config::TerminalConfig;
-use log::warn;
+use log::{info, warn};
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+use rustix::fs::{accessat, Access, AtFlags, CWD};
 use std::fs::File;
 use std::io;
 use std::os::fd::BorrowedFd;
@@ -149,13 +150,20 @@ fn async_master(master: &dyn MasterPty) -> io::Result<AsyncFd<File>> {
     AsyncFd::new(File::from(file))
 }
 
+// X_OK checks search permission on directories and execution permission on files.
+fn check_execute(path: &Path) -> io::Result<()> {
+    accessat(CWD, path, Access::EXEC_OK, AtFlags::EACCESS).map_err(Into::into)
+}
+
 fn resolve_shell(configured: &str) -> Result<String, String> {
-    for candidate in [configured, "/usr/bin/bash", "/bin/bash", "/bin/sh"] {
-        if candidate.trim().is_empty() {
-            continue;
-        }
-        if std::path::Path::new(candidate).exists() {
+    let candidates = [configured, "/usr/bin/bash", "/bin/bash", "/bin/sh"];
+    for (index, candidate) in candidates.into_iter().enumerate() {
+        let path = Path::new(candidate);
+        if !candidate.trim().is_empty() && path.is_file() && check_execute(path).is_ok() {
             return Ok(candidate.to_string());
+        }
+        if index == 0 {
+            info!("Skipping configured terminal shell {configured:?} (not an executable file)");
         }
     }
     Err("no usable shell found".to_string())
@@ -199,19 +207,103 @@ fn configure_interactive_shell(command: &mut CommandBuilder, shell: &str) {
 }
 
 fn resolve_cwd(configured: &str) -> PathBuf {
-    let path = if configured == "~" {
-        dirs::home_dir().unwrap_or_else(|| PathBuf::from("/root"))
-    } else if let Some(rest) = configured.strip_prefix("~/") {
-        dirs::home_dir()
-            .unwrap_or_else(|| PathBuf::from("/root"))
-            .join(rest)
-    } else {
-        PathBuf::from(configured)
-    };
+    choose_cwd(configured, dirs::home_dir().as_deref(), check_execute)
+}
 
-    if path.is_dir() {
-        path
-    } else {
-        dirs::home_dir().unwrap_or_else(|| PathBuf::from("/root"))
+fn choose_cwd(
+    configured: &str,
+    home: Option<&Path>,
+    search: impl Fn(&Path) -> io::Result<()>,
+) -> PathBuf {
+    let check = |path: &Path| {
+        if !path.metadata()?.is_dir() {
+            return Err(io::ErrorKind::NotADirectory.into());
+        }
+        search(path)
+    };
+    let path = match Path::new(configured).strip_prefix("~") {
+        Ok(rest) => home.map(|dir| dir.join(rest)),
+        Err(_) => Some(PathBuf::from(configured)),
+    };
+    let reason = match path {
+        Some(path) => match check(&path) {
+            Ok(()) => return path,
+            Err(err) => err.kind(),
+        },
+        None => io::ErrorKind::NotFound,
+    };
+    let cwd = home
+        .filter(|dir| check(dir).is_ok())
+        .unwrap_or_else(|| Path::new("/"));
+    info!("Terminal working directory {configured:?} ({reason}), using {cwd:?}");
+    cwd.to_path_buf()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use tempfile::tempdir;
+
+    #[test]
+    fn cwd_keeps_a_searchable_directory_and_expands_home() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path();
+        let work = home.join("work");
+        fs::create_dir(&work).unwrap();
+        assert_eq!(resolve_cwd(work.to_str().unwrap()), work);
+        assert_eq!(choose_cwd("~", Some(home), check_execute), home);
+        assert_eq!(choose_cwd("~/work", Some(home), check_execute), work);
+    }
+
+    #[test]
+    fn cwd_falls_back_to_home_then_root() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path();
+        symlink("/bin/sh", home.join("file")).unwrap();
+        assert_eq!(choose_cwd("~/missing", Some(home), check_execute), home);
+        assert_eq!(choose_cwd("~/file", Some(home), check_execute), home);
+        let missing = home.join("missing");
+        assert_eq!(
+            choose_cwd("~/work", Some(&missing), check_execute),
+            Path::new("/")
+        );
+        assert_eq!(choose_cwd("~", None, check_execute), Path::new("/"));
+    }
+
+    #[test]
+    fn cwd_skips_a_directory_without_search_permission() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path();
+        let private = home.join("private");
+        fs::create_dir(&private).unwrap();
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o600)).unwrap();
+        let cwd = choose_cwd("~/private", Some(home), |path| {
+            // Root can bypass the mode bits. Still exercise the denied search.
+            if unsafe { libc::geteuid() } == 0 && path == private.as_path() {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            check_execute(path)
+        });
+        assert_eq!(cwd, home);
+    }
+
+    #[test]
+    fn shell_skips_non_executables_and_directories_and_follows_links() {
+        let tmp = tempdir().unwrap();
+        let file = tmp.path().join("shell");
+        File::create(&file).unwrap();
+        for path in [file.as_path(), tmp.path()] {
+            let shell = resolve_shell(path.to_str().unwrap()).unwrap();
+            assert!(matches!(
+                shell.as_str(),
+                "/usr/bin/bash" | "/bin/bash" | "/bin/sh"
+            ));
+        }
+        let link = tmp.path().join("linked-shell");
+        symlink("/bin/sh", &link).unwrap();
+        let link = link.to_str().unwrap();
+        assert_eq!(resolve_shell(link).unwrap(), link);
     }
 }
