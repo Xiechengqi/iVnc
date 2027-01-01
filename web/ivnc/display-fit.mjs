@@ -1,15 +1,42 @@
+// Chrome suppresses file choosers below 400 × 300 logical pixels. Keep this
+// workaround in one place: the desktop minimum elsewhere remains 320 × 200.
+const CHROME_FILE_CHOOSER_MINIMUM = Object.freeze({ width: 400, height: 300 });
+
+function fileChooserArea(width, height) {
+    const minimum = CHROME_FILE_CHOOSER_MINIMUM;
+    const grow = Math.max(1, minimum.width / width, minimum.height / height);
+    return {
+        width: Math.max(minimum.width, width * grow),
+        height: Math.max(minimum.height, height * grow),
+        grown: grow > 1,
+    };
+}
+
+// xdg-output rounds to the nearest logical pixel. Smithay rounds the
+// window's available size outward, so both will meet Chrome's minimum.
+function fitsChooser(width, height, scale) {
+    const minimum = CHROME_FILE_CHOOSER_MINIMUM;
+    return Math.round(width / scale) >= minimum.width && Math.round(height / scale) >= minimum.height;
+}
+
 // The local video mode, encoder size and visual viewport play no part.
 export function fitDesktop(cssWidth, cssHeight, dpr = 1) {
-    const width = Math.max(320, cssWidth);
-    const height = Math.max(200, cssHeight);
+    const x = Math.max(1, cssWidth), y = Math.max(1, cssHeight);
+    const area = fileChooserArea(x, y);
+    const width = Math.max(320, area.width);
+    const height = Math.max(200, area.height);
     const density = Math.max(1, Math.min(3, dpr));
     const factor = Math.min(density, Math.sqrt(2_300_000 / (width * height)), 7680 / width, 4320 / height);
     // Round inward so the encoder's even dimensions never exceed the budget.
-    const w = Math.max(320, 2 * Math.floor(width * factor / 2));
-    const h = Math.max(200, 2 * Math.floor(height * factor / 2));
-    // At the minimum logical size, rounding scale up can invalidate the pair.
-    const units = Math.min(Math.round(factor * 120), Math.floor(w * 120 / 320), Math.floor(h * 120 / 200));
-    return { width: w, height: h, scale: Math.max(1, units / 120) };
+    const minimum = CHROME_FILE_CHOOSER_MINIMUM;
+    const h = Math.max(minimum.height, 2 * Math.floor(height * factor / 2));
+    const w = Math.max(minimum.width, 2 * Math.floor(Math.min(width * factor, 2_300_000 / h) / 2));
+    // Retain an existing fit on larger screens whenever its rounded size works.
+    let units = Math.max(120, Math.round(factor * 120));
+    if (area.grown || !fitsChooser(w, h, units / 120)) {
+        units = Math.min(units, Math.floor(w * 120 / minimum.width), Math.floor(h * 120 / minimum.height));
+    }
+    return { width: w, height: h, scale: units / 120 };
 }
 
 // The settings iframe is smaller than the viewer. Use its owner's layout
@@ -147,7 +174,8 @@ export async function changeDesktop(id, previous, action, selection, { all = fal
 
 function matchesFit(state, target) {
     const near = (value, desired) => Math.abs(value - desired) <= desired * 0.1;
-    return near(state.scale, target.scale)
+    return fitsChooser(state.desktop.width, state.desktop.height, state.scale)
+        && near(state.scale, target.scale)
         && near(state.desktop.width / state.scale, target.width / target.scale)
         && near(state.desktop.height / state.scale, target.height / target.scale);
 }

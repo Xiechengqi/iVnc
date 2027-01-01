@@ -148,6 +148,9 @@ impl XdgShellHandler for Compositor {
             else {
                 return;
             };
+            if self.window_view(&window).is_some() {
+                return;
+            }
             let initial_window_location = self.space.element_location(&window).unwrap();
 
             let grab = MoveSurfaceGrab {
@@ -185,6 +188,9 @@ impl XdgShellHandler for Compositor {
             else {
                 return;
             };
+            if self.window_view(&window).is_some() {
+                return;
+            }
             let initial_window_location = self.space.element_location(&window).unwrap();
             let initial_window_size = window.geometry().size;
 
@@ -470,7 +476,7 @@ impl Compositor {
         let output_geo = self.space.output_geometry(output).unwrap();
         let window_geo = self.space.element_geometry(window).unwrap();
 
-        let mut target = output_geo;
+        let mut target = self.popup_target(window).unwrap_or(output_geo);
         target.loc -= get_popup_toplevel_coords(&PopupKind::Xdg(popup.clone()));
         target.loc -= window_geo.loc;
 

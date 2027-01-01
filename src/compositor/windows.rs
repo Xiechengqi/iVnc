@@ -6,8 +6,31 @@ use smithay::{
         wayland_protocols::xdg::shell::server::xdg_toplevel::State,
         wayland_server::{protocol::wl_surface::WlSurface, Resource},
     },
-    utils::{Logical, Point, Rectangle, SERIAL_COUNTER},
+    utils::{Logical, Point, Rectangle, Size, SERIAL_COUNTER},
+    wayland::{compositor::with_states, shell::xdg::SurfaceCachedState},
 };
+
+fn committed_min_size(window: &Window) -> Size<i32, Logical> {
+    with_states(window.toplevel().unwrap().wl_surface(), |states| {
+        let mut cached = states.cached_state.get::<SurfaceCachedState>();
+        cached.current().min_size
+    })
+}
+
+fn fitted_size_request(
+    current: Size<i32, Logical>,
+    output: Size<i32, Logical>,
+    minimum: Size<i32, Logical>,
+) -> Option<Size<i32, Logical>> {
+    if current.w <= output.w && current.h <= output.h {
+        return None;
+    }
+    let requested = Size::from((
+        minimum.w.max(current.w.min(output.w)),
+        minimum.h.max(current.h.min(output.h)),
+    ));
+    (requested != current).then_some(requested)
+}
 
 impl Compositor {
     pub fn toplevel_surface(&self, surface: &WlSurface) -> WlSurface {
@@ -229,7 +252,7 @@ impl Compositor {
         self.needs_redraw = true;
     }
 
-    fn reachable_window_location(
+    pub(super) fn reachable_window_location(
         &self,
         window: &Window,
         location: Point<i32, Logical>,
@@ -254,6 +277,65 @@ impl Compositor {
             .into()
     }
 
+    pub(super) fn shrink_dialog(&self, window: &Window) {
+        let Some(area) = self
+            .space
+            .outputs()
+            .next()
+            .and_then(|o| self.space.output_geometry(o))
+        else {
+            return;
+        };
+        let size = window.geometry().size;
+        if let Some(request) = fitted_size_request(size, area.size, committed_min_size(window)) {
+            let toplevel = window.toplevel().unwrap();
+            toplevel.with_pending_state(|state| state.size = Some(request));
+            toplevel.send_configure();
+        }
+    }
+
+    pub fn update_windows(&mut self, fit: bool, layout_changed: bool) {
+        let starting = fit && !self.device_fit;
+        self.device_fit = fit;
+        if layout_changed {
+            // This already includes one size request for oversized dialogs.
+            self.resize_windows();
+        } else if starting {
+            for window in self
+                .space
+                .elements()
+                .chain(self.minimized_windows.values().map(|(w, _)| w))
+            {
+                if self
+                    .placed_dialogs
+                    .contains(&window.toplevel().unwrap().wl_surface().id())
+                {
+                    self.shrink_dialog(window);
+                }
+            }
+            self.reposition_windows();
+        }
+    }
+
+    // Re-map from back to front to preserve stacking. A child placed before
+    // the fit began may be outside the output even though it fits by itself.
+    fn reposition_windows(&mut self) {
+        let windows: Vec<_> = self.space.elements().cloned().collect();
+        for window in windows {
+            let old = self.space.element_location(&window).unwrap();
+            let mut location = self.reachable_window_location(&window, old);
+            if self.device_fit
+                && location != old
+                && self
+                    .placed_dialogs
+                    .contains(&window.toplevel().unwrap().wl_surface().id())
+            {
+                location = self.dialog_location(&window).unwrap_or(location);
+            }
+            self.space.map_element(window, location, false);
+        }
+    }
+
     pub fn resize_windows(&mut self) {
         // Space uses the output transform and rounds outward so every physical
         // pixel, including the last column at a fractional scale, is covered.
@@ -273,6 +355,11 @@ impl Compositor {
         {
             let toplevel = window.toplevel().unwrap();
             let current = window.geometry().size;
+            let fitted_request = if self.device_fit {
+                fitted_size_request(current, size, committed_min_size(window))
+            } else {
+                None
+            };
             toplevel.with_pending_state(|state| {
                 state.bounds = Some(size);
                 if state.states.contains(State::Maximized)
@@ -281,7 +368,11 @@ impl Compositor {
                     state.size = Some(size);
                 } else if current.w > size.w || current.h > size.h {
                     // Floating windows and dialogs may have their own minimum.
-                    state.size = Some(current.clamp((1, 1), size));
+                    state.size = if self.device_fit {
+                        fitted_request
+                    } else {
+                        Some(current.clamp((1, 1), size))
+                    };
                 }
             });
             if toplevel.is_initial_configure_sent() {
@@ -292,20 +383,7 @@ impl Compositor {
                 .entry(toplevel.wl_surface().id())
                 .or_default() += 1;
         }
-        let reposition: Vec<_> = self
-            .space
-            .elements()
-            .filter_map(|window| {
-                let location = self.space.element_location(window)?;
-                Some((
-                    window.clone(),
-                    self.reachable_window_location(window, location),
-                ))
-            })
-            .collect();
-        for (window, location) in reposition {
-            self.space.map_element(window, location, false);
-        }
+        self.reposition_windows();
         for popup in self.xdg_shell_state.popup_surfaces() {
             self.unconstrain_popup(popup);
             if popup.is_initial_configure_sent() && popup.send_configure().is_err() {

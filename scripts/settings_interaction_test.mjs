@@ -1375,11 +1375,11 @@ const cases = [
         const fit = writes[0].fit;
         assert.match(fit,/^[A-Za-z0-9_-]{8,64}$/);
         const wantsFit = () => page.evaluate(()=>localStorage.getItem('ivnc.display-auto-fit.v1:app:local'));
-        assert.deepEqual(writes[0],{app:'local',width:640,height:1448,scale:2,fit,revision:2});
+        assert.deepEqual(writes[0],{app:'local',width:800,height:1810,scale:2,fit,revision:2});
         assert.equal(await wantsFit(),'1');
         assert.match(await frame.locator('#display-status').innerText(),/Device fit.*Base 1600×1000 @ 135.83%/);
         assert.equal(await page.evaluate(()=>localStorage.getItem('ivnc.display-auto-fit.v1:main')),null);
-        assert.equal(await frame.locator('#display-height').inputValue(),'1448');
+        assert.equal(await frame.locator('#display-height').inputValue(),'1810');
         await frame.locator('#display-undo').click();
         await frame.locator('#display-reset:enabled').waitFor();
         assert.deepEqual(writes[1],{app:'local',base:true,revision:3});
@@ -1392,7 +1392,7 @@ const cases = [
         await frame.locator('#display-fit').click();
         await frame.locator('#display-apply').click();
         await frame.locator('#display-apply:enabled').waitFor();
-        assert.deepEqual(writes[5],{app:'local',width:640,height:1448,scale:2,revision:7});
+        assert.deepEqual(writes[5],{app:'local',width:800,height:1810,scale:2,revision:7});
         assert.equal(await wantsFit(),null);
         assert.doesNotMatch(await frame.locator('#display-status').innerText(),/Device fit/);
         conflict = true;

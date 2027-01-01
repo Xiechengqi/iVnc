@@ -183,6 +183,10 @@ impl TextInputState {
         Self::default()
     }
 
+    pub(super) fn refresh_caret(&mut self, surface: &WlSurface) {
+        self.dirty |= self.focus.as_ref() == Some(surface);
+    }
+
     pub fn set_focus(&mut self, surface: Option<&WlSurface>) {
         if self.focus.as_ref() == surface {
             return;
@@ -412,6 +416,9 @@ impl Compositor {
                         // Smithay maps the window geometry, which may be
                         // inset from the wl_surface origin by decorations.
                         let origin = location - window.geometry().loc;
+                        if let Some(view) = self.window_view(&window) {
+                            return Some(view.caret(rect, origin, self.output_scale()));
+                        }
                         Some(super::coordinates::desktop_rect(
                             rect,
                             origin,

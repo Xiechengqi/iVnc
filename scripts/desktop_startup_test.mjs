@@ -1204,8 +1204,9 @@ test('legacy desktop fit respects logical size and lock, applies and undoes only
     await box.getByRole('button', {name:'Fit to this screen'}).press('Enter');
     await box.getByRole('button', {name:'Undo'}).waitFor();
     assert.equal(await page.evaluate(() => document.activeElement.textContent), 'Undo');
-    assert.deepEqual(writes, [{width:320,height:740-toolbar,scale:1,revision:4}]);
-    await showDesktop(page, {desktop:{width:320,height:740-toolbar}, scale:1, revision:5});
+    const desktop = {width:400, height:Math.floor((740-toolbar) * 400 / 320 / 2) * 2};
+    assert.deepEqual(writes, [{...desktop,scale:1,revision:4}]);
+    await showDesktop(page, {desktop, scale:1, revision:5});
     await page.keyboard.press('Enter');
     await box.waitFor({state:'detached'});
     assert.deepEqual(writes[1], {width:1920,height:1080,scale:1.5,revision:5});
@@ -1398,6 +1399,14 @@ async function connectFitApp(page, id, state = selectionState()) {
 }
 
 for (const engine of [chromium, webkit]) {
+    test(`auto-fit replaces a previous phone fit below Chrome's minimum in ${engine.name()}`, async t => {
+        const { phone, open, writes } = await fitClients(t, engine);
+        await phone.addInitScript(() => localStorage.setItem('ivnc.display-auto-fit.v1', '1'));
+        const narrow = selectionState({ width: 390, height: 724, scale: 1 }, 'old-phone');
+        await Promise.all([nextWrite(phone), open(phone, narrow)]);
+        assert.equal(writes[0].width, 400, 'the old size is within 10% but too narrow for file choosers');
+    });
+
     test(`desktop fit notice covers laptop sizes and yields to overlays in ${engine.name()}`, async t => {
         const { computer, open, writes } = await fitClients(t, engine);
         const notice = computer.locator('.display-notice');
@@ -1747,9 +1756,9 @@ for (const engine of [chromium, webkit]) {
         await notice.getByRole('button', { name: 'Undo' }).waitFor();
         const { fit, width, height } = writes[0];
         assert.match(fit, /^[A-Za-z0-9_-]{8,64}$/);
-        assert.equal(width, 390);
+        assert.equal(width, 400);
         assert.equal(height, await phone.evaluate(() => Math.floor((innerHeight -
-            parseFloat(getComputedStyle(document.getElementById('app')).getPropertyValue('--ivnc-toolbar-height'))) / 2) * 2));
+            parseFloat(getComputedStyle(document.getElementById('app')).getPropertyValue('--ivnc-toolbar-height'))) * 400 / innerWidth / 2) * 2));
         await showDesktop(phone, state());
         await Promise.all([nextWrite(computer), open(computer)]);
         assert.deepEqual(writes[1], { base: true, revision: 2 });

@@ -9,14 +9,59 @@ use smithay::{
     backend::allocator::Fourcc as DrmFourcc,
     backend::renderer::{
         damage::OutputDamageTracker,
-        element::{surface::WaylandSurfaceRenderElement, AsRenderElements},
-        pixman::PixmanRenderer,
+        element::{
+            surface::WaylandSurfaceRenderElement, AsRenderElements, Element, Id, RenderElement,
+        },
+        pixman::{PixmanError, PixmanFrame, PixmanRenderer},
+        utils::{CommitCounter, OpaqueRegions},
         Bind, ExportMem, Offscreen,
     },
     desktop::{space::render_output, Window},
     output::{Mode, Output, PhysicalProperties, Subpixel},
-    utils::{Physical, Point, Rectangle, Scale, Size, Transform},
+    utils::{Buffer, Physical, Point, Rectangle, Scale, Size, Transform},
 };
+
+// render_elements scales the positions in a surface tree. The damage tracker
+// asks for sizes separately, passing one output scale for the whole scene.
+// Use the same per-window scale for both, including fractional subsurfaces.
+struct WindowElement {
+    surface: WaylandSurfaceRenderElement<PixmanRenderer>,
+    scale: Scale<f64>,
+}
+
+impl Element for WindowElement {
+    fn id(&self) -> &Id {
+        self.surface.id()
+    }
+    fn current_commit(&self) -> CommitCounter {
+        self.surface.current_commit()
+    }
+    fn src(&self) -> Rectangle<f64, Buffer> {
+        self.surface.src()
+    }
+    fn transform(&self) -> Transform {
+        self.surface.transform()
+    }
+    fn geometry(&self, _: Scale<f64>) -> Rectangle<i32, Physical> {
+        self.surface.geometry(self.scale)
+    }
+    fn opaque_regions(&self, _: Scale<f64>) -> OpaqueRegions<i32, Physical> {
+        self.surface.opaque_regions(self.scale)
+    }
+}
+
+impl RenderElement<PixmanRenderer> for WindowElement {
+    fn draw(
+        &self,
+        frame: &mut PixmanFrame<'_, '_>,
+        src: Rectangle<f64, Buffer>,
+        dst: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+        opaque: &[Rectangle<i32, Physical>],
+    ) -> Result<(), PixmanError> {
+        self.surface.draw(frame, src, dst, damage, opaque)
+    }
+}
 
 /// Headless backend that renders to an in-memory Pixman buffer
 pub struct HeadlessBackend {
@@ -181,17 +226,48 @@ impl HeadlessBackend {
         // age=0: always full render. Skipping logic is handled by the
         // caller via Compositor::needs_redraw so we don't rely on the
         // damage tracker's broken skip path.
-        let render_result = render_output::<_, WaylandSurfaceRenderElement<PixmanRenderer>, _, _>(
-            &self.output,
-            &mut self.renderer,
-            &mut framebuffer,
-            1.0,
-            0,
-            [&state.space],
-            &[],
-            &mut self.damage_tracker,
-            [0.1, 0.1, 0.1, 1.0],
-        );
+        let render_result = if state.device_fit
+            && state
+                .space
+                .elements()
+                .any(|w| state.window_view(w).is_some())
+        {
+            let output_scale = state.output_scale();
+            let output = state.space.output_geometry(&self.output)?;
+            let mut elements = Vec::new();
+            for window in state.space.elements().rev() {
+                let view = state.window_view(window);
+                let origin =
+                    (state.space.element_location(window)? - window.geometry().loc).to_f64();
+                let location = view.map_or(origin, |v| v.output(origin)) - output.loc.to_f64();
+                let location = location.to_physical(output_scale).to_i32_round();
+                let scale = Scale::from(output_scale * view.map_or(1., |v| v.scale));
+                let tree = window.render_elements(&mut self.renderer, location, scale, 1.0);
+                elements.extend(
+                    tree.into_iter()
+                        .map(|surface| WindowElement { surface, scale }),
+                );
+            }
+            self.damage_tracker.render_output(
+                &mut self.renderer,
+                &mut framebuffer,
+                0,
+                &elements,
+                [0.1, 0.1, 0.1, 1.0],
+            )
+        } else {
+            render_output::<_, WaylandSurfaceRenderElement<PixmanRenderer>, _, _>(
+                &self.output,
+                &mut self.renderer,
+                &mut framebuffer,
+                1.0,
+                0,
+                [&state.space],
+                &[],
+                &mut self.damage_tracker,
+                [0.1, 0.1, 0.1, 1.0],
+            )
+        };
 
         match render_result {
             Ok(_result) => {
