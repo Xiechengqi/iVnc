@@ -10,25 +10,9 @@
     --chat-danger: #d63031;
     --chat-paused: #885508;
     --chat-ask: #fff7e6;
-    color-scheme: light;
+    color-scheme: only light;
 }
 .agent-bell[aria-pressed=true] svg { fill: currentColor; }
-@media (prefers-color-scheme: dark) {
-    .ai-page, .agent-chat, .agent-sidebar {
-        --chat-bg: #111a24;
-        --chat-surface: #19212c;
-        --chat-text: #eef4fb;
-        --chat-muted: #aebdcb;
-        --chat-accent: #8abbff;
-        --chat-border: #405268;
-        --chat-said: #243f62;
-        --chat-ok: #48c78e;
-        --chat-danger: #ffc9c9;
-        --chat-paused: #f5bf4f;
-        --chat-ask: #392f21;
-        color-scheme: dark;
-    }
-}
 .ai-talks { list-style: none; padding: 0; margin: 0; overflow: auto; overscroll-behavior: contain; }
 .ai-talks li { display: flex; align-items: center; position: relative; margin-bottom: 2px; }
 .ai-talks button:first-child {

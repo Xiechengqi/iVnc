@@ -677,12 +677,10 @@ const cases=[
    el.scrollIntoView({block:'start'});
    el.closest('.chat-scroll').scrollTop-=12;
   });
-  for(const colorScheme of ['light','dark']){
-   await page.emulateMedia({colorScheme,reducedMotion:'reduce'});
-   assert(await page.evaluate(()=>[...document.querySelectorAll('html,body,.agent-sidebar,.chat-scroll,.chat-task,.chat-answer,.chat-card')]
-    .every(el=>el.scrollWidth<=el.clientWidth+1)));
-   await page.locator('.agent-sidebar').screenshot({path:path.join(dir,['table-sidebar',width,lang,colorScheme,browser].join('-')+'.png'),scale:'css'});
-  }
+  await page.emulateMedia({reducedMotion:'reduce'});
+  assert(await page.evaluate(()=>[...document.querySelectorAll('html,body,.agent-sidebar,.chat-scroll,.chat-task,.chat-answer,.chat-card')]
+   .every(el=>el.scrollWidth<=el.clientWidth+1)));
+  await page.locator('.agent-sidebar').screenshot({path:path.join(dir,['table-sidebar',width,lang,browser].join('-')+'.png'),scale:'css'});
   await page.locator('.agent-sidebar .agent-close').click();
   assert.equal(await capsule.locator('.agent-capsule-activity').textContent(),line);
  }
@@ -784,7 +782,7 @@ const cases=[
  await page.locator('.agent-capsule-action',{hasText:'停止'}).tap();
  await assertText(page,'.agent-capsule-activity','任务已停止');
 }],
-['wide light and dark sidebar states beside the expense form',async page=>{
+['wide sidebar states beside the expense form',async page=>{
  await expenseForm(page);
  const first=record(11,'查一下明天上海到北京最早的高铁，告诉我车次和价格',{
   summary:'最早的是 G102，06:26 从上海虹桥出发，二等座 ¥553，目前有票。',target:{app:'browser',name:'Chrome'},elapsed_running:38});
@@ -796,10 +794,7 @@ const cases=[
  };
  const capture=async name=>{
   await page.mouse.move(400,300);
-  for(const theme of ['light','dark']){
-   await page.emulateMedia({colorScheme:theme});
-   await shot(page,'wide-'+theme+'-'+name);
-  }
+  await shot(page,'wide-'+name);
  };
  await state(1);
  await openSidebar(page);
@@ -1093,16 +1088,13 @@ const cases=[
  for(const lang of ['zh','en']){
   await page.evaluate(lang=>fixture.setLang(lang),lang);
   assert.equal(await stamp.textContent(),lang==='zh'?'2025年12月26日 14:32':'Dec 26, 2025, 14:32');
-  for(const colorScheme of ['light','dark']){
-   await page.emulateMedia({colorScheme});
-   assert(await stamp.evaluate(el=>{
-    const line=el.parentElement.getBoundingClientRect(),range=document.createRange();
-    range.selectNodeContents(el);
-    const text=range.getBoundingClientRect();
-    return text.width>0&&text.left>=line.left-1&&text.right<=line.right+1&&range.getClientRects().length===1
-     &&[...document.querySelectorAll('.agent-sidebar,.chat-scroll,.chat-card,.chat-info')].every(n=>n.scrollWidth<=n.clientWidth+1);
-   }));
-  }
+  assert(await stamp.evaluate(el=>{
+   const line=el.parentElement.getBoundingClientRect(),range=document.createRange();
+   range.selectNodeContents(el);
+   const text=range.getBoundingClientRect();
+   return text.width>0&&text.left>=line.left-1&&text.right<=line.right+1&&range.getClientRects().length===1
+    &&[...document.querySelectorAll('.agent-sidebar,.chat-scroll,.chat-card,.chat-info')].every(n=>n.scrollWidth<=n.clientWidth+1);
+  }));
  }
 }]),
 ['320 px schedule created in chat, open the list and undo from history',async page=>{
@@ -1511,7 +1503,7 @@ const cases=[
  assert(await page.evaluate(()=>document.activeElement.tagName==='IFRAME'));
 }],
 ['390 px long actions fit the capsule and the sheet with open steps',async page=>{
- await page.emulateMedia({colorScheme:'dark',reducedMotion:'reduce'});
+ await page.emulateMedia({reducedMotion:'reduce'});
  const long='X'.repeat(300);
  const steps=[{number:1,kind:'scroll',text:`scroll 20 30 up 0.5 "${long}"`,result:'ok'}];
  await moveTask(page,null,1,{steps});
@@ -2125,9 +2117,8 @@ const cases=[
  assert.deepEqual(sent.target,initial?undefined:{desktop:true});
  assert.equal(messages.length,1);
 }])),
-...[1280,390,320].flatMap(width=>['zh','en'].flatMap(lang=>['light','dark'].map(color=>[`${width} px sidebar first screen switches configuration both ways ${lang} ${color}`,async page=>{
+...[1280,390,320].flatMap(width=>['zh','en'].map(lang=>[`${width} px sidebar first screen switches configuration both ways ${lang}`,async page=>{
  if(width===320)await page.setViewportSize({width,height:568});
- await page.emulateMedia({colorScheme:color});
  await page.evaluate(lang=>fixture.setLang(lang),lang);
  await openSidebar(page);
  await page.locator('.chat-examples[data-mode=configured]').waitFor();
@@ -2151,7 +2142,7 @@ const cases=[
  push({type:'config',configured:false});
  await page.locator('.chat-examples[data-mode=setup] .chat-settings').waitFor();
  assert.equal(await page.locator('.chat-input').isVisible(),false);
-}]))),
+}])),
 ['settings load, send only changes and never keep the key',async page=>{
  const logs=[],urls=[];
  page.on('console',message=>logs.push(message.text())); page.on('request',request=>urls.push(request.url()));
@@ -2229,7 +2220,6 @@ const cases=[
 }],
 ['390 px settings translate the recommendation and hide the button when all four values match',async page=>{
  Object.assign(api.config,recommended);
- await page.emulateMedia({colorScheme:'dark'});
  await openSettings(page);
  const button=page.locator('#agent-recommend');
  assert(await button.isHidden());

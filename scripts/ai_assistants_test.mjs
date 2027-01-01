@@ -211,7 +211,7 @@ test('Connect AI assistants', async t => {
                     await t.test(name + ' ' + scenario.name + ' ' + locale, async () => {
                         api = fixture();
                         const context = await browser.newContext({ locale, timezoneId: 'Asia/Shanghai', viewport: { width, height: 760 },
-                            colorScheme: width < 400 ? 'dark' : 'light', hasTouch: width < 400, isMobile: width < 400 });
+                            hasTouch: width < 400, isMobile: width < 400 });
                         context.setDefaultTimeout(4000);
                         const errors = [];
                         context.on('page', page => page.on('pageerror', e => errors.push(e.message)));

@@ -1,4 +1,5 @@
 #ivnc-nav {
+  color-scheme: only light;
   position: fixed;
   top: 8px;
   left: 8px;
@@ -42,28 +43,4 @@
 #ivnc-nav button.ivnc-close:hover {
   background: rgba(220, 38, 38, 0.8);
   color: #fff;
-}
-
-@media (prefers-color-scheme: dark) {
-  #ivnc-nav {
-    background: rgba(40, 40, 40, 0.78);
-    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.32);
-  }
-
-  #ivnc-nav button {
-    color: #ddd;
-  }
-
-  #ivnc-nav button:hover {
-    background: rgba(255, 255, 255, 0.1);
-  }
-
-  #ivnc-nav button:active {
-    background: rgba(255, 255, 255, 0.18);
-  }
-
-  #ivnc-nav button.ivnc-close:hover {
-    background: rgba(220, 38, 38, 0.8);
-    color: #fff;
-  }
 }
