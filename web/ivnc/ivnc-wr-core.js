@@ -48,6 +48,7 @@ import { createClipboard, writeLocalClipboardText } from "./clipboard.js";
 import { createDownloads } from "./file-download.js";
 import { createFileUploads } from "./file-upload.mjs";
 import { createClipboardUI } from "./clipboard-ui.js";
+import { createTouchPaste } from "./paste-sheet.js";
 import { createViewport, normalizeDisplayMode } from "./viewport.js";
 import { createVirtualKeyboard } from "./virtual-keyboard/virtual-keyboard.js";
 import { createToolbarVisibility } from "./toolbar-visibility.js";
@@ -1567,7 +1568,8 @@ function createWebTerminalController(firstSignal) {
 		return !!modal && modal.contains(target);
 	}
 
-	controller = registerOverlayController({ setButton, toggle, show, minimize, destroy, isOpen, contains, isPinned: () => !!floating?.isPinned() });
+	controller = registerOverlayController({ setButton, toggle, show, minimize, destroy, isOpen, contains,
+		isPinned: () => !!floating?.isPinned(), preparePaste: () => session?.preparePaste() });
 	return controller;
 }
 
@@ -2974,10 +2976,18 @@ export default function webrtc() {
 
 	let clipboardController = null;
 	let clipboardUI = null;
+	let touchPaste = null;
 	let clipboardNotice = null, clipboardNoticeTimer = null;
-	function reportClipboardError(reason) {
+	function clipboardMessage(reason) {
 		const zh = getLang() === 'zh';
 		const messages = {
+			empty: zh ? '本机剪贴板里没有文字。要传图片或文件，请用“上传文件”。' : "There is no text on this device's clipboard. To send a picture or a file, use Upload.",
+			retry: zh ? '应用还没有连上。连上后请再点“粘贴”。' : 'The application is not connected yet. Tap Paste again once it is.',
+			window_changed: zh ? '已切换到别的窗口，没有粘贴。请再点一次“粘贴”。' : 'You switched to another window, so nothing was pasted. Tap Paste again.',
+			unread: zh ? '没有粘贴上。请先点一下应用里的输入框，再点“粘贴”。' : 'Nothing was pasted. Tap a text field in the application first, then tap Paste.',
+			no_field: zh ? '文字已发送。如果没有出现，请先点一下应用里的输入框，再点“粘贴”。' : 'The text was sent. If it does not appear, tap a text field in the application, then tap Paste again.',
+			no_app: zh ? '请先打开一个应用。' : 'Open an application first.',
+			sync_off: zh ? '这台 iVnc 关闭了剪贴板同步，无法粘贴。管理员可在配置中打开 input.enable_clipboard。' : 'Clipboard sync is turned off on this iVnc, so pasting is not possible. An administrator can turn on input.enable_clipboard in the configuration.',
 			unsupported: zh ? '服务端尚不支持可靠粘贴，请更新服务端后重新连接。' : 'Update the server and reconnect to enable clipboard paste.',
 			text_required: zh ? '此次剪贴板没有可粘贴的文本。' : 'The clipboard does not contain text.',
 			limit: zh ? '剪贴板内容过大或待处理操作过多。' : 'Clipboard size or pending operation limit exceeded.',
@@ -2985,9 +2995,11 @@ export default function webrtc() {
 			remote_copy_timeout: zh ? '未收到远端复制文本，请重新复制。' : 'No remote copied text was received. Copy again.',
 			remote_copy_failed: zh ? '未能接收本次复制内容，请根据复制提示处理后重新复制。' : 'The current copied content could not be received. Follow the copy notice and copy again.',
 		};
-		const message = messages[reason] || (zh ? '本次粘贴未能确认完成，请检查连接和输入焦点。' : 'Paste could not be confirmed. Check the connection and input focus.');
-        showInputNotice(message);
-    }
+		return messages[reason] || (zh ? '本次粘贴未能确认完成，请检查连接和输入焦点。' : 'Paste could not be confirmed. Check the connection and input focus.');
+	}
+	function reportClipboardError(reason) {
+		showInputNotice(clipboardMessage(reason));
+	}
     function reportTextInputError(reason) {
         const zh = getLang() === 'zh';
         const messages = {
@@ -3379,6 +3391,41 @@ export default function webrtc() {
             syncImeButton();
 			toolbarController.addTool(imeBtn, { place: 'bar' });
 
+			if (!window.__IVNC_EMBED__ && usesTouchKeyboard()) {
+				const terminalInFront = () => terminalController.isOpen() && !downloads?.isOpen()
+					&& (terminalController.isPinned() || (!consoleController.isOpen() && !proxyController.isOpen()));
+				// Never fall through to the covered desktop while a stream is loading.
+				const activeInput = () => appStreams?.coversDesktop() ? appStreams.activeInput() : input;
+				function getTarget() {
+					if (terminalInFront()) {
+						const session = terminalController.preparePaste();
+						if (!session) return showInputNotice(tt('terminalDisconnected'));
+						return { ...session, terminal: true,
+							pasteError: () => terminalInFront() ? session.pasteError() : 'window_changed' };
+					}
+					const viewId = appStreams?.activeId();
+					const view = activeInput();
+					if (!view?.clipboard) return reportClipboardError(appStreams?.isPreviewing() ? 'no_app' : 'disconnected');
+					const target = view.clipboard.preparePaste();
+					if (!target) return;
+					const ime = view.textInput.focused();
+					return {
+						name: appStreams?.tabs().find(tab => tab.active)?.appName || target.name,
+						remote: target.remote,
+						pasteError() {
+							if (terminalInFront() || appStreams?.isPreviewing() || viewId !== appStreams?.activeId()) return 'window_changed';
+							// A reconnect may have replaced the embedded document and its input.
+							const clipboard = activeInput()?.clipboard;
+							return clipboard ? clipboard.pasteError(target) : 'disconnected';
+						},
+						restoreFocus: () => { if (ime) activeInput().toggleImeMode(true); },
+						pasteText: text => activeInput().clipboard.pasteText(text, target),
+					};
+				}
+				touchPaste = createTouchPaste({ getTarget, report: reportClipboardError, message: clipboardMessage });
+				toolbarController.addTool(touchPaste.button, { place: 'touch' });
+			}
+
             let navigationTarget = null;
             if (!window.__IVNC_APP_VIEW__) {
                 for (const [action, key, path] of [
@@ -3761,10 +3808,14 @@ export default function webrtc() {
 			}
             window.__ivncWebRTC = webrtc;
 
-            window.addEventListener('ivnc-overlay-interaction', () => { if (!virtualKeyboard?.pinned?.()) virtualKeyboard?.close('overlay'); });
-            document.addEventListener('visibilitychange', () => { if (document.hidden && !virtualKeyboard?.pinned?.()) virtualKeyboard?.close('hidden'); });
+            const dismissKeyboard = reason => {
+                if (!touchPaste?.isOpen() && !virtualKeyboard?.pinned?.()) virtualKeyboard?.close(reason);
+            };
+            window.addEventListener('ivnc-overlay-interaction', () => dismissKeyboard('overlay'));
+            document.addEventListener('visibilitychange', () => { if (document.hidden) dismissKeyboard('hidden'); });
             window.addEventListener('ivnc-auth-ended', () => {
                 startupInput?.cancel();
+                touchPaste?.destroy(); touchPaste = null;
                 terminalController.destroy();
                 virtualKeyboardSettingsBridge = null;
                 virtualKeyboard?.destroy(); virtualKeyboard = null;
@@ -4141,6 +4192,15 @@ export default function webrtc() {
 				isActive: () => !webrtc.inputBlocked && window.__ivncViewActive !== false && !appStreams?.coversDesktop() && document.visibilityState !== 'hidden',
 				isViewActive: () => window.__ivncViewActive !== false && !appStreams?.coversDesktop(),
 				getTarget: () => lastTaskbarData?.windows?.find(w => w.focused)?.id,
+				getPasteWindow: () => {
+					// A replacement view can still be waiting for its first window list.
+					if (!lastTaskbarData.windows) return { pending: true };
+					const visible = lastTaskbarData.windows.filter(w => !w.minimized);
+					const win = visible.find(w => w.focused) || (visible.length === 1 ? visible[0] : null);
+					return win && { id: win.id, key: win.window_key, appId: win.managed_app_id || win.app_id,
+						textEnabled: input.textInput.remote?.enabled,
+						name: win.managed_app_name || win.display_name || window.__IVNC_UPLINK__?.application || win.app_id };
+				},
 				report: reportClipboardError,
 				onCopyState: state => clipboardUI?.update(state),
 				diagnostic: details => console.debug('[clipboard]', details),
@@ -4252,6 +4312,7 @@ export default function webrtc() {
 			viewportController?.destroy(); viewportController = null;
 			taskbarVisibility?.destroy(); taskbarVisibility = null;
 			cleanupTaskbarEvents(); cleanupTaskbarEvents = () => {};
+			touchPaste?.destroy(); touchPaste = null;
 			clipboardController?.destroy(); clipboardController = null;
 			clipboardUI?.destroy(); clipboardUI = null;
 			window.__ivncClipboard = null;

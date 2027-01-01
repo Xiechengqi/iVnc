@@ -64,8 +64,10 @@ function packFormats(records, limit = MAX_BYTES) {
 }
 
 export function createClipboard({ webrtc, overlay, imeTarget, isActive, getTarget, report,
+    getPasteWindow = () => ({ id: getTarget() }),
     isViewActive = isActive, onCopyState = () => {}, diagnostic = () => {} }) {
     let disposed = false, epoch = 0, sequence = 0, caps = null;
+    let legacyWindowScope = {};
     let queue = [], capture = null, current = null, pumping = false, queuedBytes = 0;
     let remoteRevision = 0, writeGeneration = 0, copySequence = 0;
     let offer = null, writing = null, scheduledWrite = null, permission = null;
@@ -315,7 +317,11 @@ export function createClipboard({ webrtc, overlay, imeTarget, isActive, getTarge
                     }
                     if (generation !== epoch) throw Error('cancelled');
                     command({ type: 'commit', id: item.id });
-                    await acknowledgement;
+                    const status = await acknowledgement;
+                    if (item.tool && generation === epoch) {
+                        if (status === 'unread') fail('unread');
+                        else if (status === 'applied' && item.textEnabled === false) fail('no_field');
+                    }
                 } finally { clearTimeout(timer); }
                 queuedBytes -= item.bytes.length;
                 current = null;
@@ -334,21 +340,28 @@ export function createClipboard({ webrtc, overlay, imeTarget, isActive, getTarge
         }
     }
 
-    function newCapture(shortcut, element) {
+    function newPaste(shortcut, target) {
         lateCopy = null;
         if (capture) {
             clearTimeout(capture.timer); restore(capture);
             queue = queue.filter(item => item !== capture);
+            capture = null;
         }
-        const item = { kind: 'paste', id: ++sequence, shortcut, target: getTarget() ?? null,
-            element, wasReadOnly: element.readOnly, started: Date.now(), copy: remoteCopy };
-        element.readOnly = false;
-        element.value = '';
-        capture = item;
+        const item = { kind: 'paste', id: ++sequence, shortcut, target, started: Date.now(), copy: remoteCopy };
         queue.push(item);
         ++writeGeneration;
         scheduledWrite = null;
         if (!item.copy) { offer = null; publishCopy(); }
+        return item;
+    }
+
+    function newCapture(shortcut, element) {
+        const item = newPaste(shortcut, getTarget() ?? null);
+        item.element = element;
+        item.wasReadOnly = element.readOnly;
+        element.readOnly = false;
+        element.value = '';
+        capture = item;
         // A missing native event must not silently paste an old remote selection.
         item.timer = setTimeout(() => {
             if (capture !== item) return;
@@ -375,6 +388,53 @@ export function createClipboard({ webrtc, overlay, imeTarget, isActive, getTarge
         return true; // Leave the browser default action enabled to obtain clipboardData.
     }
 
+    function submitPaste(item, records) {
+        if (!records.length && item.copy) records.push({ mime: 'text/plain', data: new Uint8Array() });
+        if (!records.length) throw Error('text_required');
+        const payload = packFormats(records, Math.min(MAX_BYTES, caps.max_bytes));
+        if (queuedBytes + payload.bytes.length > MAX_BYTES) throw Error('limit');
+        item.bytes = payload.bytes; item.formats = payload.formats; queuedBytes += item.bytes.length;
+        pump();
+    }
+
+    // A sheet can outlive this controller. Keep only the window identity and
+    // resolve its current numeric paste target on the live controller.
+    function preparePaste() {
+        if (caps?.enabled === false) { fail('sync_off'); return null; }
+        if (!available()) return null;
+        const win = getPasteWindow();
+        if (win?.id == null) { fail('no_app'); return null; }
+        return { ...win, remote: !!remoteCopy, scope: win.key ? null : legacyWindowScope };
+    }
+
+    function pasteError(target, win = getPasteWindow()) {
+        if (disposed || !open() || !isActive() || !caps || win?.pending) return 'disconnected';
+        if (caps.enabled === false) return 'sync_off';
+        if (win?.id == null || win.key !== target.key) return 'window_changed';
+        // Older servers only have numeric IDs, which can be reused on reconnect.
+        if (!win.key && (target.scope !== legacyWindowScope || win.id !== target.id || win.appId !== target.appId)) return 'window_changed';
+        return null;
+    }
+
+    function pasteText(text, target = preparePaste()) {
+        if (!target) return false;
+        const win = getPasteWindow();
+        const reason = pasteError(target, win);
+        if (reason) { fail(reason); return false; }
+        if (!available()) return false;
+        const item = newPaste('ctrl-v', win.id);
+        item.tool = true;
+        item.textEnabled = win.textEnabled;
+        try {
+            submitPaste(item, item.copy ? [] : [{ mime: 'text/plain', data: new TextEncoder().encode(text) }]);
+            return true;
+        } catch (error) {
+            queue = queue.filter(entry => entry !== item);
+            fail(error.message); pump();
+            return false;
+        }
+    }
+
     async function paste(event) {
         if (!remoteTarget(event.target) || !isActive() || event.defaultPrevented || caps?.enabled === false) return;
         event.preventDefault();
@@ -393,12 +453,7 @@ export function createClipboard({ webrtc, overlay, imeTarget, isActive, getTarge
                 records.push({ mime: 'image/png', data: new Uint8Array(await png.arrayBuffer()) });
             }
             if (generation !== epoch || !queue.includes(item)) return;
-            if (!records.length && item.copy) records.push({ mime: 'text/plain', data: new Uint8Array() });
-            if (!records.length) throw Error('text_required');
-            const payload = packFormats(records, Math.min(MAX_BYTES, caps.max_bytes));
-            if (queuedBytes + payload.bytes.length > MAX_BYTES) throw Error('limit');
-            item.bytes = payload.bytes; item.formats = payload.formats; queuedBytes += item.bytes.length;
-            pump();
+            submitPaste(item, records);
         } catch (error) {
             if (generation !== epoch) return;
             queue = queue.filter(entry => entry !== item);
@@ -529,7 +584,7 @@ export function createClipboard({ webrtc, overlay, imeTarget, isActive, getTarge
         } else if (type === 'paste_ack' && current?.id === data?.id) {
             if (data.status === 'applied' || data.status === 'unread') {
                 remoteRevision = Math.max(remoteRevision, data.revision || 0);
-                current.resolve();
+                current.resolve(data.status);
             } else current.reject(Error(data.status));
         }
     }
@@ -554,8 +609,8 @@ export function createClipboard({ webrtc, overlay, imeTarget, isActive, getTarge
     document.addEventListener('focusin', focusChanged);
     document.addEventListener('visibilitychange', visibilityChanged);
     return {
-        beginPaste, sendInput, noteCopy, receive, receiveFormats, message, cancel, suspend, retryCopy, copySnapshot, imageSnapshot, dismissCopy,
-        connected() { cancel(); caps = null; remoteRevision = 0; command({ type: 'hello' }); },
+        beginPaste, preparePaste, pasteError, pasteText, sendInput, noteCopy, receive, receiveFormats, message, cancel, suspend, retryCopy, copySnapshot, imageSnapshot, dismissCopy,
+        connected() { legacyWindowScope = {}; cancel(); caps = null; remoteRevision = 0; command({ type: 'hello' }); },
         disconnected() { cancel(false); caps = null; },
         destroy() {
             cancel(); disposed = true;

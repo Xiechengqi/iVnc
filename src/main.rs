@@ -236,7 +236,11 @@ fn self_test_dir() -> std::io::Result<tempfile::TempDir> {
     Ok(root)
 }
 
-fn start(args: RunArgs, worker_config: Option<Config>) -> Result<(), Box<dyn std::error::Error>> {
+fn start(
+    args: RunArgs,
+    worker: Option<(Config, std::net::TcpListener)>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (worker_config, listener) = worker.unzip();
     let _isolation = args.self_test.then(self_test_dir).transpose()?;
     if worker_config.is_none() {
         agent::trace::init();
@@ -309,6 +313,7 @@ fn start(args: RunArgs, worker_config: Option<Config>) -> Result<(), Box<dyn std
         runtime_settings,
         input_rx,
         args.self_test,
+        listener,
     )
 }
 
@@ -318,6 +323,7 @@ fn run(
     runtime_settings: Arc<runtime_settings::RuntimeSettings>,
     mut input_rx: mpsc::UnboundedReceiver<InputEventData>,
     self_test: bool,
+    listener: Option<std::net::TcpListener>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (width, height) = shared_state.display_size();
     let (encoded_width, encoded_height, initial_fps, initial_bitrate) =
@@ -501,16 +507,22 @@ fn run(
         });
     }
     {
-        let st = shared_state.clone();
-        let r = running.clone();
-        let c = config.clone();
-        let rs = runtime_settings.clone();
-        tokio_rt.spawn(async move {
-            let result = run_async_services(c, st, rs, r).await;
-            if let Err(e) = result {
-                error!("Async services error: {}", e);
-            }
-        });
+        let services = run_async_services(
+            config.clone(),
+            shared_state.clone(),
+            runtime_settings.clone(),
+            listener,
+        );
+        if remote::worker::is_worker() {
+            let service = tokio_rt.spawn(services);
+            tokio_rt.spawn(remote::worker::watch_web_service(service, running.clone()));
+        } else {
+            tokio_rt.spawn(async move {
+                if let Err(e) = services.await {
+                    error!("Async services error: {}", e);
+                }
+            });
+        }
     }
 
     // Ensure PulseAudio is running (needed for audio capture)
@@ -2322,7 +2334,7 @@ async fn run_async_services(
     config: Config,
     shared: Arc<web::SharedState>,
     runtime_settings: Arc<runtime_settings::RuntimeSettings>,
-    _running: Arc<AtomicBool>,
+    listener: Option<std::net::TcpListener>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let upload_settings = file_upload::FileUploadSettings::from_config(&config);
 
@@ -2393,7 +2405,7 @@ async fn run_async_services(
         shared.set_apps_state(ps.clone());
     }
     web::run_http_server_with_webrtc(
-        port,
+        listener,
         shared.clone(),
         session_manager,
         config.http.tls,

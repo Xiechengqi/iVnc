@@ -39,7 +39,7 @@ toml = "0.8"
 saphyr-parser = "0.5"
 pulldown-cmark = { version = "0.13", default-features = false }
 quick-xml = "0.38"
-rustix = { version = "1", features = ["fs", "pipe"] }
+rustix = { version = "1", features = ["fs", "net", "pipe"] }
 ipnet = "2"
 clap = { version = "4.0", features = ["derive"] }
 
@@ -133,7 +133,6 @@ strip = true
 panic = "abort"
 
 [dev-dependencies]
-rustix = { version = "1", features = ["net"] }
 criterion = "0.5"
 rcgen = "0.13"
 tokio-rustls = "0.26"
