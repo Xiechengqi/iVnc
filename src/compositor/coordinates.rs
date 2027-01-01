@@ -23,6 +23,7 @@ impl PointerPosition {
         desktop: (u32, u32),
         scale: f64,
         old: Point<f64, Logical>,
+        view_scale: f64,
     ) -> (Point<f64, Logical>, Point<f64, Logical>) {
         let (x, y) = (f64::from(input.0), f64::from(input.1));
         let (base_x, base_y) = if relative { self.physical } else { (0., 0.) };
@@ -36,7 +37,7 @@ impl PointerPosition {
         // across samples independently of the absolute cursor.
         let delta = if relative {
             let axis = |value: f64, carry: &mut f64| {
-                let exact = value / scale + *carry;
+                let exact = value / (scale * view_scale) + *carry;
                 let sent = (exact * 256.).round() / 256.;
                 *carry = exact - sent;
                 sent
@@ -48,7 +49,7 @@ impl PointerPosition {
                 .into()
         } else {
             self.reset_remainder();
-            next - old
+            (next - old).downscale(view_scale)
         };
         (next, delta)
     }
@@ -88,10 +89,10 @@ mod tests {
     fn edges_are_clamped_before_fractional_conversion() {
         let mut p = PointerPosition::new(1080, 2000);
         for scale in [1., 1.5, 2., 2.75, 3.] {
-            let (pos, _) = p.motion((-1, 5000), false, (1080, 2000), scale, Point::default());
+            let (pos, _) = p.motion((-1, 5000), false, (1080, 2000), scale, Point::default(), 1.);
             assert_eq!(pos.x, 0.);
             assert_eq!(pos.y, 1999. / scale);
-            let (pos, _) = p.motion((1080, -1), false, (1080, 2000), scale, pos);
+            let (pos, _) = p.motion((1080, -1), false, (1080, 2000), scale, pos, 1.);
             assert_eq!(pos.x, 1079. / scale);
             assert!(pos.x < (1080. / scale).ceil());
             assert_eq!(pos.y, 0.);
@@ -106,7 +107,7 @@ mod tests {
         p.constrained(locked, 3.);
         let mut sum = Point::default();
         for _ in 0..3 {
-            let (next, delta) = p.motion((1, -1), true, (1200, 600), 3., locked);
+            let (next, delta) = p.motion((1, -1), true, (1200, 600), 3., locked, 1.);
             assert_eq!(next.y, 0.);
             assert_eq!(next.x, 1198. / 3.);
             sum += delta;

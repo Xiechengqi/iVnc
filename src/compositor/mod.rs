@@ -14,6 +14,7 @@ pub mod headless;
 pub mod observer;
 pub mod state;
 pub mod text_input;
+pub mod view;
 pub mod windows;
 
 pub use headless::HeadlessBackend;

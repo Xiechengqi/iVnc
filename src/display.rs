@@ -119,7 +119,7 @@ fn present_fit<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>,
 pub struct ResizeRequest {
     pub target: Desktop,
     pub persist: bool,
-    fit: Option<String>,
+    pub fit: Option<String>,
     reply: oneshot::Sender<Result<DisplayState, String>>,
 }
 

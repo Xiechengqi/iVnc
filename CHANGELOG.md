@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- [Fit to this screen](docs/DISPLAY_ADAPTATION.md) keeps oversized windows and dialogs fully visible on phones and gives Chrome enough space to open its file chooser.
 - Phones and tablets can [paste text into applications and the web terminal](docs/CLIPBOARD.md#手机和平板粘贴) from the round tool menu, also over plain HTTP.
 - The [built-in Chinese keyboard](docs/MOBILE_INPUT.md#内置键盘) recognizes modern words and everyday phrases. Tap the arrow beside the suggestions to browse up to 200 candidates without moving the keys.
 - The x86_64 Linux binary now reports missing libraries and GStreamer encoders in English or Chinese, with a single installation command for recognized distributions. The check recognizes legacy OpenH264 plugins on Enterprise Linux 9 and preserves existing PipeWire-Pulse installations. Unsupported systems get compatibility details and a Docker example. The release requires glibc 2.34+. On arm64 the kernel returns `Exec format error` before diagnostics can run. [Deployment guide](docs/DEPLOYMENT.md#依赖安装)

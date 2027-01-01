@@ -51,7 +51,7 @@ import { fitDesktop } from '../web/ivnc/display-fit.mjs';
 
 test('explicit desktop fit uses the available CSS area and keeps logical size until density reaches one', () => {
     for (const [width, height, dpr, w, h, units] of [
-        [390, 724, 3, 1112, 2066, 342], // portrait phone
+        [390, 724, 3, 1112, 2066, 333], // portrait phone
         [760, 354, 3, 2222, 1034, 351], // landscape phone
         [1512, 824, 1, 1512, 824, 120],
         [1512, 824, 1.5, 2054, 1118, 163],
@@ -59,10 +59,38 @@ test('explicit desktop fit uses the available CSS area and keeps logical size un
         [1280, 720, 1.5, 1920, 1080, 180],
         [3840, 2160, 1, 2022, 1136, 120],
         [3840, 2160, 2, 2022, 1136, 120],
-        [111, 89, 0.8, 320, 200, 120],
-        [320, 200, 4, 960, 600, 360],
+        [111, 89, 0.8, 400, 320, 120],
+        [320, 200, 4, 1440, 900, 360],
+        [400, 300, 2.625, 1050, 786, 314], // 315 units would report 299 high
     ]) {
         assert.deepEqual(fitDesktop(width, height, dpr), { width: w, height: h, scale: units / 120 });
+    }
+});
+
+test('phone and tablet fits preserve the work area aspect ratio and Chrome chooser minimum', () => {
+    // Expected physical width, height and fractional-scale units at each DPR.
+    const dprs = [1, 2, 2.625, 3];
+    for (const [x, y, ...expected] of [
+        [320, 568, [400,710,120], [800,1420,240], [1050,1862,315], [1138,2020,341]],
+        [360, 800, [400,888,120], [800,1776,240], [1016,2260,304], [1016,2260,304]],
+        [375, 812, [400,866,120], [800,1732,240], [1030,2230,309], [1030,2230,309]],
+        [390, 844, [400,864,120], [800,1730,240], [1030,2230,309], [1030,2230,309]],
+        [393, 852, [400,866,120], [800,1734,240], [1030,2232,309], [1030,2232,309]],
+        [400, 800, [400,800,120], [800,1600,240], [1050,2100,315], [1072,2144,322]],
+        [412, 915, [412,914,120], [824,1830,240], [1016,2260,296], [1016,2260,296]],
+        [430, 932, [430,932,120], [860,1864,240], [1030,2232,287], [1030,2232,287]],
+        [820, 1180, [820,1180,120], [1264,1818,185], [1264,1818,185], [1264,1818,185]],
+        [568, 276, [616,300,120], [1234,600,240], [1620,786,314], [1852,900,360]],
+        [667, 331, [666,330,120], [1334,662,240], [1750,868,315], [2000,992,360]],
+        [844, 346, [844,346,120], [1688,692,240], [2214,908,315], [2368,970,337]],
+    ]) {
+        dprs.forEach((dpr, i) => {
+            const [width, height, units] = expected[i];
+            assert.deepEqual(fitDesktop(x, y, dpr), { width, height, scale: units / 120 }, `${x}×${y} @ ${dpr}`);
+            assert(Math.abs(width * y - height * x) < 2 * Math.max(x, y));
+            assert(Math.round(width / (units / 120)) >= 400 && Math.round(height / (units / 120)) >= 300);
+            if (x < 400 || y < 300) assert(width * 120 >= 400 * units && height * 120 >= 300 * units);
+        });
     }
 });
 
@@ -76,6 +104,6 @@ test('even fit dimensions and scale are valid together at the pixel, logical and
                 const units = Math.round(scale * 120);
                 assert.equal(scale, units / 120);
                 assert(scale >= 1 && scale <= 3);
-                assert(width * 120 >= 320 * units && height * 120 >= 200 * units);
+                assert(width * 120 >= 400 * units && height * 120 >= 300 * units);
             }
 });

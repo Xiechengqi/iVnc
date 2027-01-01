@@ -35,6 +35,8 @@ pub struct Compositor {
     pub display_handle: DisplayHandle,
 
     pub space: Space<Window>,
+    pub device_fit: bool,
+    pub(super) pointer_view: Option<(Window, super::view::WindowView)>,
     pub loop_signal: LoopSignal,
 
     // Smithay protocol state
@@ -156,6 +158,8 @@ impl Compositor {
             start_time,
             display_handle: dh,
             space,
+            device_fit: false,
+            pointer_view: None,
             loop_signal,
             socket_name,
             compositor_state,
@@ -240,13 +244,11 @@ impl Compositor {
         &self,
         pos: Point<f64, Logical>,
     ) -> Option<(WlSurface, Point<f64, Logical>)> {
-        self.space
-            .element_under(pos)
-            .and_then(|(window, location)| {
-                window
-                    .surface_under(pos - location.to_f64(), WindowSurfaceType::ALL)
-                    .map(|(s, p)| (s, (p + location).to_f64()))
-            })
+        self.window_under(pos).and_then(|(window, location)| {
+            window
+                .surface_under(pos - location.to_f64(), WindowSurfaceType::ALL)
+                .map(|(s, p)| (s, (p + location).to_f64()))
+        })
     }
 }
 
