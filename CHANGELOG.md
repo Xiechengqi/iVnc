@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- The [built-in Chinese keyboard](docs/MOBILE_INPUT.md#内置键盘) recognizes modern words and everyday phrases. Tap the arrow beside the suggestions to browse up to 200 candidates without moving the keys.
 - The x86_64 Linux binary now reports missing libraries and GStreamer encoders in English or Chinese, with a single installation command for recognized distributions. The check recognizes legacy OpenH264 plugins on Enterprise Linux 9 and preserves existing PipeWire-Pulse installations. Unsupported systems get compatibility details and a Docker example. The release requires glibc 2.34+. On arm64 the kernel returns `Exec format error` before diagnostics can run. [Deployment guide](docs/DEPLOYMENT.md#依赖安装)
 - Accepting the [Fit to this screen](docs/DISPLAY_ADAPTATION.md) prompt turns on automatic fitting for the main desktop and all local apps on that device. Settings includes a switch for this preference and shows both the current and saved sizes. Other devices use their own fit or the saved size. A new prompt helps recover portrait layouts saved by earlier releases.
 - [Download files to this computer](docs/REMOTE_APPS.md#文件下载) from a ready notification or the toolbar. The browser handles large files and HTTP range requests. Remote viewers can fetch the shared app’s Downloads by default. Set `[input].file_transfers = ["upload"]` on the source to disable downloads.

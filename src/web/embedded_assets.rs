@@ -170,7 +170,10 @@ pub async fn get_embedded_file(path: &str, headers: &HeaderMap) -> Response {
 
 async fn serve(path: &str, headers: &HeaderMap, content: Representation) -> Response {
     let ext = path.rsplit('.').next().unwrap_or_default();
-    let compressible = matches!(ext, "js" | "mjs" | "css" | "html" | "json" | "svg" | "wasm");
+    let compressible = matches!(
+        ext,
+        "js" | "mjs" | "css" | "html" | "json" | "svg" | "wasm" | "bin" | "yaml"
+    );
     let Some(gzip) = negotiate_gzip(headers, compressible) else {
         return (
             StatusCode::NOT_ACCEPTABLE,
@@ -264,6 +267,8 @@ mod tests {
             "advanced-settings.js",
             "assets/plain.js",
             "rime/pinyin-worker.js",
+            "rime/precompiled/luna_pinyin.table.bin",
+            "rime/precompiled/default.yaml",
             "auth-client.js",
         ] {
             let response = serve(path, &HeaderMap::new(), content(b"file")).await;
@@ -277,9 +282,21 @@ mod tests {
 
     #[tokio::test]
     async fn revalidate_the_selected_representation_and_detect_upgrades() {
+        for path in [
+            "core.js",
+            "rime/precompiled/luna_pinyin.table.bin",
+            "rime/precompiled/luna_pinyin.prism.bin",
+            "rime/precompiled/luna_pinyin.schema.yaml",
+            "rime/precompiled/default.yaml",
+        ] {
+            check_revalidation(path).await;
+        }
+    }
+
+    async fn check_revalidation(path: &str) {
         let original = content(b"export const version = 1;");
         let mut headers = HeaderMap::new();
-        let plain = serve("core.js", &headers, original.clone()).await;
+        let plain = serve(path, &headers, original.clone()).await;
         let plain_tag = plain.headers()[header::ETAG].clone();
         assert!(!plain.headers().contains_key(header::CONTENT_ENCODING));
         assert_eq!(plain.headers()[header::VARY], "Accept-Encoding");
@@ -290,7 +307,7 @@ mod tests {
 
         headers.insert(header::IF_NONE_MATCH, plain_tag.clone());
         headers.insert(header::ACCEPT_ENCODING, "gzip".parse().unwrap());
-        let compressed = serve("core.js", &headers, original.clone()).await;
+        let compressed = serve(path, &headers, original.clone()).await;
         assert_eq!(compressed.status(), StatusCode::OK);
         assert_eq!(compressed.headers()[header::CONTENT_ENCODING], "gzip");
         let tag = compressed.headers()[header::ETAG]
@@ -309,13 +326,13 @@ mod tests {
             header::IF_NONE_MATCH,
             format!("\"other\", W/{tag}").parse().unwrap(),
         );
-        let hit = serve("core.js", &headers, original).await;
+        let hit = serve(path, &headers, original).await;
         assert_eq!(hit.status(), StatusCode::NOT_MODIFIED);
         assert_eq!(hit.headers()[header::ETAG], tag);
         assert_eq!(hit.headers()[header::VARY], "Accept-Encoding");
         assert!(to_bytes(hit.into_body(), 0).await.unwrap().is_empty());
 
-        let upgraded = serve("core.js", &headers, content(b"export const version = 2;")).await;
+        let upgraded = serve(path, &headers, content(b"export const version = 2;")).await;
         assert_eq!(upgraded.status(), StatusCode::OK);
         assert_ne!(upgraded.headers()[header::ETAG], tag);
     }

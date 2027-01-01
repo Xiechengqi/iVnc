@@ -1,10 +1,3 @@
-const SOURCE_FILES = [
-    'default.yaml',
-    'luna_pinyin.schema.yaml',
-    'luna_pinyin.dict.yaml',
-    'symbols.yaml',
-    'essay.txt',
-];
 const PRECOMPILED_FILES = [
     'default.yaml',
     'luna_pinyin.schema.yaml',
@@ -40,24 +33,10 @@ export async function createRimeRuntime({ wasmDir = '/rime' } = {}) {
         for (const dir of ['/rime', '/rime/build', '/rime_user']) {
             try { module_.FS.mkdir(dir); } catch (_) {}
         }
-        let precompiled = false;
-        try {
-            const buffers = {};
-            await Promise.all(PRECOMPILED_FILES.map(async file => {
-                buffers[file] = await fetchBuffer(`${base}/precompiled/${file}`);
-            }));
-            for (const [file, data] of Object.entries(buffers)) module_.FS.writeFile(`/rime/build/${file}`, data);
-            precompiled = true;
-        } catch (_) {}
-        if (!precompiled) {
-            const buffers = {};
-            await Promise.all(SOURCE_FILES.map(async file => {
-                buffers[file] = await fetchBuffer(`${base}/source/${file}`);
-            }));
-            for (const [file, data] of Object.entries(buffers)) module_.FS.writeFile(`/rime/${file}`, data);
-            const compiled = module_.ccall('rime_wasm_precompile', 'number', [], []);
-            if (compiled !== 0) throw new Error(`rime precompile failed: ${compiled}`);
-        }
+        await Promise.all(PRECOMPILED_FILES.map(async file => {
+            const bytes = await fetchBuffer(`${base}/precompiled/${file}`);
+            module_.FS.writeFile(`/rime/build/${file}`, bytes);
+        }));
         const initialized = module_.ccall('rime_wasm_init', 'number', [], []);
         if (initialized !== 0) throw new Error(`rime init failed: ${initialized}`);
         loaded = true;

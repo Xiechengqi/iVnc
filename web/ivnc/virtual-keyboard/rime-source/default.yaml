@@ -1,0 +1,5 @@
+config_version: "1.0"
+menu:
+  page_size: 200
+schema_list:
+  - schema: luna_pinyin
