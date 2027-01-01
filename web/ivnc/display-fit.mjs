@@ -22,13 +22,17 @@ function viewerWindow() {
     return window;
 }
 
-export function fitViewer() {
+function viewerArea() {
     const viewer = viewerWindow();
     const root = viewer.document.getElementById('app');
     const style = root && viewer.getComputedStyle(root);
     const reserved = name => parseFloat(style?.getPropertyValue(name)) || 0;
-    return fitDesktop(viewer.innerWidth - reserved('--ivnc-sidebar-width'),
-        viewer.innerHeight - reserved('--ivnc-toolbar-height'), viewer.devicePixelRatio);
+    return { width: viewer.innerWidth, height: viewer.innerHeight - reserved('--ivnc-toolbar-height'),
+        sidebar: reserved('--ivnc-sidebar-width'), dpr: viewer.devicePixelRatio };
+}
+
+export function fitViewer({ width, height, sidebar, dpr } = viewerArea()) {
+    return fitDesktop(width - sidebar, height, dpr);
 }
 
 export function desktopSelection(state) {
@@ -81,12 +85,37 @@ function deviceId() {
 }
 
 export const desktopKey = id => id ? 'app:' + id : 'main';
-const wishKey = id => 'ivnc.display-auto-fit.v1:' + desktopKey(id);
-export const wantsFit = id => read(wishKey(id)) === '1';
+const deviceWish = 'ivnc.display-auto-fit.v1';
+const wishKey = id => deviceWish + ':' + desktopKey(id);
+export const fitsAll = () => read(deviceWish) === '1';
+export const wantsFit = id => (read(wishKey(id)) ?? read(deviceWish)) === '1';
+
+function clearOptOuts() {
+    // Include exceptions for stopped applications and pages with blocked storage.
+    const keys = new Set(pagePreferences().fallback.keys());
+    try {
+        for (const key of Object.keys(viewerWindow().localStorage)) keys.add(key);
+    } catch (_) {}
+    for (const key of keys) {
+        if (key.startsWith(deviceWish + ':') && read(key) === '0') write(key, null);
+    }
+}
+
+export async function toggleDeviceFit(id, previous, enabled) {
+    if (!previous.base) return { state: previous };
+    const restore = previous.fit && previous.fit === deviceId() && read(wishKey(id)) == null;
+    let result = { state: previous };
+    if (!previous.locked && !previous.pending && (enabled || restore)) {
+        result = await changeDesktop(id, previous, enabled ? 'fit' : 'undo', { base: true }, { all: true });
+    } else write(deviceWish, enabled ? '1' : null);
+    // Only explicitly switching on in Settings resets other desktops' exceptions.
+    if (enabled) clearOptOuts();
+    return result;
+}
 
 // Only explicit actions change the preference. Undoing a fit must not save a
 // temporary size, even if the previous selection belonged to another viewer.
-export async function changeDesktop(id, previous, action, selection) {
+export async function changeDesktop(id, previous, action, selection, { all = false } = {}) {
     const fit = action === 'fit';
     const { changing } = pagePreferences();
     changing.add(id);
@@ -96,7 +125,14 @@ export async function changeDesktop(id, previous, action, selection) {
             if (previous.base) selection.fit = deviceId();
         }
         const state = await putDesktop(id, selection, previous.revision);
-        if (previous.base) write(wishKey(id), fit ? '1' : null);
+        if (previous.base) {
+            const key = wishKey(id);
+            if (all) write(deviceWish, fit ? '1' : null);
+            if (fit) {
+                if (!fitsAll()) write(key, '1');
+                else if (read(key) === '0') write(key, null);
+            } else if (!all) write(key, fitsAll() ? '0' : null);
+        }
         let undo = null;
         if (fit && previous.base) {
             undo = previous.fit ? { ...desktopSelection(previous), fit: previous.fit } : { base: true };
@@ -109,20 +145,31 @@ export async function changeDesktop(id, previous, action, selection) {
     }
 }
 
-function deviceSelection(id, state) {
-    if (!wantsFit(id)) return state.fit && state.fit !== deviceId() ? { base: true } : null;
-    const target = fitViewer();
+function matchesFit(state, target) {
     const near = (value, desired) => Math.abs(value - desired) <= desired * 0.1;
-    if (near(state.scale, target.scale)
+    return near(state.scale, target.scale)
         && near(state.desktop.width / state.scale, target.width / target.scale)
-        && near(state.desktop.height / state.scale, target.height / target.scale)) return null;
+        && near(state.desktop.height / state.scale, target.height / target.scale);
+}
+
+function deviceSelection(id, state) {
+    if (!wantsFit(id)) return state.fit ? { base: true } : null;
+    const area = viewerArea();
+    const target = fitViewer(area);
+    if (matchesFit(state, target) || (area.sidebar && matchesFit(state, fitViewer({ ...area, sidebar: 0 })))) return null;
     return { ...target, fit: deviceId() };
 }
 
 // An arrival can precede the first display message or a pending transaction.
 // Only that arrival can spend its two attempts. Broadcasts cannot start one.
-export function watchDeviceFit(update) {
-    let scope, last, arrival, armed = false, child;
+export function watchDeviceFit(update, waitForAgent) {
+    let scope, last, arrival, armed = false, child, runningTarget, offAgent, agentTimer;
+    function finishAgentWait() {
+        if (!waitForAgent) return;
+        waitForAgent = false;
+        clearTimeout(agentTimer);
+        if (arrival) update();
+    }
     const arrive = () => {
         if (document.hidden) return;
         arrival ??= {};
@@ -152,6 +199,13 @@ export function watchDeviceFit(update) {
             arrival = null;
             return;
         }
+        // Signaling can still be holding up the agent connection at first display.
+        if (waitForAgent) {
+            agentTimer ??= setTimeout(finishAgentWait, 1500);
+            return;
+        }
+        // Keep this arrival until the AI releases the desktop or the viewer leaves it.
+        if (id === runningTarget) return;
         job.busy = true;
         try {
             await putDesktop(id, selection, state.revision);
@@ -176,6 +230,16 @@ export function watchDeviceFit(update) {
     }
 
     return {
+        watchAgent(client) {
+            offAgent?.();
+            client.initialSync.then(finishAgentWait);
+            offAgent = client.onState(({ task, target }) => {
+                const id = task?.state === 'running' ? target?.app ?? (target?.desktop ? '' : null) : null;
+                if (id === runningTarget) return;
+                runningTarget = id;
+                if (arrival) update();
+            });
+        },
         observe(id, active) {
             const state = active?.state;
             const doc = active?.id ? active.view.document : null;
@@ -207,6 +271,8 @@ export function watchDeviceFit(update) {
         },
         destroy() {
             arrival = null;
+            clearTimeout(agentTimer);
+            offAgent?.();
             listen(child, false);
             listen(document, false);
             window.removeEventListener('focus', arrive);

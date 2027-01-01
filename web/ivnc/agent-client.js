@@ -14,6 +14,9 @@ export function createAgentClient({
     let reconnectTimer = null;
     let backoff = initialBackoff;
     let destroyed = false;
+    // The first socket can close before it opens or sends its snapshot.
+    let finishInitialSync;
+    const initialSync = new Promise(resolve => { finishInitialSync = resolve; });
     let nextId = 1;
     const pending = new Map();
     const listeners = { state: new Set(), message: new Set() };
@@ -67,6 +70,7 @@ export function createAgentClient({
             state.task = message.task || null;
             state.target = message.target || null;
             emitState();
+            finishInitialSync();
         } else if (message.type === 'task') {
             state.task = message.task || null;
             state.target = message.target || null;
@@ -111,6 +115,7 @@ export function createAgentClient({
             if (socket !== next) return;
             socket = null;
             setConnected(false);
+            finishInitialSync();
             failPending(disconnectedError());
             scheduleReconnect();
         };
@@ -155,6 +160,7 @@ export function createAgentClient({
     connect();
 
     return {
+        initialSync,
         start: (text, target, conversation, fromList) => send('start', {
             text, target, conversation, from_list: fromList, utc_offset: -new Date().getTimezoneOffset(), zone: browserZone(),
         }),

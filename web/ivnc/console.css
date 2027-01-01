@@ -1522,6 +1522,8 @@ body.app-dialog-only > .console-shell { display: none; }
 
 #section-settings .display-fields { grid-template-columns: minmax(0, 2fr) repeat(3, minmax(0, 1fr)); }
 .display-fields .console-select, #display-scope-listbox { overflow-wrap: anywhere; }
+.display-auto-fit[hidden] { display: none; }
+.display-auto-fit > span { white-space: normal; }
 .display-actions { flex-wrap: wrap; gap: 8px; }
 .display-actions [hidden] { display: none; }
 .display-actions .btn { min-height: 36px; }
@@ -1531,6 +1533,7 @@ body.app-dialog-only > .console-shell { display: none; }
   #section-settings .default-text { left: 0; right: auto; max-width: 100%; }
   #section-settings .display-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .display-fields .form-line:first-child, .display-fields .form-line:last-child { grid-column: 1 / -1; }
+  .display-auto-fit { min-height: 44px; }
   .display-actions .muted-hint { flex-basis: 100%; }
   .display-actions .btn { flex: 1 1 auto; }
 }

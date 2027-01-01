@@ -2,7 +2,7 @@ import { getLang, onLangChange, APP_STRINGS, remoteStateText, serverErrorText } 
 import { notifyAppStarted } from './app-streams.js';
 import { createOrderNotifications } from './app-order.js';
 import { createConsoleDialogs } from './console-dialogs.js';
-import { changeDesktop, desktopSelection, displayUrl } from './display-fit.mjs';
+import { changeDesktop, desktopSelection, displayUrl, fitsAll, toggleDeviceFit } from './display-fit.mjs';
 import { enhanceSelect } from './select-control.js';
 import { createChromePreset } from './chrome-preset.js';
 import { createSettingsActions } from './settings-actions.js';
@@ -51,14 +51,16 @@ let activeSection = 'overview';
 let displaySnapshot = null, displayScopeControl = null, displayLoading = 0;
 let displayScopeChoice = null; // An explicit main desktop choice is the empty string.
 let displayPollTimer = null, displayScaleControl = null, displayUndo = null;
+const displayAutoFit = document.getElementById('display-auto-fit');
 const scaleLabel = scale => Number((scale * 100).toFixed(2)) + '%';
 let overviewCache = null;
 let lastOverviewAt = 0;
 
 const I18N = {
     en: {
-        displayTitle: 'Desktop resolution', displayHint: 'Fit to this screen is for this device. Other devices return to their own size when they open it. Apply and Restore default save the base for everyone.',
+        displayTitle: 'Desktop resolution', displayHint: 'Fit to this screen applies to the selected desktop on this device. Apply and Restore default save the base for everyone.',
         displayScale: 'Interface scale', displayFit: 'Fit to this screen', displayReset: 'Restore default', displayUndo: 'Undo',
+        displayAutoFit: 'Fit all apps on this device automatically',
         displayFitActive: 'Device fit', displayBase: 'Base', displayChanged: 'Desktop updated',
         displayLegacy: 'Changes affect every connection and are saved on the server.',
         displayConflict: 'Another viewer changed this desktop. Review the current settings and try again.',
@@ -302,8 +304,9 @@ const I18N = {
         // runs
     },
     zh: {
-        displayTitle: '桌面分辨率', displayHint: '“适配此屏幕”只影响此设备的使用，其他设备打开时会恢复各自的大小。应用或恢复默认会保存所有设备的基础设置。',
+        displayTitle: '桌面分辨率', displayHint: '“适配此屏幕”只为此设备上的所选桌面开启适配。应用或恢复默认会保存所有设备的基础设置。',
         displayScale: '界面缩放', displayFit: '适配此屏幕', displayReset: '恢复默认', displayUndo: '撤销',
+        displayAutoFit: '在此设备上自动适配所有应用',
         displayFitActive: '设备适配中', displayBase: '基础设置', displayChanged: '桌面已更新',
         displayLegacy: '更改会影响所有连接，并保存在服务器上。',
         displayConflict: '其他连接正在修改或已修改此桌面。请核对当前设置后重试。',
@@ -621,7 +624,7 @@ function applyTranslations() {
     setText('overview-meta-auto', 'metaAutoRefresh');
 
     for (const [id,key] of [['display-title','displayTitle'],['display-hint','displayHint'],['display-scope-label','displayScope'],['display-width-label','displayWidth'],['display-height-label','displayHeight'],['display-scale-label','displayScale'],
-        ['display-reset','displayReset'],['display-fit','displayFit'],['display-undo','displayUndo'],['display-apply','displayApply']]) setText(id,key);
+        ['display-auto-fit-label','displayAutoFit'],['display-reset','displayReset'],['display-fit','displayFit'],['display-undo','displayUndo'],['display-apply','displayApply']]) setText(id,key);
     const mainOption = document.querySelector('#display-scope option[value=""]');
     if (mainOption) mainOption.textContent = t('displayMain');
     displayScopeControl?.sync();
@@ -1310,6 +1313,8 @@ function fillDisplay({ width, height, scale }) {
 }
 
 function disableDisplay(disabled) {
+    // A locked or pending desktop still allows a local preference change.
+    displayAutoFit.disabled = !displaySnapshot;
     for (const name of ['width', 'height', 'scale', 'fit', 'reset', 'apply', 'undo']) {
         document.getElementById('display-' + name).disabled = disabled;
     }
@@ -1318,6 +1323,8 @@ function disableDisplay(disabled) {
 
 function paintDisplayState(resetInputs = true) {
     const s = displaySnapshot;
+    displayAutoFit.parentElement.hidden = !s.base;
+    displayAutoFit.checked = fitsAll();
     if (resetInputs) fillDisplay(desktopSelection(s));
     disableDisplay(s.locked || !!s.pending);
     document.getElementById('display-undo').hidden = !displayUndo || s.locked || !!s.pending;
@@ -1336,6 +1343,7 @@ async function loadDisplay(resetInputs = true) {
     const generation = ++displayLoading;
     displaySnapshot = displayUndo = null;
     disableDisplay(true);
+    displayAutoFit.parentElement.hidden = true;
     document.getElementById('display-undo').hidden = true;
     try {
         const s = await fetchJson(displayUrl(document.getElementById('display-scope').value));
@@ -1346,7 +1354,9 @@ async function loadDisplay(resetInputs = true) {
 
 async function saveDisplay(action) {
     const previous = displaySnapshot;
-    if (!previous || previous.locked || previous.pending) return;
+    const toggle = action === 'auto';
+    if (!previous || (toggle ? !previous.base : previous.locked || previous.pending)) return;
+    const refocus = toggle && document.activeElement === displayAutoFit;
     clearTimeout(displayPollTimer);
     const scope = document.getElementById('display-scope').value;
     const generation = ++displayLoading;
@@ -1363,11 +1373,15 @@ async function saveDisplay(action) {
         const selection = action === 'undo' ? displayUndo : {
             width: numberValue('display-width'), height: numberValue('display-height'), scale: numberValue('display-scale'),
         };
-        const { state, undo } = await changeDesktop(scope, previous, action, selection);
+        const { state, undo } = await (toggle
+            ? toggleDeviceFit(scope, previous, displayAutoFit.checked)
+            : changeDesktop(scope, previous, action, selection));
         if (generation !== displayLoading) return;
+        displaySnapshot = state;
+        if (state === previous) return paintDisplayState(false);
         displayUndo = undo;
-        displaySnapshot = state; paintDisplayState();
-        toast(t(action === 'fit' || action === 'undo' ? 'displayChanged' : 'displaySaved'), 'ok');
+        paintDisplayState();
+        toast(t(toggle || action === 'fit' || action === 'undo' ? 'displayChanged' : 'displaySaved'), 'ok');
         loadOverview();
     } catch(e) {
         if (generation !== displayLoading) return;
@@ -1375,6 +1389,9 @@ async function saveDisplay(action) {
         const reason = { 409: 'displayConflict', 423: 'displayLocked', 400: 'displayInvalid' }[e.status];
         toast(reason ? t(reason) : t('actionFailed') + e, 'err');
         await loadDisplay(e.status !== 400);
+    } finally {
+        if (toggle) displayAutoFit.checked = fitsAll();
+        if (refocus && document.activeElement === document.body) displayAutoFit.focus({ preventScroll: true });
     }
 }
 
@@ -2631,6 +2648,7 @@ document.addEventListener('DOMContentLoaded', () => {
         loadDisplay();
     });
     displayScaleControl = enhanceSelect(document.getElementById('display-scale'), document.getElementById('display-scale-label'));
+    displayAutoFit.addEventListener('change', () => saveDisplay('auto'));
     for (const action of ['apply', 'fit', 'reset', 'undo']) {
         document.getElementById('display-' + action).addEventListener('click', () => saveDisplay(action));
     }

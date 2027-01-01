@@ -62,6 +62,7 @@ async function fixture(t, { nativeView = false, holdSignal = false, hasTouch = f
                     this.dispatchEvent(new Event(blocked ? 'error' : 'open'));
                     if (this.path === '/api/agent/ws') {
                         this.onopen();
+                        if (window.holdAgentSnapshot) return;
                         this.onmessage({ data: JSON.stringify({ type: 'snapshot', configured: true,
                             task: { id: 1, state: 'running', request: 'Open a file', steps: [] } }) });
                     }
@@ -1049,13 +1050,16 @@ test('legacy desktop fit respects logical size and lock, applies and undoes only
         writes.push(route.request().postDataJSON());
         return route.fulfill({json:{desktop:{width,height},scale,revision:revision+1}});
     });
-    await page.setViewportSize({width:640,height:740});
+    await page.setViewportSize({width:1024,height:740});
     await page.goto(origin);
     await openChannel(page);
     await mainWindows(page);
     const box = page.locator('.display-notice');
     await showDesktop(page);
-    assert.equal(await box.count(), 0, 'exactly half size');
+    assert.equal(await box.count(), 0, 'exactly 0.8 logical size');
+    await page.setViewportSize({width:640,height:740});
+    await box.getByText('Changes the desktop for all connections.').waitFor();
+    assert.deepEqual(writes, [], 'exactly half size offers advice only');
     await showDesktop(page, {locked:true});
     await page.setViewportSize({width:320,height:740});
     await showDesktop(page, {locked:true});
@@ -1075,6 +1079,7 @@ test('legacy desktop fit respects logical size and lock, applies and undoes only
     await page.keyboard.press('Enter');
     await box.waitFor({state:'detached'});
     assert.deepEqual(writes[1], {width:1920,height:1080,scale:1.5,revision:5});
+    assert.equal(await page.evaluate(() => localStorage.getItem('ivnc.display-auto-fit.v1')), null);
     await page.reload();
     await openChannel(page);
     await mainWindows(page);
@@ -1202,15 +1207,15 @@ function selectionState(selection = baseSelection, fit = null, revision = 1) {
 
 // Contexts share a compositor but have independent preferences. Explicitly
 // deliver broadcasts so we can interleave focus, input and channel recovery.
-async function fitClients(t, engine) {
-    const { page: phone, newPage, origin } = await fixture(t, { engine });
+async function fitClients(t, engine, { agent = false, holdSignal = false } = {}) {
+    const { page: phone, newPage, origin } = await fixture(t, { engine, holdSignal });
     const computer = await newPage();
     const writes = [], errors = [];
     let state = selectionState();
     for (const page of [phone, computer]) {
         page.setDefaultTimeout(6000);
         page.on('pageerror', error => errors.push(error.message));
-        await page.route('**/ui-config', route => route.fulfill({ json: { features: { console: true } } }));
+        await page.route('**/ui-config', route => route.fulfill({ json: { features: { console: true, agent } } }));
         await page.route('**/api/console/display**', route => {
             const request = route.request();
             if (request.method() === 'PUT') {
@@ -1227,6 +1232,8 @@ async function fitClients(t, engine) {
     async function open(page, initial = state) {
         await page.goto(origin);
         await openChannel(page);
+        // Rapid reloads can interrupt the first /clients response in WebKit.
+        await page.waitForFunction(() => window.__ivncRecovery?.sessions === 1);
         await mainWindows(page);
         await showDesktop(page, initial);
     }
@@ -1236,13 +1243,376 @@ async function fitClients(t, engine) {
 
 const refocus = page => page.evaluate(() => window.dispatchEvent(new Event('focus')));
 const nextWrite = page => page.waitForResponse(r => r.request().method() === 'PUT' && r.url().includes('/api/console/display'));
+const afterLayout = page => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+
+async function openFitApps(page, origin, initial = 'a') {
+    await page.route('**/api/apps/*/view', route => route.fulfill({ json: { url: '/app-view/token/' } }));
+    await page.goto(origin + '/?app=' + initial);
+    await openChannel(page);
+    await page.evaluate(() => __ivncWebRTC.ontaskbarupdate({
+        windows: [], apps: ['a', 'b'].map(id => ({ id, name: id, kind: 'shared', status: 'running' })),
+    }));
+}
+
+async function connectFitApp(page, id, state = selectionState()) {
+    const iframe = page.locator('.app-stream.active iframe[title="' + id + '"]');
+    if (!await iframe.count()) await page.locator('[data-key="app:' + id + '"]').evaluate(el => el.click());
+    const frame = await (await iframe.elementHandle()).contentFrame();
+    await openChannel(frame);
+    await mainWindows(frame);
+    await showDesktop(frame, state);
+    await frame.evaluate(() => parent.postMessage({ type: 'ivnc-view-state', view: location.pathname, state: 'connected' }, location.origin));
+    await page.waitForFunction(id => window.__ivncLocalDisplayId() === id, id);
+    await afterLayout(page);
+    return frame;
+}
 
 for (const engine of [chromium, webkit]) {
+    test(`desktop fit notice covers laptop sizes and yields to overlays in ${engine.name()}`, async t => {
+        const { computer, open, writes } = await fitClients(t, engine);
+        const notice = computer.locator('.display-notice');
+        const sizes = [[1366, 641], [1536, 730], [1440, 789], [1512, 861], [1920, 945], [2560, 1305],
+            [541, 760], [540, 760], [390, 760]];
+        for (const [width, height] of sizes) {
+            await computer.setViewportSize({ width, height });
+            await open(computer);
+            await afterLayout(computer);
+            if (width >= 1920) {
+                assert.equal(await notice.count(), 0, String(width));
+                continue;
+            }
+            await notice.getByText('The picture is small on this screen').waitFor();
+            const box = await notice.boundingBox();
+            assert(Math.abs(box.x + box.width / 2 - width / 2) <= 1);
+            if (width <= 540) assert(box.y >= 0 && box.y <= 12);
+            else {
+                const toolbar = await computer.locator('.taskbar').boundingBox();
+                const gap = toolbar.y - box.y - box.height;
+                assert(gap >= 0 && gap <= 16, `gap at ${width}: ${gap}`);
+            }
+            for (const cls of ['upload-toast', 'download-panel', 'toolbar-more-menu', 'toolbar-hover-preview']) {
+                const overlay = await computer.evaluateHandle(cls => {
+                    const el = document.createElement('div');
+                    el.className = cls;
+                    document.body.append(el);
+                    return el;
+                }, cls);
+                assert(await notice.isHidden(), cls);
+                await overlay.evaluate(el => el.remove());
+                assert(await notice.isVisible(), cls);
+            }
+        }
+        assert.deepEqual(writes, []);
+        assert.deepEqual(await computer.evaluate(() => Object.keys(localStorage).filter(k => k.startsWith('ivnc.display-fit.'))), []);
+    });
+
+    test(`desktop fit notice yields to an application's upload and its result in ${engine.name()}`, async t => {
+        const { phone, origin, writes } = await fitClients(t, engine);
+        await phone.route('**/app-view/token/ws-config', route => route.fulfill({ json: { upload_ack: 1 } }));
+        await openFitApps(phone, origin);
+        const frame = await connectFitApp(phone, 'a');
+        const notice = phone.locator('.display-notice');
+        await notice.waitFor();
+        await phone.setInputFiles('#globalFileInput', { name: 'empty.txt', mimeType: 'text/plain', buffer: Buffer.alloc(0) });
+        await frame.locator('.upload-toast').waitFor();
+        assert(await notice.isHidden());
+        await frame.evaluate(() => {
+            receive('upload,{"id":1,"status":"accepted","written":0}');
+            receive('upload,{"id":1,"status":"done","written":0}');
+        });
+        const close = frame.locator('.upload-toast.success button');
+        await close.waitFor();
+        assert(await notice.isHidden());
+        await close.click();
+        await notice.waitFor();
+        assert.equal(await phone.evaluate(() => localStorage.getItem('ivnc.display-fit.v2:app:a')), null);
+        assert.deepEqual(writes, []);
+    });
+
+    test(`desktop fit notice shares moderate dismissal across apps but keeps strong advice in ${engine.name()}`, async t => {
+        const { computer, origin, writes } = await fitClients(t, engine);
+        const notice = computer.locator('.display-notice');
+        const activate = id => computer.locator('[data-key="app:' + id + '"]').evaluate(el => el.click());
+        await computer.setViewportSize({ width: 1366, height: 641 });
+        await openFitApps(computer, origin);
+        await connectFitApp(computer, 'a');
+        await notice.waitFor();
+        const state = selectionState(baseSelection, null, 7);
+        const b = await connectFitApp(computer, 'b', { ...state, pending: baseSelection });
+        assert.equal(await notice.count(), 0, 'wait for B to finish resizing');
+        await showDesktop(b, state);
+        await notice.waitFor();
+        await activate('a');
+        await notice.waitFor();
+        const toast = await b.evaluateHandle(() =>
+            document.body.appendChild(Object.assign(document.createElement('div'), { className: 'upload-toast' })));
+        assert(await notice.isVisible(), 'an upload in the previous frame no longer hides the notice');
+        await activate('b');
+        assert(await notice.isHidden(), 'the notice follows uploads in B');
+        await toast.evaluate(el => el.remove());
+        await notice.waitFor();
+        assert.deepEqual(writes, []);
+        const [fit] = await Promise.all([
+            nextWrite(computer), notice.getByRole('button', { name: 'Fit to this screen' }).click(),
+        ]);
+        assert.equal(new URL(fit.url()).search, '?app_id=b');
+        assert.equal(writes[0].revision, state.revision);
+        await notice.getByRole('button', { name: 'Undo' }).waitFor();
+        await computer.evaluate(() => localStorage.removeItem('ivnc.display-auto-fit.v1'));
+        await activate('a');
+        assert.equal(await notice.count(), 0, 'Fit ends the offer on this page even after turning off auto-fit');
+
+        await openFitApps(computer, origin);
+        await connectFitApp(computer, 'a');
+        await notice.waitFor();
+        await connectFitApp(computer, 'b');
+        await notice.getByRole('button', { name: 'Close' }).press('Escape');
+        await activate('a');
+        assert.equal(await notice.count(), 0, 'Escape ends the offer for all apps on this page');
+        await openFitApps(computer, origin, 'b');
+        await connectFitApp(computer, 'b');
+        await notice.getByRole('button', { name: 'Close' }).click();
+        await openFitApps(computer, origin);
+        await connectFitApp(computer, 'a');
+        assert.equal(await notice.count(), 0, 'closing in B also silences moderate advice in A after reload');
+        await computer.setViewportSize({ width: 390, height: 760 });
+        await notice.getByRole('button', { name: 'Close' }).click();
+        await connectFitApp(computer, 'b');
+        await notice.waitFor();
+        assert.equal(await computer.evaluate(() => localStorage.getItem('ivnc.display-fit.v2:app:a')), '1');
+        assert.equal(await computer.evaluate(() => localStorage.getItem('ivnc.display-fit.v2:app:b')), null);
+        assert.equal(writes.length, 1, 'only Fit changes the desktop');
+    });
+
+    test(`desktop fit notice skips both ranges for an opted-out app in ${engine.name()}`, async t => {
+        const { computer, origin, writes } = await fitClients(t, engine);
+        await computer.setViewportSize({ width: 1366, height: 641 });
+        await openFitApps(computer, origin);
+        await computer.evaluate(() => {
+            localStorage.setItem('ivnc.display-auto-fit.v1', '1');
+            localStorage.setItem('ivnc.display-auto-fit.v1:app:a', '0');
+        });
+        await connectFitApp(computer, 'a');
+        const notice = computer.locator('.display-notice');
+        assert.equal(await notice.count(), 0, 'moderate');
+        await computer.setViewportSize({ width: 390, height: 760 });
+        await afterLayout(computer);
+        assert.equal(await notice.count(), 0, 'strong');
+        await computer.evaluate(() => localStorage.removeItem('ivnc.display-auto-fit.v1'));
+        await refocus(computer);
+        await notice.waitFor();
+        assert.deepEqual(writes, []);
+    });
+
+    test(`desktop fit notice remembers moderate Undo only after success in ${engine.name()}`, async t => {
+        const { computer, phone, open, writes, state } = await fitClients(t, engine);
+        for (const page of [computer, phone]) {
+            await page.setViewportSize({ width: 1366, height: 641 });
+            await open(page);
+            const notice = page.locator('.display-notice');
+            await notice.getByRole('button', { name: 'Fit to this screen' }).click();
+            const undo = notice.getByRole('button', { name: 'Undo' });
+            await undo.waitFor();
+            await showDesktop(page, state());
+            const preferences = () => page.evaluate(() => [
+                localStorage.getItem('ivnc.display-auto-fit.v1'), localStorage.getItem('ivnc.display-fit.v2:moderate'),
+            ]);
+            assert.deepEqual(await preferences(), ['1', null]);
+            if (page === phone) {
+                await page.route('**/api/console/display', route => route.fulfill({ status: 409, json: { error: 'stale' } }));
+                await undo.click();
+                await notice.getByText(/This desktop changed/).waitFor();
+                assert.deepEqual(await preferences(), ['1', null]);
+            } else {
+                await undo.click();
+                await notice.waitFor({ state: 'detached' });
+                assert.deepEqual(await preferences(), [null, '1']);
+                assert.deepEqual(writes[1], { base: true, revision: 2 });
+                await open(page);
+                await afterLayout(page);
+                assert.equal(await notice.count(), 0, 'no repeat offer after reload');
+            }
+        }
+    });
+
+    test(`device fit accepted in one application fits the next and restores unwanted sizes in ${engine.name()}`, async t => {
+        const { computer, origin, writes, state } = await fitClients(t, engine);
+        await computer.setViewportSize({ width: 1366, height: 641 });
+        await computer.addInitScript(() => localStorage.setItem('ivnc.lang', 'zh'));
+        await openFitApps(computer, origin);
+        await computer.evaluate(() => localStorage.setItem('ivnc.display-auto-fit.v1:main', '0'));
+        const a = await connectFitApp(computer, 'a');
+        const notice = computer.locator('.display-notice');
+        assert.equal(await notice.locator('small').innerText(), '适用于此设备上的所有应用，可在设置中关闭。其他设备打开时会恢复各自的大小。');
+        await notice.getByRole('button', { name: '适配此屏幕' }).click();
+        await notice.getByRole('button', { name: '撤销' }).waitFor();
+        assert.equal(await computer.evaluate(() => localStorage.getItem('ivnc.display-auto-fit.v1:main')), '0');
+        assert.equal(await computer.evaluate(() => localStorage.getItem('ivnc.display-auto-fit.v1:app:a')), null);
+        await showDesktop(a, state());
+        const [response, b] = await Promise.all([nextWrite(computer), connectFitApp(computer, 'b')]);
+        assert.equal(new URL(response.url()).search, '?app_id=b');
+        assert.deepEqual(writes[1], writes[0]);
+        assert.equal(await notice.count(), 0);
+        const fitted = state();
+        await showDesktop(b, fitted);
+        await computer.evaluate(() => localStorage.setItem('ivnc.display-auto-fit.v1:app:a', '0'));
+        const activate = id => computer.locator('[data-key="app:' + id + '"]').evaluate(el => el.click());
+        const [restore] = await Promise.all([nextWrite(computer), activate('a')]);
+        assert.equal(new URL(restore.url()).search, '?app_id=a');
+        assert.deepEqual(writes[2], { base: true, revision: 2 }, 'an opt-out overrides the device preference');
+        await showDesktop(a, state());
+        await refocus(computer);
+        await afterLayout(computer);
+        assert.equal(writes.length, 3);
+        await computer.evaluate(() => localStorage.removeItem('ivnc.display-auto-fit.v1'));
+        const [other] = await Promise.all([nextWrite(computer), activate('b')]);
+        assert.equal(new URL(other.url()).search, '?app_id=b');
+        assert.deepEqual(writes[3], { base: true, revision: 2 }, 'this device no longer wants its own fit');
+    });
+
+    test(`device fit keeps both matching layouts with a docked AI panel in ${engine.name()}`, async t => {
+        const { computer, open, writes, state } = await fitClients(t, engine, { agent: true });
+        const notice = computer.locator('.display-notice');
+        await computer.route('**/api/agent/conversations', route => route.fulfill({ json: { conversations: [] } }));
+        await computer.setViewportSize({ width: 1920, height: 945 });
+        await open(computer);
+        const toggle = computer.locator('#agent-toggle');
+        await toggle.click();
+        await computer.waitForFunction(() => document.documentElement.style.getPropertyValue('--ivnc-sidebar-width') === '380px');
+        assert.equal(await notice.count(), 0);
+        await computer.setViewportSize({ width: 1700, height: 945 });
+        await afterLayout(computer);
+        assert.equal(await notice.count(), 0, 'only the docked width falls below 0.8');
+        await computer.setViewportSize({ width: 1366, height: 641 });
+        await notice.waitFor();
+        const box = await notice.boundingBox();
+        assert(Math.abs(box.x + box.width / 2 - (1366 - 380) / 2) <= 1);
+        await computer.setViewportSize({ width: 1700, height: 945 });
+        await notice.waitFor({ state: 'detached' });
+        await toggle.click();
+        await computer.evaluate(() => localStorage.setItem('ivnc.display-auto-fit.v1:main', '1'));
+        await Promise.all([nextWrite(computer), refocus(computer)]);
+        assert.equal(writes[0].width, 1700, 'an existing per-desktop choice works on its own');
+        await showDesktop(computer, state());
+        await toggle.click();
+        await refocus(computer);
+        await afterLayout(computer);
+        assert.equal(writes.length, 1, 'opening the panel and focusing leaves the wider fit alone');
+        await computer.setViewportSize({ width: 1366, height: 641 });
+        await afterLayout(computer);
+        await Promise.all([nextWrite(computer), refocus(computer)]);
+        assert.equal(writes[1].width, 1366 - 380, 'a different screen uses the currently available area');
+        await showDesktop(computer, state());
+        await refocus(computer);
+        await afterLayout(computer);
+        assert.equal(writes.length, 2, 'the narrower fit also matches');
+    });
+
+    test(`device fit waits at most 1.5 seconds for the first agent snapshot or close in ${engine.name()}`, async t => {
+        const { computer, origin, writes } = await fitClients(t, engine, { agent: true, holdSignal: true });
+        await computer.addInitScript(() => { window.holdAgentSnapshot = true; });
+        await computer.clock.install();
+        for (const end of ['snapshot', 'close', 'timeout', 'disabled']) {
+            if (end === 'disabled') await computer.route('**/ui-config', route => route.fulfill({ json: { features: { console: true } } }));
+            await computer.goto(origin);
+            await computer.waitForFunction(() => window.sockets.length);
+            await computer.clock.pauseAt(new Date(await computer.evaluate(() => Date.now() + 250)));
+            // Deliver the display before signaling releases the agent connection.
+            await computer.evaluate(state => __ivncWebRTC.ondisplaystate({ protocol: 1, ...state }), selectionState(baseSelection, 'other-phone'));
+            if (end === 'disabled') {
+                await Promise.all([nextWrite(computer), mainWindows(computer)]);
+            } else {
+                await mainWindows(computer);
+                await computer.clock.runFor(100);
+                assert.deepEqual(writes, [], 'before the agent client exists');
+                await computer.evaluate(() => {
+                    sockets[0].readyState = 1;
+                    sockets[0].dispatchEvent(new Event('open'));
+                });
+                await computer.clock.runFor(1399);
+                assert.deepEqual(writes, [], 'opening the agent socket is not a snapshot');
+                await Promise.all([nextWrite(computer), end === 'timeout' ? computer.clock.runFor(1) : computer.evaluate(end => {
+                    const socket = sockets.find(s => s.path === '/api/agent/ws');
+                    if (end === 'close') socket.onclose();
+                    else socket.onmessage({ data: JSON.stringify({ type: 'snapshot', task: null }) });
+                }, end)]);
+            }
+            assert.deepEqual(writes.splice(0), [{ base: true, revision: 1 }], end);
+            await computer.clock.resume();
+        }
+    });
+
+    test(`device fit clicks do not wait for the first agent snapshot in ${engine.name()}`, async t => {
+        const { phone, origin, writes } = await fitClients(t, engine, { agent: true });
+        await phone.addInitScript(() => { window.holdAgentSnapshot = true; });
+        await phone.clock.install();
+        await phone.goto(origin);
+        await openChannel(phone);
+        await mainWindows(phone);
+        await phone.clock.pauseAt(new Date(await phone.evaluate(() => Date.now() + 250)));
+        await showDesktop(phone, selectionState());
+        const notice = phone.locator('.display-notice');
+        await notice.getByRole('button', { name: 'Fit to this screen' }).press('Enter');
+        await notice.getByRole('button', { name: 'Undo' }).press('Enter');
+        await notice.waitFor({ state: 'detached' });
+        assert(writes[0].fit);
+        assert.deepEqual(writes[1], { base: true, revision: 2 });
+    });
+
+    test(`device fit waits for the running AI target and drops a deferred change on leaving in ${engine.name()}`, async t => {
+        const { computer, origin, writes, state } = await fitClients(t, engine, { agent: true });
+        await computer.addInitScript(() => { window.holdAgentSnapshot = true; });
+        await computer.setViewportSize({ width: 390, height: 760 });
+        await openFitApps(computer, origin);
+        await computer.locator('#agent-toggle').waitFor({ state: 'attached' });
+        const task = (state, app = 'a', type = 'task') => computer.evaluate(({ state, app, type }) => {
+            const socket = sockets.find(s => s.path === '/api/agent/ws');
+            socket.onmessage({ data: JSON.stringify({ type, target: { app },
+                task: { id: 1, request: 'Open a file', state, steps: [] } }) });
+        }, { state, app, type });
+        const prefer = enabled => computer.evaluate(enabled => {
+            const key = 'ivnc.display-auto-fit.v1:app:a';
+            if (enabled) localStorage.setItem(key, '1');
+            else localStorage.removeItem(key);
+        }, enabled);
+        await prefer(true);
+        const a = await connectFitApp(computer, 'a');
+        assert.deepEqual(writes, [], 'the display arrived before the snapshot');
+        await task('running', 'a', 'snapshot');
+        await refocus(computer);
+        await afterLayout(computer);
+        assert.deepEqual(writes, []);
+        await Promise.all([nextWrite(computer), task('paused')]);
+        assert(writes[0].fit);
+        await showDesktop(a, state());
+        await task('running');
+        await prefer(false);
+        await refocus(computer);
+        await afterLayout(computer);
+        assert.equal(writes.length, 1, 'restoring base also waits');
+        await Promise.all([nextWrite(computer), task('done')]);
+        assert.deepEqual(writes[1], { base: true, revision: 2 });
+        await showDesktop(a, state());
+        await task('running');
+        await prefer(true);
+        await refocus(computer);
+        const [response, b] = await Promise.all([nextWrite(computer), connectFitApp(computer, 'b', selectionState(baseSelection, 'other-device'))]);
+        assert.equal(new URL(response.url()).search, '?app_id=b', 'another app need not wait');
+        await task('done');
+        await afterLayout(computer);
+        assert.equal(writes.length, 3, 'leaving A cancels its deferred fit');
+        await task('running', 'b');
+        await showDesktop(b, state());
+        await computer.getByRole('button', { name: 'Fit to this screen' }).click();
+        await computer.locator('.display-notice').getByRole('button', { name: 'Undo' }).waitFor();
+        assert(writes[3].fit, 'explicit fit is available during a task');
+    });
+
     test(`device fit follows arrivals without alternating across broadcasts or reconnects in ${engine.name()}`, async t => {
         const { phone, computer, open, writes, broadcast, state } = await fitClients(t, engine);
         await open(phone);
         const notice = phone.locator('.display-notice');
-        assert.match(await notice.innerText(), /For this device\. Other devices return to their own size when they open it\./);
+        assert.equal(await notice.locator('small').innerText(), 'For all apps on this device; turn it off in Settings. Other devices return to their own size.');
         await notice.getByRole('button', { name: 'Fit to this screen' }).click();
         await notice.getByRole('button', { name: 'Undo' }).waitFor();
         const { fit, width, height } = writes[0];
@@ -1337,6 +1707,8 @@ for (const engine of [chromium, webkit]) {
         await notice.getByRole('button', { name: 'Fit to this screen' }).click();
         await notice.getByRole('button', { name: 'Undo' }).click();
         await notice.waitFor({ state: 'detached' });
+        assert.equal(await phone.evaluate(() => localStorage.getItem('ivnc.display-auto-fit.v1')), null);
+        assert.equal(await phone.evaluate(() => localStorage.getItem('ivnc.display-fit.v2:moderate')), null);
         assert.deepEqual(writes[1], { base: true, revision: 2 });
         await showDesktop(phone, state());
         await refocus(phone);
@@ -1408,19 +1780,20 @@ for (const engine of [chromium, webkit]) {
         await notice.getByRole('button', { name: 'Fit to this screen' }).click();
         await notice.getByRole('button', { name: 'Undo' }).waitFor();
         await showDesktop(frame, state());
-        await phone.evaluate(() => document.querySelector('.toolbar-list [data-key^="window:"]').click());
+        await Promise.all([nextWrite(phone), phone.evaluate(() => document.querySelector('.toolbar-list [data-key^="window:"]').click())]);
         await phone.waitForFunction(() => !window.__ivncLocalDisplayId());
+        assert.deepEqual(writes[1], writes[0], 'the main desktop inherits the device choice on activation');
         await showDesktop(frame, selectionState(baseSelection, null, 3));
         await Promise.all([nextWrite(phone), phone.evaluate(() => document.querySelector('[data-key="app:local"]').click())]);
-        assert.deepEqual(writes[1], { ...writes[0], revision: 3 });
+        assert.deepEqual(writes[2], { ...writes[0], revision: 3 });
         await showDesktop(frame, state());
         await openChannel(frame);
         await showDesktop(frame, selectionState(baseSelection, null, 5));
         await connected();
         await phone.waitForTimeout(300);
-        assert.equal(writes.length, 2, 'channel recovery is not an arrival');
+        assert.equal(writes.length, 3, 'channel recovery is not an arrival');
         await Promise.all([nextWrite(phone), phone.mouse.move(133, 330)]);
-        assert.deepEqual(writes[2], { ...writes[0], revision: 5 });
-        assert.deepEqual(scopes, ['local', 'local', 'local']);
+        assert.deepEqual(writes[3], { ...writes[0], revision: 5 });
+        assert.deepEqual(scopes, ['local', null, 'local', 'local']);
     });
 }
