@@ -91,6 +91,43 @@ async function setConsoleFrameSize(page, frame, width, height) {
     await frame.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
 }
 
+async function deviceFitSettings(page, frame) {
+    const base = { width: 1920, height: 1080, scale: 1 };
+    const state = { desktop: base, encoded: base, scale: 1, revision: 1, base, locked: false };
+    const writes = [];
+    let fail = false;
+    await page.evaluate(() => {
+        const root = document.createElement('div');
+        root.id = 'app';
+        root.style.setProperty('--ivnc-toolbar-height', '36px');
+        document.body.append(root);
+    });
+    await page.route('**/api/console/overview', route => route.fulfill({ json: { display: {
+        configured_width: 1600, configured_height: 900, configured_scale: 1,
+    } } }));
+    await page.route('**/api/console/display', route => {
+        if (route.request().method() === 'PUT') {
+            const body = route.request().postDataJSON();
+            writes.push(body);
+            if (fail) return route.fulfill({ status: 409, json: { error: 'conflict' } });
+            const { width, height, scale } = body.base ? state.base : body;
+            state.desktop = state.encoded = { width, height };
+            state.fit = body.fit || null;
+            state.scale = scale;
+            state.revision++;
+            if (!body.fit && !body.base) state.base = { width, height, scale };
+        }
+        return route.fulfill({ json: state });
+    });
+    const toggle = frame.locator('#display-auto-fit:enabled');
+    const load = async () => {
+        await frame.locator('#nav-settings').click();
+        await toggle.waitFor();
+    };
+    await load();
+    return { toggle, writes, state, load, reject(value) { fail = value; } };
+}
+
 async function openTouchConsole(browser, url) {
     const context = await browser.newContext({viewport:{width:1280,height:800},locale:'zh-CN',timezoneId:'Asia/Shanghai',hasTouch:true});
     const page = await context.newPage(), errors = [], calls = [];
@@ -1318,6 +1355,7 @@ const cases = [
         });
         await frame.locator('#nav-settings').click();
         await wait(frame,()=>document.getElementById('display-status').textContent.includes('锁定'));
+        assert(await frame.locator('#display-auto-fit').isHidden(), 'legacy display has no base');
         for (const id of ['apply','fit','reset','scale','width','height']) assert(await frame.locator('#display-'+id).isDisabled());
         assert.equal(await frame.locator('#display-scope option').count(),2);
         assert.equal(await frame.locator('#display-fit').textContent(),'适配此屏幕');
@@ -1367,6 +1405,119 @@ const cases = [
         assert.equal(await frame.locator('#display-scale').inputValue(),'2');
         assert(await frame.locator('#display-undo').isHidden());
         assert(calls.filter(c=>c.url==='/api/console/display' && c.method==='PUT').every(c=>c.csrf==='fixture-csrf'));
+    }],
+    ['device fit switch works at 320px in both languages and keeps its preference on failure', async ({page,frame,calls}) => {
+        await setConsoleFrameSize(page, frame, 320, 588);
+        await page.evaluate(() => {
+            localStorage.setItem('ivnc.display-auto-fit.v1:main', '0');
+            localStorage.setItem('ivnc.display-auto-fit.v1:app:closed', '0');
+            localStorage.setItem('ivnc.display-auto-fit.v1:app:legacy', '1');
+        });
+        const { toggle, writes, reject } = await deviceFitSettings(page, frame);
+        const preferences = () => page.evaluate(() => ['', ':main', ':app:closed', ':app:legacy']
+            .map(suffix => localStorage.getItem('ivnc.display-auto-fit.v1' + suffix)));
+        for (const name of ['在此设备上自动适配所有应用', 'Fit all apps on this device automatically']) {
+            if (name.startsWith('Fit')) await openSettingsActions(frame, '#lang-toggle');
+            await frame.getByRole('checkbox', { name, disabled: false }).waitFor();
+            assert(await toggle.evaluate(el => el.parentElement.getBoundingClientRect().height >= 44
+                && document.documentElement.scrollWidth <= innerWidth && el.parentElement.scrollWidth <= el.parentElement.clientWidth));
+        }
+        assert(!await toggle.isChecked());
+        await frame.locator('#display-scale + button').press('Tab');
+        assert(await toggle.evaluate(el => document.activeElement === el && getComputedStyle(el).outlineStyle === 'solid'));
+        reject(true);
+        await page.keyboard.press('Space');
+        await toggle.waitFor();
+        assert(!await toggle.isChecked());
+        assert(await toggle.evaluate(el => document.activeElement === el));
+        assert.deepEqual(await preferences(), [null, '0', '0', '1']);
+        reject(false);
+        await page.keyboard.press('Space');
+        await toggle.waitFor();
+        assert(await toggle.isChecked());
+        assert(await toggle.evaluate(el => document.activeElement === el));
+        assert.deepEqual(await preferences(), ['1', null, null, '1']);
+        assert.deepEqual(writes[1], { width:1280, height:764, scale:1, fit:writes[1].fit, revision:1 });
+        assert.equal(writes[1].fit, await page.evaluate(() => localStorage.getItem('ivnc.display-device.v1')));
+        assert(await frame.locator('#settings-dirty').isHidden());
+        assert(!calls.some(c => c.url === '/api/console/settings' && c.method === 'PUT'));
+        reject(true);
+        await toggle.click();
+        await toggle.waitFor();
+        assert(await toggle.isChecked());
+        assert.deepEqual(await preferences(), ['1', null, null, '1']);
+        reject(false);
+        await frame.getByText('Fit all apps on this device automatically').click();
+        await toggle.waitFor();
+        assert(!await toggle.isChecked());
+        assert.deepEqual(writes.slice(2), Array(2).fill({ base:true, revision:2 }));
+        assert.deepEqual(await preferences(), [null, null, null, '1']);
+        assert.equal(await frame.locator('#display-width').inputValue(), '1920');
+    }],
+    ['device fit switch preserves separate fits and Apply, Reset and Undo opt out only the selection', async ({page,frame}) => {
+        const { toggle, writes, load } = await deviceFitSettings(page, frame);
+        const choice = () => page.evaluate(() => localStorage.getItem('ivnc.display-auto-fit.v1:main'));
+        const run = async action => {
+            await frame.locator('#display-' + action).click();
+            await toggle.waitFor();
+        };
+        await run('fit');
+        assert.equal(await choice(), '1');
+        await run('auto-fit');
+        const count = writes.length;
+        await run('auto-fit');
+        assert.equal(writes.length, count, 'turning off leaves an independent fit alone');
+        assert.equal(await choice(), '1');
+        await run('auto-fit');
+        for (const action of ['apply', 'reset', 'undo']) {
+            await run(action);
+            assert.equal(await choice(), '0', action);
+            assert(await toggle.isChecked());
+            await run('fit');
+            assert.equal(await choice(), null, 'Fit removes the exception');
+            assert(await toggle.isChecked());
+        }
+        await load();
+        assert(await toggle.isChecked());
+        await run('auto-fit');
+        assert(!await toggle.isChecked());
+        assert.equal(await choice(), null);
+    }],
+    ['device fit switch shares page preferences with blocked storage and respects a locked or pending desktop', async ({page,frame}) => {
+        await page.evaluate(() => Object.defineProperty(window, 'localStorage', { get() { throw Error('blocked'); } }));
+        const { toggle, writes, state, load } = await deviceFitSettings(page, frame);
+        state.locked = true;
+        await load();
+        await toggle.click();
+        await load();
+        assert(await toggle.isChecked());
+        state.locked = false;
+        state.pending = state.base;
+        await load();
+        await toggle.click();
+        await toggle.waitFor();
+        assert(!await toggle.isChecked());
+        assert.deepEqual(writes, []);
+        state.pending = null;
+        await load();
+        await toggle.click();
+        await toggle.waitFor();
+        assert(writes[0].fit);
+        await frame.locator('#display-apply').click();
+        await toggle.waitFor();
+        const saved = () => page.evaluate(() => Object.fromEntries(window.__ivncFitPreferences.fallback));
+        assert.equal((await saved())['ivnc.display-auto-fit.v1:main'], '0');
+        await toggle.click();
+        await toggle.waitFor();
+        await toggle.click();
+        await toggle.waitFor();
+        assert.equal((await saved())['ivnc.display-auto-fit.v1:main'], null);
+        await load();
+        assert(await toggle.isChecked());
+        await toggle.click();
+        await toggle.waitFor();
+        assert.deepEqual(writes.at(-1), { base:true, revision:4 });
+        assert(!await toggle.isChecked());
     }],
     ['settings and proxy windows use proportional mobile geometry without changing desktop caps', async ({ page, url }) => {
         await page.goto(url+'?cold=1');

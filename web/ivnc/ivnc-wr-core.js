@@ -821,12 +821,13 @@ function InitUI() {
 	.window-notice button:focus-visible { outline: 2px solid #7dd3fc; outline-offset: 2px; }
 	.app-stream.preview .window-notice.shown { top: calc(50% + 14px); padding: 3px 5px; font-size: 12px; max-width: 100%; }
 	/* Without a window there is nothing to fit; the advice returns with it. */
+	.display-notice[hidden],
 	body:has(.window-notice.shown, .app-notice) .display-notice:not(.app-notice),
 	body:has(.app-notice) .window-notice { display: none; }
 	body:has(.web-terminal-modal:not(.minimized), dialog[open], .download-panel, .upload-toast,
 		:is(.toolbar-app-menu, .toolbar-rename, .toolbar-notice, .toolbar-info, .toolbar-more-menu,
 			.toolbar-hover-preview, .clipboard-assist, #capture-notice):not([hidden]),
-		.pwd-overlay, .update-overlay, .force-update-modal) :is(.window-notice, .app-notice) { display: none; }
+		.pwd-overlay, .update-overlay, .force-update-modal) :is(.window-notice, .display-notice) { display: none; }
 	.display-notice {
         position: fixed; z-index: 995; top: max(10px, env(safe-area-inset-top));
         left: calc((100% - var(--ivnc-sidebar-width, 0px)) / 2); transform: translateX(-50%);
@@ -841,6 +842,12 @@ function InitUI() {
     .display-notice button:focus-visible { outline: 2px solid #7dd3fc; outline-offset: 2px; }
     .display-notice-action { background: #e0f2fe; color: #0c4a6e; }
     .display-notice .display-notice-close { color: inherit; background: transparent; font-size: 20px; min-width: 34px; }
+    @media (width > 540px) {
+        .display-notice:not(.app-notice) {
+            top: auto;
+            bottom: calc(max(var(--ivnc-toolbar-height, 0px), env(safe-area-inset-bottom, 0px)) + 10px);
+        }
+    }
     @media (max-width: 540px) {
         .display-notice { grid-template-columns: 1fr auto; }
         .display-notice small { grid-row: 2; }
@@ -3124,6 +3131,7 @@ export default function webrtc() {
 					|| window.__IVNC_EMBED__ || toolbarFeatures.agent !== true) return;
 				agentPanel?.destroy();
 				const agentClient = createAgentClient();
+				fitNotice?.watchAgent(agentClient);
 				agentCursorControl?.destroy();
 				agentCursorControl = createAgentCursorControl({
 					client: agentClient,

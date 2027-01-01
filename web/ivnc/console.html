@@ -72,7 +72,7 @@
                 <div class="panel">
                     <div class="panel-section">
                         <div class="panel-section-header"><h3 id="display-title">桌面分辨率</h3></div>
-                        <p class="muted-hint" id="display-hint">“适配此屏幕”只影响此设备的使用，其他设备打开时会恢复各自的大小。应用或恢复默认会保存所有设备的基础设置。</p>
+                        <p class="muted-hint" id="display-hint">“适配此屏幕”只为此设备上的所选桌面开启适配。应用或恢复默认会保存所有设备的基础设置。</p>
                         <div class="settings-grid display-fields">
                             <div class="form-line">
                                 <label class="form-label"><span id="display-scope-label">桌面</span></label>
@@ -85,6 +85,10 @@
                                 <select id="display-scale" disabled></select>
                             </div>
                         </div>
+                        <label class="checkbox-row settings-checkbox display-auto-fit" hidden>
+                            <input id="display-auto-fit" type="checkbox">
+                            <span id="display-auto-fit-label">在此设备上自动适配所有应用</span>
+                        </label>
                         <div class="panel-section-footer display-actions">
                             <span class="muted-hint" id="display-status" role="status"></span>
                             <button class="btn btn-cancel" id="display-undo" type="button" hidden>撤销</button>
