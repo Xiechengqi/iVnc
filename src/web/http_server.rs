@@ -99,13 +99,21 @@ enum ConnectionType {
 
 /// Run the HTTP server with WebRTC signaling support and same-port ICE-TCP
 pub async fn run_http_server_with_webrtc(
-    port: u16,
+    listener: Option<std::net::TcpListener>,
     state: Arc<SharedState>,
     session_manager: Option<Arc<SessionManager>>,
     enable_tls: bool,
     apps_state: Option<Arc<AppsState>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let listener = TcpListener::bind((state.config.http.host.as_str(), port)).await?;
+    let listener = match listener {
+        Some(listener) => TcpListener::from_std(listener)?,
+        None if crate::remote::worker::is_worker() => {
+            return Err("Missing worker HTTP listener".into())
+        }
+        None => {
+            TcpListener::bind((state.config.http.host.as_str(), state.config.http.port)).await?
+        }
+    };
     // Opening an existing picture store sweeps orphaned crops even before
     // anyone opens the chat. Keep agent storage lazy on a fresh installation.
     if state.config.agent.enabled && !crate::remote::worker::is_worker() {
@@ -3053,6 +3061,38 @@ mod tests {
         assert_eq!(config["ui_version"], version);
         assert!(clients.get("version").is_none());
         assert_eq!(config["version"], env!("CARGO_PKG_VERSION"));
+    }
+
+    #[tokio::test]
+    async fn abandoned_queued_probes_do_not_stop_the_accept_loop() {
+        use super::{get, Router, TcpListener};
+        use tokio::io::AsyncWriteExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(tokio::net::TcpStream::connect(addr).await.unwrap());
+        let mut probe = tokio::net::TcpStream::connect(addr).await.unwrap();
+        probe
+            .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        drop(probe);
+
+        let state = shutdown_test_state();
+        let app = Router::new()
+            .route("/health", get(super::health_handler))
+            .with_state(state.clone());
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(super::Duration::from_secs(3))
+            .build()
+            .unwrap();
+        tokio::select! {
+            result = super::serve_connections(listener, app, state, None, false) => panic!("{result:?}"),
+            response = client.get(format!("http://{addr}/health")).send() => {
+                assert_eq!(response.unwrap().status(), StatusCode::OK);
+            }
+        }
     }
 
     #[tokio::test]
