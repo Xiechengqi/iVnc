@@ -104,6 +104,7 @@ const MAIN_I18N = {
 		terminalDisconnected: '已断开，正在重连，输入不会发送',
 		terminalExpired: '会话已结束，已启动新的 shell',
 		terminalExited: '终端已退出，正在启动新的 shell',
+		terminalQuickExit: 'Shell 启动后立即退出。点击或按任意键重试。',
 		terminalTruncated: '部分较早的终端输出未显示',
 		terminalDisplaced: '此终端已在另一页面打开。点击或按任意键接回。',
 		terminalFull: '8 个终端会话均在使用中。请先关闭一个空闲终端的标签页，再点击或按任意键重试。',
@@ -219,6 +220,7 @@ const MAIN_I18N = {
 		terminalDisconnected: 'Disconnected. Reconnecting. Input is off.',
 		terminalExpired: 'Session ended. Started a new shell.',
 		terminalExited: 'Terminal exited. Starting a new shell.',
+		terminalQuickExit: 'The shell exits right after starting. Click or press any key to retry.',
 		terminalTruncated: 'Some earlier terminal output is not shown.',
 		terminalDisplaced: 'This terminal is open on another page. Click or press any key to take it back.',
 		terminalFull: 'All 8 terminal sessions are in use. Close an idle terminal tab, then click or press any key to retry.',
@@ -760,10 +762,17 @@ function InitUI() {
 		z-index: 2;
 		border: 0;
 		padding: 24px;
+		overflow: auto;
 		background: rgba(5, 6, 7, 0.86);
 		color: #e5e7eb;
 		font: 14px/1.6 system-ui, sans-serif;
 		cursor: pointer;
+	}
+	.web-terminal-retry small {
+		display: block;
+		margin-top: 8px;
+		font-size: 12px;
+		overflow-wrap: anywhere;
 	}
 	.web-terminal-retry:focus-visible { outline: 2px solid #8bbcff; outline-offset: -4px; }
 	.web-terminal-actions {

@@ -25,23 +25,44 @@ function guardReplay(term, replaying) {
     };
 }
 
+function lastShellLine(buffer, marker) {
+    // A marker scrolled out of history has line -1. Join soft-wrapped rows.
+    const start = Math.max(0, marker.line);
+    let text = '';
+    for (let y = buffer.baseY + buffer.cursorY; y >= start; y--) {
+        const row = buffer.getLine(y);
+        text = row.translateToString(true) + text;
+        if (row.isWrapped && y > start) continue;
+        if (text.trim()) return Array.from(text.trim()).slice(0, 300).join('');
+        text = '';
+    }
+    return '';
+}
+
 export function createTerminalSession({ term, tt, setStatus, retryButton, firstSignal }) {
     const recovery = window.__ivncRecovery;
     const key = 'ivnc.terminal.session';
     const owner = globalThis.crypto?.randomUUID?.() || `terminal-${Date.now()}-${Math.random().toString(36).slice(2)}`;
     const hiddenAckLimit = 8 * 1024 * 1024;
+    const quickExitLimit = 3;
     let id = null, previous;
     try { id = sessionStorage.getItem(key); } catch {}
     // Only the renderer that still has the text can resume at a nonzero offset.
     let offset = 0, acked = 0, unparsed = 0, replay = 0, replaying = false;
     let socket = null, ready = false, destroyed = false, restarting = false;
+    let readyAt, outputStart, quickExits = 0;
     let timer, offlineTimer, attempt = 0, lastSeen = 0, lastSize = '', shell = '';
-    let status = 'terminalConnecting', paused = false;
+    let status = 'terminalConnecting', paused = false, detail = '';
 
     function render() {
         setStatus(status ? tt(status) : shell, !ready && status !== 'terminalConnecting');
         retryButton.hidden = !paused;
         retryButton.textContent = paused ? tt(status) : '';
+        if (paused && detail) {
+            const reason = document.createElement('small');
+            reason.textContent = detail;
+            retryButton.append(reason);
+        }
     }
 
     function send(message) {
@@ -83,6 +104,9 @@ export function createTerminalSession({ term, tt, setStatus, retryButton, firstS
 
     function attached(message) {
         const expired = id && id !== message.id && !restarting;
+        const newShell = readyAt == null || restarting || expired;
+        if (newShell) readyAt = lastSeen;
+        if (expired) quickExits = 0;
         id = message.id;
         previous = message.generation;
         try { sessionStorage.setItem(key, id); } catch {}
@@ -104,7 +128,35 @@ export function createTerminalSession({ term, tt, setStatus, retryButton, firstS
             replaying = true;
             term.write(new TextEncoder().encode(prefix), () => { replaying = offset < replay; });
         }
+        if (newShell || gap) {
+            outputStart?.dispose();
+            // Mark the start after any page notices, before the first PTY write.
+            if (quickExits === quickExitLimit - 1) term.write('', () => { outputStart = term.registerMarker(); });
+        }
         resize();
+    }
+
+    function exited() {
+        // Compare message times directly. Background tabs can delay timers.
+        quickExits = ready && lastSeen - readyAt <= 2000 ? quickExits + 1 : 0;
+        close();
+        restarting = true;
+        if (quickExits < quickExitLimit) {
+            term.write('\r\n[' + tt('terminalExited') + ']\r\n');
+            status = 'terminalConnecting';
+            render();
+            timer = setTimeout(connect, 250);
+            return;
+        }
+        paused = true;
+        status = 'terminalQuickExit';
+        render();
+        // The exit frame can arrive before xterm has parsed the final output.
+        term.write('\r\n', () => {
+            if (destroyed || !paused || !outputStart) return;
+            detail = lastShellLine(term.buffer.active, outputStart);
+            if (detail) render();
+        });
     }
 
     function receive(ws, data) {
@@ -140,12 +192,7 @@ export function createTerminalSession({ term, tt, setStatus, retryButton, firstS
                 send({ type: 'pong' });
                 break;
             case 'exit':
-                close();
-                restarting = true;
-                term.write('\r\n[' + tt('terminalExited') + ']\r\n');
-                status = 'terminalConnecting';
-                render();
-                timer = setTimeout(connect, 250);
+                exited();
                 break;
             case 'displaced':
             case 'full':
@@ -153,6 +200,7 @@ export function createTerminalSession({ term, tt, setStatus, retryButton, firstS
                 close();
                 paused = true;
                 status = { displaced: 'terminalDisplaced', full: 'terminalFull', error: 'terminalError' }[message.type];
+                detail = message.type === 'error' && typeof message.detail === 'string' ? message.detail : '';
                 render();
                 break;
         }
@@ -187,6 +235,8 @@ export function createTerminalSession({ term, tt, setStatus, retryButton, firstS
     function retry() {
         if (!paused) return;
         paused = false;
+        quickExits = 0;
+        detail = '';
         previous = undefined;
         connect();
         term.focus();

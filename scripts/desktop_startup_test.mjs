@@ -538,6 +538,66 @@ test('same page keeps its owner across a retry after a lost ready message', asyn
     await page.waitForFunction(() => ws.ack === 5);
 });
 
+for (const [lang, prompt] of [
+    ['en', 'Could not start the terminal. Click or press any key to retry.'],
+    ['zh', '无法启动终端。点击或按任意键重试。'],
+]) {
+    test(`terminal startup details wrap inside the window and clear on retry (${lang})`, async t => {
+        const { page } = await terminalFixture(t);
+        const retry = page.locator('.web-terminal-retry');
+        const header = page.locator('.web-terminal-status');
+        const detail = `failed to spawn shell '/<b>shell</b>/${'w'.repeat(220)}': Permission denied (os error 13)`;
+        await page.evaluate(detail => ws.control('error', { detail }), detail);
+        await page.evaluate(lang => window.dispatchEvent(new StorageEvent('storage', {
+            key: 'ivnc.lang', newValue: lang,
+        })), lang);
+        assert.equal(await header.textContent(), prompt);
+        assert.equal(await retry.textContent(), prompt + detail);
+        assert.equal(await retry.locator('b').count(), 0);
+        const reason = retry.locator('small');
+        assert.equal(await reason.textContent(), detail);
+        for (const width of [1280, 390]) {
+            await page.setViewportSize({ width, height: 800 });
+            await page.waitForFunction(() => document.querySelector('.web-terminal-modal').getBoundingClientRect().right <= innerWidth);
+            const layout = await reason.evaluate(el => {
+                const button = el.parentElement;
+                const box = el.closest('.web-terminal-modal').getBoundingClientRect();
+                const range = new Range();
+                range.selectNodeContents(button.firstChild);
+                const promptBottom = range.getBoundingClientRect().bottom;
+                range.selectNodeContents(el);
+                const lines = [...range.getClientRects()];
+                return {
+                    smaller: parseFloat(getComputedStyle(el).fontSize) < parseFloat(getComputedStyle(button).fontSize),
+                    below: lines[0].top > promptBottom,
+                    wrapped: lines.at(-1).top > lines[0].top,
+                    contained: lines.every(r => r.left >= box.left && r.right <= box.right
+                        && r.top >= box.top && r.bottom <= box.bottom) && button.scrollWidth <= button.clientWidth,
+                };
+            });
+            assert.deepEqual(layout, { smaller: true, below: true, wrapped: true, contained: true }, `${width}px`);
+        }
+
+        await page.keyboard.press('r');
+        await page.waitForFunction(() => terminals.length === 2 && ws.sent.length);
+        await page.evaluate(() => ws.control('error')); // Older server.
+        assert.equal(await retry.textContent(), prompt);
+        assert.equal(await header.textContent(), prompt);
+        assert.equal(await reason.count(), 0);
+        await retry.click();
+        await page.waitForFunction(() => terminals.length === 3 && ws.sent.length);
+        await page.evaluate(detail => ws.control('error', { detail }), detail);
+        assert.equal(await reason.textContent(), detail);
+        await retry.click();
+        await page.waitForFunction(() => terminals.length === 4 && ws.sent.length);
+        await page.evaluate(() => ws.ready());
+        assert.equal(await header.textContent(), '/bin/sh');
+        assert.equal(await retry.isHidden(), true);
+        assert.equal(await retry.textContent(), '');
+        assert.deepEqual(await page.evaluate(() => terminals.flatMap(s => s.inputs)), []);
+    });
+}
+
 test('terminal keeps an in-memory id, drops offline typing and waits for manual takeover', async t => {
     const { page } = await terminalFixture(t, true);
     await page.evaluate(() => {
@@ -584,6 +644,76 @@ test('terminal keeps an in-memory id, drops offline typing and waits for manual 
     assert.equal(await page.evaluate(() => ws.sent[0].offset), 0);
     await page.evaluate(() => window.dispatchEvent(new Event('ivnc-auth-ended')));
     assert.equal(await page.evaluate(() => ws.readyState), 3);
+});
+
+async function shellExitFixture(t) {
+    const { page } = await terminalFixture(t);
+    const start = Date.now();
+    await page.clock.install({ time: start });
+    await page.clock.pauseAt(start + 1000);
+    async function exitAfter(ms, ...frames) {
+        await page.evaluate(() => ws.ready(0, 0, null, `shell-${terminals.length}`));
+        // Move wall time without firing timers, as in a throttled background tab.
+        if (ms) await page.clock.setSystemTime(await page.evaluate(() => Date.now()) + ms);
+        await page.evaluate(frames => {
+            for (const frame of frames) ws.output(frame);
+            ws.control('exit');
+        }, frames);
+        await page.clock.runFor(500);
+        return page.evaluate(() => terminals.length);
+    }
+    return { page, exitAfter };
+}
+
+test('three quick shell exits pause until retry and show only the last shell line in either language', async t => {
+    const { page, exitAfter } = await shellExitFixture(t);
+    const retry = page.locator('.web-terminal-retry');
+    const header = page.locator('.web-terminal-status');
+    const line = '<b>失败</b> ' + 'x'.repeat(289) + '🙂';
+    assert.equal(await exitAfter(0), 2);
+    assert.equal(await exitAfter(0), 3);
+    assert.equal(await exitAfter(2000, 'earlier\r\n\x1b[31m', line + 'extra\x1b[0m\r\n \r\n'), 3);
+    assert.equal(await retry.isVisible(), true);
+    assert.equal(await retry.locator('small').textContent(), line);
+    assert.equal(await retry.locator('b').count(), 0);
+    for (const [lang, prompt] of [
+        ['en', 'The shell exits right after starting. Click or press any key to retry.'],
+        ['zh', 'Shell 启动后立即退出。点击或按任意键重试。'],
+    ]) {
+        await page.evaluate(lang => window.dispatchEvent(new StorageEvent('storage', {
+            key: 'ivnc.lang', newValue: lang,
+        })), lang);
+        assert.equal(await header.textContent(), prompt);
+        assert.equal(await retry.textContent(), prompt + line);
+    }
+    await page.evaluate(() => {
+        window.dispatchEvent(new Event('online'));
+        document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await page.clock.runFor(3000);
+    assert.equal(await page.evaluate(() => terminals.length), 3);
+
+    await page.keyboard.press('r');
+    await page.clock.runFor(50);
+    assert.equal(await page.evaluate(() => terminals.length), 4);
+    assert.equal(await page.evaluate(() => ws.sent[0].offset), 0);
+    assert.equal(await retry.textContent(), '');
+    assert.equal(await exitAfter(0), 5);
+    assert.equal(await exitAfter(0, 'previous shell'), 6);
+    assert.equal(await exitAfter(0), 6);
+    assert.equal(await retry.isVisible(), true);
+    assert.equal(await retry.locator('small').count(), 0);
+    assert.deepEqual(await page.evaluate(() => terminals.flatMap(s => s.inputs)), []);
+});
+
+test('a shell lasting over two seconds restarts and resets the quick exit count', async t => {
+    const { page, exitAfter } = await shellExitFixture(t);
+    assert.equal(await exitAfter(0), 2);
+    assert.equal(await exitAfter(0), 3);
+    assert.equal(await exitAfter(2001), 4);
+    assert.equal(await exitAfter(0), 5);
+    assert.equal(await exitAfter(0), 6);
+    assert.equal(await page.locator('.web-terminal-retry').isHidden(), true);
 });
 
 // Supply only the transport. Input, recovery, playback status and toolbar
