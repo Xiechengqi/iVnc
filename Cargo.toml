@@ -111,6 +111,8 @@ nix = { version = "0.29", features = ["signal", "inotify"] }
 argon2 = "0.5"
 sha2 = "0.10"
 chacha20poly1305 = "0.10"
+aes = "0.8"
+md-5 = "0.10"
 rand_core = { version = "0.6", features = ["getrandom"] }
 rustls-native-certs = "0.8"
 
