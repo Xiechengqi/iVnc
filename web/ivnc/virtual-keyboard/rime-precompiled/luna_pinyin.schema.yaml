@@ -6,31 +6,30 @@ engine:
   translators:
     - script_translator
 menu:
-  page_size: 10
+  page_size: 200
 schema:
-  author:
-    - "佛振 <chen.sst@gmail.com>"
-  description: |
-    基于 Rime 预设拼音输入方案的简化字版本。
-
-  name: "明月拼音"
+  name: "iVnc 拼音"
   schema_id: luna_pinyin
-  version: 0.15.wasm
+  version: 1.0
 speller:
   algebra:
-    - "erase/^xx$/"
-    - "abbrev/^([a-z]).+$/$1/"
-    - "abbrev/^([zcs]h).+$/$1/"
-    - "derive/^([nl])ve$/$1ue/correction"
-    - "derive/^([jqxy])u/$1v/correction"
-    - "derive/un$/uen/correction"
-    - "derive/ui$/uei/correction"
-    - "derive/iu$/iou/correction"
-    - "derive/([aeiou])ng$/$1gn/correction"
-    - "derive/([dtngkhrzcs])o(u|ng)$/$1o/correction"
-    - "derive/ong$/on/correction"
-    - "derive/ao$/oa/correction"
-    - "derive/([iu])a(o|ng?)$/a$1$2/correction"
+    - "abbrev/^(.).+$/$1/"
+    - "abbrev/^(zh|ch|sh).*/$1/"
+    - "derive/^lve$/lue/correction"
+    - "derive/^nve$/nue/correction"
+    - "derive/^(j|q|x|y)u(.*)$/$1v$2/correction"
+    - "derive/^(.+)un$/$1uen/correction"
+    - "derive/^(.+)ui$/$1uei/correction"
+    - "derive/^(.+)iu$/$1iou/correction"
+    - "derive/^(.*[aeiou])ng$/$1gn/correction"
+    - "derive/^(.*)ao$/$1oa/correction"
+    - "derive/iao$/aio/correction"
+    - "derive/uai$/aui/correction"
+    - "derive/ian(g?)$/ain$1/correction"
+    - "derive/uan(g?)$/aun$1/correction"
+    - "derive/^([^flmpy]h?)o(u|ng)$/$1o/correction"
+    - "derive/^(.+)ong$/$1on/correction"
+    - "derive/^(.+)ong$/$1og/correction"
   alphabet: zyxwvutsrqponmlkjihgfedcba
   delimiter: " '"
 translator:

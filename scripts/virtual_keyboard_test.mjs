@@ -112,7 +112,7 @@ async function checkCandidates(page) {
     assert.equal(layer.x,panel.x);
     assert.equal(layer.width,panel.width);
     assert(layer.top>=rows.bottom&&layer.bottom<=screen,JSON.stringify(layout));
-    assert.equal(buttons.length,10,JSON.stringify(buttons));
+    assert(buttons.length >= 10 && buttons.length <= 30, JSON.stringify(buttons));
     assert.equal(overflow,0,JSON.stringify(buttons));
     assert(new Set(buttons.map(b=>b.top)).size<=(panel.width<600?2:1),JSON.stringify(buttons));
     for(const b of buttons){
@@ -152,6 +152,102 @@ async function tapNihao(page,before,label) {
     assert.deepEqual(await keyMessages(page),['t,你好']);
     assertSame(await geometry(page),before,label);
     await assertIdle(page);
+}
+
+async function tapPinyin(page, text, first) {
+    for (const letter of text) await page.locator('.ivnc-vkbd-key[aria-label="' + letter + '"]').tap();
+    await page.waitForFunction(first => document.querySelector('.ivnc-vkbd-candidate')?.textContent === first,
+        first, { timeout: 20000 });
+    assert.equal(await page.evaluate(() => fixture.keyboard.composition()), text);
+}
+
+async function checkMore(page, free) {
+    const lang = free ? 'zh' : 'en';
+    await page.evaluate(async lang => {
+        (await import('/lib/i18n.js')).setLang(lang);
+        fixture.clear();
+    }, lang);
+    const before = await geometry(page);
+    const more = page.getByRole('button', { name: free ? '更多候选词' : 'More candidates', exact: true });
+    const toggle = page.locator('.ivnc-vkbd-more');
+    const choices = page.locator('.ivnc-vkbd-candidate');
+    const layer = page.locator('.ivnc-vkbd-inputbar');
+    const list = page.locator('.ivnc-vkbd-candidates');
+    const folded = async () => {
+        assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+        assert.equal(await layer.isVisible(), false);
+        assert.equal(await page.evaluate(() => fixture.keyboard.composition()), '');
+    };
+
+    // Rime promotes a pick on the next use of that syllable in the same session.
+    if (free) await tapPinyin(page, 'ji', '及');
+    else await tapPinyin(page, 'yi', '一');
+    const preview = await checkCandidates(page);
+    const button = await more.boundingBox(), small = await layer.boundingBox();
+    assert(button.width >= 34 && button.height >= 32);
+    assert.equal(button.y, preview[0].top);
+    assert.equal(button.x + button.width, small.x + small.width - 4);
+    assert.equal(await more.getAttribute('aria-expanded'), 'false');
+    assertSame(await geometry(page), before);
+    await more.tap();
+    assert.equal(await more.getAttribute('aria-expanded'), 'true');
+    assertSame(await more.boundingBox(), button);
+    assertSame(await geometry(page), before);
+    const open = await layer.boundingBox();
+    assert(open.y >= before.top.bottom && open.y <= before.rows[0].top);
+    assert.equal(open.y + open.height, small.y + small.height);
+    assert(before.assist.bottom <= before.panel.top || before.assist.top >= open.y + open.height);
+    const hitTests = await page.evaluate(() => {
+        const hit = el => {
+            const r = el.getBoundingClientRect();
+            return document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+        };
+        const layer = document.querySelector('.ivnc-vkbd-inputbar');
+        return [...document.querySelectorAll('.ivnc-vkbd-key,.ivnc-vkbd-resize')].every(el => layer.contains(hit(el)))
+            && [...document.querySelectorAll('.ivnc-vkbd-tool,.ivnc-vkbd-preedit,.toolbar-assist')].every(el => el.contains(hit(el)));
+    });
+    assert(hitTests, 'only the keys and resize handle should be covered');
+    assert(await choices.count() > 30);
+    const last = choices.last();
+    const expected = await last.textContent();
+    const scrollToEnd = async () => {
+        await list.evaluate(el => { el.scrollTop = el.scrollHeight; });
+        assert(await list.evaluate(el => el.scrollTop > 0 && el.lastElementChild.getBoundingClientRect().bottom <= el.getBoundingClientRect().bottom));
+        assertSame(await more.boundingBox(), button);
+    };
+    await scrollToEnd();
+    await more.tap();
+    assert.equal(await more.getAttribute('aria-expanded'), 'false');
+    assert.deepEqual(await checkCandidates(page), preview);
+    await more.tap();
+    assert.equal(await list.evaluate(el => el.scrollTop), 0);
+    await scrollToEnd();
+    await last.tap();
+    await page.waitForFunction(() => !fixture.keyboard.composition());
+    assert.deepEqual(await keyMessages(page), ['t,' + expected]);
+    await folded();
+    assertSame(await geometry(page), before);
+
+    await tapPinyin(page, 'a', '啊');
+    assert.equal(await toggle.isVisible(), false, 'all choices fit');
+    await page.locator('.ivnc-vkbd-key[aria-label="⌫"]').tap();
+    await folded();
+
+    // The mode and clear actions are also used when the application input context changes.
+    for (const action of ['clear', 'mode', 'collapse', 'close']) {
+        await tapPinyin(page, 's', '是');
+        await more.tap();
+        assert.equal(await choices.count(), 200);
+        if (action === 'clear') await page.evaluate(() => fixture.keyboard.cancelComposition());
+        else if (action === 'mode') await page.evaluate(() => fixture.keyboard.setMode('en'));
+        else await page.locator('.ivnc-vkbd-tool.' + action).tap();
+        await folded();
+        if (action === 'mode') await page.locator('.ivnc-vkbd-key.language').tap();
+        if (action === 'collapse') await page.locator('.ivnc-vkbd-tool.collapse').tap();
+        if (action === 'close') await page.evaluate(() => fixture.keyboard.open());
+    }
+    await assertIdle(page);
+    assert.deepEqual(await keyMessages(page), ['t,' + expected]);
 }
 
 function luminance(rgb) {
@@ -246,6 +342,22 @@ await test('application virtual keyboard',async t=>{
                     }finally{await context.close();}
                 });
                 for(const [width,height] of [[390,844],[360,640],[844,390]]){
+                    await t.test('more candidates with docked and dragged keys at '+width+'x'+height, async () => {
+                        const {context, page, errors} = await openPage(browser, url, {width, height});
+                        try {
+                            await page.evaluate(() => fixture.keyboard.open());
+                            await checkMore(page, false);
+                            const docked = await geometry(page);
+                            const {x, y} = await page.locator('.ivnc-vkbd-tool.drag').boundingBox();
+                            await page.mouse.move(x+16, y+16);
+                            await page.mouse.down();
+                            await page.mouse.move(x+16, y-44, {steps: 6});
+                            await page.mouse.up();
+                            assert.equal((await geometry(page)).panel.top, docked.panel.top-60);
+                            await checkMore(page, true);
+                            assert.deepEqual(errors, []);
+                        } finally { await context.close(); }
+                    });
                     if(width<600)await t.test('every key stays tappable after dragging up 60px at '+width+'x'+height,async()=>{
                         for(const size of ['compact','standard']){
                             const {context,page,errors}=await openPage(browser,url,{width,height});
@@ -297,7 +409,7 @@ await test('application virtual keyboard',async t=>{
                         }finally{await context.close();}
                     });
                 }
-                await t.test('ten candidates fit below the keys at 360px and gaps shield the toolbar',async()=>{
+                await t.test('the candidate preview fits below the keys at 360px and gaps shield the toolbar',async()=>{
                     const {context,page,errors}=await openPage(browser,url,{width:360,height:640});
                     try{
                         await page.evaluate(()=>{
@@ -341,7 +453,7 @@ await test('application virtual keyboard',async t=>{
                             const colors=await page.evaluate(({alpha,background})=>{
                                 document.body.style.background=background;
                                 fixture.keyboard.setSurfaceOpacity(alpha);
-                                return ['.ivnc-vkbd-inputbar','.ivnc-vkbd-candidate:not(.active)','.ivnc-vkbd-candidate.active','.ivnc-vkbd-preedit'].map(selector=>{
+                                return ['.ivnc-vkbd-inputbar','.ivnc-vkbd-more','.ivnc-vkbd-candidate:not(.active)','.ivnc-vkbd-candidate.active','.ivnc-vkbd-preedit'].map(selector=>{
                                     const s=getComputedStyle(document.querySelector(selector));
                                     return {selector,color:s.color,bg:s.backgroundColor,opacity:s.opacity};
                                 });
@@ -355,14 +467,55 @@ await test('application virtual keyboard',async t=>{
                         assert.deepEqual(errors,[]);
                     }finally{await context.close();}
                 });
+                await t.test('only an explicit switch to Chinese or the first letter starts loading',async()=>{
+                    for(const switchLanguage of [true,false]){
+                        const {context,page}=await openPage(browser,url);
+                        try{
+                            await page.evaluate(()=>{
+                                fixture.calls=[];
+                                // Hold the worker's init reply until all keystrokes have arrived.
+                                window.Worker=class {
+                                    postMessage({id,type,text}) {
+                                        fixture.calls.push(text || type);
+                                        const reply=()=>this.onmessage({data:{id,type:'result',result:null}});
+                                        if(type==='init') fixture.ready=reply;
+                                        else reply();
+                                    }
+                                    terminate() {}
+                                };
+                                fixture.keyboard.open();
+                            });
+                            const calls=()=>page.evaluate(()=>fixture.calls);
+                            assert.deepEqual(await calls(),[]);
+                            if(switchLanguage){
+                                const language=page.locator('.ivnc-vkbd-key.language');
+                                await language.tap();
+                                assert.deepEqual(await calls(),[]);
+                                await language.tap();
+                                assert.deepEqual(await calls(),['init']);
+                            }
+                            await press(page,'n');
+                            assert.deepEqual(await calls(),['init']);
+                            await page.evaluate(()=>{
+                                for(const c of 'ihao') fixture.press(c);
+                                fixture.ready();
+                            });
+                            assert.deepEqual(await calls(),['init','nihao']);
+                        }finally{await context.close()}
+                    }
+                });
                 await t.test('loading, engine failure and no target use the top row and leave the toolbar clear',async()=>{
                     const {context,page,errors}=await openPage(browser,url,{disableWorker:true,width:360,height:640});
                     try{
-                        await page.route('**/rime/rime-core.js',route=>route.fulfill({
-                            contentType:'text/javascript',body:'export function createRimeRuntime(){throw new Error("fixture failure")}'
-                        }));
-                        await page.evaluate(()=>fixture.keyboard.open());
+                        const requests = rimeRequests.length;
+                        await page.evaluate(()=>{
+                            const fetch = window.fetch;
+                            window.fetch = (url, options) => url.endsWith('/precompiled/luna_pinyin.table.bin')
+                                ? Promise.resolve(new Response(null, {status: 503})) : fetch(url, options);
+                            fixture.keyboard.open();
+                        });
                         const before=await geometry(page);
+                        assert.equal(rimeRequests.length, requests, 'wait for the first Chinese keystroke');
                         const status=page.locator('.ivnc-vkbd-top .ivnc-vkbd-status');
                         const loading=await page.evaluate(()=>{
                             fixture.press('n');
@@ -370,6 +523,8 @@ await test('application virtual keyboard',async t=>{
                         });
                         assert.match(loading,/Loading|加载/);
                         await page.waitForFunction(()=>fixture.keyboard.engineError());
+                        assert.equal(await page.evaluate(()=>fixture.keyboard.engineError()), 'RIME data 503');
+                        assert(!rimeRequests.slice(requests).some(url=>url.includes('/rime/source/')));
                         assert.match(await status.textContent(),/unavailable|不可用/);
                         assertSame(await geometry(page),before);
                         await assertIdle(page);
@@ -392,6 +547,7 @@ await test('application virtual keyboard',async t=>{
                         await press(page,'n');await press(page,'i');
                         await page.locator('.ivnc-vkbd-candidate').first().waitFor({timeout:20000});
                         await checkCandidates(page);
+                        await page.locator('.ivnc-vkbd-more').tap();
                         const scrolled=await page.evaluate(()=>{
                             const list=document.querySelector('.ivnc-vkbd-candidates');
                             for(const button of list.children)button.textContent=button.textContent.repeat(8);
@@ -408,12 +564,15 @@ await test('application virtual keyboard',async t=>{
                     const {context,page,errors}=await openPage(browser,url);
                     try{
                         await page.evaluate(()=>fixture.keyboard.open());
-                        for(const c of ['n','i','h','a','o']) await press(page,c);
-                        await page.waitForFunction(()=>document.querySelectorAll('.ivnc-vkbd-candidate').length>1,null,{timeout:20000});
+                        await tapPinyin(page,'nihao','你好');
                         const before=await geometry(page);
+                        const more=page.locator('.ivnc-vkbd-more');
+                        await more.tap();
                         await page.locator('.ivnc-vkbd-candidate').nth(1).tap();
                         await page.waitForFunction(()=>fixture.keyboard.composition()==='hao'&&document.querySelector('.ivnc-vkbd-candidate'),null,{timeout:10000});
                         assert.deepEqual(await keyMessages(page),['t,你']);
+                        assert.equal(await more.getAttribute('aria-expanded'),'false');
+                        assert.equal((await checkCandidates(page))[0].text,'好');
                         assertSame(await geometry(page),before);
                         await press(page,'⌫');
                         assert.equal(await page.evaluate(()=>fixture.keyboard.composition()),'ha');

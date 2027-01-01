@@ -20,14 +20,14 @@ const ENGLISH_PURPOSES = new Set([1, 5, 6, 8, 13]);
 
 const TEXT = {
     zh: {
-        close: '关闭键盘', loading: '中文引擎加载中…',
+        close: '关闭键盘', loading: '中文引擎加载中…', more: '更多候选词',
         engineError: '中文引擎不可用', noTarget: '当前没有可输入的应用',
         drag: '拖动键盘', resize: '调整键盘大小', pin: '固定显示', unpin: '取消固定',
         collapseKeyboard: '折叠键盘', expandKeyboard: '展开键盘',
         zh: '中', en: '英', space: '空格', enter: '回车', shift: 'Shift', symbols: '符号', numbers: '123', letters: 'ABC'
     },
     en: {
-        close: 'Close keyboard', loading: 'Loading Chinese engine…',
+        close: 'Close keyboard', loading: 'Loading Chinese engine…', more: 'More candidates',
         engineError: 'Chinese engine unavailable', noTarget: 'No active application input',
         drag: 'Drag keyboard', resize: 'Resize keyboard', pin: 'Keep visible', unpin: 'Do not keep visible',
         collapseKeyboard: 'Collapse keyboard', expandKeyboard: 'Expand keyboard',
@@ -64,7 +64,13 @@ function css() {
 .ivnc-vkbd-preedit:empty,.ivnc-vkbd-status:empty{display:none}
 .ivnc-vkbd-inputbar{position:absolute;top:100%;left:-1px;right:-1px;height:var(--ivnc-vkbd-room);visibility:hidden;background:#e6ecf4}
 .ivnc-vkbd-inputbar.active{visibility:visible}
+.ivnc-vkbd-inputbar.expanded{top:41px;bottom:calc(0px - var(--ivnc-vkbd-room));height:auto;z-index:1}
+.ivnc-vkbd-more{position:absolute;right:max(4px,env(safe-area-inset-right));bottom:calc(var(--ivnc-vkbd-room) - 36px);width:34px;height:32px;padding:0;border:0;border-radius:6px;background:#fff;color:#16243a;touch-action:manipulation}
+.ivnc-vkbd-more svg{display:block;margin:auto}
+.ivnc-vkbd-more[aria-expanded=true] svg{transform:rotate(180deg)}
+.ivnc-vkbd-more:not([hidden]) + .ivnc-vkbd-candidates{margin-right:38px}
 .ivnc-vkbd-candidates{box-sizing:border-box;height:100%;padding:4px max(4px,env(safe-area-inset-right)) calc(4px + env(safe-area-inset-bottom)) max(4px,env(safe-area-inset-left));display:flex;flex-wrap:wrap;align-content:flex-start;gap:4px;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:none}
+.ivnc-vkbd-inputbar:not(.expanded) .ivnc-vkbd-candidates{height:var(--ivnc-vkbd-list-height);padding-bottom:4px;overflow:hidden}
 .ivnc-vkbd-candidates::-webkit-scrollbar{display:none}
 .ivnc-vkbd-candidate{flex:none;min-width:34px;max-width:100%;padding:0 6px;border:0;border-radius:6px;background:#fff;color:#16243a;font-size:16px;line-height:32px;touch-action:pan-y}
 .ivnc-vkbd-candidate.active{background:#b6d6ff;color:#102947}
@@ -139,7 +145,7 @@ function shiftedKeysym(value) {
 
 function remainingPinyin(state) {
     const preedit = `${state?.preeditHead || ''}${state?.preeditBody || ''}${state?.preeditTail || ''}`;
-    const parts = preedit.match(/[a-z]+/gi);
+    const parts = preedit.replaceAll('ü', 'v').match(/[a-z]+/gi);
     return parts ? parts.join('').toLowerCase() : '';
 }
 
@@ -178,6 +184,7 @@ export function createVirtualKeyboard({
         </div>
         <div class="ivnc-vkbd-rows"></div>
         <div class="ivnc-vkbd-inputbar">
+            <button type="button" class="ivnc-vkbd-more" hidden tabindex="-1" aria-label="${tr('more')}" aria-expanded="false"><svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12l6-6 6 6"/></svg></button>
             <div class="ivnc-vkbd-candidates"></div>
         </div>
         <button type="button" class="ivnc-vkbd-resize" tabindex="-1" aria-label="${tr('resize')}">◢</button>`;
@@ -191,6 +198,7 @@ export function createVirtualKeyboard({
     const closeButton = panel.querySelector('.ivnc-vkbd-tool.close');
     const collapseButton = panel.querySelector('.ivnc-vkbd-tool.collapse');
     const inputbarEl = panel.querySelector('.ivnc-vkbd-inputbar');
+    const moreButton = panel.querySelector('.ivnc-vkbd-more');
     const pinButton = panel.querySelector('.ivnc-vkbd-tool.pin');
     const dragButton = panel.querySelector('.ivnc-vkbd-tool.drag');
     const resizeButton = panel.querySelector('.ivnc-vkbd-resize');
@@ -200,6 +208,7 @@ export function createVirtualKeyboard({
     let shift = 0;
     let composition = '';
     let pinyinState = null;
+    let displayedState = null;
     let engineStatus = 'idle';
     let engineError = null;
     let inputGeneration = 0;
@@ -223,8 +232,9 @@ export function createVirtualKeyboard({
 
     function positionPanel() {
         if (!visible || !customLayout) return;
-        const { width, height } = panel.getBoundingClientRect();
-        const room = inputbarEl.getBoundingClientRect().height;
+        const { width, height, bottom } = panel.getBoundingClientRect();
+        // Only the part below the keys reserves room, even when the list covers them.
+        const room = inputbarEl.getBoundingClientRect().bottom - bottom;
         customLayout.x = Math.max(0, Math.min(window.innerWidth - width, customLayout.x));
         customLayout.y = Math.max(0, Math.min(window.innerHeight - height - room, customLayout.y));
         panel.style.left = `${customLayout.x}px`;
@@ -396,7 +406,7 @@ export function createVirtualKeyboard({
         client.ready().then(() => {
             engineStatus = 'ready';
             if (composition) updateComposition();
-            renderCandidates();
+            else renderCandidates();
         }).catch(error => {
             engineError = String(error?.message || error);
             engineStatus = 'error';
@@ -443,15 +453,15 @@ export function createVirtualKeyboard({
     }
 
     function updateComposition() {
-        const generation = ++inputGeneration;
-        renderCandidates();
         if (!composition) {
-            pinyinState = null;
-            renderCandidates();
+            cancelComposition();
             return;
         }
+        const generation = ++inputGeneration;
+        renderCandidates();
         prepareEngine();
-        if (engineStatus === 'error') return;
+        // While loading, prepareEngine will submit just the latest composition.
+        if (engineStatus !== 'ready') return;
         client.input(composition).then(state => {
             if (disposed || generation !== inputGeneration) return;
             pinyinState = state;
@@ -470,6 +480,7 @@ export function createVirtualKeyboard({
         const generation = ++inputGeneration;
         const visibleState = pinyinState;
         const selectedText = visibleState?.candidates?.[index]?.text || '';
+        renderList(null);
         try {
             const state = await client.pick(index);
             if (disposed || generation !== inputGeneration || currentTarget !== target()) return;
@@ -625,24 +636,34 @@ export function createVirtualKeyboard({
 
     function renderCandidates() {
         const showZh = mode === 'zh';
-        inputbarEl.classList.remove('active');
         preeditEl.textContent = showZh ? composition : '';
-        candidatesEl.replaceChildren();
         statusEl.textContent = '';
         const inputContext = context();
         if (!inputContext?.attached || !inputContext.active) {
             statusEl.textContent = tr('noTarget');
-            return;
+        } else if (showZh && !securePurpose()) {
+            if (engineStatus === 'loading' && composition) statusEl.textContent = tr('loading');
+            else if (engineStatus === 'error') statusEl.textContent = tr('engineError');
+            else if (composition && pinyinState?.candidates?.length) {
+                // A preedit or focus update should not rebuild or scroll an unchanged list.
+                if (displayedState !== pinyinState) renderList(pinyinState);
+                return;
+            }
         }
-        if (!showZh || securePurpose()) return;
-        if (engineStatus === 'loading' && composition) { statusEl.textContent = tr('loading'); return; }
-        if (engineStatus === 'error') { statusEl.textContent = tr('engineError'); return; }
-        const state = pinyinState;
+        if (displayedState) renderList(null);
+    }
+
+    function renderList(state, expanded = false) {
+        displayedState = state;
+        inputbarEl.classList.toggle('active', !!state);
+        inputbarEl.classList.toggle('expanded', expanded);
+        rowsEl.inert = resizeButton.inert = expanded;
+        moreButton.setAttribute('aria-expanded', String(expanded));
         const candidates = state?.candidates || [];
-        if (!composition || !candidates.length) return;
-        inputbarEl.classList.add('active');
-        candidatesEl.scrollTop = 0;
-        candidates.forEach((candidate, index) => {
+        // At most 30 minimum-width buttons fit in two narrow rows or one wide row.
+        const preview = expanded ? candidates : candidates.slice(0, 30);
+        moreButton.hidden = !expanded && preview.length === candidates.length;
+        const buttons = preview.map((candidate, index) => {
             const button = document.createElement('button');
             button.type = 'button';
             button.tabIndex = -1;
@@ -650,13 +671,28 @@ export function createVirtualKeyboard({
             button.textContent = candidate.text;
             button.value = index;
             button.setAttribute('aria-label', `${index + 1}. ${candidate.text}`);
-            candidatesEl.appendChild(button);
+            return button;
         });
+        candidatesEl.replaceChildren(...buttons);
+        if (!state) return;
+        candidatesEl.scrollTop = 0;
+        if (expanded) return;
+        // Measure with the full width first so a list that just fits needs no toggle.
+        if (moreButton.hidden && candidatesEl.scrollHeight > candidatesEl.clientHeight) moreButton.hidden = false;
+        const height = candidatesEl.clientHeight;
+        const overflow = buttons.findIndex(button => button.offsetTop >= height);
+        if (overflow >= 0) {
+            for (const button of buttons.slice(overflow)) button.remove();
+        }
     }
 
     // Consume gaps too. A vertical swipe can scroll a long list without committing.
     inputbarEl.addEventListener('click', event => {
         event.stopPropagation();
+        if (moreButton.contains(event.target)) {
+            renderList(displayedState, !inputbarEl.classList.contains('expanded'));
+            return;
+        }
         const button = event.target.closest('.ivnc-vkbd-candidate');
         if (button) selectCandidate(Number(button.value));
     });
@@ -702,8 +738,11 @@ export function createVirtualKeyboard({
         event.stopPropagation();
     });
 
-    const resizeObserver = new ResizeObserver(() => {
+    const resizeObserver = new ResizeObserver(entries => {
         if (!visible) return;
+        if (displayedState && !inputbarEl.classList.contains('expanded') && entries.some(e => e.target === inputbarEl)) {
+            renderList(displayedState);
+        }
         positionPanel();
         notifyGeometry();
     });
@@ -712,6 +751,7 @@ export function createVirtualKeyboard({
     const untranslate = onLangChange(() => {
         renderRows();
         renderCandidates();
+        moreButton.setAttribute('aria-label', tr('more'));
         closeButton.setAttribute('aria-label', tr('close'));
         collapseButton.setAttribute('aria-label', collapsed ? tr('expandKeyboard') : tr('collapseKeyboard'));
         pinButton.setAttribute('aria-label', pinned ? tr('unpin') : tr('pin'));
@@ -733,7 +773,7 @@ export function createVirtualKeyboard({
         isOpen: () => visible,
         cancelComposition,
         refreshContext() {
-            if (mode === 'zh' && securePurpose()) setMode('en', true);
+            if (mode === 'zh' && securePurpose()) setMode('en');
             renderRows();
             renderCandidates();
         },

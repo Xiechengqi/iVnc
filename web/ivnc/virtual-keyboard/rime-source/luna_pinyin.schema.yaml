@@ -1,0 +1,39 @@
+schema:
+  schema_id: luna_pinyin
+  name: iVnc 拼音
+  version: "1.0"
+
+engine:
+  processors: [speller]
+  segmentors: [abc_segmentor]
+  translators: [script_translator]
+
+menu:
+  page_size: 200
+
+speller:
+  alphabet: zyxwvutsrqponmlkjihgfedcba
+  delimiter: " '"
+  algebra:
+    - abbrev/^(.).+$/$1/                      # 用首字母简拼
+    - abbrev/^(zh|ch|sh).*/$1/                # 翘舌音也可保留 h
+    - derive/^lve$/lue/correction             # 略、掠可输入 lue
+    - derive/^nve$/nue/correction             # 虐、疟可输入 nue
+    - derive/^(j|q|x|y)u(.*)$/$1v$2/correction # j、q、x、y 后用 v 表示 ü
+    - derive/^(.+)un$/$1uen/correction        # un 写全为 uen
+    - derive/^(.+)ui$/$1uei/correction        # ui 写全为 uei
+    - derive/^(.+)iu$/$1iou/correction        # iu 写全为 iou
+    - derive/^(.*[aeiou])ng$/$1gn/correction  # 韵尾 ng 颠倒
+    - derive/^(.*)ao$/$1oa/correction         # ao 颠倒
+    - derive/iao$/aio/correction              # iao 的 a 提前
+    - derive/uai$/aui/correction              # uai 的 a 提前
+    - derive/ian(g?)$/ain$1/correction        # ian、iang 的 a 提前
+    - derive/uan(g?)$/aun$1/correction        # uan、uang 的 a 提前
+    - derive/^([^flmpy]h?)o(u|ng)$/$1o/correction # ou、ong 简作 o，保留 fo、lo、mo、po、yo
+    - derive/^(.+)ong$/$1on/correction        # ong 漏输 g
+    - derive/^(.+)ong$/$1og/correction        # ong 漏输 n
+
+translator:
+  dictionary: luna_pinyin
+  preedit_format:
+    - xform/([nljqxy])v/$1ü/

@@ -1,5 +1,5 @@
 import { defineConfig } from 'vite';
-import { copyFileSync, cpSync, createReadStream, existsSync, statSync } from 'node:fs';
+import { copyFileSync, cpSync, createReadStream, existsSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import envCompatible from 'vite-plugin-env-compatible';
@@ -10,46 +10,40 @@ import ViteRestart from 'vite-plugin-restart'
 function rimeAssets() {
   const root = fileURLToPath(new URL('.', import.meta.url));
   const data = path.join(root, 'node_modules/@zh-keyboard/pinyin/data');
+  const keyboard = path.join(root, 'virtual-keyboard');
+  const assets = new Map([
+    ['rime-api.js', path.join(data, 'rime-api.js')],
+    ['rime-api.wasm', path.join(data, 'rime-api.wasm')],
+    ['rime-core.js', path.join(keyboard, 'rime-core.js')],
+  ]);
+  for (const name of ['default.yaml', 'luna_pinyin.schema.yaml', 'luna_pinyin.table.bin', 'luna_pinyin.prism.bin']) {
+    assets.set('precompiled/' + name, path.join(keyboard, 'rime-precompiled', name));
+  }
+  for (const name of ['README.md', 'NOTICE.android', 'LICENSE-UNICODE', 'LICENSE.pinyin-data']) {
+    assets.set(name, path.join(keyboard, 'rime-source', name));
+  }
   const types = new Map([
     ['.js', 'text/javascript; charset=utf-8'],
     ['.wasm', 'application/wasm'],
     ['.yaml', 'text/yaml; charset=utf-8'],
-    ['.txt', 'text/plain; charset=utf-8'],
+    ['.bin', 'application/octet-stream'],
   ]);
-  const safeFile = (url) => {
-    try {
-      const pathname = decodeURIComponent(new URL(url, 'http://ivnc.local').pathname);
-      if (!pathname.startsWith('/rime/')) return null;
-      const relative = pathname.slice('/rime/'.length);
-      const localCore = relative === 'rime-core.js' ? path.join(root, 'virtual-keyboard/rime-core.js') : null;
-      const precompiledRoot = path.join(root, 'virtual-keyboard/rime-precompiled');
-      const localPrecompiled = relative.startsWith('precompiled/') ? path.normalize(path.join(precompiledRoot, relative.slice('precompiled/'.length))) : null;
-      const file = localCore || localPrecompiled || path.normalize(path.join(data, relative));
-      if (!localCore) {
-        const base = localPrecompiled ? precompiledRoot : data;
-        const contained = !path.relative(base, file).startsWith('..') && !path.isAbsolute(path.relative(base, file));
-        if (!contained) return null;
-      }
-      if (!existsSync(file) || !statSync(file).isFile()) return null;
-      return file;
-    } catch (_) { return null; }
-  };
   return {
     name: 'ivnc-rime-assets',
     configureServer(server) {
       server.middlewares.use((req, res, next) => {
         if (!req.url?.startsWith('/rime/')) return next();
-        const file = safeFile(req.url);
-        if (!file) { res.statusCode = 404; return res.end('Not found'); }
-        res.setHeader('Content-Type', types.get(path.extname(file)) || 'application/octet-stream');
+        const file = assets.get(req.url.split('?')[0].slice('/rime/'.length));
+        if (!file || !existsSync(file)) { res.statusCode = 404; return res.end('Not found'); }
+        res.setHeader('Content-Type', types.get(path.extname(file)) || 'text/plain; charset=utf-8');
         res.setHeader('Cache-Control', 'public, max-age=3600');
         createReadStream(file).pipe(res);
       });
     },
     closeBundle() {
-      cpSync(data, path.join(root, 'dist/rime'), { recursive: true });
-      copyFileSync(path.join(root, 'virtual-keyboard/rime-core.js'), path.join(root, 'dist/rime/rime-core.js'));
-      cpSync(path.join(root, 'virtual-keyboard/rime-precompiled'), path.join(root, 'dist/rime/precompiled'), { recursive: true });
+      const dest = path.join(root, 'dist/rime');
+      mkdirSync(path.join(dest, 'precompiled'), { recursive: true });
+      for (const [name, file] of assets) copyFileSync(file, path.join(dest, name));
     },
   };
 }
