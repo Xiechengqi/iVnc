@@ -272,6 +272,9 @@
 }
 .toolbar-assist-menu[hidden],
 .toolbar-assist-menu [hidden] { display: none !important; }
+/* The terminal can cover both the round button and the first row of tools. */
+body:has(.web-terminal-floating:not(.minimized)) .toolbar-assist { z-index: 1901; }
+body:has(.web-terminal-floating:not(.minimized)) .toolbar-assist-menu { z-index: 1902; }
 .toolbar-assist-menu[hidden] { pointer-events: none; opacity: 0; transform: scale(.94); }
 @media (prefers-reduced-motion: no-preference) {
     .toolbar-assist-menu {

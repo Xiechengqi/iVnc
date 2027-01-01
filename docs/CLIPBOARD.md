@@ -15,6 +15,14 @@ Chrome 可能多次读取同一份内容。合成器为每个 Wayland 客户端�
 
 每条连接使用单调递增操作 ID。相同 ID 不会再次执行；相同文本的新手势仍会执行。浏览器端最多保留 16 MiB 待粘贴文本，单条请求最多 16 MiB、单块 12 KiB，传输/确认超时 30 秒。服务端限制待执行请求数；Wayland 输出采用独立单线程异步执行器、最多 64 个并发写入及 10 秒写入期限，避免慢应用阻塞合成器。
 
+## 手机和平板粘贴
+
+先点应用里的输入框，再点圆形工具菜单中「键盘」旁的「粘贴」。浏览器允许读取时直接粘贴文字。在普通 HTTP 或浏览器拒绝读取时，长按弹出的文本框并选「粘贴」即可发送。手动输入或点键盘建议填入的文字需再点「粘贴」，回车只换行。前台是 Web 终端时，文字会粘贴到终端。
+
+可以切到手机上的其他应用复制文字，再回到面板。原窗口或终端会话重连后仍可粘贴。如果发送时还没连上，文字会留在框内，连上后再点「粘贴」即可。目标窗口已切换或关闭时，面板会关闭并提示未粘贴。关闭面板会清空文本框。
+
+应用内复制的内容尚未写入本机时，优先使用该次复制。管理员可在服务端配置的 `[input]` 下打开 `enable_clipboard`。
+
 ## 双向同步和生命周期
 
 - 每次 selection 变化增加 revision。异步读取管道绑定启动时的 revision；发生新选择、超过 16 MiB 或 10 秒未读完时丢弃旧读取。
@@ -56,6 +64,8 @@ HTTP 兼容路径仅写入纯文本，多 MIME 快照使用其中的 `text/plain
 
 ```bash
 node --test scripts/clipboard_test.mjs
+# 先构建前端，使用本地 Chromium 和 WebKit
+npm --prefix web/ivnc run build && node --test scripts/touch_paste_test.mjs
 # 需要本机 Chrome、Node 和 openssl；使用临时证书/浏览器配置，默认不授予剪贴板权限
 node scripts/clipboard_ui_smoke.mjs
 cargo test --features tls --lib

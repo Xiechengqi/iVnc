@@ -34,6 +34,7 @@ const STRINGS = {
 // Touch order and short names. AI and display mode supply their own labels.
 const TOUCH_TOOLS = [
     ['#keyboard-toggle', '键盘', 'Keyboard'],
+    ['#paste-btn', '粘贴', 'Paste'],
     ['#agent-toggle'],
     ['#upload-btn', '上传文件', 'Upload'],
     ['#download-btn', '下载文件', 'Downloads'],
@@ -705,7 +706,7 @@ export function createToolbar({ element, canReorder = false, canRename = false, 
         ];
         for (let index = ordered.length - 1; index >= 0; index--) {
             const { node, label, place, available, inUse, touchIndex } = ordered[index];
-            if (available && !available()) { node.remove(); continue; }
+            if ((!floating && place === 'touch') || (available && !available())) { node.remove(); continue; }
             let parent = tools;
             if (floating) parent = menu;
             else if (inUse?.()) parent = status;
@@ -1008,6 +1009,9 @@ export function createToolbar({ element, canReorder = false, canRename = false, 
     listen(viewport, 'scroll', () => { updateOverflow(); positionEditor(); if (appMenu) placePanel(appMenuPanel, appMenu.key); }, { passive: true });
     listen(previous, 'click', () => viewport.scrollBy({ left: -Math.max(100, viewport.clientWidth * .7), behavior: 'smooth' }));
     listen(next, 'click', () => viewport.scrollBy({ left: Math.max(100, viewport.clientWidth * .7), behavior: 'smooth' }));
+    // Keep the active editor and its pending remote copy through a touch tap.
+    // Cancelling pointerdown instead would suppress the click in Safari.
+    listen(assist, 'mousedown', event => event.preventDefault());
     listen(assist, 'pointerdown', (event) => {
         if (event.button !== 0 || !assistActive()) return;
         assistIgnoreClick = false;

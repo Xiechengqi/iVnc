@@ -145,6 +145,7 @@ const localNavigation = page => page.evaluate(() => {
 // exercise both presentations of the same elements, including detached tools.
 const touchTools = [
     ['keyboard-toggle', '键盘', 'Keyboard', '显示键盘', 'Show keyboard'],
+    ['paste-btn', '粘贴', 'Paste'],
     ['agent-toggle', 'AI 操作', 'AI operation'],
     ['upload-btn', '上传文件', 'Upload', '上传文件到桌面', 'Upload file to desktop'],
     ['download-btn', '下载文件', 'Downloads'],
@@ -168,11 +169,11 @@ async function touchPanel(page, motion = 'reduce') {
         fixture.omit = [];
         fixture.toolsUsed = [];
         document.querySelector('#desktop').onclick = () => fixture.toolsUsed.push('desktop');
-        for (const id of ['agent-toggle', 'pin-toggle', 'toolbar-display-mode', 'keyboard-toggle',
+        for (const id of ['agent-toggle', 'pin-toggle', 'toolbar-display-mode', 'keyboard-toggle', 'paste-btn',
             'web-back', 'web-forward', 'web-reload', 'upload-btn', 'download-btn', 'mic-toggle',
             'camera-toggle', 'proxy-btn', 'terminal-btn', 'console-btn']) {
             const tool = tools.find(t => t[0] === id);
-            const button = ['keyboard-toggle', 'agent-toggle', 'download-btn', 'toolbar-display-mode', 'mic-toggle', 'camera-toggle'].includes(id);
+            const button = ['keyboard-toggle', 'paste-btn', 'agent-toggle', 'download-btn', 'toolbar-display-mode', 'mic-toggle', 'camera-toggle'].includes(id);
             const node = document.createElement(button ? 'button' : 'div');
             node.className = 'taskbar-pin';
             if (id === 'toolbar-display-mode') node.classList.add(id);
@@ -195,7 +196,7 @@ async function touchPanel(page, motion = 'reduce') {
                 event.stopPropagation();
                 fixture.toolsUsed.push([id, document.querySelector('.toolbar-more-menu').hidden]);
             };
-            const place = ['agent-toggle', 'keyboard-toggle', 'upload-btn', 'console-btn'].includes(id) ? 'bar'
+            const place = id === 'paste-btn' ? 'touch' : ['agent-toggle', 'keyboard-toggle', 'upload-btn', 'console-btn'].includes(id) ? 'bar'
                 : id.startsWith('web-') ? 'navigation' : ['download-btn', 'terminal-btn'].includes(id) ? 'wide' : 'more';
             fixture.toolbar.addTool(node, { place, toggle: id === 'pin-toggle', available: () => !fixture.omit.includes(id) });
         }
@@ -426,7 +427,7 @@ const cases = [
         const stored = await page.evaluate(() => JSON.parse(localStorage.getItem('ivnc.toolbar-assist.v1')));
         assert.equal(stored.edge, 'bottom');
     }, '?tools=left', true],
-    ...['left', 'right', 'top', 'bottom'].map(edge => [`touch panel at the ${edge} edge keeps all 14 labels readable across rotations and languages`, async page => {
+    ...['left', 'right', 'top', 'bottom'].map(edge => [`touch panel at the ${edge} edge keeps all 15 labels readable across rotations and languages`, async page => {
         const { assist, menu } = await touchPanel(page);
         assert.equal(await assist.getAttribute('aria-controls'), await menu.getAttribute('id'));
         assert.equal(await assist.getAttribute('aria-expanded'), 'false');
@@ -577,7 +578,7 @@ const cases = [
         const fewer = await menu.boundingBox();
         assert(fewer.height < full.height && fewer.y > full.y);
         assert.deepEqual(await names('.toolbar-assist-menu'), [
-            'keyboard-toggle', 'agent-toggle', 'upload-btn', 'terminal-btn', 'console-btn', 'toolbar-display-mode',
+            'keyboard-toggle', 'paste-btn', 'agent-toggle', 'upload-btn', 'terminal-btn', 'console-btn', 'toolbar-display-mode',
             'pin-toggle', 'mic-toggle', 'camera-toggle', 'proxy-btn', 'unknown',
         ]);
         await page.evaluate(() => { fixture.omit = []; fixture.toolbar.refreshTools(); });
