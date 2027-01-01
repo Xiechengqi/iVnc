@@ -222,6 +222,32 @@ async function fit(page) {
     assert.deepEqual(errors, []);
 }
 
+async function lightAppearance(page, api, base) {
+    const colors = selector => page.locator(selector).evaluate(root => {
+        const read = element => {
+            const { backgroundColor, color, borderColor } = getComputedStyle(element);
+            return { backgroundColor, color, borderColor };
+        };
+        return {
+            surface: read(root), header: read(root.querySelector('header')),
+            chat: read(root.querySelector('.agent-chat')), composer: read(root.querySelector('.chat-box')),
+        };
+    });
+    async function appearance(colorScheme) {
+        await page.emulateMedia({ colorScheme });
+        await page.goto(base + '/ai');
+        await ready(page);
+        const chat = await colors('.ai-page');
+        await page.goto(base + '/');
+        await page.locator('#agent-toggle').click();
+        await visible(page, '.agent-sidebar .chat-input');
+        return { page: chat, sidebar: await colors('.agent-sidebar') };
+    }
+    const light = await appearance('light');
+    assert.deepEqual(await appearance('dark'), light);
+    for (const surface of Object.values(light)) assert.equal(surface.chat.backgroundColor, 'rgb(255, 255, 255)');
+}
+
 async function conversation(page, api, base, label) {
     const input = page.locator('.chat-input');
     const shot = async name => {
@@ -336,11 +362,11 @@ test('AI conversation page', async t => {
             const browser = await engines[name].launch({ headless: true, ...(name === 'chromium' && process.env.CHROME_BIN ? { executablePath: process.env.CHROME_BIN } : {}) });
             try {
                 const jpeg = await samplePicture(browser);
-                async function run(label, viewport, colorScheme, scenario, locale = 'zh-CN', timezoneId = 'Asia/Shanghai') {
+                async function run(label, viewport, scenario, locale = 'zh-CN', timezoneId = 'Asia/Shanghai') {
                     await t.test(label, async () => {
                         api = agent(jpeg);
                         const context = await browser.newContext({ viewport, hasTouch: viewport.width <= 390, isMobile: viewport.width <= 390,
-                            locale, colorScheme, reducedMotion: 'reduce', timezoneId });
+                            locale, reducedMotion: 'reduce', timezoneId });
                         const errors = [], requests = new Set();
                         context.on('page', page => {
                             page.setDefaultTimeout(5000);
@@ -363,7 +389,7 @@ test('AI conversation page', async t => {
                                     assert.doesNotMatch(bytes.toString(), /RTCPeerConnection|RTCSessionDescription|\/webrtc|ivnc-core/);
                                     sizes[file] = bytes.length;
                                 }
-                                if (label === 'desktop-light') t.diagnostic(JSON.stringify(sizes));
+                                if (label === 'desktop') t.diagnostic(JSON.stringify(sizes));
                                 assert(![...requests].some(url => /video|webrtc|signaling|ws-config/.test(url)));
                             }
                             assert.deepEqual(errors, []);
@@ -373,54 +399,48 @@ test('AI conversation page', async t => {
                         } finally { await context.close(); }
                     });
                 }
-                await run('answer parser, literal text and size limits', desktop, 'light', answerParser);
-                await run('illustrated list at 390 px', phone, 'dark', illustratedAnswer);
-                await run('illustrated list on desktop', desktop, 'light', illustratedAnswer);
-                await run('answer times across calendar and daylight saving boundaries', desktop, 'light', answerCalendar, 'en-US', 'America/New_York');
-                await run('answer times at midnight and on wake', phone, 'light', answerMidnight);
+                await run('chat page and sidebar stay light under either color preference', desktop, lightAppearance);
+                await run('answer parser, literal text and size limits', desktop, answerParser);
+                await run('illustrated list at 390 px', phone, illustratedAnswer);
+                await run('illustrated list on desktop', desktop, illustratedAnswer);
+                await run('answer times across calendar and daylight saving boundaries', desktop, answerCalendar, 'en-US', 'America/New_York');
+                await run('answer times at midnight and on wake', phone, answerMidnight);
                 for (const locale of ['zh-CN', 'en-US']) {
-                    await run(`assistant click permission at 320 px ${locale}`, { width: 320, height: 640 }, 'dark', clickPermission, locale);
-                    await run(`application memories at 320 px ${locale}`, { width: 320, height: 640 }, locale === 'zh-CN' ? 'dark' : 'light', memories, locale);
-                    await run(`application list examples and one-tap starts ${locale}`, { width: 320, height: 568 }, 'light', pageExamples, locale);
-                    await run(`answer times only for finished tasks with valid timestamps ${locale}`, phone, 'dark', answerStates, locale);
+                    await run(`assistant click permission at 320 px ${locale}`, { width: 320, height: 640 }, clickPermission, locale);
+                    await run(`application memories at 320 px ${locale}`, { width: 320, height: 640 }, memories, locale);
+                    await run(`application list examples and one-tap starts ${locale}`, { width: 320, height: 568 }, pageExamples, locale);
+                    await run(`answer times only for finished tasks with valid timestamps ${locale}`, phone, answerStates, locale);
                 }
                 for (const [device, viewport] of Object.entries({ desktop, phone })) {
-                    for (const color of ['light', 'dark']) {
-                        const label = device + '-' + color;
-                        await run(label, viewport, color, conversation);
-                        await run(label + ' recent actions and fixed controls', viewport, color, recentActions);
-                        await run(label + ' activity and model wait time', viewport, color, activity);
-                        await run(label + ' messages, unsafe text, long answer and IME', viewport, color, textAndInput);
-                        await run(label + ' 200 conversations, two pages, drafts and recovery', viewport, color, historyAndConnections);
-                        await run(label + ' picture rate and keyboard', viewport, color, pictureAndViewport);
-                        await run(label + ' login, settings, panel, reuse and desktop links', viewport, color, entryPoints, 'en-US');
-                    }
+                    await run(device, viewport, conversation);
+                    await run(device + ' recent actions and fixed controls', viewport, recentActions);
+                    await run(device + ' activity and model wait time', viewport, activity);
+                    await run(device + ' messages, unsafe text, long answer and IME', viewport, textAndInput);
+                    await run(device + ' 200 conversations, two pages, drafts and recovery', viewport, historyAndConnections);
+                    await run(device + ' picture rate and keyboard', viewport, pictureAndViewport);
+                    await run(device + ' login, settings, panel, reuse and desktop links', viewport, entryPoints, 'en-US');
                 }
                 for (const width of [320, 390, 1280]) {
                     const viewport = { width, height: width === 1280 ? 800 : 568 };
-                    for (const locale of ['zh-CN', 'en-US']) for (const color of ['light', 'dark']) {
-                        await run(`first-${width}-${locale}-${color}`, viewport, color, firstScreen, locale);
-                    }
-                }
-                await run('answer or confirm an action in Chinese', phone, 'light', questionReplies);
-                await run('answer or confirm an action in English', desktop, 'dark', questionReplies, 'en-US');
-                for (const width of [320, 390]) for (const locale of ['zh-CN', 'en-US']) {
-                    await run(`question link ${width} ${locale}`, { width, height: 844 }, 'light', questionLink, locale);
-                }
-                await run('model errors in Chinese', phone, 'light', modelErrors);
-                await run('model errors in English', desktop, 'dark', modelErrors, 'en-US');
-                await run('follow-ups while tidying, stop races and drafts', phone, 'light', tidyingFollowUp);
-                for (const viewport of [desktop, phone, { width: 320, height: 640 }]) {
-                    for (const color of ['light', 'dark']) {
-                        await run(`answer times ${viewport.width} ${color}`, viewport, color, answerTimes);
-                    }
                     for (const locale of ['zh-CN', 'en-US']) {
-                        for (const color of ['light', 'dark']) {
-                            await run(['table', viewport.width, locale, color].join('-'), viewport, color, answerTable, locale);
-                        }
-                        await run(`tidying ${viewport.width} ${locale}`, viewport, 'light', tidying, locale);
-                        await run(`answer picture ${viewport.width} ${locale}`, viewport, 'light', answerPicture, locale);
-                        await run(`pages viewed ${viewport.width} ${locale}`, viewport, 'light', webPages, locale);
+                        await run(`first-${width}-${locale}`, viewport, firstScreen, locale);
+                    }
+                }
+                await run('answer or confirm an action in Chinese', phone, questionReplies);
+                await run('answer or confirm an action in English', desktop, questionReplies, 'en-US');
+                for (const width of [320, 390]) for (const locale of ['zh-CN', 'en-US']) {
+                    await run(`question link ${width} ${locale}`, { width, height: 844 }, questionLink, locale);
+                }
+                await run('model errors in Chinese', phone, modelErrors);
+                await run('model errors in English', desktop, modelErrors, 'en-US');
+                await run('follow-ups while tidying, stop races and drafts', phone, tidyingFollowUp);
+                for (const viewport of [desktop, phone, { width: 320, height: 640 }]) {
+                    await run(`answer times ${viewport.width}`, viewport, answerTimes);
+                    for (const locale of ['zh-CN', 'en-US']) {
+                        await run(['table', viewport.width, locale].join('-'), viewport, answerTable, locale);
+                        await run(`tidying ${viewport.width} ${locale}`, viewport, tidying, locale);
+                        await run(`answer picture ${viewport.width} ${locale}`, viewport, answerPicture, locale);
+                        await run(`pages viewed ${viewport.width} ${locale}`, viewport, webPages, locale);
                     }
                 }
             } finally { await browser.close(); }
@@ -641,16 +661,23 @@ async function answerParser(page, api, base) {
 }
 
 async function answerTable(page, api, base, label) {
-    await page.addInitScript(useClipboard => {
-        const writeText = text => { window.copied = text; };
-        Object.defineProperty(navigator, 'clipboard', { value: useClipboard ? { writeText } : undefined });
-        if (!useClipboard) document.execCommand = command => {
-            const el = document.activeElement;
-            if (command !== 'copy' || el.tagName !== 'TEXTAREA') return false;
-            writeText(el.value.slice(el.selectionStart, el.selectionEnd));
-            return true;
-        };
-    }, label.endsWith('light'));
+    async function checkCopy(button, expected) {
+        for (const useClipboard of [true, false]) {
+            await page.evaluate(useClipboard => {
+                window.copied = null;
+                const writeText = text => { window.copied = text; };
+                Object.defineProperty(navigator, 'clipboard', { configurable: true, value: useClipboard ? { writeText } : undefined });
+                document.execCommand = command => {
+                    const el = document.activeElement;
+                    if (useClipboard || command !== 'copy' || el.tagName !== 'TEXTAREA') return false;
+                    writeText(el.value.slice(el.selectionStart, el.selectionEnd));
+                    return true;
+                };
+            }, useClipboard);
+            await button.click();
+            assert.equal(await page.evaluate(() => window.copied), expected);
+        }
+    }
     await page.goto(base + '/ai');
     const en = label.includes('en-US'), input = page.locator('.chat-input');
     const title = en ? 'Douban Top 250 movies · Top 10' : '豆瓣电影 Top250 前 10 名：';
@@ -700,8 +727,7 @@ async function answerTable(page, api, base, label) {
         assert.equal(await box.getAttribute('tabindex'), null);
         assert.equal(await box.getAttribute('aria-label'), null);
     }
-    await page.locator('.chat-copy').click();
-    assert.equal(await page.evaluate(() => window.copied), copy);
+    await checkCopy(page.locator('.chat-copy'), copy);
     const position = () => box.evaluate(async el => {
         await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
         return el.getBoundingClientRect().top;
@@ -724,8 +750,7 @@ async function answerTable(page, api, base, label) {
     api.update({ ...finish, summary: plain });
     await hasText(page, '.chat-text', plain);
     assert(await page.locator('.chat-text').last().evaluate(el => el.childNodes.length === 1 && el.firstChild.nodeType === 3));
-    await page.locator('.chat-copy').last().click();
-    assert.equal(await page.evaluate(() => window.copied), plain);
+    await checkCopy(page.locator('.chat-copy').last(), plain);
     await page.reload();
     await visible(page, '.chat-table');
     assert.equal(await box.locator('tbody tr').count(), 10);
@@ -735,8 +760,7 @@ async function answerTable(page, api, base, label) {
     });
     const browser = page.context().browser().browserType().name();
     await page.screenshot({ path: path.join(shots, label + '-' + browser + '.png'), scale: 'css' });
-    await page.locator('.chat-copy').first().click();
-    assert.equal(await page.evaluate(() => window.copied), copy);
+    await checkCopy(page.locator('.chat-copy').first(), copy);
     if (page.viewportSize().width === 1280) {
         await page.setViewportSize({ width: 320, height: 640 });
         await visible(page, '.chat-table[tabindex="0"][aria-label]');

@@ -1156,7 +1156,6 @@ const cases = [
 
         await page.setViewportSize({width:320,height:640});
         for (const en of [true,false]) {
-            await page.emulateMedia({colorScheme:en?'dark':'light'});
             if (!en) await openSettingsActions(frame, '#lang-toggle');
             await edit();
             const names=section.getByRole('group',{name:en?'Names':'叫法',exact:true});
