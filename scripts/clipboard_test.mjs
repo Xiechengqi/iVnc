@@ -21,6 +21,7 @@ function setup(options = {}) {
         permissions: options.permissions, clipboard: { writeText: options.write || (async text => writes.push(text)) } } });
     const rtc = { _send_channel: { readyState: 'open', bufferedAmount: 0 }, sendDataChannelMessage: message => { sent.push(message); return true; } };
     const controller = createClipboard({ webrtc: rtc, overlay, imeTarget: () => null, isActive: () => active, getTarget: () => 3,
+        getPasteWindow: options.getPasteWindow,
         report: error => errors.push(error), onCopyState: state => states.push(state), diagnostic: detail => diagnostics.push(detail) });
     controller.connected();
     controller.message('clipboard_caps', { version: 1, enabled: true, max_bytes: 16 * 1024 * 1024, chunk_bytes: 12288 });
@@ -103,6 +104,146 @@ test('unread paste releases keys and a click once in order and allows the next p
         assert.deepEqual(t.sent.slice(before).filter(m => !m.startsWith('paste,')), input);
         assert.deepEqual(t.requests('cancel'), []);
         assert.deepEqual(t.errors, []);
+    } finally { t.controller.destroy(); }
+});
+
+test('touch paste shares Ctrl+V ordering, chunking and limits and alone reports unread', async () => {
+    const t = setup();
+    try {
+        const text = '一\n😄'.repeat(25600);
+        t.controller.message('clipboard_caps', { version: 1, enabled: true, max_bytes: 204800, chunk_bytes: 4096 });
+        assert(t.controller.pasteText(text));
+        const [start] = t.requests('start');
+        assert.deepEqual(start, { type: 'start', id: 1, target: 3, shortcut: 'ctrl-v', size: 204800 });
+        const chunks = t.requests('chunk').map(c => Buffer.from(c.data, 'base64'));
+        assert.equal(chunks.length, 50);
+        assert.deepEqual(Buffer.concat(chunks), Buffer.from(text));
+        assert.equal(t.overlay.readOnly, true);
+        const key = t.controller.sendInput('kd,97');
+        t.paste('native');
+        assert(!t.sent.includes('kd,97'));
+        assert.equal(t.requests('start').length, 1);
+        t.controller.message('paste_ack', { id: start.id, status: 'unread', revision: 1 });
+        assert.equal(await key, true);
+        assert.equal(t.requests('start').length, 2);
+        t.controller.message('paste_ack', { id: 2, status: 'unread', revision: 2 });
+        await tick();
+        assert.deepEqual(t.errors, ['unread']);
+        assert(!t.controller.pasteText(text + '!'));
+        assert.deepEqual(t.errors, ['unread', 'limit']);
+        assert.equal(t.requests('start').length, 2);
+        assert(t.controller.pasteText('OK'));
+        t.ack(); await tick();
+        assert.deepEqual(t.requests('cancel'), []);
+    } finally { t.controller.destroy(); }
+});
+
+test('touch paste waits for the current remote copy and reuses it after a failed local write', async () => {
+    const t = setup({ write: async () => { throw Error(); } });
+    try {
+        t.controller.noteCopy();
+        assert(t.controller.preparePaste().remote);
+        t.controller.pasteText('stale');
+        assert.equal(t.requests('start').length, 0);
+        t.controller.receive('remote', { origin: 'remote', revision: 1 });
+        await tick();
+        t.ack(); await tick();
+        assert(t.controller.preparePaste().remote);
+        t.controller.pasteText('');
+        t.ack(); await tick();
+        assert.deepEqual(t.requests('chunk').map(c => Buffer.from(c.data, 'base64').toString()), ['remote', 'remote']);
+        assert.deepEqual(t.errors, []);
+    } finally { t.controller.destroy(); }
+});
+
+test('touch paste follows the same window key across a reconnect, using its current numeric ID', async () => {
+    let win = { id: 0, key: 'first' };
+    const t = setup({ getPasteWindow: () => win });
+    try {
+        const target = t.controller.preparePaste();
+        t.focus(t.assist);
+        t.controller.suspend();
+        t.focus(t.overlay);
+        assert(t.controller.pasteText('ok', target));
+        assert.equal(t.requests('start')[0].target, 0);
+        t.ack(); await tick();
+        win = { id: 0, key: 'replacement' };
+        assert(!t.controller.pasteText('stale', target));
+        const next = t.controller.preparePaste();
+        t.setActive(false);
+        assert(!t.controller.pasteText('inactive', next));
+        t.setActive(true);
+        t.controller.disconnected();
+        assert.equal(t.controller.pasteError(next), 'disconnected');
+        t.controller.connected();
+        assert.equal(t.controller.pasteError(next), 'disconnected', 'wait for clipboard negotiation');
+        t.controller.message('clipboard_caps', { version: 1, enabled: true, max_bytes: 1024, chunk_bytes: 1024 });
+        win = { id: 4, key: 'replacement' };
+        assert(t.controller.pasteText('back', next));
+        t.ack(); await tick();
+        win = null;
+        assert(!t.controller.pasteText('gone', next));
+        assert(!t.controller.preparePaste());
+        assert.deepEqual(t.errors, ['window_changed', 'disconnected', 'window_changed', 'no_app']);
+        assert.deepEqual(t.requests('start').map(start => start.target), [0, 4]);
+    } finally { t.controller.destroy(); }
+});
+
+test('a replacement clipboard controller can resolve a stable window but cannot reuse a legacy ID', async () => {
+    let win = { id: 0, key: 'same' };
+    const first = setup({ getPasteWindow: () => win });
+    const stable = first.controller.preparePaste();
+    win = { id: 0, appId: 'browser' };
+    const legacy = first.controller.preparePaste();
+    first.controller.destroy();
+    const t = setup({ getPasteWindow: () => win });
+    try {
+        assert(!t.controller.pasteText('unsafe', legacy));
+        assert(!t.controller.pasteText('missing key', stable));
+        win = { id: 2, key: 'same' };
+        assert(t.controller.pasteText('recovered', stable));
+        t.ack(); await tick();
+        assert.deepEqual(first.requests('start'), []);
+        assert.deepEqual(t.requests('start').map(start => start.target), [2]);
+        assert.deepEqual(t.errors, ['window_changed', 'window_changed']);
+    } finally { t.controller.destroy(); }
+});
+
+test('applied hints use the input state at send time and never apply to Ctrl+V', async () => {
+    let textEnabled;
+    const t = setup({ getPasteWindow: () => ({ id: 3, key: 'same', textEnabled }) });
+    try {
+        for (const enabled of [undefined, true, false]) {
+            textEnabled = !enabled;
+            const target = t.controller.preparePaste();
+            textEnabled = enabled;
+            assert(t.controller.pasteText('from tool', target));
+            textEnabled = !enabled;
+            t.ack(); await tick();
+            assert.deepEqual(t.errors, enabled === false ? ['no_field'] : []);
+        }
+        textEnabled = false;
+        t.controller.beginPaste(t.event(), 'ctrl-v'); t.paste('keyboard');
+        t.ack(); await tick();
+        assert(t.controller.pasteText('not read'));
+        t.controller.message('paste_ack', { id: t.requests('commit').at(-1).id, status: 'unread' });
+        await tick();
+        assert.deepEqual(t.errors, ['no_field', 'unread']);
+    } finally { t.controller.destroy(); }
+});
+
+test('touch paste preflight reports sync off, unsupported and disconnected before any transfer', () => {
+    const t = setup();
+    try {
+        t.controller.message('clipboard_caps', { version: 1, enabled: false, max_bytes: 1024, chunk_bytes: 1024 });
+        assert(!t.controller.pasteText('off'));
+        assert.equal(t.controller.beginPaste(t.event(), 'ctrl-v'), false);
+        t.controller.connected();
+        assert(!t.controller.preparePaste());
+        t.rtc._send_channel.readyState = 'closed';
+        assert(!t.controller.preparePaste());
+        assert.deepEqual(t.errors, ['sync_off', 'unsupported', 'disconnected']);
+        assert.equal(t.requests('start').length, 0);
     } finally { t.controller.destroy(); }
 });
 

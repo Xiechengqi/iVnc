@@ -287,5 +287,15 @@ export function createTerminalSession({ term, tt, setStatus, retryButton, firstS
         document.removeEventListener('visibilitychange', visible);
     }
 
-    return { connect, resize, render, destroy, ready: () => ready };
+    function preparePaste() {
+        const sessionId = id;
+        function pasteError() {
+            if (destroyed || restarting || id !== sessionId) return 'window_changed';
+            if (!ready || recovery.offline || document.hidden || socket?.readyState !== WebSocket.OPEN) return 'disconnected';
+            return null;
+        }
+        return pasteError() ? null : { pasteError, pasteText: text => term.paste(text) };
+    }
+
+    return { connect, resize, render, destroy, ready: () => ready, preparePaste };
 }
