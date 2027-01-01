@@ -89,6 +89,11 @@ async function point(selector, inside = false) {
     })()`);
 }
 async function click(selector, inside = false) { const p = await point(selector,inside); await clickPoint(p.x,p.y); }
+async function showSettingsActions(inside) {
+    if (await (inside ? con : evaluate)(`!!document.querySelector('#settings-more[aria-expanded="false"]')?.offsetWidth`)) {
+        await click('#settings-more', inside);
+    }
+}
 // The toolbar moves while a reloaded page adds its tools and tabs.
 let settled='';
 async function terminalButtonSettled() {
@@ -188,9 +193,14 @@ try {
     await evaluate(`window.__desktopInput=[];const rtc=window.__ivncWebRTC,send=rtc.sendDataChannelMessage.bind(rtc);rtc.sendDataChannelMessage=m=>{if(/^(i,[0-9]+,)?(m2?|kd|ku|u),/.test(m))__desktopInput.push(m);return send(m)};`);
     await click('#console-btn');
     await waitFor('console frame',()=>evaluate(`!!${consoleWindow}?.document.querySelector('#f-app-type + .console-select')`));
-    assert(await con(`(() => {const n=document.querySelector('.nav-list').getBoundingClientRect(),l=document.querySelector('#lang-toggle').getBoundingClientRect(),tabs=[...document.querySelectorAll('.nav-item')].map(n=>n.getBoundingClientRect());return Math.abs(tabs[0].top-tabs[2].top)<1&&l.left>n.right&&document.querySelector('.console-main').offsetLeft<40})()`));
+    assert(await con(`(() => {
+        const n=document.querySelector('.nav-list').getBoundingClientRect(),more=document.querySelector('#settings-more');
+        const l=(more.offsetWidth?more:document.querySelector('#lang-toggle')).getBoundingClientRect();
+        const tabs=[...document.querySelectorAll('.nav-item')].map(n=>n.getBoundingClientRect());
+        return Math.abs(tabs[0].top-tabs[2].top)<1&&l.left>n.right&&l.right<=innerWidth&&document.querySelector('.console-main').offsetLeft<40;
+    })()`));
     await click('#nav-apps',true); await waitFor('apps',()=>con(`document.querySelectorAll('#app-list tr[data-app-id]').length>=2`));
-    pass('embedded console has horizontal navigation and an independent language button');
+    pass('embedded console has horizontal navigation and separate settings actions');
 
     await openAdd(); await click('#f-app-type + .console-select',true);
     assert(await con(`document.querySelector('#f-app-type + .console-select').getAttribute('aria-expanded')==='true'`));
@@ -321,10 +331,12 @@ try {
     await con(`document.querySelector('#f-name').value='New draft';__held.shift()();window.fetch=__realFetch`);await delay(150);
     assert.equal(await con(`document.querySelector('#f-name').value`),'New draft');await closeChild();
     // A message such as "saved" lies over the buttons for a moment; clicks still reach them.
+    await showSettingsActions(true);
     assert(await con(`(()=>{const n=document.querySelector('#toast'),old=n.className,b=document.querySelector('#lang-toggle').getBoundingClientRect();n.className='toast show toast-ok';n.textContent='A message that is wide enough to cover the buttons';
         const hit=document.elementFromPoint(b.x+b.width/2,b.y+b.height/2);n.className=old;return hit?.id==='lang-toggle'})()`),'message covers the language button');
     // The first language follows the browser, which may be either one.
     if(await con(`document.querySelector('#lang-toggle').textContent!=='English'`)){await click('#lang-toggle',true);await waitFor('Chinese labels',()=>con(`document.querySelector('#nav-overview').textContent==='概览'`));}
+    await showSettingsActions(true);
     await click('#lang-toggle',true);await waitFor('English labels',()=>con(`document.querySelector('#nav-overview').textContent==='Overview'`));
     await openAdd();assert.equal(await con(`document.querySelector('#f-app-type + .console-select').textContent`),'Desktop App');await closeChild();
     pass('remote probes are scoped to their dialog; translated selectors retain their value and disabled state');
@@ -522,8 +534,10 @@ try {
     await key('Escape','Escape',27);assert(await evaluate(`document.querySelector('#modal').classList.contains('show')`));
     await clickPoint(3,3);assert(!await evaluate(`document.querySelector('#modal').classList.contains('show')`));
     await call('Emulation.setDeviceMetricsOverride',{width:375,height:600,deviceScaleFactor:2,mobile:false});await delay(100);
-    assert(await evaluate(`document.documentElement.scrollWidth<=innerWidth&&document.querySelector('#lang-toggle').getBoundingClientRect().right<=innerWidth`));
+    await showSettingsActions(false);
+    assert(await evaluate(`document.documentElement.scrollWidth<=innerWidth&&document.querySelector('#lang-toggle').offsetWidth>0&&document.querySelector('#lang-toggle').getBoundingClientRect().right<=innerWidth`));
     await screenshot('console-narrow.png');
+    if (await evaluate(`document.querySelector('#settings-more').getAttribute('aria-expanded')==='true'`)) await click('#settings-more');
     await click('#add-app-btn');await click('#market-custom');await click('#f-app-type + .console-select');
     await key('Home','Home',36);await key('ArrowDown','ArrowDown',40);await key('Enter','Enter',13);
     await click('#app-more-label');

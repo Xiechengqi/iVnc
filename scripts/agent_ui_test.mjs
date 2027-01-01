@@ -2,6 +2,7 @@
 // BROWSERS=chromium narrows local iteration; default covers Chromium and WebKit.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { openSettingsActions } from './settings_actions.mjs';
 import { memoryEntries, checkMemoryLines, checkUndo, memoryOffer, checkOffer, saveOffer } from './agent_memory_cases.mjs';
 import { errorCases, checkErrorCard } from './agent_error_cases.mjs';
 import { readFileSync, mkdtempSync, mkdirSync, rmSync } from 'node:fs';
@@ -2235,7 +2236,7 @@ const cases=[
  assert(await page.locator('#agent-recommendation').isVisible());
  await page.locator('#agent-api').selectOption('chat');
  await shot(page,'settings-recommended-390',{fullPage:true});
- await page.locator('#lang-toggle').click();
+ await openSettingsActions(page, '#lang-toggle');
  await assertText(page,'#agent-recommendation','We recommend deepseek-flash for fast replies. Screenshots are sent to DeepSeek.');
  await assertText(page,'#agent-recommend','Fill in recommended settings');
  assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));

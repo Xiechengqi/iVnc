@@ -1,16 +1,53 @@
-.settings-actions { display: flex; flex: 0 0 auto; align-items: center; gap: 6px; }
-.settings-actions .settings-action {
+.settings-width { position: absolute; inset: 0 0 auto; height: 0; }
+.settings-measure { overflow: clip; }
+.settings-measure nav { flex: none; width: max-content; }
+.settings-measure nav button { font-weight: 700; }
+.settings-measure .settings-actions { flex: 1; min-width: 0; }
+.settings-actions { position: relative; display: flex; flex: none; align-items: center; gap: 6px; }
+.settings-actions button {
     display: inline-flex; align-items: center; justify-content: center; gap: 6px;
     min-width: 38px; min-height: 38px; padding: 6px 10px; border: 1px solid #dfe6e9;
     border-radius: 6px; background: #fff; color: #34495e;
     font: 13px/1.4 system-ui, sans-serif; white-space: nowrap; cursor: pointer;
 }
-.settings-actions .settings-action:hover { background: #eef6ff; border-color: #8fc2ee; }
-.settings-actions .settings-action:focus-visible,
+.settings-actions button:hover { background: #eef6ff; border-color: #8fc2ee; }
+.settings-actions button:focus-visible,
 .settings-dialog :focus-visible { outline: 2px solid #0984e3; outline-offset: 2px; }
 .settings-actions .settings-signout, .settings-actions .settings-shutdown { color: #b52b2b; }
 .settings-actions .settings-shutdown:hover { background: #fff1f1; border-color: #e7aaaa; }
 .settings-actions [hidden], .settings-dialog [hidden] { display: none !important; }
+#settings-more { display: none; flex: none; }
+.settings-measure #settings-more, .settings-compact #settings-more { display: inline-flex; }
+#settings-menu { display: flex; flex: none; gap: inherit; }
+@media (min-width: 761px) {
+    /* Keep the original square sign-out button on the desktop. */
+    :not(.settings-compact) > .settings-actions .settings-signout span { display: none; }
+}
+.settings-compact #settings-menu {
+    position: absolute; top: calc(100% + 4px); right: 0; z-index: 1;
+    flex-direction: column; gap: 0; width: max-content; max-width: calc(100vw - 24px);
+    max-height: calc(100dvh - 100% - 20px); overflow-y: auto; overscroll-behavior: contain;
+    padding: 4px; border: 1px solid #dfe6e9; border-radius: 8px; background: #fff;
+    box-shadow: 0 4px 16px #1f293729;
+}
+.settings-compact #settings-more[aria-expanded="false"] + #settings-menu { display: none; }
+.settings-compact #settings-menu button {
+    flex: none; justify-content: flex-start; min-height: 44px; padding: 6px 10px;
+    border-color: transparent; font-size: 13px; outline-offset: -2px;
+}
+.settings-compact .settings-language::before { content: ""; width: 16px; }
+.settings-compact .settings-shutdown { margin-top: 6px; }
+@media (max-height: 300px) {
+    .settings-compact { padding-block: 4px; }
+    .settings-compact #settings-menu { top: 100%; max-height: calc(100dvh - 100% - 6px); padding-block: 2px; }
+}
+.settings-wrap { padding: 4px; gap: 4px; }
+.settings-wrap nav {
+    display: grid; grid-template-columns: repeat(var(--settings-columns), minmax(0, 1fr)); gap: 0 4px;
+}
+.settings-wrap nav button { padding: 0; font-size: clamp(12px, 4vw, 14px); }
+.settings-wrap .settings-actions { align-self: stretch; }
+.settings-wrap #settings-more { flex-direction: column; gap: 2px; width: 48px; height: 100%; padding: 0; }
 .settings-dialog-bg {
     display: none; position: fixed; inset: 0; z-index: 100;
     padding: 12px; background: #0008; align-items: center; justify-content: center;
@@ -72,8 +109,7 @@
 .settings-log-success { color: #9ee8c5; }
 @media (max-width: 760px) {
     .settings-actions { gap: 4px; }
-    .settings-actions .settings-action { min-width: 40px; min-height: 44px; padding: 6px; }
-    .settings-actions .settings-action span { display: none; }
+    .settings-actions button { min-width: 40px; min-height: 44px; padding: 6px; }
     .settings-actions .settings-language { font-size: 12px; }
     .settings-dialog-bg .settings-dialog { padding: 16px; }
 }

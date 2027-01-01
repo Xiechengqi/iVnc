@@ -3,6 +3,7 @@
 import test from 'node:test';
 import { openCustomApp, chooseCustomApp } from './custom_app_form.mjs';
 import assert from 'node:assert/strict';
+import { openSettingsActions } from './settings_actions.mjs';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
@@ -475,7 +476,7 @@ const cases = [
         for (const lang of ['zh', 'en']) {
             if (lang === 'en') {
                 await page.locator('#modal-cancel').click();
-                await page.locator('#lang-toggle').click();
+                await openSettingsActions(page, '#lang-toggle');
                 await add(page); await selectChrome(page);
             }
             await page.screenshot({ path: `/tmp/ivnc-chrome-form-mobile-${lang}.png` });

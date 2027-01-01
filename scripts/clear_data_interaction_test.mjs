@@ -2,6 +2,7 @@
 // API calls are intercepted; no real application data is touched.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { openSettingsActions } from './settings_actions.mjs';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
@@ -165,7 +166,7 @@ const cases = [
         const before = await page.locator('#clear-categories .clear-category-name').first().textContent();
         await page.locator('#clear-cancel-btn').click();
         await closed(page);
-        await page.locator('#lang-toggle').click();
+        await openSettingsActions(page, '#lang-toggle');
         await page.locator('tr[data-app-id="builtin-chrome"] .btn-clear').click();
         await page.locator('#clear-modal.show').waitFor();
         const after = await page.locator('#clear-categories .clear-category-name').first().textContent();
