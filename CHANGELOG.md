@@ -73,6 +73,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `apps.before-isolation.db` backup, `public-ipv4` probe and `scripts/remote_isolation_smoke.py`
 
 ### Fixed
+- Fixed a rare startup race that left an independent app running while every connection to it failed with “Connection refused”.
 - The [built-in mobile keyboard](docs/MOBILE_INPUT.md#内置键盘) keeps the keys in place while typing Chinese. Pinyin and candidates stay readable over any background, and the toolbar is accessible when there are no candidates.
 - The [web terminal](docs/TERMINAL.md) opens with the default settings for non-root users, skips inaccessible working directories and unusable shells, and shows the reason below the retry prompt if startup fails.
 - Independent apps can start without sound or microphone input when the `pulseaudio` program is missing. They keep their private audio settings so they cannot fall back to the host PulseAudio server.

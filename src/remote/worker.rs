@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs,
     io::{Read, Write},
+    net::{Ipv4Addr, TcpListener},
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
     os::unix::fs::{DirBuilderExt, PermissionsExt},
     os::unix::process::ExitStatusExt,
@@ -24,7 +25,7 @@ static PARENT_CONFIG: OnceLock<Config> = OnceLock::new();
 static PARENT_RUNTIME: OnceLock<std::sync::Arc<crate::runtime_settings::RuntimeSettings>> =
     OnceLock::new();
 static WORKER: OnceLock<Launch> = OnceLock::new();
-static READY_FD: OnceLock<RawFd> = OnceLock::new();
+static READY: OnceLock<fs::File> = OnceLock::new();
 static WINDOW_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn window_seen() {
@@ -383,28 +384,60 @@ fn inherit_fds(cmd: &mut tokio::process::Command, fds: Vec<RawFd>) {
     }
 }
 
-/// Reads a short message from a pipe without blocking the runtime. Writers may
-/// keep the pipe open, so reading stops once `complete` accepts the data or at EOF.
-fn read_pipe(fd: OwnedFd, complete: fn(&[u8]) -> bool) -> tokio::sync::oneshot::Receiver<Vec<u8>> {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    std::thread::spawn(move || {
-        let mut file = fs::File::from(fd);
-        let mut data = Vec::new();
-        let mut chunk = [0; 256];
-        while data.len() < 4096 && !complete(&data) {
-            match file.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => data.extend_from_slice(&chunk[..n]),
-            }
-        }
-        let _ = tx.send(data);
-    });
-    rx
+const HTTP_FD: &str = "IVNC_HTTP_LISTENER_FD";
+const READY_FD: &str = "IVNC_READY_FD";
+
+/// The supervisor's copy lives exactly through spawn, including on error.
+fn spawn_worker(
+    mut worker: tokio::process::Command,
+    mut inherited: Vec<RawFd>,
+    config: &mut Config,
+) -> Result<tokio::process::Child, String> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .map_err(|e| format!("Cannot bind application HTTP listener: {e}"))?;
+    config.http.port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    worker.env(HTTP_FD, listener.as_raw_fd().to_string());
+    inherited.push(listener.as_raw_fd());
+    inherit_fds(&mut worker, inherited);
+    worker
+        .spawn()
+        .map_err(|e| format!("Cannot start application worker: {e}"))
 }
 
-fn free_port() -> Result<u16, String> {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
-    Ok(listener.local_addr().map_err(|e| e.to_string())?.port())
+/// Claim each inherited descriptor once, before spawning any helpers.
+fn inherited_fd(name: &str) -> Result<OwnedFd, String> {
+    let value = std::env::var(name);
+    std::env::remove_var(name);
+    let fd = value
+        .map_err(|_| format!("Missing worker descriptor {name}"))?
+        .parse::<RawFd>()
+        .map_err(|_| format!("Invalid worker descriptor {name}"))?;
+    // Only descriptors explicitly passed across exec have CLOEXEC clear.
+    if fd <= 2
+        || unsafe { libc::fcntl(fd, libc::F_GETFD) } != 0
+        || unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0
+    {
+        return Err(format!("Invalid worker descriptor {name}"));
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn http_listener(fd: OwnedFd, port: u16) -> Result<TcpListener, String> {
+    use rustix::net::{ipproto, sockopt};
+    if sockopt::socket_acceptconn(&fd) != Ok(true)
+        || sockopt::socket_protocol(&fd) != Ok(Some(ipproto::TCP))
+    {
+        return Err("Invalid worker HTTP descriptor: expected a listening TCP socket".into());
+    }
+    let listener = TcpListener::from(fd);
+    let expected = (Ipv4Addr::LOCALHOST, port).into();
+    if listener.local_addr().ok() != Some(expected) {
+        return Err(format!("Worker HTTP listener must be bound to {expected}"));
+    }
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("Cannot set worker HTTP listener nonblocking: {e}"))?;
+    Ok(listener)
 }
 
 async fn parent_exited(parent: i32) {
@@ -458,10 +491,12 @@ pub async fn supervise(path: &Path) -> Result<(), String> {
         return Err("Cannot track application processes".into());
     }
     let root = launch.root.clone();
+    let app_log = crate::apps::native::log_path(&launch.app.id);
     let lock = try_runtime_lock(&root, true).map_err(|e| {
         if e.kind() == std::io::ErrorKind::WouldBlock {
             record_failure(
                 &root,
+                &app_log,
                 "Application runtime is already owned by another supervisor",
             )
         } else {
@@ -479,7 +514,7 @@ pub async fn supervise(path: &Path) -> Result<(), String> {
         started = start_runtime(launch, &runtime_dir, &camera_files) => match started {
             Ok(Some(runtime)) => runtime.run(parent, &mut term).await,
             Ok(None) => Stop::Ended(Ok(())),
-            Err(message) => Stop::Ended(Err(record_failure(&root, &message))),
+            Err(message) => Stop::Ended(Err(record_failure(&root, &app_log, &message))),
         },
         _ = term.recv() => Stop::Signalled,
         _ = parent_exited(parent) => Stop::Ended(Ok(())),
@@ -507,7 +542,7 @@ enum Stop {
 }
 
 /// Records why a runtime failed before it became ready and returns the message.
-fn record_failure(root: &Path, message: &str) -> String {
+fn record_failure(root: &Path, app_log: &Path, message: &str) -> String {
     let failure = Failure {
         message: truncate(message, FAILURE_LENGTH),
     };
@@ -515,6 +550,13 @@ fn record_failure(root: &Path, message: &str) -> String {
         &root.join(FAILURE_FILE),
         &serde_json::to_vec(&failure).unwrap(),
     );
+    if let Ok(mut log) = append_log(app_log) {
+        let _ = writeln!(
+            log,
+            "\n[iVnc] Application startup failed: {}",
+            failure.message
+        );
+    }
     failure.message
 }
 
@@ -564,7 +606,6 @@ async fn start_runtime(
         .mode(0o700)
         .create(runtime_dir)
         .map_err(|e| format!("Cannot create application runtime directory: {e}"))?;
-    launch.config.http.port = free_port()?;
     let bus = super::notifications::attach(&mut launch, runtime_dir).await;
     // The launch description, including the worker password, travels through a
     // pipe and is never written where the application can read it.
@@ -579,7 +620,7 @@ async fn start_runtime(
         .arg("--app-worker")
         .arg(format!("/proc/self/fd/{}", launch_read.as_raw_fd()))
         .env("XDG_RUNTIME_DIR", runtime_dir)
-        .env("IVNC_READY_FD", ready_write.as_raw_fd().to_string())
+        .env(READY_FD, ready_write.as_raw_fd().to_string())
         .env(
             "IVNC_HOME",
             crate::paths::app_dir(&launch.app.id).join("worker-state"),
@@ -588,75 +629,24 @@ async fn start_runtime(
     let camera_fds: Vec<_> = cameras.iter().map(AsRawFd::as_raw_fd).collect();
     let mut inherited = vec![launch_read.as_raw_fd(), ready_write.as_raw_fd()];
     inherited.extend_from_slice(&camera_fds);
-    inherit_fds(&mut worker, inherited);
-    let mut child = worker
-        .spawn()
-        .map_err(|e| format!("Cannot start application worker: {e}"))?;
+    let mut child = spawn_worker(worker, inherited, &mut launch.config)?;
     drop((launch_read, ready_write));
     let description = serde_json::to_vec(&(&launch, camera_fds)).map_err(|e| e.to_string())?;
     std::thread::spawn(move || {
         let _ = fs::File::from(launch_write).write_all(&description);
     });
-    let mut ready = read_pipe(ready_read, |d| d.starts_with(b"ready"));
     let port = launch.config.http.port;
-    let http = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(1))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let mut application_ready = false;
-    let mut healthy = false;
-    for _ in 0..600 {
-        if !application_ready {
-            match ready.try_recv() {
-                Ok(data) if data.starts_with(b"ready") => application_ready = true,
-                Ok(data) => return Err(worker_failure(&data)),
-                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-                    return Err(worker_failure(&[]))
-                }
-                Err(_) => {}
-            }
-        }
-        if !healthy {
-            healthy = http
-                .get(format!("http://127.0.0.1:{port}/health"))
-                .send()
-                .await
-                .is_ok_and(|r| r.status().is_success());
-        }
-        if application_ready && healthy {
-            // A short-lived command can already have finished by the first
-            // health check, while the worker is still cleaning up.
-            if let Some((status, _)) = application_exit(&launch.root, &launch.generation) {
-                return if status.success() {
-                    Ok(None)
-                } else {
-                    Err(format!("Application exited: {status}"))
-                };
-            }
-            break;
-        }
-        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-            // The worker may have reported why just before it exited.
-            if !application_ready {
-                if let Ok(Ok(data)) = tokio::time::timeout(Duration::from_secs(1), &mut ready).await
-                {
-                    application_ready = data.starts_with(b"ready");
-                    if !application_ready && !data.is_empty() {
-                        return Err(worker_failure(&data));
-                    }
-                }
-            }
-            // The user may close the app before the first successful health check.
-            if application_ready && status.success() {
-                return Ok(None);
-            }
-            return Err(format!("Application worker exited: {status}"));
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+    if !wait_for_worker(&mut child, ready_read, port).await? {
+        return Ok(None);
     }
-    if !(application_ready && healthy) {
-        return Err("Application worker did not become ready".into());
+    // A short-lived command can already have finished by the first health
+    // check, while the worker is still cleaning up.
+    if let Some((status, _)) = application_exit(&launch.root, &launch.generation) {
+        return if status.success() {
+            Ok(None)
+        } else {
+            Err(format!("Application exited: {status}"))
+        };
     }
     let endpoint = Endpoint {
         port,
@@ -675,15 +665,95 @@ async fn start_runtime(
     }))
 }
 
-/// Why the worker failed to start the application, from what it wrote to its
-/// readiness channel. The application cannot reach that channel.
-fn worker_failure(data: &[u8]) -> String {
-    match data.strip_prefix(STARTUP_FAILED) {
-        Some(reason) => truncate(&String::from_utf8_lossy(reason), FAILURE_LENGTH),
-        None => "Application worker exited during startup; see the application log".into(),
+/// A queued probe can wait a full second. Keep it in flight across readiness
+/// messages, and race both against worker exit and a single startup deadline.
+/// A clean close before the first successful probe returns false.
+async fn wait_for_worker(
+    child: &mut tokio::process::Child,
+    ready: OwnedFd,
+    port: u16,
+) -> Result<bool, String> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::time::{sleep, sleep_until, Instant};
+
+    let pipe = tokio::net::unix::pipe::Receiver::from_owned_fd(ready).map_err(|e| e.to_string())?;
+    let mut reports = BufReader::new(pipe).lines();
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(1))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let health = async {
+        let url = format!("http://127.0.0.1:{port}/health");
+        loop {
+            match http.get(&url).send().await {
+                Ok(response) if response.status().is_success() => return,
+                // A timeout already paced this attempt. Queue the next probe now.
+                Err(error) if error.is_timeout() => continue,
+                _ => sleep(Duration::from_millis(100)).await,
+            }
+        }
+    };
+    tokio::pin!(health);
+    let mut deadline = Instant::now() + Duration::from_secs(60);
+    let mut application_ready = false;
+    let mut healthy = false;
+    let mut exited = None;
+    let mut closed = false;
+    loop {
+        let starting = !closed && exited.is_none();
+        // Check pending reports and exit before publishing a healthy endpoint.
+        tokio::select! {
+            biased;
+            line = reports.next_line(), if !closed => match line.map_err(|e| e.to_string())?.as_deref() {
+                Some("ready") => application_ready = true,
+                Some(error) => return Err(error.strip_prefix(STARTUP_FAILED).unwrap_or(error).into()),
+                None => closed = true,
+            },
+            result = child.wait(), if exited.is_none() => {
+                exited = Some(result.map_err(|e| e.to_string())?);
+            },
+            _ = sleep_until(deadline) => break,
+            _ = &mut health, if starting && !healthy => healthy = true,
+            _ = std::future::ready(()), if starting && healthy && application_ready => return Ok(true),
+        }
+        // EOF and SIGCHLD can arrive in either order. Drain the last report
+        // and distinguish a normal close without waiting for the HTTP probe.
+        if closed && exited.is_some() {
+            break;
+        }
+        if closed || exited.is_some() {
+            deadline = deadline.min(Instant::now() + Duration::from_millis(100));
+        }
     }
+    if let Some(status) = exited {
+        if application_ready && status.success() {
+            return Ok(false);
+        }
+        return Err(format!("Application worker exited: {status}"));
+    }
+    if closed {
+        return Err("Application worker closed its readiness channel during startup".into());
+    }
+    Err("Application worker did not become ready".into())
 }
-const STARTUP_FAILED: &[u8] = b"failed: ";
+
+const STARTUP_FAILED: &str = "failed: ";
+
+/// Application startup and HTTP startup run concurrently. Keep the write end
+/// available for HTTP failures even if the app has already sent "ready".
+/// Each bounded line fits in one atomic pipe write.
+fn report_startup(result: Result<(), &str>) -> Result<(), String> {
+    let report = match result {
+        Ok(()) => "ready\n".to_owned(),
+        Err(error) => format!("{STARTUP_FAILED}{}\n", truncate(error, FAILURE_LENGTH)),
+    };
+    READY
+        .get()
+        .ok_or("Missing readiness channel")?
+        .write_all(report.as_bytes())
+        .map_err(|e| e.to_string())
+}
 
 impl Runtime {
     async fn run(mut self, parent: i32, term: &mut tokio::signal::unix::Signal) -> Stop {
@@ -702,8 +772,27 @@ impl Runtime {
     }
 }
 
-/// Runs before any threads exist.
-pub fn prepare(path: &Path) -> Result<Config, String> {
+/// Runs before any threads or private audio helpers exist.
+pub fn prepare(path: &Path) -> Result<(Config, TcpListener), String> {
+    READY
+        .set(inherited_fd(READY_FD)?.into())
+        .map_err(|_| "Worker already initialized")?;
+    // Release builds abort before Tokio can deliver a JoinError.
+    #[cfg(panic = "abort")]
+    {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |panic| {
+            let message = format!("Application worker {panic}").replace('\n', " ");
+            let _ = report_startup(Err(&message));
+            previous(panic);
+        }));
+    }
+    prepare_inner(path).inspect_err(|error| {
+        let _ = report_startup(Err(error));
+    })
+}
+
+fn prepare_inner(path: &Path) -> Result<(Config, TcpListener), String> {
     let (mut launch, camera_fds): (Launch, Vec<RawFd>) =
         serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
@@ -714,15 +803,7 @@ pub fn prepare(path: &Path) -> Result<Config, String> {
     {
         unsafe { libc::close(fd) };
     }
-    // The readiness descriptor stays with the worker and never reaches the application.
-    if let Some(fd) = std::env::var("IVNC_READY_FD")
-        .ok()
-        .and_then(|v| v.parse::<RawFd>().ok())
-    {
-        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
-        let _ = READY_FD.set(fd);
-    }
-    std::env::remove_var("IVNC_READY_FD");
+    let listener = http_listener(inherited_fd(HTTP_FD)?, launch.config.http.port)?;
     let runtime_dir = std::env::var("XDG_RUNTIME_DIR").map_err(|_| "Missing runtime directory")?;
     fs::create_dir_all(&runtime_dir).map_err(|e| e.to_string())?;
     fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o700))
@@ -740,7 +821,7 @@ pub fn prepare(path: &Path) -> Result<Config, String> {
     WORKER
         .set(launch)
         .map_err(|_| "Worker already initialized")?;
-    Ok(config)
+    Ok((config, listener))
 }
 
 fn wait_for(path: &Path, child: &mut std::process::Child, what: &str) -> Result<(), String> {
@@ -829,6 +910,27 @@ pub fn application_failed() -> bool {
     APPLICATION_FAILED.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// The worker cannot keep running without its web service. Stop the compositor
+/// through its normal shutdown path, preserving the failure for the watchdog.
+pub async fn watch_web_service(
+    service: tokio::task::JoinHandle<Result<(), Box<dyn std::error::Error + Send + Sync>>>,
+    running: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    use std::sync::atomic::Ordering;
+    let result = service.await;
+    if !running.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    let error = match result {
+        Ok(Ok(())) => return,
+        Ok(Err(error)) => format!("Application web service failed: {error}"),
+        Err(error) => format!("Application web service task failed: {error}"),
+    };
+    APPLICATION_FAILED.store(true, Ordering::SeqCst);
+    let _ = report_startup(Err(&error));
+    eprintln!("{error}");
+}
+
 /// Start the application only after its private display exists.
 pub fn start_application() -> Result<(), String> {
     if !is_worker() {
@@ -841,18 +943,7 @@ pub fn start_application() -> Result<(), String> {
             let result = start_application_inner();
             // The supervisor learns the outcome, and why startup failed, over a
             // channel the application cannot reach.
-            let report = match &result {
-                Ok(()) => b"ready".to_vec(),
-                Err(error) => [STARTUP_FAILED, error.as_bytes()].concat(),
-            };
-            let reported = READY_FD
-                .get()
-                .ok_or_else(|| "Missing readiness channel".to_string())
-                .and_then(|fd| {
-                    unsafe { fs::File::from_raw_fd(*fd) }
-                        .write_all(&report)
-                        .map_err(|e| e.to_string())
-                });
+            let reported = report_startup(result.as_ref().copied().map_err(String::as_str));
             if let Err(error) = result.and(reported) {
                 eprintln!("Application startup failed: {error}");
                 unsafe {
@@ -1361,25 +1452,283 @@ mod tests {
         }
     }
 
+    fn test_launch(root: &Path) -> Launch {
+        Launch {
+            app: ManagedApp::for_test("app", AppType::DesktopApp),
+            config: Config::default(),
+            root: root.to_owned(),
+            generation: super::super::token(),
+            verbose: false,
+            env: Vec::new(),
+            profile_home: Some(PathBuf::from("/home/user")),
+        }
+    }
+
     #[test]
     fn launch_description_is_removed_once_read() {
         let root = std::env::temp_dir().join(format!("ivnc-launch-{}", super::super::token()));
         fs::create_dir_all(&root).unwrap();
         let path = root.join("launch.json");
-        let launch = Launch {
-            app: ManagedApp::for_test("app", AppType::DesktopApp),
-            config: Config::default(),
-            root: root.clone(),
-            generation: super::super::token(),
-            verbose: false,
-            env: Vec::new(),
-            profile_home: Some(PathBuf::from("/home/user")),
-        };
+        let launch = test_launch(&root);
         private_write(&path, &serde_json::to_vec(&launch).unwrap()).unwrap();
         assert_eq!(read_launch(&path).unwrap().generation, launch.generation);
         assert!(!path.exists());
         assert!(read_launch(&path).is_err());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    // Re-exec only the test harness, with the real descriptor handoff and
+    // launch description. Closing stdin lets the test end the web service.
+    fn test_worker(root: &Path, mode: &str) -> (tokio::process::Child, OwnedFd, u16) {
+        let mut launch = test_launch(root);
+        launch.config.audio.enabled = false;
+        launch.config.uplink.enabled = false;
+        launch.config.input.upload_dir = root.to_string_lossy().into_owned();
+        let (read, write) = pipe().unwrap();
+        let (ready, report) = pipe().unwrap();
+        let mut cmd = tokio::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "remote::worker::tests::worker_child",
+            "--nocapture",
+        ])
+        .env("IVNC_TEST_WORKER", mode)
+        .env(
+            "IVNC_TEST_LAUNCH",
+            format!("/proc/self/fd/{}", read.as_raw_fd()),
+        )
+        .env("XDG_RUNTIME_DIR", root)
+        .env(READY_FD, report.as_raw_fd().to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(open_log(&root.join("runtime.log")).unwrap())
+        .kill_on_drop(true);
+        let child = spawn_worker(
+            cmd,
+            vec![read.as_raw_fd(), report.as_raw_fd()],
+            &mut launch.config,
+        )
+        .unwrap();
+        drop((read, report));
+        serde_json::to_writer(fs::File::from(write), &(&launch, Vec::<RawFd>::new())).unwrap();
+        (child, ready, launch.config.http.port)
+    }
+
+    #[test]
+    fn worker_child() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        use tokio::io::AsyncReadExt;
+
+        let Ok(mode) = std::env::var("IVNC_TEST_WORKER") else {
+            return;
+        };
+        if mode == "missing" {
+            std::env::remove_var(HTTP_FD);
+        }
+        let path = std::env::var("IVNC_TEST_LAUNCH").unwrap();
+        let (config, listener) = prepare(Path::new(&path)).unwrap_or_else(|e| {
+            eprintln!("{e}");
+            std::process::exit(1)
+        });
+        assert_eq!(listener.local_addr().unwrap().port(), config.http.port);
+        assert!(std::env::var_os(HTTP_FD).is_none());
+        assert!(rustix::io::fcntl_getfd(&listener)
+            .unwrap()
+            .contains(rustix::io::FdFlags::CLOEXEC));
+        assert!(rustix::fs::fcntl_getfl(&listener)
+            .unwrap()
+            .contains(rustix::fs::OFlags::NONBLOCK));
+        assert!(Command::new("sh")
+            .args([
+                "-c",
+                &format!("test ! -e /proc/self/fd/{}", listener.as_raw_fd())
+            ])
+            .status()
+            .unwrap()
+            .success());
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            let running = Arc::new(AtomicBool::new(true));
+            let flag = running.clone();
+            report_startup(Ok(())).unwrap();
+            let service = tokio::spawn(async move {
+                if mode == "panic" {
+                    panic!("test server panic");
+                }
+                if mode == "late" || mode == "shutdown" {
+                    let app =
+                        axum::Router::new().route("/health", axum::routing::get(|| async { "ok" }));
+                    let mut stdin = tokio::io::stdin();
+                    tokio::select! {
+                        _ = axum::serve(listener, app) => panic!("server stopped"),
+                        _ = stdin.read_u8() => {}
+                    }
+                    if mode == "shutdown" {
+                        flag.store(false, Ordering::SeqCst);
+                    }
+                }
+                Err("test server error".into())
+            });
+            watch_web_service(service, running.clone()).await;
+            assert!(!running.load(Ordering::SeqCst));
+        });
+        std::process::exit(i32::from(application_failed()));
+    }
+
+    fn assert_refused(port: u16) {
+        assert_ne!(port, 0);
+        let error = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
+    }
+
+    #[tokio::test]
+    async fn concurrent_workers_keep_distinct_listeners_until_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut first, ready, port) = test_worker(dir.path(), "shutdown");
+        let (mut second, other_ready, other_port) = test_worker(dir.path(), "late");
+        assert_ne!(port, other_port);
+        // Child::wait closes stdin unless the test takes it first.
+        let stop_first = first.stdin.take();
+        let stop_second = second.stdin.take();
+        assert!(wait_for_worker(&mut first, ready, port).await.unwrap());
+        assert!(wait_for_worker(&mut second, other_ready, other_port)
+            .await
+            .unwrap());
+        for (mut child, stop, port, code) in [
+            (first, stop_first, port, 0),
+            (second, stop_second, other_port, 1),
+        ] {
+            drop(stop);
+            assert_eq!(child.wait().await.unwrap().code(), Some(code));
+            assert_refused(port);
+        }
+        let log = fs::read_to_string(dir.path().join("runtime.log")).unwrap();
+        assert_eq!(log.matches("test server error").count(), 1);
+        assert!(failure(dir.path()).is_none());
+    }
+
+    #[tokio::test]
+    async fn worker_startup_reports_listener_and_service_failures_even_after_app_ready() {
+        for (mode, reason) in [
+            ("missing", HTTP_FD),
+            ("error", "test server error"),
+            ("panic", "test server panic"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let log = dir.path().join("app.log");
+            let (mut child, ready, port) = test_worker(dir.path(), mode);
+            let message = wait_for_worker(&mut child, ready, port).await.unwrap_err();
+            assert_eq!(child.wait().await.unwrap().code(), Some(1));
+            assert!(message.contains(reason), "{message}");
+            record_failure(dir.path(), &log, &message);
+            assert_eq!(failure(dir.path()).unwrap().message, message);
+            assert!(fs::read_to_string(log).unwrap().contains(reason));
+            assert_refused(port);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_spawn_releases_the_listener_immediately() {
+        // A concurrent fork in another test could briefly hold a copy until exec.
+        if std::env::var_os("IVNC_TEST_FAILED_SPAWN").is_none() {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "remote::worker::tests::failed_spawn_releases_the_listener_immediately",
+                ])
+                .env("IVNC_TEST_FAILED_SPAWN", "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let mut config = Config::default();
+        assert!(spawn_worker(
+            tokio::process::Command::new("/dev/null"),
+            vec![],
+            &mut config
+        )
+        .is_err());
+        assert_refused(config.http.port);
+    }
+
+    #[test]
+    fn worker_rejects_non_sockets_connected_sockets_and_the_wrong_port() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _peer = std::net::TcpStream::connect(addr).unwrap();
+        let (connected, _) = listener.accept().unwrap();
+        for fd in [pipe().unwrap().0, connected.into()] {
+            assert!(http_listener(fd, addr.port())
+                .unwrap_err()
+                .contains("listening TCP socket"));
+        }
+        assert!(http_listener(listener.into(), 0)
+            .unwrap_err()
+            .contains("127.0.0.1:0"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_probes_time_out_without_extending_startup() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (ready, _writer) = pipe().unwrap();
+        let mut child = tokio::process::Command::new("sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let started = tokio::time::Instant::now();
+        let result =
+            wait_for_worker(&mut child, ready, listener.local_addr().unwrap().port()).await;
+        assert_eq!(
+            result.unwrap_err(),
+            "Application worker did not become ready"
+        );
+        assert_eq!(started.elapsed().as_secs(), 60);
+        child.kill().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_pending_probe_cannot_hide_a_failure_or_an_early_clean_exit() {
+        for close in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (read, write) = pipe().unwrap();
+            let mut report = fs::File::from(write);
+            let mut child = tokio::process::Command::new("cat")
+                .stdin(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let stdin = child.stdin.take();
+            let port = listener.local_addr().unwrap().port();
+            let mut start = std::pin::pin!(wait_for_worker(&mut child, read, port));
+            let _unanswered = tokio::select! {
+                connection = listener.accept() => connection.unwrap(),
+                result = &mut start => panic!("premature result: {result:?}"),
+            };
+            report.write_all(b"ready\n").unwrap();
+            if close {
+                drop(stdin);
+            } else {
+                report.write_all(b"failed: HTTP failed\n").unwrap();
+            }
+            let result = tokio::time::timeout(Duration::from_millis(500), start)
+                .await
+                .unwrap();
+            if close {
+                assert_eq!(result, Ok(false));
+            } else {
+                assert_eq!(result.unwrap_err(), "HTTP failed");
+            }
+        }
     }
 
     #[test]
