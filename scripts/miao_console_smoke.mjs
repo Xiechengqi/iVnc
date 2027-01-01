@@ -113,6 +113,10 @@ try {
                 throw Error('UI condition timed out');
             };
             await wait(() => document.querySelector('.nav-item[data-section="apps"]'));
+            await wait(() => document.querySelector('#signout-btn:not([hidden])'));
+            const more = document.querySelector('#settings-more');
+            if (more.offsetWidth) more.click();
+            if (!document.querySelector('#settings-password').offsetWidth || !document.querySelector('#signout-btn').offsetWidth) throw Error('console account actions are missing');
             document.querySelector('.nav-item[data-section="apps"]').click();
             await wait(() => Array.from(document.querySelectorAll('#app-list tr')).some(row => row.querySelector('strong')?.textContent === 'Miao'));
             const row = Array.from(document.querySelectorAll('#app-list tr')).find(row => row.querySelector('strong')?.textContent === 'Miao');

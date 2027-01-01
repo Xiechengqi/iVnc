@@ -1,6 +1,7 @@
 // Local-only extension of auth_smoke.mjs: real IP login, proxy trust, revocation
 // and settings UI. Uses the parent's isolated homes and process cleanup.
 import assert from 'node:assert/strict';
+import { openSettingsActions } from './settings_actions.mjs';
 import path from 'node:path';
 import { readFileSync, statSync, writeFileSync, renameSync, mkdirSync, rmSync } from 'node:fs';
 
@@ -107,7 +108,7 @@ export async function runAccessChecks({ startServer, stopServer, launchServer, r
             assert.equal(await page.evaluate(async () => (await (await fetch('/auth/session')).json()).method), 'ip_whitelist');
             assert.equal(passwordRequests.length, 0);
             await page.reload(); await page.locator('#nav-overview').waitFor();
-            await page.locator('#signout-btn').click(); await page.waitForURL(/\/auth\/login/);
+            await openSettingsActions(page, '#signout-btn'); await page.waitForURL(/\/auth\/login/);
             await page.locator('#login-form').waitFor();
             assert(await page.locator('#ip-login').isVisible());
             await page.reload(); await page.locator('#login-form').waitFor();

@@ -3,6 +3,7 @@
 // IVNC_BIN=target/debug/ivnc node scripts/auth_smoke.mjs
 // IVNC_TEST_HTTP_HOST=<local LAN IP> also exercises an untrusted HTTP origin.
 import assert from 'node:assert/strict';
+import { openSettingsActions } from './settings_actions.mjs';
 import { spawn } from 'node:child_process';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, openSync, closeSync, rmSync } from 'node:fs';
 import { tmpdir, networkInterfaces } from 'node:os';
@@ -185,10 +186,10 @@ async function openSettings(page) {
 }
 async function confirmShutdown(page, scope, server) {
     page.setDefaultTimeout(15000);
-    await scope.locator('#settings-shutdown').click();
+    await openSettingsActions(scope, '#settings-shutdown');
     await scope.locator('#shutdown-cancel').click();
     assert.equal((await request(server, '/health')).status, 200, 'cancelling must leave the service running');
-    await scope.locator('#settings-shutdown').click();
+    await openSettingsActions(scope, '#settings-shutdown');
     const accepted = page.waitForResponse(response=>new URL(response.url()).pathname==='/api/shutdown' && response.request().method()==='POST', {timeout:15000});
     await scope.locator('#shutdown-ok').click();
     const response = await accepted;
@@ -268,11 +269,12 @@ try {
             assert.equal(await page.locator('#taskbar #signout-btn, #taskbar #update-btn, #taskbar [title="修改密码"], #taskbar [title="Change password"]').count(), 0);
             await openSettings(page);
             const settings = page.frameLocator('#settings-frame');
+            await openSettingsActions(settings);
             await settings.locator('#settings-password').waitFor();
             assert(await settings.locator('#settings-update').isVisible());
             assert(await settings.locator('#signout-btn').isVisible());
             await page.screenshot({ path: path.join(work, `${name}-${server.tls ? 'https' : 'http'}-settings.png`) });
-            await settings.locator('#settings-password').click();
+            await openSettingsActions(settings, '#settings-password');
             await settings.locator('#pwd-new').fill('cancelled-password');
             await settings.locator('#pwd-cancel').click();
             assert(await page.locator('.web-settings-modal').isVisible());
@@ -305,7 +307,7 @@ try {
             const other = await context.newPage(); await other.goto(server.origin + '/console'); await other.locator('#nav-overview').waitFor();
             await other.screenshot({ path: path.join(work, `${name}-${server.tls ? 'https' : 'http'}-console.png`) });
             const oldCookie = `${cookie.name}=${cookie.value}`;
-            await other.locator('#signout-btn').click();
+            await openSettingsActions(other, '#signout-btn');
             await other.waitForURL(/\/auth\/login/); await page.waitForURL(/\/auth\/login/);
             assert.equal((await request(server, '/api/apps', { headers: { Cookie: oldCookie } })).status, 401);
             const marker = (await context.cookies()).find(c => c.name.startsWith('ivnc_session_'));
@@ -408,11 +410,13 @@ try {
     await formLogin(settingsPage, restricted);
     await openSettings(settingsPage);
     const settings = settingsPage.frameLocator('#settings-frame');
+    await openSettingsActions(settings);
     await settings.locator('#settings-password').waitFor();
     assert((await settingsPage.locator('#settings-frame').getAttribute('src')).endsWith('/settings.html'));
     const anotherPage = await settingsContext.newPage(); await anotherPage.goto(restricted.origin + '/settings.html');
+    await openSettingsActions(anotherPage);
     await anotherPage.locator('#settings-password').waitFor();
-    await settings.locator('#settings-password').click();
+    await openSettingsActions(settings, '#settings-password');
     await settings.locator('#pwd-new').fill('mypasswd'); await settings.locator('#pwd-confirm').fill('mypasswd');
     await settings.locator('#pwd-ok').click();
     await settings.locator('#pwd-msg').filter({hasText:'不能使用公开的默认密码'}).waitFor();
@@ -433,6 +437,7 @@ try {
     const noAuthSocket = await terminal(open, {}); noAuthSocket.close();
     const noAuthBrowser = await engines.chromium.launch({ executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome', args: ['--no-sandbox', '--disable-dev-shm-usage'] }); browsers.push(noAuthBrowser);
     const noAuthPage = await noAuthBrowser.newPage(); await noAuthPage.goto(open.origin + '/settings.html');
+    await openSettingsActions(noAuthPage);
     await noAuthPage.locator('#settings-update').waitFor();
     assert.equal(await noAuthPage.locator('#settings-password').isVisible(), false);
     assert.equal(await noAuthPage.locator('#signout-btn').isVisible(), false);

@@ -5,7 +5,7 @@ import styles from './settings-actions.css?inline';
 
 const STRINGS = {
     zh: {
-        settings: '设置', password: '修改密码', update: '重启或升级', shutdown: '关机', language: '切换为英文',
+        settings: '设置', more: '更多', password: '修改密码', update: '重启或升级', shutdown: '关机', language: '切换为英文',
         ...passwordText.zh,
         passwordChanged: '密码已修改，所有连接需要重新登录。',
         passwordNotice: '修改后所有连接需要重新登录。新密码重启后仍有效。忘记密码时，请在服务器上修改配置文件中的密码并重启。',
@@ -35,7 +35,7 @@ const STRINGS = {
         shutdownUncertain: '连接中断，无法确认关机结果，请检查服务状态。',
     },
     en: {
-        settings: 'Settings', password: 'Change password', update: 'Restart or upgrade', shutdown: 'Shut down', language: 'Switch to Chinese',
+        settings: 'Settings', more: 'More', password: 'Change password', update: 'Restart or upgrade', shutdown: 'Shut down', language: 'Switch to Chinese',
         ...passwordText.en,
         passwordChanged: 'Password changed. All connections must sign in again.',
         passwordNotice: 'All connections must sign in again. The new password survives restarts. If you forget it, change it in the server configuration file and restart iVnc.',
@@ -78,17 +78,24 @@ export function createSettingsActions(element, dialogs, appsUrl) {
     }
     element.classList.add('settings-actions');
     element.innerHTML = `
-        <button id="settings-password" class="settings-action" type="button" hidden>${icon('<rect x="4" y="10" width="16" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/>')}<span></span></button>
-        <button id="settings-update" class="settings-action" type="button">${icon('<path d="M21 3v6h-6M3 21v-6h6M3 10a9 9 0 0 1 15-5l3 4M21 14A9 9 0 0 1 6 19l-3-4"/>')}<span></span></button>
-        <button id="settings-shutdown" class="settings-action settings-shutdown" type="button">${icon('<path d="M12 2v10M6.3 5.6a9 9 0 1 0 11.4 0"/>')}<span></span></button>
-        <button id="lang-toggle" class="settings-action settings-language" type="button"></button>
-        <button id="signout-btn" class="settings-action settings-signout" type="button" hidden>${icon('<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/>')}</button>`;
+        <button id="settings-more" type="button" aria-expanded="false" aria-controls="settings-menu">${icon('<path d="M5 12h.01M12 12h.01M19 12h.01" stroke-width="4"/>')}<span></span></button>
+        <div id="settings-menu">
+            <button id="settings-password" class="settings-action" type="button" hidden>${icon('<rect x="4" y="10" width="16" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/>')}<span></span></button>
+            <button id="settings-update" class="settings-action" type="button">${icon('<path d="M21 3v6h-6M3 21v-6h6M3 10a9 9 0 0 1 15-5l3 4M21 14A9 9 0 0 1 6 19l-3-4"/>')}<span></span></button>
+            <button id="settings-shutdown" class="settings-action settings-shutdown" type="button">${icon('<path d="M12 2v10M6.3 5.6a9 9 0 1 0 11.4 0"/>')}<span></span></button>
+            <button id="lang-toggle" class="settings-action settings-language" type="button"></button>
+            <button id="signout-btn" class="settings-action settings-signout" type="button" hidden>${icon('<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/>')}<span></span></button>
+        </div>`;
+    const more = element.querySelector('#settings-more');
     const password = element.querySelector('#settings-password');
     const update = element.querySelector('#settings-update');
     const shutdown = element.querySelector('#settings-shutdown');
     const language = element.querySelector('#lang-toggle');
-    bindLogoutButton(element.querySelector('#signout-btn'));
+    const signout = element.querySelector('#signout-btn');
+    bindLogoutButton(signout);
     const translate = () => {
+        more.querySelector('span').textContent = settingsText('more');
+        signout.querySelector('span').textContent = signout.title;
         for (const [button, key] of [[password, 'password'], [update, 'update'], [shutdown, 'shutdown']]) {
             button.title = settingsText(key); button.setAttribute('aria-label', settingsText(key));
             button.querySelector('span').textContent = settingsText(key);
@@ -99,11 +106,80 @@ export function createSettingsActions(element, dialogs, appsUrl) {
     translate();
     const untranslate = onLangChange(translate);
     const unauth = onAuthChange(value => { password.hidden = !value.enabled; });
+    setupSettingsBar(element, more, language, shutdown, dialogs);
     language.addEventListener('click', () => setLang(getLang() === 'zh' ? 'en' : 'zh'));
     password.addEventListener('click', () => openPassword(dialogs));
     update.addEventListener('click', () => openUpdate(dialogs, appsUrl));
     shutdown.addEventListener('click', () => openShutdown(dialogs, appsUrl));
     window.addEventListener('pagehide', event => { if (!event.persisted) { untranslate(); unauth(); } });
+}
+
+function setupSettingsBar(element, more, language, shutdown, dialogs) {
+    const bar = element.parentElement, nav = bar.querySelector('nav');
+    const menu = element.querySelector('#settings-menu');
+    const expanded = () => more.getAttribute('aria-expanded') === 'true';
+    const close = () => more.setAttribute('aria-expanded', 'false');
+    function layout() {
+        const wasCompact = bar.classList.contains('settings-compact');
+        const focused = document.hasFocus() ? document.activeElement : null;
+        // Measure both choices at their natural widths in a single row.
+        bar.classList.remove('settings-compact', 'settings-wrap');
+        bar.classList.add('settings-measure');
+        const available = element.getBoundingClientRect().width;
+        const compact = menu.getBoundingClientRect().width > available;
+        const grid = compact && more.getBoundingClientRect().width > available;
+        bar.classList.remove('settings-measure');
+        bar.classList.toggle('settings-compact', compact);
+        bar.classList.toggle('settings-wrap', grid);
+        if (grid) {
+            const count = nav.querySelectorAll('button:not([hidden])').length;
+            nav.style.setProperty('--settings-columns', count > 3 ? Math.ceil(count / 2) : count);
+        }
+        // Keep Tab order in step with the visible buttons.
+        if (compact && language.previousElementSibling === shutdown) shutdown.before(language);
+        if (!compact && language.nextElementSibling === shutdown) shutdown.after(language);
+        if (!compact) close();
+        if (compact !== wasCompact && !dialogs.current) {
+            if (compact && focused?.parentElement === menu) more.focus({ preventScroll: true });
+            if (!compact && focused === more) language.focus({ preventScroll: true });
+        }
+    }
+    // Only watch width. Adding a second row changes the bar's height.
+    const width = document.createElement('div');
+    width.className = 'settings-width';
+    bar.appendChild(width);
+    const resize = new ResizeObserver(layout);
+    resize.observe(width);
+    const changes = new MutationObserver(layout);
+    changes.observe(nav, { subtree: true, childList: true, attributeFilter: ['hidden'] });
+    changes.observe(element, { subtree: true, attributeFilter: ['hidden'] });
+    layout();
+
+    more.addEventListener('click', () => {
+        more.focus({ preventScroll: true });
+        more.setAttribute('aria-expanded', String(!expanded()));
+        menu.scrollTop = 0;
+    });
+    document.addEventListener('pointerdown', event => {
+        if (expanded() && !more.contains(event.target) && !menu.contains(event.target)) close();
+    }, true);
+    document.addEventListener('click', event => {
+        if (!expanded() || more.contains(event.target) || event.target === menu) return;
+        close();
+        // A dialog records its opener in the button's click handler.
+        if (menu.contains(event.target)) more.focus({ preventScroll: true });
+    }, true);
+    document.addEventListener('keydown', event => {
+        if (!expanded() || event.key !== 'Escape' || event.isComposing || event.keyCode === 229) return;
+        event.preventDefault(); event.stopPropagation();
+        close(); more.focus({ preventScroll: true });
+    }, true);
+    window.addEventListener('blur', close);
+    window.addEventListener('ivnc-console-hide', close);
+    window.addEventListener('pagehide', event => {
+        close();
+        if (!event.persisted) { resize.disconnect(); changes.disconnect(); }
+    });
 }
 
 function openDialog(dialogs, type, contents, onClose = () => {}) {

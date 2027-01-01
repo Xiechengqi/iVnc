@@ -3,6 +3,7 @@
 import test from 'node:test';
 import { openCustomApp } from './custom_app_form.mjs';
 import assert from 'node:assert/strict';
+import { openSettingsActions } from './settings_actions.mjs';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
@@ -33,15 +34,15 @@ window.fixture={controller,proxyController,clicks:0};
 document.getElementById('underlay').onclick=()=>fixture.clicks++;
 </script>`;
 const wait = (frame, fn) => frame.waitForFunction(fn);
-const openPassword = async frame => { await frame.locator('#settings-password').click(); await frame.locator('#pwd-new').waitFor(); };
-const openUpdate = async frame => { await frame.locator('#settings-update').click(); await frame.locator('#update-ok').waitFor(); };
+const openPassword = async frame => { await openSettingsActions(frame, '#settings-password'); await frame.locator('#pwd-new').waitFor(); };
+const openUpdate = async frame => { await openSettingsActions(frame, '#settings-update'); await frame.locator('#update-ok').waitFor(); };
 const newVersion = {
     current:'aaaaaaa', current_date:'2026-12-29T23:41:00+08:00',
     latest:'bbbbbbb', latest_date:'2026-12-29T16:29:00Z', has_update:true,
     changes_url:`https://github.com/Xiechengqi/iVnc/compare/${'a'.repeat(40)}...${'b'.repeat(40)}`,
 };
 const sameVersion = {...newVersion, latest:newVersion.current, has_update:false, changes_url:null};
-const openShutdown = async frame => { await frame.locator('#settings-shutdown').click(); await frame.locator('#shutdown-ok').waitFor(); };
+const openShutdown = async frame => { await openSettingsActions(frame, '#settings-shutdown'); await frame.locator('#shutdown-ok').waitFor(); };
 const closed = frame => wait(frame, () => !document.querySelector('.settings-dialog-bg'));
 const locked = frame => wait(frame, () => window.__ivncConsoleDialogState.locked);
 const unlocked = frame => wait(frame, () => !window.__ivncConsoleDialogState.locked);
@@ -86,6 +87,8 @@ async function setConsoleFrameSize(page, frame, width, height) {
     }, [width, height]);
     await frame.waitForFunction(([width, height]) =>
         Math.abs(innerWidth - width) <= 1 && Math.abs(innerHeight - height) <= 1, [width, height]);
+    // Let the bar's ResizeObserver run before reading the new layout.
+    await frame.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
 }
 
 async function openTouchConsole(browser, url) {
@@ -185,7 +188,7 @@ function assertCardLayout(layout, width, height) {
     const remote = layout.rows.find(row => row.id === 'remote');
     assert(remote.plaintext, 'plaintext badge is not visible in the remote card');
     if (width === 365 && height === 588) {
-        assert(layout.firstY <= 150, `first card y ${layout.firstY}`);
+        assert(layout.firstY <= 156, `first card y ${layout.firstY}`);
         const ordinary = layout.rows.find(row => row.id === 'notes');
         assert(ordinary.rect.height <= 140, `ordinary card height ${ordinary.rect.height}`);
         assert(layout.visibleCards >= 3, `visible cards ${layout.visibleCards}`);
@@ -194,7 +197,309 @@ function assertCardLayout(layout, width, height) {
     if (width === 703 && height === 683) assert(layout.visibleCards >= 8, `visible cards ${layout.visibleCards}`);
 }
 
+async function checkSections(frame, count, rows) {
+    const { tabs, more, fits } = await frame.evaluate(() => {
+        const nav = document.querySelector('header nav');
+        const button = el => {
+            const { x, y, width, height } = el.getBoundingClientRect();
+            const clear = [x + 2, x + width / 2, x + width - 2].every(px =>
+                el.contains(document.elementFromPoint(px, y + height / 2)));
+            const fits = x >= 0 && y >= 0 && x + width <= innerWidth && y + height <= innerHeight
+                && el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight && (innerWidth > 760 || height >= 44);
+            return { id:el.id, text:el.innerText, x, y, width, height, clear, fits };
+        };
+        return {
+            tabs:[...nav.querySelectorAll('button:not([hidden])')].map(button),
+            more:button(document.querySelector('#settings-more')),
+            fits:document.documentElement.scrollWidth <= innerWidth && !nav.scrollLeft && nav.scrollWidth <= nav.clientWidth,
+        };
+    });
+    assert(fits, JSON.stringify(tabs));
+    assert.equal(tabs.length, count);
+    for (const b of more.width ? [...tabs, more] : tabs) assert(b.text && b.clear && b.fits, JSON.stringify(b));
+    assert.equal(new Set(tabs.map(b => b.y)).size, rows);
+    if (rows === 2) {
+        assert.equal(new Set(tabs.map(b => b.x)).size, Math.ceil(count / 2));
+        assert(tabs.every(b => Math.abs(b.width - tabs[0].width) < 1));
+        assert.equal(more.width, 48);
+        assert.equal(more.height, tabs.at(-1).y + tabs.at(-1).height - tabs[0].y);
+    }
+    return tabs;
+}
+
+async function checkActions(frame, lang, wide = false) {
+    const more = frame.locator('#settings-more'), menu = frame.locator('#settings-menu');
+    assert.equal(await more.isVisible(), !wide);
+    if (!wide) {
+        assert.equal(await more.innerText(), lang === 'zh' ? '更多' : 'More');
+        assert.equal(await more.getAttribute('aria-controls'), 'settings-menu');
+        assert.equal(await more.getAttribute('aria-expanded'), 'false');
+        assert(await menu.isHidden());
+        await more.click();
+        assert.equal(await more.getAttribute('aria-expanded'), 'true');
+    }
+    const { entries, inside, scrolls } = await menu.evaluate(menu => {
+        const box = menu.getBoundingClientRect();
+        return {
+            inside:box.left >= 0 && box.top >= 0 && box.right <= innerWidth && box.bottom <= innerHeight
+                && document.documentElement.scrollWidth <= innerWidth && menu.scrollWidth <= menu.clientWidth,
+            scrolls:menu.scrollHeight > menu.clientHeight,
+            entries:[...menu.querySelectorAll('button')].map(b => {
+                const { x, y, width, height } = b.getBoundingClientRect();
+                b.scrollIntoView({block:'nearest'});
+                const r = b.getBoundingClientRect();
+                const hit = b.contains(document.elementFromPoint(r.x + r.width/2, r.y + r.height/2));
+                return { id:b.id, text:b.innerText, label:b.getAttribute('aria-label'), x, y, width, height, hit };
+            }),
+        };
+    });
+    assert(inside, JSON.stringify(entries));
+    assert.deepEqual(entries.map(b => b.id), ['settings-password','settings-update',
+        ...(wide ? ['settings-shutdown','lang-toggle'] : ['lang-toggle','settings-shutdown']), 'signout-btn']);
+    for (const b of entries) {
+        assert(b.hit && b.label && b.width > 0 && b.height >= (wide ? 38 : 44), JSON.stringify(b));
+        if (wide && b.id === 'signout-btn') assert.equal(b.label, '退出登录');
+        else assert.equal(b.text, b.id === 'lang-toggle' ? (lang === 'zh' ? 'English' : '中文') : b.label);
+    }
+    if (!wide) {
+        assert(entries.every((b,i) => !i || b.y >= entries[i-1].y + entries[i-1].height));
+        assert(entries[3].y > entries[2].y + entries[2].height);
+        if (await frame.evaluate(() => innerHeight === 267)) assert(scrolls);
+        await more.click();
+        assert(await menu.isHidden());
+    }
+    return entries;
+}
+
 const cases = [
+    ['all settings sections and actions fit the frame in both languages', async ({page,frame,browserName}) => {
+        await frame.locator('#nav-ai').waitFor();
+        for (const lang of ['zh','en']) {
+            if (lang === 'en') await openSettingsActions(frame, '#lang-toggle');
+            for (const [width,height] of [[302,383],[365,588],[703,683],[707,267],[989,603],[1078,683]]) {
+                await setConsoleFrameSize(page,frame,width,height);
+                const tabs = await checkSections(frame,6,width <= 365 ? 2 : 1);
+                const wide = lang === 'zh' && width >= 989;
+                const actions = await checkActions(frame,lang,wide);
+                if (!wide) continue;
+                // Original Chinese bar. The actions are anchored to the right edge.
+                const ai = browserName === 'webkit' ? 70.16 : 69.13;
+                const baseline = [[20,52],[78,52],[136,80],[222,ai],[228+ai,ai],[234+2*ai,52],
+                    [width-426,96],[width-324,109],[width-209,70],[width-133,69],[width-58,38]];
+                [...tabs,...actions].forEach((b,i) => {
+                    const [x,w] = baseline[i];
+                    assert(Math.abs(b.x-x) <= 1 && Math.abs(b.width-w) <= 1 && Math.abs(b.y-10) <= 1
+                        && Math.abs(b.height-38) <= 1, JSON.stringify(b));
+                });
+            }
+        }
+    }],
+    ['minimal settings keeps all three tabs in one row and names every action', async ({page,url}) => {
+        await page.goto(url+'?console=0');
+        await page.frameLocator('#settings-frame').locator('#settings-password').waitFor();
+        const frame = page.frames().find(f => new URL(f.url()).pathname === '/settings.html');
+        await frame.evaluate(() => window.__ivncOpenSettingsSection('agent'));
+        await frame.locator('#nav-general').click();
+        for (const lang of ['zh','en']) {
+            if (lang === 'en') await openSettingsActions(frame, '#lang-toggle');
+            for (const [width,height] of [[302,383],[365,588]]) {
+                await setConsoleFrameSize(page,frame,width,height);
+                await checkSections(frame,3,1);
+                await checkActions(frame,lang);
+            }
+        }
+    }],
+    ['the bar follows late sections, account actions, language and resizing in both directions', async ({page,frame,state}) => {
+        await frame.locator('#nav-ai').waitFor();
+        const showAI = count => frame.evaluate(count => {
+            document.querySelector('#nav-agent').hidden = count < 1;
+            document.querySelector('#nav-ai').hidden = count < 2;
+        }, count);
+        for (const lang of ['zh','en']) {
+            await setConsoleFrameSize(page,frame,365,588);
+            await showAI(0);
+            if (lang === 'en') await openSettingsActions(frame, '#lang-toggle');
+            await checkSections(frame,4,lang === 'zh' ? 1 : 2);
+            await showAI(1); await checkSections(frame,5,2);
+            await showAI(2); await checkSections(frame,6,2);
+            const states = new Map();
+            const sizes = Array.from({length:33},(_,i) => 1100 - i*25);
+            for (const width of [...sizes,...sizes.reverse()]) {
+                await setConsoleFrameSize(page,frame,width,588);
+                const layout = await frame.evaluate(() => {
+                    const ys = [...document.querySelectorAll('header nav button')].map(b => b.offsetTop);
+                    return [!!document.querySelector('#settings-more').offsetWidth, new Set(ys).size];
+                });
+                if (states.has(width)) assert.deepEqual(layout, states.get(width), lang+' '+width);
+                states.set(width,layout);
+            }
+        }
+        // Both engines can fit the bold English labels here only without the account actions.
+        await setConsoleFrameSize(page,frame,1078,683);
+        const more = frame.locator('#settings-more');
+        for (const enabled of [false,true]) {
+            state.enabled = enabled;
+            await frame.evaluate(async () => (await import('/auth-client.js')).checkAuthentication());
+            assert.equal(await more.isVisible(), enabled);
+            assert.equal(await frame.locator('#settings-password').evaluate(b => b.hidden), !enabled);
+        }
+    }],
+    ['More closes on a background pointerdown without a click and stays open on the menu gap', async ({page,frame}) => {
+        await frame.locator('#nav-ai').waitFor();
+        await setConsoleFrameSize(page,frame,707,267);
+        const menu = frame.locator('#settings-menu');
+        await frame.locator('#settings-more').click();
+        const gap = await frame.evaluate(() => {
+            const lang = document.querySelector('#lang-toggle').getBoundingClientRect();
+            const shutdown = document.querySelector('#settings-shutdown').getBoundingClientRect();
+            const target = document.elementFromPoint(lang.x + lang.width / 2, (lang.bottom + shutdown.top) / 2);
+            target.dispatchEvent(new PointerEvent('pointerdown', {pointerType:'touch', bubbles:true}));
+            return target.id;
+        });
+        assert.equal(gap,'settings-menu');
+        assert(await menu.isVisible());
+        const allowed = await frame.locator('main').evaluate(main =>
+            main.dispatchEvent(new PointerEvent('pointerdown', {pointerType:'touch', cancelable:true})));
+        assert(allowed);
+        assert(await menu.isHidden());
+    }],
+    ['keyboard focus follows the language button and More across layout changes', async ({page,frame}) => {
+        await frame.locator('#nav-ai').waitFor();
+        await setConsoleFrameSize(page,frame,1078,683);
+        await frame.locator('#settings-shutdown').focus();
+        await page.keyboard.press('Tab');
+        assert(await frame.locator('#lang-toggle:focus').isVisible());
+        await page.keyboard.press('Enter');
+        assert(await frame.locator('#settings-more:focus').isVisible());
+        await page.keyboard.press('Enter');
+        for (let i = 0; i < 3; i++) await page.keyboard.press('Tab');
+        assert(await frame.locator('#lang-toggle:focus').isVisible());
+        await page.keyboard.press('Enter');
+        assert(await frame.locator('#settings-more').isHidden());
+        assert(await frame.locator('#lang-toggle:focus').isVisible());
+
+        await frame.locator('#nav-apps').focus();
+        await setConsoleFrameSize(page,frame,703,683);
+        assert(await frame.locator('#nav-apps:focus').isVisible());
+        await openPassword(frame);
+        await frame.locator('#pwd-confirm').focus();
+        await setConsoleFrameSize(page,frame,1078,683);
+        assert(await frame.locator('#pwd-confirm:focus').isVisible());
+    }],
+    ['switching sections keeps the English bar stable around both layout thresholds', async ({page,frame}) => {
+        await frame.locator('#nav-ai').waitFor();
+        await openSettingsActions(frame, '#lang-toggle');
+        const mode = () => frame.evaluate(() => {
+            const tabs = document.querySelectorAll('header nav button');
+            if (tabs[0].offsetTop !== tabs[tabs.length - 1].offsetTop) return 'grid';
+            return document.querySelector('#settings-more').offsetWidth ? 'compact' : 'wide';
+        });
+        const sections = await frame.locator('header nav button[data-section]').evaluateAll(tabs => tabs.map(b => b.id));
+        const modes = [], step = 20;
+        for (let width = 300; width < page.viewportSize().width; width += step) {
+            await setConsoleFrameSize(page,frame,width,588);
+            const current = await mode();
+            if (current === modes.at(-1)) continue;
+            modes.push(current);
+            if (modes.length === 1) continue;
+            // Revisit each transition one pixel at a time, including both sides.
+            for (let px = width - step - 1; px <= width + 1; px++) {
+                await setConsoleFrameSize(page,frame,px,588);
+                const before = await mode();
+                for (const id of sections) {
+                    await frame.locator('#'+id).evaluate(button => button.click());
+                    assert.equal(await mode(),before,px+'px '+id);
+                }
+            }
+        }
+        assert.deepEqual(modes,['grid','compact','wide']);
+    }],
+    ['More handles keyboard, outside clicks, blur, pagehide and a return to the wide bar', async ({page,frame,calls}) => {
+        await frame.locator('#nav-ai').waitFor();
+        await setConsoleFrameSize(page,frame,365,588);
+        const more = frame.locator('#settings-more'), menu = frame.locator('#settings-menu');
+        const focused = () => frame.evaluate(() => document.activeElement.id);
+        await frame.evaluate(() => {
+            window.escapes = 0;
+            window.addEventListener('keydown', e => { if (e.key === 'Escape') window.escapes++; });
+        });
+        await more.focus();
+        const before = calls.length;
+        await page.keyboard.press('Enter');
+        assert(await menu.isVisible());
+        for (const id of ['settings-password','settings-update','lang-toggle','settings-shutdown','signout-btn']) {
+            await page.keyboard.press('Tab');
+            assert.equal(await focused(), id);
+            assert(await frame.evaluate(() => getComputedStyle(document.activeElement).outlineStyle !== 'none'));
+        }
+        assert.equal(calls.length,before);
+        await page.keyboard.press('Escape');
+        assert(await menu.isHidden());
+        assert.equal(await focused(),'settings-more');
+        assert.equal(await frame.evaluate(() => window.escapes),0);
+        assert(await page.locator('.web-settings-modal').isVisible());
+        await page.keyboard.press('Escape');
+        assert.equal(await frame.evaluate(() => window.escapes),1);
+        await page.keyboard.press('Space');
+        await page.keyboard.press('Tab');
+        await page.keyboard.press('Enter');
+        await frame.locator('#pwd-new').waitFor();
+        assert(await menu.isHidden());
+        // A dialog must not receive the disclosure's Escape.
+        await more.evaluate(button => button.click());
+        assert(await menu.isVisible());
+        await page.keyboard.press('Escape');
+        assert(await menu.isHidden());
+        assert(await frame.locator('#pwd-new').isVisible());
+        await page.keyboard.press('Escape');
+        await closed(frame);
+        assert.equal(await focused(),'settings-more');
+
+        await more.click();
+        await frame.locator('#nav-apps').click();
+        assert(await menu.isHidden());
+        assert(await frame.locator('#section-apps.active').isVisible());
+        await more.click();
+        await page.locator('.web-settings-modal .web-terminal-title').click();
+        assert(await menu.isHidden());
+        await more.click();
+        await frame.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide',{persisted:true})));
+        assert(await menu.isHidden());
+        await more.click();
+        await setConsoleFrameSize(page,frame,1078,683);
+        assert(await more.isHidden());
+        assert.equal(await more.getAttribute('aria-expanded'),'false');
+        await setConsoleFrameSize(page,frame,302,383);
+        assert(await menu.isHidden());
+    }],
+    ['two taps reach each action, shutdown needs confirmation and sign-out scrolls into view', async ({browser,url}) => {
+        const {context,page,frame,calls,errors} = await openTouchConsole(browser,url);
+        try {
+            await frame.locator('#nav-ai').waitFor();
+            const more = frame.locator('#settings-more'), menu = frame.locator('#settings-menu');
+            await setConsoleFrameSize(page,frame,302,383);
+            await more.tap(); await more.tap();
+            assert(await menu.isHidden());
+            await more.tap(); await frame.locator('#lang-toggle').tap();
+            assert(await menu.isHidden());
+            assert.equal(await more.innerText(),'More');
+            for (const [id,cancel] of [['password','pwd'],['update','update'],['shutdown','shutdown']]) {
+                await more.tap();
+                await frame.locator('#settings-'+id).tap();
+                await frame.locator('#'+cancel+'-cancel').waitFor();
+                assert(await menu.isHidden());
+                await frame.locator('#'+cancel+'-cancel').tap();
+                assert(await more.evaluate(el => document.activeElement === el));
+            }
+            assert(!calls.some(c => c.method !== 'GET' || c.url === '/api/shutdown'));
+            await setConsoleFrameSize(page,frame,707,267);
+            await page.route('**/auth/logout',route => route.fulfill({json:{}}));
+            await more.tap();
+            await frame.locator('#signout-btn').tap();
+            await page.waitForURL(/\/auth\/login/);
+            assert.deepEqual(errors,[]);
+        } finally { await context.close(); }
+    }],
     ['application cards fit narrow frame sizes in Chinese and English', async ({ page, frame }) => {
         const apps = cardFixtureApps();
         await page.route('**/api/apps', route => route.fulfill({json:{apps,order_revision:1}}));
@@ -205,7 +510,7 @@ const cases = [
         ];
         for (const english of [false,true]) {
             if (english) {
-                await frame.locator('#lang-toggle').click();
+                await openSettingsActions(frame, '#lang-toggle');
                 await frame.waitForFunction(() => document.querySelector('.btn-more')?.textContent === 'More');
             }
             for (const [width,height] of sizes) {
@@ -278,7 +583,7 @@ const cases = [
         assert(await frame.locator('tr[data-app-id="detail"]').evaluate(el => el.classList.contains('app-open')));
         assert.match(await row.locator('.status-text').textContent(),/已崩溃/);
         assert(await more.evaluate(el => document.activeElement === el), 'focus did not return to More');
-        await frame.locator('#lang-toggle').click();
+        await openSettingsActions(frame, '#lang-toggle');
         await frame.waitForFunction(() => document.querySelector('tr[data-app-id="detail"] .btn-more')?.textContent === 'Less');
         assert.equal(await more.getAttribute('aria-label'),'Less: 记事本');
         assert(await row.locator('.status-detail').isVisible());
@@ -456,7 +761,7 @@ const cases = [
         await page.route('**/api/apps', route => route.fulfill({json:{apps:cardFixtureApps(),order_revision:1}}));
         // At 989 px this fixture overflows even when Configure proxy wraps at the space.
         await setConsoleFrameSize(page,frame,1140,603);
-        await frame.locator('#lang-toggle').click();
+        await openSettingsActions(frame, '#lang-toggle');
         await frame.locator('#nav-apps').click();
         await frame.locator('tr[data-app-id="builtin"]').getByText('Configure proxy',{exact:true}).waitFor();
         assert.equal(await frame.locator('tr[data-app-id="long"] strong').textContent(),longCardName);
@@ -690,7 +995,7 @@ const cases = [
         assert(!calls.some(c=>c.url==='/api/apps/cli/memories'));
         await frame.locator('#modal-close').click();
         for (const zh of [true,false]) {
-            if (!zh) await frame.locator('#lang-toggle').click();
+            if (!zh) await openSettingsActions(frame, '#lang-toggle');
             await frame.locator('tr[data-app-id="desk"] .btn-edit').click();
             await frame.locator('#modal.show:not(.loading)').waitFor();
             assert.equal(await frame.locator('#app-more').evaluate(el=>el.open),false);
@@ -782,7 +1087,7 @@ const cases = [
         await frame.locator('#memory-save').click();
         await list.getByText('@new').waitFor();
         await frame.locator('#modal-cancel').click();
-        await frame.locator('#lang-toggle').click();
+        await openSettingsActions(frame, '#lang-toggle');
         await edit();
         await list.getByText('@new').waitFor();
         await section.getByText('AI memory',{exact:true}).waitFor();
@@ -815,7 +1120,7 @@ const cases = [
         await page.setViewportSize({width:320,height:640});
         for (const en of [true,false]) {
             await page.emulateMedia({colorScheme:en?'dark':'light'});
-            if (!en) await frame.locator('#lang-toggle').click();
+            if (!en) await openSettingsActions(frame, '#lang-toggle');
             await edit();
             const names=section.getByRole('group',{name:en?'Names':'叫法',exact:true});
             const habits=section.getByRole('group',{name:en?'Habits':'习惯',exact:true});
@@ -879,7 +1184,7 @@ const cases = [
         const errors = frame.locator('#app-list .launch-error');
         await errors.first().waitFor();
         assert.deepEqual(await errors.allTextContents(),reasons.map(r=>r[2]));
-        await frame.locator('#lang-toggle').click();
+        await openSettingsActions(frame, '#lang-toggle');
         await frame.getByText('“/x/y” is not executable.').waitFor();
         (await errors.allTextContents()).forEach((text,i)=>assert(text.includes(reasons[i][3]),text));
     }],
@@ -949,7 +1254,7 @@ const cases = [
         await frame.locator('#display-scope + button').press('Enter');
         await ready('');
         const refreshed = page.waitForResponse(response=>response.url().includes('/api/console/display'));
-        await frame.locator('#lang-toggle').click();
+        await openSettingsActions(frame, '#lang-toggle');
         await refreshed;
         await ready('');
         for (const [active, expected] of [['shared','shared'], ['remote',''], ['private','private'], ['','']]) {
@@ -1021,7 +1326,7 @@ const cases = [
         await frame.locator('#display-fit:enabled').waitFor();
         assert.equal(await frame.locator('#display-scale option').count(),10);
         assert.equal(await frame.locator('#display-scale + button').textContent(),'135.83%');
-        await frame.locator('#lang-toggle').click();
+        await openSettingsActions(frame, '#lang-toggle');
         // Changing language reloads the display settings and temporarily disables the control.
         const scale = frame.getByRole('combobox',{name:'Interface scale', disabled:false});
         await scale.press('Home'); await scale.press('ArrowDown'); await scale.press('Enter');
@@ -1199,7 +1504,7 @@ const cases = [
             assert((await link.boundingBox()).height >= 44);
             assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
         }
-        await page.locator('#lang-toggle').click();
+        await openSettingsActions(page, '#lang-toggle');
         await link.filter({hasText:'Start using AI'}).waitFor();
         // A failed test start shows its reason instead; a test alone keeps the link.
         await page.locator('#agent-test').click();
@@ -1247,7 +1552,7 @@ const cases = [
         assert.equal(await unit.inputValue(),'normalized');
         assert.equal(await frame.locator('#agent-effort').inputValue(),'');
         assert(await frame.locator('#agent-save').isEnabled());
-        await frame.locator('#lang-toggle').click();
+        await openSettingsActions(frame, '#lang-toggle');
         await frame.locator('.agent-settings-test li').filter({hasText:'Hit 11 of 12 buttons on real pages'}).waitFor();
         assert.match(await status.textContent(),/Coordinates changed to 0–1000 grid.*save/);
         assert.equal(await unit.inputValue(),'normalized');
@@ -1367,7 +1672,7 @@ const cases = [
         const frame=page.frameLocator('#settings-frame');
         await frame.locator('#settings-password').waitFor();
         assert((await page.locator('#settings-frame').getAttribute('src')).endsWith('/settings.html'));
-        await frame.locator('#settings-update').click();
+        await openSettingsActions(frame, '#settings-update');
         assert.match(await frame.locator('.settings-closing-apps').textContent(), /重启后会重新打开.*未保存/);
         await frame.locator('#update-cancel').click();
         await openShutdown(frame);
@@ -1381,7 +1686,8 @@ const cases = [
         for (const width of [320,375,768,1280]) {
             await page.setViewportSize({width,height:720});
             for(let language=0;language<2;language++) {
-                await frame.locator('#lang-toggle').click();
+                await openSettingsActions(frame, '#lang-toggle');
+                await openSettingsActions(frame);
                 const b=await frame.evaluate(() => {
                     const nav=document.querySelector('.nav-list').getBoundingClientRect(), a=document.querySelector('#settings-actions').getBoundingClientRect();
                     return {navRight:nav.right,actionsLeft:a.left,right:a.right,width:innerWidth,scroll:document.documentElement.scrollWidth,
@@ -1405,7 +1711,7 @@ const cases = [
         await frame.locator('#access-enabled').check();
         await frame.locator('#access-rules').fill('192.168.1.0/24\n2001:db8::/64');
         await frame.locator('#nav-overview').click();await frame.locator('#nav-advanced').click();
-        await frame.locator('#lang-toggle').click();
+        await openSettingsActions(frame, '#lang-toggle');
         assert.equal(await frame.locator('#access-rules').inputValue(),'192.168.1.0/24\n2001:db8::/64');
         assert.equal(await frame.locator('#access-title').textContent(),'Passwordless sign-in by IP');
         await frame.locator('#access-save').click();
@@ -1487,7 +1793,7 @@ const cases = [
         frame=page.frameLocator('#settings-frame');
         await frame.locator('#nav-advanced').click();
         assert.equal(await frame.locator('#scroll-speed').inputValue(), '2.5');
-        await frame.locator('#lang-toggle').click();
+        await openSettingsActions(frame, '#lang-toggle');
         assert.equal(await frame.locator('#scroll-title').textContent(), 'Scroll speed');
         assert.match(await frame.locator('#scroll-hint').textContent(), /this browser only/);
         await frame.locator('#scroll-reset').click();
@@ -1507,7 +1813,7 @@ const cases = [
         frame=page.frameLocator('#settings-frame');
         await frame.locator('#nav-advanced').click();
         assert.equal(await frame.locator('#hover-preview-enabled').isChecked(), false);
-        await frame.locator('#lang-toggle').click();
+        await openSettingsActions(frame, '#lang-toggle');
         assert.equal(await frame.locator('#hover-preview-title').textContent(), 'Toolbar');
         assert.match(await frame.locator('#hover-preview-label').textContent(), /live preview/i);
         await frame.locator('#hover-preview-enabled').check();
@@ -1606,7 +1912,7 @@ const cases = [
         const line = frame.locator('#upgrade-version[role=status]');
         let count = 0;
         for (const zh of [true,false]) {
-            if (!zh) await frame.locator('#lang-toggle').click();
+            if (!zh) await openSettingsActions(frame, '#lang-toggle');
             for (const [response,expected] of [
                 [{json:newVersion}, zh ? '有新版本：12月30日 00:29。当前版本：12月29日 23:41。' : /New version.*Dec 30.*00:29.*Current version.*Dec 29.*23:41/],
                 [{json:sameVersion}, zh ? '已是最新版本（12月29日 23:41）。' : /up to date.*Dec 29.*23:41/],
@@ -1659,7 +1965,7 @@ const cases = [
         assert(!calls.some(c=>c.method==='WS'));
     }],
     ['slow version checks abort on close, never block restart and cannot change a submitted upgrade', async ({page,frame,handleUpgrade}) => {
-        await frame.locator('#lang-toggle').click();
+        await openSettingsActions(frame, '#lang-toggle');
         await page.clock.install();
         await frame.evaluate(()=>{
             const original = window.fetch;
@@ -1723,7 +2029,7 @@ const cases = [
                 fits:dialog.scrollWidth <= dialog.clientWidth && buttons.right <= innerWidth && buttons.bottom <= innerHeight};
         });
         for (const zh of [true, false]) {
-            if (!zh) await frame.locator('#lang-toggle').click();
+            if (!zh) await openSettingsActions(frame, '#lang-toggle');
             for (const width of [360, 1280]) {
                 await page.setViewportSize({width,height:800});
                 await frame.waitForFunction(small => (innerWidth <= 360) === small, width === 360);
@@ -1786,7 +2092,7 @@ const cases = [
         await block.filter({hasText:'运行中的本机应用'}).waitFor();
         assert.match(await block.textContent(), /会被关闭，重启后会重新打开，未保存的内容会丢失。/);
         await frame.locator('#update-cancel').click(); await closed(frame);
-        await frame.locator('#lang-toggle').click();
+        await openSettingsActions(frame, '#lang-toggle');
         await page.clock.install();
         await frame.evaluate(() => {
             const original = window.fetch;
@@ -1819,7 +2125,7 @@ const cases = [
             assert(await frame.locator('#settings-shutdown').evaluate(el=>document.activeElement===el));
             assert.equal(calls.filter(c=>c.url==='/api/shutdown').length,0);
         }
-        await frame.locator('#lang-toggle').click(); await openShutdown(frame);
+        await openSettingsActions(frame, '#lang-toggle'); await openShutdown(frame);
         assert.equal(await frame.locator('#settings-dialog-title').textContent(),'Shut down');
         assert.equal(await frame.locator('#shutdown-ok').textContent(),'Confirm shutdown');
     }],
@@ -1999,10 +2305,12 @@ const cases = [
     ['upgrade proxy form fits narrow screens and both settings pages', async ({ page, frame, url }) => {
         for(const minimal of [false,true]) {
             if(minimal) {
-                await page.goto(url+'?console=0'); await page.frameLocator('#settings-frame').locator('#settings-update').waitFor();
+                await page.goto(url+'?console=0');
+                await openSettingsActions(page.frameLocator('#settings-frame'));
+                await page.frameLocator('#settings-frame').locator('#settings-update').waitFor();
                 frame=page.frames().find(f=>new URL(f.url()).pathname==='/settings.html');
             }
-            if(await frame.locator('#lang-toggle').textContent()==='中文') await frame.locator('#lang-toggle').click();
+            if(await frame.locator('#lang-toggle').textContent()==='中文') await openSettingsActions(frame, '#lang-toggle');
             await page.setViewportSize({width:320,height:600});
             await openUpdate(frame); await frame.locator('#upgrade-latest').check(); await frame.locator('#upgrade-use-proxy').check();
             await frame.locator('#upgrade-proxy').selectOption('custom');
@@ -2015,7 +2323,7 @@ const cases = [
             const button=await frame.locator('#update-ok').boundingBox();
             assert(button.x>=0 && button.x+button.width<=320 && button.y>=0 && button.y+button.height<=600,JSON.stringify(button));
             await frame.locator('#update-cancel').click(); await closed(frame);
-            await frame.locator('#lang-toggle').click(); await openUpdate(frame); await frame.locator('#upgrade-latest').check();
+            await openSettingsActions(frame, '#lang-toggle'); await openUpdate(frame); await frame.locator('#upgrade-latest').check();
             assert.match(await frame.locator('#upgrade-proxy-options').textContent(),/Use a GitHub proxy/);
             await frame.locator('#update-cancel').click(); await closed(frame);
         }
@@ -2080,7 +2388,7 @@ const cases = [
         const frame=page.frameLocator('#settings-frame'); await frame.locator('#settings-update').waitFor();
         assert.equal(await frame.locator('#settings-password').isVisible(),false);
         assert.equal(await frame.locator('#signout-btn').isVisible(),false);
-        await frame.locator('#settings-update').click(); await frame.locator('#update-cancel').click();
+        await openSettingsActions(frame, '#settings-update'); await frame.locator('#update-cancel').click();
         assert(await frame.locator('#settings-shutdown').isVisible());
         await openShutdown(frame);await frame.locator('#shutdown-cancel').click();
     }],
@@ -2088,7 +2396,7 @@ const cases = [
         const other=await context.newPage();
         await other.route('**/auth/session',route=>route.fulfill({json:{enabled:true,authenticated:true,kind:'session',csrf:'fixture-csrf'}}));
         await other.goto(new URL('/settings.html',url).href);await other.locator('#settings-password').waitFor();
-        await frame.locator('#lang-toggle').click();
+        await openSettingsActions(frame, '#lang-toggle');
         await page.route('**/api/change-password',route=>route.fulfill({json:{ok:true}}));
         await openPassword(frame); await frame.locator('#pwd-new').fill('new-password');await frame.locator('#pwd-confirm').fill('new-password');
         assert.match(await frame.locator('.pwd-dialog .settings-hint').textContent(), /survives restarts.*server configuration file/);
