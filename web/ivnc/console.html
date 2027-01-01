@@ -50,19 +50,19 @@
                     <button class="btn btn-add" id="add-app-btn">+ 添加应用</button>
                 </div>
                 <div class="card">
-                    <table>
-                        <thead>
-                            <tr>
-                                <th id="th-name">名称</th>
-                                <th id="th-type">类型</th>
-                                <th id="th-config">配置</th>
-                                <th id="th-status">状态</th>
-                                <th id="th-data">数据</th>
-                                <th id="th-actions">操作</th>
+                    <table role="table">
+                        <thead role="rowgroup">
+                            <tr role="row">
+                                <th id="th-name" role="columnheader">名称</th>
+                                <th id="th-type" role="columnheader">类型</th>
+                                <th id="th-config" role="columnheader">配置</th>
+                                <th id="th-status" role="columnheader">状态</th>
+                                <th id="th-data" role="columnheader">数据</th>
+                                <th id="th-actions" role="columnheader">操作</th>
                             </tr>
                         </thead>
-                        <tbody id="app-list">
-                            <tr><td colspan="6" class="empty" id="loading-text">加载中...</td></tr>
+                        <tbody id="app-list" role="rowgroup">
+                            <tr role="row"><td role="cell" colspan="6" class="empty" id="loading-text">加载中...</td></tr>
                         </tbody>
                     </table>
                 </div>

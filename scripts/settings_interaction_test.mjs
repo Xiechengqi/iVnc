@@ -62,7 +62,418 @@ function testResult(step, effort='') {
     return {contentType:'application/x-ndjson',body:JSON.stringify({step:'coordinates',...step})+'\n'+JSON.stringify(end)+'\n'};
 }
 
+const longCardName = 'a'.repeat(43);
+const cardFixtureApps = () => [
+    {id:'notes',name:'记事本',app_type:'desktop',status:'stopped',exec_command:'notes',data_size_human:'2.1 MB',enabled:true,name_revision:1},
+    {id:'chinese20',name:'中'.repeat(20),app_type:'desktop',status:'running',window_ready:true,exec_command:'run',data_size_human:'3 MB',enabled:true,name_revision:1},
+    {id:'long',name:longCardName,app_type:'background',status:'stopped',launch_command:'serve',url:'http://localhost:8000',data_size_human:'1 MB',enabled:true,name_revision:1},
+    {id:'error',name:'Error app',app_type:'desktop',status:'crashed',exec_command:'bad',data_size_human:'5 MB',enabled:true,name_revision:1,launch_error:{code:'desktop_no_window'}},
+    {id:'remote',name:'Remote',app_type:'remote',status:'stopped',started:false,remote_state:'disconnected',url:'http://remote.example/app',remote_plaintext:true,enabled:true,name_revision:1},
+    {id:'builtin',name:'Built in',app_type:'desktop',status:'stopped',builtin:true,exec_command:'miao',data_size_human:'8 MB',panel_url:'/proxy/',enabled:true,name_revision:1,can_delete:false},
+    {id:'cli',name:'CLI',app_type:'cli',status:'stopped',cli_binary_path:'/usr/bin/tool',install_status:'installed',installed:true,enabled:true,name_revision:1},
+    {id:'disabled',name:'Disabled',app_type:'background',status:'stopped',launch_command:'off',data_size_human:'0 B',enabled:false,name_revision:1},
+];
+const wideFixtureApps = () => [
+    {id:'notes',name:'记事本',app_type:'desktop',status:'stopped',exec_command:'notes',data_size_human:'2.1 MB',enabled:true,name_revision:1},
+    {id:'service',name:'Service',app_type:'background',status:'running',launch_command:'python3 service.py',url:'http://127.0.0.1:8000',data_size_human:'4 MB',enabled:true,name_revision:1},
+];
+
+async function setConsoleFrameSize(page, frame, width, height) {
+    await page.evaluate(([width, height]) => {
+        const style = document.documentElement.style;
+        style.setProperty('--ivnc-console-width', `${width + 2}px`);
+        style.setProperty('--ivnc-console-height', `${height + 36}px`);
+    }, [width, height]);
+    await frame.waitForFunction(([width, height]) =>
+        Math.abs(innerWidth - width) <= 1 && Math.abs(innerHeight - height) <= 1, [width, height]);
+}
+
+async function openTouchConsole(browser, url) {
+    const context = await browser.newContext({viewport:{width:1280,height:800},locale:'zh-CN',timezoneId:'Asia/Shanghai',hasTouch:true});
+    const page = await context.newPage(), errors = [], calls = [];
+    context.setDefaultTimeout(7000);
+    page.on('pageerror', error => errors.push(error.message));
+    page.on('request', request => {
+        const u = new URL(request.url());
+        if (u.pathname.startsWith('/api/') || u.pathname.startsWith('/console') || u.pathname === '/health') {
+            calls.push({url:u.pathname,method:request.method(),csrf:request.headers()['x-ivnc-csrf'],body:request.postDataJSON()});
+        }
+    });
+    await page.route('**/auth/session', route => route.fulfill({json:{enabled:true,authenticated:true,kind:'session',csrf:'fixture-csrf'}}));
+    await page.route('**/api/**', route => route.fulfill({json:{apps:[],metrics:{},version:{},display:{},settings:{}}}));
+    await page.route('**/health', route => route.fulfill({json:{ok:true}}));
+    await page.goto(url);
+    await page.frameLocator('#settings-frame').locator('#settings-password').waitFor();
+    const frame = page.frames().find(f => new URL(f.url()).pathname === '/console');
+    return {context,page,frame,calls,errors};
+}
+
+function cardLayoutSnapshot(frame) {
+    return frame.evaluate(() => {
+        const visible = el => {
+            const style = getComputedStyle(el);
+            return style.display !== 'none' && style.visibility !== 'hidden' && el.getClientRects().length > 0;
+        };
+        const rect = el => {
+            const r = el.getBoundingClientRect();
+            return {left:r.left,right:r.right,top:r.top,bottom:r.bottom,width:r.width,height:r.height};
+        };
+        const rows = [...document.querySelectorAll('#app-list tr[data-app-id]')].map(row => ({
+            id:row.dataset.appId,
+            open:row.classList.contains('app-open'),
+            rect:rect(row),
+            name:rect(row.querySelector('.cell-name strong')),
+            type:rect(row.querySelector('.cell-type .badge')),
+            status:rect(row.querySelector('.cell-status')),
+            plaintext:!!row.querySelector('.card-plaintext') && visible(row.querySelector('.card-plaintext')),
+            buttons:[...row.querySelectorAll('.actions .btn')].filter(visible).map(btn => ({
+                text:btn.textContent,
+                action:btn.dataset.appAction,
+                aria:btn.getAttribute('aria-label'),
+                disabled:btn.disabled,
+                rect:rect(btn),
+                overflow:btn.scrollHeight > btn.clientHeight + 1 || btn.scrollWidth > btn.clientWidth + 1,
+            })),
+        }));
+        return {
+            innerWidth, innerHeight,
+            scrollWidth:document.documentElement.scrollWidth,
+            firstY:rows[0]?.rect.top ?? 0,
+            visibleCards:rows.filter(row => row.rect.top >= -1 && row.rect.bottom <= innerHeight + 1).length,
+            rows,
+            roles:{
+                table:document.querySelector('#section-apps table')?.getAttribute('role'),
+                thead:document.querySelector('#section-apps thead')?.getAttribute('role'),
+                tbody:document.querySelector('#section-apps tbody')?.getAttribute('role'),
+                headerRow:document.querySelector('#section-apps thead tr')?.getAttribute('role'),
+                row:document.querySelector('#app-list tr')?.getAttribute('role'),
+                header:document.querySelector('#section-apps th')?.getAttribute('role'),
+                cell:document.querySelector('#app-list td')?.getAttribute('role'),
+                headerDisplay:getComputedStyle(document.querySelector('#section-apps thead')).display,
+                headerBox:rect(document.querySelector('#section-apps thead')),
+            },
+        };
+    });
+}
+
+function assertCardLayout(layout, width, height) {
+    assert(layout.scrollWidth <= width + 1, `horizontal overflow: ${JSON.stringify({scrollWidth:layout.scrollWidth,width})}`);
+    assert.equal(layout.roles.table, 'table');
+    assert.equal(layout.roles.thead, 'rowgroup');
+    assert.equal(layout.roles.tbody, 'rowgroup');
+    assert.equal(layout.roles.headerRow, 'row');
+    assert.equal(layout.roles.row, 'row');
+    assert.equal(layout.roles.header, 'columnheader');
+    assert.equal(layout.roles.cell, 'cell');
+    assert.notEqual(layout.roles.headerDisplay, 'none');
+    if (width <= 760) assert(layout.roles.headerBox.width <= 1 && layout.roles.headerBox.height <= 1, JSON.stringify(layout.roles.headerBox));
+    assert.equal(layout.rows.length, 8);
+    for (const row of layout.rows) {
+        assert(row.rect.left >= -1 && row.rect.right <= width + 1, `${row.id} outside horizontally: ${JSON.stringify(row.rect)}`);
+        assert(row.name.left >= row.rect.left - 1 && row.name.right <= row.rect.right + 1, `${row.id} name outside`);
+        assert(row.type.right <= row.rect.right + 1, `${row.id} type outside`);
+        assert(row.status.right <= row.rect.right + 1, `${row.id} status outside`);
+        for (const button of row.buttons) {
+            if (width <= 760) {
+                assert(button.rect.width >= 64 - 0.5 && button.rect.height >= 44 - 0.5, `${row.id} ${button.text} size ${JSON.stringify(button.rect)}`);
+                assert(button.rect.height <= 46, `${row.id} ${button.text} wraps to another line ${JSON.stringify(button.rect)}`);
+            }
+            assert(button.rect.left >= -1 && button.rect.right <= width + 1, `${row.id} ${button.text} outside`);
+            assert(!button.overflow, `${row.id} ${button.text} text overflow`);
+        }
+    }
+    const remote = layout.rows.find(row => row.id === 'remote');
+    assert(remote.plaintext, 'plaintext badge is not visible in the remote card');
+    if (width === 365 && height === 588) {
+        assert(layout.firstY <= 150, `first card y ${layout.firstY}`);
+        const ordinary = layout.rows.find(row => row.id === 'notes');
+        assert(ordinary.rect.height <= 140, `ordinary card height ${ordinary.rect.height}`);
+        assert(layout.visibleCards >= 3, `visible cards ${layout.visibleCards}`);
+    }
+    if (width === 302 && height === 383) assert(layout.visibleCards >= 1, `visible cards ${layout.visibleCards}`);
+    if (width === 703 && height === 683) assert(layout.visibleCards >= 8, `visible cards ${layout.visibleCards}`);
+}
+
 const cases = [
+    ['application cards fit narrow frame sizes in Chinese and English', async ({ page, frame }) => {
+        const apps = cardFixtureApps();
+        await page.route('**/api/apps', route => route.fulfill({json:{apps,order_revision:1}}));
+        await frame.locator('#nav-apps').click();
+        await frame.locator('tr[data-app-id="notes"]').waitFor();
+        const sizes = [
+            [365,588],[302,383],[707,267],[703,683],
+        ];
+        for (const english of [false,true]) {
+            if (english) {
+                await frame.locator('#lang-toggle').click();
+                await frame.waitForFunction(() => document.querySelector('.btn-more')?.textContent === 'More');
+            }
+            for (const [width,height] of sizes) {
+                await setConsoleFrameSize(page,frame,width,height);
+                const layout = await cardLayoutSnapshot(frame);
+                assertCardLayout(layout,width,height);
+                const header = await frame.evaluate(() => {
+                    const title = document.querySelector('.page-header h1').getBoundingClientRect();
+                    const add = document.querySelector('#add-app-btn').getBoundingClientRect();
+                    return {titleTop:title.top,titleBottom:title.bottom,addTop:add.top,addBottom:add.bottom,addHeight:add.height,
+                        description:getComputedStyle(document.querySelector('#section-description')).display};
+                });
+                assert.equal(header.description,'none');
+                assert(header.addHeight >= 44 && header.addTop < header.titleBottom && header.addBottom > header.titleTop, JSON.stringify(header));
+                if (!english && width === 365) {
+                    const labels = await frame.evaluate(() => Object.fromEntries([...document.querySelectorAll('tr[data-app-id="notes"] .actions .btn')].map(b => [b.dataset.appAction,b.getAttribute('aria-label')])));
+                    assert.equal(labels.start,'启动：记事本');
+                    assert.equal(labels.more,'更多：记事本');
+                }
+                if (english && width === 365) {
+                    const labels = await frame.evaluate(() => Object.fromEntries([...document.querySelectorAll('tr[data-app-id="notes"] .actions .btn')].map(b => [b.dataset.appAction,b.getAttribute('aria-label')])));
+                    assert.equal(labels.start,'Start: 记事本');
+                    assert.equal(labels.more,'More: 记事本');
+                }
+            }
+        }
+    }],
+    ['card More stays inside the row, keeps focus over refresh, follows language and is omitted when empty', async ({ page, frame }) => {
+        const apps = [
+            {id:'detail',name:'记事本',app_type:'desktop',status:'stopped',exec_command:'notes --with-a-very-long-configuration',data_size_human:'2.1 MB',enabled:true,name_revision:1,error:'hidden status detail'},
+            {id:'other',name:'Other',app_type:'background',status:'stopped',launch_command:'other',data_size_human:'1 MB',enabled:true,name_revision:1},
+            {id:'nothing',name:'Nothing',app_type:'remote',status:'stopped',started:false,remote_state:'disconnected',url:'',enabled:true,name_revision:1,can_delete:false},
+        ];
+        await page.route('**/api/apps', route => route.fulfill({json:{apps,order_revision:1}}));
+        await setConsoleFrameSize(page,frame,365,588);
+        await frame.locator('#nav-apps').click();
+        const row = frame.locator('tr[data-app-id="detail"]'), more = row.locator('.btn-more');
+        await more.waitFor();
+        assert.equal(await frame.locator('tr[data-app-id="nothing"] .btn-more').count(),0);
+        assert.equal(await more.getAttribute('aria-expanded'),'false');
+        const controlled = await more.getAttribute('aria-controls');
+        assert(controlled,'aria-controls is missing');
+        assert.equal(controlled,await row.evaluate(el => el.id));
+        assert.equal(await frame.locator('#'+controlled).count(),1);
+        assert.equal(await frame.locator('#app-list [id$="-config"], #app-list [id$="-data"], #app-list [id$="-status-detail"], #app-list [id$="-actions"]').count(),0);
+        await more.click();
+        assert.equal(await more.textContent(),'收起');
+        assert.equal(await more.getAttribute('aria-expanded'),'true');
+        assert(await row.locator('.btn-log').isVisible());
+        assert(await row.locator('.btn-clear').isVisible());
+        assert(await row.locator('.btn-delete').isVisible());
+        assert((await row.locator('.btn-delete').evaluate(el => el.getBoundingClientRect().top)) >= (await row.locator('.btn-clear').evaluate(el => el.getBoundingClientRect().top)));
+        const actionGap = await row.evaluate(el => {
+            const rect = sel => el.querySelector(sel).getBoundingClientRect();
+            return rect('.btn-log').top - rect('.btn-more').bottom;
+        });
+        assert(Math.abs(actionGap - 8) <= 1,`secondary action gap ${actionGap}`);
+        assert.equal(await row.locator('.config-full').textContent(),'notes --with-a-very-long-configuration');
+        assert.equal(await row.locator('.status-detail').textContent(),'hidden status detail');
+        assert.match(await row.locator('.cell-data').textContent(),/数据:\s*2\.1 MB/);
+        await frame.locator('tr[data-app-id="other"] .btn-more').click();
+        assert.equal(await frame.locator('tr.app-open').count(),1);
+        assert.equal(await more.getAttribute('aria-expanded'),'false');
+        await more.click();
+        await more.focus();
+        apps[0].data_size_human = '3 MB';
+        apps[0].status = 'crashed';
+        await frame.evaluate(() => window.dispatchEvent(new Event('ivnc-console-show')));
+        await frame.waitForFunction(() => document.querySelector('tr[data-app-id="detail"] .data-value')?.textContent === '3 MB');
+        assert(await frame.locator('tr[data-app-id="detail"]').evaluate(el => el.classList.contains('app-open')));
+        assert.match(await row.locator('.status-text').textContent(),/已崩溃/);
+        assert(await more.evaluate(el => document.activeElement === el), 'focus did not return to More');
+        await frame.locator('#lang-toggle').click();
+        await frame.waitForFunction(() => document.querySelector('tr[data-app-id="detail"] .btn-more')?.textContent === 'Less');
+        assert.equal(await more.getAttribute('aria-label'),'Less: 记事本');
+        assert(await row.locator('.status-detail').isVisible());
+        await more.click();
+        assert.equal(await more.textContent(),'More');
+        assert.equal(await more.getAttribute('aria-expanded'),'false');
+    }],
+    ['card focus restoration prevents scrolling and follows start to stop', async ({ browser, url }) => {
+        const touch = await openTouchConsole(browser,url);
+        const {context,page,frame,errors} = touch;
+        try {
+            const apps = cardFixtureApps();
+            await page.route('**/api/apps',route => route.fulfill({json:{apps,order_revision:1}}));
+            await setConsoleFrameSize(page,frame,365,588);
+            await frame.locator('#nav-apps').click();
+            const row = frame.locator('tr[data-app-id="notes"]');
+            await row.locator('.btn-start').tap();
+            await frame.waitForFunction(() => document.activeElement?.dataset.appAction === 'start');
+            const scrollY = await frame.evaluate(() => {
+                window.scrollTo(0,Math.min(240,document.documentElement.scrollHeight - innerHeight));
+                return window.scrollY;
+            });
+            assert(scrollY > 80,`could not scroll enough: ${scrollY}`);
+            apps[0].status = 'crashed';
+            await frame.evaluate(() => window.dispatchEvent(new Event('ivnc-console-show')));
+            await frame.waitForFunction(() => document.querySelector('tr[data-app-id="notes"] .status-text')?.textContent === '已崩溃');
+            const afterRefresh = await frame.evaluate(() => ({
+                scrollY:window.scrollY,
+                action:document.activeElement?.dataset.appAction,
+                row:document.activeElement?.closest('tr[data-app-id]')?.dataset.appId,
+            }));
+            assert(Math.abs(afterRefresh.scrollY - scrollY) <= 1,JSON.stringify({before:scrollY,after:afterRefresh}));
+            assert.equal(afterRefresh.action,'start');
+            assert.equal(afterRefresh.row,'notes');
+
+            apps[0].status = 'running';
+            apps[0].window_ready = true;
+            await frame.evaluate(() => window.dispatchEvent(new Event('ivnc-console-show')));
+            await row.locator('.btn-stop').waitFor();
+            const focus = await frame.evaluate(() => ({
+                action:document.activeElement?.dataset.appAction,
+                row:document.activeElement?.closest('tr[data-app-id]')?.dataset.appId,
+                disabled:document.activeElement?.disabled,
+            }));
+            assert.deepEqual(focus,{action:'stop',row:'notes',disabled:false});
+
+            apps[0].status = 'stopped';
+            apps[0].enabled = false;
+            await frame.evaluate(() => window.dispatchEvent(new Event('ivnc-console-show')));
+            await frame.waitForFunction(() => document.querySelector('tr[data-app-id="notes"] .btn-start')?.disabled === true);
+            const disabledFallback = await frame.evaluate(() => document.activeElement?.dataset.appAction);
+            assert.equal(disabledFallback,'more');
+            assert.deepEqual(errors,[]);
+        } finally { await context.close(); }
+    }],
+    ['touch taps on card actions send the existing requests', async ({ browser, url }) => {
+        const touch = await openTouchConsole(browser,url);
+        const {context,page,frame,calls,errors} = touch;
+        try {
+            const apps = [
+                {id:'start-app',name:'记事本',app_type:'background',status:'stopped',launch_command:'notes',data_size_human:'2 MB',enabled:true,name_revision:1},
+                {id:'run-app',name:'Running',app_type:'background',status:'running',launch_command:'run',data_size_human:'4 MB',enabled:true,name_revision:1},
+            ];
+            await page.route('**/api/apps',route => route.fulfill({json:{apps,order_revision:1}}));
+            for (const app of apps) await page.route('**/api/apps/'+app.id,route => route.fulfill({json:app}));
+            await page.route('**/api/apps/start-app/logs',route => route.fulfill({json:{logs:'ok'}}));
+            await setConsoleFrameSize(page,frame,365,588);
+            await frame.locator('#nav-apps').click();
+            const startRow = frame.locator('tr[data-app-id="start-app"]'), runRow = frame.locator('tr[data-app-id="run-app"]');
+            const tapAndWait = async (locator,path,method) => {
+                const request = page.waitForRequest(req => new URL(req.url()).pathname === path && req.method() === method);
+                await locator.tap();
+                await request;
+            };
+            await tapAndWait(startRow.locator('.btn-start'),'/api/apps/start-app/start','POST');
+            await tapAndWait(runRow.locator('.btn-stop'),'/api/apps/run-app/stop','POST');
+            await runRow.locator('.btn-more').tap();
+            await tapAndWait(runRow.locator('.btn-restart'),'/api/apps/run-app/restart','POST');
+            await tapAndWait(startRow.locator('.btn-edit'),'/api/apps/start-app','GET');
+            await frame.locator('#modal.show').waitFor();
+            await frame.locator('#modal-close').tap();
+            await startRow.locator('.btn-more').tap();
+            await tapAndWait(startRow.locator('.btn-log'),'/api/apps/start-app/logs','GET');
+            await frame.locator('#log-modal.show').waitFor();
+            await frame.locator('#log-close-btn').tap();
+            page.once('dialog',dialog => dialog.accept());
+            await tapAndWait(startRow.locator('.btn-clear'),'/api/apps/start-app/clear-data','POST');
+            let deleteQuestion = '';
+            page.once('dialog',dialog => { deleteQuestion = dialog.message(); dialog.accept(); });
+            await tapAndWait(startRow.locator('.btn-delete'),'/api/apps/start-app','DELETE');
+            assert(deleteQuestion.includes('记事本'),deleteQuestion);
+            for (const [path,method] of [
+                ['/api/apps/start-app/start','POST'],['/api/apps/run-app/stop','POST'],['/api/apps/run-app/restart','POST'],
+                ['/api/apps/start-app','GET'],['/api/apps/start-app/logs','GET'],['/api/apps/start-app/clear-data','POST'],['/api/apps/start-app','DELETE'],
+            ]) assert(calls.some(c => c.url === path && c.method === method),`${method} ${path}`);
+            assert.deepEqual(errors,[]);
+        } finally { await context.close(); }
+    }],
+    ['wide application table keeps the previous geometry at 989 and 1078 px', async ({ page, frame, browserName }) => {
+        await page.route('**/api/apps', route => route.fulfill({json:{apps:wideFixtureApps(),order_revision:1}}));
+        await frame.locator('#nav-apps').click();
+        await frame.locator('tr[data-app-id="notes"] .btn-start').waitFor();
+        assert.deepEqual(await frame.evaluate(() =>
+            [...document.querySelectorAll('tr[data-app-id="service"] .actions button')].map(btn => btn.dataset.appAction)
+        ),['stop','restart','edit','visit','log','clear','delete','more']);
+        const baselines = {
+            chromium:{
+                989:{row:[29,262.5,931,75],cells:[[29,262.5,81.83,75],[110.83,262.5,72,75],[182.83,262.5,240.58,75],[423.41,262.5,91.47,75],[514.88,262.5,74.94,75],[589.81,263,370.19,57]],buttons:[[605.81,279,44,24],[655.81,279,44,24],[705.81,279,44,24],[755.81,279,44,24],[805.81,279,44,24]]},
+                1078:{row:[29,262.5,1020,57.5],cells:[[29,262.5,88.84,57.5],[117.84,262.5,78.17,57.5],[196.02,262.5,262.92,57.5],[458.94,262.5,99.89,57.5],[558.83,262.5,81.83,57.5],[640.66,263,408.34,57]],buttons:[[656.66,279,44,24],[706.66,279,44,24],[756.66,279,44,24],[806.66,279,44,24],[856.66,279,44,24]]},
+            },
+            webkit:{
+                989:{row:[29,262,931,75],cells:[[29,262,82.27,75],[111.27,262,72,75],[183.27,262,239.83,75],[423.09,262,90.92,75],[514.02,262,74.47,75],[588.48,263,371.55,57]],buttons:[[604.48,279,44,24],[654.48,279,44,24],[704.48,279,44,24],[754.48,279,44,24],[804.48,279,44,24]]},
+                1078:{row:[29,262,1020,58],cells:[[29,262,89.25,58],[118.25,262,78.11,58],[196.36,262,263.28,58],[459.64,262,99.8,58],[559.44,262,81.75,58],[641.19,263,407.86,57]],buttons:[[657.19,279,44,24],[707.19,279,44,24],[757.19,279,44,24],[807.19,279,44,24],[857.19,279,44,24]]},
+            },
+        };
+        const closeRect = (actual,expected,label) => {
+            assert.equal(actual.length,expected.length,label);
+            actual.forEach((value,i) => assert(Math.abs(value - expected[i]) <= 1, `${label}[${i}]: ${value} != ${expected[i]}`));
+        };
+        for (const [width,height] of [[989,603],[1078,683]]) {
+            await setConsoleFrameSize(page,frame,width,height);
+            const geometry = await frame.evaluate(() => {
+                const rect = el => { const r = el.getBoundingClientRect(); return [r.x,r.y,r.width,r.height]; };
+                const row = document.querySelector('tr[data-app-id="notes"]');
+                return {
+                    row:rect(row),cells:[...row.cells].map(rect),
+                    buttons:['.btn-start','.btn-edit','.btn-log','.btn-clear','.btn-delete'].map(sel => rect(row.querySelector(sel))),
+                    moreVisible:getComputedStyle(row.querySelector('.btn-more')).display !== 'none',
+                    tableDisplay:getComputedStyle(document.querySelector('#section-apps table')).display,
+                };
+            });
+            const expected = baselines[browserName][width];
+            closeRect(geometry.row,expected.row,`${browserName} ${width} row`);
+            geometry.cells.forEach((cell,i) => closeRect(cell,expected.cells[i],`${browserName} ${width} cell ${i}`));
+            geometry.buttons.forEach((button,i) => closeRect(button,expected.buttons[i],`${browserName} ${width} button ${i}`));
+            assert.equal(geometry.moreVisible,false);
+            assert.notEqual(geometry.tableDisplay,'block');
+        }
+    }],
+    ['resizing to desktop restores the table and a long name scrolls sideways at 780 px', async ({ page, frame }) => {
+        await page.route('**/api/apps', route => route.fulfill({json:{apps:cardFixtureApps(),order_revision:1}}));
+        await setConsoleFrameSize(page,frame,365,588);
+        await frame.locator('#nav-apps').click();
+        const running = frame.locator('tr[data-app-id="chinese20"]');
+        await running.locator('.btn-more').click();
+        assert(await running.locator('.btn-restart').isVisible());
+        await setConsoleFrameSize(page,frame,1078,683);
+        assert.equal(await running.locator('.btn-more').isVisible(),false);
+        for (const cls of ['.btn-restart','.btn-log','.btn-clear','.btn-delete']) assert(await running.locator(cls).isVisible(),cls);
+        assert.equal(await frame.locator('#section-apps table').evaluate(el => getComputedStyle(el).display),'table');
+        await setConsoleFrameSize(page,frame,780,500);
+        const {rows} = await cardLayoutSnapshot(frame);
+        for (const row of rows) {
+            for (const {text,rect} of row.buttons) {
+                assert(rect.height <= 30 && rect.width >= 40, `${row.id} ${text} size ${JSON.stringify(rect)}`);
+            }
+        }
+        const scroll = await frame.evaluate(() => {
+            const card = document.querySelector('#section-apps > .card');
+            const button = document.querySelector('tr[data-app-id="long"] .btn-delete');
+            const cardRect = card.getBoundingClientRect();
+            card.scrollLeft = 0;
+            const before = button.getBoundingClientRect();
+            card.scrollLeft = card.scrollWidth;
+            const after = button.getBoundingClientRect();
+            return {clientWidth:card.clientWidth,scrollWidth:card.scrollWidth,scrollLeft:card.scrollLeft,docScroll:document.documentElement.scrollWidth,innerWidth,
+                beforeRight:before.right,afterLeft:after.left,afterRight:after.right,cardLeft:cardRect.left,cardRight:cardRect.right};
+        });
+        assert(scroll.scrollWidth > scroll.clientWidth,JSON.stringify(scroll));
+        assert(scroll.docScroll <= scroll.innerWidth + 1,JSON.stringify(scroll));
+        assert(scroll.beforeRight > scroll.cardRight && scroll.scrollLeft > 0,JSON.stringify(scroll));
+        assert(scroll.afterLeft >= scroll.cardLeft - 1 && scroll.afterRight <= scroll.cardRight + 1,JSON.stringify(scroll));
+    }],
+    ['English application table fits a long name and Configure proxy at 1140 px', async ({ page, frame }) => {
+        await page.route('**/api/apps', route => route.fulfill({json:{apps:cardFixtureApps(),order_revision:1}}));
+        // At 989 px this fixture overflows even when Configure proxy wraps at the space.
+        await setConsoleFrameSize(page,frame,1140,603);
+        await frame.locator('#lang-toggle').click();
+        await frame.locator('#nav-apps').click();
+        await frame.locator('tr[data-app-id="builtin"]').getByText('Configure proxy',{exact:true}).waitFor();
+        assert.equal(await frame.locator('tr[data-app-id="long"] strong').textContent(),longCardName);
+        const card = await frame.locator('#section-apps > .card').evaluate(el => {
+            const {left,right,top,bottom} = el.getBoundingClientRect();
+            return {left,right,top,bottom,clientWidth:el.clientWidth,scrollWidth:el.scrollWidth};
+        });
+        assert(card.scrollWidth <= card.clientWidth + 1,JSON.stringify(card));
+        const {rows} = await cardLayoutSnapshot(frame);
+        for (const row of rows) {
+            for (const {text,rect} of row.buttons) {
+                assert(rect.left >= card.left - 1 && rect.right <= card.right + 1 &&
+                    rect.top >= card.top - 1 && rect.bottom <= card.bottom + 1,
+                    `${row.id} ${text} outside card: ${JSON.stringify({rect,card})}`);
+            }
+        }
+    }],
     ['A4 – Add fits in the Settings frame at desktop and phone sizes', async ({ page, frame }) => {
         await frame.locator('#nav-apps').click();
         for (const viewport of [{ width: 1280, height: 720 }, { width: 390, height: 844 }]) {
@@ -1728,7 +2139,7 @@ await test('settings actions',async t=>{
                     await page.frameLocator('#settings-frame').locator('#settings-password').waitFor();
                     const child=page.frames().find(f=>new URL(f.url()).pathname==='/console');
                     upgradeHandler=()=>{throw Error('Upgrade started without confirmation')};
-                    await run({page,frame:child,context,calls,state,url,handleUpgrade:handler=>{upgradeHandler=handler}});
+                    await run({page,frame:child,context,calls,state,url,browser,browserName:name,handleUpgrade:handler=>{upgradeHandler=handler}});
                     assert.deepEqual(errors,[]);
                 } catch(error) { error.message += `\nBrowser errors: ${JSON.stringify(errors)}\nRequests: ${JSON.stringify(calls.map(c=>[c.method,c.url]))}`;throw error; }
                 finally { await context.close(); }

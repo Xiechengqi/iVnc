@@ -930,6 +930,220 @@ body.app-dialog-only > .console-shell { display: none; }
 
 .actions { display: flex; gap: 6px; flex-wrap: wrap; }
 
+.btn-more,
+.config-full,
+.status-detail,
+.data-label,
+.card-plaintext { display: none; }
+
+#section-apps > .card { overflow-x: auto; overflow-y: hidden; }
+#section-apps .actions .btn { word-break: keep-all; }
+
+@media (max-width: 760px) {
+  body[data-section="apps"] .console-main {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    column-gap: 12px;
+    padding-top: 8px;
+  }
+  body[data-section="apps"] .page-header {
+    flex: 1 1 auto;
+    min-width: 0;
+    margin-bottom: 6px;
+  }
+  body[data-section="apps"] .page-header h1 { font-size: 1.25rem; }
+  body[data-section="apps"] .section-description { display: none; }
+  body[data-section="apps"] #section-apps.active { display: contents; }
+  body[data-section="apps"] #section-apps .section-actions {
+    flex: 0 0 auto;
+    margin: 0 0 6px;
+  }
+  body[data-section="apps"] #add-app-btn { min-height: 44px; }
+  body[data-section="apps"] #section-apps > .card { flex: 1 1 100%; }
+
+  #section-apps > .card {
+    overflow: visible;
+    background: transparent;
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+  }
+  #section-apps table {
+    display: block;
+    width: 100%;
+  }
+  #section-apps thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
+  }
+  #section-apps tbody {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr));
+    gap: 8px;
+    align-items: start;
+  }
+  #section-apps tbody tr[data-app-id] {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      "name type"
+      "status status"
+      "actions actions";
+    row-gap: 2px;
+    align-content: start;
+    min-width: 0;
+    padding: 12px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    box-shadow: var(--shadow);
+  }
+  #section-apps tbody tr[data-app-id]:hover { background: var(--surface); }
+  #section-apps td {
+    min-width: 0;
+    padding: 0;
+    border-bottom: 0;
+  }
+  #section-apps .cell-name {
+    grid-area: name;
+    display: flex;
+    align-items: center;
+    min-width: 0;
+  }
+  #section-apps .cell-name strong {
+    min-width: 0;
+    overflow-wrap: anywhere;
+    line-height: 1.3;
+  }
+  #section-apps .cell-type {
+    grid-area: type;
+    text-align: right;
+  }
+  #section-apps .cell-type .badge {
+    height: 20px;
+    font-size: 11px;
+  }
+  #section-apps .cell-status {
+    grid-area: status;
+    min-width: 0;
+    line-height: 1.25;
+  }
+  #section-apps .cell-config { grid-area: config; }
+  #section-apps .cell-data { grid-area: data; }
+  #section-apps .cell-config,
+  #section-apps .cell-data,
+  #section-apps .btn-more-detail { display: none; }
+  #section-apps .actions {
+    grid-area: actions;
+    align-items: flex-start;
+    column-gap: 8px;
+    row-gap: 0;
+    margin-bottom: -8px;
+  }
+  #section-apps .status-wrapper {
+    flex-wrap: wrap;
+    gap: 6px;
+    min-width: 0;
+  }
+  #section-apps .status-text {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  #section-apps .card-plaintext { display: inline-flex; }
+  #section-apps tr.app-open .card-detail { display: block; }
+  #section-apps tr.app-open .config-full {
+    display: block;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    line-height: 1.45;
+  }
+  #section-apps tr.app-open .config-short,
+  #section-apps tr.app-open .config-cell { display: none; }
+  #section-apps tr.app-open .status-detail {
+    display: block;
+    margin-top: 4px;
+    color: var(--text-muted);
+    font-size: 12px;
+    overflow-wrap: anywhere;
+  }
+  #section-apps tr.app-open .data-label { display: inline; }
+  #section-apps tbody tr[data-app-id].app-open {
+    grid-template-areas:
+      "name type"
+      "status status"
+      "actions actions"
+      "config config"
+      "data data";
+  }
+  #section-apps .actions .btn {
+    flex: 1 1 auto;
+    min-width: 64px;
+    min-height: 44px;
+    max-width: 100%;
+    padding: 6px 8px;
+    font-size: 13px;
+    line-height: 1.2;
+    white-space: nowrap;
+    text-align: center;
+    margin-bottom: 8px;
+    background: #f8fafc;
+    color: var(--text-main);
+    border: 1px solid #d1d8e0;
+  }
+  #section-apps .actions .btn:hover { background: #e9ecef; }
+  #section-apps .actions .btn-start,
+  #section-apps .actions .btn-stop {
+    order: 1;
+    color: #fff;
+    border-color: transparent;
+  }
+  #section-apps .actions .btn-start,
+  #section-apps .actions .btn-start:hover { background: var(--success); }
+  #section-apps .actions .btn-stop,
+  #section-apps .actions .btn-stop:hover { background: var(--danger); }
+  #section-apps .actions .btn-edit { order: 2; }
+  #section-apps .actions .btn-visit { order: 3; }
+  #section-apps .actions .btn-more {
+    order: 4;
+    display: inline-flex;
+  }
+  #section-apps tr.app-open .actions.has-detail-actions::after {
+    content: '';
+    order: 5;
+    flex-basis: 100%;
+    height: 0;
+  }
+  #section-apps .actions .btn-more-detail { order: 6; }
+  #section-apps tr.app-open .btn-more-detail { display: inline-flex; }
+  #section-apps .actions .btn-delete {
+    color: var(--danger);
+    border-color: #fecaca;
+  }
+  #section-apps .actions .btn-delete:hover { background: #fef2f2; }
+  #section-apps tbody tr:not([data-app-id]) {
+    display: block;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    box-shadow: var(--shadow);
+  }
+  #section-apps tbody tr:not([data-app-id]) td {
+    display: block;
+    padding: 44px 20px;
+    text-align: center;
+  }
+  #section-apps .web-app-icon { flex: 0 0 auto; }
+}
+
 .data-size { font-family: monospace; color: var(--text-muted); font-size: 12px; }
 
 .empty { text-align: center; padding: 60px 20px; color: var(--text-muted); }
