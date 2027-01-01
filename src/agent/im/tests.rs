@@ -8,7 +8,13 @@ use crate::agent::{
     task::{Target, TaskMachine, TaskSettings},
 };
 use crate::apps::app::AppStatus;
-use axum::{body::Bytes, extract::Path, http::StatusCode, routing::post, Json, Router};
+use axum::{
+    body::Bytes,
+    extract::Path,
+    http::{HeaderMap, StatusCode},
+    routing::post,
+    Json, Router,
+};
 use std::{
     collections::VecDeque,
     sync::atomic::{AtomicI64, Ordering},
@@ -113,11 +119,13 @@ async fn eventually<T>(mut f: impl FnMut() -> Option<T>) -> T {
 }
 
 type Faults = Arc<Mutex<VecDeque<(String, u16, Value)>>>;
+type ProxyAuth = Arc<Mutex<Vec<(String, Option<String>)>>>;
 struct Fake {
     url: String,
     updates: mpsc::UnboundedSender<Value>,
     calls: mpsc::UnboundedReceiver<(String, Value)>,
     faults: Faults,
+    proxy_auth: ProxyAuth,
     server: JoinHandle<()>,
 }
 
@@ -138,17 +146,32 @@ impl Fake {
         let inbox = Arc::new(tokio::sync::Mutex::new(rx));
         let faults: Faults = Default::default();
         let script = faults.clone();
+        let proxy_auth: ProxyAuth = Default::default();
+        let auth_log = proxy_auth.clone();
         let ids = Arc::new(AtomicI64::new(1000));
         let router = Router::new().route(
             "/{token}/{method}",
             post(
-                move |Path((_token, method)): Path<(String, String)>, bytes: Bytes| {
-                    let (observed, inbox, script, ids) =
-                        (observed.clone(), inbox.clone(), script.clone(), ids.clone());
+                move |Path((_token, method)): Path<(String, String)>,
+                      headers: HeaderMap,
+                      bytes: Bytes| {
+                    let (observed, inbox, script, ids, auth_log) = (
+                        observed.clone(),
+                        inbox.clone(),
+                        script.clone(),
+                        ids.clone(),
+                        auth_log.clone(),
+                    );
                     async move {
                         let body = serde_json::from_slice::<Value>(&bytes).unwrap_or_else(
                             |_| json!({"multipart":String::from_utf8_lossy(&bytes)}),
                         );
+                        auth_log.lock().unwrap().push((
+                            method.clone(),
+                            headers
+                                .get(axum::http::header::PROXY_AUTHORIZATION)
+                                .and_then(|v| v.to_str().ok().map(str::to_owned)),
+                        ));
                         observed.send((method.clone(), body)).ok();
                         {
                             let mut q = script.lock().unwrap();
@@ -180,6 +203,7 @@ impl Fake {
             updates,
             calls,
             faults,
+            proxy_auth,
             server,
         }
     }
@@ -379,6 +403,35 @@ fn pairing_code_lifetime_and_wrong_codes_are_ignored_without_database_writes() {
     let start = pair(&link.public(now));
     assert!(link.accepts(&start, now));
     assert!(!link.accepts(&start, now));
+}
+
+#[tokio::test]
+async fn a_successful_poll_saves_the_recovered_pairing_state() {
+    let fake = Fake::new().await;
+    let service = configured();
+    fake.attach(&service);
+    let store = &service.inner.store;
+    let mut link = Link {
+        platform: NAME.into(),
+        token: TOKEN.into(),
+        bot_id: 12245,
+        bot_name: "test_bot".into(),
+        zone: "UTC".into(),
+        state: State::InUse,
+        ..Default::default()
+    };
+    link.renew(NOW).unwrap();
+    store.im_save(&link, Changes::default(), NOW).unwrap();
+    service.spawn_im();
+    fake.send(json!([]));
+    eventually(|| {
+        store
+            .im_link(NAME)
+            .unwrap()
+            .filter(|link| link.state == State::Pairing)
+    })
+    .await;
+    service.im_manage("delete", &[]).unwrap();
 }
 
 #[tokio::test]
@@ -1211,6 +1264,48 @@ fn early_answer_is_not_final_and_a_withdrawn_answer_is_sent_again_when_changed()
 }
 
 #[test]
+fn picture_and_page_links_resolved_after_the_early_answer_do_not_duplicate_it() {
+    let mut link = bound();
+    let mut v = view(11);
+    v.im = Some(NAME.into());
+    v.conversation = 73;
+    v.tidying = true;
+    v.summary = Some("Answer".into());
+    v.placements = vec![(0, 1), (0, 2)];
+    v.pictures = vec![
+        crate::agent::pictures::Kept {
+            number: 1,
+            caption: "Direct".into(),
+            width: 100,
+            height: 100,
+            jpeg: vec![1].into(),
+            ..Default::default()
+        },
+        crate::agent::pictures::Kept {
+            number: 2,
+            caption: "Page".into(),
+            width: 100,
+            height: 100,
+            page: Some("Results".into()),
+            jpeg: vec![2].into(),
+            ..Default::default()
+        },
+    ];
+    assert!(link.view(&v, CAP, &[], NOW).is_some());
+    v.links
+        .pictures
+        .insert(1, "https://example.test/direct".into());
+    v.links
+        .pages
+        .insert("Results".into(), "https://example.test/results".into());
+    v.tidying = false;
+    v.state = TaskState::Done;
+    v.ended_at = Some(NOW + 1);
+    assert!(link.view(&v, CAP, &[], NOW + 1).is_none());
+    assert_eq!(link.through, 11);
+}
+
+#[test]
 fn coalesced_final_answer_is_compared_with_the_early_answer_after_a_restart() {
     let store = AgentStore::in_memory();
     let mut link = bound();
@@ -1239,7 +1334,34 @@ fn coalesced_final_answer_is_compared_with_the_early_answer_after_a_restart() {
     let mut corrected = restored;
     let mut corrected_end = end;
     corrected_end.corrections.push(" correction ".into());
-    assert!(corrected.view(&corrected_end, CAP, &[], NOW + 1).is_none());
+    assert_eq!(
+        words(&corrected.view(&corrected_end, CAP, &[], NOW + 1).unwrap()),
+        "same"
+    );
+}
+
+#[tokio::test]
+async fn ended_views_read_for_im_keep_the_answer_identity() {
+    let service = configured();
+    let task = service
+        .start("web".into(), Some(&json!({"desktop":true})), None)
+        .unwrap();
+    let mut link = bound();
+    link.conversation = Some(task.conversation);
+    link.last_message = Some(NOW);
+    accept(&mut link, &service, text(1, "change it"));
+    let live = eventually(|| service.im_task().filter(|v| v.corrections.len() == 1)).await;
+    service.stop().unwrap();
+    let store = service.inner.store.clone();
+    let ended = eventually(|| {
+        store
+            .im_ended(0)
+            .unwrap()
+            .into_iter()
+            .find(|v| v.id == task.id)
+    })
+    .await;
+    assert_eq!(answer_digest(&ended), answer_digest(&live));
 }
 
 fn control(id: &str, task: u64, text: &str, correction: bool, conversation: u64) -> Incoming {
@@ -1290,6 +1412,99 @@ async fn a_correction_that_arrives_after_the_end_becomes_a_follow_up_in_that_con
     assert_ne!(follow.id, original.id);
     assert_eq!(follow.conversation, original.conversation);
     assert_eq!(follow.request, "late correction");
+    service.stop().unwrap();
+}
+
+#[tokio::test]
+async fn a_late_correction_appends_to_the_waiting_request() {
+    let service = configured();
+    let busy = service
+        .start("web".into(), Some(&json!({"desktop":true})), None)
+        .unwrap();
+    let mut link = bound();
+    link.waiting = Some(Waiting {
+        text: "first".into(),
+        notified: true,
+        conversation: Some(77),
+    });
+    let store = &service.inner.store;
+    store
+        .im_save(
+            &link,
+            Changes {
+                received: vec![control("late", busy.id + 1, "late correction", true, 77)],
+                ..Default::default()
+            },
+            NOW,
+        )
+        .unwrap();
+    link.drain(&service, CAP, NOW).unwrap();
+    assert!(store.im_incoming(NAME).unwrap().is_none());
+    let link = store.im_link(NAME).unwrap().unwrap();
+    assert_eq!(
+        link.waiting.as_ref().unwrap().text,
+        "first\nlate correction"
+    );
+    service.stop().unwrap();
+}
+
+#[tokio::test]
+async fn an_oversized_late_correction_keeps_the_waiting_request_and_finishes_the_row() {
+    let service = configured();
+    let busy = service
+        .start("web".into(), Some(&json!({"desktop":true})), None)
+        .unwrap();
+    let long = "x".repeat(7990);
+    let mut link = bound();
+    link.waiting = Some(Waiting {
+        text: long.clone(),
+        notified: false,
+        conversation: Some(77),
+    });
+    let store = &service.inner.store;
+    store
+        .im_save(
+            &link,
+            Changes {
+                received: vec![control("late", busy.id + 1, "01234567890", true, 77)],
+                ..Default::default()
+            },
+            NOW,
+        )
+        .unwrap();
+    link.drain(&service, CAP, NOW).unwrap();
+    assert!(store.im_incoming(NAME).unwrap().is_none());
+    let link = store.im_link(NAME).unwrap().unwrap();
+    assert_eq!(link.waiting.as_ref().unwrap().text, long);
+    assert!(words(&store.im_outgoing(NAME).unwrap().unwrap()).contains("8000"));
+    service.stop().unwrap();
+}
+
+#[tokio::test]
+async fn start_waiting_finishes_the_inbox_row_when_the_notice_was_already_sent() {
+    let service = configured();
+    service
+        .start("web".into(), Some(&json!({"desktop":true})), None)
+        .unwrap();
+    let mut link = bound();
+    link.waiting = Some(Waiting {
+        text: "first".into(),
+        notified: true,
+        conversation: None,
+    });
+    let store = &service.inner.store;
+    store
+        .im_save(
+            &link,
+            Changes {
+                received: vec![text(1, "row")],
+                ..Default::default()
+            },
+            NOW,
+        )
+        .unwrap();
+    link.start_waiting(&service, CAP, NOW, Some("1")).unwrap();
+    assert!(store.im_incoming(NAME).unwrap().is_none());
     service.stop().unwrap();
 }
 
@@ -1494,6 +1709,33 @@ async fn proxy_is_public_without_credentials_and_a_bare_same_address_keeps_them(
     service.im_manage("delete", &[]).unwrap();
 }
 
+#[tokio::test]
+async fn posting_the_same_bot_with_the_public_proxy_keeps_saved_credentials() {
+    let fake = Fake::new().await;
+    let service = configured();
+    fake.attach(&service);
+    let authority = fake.url.strip_prefix("http://").unwrap();
+    let authenticated = format!("http://user:pass@{authority}");
+    let mut existing = bound();
+    existing.proxy = authenticated.clone();
+    let store = &service.inner.store;
+    store.im_save(&existing, Changes::default(), NOW).unwrap();
+    let body =
+        json!({"token":"12245:NEW_bot_token","zone":"UTC","proxy":fake.url.clone()}).to_string();
+    let public = service.im_link_telegram(body.as_bytes()).await.unwrap();
+    assert_eq!(public["proxy"], fake.url);
+    assert_eq!(public["proxy_auth"], true);
+    assert_eq!(store.im_link(NAME).unwrap().unwrap().proxy, authenticated);
+    let auth = {
+        let log = fake.proxy_auth.lock().unwrap();
+        log.iter()
+            .find(|(method, _)| method == "getMe")
+            .and_then(|(_, auth)| auth.clone())
+    };
+    assert_eq!(auth, Some("Basic dXNlcjpwYXNz".into()));
+    service.im_manage("delete", &[]).unwrap();
+}
+
 #[test]
 fn scheduled_questions_promote_only_after_quiet_time_and_otherwise_say_to_quote() {
     use crate::agent::schedule::{Rule, Run};
@@ -1562,6 +1804,70 @@ async fn a_request_queued_behind_a_question_is_told_how_to_answer_it() {
         words(&notice),
         "前面的任务在等你回答，回复（引用）那条消息就能接着做。这句已排队。"
     );
+    service.stop().unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn command_words_reach_the_paused_task_shown_here_despite_another_conversation() {
+    let (url, _requests, server) = mock_server(|_, n| {
+        vec![chat_response(
+            match n {
+                1 => "switch \"Mail\"\n",
+                2 => "ask \"Where?\"\n",
+                _ => "wait 1\n",
+            },
+            1,
+            1,
+        )]
+    })
+    .await;
+    let store = Arc::new(AgentStore::in_memory());
+    model(&store, &url);
+    let apps = FakeApps::new();
+    apps.add("mail", "Mail", AppStatus::Running);
+    let port = Arc::new(PortFactory::new(ScriptControls::default()));
+    let service = AgentService::with_connector(store.clone(), Some(apps), factory_connector(&port));
+    service
+        .start("web".into(), Some(&json!({"desktop":true})), None)
+        .unwrap();
+    let task = eventually(|| service.im_task().filter(|v| v.question.is_some())).await;
+    assert!(task.picture.is_some());
+    let mut link = bound();
+    link.conversation = Some(task.conversation + 1000);
+    link.last_message = Some(NOW);
+    link.pause = Some((task.id, task.reason, task.revision));
+    link.prompt = Some((task.id, 55, NOW - 1));
+
+    let mut status = text(1, "状态");
+    let replies = link.handle(&service, &mut status, CAP).unwrap();
+    assert!(words(&replies[0]).contains("Where?"));
+    let mut screen = text(2, "画面");
+    let replies = link.handle(&service, &mut screen, CAP).unwrap();
+    assert_eq!(replies[0].task, task.id);
+    assert!(matches!(replies[0].parts[0], Part::Screen));
+    let mut resume = text(3, "继续");
+    link.handle(&service, &mut resume, CAP).unwrap();
+    assert!(matches!(resume.input,
+        Input::Control { task: id, action: Action::Continue(None), .. } if id == task.id));
+    let mut stop = text(4, "停止");
+    link.handle(&service, &mut stop, CAP).unwrap();
+    assert!(matches!(stop.input,
+        Input::Control { task: id, action: Action::Stop, .. } if id == task.id));
+
+    link.waiting = Some(Waiting {
+        text: "queued".into(),
+        notified: true,
+        conversation: None,
+    });
+    let mut stop_waiting = text(5, "停止");
+    let replies = link.handle(&service, &mut stop_waiting, CAP).unwrap();
+    assert!(link.waiting.is_none());
+    assert!(matches!(stop_waiting.input, Input::Text(_)));
+    assert_eq!(words(&replies[0]), "已取消排队。");
+    let mut normal = text(6, "可以");
+    link.handle(&service, &mut normal, CAP).unwrap();
+    assert_eq!(link.waiting.as_ref().unwrap().text, "可以");
     service.stop().unwrap();
     server.abort();
 }

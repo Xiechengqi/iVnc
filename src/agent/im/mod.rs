@@ -21,7 +21,6 @@ use messages::*;
 use rand_core::{OsRng, RngCore};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sha2::Digest;
 use std::{
     future::Future,
     sync::{Arc, Mutex, Weak},
@@ -245,14 +244,24 @@ impl AgentService {
             return Err(ApiError::new("im_zone", "Unknown time zone"));
         }
         let token = connect.token.trim();
-        let proxy = connect.proxy.trim();
-        let bot = Telegram::new(hub, token, proxy)?;
+        let mut proxy = connect.proxy.trim().to_owned();
+        let store = self.inner.store.clone();
+        let previous = tokio::task::spawn_blocking(move || store.im_link(NAME))
+            .await
+            .map_err(|_| io_error())??;
+        if let Some(previous) = previous {
+            let (_, auth) = strip_proxy_auth(&proxy);
+            if !auth && same_proxy_without_auth(&previous.proxy, &proxy) {
+                proxy = previous.proxy;
+            }
+        }
+        let bot = Telegram::new(hub, token, &proxy)?;
         let (bot_id, bot_name) = bot.identify(connect.remove_webhook).await?;
         let service = self.clone();
         let mut link = Link {
             platform: NAME.into(),
             token: token.into(),
-            proxy: proxy.into(),
+            proxy,
             bot_id,
             bot_name,
             zone: connect.zone,
@@ -465,7 +474,15 @@ impl Link {
             }
         }
         if unpaired && self.account.is_none() {
+            if self.state != State::Pairing {
+                self.state = State::Pairing;
+                self.offset = batch.offset;
+                store.im_save(self, changes, now)?;
+            }
             return Ok(());
+        }
+        if self.account.is_some() {
+            self.state = State::Ok;
         }
         self.offset = batch.offset;
         store.im_save(self, changes, now)
@@ -589,76 +606,8 @@ fn text_language(text: &str) -> Option<bool> {
     Some(false)
 }
 
-fn answer_digest(v: &TaskView, parts: &[Part], store: Option<&AgentStore>) -> [u8; 32] {
-    let mut hash = sha2::Sha256::new();
-    for part in parts {
-        match part {
-            Part::Text(spans, buttons) => {
-                sha2::Digest::update(&mut hash, b"\0t");
-                for span in spans {
-                    sha2::Digest::update(&mut hash, span.text.as_bytes());
-                    sha2::Digest::update(&mut hash, [span.bold as u8]);
-                    sha2::Digest::update(
-                        &mut hash,
-                        span.link.as_deref().unwrap_or_default().as_bytes(),
-                    );
-                    sha2::Digest::update(&mut hash, b"\0");
-                }
-                for button in buttons {
-                    sha2::Digest::update(&mut hash, button.label.as_bytes());
-                    sha2::Digest::update(&mut hash, b"\0");
-                    sha2::Digest::update(&mut hash, button.data.as_bytes());
-                    sha2::Digest::update(&mut hash, b"\0");
-                }
-            }
-            Part::Pictures(numbers) => {
-                sha2::Digest::update(&mut hash, b"\0p");
-                for number in numbers {
-                    sha2::Digest::update(&mut hash, [*number]);
-                    let Some(picture) = v.pictures.iter().find(|p| p.number == *number) else {
-                        continue;
-                    };
-                    let mut caption = picture.caption.clone();
-                    if let Some(url) = v
-                        .links
-                        .pictures
-                        .get(number)
-                        .or_else(|| {
-                            picture
-                                .page
-                                .as_ref()
-                                .and_then(|title| v.links.pages.get(title))
-                        })
-                        .and_then(|url| super::sources::copied_address(url))
-                    {
-                        caption.push('\n');
-                        caption.push_str(&url);
-                    }
-                    sha2::Digest::update(&mut hash, caption.as_bytes());
-                    sha2::Digest::update(
-                        &mut hash,
-                        format!("\0{}x{}:", picture.width, picture.height).as_bytes(),
-                    );
-                    if picture.jpeg.is_empty() {
-                        if let Some(jpeg) = store.and_then(|store| store.picture(v.id, *number)) {
-                            sha2::Digest::update(&mut hash, &jpeg);
-                        }
-                    } else {
-                        sha2::Digest::update(&mut hash, &picture.jpeg);
-                    }
-                }
-            }
-            Part::Screen => sha2::Digest::update(&mut hash, b"\0s"),
-            Part::Commands => sha2::Digest::update(&mut hash, b"\0c"),
-            Part::Callback(query, text) => {
-                sha2::Digest::update(&mut hash, b"\0q");
-                sha2::Digest::update(&mut hash, query.as_bytes());
-                sha2::Digest::update(&mut hash, b"\0");
-                sha2::Digest::update(&mut hash, text.as_bytes());
-            }
-        }
-    }
-    sha2::Digest::finalize(hash).into()
+fn answer_digest(v: &TaskView) -> [u8; 32] {
+    digest(&serde_json::to_string(&(v.id, v.corrections.len(), &v.summary, &v.placements)).unwrap())
 }
 
 fn screen(view: Option<&TaskView>, zh: bool, limit: usize) -> Outgoing {
@@ -674,6 +623,36 @@ fn screen(view: Option<&TaskView>, zh: bool, limit: usize) -> Outgoing {
 }
 
 impl Link {
+    fn append_waiting(
+        &mut self,
+        text: &str,
+        conversation: Option<u64>,
+        zh: bool,
+        limit: usize,
+    ) -> Option<Outgoing> {
+        if let Some(waiting) = &mut self.waiting {
+            if waiting.text.chars().count() + 1 + text.chars().count() > 8000 {
+                return Some(notice(
+                    tr(
+                        zh,
+                        "排队的消息合计不能超过 8000 个字符。",
+                        "Queued text would exceed 8000 characters.",
+                    ),
+                    limit,
+                ));
+            }
+            waiting.text.push('\n');
+            waiting.text.push_str(text);
+        } else {
+            self.waiting = Some(Waiting {
+                text: text.into(),
+                conversation,
+                notified: false,
+            });
+        }
+        None
+    }
+
     // Process before marking the inbox row done. A start is first transferred
     // into the durable one-place queue, even when the desktop is free.
     fn handle(
@@ -790,11 +769,24 @@ impl Link {
             Some(Slash::Start | Slash::Unknown) => Some(Command::Help),
             None => command(text),
         };
+        let notified_pause = live.filter(|v| {
+            v.state == TaskState::Paused
+                && (self.pause.is_some_and(|(id, _, _)| id == v.id)
+                    || self.prompt.is_some_and(|(id, _, _)| id == v.id))
+        });
+        let target = if matches!(
+            requested,
+            Some(Command::Stop | Command::Continue | Command::Screen | Command::Status)
+        ) {
+            mine.or(notified_pause)
+        } else {
+            mine
+        };
         let nothing_to_continue = requested == Some(Command::Continue)
             && !had_held
             && self.conversation.is_none()
-            && !matches!(mine, Some(v) if v.state == TaskState::Paused);
-        let response = match (requested, mine) {
+            && !matches!(target, Some(v) if v.state == TaskState::Paused);
+        let response = match (requested, target) {
             (Some(Command::Stop), _) if self.waiting.take().is_some() => {
                 Some(tr(zh, "已取消排队。", "Waiting request cancelled."))
             }
@@ -806,7 +798,7 @@ impl Link {
                 Some(tr(zh, "没有可停止的任务。", "Nothing to stop here."))
             }
             (Some(Command::Screen), _) => {
-                let visible = mine.or_else(|| {
+                let visible = target.or_else(|| {
                     task.as_ref()
                         .filter(|v| v.ended_at.is_some() && self.owns(v, now))
                 });
@@ -850,27 +842,17 @@ impl Link {
                 None
             }
             (_, None) => {
-                if let Some(waiting) = &mut self.waiting {
-                    if waiting.text.chars().count() + 1 + text.chars().count() > 8000 {
-                        let full = tr(
-                            zh,
-                            "排队的消息合计不能超过 8000 个字符。",
-                            "Queued text would exceed 8000 characters.",
-                        );
-                        return Ok(vec![say(full)]);
-                    }
-                    waiting.text.push('\n');
-                    waiting.text.push_str(text);
-                } else {
+                let conversation = if self.waiting.is_none() {
                     let reply = match input.reply {
                         Some(id) => service.inner.store.im_reply(&self.platform, id, now)?,
                         None => None,
                     };
-                    self.waiting = Some(Waiting {
-                        text: text.clone(),
-                        conversation: reply.or(self.conversation),
-                        notified: false,
-                    });
+                    reply.or(self.conversation)
+                } else {
+                    None
+                };
+                if let Some(full) = self.append_waiting(text, conversation, zh, limit) {
+                    return Ok(vec![full]);
                 }
                 None
             }
@@ -906,6 +888,16 @@ impl Link {
         let zh = chinese(&waiting.text);
         let text = if err.code == "task_running" {
             if waiting.notified {
+                if done.is_some() {
+                    service.inner.store.im_save(
+                        self,
+                        Changes {
+                            done,
+                            ..Default::default()
+                        },
+                        now,
+                    )?;
+                }
                 return Ok(());
             }
             waiting.notified = true;
@@ -992,12 +984,20 @@ impl Link {
                 if let Some(text) = correction_text.filter(|_| {
                     matches!(error.code, "task_ended" | "no_task") && conversation.is_some()
                 }) {
-                    self.waiting = Some(Waiting {
-                        text,
-                        conversation,
-                        notified: false,
-                    });
-                    self.start_waiting(service, cap, now, Some(&input.id))?;
+                    if let Some(full) = self.append_waiting(&text, conversation, zh, cap.max_length)
+                    {
+                        store.im_save(
+                            self,
+                            Changes {
+                                done: Some(&input.id),
+                                enqueue: vec![full],
+                                ..Default::default()
+                            },
+                            now,
+                        )?;
+                    } else {
+                        self.start_waiting(service, cap, now, Some(&input.id))?;
+                    }
                 } else {
                     store.im_save(
                         self,
@@ -1015,24 +1015,12 @@ impl Link {
         self.start_waiting(service, cap, now, None)
     }
 
-    #[cfg(test)]
     fn view(
         &mut self,
         v: &TaskView,
         cap: Capabilities,
         schedules: &[Schedule],
         now: u64,
-    ) -> Option<Outgoing> {
-        self.view_with_store(v, cap, schedules, now, None)
-    }
-
-    fn view_with_store(
-        &mut self,
-        v: &TaskView,
-        cap: Capabilities,
-        schedules: &[Schedule],
-        now: u64,
-        store: Option<&AgentStore>,
     ) -> Option<Outgoing> {
         if v.id <= self.through {
             return None;
@@ -1081,7 +1069,7 @@ impl Link {
                     let complete = tr(chinese(&v.request), "已完成。", "Done.");
                     out.parts = answer::plain(&(title + complete), Vec::new(), cap.max_length);
                 }
-                let digest = answer_digest(v, &out.parts, store);
+                let digest = answer_digest(v);
                 let already = previous_answer == Some((v.id, digest));
                 if ended && already {
                     return None;
@@ -1155,7 +1143,7 @@ impl Link {
         let schedules = if scan { store.schedules()? } else { Vec::new() };
         if scan {
             for v in store.im_ended(self.through)? {
-                if let Some(out) = self.view_with_store(&v, cap, &schedules, now, Some(store)) {
+                if let Some(out) = self.view(&v, cap, &schedules, now) {
                     changes.enqueue.push(out);
                 }
             }
@@ -1172,7 +1160,7 @@ impl Link {
             }
         }
         if let Some(v) = current {
-            if let Some(out) = self.view_with_store(&v, cap, &schedules, now, Some(store)) {
+            if let Some(out) = self.view(&v, cap, &schedules, now) {
                 changes.enqueue.push(out);
             }
         }

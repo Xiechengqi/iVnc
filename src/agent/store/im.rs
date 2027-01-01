@@ -476,7 +476,8 @@ impl AgentStore {
         while let Some(row) = rows.next().map_err(|_| io_error())? {
             let id = row.get(0).map_err(|_| io_error())?;
             let data: Vec<u8> = row.get(1).map_err(|_| io_error())?;
-            if let Some(record) = self.decode_task(id, true, &data) {
+            if let Some(mut record) = self.decode_task(id, true, &data) {
+                record.view.corrections.clone_from(&record.corrections);
                 views.push(record.view);
             }
         }

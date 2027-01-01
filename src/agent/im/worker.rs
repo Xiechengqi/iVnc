@@ -131,7 +131,6 @@ impl Worker {
                             State::Pairing
                         };
                         if changed || l.state != online {
-                            l.state = online;
                             l.receive(&s.inner.store, batch, cap, now)?;
                             s.inner.im.wake.send_replace(());
                         }
