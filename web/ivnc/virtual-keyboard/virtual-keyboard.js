@@ -38,37 +38,50 @@ const tr = key => (TEXT[getLang()] || TEXT.en)[key] || TEXT.en[key] || key;
 
 function css() {
     return `
-.ivnc-virtual-keyboard{position:fixed;left:50%;bottom:0;z-index:1500;width:min(100%,1080px);transform:translateX(-50%);box-sizing:border-box;padding:5px max(6px,env(safe-area-inset-left)) calc(6px + env(safe-area-inset-bottom)) max(6px,env(safe-area-inset-right));background:rgba(18,21,28,var(--ivnc-vkbd-surface-alpha,.78));border:1px solid rgba(255,255,255,.16);border-bottom:0;border-radius:13px 13px 0 0;box-shadow:0 -8px 28px rgba(0,0,0,.35);backdrop-filter:none;touch-action:manipulation;user-select:none;-webkit-user-select:none;color:#eef2f7;font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
-.ivnc-virtual-keyboard.free{border-radius:13px;border-bottom:1px solid rgba(255,255,255,.16)}
+.ivnc-virtual-keyboard{
+    /* One or two 32px rows with 4px gaps and edge padding. The toolbar already includes the safe area. */
+    --ivnc-vkbd-list-height:40px;
+    --ivnc-vkbd-room:max(var(--ivnc-toolbar-height,0px),calc(var(--ivnc-vkbd-list-height) + env(safe-area-inset-bottom,0px)));
+    position:fixed;left:50%;bottom:var(--ivnc-vkbd-room);z-index:1500;width:min(100%,1080px);transform:translateX(-50%);box-sizing:border-box;
+    padding:5px max(6px,env(safe-area-inset-right)) 6px max(6px,env(safe-area-inset-left));background:rgba(18,21,28,var(--ivnc-vkbd-surface-alpha,.78));border:1px solid rgba(255,255,255,.16);border-bottom:0;border-radius:13px 13px 0 0;box-shadow:0 -8px 28px rgba(0,0,0,.35);backdrop-filter:none;touch-action:manipulation;user-select:none;-webkit-user-select:none;color:#eef2f7;font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif
+}
+.ivnc-virtual-keyboard.narrow{--ivnc-vkbd-list-height:76px}
+.ivnc-virtual-keyboard.collapsed{--ivnc-vkbd-list-height:0px}
+.ivnc-virtual-keyboard:not(.free)::before{content:"";position:absolute;top:100%;left:-1px;right:-1px;height:calc(var(--ivnc-vkbd-room) - var(--ivnc-toolbar-height,0px));background:inherit}
+.ivnc-virtual-keyboard.free{border-radius:13px;--ivnc-vkbd-headroom:0px}
 .ivnc-virtual-keyboard[hidden]{display:none}
-.ivnc-vkbd-tool.toggled{background:rgba(92,164,255,.5);color:#fff}
+.ivnc-vkbd-tool,.ivnc-vkbd-resize,.ivnc-vkbd-key{border:1px solid rgba(255,255,255,.13);border-radius:7px;background:rgba(242,245,250,var(--ivnc-vkbd-key-alpha,.92));color:#16191f;box-shadow:0 1px 0 rgba(0,0,0,.28)}
+.ivnc-vkbd-tool{flex:0 0 auto;min-width:32px;height:32px;font-size:15px;padding:0 7px;touch-action:manipulation}
+.ivnc-vkbd-tool.toggled{background:#a9ceff;color:#102947}
 .ivnc-vkbd-tool.drag{cursor:grab;touch-action:none}
 .ivnc-vkbd-tool.drag:active{cursor:grabbing}
-.ivnc-vkbd-resize{position:absolute;right:2px;bottom:2px;width:34px;height:34px;border:0;border-radius:6px;background:transparent;color:rgba(255,255,255,.62);font-size:16px;line-height:34px;text-align:center;cursor:nwse-resize;touch-action:none;padding:0;z-index:3;pointer-events:auto}
-.ivnc-vkbd-top{display:flex;align-items:center;gap:5px;min-height:36px;margin-bottom:5px}
-.ivnc-vkbd-spacer{flex:1;min-width:0}
+.ivnc-vkbd-resize{position:absolute;right:max(6px,env(safe-area-inset-right));bottom:6px;width:34px;height:min(34px,var(--ivnc-vkbd-key-height,34px));font-size:16px;cursor:nwse-resize;touch-action:none;padding:0}
+.ivnc-vkbd-top{display:flex;align-items:center;gap:5px;height:36px;margin-bottom:5px}
+.ivnc-vkbd-spacer{flex:1;min-width:0;display:flex;gap:4px;justify-content:center}
 .ivnc-virtual-keyboard.collapsed .ivnc-vkbd-top{margin-bottom:0}
-.ivnc-vkbd-inputbar{display:none;align-items:flex-start;gap:4px;min-height:32px;margin-top:5px;padding-right:36px}
-.ivnc-vkbd-inputbar.active{display:flex}
-.ivnc-vkbd-preedit{flex:0 0 auto;max-width:24%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;color:#9fd0ff;font-size:15px;line-height:32px;padding:0 5px;min-width:0}
-.ivnc-vkbd-preedit:empty{display:none}
-.ivnc-vkbd-candidates{flex:1;display:flex;flex-wrap:wrap;align-items:stretch;align-content:flex-start;gap:4px;min-width:0;overflow:visible}
+.ivnc-vkbd-preedit,.ivnc-vkbd-status{min-width:0;padding:0 8px;border-radius:7px;background:#f5f8fc;color:#16243a;font-size:15px;line-height:32px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ivnc-vkbd-status{font-size:13px}
+.ivnc-vkbd-preedit:empty,.ivnc-vkbd-status:empty{display:none}
+.ivnc-vkbd-inputbar{position:absolute;top:100%;left:-1px;right:-1px;height:var(--ivnc-vkbd-room);visibility:hidden;background:#e6ecf4}
+.ivnc-vkbd-inputbar.active{visibility:visible}
+.ivnc-vkbd-candidates{box-sizing:border-box;height:100%;padding:4px max(4px,env(safe-area-inset-right)) calc(4px + env(safe-area-inset-bottom)) max(4px,env(safe-area-inset-left));display:flex;flex-wrap:wrap;align-content:flex-start;gap:4px;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:none}
 .ivnc-vkbd-candidates::-webkit-scrollbar{display:none}
-.ivnc-vkbd-candidate{flex:0 0 auto;min-width:34px;padding:0 9px;border:0;border-radius:6px;background:rgba(255,255,255,calc(var(--ivnc-vkbd-key-alpha,.9)*.12));color:#fff;font-size:16px;line-height:32px;touch-action:manipulation}
-.ivnc-vkbd-candidate.active{background:rgba(92,164,255,.45)}
-.ivnc-vkbd-status{flex:1;min-width:0;color:rgba(255,255,255,.62);font-size:13px;line-height:32px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.ivnc-vkbd-status:empty{display:none}
-.ivnc-vkbd-tool{flex:0 0 auto;min-width:32px;height:32px;border:0;border-radius:6px;background:rgba(255,255,255,calc(var(--ivnc-vkbd-key-alpha,.9)*.13));color:#eef;font-size:15px;padding:0 7px;touch-action:manipulation}
+.ivnc-vkbd-candidate{flex:none;min-width:34px;max-width:100%;padding:0 6px;border:0;border-radius:6px;background:#fff;color:#16243a;font-size:16px;line-height:32px;touch-action:pan-y}
+.ivnc-vkbd-candidate.active{background:#b6d6ff;color:#102947}
 .ivnc-vkbd-rows{display:flex;flex-direction:column;gap:5px}
-.ivnc-virtual-keyboard.collapsed .ivnc-vkbd-rows,.ivnc-virtual-keyboard.collapsed .ivnc-vkbd-inputbar,.ivnc-virtual-keyboard.collapsed .ivnc-vkbd-resize{display:none}
+.ivnc-virtual-keyboard.collapsed .ivnc-vkbd-rows,.ivnc-virtual-keyboard.collapsed .ivnc-vkbd-resize{display:none}
 .ivnc-vkbd-row{display:flex;gap:5px;width:100%}
+.ivnc-vkbd-row:nth-child(3) .control{flex:0 0 13%}
+.ivnc-vkbd-row:last-child{box-sizing:border-box;padding-right:39px}
 .ivnc-virtual-keyboard.standard{--ivnc-vkbd-key-height:clamp(44px,7vh,58px)}
-.ivnc-vkbd-key{flex:var(--grow,1) 1 0;min-width:0;height:var(--ivnc-vkbd-key-height,clamp(34px,5.7vh,48px));border:1px solid rgba(255,255,255,.13);border-radius:7px;background:rgba(242,245,250,var(--ivnc-vkbd-key-alpha,.92));color:#16191f;font:500 15px/1 system-ui,-apple-system,sans-serif;font-size:var(--ivnc-vkbd-key-font,clamp(15px,2.1vh,19px));display:flex;align-items:center;justify-content:center;padding:0 3px;box-shadow:0 1px 0 rgba(0,0,0,.28);touch-action:none;user-select:none;-webkit-user-select:none}
+/* Fit four rows plus the header, padding and gaps. Leave space for Tools above a docked keyboard. */
+.ivnc-vkbd-key,.ivnc-vkbd-resize{max-height:calc((100dvh - var(--ivnc-vkbd-room) - 68px - var(--ivnc-vkbd-headroom,64px)) / 4)}
+.ivnc-vkbd-key{flex:var(--grow,1) 1 0;min-width:0;height:var(--ivnc-vkbd-key-height,clamp(34px,5.7vh,48px));font:500 15px/1 system-ui,-apple-system,sans-serif;font-size:var(--ivnc-vkbd-key-font,clamp(15px,2.1vh,19px));display:flex;align-items:center;justify-content:center;padding:0 3px;touch-action:none;user-select:none;-webkit-user-select:none}
 .ivnc-vkbd-key.control{background:rgba(170,183,201,var(--ivnc-vkbd-key-alpha,.9));color:#111820;font-size:clamp(13px,1.8vh,16px)}
-.ivnc-vkbd-key.active,.ivnc-vkbd-key:active{background:rgba(116,171,255,var(--ivnc-vkbd-key-alpha,.95));color:#07111f;transform:translateY(1px)}
+.ivnc-vkbd-key.active,.ivnc-vkbd-key:active{background:rgba(116,171,255,var(--ivnc-vkbd-key-alpha,.95));color:#07111f}
 .ivnc-vkbd-key.toggled{background:rgba(80,145,235,var(--ivnc-vkbd-key-alpha,.96));color:#fff}
 .ivnc-vkbd-key:disabled{opacity:.45}
-@media (max-width:640px){.ivnc-vkbd-preedit{font-size:14px}.ivnc-vkbd-candidate{padding:0 7px}.ivnc-vkbd-row{gap:3px}.ivnc-vkbd-rows{gap:3px}.ivnc-virtual-keyboard{padding-top:4px}}
+@media (max-width:640px){.ivnc-vkbd-preedit{font-size:14px}.ivnc-vkbd-row{gap:3px}.ivnc-vkbd-rows{gap:3px}.ivnc-virtual-keyboard{padding-top:4px}}
 @media (prefers-contrast:more){.ivnc-virtual-keyboard{--ivnc-vkbd-surface-alpha:.95!important;--ivnc-vkbd-key-alpha:1!important}}
 `;
 }
@@ -89,7 +102,7 @@ function alphaRows(shifted) {
     return [
         'qwertyuiop'.split('').map(letter),
         'asdfghjkl'.split('').map(letter),
-        [ctl('shift', '⇧', { grow: 1.35, className: 'control' }), ...'zxcvbnm'.split('').map(letter), ctl('backspace', '⌫', { grow: 1.35, repeat: true, className: 'control' })],
+        [ctl('shift', '⇧', { className: 'control' }), ...'zxcvbnm'.split('').map(letter), ctl('backspace', '⌫', { repeat: true, className: 'control' })],
     ];
 }
 
@@ -107,7 +120,7 @@ function numberRows() {
     return [
         '1234567890'.split('').map(ch),
         ['-', '/', ':', ';', '(', ')', '¥', '@', '“'].map(ch),
-        [ctl('symbols', '#+=', { grow: 1.35, className: 'control' }), ...'.,?!%'.split('').map(ch), ctl('backspace', '⌫', { grow: 1.35, repeat: true, className: 'control' })],
+        [ctl('symbols', '#+=', { className: 'control' }), ...'.,?!%'.split('').map(ch), ctl('backspace', '⌫', { repeat: true, className: 'control' })],
     ];
 }
 
@@ -115,7 +128,7 @@ function symbolRows(chinese = false) {
     return [
         ['[', ']', '{', '}', '#', '%', '^', '*', '+', '='].map(ch),
         (chinese ? ['，', '。', '！', '？', '；', '：', '“', '”', '￥'] : ['_', '\\', '|', '~', '<', '>', '€', '£', '•']).map(ch),
-        [ctl('numbers', '123', { grow: 1.35, className: 'control' }), ...(chinese ? '、……《》' : '.,?!&\'').split('').map(ch), ctl('backspace', '⌫', { grow: 1.35, repeat: true, className: 'control' })],
+        [ctl('numbers', '123', { className: 'control' }), ...(chinese ? '、……《》' : '.,?!&\'').split('').map(ch), ctl('backspace', '⌫', { repeat: true, className: 'control' })],
     ];
 }
 
@@ -156,18 +169,20 @@ export function createVirtualKeyboard({
         <div class="ivnc-vkbd-top">
             <button type="button" class="ivnc-vkbd-tool drag" tabindex="-1" aria-label="${tr('drag')}">⠿</button>
             <button type="button" class="ivnc-vkbd-tool pin" tabindex="-1" aria-label="${tr('pin')}"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M9 11V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v7"/><path d="M5 15h14"/><path d="M9 11l-2 4h10l-2-4"/></svg></button>
-            <div class="ivnc-vkbd-spacer"></div>
+            <div class="ivnc-vkbd-spacer">
+                <div class="ivnc-vkbd-preedit" aria-live="polite"></div>
+                <div class="ivnc-vkbd-status" role="status"></div>
+            </div>
             <button type="button" class="ivnc-vkbd-tool collapse" tabindex="-1" aria-label="${tr('collapseKeyboard')}">⌄</button>
             <button type="button" class="ivnc-vkbd-tool close" tabindex="-1" aria-label="${tr('close')}">x</button>
         </div>
         <div class="ivnc-vkbd-rows"></div>
         <div class="ivnc-vkbd-inputbar">
-            <div class="ivnc-vkbd-preedit" aria-live="polite"></div>
             <div class="ivnc-vkbd-candidates"></div>
-            <div class="ivnc-vkbd-status"></div>
         </div>
         <button type="button" class="ivnc-vkbd-resize" tabindex="-1" aria-label="${tr('resize')}">◢</button>`;
-    document.body.appendChild(panel);
+    // Inherit the reserved toolbar height from the viewport without resizing the picture.
+    (document.getElementById('app') || document.body).appendChild(panel);
 
     const preeditEl = panel.querySelector('.ivnc-vkbd-preedit');
     const candidatesEl = panel.querySelector('.ivnc-vkbd-candidates');
@@ -196,7 +211,6 @@ export function createVirtualKeyboard({
     let pinned = !!initialPinned;
     let collapsed = false;
     let customLayout = normalizeLayout(initialLayout);
-    let layoutClampFrame = 0;
 
     function normalizeLayout(value) {
         if (!value || typeof value !== 'object') return null;
@@ -207,17 +221,14 @@ export function createVirtualKeyboard({
         return Number.isFinite(layout.x) && Number.isFinite(layout.y) && Number.isFinite(layout.width) ? layout : null;
     }
 
-    function clampLayout(layout) {
-        if (!layout) return null;
-        const maxWidth = Math.max(240, window.innerWidth || 390);
-        const minWidth = Math.min(280, maxWidth);
-        const width = Math.max(minWidth, Math.min(maxWidth, layout.width));
-        const next = { ...layout, width };
-        if (Number.isFinite(next.keyHeight)) next.keyHeight = Math.max(28, Math.min(72, next.keyHeight));
-        const height = panel.getBoundingClientRect().height || 180;
-        next.x = Math.max(0, Math.min(Math.max(0, (window.innerWidth || width) - width), next.x));
-        next.y = Math.max(0, Math.min(Math.max(0, (window.innerHeight || 390) - height), next.y));
-        return next;
+    function positionPanel() {
+        if (!visible || !customLayout) return;
+        const { width, height } = panel.getBoundingClientRect();
+        const room = inputbarEl.getBoundingClientRect().height;
+        customLayout.x = Math.max(0, Math.min(window.innerWidth - width, customLayout.x));
+        customLayout.y = Math.max(0, Math.min(window.innerHeight - height - room, customLayout.y));
+        panel.style.left = `${customLayout.x}px`;
+        panel.style.top = `${customLayout.y}px`;
     }
 
     function persistLayout() {
@@ -225,47 +236,33 @@ export function createVirtualKeyboard({
     }
 
     function applyLayout() {
-        customLayout = clampLayout(customLayout);
-        if (!customLayout) {
-            panel.classList.remove('free');
-            for (const property of ['left', 'top', 'bottom', 'width', 'transform']) panel.style.removeProperty(property);
-            panel.style.removeProperty('--ivnc-vkbd-key-height');
-            panel.style.removeProperty('--ivnc-vkbd-key-font');
-            return;
-        }
+        if (!visible) return;
+        panel.classList.toggle('narrow', Math.min(customLayout?.width ?? window.innerWidth, window.innerWidth) < 600);
+        if (!customLayout) return;
+        customLayout.width = Math.min(window.innerWidth, Math.max(280, customLayout.width));
         panel.classList.add('free');
         panel.style.bottom = 'auto';
         panel.style.width = `${customLayout.width}px`;
         panel.style.transform = 'none';
         if (Number.isFinite(customLayout.keyHeight)) {
+            customLayout.keyHeight = Math.max(28, Math.min(72, customLayout.keyHeight));
             panel.style.setProperty('--ivnc-vkbd-key-height', `${customLayout.keyHeight}px`);
             panel.style.setProperty('--ivnc-vkbd-key-font', `${Math.max(13, Math.min(22, customLayout.keyHeight * .42)).toFixed(1)}px`);
         } else {
             panel.style.removeProperty('--ivnc-vkbd-key-height');
             panel.style.removeProperty('--ivnc-vkbd-key-font');
         }
-        customLayout = clampLayout(customLayout);
-        panel.style.left = `${customLayout.x}px`;
-        panel.style.top = `${customLayout.y}px`;
-    }
-
-    function scheduleLayoutClamp() {
-        if (!customLayout || layoutClampFrame) return;
-        layoutClampFrame = requestAnimationFrame(() => {
-            layoutClampFrame = 0;
-            if (!customLayout || disposed) return;
-            applyLayout();
-        });
+        positionPanel();
     }
 
     function captureLayout() {
         const rect = panel.getBoundingClientRect();
-        customLayout = clampLayout({
+        customLayout = {
             x: rect.left,
             y: rect.top,
             width: rect.width,
             keyHeight: customLayout?.keyHeight,
-        });
+        };
         applyLayout();
     }
 
@@ -299,8 +296,9 @@ export function createVirtualKeyboard({
         captureLayout();
         return { pointerId: event.pointerId, clientX: event.clientX, clientY: event.clientY, x: customLayout.x, y: customLayout.y };
     }, (event, state) => {
-        customLayout = clampLayout({ ...customLayout, x: state.x + event.clientX - state.clientX, y: state.y + event.clientY - state.clientY });
-        applyLayout();
+        customLayout.x = state.x + event.clientX - state.clientX;
+        customLayout.y = state.y + event.clientY - state.clientY;
+        positionPanel();
         notifyGeometry();
     }, () => persistLayout());
 
@@ -309,11 +307,8 @@ export function createVirtualKeyboard({
         if (!Number.isFinite(customLayout.keyHeight)) customLayout.keyHeight = measuredKeyHeight();
         return { pointerId: event.pointerId, clientX: event.clientX, clientY: event.clientY, width: customLayout.width, keyHeight: customLayout.keyHeight };
     }, (event, state) => {
-        customLayout = clampLayout({
-            ...customLayout,
-            width: state.width + event.clientX - state.clientX,
-            keyHeight: state.keyHeight + (event.clientY - state.clientY) * .28,
-        });
+        customLayout.width = state.width + event.clientX - state.clientX;
+        customLayout.keyHeight = state.keyHeight + (event.clientY - state.clientY) * .28;
         applyLayout();
         notifyGeometry();
     }, () => persistLayout());
@@ -342,6 +337,7 @@ export function createVirtualKeyboard({
             if (!pinned) setPinned(true);
             cancelComposition();
         }
+        positionPanel();
         notifyGeometry();
     }
 
@@ -352,9 +348,9 @@ export function createVirtualKeyboard({
     });
 
     const clampAfterViewportChange = () => {
-        if (!customLayout) return;
+        if (!visible) return;
         applyLayout();
-        persistLayout();
+        if (customLayout) persistLayout();
         notifyGeometry();
     };
     window.addEventListener('resize', clampAfterViewportChange);
@@ -373,10 +369,6 @@ export function createVirtualKeyboard({
 
     function notifyGeometry() {
         onGeometryChange(panel);
-    }
-
-    function setStatus(text = '') {
-        statusEl.textContent = text;
     }
 
     function setMode(next, automatic = false) {
@@ -629,7 +621,6 @@ export function createVirtualKeyboard({
             for (const key of row) div.appendChild(keyButton(key));
             rowsEl.appendChild(div);
         }
-        notifyGeometry();
     }
 
     function renderCandidates() {
@@ -637,36 +628,38 @@ export function createVirtualKeyboard({
         inputbarEl.classList.remove('active');
         preeditEl.textContent = showZh ? composition : '';
         candidatesEl.replaceChildren();
-        setStatus('');
+        statusEl.textContent = '';
         const inputContext = context();
         if (!inputContext?.attached || !inputContext.active) {
-            inputbarEl.classList.add('active');
-            setStatus(tr('noTarget'));
+            statusEl.textContent = tr('noTarget');
             return;
         }
-        if (!showZh) return;
-        if (securePurpose()) { setStatus(''); return; }
-        if (engineStatus === 'loading' && composition) { inputbarEl.classList.add('active'); setStatus(tr('loading')); return; }
-        if (engineStatus === 'error') { inputbarEl.classList.add('active'); setStatus(tr('engineError')); return; }
-        if (!composition) return;
-        inputbarEl.classList.add('active');
+        if (!showZh || securePurpose()) return;
+        if (engineStatus === 'loading' && composition) { statusEl.textContent = tr('loading'); return; }
+        if (engineStatus === 'error') { statusEl.textContent = tr('engineError'); return; }
         const state = pinyinState;
         const candidates = state?.candidates || [];
-        if (!candidates.length) { setStatus(engineStatus === 'loading' ? tr('loading') : ''); return; }
+        if (!composition || !candidates.length) return;
+        inputbarEl.classList.add('active');
+        candidatesEl.scrollTop = 0;
         candidates.forEach((candidate, index) => {
             const button = document.createElement('button');
             button.type = 'button';
             button.tabIndex = -1;
             button.className = 'ivnc-vkbd-candidate' + (index === (state?.highlightedIndex ?? 0) ? ' active' : '');
-            button.textContent = `${index + 1}.${candidate.text}`;
-            button.addEventListener('pointerdown', event => {
-                event.preventDefault();
-                event.stopPropagation();
-                selectCandidate(index);
-            });
+            button.textContent = candidate.text;
+            button.value = index;
+            button.setAttribute('aria-label', `${index + 1}. ${candidate.text}`);
             candidatesEl.appendChild(button);
         });
     }
+
+    // Consume gaps too. A vertical swipe can scroll a long list without committing.
+    inputbarEl.addEventListener('click', event => {
+        event.stopPropagation();
+        const button = event.target.closest('.ivnc-vkbd-candidate');
+        if (button) selectCandidate(Number(button.value));
+    });
 
     function applyPreferredMode() {
         setMode(preferredMode(), true);
@@ -682,8 +675,7 @@ export function createVirtualKeyboard({
         panel.classList.toggle('collapsed', collapsed);
         panel.hidden = false;
         applyPreferredMode();
-        renderRows();
-        renderCandidates();
+        applyLayout();
         onVisibilityChange(true);
         requestAnimationFrame(notifyGeometry);
         return true;
@@ -710,8 +702,13 @@ export function createVirtualKeyboard({
         event.stopPropagation();
     });
 
-    const resizeObserver = new ResizeObserver(() => { scheduleLayoutClamp(); notifyGeometry(); });
+    const resizeObserver = new ResizeObserver(() => {
+        if (!visible) return;
+        positionPanel();
+        notifyGeometry();
+    });
     resizeObserver.observe(panel);
+    resizeObserver.observe(inputbarEl);
     const untranslate = onLangChange(() => {
         renderRows();
         renderCandidates();
@@ -722,7 +719,6 @@ export function createVirtualKeyboard({
         resizeButton.setAttribute('aria-label', tr('resize'));
     });
 
-    applyLayout();
     setPinned(pinned, false);
     renderRows();
     return {
@@ -770,7 +766,6 @@ export function createVirtualKeyboard({
             disposed = true;
             releaseActive();
             resizeObserver.disconnect();
-            if (layoutClampFrame) cancelAnimationFrame(layoutClampFrame);
             window.removeEventListener('resize', clampAfterViewportChange);
             untranslate();
             client.destroy();

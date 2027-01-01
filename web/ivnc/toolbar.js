@@ -167,20 +167,35 @@ export function createToolbar({ element, canReorder = false, canRename = false, 
         const left = visual?.offsetLeft || 0, top = visual?.offsetTop || 0;
         const bottom = top + (visual?.height || window.innerHeight);
         const box = keyboard?.getBoundingClientRect();
-        const docked = box && box.bottom >= bottom - 1 && box.top - top >= 160;
+        // The hidden candidate layer still reserves its full height.
+        const base = keyboard?.querySelector('.ivnc-vkbd-inputbar')?.getBoundingClientRect().bottom ?? box?.bottom;
+        // Keep the menu and manual dragging above a docked keyboard.
+        const docked = box && base >= bottom - 1 && box.top - top >= ASSIST_SIZE + 16;
         // Reserve the bar's final position even as it slides in or its inset updates.
         return { left, top, right: left + (visual?.width || window.innerWidth),
-            bottom: docked ? Math.min(bottom, box.top) : bottom, barTop: bottom - element.offsetHeight };
+            bottom: docked ? Math.min(bottom, box.top) : bottom, barTop: bottom - element.offsetHeight,
+            viewBottom: bottom, box, base };
     }
     function placeAssist() {
         if (assist.hidden) return;
-        const size = ASSIST_SIZE, margin = 8, frame = assistFrame();
-        const spanX = Math.max(0, frame.right - frame.left - size - margin * 2);
-        const spanY = Math.max(0, frame.bottom - frame.top - size - margin * 2);
-        const alongX = frame.left + margin + assistPoint.along * spanX;
-        const alongY = frame.top + margin + assistPoint.along * spanY;
-        const x = assistPoint.edge === 'right' ? frame.left + margin + spanX : assistPoint.edge === 'left' ? frame.left + margin : alongX;
-        const y = assistPoint.edge === 'bottom' ? frame.top + margin + spanY : assistPoint.edge === 'top' ? frame.top + margin : alongY;
+        const size = ASSIST_SIZE, frame = assistFrame();
+        const { left, top, right, viewBottom, box, base } = frame;
+        const { edge, along } = assistPoint;
+        const position = (start, end, fraction) => {
+            const span = Math.max(0, end - start - size);
+            const margin = Math.min(8, span / 2);
+            return start + margin + fraction * (span - 2 * margin);
+        };
+        const alongX = edge === 'right' ? 1 : edge === 'left' ? 0 : along;
+        const alongY = edge === 'bottom' ? 1 : edge === 'top' ? 0 : along;
+        // Always test the saved position, never the result of the previous drag update.
+        let x = position(left, right, alongX), y = position(top, viewBottom, alongY);
+        if (box && x < box.right && x + size > box.left && y < base && y + size > box.top) {
+            if (box.top - top >= size) y = position(top, box.top, alongY);
+            else if (viewBottom - base >= size) y = position(base, viewBottom, alongY);
+            else if (box.left - left >= size) x = position(left, box.left, 0);
+            else if (right - box.right >= size) x = position(box.right, right, 1);
+        }
         assist.style.left = `${x}px`;
         assist.style.top = `${y}px`;
         placeAssistMenu(frame);
@@ -751,7 +766,8 @@ export function createToolbar({ element, canReorder = false, canRename = false, 
         const edges = [['left', cx - frame.left], ['right', frame.right - cx], ['top', cy - frame.top], ['bottom', frame.bottom - cy]];
         const edge = edges.reduce((best, item) => item[1] < best[1] ? item : best)[0];
         const vertical = edge === 'left' || edge === 'right';
-        const span = Math.max(1, (vertical ? frame.bottom - frame.top : frame.right - frame.left) - size - margin * 2);
+        // Store the drop relative to the same full viewport used for the normal position.
+        const span = Math.max(1, (vertical ? frame.viewBottom - frame.top : frame.right - frame.left) - size - margin * 2);
         const origin = vertical ? frame.top : frame.left;
         assistPoint = { edge, along: Math.min(1, Math.max(0, ((vertical ? y : x) - origin - margin) / span)) };
         try { localStorage.setItem(ASSIST_KEY, JSON.stringify(assistPoint)); } catch (_) {}

@@ -11,17 +11,21 @@ const { createServer } = require('vite'), engines = require('playwright');
 const root = fileURLToPath(new URL('../web/ivnc/', import.meta.url));
 const rimeData = path.join(root, 'node_modules/@zh-keyboard/pinyin/data');
 const fixture = `<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
-<style>html,body{margin:0;overflow:hidden}#app{position:relative;top:var(--ivnc-visible-top,0px);height:calc(var(--ivnc-visible-height,100dvh) - var(--ivnc-toolbar-height,0px))}#area{position:relative;width:100%;height:100%;overflow:hidden}#stream,#overlayInput{position:absolute}#overlayInput{opacity:0;touch-action:none;border:0;padding:0}#toolbar{position:fixed;bottom:var(--ivnc-keyboard-inset,0px);height:36px;width:100%;background:#333}</style>
-<div id="app"><div id="area"><video id="stream"></video><input id="overlayInput" readonly></div></div><div id="toolbar"></div>
+<style>html,body{margin:0;overflow:hidden}#app{position:relative;top:var(--ivnc-visible-top,0px);height:calc(var(--ivnc-visible-height,100dvh) - var(--ivnc-toolbar-height,0px))}#area{position:relative;width:100%;height:100%;overflow:hidden}#stream,#overlayInput{position:absolute}#overlayInput{opacity:0;touch-action:none;border:0;padding:0}#toolbar{position:fixed;box-sizing:border-box;z-index:1003;background:#333}#toolbar[hidden]{display:none}</style>
+<div id="app"><div id="area"><video id="stream"></video><input id="overlayInput" readonly></div></div><div id="toolbar" class="taskbar pinned"></div>
 <script type="module">
 import {Input} from '/lib/input2.js';import {createViewport} from '/viewport.js';import {createVirtualKeyboard} from '/virtual-keyboard/virtual-keyboard.js';
+import {createToolbar} from '/toolbar.js';
 const visual=Object.assign(new EventTarget(),{width:innerWidth,height:innerHeight,offsetTop:0,offsetLeft:0,scale:1});
 Object.defineProperty(window,'visualViewport',{configurable:true,value:visual});
 const messages=[],layoutEvents=[],pinEvents=[],video=document.querySelector('video'),overlay=document.querySelector('#overlayInput');
 Object.defineProperties(video,{videoWidth:{get:()=>1280},videoHeight:{get:()=>720}});
 const input=new Input(overlay,m=>messages.push(m));input.attach();window.__ivncInput=input;
-const viewport=createViewport({root:document.querySelector('#app'),container:document.querySelector('#area'),video,overlay,toolbar:document.querySelector('#toolbar'),embedded:false,isPinned:()=>true,onChange:()=>input.resize()});
-let keyboard;keyboard=createVirtualKeyboard({getTarget:()=>input,onVisibilityChange:active=>{input.setVirtualKeyboardActive(active);viewport.virtualOverlay(active?keyboard.element:null);viewport.caret(input.textInput.remote?.cursor,{width:1280,height:720},false)},onGeometryChange:el=>{if(keyboard?.isOpen())viewport.virtualOverlay(el)},onLayoutChange:value=>layoutEvents.push(value),onPinnedChange:value=>pinEvents.push(value)});
+const bar=document.querySelector('#toolbar'),toolbar=createToolbar({element:bar});
+toolbar.addAppControl(document.createElement('button'));
+const viewport=createViewport({root:document.querySelector('#app'),container:document.querySelector('#area'),video,overlay,toolbar:bar,embedded:false,isPinned:()=>!bar.hidden,onChange:()=>input.resize()});
+const syncOverlay=el=>{viewport.virtualOverlay(el);toolbar.virtualOverlay(el)};
+let keyboard;keyboard=createVirtualKeyboard({getTarget:()=>input,initialLayout:window.savedLayout,onVisibilityChange:active=>{input.setVirtualKeyboardActive(active);syncOverlay(active?keyboard.element:null);viewport.caret(input.textInput.remote?.cursor,{width:1280,height:720},false)},onGeometryChange:el=>{if(keyboard?.isOpen())syncOverlay(el)},onLayoutChange:value=>layoutEvents.push(value),onPinnedChange:value=>pinEvents.push(value)});
 const press=text=>{const key=[...document.querySelectorAll('.ivnc-vkbd-key')].find(b=>b.textContent===text);if(!key)throw new Error('missing key '+text);key.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,cancelable:true,pointerType:'touch'}));key.dispatchEvent(new PointerEvent('pointerup',{bubbles:true,cancelable:true,pointerType:'touch'}))};
 window.fixture={input,messages,layoutEvents,pinEvents,viewport,keyboard,visual,press,clear(){messages.length=0},resize(height,top=0,scale=1){Object.assign(visual,{height,offsetTop:top,scale});visual.dispatchEvent(new Event('resize'));viewport.layout()},rect(el){const r=(typeof el==='string'?document.querySelector(el):el).getBoundingClientRect();return {x:r.x,y:r.y,width:r.width,height:r.height,top:r.top,bottom:r.bottom}}};
 </script>`;
@@ -41,8 +45,11 @@ async function start(t) {
     await server.listen();
     return {server,work,rimeRequests,url:`http://127.0.0.1:${server.httpServer.address().port}/__vkbd`};
 }
-async function openPage(browser,url,disableWorker=false) {
-    const context=await browser.newContext({...engines.devices['iPhone 13'],viewport:{width:844,height:390},reducedMotion:'reduce'});
+async function openPage(browser,url,{disableWorker=false,width=844,height=390,layout}={}) {
+    const context=await browser.newContext({...engines.devices['iPhone 13'],viewport:{width,height},reducedMotion:'reduce'});
+    // WebKit on Linux reports zero touch points even with the iPhone touch profile.
+    await context.addInitScript(()=>{if(!navigator.maxTouchPoints)Object.defineProperty(navigator,'maxTouchPoints',{value:5})});
+    if(layout)await context.addInitScript(value=>{window.savedLayout=value},layout);
     if(disableWorker)await context.addInitScript(()=>{window.Worker=undefined});
     const page=await context.newPage(),errors=[];
     page.on('pageerror',e=>errors.push(e.message));
@@ -53,6 +60,106 @@ async function openPage(browser,url,disableWorker=false) {
 const press=(page,text)=>page.evaluate(text=>fixture.press(text),text);
 const keyMessages=page=>page.evaluate(()=>fixture.messages.filter(m=>/^(t,|kd,|ku,)/.test(m)));
 
+const geometry=page=>page.evaluate(()=>{
+    const {rect,keyboard}=fixture;
+    const boxes=selector=>Array.from(document.querySelectorAll(selector),rect);
+    return {
+        panel:rect(keyboard.element),top:rect('.ivnc-vkbd-top'),tools:boxes('.ivnc-vkbd-tool'),
+        rows:boxes('.ivnc-vkbd-row'),keys:Array.from(document.querySelectorAll('.ivnc-vkbd-row'),row=>Array.from(row.children,rect)),
+        resize:rect('.ivnc-vkbd-resize'),assist:rect('.toolbar-assist'),video:rect('#stream')
+    };
+});
+
+// WebKit rounds flex widths differently by a fraction of a pixel when a row is rebuilt.
+function assertSame(actual,expected,label='geometry',where='') {
+    if(typeof expected==='number')return assert(Math.abs(actual-expected)<.5,`${label}${where}: ${actual} instead of ${expected}`);
+    assert.deepEqual(Object.keys(actual),Object.keys(expected),label+where);
+    for(const key of Object.keys(expected))assertSame(actual[key],expected[key],label,where+'.'+key);
+}
+
+async function assertIdle(page) {
+    const idle=await page.evaluate(()=>{
+        const panel=fixture.keyboard.element,toolbar=document.querySelector('#toolbar');
+        const buttons=[...toolbar.querySelectorAll('button')].filter(b=>b.offsetWidth&&b.offsetHeight);
+        return {
+            hidden:getComputedStyle(document.querySelector('.ivnc-vkbd-inputbar')).visibility==='hidden',
+            hits:buttons.map(b=>{
+                const {x,y,width,height}=b.getBoundingClientRect();
+                return b.contains(document.elementFromPoint(x+width/2,y+height/2));
+            }),
+            gap:toolbar.getBoundingClientRect().top-panel.getBoundingClientRect().bottom,
+            glass:panel.classList.contains('free')?null:parseFloat(getComputedStyle(panel,'::before').height)
+        };
+    });
+    assert(idle.hidden&&idle.hits.length>=2&&idle.hits.every(Boolean),JSON.stringify(idle));
+    if(idle.glass!==null)assert.equal(idle.glass,idle.gap,'glass ends where the toolbar begins');
+}
+
+async function checkCandidates(page) {
+    const layout=await page.evaluate(()=>{
+        const {rect,keyboard}=fixture,panel=rect(keyboard.element),layer=rect('.ivnc-vkbd-inputbar');
+        const list=document.querySelector('.ivnc-vkbd-candidates');
+        return {
+            layer,panel,rows:rect('.ivnc-vkbd-rows'),screen:innerHeight,overflow:list.scrollHeight-list.clientHeight,
+            buttons:Array.from(list.children,b=>{
+                const box=rect(b);
+                return {...box,text:b.textContent,hit:document.elementFromPoint(box.x+box.width/2,box.y+box.height/2)===b};
+            })
+        };
+    });
+    const {layer,panel,rows,screen,overflow,buttons}=layout;
+    assert.equal(layer.top,panel.bottom);
+    assert.equal(layer.x,panel.x);
+    assert.equal(layer.width,panel.width);
+    assert(layer.top>=rows.bottom&&layer.bottom<=screen,JSON.stringify(layout));
+    assert.equal(buttons.length,10,JSON.stringify(buttons));
+    assert.equal(overflow,0,JSON.stringify(buttons));
+    assert(new Set(buttons.map(b=>b.top)).size<=(panel.width<600?2:1),JSON.stringify(buttons));
+    for(const b of buttons){
+        assert(b.hit&&b.height>=32&&b.top>=layer.top&&b.bottom<=layer.bottom,JSON.stringify(b));
+        assert(b.x>=layer.x&&b.x+b.width<=layer.x+layer.width,JSON.stringify(b));
+        assert.doesNotMatch(b.text,/^\d+\./);
+    }
+    return buttons;
+}
+
+async function tapNihao(page,before,label) {
+    // Aim every tap using only the original key positions.
+    const {points,blocked}=await page.evaluate(()=>{
+        const centres={},blocked=[];
+        for(const key of document.querySelectorAll('.ivnc-vkbd-key')){
+            const r=fixture.rect(key),x=r.x+r.width/2,y=r.y+r.height/2;
+            centres[key.textContent]=[x,y];
+            if(document.elementFromPoint(x,y)!==key)blocked.push(key.textContent);
+        }
+        return {points:Array.from('nihao',c=>centres[c]),blocked};
+    });
+    for(const [x,y] of points){
+        await page.touchscreen.tap(x,y);
+        await page.waitForTimeout(180);
+        assertSame(await geometry(page),before,label);
+    }
+    const composition=await page.evaluate(()=>fixture.keyboard.composition());
+    assert.deepEqual({composition,blocked},{composition:'nihao',blocked:[]},label);
+    assert(before.assist.height>0&&before.assist.bottom<=before.panel.top-8,label);
+    assert.equal(await page.locator('.ivnc-vkbd-top .ivnc-vkbd-preedit').textContent(),'nihao');
+    const choice=page.locator('.ivnc-vkbd-candidate').filter({hasText:/^你好$/}).first();
+    await choice.waitFor({timeout:20000});
+    await checkCandidates(page);
+    assertSame(await geometry(page),before,label);
+    await choice.tap();
+    await page.waitForFunction(()=>!fixture.keyboard.composition());
+    assert.deepEqual(await keyMessages(page),['t,你好']);
+    assertSame(await geometry(page),before,label);
+    await assertIdle(page);
+}
+
+function luminance(rgb) {
+    assert.match(rgb,/^rgb\(/,'opaque colour required: '+rgb);
+    const [r,g,b]=rgb.match(/\d+/g).map(n=>n/255).map(c=>c<=.04045?c/12.92:((c+.055)/1.055)**2.4);
+    return .2126*r+.7152*g+.0722*b;
+}
+
 await test('application virtual keyboard',async t=>{
     const {server,work,rimeRequests,url}=await start(t);
     try{
@@ -60,7 +167,7 @@ await test('application virtual keyboard',async t=>{
             const browser=await engines[name].launch({headless:true,...(name==='chromium'&&process.env.CHROME_BIN?{executablePath:process.env.CHROME_BIN}:{})});
             try{
                 await t.test('a disconnected target cannot accumulate composition or resume a held key',async()=>{
-                    const {context,page}=await openPage(browser,url,true);
+                    const {context,page}=await openPage(browser,url,{disableWorker:true});
                     try{
                         await page.evaluate(()=>{
                             const {input,keyboard}=fixture;
@@ -130,61 +237,170 @@ await test('application virtual keyboard',async t=>{
                         const after=await page.evaluate(()=>({video:fixture.rect('#stream'),kb:fixture.rect(fixture.keyboard.element)}));
                         assert.equal(after.video.width,before.video.width);assert.equal(after.video.height,before.video.height);
                         assert.equal(after.video.y,before.video.y,'virtual keyboard must not shift the unscaled video');
+                        await page.evaluate(()=>{document.querySelector('#toolbar').hidden=true;fixture.viewport.layout()});
+                        assert.equal((await geometry(page)).panel.bottom,390-40);
+                        await page.evaluate(()=>{document.querySelector('#toolbar').hidden=false;fixture.viewport.layout()});
+                        await page.waitForFunction(()=>fixture.rect('.ivnc-virtual-keyboard').bottom===fixture.rect('#toolbar').top);
+                        await assertIdle(page);
                         assert.deepEqual(errors,[]);
                     }finally{await context.close();}
                 });
-                await t.test('pinyin engine produces candidates and commits selected Chinese text once',async()=>{
-                    const {context,page,errors}=await openPage(browser,url);
+                for(const [width,height] of [[390,844],[360,640],[844,390]]){
+                    if(width<600)await t.test('every key stays tappable after dragging up 60px at '+width+'x'+height,async()=>{
+                        for(const size of ['compact','standard']){
+                            const {context,page,errors}=await openPage(browser,url,{width,height});
+                            try{
+                                await page.evaluate(size=>{fixture.keyboard.setSize(size);fixture.keyboard.open()},size);
+                                const docked=await geometry(page);
+                                const {x,y}=await page.locator('.ivnc-vkbd-tool.drag').boundingBox();
+                                await page.mouse.move(x+16,y+16);await page.mouse.down();
+                                await page.mouse.move(x+16,y+16-60,{steps:12});await page.mouse.up();
+                                const raised=await geometry(page);
+                                assert.equal(raised.panel.top,docked.panel.top-60);
+                                await tapNihao(page,raised,[width,height,'raised',size].join(' '));
+                                assert.deepEqual(errors,[]);
+                            }finally{await context.close();}
+                        }
+                    });
+                    await t.test('fixed key positions and touch input at '+width+'x'+height,async()=>{
+                        const {context,page,errors}=await openPage(browser,url,{width,height});
+                        try{
+                            await page.evaluate(()=>fixture.keyboard.open());
+                            for(const free of [false,true])for(const size of ['compact','standard']){
+                                const label=[width,height,free?'dragged':'docked',size].join(' ');
+                                await page.evaluate(size=>{fixture.clear();fixture.keyboard.setSize(size)},size);
+                                if(free){
+                                    const {x,y}=await page.locator('.ivnc-vkbd-tool.drag').boundingBox();
+                                    await page.mouse.move(x+16,y+16);await page.mouse.down();
+                                    await page.mouse.move(x+16,y-40);await page.mouse.move(x+16,height-5);await page.mouse.up();
+                                }
+                                const before=await geometry(page);
+                                assert.equal(await page.evaluate(()=>!!fixture.keyboard.layout()),free);
+                                assert.equal(height-before.panel.bottom,width<600?76:44,label);
+                                await assertIdle(page);
+                                await tapNihao(page,before,label);
+                                await page.locator('.ivnc-vkbd-key.language').tap();
+                                assert.equal(await page.evaluate(()=>fixture.keyboard.mode()),'en');
+                                assertSame(await geometry(page),before,label);
+                                // The third row has fewer punctuation keys. Its two end controls stay put.
+                                const common=({keys,...fixed})=>({...fixed,keys:[keys[0],keys[1],keys[2][0],keys[2].at(-1),keys[3]]});
+                                for(const key of ['123','#+=']){
+                                    await press(page,key);
+                                    assertSame(common(await geometry(page)),common(before),label+' '+key);
+                                }
+                                await press(page,'中');
+                                assertSame(await geometry(page),before,label);
+                            }
+                            assert(rimeRequests.some(x=>x.includes('/rime/precompiled/luna_pinyin.table.bin')),'precompiled dictionary should be used');
+                            assert(!rimeRequests.some(x=>x.includes('/rime/source/')),'device-side source compilation should not be needed');
+                            assert.deepEqual(errors,[]);
+                        }finally{await context.close();}
+                    });
+                }
+                await t.test('ten candidates fit below the keys at 360px and gaps shield the toolbar',async()=>{
+                    const {context,page,errors}=await openPage(browser,url,{width:360,height:640});
                     try{
-                        await page.evaluate(()=>fixture.keyboard.open());
-                        for(const c of ['n','i','h','a','o']) await press(page,c);
-                        await page.waitForFunction(()=>document.querySelector('.ivnc-vkbd-candidate')||/unavailable|不可用/.test(document.querySelector('.ivnc-vkbd-status')?.textContent||''),null,{timeout:20000});
-                        const status=await page.evaluate(()=>document.querySelector('.ivnc-vkbd-status')?.textContent||'');
-                        assert.equal(status,'','pinyin status: '+status+' error:'+await page.evaluate(()=>fixture.keyboard.engineError()));
-                        const candidates=await page.evaluate(()=>[...document.querySelectorAll('.ivnc-vkbd-candidate')].map(b=>b.textContent));
-                        assert(candidates.some(x=>x.includes('你')),'candidates should include 你/你好: '+candidates.join(','));
-                        const candidateLayout=await page.evaluate(()=>{
-                            const rows=document.querySelector('.ivnc-vkbd-rows').getBoundingClientRect(),bar=document.querySelector('.ivnc-vkbd-inputbar').getBoundingClientRect(),first=document.querySelector('.ivnc-vkbd-candidate').getBoundingClientRect();
-                            return {rowsBottom:rows.bottom,barTop:bar.top,firstTop:first.top,barDisplay:getComputedStyle(document.querySelector('.ivnc-vkbd-inputbar')).display};
+                        await page.evaluate(()=>{
+                            fixture.keyboard.open();
+                            fixture.hits=[];
+                            for(const id of ['toolbar','app'])document.getElementById(id).addEventListener('click',()=>fixture.hits.push(id));
                         });
-                        assert.equal(candidateLayout.barDisplay,'flex');
-                        assert(candidateLayout.barTop>=candidateLayout.rowsBottom-1,JSON.stringify(candidateLayout));
-                        assert(Math.abs(candidateLayout.firstTop-candidateLayout.barTop)<8,JSON.stringify(candidateLayout));
-                        assert(rimeRequests.some(x=>x.includes('/rime/precompiled/luna_pinyin.table.bin')),'precompiled dictionary should be used: '+rimeRequests.join(','));
-                        assert(!rimeRequests.some(x=>x.includes('/rime/source/')),'device-side source compilation should not be needed: '+rimeRequests.join(','));
-                        await page.evaluate(()=>document.querySelector('.ivnc-vkbd-candidate').dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,cancelable:true,pointerType:'touch'})));
-                        await page.waitForTimeout(100);
-                        const committed=(await keyMessages(page)).filter(m=>m.startsWith('t,'));
-                        assert.equal(committed.length,1);
-                        assert(committed[0].length>2);
+                        const before=await geometry(page);
+                        for(const word of ['nihao','shijian','mingtianjian','yixiazi','shoujihao','ni']){
+                            await page.evaluate(word=>{
+                                fixture.keyboard.cancelComposition();
+                                for(const c of word)fixture.press(c);
+                            },word);
+                            await page.locator('.ivnc-vkbd-candidate').first().waitFor({timeout:20000});
+                            await page.waitForTimeout(150); // the list of the first letters is replaced
+                            const buttons=await checkCandidates(page);
+                            assertSame(await geometry(page),before,word);
+                            const last=buttons.at(-1);
+                            assert(last.top>=buttons[0].bottom+4,word+' wraps to a second row');
+                            if(word!=='ni'){
+                                // A browser may give a tap in the gap to the candidate beside it, never to the toolbar.
+                                await page.touchscreen.tap(last.x-2,last.y+16);
+                                await page.waitForTimeout(100);
+                                assert.deepEqual(await page.evaluate(()=>fixture.hits),[]);
+                            }else{
+                                await page.evaluate(()=>fixture.clear());
+                                await page.touchscreen.tap(last.x+last.width/2,last.y+16);
+                                await page.waitForFunction(()=>!fixture.keyboard.composition());
+                                assert.deepEqual(await keyMessages(page),['t,'+last.text]);
+                            }
+                        }
                         assert.deepEqual(errors,[]);
                     }finally{await context.close();}
                 });
-                await t.test('candidates automatically wrap downward in the separate bottom row',async()=>{
+                await t.test('candidate and pinyin colours stay opaque and readable over light and dark pictures',async()=>{
                     const {context,page,errors}=await openPage(browser,url);
                     try{
+                        await page.evaluate(()=>{fixture.keyboard.open();fixture.press('n');fixture.press('i')});
+                        await page.locator('.ivnc-vkbd-candidate.active').waitFor({timeout:20000});
+                        for(const alpha of [.1,.3])for(const background of ['white','black']){
+                            const colors=await page.evaluate(({alpha,background})=>{
+                                document.body.style.background=background;
+                                fixture.keyboard.setSurfaceOpacity(alpha);
+                                return ['.ivnc-vkbd-inputbar','.ivnc-vkbd-candidate:not(.active)','.ivnc-vkbd-candidate.active','.ivnc-vkbd-preedit'].map(selector=>{
+                                    const s=getComputedStyle(document.querySelector(selector));
+                                    return {selector,color:s.color,bg:s.backgroundColor,opacity:s.opacity};
+                                });
+                            },{alpha,background});
+                            for(const {selector,color,bg,opacity} of colors){
+                                assert.equal(opacity,'1');
+                                const light=luminance(bg);
+                                if(selector!=='.ivnc-vkbd-inputbar')assert((light+.05)/(luminance(color)+.05)>=4.5,selector+' '+color+' on '+bg);
+                            }
+                        }
+                        assert.deepEqual(errors,[]);
+                    }finally{await context.close();}
+                });
+                await t.test('loading, engine failure and no target use the top row and leave the toolbar clear',async()=>{
+                    const {context,page,errors}=await openPage(browser,url,{disableWorker:true,width:360,height:640});
+                    try{
+                        await page.route('**/rime/rime-core.js',route=>route.fulfill({
+                            contentType:'text/javascript',body:'export function createRimeRuntime(){throw new Error("fixture failure")}'
+                        }));
                         await page.evaluate(()=>fixture.keyboard.open());
-                        await press(page,'a');
-                        await page.waitForFunction(()=>document.querySelector('.ivnc-vkbd-candidate'),null,{timeout:20000});
-                        await page.evaluate(()=>{fixture.keyboard.element.style.width='320px'});
-                        await page.waitForFunction(()=>new Set([...document.querySelectorAll('.ivnc-vkbd-candidate')].map(el=>Math.round(el.getBoundingClientRect().top))).size>1,null,{timeout:10000});
-                        const metrics=await page.evaluate(()=>{
-                            const panel=fixture.keyboard.element.getBoundingClientRect(),bar=document.querySelector('.ivnc-vkbd-inputbar').getBoundingClientRect(),buttons=[...document.querySelectorAll('.ivnc-vkbd-candidate')].map(el=>el.getBoundingClientRect());
-                            return {count:buttons.length,tops:new Set(buttons.map(r=>Math.round(r.top))).size,panelBottom:panel.bottom,viewport:innerHeight,barBottom:bar.bottom,wrap:getComputedStyle(document.querySelector('.ivnc-vkbd-candidates')).flexWrap};
+                        const before=await geometry(page);
+                        const status=page.locator('.ivnc-vkbd-top .ivnc-vkbd-status');
+                        const loading=await page.evaluate(()=>{
+                            fixture.press('n');
+                            return document.querySelector('.ivnc-vkbd-top .ivnc-vkbd-status').textContent;
                         });
-                        assert(metrics.count>3,JSON.stringify(metrics));
-                        assert.equal(metrics.wrap,'wrap');
-                        assert(metrics.tops>1,JSON.stringify(metrics));
-                        assert(metrics.panelBottom<=metrics.viewport+1,JSON.stringify(metrics));
-                        assert(metrics.barBottom<=metrics.viewport+1,JSON.stringify(metrics));
-                        const last=await page.evaluate(()=>{
-                            const buttons=[...document.querySelectorAll('.ivnc-vkbd-candidate')],button=buttons.at(-1);
-                            const text=button.textContent.replace(/^\d+\./,'');
-                            button.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,cancelable:true,pointerType:'touch'}));
-                            return text;
+                        assert.match(loading,/Loading|加载/);
+                        await page.waitForFunction(()=>fixture.keyboard.engineError());
+                        assert.match(await status.textContent(),/unavailable|不可用/);
+                        assertSame(await geometry(page),before);
+                        await assertIdle(page);
+                        await page.evaluate(()=>{fixture.input.detach_context();fixture.keyboard.refreshContext()});
+                        assert.match(await status.textContent(),/No active|没有/);
+                        assertSame(await geometry(page),before);
+                        await assertIdle(page);
+                        assert.deepEqual(errors,[]);
+                    }finally{await context.close();}
+                });
+                await t.test('a narrow saved layout keeps two rows on screen and scrolls longer lists internally',async()=>{
+                    const layout={x:560,y:400,width:360,keyHeight:72};
+                    const {context,page,errors}=await openPage(browser,url,{layout});
+                    try{
+                        await page.evaluate(()=>fixture.keyboard.open());
+                        const before=await geometry(page);
+                        assert.equal(before.panel.width,layout.width);
+                        assert.equal(before.panel.x+before.panel.width,844);
+                        assert(before.panel.top>=0&&before.panel.bottom===390-76,JSON.stringify(before.panel));
+                        await press(page,'n');await press(page,'i');
+                        await page.locator('.ivnc-vkbd-candidate').first().waitFor({timeout:20000});
+                        await checkCandidates(page);
+                        const scrolled=await page.evaluate(()=>{
+                            const list=document.querySelector('.ivnc-vkbd-candidates');
+                            for(const button of list.children)button.textContent=button.textContent.repeat(8);
+                            list.scrollTop=list.scrollHeight;
+                            const last=fixture.rect(list.lastElementChild);
+                            return list.scrollTop>0&&last.bottom<=innerHeight&&last.top>=fixture.rect(list).top;
                         });
-                        await page.waitForTimeout(100);
-                        assert.equal((await keyMessages(page)).at(-1),'t,'+last,'selecting a wrapped lower-row candidate should commit that exact candidate');
+                        assert(scrolled);
+                        assertSame(await geometry(page),before);
                         assert.deepEqual(errors,[]);
                     }finally{await context.close();}
                 });
@@ -194,12 +410,15 @@ await test('application virtual keyboard',async t=>{
                         await page.evaluate(()=>fixture.keyboard.open());
                         for(const c of ['n','i','h','a','o']) await press(page,c);
                         await page.waitForFunction(()=>document.querySelectorAll('.ivnc-vkbd-candidate').length>1,null,{timeout:20000});
-                        await page.evaluate(()=>document.querySelectorAll('.ivnc-vkbd-candidate')[1].dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,cancelable:true,pointerType:'touch'})));
+                        const before=await geometry(page);
+                        await page.locator('.ivnc-vkbd-candidate').nth(1).tap();
                         await page.waitForFunction(()=>fixture.keyboard.composition()==='hao'&&document.querySelector('.ivnc-vkbd-candidate'),null,{timeout:10000});
                         assert.deepEqual(await keyMessages(page),['t,你']);
+                        assertSame(await geometry(page),before);
                         await press(page,'⌫');
                         assert.equal(await page.evaluate(()=>fixture.keyboard.composition()),'ha');
                         assert.deepEqual(await keyMessages(page),['t,你']);
+                        assertSame(await geometry(page),before);
                         await press(page,'⌫');await press(page,'⌫');
                         assert.equal(await page.evaluate(()=>fixture.keyboard.composition()),'');
                         await press(page,'⌫');
@@ -256,7 +475,7 @@ await test('application virtual keyboard',async t=>{
                     }finally{await context.close();}
                 });
                 await t.test('main-thread fallback produces candidates when workers are unavailable',async()=>{
-                    const {context,page,errors}=await openPage(browser,url,true);
+                    const {context,page,errors}=await openPage(browser,url,{disableWorker:true});
                     try{
                         await page.evaluate(()=>fixture.keyboard.open());
                         for(const c of ['n','i']) await press(page,c);
