@@ -3,6 +3,7 @@ pub mod command;
 pub mod context;
 mod conversation;
 pub mod engine;
+mod im;
 pub mod local;
 mod memory;
 pub(crate) mod page;

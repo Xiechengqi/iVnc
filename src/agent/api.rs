@@ -39,6 +39,9 @@ fn task_json(view: TaskView, detail: bool) -> Value {
     if let Some(app) = view.start_app {
         value["start_app"] = app.into();
     }
+    if let Some(im) = view.im {
+        value["im"] = im.into();
+    }
     if let Some(assistant) = view.assistant {
         value["assistant"] = serde_json::json!(assistant);
     }
@@ -270,6 +273,62 @@ pub async fn schedules(
         }
     })
     .await
+}
+
+pub async fn im(
+    State(state): State<Arc<SharedState>>,
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !state.config.agent.enabled || crate::remote::worker::is_worker() {
+        return not_found();
+    }
+    if method != Method::GET && !crate::remote::gateway::same_origin(&headers) {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            ApiError::new("im_origin", "Invalid request origin"),
+        );
+    }
+    let result = async {
+        let service = blocking(move || {
+            state
+                .agent_service()
+                .map_err(|_| super::store::im::io_error())
+        })
+        .await?;
+        let action = match (method, uri.path().rsplit('/').next()) {
+            (Method::GET, _) => "get",
+            (Method::PUT, _) => "edit",
+            (Method::DELETE, _) => "delete",
+            (Method::POST, Some("code")) => "code",
+            (Method::POST, Some("test")) => "test",
+            (Method::POST, Some("telegram")) => return service.im_link_telegram(&body).await,
+            _ => return Err(super::im::invalid()),
+        };
+        blocking(move || service.im_manage(action, &body)).await
+    }
+    .await;
+    let mut response = match result {
+        Ok(body) => json_response(StatusCode::OK, body),
+        Err(e) => {
+            let status = match e.code {
+                "im_unlinked" => StatusCode::NOT_FOUND,
+                "im_linked" | "im_webhook" | "im_in_use" => StatusCode::CONFLICT,
+                "im_io" | "internal" => StatusCode::INTERNAL_SERVER_ERROR,
+                "im_rate_limited" => StatusCode::TOO_MANY_REQUESTS,
+                "im_offline" => StatusCode::BAD_GATEWAY,
+                _ => StatusCode::BAD_REQUEST,
+            };
+            error_response(status, e)
+        }
+    };
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response
 }
 
 pub async fn assistants(

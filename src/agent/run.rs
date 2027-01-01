@@ -2,7 +2,7 @@ use super::{
     engine::{Engine, EngineError, EngineErrorKind, EngineEvent},
     port::{AcquireOutcome, AgentError, AgentEvents, AgentPort, AgentPortEvent},
     service::{CloseOutcome, PortReplacement, Targets, TaskConnect},
-    store::AgentStore,
+    store::{im::Receipt, AgentStore},
     task::{
         AcquireInput, Annotation, CursorKind, Effect, FetchSuccess, Input, Target, TaskMachine,
         TaskSettings, TaskState, TaskView,
@@ -48,7 +48,26 @@ impl TaskHandle {
         zone: Option<String>,
         model: Option<(TaskSettings, Engine)>,
     ) {
-        let _ = self.control.send(Control::Continue { text, zone, model });
+        self.continue_from(text, zone, model, None);
+    }
+
+    pub(super) fn continue_from(
+        &self,
+        text: Option<String>,
+        zone: Option<String>,
+        model: Option<(TaskSettings, Engine)>,
+        receipt: Option<Arc<Receipt>>,
+    ) {
+        let _ = self.control.send(Control::Continue {
+            text,
+            zone,
+            model,
+            receipt,
+        });
+    }
+
+    pub(super) fn im_stop(&self, receipt: Arc<Receipt>) {
+        let _ = self.control.send(Control::ImStop(receipt));
     }
 
     pub fn say(&self, text: impl Into<String>) {
@@ -103,7 +122,9 @@ enum Control {
         text: Option<String>,
         zone: Option<String>,
         model: Option<(TaskSettings, Engine)>,
+        receipt: Option<Arc<Receipt>>,
     },
+    ImStop(Arc<Receipt>),
     Say(String),
     Pause,
     Resume,
@@ -264,6 +285,25 @@ pub(super) fn spawn_machine(
         machine.allow_remember();
     }
     let initial = machine.handle(input, started_at);
+    spawn_prepared(
+        machine,
+        (started_at, initial),
+        engine,
+        targets,
+        store,
+        annotations,
+    )
+}
+
+// A durable caller can commit the initial Save before any effects run.
+pub(super) fn spawn_prepared(
+    machine: TaskMachine,
+    (started_at, initial): (Instant, Vec<Effect>),
+    engine: Engine,
+    targets: Targets,
+    store: Option<Arc<AgentStore>>,
+    annotations: Option<broadcast::Sender<Annotation>>,
+) -> TaskHandle {
     let initial_view = machine.view(started_at);
     let (view_tx, view) = watch::channel(initial_view);
     let (engine_tx, engine) = watch::channel(engine);
@@ -570,7 +610,12 @@ impl Runner {
 
     async fn handle_control(&mut self, control: Control) {
         let input = match control {
-            Control::Continue { text, zone, model } => {
+            Control::Continue {
+                text,
+                zone,
+                model,
+                receipt,
+            } => {
                 // Another browser may already have resumed. Apply both halves before
                 // the machine can emit any effects for this resume or correction.
                 if self.machine.is_paused() {
@@ -586,6 +631,7 @@ impl Runner {
                         self.engine.send_replace(engine);
                     }
                 }
+                self.machine.im_receipt = receipt;
                 text.map_or(Input::Resume, |text| {
                     self.machine.set_zone(zone);
                     Input::Say { text }
@@ -598,6 +644,10 @@ impl Runner {
             Control::Pause => Input::Pause,
             Control::Resume => Input::Resume,
             Control::Stop => Input::Stop,
+            Control::ImStop(receipt) => {
+                self.machine.im_receipt = Some(receipt);
+                Input::Stop
+            }
             Control::Shutdown => {
                 // Release the lease without turning a restart into a user stop.
                 if !self.terminal {

@@ -22,6 +22,7 @@ use std::{
 };
 
 pub(crate) mod assistants;
+pub(super) mod im;
 mod schedules;
 
 const KEY_AAD: &str = "agent.settings.key";
@@ -309,6 +310,7 @@ impl AgentStore {
              DELETE FROM tasks WHERE data IS NULL;",
         )
         .map_err(|e| e.to_string())?;
+        im::create_tables(&db).map_err(|e| e.to_string())?;
         migrate_coordinates(&mut db).map_err(|e| e.to_string())?;
         let data = serde_json::to_string(&AgentSettings::default()).map_err(|e| e.to_string())?;
         db.execute(
@@ -762,6 +764,9 @@ impl AgentStore {
         let idle = pending.is_empty();
         if let Some(previous) = pending.get(&record.view.id) {
             record.discard_zoom_files |= previous.discard_zoom_files;
+            if previous.im_receipt.is_some() {
+                record.im_receipt.clone_from(&previous.im_receipt);
+            }
         }
         pending.insert(record.view.id, record);
         if idle {
@@ -867,6 +872,9 @@ impl AgentStore {
                 params![id, ended, sealed],
             )
             .map_err(|_| ())?;
+        if let Some(receipt) = &record.im_receipt {
+            self.im_checkpoint(&tx, receipt)?;
+        }
         if changed == 0 {
             return Ok(());
         }

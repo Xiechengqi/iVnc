@@ -116,10 +116,10 @@ pub async fn run_http_server_with_webrtc(
                 .is_dir()
                 || crate::paths::ivnc_home().join("agent.db").is_file()
             {
-                if shared
-                    .agent_store()
-                    .is_ok_and(|store| store.has_schedule_work().unwrap_or(false))
-                {
+                if shared.agent_store().is_ok_and(|store| {
+                    store.has_im_link().unwrap_or(false)
+                        || store.has_schedule_work().unwrap_or(false)
+                }) {
                     let _ = shared.agent_service();
                 }
             }
@@ -280,6 +280,15 @@ fn http_router(
             "/api/agent/tasks",
             get(crate::agent::api::tasks).delete(crate::agent::api::tasks),
         )
+        .route("/api/agent/im", get(crate::agent::api::im))
+        .route(
+            "/api/agent/im/telegram",
+            post(crate::agent::api::im)
+                .put(crate::agent::api::im)
+                .delete(crate::agent::api::im),
+        )
+        .route("/api/agent/im/telegram/code", post(crate::agent::api::im))
+        .route("/api/agent/im/telegram/test", post(crate::agent::api::im))
         .route(
             "/api/agent/assistants",
             get(crate::agent::api::assistants).post(crate::agent::api::assistants),
@@ -3216,6 +3225,69 @@ mod tests {
             assert_eq!(response.status(), status);
             assert_eq!(response.headers()[header::CACHE_CONTROL], policy);
         }
+    }
+
+    #[tokio::test]
+    async fn im_routes_require_admin_and_same_origin_and_keep_settings_private() {
+        use super::{header, Body, Extension, HttpPeerAddr, Request, Service, TransportSecurity};
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let mut config = crate::config::Config::default();
+        config.agent.enabled = true;
+        config.http.basic_auth_enabled = true;
+        config.http.basic_auth_password = "test-password".into();
+        let state = http_test_state(config);
+        state.set_agent_store(std::sync::Arc::new(
+            crate::agent::store::AgentStore::in_memory(),
+        ));
+        let app = super::http_router(state, None, None)
+            .layer(Extension(TransportSecurity(false)))
+            .layer(Extension(HttpPeerAddr("127.0.0.1:1234".parse().unwrap())));
+        let basic = format!("Basic {}", STANDARD.encode(":test-password"));
+        let call =
+            async |mut builder: axum::http::request::Builder, authorized: bool, origin: &str| {
+                if authorized {
+                    builder = builder.header(header::AUTHORIZATION, &basic);
+                }
+                let req = builder
+                    .header(header::HOST, "ivnc.lan")
+                    .header(header::ORIGIN, origin)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap();
+                app.clone().call(req).await.unwrap()
+            };
+        let base = "/api/agent/im";
+        let bot = "/api/agent/im/telegram";
+        let origin = "http://ivnc.lan";
+        assert_eq!(call(Request::get(base), false, origin).await.status(), 401);
+        let response = call(Request::get(base), true, origin).await;
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "no-store, max-age=0"
+        );
+        let data: serde_json::Value =
+            serde_json::from_slice(&super::to_bytes(response.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert_eq!(data["telegram"]["state"], "off");
+        for request in [
+            Request::post(bot),
+            Request::put(bot),
+            Request::delete(bot),
+            Request::post(format!("{bot}/test")),
+            Request::post(format!("{bot}/code")),
+        ] {
+            assert_eq!(
+                call(request, true, "https://foreign.test").await.status(),
+                403
+            );
+        }
+        let response = call(Request::post(bot), true, origin).await;
+        assert_eq!(response.status(), 400);
+        let data: serde_json::Value =
+            serde_json::from_slice(&super::to_bytes(response.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert_eq!(data["code"], "im_invalid");
     }
 
     #[tokio::test]

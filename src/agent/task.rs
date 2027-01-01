@@ -262,6 +262,8 @@ pub struct TaskView {
     pub(super) schedule: Option<super::schedule::Run>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) assistant: Option<TaskAssistant>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) im: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) schedule_follow_up: bool,
     pub revision: u64,
@@ -396,6 +398,8 @@ impl DraggedAppWindows {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TaskRecord {
     pub(super) view: TaskView,
+    #[serde(skip)]
+    pub(super) im_receipt: Option<Arc<super::store::im::Receipt>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     continuation: Option<Continuation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4133,6 +4137,8 @@ struct UsageDrain {
 }
 
 pub struct TaskMachine {
+    pub(super) im: Option<String>,
+    pub(super) im_receipt: Option<Arc<super::store::im::Receipt>>,
     id: u64,
     conversation: u64,
     schedule: Option<super::schedule::Run>,
@@ -4288,6 +4294,8 @@ impl TaskMachine {
             conversation: id,
             schedule: None,
             assistant: None,
+            im: None,
+            im_receipt: None,
             schedule_follow_up: false,
             launch_app: false,
             cleanup: AppCleanup {
@@ -4557,6 +4565,7 @@ impl TaskMachine {
         task.step_views_total = view.step_count();
         task.schedule = view.schedule;
         task.assistant = view.assistant;
+        task.im = view.im;
         task.request_text = view.request;
         task.set_zone(record.zone);
         task.schedule_slots = saved.schedule_slots;
@@ -4603,6 +4612,7 @@ impl TaskMachine {
     fn record(&self, now: Instant) -> TaskRecord {
         let mut record = TaskRecord {
             view: self.view(now),
+            im_receipt: None,
             continuation: None,
             utc_offset: None,
             zone: self.zone.clone(),
@@ -4689,9 +4699,10 @@ impl TaskMachine {
             self.pending_closes.clear();
             self.ended_at_ms = Some(self.timestamp_ms(now));
         }
-        if self.save || (self.state, self.reason) != previous {
+        if self.save || self.im_receipt.is_some() || (self.state, self.reason) != previous {
             self.save = false;
             let mut record = self.record(now);
+            record.im_receipt = self.im_receipt.take();
             // A correction can withdraw a shown answer and reuse its numbers for keep.
             record.discard_zoom_files =
                 showing_zooms && !record.view.tidying && !terminal(self.state);
@@ -4793,6 +4804,7 @@ impl TaskMachine {
             },
             schedule: self.schedule.clone(),
             assistant: self.assistant.clone(),
+            im: self.im.clone(),
             schedule_follow_up: self.schedule_follow_up,
             revision: self.revision,
             state: self.state,

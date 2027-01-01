@@ -905,13 +905,14 @@ struct CursorNotice {
 }
 
 /// A task view together with the target it belongs to.
-type Published = Option<(TaskView, Value)>;
+pub(super) type Published = Option<(TaskView, Value)>;
 
 struct ServiceEvents {
     views: watch::Receiver<Published>,
     history: watch::Receiver<()>,
     schedules: watch::Receiver<()>,
     assistants: watch::Receiver<()>,
+    im: watch::Receiver<()>,
     cursors: broadcast::Receiver<CursorNotice>,
     annotations: broadcast::Receiver<Annotation>,
     configured: watch::Receiver<bool>,
@@ -954,14 +955,15 @@ struct ServiceState {
     allowed: Option<watch::Sender<HashSet<String>>>,
 }
 
-struct ServiceInner {
-    store: Arc<AgentStore>,
+pub(super) struct ServiceInner {
+    pub(super) im: super::im::Hub,
+    pub(super) store: Arc<AgentStore>,
     latency: Mutex<Option<(EngineConfig, LatencyHistory)>>,
     targets: Targets,
     state: Mutex<ServiceState>,
     history_change: Mutex<()>,
     history: watch::Sender<()>,
-    views: watch::Sender<Published>,
+    pub(super) views: watch::Sender<Published>,
     cursors: broadcast::Sender<CursorNotice>,
     annotations: broadcast::Sender<Annotation>,
     configured: watch::Sender<bool>,
@@ -984,7 +986,7 @@ pub(super) fn timestamp() -> u64 {
 
 #[derive(Clone)]
 pub struct AgentService {
-    inner: Arc<ServiceInner>,
+    pub(super) inner: Arc<ServiceInner>,
 }
 
 impl AgentService {
@@ -1000,10 +1002,11 @@ impl AgentService {
             production_connector(agent_sender, observer),
         );
         service.spawn_scheduler();
+        service.spawn_im();
         service
     }
 
-    fn with_connector(
+    pub(super) fn with_connector(
         store: Arc<AgentStore>,
         apps: Option<Arc<dyn Applications>>,
         connector: ConnectorFactory,
@@ -1022,6 +1025,7 @@ impl AgentService {
             inner: Arc::new(ServiceInner {
                 store,
                 latency: Mutex::default(),
+                im: super::im::Hub::default(),
                 targets: Targets {
                     apps,
                     connector,
@@ -1049,6 +1053,7 @@ impl AgentService {
             history: self.inner.history.subscribe(),
             schedules: self.inner.store.schedule_changes.subscribe(),
             assistants: self.inner.store.assistant_changes.subscribe(),
+            im: self.inner.im.changes.subscribe(),
             cursors: self.inner.cursors.subscribe(),
             annotations: self.inner.annotations.subscribe(),
             configured: self.inner.configured.subscribe(),
@@ -1154,8 +1159,22 @@ impl AgentService {
         utc_offset: Option<i16>,
         zone: Option<String>,
     ) -> Result<TaskView, ApiError> {
-        // Serialize starts and deletions without blocking the forwarder on storage.
         let _change = self.inner.history_change.lock().unwrap();
+        let (machine, engine) =
+            self.prepare_task(target, conversation, from_list, utc_offset, zone)?;
+        let mut state = self.inner.state.lock().unwrap();
+        Ok(self.launch(&mut state, machine, Input::Start { text }, engine))
+    }
+
+    // The caller holds history_change through launch, just as for schedules.
+    fn prepare_task(
+        &self,
+        target: Option<&Value>,
+        conversation: Option<u64>,
+        from_list: bool,
+        utc_offset: Option<i16>,
+        zone: Option<String>,
+    ) -> Result<(TaskMachine, Engine), ApiError> {
         if self
             .inner
             .state
@@ -1213,8 +1232,81 @@ impl AgentService {
                 dragged_windows,
             );
         }
+        Ok((machine, engine))
+    }
+
+    pub(super) fn im_task(&self) -> Option<TaskView> {
+        self.inner
+            .state
+            .lock()
+            .unwrap()
+            .task
+            .as_ref()
+            .map(|entry| entry.read(Clone::clone))
+    }
+
+    pub(super) fn im_start(
+        &self,
+        link: &mut super::store::im::Link,
+        now: u64,
+    ) -> Result<TaskView, ApiError> {
+        use super::store::im::{io_error, Changes};
+        let _change = self.inner.history_change.lock().unwrap();
+        let request = link.waiting.as_ref().ok_or_else(io_error)?;
+        validate_text(&request.text)?;
+        let zone = jiff::tz::TimeZone::get(&link.zone).map_err(|_| io_error())?;
+        let at = jiff::Timestamp::from_millisecond(now as i64).map_err(|_| io_error())?;
+        let offset = (zone.to_offset(at).seconds() / 60) as i16;
+        let prepare = |conversation: Option<u64>| {
+            self.prepare_task(
+                None,
+                conversation,
+                conversation.is_none(),
+                Some(offset),
+                Some(link.zone.clone()),
+            )
+        };
+        let (mut machine, engine) = match prepare(request.conversation) {
+            Err(e) if e.code == "conversation_unknown" => prepare(None)?,
+            other => other?,
+        };
+        machine.im = Some(link.platform.clone());
+        machine.allow_remember();
+        let start = tokio::time::Instant::now().into_std();
+        let mut effects = machine.handle(
+            Input::Start {
+                text: request.text.clone(),
+            },
+            start,
+        );
+        let index = effects
+            .iter()
+            .position(|e| matches!(e, super::task::Effect::Save(_)))
+            .ok_or_else(io_error)?;
+        let super::task::Effect::Save(record) = effects.remove(index) else {
+            unreachable!()
+        };
+        link.conversation = Some(record.view.conversation);
+        link.waiting = None;
+        self.inner.store.im_save(
+            link,
+            Changes {
+                start: Some(&record),
+                ..Default::default()
+            },
+            now,
+        )?;
         let mut state = self.inner.state.lock().unwrap();
-        Ok(self.launch(&mut state, machine, Input::Start { text }, engine))
+        state.allowed = None;
+        let handle = Arc::new(super::run::spawn_prepared(
+            machine,
+            (start, effects),
+            engine,
+            self.inner.targets.clone(),
+            Some(self.inner.store.clone()),
+            Some(self.inner.annotations.clone()),
+        ));
+        Ok(self.install(&mut state, handle))
     }
 
     pub(super) fn conversations(&self) -> Result<(Vec<Conversation>, usize), ApiError> {
@@ -1235,6 +1327,7 @@ impl AgentService {
                         task_count: 0,
                         schedule: schedule.map(|s| s.id.clone()),
                         assistant: None,
+                        im: None,
                         unread: task.schedule.is_some()
                             && task.ended_at.is_some()
                             && schedule.is_some_and(|s| task.id > s.seen),
@@ -1243,6 +1336,9 @@ impl AgentService {
             });
             if task.assistant.is_some() {
                 group.assistant = task.assistant;
+            }
+            if task.im.is_some() {
+                group.im = task.im;
             }
             group.title = task.request;
             group.task_count += 1;
@@ -1314,6 +1410,10 @@ impl AgentService {
             Some(Arc::clone(&self.inner.store)),
             Some(self.inner.annotations.clone()),
         ));
+        self.install(state, handle)
+    }
+
+    fn install(&self, state: &mut ServiceState, handle: Arc<TaskHandle>) -> TaskView {
         let view = handle.view.borrow().clone();
         state.task = Some(TaskEntry::Live(Arc::clone(&handle)));
         state.scheduled_deadline = None;
@@ -1343,6 +1443,18 @@ impl AgentService {
     }
 
     fn continue_task(&self, text: Option<String>, zone: Option<String>) -> Result<(), ApiError> {
+        self.continue_checked(None, text, zone)
+    }
+
+    pub(super) fn continue_checked(
+        &self,
+        expected: Option<(u64, Arc<super::store::im::Receipt>)>,
+        text: Option<String>,
+        zone: Option<String>,
+    ) -> Result<(), ApiError> {
+        if let Some(text) = text.as_ref().filter(|_| expected.is_some()) {
+            validate_text(text)?;
+        }
         let (id, current) = {
             let state = self.inner.state.lock().unwrap();
             match state.live_task()? {
@@ -1360,7 +1472,7 @@ impl AgentService {
         let mut state = self.inner.state.lock().unwrap();
         // A stop or another browser's resume may have won while reading settings.
         let entry = state.live_task()?;
-        if entry.id() != id {
+        if entry.id() != id || expected.as_ref().is_some_and(|(task, _)| *task != id) {
             return Err(task_ended());
         }
         let scheduled = entry.read(TaskView::unattended);
@@ -1378,7 +1490,11 @@ impl AgentService {
                     }
                     Err(error) => return Err(error),
                 };
-                handle.continue_with(text, zone, model);
+                if let Some((_, receipt)) = expected {
+                    handle.continue_from(text, zone, model, Some(receipt));
+                } else {
+                    handle.continue_with(text, zone, model);
+                }
                 state.pause_requested = false;
             }
             TaskEntry::Restored(record) => {
@@ -1397,6 +1513,7 @@ impl AgentService {
                     machine.set_zone(zone);
                     Input::Say { text }
                 });
+                machine.im_receipt = expected.map(|(_, receipt)| receipt);
                 self.launch(&mut state, machine, input, engine);
             }
         }
@@ -1411,12 +1528,32 @@ impl AgentService {
         self.stop_locked(&mut self.inner.state.lock().unwrap(), timestamp())
     }
 
+    pub(super) fn im_stop(
+        &self,
+        id: u64,
+        receipt: Arc<super::store::im::Receipt>,
+    ) -> Result<(), ApiError> {
+        let mut state = self.inner.state.lock().unwrap();
+        if state.live_task()?.id() != id {
+            return Err(task_ended());
+        }
+        match state.task.as_mut().ok_or_else(no_task)? {
+            TaskEntry::Live(handle) => handle.im_stop(receipt),
+            TaskEntry::Restored(record) => {
+                record.im_receipt = Some(receipt);
+                self.stop_locked(&mut state, timestamp())?;
+            }
+        }
+        Ok(())
+    }
+
     fn stop_locked(&self, state: &mut ServiceState, now: u64) -> Result<(), ApiError> {
         match state.task.as_mut().ok_or_else(no_task)? {
             TaskEntry::Live(handle) => handle.stop(),
             TaskEntry::Restored(record) if record.view.ended_at.is_none() => {
                 record.stop(now);
                 self.inner.store.enqueue(record.clone());
+                record.im_receipt = None;
                 self.inner
                     .views
                     .send_replace(Some((record.view.clone(), record.view.target.json())));
@@ -1894,6 +2031,10 @@ async fn write_browser(
             changed = events.schedules.changed() => {
                 changed.map_err(|_| ())?;
                 send_json(&mut sink, serde_json::json!({"type":"schedules"})).await?;
+            }
+            changed = events.im.changed() => {
+                changed.map_err(|_| ())?;
+                send_json(&mut sink, serde_json::json!({"type":"im"})).await?;
             }
             changed = events.assistants.changed() => {
                 changed.map_err(|_| ())?;
