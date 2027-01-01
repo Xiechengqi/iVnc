@@ -52,6 +52,15 @@
     background: radial-gradient(circle at 30% 50%, currentColor 1.3px, transparent 1.5px),
         radial-gradient(circle at 70% 50%, currentColor 1.3px, transparent 1.5px);
 }
+.ai-im b::before {
+    content: "";
+    display: inline-block;
+    width: 13px;
+    height: 12px;
+    margin-right: 6px;
+    background: currentColor;
+    clip-path: polygon(0 0, 100% 50%, 0 100%, 24% 50%);
+}
 .ai-unread small::before {
     content: "";
     display: inline-block;

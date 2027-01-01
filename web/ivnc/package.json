@@ -30,7 +30,9 @@
     "test:overlay-layout": "node ../../scripts/overlay_layout_test.mjs",
     "generate:rime-precompiled": "node ../../scripts/generate_rime_precompiled.mjs",
     "test:agent": "node ../../scripts/agent_ui_test.mjs",
-    "test:ai-page": "node ../../scripts/ai_page_test.mjs"
+    "test:ai-page": "node ../../scripts/ai_page_test.mjs",
+    "test:ai-assistants": "node --test ../../scripts/ai_assistants_test.mjs",
+    "test:ai-im": "node --test ../../scripts/ai_im_test.mjs"
   },
   "author": "Selkies",
   "license": "GPL-3",

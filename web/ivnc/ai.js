@@ -6,6 +6,7 @@ import { setPageStatus } from './page-mark.js';
 import { createAgentChat } from './agent-chat.js';
 import { createConversationList } from './agent-list.js';
 import { createAssistants } from './agent-assistants.js';
+import { createIm } from './agent-im.js';
 import { createSchedules } from './agent-schedules.js';
 import { tr } from './agent-text.js';
 
@@ -30,6 +31,7 @@ const client = createAgentClient();
 const entry = byId('open-schedules');
 const schedules = createSchedules({ host: byId('schedules'), entry, client, navigate, notice });
 const assistants = createAssistants({ host: byId('assistants'), entry: byId('open-assistants'), client, navigate, notice });
+const im = createIm({ host: byId('im'), entry: byId('open-im'), client });
 const chat = createAgentChat(byId('chat'), {
     client, screenLink, onSelect: navigate, onMissing: missing,
     onSchedule: task => navigate('schedules/new', false, task),
@@ -57,12 +59,13 @@ function drawer(show) {
 }
 
 function canLeave(id) {
-    return schedules.canLeave(id) && assistants.canLeave(id);
+    return schedules.canLeave(id) && assistants.canLeave(id) && im.canLeave(id);
 }
 
 function route(event, seed) {
     const hash = location.hash.slice(1);
-    const page = /^(schedules|assistants)(?:\/[a-zA-Z0-9_-]+(?:\/edit)?)?$/.exec(hash)?.[1];
+    const page = /^(schedules|assistants)(?:\/[a-zA-Z0-9_-]+(?:\/edit)?)?$/.exec(hash)?.[1]
+        || (hash === 'im' ? 'im' : null);
     if (!page && hash && (!/^[1-9]\d*$/.test(hash) || !Number.isSafeInteger(Number(hash)))) return missing();
     if (event && !canLeave(hash)) {
         history.pushState(null, '', '#' + selected);
@@ -75,6 +78,7 @@ function route(event, seed) {
     chat.select(page ? undefined : selected);
     schedules.select(page === 'schedules' ? hash : null, seed);
     assistants.select(page === 'assistants' ? hash : null, seed);
+    im.select(page === 'im' ? 'im' : null);
 }
 
 function navigate(id, replace = false, seed) {
@@ -118,6 +122,7 @@ close.onclick = () => { drawer(false); open.focus(); };
 create.onclick = () => choose(null);
 entry.onclick = () => choose('schedules');
 byId('open-assistants').onclick = () => choose('assistants');
+byId('open-im').onclick = () => choose('im');
 byId('skip').onclick = () => title.focus();
 nav.onkeydown = event => {
     if (event.key === 'Escape' && main.inert) close.click();
@@ -136,6 +141,7 @@ window.addEventListener('pagehide', event => {
         conversations.destroy();
         schedules.destroy();
         assistants.destroy();
+        im.destroy();
         chat.destroy();
         client.destroy();
     }
