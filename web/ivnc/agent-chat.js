@@ -2,6 +2,7 @@ import chatStyles from './agent-chat.css?inline';
 import { getLang, onLangChange } from './lib/i18n.js?v=1';
 import { dateText, ruleText, scheduleLabel } from './agent-schedule-text.js';
 import { appendLinks, sourceUrl, parseAnswer, renderAnswer, answerCopy, answerLine } from './agent-answer.js';
+import { IMAGE_LIMIT, imageFiles, readImage, uploadImage } from './agent-images.js';
 import {
     tr, live, ended, asking, questionText, choicesText, stateText, durationText, createEndTimeFormatter, createActivity, pauseText, errorText, commandText,
     recentActions, stepFailure, timingText, fmtNumber, taskError, showSettings,
@@ -10,7 +11,7 @@ import {
 const strings = {
     zh: {
         messages: '对话消息', message: '消息', prompt: '要我在桌面上做什么？', input: '要我做什么？',
-        follow: '接着说…', add: '补充或更正，下一步开始生效', answer: '输入回答，任务会继续',
+        follow: '接着说…', add: '补充或更正，下一步生效', answer: '输入回答，任务会继续',
         other: '另一个对话的任务还没结束。', retry: '再做一次', schedule: '定时再做',
         setup: '还差一步：配置 AI 模型', setupAction: '配置模型',
         examples: {
@@ -37,10 +38,11 @@ const strings = {
         remember: '记住', verify: 'AI 在屏幕上看到的，请核对',
         appGone: '应用已删除，无法记住。', memoryFull: '这个应用已有 50 条记忆，请先删除一条。',
         offerGone: '这条建议已失效。', saveFailed: '保存失败，请重试。',
+        attach: '添加图片', attached: '要发送的图片', detach: '移除图片', sentImage: '你发的图片', imageText: '请写一句要对图片做什么。',
     },
     en: {
         messages: 'Messages', message: 'Message', prompt: 'What should I do on the desktop?', input: 'What should I do?',
-        follow: 'Continue the conversation…', add: 'Add instructions or a correction for the next step', answer: 'Answer to continue the task',
+        follow: 'Continue the conversation…', add: 'Add or correct something…', answer: 'Answer to continue the task',
         other: 'A task in another conversation is still active.', retry: 'Do it again', schedule: 'Schedule this',
         setup: 'One step left: set up an AI model', setupAction: 'Set up model',
         examples: {
@@ -67,6 +69,7 @@ const strings = {
         remember: 'Remember', verify: 'The AI saw this on screen. Please check it.',
         appGone: 'This app was deleted.', memoryFull: 'This app already has 50 memories. Delete one first.',
         offerGone: 'This suggestion is no longer available.', saveFailed: 'Save failed. Please try again.',
+        attach: 'Add pictures', attached: 'Pictures to send', detach: 'Remove picture', sentImage: 'Picture you sent', imageText: 'Say what to do with the picture.',
     },
 };
 const t = () => strings[getLang()];
@@ -322,6 +325,29 @@ function renderPictures(parent, numbers, card, picture) {
     if (grid.childElementCount) parent.append(grid);
 }
 
+// The user's own pictures: `at` is 0 for the request and n for the nth correction.
+function said(task, text, at, picture) {
+    const body = message('chat-said', text);
+    const images = (task.images || []).filter(image => image.at === at && !image.earlier);
+    if (images.length) {
+        const row = node('div', 'chat-images');
+        for (const { number, width, height } of images) {
+            const img = node('img', '');
+            img.alt = t().sentImage;
+            img.width = width;
+            img.height = height;
+            const enlarge = button('chat-enlarge', '', () => picture.enlarge(enlarge, img));
+            enlarge.setAttribute('aria-label', t().enlargeAnswer(t().sentImage));
+            enlarge.append(img);
+            img.onerror = () => enlarge.remove();
+            img.src = `/api/agent/picture/${task.id}/${number}`;
+            row.append(enlarge);
+        }
+        body.prepend(row);
+    }
+    return body;
+}
+
 export function createAgentChat(host, { client, onSelect, onMissing, onSchedule, onTarget = () => {}, desktop, screenLink } = {}) {
     // The desktop loads its entry module directly, without a stylesheet link.
     if (!document.getElementById('ivnc-chat-styles')) {
@@ -355,7 +381,17 @@ export function createAgentChat(host, { client, onSelect, onMissing, onSchedule,
     input.rows = 1;
     const send = node('button', 'chat-send');
     send.type = 'submit';
-    box.append(input, send);
+    const chosen = node('div', 'chat-images chat-chosen');
+    chosen.setAttribute('role', 'group');
+    chosen.hidden = true;
+    const files = node('input', '');
+    files.type = 'file';
+    files.accept = 'image/*';
+    files.multiple = true;
+    files.hidden = true;
+    const attach = button('chat-attach', '', () => files.click());
+    attach.innerHTML = '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5"/><circle cx="8.5" cy="9.5" r="1.7"/><path d="M4 18l5.5-5.5 3.5 3.5 2.5-2.5L21 19"/></svg>';
+    box.append(chosen, files, attach, input, send);
     const blocked = node('div', 'chat-blocked');
     const other = node('span', '');
     const view = button('chat-view', '', () => onSelect(current.conversation));
@@ -371,7 +407,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onSchedule,
     host.append(root);
     const picture = createPicture(root);
     const progress = desktop?.progress || createActivity(client, refreshActivity);
-    const drafts = new Map(), cards = new Map();
+    const drafts = new Map(), cards = new Map(), images = new Map();
     const entryActions = new Map();
     let selected, tasks = [], current, received, connected = false, configured = false;
     let sending = false, answered = false, composing = false, destroyed = false, ready = false;
@@ -388,6 +424,54 @@ export function createAgentChat(host, { client, onSelect, onMissing, onSchedule,
         input.value = text;
         resize();
         input.focus();
+    }
+
+    function renderImages() {
+        const list = images.get(selected) || [];
+        chosen.hidden = !list.length;
+        chosen.replaceChildren(...list.map(image => {
+            const item = node('div', 'chat-chosen-image');
+            const img = node('img', '');
+            img.alt = t().sentImage;
+            img.src = image.url;
+            const enlarge = button('chat-enlarge', '', () => picture.enlarge(enlarge, img));
+            enlarge.setAttribute('aria-label', t().enlargeAnswer(t().attached));
+            enlarge.append(img);
+            const remove = button('chat-detach', '×', () => {
+                dropImages(selected, [image]);
+                input.focus();
+            });
+            remove.title = t().detach;
+            remove.setAttribute('aria-label', t().detach);
+            item.append(enlarge, remove);
+            return item;
+        }));
+    }
+
+    function dropImages(id, gone) {
+        const left = (images.get(id) || []).filter(image => !gone.includes(image));
+        if (left.length) images.set(id, left);
+        else images.delete(id);
+        for (const { url } of gone) URL.revokeObjectURL(url);
+        if (id === selected) renderImages();
+    }
+
+    async function addImages(added) {
+        const id = selected;
+        error.textContent = '';
+        for (const file of added) {
+            try {
+                const image = (images.get(id) || []).length < IMAGE_LIMIT && await readImage(file);
+                if (destroyed) return;
+                const list = images.get(id) || [];
+                if (!image || list.length >= IMAGE_LIMIT) throw { code: 'image_limit' };
+                images.set(id, [...list, image]);
+            } catch (e) {
+                if (selected === id) error.textContent = errorText(e);
+            }
+            if (selected === id) renderImages();
+        }
+        if (selected === id && !destroyed) input.focus();
     }
 
     async function control(action) {
@@ -484,7 +568,11 @@ export function createAgentChat(host, { client, onSelect, onMissing, onSchedule,
         if (quick ? !asking(current) || answered : busy() || composing) return;
         const draft = quick ? null : input.value;
         const text = quick || draft.trim();
-        if (!text) return;
+        const sent = quick ? [] : images.get(selected) || [];
+        if (!text) {
+            if (sent.length) error.textContent = t().imageText;
+            return;
+        }
         const id = quick ? current.conversation : selected;
         const follow = own() && current.tidying;
         const adding = !!quick || (own() && !follow);
@@ -492,6 +580,8 @@ export function createAgentChat(host, { client, onSelect, onMissing, onSchedule,
         error.textContent = '';
         renderInput();
         try {
+            const ids = sent.length ? await Promise.all(sent.map(uploadImage)) : undefined;
+            if (destroyed) return;
             if (follow) {
                 await finishTidying(current.id);
                 if (destroyed) return;
@@ -499,8 +589,9 @@ export function createAgentChat(host, { client, onSelect, onMissing, onSchedule,
             const info = adding ? null : desktop?.getTarget();
             const task = current, taskId = task?.id;
             const fromList = info && id && !info.target ? true : undefined;
-            const reply = adding ? await client.say(text) : await client.start(text, info?.target, id ?? undefined, fromList);
+            const reply = adding ? await client.say(text, ids) : await client.start(text, info?.target, id ?? undefined, fromList, ids);
             if (destroyed) return;
+            dropImages(id, sent);
             // The reply can precede the update that removes the question.
             if (task === current && asking(task)) answered = true;
             if (adding) desktop?.instructed(taskId);
@@ -534,6 +625,28 @@ export function createAgentChat(host, { client, onSelect, onMissing, onSchedule,
         }
     };
     input.oninput = resize;
+    files.onchange = () => {
+        addImages([...files.files]);
+        files.value = '';
+    };
+    input.onpaste = event => {
+        const pasted = imageFiles(event.clipboardData);
+        // Copied table cells and formatted text bring a picture of themselves.
+        if (!pasted.length || event.clipboardData.types.includes('text/plain')) return;
+        event.preventDefault();
+        addImages(pasted);
+    };
+    root.ondragover = event => {
+        if (!event.dataTransfer?.types.includes('Files')) return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect = box.hidden ? 'none' : 'copy';
+    };
+    root.ondrop = event => {
+        if (!event.dataTransfer?.types.includes('Files')) return;
+        event.preventDefault();
+        const dropped = imageFiles(event.dataTransfer);
+        if (!box.hidden && dropped.length) addImages(dropped);
+    };
 
     function renderInput() {
         const wasHidden = box.hidden;
@@ -628,7 +741,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onSchedule,
 
     function makeCard(task) {
         const article = node('article', 'chat-task');
-        const request = message('chat-said', task.request);
+        const request = said(task, task.request, 0, picture);
         request.setAttribute('aria-label', t().user);
         const additions = node('div', 'chat-additions');
         const answer = node('div', 'chat-answer');
@@ -746,7 +859,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onSchedule,
             if (next.corrections?.length !== previous?.corrections?.length) {
                 const questions = new Map((next.answered || []).map(([text, at]) => [at, text]));
                 additions.replaceChildren(...(next.corrections || []).flatMap((text, i) => [
-                    ...(questions.has(i) ? [message('chat-asked', questions.get(i))] : []), message('chat-said', text)]));
+                    ...(questions.has(i) ? [message('chat-asked', questions.get(i))] : []), said(next, text, i + 1, picture)]));
             }
             const media = illustrated(next) ? JSON.stringify([next.pictures, next.placements]) : undefined;
             const changed = answerText(previous) !== answerText(next) || card.media !== media
@@ -825,7 +938,8 @@ export function createAgentChat(host, { client, onSelect, onMissing, onSchedule,
             copyAnswer.hidden = !hasAnswer(next);
             again.hidden = !done;
             if (next.schedules?.length) schedule?.remove();
-            else if (schedule) schedule.hidden = next.state !== 'done';
+            // A scheduled task starts from the text alone.
+            else if (schedule) schedule.hidden = next.state !== 'done' || !!next.images?.length;
             const count = next.step_count ?? next.steps?.at(-1)?.number ?? 0;
             card.count = tr('stepCount')(count);
             stats.textContent = metrics(next);
@@ -990,10 +1104,16 @@ export function createAgentChat(host, { client, onSelect, onMissing, onSchedule,
             else drafts.delete(selected);
         }
         loading?.abort();
+        const before = selected;
         selected = id;
         tasks = [];
         error.textContent = '';
         if (!keepDraft) input.value = drafts.get(id) || '';
+        else if (images.has(before)) {
+            images.set(id, images.get(before));
+            images.delete(before);
+        }
+        renderImages();
         reset();
         resize();
         load();
@@ -1004,6 +1124,10 @@ export function createAgentChat(host, { client, onSelect, onMissing, onSchedule,
         endTimes = createEndTimeFormatter();
         scroll.setAttribute('aria-label', t().messages);
         input.setAttribute('aria-label', t().message);
+        attach.title = t().attach;
+        attach.setAttribute('aria-label', t().attach);
+        chosen.setAttribute('aria-label', t().attached);
+        renderImages();
         view.textContent = tr('view');
         halt.textContent = tr('stop');
         settings.textContent = t().setupAction;
@@ -1084,7 +1208,10 @@ export function createAgentChat(host, { client, onSelect, onMissing, onSchedule,
                 question.scrollIntoView({ block: 'start' });
             }
         },
-        forget: id => drafts.delete(id),
+        forget(id) {
+            drafts.delete(id);
+            dropImages(id, images.get(id) || []);
+        },
         destroy() {
             destroyed = true;
             untranslate();
@@ -1098,6 +1225,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onSchedule,
             observer.disconnect();
             controls.disconnect();
             picture.destroy();
+            for (const list of images.values()) for (const { url } of list) URL.revokeObjectURL(url);
             if (!desktop?.progress) progress.destroy();
             root.remove();
         },

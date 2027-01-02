@@ -1,6 +1,7 @@
 use super::{
     command::{parse_command, Command, CoordinateSpace},
     engine::{Message, Part, Role, TurnRequest},
+    images::Sent,
     memory, own,
     skills::{AppSkills, SkillRead},
 };
@@ -40,6 +41,10 @@ pub(super) const ASK_REMINDER: &str = "This request is new. Check it first: if i
 const ALONE_RULE: &str = "Nobody is there to answer. If the request can mean several things, do not ask which: take the most likely one and say in done how you understood it. Use ask only for a login, a code or a permission that only the user can give.";
 
 // Some vision services treat a text-only request as an image generation request.
+const SENT_IMAGES: &str = "The user sent these pictures with this message. They are not the screen; no command can point into them:";
+const EARLIER_IMAGES: &str =
+    "The user sent these pictures earlier in this conversation. They are not the screen:";
+
 static BLANK_JPEG: LazyLock<Arc<[u8]>> = LazyLock::new(|| {
     let image = image::RgbImage::from_pixel(640, 360, image::Rgb([60, 64, 70]));
     let mut bytes = Vec::new();
@@ -282,6 +287,7 @@ pub struct TaskContext {
     instructions: String,
     space: CoordinateSpace,
     pub(super) history: History,
+    pub(super) images: Vec<Sent>,
 }
 
 impl TaskContext {
@@ -299,6 +305,7 @@ impl TaskContext {
             instructions: operator_instructions(space, command_limit, custom_instructions, apps),
             space,
             history: History::default(),
+            images: Vec::new(),
         }
     }
 
@@ -345,6 +352,23 @@ impl TaskContext {
     pub fn push_round(&mut self, mut round: RoundRecord) {
         round.assistant_text = cap_bytes(&round.assistant_text, ASSISTANT_LIMIT);
         self.history.entries.push(Entry::Round(round));
+    }
+
+    fn sent_parts(&self, at: usize) -> Vec<Part> {
+        let mut parts = Vec::new();
+        for (earlier, label) in [(true, EARLIER_IMAGES), (false, SENT_IMAGES)] {
+            let images = self
+                .images
+                .iter()
+                .filter(|image| image.at == at && image.earlier == earlier)
+                .map(|image| Part::Jpeg(Arc::clone(&image.jpeg)));
+            let mut images = images.peekable();
+            if images.peek().is_some() {
+                parts.push(Part::Text(label.into()));
+                parts.extend(images);
+            }
+        }
+        parts
     }
 
     pub fn build_request(&self, prompt: RoundPrompt<'_>) -> TurnRequest {
@@ -400,11 +424,18 @@ impl TaskContext {
             folded_blocks.push((chunk[0], lines));
         }
 
+        let mut said = 0;
+        let mut with_images = |text: String| {
+            let mut parts = vec![Part::Text(text)];
+            parts.extend(self.sent_parts(said));
+            said += 1;
+            parts
+        };
         for (index, entry) in entries.iter().enumerate() {
             match entry {
                 Entry::UserText(text) => messages.push(Message {
                     role: Role::User,
-                    parts: vec![Part::Text(text.clone())],
+                    parts: with_images(text.clone()),
                 }),
                 Entry::Dated { text, date, time } => {
                     let stamp = if index == 0 {
@@ -414,10 +445,10 @@ impl TaskContext {
                     };
                     messages.push(Message {
                         role: Role::User,
-                        parts: vec![Part::Text(match text {
-                            Some(text) => format!("{text}\n\n{stamp}"),
-                            None => stamp,
-                        })],
+                        parts: match text {
+                            Some(text) => with_images(format!("{text}\n\n{stamp}")),
+                            None => vec![Part::Text(stamp)],
+                        },
                     });
                 }
                 Entry::Round(round) if !folded_positions.contains(&index) => {
@@ -466,6 +497,11 @@ impl TaskContext {
         if prompt.picture.is_none() && own {
             text.push_str(
                 " If iVnc's own list above answers the request, reply done without a picture.",
+            );
+        }
+        if prompt.picture.is_none() && !self.images.is_empty() {
+            text.push_str(
+                " If the pictures the user sent are enough to answer, reply done without an app.",
             );
         }
         let jpeg = match prompt.picture {

@@ -8,6 +8,7 @@ use super::{
         TaskContext, ASK_REMINDER,
     },
     engine::{EngineError, EngineErrorKind, EngineEvent, TurnTiming, Usage},
+    images::{self, Sent},
     memory, own,
     page::{PageLinks, PageText, NO_TEXT},
     pictures::{self, Kept},
@@ -300,6 +301,9 @@ pub struct TaskView {
     pub request: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub corrections: Vec<String>,
+    /// Pictures the user sent with the request or a correction.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) images: Vec<Sent>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) schedules: Vec<schedule::Created>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -4593,6 +4597,21 @@ impl TaskMachine {
         });
     }
 
+    /// Adds pictures to the text that the next start or say gives.
+    pub(super) fn attach(&mut self, images: Vec<Sent>) {
+        if terminal(self.state) {
+            return;
+        }
+        let waiting = self.round.as_ref().map_or(0, |r| r.say_texts.len());
+        let at = self.context.history.user_texts().count() + waiting;
+        let sent = &mut self.context.images;
+        for mut image in images {
+            image.at = at;
+            image.number = sent.last().map_or(images::FIRST, |last| last.number + 1);
+            sent.push(image);
+        }
+    }
+
     fn new_schedule_request(&mut self, text: &str) {
         self.schedule_attempted = false;
         self.schedule_retry = false;
@@ -4748,6 +4767,7 @@ impl TaskMachine {
         task.context.unattended = task.unattended();
         task.im = view.im;
         task.request_text = view.request;
+        task.context.images = view.images;
         task.set_zone(record.zone);
         task.schedule_slots = saved.schedule_slots;
         task.schedule_attempted = saved.schedule_attempted;
@@ -4995,6 +5015,7 @@ impl TaskMachine {
             detail: self.detail.clone(),
             error: self.error,
             request: self.request_text.clone(),
+            images: self.context.images.clone(),
             schedules: self.schedules.clone(),
             memories: self.memories.clone(),
             memory_offer: self.memory_offer.clone(),
@@ -8185,7 +8206,7 @@ impl TaskMachine {
             }
         }
         if round.picture.is_none()
-            && !((self.schedule_attempted || self.own_listed)
+            && !((self.schedule_attempted || self.own_listed || !self.context.images.is_empty())
                 && matches!(line, Command::Done { .. }))
             && !app_command
             && !(cleanup_only
@@ -12667,6 +12688,7 @@ mod tests {
     mod chat_picture;
     mod dead_sites;
     mod firm_scroll;
+    mod images;
     mod keep;
     mod long_answer;
     mod moving_background;

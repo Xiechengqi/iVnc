@@ -21,11 +21,11 @@ const at = Date.UTC(2026, 11, 24, 9);
 
 const COMMANDS_ZH = '可以发：停止、继续、画面、状态、新对话、帮助，或直接说要做的事。';
 const COMMANDS_EN = 'You can send: stop, continue, screen, status, new, help, or just say what to do.';
-const WECHAT_PRIVACY_ZH = '你的要求、结果和图片（包括执行时发送的画面）会经过腾讯的服务器。不要在聊天里发密码。拿到你微信的人就能操作这里的应用。腾讯没有承诺长期开放这个接口；目前有些微信号会收不到消息，换程序也没用。';
+const WECHAT_PRIVACY_ZH = '你的要求、结果和图片（包括执行时发送的画面）会经过腾讯的服务器，你发来的图片还会发送给你配置的模型服务。不要在聊天里发密码。拿到你微信的人就能操作这里的应用。腾讯没有承诺长期开放这个接口；目前有些微信号会收不到消息，换程序也没用。';
 const WECHAT_FIRST_ZH = '还差一步：在微信里打开刚添加的机器人，发一句话，比如“查明天的天气”。微信规定你先说话，它才能回复。';
 const WECHAT_WINDOW_ZH = '距你上次发消息超过 24 小时或条数用完，微信不让主动发。发一句话就能继续收。';
 const WECHAT_UNCONFIRMED_ZH = '微信没有确认收到上一条消息。如果手机上没有，是微信那边的问题，重新绑定也没用；结果在这里的对话里能看到。';
-const WECHAT_PRIVACY_EN = 'Your requests, results and pictures, including the screen sent while working, pass through Tencent’s servers. Do not send passwords in the chat. Anyone who has your WeChat account can operate the apps here. Tencent has not promised that this interface will stay open; some WeChat accounts currently cannot receive messages, and changing programs will not help.';
+const WECHAT_PRIVACY_EN = 'Your requests, results and pictures, including the screen sent while working, pass through Tencent’s servers. Pictures you send also go to the model service you configured. Do not send passwords in the chat. Anyone who has your WeChat account can operate the apps here. Tencent has not promised that this interface will stay open; some WeChat accounts currently cannot receive messages, and changing programs will not help.';
 const WECHAT_FIRST_EN = 'One more step: open the bot you just added in WeChat and send a message, for example “Check tomorrow’s weather”. WeChat only lets it reply after you write first.';
 const WECHAT_WINDOW_EN = 'More than 24 hours have passed since your last message, or the message allowance is used up, so WeChat will not start a conversation. Write a message to receive more.';
 const WECHAT_UNCONFIRMED_EN = 'WeChat did not confirm that it received the last message. If it is not on your phone, the problem is on WeChat’s side; linking again will not help. The result is visible in the conversation here.';
@@ -465,7 +465,7 @@ async function binding(page, api) {
         '在 Telegram 里打开 @BotFather，发送 /newbot，按提示起名字。');
     await tg.getByText('把它给你的 token 粘贴到这里', { exact: true }).waitFor();
     await tg.getByText('国内网络需要代理', { exact: true }).waitFor();
-    await tg.getByText('你的要求、结果和图片（包括执行时发送的画面）会经过 Telegram 的服务器。不要在聊天里发密码。拿到你 Telegram 账号的人就能操作这里的应用。', { exact: true }).waitFor();
+    await tg.getByText('你的要求、结果和图片（包括执行时发送的画面）会经过 Telegram 的服务器，你发来的图片还会发送给你配置的模型服务。不要在聊天里发密码。拿到你 Telegram 账号的人就能操作这里的应用。', { exact: true }).waitFor();
     const botfather = tg.getByRole('link', { name: '@BotFather' });
     assert.equal(await botfather.getAttribute('href'), 'https://t.me/BotFather');
     assert.equal(await botfather.getAttribute('target'), '_blank');

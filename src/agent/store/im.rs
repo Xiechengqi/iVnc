@@ -57,10 +57,19 @@ pub(in crate::agent) struct Account {
 #[derive(Clone, Serialize, Deserialize)]
 pub(in crate::agent) struct Waiting {
     pub text: String,
+    #[serde(default)]
+    pub images: Vec<String>,
     pub notified: bool,
     #[serde(default)]
     pub paused_notice: bool,
     pub conversation: Option<u64>,
+}
+
+/// Pictures that came without a word. Their ids name bytes kept in memory only.
+#[derive(Clone, Serialize, Deserialize)]
+pub(in crate::agent) struct Wordless {
+    pub at: u64,
+    pub images: Vec<String>,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Debug)]
@@ -115,6 +124,8 @@ pub(in crate::agent) struct Link {
     pub conversation: Option<u64>,
     pub last_message: Option<u64>,
     pub held: Option<String>,
+    #[serde(default)]
+    pub wordless: Option<Wordless>,
     pub waiting: Option<Waiting>,
     // Keep controls and delivery tied to this task after /new clears the conversation.
     #[serde(default)]
@@ -180,9 +191,21 @@ pub(in crate::agent) enum Action {
     Continue(Option<String>),
 }
 
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub(in crate::agent) enum PhotoProblem {
+    Failed,
+    Unreadable,
+    TooMany,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(in crate::agent) enum Input {
     Text(String),
+    Photos {
+        text: String,
+        images: Vec<String>,
+        problem: Option<PhotoProblem>,
+    },
     Other,
     Button {
         query: String,
@@ -197,6 +220,8 @@ pub(in crate::agent) enum Input {
         correction: bool,
         #[serde(default)]
         conversation: Option<u64>,
+        #[serde(default)]
+        images: Vec<String>,
     },
 }
 

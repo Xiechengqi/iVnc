@@ -161,11 +161,11 @@ export function createAgentClient({
 
     return {
         initialSync,
-        start: (text, target, conversation, fromList) => send('start', {
-            text, target, conversation, from_list: fromList, utc_offset: -new Date().getTimezoneOffset(), zone: browserZone(),
+        start: (text, target, conversation, fromList, images) => send('start', {
+            text, target, conversation, from_list: fromList, utc_offset: -new Date().getTimezoneOffset(), zone: browserZone(), images,
         }),
         seen: (conversation, task) => send('seen', { conversation, task }),
-        say: text => send('say', { text, zone: browserZone() }),
+        say: (text, images) => send('say', { text, zone: browserZone(), images }),
         pause: () => send('pause'),
         resume: () => send('resume'),
         stop: () => send('stop'),

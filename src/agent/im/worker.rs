@@ -1,6 +1,9 @@
 use super::super::service::Published;
 use super::*;
-use crate::agent::task::{StepResult, TaskPicture};
+use crate::agent::{
+    images,
+    task::{StepResult, TaskPicture},
+};
 use tokio::time::Instant;
 
 // A long answer takes two messages and its pictures up to four.
@@ -8,6 +11,8 @@ const WINDOW_RESERVE: usize = 6;
 // Reports to a chat whose messages can't be changed, from the start of the task.
 const REPORTS: [u64; 4] = [30_000, 120_000, 300_000, 600_000];
 const REPORT_SPACING: u64 = 20_000;
+// No other message, not even stop, is read while pictures load.
+const FETCH_TIME: Duration = Duration::from_secs(30);
 
 struct Worker {
     service: Weak<ServiceInner>,
@@ -134,7 +139,10 @@ impl Worker {
             let result = bot.receive(&position).await;
             let now = self.now();
             match result {
-                Ok(batch) => {
+                Ok(mut batch) => {
+                    if !batch.files.is_empty() {
+                        self.fetch(bot, &mut batch).await?;
+                    }
                     let messages = !batch.items.is_empty();
                     let changed = position != batch.position || messages;
                     position.clone_from(&batch.position);
@@ -179,6 +187,49 @@ impl Worker {
                 }
             }
         }
+    }
+
+    /// Loads the pictures of the bound account before the batch is saved.
+    async fn fetch(&self, bot: &impl Platform, batch: &mut Batch) -> Result<(), ApiError> {
+        let bound = self
+            .access(|_, l| Ok(l.account.as_ref().map(|account| account.id.clone())))
+            .await?;
+        let deadline = Instant::now() + FETCH_TIME;
+        for (index, files) in std::mem::take(&mut batch.files) {
+            let (sender, incoming) = &mut batch.items[index];
+            let Input::Photos {
+                images, problem, ..
+            } = &mut incoming.input
+            else {
+                continue;
+            };
+            if bound.as_ref() != Some(&sender.id) {
+                continue;
+            }
+            *problem = (files.len() > PER_MESSAGE).then_some(PhotoProblem::TooMany);
+            for file in files.iter().take(PER_MESSAGE) {
+                let loaded = tokio::time::timeout_at(deadline, bot.photo(file)).await;
+                let sent = match loaded.unwrap_or(Err(Failure::Network)) {
+                    Ok(bytes) => tokio::task::spawn_blocking(move || images::parse(&bytes))
+                        .await
+                        .map_err(|_| io_error())?
+                        .map_err(|_| PhotoProblem::Unreadable),
+                    Err(Failure::Rejected) => Err(PhotoProblem::Unreadable),
+                    Err(_) => Err(PhotoProblem::Failed),
+                };
+                match sent {
+                    Ok(image) => {
+                        let inner = self.service.upgrade().ok_or_else(missing)?;
+                        images.push(inner.im.platform(self.platform).add_image(image));
+                    }
+                    Err(why) => {
+                        *problem = Some(why);
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn events(

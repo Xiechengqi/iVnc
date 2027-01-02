@@ -4,6 +4,7 @@ pub mod context;
 mod conversation;
 pub mod engine;
 mod im;
+mod images;
 pub mod local;
 mod memory;
 mod own;

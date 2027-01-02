@@ -60,12 +60,12 @@ chat.select(null);
 </script>`;
 
 function agent(jpeg) {
-    const sockets = new Set(), messages = [], deleted = [];
+    const sockets = new Set(), messages = [], deleted = [], uploads = [];
     let tasks = [
         task(1, '标出所有逾期的账单'), task(2, '整理下载文件夹里的发票'),
         task(3, first, { summary: '最早的是 G102，06:26 从上海虹桥出发，二等座 ¥553，目前有票。' }),
     ];
-    let current = null, configured = true, fail = false, blocked = false, pictures = 0, lists = 0, held = null;
+    let current = null, configured = true, fail = false, blocked = false, pictures = 0, lists = 0, held = null, failUpload = false;
     function send(socket, message) { socket.send(JSON.stringify(message)); }
     function broadcast(message) { for (const socket of sockets) send(socket, message); }
     function state(type = 'task') {
@@ -95,6 +95,7 @@ function agent(jpeg) {
             if (msg.type === 'start') {
                 const id = tasks.at(-1).id + 1;
                 current = running(id, msg.text, { conversation: msg.conversation ?? id });
+                if (msg.images) current.images = msg.images.map((_, i) => ({ number: 101 + i, at: 0, width: 800, height: 450 }));
                 tasks.push(current);
                 if (!msg.conversation) broadcast(state());
                 reply({ conversation: current.conversation });
@@ -104,6 +105,7 @@ function agent(jpeg) {
                 if (msg.type === 'say') {
                     const answered = current.question ? [...current.answered || [], [current.question, current.corrections.length]] : current.answered;
                     update({ state: 'running', reason: null, question: null, choices: undefined, answered,
+                        images: [...current.images || [], ...(msg.images || []).map((_, i) => ({ number: 111 + i, at: current.corrections.length + 1, width: 800, height: 450 }))],
                         corrections: [...current.corrections, msg.text] });
                 }
                 if (msg.type === 'pause') update({ state: 'paused', reason: 'user' });
@@ -119,6 +121,22 @@ function agent(jpeg) {
         const json = data => { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(data)); };
         if (req.url === '/auth/session') return json({ enabled: true, authenticated: true, kind: 'session', csrf: 'test-token' });
         if (req.url === '/api/agent/config') return json({ base_url: '', configured, key_set: false });
+        if (req.url === '/api/agent/images') {
+            assert.equal(req.method, 'POST');
+            assert.equal(req.headers['x-ivnc-csrf'], 'test-token');
+            const parts = [];
+            req.on('data', part => parts.push(part));
+            req.on('end', () => {
+                if (failUpload) { failUpload = false; res.statusCode = 400; return json({ code: 'image_invalid' }); }
+                uploads.push(Buffer.concat(parts));
+                json({ id: 'up-' + uploads.length });
+            });
+            return;
+        }
+        if (/^\/api\/agent\/picture\/4\/1[01]\d$/.test(req.url)) {
+            res.setHeader('content-type', 'image/jpeg');
+            return res.end(jpeg);
+        }
         if (req.url === '/api/agent/picture/4/4') { res.statusCode = 404; return res.end(); }
         if (req.url === '/api/agent/picture' || /^\/api\/agent\/picture\/4\/[1-3]$/.test(req.url)) {
             pictures++;
@@ -156,7 +174,8 @@ function agent(jpeg) {
         return json({});
     }
     return {
-        api, connect, messages, deleted, update,
+        api, connect, messages, deleted, uploads, update,
+        failUpload() { failUpload = true; },
         count: () => pictures,
         lists: () => lists,
         config(value) { configured = value; broadcast({ type: 'config', configured }); },
@@ -417,6 +436,7 @@ test('AI conversation page', async t => {
                 }
                 for (const [device, viewport] of Object.entries({ desktop, phone })) {
                     await run(device, viewport, conversation);
+                    await run(device + ' pictures in a message', viewport, sendPictures);
                     await run(device + ' recent actions and fixed controls', viewport, recentActions);
                     await run(device + ' activity and model wait time', viewport, activity);
                     await run(device + ' messages, unsafe text, long answer and IME', viewport, textAndInput);
@@ -1921,6 +1941,128 @@ async function firstScreen(page, api, base, label) {
     await visible(page, '.chat-setup-composer .chat-settings');
     await hasText(page, '.chat-said', first);
     assert(await page.evaluate(() => window.firstScreenMarker));
+}
+
+async function sendPictures(page, api, base, label) {
+    const input = page.locator('.chat-input'), thumbs = page.locator('.chat-chosen-image');
+    const shot = name => page.context().browser().browserType().name() === 'chromium'
+        && page.screenshot({ path: path.join(shots, label + '-' + name + '.png'), animations: 'disabled', scale: 'css' });
+    const make = (width, height, type = 'image/png') => page.evaluate(async ([width, height, type]) => {
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const c = canvas.getContext('2d');
+        c.fillStyle = '#36566d';
+        c.fillRect(0, 0, width, height / 2);
+        return canvas.toDataURL(type).split(',')[1];
+    }, [width, height, type]);
+    const file = async (name, ...size) => ({ name, mimeType: 'image/png', buffer: Buffer.from(await make(...size), 'base64') });
+    // Chromium and WebKit both build the event from a real DataTransfer.
+    const give = (kind, files, text) => page.evaluate(([kind, files, text]) => {
+        const data = new DataTransfer();
+        for (const { name, body } of files) {
+            data.items.add(new File([Uint8Array.from(atob(body), c => c.charCodeAt(0))], name, { type: 'image/png' }));
+        }
+        if (text) data.setData('text/plain', text);
+        const event = kind === 'paste' ? new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true })
+            : new DragEvent(kind, { dataTransfer: data, bubbles: true, cancelable: true });
+        document.querySelector(kind === 'paste' ? '.chat-input' : '.chat-scroll').dispatchEvent(event);
+        return event.defaultPrevented;
+    }, [kind, files, text]);
+    await page.goto(base + '/ai');
+    await ready(page);
+    const attach = page.getByRole('button', { name: '添加图片' });
+    const chooser = page.waitForEvent('filechooser');
+    await attach.click();
+    await (await chooser).setFiles([await file('big.png', 3000, 1500), await file('small.png', 120, 90)]);
+    await thumbs.nth(1).waitFor();
+    await fit(page);
+    await shot('chosen');
+    await input.press('Enter');
+    await hasText(page, '.chat-error', '请写一句');
+    assert.equal(api.uploads.length, 0);
+
+    const body = await make(200, 100);
+    assert(await give('paste', [{ name: 'a.png', body }]));
+    await thumbs.nth(2).waitFor();
+    // Copied cells carry their text and a picture of it: the text wins.
+    assert(!await give('paste', [{ name: 'a.png', body }], 'cells'));
+    assert(await give('dragover', [{ name: 'b.png', body }]));
+    assert(await give('drop', [{ name: 'b.png', body }, { name: 'c.png', body }]));
+    await hasText(page, '.chat-error', '最多 4 张');
+    assert.equal(await thumbs.count(), 4);
+    await page.getByRole('button', { name: '移除图片' }).nth(3).click();
+    await page.getByRole('button', { name: '移除图片' }).nth(2).click();
+    assert.equal(await thumbs.count(), 2);
+
+    // The draft keeps its pictures, and another conversation does not get them.
+    await choose(page, 0);
+    await hasText(page, '.chat-answer', 'G102');
+    assert.equal(await thumbs.count(), 0);
+    await page.goBack();
+    await thumbs.nth(1).waitFor();
+    await input.fill('这是什么？');
+    api.failUpload();
+    await input.press('Enter');
+    await hasText(page, '.chat-error', '无法读取');
+    assert.equal(await input.inputValue(), '这是什么？');
+    assert.equal(await thumbs.count(), 2);
+    const before = api.uploads.length;
+    await input.press('Enter');
+    await page.waitForURL('**/ai#4');
+    const sent = api.messages.at(-1);
+    assert.equal(sent.type, 'start');
+    assert.equal(sent.images.length, 2);
+    assert.equal(api.uploads.length, before + 2);
+    const sizes = await page.evaluate(async files => Promise.all(files.map(async file => {
+        const bytes = Uint8Array.from(atob(file), c => c.charCodeAt(0));
+        const image = await createImageBitmap(new Blob([bytes], { type: 'image/jpeg' }));
+        const canvas = document.createElement('canvas');
+        canvas.width = image.width;
+        canvas.height = image.height;
+        const c = canvas.getContext('2d');
+        c.drawImage(image, 0, 0);
+        return [image.width, image.height, c.getImageData(5, image.height - 5, 1, 1).data[0]];
+    })), api.uploads.slice(before).map(file => file.toString('base64')));
+    assert.deepEqual(sizes.map(([w, h]) => w + 'x' + h).sort(), ['120x90', '1600x800']);
+    // Transparent areas become white, not black.
+    for (const [, , red] of sizes) assert(red > 245, String(red));
+    for (const file of api.uploads.slice(before)) assert.equal(file.readUInt16BE(0), 0xffd8);
+    assert.equal(await thumbs.count(), 0);
+    await page.waitForFunction(() => [...document.querySelectorAll('.chat-said .chat-images img')].filter(i => i.naturalWidth).length === 2);
+    await fit(page);
+    await shot('sent');
+    await page.locator('.chat-said .chat-enlarge').first().click();
+    await visible(page, 'dialog[open] img[alt=你发的图片]');
+    await page.keyboard.press('Escape');
+
+    api.update({ state: 'paused', reason: 'question', question });
+    await hasText(page, '.chat-question', question);
+    assert(await give('paste', [{ name: 'a.png', body }]));
+    await thumbs.first().waitFor();
+    await input.fill('看这张');
+    await input.press('Enter');
+    await visible(page, '.chat-additions .chat-said img');
+    assert.equal(api.messages.at(-1).type, 'say');
+    assert.equal(api.messages.at(-1).images.length, 1);
+    assert.equal(await page.locator('.chat-additions .chat-images img').count(), 1);
+    // A plain message carries no picture field.
+    await input.fill('好的');
+    await input.press('Enter');
+    await page.waitForFunction(() => document.querySelectorAll('.chat-additions > .chat-said').length === 2);
+    assert(!('images' in api.messages.at(-1)));
+    await page.goto(base + '/');
+    await page.locator('#agent-toggle').click();
+    await visible(page, '.agent-sidebar .chat-attach');
+    assert(await page.evaluate(body => {
+        const data = new DataTransfer();
+        data.items.add(new File([Uint8Array.from(atob(body), c => c.charCodeAt(0))], 'a.png', { type: 'image/png' }));
+        const event = new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true });
+        document.querySelector('.agent-sidebar .chat-input').dispatchEvent(event);
+        return event.defaultPrevented;
+    }, body));
+    await visible(page, '.agent-sidebar .chat-chosen-image');
+    await shot('sidebar');
 }
 
 async function entryPoints(page, api, base) {

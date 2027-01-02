@@ -1,6 +1,7 @@
 use super::{
     conversation::{context as conversation_context, Conversation},
     engine::{Engine, EngineConfig, LatencyHistory},
+    images::{self, Said, Sent, Uploads},
     memory::{self, Failure, Outcome},
     own,
     port::{AgentError, AgentEvents, AgentPort},
@@ -37,7 +38,7 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{Arc, Mutex, Weak},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{broadcast, mpsc, watch};
 
@@ -1024,6 +1025,7 @@ pub(super) struct ServiceInner {
     targets: Targets,
     state: Mutex<ServiceState>,
     history_change: Mutex<()>,
+    uploads: Mutex<Uploads>,
     history: watch::Sender<()>,
     pub(super) views: watch::Sender<Published>,
     cursors: broadcast::Sender<CursorNotice>,
@@ -1098,6 +1100,7 @@ impl AgentService {
                     ..Default::default()
                 }),
                 history_change: Mutex::new(()),
+                uploads: Mutex::default(),
                 history: watch::channel(()).0,
                 views: watch::channel(None).0,
                 cursors: broadcast::channel(CURSOR_EVENTS).0,
@@ -1218,12 +1221,25 @@ impl AgentService {
         target: Option<&Value>,
         conversation: Option<u64>,
     ) -> Result<TaskView, ApiError> {
-        self.start_task(text, target, conversation, false, None, None)
+        self.start_task(text.into(), target, conversation, false, None, None)
+    }
+
+    fn said(&self, text: String, images: &[String]) -> Result<Said, ApiError> {
+        validate_text(&text)?;
+        let images = self.inner.uploads.lock().unwrap().get(images)?;
+        Ok(Said { text, images })
+    }
+
+    /// Keeps a picture until the message that names it arrives.
+    pub(super) fn add_image(&self, bytes: &[u8]) -> Result<String, ApiError> {
+        let image = images::parse(bytes)?;
+        let mut uploads = self.inner.uploads.lock().unwrap();
+        Ok(uploads.add(image, Instant::now()))
     }
 
     fn start_task(
         &self,
-        text: String,
+        said: Said,
         target: Option<&Value>,
         conversation: Option<u64>,
         from_list: bool,
@@ -1231,8 +1247,10 @@ impl AgentService {
         zone: Option<String>,
     ) -> Result<TaskView, ApiError> {
         let _change = self.inner.history_change.lock().unwrap();
-        let (machine, engine) =
+        let (mut machine, engine) =
             self.prepare_task(target, conversation, from_list, utc_offset, zone)?;
+        let Said { text, images } = said;
+        machine.attach(images);
         let mut state = self.inner.state.lock().unwrap();
         Ok(self.launch(&mut state, machine, Input::Start { text }, engine))
     }
@@ -1302,6 +1320,9 @@ impl AgentService {
                 inherited,
                 dragged_windows,
             );
+            if let Some(last) = prior.first() {
+                machine.attach(images::inherit(self.inner.store.sent_images(&last.view)));
+            }
         }
         Ok((machine, engine))
     }
@@ -1319,6 +1340,7 @@ impl AgentService {
     pub(super) fn im_start(
         &self,
         link: &mut super::store::im::Link,
+        images: Vec<Sent>,
         now: u64,
         done: Option<&str>,
     ) -> Result<TaskView, ApiError> {
@@ -1342,6 +1364,7 @@ impl AgentService {
             Err(e) if e.code == "conversation_unknown" => prepare(None)?,
             other => other?,
         };
+        machine.attach(images);
         machine.im = Some(link.platform.clone());
         machine.allow_remember();
         let start = tokio::time::Instant::now().into_std();
@@ -1369,6 +1392,8 @@ impl AgentService {
             },
             now,
         )?;
+        // The next checkpoint tries again.
+        let _ = self.inner.store.write_pictures(&record);
         let mut state = self.inner.state.lock().unwrap();
         state.allowed = None;
         let handle = Arc::new(super::run::spawn_prepared(
@@ -1499,7 +1524,7 @@ impl AgentService {
     }
 
     pub fn say(&self, text: String) -> Result<(), ApiError> {
-        self.continue_task(Some(text), None)
+        self.continue_task(Some(text.into()), None)
     }
 
     pub fn pause(&self) -> Result<(), ApiError> {
@@ -1515,18 +1540,18 @@ impl AgentService {
         self.continue_task(None, None)
     }
 
-    fn continue_task(&self, text: Option<String>, zone: Option<String>) -> Result<(), ApiError> {
-        self.continue_checked(None, text, zone)
+    fn continue_task(&self, said: Option<Said>, zone: Option<String>) -> Result<(), ApiError> {
+        self.continue_checked(None, said, zone)
     }
 
     pub(super) fn continue_checked(
         &self,
         expected: Option<(u64, Arc<super::store::im::Receipt>)>,
-        text: Option<String>,
+        said: Option<Said>,
         zone: Option<String>,
     ) -> Result<(), ApiError> {
-        if let Some(text) = text.as_ref().filter(|_| expected.is_some()) {
-            validate_text(text)?;
+        if let Some(said) = said.as_ref().filter(|_| expected.is_some()) {
+            validate_text(&said.text)?;
         }
         let (id, current) = {
             let state = self.inner.state.lock().unwrap();
@@ -1548,6 +1573,10 @@ impl AgentService {
         if entry.id() != id || expected.as_ref().is_some_and(|(task, _)| *task != id) {
             return Err(task_ended());
         }
+        let added = said.as_ref().map_or(0, |said| said.images.len());
+        if added > 0 && entry.read(|view| view.images.len()) + added > images::PER_TASK {
+            return Err(images::limit());
+        }
         let scheduled = entry.read(TaskView::unattended);
         match entry {
             TaskEntry::Live(handle) => {
@@ -1555,7 +1584,7 @@ impl AgentService {
                     Ok(model) => Some(model),
                     // A correction to a running task needs no saved model.
                     Err(_)
-                        if text.is_some()
+                        if said.is_some()
                             && !state.pause_requested
                             && handle.view.borrow().state == TaskState::Running =>
                     {
@@ -1564,9 +1593,9 @@ impl AgentService {
                     Err(error) => return Err(error),
                 };
                 if let Some((_, receipt)) = expected {
-                    handle.continue_from(text, zone, model, Some(receipt));
+                    handle.continue_from(said, zone, model, Some(receipt));
                 } else {
-                    handle.continue_with(text, zone, model);
+                    handle.continue_with(said, zone, model);
                 }
                 state.pause_requested = false;
             }
@@ -1582,9 +1611,10 @@ impl AgentService {
                     timestamp(),
                 )
                 .ok_or_else(task_ended)?;
-                let input = text.map_or(Input::Resume, |text| {
+                let input = said.map_or(Input::Resume, |said| {
                     machine.set_zone(zone);
-                    Input::Say { text }
+                    machine.attach(said.images);
+                    Input::Say { text: said.text }
                 });
                 machine.im_receipt = expected.map(|(_, receipt)| receipt);
                 self.launch(&mut state, machine, input, engine);
@@ -2172,9 +2202,13 @@ enum ClientMessage {
         utc_offset: Option<i16>,
         #[serde(default, deserialize_with = "browser_zone")]
         zone: Option<String>,
+        #[serde(default)]
+        images: Vec<String>,
     },
     Say {
         text: String,
+        #[serde(default)]
+        images: Vec<String>,
         #[serde(default, deserialize_with = "browser_zone")]
         zone: Option<String>,
     },
@@ -2216,10 +2250,11 @@ fn handle_client_text(service: &AgentService, text: &str) -> Value {
             from_list,
             utc_offset,
             zone,
-        }) => validate_text(&text).and_then(|_| {
+            images,
+        }) => service.said(text, &images).and_then(|said| {
             service
                 .start_task(
-                    text,
+                    said,
                     target.as_ref(),
                     conversation,
                     from_list,
@@ -2228,9 +2263,9 @@ fn handle_client_text(service: &AgentService, text: &str) -> Value {
                 )
                 .map(|view| reply["conversation"] = view.conversation.into())
         }),
-        Ok(ClientMessage::Say { text, zone }) => {
-            validate_text(&text).and_then(|_| service.continue_task(Some(text), zone))
-        }
+        Ok(ClientMessage::Say { text, images, zone }) => service
+            .said(text, &images)
+            .and_then(|said| service.continue_task(Some(said), zone)),
         Ok(ClientMessage::Seen { conversation, task }) => service.seen(conversation, task),
         Ok(ClientMessage::Pause) => service.pause(),
         Ok(ClientMessage::Resume) => service.resume(),
@@ -4818,6 +4853,10 @@ mod tests {
         use axum::routing::get;
         axum::Router::new()
             .route("/api/agent/ws", get(ws_handler))
+            .route(
+                "/api/agent/images",
+                axum::routing::post(crate::agent::api::add_image),
+            )
             .route("/api/agent/picture", get(crate::agent::api::picture))
             .route(
                 "/api/agent/picture/{task}/{number}",
@@ -5760,6 +5799,115 @@ mod tests {
         service.stop().unwrap();
         wait_task(&service, |view| view.ended_at.is_some()).await;
         assert_eq!(factory.connect_count(), 3);
+        model.abort();
+    }
+
+    #[tokio::test]
+    async fn sent_pictures_reach_the_model_survive_a_restart_and_go_with_the_task() {
+        use super::super::images::tests::jpeg;
+        use base64::Engine as _;
+        let (base, mut requests, model) = mock_server(|_, index| {
+            let reply = match index {
+                1 => "ask \"Which shelf?\"\n",
+                _ => "done \"a blue cup\"\n",
+            };
+            vec![chat_response(reply, 1, 1)]
+        })
+        .await;
+        let dir = std::env::temp_dir().join(format!("ivnc-images-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let open = || {
+            let store = Arc::new(AgentStore::open_at(&dir).unwrap());
+            let patch = json!({"base_url":base,"model":"test-model","key":"secret-key"});
+            store.save(&parse_patch(&patch).unwrap()).unwrap();
+            let service =
+                service_with_connector(store.clone(), Some(FakeApps::new()), unused_connector());
+            (store, service)
+        };
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (store, service) = open();
+        let (url, server) = listen(browser_router(browser_state(true, &service))).await;
+        let url = url.replace("ws://", "http://").replace("/ws", "/images");
+        let post = |bytes: Vec<u8>, origin: &'static str| {
+            client
+                .post(&url)
+                .header("Origin", origin)
+                .body(bytes)
+                .send()
+        };
+        let own: &'static str = url.trim_end_matches("/api/agent/images").to_owned().leak();
+        let (cup, shelf) = (jpeg(300, 200, 40), jpeg(200, 300, 90));
+        let refused = post(cup.clone(), "https://other.example").await.unwrap();
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        let bad = post(b"no picture".to_vec(), own).await.unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+        let sent: Value = post(cup.clone(), own).await.unwrap().json().await.unwrap();
+        server.abort();
+
+        let missing = handle_client_text(
+            &service,
+            &json!({"type":"start","text":"what is it","images":["nothing"]}).to_string(),
+        );
+        assert_eq!(missing["code"], "image_missing");
+        let reply = handle_client_text(
+            &service,
+            &json!({"type":"start","text":"what is it","from_list":true,"images":[sent["id"]]})
+                .to_string(),
+        );
+        assert_eq!(reply["ok"], true, "{reply}");
+        let data = |jpeg: &[u8]| {
+            let text = base64::engine::general_purpose::STANDARD.encode(jpeg);
+            format!("data:image/jpeg;base64,{text}")
+        };
+        let first = soon(requests.recv()).await.unwrap().json().to_string();
+        assert!(first.contains(&data(&cup)));
+        let asked = wait_task(&service, |v| v.question.is_some()).await;
+        assert_eq!(store.picture(asked.id, 101).unwrap(), cup);
+        assert_eq!(store.picture(asked.id, 102), None);
+        drop((service, store));
+
+        let (store, service) = open();
+        let many = Said {
+            text: "more".into(),
+            images: vec![images::Sent::default(); images::PER_TASK],
+        };
+        let refused = service.continue_task(Some(many), None).unwrap_err();
+        assert_eq!(refused.code, "image_limit");
+        let id = service.add_image(&shelf).unwrap();
+        let reply = handle_client_text(
+            &service,
+            &json!({"type":"say","text":"this shelf","images":[id]}).to_string(),
+        );
+        assert_eq!(reply["ok"], true, "{reply}");
+        let second = soon(requests.recv()).await.unwrap().json().to_string();
+        assert!(second.find(&data(&cup)).unwrap() < second.find(&data(&shelf)).unwrap());
+        let done = wait_task(&service, |v| v.state == TaskState::Done).await;
+        assert_eq!(
+            super::super::api::task_json(done.clone(), true)["images"][1],
+            json!({"number":102,"at":1,"width":200,"height":300})
+        );
+
+        let next = service
+            .start("and its colour".into(), None, Some(done.conversation))
+            .unwrap();
+        let third = soon(requests.recv()).await.unwrap().json().to_string();
+        assert!(third.contains(&data(&cup)) && third.contains(&data(&shelf)));
+        wait_task(&service, |v| v.state == TaskState::Done).await;
+        assert_eq!(store.picture(next.id, 102).unwrap(), shelf);
+        let files = || {
+            std::fs::read_dir(dir.join("agent-pictures"))
+                .unwrap()
+                .count()
+        };
+        assert_eq!(files(), 4);
+        // Opening again removes only files without a task.
+        drop((service, store));
+        let (store, service) = open();
+        assert_eq!(files(), 4);
+        assert!(service.delete_conversation(done.conversation).unwrap());
+        assert_eq!(files(), 0);
+        drop((service, store));
+        std::fs::remove_dir_all(&dir).unwrap();
         model.abort();
     }
 
