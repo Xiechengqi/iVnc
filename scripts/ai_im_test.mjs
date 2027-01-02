@@ -21,11 +21,11 @@ const at = Date.UTC(2026, 11, 24, 9);
 
 const COMMANDS_ZH = '可以发：停止、继续、画面、状态、新对话、帮助，或直接说要做的事。';
 const COMMANDS_EN = 'You can send: stop, continue, screen, status, new, help, or just say what to do.';
-const WECHAT_PRIVACY_ZH = '你的要求、结果和图片会经过腾讯的服务器。不要在聊天里发密码。拿到你微信的人就能操作这里的应用。腾讯没有承诺长期开放这个接口；目前有些微信号会收不到消息，换程序也没用。';
+const WECHAT_PRIVACY_ZH = '你的要求、结果和图片（包括执行时发送的画面）会经过腾讯的服务器。不要在聊天里发密码。拿到你微信的人就能操作这里的应用。腾讯没有承诺长期开放这个接口；目前有些微信号会收不到消息，换程序也没用。';
 const WECHAT_FIRST_ZH = '还差一步：在微信里打开刚添加的机器人，发一句话，比如“查明天的天气”。微信规定你先说话，它才能回复。';
 const WECHAT_WINDOW_ZH = '距你上次发消息超过 24 小时或条数用完，微信不让主动发。发一句话就能继续收。';
 const WECHAT_UNCONFIRMED_ZH = '微信没有确认收到上一条消息。如果手机上没有，是微信那边的问题，重新绑定也没用；结果在这里的对话里能看到。';
-const WECHAT_PRIVACY_EN = 'Your requests, results and pictures pass through Tencent’s servers. Do not send passwords in the chat. Anyone who has your WeChat account can operate the apps here. Tencent has not promised that this interface will stay open; some WeChat accounts currently cannot receive messages, and changing programs will not help.';
+const WECHAT_PRIVACY_EN = 'Your requests, results and pictures, including the screen sent while working, pass through Tencent’s servers. Do not send passwords in the chat. Anyone who has your WeChat account can operate the apps here. Tencent has not promised that this interface will stay open; some WeChat accounts currently cannot receive messages, and changing programs will not help.';
 const WECHAT_FIRST_EN = 'One more step: open the bot you just added in WeChat and send a message, for example “Check tomorrow’s weather”. WeChat only lets it reply after you write first.';
 const WECHAT_WINDOW_EN = 'More than 24 hours have passed since your last message, or the message allowance is used up, so WeChat will not start a conversation. Write a message to receive more.';
 const WECHAT_UNCONFIRMED_EN = 'WeChat did not confirm that it received the last message. If it is not on your phone, the problem is on WeChat’s side; linking again will not help. The result is visible in the conversation here.';
@@ -46,7 +46,7 @@ function fixture(options = {}) {
     let oldServer = !!options.oldServer, includeWechatRow = false;
     let wechatLoginSerial = 0, wechatExpectedDigits = WECHAT_DIGITS, wechatTestFailures = [], wechatLoginFailures = [], wechatLoginDelay = 0;
     let wechat = {
-        linked: false, state: 'off', last_message: null, send_schedules: true,
+        linked: false, state: 'off', last_message: null, send_schedules: true, send_screens: true,
         can_send: true, waiting: 0, unconfirmed: false, login: null,
     };
     const task = { id: 23, conversation: 23, request: '查天气', summary: '晴天', state: 'done', steps: [], im: 'telegram',
@@ -68,11 +68,11 @@ function fixture(options = {}) {
         link.expires = Date.now() + pairingTtl;
     }
     function makeConnected(proxy = '') {
-        link = { bot_id: 123456, bot_name: BOT, proxy, send_schedules: true, state: 'ok',
+        link = { bot_id: 123456, bot_name: BOT, proxy, send_schedules: true, send_screens: true, state: 'ok',
             account: { id: 42, name: 'Alex' }, last_message: Date.now() - 60000, expires: 0 };
     }
     function seedTelegramPairing(state = 'pairing', proxy = '') {
-        link = { bot_id: 123456, bot_name: BOT, proxy, send_schedules: true, state,
+        link = { bot_id: 123456, bot_name: BOT, proxy, send_schedules: true, send_screens: true, state,
             account: null, last_message: null, expires: 0 };
         makePairing();
     }
@@ -86,13 +86,13 @@ function fixture(options = {}) {
     }
     function publicLink() {
         if (!link) {
-            return { linked: false, state: 'off', send_schedules: true, bot_name: null, account_name: null,
+            return { linked: false, state: 'off', send_schedules: true, send_screens: true, bot_name: null, account_name: null,
                 last_message: null, proxy: '', proxy_auth: false };
         }
         const proxy = stripProxyAuth(link.proxy);
         const data = { linked: !!link.account, state: link.state, bot_name: link.bot_name,
             account_name: link.account?.name || null, last_message: link.last_message || null,
-            send_schedules: link.send_schedules, proxy: proxy.text, proxy_auth: proxy.auth };
+            send_schedules: link.send_schedules, send_screens: link.send_screens, proxy: proxy.text, proxy_auth: proxy.auth };
         if (!link.account && link.expires > Date.now()) {
             data.pairing_link = `https://t.me/${BOT}?start=${link.code}`;
             data.expires = link.expires;
@@ -101,7 +101,7 @@ function fixture(options = {}) {
     }
     function wechatPublic() {
         return { linked: !!wechat.linked, state: wechat.state, last_message: wechat.last_message,
-            send_schedules: wechat.send_schedules, can_send: !!wechat.can_send, waiting: wechat.waiting,
+            send_schedules: wechat.send_schedules, send_screens: wechat.send_screens, can_send: !!wechat.can_send, waiting: wechat.waiting,
             unconfirmed: !!wechat.unconfirmed, login: wechat.login ? { ...wechat.login } : null };
     }
     function freshWechatLogin(state = 'wait') {
@@ -133,7 +133,7 @@ function fixture(options = {}) {
         if (announce) broadcast();
     }
     function makeWechatConnected(overrides = {}) {
-        wechat = { linked: true, state: 'ok', last_message: Date.now() - 60000, send_schedules: true,
+        wechat = { linked: true, state: 'ok', last_message: Date.now() - 60000, send_schedules: true, send_screens: true,
             can_send: true, waiting: 0, unconfirmed: false, login: null, ...overrides };
         if (wechat.login) wechat.login = { ...wechat.login };
         broadcast();
@@ -207,6 +207,7 @@ function fixture(options = {}) {
             if (path === '/api/agent/im/wechat' && req.method === 'PUT') {
                 wechatCalls.push({ method: 'PUT', action: 'setting', body });
                 if (typeof body.send_schedules === 'boolean') wechat.send_schedules = body.send_schedules;
+                if (typeof body.send_screens === 'boolean') wechat.send_screens = body.send_screens;
                 broadcast();
                 return json(wechatPublic());
             }
@@ -248,6 +249,7 @@ function fixture(options = {}) {
             if (link?.account && !replacement) return fail('im_linked', null, 409);
             const previous = link;
             link = { bot_id: botId, bot_name: BOT, proxy: body.proxy || '', send_schedules: previous?.send_schedules ?? true,
+                send_screens: previous?.send_screens ?? true,
                 state: replacement ? 'ok' : 'pairing', account: replacement ? previous.account : null,
                 last_message: replacement ? previous.last_message : null, expires: 0 };
             if (!replacement) makePairing();
@@ -259,6 +261,7 @@ function fixture(options = {}) {
             const body = await readBody(req);
             puts.push(body);
             if (typeof body.send_schedules === 'boolean') link.send_schedules = body.send_schedules;
+            if (typeof body.send_screens === 'boolean') link.send_screens = body.send_screens;
             if (typeof body.proxy === 'string') {
                 const current = stripProxyAuth(link.proxy);
                 link.proxy = current.auth && current.text === body.proxy ? link.proxy : body.proxy;
@@ -462,7 +465,7 @@ async function binding(page, api) {
         '在 Telegram 里打开 @BotFather，发送 /newbot，按提示起名字。');
     await tg.getByText('把它给你的 token 粘贴到这里', { exact: true }).waitFor();
     await tg.getByText('国内网络需要代理', { exact: true }).waitFor();
-    await tg.getByText('你的要求、结果和图片会经过 Telegram 的服务器。不要在聊天里发密码。拿到你 Telegram 账号的人就能操作这里的应用。', { exact: true }).waitFor();
+    await tg.getByText('你的要求、结果和图片（包括执行时发送的画面）会经过 Telegram 的服务器。不要在聊天里发密码。拿到你 Telegram 账号的人就能操作这里的应用。', { exact: true }).waitFor();
     const botfather = tg.getByRole('link', { name: '@BotFather' });
     assert.equal(await botfather.getAttribute('href'), 'https://t.me/BotFather');
     assert.equal(await botfather.getAttribute('target'), '_blank');
@@ -545,6 +548,12 @@ async function binding(page, api) {
     await toggle.press('Space');
     await tg.locator('[role=switch][aria-checked=false]').waitFor();
     assert.deepEqual(api.puts.at(-1), { send_schedules: false });
+    const screens = tg.getByRole('switch', { name: '执行时发送画面' });
+    assert.equal(await screens.getAttribute('aria-checked'), 'true');
+    await screens.press('Space');
+    await tg.locator('[role=switch][data-im-key=send_screens][aria-checked=false]').waitFor();
+    assert.deepEqual(api.puts.at(-1), { send_screens: false });
+    assert.equal(await toggle.getAttribute('aria-checked'), 'false', 'each switch keeps its own state');
 
     const row = page.getByRole('button', { name: '来自 Telegram · 查天气' });
     await row.waitFor();
@@ -922,6 +931,12 @@ async function wechatConnected(page, api) {
     await wc.locator('[role=switch][aria-checked=false]').waitFor();
     const settingCall = api.wechatCalls.filter(call => call.method === 'PUT' && call.action === 'setting').at(-1);
     assert.deepEqual(settingCall.body, { send_schedules: false });
+    const screens = wc.getByRole('switch', { name: '执行时发送画面' });
+    assert.equal(await screens.getAttribute('aria-checked'), 'true');
+    await screens.press('Space');
+    await wc.locator('[role=switch][data-im-key=send_screens][aria-checked=false]').waitFor();
+    assert.deepEqual(api.wechatCalls.filter(call => call.action === 'setting').at(-1).body, { send_screens: false });
+    assert.equal(await toggle.getAttribute('aria-checked'), 'false', 'each switch keeps its own state');
     assert.equal(api.puts.length, 0, 'WeChat settings do not touch Telegram');
 
     await wc.getByRole('button', { name: '解绑', exact: true }).click();

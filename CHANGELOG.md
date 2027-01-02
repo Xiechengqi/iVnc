@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - Connect private Telegram and WeChat ClawBot (iLink) chats to [AI operation](docs/IM.md) to start and continue tasks, answer questions, and receive scheduled results and pictures.
+- While a task started from Telegram or WeChat runs, the chat shows [the screen with the last action marked and the last steps in words](docs/IM.md#2-用起来是什么样). “Send the screen while working” on the connection card turns the pictures off.
 - [Fit to this screen](docs/DISPLAY_ADAPTATION.md) keeps oversized windows and dialogs fully visible on phones and gives Chrome enough space to open its file chooser.
 - Phones and tablets can [paste text into applications and the web terminal](docs/CLIPBOARD.md#手机和平板粘贴) from the round tool menu, also over plain HTTP.
 - The [built-in Chinese keyboard](docs/MOBILE_INPUT.md#内置键盘) recognizes modern words and everyday phrases. Tap the arrow beside the suggestions to browse up to 200 candidates without moving the keys.

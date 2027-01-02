@@ -70,13 +70,27 @@ pub(in crate::agent) struct LeftTask {
     pub silent_end: bool,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub(in crate::agent) struct Progress {
     pub task: u64,
     pub message: String,
     pub edited: u64,
     pub digest: [u8; 32],
     pub zh: bool,
+    #[serde(default)]
+    pub picture: ProgressPicture,
+}
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+pub(in crate::agent) struct ProgressPicture {
+    pub shown: Option<[u8; 32]>,
+    pub sent: u64,
+    // Words only until then, after a picture failed.
+    pub retry: u64,
+}
+
+fn enabled() -> bool {
+    true
 }
 
 pub(in crate::agent) type ScheduleStamp = (Option<u64>, Option<crate::agent::schedule::Disabled>);
@@ -91,6 +105,8 @@ pub(in crate::agent) struct Link {
     pub account: Option<Account>,
     pub zone: String,
     pub send_schedules: bool,
+    #[serde(default = "enabled")]
+    pub send_screens: bool,
     pub state: State,
     pub position: String,
     pub pairing: Option<Pairing>,
@@ -121,11 +137,19 @@ pub(in crate::agent) struct Link {
 }
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Debug)]
+#[serde(default)]
 pub(in crate::agent) struct RunNotices {
     pub task: u64,
-    pub ten_seconds: bool,
-    pub five_minutes: bool,
     pub paused: bool,
+    pub started: bool,
+    // The reports are due at fixed times from here. It is the start of the
+    // task, or the moment it went on after a pause.
+    pub base: u64,
+    pub reports: u8,
+    // Last message of any kind and the last step it could tell about.
+    pub last: u64,
+    pub step: u64,
+    pub no_picture: u64,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq, Debug)]

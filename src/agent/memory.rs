@@ -141,7 +141,7 @@ fn occurrences<'a>(
     })
 }
 
-fn sensitive(text: &str) -> bool {
+pub(super) fn sensitive(text: &str) -> bool {
     let lower = text.to_lowercase();
     [
         "密码",
@@ -165,7 +165,7 @@ fn sensitive(text: &str) -> bool {
             .any(|key| occurrences(&lower, key).next().is_some())
 }
 
-fn looks_secret(value: &str) -> bool {
+pub(super) fn looks_secret(value: &str) -> bool {
     value
         .split(|c: char| !c.is_ascii_digit() && c != ' ')
         .any(|part| (13..=19).contains(&part.bytes().filter(u8::is_ascii_digit).count()))
