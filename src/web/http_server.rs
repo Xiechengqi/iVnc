@@ -24,7 +24,7 @@ use axum::{
     http::{header, HeaderMap, Method, Request, StatusCode, Uri},
     middleware,
     response::{IntoResponse, Response},
-    routing::{any, get, post, put},
+    routing::{any, delete, get, post, put},
     Extension, Router,
 };
 
@@ -297,6 +297,15 @@ fn http_router(
         )
         .route("/api/agent/im/telegram/code", post(crate::agent::api::im))
         .route("/api/agent/im/telegram/test", post(crate::agent::api::im))
+        .route(
+            "/api/agent/im/wechat",
+            post(crate::agent::api::im)
+                .put(crate::agent::api::im)
+                .delete(crate::agent::api::im),
+        )
+        .route("/api/agent/im/wechat/digits", post(crate::agent::api::im))
+        .route("/api/agent/im/wechat/login", delete(crate::agent::api::im))
+        .route("/api/agent/im/wechat/test", post(crate::agent::api::im))
         .route(
             "/api/agent/assistants",
             get(crate::agent::api::assistants).post(crate::agent::api::assistants),

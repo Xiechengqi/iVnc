@@ -1,6 +1,6 @@
 //! The small answer dialect in agent-answer.js. No HTML, file names or
 //! picture numbers typed by the model are interpreted as platform markup.
-use super::{Button, Part, TaskView};
+use super::{Button, Capabilities, Part, TaskView};
 use crate::agent::{sources::copied_address, sources::Links};
 use serde::{Deserialize, Serialize};
 
@@ -252,6 +252,124 @@ fn split(spans: Vec<Span>, limit: usize) -> Vec<Part> {
     out
 }
 
+fn flattened(spans: Vec<Span>) -> Vec<Span> {
+    spans
+        .into_iter()
+        .map(|mut span| {
+            if let Some(link) = span.link.take() {
+                if span.text != link {
+                    if !span.text.is_empty() {
+                        span.text.push(' ');
+                    }
+                    span.text.push_str(&link);
+                }
+            }
+            span.bold = false;
+            span
+        })
+        .collect()
+}
+
+fn picture_address(view: &TaskView, number: u8) -> Option<String> {
+    let picture = view.pictures.iter().find(|p| p.number == number)?;
+    view.links
+        .pictures
+        .get(&number)
+        .or_else(|| {
+            picture
+                .page
+                .as_ref()
+                .and_then(|title| view.links.pages.get(title))
+        })
+        .and_then(|url| crate::agent::sources::copied_address(url))
+}
+
+fn picture_reference(view: &TaskView, number: u8, zh: bool) -> Option<String> {
+    let picture = view.pictures.iter().find(|p| p.number == number)?;
+    let caption = picture.caption.trim();
+    let address = picture_address(view, number).unwrap_or_default();
+    let detail = match (caption.is_empty(), address.is_empty()) {
+        (false, false) => format!("{caption} {address}"),
+        (false, true) => caption.into(),
+        (true, false) => address,
+        (true, true) => String::new(),
+    };
+    let label = if zh {
+        format!("图 {number}：{detail}")
+    } else if detail.is_empty() {
+        format!("Picture {number}:")
+    } else {
+        format!("Picture {number}: {detail}")
+    };
+    Some(label)
+}
+
+fn byte_at_utf16(text: &str, position: usize) -> usize {
+    let mut units = 0;
+    for (byte, c) in text.char_indices() {
+        if units >= position {
+            return byte;
+        }
+        units += c.len_utf16();
+    }
+    text.len()
+}
+
+fn with_picture_references(text: &str, view: &TaskView) -> (String, Vec<(String, String)>) {
+    let zh = super::chinese(text);
+    let placed: Vec<_> = view
+        .placements
+        .iter()
+        .filter_map(|&(position, number)| {
+            picture_reference(view, number, zh).map(|reference| (position, number, reference))
+        })
+        .collect();
+    if placed.is_empty() {
+        return (text.into(), Vec::new());
+    }
+    let salt = (0u32..)
+        .find(|salt| {
+            placed.iter().all(|(_, number, reference)| {
+                let marker = format!("\u{e000}picture-{salt}-{number}\u{e001}");
+                !text.contains(&marker) && !reference.contains(&marker)
+            })
+        })
+        .unwrap_or_default();
+    let hidden: Vec<_> = placed
+        .iter()
+        .map(|(_, number, reference)| {
+            (
+                format!("\u{e000}picture-{salt}-{number}\u{e001}"),
+                reference.clone(),
+            )
+        })
+        .collect();
+    let mut out = String::new();
+    let mut at = 0;
+    for ((position, _, _), (marker, _)) in placed.iter().zip(&hidden) {
+        let byte = byte_at_utf16(text, *position).max(at);
+        out.push_str(&text[at..byte]);
+        if !out.is_empty() && !out.ends_with(char::is_whitespace) {
+            out.push('\n');
+        }
+        out.push_str(marker);
+        out.push('\n');
+        at = byte;
+    }
+    out.push_str(&text[at..]);
+    (out, hidden)
+}
+
+fn unmask_picture_references(spans: &mut [Span], hidden: &[(String, String)]) {
+    for span in spans {
+        for (marker, reference) in hidden {
+            if span.text.contains(marker) {
+                span.text = span.text.replace(marker, reference);
+            }
+        }
+    }
+}
+
 pub(super) fn plain(text: &str, buttons: Vec<Button>, limit: usize) -> Vec<Part> {
     let mut parts = split(vec![Span::plain(text)], limit);
     if let Some(Part::Text(_, keys)) = parts.last_mut() {
@@ -260,23 +378,37 @@ pub(super) fn plain(text: &str, buttons: Vec<Button>, limit: usize) -> Vec<Part>
     parts
 }
 
-pub(super) fn result(view: &TaskView, heading: &str, limit: usize) -> Vec<Part> {
+pub(super) fn result(view: &TaskView, heading: &str, cap: Capabilities) -> Vec<Part> {
+    let (summary, hidden) = if cap.albums {
+        (view.summary.clone().unwrap_or_default(), Vec::new())
+    } else {
+        with_picture_references(view.summary.as_deref().unwrap_or_default(), view)
+    };
     let mut spans = vec![Span::plain(heading)];
-    spans.extend(blocks(
-        view.summary.as_deref().unwrap_or_default(),
-        &view.links,
-    ));
-    let mut parts = split(spans, limit);
+    spans.extend(blocks(&summary, &view.links));
+    unmask_picture_references(&mut spans, &hidden);
+    if !cap.links_inside_text {
+        spans = flattened(spans);
+    }
+    let mut parts = split(spans, cap.max_length);
     let mut pictures = Vec::new();
     for &(_, number) in &view.placements {
         if !pictures.contains(&number) && view.pictures.iter().any(|p| p.number == number) {
             pictures.push(number);
         }
     }
-    parts.extend(
-        pictures
-            .chunks(10)
-            .map(|album| Part::Pictures(album.to_vec())),
-    );
+    if cap.albums {
+        parts.extend(
+            pictures
+                .chunks(10)
+                .map(|album| Part::Pictures(album.to_vec())),
+        );
+    } else {
+        parts.extend(
+            pictures
+                .into_iter()
+                .map(|number| Part::Pictures(vec![number])),
+        );
+    }
     parts
 }

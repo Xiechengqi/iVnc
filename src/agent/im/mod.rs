@@ -3,6 +3,7 @@
 pub(super) mod answer;
 mod messages;
 mod telegram;
+mod wechat;
 mod worker;
 
 use super::{
@@ -28,6 +29,7 @@ use std::{
 };
 use telegram::{Telegram, NAME};
 use tokio::{sync::watch, task::JoinHandle};
+use wechat::{Wechat, NAME as WECHAT};
 
 #[derive(Clone, Copy)]
 struct Capabilities {
@@ -35,11 +37,35 @@ struct Capabilities {
     buttons: bool,
     max_length: usize,
     any_time: bool,
+    links_inside_text: bool,
+    albums: bool,
+    spacing: u64,
+    messages_per_window: usize,
+    ordered_ids: bool,
+    typing_interval: u64,
 }
 
 struct Batch {
-    offset: i64,
+    position: String,
+    context_token: Option<String>,
     items: Vec<(Account, Incoming)>,
+}
+
+#[derive(Clone, Default)]
+struct Destination {
+    account: String,
+    context: String,
+    client_prefix: String,
+}
+
+impl Destination {
+    fn client_id(&self, base: &str) -> String {
+        if self.client_prefix.is_empty() {
+            base.into()
+        } else {
+            format!("{}-{base}", self.client_prefix)
+        }
+    }
 }
 
 struct Photo {
@@ -49,27 +75,34 @@ struct Photo {
 
 trait Platform: Send + Sync + 'static {
     fn capabilities(&self) -> Capabilities;
-    fn receive(&self, offset: i64) -> impl Future<Output = Result<Batch, Failure>> + Send;
+    fn start(&self) -> impl Future<Output = Result<(), Failure>> + Send;
+    fn receive(&self, position: &str) -> impl Future<Output = Result<Batch, Failure>> + Send;
     fn text(
         &self,
-        chat: i64,
+        to: &Destination,
+        client: &str,
         spans: &[Span],
         buttons: &[Button],
         silent: bool,
-    ) -> impl Future<Output = Result<i64, Failure>> + Send;
+    ) -> impl Future<Output = Result<String, Failure>> + Send;
     fn pictures(
         &self,
-        chat: i64,
+        to: &Destination,
+        client: &str,
         photos: &[Photo],
-    ) -> impl Future<Output = Result<Vec<i64>, Failure>> + Send;
+    ) -> impl Future<Output = Result<Vec<String>, Failure>> + Send;
     fn edit(
         &self,
-        chat: i64,
-        id: i64,
+        to: &Destination,
+        id: &str,
         text: &str,
         buttons: &[Button],
     ) -> impl Future<Output = Result<(), Failure>> + Send;
-    fn typing(&self, chat: i64) -> impl Future<Output = Result<(), Failure>> + Send;
+    fn typing(
+        &self,
+        to: &Destination,
+        active: bool,
+    ) -> impl Future<Output = Result<(), Failure>> + Send;
     fn callback(&self, query: &str, text: &str)
         -> impl Future<Output = Result<(), Failure>> + Send;
     fn commands(&self) -> impl Future<Output = Result<(), Failure>> + Send;
@@ -84,6 +117,8 @@ enum Failure {
     Markup,
     Rejected,
     Unconfirmed,
+    Throttled,
+    Expired,
 }
 
 impl Failure {
@@ -124,29 +159,48 @@ impl Drop for Slot {
     }
 }
 
-pub(super) struct Hub {
+#[derive(Default)]
+pub(super) struct PlatformSlot {
     slot: Mutex<Slot>,
     pending: Mutex<Weak<Receipt>>,
+}
+
+pub(super) struct Hub {
+    telegram: PlatformSlot,
+    wechat: PlatformSlot,
+    wechat_login: Mutex<Option<wechat::Login>>,
     pub(super) changes: watch::Sender<()>,
     wake: watch::Sender<()>,
     #[cfg(test)]
-    api: std::sync::OnceLock<String>,
+    telegram_api: std::sync::OnceLock<String>,
+    #[cfg(test)]
+    wechat_api: std::sync::OnceLock<String>,
 }
 
 impl Default for Hub {
     fn default() -> Self {
         Self {
-            slot: Mutex::default(),
-            pending: Mutex::default(),
+            telegram: PlatformSlot::default(),
+            wechat: PlatformSlot::default(),
+            wechat_login: Mutex::default(),
             changes: watch::channel(()).0,
             wake: watch::channel(()).0,
             #[cfg(test)]
-            api: Default::default(),
+            telegram_api: Default::default(),
+            #[cfg(test)]
+            wechat_api: Default::default(),
         }
     }
 }
 
 impl Hub {
+    fn platform(&self, platform: &str) -> &PlatformSlot {
+        match platform {
+            NAME => &self.telegram,
+            _ => &self.wechat,
+        }
+    }
+
     fn receipt(&self, platform: &str, input: &Incoming) -> Arc<Receipt> {
         let receipt = Arc::new(Receipt {
             platform: platform.into(),
@@ -154,12 +208,17 @@ impl Hub {
             received: input.received,
             wake: self.wake.clone(),
         });
-        *self.pending.lock().unwrap() = Arc::downgrade(&receipt);
+        *self.platform(platform).pending.lock().unwrap() = Arc::downgrade(&receipt);
         receipt
     }
 
-    fn awaiting_checkpoint(&self) -> bool {
-        self.pending.lock().unwrap().strong_count() != 0
+    fn awaiting_checkpoint(&self, platform: &str) -> bool {
+        self.platform(platform)
+            .pending
+            .lock()
+            .unwrap()
+            .strong_count()
+            != 0
     }
 }
 
@@ -186,6 +245,18 @@ pub(super) fn invalid() -> ApiError {
 }
 fn missing() -> ApiError {
     ApiError::new("im_unlinked", "Connect the chat first")
+}
+
+fn platform_can_send(link: &Link, cap: Capabilities, now: u64) -> bool {
+    link.account.is_some()
+        && link.state == State::Ok
+        && (cap.messages_per_window == 0
+            || ((cap.any_time
+                || link
+                    .last_message
+                    .is_some_and(|at| now.saturating_sub(at) < 24 * HOUR))
+                && !link.wechat.rate_blocked
+                && (link.wechat.window_used as usize) < cap.messages_per_window))
 }
 
 fn strip_proxy_auth(proxy: &str) -> (String, bool) {
@@ -219,11 +290,16 @@ fn same_proxy_without_auth(saved: &str, new: &str) -> bool {
 
 impl AgentService {
     pub(super) fn spawn_im(&self) {
-        let mut slot = self.inner.im.slot.lock().unwrap();
+        self.spawn_telegram();
+        self.spawn_wechat();
+    }
+
+    fn spawn_telegram(&self) {
+        let mut slot = self.inner.im.telegram.slot.lock().unwrap();
         match self.inner.store.im_link(NAME) {
             Ok(Some(link)) if link.state != State::TokenInvalid => {
                 if let Ok(bot) = Telegram::new(&self.inner.im, &link.token, &link.proxy) {
-                    self.listen(&mut slot, bot);
+                    self.listen(NAME, &mut slot, bot);
                 }
             }
             Err(_) => log::warn!("Cannot read chat settings"),
@@ -231,14 +307,27 @@ impl AgentService {
         }
     }
 
-    fn listen(&self, slot: &mut Slot, bot: Telegram) {
+    pub(super) fn spawn_wechat(&self) {
+        let mut slot = self.inner.im.wechat.slot.lock().unwrap();
+        match self.inner.store.im_link(WECHAT) {
+            Ok(Some(link)) => {
+                if let Ok(bot) = Wechat::new(&self.inner.im, &link) {
+                    self.listen(WECHAT, &mut slot, bot);
+                }
+            }
+            Err(_) => log::warn!("Cannot read chat settings"),
+            _ => {}
+        }
+    }
+
+    fn listen(&self, platform: &'static str, slot: &mut Slot, bot: impl Platform) {
         slot.cancel();
-        slot.worker = Some(worker::spawn(self, slot.generation, NAME, bot));
+        slot.worker = Some(worker::spawn(self, slot.generation, platform, bot));
     }
 
     pub(super) async fn im_link_telegram(&self, body: &[u8]) -> Result<Value, ApiError> {
         let hub = &self.inner.im;
-        let generation = hub.slot.lock().unwrap().generation;
+        let generation = hub.telegram.slot.lock().unwrap().generation;
         let connect: Connect = serde_json::from_slice(body).map_err(|_| invalid())?;
         if jiff::tz::TimeZone::get(&connect.zone).is_err() {
             return Err(ApiError::new("im_zone", "Unknown time zone"));
@@ -262,7 +351,7 @@ impl AgentService {
             platform: NAME.into(),
             token: token.into(),
             proxy,
-            bot_id,
+            bot_id: bot_id.to_string(),
             bot_name,
             zone: connect.zone,
             send_schedules: true,
@@ -270,14 +359,14 @@ impl AgentService {
         };
         tokio::task::spawn_blocking(move || {
             let hub = &service.inner.im;
-            let mut slot = hub.slot.lock().unwrap();
+            let mut slot = hub.telegram.slot.lock().unwrap();
             if slot.generation != generation {
                 return Err(invalid());
             }
             let store = &service.inner.store;
             if let Some(previous) = store.im_link(NAME)? {
                 if previous.account.is_some() {
-                    if previous.bot_id != bot_id {
+                    if previous.bot_id != bot_id.to_string() {
                         return Err(ApiError::new(
                             "im_linked",
                             "Disconnect the existing chat first",
@@ -286,15 +375,15 @@ impl AgentService {
                     link = Link {
                         token: link.token,
                         proxy: link.proxy,
-                        bot_id,
+                        bot_id: bot_id.to_string(),
                         bot_name: link.bot_name,
                         zone: link.zone,
                         state: State::Ok,
                         pairing: None,
                         ..previous
                     };
-                } else if previous.bot_id == bot_id {
-                    link.offset = previous.offset;
+                } else if previous.bot_id == bot_id.to_string() {
+                    link.position = previous.position;
                 }
             }
             let now = timestamp();
@@ -302,7 +391,7 @@ impl AgentService {
                 link.renew(now)?;
             }
             store.im_save(&link, Changes::default(), now)?;
-            service.listen(&mut slot, bot);
+            service.listen(NAME, &mut slot, bot);
             hub.changes.send_replace(());
             Ok(link.public(now))
         })
@@ -310,9 +399,9 @@ impl AgentService {
         .map_err(|_| io_error())?
     }
 
-    pub(super) fn im_manage(&self, action: &str, body: &[u8]) -> Result<Value, ApiError> {
+    fn im_manage_telegram(&self, action: &str, body: &[u8]) -> Result<Value, ApiError> {
         let hub = &self.inner.im;
-        let mut slot = hub.slot.lock().unwrap();
+        let mut slot = hub.telegram.slot.lock().unwrap();
         let store = &self.inner.store;
         let now = timestamp();
         if action == "delete" {
@@ -366,7 +455,7 @@ impl AgentService {
         store.im_save(&link, changes, now)?;
         if let Some(bot) = restart {
             if link.state != State::TokenInvalid {
-                self.listen(&mut slot, bot);
+                self.listen(NAME, &mut slot, bot);
             }
         }
         hub.changes.send_replace(());
@@ -376,6 +465,131 @@ impl AgentService {
         } else {
             Ok(link.public(now))
         }
+    }
+
+    fn im_wechat_state(link: Option<&Link>) -> &'static str {
+        match link.map(|link| link.state) {
+            None => "off",
+            Some(State::Ok) | Some(State::Pairing) => "ok",
+            Some(State::Offline) => "offline",
+            Some(State::Expired) | Some(State::TokenInvalid) | Some(State::InUse) => "expired",
+        }
+    }
+
+    fn wechat_can_send(link: &Link, now: u64) -> bool {
+        platform_can_send(link, wechat::CAP, now)
+    }
+
+    pub(super) fn im_wechat_public(&self) -> Result<Value, ApiError> {
+        let now = timestamp();
+        let link = self.inner.store.im_link(WECHAT)?;
+        let waiting = if link.is_some() {
+            self.inner.store.im_waiting(WECHAT)?
+        } else {
+            0
+        };
+        let login = self
+            .inner
+            .im
+            .wechat_login
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(wechat::Login::public);
+        let can_send = link
+            .as_ref()
+            .is_some_and(|link| Self::wechat_can_send(link, now));
+        Ok(json!({
+            "linked":link.as_ref().is_some_and(|link|link.account.is_some()),
+            "state":Self::im_wechat_state(link.as_ref()),
+            "last_message":link.as_ref().and_then(|link|link.last_message),
+            "send_schedules":link.as_ref().is_none_or(|link|link.send_schedules),
+            "can_send":can_send,
+            "waiting":waiting,
+            "unconfirmed":link.as_ref().is_some_and(|link|link.wechat.unconfirmed),
+            "login":login,
+        }))
+    }
+
+    fn im_manage_wechat(&self, action: &str, body: &[u8]) -> Result<Value, ApiError> {
+        let hub = &self.inner.im;
+        let mut slot = hub.wechat.slot.lock().unwrap();
+        let store = &self.inner.store;
+        let now = timestamp();
+        if action == "delete" {
+            slot.cancel();
+            hub.wechat_login.lock().unwrap().take();
+            store.im_unlink(WECHAT)?;
+            hub.changes.send_replace(());
+            return Ok(json!({"ok":true}));
+        }
+        let link = store.im_link(WECHAT)?;
+        if action == "get" {
+            drop(slot);
+            return self.im_wechat_public();
+        }
+        let mut link = link.ok_or_else(missing)?;
+        let mut changes = Changes::default();
+        match action {
+            "edit" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct WechatEdit {
+                    send_schedules: Option<bool>,
+                }
+                let edit: WechatEdit = serde_json::from_slice(body).map_err(|_| invalid())?;
+                if let Some(send) = edit.send_schedules {
+                    link.send_schedules = send;
+                }
+            }
+            "test" => {
+                if link.account.is_none() {
+                    return Err(missing());
+                }
+                if link.state == State::Expired {
+                    return Err(Failure::Expired.api());
+                }
+                if !Self::wechat_can_send(&link, now) {
+                    return Err(ApiError::new(
+                        "im_window",
+                        "Send a message in the WeChat chat first",
+                    ));
+                }
+                changes.enqueue.push(notice(
+                    "iVnc · Test message · 测试消息",
+                    wechat::CAP.max_length,
+                ));
+            }
+            _ => return Err(invalid()),
+        }
+        store.im_save(&link, changes, now)?;
+        hub.changes.send_replace(());
+        hub.wake.send_replace(());
+        if action == "test" {
+            Ok(json!({"queued":true}))
+        } else {
+            drop(slot);
+            self.im_wechat_public()
+        }
+    }
+
+    pub(super) fn im_manage(
+        &self,
+        platform: &str,
+        action: &str,
+        body: &[u8],
+    ) -> Result<Value, ApiError> {
+        match platform {
+            NAME => self.im_manage_telegram(action, body),
+            WECHAT => self.im_manage_wechat(action, body),
+            _ => Err(invalid()),
+        }
+    }
+
+    pub(super) fn im_get(&self) -> Result<Value, ApiError> {
+        let telegram = self.im_manage_telegram("get", b"")?["telegram"].take();
+        let wechat = self.im_wechat_public()?;
+        Ok(json!({"telegram":telegram,"wechat":wechat}))
     }
 }
 
@@ -418,6 +632,26 @@ impl Link {
         data
     }
 
+    fn refresh_wechat_can_send(&mut self, cap: Capabilities, now: u64) -> bool {
+        if cap.messages_per_window == 0 {
+            return false;
+        }
+        let can_send = platform_can_send(self, cap, now);
+        std::mem::replace(&mut self.wechat.can_send, can_send) != can_send
+    }
+
+    fn run_notices(&self, task: u64) -> RunNotices {
+        self.wechat
+            .notices
+            .filter(|notice| notice.task == task)
+            .unwrap_or(RunNotices {
+                task,
+                ten_seconds: false,
+                five_minutes: false,
+                paused: false,
+            })
+    }
+
     fn accepts(&mut self, text: &str, now: u64) -> bool {
         let Some(code) = text.trim().strip_prefix("/start ") else {
             return false;
@@ -445,6 +679,33 @@ impl Link {
             if let Some(account) = &self.account {
                 if account.id != sender.id {
                     continue;
+                }
+                if cap.messages_per_window > 0 {
+                    self.wechat.window_used = 0;
+                    self.wechat.window_notice = false;
+                    self.wechat.rate_blocked = false;
+                    self.wechat.rate_retries = None;
+                    self.wechat.window_client = incoming.id.clone();
+                    let retry_at = now.saturating_add(cap.spacing);
+                    if self.next_send > retry_at {
+                        self.next_send = retry_at;
+                    }
+                    changes.retry_cap = Some(retry_at);
+                    let expired = store.im_expire_waiting(
+                        &self.platform,
+                        now.saturating_sub(3 * 24 * HOUR),
+                        now,
+                    )?;
+                    if expired > 0 {
+                        let text = if self.zh {
+                            format!("有 {expired} 条较早的结果没有发出，可以在 iVnc 里看。")
+                        } else {
+                            format!(
+                                "{expired} earlier results were not sent. Open iVnc to see them."
+                            )
+                        };
+                        changes.enqueue.push(notice(&text, cap.max_length));
+                    }
                 }
                 incoming.received = now;
                 changes.received.push(incoming);
@@ -476,7 +737,7 @@ impl Link {
         if unpaired && self.account.is_none() {
             if self.state != State::Pairing {
                 self.state = State::Pairing;
-                self.offset = batch.offset;
+                self.position.clone_from(&batch.position);
                 store.im_save(self, changes, now)?;
             }
             return Ok(());
@@ -484,7 +745,11 @@ impl Link {
         if self.account.is_some() {
             self.state = State::Ok;
         }
-        self.offset = batch.offset;
+        self.position.clone_from(&batch.position);
+        if let Some(token) = batch.context_token {
+            self.wechat.context_token = token;
+        }
+        self.refresh_wechat_can_send(cap, now);
         store.im_save(self, changes, now)
     }
 
@@ -502,7 +767,7 @@ impl Link {
                 || self.current(now) == Some(v.conversation))
     }
 
-    fn addressed(&self, v: &TaskView, input: &Incoming) -> bool {
+    fn addressed(&self, v: &TaskView, input: &Incoming, cap: Capabilities) -> bool {
         if v.assistant.is_some()
             || v.id <= self.bound_after
             || (v.schedule.is_some() && !self.send_schedules)
@@ -512,14 +777,22 @@ impl Link {
         if self.owns(v, input.received) {
             return true;
         }
-        self.prompt.is_some_and(|(id, message, at)| {
-            id == v.id
+        self.prompt.as_ref().is_some_and(|(id, message, at)| {
+            *id == v.id
                 && v.state == TaskState::Paused
-                && (input.reply == Some(message)
+                && (message
+                    .as_ref()
+                    .is_some_and(|m| input.reply.as_ref() == Some(m))
                     || (self.current(input.received).is_none()
-                        && (input.sent > at
-                            || (input.sent / 1000 == at / 1000
-                                && input.id.parse::<i64>().is_ok_and(|n| n > message)))))
+                        && (input.sent > *at
+                            || (cap.ordered_ids
+                                && input.sent / 1000 == at / 1000
+                                && message.as_ref().is_some_and(|m| {
+                                    input
+                                        .id
+                                        .parse::<u64>()
+                                        .is_ok_and(|n| m.parse::<u64>().is_ok_and(|old| n > old))
+                                })))))
         })
     }
 
@@ -528,7 +801,7 @@ impl Link {
             && v.reason == Some(PauseReason::Question)
             && (self.owns(v, now)
                 || self.pause.is_some_and(|(id, _, _)| id == v.id)
-                || self.prompt.is_some_and(|(id, _, _)| id == v.id))
+                || self.prompt.as_ref().is_some_and(|(id, _, _)| *id == v.id))
     }
 }
 
@@ -666,7 +939,7 @@ impl Link {
         let task = service.im_task();
         let live = task.as_ref().filter(|v| v.ended_at.is_none());
         self.conversation = self.current(now);
-        let mine = live.filter(|v| self.addressed(v, input));
+        let mine = live.filter(|v| self.addressed(v, input, cap));
         let mut replies = Vec::new();
         let say = |text: &str| notice(text, limit);
         let control = |v: &TaskView, action, zh| Input::Control {
@@ -697,9 +970,9 @@ impl Link {
                         .is_some_and(|p| p.task == v.id && p.message == *message);
                     let permission = v.state == TaskState::Paused
                         && v.permission_click.is_some()
-                        && self
-                            .prompt
-                            .is_some_and(|(id, msg, _)| id == v.id && msg == *message);
+                        && self.prompt.as_ref().is_some_and(|(id, msg, _)| {
+                            *id == v.id && msg.as_ref() == Some(message)
+                        });
                     answer = "";
                     match kind {
                         "stop" if progress => input.input = control(v, Action::Stop, zh),
@@ -772,7 +1045,7 @@ impl Link {
         let notified_pause = live.filter(|v| {
             v.state == TaskState::Paused
                 && (self.pause.is_some_and(|(id, _, _)| id == v.id)
-                    || self.prompt.is_some_and(|(id, _, _)| id == v.id))
+                    || self.prompt.as_ref().is_some_and(|(id, _, _)| *id == v.id))
         });
         let target = if matches!(
             requested,
@@ -782,6 +1055,14 @@ impl Link {
         } else {
             mine
         };
+        if requested == Some(Command::Continue)
+            && !had_held
+            && cap.messages_per_window > 0
+            && !matches!(target, Some(v) if v.state == TaskState::Paused)
+            && service.inner.store.im_outgoing(&self.platform)?.is_some()
+        {
+            return Ok(replies);
+        }
         let nothing_to_continue = requested == Some(Command::Continue)
             && !had_held
             && self.conversation.is_none()
@@ -838,12 +1119,30 @@ impl Link {
                 None
             }
             (_, Some(v)) => {
-                input.input = control(v, Action::Continue(Some(text.clone())), zh);
+                let exact = match text.trim() {
+                    "可以" => Some("可以"),
+                    "不要" => Some("不要"),
+                    word if word.eq_ignore_ascii_case("yes") => {
+                        Some(if chinese(&v.request) { "可以" } else { "Yes" })
+                    }
+                    word if word.eq_ignore_ascii_case("no") => {
+                        Some(if chinese(&v.request) { "不要" } else { "No" })
+                    }
+                    _ => None,
+                };
+                let answer =
+                    if !cap.buttons && v.state == TaskState::Paused && v.permission_click.is_some()
+                    {
+                        exact.map(str::to_owned).unwrap_or_else(|| text.clone())
+                    } else {
+                        text.clone()
+                    };
+                input.input = control(v, Action::Continue(Some(answer)), zh);
                 None
             }
             (_, None) => {
                 let conversation = if self.waiting.is_none() {
-                    let reply = match input.reply {
+                    let reply = match &input.reply {
                         Some(id) => service.inner.store.im_reply(&self.platform, id, now)?,
                         None => None,
                     };
@@ -937,7 +1236,7 @@ impl Link {
     ) -> Result<(), ApiError> {
         let store = &service.inner.store;
         let hub = &service.inner.im;
-        if hub.awaiting_checkpoint() {
+        if hub.awaiting_checkpoint(&self.platform) {
             return Ok(());
         }
         while let Some(mut input) = store.im_incoming(&self.platform)? {
@@ -1064,7 +1363,7 @@ impl Link {
                     cap.max_length,
                 );
             } else {
-                out.parts = answer::result(v, &title, cap.max_length);
+                out.parts = answer::result(v, &title, cap);
                 if out.parts.is_empty() || (v.summary.is_none() && v.placements.is_empty()) {
                     let complete = tr(chinese(&v.request), "已完成。", "Done.");
                     out.parts = answer::plain(&(title + complete), Vec::new(), cap.max_length);
@@ -1102,6 +1401,17 @@ impl Link {
                 Vec::new()
             };
             let mut text = pause(v, zh);
+            if !cap.buttons && v.permission_click.is_some() {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(tr(zh, "回复“可以”或“不要”。", "Reply “yes” or “no”."));
+            }
+            if !cap.update {
+                let mut notice = self.run_notices(v.id);
+                notice.paused = true;
+                self.wechat.notices = Some(notice);
+            }
             if scheduled && quiet {
                 self.conversation = Some(v.conversation);
                 self.promoted = now;

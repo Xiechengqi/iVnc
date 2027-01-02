@@ -24,7 +24,7 @@ impl Telegram {
         let mut base = std::env::var("IVNC_TELEGRAM_API")
             .unwrap_or_else(|_| "https://api.telegram.org".into());
         #[cfg(test)]
-        if let Some(local) = _hub.api.get() {
+        if let Some(local) = _hub.telegram_api.get() {
             base.clone_from(local);
         }
         base.truncate(base.trim_end_matches('/').len());
@@ -118,7 +118,7 @@ impl Telegram {
         chat: i64,
         photos: &[Photo],
         document: bool,
-    ) -> Result<Vec<i64>, Failure> {
+    ) -> Result<Vec<String>, Failure> {
         let kind = if document { "document" } else { "photo" };
         let mut form = multipart::Form::new().text("chat_id", chat.to_string());
         let mut media = Vec::new();
@@ -165,10 +165,11 @@ impl Telegram {
     }
 }
 
-fn message_id(result: &Value) -> Result<i64, Failure> {
+fn message_id(result: &Value) -> Result<String, Failure> {
     result["message_id"]
-        .as_i64()
+        .as_u64()
         .filter(|id| *id > 0)
+        .map(|id| id.to_string())
         .ok_or(Failure::Unconfirmed)
 }
 
@@ -206,7 +207,7 @@ fn update(raw: &Value) -> Option<(Account, Incoming)> {
             format!("c{query_id}"),
             Input::Button {
                 query: query_id.into(),
-                message: message_id,
+                message: message_id.clone(),
                 data: query["data"].as_str().unwrap_or_default().into(),
             },
         )
@@ -230,11 +231,11 @@ fn update(raw: &Value) -> Option<(Account, Incoming)> {
                 .as_str()
                 .map_or(Input::Other, |s| Input::Text(s.into()))
         };
-        (message_id.to_string(), input)
+        (message_id, input)
     };
     Some((
         Account {
-            id,
+            id: id.to_string(),
             name,
             language: from["language_code"].as_str().map(str::to_owned),
         },
@@ -246,7 +247,9 @@ fn update(raw: &Value) -> Option<(Account, Incoming)> {
                 .as_u64()
                 .unwrap_or_default()
                 .saturating_mul(1000),
-            reply: message["reply_to_message"]["message_id"].as_i64(),
+            reply: message["reply_to_message"]["message_id"]
+                .as_u64()
+                .map(|id| id.to_string()),
         },
     ))
 }
@@ -291,28 +294,42 @@ fn html(spans: &[Span]) -> String {
 }
 
 impl Platform for Telegram {
+    async fn start(&self) -> Result<(), Failure> {
+        Ok(())
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             update: true,
             buttons: true,
             max_length: 4096,
             any_time: true,
+            links_inside_text: true,
+            albums: true,
+            spacing: 0,
+            messages_per_window: 0,
+            ordered_ids: true,
+            typing_interval: 4000,
         }
     }
 
-    async fn receive(&self, offset: i64) -> Result<Batch, Failure> {
+    async fn receive(&self, position: &str) -> Result<Batch, Failure> {
+        let offset = position.parse::<i64>().unwrap_or(0);
         let data=Self::request(self.post("getUpdates").timeout(Duration::from_secs(45)).json(
             &json!({"offset":offset,"timeout":30,"allowed_updates":["message","callback_query"]})
         )).await?;
         let mut batch = Batch {
-            offset,
+            position: position.into(),
+            context_token: None,
             items: Vec::new(),
         };
         for raw in data.as_array().ok_or(Failure::Network)? {
             let Some(id) = raw["update_id"].as_i64().filter(|id| *id >= offset) else {
                 continue;
             };
-            batch.offset = batch.offset.max(id.saturating_add(1));
+            if batch.position.parse::<i64>().unwrap_or(0) < id + 1 {
+                batch.position = id.saturating_add(1).to_string();
+            }
             if let Some(item) = update(raw) {
                 batch.items.push(item);
             }
@@ -322,11 +339,13 @@ impl Platform for Telegram {
 
     async fn text(
         &self,
-        chat: i64,
+        to: &Destination,
+        _client: &str,
         spans: &[Span],
         buttons: &[Button],
         silent: bool,
-    ) -> Result<i64, Failure> {
+    ) -> Result<String, Failure> {
+        let chat = to.account.parse::<i64>().map_err(|_| Failure::Rejected)?;
         let mut body = json!({"chat_id":chat,"text":html(spans),"parse_mode":"HTML","disable_notification":silent,
             "link_preview_options":{"is_disabled":true}});
         if !buttons.is_empty() {
@@ -343,7 +362,13 @@ impl Platform for Telegram {
         message_id(&result)
     }
 
-    async fn pictures(&self, chat: i64, photos: &[Photo]) -> Result<Vec<i64>, Failure> {
+    async fn pictures(
+        &self,
+        to: &Destination,
+        _client: &str,
+        photos: &[Photo],
+    ) -> Result<Vec<String>, Failure> {
+        let chat = to.account.parse::<i64>().map_err(|_| Failure::Rejected)?;
         match self.upload(chat, photos, false).await {
             Err(Failure::Rejected | Failure::Markup) => self.upload(chat, photos, true).await,
             other => other,
@@ -352,21 +377,27 @@ impl Platform for Telegram {
 
     async fn edit(
         &self,
-        chat: i64,
-        id: i64,
+        to: &Destination,
+        id: &str,
         text: &str,
         buttons: &[Button],
     ) -> Result<(), Failure> {
+        let chat = to.account.parse::<i64>().map_err(|_| Failure::Rejected)?;
+        let message = id.parse::<i64>().map_err(|_| Failure::Rejected)?;
         self.call(
             "editMessageText",
-            json!({"chat_id":chat,"message_id":id,"text":text,
+            json!({"chat_id":chat,"message_id":message,"text":text,
             "reply_markup":keyboard(buttons),"link_preview_options":{"is_disabled":true}}),
         )
         .await
         .map(drop)
     }
 
-    async fn typing(&self, chat: i64) -> Result<(), Failure> {
+    async fn typing(&self, to: &Destination, active: bool) -> Result<(), Failure> {
+        if !active {
+            return Ok(());
+        }
+        let chat = to.account.parse::<i64>().map_err(|_| Failure::Rejected)?;
         self.call("sendChatAction", json!({"chat_id":chat,"action":"typing"}))
             .await
             .map(drop)

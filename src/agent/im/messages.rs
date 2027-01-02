@@ -172,7 +172,7 @@ pub(super) fn stopped(v: &TaskView, schedules: &[Schedule]) -> String {
     tr(zh, "已停止。", "Stopped.").into()
 }
 
-fn action(view: &TaskView, zh: bool) -> String {
+pub(super) fn action(view: &TaskView, zh: bool) -> String {
     let activity = view.activity.as_ref();
     let last = view.steps.last();
     let (kind, text, site) = if let Some(a) = activity.filter(|a| a.label.is_some()) {
@@ -249,6 +249,27 @@ pub(super) fn progress(v: &TaskView) -> String {
         format!("正在做 · 第 {step} 步 · {action}")
     } else {
         format!("Working · Step {step} · {action}")
+    }
+}
+
+pub(super) fn progress_start(v: &TaskView) -> String {
+    let zh = chinese(&v.request);
+    let action: String = action(v, zh).chars().take(120).collect();
+    if zh {
+        format!("正在做 · {action}。发“停止”可以停下。")
+    } else {
+        format!("Working · {action}. Send “stop” to stop it.")
+    }
+}
+
+pub(super) fn progress_still(v: &TaskView) -> String {
+    let zh = chinese(&v.request);
+    let step = v.step_count().max(1);
+    let action: String = action(v, zh).chars().take(120).collect();
+    if zh {
+        format!("还在做 · 第 {step} 步 · {action}")
+    } else {
+        format!("Still working · Step {step} · {action}")
     }
 }
 

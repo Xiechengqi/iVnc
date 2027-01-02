@@ -298,16 +298,37 @@ pub async fn im(
                 .map_err(|_| super::store::im::io_error())
         })
         .await?;
-        let action = match (method, uri.path().rsplit('/').next()) {
-            (Method::GET, _) => "get",
-            (Method::PUT, _) => "edit",
-            (Method::DELETE, _) => "delete",
-            (Method::POST, Some("code")) => "code",
-            (Method::POST, Some("test")) => "test",
-            (Method::POST, Some("telegram")) => return service.im_link_telegram(&body).await,
+        let tail = uri
+            .path()
+            .strip_prefix("/api/agent/im")
+            .unwrap_or_default()
+            .trim_matches('/');
+        let parts: Vec<String> = tail
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let part_refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+        match (method.clone(), part_refs.as_slice()) {
+            (Method::GET, []) => return blocking(move || service.im_get()).await,
+            (Method::POST, ["telegram"]) => return service.im_link_telegram(&body).await,
+            (Method::POST, ["wechat"]) => return service.im_link_wechat(&body).await,
+            (Method::POST, ["wechat", "digits"]) => {
+                return blocking(move || service.im_wechat_digits(&body)).await
+            }
+            (Method::DELETE, ["wechat", "login"]) => {
+                return blocking(move || service.im_wechat_cancel_login()).await
+            }
+            _ => {}
+        }
+        let (platform, action) = match (method, part_refs.as_slice()) {
+            (Method::PUT, [platform]) => ((*platform).to_owned(), "edit"),
+            (Method::DELETE, [platform]) => ((*platform).to_owned(), "delete"),
+            (Method::POST, [platform, "code"]) => ((*platform).to_owned(), "code"),
+            (Method::POST, [platform, "test"]) => ((*platform).to_owned(), "test"),
             _ => return Err(super::im::invalid()),
         };
-        blocking(move || service.im_manage(action, &body)).await
+        blocking(move || service.im_manage(&platform, action, &body)).await
     }
     .await;
     let mut response = match result {
@@ -315,7 +336,7 @@ pub async fn im(
         Err(e) => {
             let status = match e.code {
                 "im_unlinked" => StatusCode::NOT_FOUND,
-                "im_linked" | "im_webhook" | "im_in_use" => StatusCode::CONFLICT,
+                "im_linked" | "im_webhook" | "im_in_use" | "im_window" => StatusCode::CONFLICT,
                 "im_io" | "internal" => StatusCode::INTERNAL_SERVER_ERROR,
                 "im_rate_limited" => StatusCode::TOO_MANY_REQUESTS,
                 "im_offline" => StatusCode::BAD_GATEWAY,

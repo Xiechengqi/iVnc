@@ -36,6 +36,7 @@ pub(in crate::agent) enum State {
     Offline,
     TokenInvalid,
     InUse,
+    Expired,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -47,7 +48,7 @@ pub(in crate::agent) struct Pairing {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(in crate::agent) struct Account {
-    pub id: i64,
+    pub id: String,
     pub name: String,
     #[serde(default)]
     pub language: Option<String>,
@@ -63,7 +64,7 @@ pub(in crate::agent) struct Waiting {
 #[derive(Clone, Serialize, Deserialize)]
 pub(in crate::agent) struct Progress {
     pub task: u64,
-    pub message: i64,
+    pub message: String,
     pub edited: u64,
     pub digest: [u8; 32],
     pub zh: bool,
@@ -76,13 +77,13 @@ pub(in crate::agent) struct Link {
     pub platform: String,
     pub token: String,
     pub proxy: String,
-    pub bot_id: i64,
+    pub bot_id: String,
     pub bot_name: String,
     pub account: Option<Account>,
     pub zone: String,
     pub send_schedules: bool,
     pub state: State,
-    pub offset: i64,
+    pub position: String,
     pub pairing: Option<Pairing>,
     #[serde(default)]
     pub zh: bool,
@@ -98,11 +99,39 @@ pub(in crate::agent) struct Link {
     pub bound_after: u64,
     pub promoted: u64,
     pub pause: Option<(u64, Option<PauseReason>, u64)>,
-    pub prompt: Option<(u64, i64, u64)>,
+    pub prompt: Option<(u64, Option<String>, u64)>,
+    #[serde(default)]
+    pub wechat: WechatLink,
     pub progress: Option<Progress>,
     pub progress_failed: Option<u64>,
     pub schedules: BTreeMap<String, ScheduleStamp>,
     pub next_send: u64,
+}
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Debug)]
+pub(in crate::agent) struct RunNotices {
+    pub task: u64,
+    pub ten_seconds: bool,
+    pub five_minutes: bool,
+    pub paused: bool,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq, Debug)]
+pub(in crate::agent) struct WechatLink {
+    pub base: String,
+    pub context_token: String,
+    pub window_used: u8,
+    pub window_notice: bool,
+    #[serde(default)]
+    pub window_client: String,
+    pub rate_blocked: bool,
+    pub rate_retries: Option<(i64, u8)>,
+    pub unconfirmed: bool,
+    #[serde(default)]
+    pub can_send: bool,
+    pub notices: Option<RunNotices>,
+    #[serde(default)]
+    pub client_prefix: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -118,7 +147,7 @@ pub(in crate::agent) enum Input {
     Button {
         query: String,
         data: String,
-        message: i64,
+        message: String,
     },
     Control {
         task: u64,
@@ -136,7 +165,7 @@ pub(in crate::agent) struct Incoming {
     pub id: String,
     pub received: u64,
     pub sent: u64,
-    pub reply: Option<i64>,
+    pub reply: Option<String>,
     pub input: Input,
 }
 
@@ -191,7 +220,11 @@ pub(in crate::agent) struct Outgoing {
     pub next: usize,
     pub state: Delivery,
     pub retry: u64,
-    pub messages: Vec<i64>,
+    #[serde(default)]
+    pub created: u64,
+    #[serde(default)]
+    pub unconfirmed: bool,
+    pub messages: Vec<String>,
     #[serde(default)]
     pub failed: bool,
     #[serde(default)]
@@ -206,6 +239,8 @@ pub(in crate::agent) struct Changes<'a> {
     pub enqueue: Vec<Outgoing>,
     pub delivery: Option<&'a Outgoing>,
     pub start: Option<&'a TaskRecord>,
+    pub retry_reset: Option<u64>,
+    pub retry_cap: Option<u64>,
 }
 
 impl AgentStore {
@@ -359,7 +394,10 @@ impl AgentStore {
                 return Err(io_error());
             }
         }
-        for item in changes.enqueue {
+        for mut item in changes.enqueue {
+            if item.created == 0 {
+                item.created = now;
+            }
             let id: i64 = tx
                 .query_row(
                     "INSERT INTO im_outbox(platform,data) VALUES(?1,X'') RETURNING id",
@@ -390,6 +428,37 @@ impl AgentStore {
                     params![p, now.saturating_sub(30 * 24 * HOUR)],
                 )
                 .map_err(|_| io_error())?;
+            }
+        }
+        if changes.retry_reset.is_some() || changes.retry_cap.is_some() {
+            let rows: Vec<(i64, Vec<u8>)> = {
+                let mut stmt = tx
+                    .prepare("SELECT id,data FROM im_outbox WHERE platform=?1 AND finished IS NULL")
+                    .map_err(|_| io_error())?;
+                let rows = stmt
+                    .query_map([p], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .map_err(|_| io_error())?;
+                rows.collect::<rusqlite::Result<_>>()
+                    .map_err(|_| io_error())?
+            };
+            for (id, data) in rows {
+                let key = format!("out.{p}.{id}");
+                let mut item: Outgoing = self.im_open(&key, &data)?;
+                let before = item.retry;
+                if changes.retry_reset.is_some_and(|at| item.retry == at) {
+                    item.retry = 0;
+                }
+                if let Some(cap) = changes.retry_cap {
+                    item.retry = item.retry.min(cap);
+                }
+                if item.retry != before {
+                    let data = self.im_seal(&key, &item)?;
+                    tx.execute(
+                        "UPDATE im_outbox SET data=?3 WHERE platform=?1 AND id=?2",
+                        params![p, id, data],
+                    )
+                    .map_err(|_| io_error())?;
+                }
             }
         }
         tx.commit().map_err(|_| io_error())
@@ -428,7 +497,7 @@ impl AgentStore {
     pub(in crate::agent) fn im_reply(
         &self,
         platform: &str,
-        message: i64,
+        message: &str,
         now: u64,
     ) -> Result<Option<u64>, ApiError> {
         let db = self.db.lock().unwrap();
@@ -447,11 +516,69 @@ impl AgentStore {
                 &format!("out.{platform}.{id}"),
                 &row.get::<_, Vec<u8>>(1).map_err(|_| io_error())?,
             )?;
-            if item.messages.contains(&message) {
+            if item.messages.iter().any(|id| id.as_str() == message) {
                 return Ok(item.conversation);
             }
         }
         Ok(None)
+    }
+
+    pub(in crate::agent) fn im_waiting(&self, platform: &str) -> Result<usize, ApiError> {
+        let rows: Vec<(i64, Vec<u8>)> = {
+            let db = self.db.lock().unwrap();
+            let mut stmt = db
+                .prepare("SELECT id,data FROM im_outbox WHERE platform=?1 AND finished IS NULL")
+                .map_err(|_| io_error())?;
+            let rows = stmt
+                .query_map([platform], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(|_| io_error())?;
+            rows.collect::<rusqlite::Result<_>>()
+                .map_err(|_| io_error())?
+        };
+        let mut count = 0;
+        for (id, data) in rows {
+            let item: Outgoing = self.im_open(&format!("out.{platform}.{id}"), &data)?;
+            count += item.parts.len().saturating_sub(item.next);
+        }
+        Ok(count)
+    }
+
+    pub(in crate::agent) fn im_expire_waiting(
+        &self,
+        platform: &str,
+        before: u64,
+        now: u64,
+    ) -> Result<usize, ApiError> {
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction().map_err(|_| io_error())?;
+        let rows: Vec<(i64, Vec<u8>)> = {
+            let mut stmt = tx
+                .prepare("SELECT id,data FROM im_outbox WHERE platform=?1 AND finished IS NULL")
+                .map_err(|_| io_error())?;
+            let rows = stmt
+                .query_map([platform], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(|_| io_error())?;
+            rows.collect::<rusqlite::Result<_>>()
+                .map_err(|_| io_error())?
+        };
+        let mut count = 0;
+        for (id, data) in rows {
+            let mut item: Outgoing = self.im_open(&format!("out.{platform}.{id}"), &data)?;
+            if item.created == 0 || item.created >= before {
+                continue;
+            }
+            count += 1;
+            item.state = Delivery::GivenUp;
+            item.parts.clear();
+            let data = self.im_seal(&format!("out.{platform}.{id}"), &item)?;
+            tx.execute(
+                "UPDATE im_outbox SET data=?3,finished=?4 WHERE platform=?1 AND id=?2",
+                params![platform, id, data, now],
+            )
+            .map_err(|_| io_error())?;
+        }
+        tx.commit().map_err(|_| io_error())?;
+        Ok(count)
     }
 
     pub(in crate::agent) fn im_latest(&self) -> Result<u64, ApiError> {
@@ -515,7 +642,7 @@ mod tests {
             )
         };
         store.im_save(&link, Changes::default(), 1).unwrap();
-        link.offset = 3;
+        link.position = "3".into();
         store
             .db
             .lock()
@@ -526,7 +653,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(save(&link).unwrap_err().code, "im_io");
-        assert_eq!(store.im_link("test").unwrap().unwrap().offset, 0);
+        assert_eq!(store.im_link("test").unwrap().unwrap().position, "");
         assert!(store.im_incoming("test").unwrap().is_none());
         store
             .db
@@ -535,7 +662,7 @@ mod tests {
             .execute_batch("DROP TRIGGER fail_inbox")
             .unwrap();
         save(&link).unwrap();
-        assert_eq!(store.im_link("test").unwrap().unwrap().offset, 3);
+        assert_eq!(store.im_link("test").unwrap().unwrap().position, "3");
         let data: Vec<u8> = store
             .db
             .lock()
@@ -602,7 +729,7 @@ mod tests {
             )
             .unwrap();
         let mut sent = store.im_outgoing("test").unwrap().unwrap();
-        sent.messages = vec![50];
+        sent.messages = vec!["50".into()];
         sent.state = Delivery::Sent;
         sent.parts.clear();
         store
@@ -628,9 +755,9 @@ mod tests {
             .unwrap();
         assert!(stored.parts.is_empty());
         assert!(store.im_open::<Outgoing>("out.test.0", &data).is_err());
-        assert_eq!(store.im_reply("test", 50, 3).unwrap(), Some(7));
-        assert_eq!(store.im_reply("test", 50, 31 * 24 * HOUR).unwrap(), None);
+        assert_eq!(store.im_reply("test", "50", 3).unwrap(), Some(7));
+        assert_eq!(store.im_reply("test", "50", 31 * 24 * HOUR).unwrap(), None);
         store.im_unlink("test").unwrap();
-        assert_eq!(store.im_reply("test", 50, 3).unwrap(), None);
+        assert_eq!(store.im_reply("test", "50", 3).unwrap(), None);
     }
 }

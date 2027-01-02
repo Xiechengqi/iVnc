@@ -24,6 +24,7 @@ pub(super) fn spawn(
         started: Instant::now(),
     };
     tokio::spawn(async move {
+        let _ = bot.start().await;
         loop {
             let Some(inner) = ctx.service.upgrade() else {
                 return;
@@ -60,6 +61,8 @@ impl Backoff {
             Failure::Invalid => (0, Some(State::TokenInvalid)),
             Failure::InUse => (60_000, Some(State::InUse)),
             Failure::Rate(seconds) => (seconds.saturating_mul(1000), None),
+            Failure::Throttled => (90_000, None),
+            Failure::Expired => (HOUR, Some(State::Expired)),
             _ => {
                 let elapsed = now.saturating_sub(*self.since.get_or_insert(now));
                 self.delay = (self.delay * 2).clamp(2000, 60_000);
@@ -88,22 +91,25 @@ impl Worker {
         tokio::task::spawn_blocking(move || {
             let service = AgentService { inner };
             let hub = &service.inner.im;
-            let slot = hub.slot.lock().unwrap();
+            let slot = hub.platform(platform).slot.lock().unwrap();
             if slot.generation != generation {
                 return Err(missing());
             }
             let mut link = service.inner.store.im_link(platform)?.ok_or_else(missing)?;
-            let visible = |l: &Link| {
+            let visible = |service: &AgentService, l: &Link| {
                 (
                     l.state,
                     l.last_message,
                     l.account.is_some(),
                     l.pairing.is_some(),
+                    l.next_send,
+                    l.wechat.clone(),
+                    service.inner.store.im_waiting(platform).unwrap_or(0),
                 )
             };
-            let before = visible(&link);
+            let before = visible(&service, &link);
             let result = work(&service, &mut link)?;
-            if before != visible(&link) {
+            if before != visible(&service, &link) {
                 hub.changes.send_replace(());
             }
             Ok(result)
@@ -113,30 +119,36 @@ impl Worker {
     }
 
     async fn poll(&self, bot: &impl Platform) -> Result<(), ApiError> {
-        let mut offset = self.access(|_, l| Ok(l.offset)).await?;
+        let mut position = self.access(|_, l| Ok(l.position.clone())).await?;
         let cap = bot.capabilities();
         let mut backoff = Backoff::default();
+        let mut empty_position_save = 0;
         loop {
-            let result = bot.receive(offset).await;
+            let result = bot.receive(&position).await;
             let now = self.now();
             match result {
                 Ok(batch) => {
-                    let changed = offset != batch.offset || !batch.items.is_empty();
-                    offset = batch.offset;
+                    let messages = !batch.items.is_empty();
+                    let changed = position != batch.position || messages;
+                    position.clone_from(&batch.position);
                     backoff = Backoff::default();
+                    let save_empty = !messages && now >= empty_position_save;
                     self.access(move |s, l| {
                         let online = if l.account.is_some() {
                             State::Ok
                         } else {
                             State::Pairing
                         };
-                        if changed || l.state != online {
+                        if (changed && (messages || save_empty)) || l.state != online {
                             l.receive(&s.inner.store, batch, cap, now)?;
                             s.inner.im.wake.send_replace(());
                         }
                         Ok(())
                     })
                     .await?;
+                    if save_empty {
+                        empty_position_save = now + HOUR;
+                    }
                 }
                 Err(err) => {
                     let (delay, state) = backoff.failed(err, now);
@@ -144,6 +156,7 @@ impl Worker {
                         self.access(move |s, l| {
                             if l.state != state {
                                 l.state = state;
+                                l.refresh_wechat_can_send(cap, now);
                                 s.inner.store.im_save(l, Changes::default(), now)?;
                             }
                             Ok(())
@@ -228,16 +241,23 @@ impl Worker {
     ) -> Result<(), ApiError> {
         let cap = bot.capabilities();
         let mut backoff = Backoff::default();
+        // Zero means that no typing indication is active. Otherwise this is
+        // both the next renewal time and proof that a final status is owed.
         let mut typing = 0;
         loop {
             outgoing.borrow_and_update();
             let now = self.now();
-            let (chat, plan) = self
+            let (to, plan) = self
                 .access(move |s, l| {
                     let Some(account) = &l.account else {
-                        return Ok((0, Plan::Wait(None)));
+                        return Ok((Destination::default(), Plan::Wait(None)));
                     };
-                    Ok((account.id, l.plan(s, cap, now, typing)?))
+                    let to = Destination {
+                        account: account.id.clone(),
+                        context: l.wechat.context_token.clone(),
+                        client_prefix: l.wechat.client_prefix.clone(),
+                    };
+                    Ok((to, l.plan(s, cap, now, typing)?))
                 })
                 .await?;
             let result = match &plan {
@@ -248,59 +268,87 @@ impl Worker {
                     }
                     continue;
                 }
-                Plan::Typing => {
-                    typing = now + 4000;
-                    bot.typing(chat).await.map(|_| Vec::new())
+                Plan::Typing(active) => {
+                    if *active {
+                        typing = now + cap.typing_interval;
+                    } else {
+                        typing = 0;
+                    }
+                    bot.typing(&to, *active).await.map(|_| Vec::new())
                 }
                 Plan::Progress {
+                    task,
                     edit,
                     text,
                     buttons,
+                    kind,
                     ..
                 } => {
+                    let client = to.client_id(&format!("progress-{task}-{}", kind.as_str()));
                     if let Some(id) = edit {
-                        bot.edit(chat, *id, text, buttons).await.map(|_| vec![*id])
+                        bot.edit(&to, id, text, buttons)
+                            .await
+                            .map(|_| vec![id.clone()])
                     } else {
-                        bot.text(chat, &[Span::plain(text)], buttons, true)
+                        bot.text(&to, &client, &[Span::plain(text)], buttons, true)
                             .await
                             .map(|id| vec![id])
                     }
                 }
-                Plan::Close(id, text) => bot.edit(chat, *id, text, &[]).await.map(|_| Vec::new()),
-                Plan::Send(item, photos) => match &item.parts[item.next] {
-                    Part::Text(spans, buttons) => bot
-                        .text(chat, spans, buttons, false)
-                        .await
-                        .map(|id| vec![id]),
-                    Part::Screen | Part::Pictures(_) if photos.is_empty() => Err(Failure::Rejected),
-                    Part::Screen | Part::Pictures(_) => bot.pictures(chat, photos).await,
-                    Part::Callback(query, text) => {
-                        bot.callback(query, text).await.map(|_| Vec::new())
+                Plan::Close(id, text) => bot.edit(&to, id, text, &[]).await.map(|_| Vec::new()),
+                Plan::WindowNotice(text, client) => bot
+                    .text(&to, &to.client_id(client), &[Span::plain(text)], &[], false)
+                    .await
+                    .map(|id| vec![id]),
+                Plan::Send(item, photos) => {
+                    let client = to.client_id(&format!("out-{}-{}", item.id, item.next));
+                    match &item.parts[item.next] {
+                        Part::Text(spans, buttons) => bot
+                            .text(&to, &client, spans, buttons, false)
+                            .await
+                            .map(|id| vec![id]),
+                        Part::Screen | Part::Pictures(_) if photos.is_empty() => {
+                            Err(Failure::Rejected)
+                        }
+                        Part::Screen | Part::Pictures(_) => {
+                            bot.pictures(&to, &client, photos).await
+                        }
+                        Part::Callback(query, text) => {
+                            bot.callback(query, text).await.map(|_| Vec::new())
+                        }
+                        Part::Commands => bot.commands().await.map(|_| Vec::new()),
                     }
-                    Part::Commands => bot.commands().await.map(|_| Vec::new()),
-                },
+                }
             };
             let now = self.now();
-            let invalid = matches!(result, Err(Failure::Invalid));
-            let (delay, state) = match result {
-                Err(Failure::Rejected | Failure::Unconfirmed | Failure::Markup) => (0, None),
-                Err(err) => backoff.failed(err, now),
-                Ok(_) => {
-                    backoff = Backoff::default();
-                    (0, None)
+            let invalid =
+                matches!(result, Err(Failure::Invalid)) && !matches!(plan, Plan::Typing(_));
+            let typing_failure = matches!(plan, Plan::Typing(_)) && result.is_err();
+            let (delay, state) = if typing_failure {
+                (0, None)
+            } else {
+                match result {
+                    Err(Failure::Rejected | Failure::Unconfirmed | Failure::Markup) => (0, None),
+                    Err(err) => backoff.failed(err, now),
+                    Ok(_) => {
+                        backoff = Backoff::default();
+                        (0, None)
+                    }
                 }
             };
             self.access(move |s, l| {
-                if let Some(state) = state {
-                    l.state = state;
-                } else if result.is_ok() && l.state == State::Offline {
-                    l.state = State::Ok;
-                    s.inner.store.im_save(l, Changes::default(), now)?;
+                if !typing_failure {
+                    if let Some(state) = state {
+                        l.state = state;
+                    } else if result.is_ok() && l.state == State::Offline {
+                        l.state = State::Ok;
+                        s.inner.store.im_save(l, Changes::default(), now)?;
+                    }
+                    if delay > 0 {
+                        l.next_send = now.saturating_add(delay);
+                    }
                 }
-                if delay > 0 {
-                    l.next_send = now.saturating_add(delay);
-                }
-                l.sent(&s.inner.store, plan, result, now)
+                l.sent(&s.inner.store, plan, result, now, cap)
             })
             .await?;
             if invalid {
@@ -310,17 +358,36 @@ impl Worker {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProgressKind {
+    Card,
+    Started,
+    Still,
+}
+
+impl ProgressKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Card => "card",
+            Self::Started => "start",
+            Self::Still => "still",
+        }
+    }
+}
+
 enum Plan {
     Wait(Option<u64>),
-    Typing,
+    Typing(bool),
     Progress {
         task: u64,
-        edit: Option<i64>,
+        edit: Option<String>,
         text: String,
         buttons: Vec<Button>,
         zh: bool,
+        kind: ProgressKind,
     },
-    Close(i64, String),
+    Close(String, String),
+    WindowNotice(String, String),
     Send(Outgoing, Vec<Photo>),
 }
 
@@ -369,105 +436,221 @@ fn photos(service: &AgentService, item: &Outgoing) -> Vec<Photo> {
 }
 
 impl Link {
-    fn plan(
-        &self,
-        s: &AgentService,
-        cap: Capabilities,
-        now: u64,
-        typing: u64,
-    ) -> Result<Plan, ApiError> {
+    fn window_left(&self, cap: Capabilities, now: u64) -> usize {
+        if cap.messages_per_window == 0 {
+            return usize::MAX;
+        }
         if !cap.any_time
             && self
                 .last_message
                 .is_none_or(|t| now.saturating_sub(t) >= 24 * HOUR)
         {
-            return Ok(Plan::Wait(None));
+            return 0;
         }
-        if self.next_send > now {
-            return Ok(Plan::Wait(Some(self.next_send)));
+        if self.wechat.rate_blocked {
+            return 0;
+        }
+        cap.messages_per_window
+            .saturating_sub(self.wechat.window_used as usize)
+    }
+
+    fn window_close(&self, cap: Capabilities, now: u64) -> Option<u64> {
+        if cap.messages_per_window == 0 || cap.any_time {
+            return None;
+        }
+        self.last_message
+            .map(|at| at.saturating_add(24 * HOUR))
+            .filter(|at| *at > now)
+    }
+
+    fn plan(
+        &mut self,
+        s: &AgentService,
+        cap: Capabilities,
+        now: u64,
+        typing: u64,
+    ) -> Result<Plan, ApiError> {
+        if self.refresh_wechat_can_send(cap, now) {
+            s.inner.store.im_save(self, Changes::default(), now)?;
+        }
+        if self.state == State::Expired {
+            return Ok(Plan::Wait(None));
         }
         let view = s.im_task();
         let running = view
             .as_ref()
             .filter(|v| v.state == TaskState::Running && !v.tidying && self.owns(v, now));
-        if let Some(old) = &self.progress {
-            let paused = view
-                .as_ref()
-                .filter(|v| v.id == old.task && v.state == TaskState::Paused && self.owns(v, now));
-            if let Some(v) = paused {
-                // Keep the same card across questions, takeovers and resumes.
-                let text = closed(Some(v), old.zh);
-                if old.digest != digest(&text) {
-                    return Ok(Plan::Progress {
-                        task: old.task,
-                        edit: Some(old.message),
-                        text,
-                        buttons: Vec::new(),
-                        zh: old.zh,
-                    });
+        if typing != 0 && running.is_none() {
+            return Ok(Plan::Typing(false));
+        }
+        let left = self.window_left(cap, now);
+        if left == 0 {
+            return Ok(Plan::Wait(None));
+        }
+        if self.next_send > now {
+            return Ok(Plan::Wait(Some(self.next_send)));
+        }
+        if cap.update {
+            if let Some(old) = &self.progress {
+                let paused = view.as_ref().filter(|v| {
+                    v.id == old.task && v.state == TaskState::Paused && self.owns(v, now)
+                });
+                if let Some(v) = paused {
+                    // Keep the same card across questions, takeovers and resumes.
+                    let text = closed(Some(v), old.zh);
+                    if old.digest != digest(&text) {
+                        return Ok(Plan::Progress {
+                            task: old.task,
+                            edit: Some(old.message.clone()),
+                            text,
+                            buttons: Vec::new(),
+                            zh: old.zh,
+                            kind: ProgressKind::Card,
+                        });
+                    }
+                } else if running.is_none_or(|v| v.id != old.task) {
+                    let previous = s.history(Some(old.task))?.pop();
+                    return Ok(Plan::Close(
+                        old.message.clone(),
+                        closed(previous.as_ref(), old.zh),
+                    ));
                 }
-            } else if running.is_none_or(|v| v.id != old.task) {
-                let previous = s.history(Some(old.task))?.pop();
-                return Ok(Plan::Close(old.message, closed(previous.as_ref(), old.zh)));
             }
         }
         if let Some(item) = s.inner.store.im_outgoing(&self.platform)? {
             if item.retry > now {
                 return Ok(Plan::Wait(Some(item.retry)));
             }
+            if cap.messages_per_window > 0 {
+                let waiting = s.inner.store.im_waiting(&self.platform)?;
+                if left == 1 && waiting > 1 && !self.wechat.window_notice {
+                    let client = if self.wechat.window_client.is_empty() {
+                        format!("window-{}", item.id)
+                    } else {
+                        format!("window-{}", self.wechat.window_client)
+                    };
+                    return Ok(Plan::WindowNotice(
+                        tr(
+                            self.zh,
+                            "还有内容没发完，回复“继续”接着收。",
+                            "More to come. Reply “continue” to get the rest.",
+                        )
+                        .into(),
+                        client,
+                    ));
+                }
+            }
             let photos = photos(s, &item);
             return Ok(Plan::Send(item, photos));
         }
         let Some(v) = running else {
-            return Ok(Plan::Wait(None));
+            let close = (cap.messages_per_window > 0 && platform_can_send(self, cap, now))
+                .then(|| self.window_close(cap, now))
+                .flatten();
+            return Ok(Plan::Wait(close));
         };
-        let text = progress(v);
         let zh = chinese(&v.request);
-        let edit = self.progress.as_ref().map(|p| p.message);
-        let due = self.progress.as_ref().map_or(0, |p| p.edited + 3000);
-        if cap.update
-            && self.progress_failed != Some(v.id)
-            && now >= due
-            && self
-                .progress
-                .as_ref()
-                .is_none_or(|p| p.digest != digest(&text))
-        {
-            return Ok(Plan::Progress {
-                task: v.id,
-                edit,
-                text,
-                buttons: if cap.buttons {
-                    buttons(v.id, false, zh)
-                } else {
-                    Vec::new()
-                },
-                zh,
-            });
+        let mut wake = (typing > now).then_some(typing);
+        let mut remember = |at: u64| {
+            if at > now {
+                wake = Some(wake.map_or(at, |old| old.min(at)));
+            }
+        };
+        if cap.update {
+            let text = progress(v);
+            let edit = self.progress.as_ref().map(|p| p.message.clone());
+            let due = self.progress.as_ref().map_or(0, |p| p.edited + 3000);
+            if self.progress_failed != Some(v.id)
+                && now >= due
+                && self
+                    .progress
+                    .as_ref()
+                    .is_none_or(|p| p.digest != digest(&text))
+            {
+                return Ok(Plan::Progress {
+                    task: v.id,
+                    edit,
+                    text,
+                    buttons: if cap.buttons {
+                        buttons(v.id, false, zh)
+                    } else {
+                        Vec::new()
+                    },
+                    zh,
+                    kind: ProgressKind::Card,
+                });
+            }
+            remember(due);
+        } else {
+            let notices = self.run_notices(v.id);
+            if !notices.paused && left >= 4 {
+                let ten = v.started_at.saturating_add(10_000);
+                let five = v.started_at.saturating_add(5 * 60_000);
+                if !notices.ten_seconds {
+                    if now >= ten {
+                        return Ok(Plan::Progress {
+                            task: v.id,
+                            edit: None,
+                            text: progress_start(v),
+                            buttons: Vec::new(),
+                            zh,
+                            kind: ProgressKind::Started,
+                        });
+                    }
+                    remember(ten);
+                } else if !notices.five_minutes {
+                    if now >= five {
+                        return Ok(Plan::Progress {
+                            task: v.id,
+                            edit: None,
+                            text: progress_still(v),
+                            buttons: Vec::new(),
+                            zh,
+                            kind: ProgressKind::Still,
+                        });
+                    }
+                    remember(five);
+                }
+            }
         }
         if typing <= now {
-            return Ok(Plan::Typing);
+            return Ok(Plan::Typing(true));
         }
-        Ok(Plan::Wait(Some(if due > now {
-            due.min(typing)
-        } else {
-            typing
-        })))
+        Ok(Plan::Wait(wake.or(Some(typing))))
     }
 
     fn sent(
         &mut self,
         store: &AgentStore,
         plan: Plan,
-        result: Result<Vec<i64>, Failure>,
+        result: Result<Vec<String>, Failure>,
         now: u64,
+        cap: Capabilities,
     ) -> Result<(), ApiError> {
-        let permanent = matches!(
-            result,
-            Err(Failure::Rejected | Failure::Markup | Failure::Unconfirmed)
-        );
-        match plan {
+        let permanent = matches!(result, Err(Failure::Rejected | Failure::Markup));
+        let unconfirmed = matches!(result, Err(Failure::Unconfirmed));
+        let accepted = result.is_ok() || unconfirmed;
+        let counts_window = cap.messages_per_window > 0
+            && match &plan {
+                Plan::Progress { edit, .. } => {
+                    edit.is_none() && (unconfirmed || matches!(&result, Ok(ids) if !ids.is_empty()))
+                }
+                Plan::WindowNotice(..) | Plan::Send(..) => {
+                    unconfirmed || matches!(&result, Ok(ids) if !ids.is_empty())
+                }
+                _ => false,
+            };
+        if counts_window {
+            self.wechat.window_used = self.wechat.window_used.saturating_add(1);
+            self.wechat.unconfirmed = unconfirmed;
+            if cap.spacing > 0 {
+                self.next_send = self.next_send.max(now.saturating_add(cap.spacing));
+            }
+        }
+        let outcome = match plan {
             Plan::Send(mut item, photos) => {
+                let final_part = item.next + 1 == item.parts.len();
+                let mut final_message = None;
                 let media_missing = match &item.parts[item.next] {
                     Part::Screen => photos.is_empty(),
                     Part::Pictures(numbers) => photos.len() < numbers.len(),
@@ -477,12 +660,33 @@ impl Link {
                 let mut advance = false;
                 match result {
                     Ok(ids) => {
+                        if final_part {
+                            final_message = ids.last().cloned();
+                        }
                         item.messages.extend(ids);
                         item.failed |= media_missing;
                         item.media_failed |= media_missing;
+                        self.wechat.rate_retries = None;
                         advance = true;
                     }
-                    Err(Failure::Unconfirmed) => item.state = Delivery::Unconfirmed,
+                    Err(Failure::Unconfirmed) => {
+                        item.unconfirmed = true;
+                        advance = true;
+                    }
+                    Err(Failure::Throttled) if cap.messages_per_window > 0 => {
+                        let count = match self.wechat.rate_retries {
+                            Some((id, count)) if id == item.id => count + 1,
+                            _ => 1,
+                        };
+                        if count >= 3 {
+                            self.wechat.rate_blocked = true;
+                            self.wechat.rate_retries = None;
+                            item.retry = 0;
+                        } else {
+                            self.wechat.rate_retries = Some((item.id, count));
+                            item.retry = self.next_send.max(now.saturating_add(90_000));
+                        }
+                    }
                     Err(_) if permanent => {
                         item.failed = true;
                         item.media_failed |= media_part || media_missing;
@@ -498,15 +702,18 @@ impl Link {
                     if item.next == item.parts.len() {
                         item.state = if item.failed {
                             Delivery::GivenUp
+                        } else if item.unconfirmed {
+                            Delivery::Unconfirmed
                         } else {
                             Delivery::Sent
                         };
                         if let Some(revision) = item.prompt {
-                            if let Some(&message) = item.messages.last().filter(|_| {
-                                self.pause
-                                    .is_some_and(|(id, _, rev)| id == item.task && rev == revision)
-                            }) {
-                                self.prompt = Some((item.task, message, now));
+                            if self
+                                .pause
+                                .is_some_and(|(id, _, rev)| id == item.task && rev == revision)
+                                && item.state != Delivery::GivenUp
+                            {
+                                self.prompt = Some((item.task, final_message, now));
                             }
                         }
                     }
@@ -522,7 +729,7 @@ impl Link {
                                 "图片没能发出，可以在 iVnc 里看",
                                 "A picture could not be sent. Open iVnc to see it.",
                             ),
-                            4096,
+                            cap.max_length,
                         ));
                     }
                 }
@@ -536,20 +743,60 @@ impl Link {
                     now,
                 )
             }
-            Plan::Progress { task, text, zh, .. } => {
-                if let Ok(ids) = result {
-                    if let Some(&message) = ids.first() {
-                        self.progress = Some(Progress {
-                            task,
-                            message,
-                            zh,
-                            edited: now,
-                            digest: digest(&text),
-                        });
+            Plan::WindowNotice(..) => {
+                if accepted || permanent {
+                    self.wechat.window_notice = true;
+                }
+                store.im_save(self, Changes::default(), now)
+            }
+            Plan::Progress {
+                task,
+                text,
+                zh,
+                kind,
+                ..
+            } => {
+                if accepted {
+                    match kind {
+                        ProgressKind::Card => {
+                            if let Ok(ids) = &result {
+                                if let Some(message) = ids.first() {
+                                    self.progress = Some(Progress {
+                                        task,
+                                        message: message.clone(),
+                                        zh,
+                                        edited: now,
+                                        digest: digest(&text),
+                                    });
+                                }
+                            }
+                        }
+                        ProgressKind::Started | ProgressKind::Still => {
+                            let mut notice = self.run_notices(task);
+                            if kind == ProgressKind::Started {
+                                notice.ten_seconds = true;
+                            } else {
+                                notice.five_minutes = true;
+                            }
+                            self.wechat.notices = Some(notice);
+                        }
                     }
                 } else if permanent {
-                    self.progress = None;
-                    self.progress_failed = Some(task);
+                    match kind {
+                        ProgressKind::Card => {
+                            self.progress = None;
+                            self.progress_failed = Some(task);
+                        }
+                        ProgressKind::Started | ProgressKind::Still => {
+                            let mut notice = self.run_notices(task);
+                            if kind == ProgressKind::Started {
+                                notice.ten_seconds = true;
+                            } else {
+                                notice.five_minutes = true;
+                            }
+                            self.wechat.notices = Some(notice);
+                        }
+                    }
                 }
                 store.im_save(self, Changes::default(), now)
             }
@@ -557,9 +804,14 @@ impl Link {
                 self.progress = None;
                 store.im_save(self, Changes::default(), now)
             }
+            Plan::Typing(_) | Plan::Wait(_) => Ok(()),
             _ if result.is_err() => store.im_save(self, Changes::default(), now),
             _ => Ok(()),
+        };
+        if outcome.is_ok() && self.refresh_wechat_can_send(cap, now) {
+            store.im_save(self, Changes::default(), now)?;
         }
+        outcome
     }
 }
 
@@ -615,9 +867,22 @@ mod tests {
             )
             .unwrap();
         let read = || Plan::Send(store.im_outgoing(NAME).unwrap().unwrap(), vec![]);
-        link.sent(&store, read(), Ok(vec![101]), now).unwrap();
+        let cap = Capabilities {
+            update: true,
+            buttons: true,
+            max_length: 4096,
+            any_time: true,
+            links_inside_text: true,
+            albums: true,
+            spacing: 0,
+            messages_per_window: 0,
+            ordered_ids: true,
+            typing_interval: 4000,
+        };
+        link.sent(&store, read(), Ok(vec!["101".into()]), now, cap)
+            .unwrap();
         link.next_send = now + 9000;
-        link.sent(&store, read(), Err(Failure::Rate(9)), now)
+        link.sent(&store, read(), Err(Failure::Rate(9)), now, cap)
             .unwrap();
         drop(store);
         let store = open();
@@ -627,12 +892,6 @@ mod tests {
             None,
             Arc::new(|_| Arc::new(|| Box::pin(std::future::pending()))),
         );
-        let cap = Capabilities {
-            update: true,
-            buttons: true,
-            max_length: 4096,
-            any_time: true,
-        };
         assert!(matches!(
             link.plan(&service, cap, now + 8999, 0).unwrap(),
             Plan::Wait(Some(_))
@@ -642,16 +901,97 @@ mod tests {
             panic!()
         };
         assert_eq!(item.next, 1);
-        assert_eq!(item.messages, [101]);
+        assert_eq!(item.messages, ["101"]);
         assert!(matches!(&item.parts[item.next], Part::Text(s,_) if s[0].text=="part2"));
-        link.sent(&store, plan, Ok(vec![102]), now + 9000).unwrap();
+        link.sent(&store, plan, Ok(vec!["102".into()]), now + 9000, cap)
+            .unwrap();
         assert!(store.im_outgoing(NAME).unwrap().is_none());
-        for id in [101, 102] {
+        for id in ["101", "102"] {
             assert_eq!(store.im_reply(NAME, id, now + 10000).unwrap(), Some(17));
             assert_eq!(
                 store.im_reply(NAME, id, now + 31 * 24 * HOUR).unwrap(),
                 None
             );
         }
+    }
+    #[test]
+    fn an_unconfirmed_question_still_accepts_the_next_answer_without_a_message_id() {
+        let store = AgentStore::in_memory();
+        let now = HOUR;
+        let mut link = Link {
+            platform: NAME.into(),
+            pause: Some((22, None, 7)),
+            ..Default::default()
+        };
+        let out = Outgoing {
+            parts: answer::plain("question?", Vec::new(), 100),
+            task: 22,
+            conversation: Some(17),
+            prompt: Some(7),
+            ..Default::default()
+        };
+        store
+            .im_save(
+                &link,
+                Changes {
+                    enqueue: vec![out],
+                    ..Default::default()
+                },
+                now,
+            )
+            .unwrap();
+        let cap = Capabilities {
+            update: false,
+            buttons: false,
+            max_length: 4000,
+            any_time: false,
+            links_inside_text: false,
+            albums: false,
+            spacing: 3000,
+            messages_per_window: 10,
+            ordered_ids: false,
+            typing_interval: 5000,
+        };
+        let plan = Plan::Send(store.im_outgoing(NAME).unwrap().unwrap(), vec![]);
+        link.sent(&store, plan, Err(Failure::Unconfirmed), now, cap)
+            .unwrap();
+        assert_eq!(link.prompt, Some((22, None, now)));
+    }
+
+    #[test]
+    fn an_unlimited_platform_does_not_refresh_wechat_can_send() {
+        let store = Arc::new(AgentStore::in_memory());
+        let service = AgentService::with_connector(
+            store,
+            None,
+            Arc::new(|_| Arc::new(|| Box::pin(std::future::pending()))),
+        );
+        let now = timestamp();
+        let mut link = Link {
+            platform: NAME.into(),
+            account: Some(Account {
+                id: "42".into(),
+                name: String::new(),
+                language: None,
+            }),
+            state: State::Ok,
+            last_message: Some(now.saturating_sub(25 * HOUR)),
+            ..Default::default()
+        };
+        link.wechat.can_send = true;
+        let cap = Capabilities {
+            update: true,
+            buttons: true,
+            max_length: 4096,
+            any_time: true,
+            links_inside_text: true,
+            albums: true,
+            spacing: 0,
+            messages_per_window: 0,
+            ordered_ids: true,
+            typing_interval: 4000,
+        };
+        let _ = link.plan(&service, cap, now, 0).unwrap();
+        assert!(link.wechat.can_send);
     }
 }

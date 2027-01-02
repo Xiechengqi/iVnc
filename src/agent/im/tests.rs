@@ -28,19 +28,33 @@ const CAP: Capabilities = Capabilities {
     buttons: true,
     max_length: 4096,
     any_time: true,
+    links_inside_text: true,
+    albums: true,
+    spacing: 0,
+    messages_per_window: 0,
+    ordered_ids: true,
+    typing_interval: 4000,
 };
 
 fn account() -> Account {
     Account {
-        id: 42,
+        id: "42".into(),
         name: "Alex".into(),
         language: None,
+    }
+}
+
+fn target() -> Destination {
+    Destination {
+        account: "42".into(),
+        context: String::new(),
+        client_prefix: String::new(),
     }
 }
 fn bound() -> Link {
     Link {
         platform: NAME.into(),
-        bot_id: 12245,
+        bot_id: "12245".into(),
         bot_name: "test_bot".into(),
         token: TOKEN.into(),
         zone: "Asia/Shanghai".into(),
@@ -60,12 +74,13 @@ fn text(id: i64, s: &str) -> Incoming {
     }
 }
 fn accept(link: &mut Link, service: &AgentService, input: Incoming) {
-    let offset = link.offset + 1;
+    let offset = link.position.parse::<i64>().unwrap_or(0) + 1;
     let now = input.received;
     link.receive(
         &service.inner.store,
         Batch {
-            offset,
+            position: offset.to_string(),
+            context_token: None,
             items: vec![(account(), input)],
         },
         CAP,
@@ -209,7 +224,7 @@ impl Fake {
     }
 
     fn attach(&self, s: &AgentService) {
-        s.inner.im.api.set(self.url.clone()).unwrap();
+        s.inner.im.telegram_api.set(self.url.clone()).unwrap();
     }
     fn fault(&self, method: &str, code: u16, body: Value) {
         self.faults
@@ -265,10 +280,10 @@ async fn private_pairing_webhook_wrong_senders_unsupported_media_and_unlink() {
     fake.attach(&service);
     service.spawn_im();
     let hub = &service.inner.im;
-    assert!(hub.slot.lock().unwrap().worker.is_none());
+    assert!(hub.telegram.slot.lock().unwrap().worker.is_none());
     assert!(!service.inner.store.has_im_link().unwrap());
     assert_eq!(
-        service.im_manage("get", &[]).unwrap()["telegram"]["state"],
+        service.im_manage(NAME, "get", &[]).unwrap()["telegram"]["state"],
         "off"
     );
     let mut changes = hub.changes.subscribe();
@@ -306,7 +321,7 @@ async fn private_pairing_webhook_wrong_senders_unsupported_media_and_unlink() {
         assert_eq!(method, "getUpdates");
         assert_eq!(poll["offset"], 7);
         assert!(service.im_task().is_none());
-        let fresh = service.im_manage("code", &[]).unwrap();
+        let fresh = service.im_manage(NAME, "code", &[]).unwrap();
         assert_ne!(start, pair(&fresh));
         fake.send(json!([
             update(7, 91, &start),
@@ -322,12 +337,12 @@ async fn private_pairing_webhook_wrong_senders_unsupported_media_and_unlink() {
             assert_eq!(cmd["commands"].as_array().unwrap().len(), 6);
             assert_eq!(cmd["language_code"], lang);
         }
-        let data = service.im_manage("get", &[]).unwrap();
+        let data = service.im_manage(NAME, "get", &[]).unwrap();
         let info = &data["telegram"];
         assert_eq!(info["account_name"], "Alex");
         assert_eq!(info["state"], "ok");
         assert!(info.get("pairing_link").is_none());
-        assert!(service.im_manage("code", &[]).is_err());
+        assert!(service.im_manage(NAME, "code", &[]).is_err());
         assert!(!info.to_string().contains(TOKEN));
         assert!(service.im_task().is_none());
         let mut media = update(11, 42, "danger");
@@ -339,17 +354,17 @@ async fn private_pairing_webhook_wrong_senders_unsupported_media_and_unlink() {
             .unwrap()
             .contains("text"));
         assert!(service.im_task().is_none());
-        service.im_manage("test", &[]).unwrap();
+        service.im_manage(NAME, "test", &[]).unwrap();
         assert!(fake.ringing().await["text"]
             .as_str()
             .unwrap()
             .contains("Test"));
         let data = service
-            .im_manage("edit", br#"{"send_schedules":false}"#)
+            .im_manage(NAME, "edit", br#"{"send_schedules":false}"#)
             .unwrap();
         assert_eq!(data["send_schedules"], false);
-        service.im_manage("delete", &[]).unwrap();
-        assert!(hub.slot.lock().unwrap().worker.is_none());
+        service.im_manage(NAME, "delete", &[]).unwrap();
+        assert!(hub.telegram.slot.lock().unwrap().worker.is_none());
         assert!(!service.inner.store.has_im_link().unwrap());
         assert!(service.inner.store.im_outgoing(NAME).unwrap().is_none());
     }
@@ -383,10 +398,11 @@ fn pairing_code_lifetime_and_wrong_codes_are_ignored_without_database_writes() {
         link.receive(
             &store,
             Batch {
-                offset: n,
+                position: n.to_string(),
+                context_token: None,
                 items: vec![(
                     Account {
-                        id: n,
+                        id: n.to_string(),
                         name: String::new(),
                         language: None,
                     },
@@ -414,7 +430,7 @@ async fn a_successful_poll_saves_the_recovered_pairing_state() {
     let mut link = Link {
         platform: NAME.into(),
         token: TOKEN.into(),
-        bot_id: 12245,
+        bot_id: "12245".into(),
         bot_name: "test_bot".into(),
         zone: "UTC".into(),
         state: State::InUse,
@@ -431,7 +447,7 @@ async fn a_successful_poll_saves_the_recovered_pairing_state() {
             .filter(|link| link.state == State::Pairing)
     })
     .await;
-    service.im_manage("delete", &[]).unwrap();
+    service.im_manage(NAME, "delete", &[]).unwrap();
 }
 
 #[tokio::test]
@@ -493,7 +509,7 @@ async fn from_chat_without_a_browser_uses_list_then_app_sends_only_the_placed_pi
     assert_eq!(serde_json::to_value(list).unwrap()[0]["im"], NAME);
     fake.send(json!([update(3, 42, "/screen")]));
     fake.next("sendPhoto").await;
-    service.im_manage("delete", &[]).unwrap();
+    service.im_manage(NAME, "delete", &[]).unwrap();
     assert_eq!(service.history(None).unwrap().len(), 1);
     model_server.abort();
 }
@@ -509,7 +525,8 @@ async fn recovery_after_inbox_and_start_duplicate_and_restarted_pause() {
         link.receive(
             &store,
             Batch {
-                offset: 19,
+                position: "19".into(),
+                context_token: None,
                 items: vec![(account(), text(18, "only once"))],
             },
             CAP,
@@ -521,7 +538,7 @@ async fn recovery_after_inbox_and_start_duplicate_and_restarted_pause() {
         let store = open();
         let service = idle(store.clone());
         let mut link = store.im_link(NAME).unwrap().unwrap();
-        assert_eq!(link.offset, 19);
+        assert_eq!(link.position, "19");
         assert_eq!(store.im_incoming(NAME).unwrap().unwrap().id, "18");
         link.drain(&service, CAP, NOW).unwrap();
         let v = service.im_task().unwrap();
@@ -602,7 +619,7 @@ fn confirmed_correction_survives_a_crash_before_the_runner_receives_it() {
         accept(&mut link, &service, old);
         accept(&mut link, &service, text(2, "continue"));
         // No yield to the runner. The resolved text is still in the inbox.
-        assert!(service.inner.im.awaiting_checkpoint());
+        assert!(service.inner.im.awaiting_checkpoint(NAME));
         assert!(store.im_link(NAME).unwrap().unwrap().held.is_none());
         assert!(matches!(store.im_incoming(NAME).unwrap().unwrap().input,
             Input::Control { task: id, action: Action::Continue(Some(value)), .. }
@@ -614,7 +631,7 @@ fn confirmed_correction_survives_a_crash_before_the_runner_receives_it() {
         let service = idle(store.clone());
         let mut link = store.im_link(NAME).unwrap().unwrap();
         link.drain(&service, CAP, NOW).unwrap();
-        eventually(|| (!service.inner.im.awaiting_checkpoint()).then_some(())).await;
+        eventually(|| (!service.inner.im.awaiting_checkpoint(NAME)).then_some(())).await;
         assert!(store.im_incoming(NAME).unwrap().is_none());
     });
     runtime().block_on(async {
@@ -667,7 +684,7 @@ async fn waiting_merges_once_survives_restart_and_stop_never_crosses_task_ids() 
     let chat = eventually(|| restored.im_task().filter(|v| v.id != page.id)).await;
     assert_eq!(chat.request, "start after\nrestart");
     assert!(store.im_link(NAME).unwrap().unwrap().waiting.is_none());
-    restored.im_manage("delete", &[]).unwrap();
+    restored.im_manage(NAME, "delete", &[]).unwrap();
     assert_eq!(restored.im_task().unwrap().id, chat.id);
 }
 
@@ -723,7 +740,7 @@ async fn live_corrections_pause_continue_old_buttons_and_stop_target_the_right_t
     fake.send(json!([update(5, 42, "stop")]));
     eventually(|| service.im_task().filter(|v| v.state == TaskState::Stopped)).await;
     assert_eq!(fake.ringing().await["text"], "Stopped.");
-    service.im_manage("delete", &[]).unwrap();
+    service.im_manage(NAME, "delete", &[]).unwrap();
 }
 
 #[test]
@@ -766,14 +783,14 @@ fn scheduled_prompt_rules_and_result_priority_exclude_other_web_and_mcp_tasks() 
     assert!(words(&prompt).contains("查天气\n哪里？"));
     assert!(matches!(prompt.parts.last(),Some(Part::Text(_,keys)) if keys.len()==2));
     assert!(link.view(&v, CAP, &[], NOW).is_none());
-    link.prompt = Some((42, 71, NOW));
+    link.prompt = Some((42, Some("71".into()), NOW));
     let mut message = text(72, "answer");
-    assert!(!link.addressed(&v, &message));
-    message.reply = Some(71);
-    assert!(link.addressed(&v, &message));
+    assert!(!link.addressed(&v, &message, CAP));
+    message.reply = Some("71".into());
+    assert!(link.addressed(&v, &message, CAP));
     link.conversation = None;
-    assert!(!link.addressed(&v, &text(70, "before")));
-    assert!(link.addressed(&v, &text(72, "after")));
+    assert!(!link.addressed(&v, &text(70, "before"), CAP));
+    assert!(link.addressed(&v, &text(72, "after"), CAP));
     v.question = None;
     v.reason = Some(PauseReason::Takeover);
     assert!(words(&link.view(&v, CAP, &[], NOW).unwrap()).contains("接手"));
@@ -840,7 +857,7 @@ async fn question_reply_and_lost_final_view_are_recovered_once_from_history() {
     assert_eq!(words(&answer), "Arrived");
     answer.state = Delivery::Sent;
     answer.parts.clear();
-    answer.messages.push(555);
+    answer.messages.push("555".into());
     store
         .im_save(
             &link,
@@ -855,7 +872,7 @@ async fn question_reply_and_lost_final_view_are_recovered_once_from_history() {
     link.reconcile(&service, CAP, NOW, true).unwrap();
     assert!(store.im_outgoing(NAME).unwrap().is_none());
     assert_eq!(
-        store.im_reply(NAME, 555, NOW).unwrap(),
+        store.im_reply(NAME, "555", NOW).unwrap(),
         Some(task.conversation)
     );
     server.abort();
@@ -873,7 +890,7 @@ async fn html_tables_nested_links_emoji_boundaries_and_plain_fallback() {
     v.links
         .numbered
         .insert(1, "https://example.test/x?a=1&b=2".into());
-    let parts = answer::result(&v, "", 4096);
+    let parts = answer::result(&v, "", CAP);
     let Part::Text(spans, _) = &parts[0] else {
         panic!()
     };
@@ -882,7 +899,7 @@ async fn html_tables_nested_links_emoji_boundaries_and_plain_fallback() {
         400,
         json!({"ok":false,"error_code":400,"description":"Bad Request: can't parse entities"}),
     );
-    bot.text(42, spans, &[], false).await.unwrap();
+    bot.text(&target(), "", spans, &[], false).await.unwrap();
     let html = fake.next("sendMessage").await;
     let plain = fake.next("sendMessage").await;
     let html = html["text"].as_str().unwrap();
@@ -896,7 +913,7 @@ async fn html_tables_nested_links_emoji_boundaries_and_plain_fallback() {
     );
     let long = "🖼&".repeat(3200);
     v.summary = Some(format!("**[{long}](link 1)**"));
-    let parts = answer::result(&v, "", 4096);
+    let parts = answer::result(&v, "", CAP);
     assert_eq!(parts.len(), 3);
     let mut joined = String::new();
     for part in parts {
@@ -904,7 +921,7 @@ async fn html_tables_nested_links_emoji_boundaries_and_plain_fallback() {
         let text: String = spans.iter().map(|s| s.text.as_str()).collect();
         assert!(text.encode_utf16().count() <= 4096);
         joined.push_str(&text);
-        bot.text(42, &spans, &[], false).await.unwrap();
+        bot.text(&target(), "", &spans, &[], false).await.unwrap();
         let msg = fake.next("sendMessage").await;
         let html = msg["text"].as_str().unwrap();
         assert!(html.starts_with("<b><a href=") && html.ends_with("</a></b>"));
@@ -933,9 +950,9 @@ async fn photos_use_albums_and_document_fallback_and_need_explicit_placements() 
             ..Default::default()
         });
     }
-    assert_eq!(answer::result(&v, "", 4096).len(), 1);
+    assert_eq!(answer::result(&v, "", CAP).len(), 1);
     v.placements = (1..=12).map(|n| (0, n)).collect();
-    let parts = answer::result(&v, "", 4096);
+    let parts = answer::result(&v, "", CAP);
     assert!(matches!(&parts[1],Part::Pictures(numbers) if numbers.len()==10));
     assert!(matches!(&parts[2],Part::Pictures(numbers) if numbers==&[11,12]));
     let photo = || Photo {
@@ -943,8 +960,10 @@ async fn photos_use_albums_and_document_fallback_and_need_explicit_placements() 
         caption: "Cat\nhttps://local.test".into(),
     };
     assert_eq!(
-        bot.pictures(42, &[photo(), photo()]).await.unwrap(),
-        [31, 32]
+        bot.pictures(&target(), "", &[photo(), photo()])
+            .await
+            .unwrap(),
+        ["31", "32"]
     );
     let album = fake.next("sendMediaGroup").await;
     assert!(album["multipart"]
@@ -956,7 +975,7 @@ async fn photos_use_albums_and_document_fallback_and_need_explicit_placements() 
         400,
         json!({"ok":false,"error_code":400,"description":"photo too small"}),
     );
-    bot.pictures(42, &[photo()]).await.unwrap();
+    bot.pictures(&target(), "", &[photo()]).await.unwrap();
     let doc = fake.next("sendDocument").await;
     assert!(doc["multipart"]
         .as_str()
@@ -993,7 +1012,7 @@ async fn transport_and_bot_errors_never_expose_the_request_address_or_body() {
     ] {
         fake.fault("sendMessage",status,json!({"ok":false,"error_code":status,"description":format!("bot{TOKEN} sensitive text"),"parameters":{"retry_after":9}}));
         let err = bot
-            .text(42, &[Span::plain("sensitive text")], &[], false)
+            .text(&target(), "", &[Span::plain("sensitive text")], &[], false)
             .await
             .unwrap_err();
         assert_eq!(err, want);
@@ -1003,7 +1022,7 @@ async fn transport_and_bot_errors_never_expose_the_request_address_or_body() {
     }
     fake.fault("sendMessage", 200, json!({"ok":true,"result":{}}));
     assert_eq!(
-        bot.text(42, &[Span::plain("test")], &[], false)
+        bot.text(&target(), "", &[Span::plain("test")], &[], false)
             .await
             .unwrap_err(),
         Failure::Unconfirmed
@@ -1046,6 +1065,7 @@ async fn bot_conflict_retries_and_invalid_token_stops_polling() {
         service
             .inner
             .im
+            .telegram
             .slot
             .lock()
             .unwrap()
@@ -1090,7 +1110,7 @@ async fn reply_switches_back_and_new_expired_or_deleted_conversations_start_fres
         )
         .unwrap();
     let mut delivered = store.im_outgoing(NAME).unwrap().unwrap();
-    delivered.messages = vec![51];
+    delivered.messages = vec!["51".into()];
     delivered.parts.clear();
     delivered.state = Delivery::Sent;
     store
@@ -1104,7 +1124,7 @@ async fn reply_switches_back_and_new_expired_or_deleted_conversations_start_fres
         )
         .unwrap();
     let mut reply = text(3, "follow up");
-    reply.reply = Some(51);
+    reply.reply = Some("51".into());
     accept(&mut link, &service, reply);
     let follow = service.im_task().unwrap();
     assert_eq!(follow.conversation, stopped[0]);
@@ -1166,7 +1186,7 @@ async fn restart_closes_the_saved_progress_card_before_delivering_the_reply() {
     let mut link = bound();
     link.progress = Some(Progress {
         task: 22,
-        message: 91,
+        message: "91".into(),
         edited: NOW,
         zh: true,
         digest: digest("running"),
@@ -1188,7 +1208,7 @@ async fn restart_closes_the_saved_progress_card_before_delivering_the_reply() {
     assert_eq!(close["message_id"], 91);
     assert_eq!(close["reply_markup"]["inline_keyboard"], json!([]));
     assert_eq!(fake.ringing().await["text"], "answer");
-    service.im_manage("delete", &[]).unwrap();
+    service.im_manage(NAME, "delete", &[]).unwrap();
 }
 
 #[tokio::test]
@@ -1223,15 +1243,15 @@ async fn interrupted_delivery_retries_the_failed_part_without_resending_the_firs
     assert_eq!(fake.ringing().await["text"], "again");
     let retry = eventually(|| store.im_outgoing(NAME).unwrap().filter(|o| o.retry != 0)).await;
     assert_eq!(retry.next, 1);
-    assert_eq!(retry.messages, [444]);
+    assert_eq!(retry.messages, ["444"]);
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(3)).await;
     tokio::time::resume();
     assert_eq!(fake.ringing().await["text"], "again");
     eventually(|| store.im_outgoing(NAME).unwrap().is_none().then_some(())).await;
-    assert_eq!(store.im_reply(NAME, 444, timestamp()).unwrap(), Some(99));
-    assert_eq!(store.im_reply(NAME, 1000, timestamp()).unwrap(), Some(99));
-    service.im_manage("delete", &[]).unwrap();
+    assert_eq!(store.im_reply(NAME, "444", timestamp()).unwrap(), Some(99));
+    assert_eq!(store.im_reply(NAME, "1000", timestamp()).unwrap(), Some(99));
+    service.im_manage(NAME, "delete", &[]).unwrap();
 }
 
 #[test]
@@ -1545,7 +1565,7 @@ async fn only_telegram_error_json_controls_what_a_status_means() {
         ] {
             fake.fault("sendMessage", status, body);
             assert_eq!(
-                bot.text(42, &[Span::plain("test")], &[], false)
+                bot.text(&target(), "", &[Span::plain("test")], &[], false)
                     .await
                     .unwrap_err(),
                 Failure::Network
@@ -1564,7 +1584,7 @@ async fn only_telegram_error_json_controls_what_a_status_means() {
             json!({"ok":false,"error_code":code,"description":"Telegram error"}),
         );
         assert_eq!(
-            bot.text(42, &[Span::plain("test")], &[], false)
+            bot.text(&target(), "", &[Span::plain("test")], &[], false)
                 .await
                 .unwrap_err(),
             want
@@ -1597,7 +1617,7 @@ fn chat_language_is_kept_for_commands_media_old_buttons_and_age_notices() {
     button.input = Input::Button {
         query: "q".into(),
         data: "stop:99".into(),
-        message: 1,
+        message: "1".into(),
     };
     let replies = link.handle(&service, &mut button, CAP).unwrap();
     assert!(matches!(&replies[0].parts[0], Part::Callback(_, text) if text=="这件事已经结束了"));
@@ -1627,7 +1647,8 @@ fn chat_language_is_kept_for_commands_media_old_buttons_and_age_notices() {
         .receive(
             &store,
             Batch {
-                offset: 1,
+                position: "1".into(),
+                context_token: None,
                 items: vec![(sender, text(1, &start))],
             },
             CAP,
@@ -1689,24 +1710,24 @@ async fn proxy_is_public_without_credentials_and_a_bare_same_address_keeps_them(
         .store
         .im_save(&link, Changes::default(), NOW)
         .unwrap();
-    let public = service.im_manage("get", &[]).unwrap()["telegram"].clone();
+    let public = service.im_manage(NAME, "get", &[]).unwrap()["telegram"].clone();
     assert_eq!(public["proxy"], "http://127.0.0.1:9");
     assert_eq!(public["proxy_auth"], true);
     assert!(!public.to_string().contains("user") && !public.to_string().contains("pass"));
     service
-        .im_manage("edit", br#"{"proxy":"http://127.0.0.1:9"}"#)
+        .im_manage(NAME, "edit", br#"{"proxy":"http://127.0.0.1:9"}"#)
         .unwrap();
     assert_eq!(
         service.inner.store.im_link(NAME).unwrap().unwrap().proxy,
         "http://user:pass@127.0.0.1:9"
     );
     service
-        .im_manage("edit", br#"{"proxy":"http://127.0.0.1:8"}"#)
+        .im_manage(NAME, "edit", br#"{"proxy":"http://127.0.0.1:8"}"#)
         .unwrap();
     let link = service.inner.store.im_link(NAME).unwrap().unwrap();
     assert_eq!(link.proxy, "http://127.0.0.1:8");
     assert_eq!(link.public(NOW)["proxy_auth"], false);
-    service.im_manage("delete", &[]).unwrap();
+    service.im_manage(NAME, "delete", &[]).unwrap();
 }
 
 #[tokio::test]
@@ -1733,7 +1754,7 @@ async fn posting_the_same_bot_with_the_public_proxy_keeps_saved_credentials() {
             .and_then(|(_, auth)| auth.clone())
     };
     assert_eq!(auth, Some("Basic dXNlcjpwYXNz".into()));
-    service.im_manage("delete", &[]).unwrap();
+    service.im_manage(NAME, "delete", &[]).unwrap();
 }
 
 #[test]
@@ -1762,7 +1783,7 @@ fn scheduled_questions_promote_only_after_quiet_time_and_otherwise_say_to_quote(
     let prompt = quiet.view(&v, CAP, &[], NOW).unwrap();
     assert!(!words(&prompt).contains("回复（引用）"));
     assert_eq!(quiet.conversation, Some(88));
-    assert!(quiet.addressed(&v, &text(1, "可以")));
+    assert!(quiet.addressed(&v, &text(1, "可以"), CAP));
     let mut takeover = v.clone();
     takeover.reason = Some(PauseReason::Takeover);
     takeover.question = None;
@@ -1837,7 +1858,7 @@ async fn command_words_reach_the_paused_task_shown_here_despite_another_conversa
     link.conversation = Some(task.conversation + 1000);
     link.last_message = Some(NOW);
     link.pause = Some((task.id, task.reason, task.revision));
-    link.prompt = Some((task.id, 55, NOW - 1));
+    link.prompt = Some((task.id, Some("55".into()), NOW - 1));
 
     let mut status = text(1, "状态");
     let replies = link.handle(&service, &mut status, CAP).unwrap();
@@ -1880,7 +1901,7 @@ async fn replacing_the_token_of_the_same_bot_preserves_the_link_and_outbox() {
     let store = &service.inner.store;
     let mut existing = bound();
     existing.state = State::TokenInvalid;
-    existing.offset = 77;
+    existing.position = "77".into();
     existing.through = 20;
     existing.conversation = Some(33);
     existing.zh = true;
@@ -1902,11 +1923,11 @@ async fn replacing_the_token_of_the_same_bot_preserves_the_link_and_outbox() {
     assert!(public.get("pairing_link").is_none());
     let replaced = store.im_link(NAME).unwrap().unwrap();
     assert_eq!(replaced.token, "12245:NEW_bot_token");
-    assert_eq!(replaced.offset, 77);
+    assert_eq!(replaced.position, "77");
     assert_eq!(replaced.through, 20);
     assert_eq!(replaced.conversation, Some(33));
     assert!(replaced.zh);
-    assert_eq!(replaced.account.as_ref().unwrap().id, 42);
+    assert_eq!(replaced.account.as_ref().unwrap().id, "42");
     assert_eq!(store.im_outgoing(NAME).unwrap().unwrap().id, unsent);
     fake.fault(
         "getMe",
@@ -1922,7 +1943,7 @@ async fn replacing_the_token_of_the_same_bot_preserves_the_link_and_outbox() {
             .code,
         "im_linked"
     );
-    service.im_manage("delete", &[]).unwrap();
+    service.im_manage(NAME, "delete", &[]).unwrap();
 }
 
 #[tokio::test]
@@ -1955,7 +1976,7 @@ async fn a_refused_part_does_not_drop_the_following_parts() {
     assert_eq!(fake.ringing().await["text"], "first");
     assert_eq!(fake.ringing().await["text"], "part");
     eventually(|| store.im_outgoing(NAME).unwrap().is_none().then_some(())).await;
-    service.im_manage("delete", &[]).unwrap();
+    service.im_manage(NAME, "delete", &[]).unwrap();
 }
 
 #[tokio::test]
@@ -1991,7 +2012,7 @@ async fn a_missing_picture_is_explained_once_and_the_explanation_does_not_loop()
         tokio::task::yield_now().await;
     }
     assert!(fake.calls.try_recv().is_err());
-    service.im_manage("delete", &[]).unwrap();
+    service.im_manage(NAME, "delete", &[]).unwrap();
 }
 
 #[tokio::test(start_paused = true)]
@@ -2012,17 +2033,1367 @@ async fn picture_uploads_can_take_longer_than_the_normal_request_timeout() {
         let _ = axum::serve(listener, router).await;
     });
     let service = configured();
-    service.inner.im.api.set(url).unwrap();
+    service.inner.im.telegram_api.set(url).unwrap();
     let bot = Telegram::new(&service.inner.im, TOKEN, "").unwrap();
     let photo = Photo {
         jpeg: vec![1, 2, 3],
         caption: String::new(),
     };
-    let upload = tokio::spawn(async move { bot.pictures(42, &[photo]).await });
+    let upload = tokio::spawn(async move { bot.pictures(&target(), "", &[photo]).await });
     for _ in 0..4 {
         tokio::task::yield_now().await;
     }
     tokio::time::advance(Duration::from_secs(16)).await;
-    assert_eq!(upload.await.unwrap().unwrap(), [77]);
+    assert_eq!(upload.await.unwrap().unwrap(), ["77"]);
     server.abort();
+}
+
+// ---- WeChat iLink fake and tests ----
+
+struct WeState {
+    inbox: tokio::sync::Mutex<mpsc::UnboundedReceiver<Value>>,
+    statuses: Mutex<VecDeque<Value>>,
+    update_results: Mutex<VecDeque<Value>>,
+    send_results: Mutex<VecDeque<Value>>,
+    qrcodes: Mutex<Vec<Value>>,
+    status_queries: Mutex<Vec<(String, Option<String>)>>,
+    status_times: Mutex<Vec<tokio::time::Instant>>,
+    uploads: Mutex<Vec<(Value, Vec<u8>)>>,
+    upload_requests: Mutex<Vec<Value>>,
+    send_requests: Mutex<Vec<Value>>,
+    typing: Mutex<Vec<Value>>,
+    notifystarts: std::sync::atomic::AtomicUsize,
+    ids: AtomicI64,
+}
+
+struct WeFake {
+    url: String,
+    host: String,
+    updates: mpsc::UnboundedSender<Value>,
+    calls: mpsc::UnboundedReceiver<(String, Value)>,
+    state: Arc<WeState>,
+    server: JoinHandle<()>,
+}
+
+impl Drop for WeFake {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+impl WeFake {
+    async fn new() -> Self {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let host = listener.local_addr().unwrap().to_string();
+        let (observed, calls) = mpsc::unbounded_channel();
+        let (updates, inbox) = mpsc::unbounded_channel();
+        let state = Arc::new(WeState {
+            inbox: tokio::sync::Mutex::new(inbox),
+            statuses: Mutex::new(VecDeque::new()),
+            update_results: Mutex::new(VecDeque::new()),
+            send_results: Mutex::new(VecDeque::new()),
+            qrcodes: Mutex::new(Vec::new()),
+            status_queries: Mutex::new(Vec::new()),
+            status_times: Mutex::new(Vec::new()),
+            uploads: Mutex::new(Vec::new()),
+            upload_requests: Mutex::new(Vec::new()),
+            send_requests: Mutex::new(Vec::new()),
+            typing: Mutex::new(Vec::new()),
+            notifystarts: std::sync::atomic::AtomicUsize::new(0),
+            ids: AtomicI64::new(8000),
+        });
+        fn observe(observed: &mpsc::UnboundedSender<(String, Value)>, name: &str, body: Value) {
+            observed.send((name.into(), body)).ok();
+        }
+        let qr_state = state.clone();
+        let qr_observed = observed.clone();
+        let status_state = state.clone();
+        let status_observed = observed.clone();
+        let updates_state = state.clone();
+        let updates_observed = observed.clone();
+        let send_state = state.clone();
+        let send_observed = observed.clone();
+        let upload_url_state = state.clone();
+        let upload_url_observed = observed.clone();
+        let upload_state = state.clone();
+        let upload_observed = observed.clone();
+        let config_state = state.clone();
+        let config_observed = observed.clone();
+        let typing_state = state.clone();
+        let typing_observed = observed.clone();
+        let start_state = state.clone();
+        let start_observed = observed.clone();
+        let upload_base = url.clone();
+        let router = Router::new()
+            .route(
+                "/ilink/bot/get_bot_qrcode",
+                post(move |body: Bytes| {
+                    let state = qr_state.clone();
+                    let observed = qr_observed.clone();
+                    async move {
+                        let body: Value = serde_json::from_slice(&body).unwrap_or_default();
+                        observe(&observed, "get_bot_qrcode", body.clone());
+                        state.qrcodes.lock().unwrap().push(body);
+                        let n = state.qrcodes.lock().unwrap().len();
+                        Json(json!({"qrcode":format!("qr{n}"),"qrcode_img_content":format!("content{n}")}))
+                    }
+                }),
+            )
+            .route(
+                "/ilink/bot/get_qrcode_status",
+                axum::routing::get(
+                    move |axum::extract::Query(query): axum::extract::Query<
+                        std::collections::HashMap<String, String>,
+                    >| {
+                        let state = status_state.clone();
+                        let observed = status_observed.clone();
+                        async move {
+                            let qrcode = query.get("qrcode").cloned().unwrap_or_default();
+                            let digits = query.get("verify_code").cloned();
+                            state
+                                .status_queries
+                                .lock()
+                                .unwrap()
+                                .push((qrcode.clone(), digits.clone()));
+                            state
+                                .status_times
+                                .lock()
+                                .unwrap()
+                                .push(tokio::time::Instant::now());
+                            observe(
+                                &observed,
+                                "get_qrcode_status",
+                                json!({"qrcode":qrcode,"verify_code":digits}),
+                            );
+                            let value = state
+                                .statuses
+                                .lock()
+                                .unwrap()
+                                .pop_front()
+                                .unwrap_or_else(|| json!({"status":"wait"}));
+                            Json(value)
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/ilink/bot/getupdates",
+                post(move |body: Bytes| {
+                    let state = updates_state.clone();
+                    let observed = updates_observed.clone();
+                    async move {
+                        let body: Value = serde_json::from_slice(&body).unwrap_or_default();
+                        observe(&observed, "getupdates", body);
+                        if let Some(value) = state.update_results.lock().unwrap().pop_front() {
+                            return Json(value);
+                        }
+                        let value = state
+                            .inbox
+                            .lock()
+                            .await
+                            .recv()
+                            .await
+                            .unwrap_or_else(|| json!({"msgs":[]}));
+                        Json(value)
+                    }
+                }),
+            )
+            .route(
+                "/ilink/bot/sendmessage",
+                post(move |body: Bytes| {
+                    let state = send_state.clone();
+                    let observed = send_observed.clone();
+                    async move {
+                        let body: Value = serde_json::from_slice(&body).unwrap_or_default();
+                        state.send_requests.lock().unwrap().push(body.clone());
+                        observe(&observed, "sendmessage", body);
+                        if let Some(value) = state.send_results.lock().unwrap().pop_front() {
+                            return Json(value);
+                        }
+                        let id = state.ids.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({"message_id":id}))
+                    }
+                }),
+            )
+            .route(
+                "/ilink/bot/getuploadurl",
+                post(move |body: Bytes| {
+                    let state = upload_url_state.clone();
+                    let observed = upload_url_observed.clone();
+                    let upload_base = upload_base.clone();
+                    async move {
+                        let body: Value = serde_json::from_slice(&body).unwrap_or_default();
+                        state.upload_requests.lock().unwrap().push(body.clone());
+                        observe(&observed, "getuploadurl", body);
+                        Json(json!({"upload_full_url":format!("{upload_base}/upload")}))
+                    }
+                }),
+            )
+            .route(
+                "/upload",
+                post(move |headers: HeaderMap, body: Bytes| {
+                    let state = upload_state.clone();
+                    let observed = upload_observed.clone();
+                    async move {
+                        let meta = json!({
+                            "content_type":headers.get(axum::http::header::CONTENT_TYPE).and_then(|v|v.to_str().ok()),
+                        });
+                        observe(&observed, "upload", meta.clone());
+                        state
+                            .uploads
+                            .lock()
+                            .unwrap()
+                            .push((meta, body.to_vec()));
+                        (
+                            [("x-encrypted-param", "uploaded-param")],
+                            Json(json!({"ret":0})),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/ilink/bot/getconfig",
+                post(move |body: Bytes| {
+                    let state = config_state.clone();
+                    let observed = config_observed.clone();
+                    async move {
+                        let body: Value = serde_json::from_slice(&body).unwrap_or_default();
+                        observe(&observed, "getconfig", body);
+                        let _ = state;
+                        Json(json!({"typing_ticket":"ticket"}))
+                    }
+                }),
+            )
+            .route(
+                "/ilink/bot/sendtyping",
+                post(move |body: Bytes| {
+                    let state = typing_state.clone();
+                    let observed = typing_observed.clone();
+                    async move {
+                        let body: Value = serde_json::from_slice(&body).unwrap_or_default();
+                        state.typing.lock().unwrap().push(body.clone());
+                        observe(&observed, "sendtyping", body);
+                        Json(json!({"ret":0}))
+                    }
+                }),
+            )
+            .route(
+                "/msg/notifystart",
+                post(move |body: Bytes| {
+                    let state = start_state.clone();
+                    let observed = start_observed.clone();
+                    async move {
+                        let body: Value = serde_json::from_slice(&body).unwrap_or_default();
+                        state
+                            .notifystarts
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        observe(&observed, "notifystart", body);
+                        Json(json!({"ret":0}))
+                    }
+                }),
+            );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        Self {
+            url,
+            host,
+            updates,
+            calls,
+            state,
+            server,
+        }
+    }
+
+    fn attach(&self, service: &AgentService) {
+        service.inner.im.wechat_api.set(self.url.clone()).unwrap();
+    }
+
+    fn push_status(&self, value: Value) {
+        self.state.statuses.lock().unwrap().push_back(value);
+    }
+
+    fn push_update(&self, position: &str, msgs: Value) {
+        self.updates
+            .send(json!({"msgs":msgs,"get_updates_buf":position,"longpolling_timeout_ms":100}))
+            .unwrap();
+    }
+
+    fn push_update_result(&self, value: Value) {
+        self.state.update_results.lock().unwrap().push_back(value);
+    }
+
+    fn push_send_result(&self, value: Value) {
+        self.state.send_results.lock().unwrap().push_back(value);
+    }
+
+    async fn next(&mut self, method: &str) -> Value {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let (name, value) = self.calls.recv().await.unwrap();
+                if name == method {
+                    return value;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("did not receive WeChat {method}"))
+    }
+}
+
+fn wechat_account() -> Account {
+    Account {
+        id: "wechat-user".into(),
+        name: String::new(),
+        language: None,
+    }
+}
+
+fn wechat_target() -> Destination {
+    Destination {
+        account: "wechat-user".into(),
+        context: "ctx".into(),
+        client_prefix: "test-prefix".into(),
+    }
+}
+
+fn wechat_bound() -> Link {
+    Link {
+        platform: WECHAT.into(),
+        token: "wechat-secret-token".into(),
+        bot_id: "bot-1".into(),
+        zone: "Asia/Shanghai".into(),
+        state: State::Ok,
+        send_schedules: true,
+        account: Some(wechat_account()),
+        last_message: Some(timestamp()),
+        wechat: WechatLink {
+            context_token: "ctx".into(),
+            client_prefix: "test-prefix".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+fn wechat_text(id: &str, text: &str) -> Value {
+    json!({
+        "message_type":1,
+        "message_state":2,
+        "message_id":id,
+        "from_user_id":"wechat-user",
+        "create_time_ms":timestamp(),
+        "context_token":"ctx-new",
+        "item_list":[{"type":1,"text_item":{"text":text}}],
+    })
+}
+
+#[tokio::test]
+async fn wechat_login_digits_redirect_renewal_expiry_and_other_user() {
+    let fake = WeFake::new().await;
+    let service = configured();
+    fake.attach(&service);
+    let public = || service.im_wechat_public().unwrap();
+
+    fake.push_status(json!({"status":"scaned_but_redirect","redirect_host":"evil.example"}));
+    let first = service.im_link_wechat(br#"{"zone":"UTC"}"#).await.unwrap();
+    assert_eq!(first["linked"], false);
+    assert_eq!(first["login"]["state"], "wait");
+    assert!(first["login"]["qr"]
+        .as_str()
+        .unwrap()
+        .starts_with("content"));
+    eventually(|| (public()["login"]["state"] == "failed").then_some(())).await;
+
+    for value in [
+        json!({"status":"scaned_but_redirect","redirect_host":fake.host}),
+        json!({"status":"need_verifycode"}),
+        json!({"status":"need_verifycode"}),
+        json!({"status":"scaned"}),
+        json!({"status":"confirmed","bot_token":"new-secret-token","ilink_bot_id":99,
+            "baseurl":fake.url,"ilink_user_id":"wechat-user"}),
+    ] {
+        fake.push_status(value);
+    }
+    service
+        .im_link_wechat(br#"{"zone":"Asia/Shanghai"}"#)
+        .await
+        .unwrap();
+    eventually(|| (public()["login"]["state"] == "digits").then_some(())).await;
+    service.im_wechat_digits(br#"{"digits":"0000"}"#).unwrap();
+    eventually(|| (public()["login"]["state"] == "wrong_digits").then_some(())).await;
+    service.im_wechat_digits(br#"{"digits":"1234"}"#).unwrap();
+    eventually(|| {
+        service
+            .inner
+            .store
+            .im_link(WECHAT)
+            .unwrap()
+            .filter(|link| link.state == State::Ok)
+    })
+    .await;
+    let link = service.inner.store.im_link(WECHAT).unwrap().unwrap();
+    assert_eq!(link.token, "new-secret-token");
+    assert_eq!(link.bot_id, "99");
+    assert_eq!(link.wechat.base, fake.url);
+    assert_eq!(link.zone, "Asia/Shanghai");
+    assert!(public()["login"].is_null());
+    {
+        let queries = fake.state.status_queries.lock().unwrap();
+        assert!(queries
+            .iter()
+            .any(|(_, digits)| digits.as_deref() == Some("0000")));
+        assert!(queries
+            .iter()
+            .any(|(_, digits)| digits.as_deref() == Some("1234")));
+    }
+
+    fake.push_status(
+        json!({"status":"confirmed","bot_token":"other-token","ilink_bot_id":99,
+        "baseurl":fake.url,"ilink_user_id":"other-user"}),
+    );
+    service.im_link_wechat(br#"{"zone":"UTC"}"#).await.unwrap();
+    eventually(|| (public()["login"]["state"] == "linked_other").then_some(())).await;
+    assert_eq!(
+        service.inner.store.im_link(WECHAT).unwrap().unwrap().token,
+        "new-secret-token"
+    );
+    let last_qr = fake.state.qrcodes.lock().unwrap().last().unwrap().clone();
+    assert_eq!(last_qr["local_token_list"], json!(["new-secret-token"]));
+
+    service.im_manage(WECHAT, "delete", &[]).unwrap();
+    service.im_wechat_cancel_login().unwrap();
+    let before = fake.state.qrcodes.lock().unwrap().len();
+    for _ in 0..4 {
+        fake.push_status(json!({"status":"expired"}));
+    }
+    service.im_link_wechat(br#"{"zone":"UTC"}"#).await.unwrap();
+    eventually(|| (public()["login"]["state"] == "expired").then_some(())).await;
+    assert_eq!(fake.state.qrcodes.lock().unwrap().len(), before + 4);
+    let _ = &fake;
+}
+
+#[tokio::test]
+async fn wechat_receives_voice_quotes_duplicates_and_ignores_strangers_and_groups() {
+    let mut fake = WeFake::new().await;
+    let service = configured();
+    fake.attach(&service);
+    let mut link = wechat_bound();
+    link.last_message = Some(timestamp());
+    service
+        .inner
+        .store
+        .im_save(&link, Changes::default(), timestamp())
+        .unwrap();
+    service.spawn_wechat();
+    fake.next("getupdates").await;
+
+    let stranger = json!({"message_type":1,"message_state":2,"message_id":"s1",
+        "from_user_id":"stranger","create_time_ms":timestamp(),
+        "item_list":[{"type":1,"text_item":{"text":"do not obey"}}]});
+    let group = json!({"message_type":1,"message_state":2,"message_id":"g1",
+        "from_user_id":"wechat-user","group_id":"room","create_time_ms":timestamp(),
+        "item_list":[{"type":1,"text_item":{"text":"group"}}]});
+    let voice = json!({"message_type":1,"message_state":2,"message_id":"v1",
+        "from_user_id":"wechat-user","create_time_ms":timestamp(),"context_token":"ctx-voice",
+        "item_list":[{"type":3,"voice_item":{"text":"voice request"}}]});
+    fake.push_update("p1", json!([stranger, group, voice]));
+    let task = eventually(|| service.im_task().filter(|v| v.request == "voice request")).await;
+    assert_eq!(task.im.as_deref(), Some(WECHAT));
+    eventually(|| {
+        service
+            .inner
+            .store
+            .im_link(WECHAT)
+            .unwrap()
+            .filter(|link| link.position == "p1" && link.wechat.context_token == "ctx-voice")
+    })
+    .await;
+
+    fake.push_update("p2", json!([voice]));
+    eventually(|| {
+        service
+            .inner
+            .store
+            .im_link(WECHAT)
+            .unwrap()
+            .filter(|link| link.position == "p2" && link.waiting.is_none())
+    })
+    .await;
+
+    let mut quoted = wechat_text("q1", "more detail");
+    quoted["ref_msg"] = json!({"svr_id":"7999"});
+    fake.push_update("p3", json!([quoted]));
+    eventually(|| {
+        service
+            .im_task()
+            .filter(|v| v.corrections.iter().any(|text| text == "more detail"))
+    })
+    .await;
+    service.im_manage(WECHAT, "delete", &[]).unwrap();
+}
+
+fn saved_wechat_link(service: &AgentService) -> Link {
+    service.inner.store.im_link(WECHAT).unwrap().unwrap()
+}
+
+fn wechat_outgoing(text: &str) -> Outgoing {
+    Outgoing {
+        parts: vec![Part::Text(vec![Span::plain(text)], Vec::new())],
+        ..Default::default()
+    }
+}
+
+fn save_wechat_link(service: &AgentService, mut link: Link) {
+    link.wechat.context_token = "ctx".into();
+    service
+        .inner
+        .store
+        .im_save(&link, Changes::default(), timestamp())
+        .unwrap();
+}
+
+async fn deliver_wechat_now(service: &AgentService) {
+    eventually(|| {
+        service
+            .inner
+            .store
+            .im_link(WECHAT)
+            .unwrap()
+            .filter(|link| link.next_send != 0)
+    })
+    .await;
+    let mut link = service.inner.store.im_link(WECHAT).unwrap().unwrap();
+    link.next_send = 0;
+    service
+        .inner
+        .store
+        .im_save(&link, Changes::default(), timestamp())
+        .unwrap();
+    service.inner.im.wake.send_replace(());
+    tokio::task::yield_now().await;
+}
+
+async fn retry_wechat_outgoing_now(service: &AgentService) {
+    eventually(|| {
+        let item = service.inner.store.im_outgoing(WECHAT).unwrap();
+        item.filter(|item| item.retry != 0)
+    })
+    .await;
+    let mut link = service.inner.store.im_link(WECHAT).unwrap().unwrap();
+    link.next_send = 0;
+    let mut item = service.inner.store.im_outgoing(WECHAT).unwrap().unwrap();
+    item.retry = 0;
+    service
+        .inner
+        .store
+        .im_save(
+            &link,
+            Changes {
+                delivery: Some(&item),
+                ..Default::default()
+            },
+            timestamp(),
+        )
+        .unwrap();
+    service.inner.im.wake.send_replace(());
+    tokio::task::yield_now().await;
+}
+
+#[tokio::test]
+async fn wechat_unconfirmed_text_continues_and_finishes_unconfirmed() {
+    let mut fake = WeFake::new().await;
+    let service = configured();
+    fake.attach(&service);
+    save_wechat_link(&service, wechat_bound());
+    let spans = vec![
+        Span {
+            text: "bold".into(),
+            bold: true,
+            link: None,
+        },
+        Span {
+            text: "link".into(),
+            bold: false,
+            link: Some("https://example.test/a".into()),
+        },
+    ];
+    let out = Outgoing {
+        parts: vec![
+            Part::Text(spans, Vec::new()),
+            Part::Text(vec![Span::plain("second")], Vec::new()),
+        ],
+        ..Default::default()
+    };
+    service
+        .inner
+        .store
+        .im_save(
+            &saved_wechat_link(&service),
+            Changes {
+                enqueue: vec![out],
+                ..Default::default()
+            },
+            timestamp(),
+        )
+        .unwrap();
+    fake.push_send_result(json!({}));
+    service.spawn_wechat();
+    let first = fake.next("sendmessage").await;
+    assert_eq!(first["msg"]["to_user_id"], "wechat-user");
+    assert_eq!(first["msg"]["context_token"], "ctx");
+    assert_eq!(first["msg"]["client_id"], "test-prefix-out-1-0");
+    assert_eq!(
+        first["msg"]["item_list"][0]["text_item"]["text"],
+        "boldlink https://example.test/a"
+    );
+    assert!(first["base_info"]["channel_version"]
+        .as_str()
+        .unwrap()
+        .starts_with("2.4.10/"));
+    eventually(|| {
+        service
+            .inner
+            .store
+            .im_outgoing(WECHAT)
+            .unwrap()
+            .filter(|item| item.next == 1 && item.unconfirmed)
+    })
+    .await;
+    deliver_wechat_now(&service).await;
+    let second = fake.next("sendmessage").await;
+    assert_eq!(second["msg"]["client_id"], "test-prefix-out-1-1");
+    assert_eq!(second["msg"]["item_list"][0]["text_item"]["text"], "second");
+    eventually(|| {
+        service
+            .inner
+            .store
+            .im_outgoing(WECHAT)
+            .unwrap()
+            .is_none()
+            .then_some(())
+    })
+    .await;
+    let link = service.inner.store.im_link(WECHAT).unwrap().unwrap();
+    assert!(!link.wechat.unconfirmed);
+    assert!(!service.im_wechat_public().unwrap()["unconfirmed"]
+        .as_bool()
+        .unwrap());
+    service.im_manage(WECHAT, "delete", &[]).unwrap();
+}
+
+#[tokio::test]
+async fn wechat_ten_message_window_notice_and_continue_release_the_rest() {
+    let mut fake = WeFake::new().await;
+    let service = configured();
+    fake.attach(&service);
+    save_wechat_link(&service, wechat_bound());
+    let outgoing = (0..12).map(|n| wechat_outgoing(&format!("m{n}"))).collect();
+    service
+        .inner
+        .store
+        .im_save(
+            &saved_wechat_link(&service),
+            Changes {
+                enqueue: outgoing,
+                ..Default::default()
+            },
+            timestamp(),
+        )
+        .unwrap();
+    service.spawn_wechat();
+    for n in 0..9 {
+        let body = fake.next("sendmessage").await;
+        assert_eq!(
+            body["msg"]["item_list"][0]["text_item"]["text"],
+            format!("m{n}")
+        );
+        deliver_wechat_now(&service).await;
+    }
+    let notice = fake.next("sendmessage").await;
+    assert!(notice["msg"]["item_list"][0]["text_item"]["text"]
+        .as_str()
+        .unwrap()
+        .contains("More to come"));
+    eventually(|| {
+        service
+            .inner
+            .store
+            .im_link(WECHAT)
+            .unwrap()
+            .filter(|link| link.wechat.window_used == 10)
+    })
+    .await;
+    assert!(fake.calls.try_recv().is_err());
+
+    fake.push_update("w1", json!([wechat_text("u1", "continue")]));
+    eventually(|| {
+        service
+            .inner
+            .store
+            .im_link(WECHAT)
+            .unwrap()
+            .filter(|link| link.position == "w1" && link.wechat.window_used == 0)
+    })
+    .await;
+    assert!(service.im_task().is_none());
+    deliver_wechat_now(&service).await;
+    for n in 9..12 {
+        let body = fake.next("sendmessage").await;
+        assert_eq!(
+            body["msg"]["item_list"][0]["text_item"]["text"],
+            format!("m{n}")
+        );
+        deliver_wechat_now(&service).await;
+    }
+    assert!(service.im_task().is_none());
+    service.im_manage(WECHAT, "delete", &[]).unwrap();
+}
+
+#[tokio::test]
+async fn wechat_throttling_retries_twice_then_waits_for_the_user_without_giving_up() {
+    let mut fake = WeFake::new().await;
+    let service = configured();
+    fake.attach(&service);
+    save_wechat_link(&service, wechat_bound());
+    service
+        .inner
+        .store
+        .im_save(
+            &saved_wechat_link(&service),
+            Changes {
+                enqueue: vec![wechat_outgoing("kept")],
+                ..Default::default()
+            },
+            timestamp(),
+        )
+        .unwrap();
+    for _ in 0..3 {
+        fake.push_send_result(json!({"ret":-2}));
+    }
+    service.spawn_wechat();
+    let first = fake.next("sendmessage").await;
+    let client = first["msg"]["client_id"].clone();
+    for _ in 0..2 {
+        retry_wechat_outgoing_now(&service).await;
+        let retry = fake.next("sendmessage").await;
+        assert_eq!(retry["msg"]["client_id"], client);
+    }
+    eventually(|| {
+        service
+            .inner
+            .store
+            .im_link(WECHAT)
+            .unwrap()
+            .filter(|link| link.wechat.rate_blocked)
+    })
+    .await;
+    assert!(fake.calls.try_recv().is_err());
+
+    fake.push_update("r1", json!([wechat_text("u2", "continue")]));
+    eventually(|| {
+        service
+            .inner
+            .store
+            .im_link(WECHAT)
+            .unwrap()
+            .filter(|link| !link.wechat.rate_blocked)
+    })
+    .await;
+    eventually(|| {
+        service
+            .inner
+            .store
+            .im_link(WECHAT)
+            .unwrap()
+            .filter(|link| link.next_send <= timestamp() + 3000)
+    })
+    .await;
+    let mut link = saved_wechat_link(&service);
+    link.next_send = 0;
+    service
+        .inner
+        .store
+        .im_save(&link, Changes::default(), timestamp())
+        .unwrap();
+    service.inner.im.wake.send_replace(());
+    let delivered = fake.next("sendmessage").await;
+    assert_eq!(delivered["msg"]["client_id"], client);
+    assert_eq!(
+        delivered["msg"]["item_list"][0]["text_item"]["text"],
+        "kept"
+    );
+    eventually(|| {
+        service
+            .inner
+            .store
+            .im_outgoing(WECHAT)
+            .unwrap()
+            .is_none()
+            .then_some(())
+    })
+    .await;
+    assert!(service.im_task().is_none());
+    service.im_manage(WECHAT, "delete", &[]).unwrap();
+}
+
+#[test]
+fn a_new_wechat_message_shortens_the_throttle_pause_but_telegram_keeps_it() {
+    let now = timestamp();
+    let pause = now + 90_000;
+    let input_at = now + 10_000;
+    let input = |id: &str| Incoming {
+        id: id.into(),
+        received: input_at,
+        sent: input_at,
+        reply: None,
+        input: Input::Text("continue".into()),
+    };
+    let paused_row = |store: &AgentStore, link: &Link, platform: &str| {
+        store
+            .im_save(
+                link,
+                Changes {
+                    enqueue: vec![wechat_outgoing("held")],
+                    ..Default::default()
+                },
+                now,
+            )
+            .unwrap();
+        let mut row = store.im_outgoing(platform).unwrap().unwrap();
+        row.retry = pause;
+        store
+            .im_save(
+                link,
+                Changes {
+                    delivery: Some(&row),
+                    ..Default::default()
+                },
+                now,
+            )
+            .unwrap();
+    };
+
+    let store = AgentStore::in_memory();
+    let mut link = wechat_bound();
+    link.next_send = pause;
+    link.wechat.rate_retries = Some((1, 1));
+    paused_row(&store, &link, WECHAT);
+    link.receive(
+        &store,
+        Batch {
+            position: "wechat-position".into(),
+            context_token: None,
+            items: vec![(wechat_account(), input("wechat-input"))],
+        },
+        wechat::CAP,
+        input_at,
+    )
+    .unwrap();
+    let retry_at = input_at + wechat::CAP.spacing;
+    assert_eq!(link.next_send, retry_at);
+    assert_eq!(store.im_outgoing(WECHAT).unwrap().unwrap().retry, retry_at);
+
+    let store = AgentStore::in_memory();
+    let mut link = bound();
+    link.next_send = pause;
+    paused_row(&store, &link, NAME);
+    link.receive(
+        &store,
+        Batch {
+            position: "42".into(),
+            context_token: None,
+            items: vec![(account(), input("telegram-input"))],
+        },
+        CAP,
+        input_at,
+    )
+    .unwrap();
+    assert_eq!(link.next_send, pause);
+    assert_eq!(store.im_outgoing(NAME).unwrap().unwrap().retry, pause);
+}
+
+#[tokio::test]
+async fn wechat_picture_uploads_are_encrypted_and_sent_one_per_message() {
+    #[allow(deprecated)]
+    use aes::cipher::{generic_array::GenericArray, BlockDecrypt, KeyInit};
+    use aes::Aes128;
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    use md5::{Digest, Md5};
+
+    let fake = WeFake::new().await;
+    let service = configured();
+    fake.attach(&service);
+    let mut link = wechat_bound();
+    link.wechat.base = fake.url.clone();
+    let bot = Wechat::new(&service.inner.im, &link).unwrap();
+    let jpeg1 = vec![1, 2, 3, 4, 5];
+    let jpeg2 = vec![9, 8, 7];
+    let photos = vec![
+        Photo {
+            jpeg: jpeg1.clone(),
+            caption: "ignored caption".into(),
+        },
+        Photo {
+            jpeg: jpeg2.clone(),
+            caption: String::new(),
+        },
+    ];
+    let ids = bot
+        .pictures(&wechat_target(), "client", &photos)
+        .await
+        .unwrap();
+    assert_eq!(ids.len(), 2);
+    let upload_requests = fake.state.upload_requests.lock().unwrap().clone();
+    let send_requests = fake.state.send_requests.lock().unwrap().clone();
+    let first_request = upload_requests[0].clone();
+    let second_request = upload_requests[1].clone();
+    let first_message = send_requests[0].clone();
+    let second_message = send_requests[1].clone();
+    assert_eq!(first_message["msg"]["client_id"], "client");
+    assert_eq!(second_message["msg"]["client_id"], "client-1");
+    assert!(first_message["msg"]["item_list"][0]["image_item"]
+        .get("caption")
+        .is_none());
+
+    let uploads = fake.state.uploads.lock().unwrap();
+    assert_eq!(uploads.len(), 2);
+    for (request, (meta, encrypted), plain) in [
+        (first_request.clone(), uploads[0].clone(), jpeg1),
+        (second_request, uploads[1].clone(), jpeg2),
+    ] {
+        assert_eq!(meta["content_type"], "application/octet-stream");
+        assert_eq!(request["to_user_id"], "wechat-user");
+        assert_eq!(request["rawsize"], plain.len() as u64);
+        assert_eq!(request["filesize"], encrypted.len() as u64);
+        let digest = Md5::digest(&plain);
+        let md5 = digest
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        assert_eq!(request["rawfilemd5"], md5);
+        let key_hex = request["aeskey"].as_str().unwrap();
+        assert_eq!(key_hex.len(), 32);
+        let key: Vec<u8> = (0..32)
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&key_hex[i..i + 2], 16).unwrap())
+            .collect();
+        let mut decrypted = encrypted.clone();
+        let cipher = Aes128::new_from_slice(&key).unwrap();
+        #[allow(deprecated)]
+        for block in decrypted.chunks_exact_mut(16) {
+            cipher.decrypt_block(GenericArray::from_mut_slice(block));
+        }
+        let padding = *decrypted.last().unwrap() as usize;
+        decrypted.truncate(decrypted.len() - padding);
+        assert_eq!(decrypted, plain);
+    }
+    drop(uploads);
+    let media = &first_message["msg"]["item_list"][0]["image_item"]["media"];
+    assert_eq!(media["encrypt_query_param"], "uploaded-param");
+    assert_eq!(media["encrypt_type"], 1);
+    let expected_key = BASE64.encode(first_request["aeskey"].as_str().unwrap());
+    assert_eq!(media["aes_key"], expected_key);
+}
+
+#[tokio::test]
+async fn wechat_expired_login_stops_delivery_then_hourly_poll_recovers() {
+    let mut fake = WeFake::new().await;
+    let service = configured();
+    fake.attach(&service);
+    save_wechat_link(&service, wechat_bound());
+    fake.push_update_result(json!({"ret":-14}));
+    service.spawn_wechat();
+    eventually(|| {
+        service
+            .inner
+            .store
+            .im_link(WECHAT)
+            .unwrap()
+            .filter(|link| link.state == State::Expired)
+    })
+    .await;
+    service
+        .inner
+        .store
+        .im_save(
+            &saved_wechat_link(&service),
+            Changes {
+                enqueue: vec![wechat_outgoing("after recovery")],
+                ..Default::default()
+            },
+            timestamp(),
+        )
+        .unwrap();
+    service.inner.im.wake.send_replace(());
+    tokio::task::yield_now().await;
+    assert!(fake.state.send_requests.lock().unwrap().is_empty());
+    assert_eq!(service.im_wechat_public().unwrap()["state"], "expired");
+
+    fake.push_update_result(
+        json!({"msgs":[],"get_updates_buf":"healthy","longpolling_timeout_ms":100}),
+    );
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(HOUR + 1000)).await;
+    tokio::time::resume();
+    eventually(|| {
+        service
+            .inner
+            .store
+            .im_link(WECHAT)
+            .unwrap()
+            .filter(|link| link.state == State::Ok && link.position == "healthy")
+    })
+    .await;
+    let sent = fake.next("sendmessage").await;
+    assert_eq!(
+        sent["msg"]["item_list"][0]["text_item"]["text"],
+        "after recovery"
+    );
+    service.im_manage(WECHAT, "delete", &[]).unwrap();
+}
+
+#[tokio::test]
+async fn wechat_closed_window_releases_recent_results_and_abandons_three_day_old_ones() {
+    let mut fake = WeFake::new().await;
+    let service = configured();
+    fake.attach(&service);
+    let now = timestamp();
+    let mut link = wechat_bound();
+    link.last_message = Some(now - 24 * HOUR);
+    save_wechat_link(&service, link);
+    let mut old = wechat_outgoing("old result");
+    old.created = now - 3 * 24 * HOUR - 1;
+    let mut recent = wechat_outgoing("recent result");
+    recent.created = now - HOUR;
+    service
+        .inner
+        .store
+        .im_save(
+            &saved_wechat_link(&service),
+            Changes {
+                enqueue: vec![old, recent],
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+    service.spawn_wechat();
+    tokio::task::yield_now().await;
+    assert_eq!(service.im_wechat_public().unwrap()["can_send"], false);
+    assert!(fake.state.send_requests.lock().unwrap().is_empty());
+
+    fake.push_update("late1", json!([wechat_text("late-input", "continue")]));
+    let first = fake.next("sendmessage").await;
+    assert_eq!(
+        first["msg"]["item_list"][0]["text_item"]["text"],
+        "recent result"
+    );
+    deliver_wechat_now(&service).await;
+    let second = fake.next("sendmessage").await;
+    assert!(second["msg"]["item_list"][0]["text_item"]["text"]
+        .as_str()
+        .unwrap()
+        .contains("earlier results were not sent"));
+    eventually(|| {
+        service
+            .inner
+            .store
+            .im_outgoing(WECHAT)
+            .unwrap()
+            .is_none()
+            .then_some(())
+    })
+    .await;
+    assert!(service.im_task().is_none());
+    service.im_manage(WECHAT, "delete", &[]).unwrap();
+}
+
+#[test]
+fn wechat_answer_text_flattens_links_and_references_pictures_before_sending_them() {
+    use crate::agent::schedule::{Rule, Run};
+    let mut v = view(77);
+    v.request = "查天气".into();
+    v.summary = Some("开头[链接](link 1)结尾".into());
+    v.links
+        .numbered
+        .insert(1, "https://example.test/detail".into());
+    let caption = "**_[截图`x`]**";
+    v.pictures.push(crate::agent::pictures::Kept {
+        number: 1,
+        caption: caption.into(),
+        ..Default::default()
+    });
+    v.links
+        .pictures
+        .insert(1, "https://example.test/picture".into());
+    v.placements = vec![(2, 1)];
+    v.schedule = Some(Run {
+        id: "daily".into(),
+        rule: Rule::Daily {
+            time: "08:00".into(),
+            weekdays: vec![1],
+        },
+    });
+    let parts = answer::result(&v, "", wechat::CAP);
+    let Part::Text(spans, _) = &parts[0] else {
+        panic!()
+    };
+    let text: String = spans.iter().map(|span| span.text.as_str()).collect();
+    assert!(text.contains("链接 (example.test) https://example.test/detail"));
+    assert!(text.contains(format!("图 1：{caption} https://example.test/picture").as_str()));
+    assert!(spans.iter().all(|span| !span.bold && span.link.is_none()));
+    assert!(matches!(parts.get(1), Some(Part::Pictures(numbers)) if numbers == &vec![1]));
+}
+
+#[tokio::test]
+async fn telegram_and_wechat_workers_receipts_and_unlinking_are_independent() {
+    let mut telegram_fake = Fake::new().await;
+    let mut wechat_fake = WeFake::new().await;
+    let service = configured();
+    telegram_fake.attach(&service);
+    wechat_fake.attach(&service);
+    service
+        .inner
+        .store
+        .im_save(&bound(), Changes::default(), timestamp())
+        .unwrap();
+    save_wechat_link(&service, wechat_bound());
+    service.spawn_im();
+    telegram_fake.next("getUpdates").await;
+    wechat_fake.next("getupdates").await;
+    assert!(service
+        .inner
+        .im
+        .telegram
+        .slot
+        .lock()
+        .unwrap()
+        .worker
+        .is_some());
+    assert!(service
+        .inner
+        .im
+        .wechat
+        .slot
+        .lock()
+        .unwrap()
+        .worker
+        .is_some());
+
+    let telegram_input = text(1, "telegram");
+    let wechat_input = Incoming {
+        id: "w".into(),
+        received: NOW,
+        sent: NOW,
+        reply: None,
+        input: Input::Text("wechat".into()),
+    };
+    let telegram_receipt = service.inner.im.receipt(NAME, &telegram_input);
+    assert!(service.inner.im.awaiting_checkpoint(NAME));
+    assert!(!service.inner.im.awaiting_checkpoint(WECHAT));
+    let wechat_receipt = service.inner.im.receipt(WECHAT, &wechat_input);
+    assert!(service.inner.im.awaiting_checkpoint(WECHAT));
+    drop(telegram_receipt);
+    assert!(!service.inner.im.awaiting_checkpoint(NAME));
+    assert!(service.inner.im.awaiting_checkpoint(WECHAT));
+    drop(wechat_receipt);
+
+    service.im_manage(WECHAT, "delete", &[]).unwrap();
+    assert!(service.inner.store.im_link(WECHAT).unwrap().is_none());
+    assert!(service.inner.store.im_link(NAME).unwrap().is_some());
+    assert!(service
+        .inner
+        .im
+        .wechat
+        .slot
+        .lock()
+        .unwrap()
+        .worker
+        .is_none());
+    assert!(service
+        .inner
+        .im
+        .telegram
+        .slot
+        .lock()
+        .unwrap()
+        .worker
+        .is_some());
+    telegram_fake.send(json!([update(7, 42, "still independent")]));
+    eventually(|| {
+        service
+            .im_task()
+            .filter(|v| v.request == "still independent")
+    })
+    .await;
+    service.im_manage(NAME, "delete", &[]).unwrap();
+}
+
+#[test]
+fn wechat_can_send_ignores_the_send_spacing_timer_and_matches_the_json_test() {
+    let service = configured();
+    let now = timestamp();
+    let mut link = wechat_bound();
+    link.next_send = now + 3000;
+    link.last_message = Some(now);
+    service
+        .inner
+        .store
+        .im_save(&link, Changes::default(), now)
+        .unwrap();
+    assert!(service.im_wechat_public().unwrap()["can_send"] == true);
+    assert!(service.im_manage(WECHAT, "test", &[]).is_ok());
+    link.wechat.window_used = 10;
+    service
+        .inner
+        .store
+        .im_save(&link, Changes::default(), now)
+        .unwrap();
+    assert!(service.im_wechat_public().unwrap()["can_send"] == false);
+    assert_eq!(
+        service.im_manage(WECHAT, "test", &[]).unwrap_err().code,
+        "im_window"
+    );
+}
+
+#[tokio::test]
+async fn a_typing_token_failure_does_not_stop_the_worker_before_polling_reports_it() {
+    let mut fake = Fake::new().await;
+    let service = configured();
+    fake.attach(&service);
+    let v = service
+        .start("web".into(), Some(&json!({"desktop":true})), None)
+        .unwrap();
+    let mut link = bound();
+    link.conversation = Some(v.conversation);
+    link.last_message = Some(timestamp());
+    service
+        .inner
+        .store
+        .im_save(&link, Changes::default(), timestamp())
+        .unwrap();
+    service.spawn_im();
+    let progress = fake.next("sendMessage").await;
+    assert_eq!(progress["chat_id"], 42);
+    assert_eq!(progress["disable_notification"], true);
+    fake.fault(
+        "sendChatAction",
+        401,
+        json!({"ok":false,"error_code":401,"description":"Unauthorized"}),
+    );
+    fake.next("sendChatAction").await;
+    fake.fault(
+        "getUpdates",
+        401,
+        json!({"ok":false,"error_code":401,"description":"Unauthorized"}),
+    );
+    fake.send(json!([]));
+    eventually(|| {
+        service
+            .inner
+            .store
+            .im_link(NAME)
+            .unwrap()
+            .filter(|link| link.state == State::TokenInvalid)
+    })
+    .await;
+    service.im_manage(NAME, "delete", &[]).unwrap();
+}
+
+#[tokio::test]
+async fn wechat_rebinding_after_expiry_clears_the_send_pause_and_keeps_the_client_prefix() {
+    let mut fake = WeFake::new().await;
+    let service = configured();
+    fake.attach(&service);
+    let now = timestamp();
+    let mut expired = wechat_bound();
+    expired.state = State::Expired;
+    expired.next_send = now + HOUR;
+    expired.wechat.rate_blocked = true;
+    expired.wechat.rate_retries = Some((1, 1));
+    expired.wechat.client_prefix = "binding-prefix".into();
+    service
+        .inner
+        .store
+        .im_save(
+            &expired,
+            Changes {
+                enqueue: vec![notice("kept", 4000)],
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+    let mut row = service.inner.store.im_outgoing(WECHAT).unwrap().unwrap();
+    row.retry = now + HOUR;
+    service
+        .inner
+        .store
+        .im_save(
+            &expired,
+            Changes {
+                delivery: Some(&row),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+    fake.push_status(
+        json!({"status":"confirmed","bot_token":"new-token","ilink_bot_id":99,
+        "baseurl":fake.url,"ilink_user_id":"wechat-user"}),
+    );
+    let login = service.im_link_wechat(br#"{"zone":"UTC"}"#).await.unwrap();
+    assert_eq!(login["state"], "expired");
+    assert_eq!(login["login"]["state"], "wait");
+    eventually(|| {
+        service
+            .inner
+            .store
+            .im_link(WECHAT)
+            .unwrap()
+            .filter(|link| link.state == State::Ok && link.next_send == 0)
+    })
+    .await;
+    let saved = service.inner.store.im_link(WECHAT).unwrap().unwrap();
+    assert_eq!(saved.wechat.client_prefix, "binding-prefix");
+    assert!(!saved.wechat.rate_blocked);
+    assert!(saved.wechat.rate_retries.is_none());
+    assert_eq!(
+        service
+            .inner
+            .store
+            .im_outgoing(WECHAT)
+            .unwrap()
+            .unwrap()
+            .retry,
+        0
+    );
+    let sent = fake.next("sendmessage").await;
+    assert_eq!(sent["msg"]["client_id"], "binding-prefix-out-1-0");
+    service.im_manage(WECHAT, "delete", &[]).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn wechat_login_status_polling_waits_at_least_a_second_between_requests() {
+    let fake = WeFake::new().await;
+    let service = configured();
+    fake.attach(&service);
+    let login = service.im_link_wechat(br#"{"zone":"UTC"}"#).await.unwrap();
+    assert!(login["login"]["qr"].is_string());
+    for _ in 0..1000 {
+        if fake.state.status_times.lock().unwrap().len() >= 2 {
+            break;
+        }
+        tokio::time::advance(Duration::from_millis(20)).await;
+        tokio::task::yield_now().await;
+    }
+    let times = fake.state.status_times.lock().unwrap();
+    assert!(times.len() >= 2);
+    assert!(times[1].duration_since(times[0]) >= Duration::from_secs(1));
+    drop(times);
+    service.im_wechat_cancel_login().unwrap();
 }
