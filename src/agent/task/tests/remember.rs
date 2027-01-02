@@ -60,7 +60,9 @@ fn command_and_final_picture_notice_need_apps_and_a_store() {
         .contains(&format!("{COMMAND}note \"fact\"")));
     let baseline = Harness::apps().start_task();
     assert_eq!(
-        req.instructions.replace(COMMAND, ""),
+        req.instructions
+            .replace(COMMAND, "")
+            .replace(own::COMMAND, ""),
         request(&baseline).instructions
     );
     assert!(!req.has_memories);

@@ -10,6 +10,7 @@ const MAX_TEXT_BYTES: usize = 64 * 1024;
 const INVALID_LINE_CHARS: usize = 200;
 const UNKNOWN_COMMAND: &str = "unknown command";
 const LABEL_CHARS: usize = 120;
+const CHOICES: usize = 4;
 const DRAW_LABEL_CHARS: usize = 80;
 const NORMALIZED_RANGE: f64 = 1000.0;
 // Leave some overlap so browser tabs and toolbars don't hide text between screens.
@@ -87,6 +88,8 @@ pub enum Command {
         part: u32,
     },
     Apps,
+    /// iVnc's own scheduled tasks, memories and chat connections.
+    Ivnc,
     Skill {
         name: String,
     },
@@ -127,6 +130,7 @@ pub enum Command {
     },
     Ask {
         text: String,
+        choices: Vec<String>,
     },
     Done {
         text: Option<String>,
@@ -260,6 +264,7 @@ impl Command {
             Self::Look => "look".into(),
             Self::ReadAll { .. }
             | Self::Apps
+            | Self::Ivnc
             | Self::Skill { .. }
             | Self::Switch { .. }
             | Self::Start { .. }
@@ -267,7 +272,7 @@ impl Command {
             | Self::Zoom { .. }
             | Self::Keep { .. }
             | Self::Draw(_) => self.source(),
-            Self::Note { text } | Self::Ask { text } | Self::Done { text: Some(text) }
+            Self::Note { text } | Self::Ask { text, .. } | Self::Done { text: Some(text) }
                 if text.contains('\n') =>
             {
                 self.source()
@@ -276,7 +281,7 @@ impl Command {
             Self::Remember { name: None, .. } => "habit".into(),
             Self::Remember { .. } => "remember".into(),
             Self::Note { text } => format!("note \"{text}\""),
-            Self::Ask { text } => format!("ask \"{text}\""),
+            Self::Ask { text, choices } => quoted_line("ask", text, choices, str::to_owned),
             Self::Done { text } => text
                 .as_ref()
                 .map(|text| format!("done \"{text}\""))
@@ -368,6 +373,7 @@ impl Command {
             Self::ReadAll { part: 1 } => "readall".into(),
             Self::ReadAll { part } => format!("readall {part}"),
             Self::Apps => "apps".into(),
+            Self::Ivnc => "ivnc".into(),
             Self::Skill { name } => format!("skill \"{}\"", escape_quoted(name)),
             Self::Switch { name } => format!("switch \"{}\"", escape_quoted(name)),
             Self::Start { name } => format!("start \"{}\"", escape_quoted(name)),
@@ -418,7 +424,7 @@ impl Command {
                 )
             }
             Self::Note { text } => format!("note \"{}\"", escape_quoted(text)),
-            Self::Ask { text } => format!("ask \"{}\"", escape_quoted(text)),
+            Self::Ask { text, choices } => quoted_line("ask", text, choices, escape_quoted),
             Self::Done { text } => text
                 .as_ref()
                 .map(|text| format!("done \"{}\"", escape_quoted(text)))
@@ -1042,9 +1048,12 @@ pub(super) fn parse_command(line: &str) -> Result<Command, String> {
             Ok(Command::ReadAll { part })
         }
         "apps" if scanner.rest().trim().is_empty() => Ok(Command::Apps),
+        "ivnc" if scanner.rest().trim().is_empty() => Ok(Command::Ivnc),
         "replacetab" if scanner.rest().trim().is_empty() => Ok(Command::ReplaceTab),
         "closetabs" if scanner.rest().trim().is_empty() => Ok(Command::CloseTabs),
-        "look" | "apps" | "replacetab" | "closetabs" => Err("unexpected trailing text".into()),
+        "look" | "apps" | "ivnc" | "replacetab" | "closetabs" => {
+            Err("unexpected trailing text".into())
+        }
         "skill" => {
             let name = parse_app_name(scanner.rest().trim())?;
             if name.trim().is_empty() {
@@ -1083,10 +1092,16 @@ pub(super) fn parse_command(line: &str) -> Result<Command, String> {
             text.ok_or_else(|| "empty text".to_string())
                 .map(|text| Command::Note { text })
         }),
-        "ask" => parse_text_command(scanner, false).and_then(|text| {
-            text.ok_or_else(|| "empty text".to_string())
-                .map(|text| Command::Ask { text })
-        }),
+        "ask" => match parse_choices(scanner.rest().trim()) {
+            Some(ask) => Ok(ask),
+            None => parse_text_command(scanner, false).and_then(|text| {
+                text.ok_or_else(|| "empty text".to_string())
+                    .map(|text| Command::Ask {
+                        text,
+                        choices: Vec::new(),
+                    })
+            }),
+        },
         "done" => parse_text_command(scanner, true).map(|text| Command::Done { text }),
         _ => Err(UNKNOWN_COMMAND.into()),
     }
@@ -1129,6 +1144,7 @@ fn known_command(name: &str) -> bool {
             | "look"
             | "readall"
             | "apps"
+            | "ivnc"
             | "skill"
             | "switch"
             | "start"
@@ -1398,6 +1414,26 @@ fn argument(text: &str) -> Option<(&str, &str)> {
     } else {
         CurlyQuotes::default().split(text.strip_prefix('“')?)
     }
+}
+
+/// A question with choices. None for any other text, such as `ask "Is "A" meant?"`.
+fn parse_choices(tail: &str) -> Option<Command> {
+    let (text, mut rest) = argument(tail)?;
+    let mut choices = Vec::new();
+    while !rest.is_empty() {
+        let next = rest.trim_start_matches(|c: char| c.is_whitespace() || ",，、".contains(c));
+        if next.len() == rest.len() {
+            return None;
+        }
+        let (choice, after) = argument(next)?;
+        let choice = label_text(unescape(choice).trim());
+        if !choice.is_empty() && !choices.contains(&choice) && choices.len() < CHOICES {
+            choices.push(choice);
+        }
+        rest = after;
+    }
+    let text = unescape(text);
+    (!text.trim().is_empty() && !choices.is_empty()).then_some(Command::Ask { text, choices })
 }
 
 fn parse_schedule(tail: &str) -> Result<Command, String> {
@@ -2021,6 +2057,7 @@ pub fn to_agent_action(
         | Command::Look
         | Command::ReadAll { .. }
         | Command::Apps
+        | Command::Ivnc
         | Command::Skill { .. }
         | Command::Switch { .. }
         | Command::Start { .. }
@@ -2034,6 +2071,19 @@ pub fn to_agent_action(
         | Command::Ask { .. }
         | Command::Done { .. } => return Ok(None),
     }))
+}
+
+fn quoted_line(
+    name: &str,
+    text: &str,
+    choices: &[String],
+    quote: impl Fn(&str) -> String,
+) -> String {
+    let mut line = format!("{name} \"{}\"", quote(text));
+    for choice in choices {
+        line.push_str(&format!(" \"{}\"", quote(choice)));
+    }
+    line
 }
 
 fn describe_keysyms(keysyms: &[u32]) -> String {
@@ -2392,6 +2442,60 @@ mod tests {
         lines.extend(parser.finish(false));
         assert_eq!(lines, reply(text));
         lines
+    }
+
+    fn question(text: &str, choices: &[&str]) -> Command {
+        Command::Ask {
+            text: text.into(),
+            choices: choices.iter().map(|&c| c.into()).collect(),
+        }
+    }
+
+    #[test]
+    fn a_question_can_carry_choices() {
+        for (line, expected) in [
+            (r#"ask "Which?""#, question("Which?", &[])),
+            (r#"ask Which one?"#, question("Which one?", &[])),
+            (r#"ask "Which?" "A""#, question("Which?", &["A"])),
+            (
+                r#"ask "哪个任务?" "iVnc 的定时任务" "WorkBuddy 里的""#,
+                question("哪个任务?", &["iVnc 的定时任务", "WorkBuddy 里的"]),
+            ),
+            ("ask “哪个?” “甲” “乙”", question("哪个?", &["甲", "乙"])),
+            (
+                "ask \"哪个?\" “甲”、\"乙\"",
+                question("哪个?", &["甲", "乙"]),
+            ),
+            (
+                r#"ask "Say \"yes\"?" "The \"A\" one", "B""#,
+                question("Say \"yes\"?", &["The \"A\" one", "B"]),
+            ),
+            (
+                r#"ask "Which?" "A" "A" "" "B" "C" "D" "E""#,
+                question("Which?", &["A", "B", "C", "D"]),
+            ),
+            // Quotes inside a question without choices stay part of it.
+            (
+                r#"ask "Use "A" or "B"?""#,
+                question(r#"Use "A" or "B"?"#, &[]),
+            ),
+            ("ask “甲” 还是 “乙”", question("“甲” 还是 “乙”", &[])),
+        ] {
+            assert_eq!(
+                streamed_reply(&format!("{line}\nlook")),
+                [
+                    Line::Command(expected.clone()),
+                    Line::Command(Command::Look)
+                ],
+                "{line}"
+            );
+            assert_eq!(command(&expected.source()), expected, "{line}");
+        }
+        assert_eq!(
+            streamed_reply("ask \"Which\nfile?\" \"The\nfirst\" \"B\""),
+            [Line::Command(question("Which\nfile?", &["The first", "B"]))]
+        );
+        assert!(parse_command(r#"ask "Which?" "A" now"#).is_err());
     }
 
     #[test]
@@ -3703,6 +3807,7 @@ mod tests {
             "zoom 1 2 3 4 \"unclosed",
             "look extra",
             "apps extra",
+            "ivnc extra",
             "replacetab extra",
             "closetabs extra",
             "switch",
@@ -3750,15 +3855,17 @@ mod tests {
             "wait 250\n",
             "look\n",
             "apps\n",
+            "ivnc\n",
             "switch Mail Client\n",
             "start \"Editor \\\"A\\\"\"\n",
             "close \"Editor \\\"A\\\"\"\n",
             "zoom 10.5 20 300 400\n",
             "note \"remember \\\"this\\\"\"\n",
             "ask \"what now?\"\n",
+            "ask \"Which \\\"A\\\"?\" \"The \\\"A\\\" file\" \"Both\\\\all\"\n",
             "done \"finished\\nwell\"\n",
         ));
-        assert_eq!(cases.len(), 18);
+        assert_eq!(cases.len(), 20);
         for parsed in cases {
             assert_eq!(command(&parsed.source()), parsed, "{}", parsed.source());
         }

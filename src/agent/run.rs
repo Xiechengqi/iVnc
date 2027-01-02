@@ -590,6 +590,11 @@ impl Runner {
                     .await;
                 self.machine.set_memories(text, names);
             }
+            if let Some(text) = self.machine.take_own_request() {
+                if let Some(notice) = self.targets.own_notice(text, self.store.as_ref()).await {
+                    self.machine.set_own_list(notice);
+                }
+            }
             if let Some(schedule) = self.machine.pending_schedule() {
                 let store = self.store.clone();
                 let task = self.view_tx.borrow().id;
@@ -1134,6 +1139,19 @@ impl Runner {
                     let tx = self.op_tx.clone();
                     self.app_task = Some(tokio::spawn(async move {
                         let result = targets.list(&current, false).await;
+                        let _ = tx.send(OpMessage::App {
+                            input: Input::Listed { epoch, result },
+                            port: None,
+                        });
+                    }));
+                }
+                Effect::ListOwn { epoch } => {
+                    let targets = self.targets.clone();
+                    let current = self.machine.target.clone();
+                    let store = self.store.clone();
+                    let tx = self.op_tx.clone();
+                    self.app_task = Some(tokio::spawn(async move {
+                        let result = targets.own_list(&current, store.as_ref()).await;
                         let _ = tx.send(OpMessage::App {
                             input: Input::Listed { epoch, result },
                             port: None,
@@ -2086,7 +2104,7 @@ pub(crate) mod tests {
     #[derive(Clone)]
     pub(crate) struct RecordedRequest {
         method: String,
-        path: String,
+        pub(crate) path: String,
         pub(crate) authorization: Option<String>,
         body: Vec<u8>,
     }

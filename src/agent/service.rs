@@ -2,6 +2,7 @@ use super::{
     conversation::{context as conversation_context, Conversation},
     engine::{Engine, EngineConfig, LatencyHistory},
     memory::{self, Failure, Outcome},
+    own,
     port::{AgentError, AgentEvents, AgentPort},
     run::{spawn_machine, CursorUpdate, TaskHandle},
     store::{AgentStore, Memory},
@@ -41,6 +42,8 @@ use std::{
 use tokio::sync::{broadcast, mpsc, watch};
 
 mod assistants;
+#[cfg(test)]
+mod first_round;
 pub(crate) mod mcp;
 mod scheduler;
 
@@ -234,6 +237,11 @@ fn display_name(app: &ManagedApp, entries: &TargetEntries) -> String {
     }
 }
 
+fn app_by_id(id: &str, entries: &TargetEntries) -> Option<String> {
+    let (app, ..) = entries.iter().find(|(app, ..)| app.id == id)?;
+    Some(display_name(app, entries))
+}
+
 fn memory_instructions(
     current: &Target,
     apps: &TargetEntries,
@@ -409,6 +417,60 @@ impl Targets {
                 Default::default()
             }
         }
+    }
+
+    /// The scheduled tasks for a request about them, unless it names an application.
+    pub async fn own_notice(
+        &self,
+        request: String,
+        store: Option<&Arc<AgentStore>>,
+    ) -> Option<String> {
+        let (targets, store) = (self.clone(), store?.clone());
+        tokio::task::spawn_blocking(move || {
+            let apps = targets.apps.as_ref()?.store().list().ok()?;
+            if own::names_app(&request, apps.iter().map(|app| app.name.as_str())) {
+                return None;
+            }
+            let (entries, _) = targets.entries(&Target::None).ok()?;
+            Some(own::notice(&store.schedules().ok()?, |id| {
+                app_by_id(id, &entries)
+            }))
+        })
+        .await
+        .ok()?
+    }
+
+    pub async fn own_list(
+        &self,
+        current: &Target,
+        store: Option<&Arc<AgentStore>>,
+    ) -> Result<String, String> {
+        let store = store.ok_or("nothing is saved here")?.clone();
+        let (targets, current) = (self.clone(), current.clone());
+        let failed = || "iVnc's own list cannot be read now".to_owned();
+        tokio::task::spawn_blocking(move || {
+            let (entries, _) = targets.entries(&current)?;
+            let name = |id: &str| app_by_id(id, &entries);
+            let active = match &current {
+                Target::App { id, .. } => name(id).map(|name| (id.as_str(), name)),
+                _ => None,
+            };
+            let mut links = Vec::new();
+            for (id, title) in [("telegram", "Telegram"), ("wechat", "WeChat")] {
+                if let Some(link) = store.im_link(id).map_err(|_| failed())? {
+                    links.push((title, link.state));
+                }
+            }
+            Ok(own::list(
+                &own::schedules(&store.schedules().map_err(|_| failed())?, name),
+                &store.memories(None).map_err(|_| failed())?,
+                active,
+                name,
+                &links,
+            ))
+        })
+        .await
+        .map_err(|_| failed())?
     }
 
     pub async fn remember(&self, store: Option<&Arc<AgentStore>>, write: memory::Write) -> Outcome {
@@ -2714,7 +2776,7 @@ mod tests {
         let (base, mut requests, model) = mock_server(|_, n| {
             let reply = match n {
                 1 => "schedule daily 08:00 \"mail\"\nask \"Anything else?\"\n",
-                2 => "schedule daily 08:00 \"mail\"\nask \"More?\"\n",
+                2 => "schedule daily 08:00 \"mail\"\nask \"More?\" \"Yes\" \"No\"\n",
                 3 => "schedule daily 08:00 \"M a i l\"\ndone \"created three schedules\"\n",
                 4 => "ask \"Duplicate?\"\n",
                 _ => "done \"finished\"\n",
@@ -2758,6 +2820,15 @@ mod tests {
         send(json!({"type":"say","text":"and daily at 8", "zone":"America/New_York"}));
         let second = wait_task(&service, |v| v.question.as_deref() == Some("More?")).await;
         assert_eq!(second.schedules[1].zone, "America/New_York");
+        let paused: Value = client
+            .get(&item)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(paused["choices"], json!(["Yes", "No"]));
         assert_eq!(store.schedules().unwrap().len(), 2);
         for _ in 0..2 {
             assert_eq!(
@@ -2789,9 +2860,76 @@ mod tests {
         assert_eq!(store.schedules().unwrap().len(), 1);
         let detail: Value = client.get(item).send().await.unwrap().json().await.unwrap();
         assert_eq!(detail["schedules"], json!(done.schedules));
+        assert!(detail.get("choices").is_none());
+        assert_eq!(
+            detail["answered"],
+            json!([["Anything else?", 0], ["More?", 1], ["Duplicate?", 2]])
+        );
         assert!(done.schedules[0].undone);
         assert_eq!(store.tasks(true, Some(task.id)).unwrap()[0].zone, None);
         server.abort();
+        model.abort();
+    }
+
+    #[tokio::test]
+    async fn a_request_about_ivncs_tasks_opens_nothing_and_needs_one_reply() {
+        let (base, mut requests, model) = mock_server(|_, n| {
+            let reply = match n {
+                2 => "ivnc\n",
+                _ => "done \"read mail, every day at 08:00\"\n",
+            };
+            vec![chat_response(reply, 1, 1)]
+        })
+        .await;
+        let store = configured_store(&base);
+        store
+            .save_memory("mail", None, "boss", "Ann Smith")
+            .unwrap();
+        let apps = FakeApps::new();
+        apps.add("mail", "Mail", AppStatus::Running);
+        apps.add("work", "WorkBuddy", AppStatus::Running);
+        let factory = Arc::new(PortFactory::new(ScriptControls::default()));
+        let service =
+            service_with_connector(store.clone(), Some(apps), factory_connector(&factory));
+        let schedule = |text: &str| {
+            json!({"app":"mail", "text":text, "zone":"Asia/Shanghai",
+                "rule":{"kind":"daily", "time":"08:00", "weekdays":[1,2,3,4,5,6,7]}})
+        };
+        service
+            .edit_schedule(None, schedule("read mail"), timestamp())
+            .unwrap();
+        let mut ask = async |text: &str| {
+            let id = service.start(text.into(), None, None).unwrap().id;
+            let request = soon(requests.recv()).await.unwrap().json().to_string();
+            (id, request)
+        };
+        let listed = "iVnc's own scheduled tasks (1;";
+        let (id, first) = ask("定时任务有哪些").await;
+        assert!(
+            first.contains(listed)
+                && first.contains("read mail")
+                && first.contains(r#"in \"Mail\""#)
+        );
+        // Only the tasks belong to this request.
+        assert!(!first.contains("Ann Smith"));
+        let task = wait_task(&service, |v| v.id == id && v.state == TaskState::Done).await;
+        assert_eq!(task.step_count(), 0);
+        assert_eq!(factory.connect_count(), 0);
+
+        let (id, first) = ask("what does iVnc know?").await;
+        assert!(!first.contains(listed));
+        wait_task(&service, |v| v.id == id && v.state == TaskState::Done).await;
+        let (_, second) = ask("WorkBuddy 的定时任务有哪些").await;
+        for part in [
+            listed,
+            "iVnc's own memories",
+            r#"\"Mail\" 1"#,
+            "iVnc's own chat",
+        ] {
+            assert!(second.contains(part), "{part}");
+        }
+        let named = soon(requests.recv()).await.unwrap().json().to_string();
+        assert!(named.contains("WorkBuddy 的定时任务有哪些") && !named.contains(listed));
         model.abort();
     }
 

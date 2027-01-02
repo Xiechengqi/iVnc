@@ -165,6 +165,10 @@
 }
 .chat-additions:empty, .chat-answer:empty, .chat-activity:empty, .chat-service-message:empty { display: none; }
 .chat-question { background: var(--chat-ask); border-radius: 10px; padding: 12px 16px; }
+.chat-asked { white-space: pre-wrap; color: var(--chat-muted); border-left: 2px solid var(--chat-border); padding-left: 10px; }
+.chat-choices { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+.agent-chat .chat-choices button { text-align: left; }
+.chat-choices small { color: var(--chat-accent); font-size: 12px; white-space: nowrap; margin-left: 4px; }
 .chat-question strong { display: block; color: var(--chat-paused); font-size: 13px; margin-bottom: 2px; }
 .chat-pages { color: var(--chat-muted); font-size: 13px; padding-left: 10px; border-left: 2px solid var(--chat-border); margin-bottom: 6px; }
 .chat-pages span { font-weight: 400; }

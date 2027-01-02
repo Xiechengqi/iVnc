@@ -101,7 +101,11 @@ function agent(jpeg) {
                 if (msg.conversation) broadcast(state());
             } else {
                 reply();
-                if (msg.type === 'say') update({ state: 'running', reason: null, question: null, corrections: [...current.corrections, msg.text] });
+                if (msg.type === 'say') {
+                    const answered = current.question ? [...current.answered || [], [current.question, current.corrections.length]] : current.answered;
+                    update({ state: 'running', reason: null, question: null, choices: undefined, answered,
+                        corrections: [...current.corrections, msg.text] });
+                }
                 if (msg.type === 'pause') update({ state: 'paused', reason: 'user' });
                 if (msg.type === 'resume') update({ state: 'running', reason: null });
                 // Tidying tests deliver the terminal update separately from the acknowledgement.
@@ -428,6 +432,8 @@ test('AI conversation page', async t => {
                 }
                 await run('answer or confirm an action in Chinese', phone, questionReplies);
                 await run('answer or confirm an action in English', desktop, questionReplies, 'en-US');
+                await run('a question with choices in Chinese', phone, questionChoices);
+                await run('a question with choices in English', desktop, questionChoices, 'en-US');
                 for (const width of [320, 390]) for (const locale of ['zh-CN', 'en-US']) {
                     await run(`question link ${width} ${locale}`, { width, height: 844 }, questionLink, locale);
                 }
@@ -1050,6 +1056,73 @@ async function questionReplies(page, api, base) {
     api.disconnect();
     await visible(page, '.chat-notice');
     assert(await confirm.isDisabled());
+}
+
+async function questionChoices(page, api, base) {
+    await page.goto(base + '/ai');
+    await ready(page);
+    const en = await page.evaluate(() => document.documentElement.lang === 'en');
+    const input = page.locator('.chat-input'), card = page.locator('.chat-question');
+    const mark = en ? 'Recommended' : '推荐', texts = page.locator('.chat-additions > *');
+    await input.fill('发报告');
+    await input.press('Enter');
+    await visible(page, '[data-state=running]');
+    const question = '要发哪份报告？', long = '五月的那份，包括上周补充的附件和所有人的意见，发给整个团队 <b>x</b>';
+    const choices = [long, '六月的那份', '两份都发', '都不发'];
+    const paused = { state: 'paused', reason: 'question', question, choices };
+    api.update(paused);
+    const group = page.getByRole('group', { name: question }), buttons = group.getByRole('button');
+    await group.waitFor();
+    assert.deepEqual(await buttons.allTextContents(), [long + ' ' + mark, ...choices.slice(1)]);
+    assert.equal(await card.locator('b').count(), 0);
+    assert(await page.locator('.chat-screen-done').isHidden());
+    assert.match(await page.locator('.chat-live').textContent(), new RegExp(`发哪份报告.*\\(${mark}\\) / 六月的那份`));
+    const boxes = await buttons.evaluateAll(all => all.map(el => el.getBoundingClientRect().toJSON()));
+    assert(boxes.every((box, i) => !i || box.top >= boxes[i - 1].bottom));
+    await fit(page);
+    if (page.context().browser().browserType().name() === 'chromium') {
+        await page.screenshot({ path: path.join(shots, `choices-${en ? 'en' : 'zh'}.png`), scale: 'css' });
+    }
+    await buttons.first().focus();
+    await page.keyboard.press('Tab');
+    const count = api.messages.length;
+    await page.keyboard.press('Enter');
+    await visible(page, '[data-state=running]');
+    assert.deepEqual(api.messages.slice(count).map(m => [m.type, m.text]), [['say', '六月的那份']]);
+    assert.equal(await card.count(), 0);
+    if (en) await page.waitForFunction(() => document.activeElement.matches('.chat-input'));
+    assert.deepEqual(await texts.allTextContents(), [question, '六月的那份']);
+
+    // The next question can have the same words. An own answer still works.
+    api.update({ ...paused, choices: ['甲', '乙'] });
+    await group.waitFor();
+    assert.deepEqual(await buttons.allTextContents(), ['甲 ' + mark, '乙']);
+    await input.fill('丙');
+    await input.press('Enter');
+    await visible(page, '[data-state=running]');
+    api.update({ corrections: ['六月的那份', '丙', '快一点'] });
+    await hasText(page, '.chat-additions', '快一点');
+    const conversation = [question, '六月的那份', question, '丙', '快一点'];
+    assert.deepEqual(await texts.allTextContents(), conversation);
+    const before = api.messages.length;
+    // One press is one answer, and the buttons of a question without an answer come back.
+    api.update({ ...paused, choices: ['甲', '乙'], question: '发给谁？' });
+    await hasText(page, '.chat-question', '发给谁？');
+    api.fail('invalid_text');
+    const last = page.locator('.chat-choices button').last();
+    await last.click();
+    await page.waitForFunction(() => document.querySelector('.chat-error').textContent);
+    assert(await last.isEnabled());
+    if (en) assert(await last.evaluate(el => el === document.activeElement));
+    assert(await last.evaluate(el => { el.click(); el.click(); return el.disabled; }));
+    await visible(page, '[data-state=running]');
+    assert.deepEqual(api.messages.slice(before).map(m => m.text), ['乙', '乙']);
+    await Promise.all([page.waitForResponse(response => response.url().endsWith('/api/agent/conversations')),
+        Promise.resolve(api.update({ state: 'done', summary: '发好了。', ended_at: time(4) + 31000 }))]);
+    await page.reload();
+    await hasText(page, '.chat-answer', '发好了');
+    assert.deepEqual(await texts.allTextContents(), [...conversation, '发给谁？', '乙']);
+    await fit(page);
 }
 
 async function recentActions(page, api, base) {

@@ -5,10 +5,10 @@ use super::{
     },
     context::{
         sanitize_title, History, InvalidLine as ContextInvalidLine, RoundRecord, RoundResult,
-        TaskContext,
+        TaskContext, ASK_REMINDER,
     },
     engine::{EngineError, EngineErrorKind, EngineEvent, TurnTiming, Usage},
-    memory,
+    memory, own,
     page::{PageLinks, PageText, NO_TEXT},
     pictures::{self, Kept},
     port::AgentPortEvent,
@@ -31,8 +31,9 @@ use std::{
     time::{Duration, Instant},
 };
 use xkbcommon::xkb::keysyms::{
-    KEY_Alt_L as ALT_L, KEY_Control_L as CTRL_L, KEY_Escape, KEY_Return, KEY_a as LOWER_A,
-    KEY_d as LOWER_D, KEY_f as LOWER_F, KEY_l as LOWER_L, KEY_t as LOWER_T, KEY_F6,
+    KEY_Alt_L as ALT_L, KEY_BackSpace, KEY_Control_L as CTRL_L, KEY_Delete, KEY_Escape, KEY_Return,
+    KEY_a as LOWER_A, KEY_d as LOWER_D, KEY_f as LOWER_F, KEY_l as LOWER_L, KEY_t as LOWER_T,
+    KEY_F6,
 };
 
 mod cleanup;
@@ -242,12 +243,27 @@ pub(super) struct TaskPicture {
     /// The same moment in all pixels of a desktop that `jpeg` reduces.
     #[serde(skip)]
     pub native: Option<Arc<[u8]>>,
+    // May show a password or a login. Chats never get it unasked.
+    #[serde(skip)]
+    pub private: bool,
+    #[serde(skip)]
+    pub mark: Option<Mark>,
 }
 
 impl TaskPicture {
     pub fn best(&self) -> &Arc<[u8]> {
         self.native.as_ref().unwrap_or(&self.jpeg)
     }
+}
+
+// Where the last click, drag or scroll went, as fractions of the picture.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Mark {
+    // App, window and title. The pointer stays there on the next picture,
+    // but on another page the place means nothing.
+    pub page: (String, Option<uuid::Uuid>, Option<String>),
+    pub from: Option<(f64, f64)>,
+    pub to: (f64, f64),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -305,6 +321,12 @@ pub struct TaskView {
     #[serde(default, skip_serializing_if = "super::sources::Links::is_empty")]
     pub(super) links: super::sources::Links,
     pub question: Option<String>,
+    /// Ready answers to the question, the recommended one first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<String>,
+    /// Questions that were answered, each with the index of its answer in `corrections`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answered: Vec<(String, usize)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) permission_click: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1454,6 +1476,54 @@ fn plain_open_object(object: &str) -> bool {
     has_name || has_url
 }
 
+/// An answer that hands the decision back, such as "你决定" or "up to you".
+fn leaves_it_open(answer: &str) -> bool {
+    let answer: String = answer
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect();
+    let answer = ["那就", "那", "就", "我", "its"]
+        .iter()
+        .find_map(|word| answer.strip_prefix(word))
+        .unwrap_or(&answer);
+    let answer = ["就行了", "就好了", "就行", "就好", "吧", "啊", "了"]
+        .iter()
+        .find_map(|word| answer.strip_suffix(word))
+        .unwrap_or(answer);
+    matches!(
+        answer,
+        "你决定"
+            | "你来决定"
+            | "你自己决定"
+            | "由你决定"
+            | "你定"
+            | "你来定"
+            | "你看着办"
+            | "你看"
+            | "看着办"
+            | "随便"
+            | "随你"
+            | "随便你"
+            | "随便都行"
+            | "都行"
+            | "都可以"
+            | "都好"
+            | "无所谓"
+            | "听你的"
+            | "uptoyou"
+            | "youdecide"
+            | "youchoose"
+            | "yourcall"
+            | "yourchoice"
+            | "whatever"
+            | "anyisfine"
+            | "idontcare"
+            | "dontcare"
+            | "doesntmatter"
+    )
+}
+
 fn mentions_closing(request: &str) -> bool {
     let request = request.to_ascii_lowercase();
     let word_char = |c: char| c.is_alphanumeric() || c == '_';
@@ -1659,6 +1729,7 @@ impl TaskRecord {
         }
         self.end_question = self.view.question.take();
         self.view.permission_click = None;
+        self.view.choices.clear();
         self.view.permission_repeat = false;
         self.view.revision += 1;
         self.view.tidying = false;
@@ -1859,6 +1930,10 @@ pub enum Effect {
         sharp: bool,
     },
     List {
+        epoch: u64,
+    },
+    /// What iVnc itself keeps, answered by `Input::Listed` as well.
+    ListOwn {
         epoch: u64,
     },
     Close {
@@ -2189,6 +2264,7 @@ enum QueuedItem {
     },
     Ask {
         text: String,
+        choices: Vec<String>,
     },
     Done {
         text: Option<String>,
@@ -2771,7 +2847,7 @@ impl Round {
             && (self.wait_only()
                 || self.other_valid_commands == 1
                     && self.records.iter().any(|record| match record.command {
-                        Command::Apps => true,
+                        Command::Apps | Command::Ivnc => true,
                         Command::Switch { .. } | Command::Start { .. } => {
                             record.outcome == CommandOutcome::Ok
                         }
@@ -2806,7 +2882,7 @@ impl Round {
             .any(|record| {
                 matches!(
                     record.command,
-                    Command::Apps | Command::Switch { .. } | Command::Start { .. }
+                    Command::Apps | Command::Ivnc | Command::Switch { .. } | Command::Start { .. }
                 ) && record.outcome != CommandOutcome::Skipped
                     || matches!(record.command, Command::Close { .. })
                         && matches!(record.outcome, CommandOutcome::Rejected(_))
@@ -4226,6 +4302,13 @@ pub struct TaskMachine {
     schedule_slots: Option<u8>,
     schedule_attempted: bool,
     schedule_retry: bool,
+    own_request: Option<String>,
+    /// iVnc's own tasks, until the model has replied to them.
+    own_list: Option<String>,
+    /// The user's request can be answered from the list, without a picture.
+    own_listed: bool,
+    /// The model has not replied to the request yet, and the user is there.
+    new_request: bool,
     schedules: Vec<schedule::Created>,
     last_picture: Option<TaskPicture>,
     answer_picture: AnswerPicture,
@@ -4236,6 +4319,8 @@ pub struct TaskMachine {
     // Unnumbered and memory-only until an answer references them.
     zoom_crops: Vec<Kept>,
     prior_context: Option<String>,
+    choices: Vec<String>,
+    answered: Vec<(String, usize)>,
     end_question: Option<String>,
     started: bool,
     run_epoch: u64,
@@ -4381,6 +4466,10 @@ impl TaskMachine {
             schedule_slots: None,
             schedule_attempted: false,
             schedule_retry: false,
+            own_request: None,
+            own_list: None,
+            own_listed: false,
+            new_request: false,
             schedules: Vec::new(),
             last_picture: None,
             answer_picture: AnswerPicture::default(),
@@ -4391,6 +4480,8 @@ impl TaskMachine {
             zoom_crops: Vec::new(),
             prior_context: None,
             end_question: None,
+            choices: Vec::new(),
+            answered: Vec::new(),
             started: false,
             run_epoch: 1,
             phase: Phase::Idle,
@@ -4499,11 +4590,59 @@ impl TaskMachine {
     fn new_schedule_request(&mut self, text: &str) {
         self.schedule_attempted = false;
         self.schedule_retry = false;
+        self.own_listed = false;
+        self.own_list = None;
+        self.own_request = None;
+        let mut rest = None;
+        if self.context.can_remember && own::asks_about_schedules(text) {
+            self.own_request = Some(text.to_owned());
+            rest = Some(own::without_nouns(text));
+        }
         self.schedule_slots = (self.context.can_remember
             && self.schedule.is_none()
             && self.zone.is_some()
-            && schedule::time_words(text))
+            && schedule::time_words(rest.as_deref().unwrap_or(text)))
         .then_some(3);
+    }
+
+    /// A request about iVnc's own tasks, once for each message of the user.
+    pub(super) fn take_own_request(&mut self) -> Option<String> {
+        self.own_request.take()
+    }
+
+    pub(super) fn set_own_list(&mut self, notice: String) {
+        self.own_list = Some(notice);
+    }
+
+    fn unattended(&self) -> bool {
+        self.schedule.is_some() || self.assistant.is_some()
+    }
+
+    /// A question with choices is a decision. Questions without them stay free:
+    /// a login or a check for a real person can need the same words again.
+    fn refused_question(&self, line: &Command) -> Option<String> {
+        let Command::Ask { text, choices } = line else {
+            return None;
+        };
+        let texts: Vec<_> = self.context.history.user_texts().collect();
+        if choices.is_empty() {
+            return None;
+        }
+        // It holds until the user writes something that is not an answer.
+        let handed_back = (self.answered.iter().rev().zip(2..))
+            .take_while(|((_, at), back)| at + back == texts.len())
+            .any(|((_, at), _)| leaves_it_open(texts[at + 1]));
+        if handed_back {
+            return Some("not asked: the user leaves such decisions to you. Take the most likely reading and say in done how you understood it".into());
+        }
+        let key = compact_text(text);
+        self.answered
+            .iter()
+            .rfind(|(question, _)| compact_text(question) == key)
+            .and_then(|(_, at)| texts.get(at + 1))
+            .map(|answer| {
+                format!("not asked again: the user already answered {answer:?}. Go by this answer")
+            })
     }
 
     pub(super) fn set_utc_offset(&mut self, offset: Option<i16>) {
@@ -4529,6 +4668,7 @@ impl TaskMachine {
             // As on restore, only future commands use the new coordinate space.
             let mut context = settings.context(self.apps_enabled);
             context.can_remember = self.context.can_remember;
+            context.unattended = self.context.unattended;
             if self.conversation != self.id && self.schedule.is_none() {
                 context.allow_conversation_close();
             }
@@ -4598,6 +4738,7 @@ impl TaskMachine {
         task.step_views_total = view.step_count();
         task.schedule = view.schedule;
         task.assistant = view.assistant;
+        task.context.unattended = task.unattended();
         task.im = view.im;
         task.request_text = view.request;
         task.set_zone(record.zone);
@@ -4609,6 +4750,8 @@ impl TaskMachine {
         task.memory_offer = view.memory_offer;
         task.memory_history = saved.memory_history;
         task.question = view.question;
+        task.choices = view.choices;
+        task.answered = view.answered;
         task.permission.pending = view.permission_click;
         task.permission.last_click = saved.last_guarded_click;
         task.summary = view.summary;
@@ -4873,6 +5016,8 @@ impl TaskMachine {
             },
             pages: self.pages.titles.clone(),
             question: self.question.clone(),
+            choices: self.choices.clone(),
+            answered: self.answered.clone(),
             permission_click: self.permission.pending.clone(),
             permission_repeat: self
                 .permission
@@ -4942,7 +5087,7 @@ impl TaskMachine {
             Input::Listed { epoch, result } => {
                 if self
                     .pending_app(epoch, now)
-                    .is_some_and(|app| matches!(app, Command::Apps))
+                    .is_some_and(|app| matches!(app, Command::Apps | Command::Ivnc))
                 {
                     self.app_result(result.map(CommandOutcome::Listed), None, now, effects);
                 }
@@ -5151,6 +5296,8 @@ impl TaskMachine {
             self.started_at_ms,
             self.prior_context.take().as_deref(),
         );
+        self.context.unattended = self.unattended();
+        self.new_request = !self.unattended();
         self.new_schedule_request(&text);
         self.request_text = text;
         self.remember_notice = self.context.can_remember.then(Default::default);
@@ -5174,6 +5321,11 @@ impl TaskMachine {
             }
         }
         self.new_schedule_request(&text);
+        if let Some(question) = &self.question {
+            // The request itself is the first text, and not a correction.
+            let at = self.context.history.user_texts().count().saturating_sub(1);
+            self.answered.push((question.clone(), at));
+        }
         if self.context.can_remember {
             self.remember_notice = Some(Default::default());
             if self.question.is_some() {
@@ -5339,6 +5491,7 @@ impl TaskMachine {
             self.done_check.closing_answer = None;
             self.pages.frozen = false;
             self.question = Some(detail);
+            self.choices.clear();
         }
         self.stop_running_clock(now);
         self.phase = Phase::Idle;
@@ -5387,6 +5540,7 @@ impl TaskMachine {
         self.detail = None;
         self.error = None;
         self.question = None;
+        self.choices.clear();
         self.permission.pending = None;
         self.running_since = Some(now);
         self.touch();
@@ -5418,6 +5572,7 @@ impl TaskMachine {
         self.zoom_crops.clear();
         self.answer_picture = AnswerPicture::default();
         self.end_question = self.question.take();
+        self.choices.clear();
         self.permission.pending = None;
         self.reason = None;
         self.detail = None;
@@ -5442,6 +5597,7 @@ impl TaskMachine {
         self.detail = None;
         self.error = None;
         self.question = None;
+        self.choices.clear();
         self.stop_running_clock(now);
         self.phase = Phase::Idle;
         self.touch();
@@ -6073,10 +6229,19 @@ impl TaskMachine {
         let mut close_failed = false;
         if let Some(success) = &fetch {
             static NEXT_PICTURE: AtomicU64 = AtomicU64::new(1);
+            let scene = &success.picture.scene;
+            let page = self.marked_page(scene);
             self.last_picture = Some(TaskPicture {
                 number: NEXT_PICTURE.fetch_add(1, Ordering::Relaxed),
                 jpeg: Arc::clone(&success.picture.jpeg),
                 native: None,
+                private: scene.text_focus == TextFocus::Password
+                    || cleanup::login_page(scene.focused_window_title.as_deref()),
+                mark: self
+                    .last_picture
+                    .take()
+                    .and_then(|p| p.mark)
+                    .filter(|m| m.page == page),
             });
             let id = self.target.app_id();
             if !self.done_check.first_windows.contains_key(id) {
@@ -6467,6 +6632,12 @@ impl TaskMachine {
             }
         }
         notices.extend(self.initial_apps.take());
+        if let Some(list) = &self.own_list {
+            notices.push(list.clone());
+            self.own_listed = true;
+        } else if self.new_request {
+            notices.push(ASK_REMINDER.into());
+        }
         if self.missing {
             notices.extend(self.detail.clone());
         }
@@ -7979,9 +8150,17 @@ impl TaskMachine {
         }
         let app_command = matches!(
             line,
-            Command::Apps | Command::Switch { .. } | Command::Start { .. } | Command::Close { .. }
+            Command::Apps
+                | Command::Ivnc
+                | Command::Switch { .. }
+                | Command::Start { .. }
+                | Command::Close { .. }
         );
-        if app_command && !self.apps_enabled {
+        let allowed = match line {
+            Command::Ivnc => self.context.can_remember,
+            _ => self.apps_enabled,
+        };
+        if app_command && !allowed {
             round.invalid.push(ContextInvalidLine {
                 line: line.source(),
                 reason: "unknown command".into(),
@@ -7996,7 +8175,8 @@ impl TaskMachine {
             }
         }
         if round.picture.is_none()
-            && !(self.schedule_attempted && matches!(line, Command::Done { .. }))
+            && !((self.schedule_attempted || self.own_listed)
+                && matches!(line, Command::Done { .. }))
             && !app_command
             && !(cleanup_only
                 && matches!(
@@ -8056,6 +8236,10 @@ impl TaskMachine {
         }
         if self.page_box_redirect(round, &line) {
             round.planned_focus_address = Some(round.next_sequence);
+        }
+        if let Some(reason) = self.refused_question(&line) {
+            round.refuse(line, CommandOutcome::Rejected(reason), true);
+            return;
         }
         let refusal = self.site_refusal(round, &line);
         if round.planned_focus_address == Some(round.next_sequence)
@@ -8132,6 +8316,7 @@ impl TaskMachine {
                 round.ignore_rest = true;
             }
             Command::Apps
+            | Command::Ivnc
             | Command::Skill { .. }
             | Command::Switch { .. }
             | Command::Start { .. }
@@ -8168,9 +8353,9 @@ impl TaskMachine {
                     }),
                 }
             }
-            Command::Ask { text } => {
+            Command::Ask { text, choices } => {
                 round.text_done = true;
-                round.items.push_back(QueuedItem::Ask { text });
+                round.items.push_back(QueuedItem::Ask { text, choices });
                 round.ignore_rest = true;
             }
             Command::Done { text } => {
@@ -9109,6 +9294,7 @@ impl TaskMachine {
                 let epoch = self.run_epoch;
                 effects.push(match input.command.clone() {
                     Command::Apps => Effect::List { epoch },
+                    Command::Ivnc => Effect::ListOwn { epoch },
                     Command::Skill { name } => {
                         let result = self.context.read_skill(&name).map(|added| {
                             if added {
@@ -9216,13 +9402,19 @@ impl TaskMachine {
                     }
                 }
             }
-            QueuedItem::Ask { text } => {
+            QueuedItem::Ask { text, choices } => {
                 if let Some(round) = self.round.as_mut() {
+                    let (text, choices) = (text.clone(), choices.clone());
                     round
                         .assistant_lines
-                        .push(Command::Ask { text: text.clone() }.source());
+                        .push(Command::Ask { text, choices }.source());
                 }
+                // Permission for another assistant's step needs a plain yes or no.
+                let permission = self.assistant.is_some() && permission::guarded(&text);
                 self.pause(PauseReason::Question, text, now, effects);
+                if !permission {
+                    self.choices = choices;
+                }
             }
             QueuedItem::Done { text } => {
                 let check_apps = self.has_apps_to_close();
@@ -9674,6 +9866,7 @@ impl TaskMachine {
         let launched = round.launched.take();
         self.run_epoch += 1;
         let command = app.command.clone();
+        self.own_listed |= command == Command::Ivnc && result.is_ok();
         let stayed = result.is_ok() && replacement.is_none();
         let outcome = result.unwrap_or_else(CommandOutcome::Rejected);
         app.outcome = outcome.clone();
@@ -10463,6 +10656,7 @@ impl TaskMachine {
         if let Some((x, y, kind)) = self.cursor_for_command(&command) {
             effects.push(Effect::PublishCursor { x, y, kind });
         }
+        self.mark_picture(&command, in_bar);
         // A queued address can start on a timer tick with no other view update.
         self.dirty |= site.is_some();
         if let Some(round) = self.round.as_mut() {
@@ -10538,6 +10732,51 @@ impl TaskMachine {
         };
         let (x, y) = self.normalized_point(point, picture)?;
         Some((x, y, kind))
+    }
+
+    fn marked_page(&self, scene: &SceneState) -> (String, Option<uuid::Uuid>, Option<String>) {
+        (
+            self.target.app_id().into(),
+            scene.focused_window_key,
+            scene.focused_window_title.clone(),
+        )
+    }
+
+    fn mark_picture(&mut self, command: &Command, in_bar: bool) {
+        let (from, to) = match command {
+            Command::Click { x, y, .. } | Command::Scroll { x, y, .. } => (None, (*x, *y)),
+            Command::Drag { x1, y1, x2, y2, .. } => (Some((*x1, *y1)), (*x2, *y2)),
+            // Typing goes to the field clicked before it.
+            Command::Type { .. } if !in_bar => return,
+            Command::Key { keysyms }
+                if [
+                    &[CTRL_L, LOWER_A][..],
+                    &[KEY_Return],
+                    &[KEY_BackSpace],
+                    &[KEY_Delete],
+                ]
+                .contains(&&keysyms[..]) =>
+            {
+                return
+            }
+            _ => {
+                if let Some(shown) = &mut self.last_picture {
+                    shown.mark = None;
+                }
+                return;
+            }
+        };
+        let Some(picture) = self.round.as_ref().and_then(|r| r.picture.as_ref()) else {
+            return;
+        };
+        let mark = self.normalized_point(to, picture).map(|to| Mark {
+            page: self.marked_page(&picture.scene),
+            from: from.and_then(|p| self.normalized_point(p, picture)),
+            to,
+        });
+        if let Some(shown) = &mut self.last_picture {
+            shown.mark = mark;
+        }
     }
 
     fn normalized_point(&self, point: (f64, f64), picture: &Picture) -> Option<(f64, f64)> {
@@ -10781,6 +11020,7 @@ impl TaskMachine {
                     || matches!(
                         record.command,
                         Command::Apps
+                            | Command::Ivnc
                             | Command::ReadAll { .. }
                             | Command::Skill { .. }
                             | Command::Switch { .. }
@@ -10997,6 +11237,8 @@ impl TaskMachine {
             return;
         }
         self.engine_failures.clear();
+        self.own_list = None;
+        self.new_request = false;
 
         if round.picture.is_some() && !round.schedule_notice {
             if let Some((_, rounds)) = &mut self.remember_notice {
@@ -12139,6 +12381,7 @@ fn command_kind(command: &Command) -> &'static str {
         Command::Look => "look",
         Command::ReadAll { .. } => "readall",
         Command::Apps => "apps",
+        Command::Ivnc => "ivnc",
         Command::Skill { .. } => "skill",
         Command::Switch { .. } => "switch",
         Command::Start { .. } => "start",
@@ -12396,6 +12639,8 @@ mod tests {
     use crate::compositor::observer::{ObserverUpdate, SceneState, TextFocus};
     use std::sync::Arc;
 
+    mod asking;
+    mod chat_picture;
     mod dead_sites;
     mod firm_scroll;
     mod keep;
@@ -12788,18 +13033,25 @@ mod tests {
             (req, saved(&end).unwrap().clone())
         };
         let (ordinary, _) = start(None, &[]);
+        let (first, mut answered) = start(Some(&schedule), &[]);
         let prefix = "This request runs on a schedule (every day at 08:00).";
         let expected = |context: &str| {
             let mut req = ordinary.clone();
+            req.instructions.clone_from(&first.instructions);
             let Part::Text(text) = &mut req.messages[0].parts[0] else {
                 panic!()
             };
             assert!(text.starts_with("fill the form"));
             text.insert_str(0, &format!("{context}\n\nCurrent request:\n"));
+            let Part::Text(text) = &mut req.messages[1].parts[0] else {
+                panic!()
+            };
+            *text = text.replacen(&format!("{ASK_REMINDER}\n\n"), "", 1);
             req
         };
-        let (first, mut answered) = start(Some(&schedule), &[]);
         assert_eq!(first, expected(prefix));
+        assert!(first.instructions.contains("Nobody is there to answer."));
+        assert!(!ordinary.instructions.contains("Nobody is there to answer."));
         assert_eq!(answered.view.request, "fill the form");
         schedule.conversation = Some(88);
         let stopped = answered.clone();
@@ -16368,7 +16620,7 @@ mod tests {
         // The three requests before retaining answer pictures, with distinct JPEGs.
         let unchanged = "No change was visible after the last command.";
         let notices = [
-            String::new(),
+            format!("{ASK_REMINDER}\n\n"),
             format!("{unchanged}\nCheck the result in this new picture first. {PLAIN_CLEANUP}\n\n"),
             format!("{unchanged}\n{PLAIN_ANSWER}\n\n"),
         ];
@@ -27716,7 +27968,13 @@ mod tests {
                 })
             );
         };
-        check(&mut h, 1, &expected, &[KEEP_NOTICE.into()], 0);
+        check(
+            &mut h,
+            1,
+            &expected,
+            &[ASK_REMINDER.into(), KEEP_NOTICE.into()],
+            0,
+        );
         let address = "https://www.Example.com/a?token=SECRET";
         let hidden = |json: String| {
             assert!(!json.contains("token") && !json.contains("SECRET") && !json.contains("/a"));

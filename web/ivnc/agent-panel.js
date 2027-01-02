@@ -4,7 +4,7 @@ import { parseAnswer, answerLine } from './agent-answer.js';
 import { createAgentNotice } from './agent-notice.js';
 import { createConversationList } from './agent-list.js';
 import { onLangChange } from './lib/i18n.js?v=1';
-import { tr, ended, live, asking, questionText, createActivity, pauseText, errorText, taskError, showSettings } from './agent-text.js';
+import { tr, ended, live, asking, questionText, choicesText, createActivity, pauseText, errorText, taskError, showSettings } from './agent-text.js';
 import { releaseOverlayInput } from './overlay-manager.js';
 
 // Task ids persist across restarts, so a dismissed result stays closed on reload.
@@ -305,7 +305,7 @@ export function createAgentPanel({
     function measureQuestion() {
         const hidden = !asking(task) || !task.question?.trim() || !capActivity.clientWidth
             || capActivity.scrollHeight > capActivity.clientHeight || capActivity.scrollWidth > capActivity.clientWidth;
-        screenButton.hidden = hidden || !!task.permission_click;
+        screenButton.hidden = hidden || !!task.permission_click || !!task.choices?.length;
         yesButton.hidden = noButton.hidden = hidden || !task.permission_click;
     }
     const questionSize = new ResizeObserver(measureQuestion);
@@ -361,7 +361,7 @@ export function createAgentPanel({
         if (fingerprint === announced) return;
         announced = fingerprint;
         const state = answer ? answer.spoken : task.state === 'running' ? tr('taskRunning')
-            : asking(task) ? stateText()
+            : asking(task) ? [stateText(), choicesText(task)].filter(Boolean).join(' ')
             : task.state === 'paused' ? tr('pair')(tr('taskPaused'), pauseText(task))
             : task.state === 'done' ? tr('taskDone') : tr('taskStopped');
         liveRegion.textContent = `${taskName()} · ${state}`;

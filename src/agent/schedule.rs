@@ -379,7 +379,7 @@ impl Rule {
         }
     }
 
-    fn description(&self) -> String {
+    pub(super) fn description(&self) -> String {
         fn days(weekdays: &[u8]) -> String {
             match weekdays {
                 [1, 2, 3, 4, 5, 6, 7] => "every day".into(),
