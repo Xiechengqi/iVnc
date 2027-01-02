@@ -208,13 +208,28 @@ impl Editor {
         size: (u32, u32),
         serial: u32,
     ) -> Vec<u32> {
+        self.popup_positioned(id, parent, anchor_rect, size, serial, 8, 8, 3)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn popup_positioned(
+        &mut self,
+        id: u32,
+        parent: u32,
+        anchor_rect: [u32; 4],
+        size: (u32, u32),
+        serial: u32,
+        anchor: u32,
+        gravity: u32,
+        constraint_adjustment: u32,
+    ) -> Vec<u32> {
         let positioner = id - 1;
         self.request(WM, 1, &[positioner]);
         self.request(positioner, 1, &[size.0, size.1]);
         self.request(positioner, 2, &anchor_rect);
-        self.request(positioner, 3, &[8]); // anchor bottom-right
-        self.request(positioner, 4, &[8]); // gravity bottom-right
-        self.request(positioner, 5, &[3]); // slide on both axes
+        self.request(positioner, 3, &[anchor]);
+        self.request(positioner, 4, &[gravity]);
+        self.request(positioner, 5, &[constraint_adjustment]);
         self.request(COMPOSITOR, 0, &[id]);
         self.request(WM, 2, &[id + 1, id]);
         self.request(id + 1, 2, &[id + 2, parent + 1, positioner]);
@@ -227,12 +242,389 @@ impl Editor {
         configs.remove(0)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn reposition_popup(
+        &mut self,
+        id: u32,
+        positioner: u32,
+        anchor_rect: [u32; 4],
+        size: (u32, u32),
+        anchor: u32,
+        gravity: u32,
+        constraint_adjustment: u32,
+        token: u32,
+    ) -> Vec<u32> {
+        self.request(WM, 1, &[positioner]);
+        self.request(positioner, 1, &[size.0, size.1]);
+        self.request(positioner, 2, &anchor_rect);
+        self.request(positioner, 3, &[anchor]);
+        self.request(positioner, 4, &[gravity]);
+        self.request(positioner, 5, &[constraint_adjustment]);
+        self.request(id + 2, 2, &[positioner, token]);
+        self.request(positioner, 0, &[]);
+        self.dispatch();
+        let mut configs = self.configures(id);
+        assert_eq!(configs.len(), 1);
+        configs.remove(0)
+    }
+
     fn destroy_toplevel(&mut self, id: u32) {
         self.request(id + 2, 0, &[]);
         self.request(id + 1, 0, &[]);
         self.request(id, 0, &[]);
         self.dispatch();
     }
+
+    fn destroy_popup(&mut self, id: u32) {
+        self.request(id + 2, 0, &[]);
+        self.request(id + 1, 0, &[]);
+        self.request(id, 0, &[]);
+        self.dispatch();
+    }
+}
+
+fn pointer_position(opcode: u32, args: &[u32]) -> Option<&[u32]> {
+    match opcode {
+        0 => args.get(2..), // enter: serial, surface, x, y
+        2 => args.get(1..), // motion: time, x, y
+        _ => None,
+    }
+}
+
+fn assert_positioned_press(
+    events: &[(u32, u32, Vec<u32>)],
+    old: (u32, u32),
+    new: (u32, u32),
+    serial: Option<u32>,
+) {
+    let pointer: Vec<_> = events.iter().filter(|(id, _, _)| *id == POINTER).collect();
+    let press = pointer
+        .iter()
+        .position(|(_, op, args)| {
+            *op == 3 && args[3] == 1 && serial.is_none_or(|serial| args[0] == serial)
+        })
+        .unwrap_or_else(|| panic!("press {serial:?} missing: {events:?}"));
+    let fixed = |p: (u32, u32)| [p.0 * 256, p.1 * 256];
+    assert!(
+        pointer[..press].iter().any(|(_, op, args)| {
+            pointer_position(*op, args).is_some_and(|pos| pos == fixed(new))
+        }),
+        "no enter/motion at {new:?} before the press: {events:?}"
+    );
+    assert!(
+        !pointer[..=press].iter().any(|(_, op, args)| {
+            pointer_position(*op, args).is_some_and(|pos| pos == fixed(old))
+        }),
+        "old position {old:?} was restored with the press: {events:?}"
+    );
+}
+
+fn open_grabbed_popup(e: &mut Editor, cursor: &mut PointerPosition) -> u32 {
+    e.motion(cursor, 50, 50, false);
+    let serial = e.button(true);
+    e.button(false);
+    e.messages();
+    let geometry = e.popup(POPUP, DIALOG, [100, 100, 20, 20], (100, 80), serial);
+    assert_eq!(geometry, [120, 120, 100, 80]);
+    e.paint(POPUP, POPUP + 3, (100, 80), 230);
+    serial
+}
+
+fn destroy_popup_and_finish_grab(e: &mut Editor, id: u32) {
+    e.destroy_popup(id);
+    e.state.popups.cleanup();
+    e.state.finish_popup_grab();
+}
+
+fn choose_and_destroy_popup(e: &mut Editor, cursor: &mut PointerPosition) {
+    e.motion(cursor, 150, 150, false);
+    e.button(true);
+    e.button(false);
+    e.messages();
+    destroy_popup_and_finish_grab(e, POPUP);
+    e.messages();
+}
+
+fn desktop_with_dialog(fit: bool, size: (u32, u32), fixed: bool) -> Editor {
+    let (mut e, _) = Editor::desktop(fit, 1.);
+    e.toplevel(PAGE, 0, SCREEN, false);
+    e.toplevel(DIALOG, PAGE, size, fixed);
+    e
+}
+
+fn small_popup_desktop() -> Editor {
+    let (mut e, _) = Editor::desktop(false, 1.);
+    e.toplevel(PAGE, 0, (200, 200), true);
+    let dialog = e.toplevel(DIALOG, PAGE, (200, 200), true);
+    assert_eq!(e.state.space.element_location(&dialog), Some((0, 0).into()));
+    e
+}
+
+#[test]
+fn motion_and_press_after_client_destroyed_popup_use_the_new_position() {
+    let (mut e, _) = Editor::desktop(false, 1.);
+    e.toplevel(PAGE, 0, SCREEN, false);
+    e.toplevel(DIALOG, PAGE, SCREEN, true);
+    let mut cursor = PointerPosition::new(400, 800);
+    open_grabbed_popup(&mut e, &mut cursor);
+    choose_and_destroy_popup(&mut e, &mut cursor);
+
+    e.motion(&mut cursor, 300, 300, false);
+    let serial = e.button(true);
+    let events = e.messages();
+    assert_positioned_press(&events, (150, 150), (300, 300), Some(serial));
+    e.button(false);
+}
+
+#[test]
+fn agent_motion_and_press_after_client_destroyed_popup_use_the_new_position() {
+    let (mut e, mut backend) = Editor::desktop(false, 1.);
+    e.toplevel(PAGE, 0, SCREEN, false);
+    e.toplevel(DIALOG, PAGE, SCREEN, true);
+    let mut cursor = PointerPosition::new(400, 800);
+    open_grabbed_popup(&mut e, &mut cursor);
+    choose_and_destroy_popup(&mut e, &mut cursor);
+
+    let config = crate::config::Config::default();
+    let (input_sender, _input) = tokio::sync::mpsc::unbounded_channel();
+    let shared = std::sync::Arc::new(crate::web::SharedState::new(
+        config.clone(),
+        crate::config::ui::UiConfig::from_env(&config),
+        input_sender,
+        std::sync::Arc::new(crate::runtime_settings::RuntimeSettings::new(&config)),
+        None,
+        None,
+    ));
+    let mut agent_cursor = PointerPosition::new(400, 800);
+    {
+        let mut injector = MainAgentInjector {
+            state: &mut e.state,
+            backend: &mut backend,
+            shared: &shared,
+            source_width: 400,
+            source_height: 800,
+            prev_cursor_pos: &mut agent_cursor,
+        };
+        let now = std::time::Instant::now();
+        injector.motion(300., 300., now);
+        injector.button(0, true, now);
+        injector.button(0, false, now);
+    }
+    let events = e.messages();
+    assert_positioned_press(&events, (150, 150), (300, 300), None);
+}
+
+#[test]
+fn press_and_wheel_without_motion_after_destroyed_popup_hit_the_resting_position() {
+    let mut e = desktop_with_dialog(false, SCREEN, true);
+    let dialog = e
+        .state
+        .space
+        .elements()
+        .next_back()
+        .unwrap()
+        .toplevel()
+        .unwrap()
+        .wl_surface()
+        .clone();
+    let mut cursor = PointerPosition::new(400, 800);
+    open_grabbed_popup(&mut e, &mut cursor);
+    choose_and_destroy_popup(&mut e, &mut cursor);
+
+    let serial = e.button(true);
+    let events = e.messages();
+    assert!(events
+        .iter()
+        .any(|(id, op, args)| *id == POINTER && *op == 3 && args[0] == serial && args[3] == 1));
+    assert!(!events
+        .iter()
+        .any(|(id, op, _)| *id == POINTER && matches!(*op, 0 | 2)));
+    let pointer = e.state.seat.get_pointer().unwrap();
+    assert_eq!(pointer.current_location(), (150., 150.).into());
+    assert_eq!(pointer.current_focus().as_ref(), Some(&dialog));
+    e.button(false);
+    e.messages();
+
+    crate::inject_scroll(
+        &mut e.state,
+        &InputEventData {
+            wheel_delta_y: -120,
+            ..Default::default()
+        },
+        3,
+    );
+    let events = e.messages();
+    assert!(events.iter().any(|(id, op, _)| *id == POINTER && *op == 4));
+    assert_eq!(
+        e.state.seat.get_pointer().unwrap().current_focus().as_ref(),
+        Some(&dialog)
+    );
+}
+
+#[test]
+fn destroying_only_the_inner_popup_keeps_the_outer_grab_alive() {
+    let mut e = small_popup_desktop();
+    let mut cursor = PointerPosition::new(400, 800);
+    let serial = open_grabbed_popup(&mut e, &mut cursor);
+    let nested = e.popup(NESTED, POPUP, [20, 20, 10, 10], (60, 60), serial);
+    assert_eq!(nested, [30, 30, 60, 60]);
+    e.paint(NESTED, NESTED + 3, (60, 60), 240);
+    e.motion(&mut cursor, 160, 160, false);
+    e.messages();
+
+    destroy_popup_and_finish_grab(&mut e, NESTED);
+    let events = e.messages();
+    assert!(!events.iter().any(|(id, _, _)| *id == POINTER));
+    assert!(e.state.seat.get_pointer().unwrap().is_grabbed());
+    assert!(!events
+        .iter()
+        .any(|(id, op, _)| *id == POPUP + 2 && *op == 1));
+
+    e.motion(&mut cursor, 130, 130, false);
+    let serial = e.button(true);
+    let events = e.messages();
+    assert_positioned_press(&events, (9999, 9999), (10, 10), Some(serial));
+    assert!(!events
+        .iter()
+        .any(|(id, op, _)| *id == POPUP + 2 && *op == 1));
+    e.button(false);
+    e.messages();
+
+    e.motion(&mut cursor, 350, 700, false);
+    e.messages();
+    e.button(true);
+    let events = e.messages();
+    assert!(events
+        .iter()
+        .any(|(id, op, _)| *id == POPUP + 2 && *op == 1));
+    assert!(!events.iter().any(|(id, op, _)| *id == POINTER && *op == 3));
+    e.button(false);
+}
+
+#[test]
+fn click_outside_a_grabbed_popup_dismisses_it_without_delivering_the_click() {
+    let mut e = small_popup_desktop();
+    let mut cursor = PointerPosition::new(400, 800);
+    open_grabbed_popup(&mut e, &mut cursor);
+    e.motion(&mut cursor, 350, 700, false);
+    e.messages();
+
+    e.button(true);
+    let events = e.messages();
+    assert!(events
+        .iter()
+        .any(|(id, op, _)| *id == POPUP + 2 && *op == 1));
+    assert!(!events.iter().any(|(id, op, _)| *id == POINTER && *op == 3));
+    e.button(false);
+}
+
+#[test]
+fn drag_onto_popup_release_and_destroy_still_rebases_the_next_click() {
+    let mut e = desktop_with_dialog(false, SCREEN, true);
+    let mut cursor = PointerPosition::new(400, 800);
+    e.motion(&mut cursor, 50, 50, false);
+    let serial = e.button(true);
+    e.messages();
+    let geometry = e.popup(POPUP, DIALOG, [100, 100, 20, 20], (100, 80), serial);
+    assert_eq!(geometry, [120, 120, 100, 80]);
+    e.paint(POPUP, POPUP + 3, (100, 80), 230);
+
+    e.motion(&mut cursor, 150, 150, false);
+    e.button(false);
+    assert_eq!(
+        e.state
+            .seat
+            .get_pointer()
+            .unwrap()
+            .current_focus()
+            .map(|surface| surface.id().protocol_id()),
+        Some(POPUP)
+    );
+    e.messages();
+    destroy_popup_and_finish_grab(&mut e, POPUP);
+    e.messages();
+
+    e.motion(&mut cursor, 300, 300, false);
+    let serial = e.button(true);
+    let events = e.messages();
+    assert_positioned_press(&events, (150, 150), (300, 300), Some(serial));
+    e.button(false);
+}
+
+#[test]
+fn destroying_a_popup_restores_keyboard_focus_to_its_root() {
+    let mut e = desktop_with_dialog(false, SCREEN, true);
+    let dialog = e
+        .state
+        .space
+        .elements()
+        .next_back()
+        .unwrap()
+        .toplevel()
+        .unwrap()
+        .wl_surface()
+        .clone();
+    let mut cursor = PointerPosition::new(400, 800);
+    open_grabbed_popup(&mut e, &mut cursor);
+    assert_eq!(
+        e.state
+            .seat
+            .get_keyboard()
+            .unwrap()
+            .current_focus()
+            .map(|surface| surface.id().protocol_id()),
+        Some(POPUP)
+    );
+
+    choose_and_destroy_popup(&mut e, &mut cursor);
+    assert_eq!(
+        e.state
+            .seat
+            .get_keyboard()
+            .unwrap()
+            .current_focus()
+            .as_ref(),
+        Some(&dialog)
+    );
+    e.button(true);
+    e.button(false);
+    assert_eq!(
+        e.state
+            .seat
+            .get_keyboard()
+            .unwrap()
+            .current_focus()
+            .as_ref(),
+        Some(&dialog)
+    );
+}
+
+#[test]
+fn scaled_dialog_motion_and_press_after_destroyed_popup_keep_the_output_position() {
+    let (mut e, _) = Editor::desktop(true, 1.);
+    e.toplevel(PAGE, 0, SCREEN, false);
+    e.toplevel(DIALOG, PAGE, LARGE, false);
+    let mut cursor = PointerPosition::new(400, 800);
+    e.motion(&mut cursor, 200, 400, false);
+    let serial = e.button(true);
+    e.button(false);
+    e.messages();
+    let geometry = e.popup(POPUP, DIALOG, [680, 340, 20, 20], (100, 80), serial);
+    assert_eq!(geometry, [700, 360, 100, 80]);
+    e.paint(POPUP, POPUP + 3, (100, 80), 230);
+
+    e.motion(&mut cursor, 360, 490, false);
+    e.button(true);
+    e.button(false);
+    e.messages();
+    destroy_popup_and_finish_grab(&mut e, POPUP);
+    e.messages();
+
+    e.motion(&mut cursor, 200, 400, false);
+    let serial = e.button(true);
+    let events = e.messages();
+    assert_positioned_press(&events, (720, 380), (400, 200), Some(serial));
+    e.button(false);
 }
 
 #[test]
@@ -699,6 +1091,42 @@ fn assert_pointer_hit(
     );
 }
 
+fn pointer_focus_id(e: &Editor) -> Option<u32> {
+    e.state
+        .seat
+        .get_pointer()
+        .unwrap()
+        .current_focus()
+        .map(|surface| surface.id().protocol_id())
+}
+
+fn assert_release_stays_on_menu_and_submenu_is_reachable(
+    e: &mut Editor,
+    cursor: &mut PointerPosition,
+    hit: (i32, i32),
+    local: (u32, u32),
+) {
+    assert_eq!(pointer_focus_id(e), Some(POPUP));
+    e.button(false);
+    let events = e.messages();
+    assert!(events
+        .iter()
+        .any(|(id, op, args)| *id == POINTER && *op == 3 && args[3] == 0));
+    assert!(!events
+        .iter()
+        .any(|(id, op, args)| *id == POINTER && *op == 0 && args[1] == NESTED));
+    assert_eq!(pointer_focus_id(e), Some(POPUP));
+
+    assert_pointer_hit(e, cursor, hit.0, hit.1, NESTED, local);
+    let serial = e.button(true);
+    let events = e.messages();
+    assert!(events
+        .iter()
+        .any(|(id, op, args)| *id == POINTER && *op == 3 && args[0] == serial && args[3] == 1));
+    assert_eq!(pointer_focus_id(e), Some(NESTED));
+    e.button(false);
+}
+
 #[test]
 fn scaled_dialog_hit_testing_includes_edge_pixels_and_excludes_neighbors() {
     let (mut e, _) = Editor::desktop(true, 1.);
@@ -881,4 +1309,179 @@ fn agent_click_at_a_rendered_position_hits_the_same_control_as_a_person() {
             .as_ref(),
         Some(dialog.toplevel().unwrap().wl_surface())
     );
+}
+
+#[test]
+fn scaled_popup_closed_in_the_margin_rebases_without_changing_the_output_position() {
+    let (mut e, _) = Editor::desktop(true, 1.);
+    e.toplevel(PAGE, 0, SCREEN, false);
+    e.toplevel(DIALOG, PAGE, LARGE, false);
+    let mut cursor = PointerPosition::new(400, 800);
+    e.motion(&mut cursor, 200, 400, false);
+    let serial = e.button(true);
+    e.button(false);
+    e.messages();
+    let geometry = e.popup(POPUP, DIALOG, [680, 340, 20, 20], (100, 80), serial);
+    assert_eq!(geometry, [700, 360, 100, 80]);
+    e.paint(POPUP, POPUP + 3, (100, 80), 230);
+
+    e.motion(&mut cursor, 390, 510, false);
+    e.button(true);
+    e.button(false);
+    e.messages();
+    let before = {
+        let pointer = e.state.seat.get_pointer().unwrap();
+        e.state.pointer_output(pointer.current_location())
+    };
+    assert_eq!(before, (390., 510.).into());
+    destroy_popup_and_finish_grab(&mut e, POPUP);
+    let events = e.messages();
+    assert!(events.iter().any(|(id, op, args)| {
+        *id == POINTER && *op == 0 && args[1] == PAGE && args[2..] == [390 * 256, 510 * 256]
+    }));
+    let pointer = e.state.seat.get_pointer().unwrap();
+    assert_eq!(pointer.current_location(), (390., 510.).into());
+    assert_eq!(e.state.pointer_output(pointer.current_location()), before);
+}
+
+#[test]
+fn nested_popup_at_the_output_edge_is_rescued_inside_and_receives_pointer_events() {
+    let mut e = desktop_with_dialog(false, SCREEN, true);
+    let mut cursor = PointerPosition::new(400, 800);
+    e.motion(&mut cursor, 50, 50, false);
+    let serial = e.button(true);
+    e.button(false);
+    e.messages();
+
+    let parent = e.popup_positioned(POPUP, DIALOG, [0, 0, 1, 1], SCREEN, serial, 5, 8, 3);
+    assert_eq!(parent, [0, 0, 400, 800]);
+    e.paint(POPUP, POPUP + 3, SCREEN, 230);
+    // Like Chrome's submenu on a narrow phone: anchor right, gravity
+    // bottom-right, slide_y | flip_x | resize_x | resize_y, but no slide_x.
+    // Flipping lands entirely outside on the left because the menu itself is
+    // as wide as the output, so the last-resort slide is needed.
+    let nested = e.popup_positioned(
+        NESTED,
+        POPUP,
+        [0, 100, 400, 20],
+        (200, 100),
+        serial,
+        4,
+        8,
+        54,
+    );
+    assert_eq!(nested, [200, 110, 200, 100]);
+    e.paint(NESTED, NESTED + 3, (200, 100), 240);
+    assert_pointer_hit(&mut e, &mut cursor, 250, 150, NESTED, (50, 40));
+}
+
+#[test]
+fn scaled_dialog_popup_at_the_output_edge_is_rescued_in_scene_coordinates() {
+    let (mut e, _) = Editor::desktop(true, 1.);
+    e.toplevel(PAGE, 0, SCREEN, false);
+    e.toplevel(DIALOG, PAGE, LARGE, false);
+    let mut cursor = PointerPosition::new(400, 800);
+    e.motion(&mut cursor, 200, 400, false);
+    let serial = e.button(true);
+    e.button(false);
+    e.messages();
+
+    let geometry = e.popup_positioned(
+        POPUP,
+        DIALOG,
+        [0, 100, 800, 20],
+        (200, 100),
+        serial,
+        4,
+        8,
+        54,
+    );
+    assert_eq!(geometry, [600, 110, 200, 100]);
+    e.paint(POPUP, POPUP + 3, (200, 100), 230);
+    assert_pointer_hit(&mut e, &mut cursor, 350, 380, POPUP, (100, 50));
+}
+
+fn rescued_chrome_submenu_press() -> (Editor, PointerPosition) {
+    let mut e = desktop_with_dialog(false, SCREEN, true);
+    let mut cursor = PointerPosition::new(400, 800);
+    e.motion(&mut cursor, 50, 50, false);
+    let serial = e.button(true);
+    e.button(false);
+    e.messages();
+
+    let parent = e.popup_positioned(POPUP, DIALOG, [0, 0, 1, 1], SCREEN, serial, 5, 8, 3);
+    assert_eq!(parent, [0, 0, 400, 800]);
+    e.paint(POPUP, POPUP + 3, SCREEN, 230);
+
+    e.motion(&mut cursor, 84, 286, false);
+    e.messages();
+    let press = e.button(true);
+    let nested = e.popup_positioned(NESTED, POPUP, [0, 259, 400, 1], (368, 276), press, 7, 8, 54);
+    assert_eq!(nested, [32, 310, 368, 276]);
+    e.paint(NESTED, NESTED + 3, (368, 276), 240);
+    (e, cursor)
+}
+
+#[test]
+fn rescued_submenu_release_stays_on_menu_and_later_press_reaches_it() {
+    let (mut e, mut cursor) = rescued_chrome_submenu_press();
+    assert_release_stays_on_menu_and_submenu_is_reachable(
+        &mut e,
+        &mut cursor,
+        (100, 350),
+        (68, 40),
+    );
+}
+
+#[test]
+fn scaled_rescued_submenu_release_stays_on_menu_and_later_press_reaches_it() {
+    let (mut e, _) = Editor::desktop(true, 1.);
+    e.toplevel(PAGE, 0, SCREEN, false);
+    e.toplevel(DIALOG, PAGE, LARGE, false);
+    let mut cursor = PointerPosition::new(400, 800);
+    e.motion(&mut cursor, 200, 400, false);
+    let serial = e.button(true);
+    e.button(false);
+    e.messages();
+
+    let parent = e.popup_positioned(POPUP, DIALOG, [0, 0, 1, 1], (800, 400), serial, 5, 8, 3);
+    assert_eq!(parent, [0, 0, 800, 400]);
+    e.paint(POPUP, POPUP + 3, (800, 400), 230);
+
+    // Output (84, 443) is scene (168, 286) in this half-scale dialog.
+    e.motion(&mut cursor, 84, 443, false);
+    e.messages();
+    let press = e.button(true);
+    let nested = e.popup_positioned(NESTED, POPUP, [0, 259, 800, 1], (736, 552), press, 7, 8, 54);
+    assert_eq!(nested, [64, 310, 736, 552]);
+    e.paint(NESTED, NESTED + 3, (736, 552), 240);
+    assert_release_stays_on_menu_and_submenu_is_reachable(
+        &mut e,
+        &mut cursor,
+        (100, 470),
+        (136, 30),
+    );
+}
+
+#[test]
+fn reposition_of_shown_rescued_submenu_keeps_its_vertical_position() {
+    let (mut e, mut cursor) = rescued_chrome_submenu_press();
+    e.button(false);
+    e.messages();
+
+    // The pointer is inside the shown submenu. A new pointer-aware placement
+    // would start it at y = 424; repositioning must leave the usable menu alone.
+    e.motion(&mut cursor, 100, 400, false);
+    e.messages();
+    let geometry = e.reposition_popup(
+        NESTED,
+        NESTED + 5,
+        [0, 259, 400, 1],
+        (368, 276),
+        7,
+        8,
+        54,
+        77,
+    );
+    assert_eq!(geometry, [32, 310, 368, 276]);
 }

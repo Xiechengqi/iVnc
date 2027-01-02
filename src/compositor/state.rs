@@ -7,7 +7,7 @@ use std::{
 };
 
 use smithay::{
-    desktop::{PopupManager, Space, Window, WindowSurfaceType},
+    desktop::{PopupGrab, PopupManager, Space, Window, WindowSurfaceType},
     input::{pointer::PointerHandle, Seat, SeatState},
     reexports::{
         calloop::{generic::Generic, EventLoop, Interest, LoopSignal, Mode, PostAction},
@@ -48,6 +48,9 @@ pub struct Compositor {
     pub data_device_state: DataDeviceState,
     pub xdg_decoration_state: XdgDecorationState,
     pub popups: PopupManager,
+    /// Latest explicit popup grab, kept so client-side destruction can be
+    /// completed before the next input event.
+    pub popup_grab: Option<PopupGrab<Compositor>>,
     pub text_input: super::text_input::TextInputState,
     pub cursor_shape: smithay::wayland::cursor_shape::CursorShapeManagerState,
     pub viewporter: smithay::wayland::viewporter::ViewporterState,
@@ -182,6 +185,7 @@ impl Compositor {
             last_user_serial: None,
             cursor_dirty: true,
             popups,
+            popup_grab: None,
             seat,
             cursor_status: smithay::input::pointer::CursorImageStatus::default_named(),
             needs_redraw: false,

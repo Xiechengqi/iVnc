@@ -655,6 +655,7 @@ fn run(
         comp.clipboard_paste.poll(Instant::now());
         comp.space.refresh();
         comp.popups.cleanup();
+        comp.finish_popup_grab();
         if comp.device_fit && comp.needs_redraw {
             comp.refresh_pointer(None);
         }

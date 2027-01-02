@@ -152,14 +152,27 @@ impl Compositor {
     // Click grabs keep the starting surface, popup grabs supply their root.
     // A grab on an unscaled window also keeps its identity transform.
     fn view_under(&self, output: Position) -> Option<(Window, WindowView)> {
+        self.view_under_impl(output, true)
+    }
+
+    /// Hit-test a view as if no pointer grab were active. Ending a popup grab
+    /// removes its root-window bias, while the physical pointer position must
+    /// remain unchanged.
+    pub(super) fn ungrabbed_view_under(&self, output: Position) -> Option<(Window, WindowView)> {
+        self.view_under_impl(output, false)
+    }
+
+    fn view_under_impl(&self, output: Position, use_grab: bool) -> Option<(Window, WindowView)> {
         if !self.device_fit {
             return None;
         }
-        if let Some(grab) = self.seat.get_pointer()?.grab_start_data() {
-            let root = self.toplevel_surface(&grab.focus?.0);
-            let window = self.window_for_surface(&root)?;
-            let view = self.window_view(&window)?;
-            return Some((window, view));
+        if use_grab {
+            if let Some(grab) = self.seat.get_pointer()?.grab_start_data() {
+                let root = self.toplevel_surface(&grab.focus?.0);
+                let window = self.window_for_surface(&root)?;
+                let view = self.window_view(&window)?;
+                return Some((window, view));
+            }
         }
         for window in self.space.elements().rev() {
             let view = self.window_view(window);
@@ -218,19 +231,17 @@ impl Compositor {
         (scene, false)
     }
 
-    /// Rebase a stationary pointer when its window changes size or a grab
-    /// ends. A change in output scale also needs the original physical pixel.
-    pub fn refresh_pointer(&mut self, physical: Option<(f64, f64)>) {
+    /// Rebase a stationary pointer at an output position. The position is
+    /// passed explicitly because ending a grab can change which view describes
+    /// the pointer's current logical location.
+    pub(super) fn rebase_pointer_at_output(&mut self, output: Position) {
+        self.rebase_pointer_at_output_impl(output, false);
+    }
+
+    fn rebase_pointer_at_output_impl(&mut self, output: Position, force: bool) {
         let pointer = self.seat.get_pointer().unwrap();
-        if self.pointer_view.is_none() && (!self.device_fit || pointer.current_focus().is_none()) {
-            return;
-        }
-        let output = match physical {
-            Some(pixel) => Position::from(pixel).downscale(self.output_scale()),
-            None => self.pointer_output(pointer.current_location()),
-        };
         let view = self.view_under(output);
-        if self.pointer_view == view && physical.is_none() {
+        if self.pointer_view == view && !force {
             return;
         }
         self.release_pointer_constraint();
@@ -246,6 +257,20 @@ impl Compositor {
             },
         );
         pointer.frame(self);
+    }
+
+    /// Rebase a stationary pointer when its window changes size or a grab
+    /// ends. A change in output scale also needs the original physical pixel.
+    pub fn refresh_pointer(&mut self, physical: Option<(f64, f64)>) {
+        let pointer = self.seat.get_pointer().unwrap();
+        if self.pointer_view.is_none() && (!self.device_fit || pointer.current_focus().is_none()) {
+            return;
+        }
+        let output = match physical {
+            Some(pixel) => Position::from(pixel).downscale(self.output_scale()),
+            None => self.pointer_output(pointer.current_location()),
+        };
+        self.rebase_pointer_at_output_impl(output, physical.is_some());
     }
 }
 

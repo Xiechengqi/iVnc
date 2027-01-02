@@ -48,6 +48,10 @@ finger(type, x, y, time = fixture.now) {
     }));
     fixture.touch('touch'+type,[{x,y}]);
 },
+tap(x=120, y=104) {
+    fixture.finger('start',x,y);
+    fixture.finger('end',x,y);
+},
 flick() {
     const {finger,now} = fixture;
     // 24 px in 64 ms leaves exactly 10 wheel pixels after 900 ms.
@@ -89,6 +93,19 @@ function oneFingerCases(trackpad) {
     const pointer = trackpad ? 'm2,0,0' : 'm,120,104';
     const click = [pointer+',1,0', pointer+',0,0'];
     const cases = [
+        ['a tap finishes before an immediate drag and cannot release it later', async page => {
+            await page.evaluate(() => fixture.tap());
+            if (trackpad) await page.clock.runFor(200); // Wait for the delayed press.
+            await page.evaluate(() => {
+                fixture.finger('start',160,104);
+                fixture.finger('move',200,104);
+            });
+            await page.clock.runFor(60);
+            const drag = trackpad ? ['m2,0,0,1,0','m2,40,0,1,0'] : ['m,200,104,1,0'];
+            assert.deepEqual(await page.evaluate(() => fixture.messages), [...click, ...drag]);
+            await page.evaluate(() => fixture.finger('end',200,104));
+            assert.equal(await page.evaluate(() => fixture.messages.at(-1)), trackpad ? 'm2,0,0,0,0' : 'm,200,104,0,0');
+        }],
         ['a vertical or diagonal swipe moves to the start before the wheel and does not click', async page => {
             for (const [dx,dy] of [[4,48],[14,11],[-15,-10]]) {
                 const messages = await page.evaluate(([dx,dy]) => {
@@ -297,10 +314,35 @@ const cases = [
         await page.evaluate(() => { fixture.clear(); fixture.touch('touchstart',[{x:80,y:80}]); fixture.touch('touchmove',[{x:86,y:84}]); });
         assert.deepEqual(await page.evaluate(() => fixture.messages), []);
         await page.evaluate(() => fixture.touch('touchend',[{x:86,y:84}]));
-        await page.clock.runFor(10);
+        await page.clock.runFor(49);
+        assert.deepEqual(await page.evaluate(() => fixture.messages), ['m,80,80,1,0']);
+        await page.clock.runFor(1);
         const held=await page.evaluate(() => fixture.messages);
         assert.deepEqual(held.filter(m => m.startsWith('m,')).map(m => m.split(',').slice(1,4).join(',')), ['80,80,1','80,80,0']);
         assert.deepEqual(await wheelMessages(page), []);
+    }],
+    ['taps 30 ms apart send two clicks and one screen double tap', async page => {
+        await touchClock(page);
+        await page.evaluate(() => fixture.tap());
+        await page.clock.runFor(30);
+        await page.evaluate(() => { fixture.now += 30; fixture.tap(122,105); });
+        await page.clock.runFor(30);
+        const presses = ['m,120,104,1,0','m,120,104,0,0','m,122,105,1,0'];
+        assert.deepEqual(await page.evaluate(() => fixture.messages), presses);
+        await page.clock.runFor(30);
+        assert.deepEqual(await page.evaluate(() => fixture.messages), [...presses,'m,122,105,0,0']);
+        assert.equal(await page.evaluate(() => fixture.doubleTaps), 1);
+    }],
+    ['cancelTouch releases a held tap immediately and only once', async page => {
+        await touchClock(page);
+        await page.evaluate(() => fixture.tap());
+        await page.clock.runFor(20);
+        assert.deepEqual(await page.evaluate(() => fixture.messages), ['m,120,104,1,0']);
+        await page.evaluate(() => fixture.input.cancelTouch());
+        const click = ['m,120,104,1,0','m,120,104,0,0'];
+        assert.deepEqual(await page.evaluate(() => fixture.messages), click);
+        await page.clock.runFor(60);
+        assert.deepEqual(await page.evaluate(() => fixture.messages), click);
     }],
     ...[false, true].flatMap(oneFingerCases),
     ['a one-finger horizontal swipe still drags and a second finger leaves one-finger scrolling', async page => {
