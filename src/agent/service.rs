@@ -1,7 +1,7 @@
 use super::{
     conversation::{context as conversation_context, Conversation},
     engine::{Engine, EngineConfig, LatencyHistory},
-    images::{self, Said, Uploads},
+    images::{self, Said, Sent, Uploads},
     memory::{self, Failure, Outcome},
     own,
     port::{AgentError, AgentEvents, AgentPort},
@@ -1340,6 +1340,7 @@ impl AgentService {
     pub(super) fn im_start(
         &self,
         link: &mut super::store::im::Link,
+        images: Vec<Sent>,
         now: u64,
         done: Option<&str>,
     ) -> Result<TaskView, ApiError> {
@@ -1363,6 +1364,7 @@ impl AgentService {
             Err(e) if e.code == "conversation_unknown" => prepare(None)?,
             other => other?,
         };
+        machine.attach(images);
         machine.im = Some(link.platform.clone());
         machine.allow_remember();
         let start = tokio::time::Instant::now().into_std();
@@ -1390,6 +1392,8 @@ impl AgentService {
             },
             now,
         )?;
+        // The next checkpoint tries again.
+        let _ = self.inner.store.write_pictures(&record);
         let mut state = self.inner.state.lock().unwrap();
         state.allowed = None;
         let handle = Arc::new(super::run::spawn_prepared(

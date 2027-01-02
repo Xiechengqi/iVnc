@@ -24,6 +24,8 @@ use std::{
 };
 use tokio::sync::mpsc;
 
+mod photos;
+
 const TOKEN: &str = "12245:PRIVATE_bot_token";
 const NOW: u64 = 1_798_761_600_000;
 pub(super) const CAP: Capabilities = Capabilities {
@@ -88,6 +90,7 @@ fn accept(link: &mut Link, service: &AgentService, input: Incoming) {
     link.receive(
         &service.inner.store,
         Batch {
+            files: Vec::new(),
             position: offset.to_string(),
             context_token: None,
             items: vec![(sender, input)],
@@ -152,12 +155,14 @@ async fn eventually<T>(mut f: impl FnMut() -> Option<T>) -> T {
 
 type Faults = Arc<Mutex<VecDeque<(String, u16, Value)>>>;
 type ProxyAuth = Arc<Mutex<Vec<(String, Option<String>)>>>;
+type Files = Arc<Mutex<std::collections::HashMap<String, Vec<u8>>>>;
 struct Fake {
     url: String,
     updates: mpsc::UnboundedSender<Value>,
     calls: mpsc::UnboundedReceiver<(String, Value)>,
     faults: Faults,
     proxy_auth: ProxyAuth,
+    files: Files,
     server: JoinHandle<()>,
 }
 
@@ -180,6 +185,8 @@ impl Fake {
         let script = faults.clone();
         let proxy_auth: ProxyAuth = Default::default();
         let auth_log = proxy_auth.clone();
+        let files = Files::default();
+        let (known, served) = (files.clone(), files.clone());
         let ids = Arc::new(AtomicI64::new(1000));
         let router = Router::new().route(
             "/{token}/{method}",
@@ -187,6 +194,7 @@ impl Fake {
                 move |Path((_token, method)): Path<(String, String)>,
                       headers: HeaderMap,
                       bytes: Bytes| {
+                    let known = known.clone();
                     let (observed, inbox, script, ids, auth_log) = (
                         observed.clone(),
                         inbox.clone(),
@@ -204,7 +212,7 @@ impl Fake {
                                 .get(axum::http::header::PROXY_AUTHORIZATION)
                                 .and_then(|v| v.to_str().ok().map(str::to_owned)),
                         ));
-                        observed.send((method.clone(), body)).ok();
+                        observed.send((method.clone(), body.clone())).ok();
                         let fault = {
                             let mut q = script.lock().unwrap();
                             let hit = q.front().is_some_and(|(name, _, _)| name == &method);
@@ -223,6 +231,11 @@ impl Fake {
                             "sendMessage" | "sendPhoto" | "sendDocument" => {
                                 json!({"message_id":ids.fetch_add(1,Ordering::SeqCst)})
                             }
+                            "getFile" => {
+                                let id = body["file_id"].as_str().unwrap();
+                                let size = known.lock().unwrap()[id].len();
+                                json!({"file_path":format!("photos/{id}"),"file_size":size})
+                            }
                             "sendMediaGroup" => json!([{"message_id":31},{"message_id":32}]),
                             _ => json!(true),
                         };
@@ -230,6 +243,16 @@ impl Fake {
                     }
                 },
             ),
+        );
+        let router = router.route(
+            "/file/{token}/photos/{id}",
+            axum::routing::get(move |Path((token, id)): Path<(String, String)>| {
+                let served = served.clone();
+                async move {
+                    assert_eq!(token, format!("bot{TOKEN}"));
+                    served.lock().unwrap()[&id].clone()
+                }
+            }),
         );
         let server = tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;
@@ -240,6 +263,7 @@ impl Fake {
             calls,
             faults,
             proxy_auth,
+            files,
             server,
         }
     }
@@ -424,6 +448,7 @@ fn pairing_code_lifetime_and_wrong_codes_are_ignored_without_database_writes() {
         link.receive(
             &store,
             Batch {
+                files: Vec::new(),
                 position: n.to_string(),
                 context_token: None,
                 items: vec![(
@@ -585,6 +610,7 @@ async fn recovery_after_inbox_and_start_duplicate_and_restarted_pause() {
         link.receive(
             &store,
             Batch {
+                files: Vec::new(),
                 position: "19".into(),
                 context_token: None,
                 items: vec![(account(), text(18, "only once"))],
@@ -2312,6 +2338,7 @@ fn control(id: &str, task: u64, text: &str, correction: bool, conversation: u64)
     Incoming {
         id: id.into(),
         input: Input::Control {
+            images: Vec::new(),
             task,
             action: Action::Continue(Some(text.into())),
             zh: false,
@@ -2367,6 +2394,7 @@ async fn a_late_correction_appends_to_the_waiting_request() {
         .unwrap();
     let mut link = bound();
     link.waiting = Some(Waiting {
+        images: Vec::new(),
         text: "first".into(),
         notified: true,
         paused_notice: false,
@@ -2402,6 +2430,7 @@ async fn an_oversized_late_correction_keeps_the_waiting_request_and_finishes_the
     let long = "x".repeat(7990);
     let mut link = bound();
     link.waiting = Some(Waiting {
+        images: Vec::new(),
         text: long.clone(),
         notified: false,
         paused_notice: false,
@@ -2434,6 +2463,7 @@ async fn start_waiting_finishes_the_inbox_row_when_the_notice_was_already_sent()
         .unwrap();
     let mut link = bound();
     link.waiting = Some(Waiting {
+        images: Vec::new(),
         text: "first".into(),
         notified: true,
         paused_notice: false,
@@ -2539,7 +2569,7 @@ fn chat_language_is_kept_for_commands_media_old_buttons_and_age_notices() {
     let mut media = text(2, "");
     media.input = Input::Other;
     let replies = link.handle(&service, &mut media, CAP).unwrap();
-    assert_eq!(words(&replies[0]), "抱歉，目前只支持文字消息。");
+    assert_eq!(words(&replies[0]), "抱歉，目前只支持文字和图片。");
     let mut button = text(3, "");
     button.input = Input::Button {
         query: "q".into(),
@@ -2574,6 +2604,7 @@ fn chat_language_is_kept_for_commands_media_old_buttons_and_age_notices() {
         .receive(
             &store,
             Batch {
+                files: Vec::new(),
                 position: "1".into(),
                 context_token: None,
                 items: vec![(sender, text(1, &start))],
@@ -2804,6 +2835,7 @@ async fn command_words_reach_the_paused_task_shown_here_despite_another_conversa
         Input::Control { task: id, action: Action::Stop, .. } if id == task.id));
 
     link.waiting = Some(Waiting {
+        images: Vec::new(),
         text: "queued".into(),
         notified: true,
         paused_notice: false,
@@ -2987,6 +3019,7 @@ struct WeState {
     status_queries: Mutex<Vec<(String, Option<String>)>>,
     status_times: Mutex<Vec<tokio::time::Instant>>,
     uploads: Mutex<Vec<(Value, Vec<u8>)>>,
+    download: Mutex<Vec<u8>>,
     upload_requests: Mutex<Vec<Value>>,
     send_requests: Mutex<Vec<Value>>,
     typing: Mutex<Vec<Value>>,
@@ -3027,6 +3060,7 @@ impl WeFake {
             status_queries: Mutex::new(Vec::new()),
             status_times: Mutex::new(Vec::new()),
             uploads: Mutex::new(Vec::new()),
+            download: Mutex::default(),
             upload_requests: Mutex::new(Vec::new()),
             send_requests: Mutex::new(Vec::new()),
             typing: Mutex::new(Vec::new()),
@@ -3157,6 +3191,16 @@ impl WeFake {
                         state.upload_requests.lock().unwrap().push(body.clone());
                         observe(&observed, "getuploadurl", body);
                         Json(json!({"upload_full_url":format!("{upload_base}/upload")}))
+                    }
+                }),
+            )
+            .route(
+                "/download",
+                axum::routing::get({
+                    let state = state.clone();
+                    move |headers: HeaderMap| async move {
+                        assert!(headers.get("authorization").is_none());
+                        state.download.lock().unwrap().clone()
                     }
                 }),
             )
@@ -3368,6 +3412,7 @@ async fn wechat_login_digits_redirect_renewal_expiry_and_other_user() {
     })
     .await;
     let link = service.inner.store.im_link(WECHAT).unwrap().unwrap();
+    assert!(link.zh);
     assert_eq!(link.token, "new-secret-token");
     assert_eq!(link.bot_id, "99");
     assert_eq!(link.wechat.base, fake.url);
@@ -3820,6 +3865,7 @@ fn a_new_wechat_message_shortens_the_throttle_pause_but_telegram_keeps_it() {
     link.receive(
         &store,
         Batch {
+            files: Vec::new(),
             position: "wechat-position".into(),
             context_token: None,
             items: vec![(wechat_account(), input("wechat-input"))],
@@ -3839,6 +3885,7 @@ fn a_new_wechat_message_shortens_the_throttle_pause_but_telegram_keeps_it() {
     link.receive(
         &store,
         Batch {
+            files: Vec::new(),
             position: "42".into(),
             context_token: None,
             items: vec![(account(), input("telegram-input"))],

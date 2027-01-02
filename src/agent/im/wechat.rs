@@ -2,7 +2,7 @@
 //! unsigned integers; credentials never appear in errors or logs.
 use super::*;
 #[allow(deprecated)]
-use aes::cipher::{generic_array::GenericArray, BlockEncrypt, KeyInit};
+use aes::cipher::{generic_array::GenericArray, BlockDecrypt, BlockEncrypt, KeyInit};
 use aes::Aes128;
 use base64::engine::general_purpose::STANDARD;
 use md5::{Digest, Md5};
@@ -126,7 +126,7 @@ fn accepted_host(host: &str, environment: &str) -> Option<String> {
     accepted_base(&format!("https://{host}"), environment)
 }
 
-fn upload_address(raw: &str, environment: &str) -> Option<String> {
+fn cdn_address(raw: &str, environment: &str) -> Option<String> {
     let raw = trim_base(raw);
     let environment = trim_base(environment);
     if raw == environment || raw.starts_with(&format!("{environment}/")) {
@@ -136,8 +136,15 @@ fn upload_address(raw: &str, environment: &str) -> Option<String> {
     (url.scheme() == "https" && url.has_host()).then_some(raw)
 }
 
+/// Whoever writes the message also chooses this address.
+fn download_address(raw: &str, environment: &str) -> Option<String> {
+    let address = cdn_address(raw, environment)?;
+    let own = address.starts_with(&format!("{}/", trim_base(environment)));
+    (own || accepted_base(&address, environment).is_some()).then_some(address)
+}
+
 #[allow(deprecated)]
-fn aes_ecb(key: &[u8; 16], data: &[u8]) -> Vec<u8> {
+pub(super) fn aes_ecb(key: &[u8; 16], data: &[u8]) -> Vec<u8> {
     let cipher = Aes128::new_from_slice(key).expect("AES-128 key length");
     let padding = 16 - data.len() % 16;
     let mut out = data.to_vec();
@@ -146,6 +153,62 @@ fn aes_ecb(key: &[u8; 16], data: &[u8]) -> Vec<u8> {
         cipher.encrypt_block(GenericArray::from_mut_slice(block));
     }
     out
+}
+
+#[allow(deprecated)]
+fn aes_ecb_open(key: &[u8; 16], mut data: Vec<u8>) -> Option<Vec<u8>> {
+    if data.is_empty() || data.len() % 16 != 0 {
+        return None;
+    }
+    let cipher = Aes128::new_from_slice(key).expect("AES-128 key length");
+    for block in data.chunks_exact_mut(16) {
+        cipher.decrypt_block(GenericArray::from_mut_slice(block));
+    }
+    let padding = *data.last()? as usize;
+    let length = data.len().checked_sub(padding)?;
+    let padded =
+        (1..=16).contains(&padding) && data[length..].iter().all(|b| *b as usize == padding);
+    data.truncate(length);
+    padded.then_some(data)
+}
+
+fn unhex(text: &str) -> Option<[u8; 16]> {
+    if text.len() != 32 || !text.is_ascii() {
+        return None;
+    }
+    let mut key = [0; 16];
+    for (i, byte) in key.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&text[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(key)
+}
+
+fn photo(item: &Value) -> Option<File> {
+    let image = &item["image_item"];
+    let media = &image["media"];
+    // The key comes as hex, as base64 of its bytes, or as base64 of its hex.
+    let key = image["aeskey"].as_str().and_then(unhex).or_else(|| {
+        let key = STANDARD.decode(media["aes_key"].as_str()?).ok()?;
+        key.as_slice()
+            .try_into()
+            .ok()
+            .or_else(|| unhex(std::str::from_utf8(&key).ok()?))
+    });
+    let address = if let Some(full) = media["full_url"].as_str().filter(|url| !url.is_empty()) {
+        full.to_owned()
+    } else {
+        let mut url = reqwest::Url::parse(&format!("{CDN}/download")).ok()?;
+        url.query_pairs_mut().append_pair(
+            "encrypted_query_param",
+            media["encrypt_query_param"].as_str()?,
+        );
+        url.into()
+    };
+    Some(File {
+        address,
+        key,
+        size: 0,
+    })
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -353,7 +416,7 @@ impl Wechat {
         } else {
             return Err(Failure::Network);
         };
-        let Some(address) = upload_address(&address, &self.environment) else {
+        let Some(address) = cdn_address(&address, &self.environment) else {
             return Err(Failure::Rejected);
         };
         let mut last = Failure::Network;
@@ -481,13 +544,15 @@ fn update(raw: &Value) -> Option<(Account, Incoming, Option<String>)> {
         return None;
     }
     let id = number_text(&raw["message_id"]).or_else(|| number_text(&raw["client_id"]))?;
-    let texts: Vec<_> = raw["item_list"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(text_content)
-        .collect();
-    let input = if texts.is_empty() {
+    let items = raw["item_list"].as_array().map_or(&[][..], Vec::as_slice);
+    let texts: Vec<_> = items.iter().filter_map(text_content).collect();
+    let input = if items.iter().any(|item| photo(item).is_some()) {
+        Input::Photos {
+            text: texts.join("\n"),
+            images: Vec::new(),
+            problem: None,
+        }
+    } else if texts.is_empty() {
         Input::Other
     } else {
         Input::Text(texts.join("\n"))
@@ -541,6 +606,7 @@ impl Platform for Wechat {
             position: position.into(),
             context_token: None,
             items: Vec::new(),
+            files: Vec::new(),
         };
         if let Some(next) = result["get_updates_buf"]
             .as_str()
@@ -554,11 +620,26 @@ impl Platform for Wechat {
                     if let Some(context) = context {
                         batch.context_token = Some(context);
                     }
+                    let items = raw["item_list"].as_array().into_iter().flatten();
+                    let files: Vec<_> = items.filter_map(photo).collect();
+                    if !files.is_empty() {
+                        batch.files.push((batch.items.len(), files));
+                    }
                     batch.items.push((account, incoming));
                 }
             }
         }
         Ok(batch)
+    }
+
+    async fn photo(&self, file: &File) -> Result<Vec<u8>, Failure> {
+        let address =
+            download_address(&file.address, &self.environment).ok_or(Failure::Rejected)?;
+        let bytes = download(self.client.get(address), MAX_FILE + 16).await?;
+        match &file.key {
+            Some(key) => aes_ecb_open(key, bytes).ok_or(Failure::Rejected),
+            None => Ok(bytes),
+        }
     }
 
     async fn text(
@@ -799,6 +880,8 @@ fn finish_link(
             send_schedules: true,
             send_screens: true,
             state: State::Ok,
+            // WeChat does not name the language; words of the user correct it.
+            zh: true,
             ..Default::default()
         };
         link.wechat.base = base;
@@ -1125,6 +1208,41 @@ mod tests {
     }
 
     #[test]
+    fn pictures_are_fetched_from_tencent_only_with_any_form_of_the_key() {
+        let key = b"0123456789abcdef";
+        for (at, text) in [
+            ("aeskey", hex(key)),
+            ("aes_key", STANDARD.encode(key)),
+            ("aes_key", STANDARD.encode(hex(key))),
+        ] {
+            let mut image = json!({"media":{"encrypt_query_param":"a b&c"}});
+            match at {
+                "aeskey" => image[at] = text.into(),
+                _ => image["media"][at] = text.into(),
+            }
+            let file = photo(&json!({"type":2,"image_item":image})).unwrap();
+            assert_eq!(file.key.as_ref(), Some(key));
+            let query = "/download?encrypted_query_param=a+b%26c";
+            assert_eq!(file.address, format!("{CDN}{query}"));
+            assert!(download_address(&file.address, &environment_base()).is_some());
+        }
+        for other in [
+            "http://127.0.0.1/x",
+            "http://novac2c.cdn.weixin.qq.com/x",
+            "https://10.0.0.5/x",
+            "https://evil.example/x",
+            "https://weixin.qq.com.evil.example/x",
+            "https://weixin.qq.com@evil.example/x",
+        ] {
+            let image = json!({"image_item":{"media":{"full_url":other}}});
+            let address = photo(&image).unwrap().address;
+            assert_eq!(address, other);
+            assert!(download_address(&address, &environment_base()).is_none());
+        }
+        assert!(photo(&json!({"type":2,"image_item":{}})).is_none());
+    }
+
+    #[test]
     fn aes_ecb_and_md5_match_known_vectors() {
         let key: [u8; 16] = unhex("000102030405060708090a0b0c0d0e0f")
             .try_into()
@@ -1133,6 +1251,14 @@ mod tests {
         let encrypted = aes_ecb(&key, &plain);
         assert_eq!(hex(&encrypted[..16]), "69c4e0d86a7b0430d8cdb78070b4c55a");
         assert_eq!(encrypted.len(), 32);
+        assert_eq!(aes_ecb_open(&key, encrypted.clone()).unwrap(), plain);
+        for bad in [
+            Vec::new(),
+            encrypted[..16].to_vec(),
+            encrypted[..20].to_vec(),
+        ] {
+            assert!(aes_ecb_open(&key, bad).is_none());
+        }
         assert_eq!(hex(&Md5::digest(b"")), "d41d8cd98f00b204e9800998ecf8427e");
         assert_eq!(
             hex(&Md5::digest(b"abc")),

@@ -68,11 +68,45 @@ pub(super) fn control_error(e: &ApiError, zh: bool) -> &'static str {
             "Please send 1 to 8000 characters.",
         ),
         "task_ended" | "no_task" => tr(zh, "这件事已经结束了", "This task has ended."),
+        "image_missing" => tr(
+            zh,
+            "iVnc 重启过，图片没有保留。请把图片和要求再发一次。",
+            "iVnc restarted and the pictures are gone. Please send them again with your request.",
+        ),
+        "image_limit" => tr(
+            zh,
+            "这件事收到的图片太多了。请等它做完再发。",
+            "This task has too many pictures. Send more after it ends.",
+        ),
         _ => tr(
             zh,
             "操作失败，请稍后再试。",
             "Could not do that. Please try again.",
         ),
+    }
+}
+
+pub(super) fn too_many(zh: bool) -> &'static str {
+    tr(
+        zh,
+        "一次最多看 4 张图片，多出的没有用上。",
+        "Up to 4 pictures at a time. The others were left out.",
+    )
+}
+
+pub(super) fn photo_problem(problem: PhotoProblem, zh: bool) -> &'static str {
+    if problem == PhotoProblem::Failed {
+        tr(
+            zh,
+            "图片没有收到，请再发一次。",
+            "The picture did not arrive. Please send it again.",
+        )
+    } else {
+        tr(
+            zh,
+            "这张图片太大或打不开。请发 10 MB 以内的 JPG 或 PNG。",
+            "This picture is too large or cannot be read. Send a JPG or PNG up to 10 MB.",
+        )
     }
 }
 

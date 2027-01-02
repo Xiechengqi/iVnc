@@ -896,6 +896,15 @@ impl AgentStore {
         if record.discard_zoom_files {
             self.discard_unused(id, &[]);
         }
+        self.write_pictures(record)?;
+        if ended {
+            self.discard_unused(id, record.pictures());
+        }
+        Ok(())
+    }
+
+    pub(super) fn write_pictures(&self, record: &TaskRecord) -> Result<(), ()> {
+        let id = record.view.id;
         if let Some(dir) = &self.pictures {
             let kept = record.pictures().iter().map(|p| (p.number, &p.jpeg));
             let sent = record.view.images.iter().map(|i| (i.number, &i.jpeg));
@@ -920,9 +929,6 @@ impl AgentStore {
                     let _ = unlinkat(dir, temp.as_str(), AtFlags::empty());
                     return Err(());
                 }
-            }
-            if ended {
-                self.discard_unused(id, record.pictures());
             }
         }
         Ok(())

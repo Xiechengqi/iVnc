@@ -11,7 +11,11 @@ pub(super) struct Telegram {
     // A request URL contains the secret. Neither this type nor any transport
     // error, response body or update is ever formatted for logs or the API.
     url: String,
+    files: String,
 }
+
+// The pictures of an album are separate messages and can come in two answers.
+const ALBUM_GAP: Duration = Duration::from_millis(700);
 
 impl Telegram {
     pub(super) fn new(_hub: &Hub, token: &str, proxy: &str) -> Result<Self, ApiError> {
@@ -49,6 +53,7 @@ impl Telegram {
         Ok(Self {
             client,
             url: format!("{base}/bot{token}"),
+            files: format!("{base}/file/bot{token}"),
         })
     }
 
@@ -215,6 +220,28 @@ fn message_id(result: &Value) -> Result<String, Failure> {
         .ok_or(Failure::Unconfirmed)
 }
 
+fn photo(message: &Value) -> Option<File> {
+    let document = &message["document"];
+    let file = if let Some(sizes) = message["photo"].as_array() {
+        sizes.iter().max_by_key(|size| {
+            size["width"].as_u64().unwrap_or(0) * size["height"].as_u64().unwrap_or(0)
+        })?
+    } else if message.get("animation").is_none()
+        && document["mime_type"]
+            .as_str()
+            .is_some_and(|mime| mime.starts_with("image/"))
+    {
+        document
+    } else {
+        return None;
+    };
+    Some(File {
+        address: file["file_id"].as_str()?.into(),
+        key: None,
+        size: file["file_size"].as_u64().unwrap_or(0),
+    })
+}
+
 fn update(raw: &Value) -> Option<(Account, Incoming)> {
     let callback = raw.get("callback_query");
     let envelope = callback.or_else(|| raw.get("message"))?;
@@ -254,7 +281,13 @@ fn update(raw: &Value) -> Option<(Account, Incoming)> {
             },
         )
     } else {
-        let input = if [
+        let input = if photo(message).is_some() {
+            Input::Photos {
+                text: message["caption"].as_str().unwrap_or_default().into(),
+                images: Vec::new(),
+                problem: None,
+            }
+        } else if [
             "photo",
             "document",
             "voice",
@@ -294,6 +327,10 @@ fn update(raw: &Value) -> Option<(Account, Incoming)> {
                 .map(|id| id.to_string()),
         },
     ))
+}
+
+fn album(raw: &Value) -> Option<&str> {
+    raw["message"]["media_group_id"].as_str()
 }
 
 fn keyboard(buttons: &[Button]) -> Value {
@@ -361,14 +398,27 @@ impl Platform for Telegram {
 
     async fn receive(&self, position: &str) -> Result<Batch, Failure> {
         let offset = position.parse::<i64>().unwrap_or(0);
-        let data=Self::request(self.post("getUpdates").timeout(Duration::from_secs(45)).json(
-            &json!({"offset":offset,"timeout":30,"allowed_updates":["message","callback_query"]})
-        )).await?;
+        let mut count = 0;
+        // Asking again from the same place confirms nothing, so nothing gets lost.
+        let data = loop {
+            let data=Self::request(self.post("getUpdates").timeout(Duration::from_secs(45)).json(
+                &json!({"offset":offset,"timeout":30,"allowed_updates":["message","callback_query"]})
+            )).await?;
+            let updates = data.as_array().ok_or(Failure::Network)?;
+            let album = (updates.last()).is_some_and(|raw| album(raw).is_some());
+            if !album || updates.len() <= count {
+                break data;
+            }
+            count = updates.len();
+            tokio::time::sleep(ALBUM_GAP).await;
+        };
         let mut batch = Batch {
             position: position.into(),
             context_token: None,
             items: Vec::new(),
+            files: Vec::new(),
         };
+        let mut albums = std::collections::HashMap::new();
         for raw in data.as_array().ok_or(Failure::Network)? {
             let Some(id) = raw["update_id"].as_i64().filter(|id| *id >= offset) else {
                 continue;
@@ -376,11 +426,52 @@ impl Platform for Telegram {
             if batch.position.parse::<i64>().unwrap_or(0) < id + 1 {
                 batch.position = id.saturating_add(1).to_string();
             }
-            if let Some(item) = update(raw) {
-                batch.items.push(item);
+            let Some((account, incoming)) = update(raw) else {
+                continue;
+            };
+            let Some(file) = photo(&raw["message"]) else {
+                batch.items.push((account, incoming));
+                continue;
+            };
+            let first = album(raw).map(|id| (account.id.clone(), id.to_owned()));
+            if let Some(&place) = first.as_ref().and_then(|key| albums.get(key)) {
+                let (index, files): &mut (usize, Vec<File>) = &mut batch.files[place];
+                files.push(file);
+                if let (Input::Photos { text, .. }, Input::Photos { text: more, .. }) =
+                    (&mut batch.items[*index].1.input, incoming.input)
+                {
+                    if text.is_empty() {
+                        *text = more;
+                    }
+                }
+                continue;
             }
+            if let Some(key) = first {
+                albums.insert(key, batch.files.len());
+            }
+            batch.files.push((batch.items.len(), vec![file]));
+            batch.items.push((account, incoming));
         }
         Ok(batch)
+    }
+
+    async fn photo(&self, file: &File) -> Result<Vec<u8>, Failure> {
+        if file.size > MAX_FILE as u64 {
+            return Err(Failure::Rejected);
+        }
+        let info = self
+            .call("getFile", json!({"file_id":file.address}))
+            .await?;
+        let path = info["file_path"]
+            .as_str()
+            .filter(|path| {
+                !path.contains("..")
+                    && path
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b))
+            })
+            .ok_or(Failure::Rejected)?;
+        download(self.client.get(format!("{}/{path}", self.files)), MAX_FILE).await
     }
 
     async fn text(

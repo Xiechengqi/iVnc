@@ -9,6 +9,7 @@ mod wechat;
 mod worker;
 
 use super::{
+    images::{Said, Sent, EXPIRES, PER_MESSAGE},
     schedule::{Schedule, Status, HOUR},
     service::{timestamp, AgentService, ServiceInner},
     store::{im::*, AgentStore},
@@ -51,7 +52,18 @@ struct Batch {
     position: String,
     context_token: Option<String>,
     items: Vec<(Account, Incoming)>,
+    // The pictures of an item, by its place in the list.
+    files: Vec<(usize, Vec<File>)>,
 }
+
+/// A picture to fetch from the platform. Nothing in it may reach a log.
+struct File {
+    address: String,
+    key: Option<[u8; 16]>,
+    size: u64,
+}
+
+const MAX_FILE: usize = 10 * 1024 * 1024;
 
 #[derive(Clone, Default)]
 struct Destination {
@@ -79,6 +91,7 @@ trait Platform: Send + Sync + 'static {
     fn capabilities(&self) -> Capabilities;
     fn start(&self) -> impl Future<Output = Result<(), Failure>> + Send;
     fn receive(&self, position: &str) -> impl Future<Output = Result<Batch, Failure>> + Send;
+    fn photo(&self, file: &File) -> impl Future<Output = Result<Vec<u8>, Failure>> + Send;
     fn text(
         &self,
         to: &Destination,
@@ -120,6 +133,25 @@ trait Platform: Send + Sync + 'static {
     fn callback(&self, query: &str, text: &str)
         -> impl Future<Output = Result<(), Failure>> + Send;
     fn commands(&self) -> impl Future<Output = Result<(), Failure>> + Send;
+}
+
+async fn download(request: reqwest::RequestBuilder, limit: usize) -> Result<Vec<u8>, Failure> {
+    let request = request.timeout(Duration::from_secs(30));
+    let mut response = request.send().await.map_err(|_| Failure::Network)?;
+    if response.status().is_client_error() {
+        return Err(Failure::Rejected);
+    }
+    if response.status().as_u16() != 200 {
+        return Err(Failure::Network);
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| Failure::Network)? {
+        if bytes.len() + chunk.len() > limit {
+            return Err(Failure::Rejected);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -178,6 +210,33 @@ impl Drop for Slot {
 pub(super) struct PlatformSlot {
     slot: Mutex<Slot>,
     pending: Mutex<Weak<Receipt>>,
+    // Received pictures until a task takes them, only in memory.
+    images: Mutex<Vec<(String, Sent)>>,
+}
+
+impl PlatformSlot {
+    fn add_image(&self, image: Sent) -> String {
+        let mut images = self.images.lock().unwrap();
+        if images.len() >= 4 * PER_MESSAGE {
+            images.remove(0);
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        images.push((id.clone(), image));
+        id
+    }
+
+    fn images(&self, ids: &[String]) -> Option<Vec<Sent>> {
+        let images = self.images.lock().unwrap();
+        let find = |id: &String| images.iter().find(|(known, _)| known == id);
+        ids.iter().map(|id| Some(find(id)?.1.clone())).collect()
+    }
+
+    fn forget_images(&self, ids: &[String]) {
+        self.images
+            .lock()
+            .unwrap()
+            .retain(|(id, _)| !ids.contains(id));
+    }
 }
 
 pub(super) struct Hub {
@@ -423,6 +482,7 @@ impl AgentService {
         let now = timestamp();
         if action == "delete" {
             slot.cancel();
+            hub.telegram.images.lock().unwrap().clear();
             store.im_unlink(NAME)?;
             hub.changes.send_replace(());
             return Ok(json!({"ok":true}));
@@ -540,6 +600,7 @@ impl AgentService {
         if action == "delete" {
             slot.cancel();
             hub.wechat_login.lock().unwrap().take();
+            hub.wechat.images.lock().unwrap().clear();
             store.im_unlink(WECHAT)?;
             hub.changes.send_replace(());
             return Ok(json!({"ok":true}));
@@ -942,6 +1003,10 @@ fn answer_digest(v: &TaskView) -> [u8; 32] {
     digest(&serde_json::to_string(&(v.id, v.corrections.len(), &v.summary, &v.placements)).unwrap())
 }
 
+fn images_lost() -> ApiError {
+    ApiError::new("image_missing", "The pictures are gone")
+}
+
 fn screen(view: Option<&TaskView>, zh: bool, cap: Capabilities) -> Outgoing {
     if let Some(v) = view.filter(|v| v.picture.is_some()) {
         let mut parts = vec![Part::Screen];
@@ -966,11 +1031,22 @@ impl Link {
     fn append_waiting(
         &mut self,
         text: &str,
+        images: Vec<String>,
         conversation: Option<u64>,
         zh: bool,
         limit: usize,
     ) -> Option<Outgoing> {
         if let Some(waiting) = &mut self.waiting {
+            if waiting.images.len() + images.len() > PER_MESSAGE {
+                return Some(notice(
+                    tr(
+                        zh,
+                        "排队的图片合计不能超过 4 张。",
+                        "Queued pictures are limited to 4.",
+                    ),
+                    limit,
+                ));
+            }
             if waiting.text.chars().count() + 1 + text.chars().count() > 8000 {
                 return Some(notice(
                     tr(
@@ -983,15 +1059,57 @@ impl Link {
             }
             waiting.text.push('\n');
             waiting.text.push_str(text);
+            waiting.images.extend(images);
         } else {
             self.waiting = Some(Waiting {
                 text: text.into(),
+                images,
                 conversation,
                 notified: false,
                 paused_notice: false,
             });
         }
         None
+    }
+
+    /// Asks once what all the pictures sent together are for.
+    fn keep_wordless(&mut self, images: &[String], now: u64, zh: bool) -> Option<&'static str> {
+        const TOGETHER: u64 = 10_000;
+        if let Some(kept) = self
+            .wordless
+            .as_mut()
+            .filter(|kept| now.saturating_sub(kept.at) < TOGETHER)
+        {
+            kept.at = now;
+            let before = kept.images.len();
+            kept.images.extend_from_slice(images);
+            // One more than allowed, to say so only once.
+            kept.images.truncate(PER_MESSAGE + 1);
+            return (before <= PER_MESSAGE && kept.images.len() > PER_MESSAGE)
+                .then(|| too_many(zh));
+        }
+        self.wordless = Some(Wordless {
+            at: now,
+            images: images.to_vec(),
+        });
+        Some(tr(
+            zh,
+            "收到图片。想让我做什么？",
+            "Got the picture. What should I do with it?",
+        ))
+    }
+
+    /// The pictures of a message, after those that came just before it without a word.
+    fn with_wordless(&mut self, images: Vec<String>, now: u64, any_age: bool) -> Vec<String> {
+        let kept = self
+            .wordless
+            .take()
+            .filter(|kept| any_age || now.saturating_sub(kept.at) < EXPIRES.as_millis() as u64);
+        let mut all = kept.map_or_else(Vec::new, |kept| kept.images);
+        all.truncate(PER_MESSAGE);
+        all.extend(images);
+        all.drain(..all.len().saturating_sub(PER_MESSAGE));
+        all
     }
 
     // Process before marking the inbox row done. A start is first transferred
@@ -1025,8 +1143,45 @@ impl Link {
             zh,
             correction: v.state == TaskState::Running,
             conversation: Some(v.conversation),
+            images: Vec::new(),
         };
-        let Input::Text(text) = &input.input else {
+        let (text, images) = match &input.input {
+            Input::Text(text) => (text.clone(), Vec::new()),
+            Input::Photos {
+                text,
+                images,
+                problem,
+            } => {
+                let zh = text_language(text).unwrap_or(self.zh);
+                match problem {
+                    Some(PhotoProblem::TooMany) => replies.push(say(too_many(zh))),
+                    Some(problem) => {
+                        self.zh = zh;
+                        self.last_message = Some(now);
+                        return Ok(vec![say(photo_problem(*problem, zh))]);
+                    }
+                    None => {}
+                }
+                let answers = mine.filter(|v| {
+                    waiting_for_answer(v)
+                        && v.permission_click.is_none()
+                        && (!self.is_left(v) || self.quotes_prompt(v, input))
+                });
+                let text = match answers {
+                    _ if !text.trim().is_empty() => text.clone(),
+                    Some(v) => tr(chinese(&v.request), "看图片", "See the picture.").into(),
+                    None => {
+                        self.last_message = Some(now);
+                        replies.extend(self.keep_wordless(images, now, zh).map(say));
+                        return Ok(replies);
+                    }
+                };
+                (text, images.clone())
+            }
+            _ => (String::new(), Vec::new()),
+        };
+        let text = &text;
+        if !matches!(input.input, Input::Text(_) | Input::Photos { .. }) {
             let zh = self.zh;
             if let Input::Button {
                 query,
@@ -1091,13 +1246,13 @@ impl Link {
                 self.held = None;
                 replies.push(say(tr(
                     zh,
-                    "抱歉，目前只支持文字消息。",
-                    "Please send text for now.",
+                    "抱歉，目前只支持文字和图片。",
+                    "Please send text or pictures.",
                 )));
             }
             self.last_message = Some(now);
             return Ok(replies);
-        };
+        }
         if let Some(language) = text_language(text) {
             self.zh = language;
         }
@@ -1106,6 +1261,9 @@ impl Link {
         self.last_message = Some(now);
         if age > HOUR {
             self.held = Some(text.clone());
+            if !images.is_empty() {
+                self.wordless = Some(Wordless { at: now, images });
+            }
             let n = age / HOUR;
             let ask = if zh {
                 format!("这条消息是 {n} 小时前发的，还要做吗？回复“继续”就做")
@@ -1258,9 +1416,13 @@ impl Link {
                         choices::picked(v, cap, text).unwrap_or_else(|| text.clone())
                     };
                 input.input = control(v, Action::Continue(Some(answer)), zh);
+                if let Input::Control { images: to, .. } = &mut input.input {
+                    *to = self.with_wordless(images, now, had_held);
+                }
                 None
             }
             _ => {
+                let images = self.with_wordless(images, now, had_held);
                 let left_active = live.is_some_and(|v| self.is_left(v));
                 let conversation = if self.waiting.is_none() && !left_active {
                     let reply = match &input.reply {
@@ -1271,7 +1433,7 @@ impl Link {
                 } else {
                     None
                 };
-                if let Some(full) = self.append_waiting(text, conversation, zh, limit) {
+                if let Some(full) = self.append_waiting(text, images, conversation, zh, limit) {
                     return Ok(vec![full]);
                 }
                 None
@@ -1293,8 +1455,20 @@ impl Link {
         if self.waiting.is_none() {
             return Ok(());
         }
-        let err = match service.im_start(self, now, done) {
-            Ok(_) => return Ok(()),
+        let ids = self
+            .waiting
+            .as_ref()
+            .map_or_else(Vec::new, |w| w.images.clone());
+        let slot = service.inner.im.platform(&self.platform);
+        let started = match slot.images(&ids) {
+            Some(images) => service.im_start(self, images, now, done),
+            None => Err(images_lost()),
+        };
+        let err = match started {
+            Ok(_) => {
+                slot.forget_images(&ids);
+                return Ok(());
+            }
             Err(e) if matches!(e.code, "im_io" | "internal") => return Err(io_error()),
             Err(e) => e,
         };
@@ -1375,8 +1549,10 @@ impl Link {
                 zh,
                 correction,
                 conversation,
+                ref images,
             } = input.input
             {
+                let slot = hub.platform(&self.platform);
                 let receipt = hub.receipt(&self.platform, &input);
                 let correction_text = match action {
                     Action::Continue(Some(text)) if correction => Some(text.clone()),
@@ -1384,19 +1560,26 @@ impl Link {
                 };
                 let result = match action {
                     Action::Stop | Action::StopForNew => service.im_stop(task, receipt),
-                    Action::Continue(text) => service.continue_checked(
-                        Some((task, receipt)),
-                        text.clone().map(Into::into),
-                        Some(self.zone.clone()),
-                    ),
+                    Action::Continue(text) => match slot.images(images) {
+                        Some(sent) => service.continue_checked(
+                            Some((task, receipt)),
+                            text.clone().map(|text| Said { text, images: sent }),
+                            Some(self.zone.clone()),
+                        ),
+                        None => Err(images_lost()),
+                    },
                 };
                 // The next task checkpoint acknowledges the inbox row and
                 // wakes the hub. Synchronous rejections have no checkpoint.
-                let Err(error) = result else { return Ok(()) };
+                let Err(error) = result else {
+                    slot.forget_images(images);
+                    return Ok(());
+                };
                 if let Some(text) = correction_text.filter(|_| {
                     matches!(error.code, "task_ended" | "no_task") && conversation.is_some()
                 }) {
-                    if let Some(full) = self.append_waiting(&text, conversation, zh, cap.max_length)
+                    if let Some(full) =
+                        self.append_waiting(&text, images.clone(), conversation, zh, cap.max_length)
                     {
                         store.im_save(
                             self,
