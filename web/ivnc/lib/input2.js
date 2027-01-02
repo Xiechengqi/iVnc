@@ -35,7 +35,6 @@ import { pictureGeometry } from './picture-geometry.js';
 const WHITELIST_CLASS = 'allow-native-input';
 
 const TAP_DISTANCE = 10;
-const TAP_MAX_DURATION = 250;
 // Give apps time to receive the compositor's submenu position before button release.
 const TAP_HOLD_MS = 50;
 const HORIZONTAL_DRAG_RATIO = 1.5;
@@ -1242,6 +1241,7 @@ export class Input {
 
         this._activeTouches = new Map();
         this._activeTouchIdentifier = null;
+        this._severalFingers = false;
         this._oneFingerMode = null;
         this._oneFingerScrollPoint = null;
         this._touchFlingSamples = [];
@@ -1428,10 +1428,19 @@ export class Input {
 
     _handleOutsideClick(event) {
         if (!this._viewActive) return;
+        const area = this.element.parentElement;
+        if (event.type === 'touchstart' && area?.contains(event.target)) {
+            // A finger on the picture can tap until another one joins it there or
+            // in a black bar. A thumb already resting in a bar does not matter.
+            const onPicture = Array.from(event.touches).filter(t => this.element.contains(t.target)).length;
+            this._severalFingers = onPicture > (this.element.contains(event.target) ? 1 : 0);
+        }
         if (!this.element.contains(event.target)) {
             this.resetScroll();
             // A second contact in a black bar misses the overlay's touchstart.
-            if (event.touches?.length > 1 && this.element.parentElement?.contains(event.target)) clearTimeout(this._longPressTimer);
+            if (event.touches?.length > 1 && area?.contains(event.target)) {
+                clearTimeout(this._longPressTimer); this._longPressTimer = null;
+            }
         }
         if (this._localChrome(event.target)) {
             this.send('kr');
@@ -2316,7 +2325,7 @@ export class Input {
                     this._activeTouches.set(touch.identifier, {
                         startX: touch.clientX, startY: touch.clientY,
                         currentX: touch.clientX, currentY: touch.clientY,
-                        startTime: now, identifier: touch.identifier,
+                        identifier: touch.identifier,
                         longPressCompleted: false, oneFingerMode: null, stoppedFling
                     });
                 }
@@ -2462,7 +2471,8 @@ export class Input {
                 const identifier = endedTouch.identifier;
                 const startData = this._activeTouches.get(identifier);
                 if (!startData) continue;
-                if (this._longPressTimer && identifier === this._longPressTouchIdentifier) {
+                const longPressPending = this._longPressTimer && identifier === this._longPressTouchIdentifier;
+                if (longPressPending) {
                     clearTimeout(this._longPressTimer); this._longPressTimer = null;
                 }
                 if (startData.longPressCompleted) {
@@ -2471,7 +2481,6 @@ export class Input {
                     preventDefault = true; continue;
                 }
                 startData.currentX = endedTouch.clientX; startData.currentY = endedTouch.clientY;
-                const duration = now - startData.startTime;
                 const deltaX = startData.currentX - startData.startX;
                 const deltaY = startData.currentY - startData.startY;
                 if (this._isTwoFingerGesture || startData.oneFingerMode === 'scroll') {
@@ -2480,8 +2489,9 @@ export class Input {
                         this._releaseTouchScroll(now);
                     }
                 } else if (!swipeDetected && this._activeTouchIdentifier === null && this._activeTouches.size === 1 && this._activeTouches.has(identifier)) {
-                    if (type === 'touchend' && !startData.stoppedFling &&
-                        duration < TAP_MAX_DURATION && Math.hypot(deltaX, deltaY) < TAP_DISTANCE) {
+                    // Lifting before the long press is a tap, however slow.
+                    if (type === 'touchend' && longPressPending && !this._severalFingers &&
+                        !startData.stoppedFling && Math.hypot(deltaX, deltaY) < TAP_DISTANCE) {
                         if (this.isComposing) this.textInput.cancel();
                         const origin = { clientX: startData.startX, clientY: startData.startY };
                         this._calculateTouchCoordinates(origin); this.buttonMask |= 1; this._sendMouseState(); preventDefault = true;
