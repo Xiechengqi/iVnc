@@ -534,7 +534,7 @@ fn a_form_error_can_be_repaired_until_the_answer_is_confirmed() {
     for confirm_by_close in [true, false] {
         let mut h = Harness::new(TaskSettings::default());
         h.start_task();
-        let first = h.reply(1, "click 500 300 \"Submit\"\ndone \"sent\"\n");
+        let first = h.reply(1, "click 500 300 \"Save\"\ndone \"sent\"\n");
         assert_eq!(act_commands(&first), [1]);
         h.result(1, ActionResult::Ok);
         h.tick(400);

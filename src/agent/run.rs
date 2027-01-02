@@ -2781,7 +2781,7 @@ pub(crate) mod tests {
         let replies = [
             ("click 100 100 \"field\"\n", 11u64, 1u64),
             ("type \"hello\"\n", 12, 2),
-            ("click 200 200 \"submit\"\n", 13, 3),
+            ("click 200 200 \"save\"\n", 13, 3),
             ("done \"submitted\"\n", 14, 4),
         ];
         let count_for_server = Arc::clone(&request_count);
