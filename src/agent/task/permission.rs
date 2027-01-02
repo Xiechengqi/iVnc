@@ -61,6 +61,66 @@ fn clean(text: &str) -> String {
         .collect()
 }
 
+/// Whether a question may ask for permission to do one of these steps.
+pub(super) fn guarded(question: &str) -> bool {
+    mentions(question, EN, ZH)
+}
+
+/// The same for the user's own tasks, where a booking counts too.
+pub(super) fn confirms(question: &str) -> bool {
+    guarded(question) || mentions(question, &["book", "reserve"], &["预订", "预定", "预约"])
+}
+
+/// For the first click on a button that orders, sends, deletes, …: a rule far
+/// above loses to "you decide", and next to every picture it made the AI do
+/// the step a second time. With the user's words beside it, the AI judges them
+/// instead of guessing.
+pub(super) fn check<'a>(said: impl Iterator<Item = &'a str>, alone: bool) -> String {
+    let said: Vec<String> = said
+        // Without what iVnc puts before it: the schedule or earlier tasks.
+        .map(|text| text.rsplit("\n\nCurrent request:\n").next().unwrap_or(text))
+        .map(|text| text.chars().take(300).collect())
+        .collect();
+    let said = said.join(" / ");
+    if alone {
+        format!("stop here if you chose the item yourself. The request is only: \"{said}\". An order, payment or booking of an item that it does not name must not be placed, as nobody is there to agree: reply done and say what you found, its price and that you did not order it. Click again only if the request names the item, or if nothing is bought")
+    } else {
+        format!("the user said: \"{said}\". If these words name this item, text or recipient, or agree to it, click again now without a question. If you chose or wrote it yourself, even because the user left it to you, your whole reply is one ask that says exactly what it is, with price, recipient and address as shown")
+    }
+}
+
+/// Having read "not clicked yet", the AI published the same text twice.
+pub(super) const CLICKED: &str = "ok, clicked now. Unless the screen says that it failed, do not send, order or delete the same thing again";
+
+/// The buttons of the user's own task that were held back once. In a scheduled
+/// task each click is, as nobody can have agreed to it in between.
+#[derive(Default)]
+pub(super) struct Checked {
+    labels: Vec<String>,
+    held: bool,
+}
+
+impl Checked {
+    pub(super) fn holds(&mut self, command: &Command, alone: bool) -> bool {
+        let Some(label) = own_click(command) else {
+            self.held &= !matches!(command, Command::Click { .. });
+            return false;
+        };
+        let label = label.trim().to_lowercase();
+        let known = self.labels.contains(&label);
+        // The same button can get another name when the click is repeated.
+        self.held = (alone || !known) && !self.held;
+        if !known {
+            self.labels.push(label);
+        }
+        self.held
+    }
+
+    pub(super) fn released(&self, command: &Command) -> bool {
+        own_click(command).is_some_and(|label| self.labels.contains(&label.trim().to_lowercase()))
+    }
+}
+
 impl Permission {
     pub(super) fn pause(&mut self) {
         self.answered = false;
@@ -77,7 +137,7 @@ impl Permission {
         ]
         .iter()
         .any(|word| text.starts_with(word));
-        let guarded = self.pending.is_some() || mentions(question, EN, ZH);
+        let guarded = self.pending.is_some() || guarded(question);
         self.answered = true;
         self.through = if guarded && !denied {
             first_round + 4
@@ -166,6 +226,27 @@ pub(super) fn click(command: &Command) -> Option<&str> {
         }
     }
     None
+}
+
+fn own_click(command: &Command) -> Option<&str> {
+    click(command).or_else(|| {
+        let Command::Click {
+            button: MouseButton::Left,
+            label: Some(label),
+            ..
+        } = command
+        else {
+            return None;
+        };
+        // Most other labels with these words only lead to the booking page.
+        let books = ["立即预", "确认预"].iter().any(|w| label.starts_with(w))
+            || (label.split_whitespace().next()).is_some_and(|w| {
+                ["book", "reserve"]
+                    .iter()
+                    .any(|b| w.eq_ignore_ascii_case(b))
+            });
+        books.then_some(label)
+    })
 }
 
 pub(super) fn question(name: &str, label: &str, repeated: bool) -> String {

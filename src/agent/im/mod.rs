@@ -1,7 +1,9 @@
 //! One hub per manager. The link lock orders administrative changes and
 //! short store transactions. No lock or strong service reference spans I/O.
 pub(super) mod answer;
+mod choices;
 mod messages;
+mod screen;
 mod telegram;
 mod wechat;
 mod worker;
@@ -97,7 +99,19 @@ trait Platform: Send + Sync + 'static {
         id: &str,
         text: &str,
         buttons: &[Button],
+        pictured: bool,
     ) -> impl Future<Output = Result<(), Failure>> + Send;
+    /// Sends the screen of a running task, or puts it into the message `edit`.
+    /// Nothing is lost when `give_up` ends it early.
+    fn progress(
+        &self,
+        to: &Destination,
+        client: &str,
+        edit: Option<&str>,
+        photo: &Photo,
+        buttons: &[Button],
+        give_up: impl Future<Output = ()> + Send,
+    ) -> impl Future<Output = Result<String, Failure>> + Send;
     fn typing(
         &self,
         to: &Destination,
@@ -119,6 +133,7 @@ enum Failure {
     Unconfirmed,
     Throttled,
     Expired,
+    Abandoned,
 }
 
 impl Failure {
@@ -238,6 +253,7 @@ struct Connect {
 struct Edit {
     proxy: Option<String>,
     send_schedules: Option<bool>,
+    send_screens: Option<bool>,
 }
 
 pub(super) fn invalid() -> ApiError {
@@ -355,6 +371,7 @@ impl AgentService {
             bot_name,
             zone: connect.zone,
             send_schedules: true,
+            send_screens: true,
             ..Default::default()
         };
         tokio::task::spawn_blocking(move || {
@@ -414,7 +431,7 @@ impl AgentService {
         if action == "get" {
             return Ok(
                 json!({"telegram":link.map(|l|l.public(now)).unwrap_or_else(||json!({
-                    "linked":false,"state":"off","send_schedules":true,
+                    "linked":false,"state":"off","send_schedules":true,"send_screens":true,
                     "bot_name":null,"account_name":null,"last_message":null,
                     "proxy":"","proxy_auth":false
                 }))}),
@@ -429,6 +446,9 @@ impl AgentService {
                 let edit: Edit = serde_json::from_slice(body).map_err(|_| invalid())?;
                 if let Some(send) = edit.send_schedules {
                     link.send_schedules = send;
+                }
+                if let Some(send) = edit.send_screens {
+                    link.send_screens = send;
                 }
                 if let Some(proxy) = edit.proxy {
                     let proxy = proxy.trim();
@@ -504,6 +524,7 @@ impl AgentService {
             "state":Self::im_wechat_state(link.as_ref()),
             "last_message":link.as_ref().and_then(|link|link.last_message),
             "send_schedules":link.as_ref().is_none_or(|link|link.send_schedules),
+            "send_screens":link.as_ref().is_none_or(|link|link.send_screens),
             "can_send":can_send,
             "waiting":waiting,
             "unconfirmed":link.as_ref().is_some_and(|link|link.wechat.unconfirmed),
@@ -536,10 +557,14 @@ impl AgentService {
                 #[serde(deny_unknown_fields)]
                 struct WechatEdit {
                     send_schedules: Option<bool>,
+                    send_screens: Option<bool>,
                 }
                 let edit: WechatEdit = serde_json::from_slice(body).map_err(|_| invalid())?;
                 if let Some(send) = edit.send_schedules {
                     link.send_schedules = send;
+                }
+                if let Some(send) = edit.send_screens {
+                    link.send_screens = send;
                 }
             }
             "test" => {
@@ -619,7 +644,8 @@ impl Link {
         let (proxy, proxy_auth) = strip_proxy_auth(&self.proxy);
         let mut data = json!({"linked":self.account.is_some(),"state":self.state,"bot_name":self.bot_name,
             "account_name":self.account.as_ref().map(|a|&a.name),"last_message":self.last_message,
-            "send_schedules":self.send_schedules,"proxy":proxy,"proxy_auth":proxy_auth});
+            "send_schedules":self.send_schedules,"send_screens":self.send_screens,
+            "proxy":proxy,"proxy_auth":proxy_auth});
         if let Some(pair) = self.pairing.as_ref().filter(|p| p.expires > now) {
             data["pairing_link"] = format!(
                 "https://t.me/{}?start={}",
@@ -640,15 +666,14 @@ impl Link {
         std::mem::replace(&mut self.wechat.can_send, can_send) != can_send
     }
 
-    fn run_notices(&self, task: u64) -> RunNotices {
+    fn run_notices(&self, v: &TaskView) -> RunNotices {
         self.wechat
             .notices
-            .filter(|notice| notice.task == task)
+            .filter(|notice| notice.task == v.id)
             .unwrap_or(RunNotices {
-                task,
-                ten_seconds: false,
-                five_minutes: false,
-                paused: false,
+                task: v.id,
+                base: v.started_at,
+                ..Default::default()
             })
     }
 
@@ -901,7 +926,7 @@ fn slash(text: &str) -> Option<Slash> {
 
 fn text_language(text: &str) -> Option<bool> {
     let text = text.trim();
-    if text.is_empty() {
+    if !text.contains(char::is_alphabetic) {
         return None;
     }
     if chinese(text) {
@@ -917,15 +942,23 @@ fn answer_digest(v: &TaskView) -> [u8; 32] {
     digest(&serde_json::to_string(&(v.id, v.corrections.len(), &v.summary, &v.placements)).unwrap())
 }
 
-fn screen(view: Option<&TaskView>, zh: bool, limit: usize) -> Outgoing {
+fn screen(view: Option<&TaskView>, zh: bool, cap: Capabilities) -> Outgoing {
     if let Some(v) = view.filter(|v| v.picture.is_some()) {
+        let mut parts = vec![Part::Screen];
+        if !cap.albums {
+            // The picture can't carry the steps.
+            parts.extend(answer::plain(&screen_words(v), Vec::new(), cap.max_length));
+        }
         Outgoing {
             task: v.id,
-            parts: vec![Part::Screen],
+            parts,
             ..Default::default()
         }
     } else {
-        notice(tr(zh, "现在没有画面。", "No screen available."), limit)
+        notice(
+            tr(zh, "现在没有画面。", "No screen available."),
+            cap.max_length,
+        )
     }
 }
 
@@ -1012,16 +1045,16 @@ impl Link {
                         .progress
                         .as_ref()
                         .is_some_and(|p| p.task == v.id && p.message == *message);
-                    let permission = v.state == TaskState::Paused
-                        && v.permission_click.is_some()
+                    let asked_here = v.state == TaskState::Paused
                         && self.prompt.as_ref().is_some_and(|(id, msg, _)| {
                             *id == v.id && msg.as_ref() == Some(message)
                         });
+                    let permission = asked_here && v.permission_click.is_some();
                     answer = "";
                     match kind {
                         "stop" if progress => input.input = control(v, Action::Stop, zh),
                         "screen" if progress => {
-                            replies.push(screen(Some(v), zh, limit));
+                            replies.push(screen(Some(v), zh, cap));
                         }
                         "yes" | "no" if permission => {
                             let choice = match (kind, chinese(&v.request)) {
@@ -1031,6 +1064,18 @@ impl Link {
                                 _ => "No",
                             };
                             input.input = control(v, Action::Continue(Some(choice.into())), zh);
+                        }
+                        _ if kind.starts_with("choice-") => {
+                            let choice = choices::pressed(v, kind).filter(|_| asked_here);
+                            if let Some(choice) = choice {
+                                input.input = control(v, Action::Continue(Some(choice)), zh);
+                            } else {
+                                answer = tr(
+                                    zh,
+                                    "这个问题已经回答过了",
+                                    "This question has already been answered.",
+                                );
+                            }
                         }
                         _ => answer = tr(zh, "这件事已经结束了", "This task has ended."),
                     }
@@ -1130,12 +1175,17 @@ impl Link {
             (Some(Command::Screen), _) => {
                 let visible =
                     target.or_else(|| task.filter(|v| v.ended_at.is_some() && self.owns(v, now)));
-                replies.push(screen(visible, zh, limit));
+                replies.push(screen(visible, zh, cap));
                 None
             }
             (Some(Command::Status), Some(v)) => {
                 let state = if v.state == TaskState::Paused {
-                    pause(v, zh)
+                    format!(
+                        "{}\n{}{}",
+                        progress(v),
+                        pause(v, zh),
+                        choices::text(v, cap, zh)
+                    )
                 } else {
                     progress(v)
                 };
@@ -1205,7 +1255,7 @@ impl Link {
                     {
                         exact.map(str::to_owned).unwrap_or_else(|| text.clone())
                     } else {
-                        text.clone()
+                        choices::picked(v, cap, text).unwrap_or_else(|| text.clone())
                     };
                 input.input = control(v, Action::Continue(Some(answer)), zh);
                 None
@@ -1464,21 +1514,26 @@ impl Link {
             if self
                 .pause
                 .is_some_and(|(id, reason, _)| id == v.id && reason == v.reason)
+                && self.answered == v.answered.len()
             {
                 return None;
             }
             self.pause = Some((v.id, v.reason, v.revision));
+            self.answered = v.answered.len();
             self.prompt = None;
             out.prompt = Some(v.revision);
             let zh = chinese(&v.request);
             let keys = if cap.buttons && v.permission_click.is_some() {
                 buttons(v.id, true, zh)
+            } else if cap.buttons {
+                choices::buttons(v, cap, zh)
             } else {
                 Vec::new()
             };
             let mut text = self
                 .paused_queue_notice(v)
                 .map_or_else(|| pause(v, zh), str::to_owned);
+            text.push_str(&choices::text(v, cap, zh));
             if !cap.buttons && v.permission_click.is_some() {
                 if !text.is_empty() {
                     text.push('\n');
@@ -1486,7 +1541,7 @@ impl Link {
                 text.push_str(tr(zh, "回复“可以”或“不要”。", "Reply “yes” or “no”."));
             }
             if !cap.update {
-                let mut notice = self.run_notices(v.id);
+                let mut notice = self.run_notices(v);
                 notice.paused = true;
                 self.wechat.notices = Some(notice);
             }

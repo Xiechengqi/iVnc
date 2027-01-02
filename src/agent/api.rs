@@ -51,6 +51,9 @@ fn task_json(view: TaskView, detail: bool) -> Value {
             value["permission_repeat"] = true.into();
         }
     }
+    if !view.choices.is_empty() {
+        value["choices"] = serde_json::json!(view.choices);
+    }
     if let Some(schedule) = view.schedule {
         value["schedule"] = serde_json::json!(schedule);
     }
@@ -61,6 +64,9 @@ fn task_json(view: TaskView, detail: bool) -> Value {
         value["error"] = serde_json::json!(error);
     }
     if detail {
+        if !view.answered.is_empty() {
+            value["answered"] = serde_json::json!(view.answered);
+        }
         if !view.schedules.is_empty() {
             value["schedules"] = serde_json::json!(view.schedules);
         }
@@ -100,10 +106,7 @@ pub async fn picture(
     }
     match blocking(move || match path {
         Some(Path((id, n))) => Ok(state.agent_store()?.picture(id, n).map(Bytes::from)),
-        None => Ok(state
-            .agent_service()?
-            .picture()
-            .map(|p| Bytes::from_owner(p.jpeg))),
+        None => Ok(state.agent_service()?.picture().map(Bytes::from_owner)),
     })
     .await
     {

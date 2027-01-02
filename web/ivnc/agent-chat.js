@@ -3,7 +3,7 @@ import { getLang, onLangChange } from './lib/i18n.js?v=1';
 import { dateText, ruleText, scheduleLabel } from './agent-schedule-text.js';
 import { appendLinks, sourceUrl, parseAnswer, renderAnswer, answerCopy, answerLine } from './agent-answer.js';
 import {
-    tr, live, ended, asking, questionText, stateText, durationText, createEndTimeFormatter, createActivity, pauseText, errorText, commandText,
+    tr, live, ended, asking, questionText, choicesText, stateText, durationText, createEndTimeFormatter, createActivity, pauseText, errorText, commandText,
     recentActions, stepFailure, timingText, fmtNumber, taskError, showSettings,
 } from './agent-text.js';
 
@@ -252,6 +252,9 @@ function createPicture(root) {
             const detail = node('img', '');
             detail.alt = img.alt;
             detail.src = img.src;
+            // At most two screen pixels for one of the picture, but no smaller than in the chat.
+            const width = Math.max(img.clientWidth, 2 * img.naturalWidth / devicePixelRatio);
+            detail.style.maxWidth = `min(98vw, ${width}px)`;
             dialog.replaceChildren(close, detail);
             dialog.setAttribute('aria-label', img.alt);
             close.setAttribute('aria-label', tr('close'));
@@ -304,6 +307,7 @@ function renderPictures(parent, numbers, card, picture) {
         const enlarge = button('chat-enlarge', '', () => picture.enlarge(enlarge, img));
         enlarge.setAttribute('aria-label', t().enlargeAnswer(info.caption));
         enlarge.append(img);
+        enlarge.style.setProperty('--own-width', info.width + 'px');
         const caption = node('figcaption', '', info.caption);
         figure.append(enlarge, caption);
         if (info.page) {
@@ -442,6 +446,16 @@ export function createAgentChat(host, { client, onSelect, onMissing, onSchedule,
     function quickReply(key) {
         if (key === 'screenReply' ? current?.permission_click : !current?.permission_click) return;
         return submit(tr(key));
+    }
+
+    async function choose(choice) {
+        const pressed = document.activeElement;
+        await submit(choice);
+        // Keep the place of keyboard users when the pressed button goes away.
+        if (destroyed || ![pressed, document.body].includes(document.activeElement)) return;
+        if (pressed.isConnected && !pressed.disabled) return pressed.focus();
+        pressed.blur();
+        focusNewInput();
     }
 
     // A stop reply only acknowledges the command. The task update confirms
@@ -730,13 +744,16 @@ export function createAgentChat(host, { client, onSelect, onMissing, onSchedule,
             article.classList.toggle('chat-result', !!hasResult(next));
             article.classList.toggle('chat-tidying', !!next.tidying);
             if (next.corrections?.length !== previous?.corrections?.length) {
-                additions.replaceChildren(...(next.corrections || []).map(text => message('chat-said', text)));
+                const questions = new Map((next.answered || []).map(([text, at]) => [at, text]));
+                additions.replaceChildren(...(next.corrections || []).flatMap((text, i) => [
+                    ...(questions.has(i) ? [message('chat-asked', questions.get(i))] : []), message('chat-said', text)]));
             }
             const media = illustrated(next) ? JSON.stringify([next.pictures, next.placements]) : undefined;
             const changed = answerText(previous) !== answerText(next) || card.media !== media
                 || JSON.stringify(previous?.links?.numbered) !== JSON.stringify(next.links?.numbered)
                 || asking(previous) !== question || (question && (previous.question !== next.question
-                    || previous.permission_click !== next.permission_click));
+                    || previous.permission_click !== next.permission_click
+                    || JSON.stringify(previous.choices) !== JSON.stringify(next.choices)));
             const linked = JSON.stringify(previous?.links) !== JSON.stringify(next.links);
             if (changed) {
                 card.media = media;
@@ -751,6 +768,15 @@ export function createAgentChat(host, { client, onSelect, onMissing, onSchedule,
                         choices.append(...card.choices);
                         answer.append(node('div', 'chat-text', questionText(next)), choices);
                     } else answer.append(message('chat-text', next.question || ''));
+                    if (!next.permission_click && next.choices?.length) {
+                        const choices = node('div', 'chat-choices');
+                        choices.setAttribute('role', 'group');
+                        choices.setAttribute('aria-label', next.question);
+                        card.choices = next.choices.map(choice => button('', choice, () => choose(choice)));
+                        card.choices[0].append(' ', node('small', '', tr('recommended')));
+                        choices.append(...card.choices);
+                        answer.append(choices);
+                    }
                 } else if (hasAnswer(next)) {
                     card.blocks = parseAnswer(next.summary, media ? next.placements : []);
                     const text = node('div', 'chat-text');
@@ -793,7 +819,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onSchedule,
             pause.hidden = stop.hidden = done;
             pause.textContent = question ? tr('respond') : tr(next.state === 'paused' ? 'resume' : 'pause');
             pause.classList.toggle('chat-respond', question);
-            screen.hidden = !question || !!next.permission_click;
+            screen.hidden = !question || !!next.permission_click || !!next.choices?.length;
             screen.disabled = true;
             pause.disabled = stop.disabled = !connected;
             copyAnswer.hidden = !hasAnswer(next);
@@ -836,7 +862,7 @@ export function createAgentChat(host, { client, onSelect, onMissing, onSchedule,
         const key = hasAnswer(task) ? JSON.stringify([task.id, task.summary])
             : [task.id, task.state, task.reason, taskError(task), task.corrections?.length || 0, task.question, task.summary].join('/');
         if (announced === key) return;
-        const text = asking(task) ? questionText(task) : hasAnswer(task) ? answerLine(cards.get(task.id)?.blocks || parseAnswer(task.summary))
+        const text = asking(task) ? [questionText(task), choicesText(task)].filter(Boolean).join(' ') : hasAnswer(task) ? answerLine(cards.get(task.id)?.blocks || parseAnswer(task.summary))
             : hasResult(task) ? ''
             : task.state === 'paused' ? pauseText(task) : task.corrections?.at(-1) || task.request;
         liveRegion.textContent = [task.tidying ? t().tidying : stateText(task), text].filter(Boolean).join(' · ');
@@ -1032,7 +1058,8 @@ export function createAgentChat(host, { client, onSelect, onMissing, onSchedule,
         status.textContent = connected ? '' : tr('connecting');
         if (message.type !== 'config') {
             current = state.task && { ...state.task, target: state.target };
-            if (!asking(current) || current.id !== previous?.id || current.question !== previous?.question) answered = false;
+            if (!asking(current) || current.id !== previous?.id || current.question !== previous?.question
+                || current.corrections?.length !== previous?.corrections?.length) answered = false;
             received = performance.now();
         }
         if (previous && previous.id !== current?.id && previous.conversation === selected) {

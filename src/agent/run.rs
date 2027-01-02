@@ -423,6 +423,65 @@ fn now() -> Instant {
     tokio::time::Instant::now().into_std()
 }
 
+/// First the pixels the desktop shows now. Only if they are still what the
+/// model saw is it worth asking for more of them.
+async fn keep_picture(
+    port: Option<Arc<AgentPort>>,
+    picture: crate::compositor::observer::Picture,
+    rect: NormalizedRect,
+    sharp: bool,
+) -> Result<super::pictures::Kept, String> {
+    use super::{pictures::Crop, protocol::Exact};
+    async fn blocking<T: Send + 'static>(
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, String> {
+        tokio::task::spawn_blocking(f)
+            .await
+            .map_err(|_| "cannot crop picture".into())
+    }
+    let (side, frame) = (picture.width.max(picture.height), picture.frame);
+    let mut crop = blocking(move || Crop::new(picture, rect)).await??;
+    if let Some(port) = port {
+        let region = crop.region();
+        for sharp in [None, Some(frame)].into_iter().take(1 + usize::from(sharp)) {
+            let Ok(got) = port.fetch_exact(side, Exact { region, sharp }).await else {
+                break;
+            };
+            let taken;
+            (crop, taken) = blocking(move || {
+                let taken = crop.offer(&got, sharp.is_some());
+                (crop, taken)
+            })
+            .await?;
+            if !taken {
+                break;
+            }
+        }
+    }
+    blocking(move || crop.finish()).await?
+}
+
+async fn send_native(
+    port: Arc<AgentPort>,
+    picture: crate::compositor::observer::Picture,
+    tx: mpsc::UnboundedSender<OpMessage>,
+) {
+    let side = picture.width.max(picture.height);
+    // A region fetch leaves the change detector's full-screen reference alone.
+    let Ok(full) = port.fetch(side, Some(super::protocol::WHOLE)).await else {
+        return;
+    };
+    if full.frame == picture.frame {
+        let _ = tx.send(OpMessage::App {
+            input: Input::Native {
+                reduced: picture.jpeg,
+                jpeg: full.jpeg,
+            },
+            port: None,
+        });
+    }
+}
+
 async fn fetch_pair(
     port: Arc<AgentPort>,
     max_side: u32,
@@ -530,6 +589,11 @@ impl Runner {
                     .memories(&self.machine.target, self.store.as_ref())
                     .await;
                 self.machine.set_memories(text, names);
+            }
+            if let Some(text) = self.machine.take_own_request() {
+                if let Some(notice) = self.targets.own_notice(text, self.store.as_ref()).await {
+                    self.machine.set_own_list(notice);
+                }
             }
             if let Some(schedule) = self.machine.pending_schedule() {
                 let store = self.store.clone();
@@ -912,7 +976,7 @@ impl Runner {
             let running_apps = query_apps
                 .then(|| tokio::task::spawn_blocking(move || targets.running_apps(&current)));
             let (mut result, running_apps) =
-                tokio::join!(fetch_pair(port, max_side, zoom), async move {
+                tokio::join!(fetch_pair(Arc::clone(&port), max_side, zoom), async move {
                     match running_apps {
                         Some(query) => Some(
                             query
@@ -930,6 +994,7 @@ impl Runner {
                     let _ = tokio::task::spawn_blocking(move || prepare(picture)).await;
                 }
             }
+            let picture = result.as_ref().ok().map(|success| success.picture.clone());
             let _ = tx.send(OpMessage::FetchDone {
                 port: port_id,
                 operation,
@@ -937,6 +1002,10 @@ impl Runner {
                 round,
                 result,
             });
+            // After the model has its picture, so that it never waits for this one.
+            if let Some(picture) = picture.filter(|p| p.image_width < p.width) {
+                tokio::spawn(send_native(port, picture, tx));
+            }
         });
         if let Some(state) = self.port.as_mut().filter(|state| state.id == port_id) {
             state.tasks.insert(operation, (PortTaskKind::Fetch, task));
@@ -1052,33 +1121,12 @@ impl Runner {
                     turn,
                     picture,
                     rect,
+                    sharp,
                 } => {
                     let port = self.port.as_ref().map(|p| p.port.clone());
                     let tx = self.op_tx.clone();
                     tokio::spawn(async move {
-                        // A region fetch leaves the change detector's full-screen reference alone.
-                        let full = match port {
-                            Some(port)
-                                if picture.width > picture.image_width
-                                    || picture.height > picture.image_height =>
-                            {
-                                let screen = NormalizedRect {
-                                    x1: 0,
-                                    y1: 0,
-                                    x2: 1000,
-                                    y2: 1000,
-                                };
-                                port.fetch(picture.width.max(picture.height), Some(screen))
-                                    .await
-                                    .ok()
-                            }
-                            _ => None,
-                        };
-                        let result = tokio::task::spawn_blocking(move || {
-                            super::pictures::crop(&picture, full.as_ref(), rect)
-                        })
-                        .await
-                        .unwrap_or_else(|_| Err("cannot crop picture".into()));
+                        let result = keep_picture(port, picture, rect, sharp).await;
                         let _ = tx.send(OpMessage::App {
                             input: Input::Kept { turn, result },
                             port: None,
@@ -1091,6 +1139,19 @@ impl Runner {
                     let tx = self.op_tx.clone();
                     self.app_task = Some(tokio::spawn(async move {
                         let result = targets.list(&current, false).await;
+                        let _ = tx.send(OpMessage::App {
+                            input: Input::Listed { epoch, result },
+                            port: None,
+                        });
+                    }));
+                }
+                Effect::ListOwn { epoch } => {
+                    let targets = self.targets.clone();
+                    let current = self.machine.target.clone();
+                    let store = self.store.clone();
+                    let tx = self.op_tx.clone();
+                    self.app_task = Some(tokio::spawn(async move {
+                        let result = targets.own_list(&current, store.as_ref()).await;
                         let _ = tx.send(OpMessage::App {
                             input: Input::Listed { epoch, result },
                             port: None,
@@ -2043,7 +2104,7 @@ pub(crate) mod tests {
     #[derive(Clone)]
     pub(crate) struct RecordedRequest {
         method: String,
-        path: String,
+        pub(crate) path: String,
         pub(crate) authorization: Option<String>,
         body: Vec<u8>,
     }
@@ -2763,7 +2824,7 @@ pub(crate) mod tests {
         let replies = [
             ("click 100 100 \"field\"\n", 11u64, 1u64),
             ("type \"hello\"\n", 12, 2),
-            ("click 200 200 \"submit\"\n", 13, 3),
+            ("click 200 200 \"save\"\n", 13, 3),
             ("done \"submitted\"\n", 14, 4),
         ];
         let count_for_server = Arc::clone(&request_count);
@@ -3090,5 +3151,49 @@ pub(crate) mod tests {
             assert_eq!(script.ops().len(), fetches);
             assert_eq!((result.picture.frame, result.zoom.unwrap().frame), expected);
         }
+    }
+
+    #[tokio::test]
+    async fn sharper_pixels_are_only_asked_for_while_the_desktop_shows_the_same() {
+        use image::{ImageFormat, RgbImage};
+        let desktop = |seed: u32, density: u32| {
+            RgbImage::from_fn(400 * density, 400 * density, |x, y| {
+                let cell = (x / density / 20 + y / density / 20 * 20 + seed) * 7919;
+                image::Rgb([(cell % 251) as u8, (cell % 241) as u8, (cell % 239) as u8])
+            })
+        };
+        let shown = |image: RgbImage, format| {
+            let (image_width, image_height) = image.dimensions();
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            image.write_to(&mut bytes, format).unwrap();
+            crate::compositor::observer::Picture {
+                jpeg: bytes.into_inner().into(),
+                width: 400,
+                height: 400,
+                image_width,
+                image_height,
+                ..picture(1)
+            }
+        };
+        let half = image::imageops::thumbnail(&desktop(0, 1), 200, 200);
+        let sent = shown(half, ImageFormat::Jpeg);
+        let png = |seed, density| shown(desktop(seed, density), ImageFormat::Png);
+        let whole = super::super::protocol::WHOLE;
+        for (pictures, sharp, fetches, width) in [
+            (vec![png(0, 1), png(0, 2)], true, 2, 800),
+            (vec![png(0, 1), png(5, 2)], true, 2, 400),
+            (vec![png(5, 1), png(0, 2)], true, 1, 200),
+            (vec![png(0, 1), png(0, 2)], false, 1, 400),
+        ] {
+            let controls = ScriptControls::default();
+            *controls.pictures.lock().unwrap() = pictures.into();
+            let script = Arc::new(ScriptedPort::new(controls));
+            let port = Arc::new(AgentPort::Test(Arc::clone(&script) as _));
+            let kept = keep_picture(Some(port), sent.clone(), whole, sharp).await;
+            assert_eq!(script.ops().len(), fetches);
+            assert_eq!(kept.unwrap().width, width);
+        }
+        let kept = keep_picture(None, sent, whole, true).await;
+        assert_eq!(kept.unwrap().width, 200);
     }
 }

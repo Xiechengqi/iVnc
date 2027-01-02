@@ -2,6 +2,7 @@ use super::{
     conversation::{context as conversation_context, Conversation},
     engine::{Engine, EngineConfig, LatencyHistory},
     memory::{self, Failure, Outcome},
+    own,
     port::{AgentError, AgentEvents, AgentPort},
     run::{spawn_machine, CursorUpdate, TaskHandle},
     store::{AgentStore, Memory},
@@ -41,6 +42,8 @@ use std::{
 use tokio::sync::{broadcast, mpsc, watch};
 
 mod assistants;
+#[cfg(test)]
+mod first_round;
 pub(crate) mod mcp;
 mod scheduler;
 
@@ -234,6 +237,11 @@ fn display_name(app: &ManagedApp, entries: &TargetEntries) -> String {
     }
 }
 
+fn app_by_id(id: &str, entries: &TargetEntries) -> Option<String> {
+    let (app, ..) = entries.iter().find(|(app, ..)| app.id == id)?;
+    Some(display_name(app, entries))
+}
+
 fn memory_instructions(
     current: &Target,
     apps: &TargetEntries,
@@ -409,6 +417,60 @@ impl Targets {
                 Default::default()
             }
         }
+    }
+
+    /// The scheduled tasks for a request about them, unless it names an application.
+    pub async fn own_notice(
+        &self,
+        request: String,
+        store: Option<&Arc<AgentStore>>,
+    ) -> Option<String> {
+        let (targets, store) = (self.clone(), store?.clone());
+        tokio::task::spawn_blocking(move || {
+            let apps = targets.apps.as_ref()?.store().list().ok()?;
+            if own::names_app(&request, apps.iter().map(|app| app.name.as_str())) {
+                return None;
+            }
+            let (entries, _) = targets.entries(&Target::None).ok()?;
+            Some(own::notice(&store.schedules().ok()?, |id| {
+                app_by_id(id, &entries)
+            }))
+        })
+        .await
+        .ok()?
+    }
+
+    pub async fn own_list(
+        &self,
+        current: &Target,
+        store: Option<&Arc<AgentStore>>,
+    ) -> Result<String, String> {
+        let store = store.ok_or("nothing is saved here")?.clone();
+        let (targets, current) = (self.clone(), current.clone());
+        let failed = || "iVnc's own list cannot be read now".to_owned();
+        tokio::task::spawn_blocking(move || {
+            let (entries, _) = targets.entries(&current)?;
+            let name = |id: &str| app_by_id(id, &entries);
+            let active = match &current {
+                Target::App { id, .. } => name(id).map(|name| (id.as_str(), name)),
+                _ => None,
+            };
+            let mut links = Vec::new();
+            for (id, title) in [("telegram", "Telegram"), ("wechat", "WeChat")] {
+                if let Some(link) = store.im_link(id).map_err(|_| failed())? {
+                    links.push((title, link.state));
+                }
+            }
+            Ok(own::list(
+                &own::schedules(&store.schedules().map_err(|_| failed())?, name),
+                &store.memories(None).map_err(|_| failed())?,
+                active,
+                name,
+                &links,
+            ))
+        })
+        .await
+        .map_err(|_| failed())?
     }
 
     pub async fn remember(&self, store: Option<&Arc<AgentStore>>, write: memory::Write) -> Outcome {
@@ -1091,9 +1153,18 @@ impl AgentService {
             .send_replace(stored.settings.configured());
     }
 
-    pub(super) fn picture(&self) -> Option<super::task::TaskPicture> {
+    /// The small picture while the task works: pages load each one of them.
+    pub(super) fn picture(&self) -> Option<Arc<[u8]>> {
         let state = self.inner.state.lock().unwrap();
-        state.task.as_ref()?.read(|view| view.picture.clone())
+        state.task.as_ref()?.read(|view| {
+            let picture = view.picture.as_ref()?;
+            let answered = view.tidying || view.state == TaskState::Done;
+            Some(Arc::clone(if answered {
+                picture.best()
+            } else {
+                &picture.jpeg
+            }))
+        })
     }
 
     fn model(&self, current: Option<&Engine>) -> Result<(TaskSettings, Engine), ApiError> {
@@ -2705,7 +2776,7 @@ mod tests {
         let (base, mut requests, model) = mock_server(|_, n| {
             let reply = match n {
                 1 => "schedule daily 08:00 \"mail\"\nask \"Anything else?\"\n",
-                2 => "schedule daily 08:00 \"mail\"\nask \"More?\"\n",
+                2 => "schedule daily 08:00 \"mail\"\nask \"More?\" \"Yes\" \"No\"\n",
                 3 => "schedule daily 08:00 \"M a i l\"\ndone \"created three schedules\"\n",
                 4 => "ask \"Duplicate?\"\n",
                 _ => "done \"finished\"\n",
@@ -2749,6 +2820,15 @@ mod tests {
         send(json!({"type":"say","text":"and daily at 8", "zone":"America/New_York"}));
         let second = wait_task(&service, |v| v.question.as_deref() == Some("More?")).await;
         assert_eq!(second.schedules[1].zone, "America/New_York");
+        let paused: Value = client
+            .get(&item)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(paused["choices"], json!(["Yes", "No"]));
         assert_eq!(store.schedules().unwrap().len(), 2);
         for _ in 0..2 {
             assert_eq!(
@@ -2780,9 +2860,76 @@ mod tests {
         assert_eq!(store.schedules().unwrap().len(), 1);
         let detail: Value = client.get(item).send().await.unwrap().json().await.unwrap();
         assert_eq!(detail["schedules"], json!(done.schedules));
+        assert!(detail.get("choices").is_none());
+        assert_eq!(
+            detail["answered"],
+            json!([["Anything else?", 0], ["More?", 1], ["Duplicate?", 2]])
+        );
         assert!(done.schedules[0].undone);
         assert_eq!(store.tasks(true, Some(task.id)).unwrap()[0].zone, None);
         server.abort();
+        model.abort();
+    }
+
+    #[tokio::test]
+    async fn a_request_about_ivncs_tasks_opens_nothing_and_needs_one_reply() {
+        let (base, mut requests, model) = mock_server(|_, n| {
+            let reply = match n {
+                2 => "ivnc\n",
+                _ => "done \"read mail, every day at 08:00\"\n",
+            };
+            vec![chat_response(reply, 1, 1)]
+        })
+        .await;
+        let store = configured_store(&base);
+        store
+            .save_memory("mail", None, "boss", "Ann Smith")
+            .unwrap();
+        let apps = FakeApps::new();
+        apps.add("mail", "Mail", AppStatus::Running);
+        apps.add("work", "WorkBuddy", AppStatus::Running);
+        let factory = Arc::new(PortFactory::new(ScriptControls::default()));
+        let service =
+            service_with_connector(store.clone(), Some(apps), factory_connector(&factory));
+        let schedule = |text: &str| {
+            json!({"app":"mail", "text":text, "zone":"Asia/Shanghai",
+                "rule":{"kind":"daily", "time":"08:00", "weekdays":[1,2,3,4,5,6,7]}})
+        };
+        service
+            .edit_schedule(None, schedule("read mail"), timestamp())
+            .unwrap();
+        let mut ask = async |text: &str| {
+            let id = service.start(text.into(), None, None).unwrap().id;
+            let request = soon(requests.recv()).await.unwrap().json().to_string();
+            (id, request)
+        };
+        let listed = "iVnc's own scheduled tasks (1;";
+        let (id, first) = ask("定时任务有哪些").await;
+        assert!(
+            first.contains(listed)
+                && first.contains("read mail")
+                && first.contains(r#"in \"Mail\""#)
+        );
+        // Only the tasks belong to this request.
+        assert!(!first.contains("Ann Smith"));
+        let task = wait_task(&service, |v| v.id == id && v.state == TaskState::Done).await;
+        assert_eq!(task.step_count(), 0);
+        assert_eq!(factory.connect_count(), 0);
+
+        let (id, first) = ask("what does iVnc know?").await;
+        assert!(!first.contains(listed));
+        wait_task(&service, |v| v.id == id && v.state == TaskState::Done).await;
+        let (_, second) = ask("WorkBuddy 的定时任务有哪些").await;
+        for part in [
+            listed,
+            "iVnc's own memories",
+            r#"\"Mail\" 1"#,
+            "iVnc's own chat",
+        ] {
+            assert!(second.contains(part), "{part}");
+        }
+        let named = soon(requests.recv()).await.unwrap().json().to_string();
+        assert!(named.contains("WorkBuddy 的定时任务有哪些") && !named.contains(listed));
         model.abort();
     }
 
@@ -3537,7 +3684,7 @@ mod tests {
         assert_eq!(done.target, Target::None);
         assert_eq!(done.summary.as_deref(), Some("The ferry leaves at noon."));
         assert!(done.error.is_none() && done.reason.is_none() && !done.tidying);
-        assert!(Arc::ptr_eq(&service.picture().unwrap().jpeg, &answer.jpeg));
+        assert!(Arc::ptr_eq(&service.picture().unwrap(), &answer.jpeg));
         let last = done.steps.last().unwrap();
         assert_eq!(last.kind, "close");
         assert_eq!(last.result, StepResult::Ok);
@@ -5140,6 +5287,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_answer_shows_the_same_moment_in_all_pixels_of_a_larger_desktop() {
+        use super::super::run::tests::picture as screen;
+        let (base, _, model) = mock_server(|_, index| {
+            let answer = if index == 1 {
+                "ask \"Which?\"\n"
+            } else {
+                "done \"OK\"\n"
+            };
+            vec![chat_response(answer, 1, 1)]
+        })
+        .await;
+        let controls = ScriptControls::default();
+        let small = |frame| crate::compositor::observer::Picture {
+            image_width: 500,
+            image_height: 500,
+            ..screen(frame)
+        };
+        let native = |frame, jpeg: &[u8]| crate::compositor::observer::Picture {
+            jpeg: Arc::from(jpeg),
+            ..screen(frame)
+        };
+        let factory = Arc::new(PortFactory::new(controls.clone()));
+        let store = configured_store(&base);
+        let service = service_with_connector(store, None, factory_connector(&factory));
+        let is = |jpeg: &[u8]| service.picture().unwrap().as_ref() == jpeg;
+
+        *controls.pictures.lock().unwrap() = [small(1), native(1, &[7])].into();
+        let target = json!({"desktop":true});
+        service.start("first".into(), Some(&target), None).unwrap();
+        let asked = wait_task(&service, |v| {
+            v.question.is_some() && v.picture.as_ref().is_some_and(|p| p.native.is_some())
+        })
+        .await;
+        assert_eq!(asked.picture.unwrap().best().as_ref(), &[7]);
+        // Pages load every picture of a working task.
+        assert!(is(&[1, 2, 3]));
+        *controls.pictures.lock().unwrap() = [small(2), native(2, &[8])].into();
+        service.say("the invoice".into()).unwrap();
+        wait_task(&service, |v| v.state == TaskState::Done).await;
+        assert!(is(&[8]));
+
+        // The desktop changed in between.
+        *controls.pictures.lock().unwrap() = [small(3), native(4, &[9])].into();
+        service.start("second".into(), Some(&target), None).unwrap();
+        wait_task(&service, |v| {
+            v.state == TaskState::Done || v.question.is_some()
+        })
+        .await;
+        assert!(is(&[1, 2, 3]) && controls.pictures.lock().unwrap().is_empty());
+        model.abort();
+    }
+
+    #[tokio::test]
     async fn picture_tracks_model_rounds_and_never_enters_saved_history() {
         use super::super::run::tests::picture as screen;
         let (base, _, model) = mock_server(|_, index| {
@@ -5175,13 +5375,13 @@ mod tests {
         assert!(first["picture"].is_number());
         assert!(first.get("jpeg").is_none());
         assert!(Arc::ptr_eq(
-            &service.picture().unwrap().jpeg,
+            &service.picture().unwrap(),
             &paused.picture.unwrap().jpeg
         ));
         service.say("the invoice".into()).unwrap();
         let port = factory.script(0);
         port.wait_actions(1).await;
-        let answer = service.picture().unwrap();
+        let answer = service.im_task().unwrap().picture.unwrap();
         port.result(1, crate::compositor::agent_seat::ActionResult::Ok);
         port.wait_actions(2).await;
         port.result(2, crate::compositor::agent_seat::ActionResult::Ok);

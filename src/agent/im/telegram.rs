@@ -3,6 +3,8 @@ use reqwest::{multipart, Client, RequestBuilder};
 
 pub(super) const NAME: &str = "telegram";
 pub(super) const PICTURE_UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+// A screen of a running task is soon out of date.
+pub(super) const PROGRESS_UPLOAD_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(super) struct Telegram {
     client: Client,
@@ -164,6 +166,34 @@ impl Telegram {
         }
         items.iter().map(message_id).collect()
     }
+
+    async fn replace(
+        &self,
+        to: &Destination,
+        id: &str,
+        photo: &Photo,
+        buttons: &[Button],
+    ) -> Result<String, Failure> {
+        let media =
+            json!({"type":"photo","media":"attach://photo","caption":caption(&photo.caption)});
+        let file = multipart::Part::bytes(photo.jpeg.clone())
+            .file_name("screen.jpg")
+            .mime_str("image/jpeg")
+            .map_err(|_| Failure::Rejected)?;
+        let form = multipart::Form::new()
+            .text("chat_id", to.account.clone())
+            .text("message_id", id.to_owned())
+            .text("media", media.to_string())
+            .text("reply_markup", keyboard(buttons).to_string())
+            .part("photo", file);
+        Self::request(
+            self.post("editMessageMedia")
+                .multipart(form)
+                .timeout(PROGRESS_UPLOAD_TIMEOUT),
+        )
+        .await?;
+        Ok(id.into())
+    }
 }
 
 fn caption(text: &str) -> &str {
@@ -273,6 +303,10 @@ fn keyboard(buttons: &[Button]) -> Value {
         .collect();
     if row.is_empty() {
         json!({"inline_keyboard":[]})
+    } else if buttons.iter().any(|b| b.data.starts_with("choice-")) {
+        // Whole answers are too long to stand side by side.
+        let rows: Vec<_> = row.into_iter().map(|button| vec![button]).collect();
+        json!({"inline_keyboard":rows})
     } else {
         json!({"inline_keyboard":[row]})
     }
@@ -393,16 +427,44 @@ impl Platform for Telegram {
         id: &str,
         text: &str,
         buttons: &[Button],
+        pictured: bool,
     ) -> Result<(), Failure> {
         let chat = to.account.parse::<i64>().map_err(|_| Failure::Rejected)?;
         let message = id.parse::<i64>().map_err(|_| Failure::Rejected)?;
-        self.call(
-            "editMessageText",
-            json!({"chat_id":chat,"message_id":message,"text":text,
-            "reply_markup":keyboard(buttons),"link_preview_options":{"is_disabled":true}}),
-        )
-        .await
+        let edit = |pictured: bool| {
+            let mut body = json!({"chat_id":chat,"message_id":message,
+                "reply_markup":keyboard(buttons)});
+            if pictured {
+                body["caption"] = caption(text).into();
+                self.call("editMessageCaption", body)
+            } else {
+                body["text"] = text.into();
+                body["link_preview_options"] = json!({"is_disabled":true});
+                self.call("editMessageText", body)
+            }
+        };
+        match edit(pictured).await {
+            // A picture may have arrived although its upload was given up.
+            Err(Failure::Rejected) => edit(!pictured).await,
+            other => other,
+        }
         .map(drop)
+    }
+
+    async fn progress(
+        &self,
+        to: &Destination,
+        _client: &str,
+        edit: Option<&str>,
+        photo: &Photo,
+        buttons: &[Button],
+        give_up: impl Future<Output = ()> + Send,
+    ) -> Result<String, Failure> {
+        let id = edit.ok_or(Failure::Rejected)?;
+        tokio::select! {
+            result = self.replace(to, id, photo, buttons) => result,
+            _ = give_up => Err(Failure::Abandoned),
+        }
     }
 
     async fn typing(&self, to: &Destination, active: bool) -> Result<(), Failure> {

@@ -2,15 +2,20 @@ use super::port::{
     cursor_position, AcquireOutcome, AgentError, AgentEvents, AgentLease, AgentPortEvent, EventHub,
     LeaseLifetime, RENEW_INTERVAL, REQUEST_TIMEOUT,
 };
+use super::protocol::Exact;
 use crate::compositor::{
     agent_seat::{ActionResult, AgentAction, AgentEvent, AgentRequest, LeaseEndReason},
     observer::{NormalizedRect, Observer, ObserverGuard, Picture},
+    sharp::SharpRequest,
 };
 use std::{
     collections::BTreeSet,
     sync::{Arc, Mutex, Weak},
 };
-use tokio::{sync::mpsc, task::JoinHandle};
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+};
 
 struct LeaseRecord {
     id: u64,
@@ -236,6 +241,35 @@ impl LocalPort {
         })
         .await
         .map_err(|_| AgentError::Timeout)?
+    }
+
+    pub async fn fetch_exact(&self, exact: Exact) -> Result<Picture, AgentError> {
+        let lease = self.live_lease()?;
+        let sharp = match exact.sharp {
+            Some(frame) => {
+                let (reply, picture) = oneshot::channel();
+                let request = SharpRequest {
+                    frame,
+                    region: exact.region,
+                    reply,
+                };
+                self.inner
+                    .seat
+                    .send(AgentRequest::Sharp { lease, request })
+                    .map_err(|_| AgentError::PortClosed)?;
+                let picture = tokio::time::timeout(REQUEST_TIMEOUT, picture)
+                    .await
+                    .map_err(|_| AgentError::Timeout)?
+                    .map_err(|_| AgentError::Server("no sharp picture".into()))?;
+                Some(picture)
+            }
+            None => None,
+        };
+        let observer = Arc::clone(&self.inner.observer);
+        tokio::task::spawn_blocking(move || observer.exact(exact.region, sharp.as_deref()))
+            .await
+            .map_err(|_| AgentError::PortClosed)?
+            .map_err(AgentError::Server)
     }
 
     fn live_lease(&self) -> Result<u64, AgentError> {

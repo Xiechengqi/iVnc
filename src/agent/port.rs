@@ -1,3 +1,4 @@
+use super::protocol::Exact;
 use crate::compositor::{
     agent_seat::{ActionResult, AgentAction, LeaseEndReason},
     observer::{NormalizedRect, ObserverUpdate, Picture},
@@ -71,6 +72,14 @@ pub trait TestPortBackend: Send + Sync + 'static {
         max_side: u32,
         region: Option<NormalizedRect>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Picture, AgentError>> + Send + 'a>>;
+    fn fetch_exact<'a>(
+        &'a self,
+        max_side: u32,
+        _exact: Exact,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Picture, AgentError>> + Send + 'a>>
+    {
+        self.fetch(max_side, Some(super::protocol::WHOLE))
+    }
 }
 
 pub enum AcquireOutcome {
@@ -331,6 +340,17 @@ impl AgentPort {
             Self::Test(port) => port.fetch(max_side, region).await,
             Self::Local(port) => port.fetch(max_side, region).await,
             Self::Worker(port) => port.fetch(max_side, region).await,
+        }
+    }
+
+    /// Lossless pixels of one region as a PNG. An older worker sends the whole
+    /// desktop as a JPEG of `max_side` instead.
+    pub async fn fetch_exact(&self, max_side: u32, exact: Exact) -> Result<Picture, AgentError> {
+        match self {
+            #[cfg(test)]
+            Self::Test(port) => port.fetch_exact(max_side, exact).await,
+            Self::Local(port) => port.fetch_exact(exact).await,
+            Self::Worker(port) => port.fetch_exact(max_side, exact).await,
         }
     }
 }

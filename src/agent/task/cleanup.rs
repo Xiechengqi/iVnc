@@ -72,7 +72,7 @@ impl ReadCloseGuard {
     }
 }
 
-fn login_page(title: Option<&str>) -> bool {
+pub(super) fn login_page(title: Option<&str>) -> bool {
     let Some(title) = title else {
         return false;
     };

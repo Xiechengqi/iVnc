@@ -693,6 +693,11 @@ fn run(
             };
             agent_seat.service(&mut injector, Instant::now());
         }
+        if comp.poll_sharp(&mut backend, Instant::now()) && shared_state.observer.is_active() {
+            if let Some(pixels) = backend.render_frame(&mut comp) {
+                shared_state.observer.redrawn(&pixels);
+            }
+        }
         comp.display_handle.flush_clients().ok(); // flush injected input events immediately
 
         let mut clipboard_contents = comp.read_clipboard();
@@ -1784,6 +1789,18 @@ impl AgentInjector for MainAgentInjector<'_> {
         );
         staleness
     }
+
+    fn start_sharp(&mut self, request: compositor::sharp::SharpRequest, now: Instant) {
+        self.state.start_sharp(request, now);
+    }
+
+    fn sharp_active(&self) -> bool {
+        self.state.sharp_active()
+    }
+
+    fn cancel_sharp(&mut self) {
+        self.state.cancel_sharp();
+    }
 }
 
 #[test]
@@ -2158,6 +2175,9 @@ fn push_observer_frame(
     scale: f64,
     at: Instant,
 ) {
+    if comp.sharp_active() {
+        return;
+    }
     let scene = comp.observer_scene();
     shared_state
         .observer

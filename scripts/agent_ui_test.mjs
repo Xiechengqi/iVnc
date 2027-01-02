@@ -1481,6 +1481,21 @@ const cases=[
  await page.waitForFunction(()=>fixture.client.state().task.state==='running');
  assert.deepEqual(messages.map(m=>[m.type,m.text]),[['say','不要'],['say','Yes']]);
 }],
+['320 px choices wait behind the answer button and open in the sidebar',async page=>{
+ await page.setViewportSize({width:320,height:600});
+ await moveTask(page,'shared',10,{state:'paused',reason:'question',question:'哪份？',choices:['五月','六月']});
+ const capsule=page.locator('.agent-capsule');
+ await assertText(page,'.agent-capsule-activity','哪份？');
+ assert.deepEqual(await capsule.locator('.agent-capsule-action:visible').allTextContents(),['回答','查看','停止']);
+ assert.match(await page.locator('.agent-live').textContent(),/哪份？ 五月 \(推荐\) \/ 六月/);
+ await capsule.locator('.agent-respond').click();
+ const choices=page.locator('.chat-choices button');
+ assert.deepEqual(await choices.allTextContents(),['五月 推荐','六月']);
+ assert(await choices.evaluateAll(all=>all.every(el=>el.getBoundingClientRect().height>=44&&el.getBoundingClientRect().right<=innerWidth)));
+ await choices.first().click();
+ await page.waitForFunction(()=>fixture.client.state().task.state==='running');
+ assert.deepEqual(messages.map(m=>[m.type,m.text]),[['say','五月']]);
+}],
 ['a question leaves focus in the application and an answer from the capsule enables following',async page=>{
  await page.evaluate(()=>fixture.streams.activate('shared'));
  await activeFrame(page,'shared');

@@ -45,7 +45,10 @@ fn a_product_gets_the_last_notice_on_every_round_and_markers_follow_the_actual_k
         text: "Compare desks and chairs".into(),
     });
     let first = h.round_with_picture(1, page(1, PRODUCT), None);
-    assert_eq!(before_frame(&first), format!("{KEEP_NOTICE}\n\n"));
+    assert_eq!(
+        before_frame(&first),
+        format!("{ASK_REMINDER}\n{KEEP_NOTICE}\n\n")
+    );
     h.reply(1, "note \"Maple 12\"\nlook\n");
     let again = h.round_with_picture(2, page(2, PRODUCT), None);
     assert!(before_frame(&again).ends_with(&format!("{KEEP_NOTICE}\n\n")));

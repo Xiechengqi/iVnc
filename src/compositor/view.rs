@@ -174,14 +174,20 @@ impl Compositor {
                 return Some((window, view));
             }
         }
-        for window in self.space.elements().rev() {
+        let (window, view) = self.window_at_output(output)?;
+        Some((window.clone(), view?))
+    }
+
+    pub(super) fn window_at_output(
+        &self,
+        output: Position,
+    ) -> Option<(&Window, Option<WindowView>)> {
+        self.space.elements().rev().find_map(|window| {
             let view = self.window_view(window);
             let scene = view.map_or(output, |v| v.scene(output));
-            if self.hit(window, scene, view.is_some()).is_some() {
-                return view.map(|v| (window.clone(), v));
-            }
-        }
-        None
+            self.hit(window, scene, view.is_some())
+                .map(|_| (window, view))
+        })
     }
 
     // Decorations can extend beyond the window geometry. Only popups can
