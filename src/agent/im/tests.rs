@@ -5,9 +5,12 @@ use crate::agent::{
         ScriptControls,
     },
     store::parse_patch,
-    task::{Target, TaskMachine, TaskSettings},
+    task::{
+        ActivityKind, ActivityView, StepResult, StepView, Target, TaskMachine, TaskPicture,
+        TaskSettings,
+    },
 };
-use crate::apps::app::AppStatus;
+use crate::{apps::app::AppStatus, compositor::agent_seat::ActionResult};
 use axum::{
     body::Bytes,
     extract::Path,
@@ -23,7 +26,7 @@ use tokio::sync::mpsc;
 
 const TOKEN: &str = "12245:PRIVATE_bot_token";
 const NOW: u64 = 1_798_761_600_000;
-const CAP: Capabilities = Capabilities {
+pub(super) const CAP: Capabilities = Capabilities {
     update: true,
     buttons: true,
     max_length: 4096,
@@ -51,7 +54,7 @@ fn target() -> Destination {
         client_prefix: String::new(),
     }
 }
-fn bound() -> Link {
+pub(super) fn bound() -> Link {
     Link {
         platform: NAME.into(),
         bot_id: "12245".into(),
@@ -95,6 +98,14 @@ fn accept(link: &mut Link, service: &AgentService, input: Incoming) {
     .unwrap();
     link.drain(service, cap, now).unwrap();
 }
+// A task asked for in the chat, on a desktop that never answers.
+fn started(service: &AgentService, mut link: Link, request: &str) -> (TaskView, Link) {
+    let mut input = text(900, request);
+    input.received = timestamp();
+    input.sent = input.received;
+    accept(&mut link, service, input);
+    (service.im_task().unwrap(), link)
+}
 fn words(out: &Outgoing) -> String {
     out.parts
         .iter()
@@ -116,12 +127,12 @@ fn idle(store: Arc<AgentStore>) -> AgentService {
         Arc::new(|_| Arc::new(|| Box::pin(std::future::pending()))),
     )
 }
-fn configured() -> AgentService {
+pub(super) fn configured() -> AgentService {
     let store = Arc::new(AgentStore::in_memory());
     model(&store, "http://127.0.0.1:1");
     idle(store)
 }
-fn view(id: u64) -> TaskView {
+pub(super) fn view(id: u64) -> TaskView {
     TaskMachine::for_target(id, TaskSettings::default(), Target::None, true, NOW)
         .view(std::time::Instant::now())
 }
@@ -194,12 +205,16 @@ impl Fake {
                                 .and_then(|v| v.to_str().ok().map(str::to_owned)),
                         ));
                         observed.send((method.clone(), body)).ok();
-                        {
+                        let fault = {
                             let mut q = script.lock().unwrap();
-                            if q.front().is_some_and(|(name, _, _)| name == &method) {
-                                let (_, code, json) = q.pop_front().unwrap();
-                                return (StatusCode::from_u16(code).unwrap(), Json(json));
+                            let hit = q.front().is_some_and(|(name, _, _)| name == &method);
+                            hit.then(|| q.pop_front().unwrap())
+                        };
+                        if let Some((_, code, json)) = fault {
+                            if code == 0 {
+                                std::future::pending::<()>().await;
                             }
+                            return (StatusCode::from_u16(code).unwrap(), Json(json));
                         }
                         let result = match method.as_str() {
                             "getMe" => json!({"id":12245,"username":"test_bot","is_bot":true}),
@@ -369,6 +384,11 @@ async fn private_pairing_webhook_wrong_senders_unsupported_media_and_unlink() {
             .im_manage(NAME, "edit", br#"{"send_schedules":false}"#)
             .unwrap();
         assert_eq!(data["send_schedules"], false);
+        assert_eq!(data["send_screens"], true);
+        let data = service
+            .im_manage(NAME, "edit", br#"{"send_screens":false}"#)
+            .unwrap();
+        assert_eq!(data["send_screens"], false);
         service.im_manage(NAME, "delete", &[]).unwrap();
         assert!(hub.telegram.slot.lock().unwrap().worker.is_none());
         assert!(!service.inner.store.has_im_link().unwrap());
@@ -518,7 +538,11 @@ async fn from_chat_without_a_browser_uses_list_then_app_sends_only_the_placed_pi
     let (list, _) = service.conversations().unwrap();
     assert_eq!(serde_json::to_value(list).unwrap()[0]["im"], NAME);
     fake.send(json!([update(3, 42, "/screen")]));
-    fake.next("sendPhoto").await;
+    let asked = fake.next("sendPhoto").await["multipart"].to_string();
+    assert!(
+        asked.contains("Done · ") && asked.contains("Switch to Gallery"),
+        "{asked}"
+    );
     // Exercise the same saved crop with an inline placement. The sender
     // reloads the original picture after the text part has been discarded.
     let mut inline = view.clone();
@@ -818,10 +842,7 @@ async fn a_left_question_accepts_only_a_quote_and_stop_cancels_the_queue() {
 
 #[test]
 fn new_preserves_controls_and_does_not_let_a_quiet_result_promote_the_old_conversation() {
-    use crate::agent::{
-        schedule::{Rule, Run},
-        task::TaskPicture,
-    };
+    use crate::agent::schedule::{Rule, Run};
     let store = AgentStore::in_memory();
     for (mut link, cap) in [(bound(), CAP), (wechat_bound(), wechat::CAP)] {
         let mut v = view(5);
@@ -837,6 +858,8 @@ fn new_preserves_controls_and_does_not_let_a_quiet_result_promote_the_old_conver
         v.picture = Some(TaskPicture {
             number: 1,
             jpeg: vec![1].into(),
+            private: false,
+            mark: None,
         });
         link.conversation = Some(v.conversation);
         link.last_message = Some(NOW);
@@ -865,7 +888,7 @@ fn new_preserves_controls_and_does_not_let_a_quiet_result_promote_the_old_conver
                 message: "31".into(),
                 edited: NOW,
                 digest: digest(""),
-                zh: false,
+                ..Default::default()
             });
             let mut stop = text(5, "");
             stop.input = Input::Button {
@@ -1152,12 +1175,7 @@ async fn waiting_merges_once_survives_restart_and_stop_never_crosses_task_ids() 
 async fn live_corrections_pause_continue_old_buttons_and_stop_target_the_right_task() {
     let mut fake = Fake::new().await;
     let service = configured();
-    let v = service
-        .start("web".into(), Some(&json!({"desktop":true})), None)
-        .unwrap();
-    let mut link = bound();
-    link.conversation = Some(v.conversation);
-    link.last_message = Some(timestamp());
+    let (v, link) = started(&service, bound(), "web");
     let store = &service.inner.store;
     store
         .im_save(&link, Changes::default(), timestamp())
@@ -1417,6 +1435,129 @@ fn illustrated(marked: &str) -> TaskView {
     v.summary = Some(text);
     v.placements = positions;
     v
+}
+
+// (kind, text) of every step, numbered from 1.
+pub(super) fn steps(list: &[(&str, &str)]) -> Vec<StepView> {
+    list.iter()
+        .zip(1..)
+        .map(|((kind, text), number)| StepView {
+            number,
+            kind: (*kind).into(),
+            text: (*text).into(),
+            site: None,
+            result: StepResult::Ok,
+            time_offset: 0.0,
+        })
+        .collect()
+}
+
+pub(super) fn screen_picture(number: u64) -> TaskPicture {
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+        .encode_image(&image::RgbImage::new(160, 100))
+        .unwrap();
+    TaskPicture {
+        number,
+        jpeg: jpeg.into(),
+        private: false,
+        mark: None,
+    }
+}
+
+#[test]
+fn steps_are_told_in_words_without_what_was_typed() {
+    let mut v = view(3);
+    v.request = "查航班".into();
+    v.state = TaskState::Running;
+    v.elapsed_running = 32.4;
+    assert_eq!(
+        progress(&v),
+        "正在做 · 第 1 步 · 32 秒\n→ 正在看画面，准备下一步"
+    );
+    v.steps = steps(&[
+        ("switch", "switch \"Chrome\""),
+        ("open", "open"),
+        ("look", "look"),
+        ("click", "click 300 200 \"出发地\""),
+        ("key", "key ctrl+a"),
+        ("type", "type 3 characters"),
+        ("scroll", "scroll 500 500 down 0.8"),
+        ("scroll", "scroll 500 500 down 1"),
+        ("wait", "wait 500"),
+        ("scroll", "scroll 500 500 down 0.8"),
+        ("click", "click 1 1 \"广告\""),
+        ("note", "note \"G2 06:30\\n另有 G4\""),
+    ]);
+    v.steps[1].site = Some("example.com".into());
+    v.steps[10].result = StepResult::Stale;
+    v.elapsed_running = 125.0;
+    assert_eq!(
+        progress(&v),
+        "正在做 · 第 12 步 · 2 分 5 秒\n按 ctrl+a\n在 出发地 输入\n向下滚动 ×3\n→ 记下：G2 06:30"
+    );
+    assert!(screen_words(&v).contains("切换到 Chrome\n打开 example.com\n点击 出发地\n"));
+    assert_eq!(
+        progress_still(&v, 10),
+        "还在做 · 第 12 步 · 2 分 5 秒\n→ 记下：G2 06:30"
+    );
+    v.activity = Some(ActivityView {
+        kind: ActivityKind::Command,
+        label: Some("click 8 8 \"查询\"".into()),
+        site: None,
+    });
+    let digest = progress_digest(&v);
+    assert!(progress(&v).ends_with("向下滚动 ×3\n记下：G2 06:30\n→ 点击 查询"));
+    assert_eq!(
+        progress_start(&v),
+        "收到，正在做：点击 查询。发“画面”随时看，发“停止”停下。"
+    );
+    v.elapsed_running += 9.0;
+    assert_eq!(progress_digest(&v), digest);
+    v.state = TaskState::Done;
+    v.activity = None;
+    assert!(screen_words(&v).starts_with("完成 · 12 步 · 用时 2 分 14 秒\n"));
+
+    v.request = "Book it".into();
+    v.state = TaskState::Running;
+    for (list, expected) in [
+        (
+            &[("key", "key ctrl+l"), ("type", "type 9 characters")][..],
+            "Type in the address bar",
+        ),
+        (
+            &[("click", "click 1 1"), ("type", "type 9 characters")],
+            "Type text",
+        ),
+        (
+            &[("key", "key tab"), ("type", "type 9 characters")],
+            "Type text",
+        ),
+        (
+            &[("key", "key 7"), ("key", "key shift+a"), ("key", "key +")],
+            "Press a key ×3",
+        ),
+        (
+            &[("click", "click 1 1 \"4\""), ("click", "click 1 1 \"7\"")],
+            "Click a digit ×2",
+        ),
+        (&[("key", "key enter")], "Press enter"),
+        (&[("note", "note \"password: hunter\"")], "Note"),
+        (&[("note", "note \"card 4111 1111 1111 1111\"")], "Note"),
+        (&[("schedule", "schedule")], "Set up a schedule"),
+        (&[("draw", "draw circle 5 5 5 \"Here\"")], "Mark Here"),
+    ] {
+        v.steps = steps(list);
+        v.activity = (list[0].0 == "draw").then(|| ActivityView {
+            kind: ActivityKind::Command,
+            label: Some(list[0].1.into()),
+            site: None,
+        });
+        assert_eq!(
+            progress(&v).lines().last().unwrap(),
+            format!("→ {expected}")
+        );
+    }
 }
 
 #[test]
@@ -1779,6 +1920,7 @@ async fn restart_closes_the_saved_progress_card_before_delivering_the_reply() {
         edited: NOW,
         zh: true,
         digest: digest("running"),
+        ..Default::default()
     });
     service
         .inner
@@ -1798,6 +1940,197 @@ async fn restart_closes_the_saved_progress_card_before_delivering_the_reply() {
     assert_eq!(close["reply_markup"]["inline_keyboard"], json!([]));
     assert_eq!(fake.ringing().await["text"], "answer");
     service.im_manage(NAME, "delete", &[]).unwrap();
+}
+
+#[test]
+fn a_link_from_the_last_version_sends_screens_and_keeps_its_progress() {
+    let mut old = serde_json::to_value(wechat_bound()).unwrap();
+    old.as_object_mut().unwrap().remove("send_screens");
+    old["progress"] = json!({"task":22,"message":"91","edited":NOW,"digest":digest("a"),"zh":true});
+    old["wechat"]["notices"] =
+        json!({"task":22,"ten_seconds":true,"five_minutes":false,"paused":true});
+    let link: Link = serde_json::from_value(old).unwrap();
+    assert!(link.send_screens);
+    assert!(link.progress.unwrap().picture.shown.is_none());
+    let notices = link.wechat.notices.unwrap();
+    assert!(notices.task == 22 && notices.paused);
+}
+
+#[tokio::test]
+async fn the_progress_message_becomes_a_picture_and_gives_way_to_a_reply_and_the_result() {
+    let mut fake = Fake::new().await;
+    let (url, _, model_server) = mock_server(|_, n| {
+        let response = match n {
+            1 => "switch \"Mail\"\n",
+            2 => "click 500 500 \"Search\"\ntype \"hunter2\"\nwait 2500\n",
+            _ => "done \"Result\"\n",
+        };
+        vec![chat_response(response, 1, 1)]
+    })
+    .await;
+    let store = Arc::new(AgentStore::in_memory());
+    model(&store, &url);
+    let link = Link {
+        send_screens: true,
+        ..bound()
+    };
+    store
+        .im_save(&link, Changes::default(), timestamp())
+        .unwrap();
+    let apps = FakeApps::new();
+    apps.add("mail", "Mail", AppStatus::Running);
+    let port = Arc::new(PortFactory::new(ScriptControls::default()));
+    let service = AgentService::with_connector(store.clone(), Some(apps), factory_connector(&port));
+    fake.attach(&service);
+    // The first upload never ends.
+    fake.fault("editMessageMedia", 0, json!({}));
+    service.spawn_im();
+    fake.send(json!([update(1, 42, "Find it")]));
+    let card = fake.next("sendMessage").await;
+    assert_eq!(card["disable_notification"], true);
+    assert!(card["text"].as_str().unwrap().starts_with("Working · "));
+    fake.next("editMessageMedia").await;
+    assert!(store.im_outgoing(NAME).unwrap().is_none());
+    let script = port.script(port.connect_count() - 1);
+    for command in 1..=2 {
+        script.wait_actions(command).await;
+        script.result(command as u64, ActionResult::Ok);
+    }
+    eventually(|| service.im_task().filter(|v| v.step_count() >= 3)).await;
+    fake.send(json!([update(2, 42, "status")]));
+    let status = fake.ringing().await;
+    assert!(
+        status["text"]
+            .as_str()
+            .unwrap()
+            .ends_with("Switch to Mail\nClick Search\n→ Type in Search"),
+        "{status}"
+    );
+    let form = fake.next("editMessageMedia").await["multipart"].to_string();
+    for part in [
+        "name=\\\"message_id\\\"\\r\\n\\r\\n1000",
+        "attach://photo",
+        "name=\\\"photo\\\"; filename=\\\"screen.jpg\\\"",
+        "Type in Search",
+        "stop:",
+        "screen:",
+    ] {
+        assert!(form.contains(part), "{part} {form}");
+    }
+    let (mut closed, mut answered) = (false, false);
+    while !closed || !answered {
+        let (method, body) = fake.calls.recv().await.unwrap();
+        assert!(!body.to_string().contains("hunter2") && !body.to_string().contains(TOKEN));
+        match method.as_str() {
+            "editMessageCaption" => {
+                let caption = body["caption"].as_str().unwrap();
+                closed |= caption.starts_with("Done · ") && !caption.contains('\n');
+            }
+            "sendMessage" => answered = body["text"] == "Result",
+            "editMessageText" => panic!("the message is a picture"),
+            _ => {}
+        }
+    }
+    service.im_manage(NAME, "delete", &[]).unwrap();
+    model_server.abort();
+}
+
+#[tokio::test]
+async fn an_edit_finds_out_whether_the_message_became_a_picture() {
+    let mut fake = Fake::new().await;
+    let service = configured();
+    fake.attach(&service);
+    let bot = Telegram::new(&service.inner.im, TOKEN, "").unwrap();
+    let refusal = json!({"ok":false,"error_code":400,"description":"Bad Request: wrong kind"});
+    for (pictured, first, second) in [
+        (false, "editMessageText", "editMessageCaption"),
+        (true, "editMessageCaption", "editMessageText"),
+    ] {
+        fake.fault(first, 400, refusal.clone());
+        bot.edit(&target(), "9", "words", &[], pictured)
+            .await
+            .unwrap();
+        assert_eq!(fake.calls.recv().await.unwrap().0, first);
+        let (method, body) = fake.calls.recv().await.unwrap();
+        assert_eq!(method, second);
+        let key = if pictured { "text" } else { "caption" };
+        assert_eq!(body[key], "words");
+    }
+    let photo = Photo {
+        jpeg: vec![1],
+        caption: "words".into(),
+    };
+    fake.fault("editMessageMedia", 400, refusal);
+    let wait = std::future::pending();
+    assert_eq!(
+        bot.progress(&target(), "", Some("9"), &photo, &[], wait)
+            .await,
+        Err(Failure::Rejected)
+    );
+}
+
+#[tokio::test]
+async fn a_wechat_report_is_one_picture_and_costs_nothing_when_given_up() {
+    let fake = WeFake::new().await;
+    let service = configured();
+    fake.attach(&service);
+    let mut link = wechat_bound();
+    link.wechat.base = fake.url.clone();
+    let bot = Wechat::new(&service.inner.im, &link).unwrap();
+    let photo = Photo {
+        jpeg: vec![1, 2, 3],
+        caption: String::new(),
+    };
+    let to = wechat_target();
+    let given_up = bot
+        .progress(&to, "a", None, &photo, &[], std::future::ready(()))
+        .await;
+    assert_eq!(given_up, Err(Failure::Abandoned));
+    assert!(fake.state.send_requests.lock().unwrap().is_empty());
+    bot.progress(&to, "b", None, &photo, &[], std::future::pending())
+        .await
+        .unwrap();
+    let sent = fake.state.send_requests.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["msg"]["client_id"], "b");
+    let items = sent[0]["msg"]["item_list"].as_array().unwrap();
+    assert!(items.len() == 1 && items[0]["type"] == 2);
+}
+
+#[test]
+fn asking_for_the_screen_or_the_state_tells_the_steps() {
+    let store = AgentStore::in_memory();
+    for (mut link, cap) in [(bound(), CAP), (wechat_bound(), wechat::CAP)] {
+        let mut v = view(5);
+        v.request = "查航班".into();
+        v.im = Some(link.platform.clone());
+        v.state = TaskState::Running;
+        v.picture = Some(screen_picture(1));
+        v.picture.as_mut().unwrap().private = true;
+        v.steps = steps(&[
+            ("switch", "switch \"Chrome\""),
+            ("click", "click 1 1 \"查询\""),
+        ]);
+        let ask = |link: &mut Link, v: &TaskView, word| {
+            link.route(&store, Some(v), &mut text(1, word), cap)
+                .unwrap()
+                .remove(0)
+        };
+        let told = "正在做 · 第 2 步 · 0 秒\n切换到 Chrome\n→ 点击 查询";
+        assert_eq!(words(&ask(&mut link, &v, "状态")), told);
+        // Telegram puts the words under the picture, WeChat needs a message.
+        let screen = ask(&mut link, &v, "画面");
+        assert!(matches!(screen.parts[0], Part::Screen));
+        let separate = if cap.albums { "" } else { told };
+        assert_eq!(words(&screen), separate);
+        v.state = TaskState::Paused;
+        v.reason = Some(PauseReason::Question);
+        v.question = Some("哪天？".into());
+        assert_eq!(
+            words(&ask(&mut link, &v, "状态")),
+            "已暂停\n切换到 Chrome\n点击 查询\n哪天？"
+        );
+    }
 }
 
 #[tokio::test]
@@ -2953,7 +3286,7 @@ fn wechat_target() -> Destination {
     }
 }
 
-fn wechat_bound() -> Link {
+pub(super) fn wechat_bound() -> Link {
     Link {
         platform: WECHAT.into(),
         token: "wechat-secret-token".into(),
@@ -3038,6 +3371,9 @@ async fn wechat_login_digits_redirect_renewal_expiry_and_other_user() {
     assert_eq!(link.wechat.base, fake.url);
     assert_eq!(link.zone, "Asia/Shanghai");
     assert!(public()["login"].is_null());
+    assert_eq!(public()["send_screens"], true);
+    let off = service.im_manage(WECHAT, "edit", br#"{"send_screens":false}"#);
+    assert_eq!(off.unwrap()["send_screens"], false);
     {
         let queries = fake.state.status_queries.lock().unwrap();
         assert!(queries
@@ -3862,12 +4198,7 @@ async fn a_typing_token_failure_does_not_stop_the_worker_before_polling_reports_
     let mut fake = Fake::new().await;
     let service = configured();
     fake.attach(&service);
-    let v = service
-        .start("web".into(), Some(&json!({"desktop":true})), None)
-        .unwrap();
-    let mut link = bound();
-    link.conversation = Some(v.conversation);
-    link.last_message = Some(timestamp());
+    let (_, link) = started(&service, bound(), "web");
     service
         .inner
         .store

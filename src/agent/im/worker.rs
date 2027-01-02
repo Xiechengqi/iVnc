@@ -1,6 +1,13 @@
 use super::super::service::Published;
 use super::*;
+use crate::agent::task::{StepResult, TaskPicture};
 use tokio::time::Instant;
+
+// A long answer takes two messages and its pictures up to four.
+const WINDOW_RESERVE: usize = 6;
+// Reports to a chat whose messages can't be changed, from the start of the task.
+const REPORTS: [u64; 4] = [30_000, 120_000, 300_000, 600_000];
+const REPORT_SPACING: u64 = 20_000;
 
 struct Worker {
     service: Weak<ServiceInner>,
@@ -234,6 +241,18 @@ impl Worker {
         }
     }
 
+    // Progress gives way to every question, answer and reply.
+    async fn outbox_filled(&self, outgoing: &mut watch::Receiver<()>) {
+        while outgoing.changed().await.is_ok() {
+            let filled = self
+                .access(|s, l| Ok(s.inner.store.im_outgoing(&l.platform)?.is_some()))
+                .await;
+            if filled.unwrap_or(true) {
+                return;
+            }
+        }
+    }
+
     async fn sender(
         &self,
         bot: &impl Platform,
@@ -257,7 +276,7 @@ impl Worker {
                         context: l.wechat.context_token.clone(),
                         client_prefix: l.wechat.client_prefix.clone(),
                     };
-                    Ok((to, l.plan(s, cap, now, typing)?))
+                    Ok((to, l.plan(s, s.im_task(), cap, now, typing)?))
                 })
                 .await?;
             let result = match &plan {
@@ -280,13 +299,20 @@ impl Worker {
                     task,
                     edit,
                     text,
+                    photo,
                     buttons,
                     kind,
                     ..
                 } => {
-                    let client = to.client_id(&format!("progress-{task}-{}", kind.as_str()));
-                    if let Some(id) = edit {
-                        bot.edit(&to, id, text, buttons)
+                    let client = to.client_id(&format!("progress-{task}-{}", kind.client()));
+                    if let Some((photo, _)) = photo {
+                        let give_up = self.outbox_filled(&mut outgoing);
+                        let id = edit.as_ref().map(|(id, _)| id.as_str());
+                        bot.progress(&to, &client, id, photo, buttons, give_up)
+                            .await
+                            .map(|id| vec![id])
+                    } else if let Some((id, pictured)) = edit {
+                        bot.edit(&to, id, text, buttons, *pictured)
                             .await
                             .map(|_| vec![id.clone()])
                     } else {
@@ -295,7 +321,10 @@ impl Worker {
                             .map(|id| vec![id])
                     }
                 }
-                Plan::Close(id, text) => bot.edit(&to, id, text, &[]).await.map(|_| Vec::new()),
+                Plan::Close((id, pictured), text) => bot
+                    .edit(&to, id, text, &[], *pictured)
+                    .await
+                    .map(|_| Vec::new()),
                 Plan::WindowNotice(text, client) => bot
                     .text(&to, &to.client_id(client), &[Span::plain(text)], &[], false)
                     .await
@@ -324,11 +353,16 @@ impl Worker {
             let invalid =
                 matches!(result, Err(Failure::Invalid)) && !matches!(plan, Plan::Typing(_));
             let typing_failure = matches!(plan, Plan::Typing(_)) && result.is_err();
-            let (delay, state) = if typing_failure {
+            let (delay, state) = if typing_failure || plan.only_picture_failed(&result) {
                 (0, None)
             } else {
                 match result {
-                    Err(Failure::Rejected | Failure::Unconfirmed | Failure::Markup) => (0, None),
+                    Err(
+                        Failure::Rejected
+                        | Failure::Unconfirmed
+                        | Failure::Markup
+                        | Failure::Abandoned,
+                    ) => (0, None),
                     Err(err) => backoff.failed(err, now),
                     Ok(_) => {
                         backoff = Backoff::default();
@@ -359,19 +393,19 @@ impl Worker {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum ProgressKind {
     Card,
-    Started,
-    Still,
+    // The state before it is sent, and the last step it tells about.
+    Notice(RunNotices, u64),
 }
 
 impl ProgressKind {
-    fn as_str(self) -> &'static str {
+    fn client(self) -> String {
         match self {
-            Self::Card => "card",
-            Self::Started => "start",
-            Self::Still => "still",
+            Self::Card => "card".into(),
+            Self::Notice(n, _) if !n.started => "start".into(),
+            Self::Notice(n, _) => format!("report-{}-{}", n.base, n.reports),
         }
     }
 }
@@ -381,28 +415,66 @@ enum Plan {
     Typing(bool),
     Progress {
         task: u64,
-        edit: Option<String>,
+        edit: Option<Card>,
         text: String,
+        digest: [u8; 32],
+        photo: Option<(Photo, [u8; 32])>,
         buttons: Vec<Button>,
         zh: bool,
         kind: ProgressKind,
     },
-    Close(String, String),
+    Close(Card, String),
     WindowNotice(String, String),
     Send(Outgoing, Vec<Photo>),
 }
 
-fn photos(service: &AgentService, item: &Outgoing) -> Vec<Photo> {
-    let store = &service.inner.store;
+// The message and whether it carries a picture.
+type Card = (String, bool);
+
+impl Plan {
+    // The words follow without the picture, so the chat isn't held up.
+    fn only_picture_failed<T>(&self, result: &Result<T, Failure>) -> bool {
+        matches!(self, Self::Progress { photo: Some(_), .. })
+            && matches!(
+                result,
+                Err(Failure::Rejected | Failure::Markup | Failure::Network)
+            )
+    }
+}
+
+impl Progress {
+    fn card(&self) -> Card {
+        (self.message.clone(), self.picture.shown.is_some())
+    }
+}
+
+// Picture numbers start again with every process.
+fn picture_digest(p: &TaskPicture) -> [u8; 32] {
+    digest(&format!("{} {} {:?}", p.number, p.jpeg.len(), p.mark))
+}
+
+fn progress_photo(p: &TaskPicture, caption: &str) -> (Photo, [u8; 32]) {
+    let photo = Photo {
+        jpeg: screen::render(p),
+        caption: caption.into(),
+    };
+    (photo, picture_digest(p))
+}
+
+// Worth a report before its time: another app, or something the AI noted.
+fn important(v: &TaskView, after: u64) -> bool {
+    v.steps.iter().rev().any(|s| {
+        s.number > after
+            && matches!(s.kind.as_str(), "switch" | "start" | "note")
+            && matches!(s.result, StepResult::Ok | StepResult::Completed)
+    })
+}
+
+fn photos(store: &AgentStore, view: Option<&TaskView>, item: &Outgoing) -> Vec<Photo> {
     match &item.parts[item.next] {
-        Part::Screen => service
-            .im_task()
+        Part::Screen => view
             .filter(|v| v.id == item.task)
-            .and_then(|v| v.picture)
-            .map(|p| Photo {
-                jpeg: p.jpeg.to_vec(),
-                caption: String::new(),
-            })
+            .and_then(|v| Some(progress_photo(v.picture.as_ref()?, &screen_words(v)).0))
             .into_iter()
             .collect(),
         Part::Pictures(numbers) => {
@@ -462,6 +534,7 @@ impl Link {
     fn plan(
         &mut self,
         s: &AgentService,
+        view: Option<TaskView>,
         cap: Capabilities,
         now: u64,
         typing: u64,
@@ -472,7 +545,6 @@ impl Link {
         if self.state == State::Expired {
             return Ok(Plan::Wait(None));
         }
-        let view = s.im_task();
         let running = view
             .as_ref()
             .filter(|v| v.state == TaskState::Running && !v.tidying && self.owns(v, now));
@@ -497,8 +569,10 @@ impl Link {
                     if old.digest != digest(&text) {
                         return Ok(Plan::Progress {
                             task: old.task,
-                            edit: Some(old.message.clone()),
+                            edit: Some(old.card()),
+                            digest: digest(&text),
                             text,
+                            photo: None,
                             buttons: Vec::new(),
                             zh: old.zh,
                             kind: ProgressKind::Card,
@@ -506,10 +580,7 @@ impl Link {
                     }
                 } else if running.is_none_or(|v| v.id != old.task) {
                     let previous = s.history(Some(old.task))?.pop();
-                    return Ok(Plan::Close(
-                        old.message.clone(),
-                        closed(previous.as_ref(), old.zh),
-                    ));
+                    return Ok(Plan::Close(old.card(), closed(previous.as_ref(), old.zh)));
                 }
             }
         }
@@ -536,7 +607,7 @@ impl Link {
                     ));
                 }
             }
-            let photos = photos(s, &item);
+            let photos = photos(&s.inner.store, view.as_ref(), &item);
             return Ok(Plan::Send(item, photos));
         }
         let Some(v) = running else {
@@ -552,61 +623,104 @@ impl Link {
                 wake = Some(wake.map_or(at, |old| old.min(at)));
             }
         };
-        if cap.update {
-            let text = progress(v);
-            let edit = self.progress.as_ref().map(|p| p.message.clone());
-            let due = self.progress.as_ref().map_or(0, |p| p.edited + 3000);
-            if self.progress_failed != Some(v.id)
-                && now >= due
-                && self
-                    .progress
+        // Scheduled tasks and those from elsewhere only report their result.
+        let reported = v.im.as_deref() == Some(&self.platform) && v.schedule.is_none();
+        if reported && cap.update {
+            if self.progress_failed != Some(v.id) {
+                let card = self.progress.as_ref();
+                let shown = card.map(|p| p.picture).unwrap_or_default();
+                let edited = card.map_or(0, |p| p.edited + 3000);
+                let text = progress(v);
+                let digest = progress_digest(v);
+                // Words come first. The picture is added to their message.
+                let photo = v
+                    .picture
                     .as_ref()
-                    .is_none_or(|p| p.digest != digest(&text))
-            {
-                return Ok(Plan::Progress {
-                    task: v.id,
-                    edit,
-                    text,
-                    buttons: if cap.buttons {
-                        buttons(v.id, false, zh)
-                    } else {
-                        Vec::new()
-                    },
-                    zh,
-                    kind: ProgressKind::Card,
-                });
-            }
-            remember(due);
-        } else {
-            let notices = self.run_notices(v.id);
-            if !notices.paused && left >= 4 {
-                let ten = v.started_at.saturating_add(10_000);
-                let five = v.started_at.saturating_add(5 * 60_000);
-                if !notices.ten_seconds {
-                    if now >= ten {
-                        return Ok(Plan::Progress {
-                            task: v.id,
-                            edit: None,
-                            text: progress_start(v),
-                            buttons: Vec::new(),
-                            zh,
-                            kind: ProgressKind::Started,
-                        });
-                    }
-                    remember(ten);
-                } else if !notices.five_minutes {
-                    if now >= five {
-                        return Ok(Plan::Progress {
-                            task: v.id,
-                            edit: None,
-                            text: progress_still(v),
-                            buttons: Vec::new(),
-                            zh,
-                            kind: ProgressKind::Still,
-                        });
-                    }
-                    remember(five);
+                    .filter(|p| {
+                        card.is_some()
+                            && self.send_screens
+                            && !p.private
+                            && now >= shown.retry
+                            && (shown.shown.is_none() || now >= edited.max(shown.sent + 5000))
+                            && shown.shown != Some(picture_digest(p))
+                    })
+                    .map(|p| progress_photo(p, &text));
+                if photo.is_some() || (now >= edited && card.is_none_or(|p| p.digest != digest)) {
+                    return Ok(Plan::Progress {
+                        task: v.id,
+                        edit: card.map(Progress::card),
+                        text,
+                        digest,
+                        photo,
+                        buttons: if cap.buttons {
+                            buttons(v.id, false, zh)
+                        } else {
+                            Vec::new()
+                        },
+                        zh,
+                        kind: ProgressKind::Card,
+                    });
                 }
+                remember(now + 1000);
+            }
+        } else if reported {
+            let mut notices = self.run_notices(v);
+            if notices.paused {
+                notices = RunNotices {
+                    task: v.id,
+                    started: true,
+                    base: now,
+                    last: now,
+                    step: v.step_count(),
+                    no_picture: notices.no_picture,
+                    ..Default::default()
+                };
+                self.wechat.notices = Some(notices);
+                s.inner.store.im_save(self, Changes::default(), now)?;
+            }
+            // Too late to say that the request has arrived.
+            notices.started |= now >= notices.base + REPORTS[0];
+            let due = if !notices.started {
+                Some(notices.base + 3000)
+            } else {
+                let number = notices.reports as usize;
+                REPORTS.get(number).map(|regular| {
+                    // Important steps bring only the next report forward, so
+                    // that some are left for the rest of a long task.
+                    let after = if !important(v, notices.step) {
+                        *regular
+                    } else if number > 0 {
+                        REPORTS[number - 1]
+                    } else {
+                        0
+                    };
+                    (notices.base + after).max(notices.last + REPORT_SPACING)
+                })
+            };
+            if let Some(due) = due.filter(|_| left > WINDOW_RESERVE) {
+                if now >= due {
+                    let photo = v.picture.as_ref().filter(|p| {
+                        notices.started
+                            && self.send_screens
+                            && !p.private
+                            && now >= notices.no_picture
+                    });
+                    return Ok(Plan::Progress {
+                        task: v.id,
+                        edit: None,
+                        text: if notices.started {
+                            progress_still(v, notices.step)
+                        } else {
+                            progress_start(v)
+                        },
+                        digest: [0; 32],
+                        photo: photo.map(|p| progress_photo(p, "")),
+                        buttons: Vec::new(),
+                        zh,
+                        kind: ProgressKind::Notice(notices, v.step_count()),
+                    });
+                }
+                remember(due);
             }
         }
         if typing <= now {
@@ -624,6 +738,7 @@ impl Link {
         cap: Capabilities,
     ) -> Result<(), ApiError> {
         let permanent = matches!(result, Err(Failure::Rejected | Failure::Markup));
+        let picture_failed = plan.only_picture_failed(&result);
         let unconfirmed = matches!(result, Err(Failure::Unconfirmed));
         let accepted = result.is_ok() || unconfirmed;
         let counts_window = cap.messages_per_window > 0
@@ -639,6 +754,9 @@ impl Link {
         if counts_window {
             self.wechat.window_used = self.wechat.window_used.saturating_add(1);
             self.wechat.unconfirmed = unconfirmed;
+            if let Some(notices) = &mut self.wechat.notices {
+                notices.last = now;
+            }
             if cap.spacing > 0 {
                 self.next_send = self.next_send.max(now.saturating_add(cap.spacing));
             }
@@ -747,51 +865,65 @@ impl Link {
             }
             Plan::Progress {
                 task,
-                text,
+                digest,
+                photo,
                 zh,
                 kind,
                 ..
             } => {
-                if accepted {
-                    match kind {
-                        ProgressKind::Card => {
-                            if let Ok(ids) = &result {
-                                if let Some(message) = ids.first() {
-                                    self.progress = Some(Progress {
-                                        task,
-                                        message: message.clone(),
-                                        zh,
-                                        edited: now,
-                                        digest: digest(&text),
-                                    });
-                                }
-                            }
-                        }
-                        ProgressKind::Started | ProgressKind::Still => {
-                            let mut notice = self.run_notices(task);
-                            if kind == ProgressKind::Started {
-                                notice.ten_seconds = true;
-                            } else {
-                                notice.five_minutes = true;
-                            }
-                            self.wechat.notices = Some(notice);
+                // A refused picture stays refused. The network may recover.
+                let retry = if permanent { u64::MAX } else { now + 60_000 };
+                match kind {
+                    ProgressKind::Card if picture_failed => {
+                        if let Some(card) = &mut self.progress {
+                            card.picture.retry = retry;
                         }
                     }
-                } else if permanent {
-                    match kind {
-                        ProgressKind::Card => {
+                    ProgressKind::Card => {
+                        if let Some(message) = result.iter().flatten().next() {
+                            let picture = match photo {
+                                Some((_, shown)) => ProgressPicture {
+                                    shown: Some(shown),
+                                    sent: now,
+                                    retry: 0,
+                                },
+                                None => self
+                                    .progress
+                                    .as_ref()
+                                    .map(|p| p.picture)
+                                    .unwrap_or_default(),
+                            };
+                            self.progress = Some(Progress {
+                                task,
+                                message: message.clone(),
+                                zh,
+                                edited: now,
+                                digest,
+                                picture,
+                            });
+                        } else if permanent {
                             self.progress = None;
                             self.progress_failed = Some(task);
                         }
-                        ProgressKind::Started | ProgressKind::Still => {
-                            let mut notice = self.run_notices(task);
-                            if kind == ProgressKind::Started {
-                                notice.ten_seconds = true;
-                            } else {
-                                notice.five_minutes = true;
+                    }
+                    ProgressKind::Notice(mut n, step) => {
+                        // The task may have paused while this was on its way.
+                        n.paused = self
+                            .wechat
+                            .notices
+                            .is_some_and(|old| old.task == task && old.paused);
+                        if picture_failed {
+                            n.no_picture = retry;
+                        } else if accepted || permanent {
+                            if n.started {
+                                let passed = REPORTS.iter().filter(|t| n.base + **t <= now);
+                                n.reports = (n.reports + 1).max(passed.count() as u8);
                             }
-                            self.wechat.notices = Some(notice);
+                            n.started = true;
+                            n.last = now;
+                            n.step = step;
                         }
+                        self.wechat.notices = Some(n);
                     }
                 }
                 store.im_save(self, Changes::default(), now)
@@ -814,7 +946,10 @@ impl Link {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::store::AgentStore;
+    use crate::agent::{
+        pictures::{self, Kept},
+        store::AgentStore,
+    };
 
     #[tokio::test(start_paused = true)]
     async fn a_failed_send_keeps_the_platform_spacing_and_the_outbox_retry_in_sync() {
@@ -978,10 +1113,10 @@ mod tests {
             Arc::new(|_| Arc::new(|| Box::pin(std::future::pending()))),
         );
         assert!(matches!(
-            link.plan(&service, cap, now + 8999, 0).unwrap(),
+            link.plan(&service, None, cap, now + 8999, 0).unwrap(),
             Plan::Wait(Some(_))
         ));
-        let plan = link.plan(&service, cap, now + 9000, 0).unwrap();
+        let plan = link.plan(&service, None, cap, now + 9000, 0).unwrap();
         let Plan::Send(ref item, _) = plan else {
             panic!()
         };
@@ -1076,7 +1211,360 @@ mod tests {
             ordered_ids: true,
             typing_interval: 4000,
         };
-        let _ = link.plan(&service, cap, now, 0).unwrap();
+        let _ = link.plan(&service, None, cap, now, 0).unwrap();
         assert!(link.wechat.can_send);
+    }
+
+    use super::super::tests::{bound, configured, screen_picture, steps, view, wechat_bound, CAP};
+
+    const START: u64 = 1_798_761_600_000;
+
+    fn chat(link: Link) -> (AgentService, Link, TaskView) {
+        let service = configured();
+        let link = Link {
+            send_screens: true,
+            last_message: Some(START),
+            ..link
+        };
+        let store = &service.inner.store;
+        store.im_save(&link, Changes::default(), START).unwrap();
+        let mut v = view(7);
+        v.request = "查航班".into();
+        v.im = Some(link.platform.clone());
+        v.state = TaskState::Running;
+        v.started_at = START;
+        (service, link, v)
+    }
+
+    // The typing indication is kept out of the way.
+    fn plan(service: &AgentService, link: &mut Link, v: &TaskView, at: u64) -> Plan {
+        let cap = if link.platform == NAME {
+            CAP
+        } else {
+            wechat::CAP
+        };
+        let now = START + at;
+        let running = v.state == TaskState::Running;
+        let typing = if running { now + 5000 } else { 0 };
+        link.plan(service, Some(v.clone()), cap, now, typing)
+            .unwrap()
+    }
+
+    fn sent(
+        service: &AgentService,
+        link: &mut Link,
+        plan: Plan,
+        result: Result<&str, Failure>,
+        at: u64,
+    ) {
+        let cap = if link.platform == NAME {
+            CAP
+        } else {
+            wechat::CAP
+        };
+        let store = &service.inner.store;
+        let result = result.map(|id| vec![id.to_owned()]);
+        link.sent(store, plan, result, START + at, cap).unwrap();
+        // Everything must survive a restart.
+        *link = store.im_link(&link.platform).unwrap().unwrap();
+    }
+
+    fn card(plan: &Plan) -> (Option<Card>, &str, Option<&str>) {
+        match plan {
+            Plan::Progress {
+                edit, text, photo, ..
+            } => (
+                edit.clone(),
+                text,
+                photo.as_ref().map(|(p, _)| p.caption.as_str()),
+            ),
+            Plan::Close(card, text) => (Some(card.clone()), text, None),
+            Plan::Wait(at) => panic!("waits until {:?}", at.map(|at| at - START)),
+            _ => panic!("no progress"),
+        }
+    }
+
+    fn quiet(service: &AgentService, link: &mut Link, v: &TaskView, at: u64) -> bool {
+        matches!(plan(service, link, v, at), Plan::Wait(_))
+    }
+
+    #[test]
+    fn the_card_starts_with_words_then_shows_the_newest_screen_at_its_pace() {
+        let (service, mut link, mut v) = chat(bound());
+        let (s, l) = (&service, &mut link);
+        let first = plan(s, l, &v, 0);
+        assert_eq!(
+            card(&first),
+            (
+                None,
+                "正在做 · 第 1 步 · 0 秒\n→ 正在看画面，准备下一步",
+                None
+            )
+        );
+        sent(s, l, first, Ok("9"), 0);
+        assert!(matches!(plan(s, l, &v, 10), Plan::Wait(Some(at)) if at == START + 1010));
+        v.picture = Some(screen_picture(1));
+        v.steps = steps(&[("click", "click 1 1 \"查询\"")]);
+        // An upload given up for a reply changes nothing.
+        let upload = plan(s, l, &v, 500);
+        sent(s, l, upload, Err(Failure::Abandoned), 600);
+        let upload = plan(s, l, &v, 700);
+        let (edit, text, caption) = card(&upload);
+        assert_eq!(edit, Some(("9".into(), false)));
+        assert_eq!(caption, Some(text));
+        assert!(text.ends_with("\n→ 点击 查询"));
+        let Plan::Progress { buttons, .. } = &upload else {
+            panic!()
+        };
+        assert_eq!(buttons.len(), 2);
+        sent(s, l, upload, Ok("9"), 1000);
+
+        // The same picture and steps are not sent again, whatever the clock says.
+        v.elapsed_running = 60.0;
+        assert!(quiet(s, l, &v, 9000));
+        v.picture = Some(screen_picture(2));
+        v.steps = steps(&[
+            ("click", "click 1 1 \"查询\""),
+            ("type", "type 2 characters"),
+        ]);
+        assert!(quiet(s, l, &v, 3999));
+        let words = plan(s, l, &v, 4000);
+        assert_eq!(card(&words).0, Some(("9".into(), true)));
+        assert_eq!(card(&words).2, None);
+        sent(s, l, words, Ok("9"), 4000);
+        // Picture 2 was never sent: by now there is a newer one.
+        v.picture = Some(screen_picture(3));
+        assert!(quiet(s, l, &v, 6999));
+        let upload = plan(s, l, &v, 7000);
+        assert!(card(&upload).2.is_some());
+        sent(s, l, upload, Ok("9"), 7000);
+        v.picture = Some(screen_picture(3));
+        assert!(quiet(s, l, &v, 13_000));
+        // A ring on the same picture is new.
+        v.picture.as_mut().unwrap().mark = Some(Default::default());
+        assert!(quiet(s, l, &v, 11_999));
+        assert!(card(&plan(s, l, &v, 12_000)).2.is_some());
+
+        v.picture.as_mut().unwrap().private = true;
+        assert!(quiet(s, l, &v, 13_000));
+        v.picture = Some(screen_picture(4));
+        l.send_screens = false;
+        assert!(quiet(s, l, &v, 13_000));
+        l.send_screens = true;
+
+        v.state = TaskState::Paused;
+        let pause = plan(s, l, &v, 13_000);
+        assert_eq!(card(&pause), (Some(("9".into(), true)), "已暂停", None));
+        sent(s, l, pause, Ok("9"), 13_000);
+        assert!(quiet(s, l, &v, 40_000));
+        v.state = TaskState::Running;
+        let resumed = plan(s, l, &v, 41_000);
+        assert!(card(&resumed).2.is_some());
+        sent(s, l, resumed, Ok("9"), 41_000);
+        v.state = TaskState::Done;
+        v.ended_at = Some(START + 42_000);
+        let close = plan(s, l, &v, 42_000);
+        // The picture stays, its caption becomes the last line.
+        assert!(matches!(&close, Plan::Close((id, true), _) if id == "9"));
+    }
+
+    #[test]
+    fn a_failed_picture_leaves_the_words_and_never_holds_up_the_chat() {
+        for (failure, later) in [(Failure::Network, true), (Failure::Rejected, false)] {
+            let (service, mut link, mut v) = chat(bound());
+            let (s, l) = (&service, &mut link);
+            v.picture = Some(screen_picture(1));
+            let first = plan(s, l, &v, 0);
+            sent(s, l, first, Ok("9"), 0);
+            let upload = plan(s, l, &v, 100);
+            let result = Err::<(), _>(failure);
+            assert!(upload.only_picture_failed(&result));
+            sent(s, l, upload, Err(failure), 3100);
+            assert_eq!(l.next_send, 0);
+            v.steps = steps(&[("click", "click 1 1 \"查询\"")]);
+            let words = plan(s, l, &v, 3100);
+            assert_eq!(card(&words).0, Some(("9".into(), false)));
+            assert!(card(&words).2.is_none());
+            sent(s, l, words, Ok("9"), 3100);
+            assert!(quiet(s, l, &v, 63_099));
+            assert_eq!(!quiet(s, l, &v, 63_100), later);
+        }
+        // Other failures concern the whole bot.
+        let (service, mut link, mut v) = chat(bound());
+        v.picture = Some(screen_picture(1));
+        let first = plan(&service, &mut link, &v, 0);
+        assert!(!first.only_picture_failed(&Err::<(), _>(Failure::Network)));
+        sent(&service, &mut link, first, Ok("9"), 0);
+        let upload = plan(&service, &mut link, &v, 1);
+        assert!(!upload.only_picture_failed(&Err::<(), _>(Failure::Rate(9))));
+    }
+
+    #[test]
+    fn schedules_and_tasks_from_elsewhere_show_no_progress() {
+        use crate::agent::schedule::{Rule, Run};
+        for link in [bound(), wechat_bound()] {
+            let (service, mut link, v) = chat(link);
+            let mut web = v.clone();
+            web.im = None;
+            link.conversation = Some(v.conversation);
+            let mut schedule = v.clone();
+            schedule.schedule = Some(Run {
+                id: "daily".into(),
+                rule: Rule::Daily {
+                    time: "08:00".into(),
+                    weekdays: vec![1],
+                },
+            });
+            assert!(link.owns(&web, START) && link.owns(&schedule, START));
+            for other in [&web, &schedule] {
+                assert!(quiet(&service, &mut link, other, 40_000));
+            }
+            assert!(!quiet(&service, &mut link, &v, 40_000));
+        }
+    }
+
+    // Runs the sender's loop once per second and lists what is sent:
+    // the second, whether it is a picture, and the words.
+    fn reports(
+        service: &AgentService,
+        link: &mut Link,
+        seconds: std::ops::Range<u64>,
+        mut at: impl FnMut(u64) -> TaskView,
+    ) -> Vec<(u64, bool, String)> {
+        let mut list = Vec::new();
+        for second in seconds {
+            let now = second * 1000;
+            let next = plan(service, link, &at(second), now);
+            if let Plan::Progress { text, photo, .. } = &next {
+                list.push((second, photo.is_some(), text.clone()));
+                sent(service, link, next, Ok(&second.to_string()), now);
+            }
+        }
+        list
+    }
+
+    #[test]
+    fn wechat_reports_a_few_times_and_leaves_room_for_a_long_illustrated_answer() {
+        let (service, mut link, mut v) = chat(wechat_bound());
+        v.picture = Some(screen_picture(1));
+        v.steps = steps(&[("click", "click 1 1 \"查询\"")]);
+        let list = reports(&service, &mut link, 0..1200, |_| v.clone());
+        let times: Vec<_> = list.iter().map(|r| (r.0, r.1)).collect();
+        assert_eq!(times, [(3, false), (30, true), (120, true), (300, true)]);
+        assert_eq!(
+            list[0].2,
+            "收到，正在做：点击 查询。发“画面”随时看，发“停止”停下。"
+        );
+        assert_eq!(link.wechat.window_used, 4);
+
+        let mut done = v.clone();
+        done.state = TaskState::Done;
+        done.pictures = (1..=4)
+            .map(|number| Kept {
+                number,
+                caption: "图".into(),
+                ..Default::default()
+            })
+            .collect();
+        let marked = "字".repeat(4001) + "[picture 1][picture 2][picture 3][picture 4]";
+        let (text, placements) = pictures::marked(&marked, &done.pictures);
+        done.summary = Some(text);
+        done.placements = placements;
+        let answer = answer::result(&done, "", wechat::CAP);
+        let parts = answer.parts.len();
+        assert_eq!(parts, WINDOW_RESERVE);
+        let store = &service.inner.store;
+        let changes = Changes {
+            enqueue: vec![answer],
+            ..Default::default()
+        };
+        store.im_save(&link, changes, START).unwrap();
+        v.state = TaskState::Done;
+        for n in 0..parts as u64 {
+            let next = plan(&service, &mut link, &v, 1_200_000 + n * 3000);
+            assert!(matches!(&next, Plan::Send(item, _)
+                if item.task == done.id && item.next as u64 == n));
+            sent(&service, &mut link, next, Ok("1"), 1_200_000 + n * 3000);
+        }
+    }
+
+    #[test]
+    fn wechat_tells_important_steps_early_but_never_two_within_twenty_seconds() {
+        let (service, mut link, v) = chat(wechat_bound());
+        let notes = |second: u64| {
+            let mut v = v.clone();
+            let list = vec![("note", "note \"G2\""); second as usize];
+            v.steps = steps(&list);
+            v
+        };
+        let list = reports(&service, &mut link, 0..1200, notes);
+        let times: Vec<_> = list.iter().map(|r| r.0).collect();
+        assert_eq!(times, [3, 23, 43, 120]);
+        assert!(list[1].2.starts_with("还在做 · 第 23 步"));
+        assert!(list[1].2.ends_with("\n→ 记下：G2 ×20"), "{}", list[1].2);
+
+        // A reply counts as well.
+        let (service, mut link, v) = chat(wechat_bound());
+        let started = reports(&service, &mut link, 0..25, |_| v.clone());
+        assert_eq!(started.len(), 1);
+        let store = &service.inner.store;
+        let changes = Changes {
+            enqueue: vec![notice("状态", 4000)],
+            ..Default::default()
+        };
+        store.im_save(&link, changes, START).unwrap();
+        let reply = plan(&service, &mut link, &v, 25_000);
+        assert!(matches!(reply, Plan::Send(..)));
+        sent(&service, &mut link, reply, Ok("1"), 25_000);
+        let list = reports(&service, &mut link, 26..100, |_| v.clone());
+        assert_eq!(list.iter().map(|r| r.0).collect::<Vec<_>>(), [45]);
+    }
+
+    #[test]
+    fn wechat_uses_words_when_a_picture_must_not_or_cannot_be_sent() {
+        for case in ["private", "off", "failed", "none"] {
+            let (service, mut link, mut v) = chat(wechat_bound());
+            v.picture = Some(screen_picture(1));
+            v.steps = steps(&[("click", "click 1 1 \"查询\"")]);
+            match case {
+                "private" => v.picture.as_mut().unwrap().private = true,
+                "off" => link.send_screens = false,
+                "none" => v.picture = None,
+                _ => {}
+            }
+            let mut from = 0;
+            if case == "failed" {
+                reports(&service, &mut link, 0..30, |_| v.clone());
+                let upload = plan(&service, &mut link, &v, 30_000);
+                assert!(card(&upload).2.is_some());
+                sent(&service, &mut link, upload, Err(Failure::Network), 30_000);
+                assert_eq!(link.wechat.window_used, 1);
+                from = 30;
+            }
+            let list = reports(&service, &mut link, from..31, |_| v.clone());
+            let (second, picture, text) = list.last().unwrap();
+            assert_eq!((*second, *picture), (30, false), "{case}");
+            assert_eq!(text, "还在做 · 第 1 步 · 0 秒\n→ 正在看画面，准备下一步");
+        }
+    }
+
+    #[test]
+    fn wechat_reports_go_on_after_a_pause_without_a_second_greeting() {
+        let (service, mut link, mut v) = chat(wechat_bound());
+        reports(&service, &mut link, 0..31, |_| v.clone());
+        v.state = TaskState::Paused;
+        v.reason = Some(PauseReason::Question);
+        v.question = Some("哪天？".into());
+        // The question goes out while a report may still be on its way.
+        let store = &service.inner.store;
+        assert!(link.view(&v, wechat::CAP, &[], START + 31_000).is_some());
+        store.im_save(&link, Changes::default(), START).unwrap();
+        assert!(reports(&service, &mut link, 31..400, |_| v.clone()).is_empty());
+        v.state = TaskState::Running;
+        v.question = None;
+        let list = reports(&service, &mut link, 400..600, |_| v.clone());
+        let times: Vec<_> = list.iter().map(|r| r.0).collect();
+        assert_eq!(times, [430, 520]);
+        assert!(list[0].2.starts_with("还在做"));
     }
 }

@@ -14,8 +14,8 @@ const strings = {
         step1Before: '在 Telegram 里打开 ', step1After: '，发送 /newbot，按提示起名字。',
         step2Text: '把它给你的 token 粘贴到这里', token: 'token', proxy: '代理', proxyHint: '国内网络需要代理',
         next: '下一步', show: '显示', hide: '隐藏', tokenRequired: '请粘贴 token。',
-        privacy: '你的要求、结果和图片会经过 Telegram 的服务器。不要在聊天里发密码。拿到你 Telegram 账号的人就能操作这里的应用。',
-        wechatPrivacy: '你的要求、结果和图片会经过腾讯的服务器。不要在聊天里发密码。拿到你微信的人就能操作这里的应用。腾讯没有承诺长期开放这个接口；目前有些微信号会收不到消息，换程序也没用。',
+        privacy: '你的要求、结果和图片（包括执行时发送的画面）会经过 Telegram 的服务器。不要在聊天里发密码。拿到你 Telegram 账号的人就能操作这里的应用。',
+        wechatPrivacy: '你的要求、结果和图片（包括执行时发送的画面）会经过腾讯的服务器。不要在聊天里发密码。拿到你微信的人就能操作这里的应用。腾讯没有承诺长期开放这个接口；目前有些微信号会收不到消息，换程序也没用。',
         pairText: '用手机扫码，或点链接，再点“开始”', openTelegram: '打开 Telegram', qr: 'Telegram 绑定二维码',
         left: time => '剩余 ' + time, expired: '已过期', renew: '换一个码', connectFirst: '先在第 2 步粘贴 token。',
         bot: '机器人', account: '绑定账号', state: '状态', lastMessage: '上次收到消息', never: '还没有消息',
@@ -25,6 +25,7 @@ const strings = {
         wechatState_expired: '登录失效，需要重新扫码',
         test: '发送测试消息', sent: '已发出，请看手机', wechatHanded: '已交给微信，请看手机',
         sendSchedules: '定时任务的结果也发到这里',
+        sendScreens: '执行时发送画面',
         editProxy: '修改代理', saveProxy: '保存代理', unlink: '解绑', confirmUnlink: '确认解绑',
         unlinkKeep: '解绑后，这里的对话会保留。', savedAuth: '已保存账号密码',
         offlineProxy: '连不上 Telegram；网络可能需要代理。',
@@ -62,8 +63,8 @@ const strings = {
         step1Before: 'Open ', step1After: ' in Telegram, send /newbot, and follow the name prompts.',
         step2Text: 'Paste the token it gives you here', token: 'token', proxy: 'Proxy', proxyHint: 'Networks in mainland China usually need a proxy',
         next: 'Next', show: 'Show', hide: 'Hide', tokenRequired: 'Paste the token first.',
-        privacy: 'Your requests, results and pictures pass through Telegram’s servers. Do not send passwords in the chat. Anyone who has your Telegram account can operate the apps here.',
-        wechatPrivacy: 'Your requests, results and pictures pass through Tencent’s servers. Do not send passwords in the chat. Anyone who has your WeChat account can operate the apps here. Tencent has not promised that this interface will stay open; some WeChat accounts currently cannot receive messages, and changing programs will not help.',
+        privacy: 'Your requests, results and pictures, including the screen sent while working, pass through Telegram’s servers. Do not send passwords in the chat. Anyone who has your Telegram account can operate the apps here.',
+        wechatPrivacy: 'Your requests, results and pictures, including the screen sent while working, pass through Tencent’s servers. Do not send passwords in the chat. Anyone who has your WeChat account can operate the apps here. Tencent has not promised that this interface will stay open; some WeChat accounts currently cannot receive messages, and changing programs will not help.',
         pairText: 'Scan with your phone, or open the link, then select “Start”', openTelegram: 'Open Telegram', qr: 'Telegram pairing QR code',
         left: time => time + ' left', expired: 'Expired', renew: 'Get a new code', connectFirst: 'Paste the token in step 2 first.',
         bot: 'Bot', account: 'Linked account', state: 'State', lastMessage: 'Last message received', never: 'No messages yet',
@@ -73,6 +74,7 @@ const strings = {
         wechatState_expired: 'Sign-in expired; scan again',
         test: 'Send a test message', sent: 'Sent. Check your phone', wechatHanded: 'Handed to WeChat. Check your phone.',
         sendSchedules: 'Also send scheduled task results here',
+        sendScreens: 'Send the screen while working',
         editProxy: 'Change proxy', saveProxy: 'Save proxy', unlink: 'Unlink', confirmUnlink: 'Confirm unlink',
         unlinkKeep: 'The conversations here stay after unlinking.', savedAuth: 'Account and password saved',
         offlineProxy: 'Telegram cannot be reached; the network may need a proxy.',
@@ -104,11 +106,11 @@ const strings = {
 };
 const t = () => strings[getLang()];
 const emptyLink = () => ({
-    linked: false, state: 'off', send_schedules: true, bot_name: null, account_name: null,
+    linked: false, state: 'off', send_schedules: true, send_screens: true, bot_name: null, account_name: null,
     last_message: null, proxy: '', proxy_auth: false,
 });
 const emptyWechat = () => ({
-    linked: false, state: 'off', last_message: null, send_schedules: true,
+    linked: false, state: 'off', last_message: null, send_schedules: true, send_screens: true,
     can_send: false, waiting: 0, unconfirmed: false, login: null,
 });
 const browserZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
@@ -626,18 +628,18 @@ export function createIm({ host, entry, client }) {
         return card.data?.proxy || '';
     }
 
-    function sharedToggle(card) {
+    function sharedToggle(card, setting, label) {
         const row = element('div', '', 'im-toggle-row');
-        const sending = card.data.send_schedules !== false;
-        const toggle = toggleButton(sending, t().sendSchedules, async control => {
+        const sending = card.data[setting] !== false;
+        const toggle = toggleButton(sending, label, async control => {
             if (control.disabled) return;
             const session = generation;
             control.disabled = true;
             card.actionError = null;
             try {
-                const result = await api('/api/agent/im/' + card.platform, 'PUT', { send_schedules: !sending });
+                const result = await api('/api/agent/im/' + card.platform, 'PUT', { [setting]: !sending });
                 if (session !== generation || !main.isConnected) return;
-                card.data = normalizeRaw(card, result, { send_schedules: !sending });
+                card.data = normalizeRaw(card, result, { [setting]: !sending });
                 card.render();
             } catch (e) {
                 if (session !== generation || !main.isConnected) return;
@@ -646,8 +648,8 @@ export function createIm({ host, entry, client }) {
                 card.render();
             }
         });
-        toggle.dataset.imKey = 'send-schedules';
-        row.append(element('span', t().sendSchedules), toggle);
+        toggle.dataset.imKey = setting;
+        row.append(element('span', label), toggle);
         return row;
     }
 
@@ -746,7 +748,7 @@ export function createIm({ host, entry, client }) {
         }
         if (card.platform === 'telegram' && value.state === 'token_invalid') nodes.push(connectForm(card, true));
         nodes.push(commandsLine());
-        nodes.push(sharedToggle(card));
+        nodes.push(sharedToggle(card, 'send_schedules', t().sendSchedules), sharedToggle(card, 'send_screens', t().sendScreens));
         const feedback = element('div', card.feedbackKey ? t()[card.feedbackKey] : '', 'im-feedback');
         feedback.setAttribute('role', 'status');
         const error = element('div', '', 'schedule-error');

@@ -31,8 +31,9 @@ use std::{
     time::{Duration, Instant},
 };
 use xkbcommon::xkb::keysyms::{
-    KEY_Alt_L as ALT_L, KEY_Control_L as CTRL_L, KEY_Escape, KEY_Return, KEY_a as LOWER_A,
-    KEY_d as LOWER_D, KEY_f as LOWER_F, KEY_l as LOWER_L, KEY_t as LOWER_T, KEY_F6,
+    KEY_Alt_L as ALT_L, KEY_BackSpace, KEY_Control_L as CTRL_L, KEY_Delete, KEY_Escape, KEY_Return,
+    KEY_a as LOWER_A, KEY_d as LOWER_D, KEY_f as LOWER_F, KEY_l as LOWER_L, KEY_t as LOWER_T,
+    KEY_F6,
 };
 
 mod cleanup;
@@ -239,6 +240,21 @@ pub(super) struct TaskPicture {
     pub number: u64,
     #[serde(skip)]
     pub jpeg: Arc<[u8]>,
+    // May show a password or a login. Chats never get it unasked.
+    #[serde(skip)]
+    pub private: bool,
+    #[serde(skip)]
+    pub mark: Option<Mark>,
+}
+
+// Where the last click, drag or scroll went, as fractions of the picture.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Mark {
+    // App, window and title. The pointer stays there on the next picture,
+    // but on another page the place means nothing.
+    pub page: (String, Option<uuid::Uuid>, Option<String>),
+    pub from: Option<(f64, f64)>,
+    pub to: (f64, f64),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -6187,9 +6203,18 @@ impl TaskMachine {
         let mut close_failed = false;
         if let Some(success) = &fetch {
             static NEXT_PICTURE: AtomicU64 = AtomicU64::new(1);
+            let scene = &success.picture.scene;
+            let page = self.marked_page(scene);
             self.last_picture = Some(TaskPicture {
                 number: NEXT_PICTURE.fetch_add(1, Ordering::Relaxed),
                 jpeg: Arc::clone(&success.picture.jpeg),
+                private: scene.text_focus == TextFocus::Password
+                    || cleanup::login_page(scene.focused_window_title.as_deref()),
+                mark: self
+                    .last_picture
+                    .take()
+                    .and_then(|p| p.mark)
+                    .filter(|m| m.page == page),
             });
             let id = self.target.app_id();
             if !self.done_check.first_windows.contains_key(id) {
@@ -10604,6 +10629,7 @@ impl TaskMachine {
         if let Some((x, y, kind)) = self.cursor_for_command(&command) {
             effects.push(Effect::PublishCursor { x, y, kind });
         }
+        self.mark_picture(&command, in_bar);
         // A queued address can start on a timer tick with no other view update.
         self.dirty |= site.is_some();
         if let Some(round) = self.round.as_mut() {
@@ -10679,6 +10705,51 @@ impl TaskMachine {
         };
         let (x, y) = self.normalized_point(point, picture)?;
         Some((x, y, kind))
+    }
+
+    fn marked_page(&self, scene: &SceneState) -> (String, Option<uuid::Uuid>, Option<String>) {
+        (
+            self.target.app_id().into(),
+            scene.focused_window_key,
+            scene.focused_window_title.clone(),
+        )
+    }
+
+    fn mark_picture(&mut self, command: &Command, in_bar: bool) {
+        let (from, to) = match command {
+            Command::Click { x, y, .. } | Command::Scroll { x, y, .. } => (None, (*x, *y)),
+            Command::Drag { x1, y1, x2, y2, .. } => (Some((*x1, *y1)), (*x2, *y2)),
+            // Typing goes to the field clicked before it.
+            Command::Type { .. } if !in_bar => return,
+            Command::Key { keysyms }
+                if [
+                    &[CTRL_L, LOWER_A][..],
+                    &[KEY_Return],
+                    &[KEY_BackSpace],
+                    &[KEY_Delete],
+                ]
+                .contains(&&keysyms[..]) =>
+            {
+                return
+            }
+            _ => {
+                if let Some(shown) = &mut self.last_picture {
+                    shown.mark = None;
+                }
+                return;
+            }
+        };
+        let Some(picture) = self.round.as_ref().and_then(|r| r.picture.as_ref()) else {
+            return;
+        };
+        let mark = self.normalized_point(to, picture).map(|to| Mark {
+            page: self.marked_page(&picture.scene),
+            from: from.and_then(|p| self.normalized_point(p, picture)),
+            to,
+        });
+        if let Some(shown) = &mut self.last_picture {
+            shown.mark = mark;
+        }
     }
 
     fn normalized_point(&self, point: (f64, f64), picture: &Picture) -> Option<(f64, f64)> {
@@ -12542,6 +12613,7 @@ mod tests {
     use std::sync::Arc;
 
     mod asking;
+    mod chat_picture;
     mod dead_sites;
     mod firm_scroll;
     mod keep;

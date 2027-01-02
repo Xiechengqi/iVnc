@@ -602,8 +602,29 @@ impl Platform for Wechat {
         _id: &str,
         _text: &str,
         _buttons: &[Button],
+        _pictured: bool,
     ) -> Result<(), Failure> {
         Err(Failure::Rejected)
+    }
+
+    async fn progress(
+        &self,
+        to: &Destination,
+        client: &str,
+        _edit: Option<&str>,
+        photo: &Photo,
+        _buttons: &[Button],
+        give_up: impl Future<Output = ()> + Send,
+    ) -> Result<String, Failure> {
+        let item = tokio::select! {
+            result = tokio::time::timeout(
+                telegram::PROGRESS_UPLOAD_TIMEOUT,
+                self.upload(to, photo),
+            ) => result.map_err(|_| Failure::Network)??,
+            _ = give_up => return Err(Failure::Abandoned),
+        };
+        // From here on it may use up one message of the window.
+        self.send_item(to, client, item).await
     }
 
     async fn typing(&self, to: &Destination, active: bool) -> Result<(), Failure> {
@@ -776,6 +797,7 @@ fn finish_link(
             }),
             zone: zone.into(),
             send_schedules: true,
+            send_screens: true,
             state: State::Ok,
             ..Default::default()
         };
