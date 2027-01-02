@@ -1,5 +1,6 @@
 use super::{
     engine::{Engine, EngineError, EngineErrorKind, EngineEvent},
+    images::Said,
     port::{AcquireOutcome, AgentError, AgentEvents, AgentPort, AgentPortEvent},
     service::{CloseOutcome, PortReplacement, Targets, TaskConnect},
     store::{im::Receipt, AgentStore},
@@ -44,22 +45,22 @@ pub struct TaskHandle {
 impl TaskHandle {
     pub(super) fn continue_with(
         &self,
-        text: Option<String>,
+        said: Option<Said>,
         zone: Option<String>,
         model: Option<(TaskSettings, Engine)>,
     ) {
-        self.continue_from(text, zone, model, None);
+        self.continue_from(said, zone, model, None);
     }
 
     pub(super) fn continue_from(
         &self,
-        text: Option<String>,
+        said: Option<Said>,
         zone: Option<String>,
         model: Option<(TaskSettings, Engine)>,
         receipt: Option<Arc<Receipt>>,
     ) {
         let _ = self.control.send(Control::Continue {
-            text,
+            said,
             zone,
             model,
             receipt,
@@ -119,7 +120,7 @@ impl Drop for TaskHandle {
 
 enum Control {
     Continue {
-        text: Option<String>,
+        said: Option<Said>,
         zone: Option<String>,
         model: Option<(TaskSettings, Engine)>,
         receipt: Option<Arc<Receipt>>,
@@ -675,7 +676,7 @@ impl Runner {
     async fn handle_control(&mut self, control: Control) {
         let input = match control {
             Control::Continue {
-                text,
+                said,
                 zone,
                 model,
                 receipt,
@@ -696,9 +697,10 @@ impl Runner {
                     }
                 }
                 self.machine.im_receipt = receipt;
-                text.map_or(Input::Resume, |text| {
+                said.map_or(Input::Resume, |said| {
                     self.machine.set_zone(zone);
-                    Input::Say { text }
+                    self.machine.attach(said.images);
+                    Input::Say { text: said.text }
                 })
             }
             Control::Say(text) => {

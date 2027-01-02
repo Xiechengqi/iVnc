@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 pub(super) const LIMIT: usize = 12;
 const MIN_SIDE: u32 = 40;
-const MAX_SIDE: u32 = 1600;
+pub(super) const MAX_SIDE: u32 = 1600;
 pub(super) const MAX_BYTES: usize = 400_000;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -468,7 +468,7 @@ impl Crop {
     }
 }
 
-fn encode(mut image: RgbImage) -> Result<Kept, String> {
+pub(super) fn encode(mut image: RgbImage) -> Result<Kept, String> {
     let mut quality = 88;
     loop {
         let side = image.width().max(image.height());

@@ -1386,7 +1386,7 @@ impl Link {
                     Action::Stop | Action::StopForNew => service.im_stop(task, receipt),
                     Action::Continue(text) => service.continue_checked(
                         Some((task, receipt)),
-                        text.clone(),
+                        text.clone().map(Into::into),
                         Some(self.zone.clone()),
                     ),
                 };

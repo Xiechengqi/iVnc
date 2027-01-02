@@ -1,6 +1,7 @@
 use super::{
     command::CoordinateSpace,
     engine::{ApiKind, EngineConfig},
+    images::{Sent, FIRST, PER_TASK},
     memory::{self, Change, Failure, Offer, Outcome},
     pictures::{Kept, LIMIT, MAX_BYTES},
     sources::Links,
@@ -896,13 +897,15 @@ impl AgentStore {
             self.discard_unused(id, &[]);
         }
         if let Some(dir) = &self.pictures {
-            for p in record.pictures().iter().filter(|p| !p.jpeg.is_empty()) {
-                if self.read_picture(id, p.number).as_deref() == Some(&p.jpeg) {
+            let kept = record.pictures().iter().map(|p| (p.number, &p.jpeg));
+            let sent = record.view.images.iter().map(|i| (i.number, &i.jpeg));
+            for (number, jpeg) in kept.chain(sent).filter(|(_, jpeg)| !jpeg.is_empty()) {
+                if self.read_picture(id, number).as_deref() == Some(jpeg) {
                     continue;
                 }
                 // A replacement reuses the marker and filename. Publish the new
                 // bytes together and never follow or truncate an existing link.
-                let name = picture_name(id, p.number);
+                let name = picture_name(id, number);
                 let temp = format!("{}.jpg", uuid::Uuid::new_v4());
                 let flags = OFlags::CREATE
                     | OFlags::EXCL
@@ -911,7 +914,7 @@ impl AgentStore {
                     | OFlags::CLOEXEC;
                 let fd =
                     openat(dir, temp.as_str(), flags, Mode::RUSR | Mode::WUSR).map_err(|_| ())?;
-                if fs::File::from(fd).write_all(&p.jpeg).is_err()
+                if fs::File::from(fd).write_all(jpeg).is_err()
                     || renameat(dir, temp.as_str(), dir, name.as_str()).is_err()
                 {
                     let _ = unlinkat(dir, temp.as_str(), AtFlags::empty());
@@ -942,13 +945,29 @@ impl AgentStore {
     }
 
     fn discard_unused(&self, id: u64, keep: &[Kept]) {
+        self.discard(
+            id,
+            (1..=LIMIT as u8).filter(|n| !keep.iter().any(|p| p.number == *n)),
+        );
+    }
+
+    fn discard(&self, id: u64, numbers: impl Iterator<Item = u8>) {
         if let Some(dir) = &self.pictures {
-            for n in 1..=LIMIT as u8 {
-                if !keep.iter().any(|p| p.number == n) {
-                    let _ = unlinkat(dir, picture_name(id, n).as_str(), AtFlags::empty());
-                }
+            for n in numbers {
+                let _ = unlinkat(dir, picture_name(id, n).as_str(), AtFlags::empty());
             }
         }
+    }
+
+    /// The pictures the user sent, with their files loaded.
+    pub(super) fn sent_images(&self, view: &TaskView) -> Vec<Sent> {
+        let mut images = view.images.clone();
+        images.retain_mut(|image| {
+            let bytes = self.read_picture(view.id, image.number);
+            image.jpeg = bytes.unwrap_or_default().into();
+            !image.jpeg.is_empty()
+        });
+        images
     }
 
     fn remove_tasks(&self, ids: &[u64]) {
@@ -968,7 +987,7 @@ impl AgentStore {
         }
         for &id in ids {
             self.links.lock().unwrap().remove(&id);
-            self.discard_unused(id, &[]);
+            self.discard(id, (1..=LIMIT as u8).chain(FIRST..FIRST + PER_TASK as u8));
         }
     }
 
@@ -991,8 +1010,9 @@ impl AgentStore {
         }
         for ended in [true, false] {
             for task in self.tasks(ended, None)? {
-                for p in task.pictures() {
-                    names.remove(&picture_name(task.view.id, p.number));
+                let kept = task.pictures().iter().map(|p| p.number);
+                for number in kept.chain(task.view.images.iter().map(|i| i.number)) {
+                    names.remove(&picture_name(task.view.id, number));
                 }
             }
         }
@@ -1005,6 +1025,13 @@ impl AgentStore {
     pub(super) fn picture(&self, id: u64, number: u8) -> Option<Vec<u8>> {
         let mut db = self.db.lock().unwrap();
         self.flush(&mut db);
+        if number >= FIRST {
+            let record = [true, false]
+                .into_iter()
+                .find_map(|ended| self.read_tasks(&db, ended, Some(id)).ok()?.pop())?;
+            record.view.images.iter().find(|i| i.number == number)?;
+            return self.read_picture(id, number);
+        }
         let record = self.read_answer(&db, id)?;
         // Pending crops are private even if the number can be guessed.
         record.view.pictures.iter().find(|p| p.number == number)?;
@@ -1174,6 +1201,7 @@ impl AgentStore {
             let id = current.view.id;
             current.retain_kept(|number| self.read_picture(id, number).is_some());
         }
+        current.view.images = self.sent_images(&current.view);
         self.save_task(&mut db, &current);
         for mut record in records {
             record.stop(timestamp);

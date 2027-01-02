@@ -72,7 +72,7 @@ async fn first_request(case: &Case, api: &str, model: &str, effort: &str) -> (St
     }
     let zone = Some("Asia/Shanghai".into());
     service
-        .start_task(case.text.clone(), None, None, false, Some(480), zone)
+        .start_task(case.text.clone().into(), None, None, false, Some(480), zone)
         .unwrap();
     let request = soon(requests.recv()).await.unwrap();
     service.stop().unwrap();

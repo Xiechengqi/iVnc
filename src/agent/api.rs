@@ -18,7 +18,7 @@ async fn blocking<T: Send + 'static>(
         .map_err(|_| ApiError::from("Agent storage unavailable"))?
 }
 
-fn task_json(view: TaskView, detail: bool) -> Value {
+pub(super) fn task_json(view: TaskView, detail: bool) -> Value {
     let mut value = serde_json::json!({
         "id": view.id,
         "conversation": view.conversation,
@@ -82,6 +82,9 @@ fn task_json(view: TaskView, detail: bool) -> Value {
         if !view.pictures.is_empty() {
             value["pictures"] = serde_json::json!(view.pictures);
             value["placements"] = serde_json::json!(view.placements);
+        }
+        if !view.images.is_empty() {
+            value["images"] = serde_json::json!(view.images);
         }
         if !view.links.is_empty() {
             value["links"] = serde_json::json!(view.links);
@@ -215,6 +218,17 @@ pub async fn save_memory(
     .await
 }
 
+pub async fn add_image(
+    State(state): State<Arc<SharedState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    change_task(state, headers, move |service| {
+        Ok(serde_json::json!({"id": service.add_image(&body)?}))
+    })
+    .await
+}
+
 async fn change_task(
     state: Arc<SharedState>,
     headers: HeaderMap,
@@ -233,6 +247,7 @@ async fn change_task(
                 "task_not_found" | "memory_missing" | "app_not_found" | "schedule_unknown" => {
                     StatusCode::NOT_FOUND
                 }
+                "image_invalid" => StatusCode::BAD_REQUEST,
                 "memory_changed" | "memory_limit" | "schedule_changed" => StatusCode::CONFLICT,
                 _ => StatusCode::INTERNAL_SERVER_ERROR,
             };

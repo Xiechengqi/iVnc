@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - [AI operation](docs/AI_OPERATION.md#在对话页交代任务) asks before it starts when a request can mean different applications, objects or results, or lacks a detail that only you know. It asks one question at a time with up to four choices, shown as buttons on the page and in Telegram and as numbers in WeChat. Scheduled tasks and tasks of other assistants take the most likely meaning and say so. Before it orders, pays, books, sends, publishes or deletes something it chose for you, it asks once more with the item, price and recipient. Scheduled tasks stop before buying something their text does not name.
+- Send [pictures to AI operation](docs/AI_OPERATION.md#在对话页交代任务) with a request, a correction or an answer: pick, paste or drop up to four per message. The model sees them together with the screen, and they stay in the conversation.
 - AI operation answers questions about iVnc's own scheduled tasks, memories and chat connections directly instead of searching applications for them.
 - Connect private Telegram and WeChat ClawBot (iLink) chats to [AI operation](docs/IM.md) to start and continue tasks, answer questions, and receive scheduled results and pictures.
 - While a task started from Telegram or WeChat runs, the chat shows [the screen with the last action marked and the last steps in words](docs/IM.md#2-用起来是什么样). “Send the screen while working” on the connection card turns the pictures off.

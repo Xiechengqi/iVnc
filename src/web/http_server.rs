@@ -279,6 +279,10 @@ fn http_router(
             post(crate::agent::api::test_post).layer(DefaultBodyLimit::max(32768)),
         )
         .route("/api/agent/ws", get(crate::agent::service::ws_handler))
+        .route(
+            "/api/agent/images",
+            post(crate::agent::api::add_image).layer(DefaultBodyLimit::max(4 << 20)),
+        )
         .route("/api/agent/picture", get(crate::agent::api::picture))
         .route(
             "/api/agent/picture/{task}/{number}",
@@ -4047,6 +4051,7 @@ mod tests {
             "/api/downloads/file/other",
             "/api/downloads%2Ffile",
             "/api/downloads/../apps",
+            "/api/agent/images",
             "/api/agent/picture",
             "/api/console/display/",
             "/api/console/clipboard-policy/",
@@ -4132,6 +4137,7 @@ mod tests {
             "/ai",
             "/ai.html",
             "/ai.js",
+            "/api/agent/images",
             "/api/agent/picture",
             "/",
             "/ui-config",
@@ -4163,6 +4169,7 @@ mod tests {
             "/api/market/sources/refresh",
             "/api/market/sources/community",
             "/api/market/update",
+            "/api/agent/images",
             "/api/agent/picture",
             "/api/agent",
             "/api/agent/config",
