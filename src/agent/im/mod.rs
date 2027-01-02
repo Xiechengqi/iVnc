@@ -763,7 +763,8 @@ impl Link {
         v.assistant.is_none()
             && (v.schedule.is_none() || self.send_schedules)
             && v.id > self.bound_after
-            && (v.im.as_deref() == Some(&self.platform)
+            && (self.is_left(v)
+                || v.im.as_deref() == Some(&self.platform)
                 || self.current(now) == Some(v.conversation))
     }
 
@@ -797,12 +798,45 @@ impl Link {
     }
 
     fn waits_for_answer_here(&self, v: &TaskView, now: u64) -> bool {
-        v.state == TaskState::Paused
-            && v.reason == Some(PauseReason::Question)
+        waiting_for_answer(v)
             && (self.owns(v, now)
                 || self.pause.is_some_and(|(id, _, _)| id == v.id)
                 || self.prompt.as_ref().is_some_and(|(id, _, _)| *id == v.id))
     }
+
+    fn is_left(&self, v: &TaskView) -> bool {
+        self.left.is_some_and(|left| left.task == v.id)
+    }
+
+    fn left_paused_without_question(&self, v: &TaskView) -> bool {
+        self.is_left(v) && v.state == TaskState::Paused && !waiting_for_answer(v)
+    }
+
+    fn paused_queue_notice(&mut self, v: &TaskView) -> Option<&'static str> {
+        if !self.left_paused_without_question(v) {
+            return None;
+        }
+        let waiting = self.waiting.as_mut().filter(|w| !w.paused_notice)?;
+        waiting.paused_notice = true;
+        waiting.notified = true;
+        Some(paused_waiting(chinese(&waiting.text)))
+    }
+
+    fn quotes_prompt(&self, v: &TaskView, input: &Incoming) -> bool {
+        waiting_for_answer(v)
+            && self.prompt.as_ref().is_some_and(|(id, message, _)| {
+                *id == v.id
+                    && message
+                        .as_ref()
+                        .is_some_and(|message| input.reply.as_ref() == Some(message))
+            })
+    }
+}
+
+// A restored question keeps its text but its pause reason becomes Restarted.
+fn waiting_for_answer(v: &TaskView) -> bool {
+    v.state == TaskState::Paused
+        && (v.reason == Some(PauseReason::Question) || v.question.is_some())
 }
 
 #[derive(PartialEq, Eq, Debug)]
@@ -921,6 +955,7 @@ impl Link {
                 text: text.into(),
                 conversation,
                 notified: false,
+                paused_notice: false,
             });
         }
         None
@@ -934,10 +969,19 @@ impl Link {
         input: &mut Incoming,
         cap: Capabilities,
     ) -> Result<Vec<Outgoing>, ApiError> {
+        self.route(&service.inner.store, service.im_task().as_ref(), input, cap)
+    }
+
+    fn route(
+        &mut self,
+        store: &AgentStore,
+        task: Option<&TaskView>,
+        input: &mut Incoming,
+        cap: Capabilities,
+    ) -> Result<Vec<Outgoing>, ApiError> {
         let now = input.received;
         let limit = cap.max_length;
-        let task = service.im_task();
-        let live = task.as_ref().filter(|v| v.ended_at.is_none());
+        let live = task.filter(|v| v.ended_at.is_none());
         self.conversation = self.current(now);
         let mine = live.filter(|v| self.addressed(v, input, cap));
         let mut replies = Vec::new();
@@ -1055,20 +1099,25 @@ impl Link {
         } else {
             mine
         };
-        if requested == Some(Command::Continue)
-            && !had_held
-            && cap.messages_per_window > 0
-            && !matches!(target, Some(v) if v.state == TaskState::Paused)
-            && service.inner.store.im_outgoing(&self.platform)?.is_some()
-        {
-            return Ok(replies);
+        let can_resume = target.is_some_and(|v| v.state == TaskState::Paused || self.is_left(v));
+        if requested == Some(Command::Continue) && !had_held && !can_resume {
+            if cap.messages_per_window > 0 && store.im_outgoing(&self.platform)?.is_some() {
+                return Ok(replies);
+            }
+            if self.conversation.is_none() {
+                return Ok(vec![say(tr(
+                    zh,
+                    "没有可以继续的任务。",
+                    "Nothing to continue.",
+                ))]);
+            }
         }
-        let nothing_to_continue = requested == Some(Command::Continue)
-            && !had_held
-            && self.conversation.is_none()
-            && !matches!(target, Some(v) if v.state == TaskState::Paused);
         let response = match (requested, target) {
-            (Some(Command::Stop), _) if self.waiting.take().is_some() => {
+            (Some(Command::Stop), _)
+                if self.waiting.is_some()
+                    && !target.is_some_and(|v| self.left_paused_without_question(v)) =>
+            {
+                self.waiting = None;
                 Some(tr(zh, "已取消排队。", "Waiting request cancelled."))
             }
             (Some(Command::Stop), Some(v)) => {
@@ -1079,10 +1128,8 @@ impl Link {
                 Some(tr(zh, "没有可停止的任务。", "Nothing to stop here."))
             }
             (Some(Command::Screen), _) => {
-                let visible = target.or_else(|| {
-                    task.as_ref()
-                        .filter(|v| v.ended_at.is_some() && self.owns(v, now))
-                });
+                let visible =
+                    target.or_else(|| task.filter(|v| v.ended_at.is_some() && self.owns(v, now)));
                 replies.push(screen(visible, zh, limit));
                 None
             }
@@ -1104,21 +1151,44 @@ impl Link {
             }),
             (Some(Command::Help), _) => Some(help),
             (Some(Command::New), _) => {
+                // A prompt from another conversation may accept a reply here,
+                // but it does not give /new ownership of that task.
+                let owned = mine.filter(|v| self.owns(v, now));
                 self.conversation = None;
-                Some(tr(
-                    zh,
-                    "下一条将开始新对话。",
-                    "Your next request starts a new conversation.",
-                ))
+                if let Some(v) = owned {
+                    let paused = v.state == TaskState::Paused;
+                    self.left = Some(LeftTask {
+                        task: v.id,
+                        silent_end: paused,
+                    });
+                    if paused {
+                        // The mark, acknowledgement and routed stop are one transaction.
+                        input.input = control(v, Action::StopForNew, zh);
+                        Some(tr(
+                            zh,
+                            "前面停下的事已结束。下一条将开始新对话。",
+                            "The paused task has ended. Your next request starts a new conversation.",
+                        ))
+                    } else {
+                        Some(tr(
+                            zh,
+                            "正在做的事会继续做完。下一条将开始新对话。",
+                            "The current task will go on. Your next request starts a new conversation.",
+                        ))
+                    }
+                } else {
+                    Some(tr(
+                        zh,
+                        "下一条将开始新对话。",
+                        "Your next request starts a new conversation.",
+                    ))
+                }
             }
-            (Some(Command::Continue), _) if nothing_to_continue => {
-                Some(tr(zh, "没有可以继续的任务。", "Nothing to continue."))
-            }
-            (Some(Command::Continue), Some(v)) if v.state == TaskState::Paused => {
+            (Some(Command::Continue), Some(v)) if can_resume => {
                 input.input = control(v, Action::Continue(None), zh);
                 None
             }
-            (_, Some(v)) => {
+            (_, Some(v)) if !self.is_left(v) || self.quotes_prompt(v, input) => {
                 let exact = match text.trim() {
                     "可以" => Some("可以"),
                     "不要" => Some("不要"),
@@ -1140,10 +1210,11 @@ impl Link {
                 input.input = control(v, Action::Continue(Some(answer)), zh);
                 None
             }
-            (_, None) => {
-                let conversation = if self.waiting.is_none() {
+            _ => {
+                let left_active = live.is_some_and(|v| self.is_left(v));
+                let conversation = if self.waiting.is_none() && !left_active {
                     let reply = match &input.reply {
-                        Some(id) => service.inner.store.im_reply(&self.platform, id, now)?,
+                        Some(id) => store.im_reply(&self.platform, id, now)?,
                         None => None,
                     };
                     reply.or(self.conversation)
@@ -1177,55 +1248,47 @@ impl Link {
             Err(e) if matches!(e.code, "im_io" | "internal") => return Err(io_error()),
             Err(e) => e,
         };
-        let answer_blocked = err.code == "task_running"
-            && service
-                .im_task()
-                .is_some_and(|v| self.waits_for_answer_here(&v, now));
-        let Some(waiting) = &mut self.waiting else {
-            return Err(io_error());
+        let mut changes = Changes {
+            done,
+            ..Default::default()
         };
-        let zh = chinese(&waiting.text);
         let text = if err.code == "task_running" {
-            if waiting.notified {
+            let current = service.im_task();
+            let paused = current.as_ref().and_then(|v| self.paused_queue_notice(v));
+            let answer = current
+                .as_ref()
+                .is_some_and(|v| self.waits_for_answer_here(v, now));
+            let waiting = self.waiting.as_mut().ok_or_else(io_error)?;
+            if let Some(text) = paused {
+                text
+            } else if waiting.notified {
                 if done.is_some() {
-                    service.inner.store.im_save(
-                        self,
-                        Changes {
-                            done,
-                            ..Default::default()
-                        },
-                        now,
-                    )?;
+                    service.inner.store.im_save(self, changes, now)?;
                 }
                 return Ok(());
-            }
-            waiting.notified = true;
-            if answer_blocked {
-                tr(
-                    zh,
-                    "前面的任务在等你回答，回复（引用）那条消息就能接着做。这句已排队。",
-                    "The previous task is waiting for your answer. Reply to that message to continue. Your request is queued.",
-                )
             } else {
-                tr(
-                    zh,
-                    "前面还有一件事在做，已排队。",
-                    "Another task is running. Your request is queued.",
-                )
+                waiting.notified = true;
+                let zh = chinese(&waiting.text);
+                if answer {
+                    tr(
+                        zh,
+                        "前面的任务在等你回答，回复（引用）那条消息就能接着做。这句已排队。",
+                        "The previous task is waiting for your answer. Reply to that message to continue. Your request is queued.",
+                    )
+                } else {
+                    tr(
+                        zh,
+                        "前面还有一件事在做，已排队。",
+                        "Another task is running. Your request is queued.",
+                    )
+                }
             }
         } else {
-            self.waiting = None;
-            control_error(&err, zh)
+            let waiting = self.waiting.take().ok_or_else(io_error)?;
+            control_error(&err, chinese(&waiting.text))
         };
-        service.inner.store.im_save(
-            self,
-            Changes {
-                done,
-                enqueue: vec![notice(text, cap.max_length)],
-                ..Default::default()
-            },
-            now,
-        )
+        changes.enqueue.push(notice(text, cap.max_length));
+        service.inner.store.im_save(self, changes, now)
     }
 
     fn drain(
@@ -1270,7 +1333,7 @@ impl Link {
                     _ => None,
                 };
                 let result = match action {
-                    Action::Stop => service.im_stop(task, receipt),
+                    Action::Stop | Action::StopForNew => service.im_stop(task, receipt),
                     Action::Continue(text) => service.continue_checked(
                         Some((task, receipt)),
                         text.clone(),
@@ -1298,11 +1361,17 @@ impl Link {
                         self.start_waiting(service, cap, now, Some(&input.id))?;
                     }
                 } else {
+                    // A replay after the stop won the race already has its /new reply.
+                    let acknowledged = matches!(action, Action::StopForNew)
+                        && matches!(error.code, "task_ended" | "no_task");
                     store.im_save(
                         self,
                         Changes {
                             done: Some(&input.id),
-                            enqueue: vec![notice(control_error(&error, zh), cap.max_length)],
+                            enqueue: (!acknowledged)
+                                .then(|| notice(control_error(&error, zh), cap.max_length))
+                                .into_iter()
+                                .collect(),
                             ..Default::default()
                         },
                         now,
@@ -1329,17 +1398,24 @@ impl Link {
         let mine = self.owns(v, now);
         let scheduled = v.schedule.is_some() && self.send_schedules;
         let previous_answer = self.early_answer;
+        let left = self.left.filter(|left| left.task == v.id);
         if ended {
             self.through = v.id;
             self.pause = None;
             self.prompt = None;
+            if left.is_some() {
+                self.left = None;
+            }
             if self.early_answer.is_some_and(|(id, _)| id == v.id) {
                 self.early_answer = None;
             }
         } else if !early && self.early_answer.is_some_and(|(id, _)| id == v.id) {
             self.early_answer = None;
         }
-        if v.assistant.is_some() || (!mine && !scheduled) {
+        if v.assistant.is_some()
+            || (!mine && !scheduled)
+            || left.is_some_and(|left| left.silent_end)
+        {
             return None;
         }
         let title = if scheduled {
@@ -1363,7 +1439,7 @@ impl Link {
                     cap.max_length,
                 );
             } else {
-                out.parts = answer::result(v, &title, cap);
+                out = answer::result(v, &title, cap);
                 if out.parts.is_empty() || (v.summary.is_none() && v.placements.is_empty()) {
                     let complete = tr(chinese(&v.request), "已完成。", "Done.");
                     out.parts = answer::plain(&(title + complete), Vec::new(), cap.max_length);
@@ -1379,7 +1455,7 @@ impl Link {
                     }
                     self.early_answer = Some((v.id, digest));
                 }
-                if scheduled && quiet {
+                if scheduled && quiet && left.is_none() {
                     self.conversation = Some(v.conversation);
                     self.promoted = now;
                 }
@@ -1400,7 +1476,9 @@ impl Link {
             } else {
                 Vec::new()
             };
-            let mut text = pause(v, zh);
+            let mut text = self
+                .paused_queue_notice(v)
+                .map_or_else(|| pause(v, zh), str::to_owned);
             if !cap.buttons && v.permission_click.is_some() {
                 if !text.is_empty() {
                     text.push('\n');
@@ -1412,10 +1490,11 @@ impl Link {
                 notice.paused = true;
                 self.wechat.notices = Some(notice);
             }
-            if scheduled && quiet {
+            if scheduled && quiet && left.is_none() {
                 self.conversation = Some(v.conversation);
                 self.promoted = now;
-            } else if scheduled && v.reason == Some(PauseReason::Question) && v.question.is_some() {
+            } else if (scheduled || left.is_some()) && waiting_for_answer(v) && v.question.is_some()
+            {
                 if !text.is_empty() {
                     text.push('\n');
                 }
@@ -1448,6 +1527,7 @@ impl Link {
             self.pause,
             self.early_answer,
             self.schedules.clone(),
+            self.left,
         );
         let mut changes = Changes::default();
         let schedules = if scan { store.schedules()? } else { Vec::new() };
@@ -1480,6 +1560,7 @@ impl Link {
                 self.pause,
                 self.early_answer,
                 self.schedules.clone(),
+                self.left,
             )
             || !changes.enqueue.is_empty()
         {

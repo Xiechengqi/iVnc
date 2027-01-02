@@ -1070,20 +1070,15 @@ impl AgentService {
         {
             return Err(invalid());
         }
-        let login = self
-            .inner
-            .im
-            .wechat_login
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|login| {
-                login.submit(&digits.digits);
-                login.public()
-            })
-            .ok_or_else(|| ApiError::new("im_login", "No WeChat login is running"))?;
+        {
+            let login = self.inner.im.wechat_login.lock().unwrap();
+            login
+                .as_ref()
+                .ok_or_else(|| ApiError::new("im_login", "No WeChat login is running"))?
+                .submit(&digits.digits);
+        }
         self.inner.im.changes.send_replace(());
-        Ok(login)
+        self.im_wechat_public()
     }
 
     pub(in crate::agent) fn im_wechat_cancel_login(&self) -> Result<Value, ApiError> {

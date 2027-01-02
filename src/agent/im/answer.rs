@@ -1,6 +1,6 @@
 //! The small answer dialect in agent-answer.js. No HTML, file names or
 //! picture numbers typed by the model are interpreted as platform markup.
-use super::{Button, Capabilities, Part, TaskView};
+use super::{Button, Capabilities, Outgoing, Part, TaskView};
 use crate::agent::{sources::copied_address, sources::Links};
 use serde::{Deserialize, Serialize};
 
@@ -270,7 +270,7 @@ fn flattened(spans: Vec<Span>) -> Vec<Span> {
         .collect()
 }
 
-fn picture_address(view: &TaskView, number: u8) -> Option<String> {
+pub(super) fn picture_address(view: &TaskView, number: u8) -> Option<String> {
     let picture = view.pictures.iter().find(|p| p.number == number)?;
     view.links
         .pictures
@@ -284,8 +284,8 @@ fn picture_address(view: &TaskView, number: u8) -> Option<String> {
         .and_then(|url| crate::agent::sources::copied_address(url))
 }
 
-fn picture_reference(view: &TaskView, number: u8, zh: bool) -> Option<String> {
-    let picture = view.pictures.iter().find(|p| p.number == number)?;
+fn picture_reference(view: &TaskView, number: u8, display: usize, zh: bool) -> String {
+    let picture = view.pictures.iter().find(|p| p.number == number).unwrap();
     let caption = picture.caption.trim();
     let address = picture_address(view, number).unwrap_or_default();
     let detail = match (caption.is_empty(), address.is_empty()) {
@@ -294,70 +294,141 @@ fn picture_reference(view: &TaskView, number: u8, zh: bool) -> Option<String> {
         (true, false) => address,
         (true, true) => String::new(),
     };
-    let label = if zh {
-        format!("图 {number}：{detail}")
+    if zh {
+        format!("图 {display}：{detail}")
     } else if detail.is_empty() {
-        format!("Picture {number}:")
+        format!("Picture {display}:")
     } else {
-        format!("Picture {number}: {detail}")
-    };
-    Some(label)
-}
-
-fn byte_at_utf16(text: &str, position: usize) -> usize {
-    let mut units = 0;
-    for (byte, c) in text.char_indices() {
-        if units >= position {
-            return byte;
-        }
-        units += c.len_utf16();
+        format!("Picture {display}: {detail}")
     }
-    text.len()
 }
 
-fn with_picture_references(text: &str, view: &TaskView) -> (String, Vec<(String, String)>) {
-    let zh = super::chinese(text);
-    let placed: Vec<_> = view
+// Keep captions and URLs out of the Markdown parser. A single opaque token
+// per displayed picture also lets repeated placements share the same number.
+struct PictureText {
+    text: String,
+    hidden: Vec<(String, String)>,
+    numbered: bool,
+}
+
+fn chinese_edge(c: char) -> bool {
+    super::han(c)
+        || matches!(c, '\u{3000}'..='\u{303f}' | '\u{ff01}'..='\u{ff65}' | '“' | '”' | '‘' | '’' | '…' | '—')
+}
+
+fn inline_picture(out: &mut String, after: &str, n: usize, zh: bool) {
+    out.truncate(out.trim_end().len());
+    // Look through adjacent Markdown delimiters without moving them.
+    let before = out.trim_end_matches("**");
+    if !before.ends_with(|c: char| c.is_whitespace() || chinese_edge(c) || "([{".contains(c)) {
+        out.push(' ');
+    }
+    out.push_str(if zh { "图 " } else { "picture " });
+    out.push_str(&n.to_string());
+    let after = after.trim_start_matches("**").trim_start_matches('[');
+    if !after.is_empty()
+        && !after
+            .starts_with(|c: char| c.is_whitespace() || chinese_edge(c) || ".,:;!?)]}".contains(c))
+    {
+        out.push(' ');
+    }
+}
+
+fn with_picture_references(
+    view: &TaskView,
+    pictures: &[u8],
+    zh: bool,
+    albums: bool,
+) -> PictureText {
+    let text = view.summary.as_deref().unwrap_or_default();
+    if pictures.is_empty() {
+        return PictureText {
+            text: text.into(),
+            hidden: Vec::new(),
+            numbered: false,
+        };
+    }
+    // Placements are ordered offsets in the original UTF-16 text. Walk it
+    // once, before trimming spaces or normalizing line endings.
+    let mut chars = text.chars();
+    let mut units = 0;
+    let mut placed = view
         .placements
         .iter()
         .filter_map(|&(position, number)| {
-            picture_reference(view, number, zh).map(|reference| (position, number, reference))
+            let index = pictures.iter().position(|&p| p == number)?;
+            while units < position {
+                let Some(c) = chars.next() else { break };
+                units += c.len_utf16();
+            }
+            Some((text.len() - chars.as_str().len(), index))
         })
-        .collect();
-    if placed.is_empty() {
-        return (text.into(), Vec::new());
-    }
-    let salt = (0u32..)
-        .find(|salt| {
-            placed.iter().all(|(_, number, reference)| {
-                let marker = format!("\u{e000}picture-{salt}-{number}\u{e001}");
-                !text.contains(&marker) && !reference.contains(&marker)
-            })
-        })
-        .unwrap_or_default();
-    let hidden: Vec<_> = placed
-        .iter()
-        .map(|(_, number, reference)| {
-            (
-                format!("\u{e000}picture-{salt}-{number}\u{e001}"),
-                reference.clone(),
-            )
-        })
-        .collect();
-    let mut out = String::new();
-    let mut at = 0;
-    for ((position, _, _), (marker, _)) in placed.iter().zip(&hidden) {
-        let byte = byte_at_utf16(text, *position).max(at);
-        out.push_str(&text[at..byte]);
-        if !out.is_empty() && !out.ends_with(char::is_whitespace) {
-            out.push('\n');
+        .peekable();
+    let mut hidden = Vec::new();
+    if !albums {
+        let details: Vec<_> = pictures
+            .iter()
+            .enumerate()
+            .map(|(i, &number)| picture_reference(view, number, i + 1, zh))
+            .collect();
+        let prefix = (0u32..)
+            .map(|salt| format!("\u{e000}picture-{salt}-"))
+            .find(|prefix| !text.contains(prefix) && !details.iter().any(|s| s.contains(prefix)))
+            .unwrap();
+        for (i, detail) in details.into_iter().enumerate() {
+            hidden.push((format!("{prefix}{i}\u{e001}"), detail));
         }
-        out.push_str(marker);
-        out.push('\n');
-        at = byte;
     }
-    out.push_str(&text[at..]);
-    (out, hidden)
+
+    let mut lines = Vec::new();
+    let mut pending = Vec::new();
+    let mut numbered = false;
+    let mut start = 0;
+    for raw in text.split('\n') {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if line.trim().is_empty() {
+            lines.append(&mut pending);
+        }
+        let mut out = String::new();
+        let mut at = 0;
+        let mut standalone = false;
+        while let Some((byte, i)) = placed.next_if(|&(byte, _)| byte <= start + raw.len()) {
+            let pos = (byte - start).min(line.len());
+            let before = &line[..pos];
+            let after = line[pos..].trim_start();
+            let inline = !before.trim().is_empty() && !after.is_empty();
+            if !inline && albums {
+                continue;
+            }
+            out.push_str(&line[at..pos.max(at)]);
+            at = line.len() - after.len();
+            if inline {
+                numbered = true;
+                inline_picture(&mut out, after, i + 1, zh);
+                if !albums && !pending.contains(&hidden[i].0) {
+                    pending.push(hidden[i].0.clone());
+                }
+            } else {
+                standalone = true;
+                if !out.trim().is_empty() {
+                    lines.push(out.trim_end().to_owned());
+                }
+                out.clear();
+                lines.push(hidden[i].0.clone());
+            }
+        }
+        out.push_str(&line[at..]);
+        if !standalone || !out.is_empty() {
+            lines.push(out);
+        }
+        start += raw.len() + 1;
+    }
+    lines.append(&mut pending);
+    PictureText {
+        text: lines.join("\n"),
+        hidden,
+        numbered,
+    }
 }
 
 fn unmask_picture_references(spans: &mut [Span], hidden: &[(String, String)]) {
@@ -378,37 +449,39 @@ pub(super) fn plain(text: &str, buttons: Vec<Button>, limit: usize) -> Vec<Part>
     parts
 }
 
-pub(super) fn result(view: &TaskView, heading: &str, cap: Capabilities) -> Vec<Part> {
-    let (summary, hidden) = if cap.albums {
-        (view.summary.clone().unwrap_or_default(), Vec::new())
-    } else {
-        with_picture_references(view.summary.as_deref().unwrap_or_default(), view)
-    };
-    let mut spans = vec![Span::plain(heading)];
-    spans.extend(blocks(&summary, &view.links));
-    unmask_picture_references(&mut spans, &hidden);
-    if !cap.links_inside_text {
-        spans = flattened(spans);
-    }
-    let mut parts = split(spans, cap.max_length);
+pub(super) fn result(view: &TaskView, heading: &str, cap: Capabilities) -> Outgoing {
     let mut pictures = Vec::new();
     for &(_, number) in &view.placements {
         if !pictures.contains(&number) && view.pictures.iter().any(|p| p.number == number) {
             pictures.push(number);
         }
     }
-    if cap.albums {
-        parts.extend(
-            pictures
-                .chunks(10)
-                .map(|album| Part::Pictures(album.to_vec())),
-        );
-    } else {
-        parts.extend(
-            pictures
-                .into_iter()
-                .map(|number| Part::Pictures(vec![number])),
-        );
+    let zh = super::chinese(view.summary.as_deref().unwrap_or_default());
+    let summary = with_picture_references(view, &pictures, zh, cap.albums);
+    let mut spans = vec![Span::plain(heading)];
+    spans.extend(blocks(&summary.text, &view.links));
+    unmask_picture_references(&mut spans, &summary.hidden);
+    if !cap.links_inside_text {
+        spans = flattened(spans);
     }
-    parts
+    let mut out = Outgoing {
+        task: view.id,
+        conversation: Some(view.conversation),
+        parts: split(spans, cap.max_length),
+        ..Default::default()
+    };
+    if cap.albums && summary.numbered {
+        let label = if zh { "图" } else { "Picture" };
+        for (i, &number) in pictures.iter().enumerate() {
+            out.picture_labels
+                .insert(number, format!("{label} {} · ", i + 1));
+        }
+    }
+    let size = if cap.albums { 10 } else { 1 };
+    out.parts.extend(
+        pictures
+            .chunks(size)
+            .map(|group| Part::Pictures(group.to_vec())),
+    );
+    out
 }

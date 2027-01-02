@@ -866,7 +866,7 @@ async function wechatConnected(page, api) {
     assert(!/已发出|已发送|delivered|Sent/.test(handedText));
     assert.equal(api.wechatCalls.filter(call => call.action === 'test').length, 1);
 
-    api.setWechat({ last_message: Date.now() - 60000, can_send: false, waiting: 0, unconfirmed: false });
+    api.setWechat({ state: 'ok', last_message: Date.now() - 60000, can_send: false, waiting: 0, unconfirmed: false });
     const windowCallout = wc.locator('.im-callout-warn').filter({ hasText: WECHAT_WINDOW_ZH });
     await windowCallout.waitFor();
     assert.equal(await windowCallout.getAttribute('role'), 'status');
@@ -890,10 +890,11 @@ async function wechatConnected(page, api) {
     await windowError.waitFor();
     assert.equal(await windowError.textContent(), windowText, 'im_window uses the same text as can_send false');
 
-    api.setWechat({ state: 'offline' });
+    api.setWechat({ state: 'offline', can_send: false, unconfirmed: false });
     const offline = wc.locator('.im-state-offline');
     await offline.getByText('连不上微信，正在重试', { exact: true }).waitFor();
     assert.equal(await offline.getAttribute('role'), 'status');
+    assert.equal(await wc.getByText(WECHAT_WINDOW_ZH, { exact: true }).count(), 0);
     const offlineColour = await colour('.im-state-offline');
     assert.notEqual(offlineColour, okColour, 'offline and OK differ by colour');
 
@@ -901,6 +902,7 @@ async function wechatConnected(page, api) {
     const expired = wc.locator('.im-state-expired');
     await expired.getByText('登录失效，需要重新扫码', { exact: true }).waitFor();
     assert.equal(await expired.getAttribute('role'), 'status');
+    assert.equal(await wc.getByText(WECHAT_WINDOW_ZH, { exact: true }).count(), 0);
     const expiredColour = await colour('.im-state-expired');
     assert.notEqual(expiredColour, okColour, 'expired and OK differ by colour');
     await wc.getByRole('button', { name: '重新扫码', exact: true }).click();
@@ -1273,10 +1275,12 @@ async function wechatEnglish(page, api) {
     await wc.getByText('1 message is waiting for you', { exact: true }).waitFor();
     api.setWechat({ waiting: 0, unconfirmed: true });
     await wc.locator('.im-callout-warn').filter({ hasText: WECHAT_UNCONFIRMED_EN }).waitFor();
-    api.setWechat({ state: 'offline' });
+    api.setWechat({ state: 'offline', can_send: false, unconfirmed: false });
     await wc.locator('.im-state-offline').getByText('Cannot reach WeChat; retrying', { exact: true }).waitFor();
+    assert.equal(await wc.getByText(WECHAT_WINDOW_EN, { exact: true }).count(), 0);
     api.setWechat({ state: 'expired' });
     await wc.locator('.im-state-expired').getByText('Sign-in expired; scan again', { exact: true }).waitFor();
+    assert.equal(await wc.getByText(WECHAT_WINDOW_EN, { exact: true }).count(), 0);
     await wc.getByRole('button', { name: 'Scan again', exact: true }).waitFor();
     await assertInside(page);
     await assertTouchTargets(page);

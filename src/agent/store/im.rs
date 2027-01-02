@@ -58,7 +58,16 @@ pub(in crate::agent) struct Account {
 pub(in crate::agent) struct Waiting {
     pub text: String,
     pub notified: bool,
+    #[serde(default)]
+    pub paused_notice: bool,
     pub conversation: Option<u64>,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Debug)]
+pub(in crate::agent) struct LeftTask {
+    pub task: u64,
+    #[serde(default)]
+    pub silent_end: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -91,6 +100,9 @@ pub(in crate::agent) struct Link {
     pub last_message: Option<u64>,
     pub held: Option<String>,
     pub waiting: Option<Waiting>,
+    // Keep controls and delivery tied to this task after /new clears the conversation.
+    #[serde(default)]
+    pub left: Option<LeftTask>,
     // Starts are serialized and task ids increase. Only an ended task
     // advances this cursor; an answer shown during tidying is tracked apart.
     #[serde(default)]
@@ -137,6 +149,7 @@ pub(in crate::agent) struct WechatLink {
 #[derive(Clone, Serialize, Deserialize)]
 pub(in crate::agent) enum Action {
     Stop,
+    StopForNew,
     Continue(Option<String>),
 }
 
@@ -217,6 +230,9 @@ pub(in crate::agent) struct Outgoing {
     pub conversation: Option<u64>,
     pub prompt: Option<u64>,
     pub parts: Vec<Part>,
+    // Frozen with the text so retries and later albums keep its numbering.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub picture_labels: BTreeMap<u8, String>,
     pub next: usize,
     pub state: Delivery,
     pub retry: u64,

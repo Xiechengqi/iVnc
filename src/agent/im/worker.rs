@@ -345,7 +345,8 @@ impl Worker {
                         s.inner.store.im_save(l, Changes::default(), now)?;
                     }
                     if delay > 0 {
-                        l.next_send = now.saturating_add(delay);
+                        // The platform may have received the send before the connection failed.
+                        l.next_send = now.saturating_add(delay.max(cap.spacing));
                     }
                 }
                 l.sent(&s.inner.store, plan, result, now, cap)
@@ -413,14 +414,9 @@ fn photos(service: &AgentService, item: &Outgoing) -> Vec<Photo> {
                 .iter()
                 .filter_map(|n| {
                     let pic = v.pictures.iter().find(|p| p.number == *n)?;
-                    let mut caption = pic.caption.clone();
-                    if let Some(url) = v
-                        .links
-                        .pictures
-                        .get(n)
-                        .or_else(|| pic.page.as_ref().and_then(|title| v.links.pages.get(title)))
-                        .and_then(|url| super::super::sources::copied_address(url))
-                    {
+                    let mut caption = item.picture_labels.get(n).cloned().unwrap_or_default();
+                    caption.push_str(&pic.caption);
+                    if let Some(url) = answer::picture_address(&v, *n) {
                         caption.push('\n');
                         caption.push_str(&url);
                     }
@@ -819,6 +815,95 @@ impl Link {
 mod tests {
     use super::*;
     use crate::agent::store::AgentStore;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_send_keeps_the_platform_spacing_and_the_outbox_retry_in_sync() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let unavailable = axum::Router::new().fallback(|| async {
+                (
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    axum::Json(json!({})),
+                )
+            });
+            axum::serve(listener, unavailable).await.unwrap();
+        });
+        let store = Arc::new(AgentStore::in_memory());
+        let service = AgentService::with_connector(
+            store.clone(),
+            None,
+            Arc::new(|_| Arc::new(|| Box::pin(std::future::pending()))),
+        );
+        let hub = &service.inner.im;
+        hub.telegram_api.set(url.clone()).unwrap();
+        hub.wechat_api.set(url).unwrap();
+        for (platform, delay) in [(NAME, 2000), (WECHAT, 3000)] {
+            // Keep the worker on the paused monotonic clock.
+            let epoch = timestamp() + 60_000;
+            let link = Link {
+                platform: platform.into(),
+                state: State::Ok,
+                account: Some(Account {
+                    id: "42".into(),
+                    name: String::new(),
+                    language: None,
+                }),
+                last_message: Some(epoch),
+                ..Default::default()
+            };
+            store
+                .im_save(
+                    &link,
+                    Changes {
+                        enqueue: vec![notice("test", 4000)],
+                        ..Default::default()
+                    },
+                    epoch,
+                )
+                .unwrap();
+            let worker = Worker {
+                service: Arc::downgrade(&service.inner),
+                generation: 0,
+                platform,
+                epoch,
+                started: Instant::now(),
+            };
+            let (_send, outgoing) = watch::channel(());
+            let run = async {
+                if platform == NAME {
+                    worker
+                        .sender(&Telegram::new(hub, "token", "").unwrap(), outgoing)
+                        .await
+                } else {
+                    worker
+                        .sender(&Wechat::new(hub, &link).unwrap(), outgoing)
+                        .await
+                }
+            };
+            tokio::select! {
+                result = run => panic!("sender exited: {result:?}"),
+                _ = async {
+                    let started = std::time::Instant::now();
+                    while store.im_outgoing(platform).unwrap().unwrap().retry == 0 {
+                        assert!(started.elapsed() < Duration::from_secs(8), "{platform} did not schedule a retry");
+                        tokio::task::yield_now().await;
+                    }
+                } => {}
+            }
+            assert_eq!(
+                store.im_link(platform).unwrap().unwrap().next_send,
+                epoch + delay
+            );
+            assert_eq!(
+                store.im_outgoing(platform).unwrap().unwrap().retry,
+                epoch + delay
+            );
+        }
+        server.abort();
+    }
 
     #[test]
     fn network_backoff_offline_and_platform_limits() {

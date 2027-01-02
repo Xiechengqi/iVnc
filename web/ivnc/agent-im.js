@@ -740,7 +740,7 @@ export function createIm({ host, entry, client }) {
         nodes.push(facts);
         if (card.platform === 'wechat') {
             if (!value.last_message) nodes.push(callout(t().wechatFirst, 'im-callout-important'));
-            if (!value.can_send && value.last_message) nodes.push(callout(t().wechatWindow, 'im-callout-warn'));
+            if (value.state === 'ok' && !value.can_send && value.last_message) nodes.push(callout(t().wechatWindow, 'im-callout-warn'));
             if (value.waiting > 0) nodes.push(callout(t().wechatWaiting(value.waiting), ''));
             if (value.unconfirmed) nodes.push(callout(t().wechatUnconfirmed, 'im-callout-warn'));
         }
@@ -751,8 +751,10 @@ export function createIm({ host, entry, client }) {
         feedback.setAttribute('role', 'status');
         const error = element('div', '', 'schedule-error');
         error.setAttribute('role', 'alert');
-        if (card.platform === 'wechat') fillError(error, card.actionError || card.connectError, null, 'wechat');
-        else fillError(error, card.actionError);
+        if (card.platform === 'wechat') {
+            const failure = card.actionError || card.connectError;
+            if (value.state === 'ok' || failure?.code !== 'im_window') fillError(error, failure, null, 'wechat');
+        } else fillError(error, card.actionError);
         nodes.push(feedback, error, sharedActions(card));
         if (card.platform === 'telegram' && card.editingProxy) nodes.push(proxyForm(card));
         nodes.push(sharedUnlink(card));

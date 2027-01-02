@@ -3,7 +3,11 @@ use crate::agent::{engine::EngineErrorKind, schedule::Disabled, task::TaskError}
 
 pub(super) fn chinese(text: &str) -> bool {
     !text.contains(|c|matches!(c,'\u{3040}'..='\u{30ff}'|'\u{ff66}'..='\u{ff9d}'|'\u{1100}'..='\u{11ff}'|'\u{3130}'..='\u{318f}'|'\u{a960}'..='\u{a97f}'|'\u{ac00}'..='\u{d7af}'|'\u{d7b0}'..='\u{d7ff}'))
-        && text.contains(|c|matches!(c,'\u{3400}'..='\u{9fff}'|'\u{f900}'..='\u{faff}'|'\u{20000}'..='\u{323af}'))
+        && text.contains(han)
+}
+
+pub(super) fn han(c: char) -> bool {
+    matches!(c, '\u{3400}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{323af}')
 }
 
 pub(super) fn tr(zh: bool, cn: &'static str, en: &'static str) -> &'static str {
@@ -36,6 +40,14 @@ pub(super) fn buttons(id: u64, permission: bool, zh: bool) -> Vec<Button> {
             data: format!("{kind}:{id}"),
         })
         .collect()
+}
+
+pub(super) fn paused_waiting(zh: bool) -> &'static str {
+    tr(
+        zh,
+        "前面的事停住了。回复“继续”接着做，回复“停止”结束它；这句已排队。",
+        "The previous task is paused. Reply “continue” to go on with it or “stop” to end it. Your request is queued.",
+    )
 }
 
 pub(super) fn control_error(e: &ApiError, zh: bool) -> &'static str {

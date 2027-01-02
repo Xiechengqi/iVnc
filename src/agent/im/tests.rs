@@ -74,6 +74,12 @@ fn text(id: i64, s: &str) -> Incoming {
     }
 }
 fn accept(link: &mut Link, service: &AgentService, input: Incoming) {
+    let cap = if link.platform == WECHAT {
+        wechat::CAP
+    } else {
+        CAP
+    };
+    let sender = link.account.clone().unwrap();
     let offset = link.position.parse::<i64>().unwrap_or(0) + 1;
     let now = input.received;
     link.receive(
@@ -81,13 +87,13 @@ fn accept(link: &mut Link, service: &AgentService, input: Incoming) {
         Batch {
             position: offset.to_string(),
             context_token: None,
-            items: vec![(account(), input)],
+            items: vec![(sender, input)],
         },
-        CAP,
+        cap,
         now,
     )
     .unwrap();
-    link.drain(service, CAP, now).unwrap();
+    link.drain(service, cap, now).unwrap();
 }
 fn words(out: &Outgoing) -> String {
     out.parts
@@ -497,6 +503,10 @@ async fn from_chat_without_a_browser_uses_list_then_app_sends_only_the_placed_pi
     );
     let photo = fake.next("sendPhoto").await;
     assert!(photo["multipart"].as_str().unwrap().contains("Painting"));
+    assert!(!photo["multipart"]
+        .as_str()
+        .unwrap()
+        .contains("Picture 1 · "));
     assert!(!photo["multipart"].as_str().unwrap().contains("Unused"));
     let request = requests.recv().await.unwrap().json().to_string();
     assert!(request.contains("Show art") && request.contains("Gallery"));
@@ -509,6 +519,32 @@ async fn from_chat_without_a_browser_uses_list_then_app_sends_only_the_placed_pi
     assert_eq!(serde_json::to_value(list).unwrap()[0]["im"], NAME);
     fake.send(json!([update(3, 42, "/screen")]));
     fake.next("sendPhoto").await;
+    // Exercise the same saved crop with an inline placement. The sender
+    // reloads the original picture after the text part has been discarded.
+    let mut inline = view.clone();
+    inline.summary = Some("See .".into());
+    inline.placements = vec![(4, 1)];
+    {
+        let _slot = service.inner.im.telegram.slot.lock().unwrap();
+        let link = store.im_link(NAME).unwrap().unwrap();
+        store
+            .im_save(
+                &link,
+                Changes {
+                    enqueue: vec![answer::result(&inline, "", CAP)],
+                    ..Default::default()
+                },
+                timestamp(),
+            )
+            .unwrap();
+    }
+    service.inner.im.wake.send_replace(());
+    assert_eq!(fake.ringing().await["text"], "See picture 1.");
+    let photo = fake.next("sendPhoto").await;
+    assert!(photo["multipart"]
+        .as_str()
+        .unwrap()
+        .contains("Picture 1 · Painting"));
     service.im_manage(NAME, "delete", &[]).unwrap();
     assert_eq!(service.history(None).unwrap().len(), 1);
     model_server.abort();
@@ -565,6 +601,430 @@ async fn recovery_after_inbox_and_start_duplicate_and_restarted_pause() {
         .unwrap()
         .windows(TOKEN.len())
         .any(|s| s == TOKEN.as_bytes()));
+}
+
+fn take_reply(service: &AgentService, link: &Link) -> String {
+    let store = &service.inner.store;
+    let mut out = store.im_outgoing(&link.platform).unwrap().unwrap();
+    let reply = words(&out);
+    out.state = Delivery::Sent;
+    out.parts.clear();
+    store
+        .im_save(
+            link,
+            Changes {
+                delivery: Some(&out),
+                ..Default::default()
+            },
+            NOW,
+        )
+        .unwrap();
+    reply
+}
+
+async fn chat_task(second: &'static str) -> (AgentService, JoinHandle<()>) {
+    let (url, _, server) = mock_server(move |_, n| {
+        let response = match n {
+            1 => "switch \"Mail\"\n",
+            2 => second,
+            _ if second == "invalid\n" => second,
+            _ => "done \"Result\"\n",
+        };
+        vec![chat_response(response, 1, 1)]
+    })
+    .await;
+    let store = Arc::new(AgentStore::in_memory());
+    model(&store, &url);
+    let apps = FakeApps::new();
+    apps.add("mail", "Mail", AppStatus::Running);
+    let port = Arc::new(PortFactory::new(ScriptControls::default()));
+    (
+        AgentService::with_connector(store, Some(apps), factory_connector(&port)),
+        server,
+    )
+}
+
+#[tokio::test]
+async fn new_ends_a_stuck_task_once_and_the_next_request_starts_fresh() {
+    for (mut link, cap) in [(bound(), CAP), (wechat_bound(), wechat::CAP)] {
+        let (service, server) = chat_task("invalid\n").await;
+        let store = &service.inner.store;
+        accept(&mut link, &service, text(1, "查天气"));
+        let old = eventually(|| {
+            service
+                .im_task()
+                .filter(|v| v.reason == Some(PauseReason::Stuck))
+        })
+        .await;
+        link.reconcile(&service, cap, NOW, true).unwrap();
+        assert!(take_reply(&service, &link).contains("操作连续没有进展"));
+        accept(&mut link, &service, text(2, "新对话"));
+        accept(&mut link, &service, text(2, "新对话"));
+        accept(&mut link, &service, text(3, "查邮件"));
+        eventually(|| (!service.inner.im.awaiting_checkpoint(&link.platform)).then_some(())).await;
+        let mut link = store.im_link(&link.platform).unwrap().unwrap();
+        link.reconcile(&service, cap, NOW, true).unwrap();
+        link.drain(&service, cap, NOW).unwrap();
+        let ended = service.history(Some(old.id)).unwrap().pop().unwrap();
+        assert_eq!(ended.state, TaskState::Stopped);
+        assert!(ended.corrections.is_empty());
+        let new = service.im_task().unwrap();
+        assert_eq!(new.request, "查邮件");
+        assert_ne!(new.conversation, old.conversation);
+        assert_eq!(new.conversation, new.id);
+        assert!(link.left.is_none());
+        assert_eq!(
+            take_reply(&service, &link),
+            "前面停下的事已结束。下一条将开始新对话。"
+        );
+        assert!(store.im_outgoing(&link.platform).unwrap().is_none());
+        assert!(store.im_incoming(&link.platform).unwrap().is_none());
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn new_leaves_a_running_task_delivers_its_result_and_starts_the_queue() {
+    for (mut link, cap) in [(bound(), CAP), (wechat_bound(), wechat::CAP)] {
+        let (service, server) = chat_task("done \"Result\"\n").await;
+        let store = &service.inner.store;
+        accept(&mut link, &service, text(1, "check mail"));
+        let old = service.im_task().unwrap();
+        for id in [2, 2, 3] {
+            accept(&mut link, &service, text(id, "/new"));
+        }
+        for _ in 0..2 {
+            assert_eq!(
+                take_reply(&service, &link),
+                "The current task will go on. Your next request starts a new conversation."
+            );
+        }
+        let mut link = store.im_link(&link.platform).unwrap().unwrap();
+        assert!(link.is_left(&old));
+        assert_eq!(link.current(NOW), None);
+        accept(&mut link, &service, text(4, "cancel this"));
+        assert_eq!(
+            take_reply(&service, &link),
+            "Another task is running. Your request is queued."
+        );
+        accept(&mut link, &service, text(5, "stop"));
+        assert_eq!(take_reply(&service, &link), "Waiting request cancelled.");
+        assert!(link.waiting.is_none());
+        for id in [6, 6, 7] {
+            accept(
+                &mut link,
+                &service,
+                text(id, if id == 6 { "next" } else { "details" }),
+            );
+        }
+        assert_eq!(link.waiting.as_ref().unwrap().conversation, None);
+        assert!(take_reply(&service, &link).contains("queued"));
+        let done = eventually(|| service.im_task().filter(|v| v.state == TaskState::Done)).await;
+        assert_eq!(done.id, old.id);
+        assert!(done.corrections.is_empty());
+        link.reconcile(&service, cap, NOW, true).unwrap();
+        assert_eq!(take_reply(&service, &link), "Result");
+        assert!(link.left.is_none());
+        link.drain(&service, cap, NOW).unwrap();
+        let new = service.im_task().unwrap();
+        assert_eq!(new.request, "next\ndetails");
+        assert_ne!(new.conversation, old.conversation);
+        assert_eq!(new.conversation, new.id);
+        assert!(store.im_outgoing(&link.platform).unwrap().is_none());
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn a_left_task_that_pauses_after_queueing_explains_stop_once_even_across_restart() {
+    for (mut link, cap) in [(bound(), CAP), (wechat_bound(), wechat::CAP)] {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Arc::new(AgentStore::open_at(dir.path()).unwrap());
+        let task = {
+            let store = open();
+            model(&store, "http://127.0.0.1:1");
+            let service = idle(store.clone());
+            accept(&mut link, &service, text(1, "work"));
+            let task = service.im_task().unwrap();
+            accept(&mut link, &service, text(2, "新对话"));
+            assert_eq!(
+                take_reply(&service, &link),
+                "正在做的事会继续做完。下一条将开始新对话。"
+            );
+            accept(&mut link, &service, text(3, "下一件"));
+            assert_eq!(take_reply(&service, &link), "前面还有一件事在做，已排队。");
+            task
+        };
+        let store = open();
+        let service = idle(store.clone());
+        let mut link = store.im_link(&link.platform).unwrap().unwrap();
+        assert!(link.is_left(&task));
+        assert_eq!(
+            service.im_task().unwrap().reason,
+            Some(PauseReason::Restarted)
+        );
+        link.reconcile(&service, cap, NOW, true).unwrap();
+        assert_eq!(
+            take_reply(&service, &link),
+            "前面的事停住了。回复“继续”接着做，回复“停止”结束它；这句已排队。"
+        );
+        let mut link = store.im_link(&link.platform).unwrap().unwrap();
+        link.reconcile(&service, cap, NOW, true).unwrap();
+        accept(&mut link, &service, text(4, "补充"));
+        assert!(store.im_outgoing(&link.platform).unwrap().is_none());
+        accept(&mut link, &service, text(5, "停止"));
+        eventually(|| (!service.inner.im.awaiting_checkpoint(&link.platform)).then_some(())).await;
+        link.reconcile(&service, cap, NOW, true).unwrap();
+        link.drain(&service, cap, NOW).unwrap();
+        assert_eq!(take_reply(&service, &link), "Stopped.");
+        let new = service.im_task().unwrap();
+        assert_ne!(new.conversation, task.conversation);
+        assert_eq!(new.request, "下一件\n补充");
+        assert!(link.waiting.is_none() && link.left.is_none());
+    }
+}
+
+#[tokio::test]
+async fn a_left_question_accepts_only_a_quote_and_stop_cancels_the_queue() {
+    for (mut link, cap) in [(bound(), CAP), (wechat_bound(), wechat::CAP)] {
+        let (service, server) = chat_task("ask \"Where?\"\n").await;
+        accept(&mut link, &service, text(1, "ask"));
+        accept(&mut link, &service, text(2, "new"));
+        take_reply(&service, &link);
+        let question = eventually(|| service.im_task().filter(|v| v.question.is_some())).await;
+        assert!(words(&link.view(&question, cap, &[], NOW).unwrap()).contains("Where?"));
+        link.prompt = Some((question.id, Some("71".into()), NOW));
+        let mut wrong = text(3, "新的要求");
+        wrong.reply = Some("70".into());
+        accept(&mut link, &service, wrong);
+        assert_eq!(
+            take_reply(&service, &link),
+            "前面的任务在等你回答，回复（引用）那条消息就能接着做。这句已排队。"
+        );
+        accept(&mut link, &service, text(4, "停止"));
+        assert_eq!(take_reply(&service, &link), "已取消排队。");
+        assert_eq!(service.im_task().unwrap().state, TaskState::Paused);
+        accept(&mut link, &service, text(5, "new request"));
+        assert!(take_reply(&service, &link).contains("waiting for your answer"));
+        let mut reply = text(6, "here");
+        reply.reply = Some("71".into());
+        accept(&mut link, &service, reply);
+        let done = eventually(|| service.im_task().filter(|v| v.state == TaskState::Done)).await;
+        assert_eq!(done.corrections, ["here"]);
+        assert_eq!(link.waiting.as_ref().unwrap().text, "new request");
+        server.abort();
+    }
+}
+
+#[test]
+fn new_preserves_controls_and_does_not_let_a_quiet_result_promote_the_old_conversation() {
+    use crate::agent::{
+        schedule::{Rule, Run},
+        task::TaskPicture,
+    };
+    let store = AgentStore::in_memory();
+    for (mut link, cap) in [(bound(), CAP), (wechat_bound(), wechat::CAP)] {
+        let mut v = view(5);
+        v.request = "work".into();
+        v.state = TaskState::Running;
+        v.schedule = Some(Run {
+            id: "daily".into(),
+            rule: Rule::Daily {
+                time: "08:00".into(),
+                weekdays: vec![1],
+            },
+        });
+        v.picture = Some(TaskPicture {
+            number: 1,
+            jpeg: vec![1].into(),
+        });
+        link.conversation = Some(v.conversation);
+        link.last_message = Some(NOW);
+        link.route(&store, Some(&v), &mut text(1, "new"), cap)
+            .unwrap();
+        let route = |link: &mut Link, incoming: &mut Incoming| {
+            link.route(&store, Some(&v), incoming, cap).unwrap()
+        };
+        assert!(words(&route(&mut link, &mut text(2, "status"))[0]).contains("Working"));
+        assert!(matches!(
+            route(&mut link, &mut text(3, "screen"))[0].parts[0],
+            Part::Screen
+        ));
+        for (word, resume) in [("stop", false), ("continue", true)] {
+            let mut input = text(4, word);
+            route(&mut link, &mut input);
+            let Input::Control { task, action, .. } = input.input else {
+                panic!()
+            };
+            assert_eq!(task, v.id);
+            assert_eq!(matches!(action, Action::Continue(None)), resume);
+        }
+        if cap.buttons {
+            link.progress = Some(Progress {
+                task: v.id,
+                message: "31".into(),
+                edited: NOW,
+                digest: digest(""),
+                zh: false,
+            });
+            let mut stop = text(5, "");
+            stop.input = Input::Button {
+                query: "q".into(),
+                message: "31".into(),
+                data: "stop:5".into(),
+            };
+            route(&mut link, &mut stop);
+            assert!(matches!(
+                stop.input,
+                Input::Control {
+                    task: 5,
+                    action: Action::Stop,
+                    ..
+                }
+            ));
+        }
+        let later = NOW + HOUR;
+        v.state = TaskState::Done;
+        v.ended_at = Some(later);
+        v.summary = Some("Result".into());
+        assert!(words(&link.view(&v, cap, &[], later).unwrap()).contains("Result"));
+        assert!(link.left.is_none() && link.conversation.is_none());
+        link.route(&store, Some(&v), &mut text(6, "next"), cap)
+            .unwrap();
+        assert_eq!(link.waiting.unwrap().conversation, None);
+    }
+}
+
+#[test]
+fn new_ignores_unrelated_tasks_including_a_notified_schedule_and_an_assistant() {
+    use crate::agent::{
+        schedule::{Rule, Run},
+        task::TaskAssistant,
+    };
+    let store = AgentStore::in_memory();
+    for (link, cap) in [(bound(), CAP), (wechat_bound(), wechat::CAP)] {
+        for source in ["web", "assistant", "schedule", "other chat"] {
+            let mut link = link.clone();
+            let mut v = view(42);
+            v.state = TaskState::Paused;
+            v.reason = Some(PauseReason::Question);
+            v.question = Some("Where?".into());
+            match source {
+                "assistant" => {
+                    link.conversation = Some(v.conversation);
+                    link.last_message = Some(NOW);
+                    v.assistant = Some(TaskAssistant {
+                        id: "private".into(),
+                        name: "other".into(),
+                        request_id: None,
+                    });
+                }
+                "schedule" => {
+                    v.schedule = Some(Run {
+                        id: "daily".into(),
+                        rule: Rule::Daily {
+                            time: "08:00".into(),
+                            weekdays: vec![1],
+                        },
+                    });
+                    link.pause = Some((v.id, v.reason, v.revision));
+                    link.prompt = Some((v.id, Some("3".into()), NOW - 1));
+                }
+                "other chat" => v.im = Some(if cap.buttons { WECHAT } else { NAME }.into()),
+                _ => {}
+            }
+            let mut input = text(4, "/new");
+            let replies = link.route(&store, Some(&v), &mut input, cap).unwrap();
+            assert!(matches!(input.input, Input::Text(_)));
+            assert_eq!(
+                words(&replies[0]),
+                "Your next request starts a new conversation."
+            );
+            assert!(link.left.is_none());
+        }
+    }
+}
+
+#[test]
+fn a_left_permission_prompt_accepts_its_buttons_but_does_not_take_unquoted_yes() {
+    let store = AgentStore::in_memory();
+    let mut link = bound();
+    let mut v = view(9);
+    v.im = Some(NAME.into());
+    v.state = TaskState::Running;
+    link.route(&store, Some(&v), &mut text(1, "new"), CAP)
+        .unwrap();
+    v.state = TaskState::Paused;
+    v.reason = Some(PauseReason::Question);
+    v.question = Some("Proceed?".into());
+    v.permission_click = Some("Send".into());
+    let prompt = link.view(&v, CAP, &[], NOW).unwrap();
+    link.prompt = Some((9, Some("71".into()), NOW));
+    link.route(&store, Some(&v), &mut text(2, "yes"), CAP)
+        .unwrap();
+    let Part::Text(_, buttons) = &prompt.parts[0] else {
+        panic!()
+    };
+    assert_eq!(buttons.len(), 2);
+    for button in buttons {
+        let mut input = text(3, "");
+        input.input = Input::Button {
+            query: "q".into(),
+            message: "71".into(),
+            data: button.data.clone(),
+        };
+        link.route(&store, Some(&v), &mut input, CAP).unwrap();
+        assert!(
+            matches!(input.input, Input::Control { task: 9, action: Action::Continue(Some(value)), .. } if value == button.label)
+        );
+    }
+    assert_eq!(link.waiting.unwrap().text, "yes");
+}
+
+#[tokio::test]
+async fn replaying_a_new_stop_cannot_stop_a_newer_task_or_send_another_reply() {
+    let service = configured();
+    let store = &service.inner.store;
+    let mut link = bound();
+    let old = service
+        .start("first".into(), Some(&json!({"desktop":true})), None)
+        .unwrap();
+    link.conversation = Some(old.conversation);
+    link.last_message = Some(NOW);
+    service.pause().unwrap();
+    eventually(|| service.im_task().filter(|v| v.state == TaskState::Paused)).await;
+    // Crash after routing. The task ends separately before the receipt is saved.
+    let mut input = text(1, "new");
+    let enqueue = link.handle(&service, &mut input, CAP).unwrap();
+    store
+        .im_save(
+            &link,
+            Changes {
+                received: vec![input],
+                enqueue,
+                ..Default::default()
+            },
+            NOW,
+        )
+        .unwrap();
+    assert!(store.im_link(NAME).unwrap().unwrap().is_left(&old));
+    service.stop().unwrap();
+    eventually(|| service.im_task().filter(|v| v.state == TaskState::Stopped)).await;
+    let newer = service
+        .start("second".into(), Some(&json!({"desktop":true})), None)
+        .unwrap();
+    let mut link = store.im_link(NAME).unwrap().unwrap();
+    link.reconcile(&service, CAP, NOW, true).unwrap();
+    link.drain(&service, CAP, NOW).unwrap();
+    assert!(store.im_incoming(NAME).unwrap().is_none());
+    assert_eq!(
+        take_reply(&service, &link),
+        "The paused task has ended. Your next request starts a new conversation."
+    );
+    assert!(store.im_outgoing(NAME).unwrap().is_none());
+    assert_eq!(service.im_task().unwrap().id, newer.id);
+    assert_eq!(service.im_task().unwrap().state, TaskState::Running);
+    assert!(link.left.is_none() && link.conversation.is_none());
 }
 
 #[tokio::test]
@@ -890,7 +1350,7 @@ async fn html_tables_nested_links_emoji_boundaries_and_plain_fallback() {
     v.links
         .numbered
         .insert(1, "https://example.test/x?a=1&b=2".into());
-    let parts = answer::result(&v, "", CAP);
+    let parts = answer::result(&v, "", CAP).parts;
     let Part::Text(spans, _) = &parts[0] else {
         panic!()
     };
@@ -913,7 +1373,7 @@ async fn html_tables_nested_links_emoji_boundaries_and_plain_fallback() {
     );
     let long = "🖼&".repeat(3200);
     v.summary = Some(format!("**[{long}](link 1)**"));
-    let parts = answer::result(&v, "", CAP);
+    let parts = answer::result(&v, "", CAP).parts;
     assert_eq!(parts.len(), 3);
     let mut joined = String::new();
     for part in parts {
@@ -936,6 +1396,135 @@ async fn html_tables_nested_links_emoji_boundaries_and_plain_fallback() {
             if spans.iter().all(|span| span.text.chars().all(char::is_whitespace)))));
 }
 
+fn illustrated(marked: &str) -> TaskView {
+    use crate::agent::pictures::{self, Kept};
+    let mut v = view(12);
+    v.pictures = [(2, "Second"), (7, "**[商品](link 1)**")]
+        .into_iter()
+        .map(|(number, caption)| Kept {
+            number,
+            caption: caption.into(),
+            ..Default::default()
+        })
+        .collect();
+    v.links
+        .numbered
+        .insert(1, "https://example.test/store".into());
+    v.links
+        .pictures
+        .insert(7, "https://example.test/item".into());
+    let (text, positions) = pictures::marked(marked, &v.pictures);
+    v.summary = Some(text);
+    v.placements = positions;
+    v
+}
+
+#[test]
+fn picture_numbers_follow_appearance_and_wechat_details_follow_the_paragraph() {
+    let v = illustrated(
+        "😀**商品页截图见  [picture 7] 。**\n这一张[picture 7]是原图。\n\n[picture 2]\n末尾",
+    );
+    let tg = answer::result(&v, "", CAP);
+    assert_eq!(
+        words(&tg),
+        "😀商品页截图见图 1。\n这一张图 1是原图。\n\n\n末尾"
+    );
+    assert!(
+        matches!(&tg.parts[0], Part::Text(spans, _) if spans.iter().any(|s| s.bold && s.text == "商品页截图见图 1。"))
+    );
+    assert!(matches!(&tg.parts[1], Part::Pictures(ids) if ids == &[7, 2]));
+    assert_eq!(tg.picture_labels[&7], "图 1 · ");
+    assert_eq!(tg.picture_labels[&2], "图 2 · ");
+    let wc = answer::result(&v, "", wechat::CAP);
+    assert_eq!(words(&wc), "😀商品页截图见图 1。\n这一张图 1是原图。\n图 1：**[商品](link 1)** https://example.test/item\n\n图 2：Second\n末尾");
+    assert!(
+        matches!(&wc.parts[1..], [Part::Pictures(a), Part::Pictures(b)] if a == &[7] && b == &[2])
+    );
+    assert_eq!(
+        v.summary.as_deref(),
+        Some("😀**商品页截图见   。**\n这一张是原图。\n\n\n末尾")
+    );
+}
+
+#[test]
+fn pictures_next_to_links_keep_bold_utf16_offsets_and_english_spacing() {
+    let v = illustrated(
+        "First\n[picture 7]\n**See 😀  [picture 2][store](link 1)** and[picture 2] again.",
+    );
+    let tg = answer::result(&v, "", CAP);
+    assert_eq!(
+        words(&tg),
+        "First\n\nSee 😀 picture 2 store (example.test) and picture 2 again."
+    );
+    assert_eq!(tg.picture_labels[&7], "Picture 1 · ");
+    assert_eq!(tg.picture_labels[&2], "Picture 2 · ");
+    assert!(
+        matches!(&tg.parts[0], Part::Text(spans, _) if spans.iter().any(|s|
+        s.text == "store (example.test)" && s.bold && s.link.as_deref() == Some("https://example.test/store")))
+    );
+    let wc = answer::result(&v, "", wechat::CAP);
+    assert_eq!(words(&wc), "First\nPicture 1: **[商品](link 1)** https://example.test/item\nSee 😀 picture 2 store (example.test) https://example.test/store and picture 2 again.\nPicture 2: Second");
+    let v = illustrated("See [picture 2] .\r\n\r\nNext");
+    assert_eq!(
+        words(&answer::result(&v, "", wechat::CAP)),
+        "See picture 1.\nPicture 1: Second\n\nNext"
+    );
+    for (source, expected) in [
+        (
+            "See [picture 2]**[shop](link 1)**",
+            "See picture 1 shop (example.test)",
+        ),
+        (
+            "**见** [picture 2]**[商店](link 1)**",
+            "见图 1商店 (example.test)",
+        ),
+    ] {
+        let tg = answer::result(&illustrated(source), "", CAP);
+        assert_eq!(words(&tg), expected);
+        assert!(
+            matches!(&tg.parts[0], Part::Text(spans, _) if spans.iter().any(|s| s.bold && s.link.is_some()))
+        );
+    }
+}
+
+#[test]
+fn pictures_at_line_edges_keep_unnumbered_telegram_captions() {
+    let v = illustrated("[picture 2]First\nAlone\n[picture 7]\nLast [picture 2]");
+    let tg = answer::result(&v, "", CAP);
+    assert!(tg.picture_labels.is_empty());
+    assert_eq!(words(&tg), "First\nAlone\n\nLast ");
+    let wc = answer::result(&v, "", wechat::CAP);
+    assert_eq!(words(&wc), "Picture 1: Second\nFirst\nAlone\nPicture 2: **[商品](link 1)** https://example.test/item\nLast\nPicture 1: Second");
+}
+
+#[tokio::test]
+async fn telegram_upload_limits_numbered_captions_without_splitting_an_emoji() {
+    let mut fake = Fake::new().await;
+    let service = configured();
+    fake.attach(&service);
+    let bot = Telegram::new(&service.inner.im, TOKEN, "").unwrap();
+    let prefix = "Picture 1 · ";
+    let text = format!(
+        "{prefix}{}",
+        "x".repeat(1023 - prefix.encode_utf16().count())
+    );
+    assert_eq!(text.encode_utf16().count(), 1023);
+    let photo = || Photo {
+        jpeg: vec![1],
+        caption: format!("{text}😀tail"),
+    };
+    bot.pictures(&target(), "", &[photo()]).await.unwrap();
+    bot.pictures(&target(), "", &[photo(), photo()])
+        .await
+        .unwrap();
+    for method in ["sendPhoto", "sendMediaGroup"] {
+        let sent = fake.next(method).await;
+        let wire = sent["multipart"].as_str().unwrap();
+        assert!(wire.contains(&text));
+        assert!(!wire.contains("😀") && !wire.contains("tail"));
+    }
+}
+
 #[tokio::test]
 async fn photos_use_albums_and_document_fallback_and_need_explicit_placements() {
     let mut fake = Fake::new().await;
@@ -950,9 +1539,9 @@ async fn photos_use_albums_and_document_fallback_and_need_explicit_placements() 
             ..Default::default()
         });
     }
-    assert_eq!(answer::result(&v, "", CAP).len(), 1);
+    assert_eq!(answer::result(&v, "", CAP).parts.len(), 1);
     v.placements = (1..=12).map(|n| (0, n)).collect();
-    let parts = answer::result(&v, "", CAP);
+    let parts = answer::result(&v, "", CAP).parts;
     assert!(matches!(&parts[1],Part::Pictures(numbers) if numbers.len()==10));
     assert!(matches!(&parts[2],Part::Pictures(numbers) if numbers==&[11,12]));
     let photo = || Photo {
@@ -1445,6 +2034,7 @@ async fn a_late_correction_appends_to_the_waiting_request() {
     link.waiting = Some(Waiting {
         text: "first".into(),
         notified: true,
+        paused_notice: false,
         conversation: Some(77),
     });
     let store = &service.inner.store;
@@ -1479,6 +2069,7 @@ async fn an_oversized_late_correction_keeps_the_waiting_request_and_finishes_the
     link.waiting = Some(Waiting {
         text: long.clone(),
         notified: false,
+        paused_notice: false,
         conversation: Some(77),
     });
     let store = &service.inner.store;
@@ -1510,6 +2101,7 @@ async fn start_waiting_finishes_the_inbox_row_when_the_notice_was_already_sent()
     link.waiting = Some(Waiting {
         text: "first".into(),
         notified: true,
+        paused_notice: false,
         conversation: None,
     });
     let store = &service.inner.store;
@@ -1879,6 +2471,7 @@ async fn command_words_reach_the_paused_task_shown_here_despite_another_conversa
     link.waiting = Some(Waiting {
         text: "queued".into(),
         notified: true,
+        paused_notice: false,
         conversation: None,
     });
     let mut stop_waiting = text(5, "停止");
@@ -2423,9 +3016,13 @@ async fn wechat_login_digits_redirect_renewal_expiry_and_other_user() {
         .await
         .unwrap();
     eventually(|| (public()["login"]["state"] == "digits").then_some(())).await;
-    service.im_wechat_digits(br#"{"digits":"0000"}"#).unwrap();
+    let digits = service.im_get().unwrap()["wechat"].clone();
+    let wrong = service.im_wechat_digits(br#"{"digits":"0000"}"#).unwrap();
+    assert_eq!(wrong, digits);
     eventually(|| (public()["login"]["state"] == "wrong_digits").then_some(())).await;
-    service.im_wechat_digits(br#"{"digits":"1234"}"#).unwrap();
+    let retry = service.im_get().unwrap()["wechat"].clone();
+    let right = service.im_wechat_digits(br#"{"digits":"1234"}"#).unwrap();
+    assert_eq!(right, retry);
     eventually(|| {
         service
             .inner
@@ -3138,7 +3735,7 @@ fn wechat_answer_text_flattens_links_and_references_pictures_before_sending_them
             weekdays: vec![1],
         },
     });
-    let parts = answer::result(&v, "", wechat::CAP);
+    let parts = answer::result(&v, "", wechat::CAP).parts;
     let Part::Text(spans, _) = &parts[0] else {
         panic!()
     };

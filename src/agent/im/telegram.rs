@@ -133,11 +133,12 @@ impl Telegram {
                 .mime_str("image/jpeg")
                 .map_err(|_| Failure::Rejected)?;
             form = form.part(name.clone(), file);
+            let caption = caption(&photo.caption);
             if photos.len() == 1 {
-                form = form.text("caption", photo.caption.clone());
+                form = form.text("caption", caption.to_owned());
             } else {
                 media.push(
-                    json!({"type":kind,"media":format!("attach://{name}"),"caption":photo.caption}),
+                    json!({"type":kind,"media":format!("attach://{name}"),"caption":caption}),
                 );
             }
         }
@@ -163,6 +164,17 @@ impl Telegram {
         }
         items.iter().map(message_id).collect()
     }
+}
+
+fn caption(text: &str) -> &str {
+    let mut units = 0;
+    for (i, c) in text.char_indices() {
+        units += c.len_utf16();
+        if units > 1024 {
+            return &text[..i];
+        }
+    }
+    text
 }
 
 fn message_id(result: &Value) -> Result<String, Failure> {
