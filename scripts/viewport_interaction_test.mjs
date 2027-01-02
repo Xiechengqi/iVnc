@@ -120,6 +120,12 @@ async function phone(page, mode = 'fit') {
     },mode);
 }
 
+async function clock(page) {
+    const time = Date.now();
+    await page.clock.install({time});
+    await page.clock.pauseAt(time + 1000);
+}
+
 async function tapPicture(page, x, y) {
     const {video,input} = await bounds(page);
     sameRect(video,input);
@@ -175,6 +181,93 @@ const cases = [
         else assert(video.left<=0 && video.left+video.width>=area.width);
         assert(video.top<=0 && video.bottom>=area.bottom);
     }]),
+    ['phone slow taps click at normal size and while zoomed', async page => {
+        await phone(page);
+        await clock(page);
+        for (const zoomed of [false,true]) {
+            if (zoomed) await page.evaluate(()=>{fixture.pinch(100,200);fixture.clear()});
+            for (const ms of [60,400,700]) {
+                await page.evaluate(()=>fixture.touch('start',[1,195,404]));
+                await page.clock.runFor(ms);
+                await page.evaluate(()=>fixture.touch('end',[1]));
+                await page.clock.runFor(1000);
+                assert.deepEqual(await page.evaluate(()=>fixture.messages.splice(0)),
+                    ['i,1,m,640,360,1,0','i,1,m,640,360,0,0'], JSON.stringify({zoomed,ms}));
+            }
+        }
+    }],
+    ['phone fingers that were down together never click, however they lift', async page => {
+        await phone(page);
+        await clock(page);
+        const a=[1,145,404], b=[2,245,404], c=[3,195,440], bar=[2,195,530], thumb=[9,100,826];
+        // Arrays are touchstarts, 'pair' is two at once, numbers are lifted fingers.
+        for (const steps of [
+            [a,b,2,1], [a,b,1,2], ['pair',2,1], [a,bar,2,1], [a,bar,1,2],
+            [a,b,c,3,2,1], [a,b,c,1,2,3], [a,bar,c,2,3,1], [bar,a,c,3,1,2],
+            [bar,a,[4,195,560],4,1,2], // another bar finger joins a picture finger
+            // A new toolbar contact must not make the remaining finger count as alone.
+            [a,b,c,3,2,thumb,1,9],
+            // The first finger is still down after its touch was dropped.
+            [a,'cancelTouch',b,2,1],
+        ]) for (const wait of [20,120]) {
+            for (const step of steps) {
+                await page.evaluate(step=>{
+                    if (step==='cancelTouch') fixture.input.cancelTouch();
+                    else if (step==='pair') fixture.touch('start',[1,145,404],[2,245,404]);
+                    else if (Array.isArray(step)) fixture.touch('start',step);
+                    else fixture.touch('end',[step]);
+                },step);
+                await page.clock.runFor(wait);
+            }
+            await page.clock.runFor(1000);
+            const title=JSON.stringify({steps,wait});
+            assert.deepEqual((await page.evaluate(()=>fixture.messages.splice(0))).filter(m=>m!=='kr'),[],title);
+            // The next finger alone is a tap again, also beside a resting toolbar thumb.
+            await page.evaluate(thumb=>{fixture.touch('start',thumb);fixture.clear();fixture.touch('start',[1,195,404])},thumb);
+            await page.clock.runFor(400);
+            await page.evaluate(()=>fixture.touch('end',[1]));
+            await page.clock.runFor(1000);
+            assert.deepEqual(await page.evaluate(()=>{fixture.touch('end',[9]);return fixture.messages.splice(0)}),
+                ['i,1,m,640,360,1,0','i,1,m,640,360,0,0'],title);
+        }
+    }],
+    ['phone taps work beside a thumb resting in the black bar', async page => {
+        await phone(page);
+        await clock(page);
+        const start=(...p)=>page.evaluate(p=>fixture.touch('start',p),p), end=id=>page.evaluate(id=>fixture.touch('end',[id]),id);
+        const sent=async(button,title)=>{
+            await page.clock.runFor(1000);
+            assert.deepEqual(await page.evaluate(()=>fixture.messages.splice(0)),
+                button ? [`i,1,m,640,360,${button},0`,'i,1,m,640,360,0,0'] : [],title);
+        };
+        for (const [ms,button] of [[60,1],[400,1],[750,4]]) {
+            await start(2,195,530);
+            await page.clock.runFor(1000);
+            for (const round of [1,2]) { // The thumb stays for both touches.
+                await start(1,195,404);
+                await page.clock.runFor(ms);
+                await end(1);
+                await sent(button,`${ms} ms, touch ${round}`);
+            }
+            await end(2);
+            await start(1,195,404); await page.clock.runFor(ms); await end(1);
+            await sent(button,ms+' ms after the thumb lifted');
+        }
+        for (const wait of [20,200]) {
+            // The thumb lifts before the tapping finger.
+            await start(2,195,530); await start(1,195,404);
+            await page.clock.runFor(wait); await end(2);
+            await page.clock.runFor(wait); await end(1);
+            await sent(1,'thumb lifts first, '+wait);
+            // A thumb that joined a picture finger blocks that finger, not the next one.
+            await start(1,195,404); await start(2,195,530);
+            await page.clock.runFor(wait); await end(1);
+            await sent(0,'thumb joins, '+wait);
+            await start(1,195,404); await page.clock.runFor(wait); await end(1);
+            await sent(1,'next finger beside the thumb, '+wait);
+            await end(2);
+        }
+    }],
     ['phone pinch draws a 47 px login button at least 32 CSS pixels high at 2.5x', async page => {
         await phone(page);
         await page.evaluate(async()=>{

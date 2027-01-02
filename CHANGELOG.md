@@ -76,6 +76,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `apps.before-isolation.db` backup, `public-ipv4` probe and `scripts/remote_isolation_smoke.py`
 
 ### Fixed
+- Fixed slow taps doing nothing on phones and tablets. Lifting the finger before the long press now always clicks.
 - Fixed the first click or tap after choosing from a list landing at the list's old position instead of the new target.
 - Submenus that would open mostly or completely outside a narrow screen are now visible, for example in Chrome's menu on phones and tablets. A tap is now held long enough for the application to place the submenu, so the same tap does not also choose an entry.
 - Fixed a rare startup race that left an independent app running while every connection to it failed with “Connection refused”.

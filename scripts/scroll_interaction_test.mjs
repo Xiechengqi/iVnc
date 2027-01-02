@@ -88,6 +88,106 @@ function assertScroll(messages, origin, dx, dy) {
     assert(Math.abs(x - dx) < .047 && Math.abs(y - dy) < .047, messages[1]);
 }
 
+// The press timer and the event times advance together.
+async function hold(page, ms) {
+    await page.clock.runFor(ms);
+    await page.evaluate(ms => { fixture.now += ms; }, ms);
+}
+
+const slowTapCases = [
+    ['a release before the long press is one left click, later one right click', async page => {
+        for (const [ms,button] of [[60,1],[249,1],[250,1],[400,1],[749,1],[750,4],[900,4]]) {
+            await page.evaluate(() => { fixture.messages.length = 0; fixture.finger('start',120,104); });
+            await hold(page, ms);
+            await page.evaluate(() => fixture.finger('end',120,104));
+            await hold(page, 1000);
+            assert.deepEqual(await page.evaluate(() => fixture.messages),
+                [`m,120,104,${button},0`,'m,120,104,0,0'], ms+' ms');
+        }
+    }],
+    ['a slow tap allows a tremor but not 12 pixels or a return after the long press was cancelled', async page => {
+        for (const [path,clicks] of [
+            [[[6,0]], true],
+            [[[10,7]], false], // 12 px, direction still unknown
+            [[[13,9],[0,0]], false], // 16 px cancels the long press
+        ]) for (const ms of [60,600]) {
+            await page.evaluate(path => {
+                fixture.messages.length = 0;
+                fixture.finger('start',120,104);
+                for (const [dx,dy] of path) fixture.finger('move',120+dx,104+dy);
+            }, path);
+            await hold(page, ms);
+            await page.evaluate(([dx,dy]) => fixture.finger('end',120+dx,104+dy), path.at(-1));
+            await hold(page, 1000);
+            assert.deepEqual(await page.evaluate(() => fixture.messages),
+                clicks ? ['m,120,104,1,0','m,120,104,0,0'] : [], JSON.stringify([path,ms]));
+        }
+    }],
+    ['a swipe after resting 450 ms scrolls or drags without a click', async page => {
+        await page.evaluate(() => fixture.finger('start',120,104));
+        await hold(page, 450);
+        const scroll = await page.evaluate(() => {
+            fixture.finger('move',120,152);
+            fixture.finger('end',120,152,fixture.now+200);
+            fixture.input.scrollInput.flush();
+            return fixture.messages.splice(0);
+        });
+        assertScroll(scroll, '120,104', 0, -120);
+        await page.evaluate(() => fixture.finger('start',120,104));
+        await hold(page, 450);
+        await page.evaluate(() => {
+            fixture.finger('move',160,104);
+            fixture.finger('end',160,104);
+        });
+        await hold(page, 1000);
+        const drag = await page.evaluate(() => fixture.messages.map(m => m.split(',')));
+        assert(drag.every(([type,x,y]) => type === 'm' && x === '160' && y === '104'), JSON.stringify(drag));
+        // One press, then the release. Repeated positions keep the same button.
+        assert.match(drag.map(m => m[3]).join(''), /^1+0+$/);
+    }],
+    ['a finger that stopped a flick never clicks on a slow release', async page => {
+        for (const ms of [60,400,700]) {
+            await page.evaluate(() => { fixture.now += 2000; fixture.interruptFlick(); });
+            await hold(page, ms);
+            await page.evaluate(() => fixture.finger('end',120,104));
+            await hold(page, 1000);
+            assert.deepEqual(await page.evaluate(() => fixture.messages), [], ms+' ms');
+        }
+    }],
+    ['a cancelled touch, view change or detach drops the slow tap', async page => {
+        for (const action of ['touchcancel','cancelTouch','view','detach']) {
+            await page.evaluate(() => fixture.finger('start',120,104));
+            await hold(page, 200);
+            await page.evaluate(action => {
+                const {input} = fixture;
+                if (action === 'touchcancel') fixture.finger('cancel',120,104);
+                if (action === 'cancelTouch') input.cancelTouch();
+                if (action === 'view') { input.setViewActive(false); input.setViewActive(true); }
+                if (action === 'detach') { input.detach(); input.attach(); }
+            }, action);
+            await hold(page, 200);
+            if (action !== 'touchcancel') await page.evaluate(() => fixture.finger('end',120,104));
+            await hold(page, 1000);
+            assert.deepEqual(await page.evaluate(() => fixture.messages.splice(0).filter(m => m !== 'kr')), [], action);
+        }
+    }],
+    ['two slow taps are two separate clicks', async page => {
+        for (const x of [120,122]) {
+            await page.evaluate(x => fixture.finger('start',x,104), x);
+            await hold(page, 500);
+            await page.evaluate(x => fixture.finger('end',x,104), x);
+            await hold(page, 30); // The next touch releases the first click.
+        }
+        await hold(page, 1000);
+        assert.deepEqual(await page.evaluate(() => fixture.messages),
+            ['m,120,104,1,0','m,120,104,0,0','m,122,104,1,0','m,122,104,0,0']);
+        assert.equal(await page.evaluate(() => fixture.doubleTaps), 0);
+    }],
+].map(([title, run]) => ['touch – ' + title, async page => {
+    await touchClock(page);
+    await run(page);
+}]);
+
 function oneFingerCases(trackpad) {
     const mode = trackpad ? 'trackpad' : 'touch';
     const pointer = trackpad ? 'm2,0,0' : 'm,120,104';
@@ -345,6 +445,7 @@ const cases = [
         assert.deepEqual(await page.evaluate(() => fixture.messages), click);
     }],
     ...[false, true].flatMap(oneFingerCases),
+    ...slowTapCases,
     ['a one-finger horizontal swipe still drags and a second finger leaves one-finger scrolling', async page => {
         await page.evaluate(() => { fixture.clear(); fixture.touch('touchstart',[{x:40,y:40}]); fixture.touch('touchmove',[{x:80,y:46}]); fixture.touch('touchend',[{x:80,y:46}]); });
         const drag=await page.evaluate(() => fixture.messages);
