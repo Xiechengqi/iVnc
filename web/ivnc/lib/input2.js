@@ -36,6 +36,8 @@ const WHITELIST_CLASS = 'allow-native-input';
 
 const TAP_DISTANCE = 10;
 const TAP_MAX_DURATION = 250;
+// Give apps time to receive the compositor's submenu position before button release.
+const TAP_HOLD_MS = 50;
 const HORIZONTAL_DRAG_RATIO = 1.5;
 const FLING_STOP_DISTANCE = 10;
 
@@ -1250,7 +1252,7 @@ export class Input {
         this._trackpadTouches = new Map();
         this._trackpadLastTapTime = 0;
         this._trackpadTapTimeout = null;
-        this._touchReleases = new Set();
+        this._pendingTap = null;
         this._trackpadLastScrollCentroid = null;
         this._touchScrollLastCentroid = null;
         this.gestureNavigation = null;
@@ -2007,6 +2009,7 @@ export class Input {
         if (type === 'touchstart') {
             const stoppedFling = this._interruptTouchFling(now);
             if (Array.from(changedTouches).some(t => !this._insideContent(t.clientX,t.clientY))) return;
+            this._pendingTap?.release();
             if (this._trackpadTapTimeout) {
                 clearTimeout(this._trackpadTapTimeout);
                 this._trackpadTapTimeout = null;
@@ -2116,7 +2119,7 @@ export class Input {
             if (type === 'touchend' && this._trackpadTouches.size === 2 &&
                 Array.from(this._trackpadTouches.values()).every(t => !t.moved)) {
                 this.buttonMask |= (1 << 2); this.send(`m2,0,0,${this.buttonMask},0`);
-                this._releaseTap(1 << 2, 50, true);
+                this._scheduleTapRelease(1 << 2, true);
                 this._trackpadGestureMode = 'completed';
                 this._trackpadLastTapTime = 0;
             } else if (type === 'touchend' && point && this._trackpadGestureMode === 'pending' &&
@@ -2124,7 +2127,7 @@ export class Input {
                 this._trackpadLastTapTime = now;
                 this._trackpadTapTimeout = setTimeout(() => {
                     this.buttonMask |= 1; this.send(`m2,0,0,${this.buttonMask},0`);
-                    this._releaseTap(1, 50, true);
+                    this._scheduleTapRelease(1, true);
                 }, 200);
             }
 
@@ -2231,15 +2234,17 @@ export class Input {
         }
     }
 
-    _releaseTap(mask, delay, relative = false) {
-        const timer = setTimeout(() => {
-            this._touchReleases.delete(timer);
+    _scheduleTapRelease(mask, relative = false) {
+        const release = () => {
+            clearTimeout(timer);
+            this._pendingTap = null;
             if (!(this.buttonMask & mask)) return;
             this.buttonMask &= ~mask;
             if (relative) this.send(`m2,0,0,${this.buttonMask},0`);
             else this._sendMouseState();
-        }, delay);
-        this._touchReleases.add(timer);
+        };
+        const timer = setTimeout(release, TAP_HOLD_MS);
+        this._pendingTap = { timer, release };
     }
 
     cancelTouch() {
@@ -2256,8 +2261,8 @@ export class Input {
         // A delayed release must not reach a new view or connection.
         this._clearDoubleTap();
         if (this._isTwoFingerGesture && !this.use_browser_cursors) this.cursorDiv.style.visibility = 'visible';
-        for (const timer of this._touchReleases) clearTimeout(timer);
-        this._touchReleases.clear();
+        clearTimeout(this._pendingTap?.timer);
+        this._pendingTap = null;
         this._activeTouches.clear();
         this._trackpadTouches.clear();
         this._activeTouchIdentifier = null;
@@ -2301,6 +2306,7 @@ export class Input {
         if (type === 'touchstart') {
             const stoppedFling = this._interruptTouchFling(now);
             if (Array.from(event.changedTouches).some(t => !this._insideContent(t.clientX, t.clientY))) return;
+            this._pendingTap?.release();
             if (!this.use_browser_cursors && !this._useDefaultCursor) {
                 this.cursorDiv.style.display = this._cursorImageBitmap ? 'block' : 'none';
             }
@@ -2342,7 +2348,7 @@ export class Input {
                                 this.y = physicalYAtPressStart;
                                 this.buttonMask |= (1 << 2);
                                 this._sendMouseState();
-                                this._releaseTap(1 << 2, 50);
+                                this._scheduleTapRelease(1 << 2);
                             }
                         }
                         this._longPressTimer = null;
@@ -2480,7 +2486,7 @@ export class Input {
                         const origin = { clientX: startData.startX, clientY: startData.startY };
                         this._calculateTouchCoordinates(origin); this.buttonMask |= 1; this._sendMouseState(); preventDefault = true;
                         this.textInput.touch(origin);
-                        this._releaseTap(1, 10);
+                        this._scheduleTapRelease(1);
                     }
                 } else if (!swipeDetected && identifier === this._activeTouchIdentifier) {
                     this._calculateTouchCoordinates(endedTouch); this.buttonMask &= ~1; this._sendMouseState();
@@ -2535,7 +2541,7 @@ export class Input {
                                         currentActiveTouchData.longPressCompleted = true;
                                         this.x = physicalXAtPressStart; this.y = physicalYAtPressStart;
                                         this.buttonMask |= (1 << 2); this._sendMouseState();
-                                        this._releaseTap(1 << 2, 50);
+                                        this._scheduleTapRelease(1 << 2);
                                     }
                                 }
                                 this._longPressTimer = null;

@@ -54,6 +54,11 @@ impl CompositorHandler for Compositor {
             }
             if let Some(window) = self.window_for_surface(&root) {
                 window.on_commit();
+                // A geometry-only commit can move the drawn caret even if
+                // the client hasn't sent another text-input rectangle.
+                if self.device_fit {
+                    self.text_input.refresh_caret(&root);
+                }
                 *self.window_content_seq.entry(root.id()).or_default() += 1;
             }
         };
@@ -71,27 +76,13 @@ impl CompositorHandler for Compositor {
             && !self.placed_dialogs.contains(&id)
             && !self.minimized_windows.contains_key(&id)
         {
-            let window = self.window_for_surface(surface);
-            if let Some(window) = window {
-                let geometry = window.geometry();
-                if geometry.size.w > 0 && geometry.size.h > 0 {
-                    let parent = window.toplevel().unwrap().parent();
-                    let parent_geo = parent
-                        .as_ref()
-                        .and_then(|s| self.window_for_surface(s))
-                        .and_then(|w| self.space.element_geometry(&w));
-                    let area = parent_geo.or_else(|| {
-                        self.space
-                            .outputs()
-                            .next()
-                            .and_then(|o| self.space.output_geometry(o))
-                    });
-                    if let Some(area) = area {
-                        let x = area.loc.x + (area.size.w - geometry.size.w).max(0) / 2;
-                        let y = area.loc.y + (area.size.h - geometry.size.h).max(0) / 2;
-                        self.space.map_element(window, (x, y), false);
-                        self.placed_dialogs.insert(id);
+            if let Some(window) = self.window_for_surface(surface) {
+                if let Some(location) = self.dialog_location(&window) {
+                    if self.device_fit {
+                        self.shrink_dialog(&window);
                     }
+                    self.space.map_element(window, location, false);
+                    self.placed_dialogs.insert(id);
                 }
             }
         }

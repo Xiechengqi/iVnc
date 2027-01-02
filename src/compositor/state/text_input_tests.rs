@@ -11,12 +11,12 @@ use std::{
 };
 
 const REGISTRY: u32 = 2;
-const COMPOSITOR: u32 = 3;
-const SEAT: u32 = 4;
+pub(crate) const COMPOSITOR: u32 = 3;
+pub(crate) const SEAT: u32 = 4;
 const MANAGER: u32 = 5;
 const SURFACE: u32 = 6;
 const KEYBOARD: u32 = 7;
-const INPUT: u32 = 8;
+pub(crate) const INPUT: u32 = 8;
 
 #[derive(Debug, PartialEq)]
 enum Event {
@@ -28,19 +28,19 @@ enum Event {
 }
 use Event::*;
 
-struct Editor {
-    state: Compositor,
+pub(crate) struct Editor {
+    pub(crate) state: Compositor,
     display: Display<Compositor>,
-    peer: UnixStream,
+    pub(crate) peer: UnixStream,
 }
 
-fn wl_string(words: &[u32]) -> String {
+pub(crate) fn wl_string(words: &[u32]) -> String {
     let bytes = words[1..].iter().flat_map(|w| w.to_ne_bytes());
     String::from_utf8(bytes.take(words[0] as usize - 1).collect()).unwrap()
 }
 
 impl Editor {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let events = EventLoop::<Compositor>::try_new().unwrap();
         let display = Display::new().unwrap();
         let mut dh = display.handle();
@@ -91,18 +91,18 @@ impl Editor {
         editor
     }
 
-    fn request(&mut self, object: u32, opcode: u32, args: &[u32]) {
+    pub(crate) fn request(&mut self, object: u32, opcode: u32, args: &[u32]) {
         let size = (args.len() as u32 + 2) * 4;
         for word in [object, size << 16 | opcode].iter().chain(args) {
             self.peer.write_all(&word.to_ne_bytes()).unwrap();
         }
     }
 
-    fn dispatch(&mut self) {
+    pub(crate) fn dispatch(&mut self) {
         self.display.dispatch_clients(&mut self.state).unwrap();
     }
 
-    fn enable(&mut self, enabled: bool) {
+    pub(crate) fn enable(&mut self, enabled: bool) {
         self.request(INPUT, if enabled { 1 } else { 2 }, &[]);
         self.request(INPUT, 7, &[]); // commit
         self.dispatch();
@@ -119,7 +119,7 @@ impl Editor {
         self.messages();
     }
 
-    fn messages(&mut self) -> Vec<(u32, u32, Vec<u32>)> {
+    pub(crate) fn messages(&mut self) -> Vec<(u32, u32, Vec<u32>)> {
         self.display.flush_clients().unwrap();
         let mut bytes = Vec::new();
         let err = self.peer.read_to_end(&mut bytes).unwrap_err();

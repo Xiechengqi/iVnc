@@ -528,8 +528,8 @@ async function deviceFitSmoke() {
         await phone.locator('.display-notice-action').click();
         const fitted = await waitFor('phone fit in the native window', async () => {
             const state = await api(url);
-            return state.fit && state.scale === 2 && state.desktop.width === 780
-                && await surface.evaluate('innerWidth===390 && devicePixelRatio===2') && state;
+            return state.fit && state.scale === 2 && state.desktop.width === 800
+                && await surface.evaluate('innerWidth===400 && devicePixelRatio===2') && state;
         });
         const portrait = await windowSize();
         assert.deepEqual(fitted.base, saved);

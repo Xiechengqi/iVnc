@@ -166,17 +166,17 @@ impl Compositor {
 
     /// Apply active locks/confinement in surface coordinates. Relative motion
     /// is delivered separately, including deltas beyond the output boundary.
-    pub fn constrained_pointer_position(&self, next: Point<f64, Logical>) -> Point<f64, Logical> {
+    pub fn constrained_pointer_position(
+        &self,
+        next: Point<f64, Logical>,
+        same_view: bool,
+    ) -> Option<Point<f64, Logical>> {
         let pointer = self.seat.get_pointer().unwrap();
         let old = pointer.current_location();
-        let Some(surface) = pointer.current_focus() else {
-            return next;
-        };
-        let Some((under, origin)) = self.surface_under(old) else {
-            return next;
-        };
+        let surface = pointer.current_focus()?;
+        let (under, origin) = self.surface_under(old)?;
         if under != surface {
-            return next;
+            return None;
         }
         let allowed = with_pointer_constraint(&surface, &pointer, |constraint| {
             let c = constraint.filter(|c| c.is_active())?;
@@ -189,9 +189,13 @@ impl Compositor {
         // Hit testing can visit this surface again. with_pointer_constraint
         // holds Smithay's surface state lock for the entire callback.
         match allowed {
-            None => next,
-            Some(true) if self.surface_under(next).is_some_and(|(s, _)| s == surface) => next,
-            Some(_) => old,
+            None => None,
+            Some(true)
+                if same_view && self.surface_under(next).is_some_and(|(s, _)| s == surface) =>
+            {
+                None
+            }
+            Some(_) => Some(old),
         }
     }
 

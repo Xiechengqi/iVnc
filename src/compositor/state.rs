@@ -7,7 +7,7 @@ use std::{
 };
 
 use smithay::{
-    desktop::{PopupManager, Space, Window, WindowSurfaceType},
+    desktop::{PopupGrab, PopupManager, Space, Window, WindowSurfaceType},
     input::{pointer::PointerHandle, Seat, SeatState},
     reexports::{
         calloop::{generic::Generic, EventLoop, Interest, LoopSignal, Mode, PostAction},
@@ -35,6 +35,8 @@ pub struct Compositor {
     pub display_handle: DisplayHandle,
 
     pub space: Space<Window>,
+    pub device_fit: bool,
+    pub(super) pointer_view: Option<(Window, super::view::WindowView)>,
     pub loop_signal: LoopSignal,
 
     // Smithay protocol state
@@ -46,6 +48,9 @@ pub struct Compositor {
     pub data_device_state: DataDeviceState,
     pub xdg_decoration_state: XdgDecorationState,
     pub popups: PopupManager,
+    /// Latest explicit popup grab, kept so client-side destruction can be
+    /// completed before the next input event.
+    pub popup_grab: Option<PopupGrab<Compositor>>,
     pub text_input: super::text_input::TextInputState,
     pub cursor_shape: smithay::wayland::cursor_shape::CursorShapeManagerState,
     pub viewporter: smithay::wayland::viewporter::ViewporterState,
@@ -156,6 +161,8 @@ impl Compositor {
             start_time,
             display_handle: dh,
             space,
+            device_fit: false,
+            pointer_view: None,
             loop_signal,
             socket_name,
             compositor_state,
@@ -178,6 +185,7 @@ impl Compositor {
             last_user_serial: None,
             cursor_dirty: true,
             popups,
+            popup_grab: None,
             seat,
             cursor_status: smithay::input::pointer::CursorImageStatus::default_named(),
             needs_redraw: false,
@@ -240,13 +248,11 @@ impl Compositor {
         &self,
         pos: Point<f64, Logical>,
     ) -> Option<(WlSurface, Point<f64, Logical>)> {
-        self.space
-            .element_under(pos)
-            .and_then(|(window, location)| {
-                window
-                    .surface_under(pos - location.to_f64(), WindowSurfaceType::ALL)
-                    .map(|(s, p)| (s, (p + location).to_f64()))
-            })
+        self.window_under(pos).and_then(|(window, location)| {
+            window
+                .surface_under(pos - location.to_f64(), WindowSurfaceType::ALL)
+                .map(|(s, p)| (s, (p + location).to_f64()))
+        })
     }
 }
 

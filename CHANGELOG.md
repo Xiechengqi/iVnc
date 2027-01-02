@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - Connect private Telegram and WeChat ClawBot (iLink) chats to [AI operation](docs/IM.md) to start and continue tasks, answer questions, and receive scheduled results and pictures.
+- [Fit to this screen](docs/DISPLAY_ADAPTATION.md) keeps oversized windows and dialogs fully visible on phones and gives Chrome enough space to open its file chooser.
 - Phones and tablets can [paste text into applications and the web terminal](docs/CLIPBOARD.md#手机和平板粘贴) from the round tool menu, also over plain HTTP.
 - The [built-in Chinese keyboard](docs/MOBILE_INPUT.md#内置键盘) recognizes modern words and everyday phrases. Tap the arrow beside the suggestions to browse up to 200 candidates without moving the keys.
 - The x86_64 Linux binary now reports missing libraries and GStreamer encoders in English or Chinese, with a single installation command for recognized distributions. The check recognizes legacy OpenH264 plugins on Enterprise Linux 9 and preserves existing PipeWire-Pulse installations. Unsupported systems get compatibility details and a Docker example. The release requires glibc 2.34+. On arm64 the kernel returns `Exec format error` before diagnostics can run. [Deployment guide](docs/DEPLOYMENT.md#依赖安装)
@@ -75,6 +76,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `apps.before-isolation.db` backup, `public-ipv4` probe and `scripts/remote_isolation_smoke.py`
 
 ### Fixed
+- Fixed the first click or tap after choosing from a list landing at the list's old position instead of the new target.
+- Submenus that would open mostly or completely outside a narrow screen are now visible, for example in Chrome's menu on phones and tablets. A tap is now held long enough for the application to place the submenu, so the same tap does not also choose an entry.
 - Fixed a rare startup race that left an independent app running while every connection to it failed with “Connection refused”.
 - The [built-in mobile keyboard](docs/MOBILE_INPUT.md#内置键盘) keeps the keys in place while typing Chinese. Pinyin and candidates stay readable over any background, and the toolbar is accessible when there are no candidates.
 - The [web terminal](docs/TERMINAL.md) opens with the default settings for non-root users, skips inaccessible working directories and unusable shells, and shows the reason below the retry prompt if startup fails.

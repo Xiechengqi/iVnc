@@ -26,6 +26,8 @@ mod startup;
 mod terminal;
 mod transport;
 mod uplink;
+#[cfg(test)]
+mod view_tests;
 mod web;
 mod web_app;
 mod webrtc;
@@ -424,7 +426,9 @@ fn run(
     let display: Display<Compositor> = Display::new()?;
     let mut comp = Compositor::new(&mut event_loop, display);
 
-    let mut backend = HeadlessBackend::new(width, height, shared_state.display.snapshot().scale)?;
+    let initial = shared_state.display.snapshot();
+    comp.device_fit = initial.fit.is_some();
+    let mut backend = HeadlessBackend::new(width, height, initial.scale)?;
     let _output_global = backend
         .output()
         .create_global::<Compositor>(&comp.display_handle);
@@ -651,6 +655,10 @@ fn run(
         comp.clipboard_paste.poll(Instant::now());
         comp.space.refresh();
         comp.popups.cleanup();
+        comp.finish_popup_grab();
+        if comp.device_fit && comp.needs_redraw {
+            comp.refresh_pointer(None);
+        }
         comp.display_handle.flush_clients().ok();
 
         let had_input = {
@@ -848,6 +856,10 @@ fn run(
         let scale = resize.as_ref().map_or(previous.scale, |r| r.target.scale);
         let size_changed = target != previous.desktop;
         let layout_changed = size_changed || scale != previous.scale;
+        let fit = resize
+            .as_ref()
+            .map_or(previous.fit.is_some(), |r| r.fit.is_some());
+        let fit_changed = fit != comp.device_fit;
         let (w, h, fps, bitrate) = shared_state.video_parameters(target.width, target.height);
         let current = pipeline.config();
         let format_changed = (
@@ -929,12 +941,15 @@ fn run(
                     }
                     rtp.reset();
                 }
-                if layout_changed {
+                if layout_changed || fit_changed {
                     comp.release_pointer_constraint();
                     prev_cursor_pos.reset_remainder();
-                    backend.apply_resize(prepared, scale);
-                    comp.refresh_fractional_scale();
-                    comp.resize_windows();
+                    if layout_changed {
+                        backend.apply_resize(prepared, scale);
+                        comp.refresh_fractional_scale();
+                    }
+                    comp.update_windows(fit, layout_changed);
+                    comp.refresh_pointer(Some(prev_cursor_pos.physical()));
                     comp.cursor_dirty = true;
                     comp.text_input.dirty = true;
                     backend.send_frame_callbacks(&comp);
@@ -952,7 +967,7 @@ fn run(
                 if resize.is_none() {
                     display_changed |= shared_state.display.set_encoded(display::Size::new(w, h));
                 }
-                comp.needs_redraw |= rebuild || layout_changed;
+                comp.needs_redraw |= rebuild || layout_changed || fit_changed;
                 comp.taskbar_dirty |= rebuild || layout_changed;
                 video_update_retry_at = Instant::now();
                 info!(
@@ -1301,7 +1316,7 @@ fn drain_input_events(
                 let (x, y) = inject_pointer_motion(
                     state,
                     &ev,
-                    shared,
+                    shared.display_size(),
                     injector.prev_cursor_pos,
                     serial,
                     time,
@@ -1503,7 +1518,7 @@ fn drain_input_events(
 fn inject_pointer_motion(
     state: &mut Compositor,
     ev: &InputEventData,
-    shared: &Arc<web::SharedState>,
+    desktop: (u32, u32),
     prev_cursor_pos: &mut PointerPosition,
     serial: smithay::utils::Serial,
     time: u32,
@@ -1513,13 +1528,15 @@ fn inject_pointer_motion(
     let (next, delta) = prev_cursor_pos.motion(
         (ev.mouse_x, ev.mouse_y),
         ev.text == "relative",
-        shared.display_size(),
+        desktop,
         scale,
-        ptr.current_location(),
+        // Smithay delivers relative motion to the previous focus.
+        state.pointer_output(ptr.current_location()),
+        state.pointer_scale(),
     );
-    let pos = state.constrained_pointer_position(next);
-    if pos != next {
-        prev_cursor_pos.constrained(pos, scale);
+    let (pos, constrained) = state.pointer_scene(next);
+    if constrained {
+        prev_cursor_pos.constrained(state.pointer_output(pos), scale);
     }
     let under = state.surface_under(pos);
     ptr.relative_motion(
@@ -1598,7 +1615,7 @@ impl AgentInjector for MainAgentInjector<'_> {
         inject_pointer_motion(
             self.state,
             &ev,
-            self.shared,
+            self.shared.display_size(),
             self.prev_cursor_pos,
             smithay::utils::SERIAL_COUNTER.next_serial(),
             self.time_ms(now),
@@ -1818,8 +1835,13 @@ fn inject_button(
     // because Chromium routes keyboard events based on which wl_surface has keyboard focus.
     // Using a subsurface would cause Chromium to ignore key events entirely.
     if ev.button_pressed {
+        // Input can already be queued when a scaled window closes or changes
+        // shape. Rebase the stationary pointer before choosing its target.
+        if state.device_fit {
+            state.refresh_pointer(None);
+        }
         let pos = state.seat.get_pointer().unwrap().current_location();
-        if let Some((window, _)) = state.space.element_under(pos) {
+        if let Some((window, _)) = state.window_under(pos) {
             if let Some(toplevel) = window.toplevel() {
                 let wl_surface = toplevel.wl_surface().clone();
                 let keyboard = state.seat.get_keyboard().unwrap();
@@ -1843,6 +1865,9 @@ fn inject_button(
         },
     );
     ptr.frame(state);
+    if state.device_fit && !ev.button_pressed && !ptr.is_grabbed() {
+        state.refresh_pointer(None);
+    }
 }
 
 fn inject_scroll(state: &mut Compositor, ev: &InputEventData, time: u32) {
