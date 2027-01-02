@@ -1620,6 +1620,7 @@ async function illustratedAnswer(page, api, base) {
     await page.evaluate(() => Object.defineProperty(window, 'devicePixelRatio', { value: 8, configurable: true }));
     for (const [img, width] of [[small, 120], [images.first(), Math.max(200, boxes[0].width)]]) {
         await img.click();
+        await page.waitForFunction(() => document.querySelector('.chat-zoom img')?.naturalWidth);
         assert(Math.abs((await page.locator('.chat-zoom img').boundingBox()).width - width) < 1);
         await page.keyboard.press('Escape');
     }
