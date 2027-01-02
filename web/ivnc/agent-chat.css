@@ -196,8 +196,9 @@
 }
 .chat-pictures figure { min-width: 0; margin: 0; }
 .chat-pictures figure:only-child { max-width: 460px; }
-.agent-chat .chat-enlarge { display: block; width: 100%; padding: 0; cursor: zoom-in; overflow: hidden; background: var(--chat-bg); }
-.chat-enlarge img { display: block; width: 100%; height: auto; object-fit: contain; max-height: 42vh; }
+/* A picture is never drawn wider than its own pixels. The button has a border around it. */
+.agent-chat .chat-enlarge { display: block; width: 100%; max-width: max(44px, calc(var(--own-width) + 2px)); min-height: 44px; padding: 0; cursor: zoom-in; overflow: hidden; background: var(--chat-bg); }
+.chat-enlarge img { display: block; width: 100%; max-width: var(--own-width); height: auto; object-fit: contain; max-height: 42vh; }
 .chat-pictures figcaption { margin-top: 4px; font-weight: 500; }
 .chat-origin { color: var(--chat-muted); }
 .chat-origin .chat-source bdi:last-child { display: block; }

@@ -5,7 +5,7 @@ use super::{
         EventHub, LeaseLifetime, CONNECT_TIMEOUT, RENEW_INTERVAL, REQUEST_TIMEOUT,
     },
     protocol::{
-        self, ClientMessage, PictureHeader, ServerMessage, CLIENT_MESSAGE_LIMIT,
+        self, ClientMessage, Exact, PictureHeader, ServerMessage, CLIENT_MESSAGE_LIMIT,
         WORKER_MESSAGE_LIMIT,
     },
 };
@@ -457,6 +457,7 @@ async fn handle_request(shared: Arc<ServerShared>, request: ClientMessage) {
             id,
             max_side,
             region,
+            exact,
         } => {
             let permit = shared.fetches.clone().try_acquire_owned();
             let Ok(permit) = permit else {
@@ -466,7 +467,11 @@ async fn handle_request(shared: Arc<ServerShared>, request: ClientMessage) {
                 });
                 return;
             };
-            match shared.local.fetch(max_side, region).await {
+            let picture = match exact {
+                Some(exact) => shared.local.fetch_exact(exact).await,
+                None => shared.local.fetch(max_side, region).await,
+            };
+            match picture {
                 Ok(picture) => match protocol::encode_picture(id, &picture) {
                     Ok(bytes) => {
                         if shared
@@ -622,6 +627,20 @@ impl WorkerPort {
         max_side: u32,
         region: Option<NormalizedRect>,
     ) -> Result<Picture, AgentError> {
+        self.request_picture(max_side, region, None).await
+    }
+
+    pub async fn fetch_exact(&self, max_side: u32, exact: Exact) -> Result<Picture, AgentError> {
+        self.request_picture(max_side, Some(protocol::WHOLE), Some(exact))
+            .await
+    }
+
+    async fn request_picture(
+        &self,
+        max_side: u32,
+        region: Option<NormalizedRect>,
+        exact: Option<Exact>,
+    ) -> Result<Picture, AgentError> {
         self.lease_id()?;
         let (id, receiver) = self.register(PendingRequest::Fetch)?;
         self.send_message(
@@ -629,6 +648,7 @@ impl WorkerPort {
                 id,
                 max_side,
                 region,
+                exact,
             },
             id,
         )?;
@@ -1269,6 +1289,7 @@ async fn connect_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compositor::sharp::SharpPicture;
     use crate::{
         compositor::{
             agent_seat::{AgentEvent, AgentRequest},
@@ -1381,6 +1402,16 @@ mod tests {
     ) {
         while let Some(request) = requests.recv().await {
             match request {
+                // Frame 0 stands for a window that stays as it is.
+                AgentRequest::Sharp { request, .. } => {
+                    if request.frame != 0 {
+                        let _ = request.reply.send(Arc::new(SharpPicture {
+                            pixels: vec![40; 192 * 120 * 4],
+                            width: 96,
+                            height: 60,
+                        }));
+                    }
+                }
                 AgentRequest::Acquire { events } => {
                     fake.acquire_seen.notify_one();
                     if fake.hold_acquire.load(Ordering::Relaxed) {
@@ -1859,6 +1890,44 @@ mod tests {
             AgentPortEvent::Closed
         ));
         assert!(events.recv().await.is_none());
+        fixture.stop();
+    }
+
+    #[tokio::test]
+    async fn exact_pixels_of_a_region_arrive_without_loss() {
+        let fixture = fixture().await;
+        let (port, _events) = fixture.connect().await;
+        let _lease = match port.acquire().await.unwrap() {
+            AcquireOutcome::Acquired(lease) => lease,
+            AcquireOutcome::Busy => panic!("fresh port is busy"),
+        };
+        push_frame(&fixture.shared, 96, 60, 3).await;
+        let region = NormalizedRect {
+            x1: 250,
+            y1: 500,
+            x2: 750,
+            y2: 1000,
+        };
+        let get = |sharp| port.fetch_exact(96, Exact { region, sharp });
+        let native = get(None).await.unwrap();
+        assert_eq!((native.width, native.height), (96, 60));
+        let image = image::load_from_memory(&native.jpeg).unwrap().into_rgb8();
+        assert_eq!(image.dimensions(), (48, 30));
+        let desktop = pixels(96, 60, 3);
+        for (x, y, p) in image.enumerate_pixels() {
+            let at = ((y as usize + 30) * 96 + x as usize + 24) * 4;
+            assert_eq!(p.0, [desktop[at + 2], desktop[at + 1], desktop[at]]);
+        }
+
+        let sharp = get(Some(1)).await.unwrap();
+        assert_eq!((sharp.image_width, sharp.image_height), (96, 60));
+        assert_eq!((sharp.width, sharp.height), (96, 60));
+        let image = image::load_from_memory(&sharp.jpeg).unwrap().into_rgb8();
+        assert!(image.pixels().all(|p| p.0 == [40; 3]));
+
+        // A window that cannot do it costs neither the connection nor the time-out.
+        assert!(matches!(get(Some(0)).await, Err(AgentError::Server(_))));
+        assert!(get(None).await.is_ok());
         fixture.stop();
     }
 

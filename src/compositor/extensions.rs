@@ -104,7 +104,7 @@ impl XdgActivationHandler for Compositor {
 }
 delegate_xdg_activation!(Compositor);
 
-fn prefer_scale(surface: &WlSurface, value: f64) {
+pub(super) fn prefer_scale(surface: &WlSurface, value: f64) {
     with_states(surface, |states| {
         with_fractional_scale(states, |scale| scale.set_preferred_scale(value))
     });

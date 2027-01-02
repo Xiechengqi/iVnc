@@ -837,6 +837,7 @@ fn new_preserves_controls_and_does_not_let_a_quiet_result_promote_the_old_conver
         v.picture = Some(TaskPicture {
             number: 1,
             jpeg: vec![1].into(),
+            native: None,
         });
         link.conversation = Some(v.conversation);
         link.last_message = Some(NOW);

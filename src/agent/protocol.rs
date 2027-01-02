@@ -34,8 +34,27 @@ pub(crate) enum ClientMessage {
         id: u64,
         max_side: u32,
         region: Option<NormalizedRect>,
+        /// A worker that does not know this field answers the other two.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exact: Option<Exact>,
     },
 }
+
+/// Pixels for a kept picture, without encoding loss.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Exact {
+    pub region: NormalizedRect,
+    /// Twice the density of the desktop, for the frame the model saw.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sharp: Option<u64>,
+}
+
+pub(crate) const WHOLE: NormalizedRect = NormalizedRect {
+    x1: 0,
+    y1: 0,
+    x2: 1000,
+    y2: 1000,
+};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -190,6 +209,42 @@ mod tests {
             let header: PictureHeader = serde_json::from_value(old).unwrap();
             assert_eq!(header.scale, 1.0);
         }
+    }
+
+    #[test]
+    fn an_older_worker_answers_an_exact_request_with_the_whole_desktop() {
+        #[derive(Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum Older {
+            Fetch {
+                max_side: u32,
+                region: Option<NormalizedRect>,
+            },
+        }
+        let exact = Exact {
+            region: NormalizedRect {
+                x1: 1,
+                y1: 2,
+                x2: 3,
+                y2: 4,
+            },
+            sharp: Some(7),
+        };
+        let message = text(&ClientMessage::Fetch {
+            id: 1,
+            max_side: 1920,
+            region: Some(WHOLE),
+            exact: Some(exact),
+        })
+        .unwrap();
+        let Older::Fetch { max_side, region } = serde_json::from_str(&message).unwrap();
+        assert_eq!((max_side, region), (1920, Some(WHOLE)));
+        // And an older iVnc never asks for it.
+        let older = r#"{"type":"fetch","id":1,"max_side":9,"region":null}"#;
+        assert!(matches!(
+            serde_json::from_str(older).unwrap(),
+            ClientMessage::Fetch { exact: None, .. }
+        ));
     }
 
     #[test]

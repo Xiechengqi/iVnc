@@ -252,6 +252,9 @@ function createPicture(root) {
             const detail = node('img', '');
             detail.alt = img.alt;
             detail.src = img.src;
+            // At most two screen pixels for one of the picture, but no smaller than in the chat.
+            const width = Math.max(img.clientWidth, 2 * img.naturalWidth / devicePixelRatio);
+            detail.style.maxWidth = `min(98vw, ${width}px)`;
             dialog.replaceChildren(close, detail);
             dialog.setAttribute('aria-label', img.alt);
             close.setAttribute('aria-label', tr('close'));
@@ -304,6 +307,7 @@ function renderPictures(parent, numbers, card, picture) {
         const enlarge = button('chat-enlarge', '', () => picture.enlarge(enlarge, img));
         enlarge.setAttribute('aria-label', t().enlargeAnswer(info.caption));
         enlarge.append(img);
+        enlarge.style.setProperty('--own-width', info.width + 'px');
         const caption = node('figcaption', '', info.caption);
         figure.append(enlarge, caption);
         if (info.page) {

@@ -20,6 +20,8 @@ use std::{
 };
 use tokio::sync::watch;
 
+use super::sharp::SharpPicture;
+
 pub const GRID_WIDTH: usize = 96;
 pub const GRID_HEIGHT: usize = 60;
 const GRID_CELLS: usize = GRID_WIDTH * GRID_HEIGHT;
@@ -35,6 +37,12 @@ const PROCESS_INTERVAL: Duration = Duration::from_millis(33);
 const REMEMBERED_FRAMES: usize = 8;
 const REMEMBERED_WIDTH: usize = 960;
 const FETCH_CACHE_ENTRIES: usize = 8;
+/// Three bytes each have to fit in one message of a worker, even as noise.
+const EXACT_PIXELS: f64 = 4_000_000.0;
+/// Squares of a redrawn desktop, and how much one may differ on average while it
+/// still shows the same. Text moved by one pixel differs by about 30.
+const REDRAWN_BLOCK: usize = 8;
+const REDRAWN_LIMIT: u32 = 16;
 const STALENESS_RADIUS: f32 = 24.0;
 /// Grey levels a remembered pixel must move before it counts as different.
 const STALENESS_PIXEL_DIFF: u8 = 16;
@@ -124,7 +132,7 @@ pub struct NormalizedRect {
 }
 
 impl NormalizedRect {
-    fn valid(self) -> bool {
+    pub(crate) fn valid(self) -> bool {
         self.x1 < self.x2 && self.y1 < self.y2 && self.x2 <= 1000 && self.y2 <= 1000
     }
 }
@@ -518,6 +526,8 @@ struct FrameSnapshot {
 struct Control {
     slot: Option<FrameInput>,
     input_at: Option<Instant>,
+    /// What the next frame is compared with instead of the previous one.
+    redrawn: Option<Grid>,
     detector: Option<ChangeDetector>,
     shutdown: bool,
     running: bool,
@@ -530,6 +540,7 @@ impl Default for Control {
         Self {
             slot: None,
             input_at: None,
+            redrawn: None,
             detector: None,
             shutdown: true,
             running: false,
@@ -583,6 +594,7 @@ struct FetchKey {
     region: Option<NormalizedRect>,
 }
 
+#[derive(Clone)]
 struct RememberedFrame {
     width: u32,
     height: u32,
@@ -612,6 +624,37 @@ impl RememberedFrames {
         while self.order.len() > REMEMBERED_FRAMES {
             if let Some(old) = self.order.pop_front() {
                 self.frames.remove(&old);
+            }
+        }
+    }
+
+    /// What looked like `before` now looks like `after`.
+    fn redrawn(&mut self, before: &FrameSnapshot, after: &[u8]) {
+        for frame in self.frames.values_mut() {
+            if (frame.width, frame.height) != (before.width, before.height) {
+                continue;
+            }
+            let frame = Arc::make_mut(frame);
+            let sample = |pixels, cx, cy| {
+                sample_gray_cell(
+                    pixels,
+                    before.width as usize,
+                    before.height as usize,
+                    frame.copy_width,
+                    frame.copy_height,
+                    cx,
+                    cy,
+                )
+            };
+            for (i, pixel) in frame.pixels.iter_mut().enumerate() {
+                let (cx, cy) = (i % frame.copy_width, i / frame.copy_width);
+                let old = sample(&before.pixels, cx, cy);
+                if pixel.abs_diff(old) <= STALENESS_PIXEL_DIFF {
+                    let new = sample(after, cx, cy);
+                    if new != old {
+                        *pixel = new;
+                    }
+                }
             }
         }
     }
@@ -731,6 +774,60 @@ impl Observer {
         self.frame_cv.notify_one();
     }
 
+    /// The window drew its content anew for another density and back. Some images
+    /// may come from another file now. What still looks the same must count
+    /// neither as a change nor as a reason to refuse a click.
+    pub fn redrawn(&self, pixels: &[u8]) {
+        let Some(before) = self.latest.read().unwrap().clone() else {
+            return;
+        };
+        if pixels.len() != before.pixels.len() {
+            return;
+        }
+        let (width, height) = (before.width as usize, before.height as usize);
+        let mut after = Vec::new();
+        for top in (0..height).step_by(REDRAWN_BLOCK) {
+            for left in (0..width).step_by(REDRAWN_BLOCK) {
+                let side = REDRAWN_BLOCK.min(width - left);
+                let rows = (top..height.min(top + REDRAWN_BLOCK)).map(|y| {
+                    let start = (y * width + left) * 4;
+                    start..start + side * 4
+                });
+                let differ: u32 = rows
+                    .clone()
+                    .flatten()
+                    .map(|i| u32::from(before.pixels[i].abs_diff(pixels[i])))
+                    .sum();
+                // Three of four bytes are colours.
+                if differ > 0 && differ <= REDRAWN_LIMIT * 3 * (side * rows.len()) as u32 {
+                    if after.is_empty() {
+                        after.clone_from(&before.pixels);
+                    }
+                    rows.for_each(|row| after[row.clone()].copy_from_slice(&pixels[row]));
+                }
+            }
+        }
+        if after.is_empty() {
+            return;
+        }
+        let Ok(grid) = reduce_grid(&after, before.width, before.height) else {
+            return;
+        };
+        self.remembered.lock().unwrap().redrawn(&before, &after);
+        if let Some(reference) = &mut *self.reference_grid.lock().unwrap() {
+            if (reference.width, reference.height) == (grid.width, grid.height) {
+                for (i, cell) in reference.cells.iter_mut().enumerate() {
+                    *cell += grid.cells[i] - before.grid.cells[i];
+                }
+            }
+        }
+        if let Some(latest) = &mut *self.latest.write().unwrap() {
+            latest.pixels = Arc::new(after);
+            latest.grid = Arc::new(grid.clone());
+        }
+        self.control.lock().unwrap().redrawn = Some(grid);
+    }
+
     /// CPU-bound encoding; callers on async threads must use a blocking thread.
     pub fn fetch(&self, max_side: u32, region: Option<NormalizedRect>) -> Result<Picture, String> {
         if max_side == 0 {
@@ -754,6 +851,11 @@ impl Observer {
             return self.picture(frame, jpeg, max_side, region);
         }
 
+        // Before the slow part, so that `redrawn` can't come in between.
+        if region.is_none() {
+            self.remember_full_frame(&frame);
+            *self.reference_grid.lock().unwrap() = Some((*frame.grid).clone());
+        }
         let (jpeg, image_width, image_height) =
             encode_picture(&frame.pixels, frame.width, frame.height, max_side, region)?;
         let jpeg: Arc<[u8]> = Arc::from(jpeg);
@@ -761,10 +863,6 @@ impl Observer {
             .lock()
             .unwrap()
             .insert(key, Arc::clone(&jpeg));
-        if region.is_none() {
-            self.remember_full_frame(&frame);
-            *self.reference_grid.lock().unwrap() = Some((*frame.grid).clone());
-        }
         Ok(Picture {
             jpeg,
             frame: frame.frame,
@@ -773,6 +871,56 @@ impl Observer {
             scale: frame.scale,
             image_width,
             image_height,
+            scene: frame.scene,
+        })
+    }
+
+    /// A region without encoding loss, for a kept picture: from `sharp` at its
+    /// higher density, otherwise as the desktop shows it. The `jpeg` field
+    /// holds a PNG. Costs CPU time like `fetch`.
+    pub fn exact(
+        &self,
+        region: NormalizedRect,
+        sharp: Option<&SharpPicture>,
+    ) -> Result<Picture, String> {
+        let frame = self
+            .latest
+            .read()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| "no observed frame".to_string())?;
+        let (pixels, width, height, factor) = match sharp {
+            Some(s) => (&s.pixels, s.width, s.height, super::sharp::FACTOR),
+            None => (&*frame.pixels, frame.width, frame.height, 1),
+        };
+        let (x, y, w, h) = pixel_region(width, height, Some(region))?;
+        let f = factor as usize;
+        let mut image = crop_rgb(
+            pixels,
+            width as usize * f,
+            x * f,
+            y * f,
+            w as usize * f,
+            h as usize * f,
+        );
+        let size = f64::from(image.width()) * f64::from(image.height());
+        if size > EXACT_PIXELS {
+            let fit = (EXACT_PIXELS / size).sqrt();
+            let side = |n: u32| ((f64::from(n) * fit) as u32).max(1);
+            image = resize_rgb_smooth(&image, side(image.width()), side(image.height()));
+        }
+        let mut png = Vec::new();
+        image
+            .write_with_encoder(image::codecs::png::PngEncoder::new(&mut png))
+            .map_err(|e| e.to_string())?;
+        Ok(Picture {
+            jpeg: png.into(),
+            frame: frame.frame,
+            width,
+            height,
+            scale: frame.scale,
+            image_width: image.width(),
+            image_height: image.height(),
             scene: frame.scene,
         })
     }
@@ -1033,6 +1181,7 @@ impl Observer {
     fn stop_inside_control_lock(&self, control: &mut Control) {
         control.slot = None;
         control.input_at = None;
+        control.redrawn = None;
         self.latest.write().unwrap().take();
         self.reference_grid.lock().unwrap().take();
         self.fetch_cache.lock().unwrap().clear();
@@ -1096,7 +1245,7 @@ fn worker_main(weak: Weak<Observer>) {
         .take()
         .unwrap_or_else(|| ChangeDetector::new(1));
     loop {
-        let (input, input_at) = {
+        let (input, input_at, redrawn) = {
             let mut control = observer.control.lock().unwrap();
             loop {
                 if control.shutdown {
@@ -1114,7 +1263,7 @@ fn worker_main(weak: Weak<Observer>) {
                     control.taken_generation += 1;
                     observer.frame_cv.notify_all();
                     let input_at = control.input_at.take_if(|at| *at <= input.at);
-                    break (input, input_at);
+                    break (input, input_at, control.redrawn.take());
                 }
                 control = observer.frame_cv.wait(control).unwrap();
             }
@@ -1122,6 +1271,9 @@ fn worker_main(weak: Weak<Observer>) {
         let started = Instant::now();
         if let Some(at) = input_at {
             detector.before_input(at);
+        }
+        if redrawn.is_some() {
+            detector.previous = redrawn;
         }
         observer.process_input(&mut detector, input);
         if let Some(remaining) = PROCESS_INTERVAL.checked_sub(started.elapsed()) {
@@ -1203,7 +1355,7 @@ fn normalized_axis(start: u16, end: u16, extent: u32) -> (usize, usize) {
     (first as usize, last.max(first + 1).min(extent) as usize)
 }
 
-fn pixel_region(
+pub(crate) fn pixel_region(
     width: u32,
     height: u32,
     region: Option<NormalizedRect>,
@@ -2443,6 +2595,52 @@ mod tests {
         assert_eq!((zoom.image_width, zoom.image_height), (960, 424));
         let decoded = image::load_from_memory(&zoom.jpeg).unwrap();
         assert_eq!((decoded.width(), decoded.height()), (960, 424));
+    }
+
+    #[test]
+    fn a_redrawn_picture_is_no_change_but_moved_text_is() {
+        let size = (960, 600);
+        // Every other pixel of a square is `by` darker.
+        let dotted = |by: u8, at: usize| {
+            let mut frame = solid_frame(960, 600, WHITE);
+            for y in at..at + 64 {
+                for x in (100..164).filter(|x| (x + y) % 2 == 0) {
+                    let i = (y * 960 + x) * 4;
+                    frame[i..i + 3].fill(255 - by);
+                }
+            }
+            frame
+        };
+        for (before, after, told, same) in [
+            (dotted(8, 200), dotted(38, 200), true, true),
+            (dotted(8, 200), dotted(38, 200), false, false),
+            (dotted(100, 200), dotted(100, 220), true, false),
+        ] {
+            let observer = Arc::new(Observer::new());
+            let _guard = observer.observe();
+            let push = |pixels, at| {
+                observer.push(pixels, size.0, size.1, 1.0, SceneState::default(), at);
+            };
+            let now = Instant::now();
+            push(before, now);
+            observer.wait_processed(1);
+            let sent = observer.fetch(640, None).unwrap().frame;
+            observer.before_input(now + Duration::from_secs(1));
+            if told {
+                observer.redrawn(&after);
+            }
+            // The model can get its next picture before the next frame arrives.
+            let current = after.clone();
+            push(after, now + Duration::from_secs(2));
+            observer.wait_processed(2);
+            let update = observer.subscribe().borrow().clone();
+            assert_eq!(update.changed_since_fetch.is_none(), same);
+            assert_eq!(update.last_change_at == Some(now), same);
+            assert_eq!(update.last_click_effect_at == Some(now), same);
+            let near = observer.changed_near(sent, 132, 232, &current, size, false);
+            assert_eq!(near == Staleness::Same, same);
+            assert!(update.frame > sent);
+        }
     }
 
     #[test]

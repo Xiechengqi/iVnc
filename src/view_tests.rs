@@ -12,6 +12,8 @@ use std::{
     os::fd::AsFd,
 };
 
+mod sharp;
+
 const SHM: u32 = 10;
 const WM: u32 = 11;
 const RELATIVE_MANAGER: u32 = 12;

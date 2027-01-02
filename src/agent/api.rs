@@ -100,10 +100,7 @@ pub async fn picture(
     }
     match blocking(move || match path {
         Some(Path((id, n))) => Ok(state.agent_store()?.picture(id, n).map(Bytes::from)),
-        None => Ok(state
-            .agent_service()?
-            .picture()
-            .map(|p| Bytes::from_owner(p.jpeg))),
+        None => Ok(state.agent_service()?.picture().map(Bytes::from_owner)),
     })
     .await
     {

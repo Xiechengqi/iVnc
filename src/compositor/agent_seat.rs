@@ -3,6 +3,7 @@
 //! The seat owns no event sources and never waits. Every timed action step is
 //! examined only when the main loop calls `service` with the current time.
 use super::observer::{Observer, ObserverGuard, SceneState, Staleness, TextFocus};
+use super::sharp::SharpRequest;
 use super::text_input::BarSelection;
 use crate::input::{human::HumanInput, keysym::keysym_to_keycode, InputEvent, InputEventData};
 use crate::{agent::page::PageText, clipboard::paste::Shortcut};
@@ -75,6 +76,9 @@ pub trait AgentInjector {
         allow_line_change: bool,
         now: Instant,
     ) -> Staleness;
+    fn start_sharp(&mut self, request: SharpRequest, now: Instant);
+    fn sharp_active(&self) -> bool;
+    fn cancel_sharp(&mut self);
 }
 
 pub struct AgentPasteHandle {
@@ -251,6 +255,10 @@ pub enum AgentRequest {
         frame: u64,
         focus: Option<uuid::Uuid>,
         action: AgentAction,
+    },
+    Sharp {
+        lease: u64,
+        request: SharpRequest,
     },
 }
 
@@ -516,6 +524,19 @@ impl AgentSeat {
                 focus,
                 action,
             } => self.accept_action(injector, now, lease, command, frame, focus, action),
+            // Dropping the request is the refusal.
+            AgentRequest::Sharp { lease, request } => {
+                let free = self.lease.as_ref().is_some_and(|current| {
+                    current.id == lease && now < current.expires_at && current.action.is_none()
+                });
+                let held = !self.held_keys.is_empty()
+                    || !self.held_buttons.is_empty()
+                    || !self.human_keys.is_empty()
+                    || self.human_buttons != 0;
+                if free && !held {
+                    injector.start_sharp(request, now);
+                }
+            }
         }
     }
 
@@ -684,6 +705,9 @@ impl AgentSeat {
                     return;
                 }
                 if !action.dispatched {
+                    if injector.sharp_active() {
+                        delay_action_start(action, now + STEP_GAP);
+                    }
                     if let Some(elapsed) = self.human.last_yield_elapsed(now) {
                         if elapsed < YIELD_QUIET {
                             delay_action_start(action, now + (YIELD_QUIET - elapsed));
@@ -1090,6 +1114,7 @@ impl AgentSeat {
         };
         // Includes release, resize, disconnect and takeover before human input.
         injector.cancel_read_page();
+        injector.cancel_sharp();
         let action = lease.action.take();
         if let Some(action) = action.as_ref() {
             if let Some(wait) = action.paste.as_ref() {
@@ -1714,6 +1739,8 @@ mod tests {
         ReadFind(TextFocus),
         CancelRead,
         Human,
+        Sharp,
+        CancelSharp,
     }
 
     struct Fake {
@@ -1728,6 +1755,7 @@ mod tests {
         staleness: Staleness,
         paste_replies: Vec<mpsc::UnboundedSender<String>>,
         paste_valids: Vec<Arc<AtomicBool>>,
+        sharp: Option<SharpRequest>,
     }
 
     impl Fake {
@@ -1749,6 +1777,7 @@ mod tests {
                 staleness: Staleness::Same,
                 paste_replies: Vec::new(),
                 paste_valids: Vec::new(),
+                sharp: None,
             }
         }
 
@@ -1842,6 +1871,18 @@ mod tests {
         ) -> Staleness {
             self.records.push(Rec::Render(allow_line_change));
             self.staleness
+        }
+        fn start_sharp(&mut self, request: SharpRequest, _: Instant) {
+            self.records.push(Rec::Sharp);
+            self.sharp = Some(request);
+        }
+        fn sharp_active(&self) -> bool {
+            self.sharp.is_some()
+        }
+        fn cancel_sharp(&mut self) {
+            if self.sharp.take().is_some() {
+                self.records.push(Rec::CancelSharp);
+            }
         }
     }
 
@@ -3437,5 +3478,67 @@ mod tests {
             h.takeover(keyboard(ESCAPE, true), t0 + Duration::from_secs(5)),
             HumanEventDecision::Inject
         );
+    }
+
+    #[test]
+    fn a_sharp_picture_waits_for_free_hands_and_holds_the_next_input() {
+        let mut h = Harness::new();
+        let lease = h.acquire(h.base);
+        let ask = |h: &mut Harness, lease, now| {
+            let request = SharpRequest {
+                frame: 7,
+                region: super::super::observer::NormalizedRect {
+                    x1: 0,
+                    y1: 0,
+                    x2: 100,
+                    y2: 100,
+                },
+                reply: tokio::sync::oneshot::channel().0,
+            };
+            h.requests
+                .send(AgentRequest::Sharp { lease, request })
+                .unwrap();
+            h.seat.service(&mut h.fake, now);
+            h.fake.sharp.is_some()
+        };
+        let at = |ms| h.base + Duration::from_millis(ms);
+        let times = [0, 20, 40, 60, 500, 600, 700].map(at);
+        assert!(!ask(&mut h, lease + 1, times[0]));
+        // A person holds a key.
+        h.seat.human_keys.insert(30, 0x61);
+        assert!(!ask(&mut h, lease, times[0]));
+        h.seat.human_keys.clear();
+        assert!(ask(&mut h, lease, times[1]));
+
+        // The click starts when the window is normal again and keeps its rhythm.
+        let click = AgentAction::Click {
+            x: 20,
+            y: 30,
+            button: 0,
+            count: 1,
+            modifiers: vec![],
+            allow_line_change: false,
+            confirmed_window: None,
+        };
+        h.act(lease, 1, click);
+        h.seat.service(&mut h.fake, times[2]);
+        h.seat.service(&mut h.fake, times[4]);
+        assert_eq!(h.fake.records, [Rec::Sharp]);
+        h.fake.sharp = None;
+        h.seat.service(&mut h.fake, times[4] + STEP_GAP);
+        assert!(h.fake.records.contains(&Rec::Render(false)));
+        assert!(!ask(&mut h, lease, times[4] + STEP_GAP), "during an action");
+        assert!(!h.fake.records.contains(&Rec::Button(0, false)));
+        for ms in 505..560 {
+            h.seat
+                .service(&mut h.fake, h.base + Duration::from_millis(ms));
+        }
+        assert!(h.fake.records.contains(&Rec::Button(0, false)));
+
+        // A takeover ends it at once.
+        assert!(ask(&mut h, lease, times[5]));
+        h.takeover(mouse_button(), times[6]);
+        assert!(h.fake.records.contains(&Rec::CancelSharp));
+        assert!(!ask(&mut h, lease, times[6]));
     }
 }

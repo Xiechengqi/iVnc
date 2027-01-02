@@ -56,6 +56,7 @@ pub struct Compositor {
     pub viewporter: smithay::wayland::viewporter::ViewporterState,
     // Includes subsurfaces, cursors and unmapped surfaces with fractional scale objects.
     pub fractional_surfaces: HashMap<ObjectId, WlSurface>,
+    pub(super) sharp: super::sharp::Sharp,
     pub fractional_scale: smithay::wayland::fractional_scale::FractionalScaleManagerState,
     pub activation: smithay::wayland::xdg_activation::XdgActivationState,
     pub xdg_foreign: smithay::wayland::xdg_foreign::XdgForeignState,
@@ -177,6 +178,7 @@ impl Compositor {
             viewporter,
             fractional_scale,
             fractional_surfaces: HashMap::new(),
+            sharp: Default::default(),
             activation,
             xdg_foreign,
             relative_pointer,

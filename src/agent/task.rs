@@ -239,6 +239,15 @@ pub(super) struct TaskPicture {
     pub number: u64,
     #[serde(skip)]
     pub jpeg: Arc<[u8]>,
+    /// The same moment in all pixels of a desktop that `jpeg` reduces.
+    #[serde(skip)]
+    pub native: Option<Arc<[u8]>>,
+}
+
+impl TaskPicture {
+    pub fn best(&self) -> &Arc<[u8]> {
+        self.native.as_ref().unwrap_or(&self.jpeg)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -1780,6 +1789,11 @@ pub enum Input {
         turn: u64,
         result: Result<Kept, String>,
     },
+    /// All pixels of the picture `reduced`, for people.
+    Native {
+        reduced: Arc<[u8]>,
+        jpeg: Arc<[u8]>,
+    },
     AppStarted {
         id: String,
         generation: String,
@@ -1842,6 +1856,7 @@ pub enum Effect {
         turn: u64,
         picture: Picture,
         rect: NormalizedRect,
+        sharp: bool,
     },
     List {
         epoch: u64,
@@ -2582,11 +2597,14 @@ enum IdleRound {
 impl Round {
     fn crop(&mut self, rect: NormalizedRect, pending: PendingCrop, effects: &mut Vec<Effect>) {
         if let Some(picture) = &self.picture {
+            // The next turn waits for this, so an automatic crop takes no longer.
+            let sharp = matches!(pending, PendingCrop::Keep { .. });
             self.keeping = Some(pending);
             effects.push(Effect::Keep {
                 turn: self.turn,
                 picture: picture.clone(),
                 rect,
+                sharp,
             });
         }
     }
@@ -4929,6 +4947,14 @@ impl TaskMachine {
                     self.app_result(result.map(CommandOutcome::Listed), None, now, effects);
                 }
             }
+            Input::Native { reduced, jpeg } => {
+                let shown = [&mut self.last_picture, &mut self.answer_picture.kept];
+                for picture in shown.into_iter().flatten() {
+                    if Arc::ptr_eq(&picture.jpeg, &reduced) {
+                        picture.native = Some(Arc::clone(&jpeg));
+                    }
+                }
+            }
             Input::Kept { turn, result } => {
                 let Some(round) = self.round.as_mut().filter(|r| r.turn == turn) else {
                     return;
@@ -6050,6 +6076,7 @@ impl TaskMachine {
             self.last_picture = Some(TaskPicture {
                 number: NEXT_PICTURE.fetch_add(1, Ordering::Relaxed),
                 jpeg: Arc::clone(&success.picture.jpeg),
+                native: None,
             });
             let id = self.target.app_id();
             if !self.done_check.first_windows.contains_key(id) {
@@ -25715,9 +25742,14 @@ mod tests {
             2,
             "keep 60 70 260 370 \"poster\"\ndone \"Film[picture 1][picture 2]\"\n",
         );
-        assert!(effects
-            .iter()
-            .any(|e| matches!(e, Effect::Keep { turn: 2, .. })));
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            Effect::Keep {
+                turn: 2,
+                sharp: true,
+                ..
+            }
+        )));
         let end = h.input(Input::Kept {
             turn: 2,
             result: Ok(Kept::default()),

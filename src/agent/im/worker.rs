@@ -400,7 +400,7 @@ fn photos(service: &AgentService, item: &Outgoing) -> Vec<Photo> {
             .filter(|v| v.id == item.task)
             .and_then(|v| v.picture)
             .map(|p| Photo {
-                jpeg: p.jpeg.to_vec(),
+                jpeg: p.best().to_vec(),
                 caption: String::new(),
             })
             .into_iter()

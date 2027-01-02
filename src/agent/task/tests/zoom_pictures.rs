@@ -9,9 +9,10 @@ pub(super) fn crop(h: &mut Harness, effects: &[Effect]) -> Vec<Effect> {
             turn,
             picture,
             rect,
+            ..
         } => Some(Input::Kept {
             turn: *turn,
-            result: pictures::crop(picture, None, *rect),
+            result: pictures::Crop::new(picture.clone(), *rect).and_then(|crop| crop.finish()),
         }),
         _ => None,
     });
@@ -31,6 +32,9 @@ fn only_the_four_latest_captioned_zooms_can_fill_markers() {
         ),
     );
     for _ in 1..=5 {
+        assert!(effects
+            .iter()
+            .any(|e| matches!(e, Effect::Keep { sharp: false, .. })));
         effects = crop(&mut h, &effects);
     }
     assert!(effects

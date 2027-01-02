@@ -1091,9 +1091,18 @@ impl AgentService {
             .send_replace(stored.settings.configured());
     }
 
-    pub(super) fn picture(&self) -> Option<super::task::TaskPicture> {
+    /// The small picture while the task works: pages load each one of them.
+    pub(super) fn picture(&self) -> Option<Arc<[u8]>> {
         let state = self.inner.state.lock().unwrap();
-        state.task.as_ref()?.read(|view| view.picture.clone())
+        state.task.as_ref()?.read(|view| {
+            let picture = view.picture.as_ref()?;
+            let answered = view.tidying || view.state == TaskState::Done;
+            Some(Arc::clone(if answered {
+                picture.best()
+            } else {
+                &picture.jpeg
+            }))
+        })
     }
 
     fn model(&self, current: Option<&Engine>) -> Result<(TaskSettings, Engine), ApiError> {
@@ -3537,7 +3546,7 @@ mod tests {
         assert_eq!(done.target, Target::None);
         assert_eq!(done.summary.as_deref(), Some("The ferry leaves at noon."));
         assert!(done.error.is_none() && done.reason.is_none() && !done.tidying);
-        assert!(Arc::ptr_eq(&service.picture().unwrap().jpeg, &answer.jpeg));
+        assert!(Arc::ptr_eq(&service.picture().unwrap(), &answer.jpeg));
         let last = done.steps.last().unwrap();
         assert_eq!(last.kind, "close");
         assert_eq!(last.result, StepResult::Ok);
@@ -5140,6 +5149,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_answer_shows_the_same_moment_in_all_pixels_of_a_larger_desktop() {
+        use super::super::run::tests::picture as screen;
+        let (base, _, model) = mock_server(|_, index| {
+            let answer = if index == 1 {
+                "ask \"Which?\"\n"
+            } else {
+                "done \"OK\"\n"
+            };
+            vec![chat_response(answer, 1, 1)]
+        })
+        .await;
+        let controls = ScriptControls::default();
+        let small = |frame| crate::compositor::observer::Picture {
+            image_width: 500,
+            image_height: 500,
+            ..screen(frame)
+        };
+        let native = |frame, jpeg: &[u8]| crate::compositor::observer::Picture {
+            jpeg: Arc::from(jpeg),
+            ..screen(frame)
+        };
+        let factory = Arc::new(PortFactory::new(controls.clone()));
+        let store = configured_store(&base);
+        let service = service_with_connector(store, None, factory_connector(&factory));
+        let is = |jpeg: &[u8]| service.picture().unwrap().as_ref() == jpeg;
+
+        *controls.pictures.lock().unwrap() = [small(1), native(1, &[7])].into();
+        let target = json!({"desktop":true});
+        service.start("first".into(), Some(&target), None).unwrap();
+        let asked = wait_task(&service, |v| {
+            v.question.is_some() && v.picture.as_ref().is_some_and(|p| p.native.is_some())
+        })
+        .await;
+        assert_eq!(asked.picture.unwrap().best().as_ref(), &[7]);
+        // Pages load every picture of a working task.
+        assert!(is(&[1, 2, 3]));
+        *controls.pictures.lock().unwrap() = [small(2), native(2, &[8])].into();
+        service.say("the invoice".into()).unwrap();
+        wait_task(&service, |v| v.state == TaskState::Done).await;
+        assert!(is(&[8]));
+
+        // The desktop changed in between.
+        *controls.pictures.lock().unwrap() = [small(3), native(4, &[9])].into();
+        service.start("second".into(), Some(&target), None).unwrap();
+        wait_task(&service, |v| {
+            v.state == TaskState::Done || v.question.is_some()
+        })
+        .await;
+        assert!(is(&[1, 2, 3]) && controls.pictures.lock().unwrap().is_empty());
+        model.abort();
+    }
+
+    #[tokio::test]
     async fn picture_tracks_model_rounds_and_never_enters_saved_history() {
         use super::super::run::tests::picture as screen;
         let (base, _, model) = mock_server(|_, index| {
@@ -5175,13 +5237,13 @@ mod tests {
         assert!(first["picture"].is_number());
         assert!(first.get("jpeg").is_none());
         assert!(Arc::ptr_eq(
-            &service.picture().unwrap().jpeg,
+            &service.picture().unwrap(),
             &paused.picture.unwrap().jpeg
         ));
         service.say("the invoice".into()).unwrap();
         let port = factory.script(0);
         port.wait_actions(1).await;
-        let answer = service.picture().unwrap();
+        let answer = service.im_task().unwrap().picture.unwrap();
         port.result(1, crate::compositor::agent_seat::ActionResult::Ok);
         port.wait_actions(2).await;
         port.result(2, crate::compositor::agent_seat::ActionResult::Ok);

@@ -63,6 +63,30 @@ impl RenderElement<PixmanRenderer> for WindowElement {
     }
 }
 
+/// The windows as the desktop shows them, front to back.
+fn window_elements(
+    renderer: &mut PixmanRenderer,
+    output: &Output,
+    state: &super::Compositor,
+    output_scale: f64,
+) -> Option<Vec<WindowElement>> {
+    let output = state.space.output_geometry(output)?;
+    let mut elements = Vec::new();
+    for window in state.space.elements().rev() {
+        let view = state.window_view(window);
+        let origin = (state.space.element_location(window)? - window.geometry().loc).to_f64();
+        let location = view.map_or(origin, |v| v.output(origin)) - output.loc.to_f64();
+        let location = location.to_physical(output_scale).to_i32_round();
+        let scale = Scale::from(output_scale * view.map_or(1., |v| v.scale));
+        let tree = window.render_elements(renderer, location, scale, 1.0);
+        elements.extend(
+            tree.into_iter()
+                .map(|surface| WindowElement { surface, scale }),
+        );
+    }
+    Some(elements)
+}
+
 /// Headless backend that renders to an in-memory Pixman buffer
 pub struct HeadlessBackend {
     renderer: PixmanRenderer,
@@ -178,38 +202,57 @@ impl HeadlessBackend {
             Point::<f64, Physical>::from((-offset.x, -offset.y)).to_i32_round();
         let elements: Vec<WaylandSurfaceRenderElement<PixmanRenderer>> =
             window.render_elements(&mut self.renderer, location, scale, 1.0);
+        let pixels = self.render_offscreen(size, scale, &elements)?;
+        Some((width, height, pixels))
+    }
+
+    /// Renders the desktop at `sharp::FACTOR` times its density, into new XRGB
+    /// pixels. Also returns the size of the desktop itself.
+    pub fn render_sharp(&mut self, state: &super::Compositor) -> Option<(Vec<u8>, u32, u32)> {
+        let factor = super::sharp::FACTOR;
+        let size = Size::from(((self.width * factor) as i32, (self.height * factor) as i32));
+        let scale = state.output_scale() * f64::from(factor);
+        let elements = window_elements(&mut self.renderer, &self.output, state, scale)?;
+        let pixels = self.render_offscreen(size, scale.into(), &elements)?;
+        Some((pixels, self.width, self.height))
+    }
+
+    fn render_offscreen<E: RenderElement<PixmanRenderer>>(
+        &mut self,
+        size: Size<i32, Physical>,
+        scale: Scale<f64>,
+        elements: &[E],
+    ) -> Option<Vec<u8>> {
+        let buffer_size = Size::from((size.w, size.h));
         let mut buffer: Image<'static, 'static> = self
             .renderer
-            .create_buffer(
-                DrmFourcc::Xrgb8888,
-                Size::from((width as i32, height as i32)),
-            )
-            .map_err(|e| warn!("Failed to create preview buffer: {:?}", e))
+            .create_buffer(DrmFourcc::Xrgb8888, buffer_size)
+            .map_err(|e| warn!("Failed to create offscreen buffer: {:?}", e))
             .ok()?;
         let mut framebuffer = self
             .renderer
             .bind(&mut buffer)
-            .map_err(|e| warn!("Failed to bind preview buffer: {:?}", e))
+            .map_err(|e| warn!("Failed to bind offscreen buffer: {:?}", e))
             .ok()?;
         let mut tracker = OutputDamageTracker::new(size, scale, Transform::Normal);
         if let Err(e) = tracker.render_output(
             &mut self.renderer,
             &mut framebuffer,
             0,
-            &elements,
+            elements,
             [0.1, 0.1, 0.1, 1.0],
         ) {
-            warn!("Window preview render failed: {:?}", e);
+            warn!("Offscreen render failed: {:?}", e);
             return None;
         }
-        let region = Rectangle::new((0, 0).into(), Size::from((width as i32, height as i32)));
+        let region = Rectangle::new((0, 0).into(), buffer_size);
         let mapping = self
             .renderer
             .copy_framebuffer(&framebuffer, region, DrmFourcc::Xrgb8888)
-            .map_err(|e| warn!("Failed to copy preview buffer: {:?}", e))
+            .map_err(|e| warn!("Failed to copy offscreen buffer: {:?}", e))
             .ok()?;
         let pixels = self.renderer.map_texture(&mapping).ok()?.to_vec();
-        (pixels.len() == (width * height * 4) as usize).then_some((width, height, pixels))
+        (pixels.len() == (size.w * size.h * 4) as usize).then_some(pixels)
     }
 
     /// Render the compositor space and return raw pixel data.
@@ -233,21 +276,7 @@ impl HeadlessBackend {
                 .any(|w| state.window_view(w).is_some())
         {
             let output_scale = state.output_scale();
-            let output = state.space.output_geometry(&self.output)?;
-            let mut elements = Vec::new();
-            for window in state.space.elements().rev() {
-                let view = state.window_view(window);
-                let origin =
-                    (state.space.element_location(window)? - window.geometry().loc).to_f64();
-                let location = view.map_or(origin, |v| v.output(origin)) - output.loc.to_f64();
-                let location = location.to_physical(output_scale).to_i32_round();
-                let scale = Scale::from(output_scale * view.map_or(1., |v| v.scale));
-                let tree = window.render_elements(&mut self.renderer, location, scale, 1.0);
-                elements.extend(
-                    tree.into_iter()
-                        .map(|surface| WindowElement { surface, scale }),
-                );
-            }
+            let elements = window_elements(&mut self.renderer, &self.output, state, output_scale)?;
             self.damage_tracker.render_output(
                 &mut self.renderer,
                 &mut framebuffer,

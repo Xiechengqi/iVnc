@@ -12,6 +12,7 @@ pub mod grabs;
 pub mod handlers;
 pub mod headless;
 pub mod observer;
+pub mod sharp;
 pub mod state;
 pub mod text_input;
 pub mod view;

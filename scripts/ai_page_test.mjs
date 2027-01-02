@@ -1513,11 +1513,14 @@ async function illustratedAnswer(page, api, base) {
     await page.keyboard.press('Enter');
     await visible(page, '[data-state=running]');
     const line = '1. **上海 🚆** ', next = '\n2. 北京 ', hostile = '\n![alt](https://leak.invalid/x) <img src=https://leak.invalid/y>';
-    const pictures = [1, 2, 3, 4].map(number => ({ number, caption: '列车 ' + number, width: 800, height: 450,
+    const pictures = [1, 2, 3, 4, 5].map(number => ({ number, caption: '列车 ' + number, width: 800, height: 450,
         page: '行程', src: 'https://leak.invalid/photo' }));
+    Object.assign(pictures[4], { width: 120, height: 60 });
+    await page.route('**/api/agent/picture/4/5', route => route.fulfill({ contentType: 'image/svg+xml',
+        body: '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="60"/>' }));
     const url = 'https://rail.example/trips?a=1&b=2';
     const answer = { summary: line + next + hostile, pictures, pages: ['行程', '未知'],
-        placements: [[line.length, 1], [line.length, 2], [line.length, 3], [line.length + next.length, 4]] };
+        placements: [[line.length, 1], [line.length, 2], [line.length, 3], [line.length + next.length, 4], [line.length + next.length, 5]] };
     let release;
     const delayed = new Promise(resolve => { release = resolve; });
     await page.route('**/api/agent/picture/4/1', async route => { await delayed; await route.continue(); }, { times: 1 });
@@ -1527,15 +1530,27 @@ async function illustratedAnswer(page, api, base) {
     const images = grid.locator('img');
     const reserved = await images.first().boundingBox();
     release();
-    await page.waitForFunction(() => document.querySelectorAll('.chat-enlarge img').length === 3 && document.querySelector('.chat-enlarge img')?.naturalWidth);
+    await page.waitForFunction(() => document.querySelectorAll('.chat-enlarge img').length === 4 && document.querySelector('.chat-enlarge img')?.naturalWidth);
     assert.deepEqual(await images.evaluateAll(nodes => nodes.map(i => [i.alt, i.loading, i.width/i.height > 1.7, i.getAttribute('src')])),
         [1, 2, 3].map(n => ['列车 ' + n, 'lazy', true, '/api/agent/picture/4/' + n]));
-    assert.equal(await page.locator('.chat-answer li:last-child figure').textContent(), '列车 4');
+    assert.equal(await page.locator('.chat-answer li:last-child figure').first().textContent(), '列车 4');
     const boxes = await images.evaluateAll(nodes => nodes.map(i => i.getBoundingClientRect().toJSON()));
     assert(reserved.height > 0 && Math.abs(reserved.height - boxes[0].height) < 1);
     const text = await page.locator('.chat-answer strong').boundingBox();
     assert(boxes[0].y > text.y && boxes[0].x < boxes[1].x && boxes[0].y === boxes[1].y);
     assert.equal(boxes[0].y < boxes[2].y, page.viewportSize().width === 390);
+    // Never larger than the picture's own pixels, or two screen pixels for each in the dialog.
+    const small = page.locator('.chat-answer li:last-child .chat-enlarge img');
+    await small.scrollIntoViewIfNeeded();
+    await page.waitForFunction(() => document.querySelector('.chat-answer li:last-child .chat-enlarge img').naturalWidth === 120);
+    assert.equal((await small.boundingBox()).width, 120);
+    await page.evaluate(() => Object.defineProperty(window, 'devicePixelRatio', { value: 8, configurable: true }));
+    for (const [img, width] of [[small, 120], [images.first(), Math.max(200, boxes[0].width)]]) {
+        await img.click();
+        assert(Math.abs((await page.locator('.chat-zoom img').boundingBox()).width - width) < 1);
+        await page.keyboard.press('Escape');
+    }
+    await page.evaluate(() => Object.defineProperty(window, 'devicePixelRatio', { value: 1, configurable: true }));
     await grid.locator('button').first().click();
     const zoom = page.getByRole('dialog', { name: '列车 1' });
     await zoom.waitFor();
