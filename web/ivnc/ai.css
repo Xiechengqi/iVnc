@@ -81,16 +81,16 @@
     }
     .show-list #skip { display: none; }
 }
-:is(#open-schedules, #open-assistants) {
+:is(#open-schedules, #open-assistants, #open-im) {
     display: flex;
     align-items: center;
     justify-content: space-between;
     font-weight: 550;
 }
-:is(#open-schedules, #open-assistants)[aria-current=page] { border-color: var(--chat-accent); color: var(--chat-accent); }
+:is(#open-schedules, #open-assistants, #open-im)[aria-current=page] { border-color: var(--chat-accent); color: var(--chat-accent); }
 #open-schedules span { border-radius: 12px; background: var(--chat-bg); padding: 1px 9px; font-size: 13px; }
-:is(#schedules, #assistants) { flex: 1; min-height: 0; overflow: auto; padding: 18px 16px max(24px, env(safe-area-inset-bottom)); }
-:is(#schedules, #assistants) [hidden] { display: none; }
+:is(#schedules, #assistants, #im) { flex: 1; min-height: 0; overflow: auto; padding: 18px 16px max(24px, env(safe-area-inset-bottom)); }
+:is(#schedules, #assistants, #im) [hidden] { display: none; }
 .schedule-main { max-width: 720px; margin: auto; overflow-wrap: anywhere; }
 .schedule-main h2 { font-size: 18px; margin: 0; }
 .schedule-primary { background: var(--chat-accent); color: var(--chat-surface); border-color: transparent; font-weight: 600; }
@@ -161,8 +161,177 @@ a.schedule-summary:hover strong { color: var(--chat-accent); text-decoration: un
 .assistant-call a { color: var(--chat-accent); }
 #assistants .schedule-days label { min-width: 0; gap: 8px; }
 #assistants .schedule-days input { flex: none; }
+
+.im-main { max-width: 1080px; }
+.im-intro { max-width: 800px; margin: 0 auto 14px; color: var(--chat-muted); text-align: center; }
+.im-cards { display: grid; gap: 16px; }
+.im-card {
+    min-width: 0;
+    padding: 16px;
+    border: 1px solid var(--chat-border);
+    border-radius: 12px;
+    background: var(--chat-surface);
+}
+.im-card > h2 { display: flex; align-items: center; gap: 8px; margin: 0 0 12px; font-size: 18px; }
+.im-card > h2:focus-visible, .im-login-heading:focus-visible { outline: 2px solid var(--chat-accent); outline-offset: 3px; }
+.im-trial {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 7px;
+    border: 1px solid var(--chat-border);
+    border-radius: 10px;
+    background: var(--chat-bg);
+    color: var(--chat-muted);
+    font-size: 12px;
+    font-weight: 600;
+}
+.im-card-intro { margin: 0 0 12px; }
+.im-steps {
+    display: grid;
+    gap: 12px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+@media (min-width: 900px) {
+    .im-steps { grid-template-columns: repeat(3, minmax(0, 1fr)); align-items: start; }
+}
+.im-step {
+    min-width: 0;
+    padding: 13px;
+    border: 1px solid var(--chat-border);
+    border-radius: 10px;
+    background: var(--chat-bg);
+}
+.im-step h3 { display: flex; align-items: center; gap: 8px; margin: 0 0 8px; font-size: 16px; }
+.im-step h3:focus-visible { outline: 2px solid var(--chat-accent); outline-offset: 3px; }
+.im-step p { margin: 0 0 10px; }
+.im-step p a { color: var(--chat-accent); }
+.im-step-number {
+    display: inline-grid;
+    place-items: center;
+    flex: none;
+    width: 24px;
+    height: 24px;
+    border-radius: 50%;
+    background: var(--chat-accent);
+    color: var(--chat-surface);
+    font-size: 13px;
+}
+.im-main form.im-token-form, .im-main form.im-proxy-form { max-width: none; margin: 0; gap: 10px; }
+.im-field { display: grid; gap: 5px; font-weight: 550; }
+.im-secret, .im-proxy-line { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.im-secret input, .im-proxy-line input { flex: 1 1 auto; min-width: 0; }
+.im-eye { flex: none; padding-inline: 9px; }
+.im-note { margin: 0; color: var(--chat-muted); font-size: 13px; }
+.im-state-help { margin-top: 8px; color: var(--chat-text); }
+.im-privacy { margin: 0 0 12px; color: var(--chat-paused); font-size: 13px; }
+.im-pairing { display: flex; flex-direction: column; align-items: center; gap: 10px; }
+.im-qr {
+    display: block;
+    max-width: 100%;
+    height: auto;
+    border: 1px solid var(--chat-border);
+    border-radius: 6px;
+    background: white;
+}
+.im-link-button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    box-sizing: border-box;
+    min-width: 44px;
+    min-height: 44px;
+    padding: 6px 14px;
+    border: 1px solid transparent;
+    border-radius: 7px;
+    background: var(--chat-accent);
+    color: var(--chat-surface);
+    font-weight: 600;
+    text-decoration: none;
+}
+.im-link-button:hover { border-color: var(--chat-accent); filter: brightness(.94); }
+.im-countdown { color: var(--chat-muted); font-variant-numeric: tabular-nums; }
+.im-expired { color: var(--chat-danger); font-weight: 600; }
+.im-login-heading { margin: 0 0 10px; font-size: 16px; }
+.im-login-body { display: grid; gap: 10px; }
+.im-login-body p { margin: 0; }
+.im-login-state { font-weight: 550; }
+.im-login-other { color: var(--chat-danger); }
+.im-login-qr { display: flex; justify-content: center; }
+.im-callout {
+    margin: 10px 0 0;
+    padding: 10px 12px;
+    border: 1px solid var(--chat-border);
+    border-radius: 8px;
+    background: var(--chat-bg);
+}
+.im-callout-important { background: var(--chat-ask); border-color: var(--chat-paused); border-left: 4px solid var(--chat-paused); font-weight: 550; }
+.im-callout-warn { border-color: var(--chat-paused); }
+.im-digits-form { display: grid; gap: 10px; width: 100%; max-width: 360px; }
+.im-digits-prompt { margin: 0; }
+.im-digits-wrong { margin: 0; color: var(--chat-danger); }
+.im-digits-wrong:empty { display: none; }
+@media (hover: none), (pointer: coarse) {
+    .im-step p a, .im-fact a {
+        display: inline-flex;
+        align-items: center;
+        min-height: 44px;
+        margin-block: -11px;
+    }
+}
+@media (max-width: 600px) {
+    .im-open-telegram { order: -1; }
+}
+.im-facts { display: grid; gap: 7px 16px; margin: 0 0 12px; }
+.im-fact { display: grid; grid-template-columns: minmax(92px, max-content) minmax(0, 1fr); gap: 12px; }
+.im-fact dt { color: var(--chat-muted); }
+.im-fact dd { min-width: 0; margin: 0; overflow-wrap: anywhere; }
+.im-fact a { color: var(--chat-accent); }
+.im-state { display: inline-flex; align-items: center; gap: 7px; font-weight: 600; }
+.im-state::before { content: ''; width: 9px; height: 9px; border-radius: 50%; background: currentColor; }
+.im-state-ok { color: var(--chat-ok); }
+.im-state-offline, .im-state-pairing { color: var(--chat-paused); }
+.im-state-token_invalid, .im-state-in_use, .im-state-expired { color: var(--chat-danger); }
+.im-state-off { color: var(--chat-muted); }
+.im-commands { margin: 10px 0 14px; color: var(--chat-muted); }
+.im-toggle-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    min-height: 44px;
+    margin-top: 12px;
+    padding-top: 12px;
+    border-top: 1px solid var(--chat-border);
+}
+.im-feedback { min-height: 20px; margin-top: 6px; color: var(--chat-ok); }
+.im-feedback:empty { margin: 0; }
+.im-actions { margin-top: 8px; }
+.im-offline-hint { min-width: 0; color: var(--chat-paused); font-size: 13px; }
+.im-proxy-form { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--chat-border); }
+.im-auth-note { flex: none; display: inline-flex; align-items: center; color: var(--chat-muted); font-size: 13px; font-weight: 400; }
+.im-unlink {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px 12px;
+    margin-top: 14px;
+    padding-top: 12px;
+    border-top: 1px solid var(--chat-border);
+}
+.im-unlink-note { flex: 1 1 220px; color: var(--chat-muted); font-size: 13px; }
+.im-unlink .schedule-remove { flex: none; margin-left: 0; }
 @media (max-width: 420px) {
-    :is(#schedules, #assistants) { padding-inline: 12px; }
+    .im-card { padding: 12px; }
+    .im-step { padding: 11px; }
+    .im-fact { grid-template-columns: minmax(0, 1fr); gap: 1px; }
+    .im-secret, .im-proxy-line { align-items: stretch; }
+    .im-eye { padding-inline: 7px; }
+}
+
+@media (max-width: 420px) {
+    :is(#schedules, #assistants, #im) { padding-inline: 12px; }
     .schedule-actions button { padding-inline: 8px; font-size: 14px; }
     .schedule-fields { grid-template-columns: minmax(0, 1fr); }
 }

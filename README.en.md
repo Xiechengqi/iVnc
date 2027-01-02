@@ -62,6 +62,7 @@ Click the four-square icon in the bottom toolbar, select **2–4 running apps**,
 | Download a file | When an app finishes saving a file, choose **Save to this computer** or open recent files beside Upload. Your browser handles progress, pause and resume. [Download access](docs/REMOTE_APPS.md#文件下载) |
 | Use your microphone and camera | Enable each device separately. A persistent indicator shows the receiver and offers a stop button. Capture can follow explicit local app switches. Preview, remote target changes, hidden pages and revocation stop sharing. [Media uplink](docs/MEDIA_UPLINK.md) |
 | Let a model operate an app | Enter an endpoint for a model that can read pictures in **Settings → AI operation**, click the AI button in the toolbar and describe the task. The model works from the live picture of the current app. Click or press a key to take over. [AI operation](docs/AI_OPERATION.md) |
+| Use it from WeChat or Telegram | Open `/ai`, choose **Use in a chat app** on the left and link your account. Then send a message and the AI operates the apps here; results and pictures come back to the chat. WeChat is a trial. [Usage](docs/AI_OPERATION.md#在微信或-telegram-里使用) (Chinese) |
 | Open a shell | **Terminal** in the toolbar opens a shell in the environment running iVnc. Move, resize, or pin the window and select text to copy it. [Web terminal](docs/TERMINAL.md) |
 
 ## Deployment and development

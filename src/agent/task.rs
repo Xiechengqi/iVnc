@@ -262,6 +262,8 @@ pub struct TaskView {
     pub(super) schedule: Option<super::schedule::Run>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) assistant: Option<TaskAssistant>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) im: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) schedule_follow_up: bool,
     pub revision: u64,
@@ -396,6 +398,8 @@ impl DraggedAppWindows {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TaskRecord {
     pub(super) view: TaskView,
+    #[serde(skip)]
+    pub(super) im_receipt: Option<Arc<super::store::im::Receipt>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     continuation: Option<Continuation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2891,8 +2895,12 @@ const DRAGGED_WINDOWS_PER_APP: usize = 32;
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Repetition {
     signature: Option<CommandSignature>,
+    /// The model's warning and effort still use the larger change threshold.
     count: usize,
     warned: bool,
+    /// The five-action pause also gives credit for a small click reaction.
+    #[serde(default)]
+    without_reaction: usize,
     /// The newest input commands, oldest first, to notice an A, B, A, B pattern.
     recent: Vec<CommandSignature>,
     /// Rounds in a row that continued such a pattern.
@@ -2938,7 +2946,18 @@ impl Repetition {
         self.signature = None;
         self.count = 0;
         self.warned = false;
+        self.without_reaction = 0;
         self.ineffective = 0;
+    }
+
+    fn reset_runs(&mut self) {
+        self.reset_ineffective();
+        self.recent.clear();
+        self.alternating = 0;
+        self.scrolling = ScrollRun::default();
+        self.zooming = ZoomRun::default();
+        // The painted-button wait and screen retry history have their own
+        // lifetimes. A pause alone does not make a blocked control work.
     }
 }
 
@@ -4133,6 +4152,8 @@ struct UsageDrain {
 }
 
 pub struct TaskMachine {
+    pub(super) im: Option<String>,
+    pub(super) im_receipt: Option<Arc<super::store::im::Receipt>>,
     id: u64,
     conversation: u64,
     schedule: Option<super::schedule::Run>,
@@ -4288,6 +4309,8 @@ impl TaskMachine {
             conversation: id,
             schedule: None,
             assistant: None,
+            im: None,
+            im_receipt: None,
             schedule_follow_up: false,
             launch_app: false,
             cleanup: AppCleanup {
@@ -4557,6 +4580,7 @@ impl TaskMachine {
         task.step_views_total = view.step_count();
         task.schedule = view.schedule;
         task.assistant = view.assistant;
+        task.im = view.im;
         task.request_text = view.request;
         task.set_zone(record.zone);
         task.schedule_slots = saved.schedule_slots;
@@ -4603,6 +4627,7 @@ impl TaskMachine {
     fn record(&self, now: Instant) -> TaskRecord {
         let mut record = TaskRecord {
             view: self.view(now),
+            im_receipt: None,
             continuation: None,
             utc_offset: None,
             zone: self.zone.clone(),
@@ -4689,9 +4714,10 @@ impl TaskMachine {
             self.pending_closes.clear();
             self.ended_at_ms = Some(self.timestamp_ms(now));
         }
-        if self.save || (self.state, self.reason) != previous {
+        if self.save || self.im_receipt.is_some() || (self.state, self.reason) != previous {
             self.save = false;
             let mut record = self.record(now);
+            record.im_receipt = self.im_receipt.take();
             // A correction can withdraw a shown answer and reuse its numbers for keep.
             record.discard_zoom_files =
                 showing_zooms && !record.view.tidying && !terminal(self.state);
@@ -4793,6 +4819,7 @@ impl TaskMachine {
             },
             schedule: self.schedule.clone(),
             assistant: self.assistant.clone(),
+            im: self.im.clone(),
             schedule_follow_up: self.schedule_follow_up,
             revision: self.revision,
             state: self.state,
@@ -5162,10 +5189,9 @@ impl TaskMachine {
         self.note_app = None;
         self.retried_after_input = false;
         self.idle_rounds = None;
-        self.repetition.scrolling = ScrollRun::default();
+        self.repetition.reset_runs();
         self.scroll_pages.clear();
         self.page_copy = PageCopy::default();
-        self.repetition.zooming = ZoomRun::default();
         self.stale_clicks.recent.clear();
         self.click_wait.forget_spots();
         self.click_wait.parked.clear();
@@ -5318,9 +5344,8 @@ impl TaskMachine {
         self.note_app = None;
         self.retried_after_input = false;
         self.idle_rounds = None;
-        self.repetition.scrolling = ScrollRun::default();
+        self.repetition.reset_runs();
         self.scroll_pages.clear();
-        self.repetition.zooming = ZoomRun::default();
         self.click_wait.visits.painted = None;
         self.click_wait.picture_watch = PictureWatch::default();
         self.click_wait.returns = Default::default();
@@ -10854,7 +10879,7 @@ impl TaskMachine {
         {
             return;
         }
-        if self.repetition.count >= 5 {
+        if self.repetition.without_reaction >= 5 {
             self.pause(
                 PauseReason::Stuck,
                 "the same action had no visible effect five times".into(),
@@ -11303,6 +11328,7 @@ impl TaskMachine {
             return;
         };
         if at >= started_at {
+            self.repetition.without_reaction = 0;
             if self.last_click_effect_at.is_some_and(|at| at >= started_at) {
                 self.repetition.reset_ineffective();
             }
@@ -11611,6 +11637,12 @@ impl TaskMachine {
                 self.repetition.signature = Some(signature);
                 self.repetition.count = 1;
                 self.repetition.warned = false;
+                self.repetition.without_reaction = 0;
+            }
+            if !magnifying && reaction && matches!(record.command, Command::Click { .. }) {
+                self.repetition.without_reaction = 0;
+            } else {
+                self.repetition.without_reaction += 1;
             }
             if self.repetition.count == 3 && !self.repetition.warned {
                 self.repetition.warned = true;
@@ -24190,6 +24222,126 @@ mod tests {
             assert!(has_start_turn(&next, 6));
             assert!(!request_text(&next).contains("only painted"), "{shape}");
         }
+    }
+
+    #[test]
+    fn identical_clicks_that_change_one_digit_keep_going_but_small_reactions_still_have_a_limit() {
+        // Each settled picture differs only in the little quantity display.
+        // The observer reports a reaction too small for last_click_effect_at.
+        let quantity = |frame: u64| {
+            let digit = [
+                "111101101101111",
+                "010110010010111",
+                "111001111100111",
+                "111001111001111",
+                "101101111001001",
+                "111100111001111",
+                "111100111101111",
+                "111001001001001",
+                "111101111101111",
+                "111101111001111",
+            ][frame as usize % 10]
+                .as_bytes();
+            let image = image::RgbImage::from_fn(160, 120, |x, y| {
+                let (x, y) = (x.wrapping_sub(60) / 3, y.wrapping_sub(90) / 3);
+                let on = x < 3 && y < 5 && digit[(y * 3 + x) as usize] == b'1';
+                image::Rgb([if on { 0 } else { 255 }; 3])
+            });
+            let mut jpeg = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+                .encode_image(&image)
+                .unwrap();
+            Picture {
+                jpeg: jpeg.into(),
+                width: image.width(),
+                height: image.height(),
+                image_width: image.width(),
+                image_height: image.height(),
+                ..picture(frame)
+            }
+        };
+        let mut h = browser_task("Add one at a time", quantity(1));
+        h.machine.settings.effort = Some("low".into());
+        for turn in 1..=12 {
+            assert_eq!(
+                act_commands(&h.reply(turn, "click 100 100 \"Add\"\nlook\n")),
+                [turn]
+            );
+            h.change(turn + 1, h.now, true, 0.001);
+            h.result(turn, ActionResult::Ok);
+            h.tick(400);
+            if turn < 12 {
+                assert_eq!(h.machine.state, TaskState::Running);
+                assert_eq!(h.machine.repetition.ineffective, turn as usize);
+                let next = h.round_with_picture(turn + 1, quantity(turn + 1), None);
+                assert!(has_start_turn(&next, turn + 1));
+                if turn == 3 {
+                    assert!(request_text(&next).contains(REPEATED_NOTICE));
+                    assert_eq!(h.machine.effort_override.as_deref(), Some("medium"));
+                }
+            }
+        }
+        assert_eq!(h.machine.reason, Some(PauseReason::Stuck));
+        assert_eq!(
+            h.machine.detail.as_deref(),
+            Some("12 actions in a row changed nothing on the screen")
+        );
+    }
+
+    #[test]
+    fn resuming_a_stuck_task_starts_a_fresh_run_even_after_restoring_the_saved_count() {
+        for restore in [false, true] {
+            let mut h = Harness::new(TaskSettings::default());
+            h.start_task();
+            for turn in 1..=5 {
+                click_cycle(&mut h, turn, turn, turn, turn);
+            }
+            assert_eq!(h.machine.reason, Some(PauseReason::Stuck));
+            assert_eq!(
+                h.machine.detail.as_deref(),
+                Some("the same action had no visible effect five times")
+            );
+            if restore {
+                let data = serde_json::to_vec(&h.machine.record(h.now)).unwrap();
+                let mut saved: TaskRecord = serde_json::from_slice(&data).unwrap();
+                saved.restart();
+                h.machine =
+                    TaskMachine::restore(saved, TaskSettings::default(), false, h.now, 0).unwrap();
+            }
+            assert_eq!(h.machine.repetition.count, 5);
+            assert!(h.machine.repetition.warned);
+            h.input(Input::Resume);
+            assert!(h.machine.repetition.signature.is_none());
+            assert!(!h.machine.repetition.warned);
+            assert_eq!(h.machine.repetition.count, 0);
+            assert_eq!(h.machine.repetition.ineffective, 0);
+            assert!(h.machine.repetition.recent.is_empty());
+            click_cycle(&mut h, 6, 6, 6, 6);
+            assert_eq!(h.machine.state, TaskState::Running);
+            assert_eq!(h.machine.repetition.count, 1);
+        }
+    }
+
+    #[test]
+    fn a_correction_resets_repetition_even_without_a_pause() {
+        let mut h = Harness::new(TaskSettings::default());
+        h.start_task();
+        for turn in 1..=4 {
+            click_cycle(&mut h, turn, turn, turn, turn);
+        }
+        h.input(Input::Say {
+            text: "try again".into(),
+        });
+        assert!(h.machine.repetition.signature.is_none());
+        assert!(!h.machine.repetition.warned);
+        assert!(h.machine.repetition.recent.is_empty());
+        assert_eq!(h.machine.repetition.alternating, 0);
+        assert_eq!(h.machine.repetition.ineffective, 0);
+        assert_eq!(h.machine.repetition.count, 0);
+        let next = h.machine.next_round - 1;
+        click_cycle(&mut h, next, 5, 5, 5);
+        assert_eq!(h.machine.state, TaskState::Running);
+        assert_eq!(h.machine.repetition.count, 1);
     }
 
     #[test]

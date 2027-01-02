@@ -643,6 +643,8 @@ export function createAgentChat(host, { client, onSelect, onMissing, onSchedule,
             info.append(scheduleLink(task.schedule.id, scheduleLabel() + ' · ' + ruleText(task.schedule.rule), 'chat-scheduled'));
         }
         if (task.assistant) info.append(node('span', 'chat-scheduled', tr('fromAssistant')(task.assistant.name)));
+        if (task.im === 'telegram') info.append(node('span', 'chat-scheduled', tr('fromTelegram')));
+        if (task.im === 'wechat') info.append(node('span', 'chat-scheduled chat-scheduled-wechat', tr('fromWechat')));
         const copyAnswer = button('chat-copy', t().copy, () => copy(answerCopy(card.blocks, n => {
             const info = card.task.pictures?.find(p => p.number === n);
             const address = sourceUrl(card.task.links?.pictures?.[n]);
