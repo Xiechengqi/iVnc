@@ -136,7 +136,13 @@ fn task_result(view: &TaskView) -> Value {
         TaskState::Paused => {
             result["state"] = "needs_user".into();
             if let Some(question) = &view.question {
-                result["question"] = json!(question);
+                let choices: String = view
+                    .choices
+                    .iter()
+                    .enumerate()
+                    .map(|(i, choice)| format!("\n{}. {choice}", i + 1))
+                    .collect();
+                result["question"] = json!(format!("{question}{choices}"));
             } else {
                 result["reason"] = view
                     .detail
@@ -380,7 +386,7 @@ mod tests {
     async fn assistant_task_waits_for_the_user_and_returns_only_its_own_answer() {
         let (base, mut requests, server) = mock_server(|_, n| {
             let reply = match n {
-                1 => "ask \"Which folder?\"\n",
+                1 => "ask \"Which folder?\" \"Inbox\" \"Archive\"\n",
                 2 => "keep 0 0 100 80 \"Unused\"\nkeep 60 0 150 90 \"Message\"\ndone \"📧 截图见 [picture 2]。\"\n",
                 _ => "done \"OK\"\n",
             };
@@ -517,7 +523,7 @@ mod tests {
             apps.ready.notify_one();
         });
         assert_eq!(paused["state"], "needs_user");
-        assert_eq!(paused["question"], "Which folder?");
+        assert_eq!(paused["question"], "Which folder?\n1. Inbox\n2. Archive");
         assert_eq!(paused["note"], NOTE);
         let task = service.snapshot().task.unwrap();
         assert_eq!(task.conversation, id);

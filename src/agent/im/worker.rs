@@ -184,7 +184,7 @@ impl Worker {
     ) -> Result<(), ApiError> {
         let key = |p: &Published| {
             p.as_ref()
-                .map(|(v, _)| (v.id, v.state, v.reason, v.tidying))
+                .map(|(v, _)| (v.id, v.state, v.reason, v.tidying, v.answered.len()))
         };
         let mut scan = true;
         loop {
@@ -208,7 +208,7 @@ impl Worker {
             tokio::select! {
                 r = views.wait_for(|v| key(v) != before) => {
                     let Ok(after) = r else { return Ok(()) };
-                    scan = key(&after).is_none_or(|(id, state, _, _)| {
+                    scan = key(&after).is_none_or(|(id, state, ..)| {
                         before.is_none_or(|v| id != v.0)
                             || matches!(state, TaskState::Done | TaskState::Stopped)
                     });

@@ -1,6 +1,7 @@
 //! One hub per manager. The link lock orders administrative changes and
 //! short store transactions. No lock or strong service reference spans I/O.
 pub(super) mod answer;
+mod choices;
 mod messages;
 mod telegram;
 mod wechat;
@@ -901,7 +902,7 @@ fn slash(text: &str) -> Option<Slash> {
 
 fn text_language(text: &str) -> Option<bool> {
     let text = text.trim();
-    if text.is_empty() {
+    if !text.contains(char::is_alphabetic) {
         return None;
     }
     if chinese(text) {
@@ -1012,11 +1013,11 @@ impl Link {
                         .progress
                         .as_ref()
                         .is_some_and(|p| p.task == v.id && p.message == *message);
-                    let permission = v.state == TaskState::Paused
-                        && v.permission_click.is_some()
+                    let asked_here = v.state == TaskState::Paused
                         && self.prompt.as_ref().is_some_and(|(id, msg, _)| {
                             *id == v.id && msg.as_ref() == Some(message)
                         });
+                    let permission = asked_here && v.permission_click.is_some();
                     answer = "";
                     match kind {
                         "stop" if progress => input.input = control(v, Action::Stop, zh),
@@ -1031,6 +1032,18 @@ impl Link {
                                 _ => "No",
                             };
                             input.input = control(v, Action::Continue(Some(choice.into())), zh);
+                        }
+                        _ if kind.starts_with("choice-") => {
+                            let choice = choices::pressed(v, kind).filter(|_| asked_here);
+                            if let Some(choice) = choice {
+                                input.input = control(v, Action::Continue(Some(choice)), zh);
+                            } else {
+                                answer = tr(
+                                    zh,
+                                    "这个问题已经回答过了",
+                                    "This question has already been answered.",
+                                );
+                            }
                         }
                         _ => answer = tr(zh, "这件事已经结束了", "This task has ended."),
                     }
@@ -1135,7 +1148,7 @@ impl Link {
             }
             (Some(Command::Status), Some(v)) => {
                 let state = if v.state == TaskState::Paused {
-                    pause(v, zh)
+                    pause(v, zh) + &choices::text(v, cap, zh)
                 } else {
                     progress(v)
                 };
@@ -1205,7 +1218,7 @@ impl Link {
                     {
                         exact.map(str::to_owned).unwrap_or_else(|| text.clone())
                     } else {
-                        text.clone()
+                        choices::picked(v, cap, text).unwrap_or_else(|| text.clone())
                     };
                 input.input = control(v, Action::Continue(Some(answer)), zh);
                 None
@@ -1464,21 +1477,26 @@ impl Link {
             if self
                 .pause
                 .is_some_and(|(id, reason, _)| id == v.id && reason == v.reason)
+                && self.answered == v.answered.len()
             {
                 return None;
             }
             self.pause = Some((v.id, v.reason, v.revision));
+            self.answered = v.answered.len();
             self.prompt = None;
             out.prompt = Some(v.revision);
             let zh = chinese(&v.request);
             let keys = if cap.buttons && v.permission_click.is_some() {
                 buttons(v.id, true, zh)
+            } else if cap.buttons {
+                choices::buttons(v, cap, zh)
             } else {
                 Vec::new()
             };
             let mut text = self
                 .paused_queue_notice(v)
                 .map_or_else(|| pause(v, zh), str::to_owned);
+            text.push_str(&choices::text(v, cap, zh));
             if !cap.buttons && v.permission_click.is_some() {
                 if !text.is_empty() {
                     text.push('\n');

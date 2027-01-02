@@ -61,6 +61,11 @@ fn clean(text: &str) -> String {
         .collect()
 }
 
+/// Whether a question may ask for permission to do one of these steps.
+pub(super) fn guarded(question: &str) -> bool {
+    mentions(question, EN, ZH)
+}
+
 impl Permission {
     pub(super) fn pause(&mut self) {
         self.answered = false;
@@ -77,7 +82,7 @@ impl Permission {
         ]
         .iter()
         .any(|word| text.starts_with(word));
-        let guarded = self.pending.is_some() || mentions(question, EN, ZH);
+        let guarded = self.pending.is_some() || guarded(question);
         self.answered = true;
         self.through = if guarded && !denied {
             first_round + 4

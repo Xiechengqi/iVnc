@@ -111,6 +111,9 @@ pub(in crate::agent) struct Link {
     pub bound_after: u64,
     pub promoted: u64,
     pub pause: Option<(u64, Option<PauseReason>, u64)>,
+    /// Answered questions before that pause. It tells the next question from this one.
+    #[serde(default)]
+    pub answered: usize,
     pub prompt: Option<(u64, Option<String>, u64)>,
     #[serde(default)]
     pub wechat: WechatLink,

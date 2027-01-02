@@ -3994,3 +3994,243 @@ async fn wechat_login_status_polling_waits_at_least_a_second_between_requests() 
     drop(times);
     service.im_wechat_cancel_login().unwrap();
 }
+
+fn asking(v: &mut TaskView, question: &str, choices: &[&str]) {
+    v.state = TaskState::Paused;
+    v.reason = Some(PauseReason::Question);
+    v.question = Some(question.into());
+    v.choices = choices.iter().map(|&c| c.into()).collect();
+}
+
+fn answered(input: Incoming) -> Option<String> {
+    match input.input {
+        Input::Control {
+            action: Action::Continue(answer),
+            ..
+        } => answer,
+        _ => None,
+    }
+}
+
+#[test]
+fn choices_are_buttons_or_numbers_and_only_the_open_question_takes_them() {
+    let store = AgentStore::in_memory();
+    let mut link = bound();
+    link.zh = true;
+    let mut v = view(9);
+    v.request = "发报告".into();
+    v.im = Some(NAME.into());
+    asking(&mut v, "哪份报告？", &["五月", "六月"]);
+    let out = link.view(&v, CAP, &[], NOW).unwrap();
+    assert_eq!(words(&out), "哪份报告？");
+    let Some(Part::Text(_, first)) = out.parts.last() else {
+        panic!()
+    };
+    let labels: Vec<_> = first.iter().map(|b| b.label.as_str()).collect();
+    assert_eq!(labels, ["五月（推荐）", "六月"]);
+    assert!(first.iter().all(|b| b.data.len() <= 64));
+    link.prompt = Some((9, Some("71".into()), NOW));
+    let press = |link: &mut Link, v: &TaskView, message: &str, data: &str| {
+        let mut input = text(3, "");
+        input.input = Input::Button {
+            query: "q".into(),
+            message: message.into(),
+            data: data.into(),
+        };
+        let out = link.route(&store, Some(v), &mut input, CAP).unwrap();
+        let note = match out.first().map(|out| &out.parts[0]) {
+            Some(Part::Callback(_, note)) => note.to_string(),
+            _ => String::new(),
+        };
+        (answered(input), note)
+    };
+    let second = first[1].data.clone();
+    assert_eq!(
+        press(&mut link, &v, "71", &second),
+        (Some("六月".into()), String::new())
+    );
+    let refused = (None, "这个问题已经回答过了".to_owned());
+    assert_eq!(press(&mut link, &v, "70", &second), refused);
+    assert_eq!(press(&mut link, &v, "71", "choice-0-7:9"), refused);
+    // Without the view in between that showed the task at work.
+    v.corrections.push("六月".into());
+    v.answered.push(("哪份报告？".into(), 0));
+    let long = "发给团队里所有参加过上周四产品评审会议的同事以及他们各自的直属经理";
+    asking(&mut v, "发给谁？", &[long, "只发给我"]);
+    let out = link.view(&v, CAP, &[], NOW).unwrap();
+    assert_eq!(
+        words(&out),
+        format!("发给谁？\n1. {long}（推荐）\n2. 只发给我\n回复数字，或直接写你的回答。")
+    );
+    assert!(link.view(&v, CAP, &[], NOW).is_none());
+    link.prompt = Some((9, Some("72".into()), NOW));
+    assert_eq!(press(&mut link, &v, "72", &second), refused);
+    assert_eq!(press(&mut link, &v, "71", "choice-1-1:9"), refused);
+    assert_eq!(
+        press(&mut link, &v, "72", "choice-1-1:9").0.as_deref(),
+        Some("只发给我")
+    );
+    v.state = TaskState::Running;
+    assert_eq!(press(&mut link, &v, "72", "choice-1-1:9"), refused);
+}
+
+#[test]
+fn numbers_choose_only_where_they_are_shown() {
+    let store = AgentStore::in_memory();
+    for (mut link, cap) in [(bound(), CAP), (wechat_bound(), wechat::CAP)] {
+        let mut v = view(9);
+        v.request = "send the report".into();
+        v.im = Some(link.platform.clone());
+        link.conversation = Some(v.conversation);
+        link.last_message = Some(NOW);
+        let say = |link: &mut Link, v: &TaskView, words: &str| {
+            let mut input = text(3, words);
+            link.route(&store, Some(v), &mut input, cap).unwrap();
+            answered(input).unwrap()
+        };
+        asking(&mut v, "Which one?", &["May", "June"]);
+        let out = words(&link.view(&v, cap, &[], NOW).unwrap());
+        if cap.buttons {
+            assert_eq!(out, "Which one?");
+            assert_eq!(say(&mut link, &v, "2"), "2");
+            continue;
+        }
+        assert_eq!(
+            out,
+            "Which one?\n1. May (recommended)\n2. June\nReply with a number or in your own words."
+        );
+        for (reply, answer) in [
+            ("2", "June"),
+            (" 2. ", "June"),
+            ("１", "May"),
+            ("3", "3"),
+            ("2 copies", "2 copies"),
+            ("the one from July", "the one from July"),
+        ] {
+            assert_eq!(say(&mut link, &v, reply), answer);
+        }
+        asking(&mut v, "How many?", &["1", "3"]);
+        assert_eq!(say(&mut link, &v, "3"), "3");
+        asking(&mut v, "How many?", &[]);
+        assert_eq!(say(&mut link, &v, "2"), "2");
+    }
+    // A number says nothing about the language.
+    assert_eq!(text_language("2"), None);
+}
+
+#[test]
+fn a_link_saved_before_choices_can_still_be_read() {
+    let mut value = serde_json::to_value(bound()).unwrap();
+    value.as_object_mut().unwrap().remove("answered").unwrap();
+    assert_eq!(serde_json::from_value::<Link>(value).unwrap().answered, 0);
+}
+
+async fn asking_service() -> (AgentService, JoinHandle<()>) {
+    let (url, _, server) = mock_server(|_, n| {
+        let reply = match n {
+            1 => "ask \"Which one?\" \"May\" \"June\"\n",
+            2 => "ask \"To whom?\" \"Ann\" \"Bob\"\n",
+            3 => "switch \"Mail\"\n",
+            _ => "done \"Sent\"\n",
+        };
+        vec![chat_response(reply, 1, 1)]
+    })
+    .await;
+    let store = Arc::new(AgentStore::in_memory());
+    model(&store, &url);
+    let apps = FakeApps::new();
+    apps.add("mail", "Mail", AppStatus::Running);
+    let port = Arc::new(PortFactory::new(ScriptControls::default()));
+    (
+        AgentService::with_connector(store, Some(apps), factory_connector(&port)),
+        server,
+    )
+}
+
+#[tokio::test]
+async fn telegram_choices_are_pressed_one_question_after_the_other() {
+    let mut fake = Fake::new().await;
+    let (service, server) = asking_service().await;
+    service
+        .inner
+        .store
+        .im_save(&bound(), Changes::default(), timestamp())
+        .unwrap();
+    fake.attach(&service);
+    service.spawn_im();
+    fake.send(json!([update(1, 42, "send the report")]));
+    let question = fake.ringing().await;
+    assert_eq!(question["text"], "Which one?");
+    let rows = question["reply_markup"]["inline_keyboard"].clone();
+    assert_eq!(rows.as_array().unwrap().len(), 2);
+    assert_eq!(rows[0][0]["text"], "May (recommended)");
+    let message = || {
+        let link = service.inner.store.im_link(NAME).unwrap().unwrap();
+        link.prompt.and_then(|(_, message, _)| message)
+    };
+    let first = eventually(message).await;
+    let press = |n: i64, message: &str, data: &Value| {
+        json!([{"update_id":n,"callback_query":{
+            "from":{"id":42,"is_bot":false},"id":format!("q{n}"),"data":data,
+            "message":{"message_id":message.parse::<i64>().unwrap(),"chat":{"type":"private","id":42}}
+        }}])
+    };
+    fake.send(press(2, &first, &rows[1][0]["callback_data"]));
+    let question = fake.ringing().await;
+    assert_eq!(question["text"], "To whom?");
+    assert_eq!(service.im_task().unwrap().corrections, ["June"]);
+    let second = eventually(|| message().filter(|m| *m != first)).await;
+    // The buttons of the first question are still on the screen.
+    fake.send(press(3, &first, &rows[0][0]["callback_data"]));
+    loop {
+        let reply = fake.next("answerCallbackQuery").await;
+        if reply["callback_query_id"] == "q3" {
+            assert_eq!(reply["text"], "This question has already been answered.");
+            break;
+        }
+    }
+    assert_eq!(service.im_task().unwrap().state, TaskState::Paused);
+    let rows = &question["reply_markup"]["inline_keyboard"];
+    fake.send(press(4, &second, &rows[0][0]["callback_data"]));
+    assert_eq!(fake.ringing().await["text"], "Sent");
+    let task = service.im_task().unwrap();
+    assert_eq!(task.corrections, ["June", "Ann"]);
+    assert_eq!(
+        task.answered,
+        [("Which one?".to_owned(), 0), ("To whom?".to_owned(), 1)]
+    );
+    service.im_manage(NAME, "delete", &[]).unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn wechat_choices_are_numbered_and_taken_by_number_or_in_own_words() {
+    let mut fake = WeFake::new().await;
+    let (service, server) = asking_service().await;
+    service
+        .inner
+        .store
+        .im_save(&wechat_bound(), Changes::default(), timestamp())
+        .unwrap();
+    fake.attach(&service);
+    service.spawn_im();
+    fake.push_update("1", json!([wechat_text("m1", "send the report")]));
+    async fn until(fake: &mut WeFake, wanted: &str) {
+        loop {
+            if fake.next("sendmessage").await.to_string().contains(wanted) {
+                return;
+            }
+        }
+    }
+    until(&mut fake, r"Which one?\n1. May (recommended)\n2. June\n").await;
+    fake.push_update("2", json!([wechat_text("m2", "2")]));
+    until(&mut fake, "To whom?").await;
+    fake.push_update("3", json!([wechat_text("m3", "my brother")]));
+    until(&mut fake, "Sent").await;
+    assert_eq!(
+        service.im_task().unwrap().corrections,
+        ["June", "my brother"]
+    );
+    service.im_manage(WECHAT, "delete", &[]).unwrap();
+    server.abort();
+}

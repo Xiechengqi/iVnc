@@ -14,7 +14,7 @@ const STRINGS = {
         running: '进行中', paused: '已暂停', done: '已完成', stopped: '已停止', question: '等你回答',
         respond: '回答', screenDone: '已在屏幕上处理好，继续', screenReply: '我已在屏幕上处理好，请继续。',
         permission: (name, label, repeat) => repeat ? `${name} 已经点过一次「${label}」，现在想再点一次。可以吗？`
-            : `${name} 想点击「${label}」。可以吗？`, yes: '可以', no: '不要',
+            : `${name} 想点击「${label}」。可以吗？`, yes: '可以', no: '不要', recommended: '推荐',
         notify: '有事时弹出通知', sound: '有事时响提示音', noPermission: '浏览器没有允许通知，改用提示音',
         connecting: '连接中断，正在重连…', stepCount: n => `${n} 步`, stepsTitle: '步骤', yesterday: '昨天',
         tokens: (input, cached, output) => `Token：输入 ${input} · 缓存 ${cached} · 输出 ${output}`,
@@ -46,7 +46,7 @@ const STRINGS = {
         slowModel: time => `模型还没有回复，已等 ${time}`,
         openSite: site => `打开 ${site}`,
         cmd_open: '打开网址',
-        cmd_switch: name => `切换到 ${name}`, cmd_start: name => `启动 ${name}`, cmd_apps: '查看应用列表',
+        cmd_switch: name => `切换到 ${name}`, cmd_start: name => `启动 ${name}`, cmd_apps: '查看应用列表', cmd_ivnc: '查看 iVnc 自己的任务、记忆和聊天连接',
         cmd_readall: '读取整页文字',
         cmd_skill: name => `查看技能 “${name}”`,
         cmd_close: name => `关闭 ${name}`,
@@ -77,7 +77,7 @@ const STRINGS = {
         running: 'Running', paused: 'Paused', done: 'Done', stopped: 'Stopped', question: 'Waiting for you',
         respond: 'Answer', screenDone: 'Done on the screen, go on', screenReply: 'I have done it on the screen. Please go on.',
         permission: (name, label, repeat) => repeat ? `${name} already clicked “${label}” once and wants to click it again. Is that OK?`
-            : `${name} wants to click “${label}”. Is that OK?`, yes: 'Yes', no: 'No',
+            : `${name} wants to click “${label}”. Is that OK?`, yes: 'Yes', no: 'No', recommended: 'Recommended',
         notify: 'Show a notification when the AI needs you or is done', sound: 'Play a sound when the AI needs you or is done',
         noPermission: 'The browser did not allow notifications. Using sound instead.',
         connecting: 'Connection lost; reconnecting…', stepCount: n => `${n} ${n === 1 ? 'step' : 'steps'}`, stepsTitle: 'Steps', yesterday: 'Yesterday',
@@ -110,7 +110,7 @@ const STRINGS = {
         slowModel: time => `No reply from the model yet, waited ${time}`,
         openSite: site => `Open ${site}`,
         cmd_open: 'Open address',
-        cmd_switch: name => `Switch to ${name}`, cmd_start: name => `Start ${name}`, cmd_apps: 'View the application list',
+        cmd_switch: name => `Switch to ${name}`, cmd_start: name => `Start ${name}`, cmd_apps: 'View the application list', cmd_ivnc: "View iVnc's own tasks, memories and chats",
         cmd_readall: 'Read full page text',
         cmd_skill: name => `Read skill “${name}”`,
         cmd_close: name => `Close ${name}`,
@@ -136,6 +136,8 @@ const live = task => task && !ended(task);
 export const asking = task => task?.state === 'paused' && (task.reason === 'question' || !!task.question);
 export const questionText = task => task.permission_click && task.assistant
     ? tr('permission')(task.assistant.name, task.permission_click, task.permission_repeat) : task.question;
+export const choicesText = task => (task.choices || [])
+    .map((choice, i) => i ? choice : `${choice} (${tr('recommended')})`).join(' / ');
 export const stateText = task => tr(asking(task) ? 'question' : task.state);
 const fmtNumber = value => Number.isFinite(value) ? String(value) : '—';
 

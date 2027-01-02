@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- [AI operation](docs/AI_OPERATION.md#在对话页交代任务) asks before it starts when a request can mean different applications, objects or results, or lacks a detail that only you know. It asks one question at a time with up to four choices, shown as buttons on the page and in Telegram and as numbers in WeChat. Scheduled tasks and tasks of other assistants take the most likely meaning and say so.
+- AI operation answers questions about iVnc's own scheduled tasks, memories and chat connections directly instead of searching applications for them.
 - Connect private Telegram and WeChat ClawBot (iLink) chats to [AI operation](docs/IM.md) to start and continue tasks, answer questions, and receive scheduled results and pictures.
 - [Fit to this screen](docs/DISPLAY_ADAPTATION.md) keeps oversized windows and dialogs fully visible on phones and gives Chrome enough space to open its file chooser.
 - Phones and tablets can [paste text into applications and the web terminal](docs/CLIPBOARD.md#手机和平板粘贴) from the round tool menu, also over plain HTTP.

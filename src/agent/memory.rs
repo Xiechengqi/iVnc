@@ -113,7 +113,7 @@ fn word(c: char) -> bool {
 }
 
 // Walk the original string so even case mappings of different lengths retain the user's spelling.
-fn occurrences<'a>(
+pub(super) fn occurrences<'a>(
     text: &'a str,
     key: &'a str,
 ) -> impl Iterator<Item = (&'a str, &'a str, &'a str)> {

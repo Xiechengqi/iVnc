@@ -232,6 +232,14 @@ pub(super) fn action(view: &TaskView, zh: bool) -> String {
             )
         }
         "type" => return tr(zh, "输入文字", "Type text").into(),
+        "ivnc" => {
+            return tr(
+                zh,
+                "查看 iVnc 自己的任务、记忆和聊天连接",
+                "View iVnc's own tasks, memories and chats",
+            )
+            .into()
+        }
         "apps" => return tr(zh, "查看应用列表", "View the application list").into(),
         "readall" => return tr(zh, "读取整页文字", "Read full page text").into(),
         "open" => return tr(zh, "打开网址", "Open address").into(),

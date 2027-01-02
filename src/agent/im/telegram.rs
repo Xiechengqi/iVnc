@@ -273,6 +273,10 @@ fn keyboard(buttons: &[Button]) -> Value {
         .collect();
     if row.is_empty() {
         json!({"inline_keyboard":[]})
+    } else if buttons.iter().any(|b| b.data.starts_with("choice-")) {
+        // Whole answers are too long to stand side by side.
+        let rows: Vec<_> = row.into_iter().map(|button| vec![button]).collect();
+        json!({"inline_keyboard":rows})
     } else {
         json!({"inline_keyboard":[row]})
     }
