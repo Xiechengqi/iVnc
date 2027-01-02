@@ -116,7 +116,7 @@ impl Worker {
                     l.pairing.is_some(),
                     l.next_send,
                     l.wechat.clone(),
-                    service.inner.store.im_waiting(platform).unwrap_or(0),
+                    service.inner.store.im_waiting(platform, true).unwrap_or(0),
                 )
             };
             let before = visible(&service, &link);
@@ -293,10 +293,11 @@ impl Worker {
     }
 
     // Progress gives way to every question, answer and reply.
-    async fn outbox_filled(&self, outgoing: &mut watch::Receiver<()>) {
+    async fn outbox_filled(&self, cap: Capabilities, outgoing: &mut watch::Receiver<()>) {
         while outgoing.changed().await.is_ok() {
+            let now = self.now();
             let filled = self
-                .access(|s, l| Ok(s.inner.store.im_outgoing(&l.platform)?.is_some()))
+                .access(move |s, l| Ok(l.next_outgoing(&s.inner.store, cap, now)?.is_some()))
                 .await;
             if filled.unwrap_or(true) {
                 return;
@@ -357,7 +358,7 @@ impl Worker {
                 } => {
                     let client = to.client_id(&format!("progress-{task}-{}", kind.client()));
                     if let Some((photo, _)) = photo {
-                        let give_up = self.outbox_filled(&mut outgoing);
+                        let give_up = self.outbox_filled(cap, &mut outgoing);
                         let id = edit.as_ref().map(|(id, _)| id.as_str());
                         bot.progress(&to, &client, id, photo, buttons, give_up)
                             .await
@@ -578,6 +579,15 @@ impl Link {
             .saturating_sub(self.wechat.window_used as usize)
     }
 
+    fn next_outgoing(
+        &self,
+        store: &AgentStore,
+        cap: Capabilities,
+        now: u64,
+    ) -> Result<Option<Outgoing>, ApiError> {
+        store.im_outgoing(&self.platform, self.window_left(cap, now) > WINDOW_RESERVE)
+    }
+
     fn window_close(&self, cap: Capabilities, now: u64) -> Option<u64> {
         if cap.messages_per_window == 0 || cap.any_time {
             return None;
@@ -640,12 +650,12 @@ impl Link {
                 }
             }
         }
-        if let Some(item) = s.inner.store.im_outgoing(&self.platform)? {
+        if let Some(item) = self.next_outgoing(&s.inner.store, cap, now)? {
             if item.retry > now {
                 return Ok(Plan::Wait(Some(item.retry)));
             }
             if cap.messages_per_window > 0 {
-                let waiting = s.inner.store.im_waiting(&self.platform)?;
+                let waiting = s.inner.store.im_waiting(&self.platform, false)?;
                 if left == 1 && waiting > 1 && !self.wechat.window_notice {
                     let client = if self.wechat.window_client.is_empty() {
                         format!("window-{}", item.id)
@@ -1078,7 +1088,7 @@ mod tests {
                 result = run => panic!("sender exited: {result:?}"),
                 _ = async {
                     let started = std::time::Instant::now();
-                    while store.im_outgoing(platform).unwrap().unwrap().retry == 0 {
+                    while store.im_outgoing(platform, true).unwrap().unwrap().retry == 0 {
                         assert!(started.elapsed() < Duration::from_secs(8), "{platform} did not schedule a retry");
                         tokio::task::yield_now().await;
                     }
@@ -1089,7 +1099,7 @@ mod tests {
                 epoch + delay
             );
             assert_eq!(
-                store.im_outgoing(platform).unwrap().unwrap().retry,
+                store.im_outgoing(platform, true).unwrap().unwrap().retry,
                 epoch + delay
             );
         }
@@ -1142,7 +1152,7 @@ mod tests {
                 now,
             )
             .unwrap();
-        let read = || Plan::Send(store.im_outgoing(NAME).unwrap().unwrap(), vec![]);
+        let read = || Plan::Send(store.im_outgoing(NAME, true).unwrap().unwrap(), vec![]);
         let cap = Capabilities {
             update: true,
             buttons: true,
@@ -1181,7 +1191,7 @@ mod tests {
         assert!(matches!(&item.parts[item.next], Part::Text(s,_) if s[0].text=="part2"));
         link.sent(&store, plan, Ok(vec!["102".into()]), now + 9000, cap)
             .unwrap();
-        assert!(store.im_outgoing(NAME).unwrap().is_none());
+        assert!(store.im_outgoing(NAME, true).unwrap().is_none());
         for id in ["101", "102"] {
             assert_eq!(store.im_reply(NAME, id, now + 10000).unwrap(), Some(17));
             assert_eq!(
@@ -1228,7 +1238,7 @@ mod tests {
             ordered_ids: false,
             typing_interval: 5000,
         };
-        let plan = Plan::Send(store.im_outgoing(NAME).unwrap().unwrap(), vec![]);
+        let plan = Plan::Send(store.im_outgoing(NAME, true).unwrap().unwrap(), vec![]);
         link.sent(&store, plan, Err(Failure::Unconfirmed), now, cap)
             .unwrap();
         assert_eq!(link.prompt, Some((22, None, now)));
@@ -1271,7 +1281,10 @@ mod tests {
         assert!(link.wechat.can_send);
     }
 
-    use super::super::tests::{bound, configured, screen_picture, steps, view, wechat_bound, CAP};
+    use super::super::tests::{
+        bound, configured, screen_picture, steps, text, view, wechat_account, wechat_bound,
+        wechat_outgoing, words, CAP,
+    };
 
     const START: u64 = 1_798_761_600_000;
 
@@ -1654,5 +1667,91 @@ mod tests {
         let times: Vec<_> = list.iter().map(|r| r.0).collect();
         assert_eq!(times, [430, 520]);
         assert!(list[0].2.starts_with("还在做"));
+    }
+
+    #[test]
+    fn what_waits_in_wechat_goes_own_answers_first_and_keeps_the_latest_three() {
+        let service = configured();
+        let store = &service.inner.store;
+        let now = timestamp();
+        let mut link = wechat_bound();
+        link.receive_answers = true;
+        let plan = |link: &mut Link| match link.plan(&service, None, wechat::CAP, now, 0).unwrap() {
+            Plan::Send(item, _) => words(&item),
+            Plan::WindowNotice(text, _) => text,
+            _ => String::new(),
+        };
+        let answer = |text: &str| Outgoing {
+            shared: true,
+            ..wechat_outgoing(text)
+        };
+        let mut long = answer("first");
+        long.parts.push(long.parts[0].clone());
+        let enqueue = vec![long, answer("second"), wechat_outgoing("own")];
+        let changes = Changes {
+            enqueue,
+            ..Default::default()
+        };
+        store.im_save(&link, changes, now).unwrap();
+        assert_eq!(plan(&mut link), "own");
+        link.wechat.window_used = 9;
+        assert_eq!(plan(&mut link), "own", "no note about what must wait");
+        let mut own = store.im_outgoing(WECHAT, true).unwrap().unwrap();
+        own.state = Delivery::Sent;
+        let finish = |item: &Outgoing, link: &Link| {
+            let changes = Changes {
+                delivery: Some(item),
+                ..Default::default()
+            };
+            store.im_save(link, changes, now).unwrap();
+        };
+        finish(&own, &link);
+        // Six messages are left for the questions and answers of this account.
+        link.wechat.window_used = 4;
+        assert_eq!(plan(&mut link), "");
+        link.wechat.window_used = 3;
+        assert_eq!(plan(&mut link), "firstfirst");
+        // An answer that has begun is finished, before anything else.
+        let mut begun = store.im_outgoing(WECHAT, true).unwrap().unwrap();
+        begun.next = 1;
+        finish(&begun, &link);
+        let changes = Changes {
+            enqueue: vec![wechat_outgoing("own"), answer("third"), answer("fourth")],
+            ..Default::default()
+        };
+        store.im_save(&link, changes, now).unwrap();
+        link.wechat.window_used = 4;
+        assert_eq!(plan(&mut link), "firstfirst");
+        begun.state = Delivery::Sent;
+        finish(&begun, &link);
+
+        let changes = Changes {
+            enqueue: vec![answer("fifth")],
+            ..Default::default()
+        };
+        store.im_save(&link, changes, now).unwrap();
+        link.wechat.window_used = 10;
+        let batch = Batch {
+            files: Vec::new(),
+            position: "2".into(),
+            context_token: None,
+            items: vec![(
+                wechat_account(),
+                Incoming {
+                    received: now,
+                    sent: now,
+                    ..text(7, "你好")
+                },
+            )],
+        };
+        link.receive(store, batch, wechat::CAP, now).unwrap();
+        let mut left = Vec::new();
+        while let Some(mut item) = store.im_outgoing(WECHAT, true).unwrap() {
+            left.push(words(&item));
+            item.state = Delivery::Sent;
+            finish(&item, &link);
+        }
+        let note = "1 earlier results were not sent. Open iVnc to see them.";
+        assert_eq!(left, ["own", note, "third", "fourth", "fifth"]);
     }
 }

@@ -879,6 +879,7 @@ fn finish_link(
             zone: zone.into(),
             send_schedules: true,
             send_screens: true,
+            receive_answers: true,
             state: State::Ok,
             // WeChat does not name the language; words of the user correct it.
             zh: true,

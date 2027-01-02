@@ -46,7 +46,7 @@ function fixture(options = {}) {
     let oldServer = !!options.oldServer, includeWechatRow = false;
     let wechatLoginSerial = 0, wechatExpectedDigits = WECHAT_DIGITS, wechatTestFailures = [], wechatLoginFailures = [], wechatLoginDelay = 0;
     let wechat = {
-        linked: false, state: 'off', last_message: null, send_schedules: true, send_screens: true,
+        linked: false, state: 'off', last_message: null, send_schedules: true, send_screens: true, receive_answers: true,
         can_send: true, waiting: 0, unconfirmed: false, login: null,
     };
     const task = { id: 23, conversation: 23, request: '查天气', summary: '晴天', state: 'done', steps: [], im: 'telegram',
@@ -68,11 +68,11 @@ function fixture(options = {}) {
         link.expires = Date.now() + pairingTtl;
     }
     function makeConnected(proxy = '') {
-        link = { bot_id: 123456, bot_name: BOT, proxy, send_schedules: true, send_screens: true, state: 'ok',
+        link = { bot_id: 123456, bot_name: BOT, proxy, send_schedules: true, send_screens: true, receive_answers: true, state: 'ok',
             account: { id: 42, name: 'Alex' }, last_message: Date.now() - 60000, expires: 0 };
     }
     function seedTelegramPairing(state = 'pairing', proxy = '') {
-        link = { bot_id: 123456, bot_name: BOT, proxy, send_schedules: true, send_screens: true, state,
+        link = { bot_id: 123456, bot_name: BOT, proxy, send_schedules: true, send_screens: true, receive_answers: true, state,
             account: null, last_message: null, expires: 0 };
         makePairing();
     }
@@ -86,13 +86,13 @@ function fixture(options = {}) {
     }
     function publicLink() {
         if (!link) {
-            return { linked: false, state: 'off', send_schedules: true, send_screens: true, bot_name: null, account_name: null,
+            return { linked: false, state: 'off', send_schedules: true, send_screens: true, receive_answers: true, bot_name: null, account_name: null,
                 last_message: null, proxy: '', proxy_auth: false };
         }
         const proxy = stripProxyAuth(link.proxy);
         const data = { linked: !!link.account, state: link.state, bot_name: link.bot_name,
             account_name: link.account?.name || null, last_message: link.last_message || null,
-            send_schedules: link.send_schedules, send_screens: link.send_screens, proxy: proxy.text, proxy_auth: proxy.auth };
+            send_schedules: link.send_schedules, send_screens: link.send_screens, receive_answers: link.receive_answers, proxy: proxy.text, proxy_auth: proxy.auth };
         if (!link.account && link.expires > Date.now()) {
             data.pairing_link = `https://t.me/${BOT}?start=${link.code}`;
             data.expires = link.expires;
@@ -101,7 +101,7 @@ function fixture(options = {}) {
     }
     function wechatPublic() {
         return { linked: !!wechat.linked, state: wechat.state, last_message: wechat.last_message,
-            send_schedules: wechat.send_schedules, send_screens: wechat.send_screens, can_send: !!wechat.can_send, waiting: wechat.waiting,
+            send_schedules: wechat.send_schedules, send_screens: wechat.send_screens, receive_answers: wechat.receive_answers, can_send: !!wechat.can_send, waiting: wechat.waiting,
             unconfirmed: !!wechat.unconfirmed, login: wechat.login ? { ...wechat.login } : null };
     }
     function freshWechatLogin(state = 'wait') {
@@ -133,7 +133,7 @@ function fixture(options = {}) {
         if (announce) broadcast();
     }
     function makeWechatConnected(overrides = {}) {
-        wechat = { linked: true, state: 'ok', last_message: Date.now() - 60000, send_schedules: true, send_screens: true,
+        wechat = { linked: true, state: 'ok', last_message: Date.now() - 60000, send_schedules: true, send_screens: true, receive_answers: true,
             can_send: true, waiting: 0, unconfirmed: false, login: null, ...overrides };
         if (wechat.login) wechat.login = { ...wechat.login };
         broadcast();
@@ -208,6 +208,7 @@ function fixture(options = {}) {
                 wechatCalls.push({ method: 'PUT', action: 'setting', body });
                 if (typeof body.send_schedules === 'boolean') wechat.send_schedules = body.send_schedules;
                 if (typeof body.send_screens === 'boolean') wechat.send_screens = body.send_screens;
+                if (typeof body.receive_answers === 'boolean') wechat.receive_answers = body.receive_answers;
                 broadcast();
                 return json(wechatPublic());
             }
@@ -249,7 +250,7 @@ function fixture(options = {}) {
             if (link?.account && !replacement) return fail('im_linked', null, 409);
             const previous = link;
             link = { bot_id: botId, bot_name: BOT, proxy: body.proxy || '', send_schedules: previous?.send_schedules ?? true,
-                send_screens: previous?.send_screens ?? true,
+                send_screens: previous?.send_screens ?? true, receive_answers: previous?.receive_answers ?? true,
                 state: replacement ? 'ok' : 'pairing', account: replacement ? previous.account : null,
                 last_message: replacement ? previous.last_message : null, expires: 0 };
             if (!replacement) makePairing();
@@ -262,6 +263,7 @@ function fixture(options = {}) {
             puts.push(body);
             if (typeof body.send_schedules === 'boolean') link.send_schedules = body.send_schedules;
             if (typeof body.send_screens === 'boolean') link.send_screens = body.send_screens;
+            if (typeof body.receive_answers === 'boolean') link.receive_answers = body.receive_answers;
             if (typeof body.proxy === 'string') {
                 const current = stripProxyAuth(link.proxy);
                 link.proxy = current.auth && current.text === body.proxy ? link.proxy : body.proxy;
@@ -948,6 +950,35 @@ async function wechatConnected(page, api) {
     await wc.getByText(WECHAT_PRIVACY_ZH, { exact: true }).waitFor();
 }
 
+async function sharedAnswers(page, api) {
+    api.makeConnected();
+    await openIm(page, true, true);
+    const tg = card(page, 'telegram'), wc = card(page, 'wechat');
+    const name = '接收其他账号的回答';
+    const note = '你在绑定的其他账号里提问，最终回答也会带上问题发到这里。进展和 AI 的提问只发给提问的账号。';
+    await tg.getByRole('switch', { name: '执行时发送画面' }).waitFor();
+    assert.equal(await page.getByRole('switch', { name }).count(), 0, 'nothing is shown for a single account');
+    api.makeWechatConnected();
+    for (const box of [tg, wc]) {
+        const toggle = box.getByRole('switch', { name });
+        await toggle.waitFor();
+        assert.equal(await toggle.getAttribute('aria-checked'), 'true');
+        await box.getByText(note, { exact: true }).waitFor();
+    }
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await tg.getByRole('switch', { name }).click();
+    await tg.locator('[data-im-key=receive_answers][aria-checked=false]').waitFor();
+    assert.deepEqual(api.puts.at(-1), { receive_answers: false });
+    await wc.getByRole('switch', { name }).click();
+    await wc.locator('[data-im-key=receive_answers][aria-checked=false]').waitFor();
+    assert.deepEqual(api.wechatCalls.at(-1).body, { receive_answers: false });
+    await wc.getByRole('button', { name: '解绑', exact: true }).click();
+    await wc.getByRole('button', { name: '确认解绑', exact: true }).click();
+    await page.getByRole('switch', { name }).first().waitFor({ state: 'detached' });
+    assert.equal(await page.getByRole('switch', { name }).count(), 0);
+    assert.equal(await tg.getByRole('switch').count(), 2);
+}
+
 async function bothCards(page, api) {
     api.seedTelegramPairing('pairing');
     await openIm(page, true, false);
@@ -1483,6 +1514,7 @@ test('Use in a chat app', async t => {
             [wechatCancel, 'zh-CN', { width: 390, height: 844 }, true],
             [wechatLoginIssues, 'zh-CN', { width: 390, height: 844 }, true],
             [wechatConnected, 'zh-CN', { width: 360, height: 844 }, true],
+            [sharedAnswers, 'zh-CN', { width: 390, height: 844 }, true],
             [bothCards, 'zh-CN', { width: 1440, height: 900 }, false],
             [wechatConversation, 'zh-CN', { width: 1440, height: 900 }, false],
             [errors, 'zh-CN', { width: 390, height: 844 }, true],

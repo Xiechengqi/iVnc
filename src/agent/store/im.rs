@@ -116,6 +116,9 @@ pub(in crate::agent) struct Link {
     pub send_schedules: bool,
     #[serde(default = "enabled")]
     pub send_screens: bool,
+    /// Also send the answers to questions from the other linked accounts.
+    #[serde(default = "enabled")]
+    pub receive_answers: bool,
     pub state: State,
     pub position: String,
     pub pairing: Option<Pairing>,
@@ -297,6 +300,16 @@ pub(in crate::agent) struct Outgoing {
     pub failed: bool,
     #[serde(default)]
     pub media_failed: bool,
+    /// The answer to a question from another account.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared: bool,
+}
+
+impl Outgoing {
+    /// Everything of this account goes first, unless a part is already there.
+    fn gives_way(&self) -> bool {
+        self.shared && self.next == 0
+    }
 }
 
 #[derive(Default)]
@@ -356,6 +369,23 @@ impl AgentStore {
             .map_err(|_| io_error())?;
         data.map(|data| self.im_open(&format!("link.{platform}"), &data))
             .transpose()
+    }
+
+    pub(in crate::agent) fn im_links(&self) -> Result<Vec<Link>, ApiError> {
+        let rows: Vec<(String, Vec<u8>)> = {
+            let db = self.db.lock().unwrap();
+            let mut stmt = db
+                .prepare("SELECT platform,data FROM im_links ORDER BY rowid")
+                .map_err(|_| io_error())?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(|_| io_error())?;
+            rows.collect::<rusqlite::Result<_>>()
+                .map_err(|_| io_error())?
+        };
+        rows.iter()
+            .map(|(platform, data)| self.im_open(&format!("link.{platform}"), data))
+            .collect()
     }
 
     pub(in crate::agent) fn im_unlink(&self, platform: &str) -> Result<(), ApiError> {
@@ -545,21 +575,41 @@ impl AgentStore {
             .transpose()
     }
 
+    fn im_pending(&self, platform: &str) -> Result<Vec<Outgoing>, ApiError> {
+        let rows: Vec<(i64, Vec<u8>)> = {
+            let db = self.db.lock().unwrap();
+            let mut stmt = db
+                .prepare(
+                    "SELECT id,data FROM im_outbox WHERE platform=?1 AND finished IS NULL
+                     ORDER BY id",
+                )
+                .map_err(|_| io_error())?;
+            let rows = stmt
+                .query_map([platform], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(|_| io_error())?;
+            rows.collect::<rusqlite::Result<_>>()
+                .map_err(|_| io_error())?
+        };
+        rows.into_iter()
+            .map(|(id, data)| {
+                let mut item: Outgoing = self.im_open(&format!("out.{platform}.{id}"), &data)?;
+                item.id = id;
+                Ok(item)
+            })
+            .collect()
+    }
+
+    /// What to send next. `all` includes answers that may have to give way.
     pub(in crate::agent) fn im_outgoing(
         &self,
         platform: &str,
+        all: bool,
     ) -> Result<Option<Outgoing>, ApiError> {
-        let row: Option<(i64, Vec<u8>)> = self.db.lock().unwrap().query_row(
-            "SELECT id,data FROM im_outbox WHERE platform=?1 AND finished IS NULL ORDER BY id LIMIT 1",
-            [platform],
-            |r| Ok((r.get(0)?,r.get(1)?)),
-        ).optional().map_err(|_|io_error())?;
-        row.map(|(id, data)| {
-            let mut item: Outgoing = self.im_open(&format!("out.{platform}.{id}"), &data)?;
-            item.id = id;
-            Ok(item)
-        })
-        .transpose()
+        Ok(self
+            .im_pending(platform)?
+            .into_iter()
+            .filter(|item| all || !item.gives_way())
+            .min_by_key(|item| (item.gives_way(), !item.shared, item.id)))
     }
 
     pub(in crate::agent) fn im_reply(
@@ -591,37 +641,36 @@ impl AgentStore {
         Ok(None)
     }
 
-    pub(in crate::agent) fn im_waiting(&self, platform: &str) -> Result<usize, ApiError> {
-        let rows: Vec<(i64, Vec<u8>)> = {
-            let db = self.db.lock().unwrap();
-            let mut stmt = db
-                .prepare("SELECT id,data FROM im_outbox WHERE platform=?1 AND finished IS NULL")
-                .map_err(|_| io_error())?;
-            let rows = stmt
-                .query_map([platform], |r| Ok((r.get(0)?, r.get(1)?)))
-                .map_err(|_| io_error())?;
-            rows.collect::<rusqlite::Result<_>>()
-                .map_err(|_| io_error())?
-        };
-        let mut count = 0;
-        for (id, data) in rows {
-            let item: Outgoing = self.im_open(&format!("out.{platform}.{id}"), &data)?;
-            count += item.parts.len().saturating_sub(item.next);
-        }
-        Ok(count)
+    pub(in crate::agent) fn im_waiting(
+        &self,
+        platform: &str,
+        all: bool,
+    ) -> Result<usize, ApiError> {
+        Ok(self
+            .im_pending(platform)?
+            .iter()
+            .filter(|item| all || !item.gives_way())
+            .map(|item| item.parts.len().saturating_sub(item.next))
+            .sum())
     }
 
+    /// Gives up what is older than `before`, and all but the latest `shared`
+    /// answers to other accounts.
     pub(in crate::agent) fn im_expire_waiting(
         &self,
         platform: &str,
         before: u64,
+        mut shared: usize,
         now: u64,
     ) -> Result<usize, ApiError> {
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction().map_err(|_| io_error())?;
         let rows: Vec<(i64, Vec<u8>)> = {
             let mut stmt = tx
-                .prepare("SELECT id,data FROM im_outbox WHERE platform=?1 AND finished IS NULL")
+                .prepare(
+                    "SELECT id,data FROM im_outbox WHERE platform=?1 AND finished IS NULL
+                     ORDER BY id DESC",
+                )
                 .map_err(|_| io_error())?;
             let rows = stmt
                 .query_map([platform], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -632,7 +681,11 @@ impl AgentStore {
         let mut count = 0;
         for (id, data) in rows {
             let mut item: Outgoing = self.im_open(&format!("out.{platform}.{id}"), &data)?;
-            if item.created == 0 || item.created >= before {
+            let recent = item.created == 0 || item.created >= before;
+            if recent && !(item.gives_way() && shared == 0) {
+                if item.gives_way() {
+                    shared -= 1;
+                }
                 continue;
             }
             count += 1;
@@ -796,7 +849,7 @@ mod tests {
                 1,
             )
             .unwrap();
-        let mut sent = store.im_outgoing("test").unwrap().unwrap();
+        let mut sent = store.im_outgoing("test", true).unwrap().unwrap();
         sent.messages = vec!["50".into()];
         sent.state = Delivery::Sent;
         sent.parts.clear();
