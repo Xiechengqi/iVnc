@@ -26,6 +26,8 @@ const strings = {
         test: '发送测试消息', sent: '已发出，请看手机', wechatHanded: '已交给微信，请看手机',
         sendSchedules: '定时任务的结果也发到这里',
         sendScreens: '执行时发送画面',
+        receiveAnswers: '接收其他账号的回答',
+        receiveAnswersNote: '你在绑定的其他账号里提问，最终回答也会带上问题发到这里。进展和 AI 的提问只发给提问的账号。',
         editProxy: '修改代理', saveProxy: '保存代理', unlink: '解绑', confirmUnlink: '确认解绑',
         unlinkKeep: '解绑后，这里的对话会保留。', savedAuth: '已保存账号密码',
         offlineProxy: '连不上 Telegram；网络可能需要代理。',
@@ -75,6 +77,8 @@ const strings = {
         test: 'Send a test message', sent: 'Sent. Check your phone', wechatHanded: 'Handed to WeChat. Check your phone.',
         sendSchedules: 'Also send scheduled task results here',
         sendScreens: 'Send the screen while working',
+        receiveAnswers: 'Receive answers to other accounts',
+        receiveAnswersNote: 'When you ask from another linked account, the final answer also comes here, with the question. Progress and questions from the AI go only to the account that asked.',
         editProxy: 'Change proxy', saveProxy: 'Save proxy', unlink: 'Unlink', confirmUnlink: 'Confirm unlink',
         unlinkKeep: 'The conversations here stay after unlinking.', savedAuth: 'Account and password saved',
         offlineProxy: 'Telegram cannot be reached; the network may need a proxy.',
@@ -106,11 +110,11 @@ const strings = {
 };
 const t = () => strings[getLang()];
 const emptyLink = () => ({
-    linked: false, state: 'off', send_schedules: true, send_screens: true, bot_name: null, account_name: null,
+    linked: false, state: 'off', send_schedules: true, send_screens: true, receive_answers: true, bot_name: null, account_name: null,
     last_message: null, proxy: '', proxy_auth: false,
 });
 const emptyWechat = () => ({
-    linked: false, state: 'off', last_message: null, send_schedules: true, send_screens: true,
+    linked: false, state: 'off', last_message: null, send_schedules: true, send_screens: true, receive_answers: true,
     can_send: false, waiting: 0, unconfirmed: false, login: null,
 });
 const browserZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
@@ -244,8 +248,9 @@ export function createIm({ host, entry, client }) {
     }
 
     function normalize(card, raw) {
-        if (card.platform === 'telegram') return { ...emptyLink(), ...(raw || {}) };
-        return { ...emptyWechat(), ...(raw || {}) };
+        const others = !!card.data?.others;
+        if (card.platform === 'telegram') return { ...emptyLink(), others, ...(raw || {}) };
+        return { ...emptyWechat(), others, ...(raw || {}) };
     }
 
     function normalizeRaw(card, raw, patch = {}) {
@@ -749,6 +754,10 @@ export function createIm({ host, entry, client }) {
         if (card.platform === 'telegram' && value.state === 'token_invalid') nodes.push(connectForm(card, true));
         nodes.push(commandsLine());
         nodes.push(sharedToggle(card, 'send_schedules', t().sendSchedules), sharedToggle(card, 'send_screens', t().sendScreens));
+        if (value.others) {
+            nodes.push(sharedToggle(card, 'receive_answers', t().receiveAnswers),
+                element('p', t().receiveAnswersNote, 'im-note'));
+        }
         const feedback = element('div', card.feedbackKey ? t()[card.feedbackKey] : '', 'im-feedback');
         feedback.setAttribute('role', 'status');
         const error = element('div', '', 'schedule-error');
@@ -1081,11 +1090,12 @@ export function createIm({ host, entry, client }) {
                 cards.telegram.data = null;
                 cards.wechat.data = null;
             }
-            cards.telegram.apply(normalize(cards.telegram, result.telegram), { force: fresh });
             const wechat = result.wechat;
+            const others = !!(result.telegram?.linked && wechat?.linked);
+            cards.telegram.apply({ ...normalize(cards.telegram, result.telegram), others }, { force: fresh });
             const hasWechat = !!wechat;
             setWechatPresent(hasWechat);
-            if (hasWechat) cards.wechat.apply(normalize(cards.wechat, wechat), { force: fresh });
+            if (hasWechat) cards.wechat.apply({ ...normalize(cards.wechat, wechat), others }, { force: fresh });
         } catch (e) {
             if (signal.aborted || session !== generation) return;
             stopCountdown(cards.telegram);

@@ -313,6 +313,7 @@ struct Edit {
     proxy: Option<String>,
     send_schedules: Option<bool>,
     send_screens: Option<bool>,
+    receive_answers: Option<bool>,
 }
 
 pub(super) fn invalid() -> ApiError {
@@ -431,6 +432,7 @@ impl AgentService {
             zone: connect.zone,
             send_schedules: true,
             send_screens: true,
+            receive_answers: true,
             ..Default::default()
         };
         tokio::task::spawn_blocking(move || {
@@ -492,7 +494,7 @@ impl AgentService {
             return Ok(
                 json!({"telegram":link.map(|l|l.public(now)).unwrap_or_else(||json!({
                     "linked":false,"state":"off","send_schedules":true,"send_screens":true,
-                    "bot_name":null,"account_name":null,"last_message":null,
+                    "receive_answers":true,"bot_name":null,"account_name":null,"last_message":null,
                     "proxy":"","proxy_auth":false
                 }))}),
             );
@@ -509,6 +511,9 @@ impl AgentService {
                 }
                 if let Some(send) = edit.send_screens {
                     link.send_screens = send;
+                }
+                if let Some(receive) = edit.receive_answers {
+                    link.receive_others(store, receive, now)?;
                 }
                 if let Some(proxy) = edit.proxy {
                     let proxy = proxy.trim();
@@ -564,7 +569,7 @@ impl AgentService {
         let now = timestamp();
         let link = self.inner.store.im_link(WECHAT)?;
         let waiting = if link.is_some() {
-            self.inner.store.im_waiting(WECHAT)?
+            self.inner.store.im_waiting(WECHAT, true)?
         } else {
             0
         };
@@ -585,6 +590,7 @@ impl AgentService {
             "last_message":link.as_ref().and_then(|link|link.last_message),
             "send_schedules":link.as_ref().is_none_or(|link|link.send_schedules),
             "send_screens":link.as_ref().is_none_or(|link|link.send_screens),
+            "receive_answers":link.as_ref().is_none_or(|link|link.receive_answers),
             "can_send":can_send,
             "waiting":waiting,
             "unconfirmed":link.as_ref().is_some_and(|link|link.wechat.unconfirmed),
@@ -619,6 +625,7 @@ impl AgentService {
                 struct WechatEdit {
                     send_schedules: Option<bool>,
                     send_screens: Option<bool>,
+                    receive_answers: Option<bool>,
                 }
                 let edit: WechatEdit = serde_json::from_slice(body).map_err(|_| invalid())?;
                 if let Some(send) = edit.send_schedules {
@@ -626,6 +633,9 @@ impl AgentService {
                 }
                 if let Some(send) = edit.send_screens {
                     link.send_screens = send;
+                }
+                if let Some(receive) = edit.receive_answers {
+                    link.receive_others(store, receive, now)?;
                 }
             }
             "test" => {
@@ -706,6 +716,7 @@ impl Link {
         let mut data = json!({"linked":self.account.is_some(),"state":self.state,"bot_name":self.bot_name,
             "account_name":self.account.as_ref().map(|a|&a.name),"last_message":self.last_message,
             "send_schedules":self.send_schedules,"send_screens":self.send_screens,
+            "receive_answers":self.receive_answers,
             "proxy":proxy,"proxy_auth":proxy_auth});
         if let Some(pair) = self.pairing.as_ref().filter(|p| p.expires > now) {
             data["pairing_link"] = format!(
@@ -717,6 +728,31 @@ impl Link {
             data["expires"] = pair.expires.into();
         }
         data
+    }
+
+    fn receive_others(
+        &mut self,
+        store: &AgentStore,
+        receive: bool,
+        now: u64,
+    ) -> Result<(), ApiError> {
+        self.receive_answers = receive;
+        if !receive {
+            store.im_expire_waiting(&self.platform, 0, 0, now)?;
+        }
+        Ok(())
+    }
+
+    /// How the other accounts call this one.
+    fn label(&self, zh: bool) -> String {
+        let name = self.account.as_ref().map_or("", |a| a.name.trim());
+        if !name.is_empty() {
+            one_line(name, 40)
+        } else if self.platform == WECHAT {
+            tr(zh, "微信", "WeChat").into()
+        } else {
+            "Telegram".into()
+        }
     }
 
     fn refresh_wechat_can_send(&mut self, cap: Capabilities, now: u64) -> bool {
@@ -780,6 +816,7 @@ impl Link {
                     let expired = store.im_expire_waiting(
                         &self.platform,
                         now.saturating_sub(3 * 24 * HOUR),
+                        SHARED_KEPT,
                         now,
                     )?;
                     if expired > 0 {
@@ -816,6 +853,20 @@ impl Link {
                     ),
                     cap.max_length,
                 );
+                if store
+                    .im_links()?
+                    .iter()
+                    .any(|l| l.platform != self.platform && l.account.is_some())
+                {
+                    welcome.parts.extend(answer::plain(
+                        concat!(
+                            "你其他账号提问的回答也会带上问题发到这里，可以在 iVnc 里关掉。\n",
+                            "Answers to questions from your other accounts also arrive here, with the question. You can turn this off in iVnc."
+                        ),
+                        Vec::new(),
+                        cap.max_length,
+                    ));
+                }
                 welcome.parts.push(Part::Commands);
                 changes.enqueue.push(welcome);
             }
@@ -850,8 +901,10 @@ impl Link {
             && (v.schedule.is_none() || self.send_schedules)
             && v.id > self.bound_after
             && (self.is_left(v)
-                || v.im.as_deref() == Some(&self.platform)
-                || self.current(now) == Some(v.conversation))
+                || match &v.im {
+                    Some(im) => *im == self.platform,
+                    None => self.current(now) == Some(v.conversation),
+                })
     }
 
     fn addressed(&self, v: &TaskView, input: &Incoming, cap: Capabilities) -> bool {
@@ -890,12 +943,72 @@ impl Link {
                 || self.prompt.as_ref().is_some_and(|(id, _, _)| *id == v.id))
     }
 
+    /// Another linked account that asked for this task and controls it alone.
+    fn asker(&self, store: &AgentStore, v: &TaskView) -> Result<Option<Link>, ApiError> {
+        let Some(im) = v.im.as_ref().filter(|im| **im != self.platform) else {
+            return Ok(None);
+        };
+        // The same name may belong to an account linked after that one left.
+        Ok(store
+            .im_link(im)?
+            .filter(|link| link.account.is_some() && link.bound_after < v.id))
+    }
+
+    /// The final answer to a question from another account. It changes nothing else here.
+    fn shared(
+        &self,
+        store: &AgentStore,
+        v: &TaskView,
+        cap: Capabilities,
+    ) -> Result<Option<Outgoing>, ApiError> {
+        if v.state != TaskState::Done
+            || v.schedule.is_some()
+            || v.assistant.is_some()
+            || !self.receive_answers
+        {
+            return Ok(None);
+        }
+        let Some(asker) = self.asker(store, v)? else {
+            return Ok(None);
+        };
+        let title = asked_by(&asker.label(chinese(&v.request)), v);
+        let mut out = if cap.messages_per_window > 0 {
+            let mut words = v.clone();
+            words.placements.clear();
+            finished(&words, &title, cap)
+        } else {
+            finished(v, &title, cap)
+        };
+        out.shared = true;
+        Ok(Some(out))
+    }
+
     fn is_left(&self, v: &TaskView) -> bool {
         self.left.is_some_and(|left| left.task == v.id)
     }
 
     fn left_paused_without_question(&self, v: &TaskView) -> bool {
         self.is_left(v) && v.state == TaskState::Paused && !waiting_for_answer(v)
+    }
+
+    /// Says where a task is controlled that this account can't control.
+    fn elsewhere(
+        &self,
+        store: &AgentStore,
+        task: Option<&TaskView>,
+        zh: bool,
+    ) -> Result<Option<String>, ApiError> {
+        let Some(v) = task else { return Ok(None) };
+        Ok(self.asker(store, v)?.map(|link| {
+            let who = link.label(zh);
+            if zh {
+                format!("正在做的事来自 {who}，只能在那边停止或回答。")
+            } else {
+                format!(
+                    "{who} asked for the current task. It can only be stopped or answered there."
+                )
+            }
+        }))
     }
 
     fn paused_queue_notice(&mut self, v: &TaskView) -> Option<&'static str> {
@@ -1002,6 +1115,18 @@ fn text_language(text: &str) -> Option<bool> {
 fn answer_digest(v: &TaskView) -> [u8; 32] {
     digest(&serde_json::to_string(&(v.id, v.corrections.len(), &v.summary, &v.placements)).unwrap())
 }
+
+fn finished(v: &TaskView, title: &str, cap: Capabilities) -> Outgoing {
+    let mut out = answer::result(v, title, cap);
+    if out.parts.is_empty() || (v.summary.is_none() && v.placements.is_empty()) {
+        let complete = tr(chinese(&v.request), "已完成。", "Done.");
+        out.parts = answer::plain(&format!("{title}{complete}"), Vec::new(), cap.max_length);
+    }
+    out
+}
+
+// Of the waiting answers to other accounts, when this one writes again.
+const SHARED_KEPT: usize = 3;
 
 fn images_lost() -> ApiError {
     ApiError::new("image_missing", "The pictures are gone")
@@ -1304,10 +1429,14 @@ impl Link {
         };
         let can_resume = target.is_some_and(|v| v.state == TaskState::Paused || self.is_left(v));
         if requested == Some(Command::Continue) && !had_held && !can_resume {
-            if cap.messages_per_window > 0 && store.im_outgoing(&self.platform)?.is_some() {
+            let all = self.conversation.is_none();
+            if cap.messages_per_window > 0 && store.im_outgoing(&self.platform, all)?.is_some() {
                 return Ok(replies);
             }
             if self.conversation.is_none() {
+                if let Some(text) = self.elsewhere(store, live, zh)? {
+                    return Ok(vec![say(&text)]);
+                }
                 return Ok(vec![say(tr(
                     zh,
                     "没有可以继续的任务。",
@@ -1328,6 +1457,9 @@ impl Link {
                 None
             }
             (Some(Command::Stop), None) => {
+                if let Some(text) = self.elsewhere(store, live, zh)? {
+                    return Ok(vec![say(&text)]);
+                }
                 Some(tr(zh, "没有可停止的任务。", "Nothing to stop here."))
             }
             (Some(Command::Screen), _) => {
@@ -1397,17 +1529,7 @@ impl Link {
                 None
             }
             (_, Some(v)) if !self.is_left(v) || self.quotes_prompt(v, input) => {
-                let exact = match text.trim() {
-                    "可以" => Some("可以"),
-                    "不要" => Some("不要"),
-                    word if word.eq_ignore_ascii_case("yes") => {
-                        Some(if chinese(&v.request) { "可以" } else { "Yes" })
-                    }
-                    word if word.eq_ignore_ascii_case("no") => {
-                        Some(if chinese(&v.request) { "不要" } else { "No" })
-                    }
-                    _ => None,
-                };
+                let exact = yes_or_no(text, chinese(&v.request));
                 let answer =
                     if !cap.buttons && v.state == TaskState::Paused && v.permission_click.is_some()
                     {
@@ -1422,6 +1544,15 @@ impl Link {
                 None
             }
             _ => {
+                let permission = live.filter(|v| {
+                    v.permission_click.is_some()
+                        && yes_or_no(text, zh).is_some()
+                        && input.reply.is_none()
+                        && self.conversation.is_none()
+                });
+                if let Some(text) = self.elsewhere(store, permission, zh)? {
+                    return Ok(vec![say(&text)]);
+                }
                 let images = self.with_wordless(images, now, had_held);
                 let left_active = live.is_some_and(|v| self.is_left(v));
                 let conversation = if self.waiting.is_none() && !left_active {
@@ -1672,11 +1803,7 @@ impl Link {
                     cap.max_length,
                 );
             } else {
-                out = answer::result(v, &title, cap);
-                if out.parts.is_empty() || (v.summary.is_none() && v.placements.is_empty()) {
-                    let complete = tr(chinese(&v.request), "已完成。", "Done.");
-                    out.parts = answer::plain(&(title + complete), Vec::new(), cap.max_length);
-                }
+                out = finished(v, &title, cap);
                 let digest = answer_digest(v);
                 let already = previous_answer == Some((v.id, digest));
                 if ended && already {
@@ -1750,6 +1877,22 @@ impl Link {
         (!out.parts.is_empty()).then_some(out)
     }
 
+    fn report(
+        &mut self,
+        store: &AgentStore,
+        v: &TaskView,
+        cap: Capabilities,
+        schedules: &[Schedule],
+        now: u64,
+    ) -> Result<Option<Outgoing>, ApiError> {
+        let shared = if v.id > self.through {
+            self.shared(store, v, cap)?
+        } else {
+            None
+        };
+        Ok(self.view(v, cap, schedules, now).or(shared))
+    }
+
     fn reconcile(
         &mut self,
         service: &AgentService,
@@ -1771,9 +1914,9 @@ impl Link {
         let schedules = if scan { store.schedules()? } else { Vec::new() };
         if scan {
             for v in store.im_ended(self.through)? {
-                if let Some(out) = self.view(&v, cap, &schedules, now) {
-                    changes.enqueue.push(out);
-                }
+                changes
+                    .enqueue
+                    .extend(self.report(store, &v, cap, &schedules, now)?);
             }
             self.schedules
                 .retain(|id, _| schedules.iter().any(|s| s.id == *id));
@@ -1788,9 +1931,9 @@ impl Link {
             }
         }
         if let Some(v) = current {
-            if let Some(out) = self.view(&v, cap, &schedules, now) {
-                changes.enqueue.push(out);
-            }
+            changes
+                .enqueue
+                .extend(self.report(store, &v, cap, &schedules, now)?);
         }
         if before
             != (

@@ -173,6 +173,44 @@ pub(super) fn heading(text: &str) -> String {
     }
 }
 
+pub(super) fn yes_or_no(text: &str, zh: bool) -> Option<&'static str> {
+    match text.trim() {
+        "可以" => Some("可以"),
+        "不要" => Some("不要"),
+        word if word.eq_ignore_ascii_case("yes") => Some(tr(zh, "可以", "Yes")),
+        word if word.eq_ignore_ascii_case("no") => Some(tr(zh, "不要", "No")),
+        _ => None,
+    }
+}
+
+pub(super) fn one_line(text: &str, limit: usize) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match line.char_indices().nth(limit) {
+        Some((end, _)) => format!("{}…", line[..end].trim_end()),
+        None => line,
+    }
+}
+
+/// Goes above an answer in the chats of the accounts that did not ask.
+pub(super) fn asked_by(who: &str, v: &TaskView) -> String {
+    let question = one_line(&v.request, 100);
+    let pictures = v.images.iter().filter(|i| i.at == 0 && !i.earlier).count();
+    if chinese(&v.request) {
+        let note = match pictures {
+            0 => String::new(),
+            n => format!("（附 {n} 张图）"),
+        };
+        format!("来自 {who} 的提问：{question}{note}\n")
+    } else {
+        let note = match pictures {
+            0 => String::new(),
+            1 => " (with 1 picture)".into(),
+            n => format!(" (with {n} pictures)"),
+        };
+        format!("Asked by {who}: {question}{note}\n")
+    }
+}
+
 pub(super) fn schedule_failure(s: &Schedule) -> Option<String> {
     let zh = chinese(&s.text);
     let mut text = heading(&s.text);

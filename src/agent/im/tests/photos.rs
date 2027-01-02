@@ -228,7 +228,12 @@ fn pictures_stay_with_their_words_for_ten_minutes_and_are_never_lost_silently() 
     );
     link.start_waiting(&service, CAP, NOW, None).unwrap();
     assert!(link.waiting.is_none() && service.im_task().is_none());
-    let out = service.inner.store.im_outgoing(NAME).unwrap().unwrap();
+    let out = service
+        .inner
+        .store
+        .im_outgoing(NAME, true)
+        .unwrap()
+        .unwrap();
     assert!(words(&out).contains("pictures are gone"));
 }
 

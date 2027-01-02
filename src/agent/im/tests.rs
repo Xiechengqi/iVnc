@@ -24,6 +24,7 @@ use std::{
 };
 use tokio::sync::mpsc;
 
+mod accounts;
 mod photos;
 
 const TOKEN: &str = "12245:PRIVATE_bot_token";
@@ -69,7 +70,7 @@ pub(super) fn bound() -> Link {
         ..Default::default()
     }
 }
-fn text(id: i64, s: &str) -> Incoming {
+pub(super) fn text(id: i64, s: &str) -> Incoming {
     Incoming {
         id: id.to_string(),
         input: Input::Text(s.into()),
@@ -109,7 +110,7 @@ fn started(service: &AgentService, mut link: Link, request: &str) -> (TaskView, 
     accept(&mut link, service, input);
     (service.im_task().unwrap(), link)
 }
-fn words(out: &Outgoing) -> String {
+pub(super) fn words(out: &Outgoing) -> String {
     out.parts
         .iter()
         .filter_map(|part| match part {
@@ -416,7 +417,12 @@ async fn private_pairing_webhook_wrong_senders_unsupported_media_and_unlink() {
         service.im_manage(NAME, "delete", &[]).unwrap();
         assert!(hub.telegram.slot.lock().unwrap().worker.is_none());
         assert!(!service.inner.store.has_im_link().unwrap());
-        assert!(service.inner.store.im_outgoing(NAME).unwrap().is_none());
+        assert!(service
+            .inner
+            .store
+            .im_outgoing(NAME, true)
+            .unwrap()
+            .is_none());
     }
 }
 
@@ -466,7 +472,7 @@ fn pairing_code_lifetime_and_wrong_codes_are_ignored_without_database_writes() {
         .unwrap();
     }
     assert!(store.im_link("test").unwrap().is_none());
-    assert!(store.im_outgoing("test").unwrap().is_none());
+    assert!(store.im_outgoing("test", true).unwrap().is_none());
     let start = pair(&link.public(now));
     assert!(link.accepts(&start, now));
     assert!(!link.accepts(&start, now));
@@ -646,7 +652,7 @@ async fn recovery_after_inbox_and_start_duplicate_and_restarted_pause() {
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].zone.as_deref(), Some("Asia/Shanghai"));
     link.reconcile(&service, CAP, NOW, true).unwrap();
-    assert!(words(&store.im_outgoing(NAME).unwrap().unwrap()).contains("restarted"));
+    assert!(words(&store.im_outgoing(NAME, true).unwrap().unwrap()).contains("restarted"));
     assert!(!std::fs::read(dir.path().join("agent.db"))
         .unwrap()
         .windows(TOKEN.len())
@@ -655,7 +661,7 @@ async fn recovery_after_inbox_and_start_duplicate_and_restarted_pause() {
 
 fn take_reply(service: &AgentService, link: &Link) -> String {
     let store = &service.inner.store;
-    let mut out = store.im_outgoing(&link.platform).unwrap().unwrap();
+    let mut out = store.im_outgoing(&link.platform, true).unwrap().unwrap();
     let reply = words(&out);
     out.state = Delivery::Sent;
     out.parts.clear();
@@ -727,7 +733,7 @@ async fn new_ends_a_stuck_task_once_and_the_next_request_starts_fresh() {
             take_reply(&service, &link),
             "前面停下的事已结束。下一条将开始新对话。"
         );
-        assert!(store.im_outgoing(&link.platform).unwrap().is_none());
+        assert!(store.im_outgoing(&link.platform, true).unwrap().is_none());
         assert!(store.im_incoming(&link.platform).unwrap().is_none());
         server.abort();
     }
@@ -780,7 +786,7 @@ async fn new_leaves_a_running_task_delivers_its_result_and_starts_the_queue() {
         assert_eq!(new.request, "next\ndetails");
         assert_ne!(new.conversation, old.conversation);
         assert_eq!(new.conversation, new.id);
-        assert!(store.im_outgoing(&link.platform).unwrap().is_none());
+        assert!(store.im_outgoing(&link.platform, true).unwrap().is_none());
         server.abort();
     }
 }
@@ -821,7 +827,7 @@ async fn a_left_task_that_pauses_after_queueing_explains_stop_once_even_across_r
         let mut link = store.im_link(&link.platform).unwrap().unwrap();
         link.reconcile(&service, cap, NOW, true).unwrap();
         accept(&mut link, &service, text(4, "补充"));
-        assert!(store.im_outgoing(&link.platform).unwrap().is_none());
+        assert!(store.im_outgoing(&link.platform, true).unwrap().is_none());
         accept(&mut link, &service, text(5, "停止"));
         eventually(|| (!service.inner.im.awaiting_checkpoint(&link.platform)).then_some(())).await;
         link.reconcile(&service, cap, NOW, true).unwrap();
@@ -1071,7 +1077,7 @@ async fn replaying_a_new_stop_cannot_stop_a_newer_task_or_send_another_reply() {
         take_reply(&service, &link),
         "The paused task has ended. Your next request starts a new conversation."
     );
-    assert!(store.im_outgoing(NAME).unwrap().is_none());
+    assert!(store.im_outgoing(NAME, true).unwrap().is_none());
     assert_eq!(service.im_task().unwrap().id, newer.id);
     assert_eq!(service.im_task().unwrap().state, TaskState::Running);
     assert!(link.left.is_none() && link.conversation.is_none());
@@ -1099,7 +1105,14 @@ async fn old_messages_only_hold_the_latest_text_and_commands_are_whole_words() {
     accept(&mut link, &service, text(1, "继续"));
     assert!(service.im_task().is_none());
     assert_eq!(
-        words(&service.inner.store.im_outgoing(NAME).unwrap().unwrap()),
+        words(
+            &service
+                .inner
+                .store
+                .im_outgoing(NAME, true)
+                .unwrap()
+                .unwrap()
+        ),
         "没有可以继续的任务。"
     );
 }
@@ -1168,7 +1181,7 @@ async fn waiting_merges_once_survives_restart_and_stop_never_crosses_task_ids() 
     let store = &service.inner.store;
     let mut link = store.im_link(NAME).unwrap().unwrap();
     assert_eq!(link.waiting.as_ref().unwrap().text, "first\nsecond");
-    assert!(words(&store.im_outgoing(NAME).unwrap().unwrap()).contains("queued"));
+    assert!(words(&store.im_outgoing(NAME, true).unwrap().unwrap()).contains("queued"));
     accept(&mut link, &service, text(3, "/STOP"));
     assert!(link.waiting.is_none());
     accept(&mut link, &service, text(4, "停止"));
@@ -1357,7 +1370,7 @@ async fn question_reply_and_lost_final_view_are_recovered_once_from_history() {
         .unwrap();
     let mut link = store.im_link(NAME).unwrap().unwrap();
     link.reconcile(&service, CAP, NOW, true).unwrap();
-    let mut answer = store.im_outgoing(NAME).unwrap().unwrap();
+    let mut answer = store.im_outgoing(NAME, true).unwrap().unwrap();
     assert_eq!(answer.task, task.id);
     assert_eq!(words(&answer), "Arrived");
     answer.state = Delivery::Sent;
@@ -1375,7 +1388,7 @@ async fn question_reply_and_lost_final_view_are_recovered_once_from_history() {
         .unwrap();
     let mut link = store.im_link(NAME).unwrap().unwrap();
     link.reconcile(&service, CAP, NOW, true).unwrap();
-    assert!(store.im_outgoing(NAME).unwrap().is_none());
+    assert!(store.im_outgoing(NAME, true).unwrap().is_none());
     assert_eq!(
         store.im_reply(NAME, "555", NOW).unwrap(),
         Some(task.conversation)
@@ -1867,7 +1880,7 @@ async fn reply_switches_back_and_new_expired_or_deleted_conversations_start_fres
             NOW,
         )
         .unwrap();
-    let mut delivered = store.im_outgoing(NAME).unwrap().unwrap();
+    let mut delivered = store.im_outgoing(NAME, true).unwrap().unwrap();
     delivered.messages = vec!["51".into()];
     delivered.parts.clear();
     delivered.state = Delivery::Sent;
@@ -1917,7 +1930,7 @@ async fn schedule_gives_up_with_a_safe_reason_and_never_repeats_the_same_failure
     }
     store.save_schedule(&mut schedule).unwrap();
     link.reconcile(&service, CAP, NOW + 10, true).unwrap();
-    let mut failure = store.im_outgoing(NAME).unwrap().unwrap();
+    let mut failure = store.im_outgoing(NAME, true).unwrap().unwrap();
     let shown = words(&failure);
     assert!(shown.contains("check mail") && shown.contains("model") && shown.contains("disabled"));
     failure.state = Delivery::Sent;
@@ -1933,7 +1946,7 @@ async fn schedule_gives_up_with_a_safe_reason_and_never_repeats_the_same_failure
         )
         .unwrap();
     link.reconcile(&service, CAP, NOW + 12, true).unwrap();
-    assert!(store.im_outgoing(NAME).unwrap().is_none());
+    assert!(store.im_outgoing(NAME, true).unwrap().is_none());
 }
 
 #[tokio::test]
@@ -1973,12 +1986,14 @@ async fn restart_closes_the_saved_progress_card_before_delivering_the_reply() {
 #[test]
 fn a_link_from_the_last_version_sends_screens_and_keeps_its_progress() {
     let mut old = serde_json::to_value(wechat_bound()).unwrap();
-    old.as_object_mut().unwrap().remove("send_screens");
+    for added_since in ["send_screens", "receive_answers"] {
+        old.as_object_mut().unwrap().remove(added_since);
+    }
     old["progress"] = json!({"task":22,"message":"91","edited":NOW,"digest":digest("a"),"zh":true});
     old["wechat"]["notices"] =
         json!({"task":22,"ten_seconds":true,"five_minutes":false,"paused":true});
     let link: Link = serde_json::from_value(old).unwrap();
-    assert!(link.send_screens);
+    assert!(link.send_screens && link.receive_answers);
     assert!(link.progress.unwrap().picture.shown.is_none());
     let notices = link.wechat.notices.unwrap();
     assert!(notices.task == 22 && notices.paused);
@@ -2018,7 +2033,7 @@ async fn the_progress_message_becomes_a_picture_and_gives_way_to_a_reply_and_the
     assert_eq!(card["disable_notification"], true);
     assert!(card["text"].as_str().unwrap().starts_with("Working · "));
     fake.next("editMessageMedia").await;
-    assert!(store.im_outgoing(NAME).unwrap().is_none());
+    assert!(store.im_outgoing(NAME, true).unwrap().is_none());
     let script = port.script(port.connect_count() - 1);
     for command in 1..=2 {
         script.wait_actions(command).await;
@@ -2191,14 +2206,27 @@ async fn interrupted_delivery_retries_the_failed_part_without_resending_the_firs
     service.spawn_im();
     assert_eq!(fake.ringing().await["text"], "first");
     assert_eq!(fake.ringing().await["text"], "again");
-    let retry = eventually(|| store.im_outgoing(NAME).unwrap().filter(|o| o.retry != 0)).await;
+    let retry = eventually(|| {
+        store
+            .im_outgoing(NAME, true)
+            .unwrap()
+            .filter(|o| o.retry != 0)
+    })
+    .await;
     assert_eq!(retry.next, 1);
     assert_eq!(retry.messages, ["444"]);
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(3)).await;
     tokio::time::resume();
     assert_eq!(fake.ringing().await["text"], "again");
-    eventually(|| store.im_outgoing(NAME).unwrap().is_none().then_some(())).await;
+    eventually(|| {
+        store
+            .im_outgoing(NAME, true)
+            .unwrap()
+            .is_none()
+            .then_some(())
+    })
+    .await;
     assert_eq!(store.im_reply(NAME, "444", timestamp()).unwrap(), Some(99));
     assert_eq!(store.im_reply(NAME, "1000", timestamp()).unwrap(), Some(99));
     service.im_manage(NAME, "delete", &[]).unwrap();
@@ -2451,7 +2479,7 @@ async fn an_oversized_late_correction_keeps_the_waiting_request_and_finishes_the
     assert!(store.im_incoming(NAME).unwrap().is_none());
     let link = store.im_link(NAME).unwrap().unwrap();
     assert_eq!(link.waiting.as_ref().unwrap().text, long);
-    assert!(words(&store.im_outgoing(NAME).unwrap().unwrap()).contains("8000"));
+    assert!(words(&store.im_outgoing(NAME, true).unwrap().unwrap()).contains("8000"));
     service.stop().unwrap();
 }
 
@@ -2503,7 +2531,7 @@ fn a_paused_answer_that_arrives_after_the_end_keeps_the_ended_notice() {
     link.drain(&service, CAP, NOW).unwrap();
     assert!(service.im_task().is_none());
     assert_eq!(
-        words(&store.im_outgoing(NAME).unwrap().unwrap()),
+        words(&store.im_outgoing(NAME, true).unwrap().unwrap()),
         "This task has ended."
     );
 }
@@ -2778,7 +2806,7 @@ async fn a_request_queued_behind_a_question_is_told_how_to_answer_it() {
     let mut link = bound();
     link.pause = Some((task.id, task.reason, task.revision));
     accept(&mut link, &service, text(1, "新的要求"));
-    let notice = store.im_outgoing(NAME).unwrap().unwrap();
+    let notice = store.im_outgoing(NAME, true).unwrap().unwrap();
     assert_eq!(
         words(&notice),
         "前面的任务在等你回答，回复（引用）那条消息就能接着做。这句已排队。"
@@ -2875,7 +2903,7 @@ async fn replacing_the_token_of_the_same_bot_preserves_the_link_and_outbox() {
             NOW,
         )
         .unwrap();
-    let unsent = store.im_outgoing(NAME).unwrap().unwrap().id;
+    let unsent = store.im_outgoing(NAME, true).unwrap().unwrap().id;
     let body = json!({"token":"12245:NEW_bot_token","zone":"UTC","proxy":""}).to_string();
     let public = service.im_link_telegram(body.as_bytes()).await.unwrap();
     assert_eq!(public["linked"], true);
@@ -2888,7 +2916,7 @@ async fn replacing_the_token_of_the_same_bot_preserves_the_link_and_outbox() {
     assert_eq!(replaced.conversation, Some(33));
     assert!(replaced.zh);
     assert_eq!(replaced.account.as_ref().unwrap().id, "42");
-    assert_eq!(store.im_outgoing(NAME).unwrap().unwrap().id, unsent);
+    assert_eq!(store.im_outgoing(NAME, true).unwrap().unwrap().id, unsent);
     fake.fault(
         "getMe",
         200,
@@ -2935,7 +2963,14 @@ async fn a_refused_part_does_not_drop_the_following_parts() {
     service.spawn_im();
     assert_eq!(fake.ringing().await["text"], "first");
     assert_eq!(fake.ringing().await["text"], "part");
-    eventually(|| store.im_outgoing(NAME).unwrap().is_none().then_some(())).await;
+    eventually(|| {
+        store
+            .im_outgoing(NAME, true)
+            .unwrap()
+            .is_none()
+            .then_some(())
+    })
+    .await;
     service.im_manage(NAME, "delete", &[]).unwrap();
 }
 
@@ -2967,7 +3002,14 @@ async fn a_missing_picture_is_explained_once_and_the_explanation_does_not_loop()
         fake.ringing().await["text"],
         "A picture could not be sent. Open iVnc to see it."
     );
-    eventually(|| store.im_outgoing(NAME).unwrap().is_none().then_some(())).await;
+    eventually(|| {
+        store
+            .im_outgoing(NAME, true)
+            .unwrap()
+            .is_none()
+            .then_some(())
+    })
+    .await;
     for _ in 0..20 {
         tokio::task::yield_now().await;
     }
@@ -3316,7 +3358,7 @@ impl WeFake {
     }
 }
 
-fn wechat_account() -> Account {
+pub(super) fn wechat_account() -> Account {
     Account {
         id: "wechat-user".into(),
         name: String::new(),
@@ -3520,7 +3562,7 @@ fn saved_wechat_link(service: &AgentService) -> Link {
     service.inner.store.im_link(WECHAT).unwrap().unwrap()
 }
 
-fn wechat_outgoing(text: &str) -> Outgoing {
+pub(super) fn wechat_outgoing(text: &str) -> Outgoing {
     Outgoing {
         parts: vec![Part::Text(vec![Span::plain(text)], Vec::new())],
         ..Default::default()
@@ -3559,13 +3601,18 @@ async fn deliver_wechat_now(service: &AgentService) {
 
 async fn retry_wechat_outgoing_now(service: &AgentService) {
     eventually(|| {
-        let item = service.inner.store.im_outgoing(WECHAT).unwrap();
+        let item = service.inner.store.im_outgoing(WECHAT, true).unwrap();
         item.filter(|item| item.retry != 0)
     })
     .await;
     let mut link = service.inner.store.im_link(WECHAT).unwrap().unwrap();
     link.next_send = 0;
-    let mut item = service.inner.store.im_outgoing(WECHAT).unwrap().unwrap();
+    let mut item = service
+        .inner
+        .store
+        .im_outgoing(WECHAT, true)
+        .unwrap()
+        .unwrap();
     item.retry = 0;
     service
         .inner
@@ -3638,7 +3685,7 @@ async fn wechat_unconfirmed_text_continues_and_finishes_unconfirmed() {
         service
             .inner
             .store
-            .im_outgoing(WECHAT)
+            .im_outgoing(WECHAT, true)
             .unwrap()
             .filter(|item| item.next == 1 && item.unconfirmed)
     })
@@ -3651,7 +3698,7 @@ async fn wechat_unconfirmed_text_continues_and_finishes_unconfirmed() {
         service
             .inner
             .store
-            .im_outgoing(WECHAT)
+            .im_outgoing(WECHAT, true)
             .unwrap()
             .is_none()
             .then_some(())
@@ -3810,7 +3857,7 @@ async fn wechat_throttling_retries_twice_then_waits_for_the_user_without_giving_
         service
             .inner
             .store
-            .im_outgoing(WECHAT)
+            .im_outgoing(WECHAT, true)
             .unwrap()
             .is_none()
             .then_some(())
@@ -3843,7 +3890,7 @@ fn a_new_wechat_message_shortens_the_throttle_pause_but_telegram_keeps_it() {
                 now,
             )
             .unwrap();
-        let mut row = store.im_outgoing(platform).unwrap().unwrap();
+        let mut row = store.im_outgoing(platform, true).unwrap().unwrap();
         row.retry = pause;
         store
             .im_save(
@@ -3876,7 +3923,10 @@ fn a_new_wechat_message_shortens_the_throttle_pause_but_telegram_keeps_it() {
     .unwrap();
     let retry_at = input_at + wechat::CAP.spacing;
     assert_eq!(link.next_send, retry_at);
-    assert_eq!(store.im_outgoing(WECHAT).unwrap().unwrap().retry, retry_at);
+    assert_eq!(
+        store.im_outgoing(WECHAT, true).unwrap().unwrap().retry,
+        retry_at
+    );
 
     let store = AgentStore::in_memory();
     let mut link = bound();
@@ -3895,7 +3945,7 @@ fn a_new_wechat_message_shortens_the_throttle_pause_but_telegram_keeps_it() {
     )
     .unwrap();
     assert_eq!(link.next_send, pause);
-    assert_eq!(store.im_outgoing(NAME).unwrap().unwrap().retry, pause);
+    assert_eq!(store.im_outgoing(NAME, true).unwrap().unwrap().retry, pause);
 }
 
 #[tokio::test]
@@ -4084,7 +4134,7 @@ async fn wechat_closed_window_releases_recent_results_and_abandons_three_day_old
         service
             .inner
             .store
-            .im_outgoing(WECHAT)
+            .im_outgoing(WECHAT, true)
             .unwrap()
             .is_none()
             .then_some(())
@@ -4305,7 +4355,12 @@ async fn wechat_rebinding_after_expiry_clears_the_send_pause_and_keeps_the_clien
             now,
         )
         .unwrap();
-    let mut row = service.inner.store.im_outgoing(WECHAT).unwrap().unwrap();
+    let mut row = service
+        .inner
+        .store
+        .im_outgoing(WECHAT, true)
+        .unwrap()
+        .unwrap();
     row.retry = now + HOUR;
     service
         .inner
@@ -4343,7 +4398,7 @@ async fn wechat_rebinding_after_expiry_clears_the_send_pause_and_keeps_the_clien
         service
             .inner
             .store
-            .im_outgoing(WECHAT)
+            .im_outgoing(WECHAT, true)
             .unwrap()
             .unwrap()
             .retry,
