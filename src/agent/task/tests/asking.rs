@@ -264,6 +264,30 @@ fn an_answer_that_leaves_it_to_the_ai_ends_the_choices_until_the_user_writes_mor
 }
 
 #[test]
+fn what_the_ai_chose_itself_can_still_be_confirmed_before_it_is_ordered() {
+    for (question, asked) in [
+        ("纯牛奶 ¥59.90，寄给李明。要提交订单吗？", true),
+        ("Book the 7 pm table for two?", true),
+        ("要哪种口味？", false),
+    ] {
+        let mut h = Harness::apps();
+        h.start_task();
+        h.reply(1, QUESTION);
+        say(&mut h, "随便");
+        h.start_round(2, 2);
+        h.reply(2, &format!("ask \"{question}\" \"好\" \"不要\"\n"));
+        assert_eq!(h.machine.state == TaskState::Paused, asked, "{question}");
+        if asked {
+            say(&mut h, "好");
+            h.start_round(3, 3);
+            h.reply(3, &format!("ask \"{question}\" \"好\" \"不要\"\n"));
+            assert_eq!(h.machine.state, TaskState::Running);
+            assert!(request_text(&h.start_round(4, 4)).contains("already answered \"好\""));
+        }
+    }
+}
+
+#[test]
 fn waiting_for_an_answer_does_not_use_up_the_time_limit() {
     let mut h = Harness::new(TaskSettings {
         running_limit: Duration::from_secs(600),

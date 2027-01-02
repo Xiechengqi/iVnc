@@ -2115,6 +2115,7 @@ enum CommandOutcome {
     KeptOpen,
     KeptTab,
     NeedsPermission,
+    Unconfirmed(String),
     WaitingForTabClose,
     Painted(usize),
     SameScreen,
@@ -2140,6 +2141,7 @@ impl CommandOutcome {
                 | Self::UnwrittenClose
                 | Self::KeptTab
                 | Self::NeedsPermission
+                | Self::Unconfirmed(_)
                 | Self::WaitingForTabClose
                 | Self::Painted(_)
                 | Self::SameScreen
@@ -2174,6 +2176,7 @@ impl CommandOutcome {
             Self::KeptOpen => "not closed: the user asked to open it, so leave it open. Go on with the task or write done. Only if the user also asked to close it, repeat the close.".into(),
             Self::KeptTab => "not clicked: this tab was open before the task, so leave it open. Close only tabs you opened. Only if the user asked to close this one, repeat the click.".into(),
             Self::NeedsPermission => "not done: waiting for the user's permission".into(),
+            Self::Unconfirmed(check) => format!("not clicked yet: {check}"),
             Self::WaitingForTabClose => "not pressed: the screen does not yet show that the last tab was closed. Reply wait 2000 then look.".into(),
             Self::Painted(_) => "not clicked: this spot did not react before and still looks the same, so scroll past the picture, open another page, or write done.".into(),
             Self::SameScreen => "not run: this already brought back the same screen".into(),
@@ -2209,6 +2212,7 @@ impl CommandOutcome {
             | Self::KeptOpen
             | Self::KeptTab
             | Self::NeedsPermission
+            | Self::Unconfirmed(_)
             | Self::WaitingForTabClose
             | Self::SameScreen
             | Self::OwnWindow
@@ -4292,6 +4296,7 @@ pub struct TaskMachine {
     error: Option<TaskError>,
     question: Option<String>,
     permission: permission::Permission,
+    checked: permission::Checked,
     summary: Option<String>,
     request_text: String,
     memory_history: memory::History,
@@ -4456,6 +4461,7 @@ impl TaskMachine {
             error: None,
             question: None,
             permission: Default::default(),
+            checked: Default::default(),
             summary: None,
             request_text: String::new(),
             memory_history: memory::History::default(),
@@ -4632,7 +4638,8 @@ impl TaskMachine {
         let handed_back = (self.answered.iter().rev().zip(2..))
             .take_while(|((_, at), back)| at + back == texts.len())
             .any(|((_, at), _)| leaves_it_open(texts[at + 1]));
-        if handed_back {
+        // Ordering or deleting what the AI chose still needs a yes.
+        if handed_back && !permission::confirms(text) {
             return Some("not asked: the user leaves such decisions to you. Take the most likely reading and say in done how you understood it".into());
         }
         let key = compact_text(text);
@@ -5325,6 +5332,8 @@ impl TaskMachine {
             // The request itself is the first text, and not a correction.
             let at = self.context.history.user_texts().count().saturating_sub(1);
             self.answered.push((question.clone(), at));
+        } else {
+            self.checked = Default::default();
         }
         if self.context.can_remember {
             self.remember_notice = Some(Default::default());
@@ -7356,6 +7365,7 @@ impl TaskMachine {
                 | CommandOutcome::KeptOpen
                 | CommandOutcome::KeptTab
                 | CommandOutcome::NeedsPermission
+                | CommandOutcome::Unconfirmed(_)
                 | CommandOutcome::WaitingForTabClose
                 | CommandOutcome::Painted(_)
                 | CommandOutcome::SameScreen
@@ -10337,6 +10347,14 @@ impl TaskMachine {
                         ))
                     .then_some(CommandOutcome::SameScreen)
                 })
+                .or_else(|| {
+                    // Another assistant's request waits for the user instead.
+                    let alone = self.unattended();
+                    (self.assistant.is_none() && self.checked.holds(&command, alone)).then(|| {
+                        let said = self.context.history.user_texts();
+                        CommandOutcome::Unconfirmed(permission::check(said, alone))
+                    })
+                })
         };
         if let Some(outcome) = blocked {
             if outcome == CommandOutcome::UnwrittenClose {
@@ -11330,7 +11348,13 @@ impl TaskMachine {
                     } else {
                         record.command.describe()
                     },
-                    outcome: record.outcome.text(),
+                    outcome: if record.outcome == CommandOutcome::Ok
+                        && self.checked.released(&record.command)
+                    {
+                        permission::CLICKED.into()
+                    } else {
+                        record.outcome.text()
+                    },
                 }))
                 .collect(),
             invalid: round.invalid.clone(),
@@ -21434,7 +21458,7 @@ mod tests {
     fn done_after_unseen_input_is_checked_once_then_accepted() {
         let mut h = Harness::new(TaskSettings::default());
         h.start_task();
-        h.text(1, "click 100 100 \"submit\"\ndone \"submitted\"\n");
+        h.text(1, "click 100 100 \"save\"\ndone \"submitted\"\n");
         h.text_done(1, false);
         h.result(1, ActionResult::Ok);
         h.tick(120);
